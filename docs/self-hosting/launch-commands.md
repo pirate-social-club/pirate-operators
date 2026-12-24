@@ -106,7 +106,7 @@ If the owner must reload during a wait, the page first shows “Picking up where
 | Waiting for registration to open | Leave this page open. Setup continues by itself. | Approval 1 is done and the registrar is not armed, or its service cannot be read. The page checks again every 15 seconds with no time limit |
 | The registration service needs an update | Tell the person who runs it. Setup continues by itself after the update. | The enrollment service has no usable `/readiness`. The Wizard logs `hosted_readiness_unsupported`. [Upgrade the service](../../deploy/linux/README-web2-upgrade.md#upgrading-the-wizard-and-the-enrollment-service) |
 | Registering your community | Waiting for the network to confirm | The page checks the same transaction every three seconds for up to 15 minutes |
-| Registering your community | Waiting for the network before funding fees. | The registration is included but not safe. The page checks every three seconds with no time limit |
+| Registering your community | Waiting for the network to confirm. | The registration is included but not safe. The page checks every three seconds with no time limit |
 | Turning on Study, Karaoke, and Dance | Confirming the transaction on the network | The page checks the same transaction every five seconds for up to 15 minutes |
 | Setup stopped | Waiting for network confirmation. | The checked block was too old for that step. Run `setup` and `prompt`, then choose Try again |
 | Setup stopped | Registration was not confirmed. | The page stopped checking. Try again continues the original registration |
@@ -124,7 +124,7 @@ If the network has replaced the block, the host looks for this plan's own regist
 
 If the registration is not on the replacement chain, the check fails with `install_chain_reorganized`. The old approval is not used for a new registration. The failure clears only when the same transaction is included again. The rest of this section is about that case.
 
-An open Wizard shows “Setup stopped” with “The network replaced a block that this installation was checked against.” A restarted Wizard makes the same check and can fail before it opens. The host start log does not print that text. The log shows a step ending in `-enrollment` with the error `install_chain_reorganized`.
+An open Wizard shows “Setup stopped” with “The network changed while this step was checked.” A restarted Wizard makes the same check and can fail before it opens. The host start log does not print that text. The log shows a step ending in `-enrollment` with the error `install_chain_reorganized`.
 
 The same message can appear once if the chain moves during a read. Choose Try again once. If the message returns, stop.
 

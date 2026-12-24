@@ -35,16 +35,6 @@ export interface WalletHubChainSection {
   balancesUnavailable?: boolean;
 }
 
-export interface WalletHubRewardsSummary {
-  actionDisabled?: boolean;
-  actionLabel: string;
-  amountLabel: string;
-  assetLabel: string;
-  onAction?: () => void;
-  pending?: boolean;
-  supportingLabel?: string;
-}
-
 export interface WalletHubSheetControls {
   onOpenChange: (open: boolean) => void;
   open: boolean;
@@ -81,6 +71,5 @@ export interface WalletHubProps {
     chainId: WalletHubChainId,
     token: WalletHubToken,
   ) => JSX.Element | undefined;
-  rewardsSummary?: WalletHubRewardsSummary;
   chainSections: WalletHubChainSection[];
 }

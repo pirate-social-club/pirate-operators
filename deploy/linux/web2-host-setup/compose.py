@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import stat
 
 from web2_host_setup_base import ID, Stop, require
@@ -11,7 +12,41 @@ from web2_host_setup_record import Record
 ADMISSION_LIMIT = 131072  # As the service reads it.
 
 
+CONFIRM = """This community comes back from a copy. Go on only if all of this is true:
+- The old server is destroyed. If it only was switched off or cut off, it can come back and pay, post and stream beside this one.
+- No other server is bringing this community back.
+- The old Telegram, Swarm, Filebase and speech tokens are revoked at their providers.
+Nothing on this server can check the first two for you.
+Type the IPv4 address of the old server: """
+
+
 class ComposeSteps(Record):
+    def returned(self):
+        """Put an opened copy in place before setup makes any key of its own."""
+        opened = Path(self.c["returning"]["directory"])
+        info = opened.lstat() if os.path.lexists(opened) else None
+        require(info and stat.S_ISDIR(info.st_mode) and opened.resolve() == opened and not info.st_mode & 0o077, "return_folder_unsafe")
+        require(self.h.interactive(), "return_needs_a_terminal")  # A script must not be able to confirm this.
+        typed = self.h.ask(CONFIRM)
+        self.h.own(opened)
+        for folder, names, files in os.walk(opened):
+            for name in [*names, *files]:
+                self.h.own(Path(folder) / name)
+        return self.node("web2-host-compose-cli.ts", "--action", "return-place", "--request", self.request("return-place", {
+            "opened": str(opened), "copySha256": self.c["returning"]["copySha256"], "state": str(self.state), "keys": str(self.keys),
+            "setup": str(self.root), "hostname": self.c["hostname"], "serverIpv4": self.c["serverIpv4"], "oldServer": typed}))
+
+    def remove_opened(self):
+        """It holds every key in the clear. What is needed of it is in place now."""
+        opened = Path(self.c["returning"]["directory"])
+        if os.path.lexists(opened):
+            shutil.rmtree(opened)
+
+    def permit_return(self):
+        return self.node("web2-host-compose-cli.ts", "--action", "return-permit", "--request", self.request("return-permit", {
+            "state": str(self.state), "plans": self.done["verify"]["plans"], "issuerDir": str(self.keys / "issuer"),
+            "provision": str(self.host / "provision.json")}), installed=True)
+
     def issuer(self):
         directory = self.keys / "issuer"
         if not directory.exists():

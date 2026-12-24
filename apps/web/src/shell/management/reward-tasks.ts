@@ -58,7 +58,7 @@ export type RewardTask =
 export interface OpenPayment {
   /** Set when it pays one person only. */
   readonly winnerId?: string;
-  /** You refused it in your wallet. */
+  /** The wallet was closed or refused it, which look the same. */
   readonly declined?: boolean;
 }
 
@@ -91,7 +91,9 @@ export function openPayment(task: RewardTask): RewardTask {
 /**
  * How one wallet approval ended. From a first send, `cancelled`,
  * `wrong_account` and `not_enough` mean nothing was sent. `uncertain` means it
- * may have been, so the screen must not offer a second payment.
+ * may have been, so the screen must not offer a second payment. The wallet's
+ * own "cancelled" is `uncertain` here: it answers that also when its window is
+ * closed while it sends.
  */
 export type RewardOutcome = "done" | "cancelled" | "wrong_account" | "not_enough" | "uncertain";
 

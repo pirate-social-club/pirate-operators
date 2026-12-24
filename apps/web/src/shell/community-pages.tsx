@@ -1,7 +1,7 @@
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import { publicTelegram } from "../../../../packages/community/public-telegram.ts";
 import { danceRoute, fragmentNavigationHref } from "./routing.ts";
-import { createEffect, createSignal, For, lazy, onCleanup, Show } from "solid-js";
+import { createSignal, For, lazy, onCleanup, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
 import type { CommunityFeed, CommunitySessionView } from "../api-contract.ts";
@@ -42,6 +42,8 @@ import { createPostProjector, songLibrary } from "./decentralized-adapter.ts";
 import type { ShellFeatureContext, ShellIntegrations } from "./interfaces.ts";
 import type { AppView } from "./routing.ts";
 import { LoadAtEnd } from "./load-at-end.tsx";
+import { createOpenDraws, LOTTERY } from "./open-draws.ts";
+import { RewardGift, rewardGiftClass, rewardGiftLabel } from "./reward-gift.tsx";
 
 const LazyTelegramGuestTrialRoute = lazy(
   () => import("../telegram/guest-trial-route.tsx"),
@@ -67,6 +69,8 @@ export interface CommunityPagesProps {
   session: CommunitySessionView | null;
   /** True until the first session read settles; `session` is not yet known. */
   sessionPending?: boolean;
+  /** The visitor was signed in a moment ago. */
+  sessionEnded?: boolean;
   accountHandle?: string | null;
   accountAvatarSrc?: string | null;
   settling: boolean;
@@ -90,6 +94,9 @@ export interface CommunityPagesProps {
   pendingSongCount?: number;
   /** Set while this host's own broadcast is on: back to its controls. */
   hostLive?: () => void;
+  /** For the controller: the dances that wait for a review, and how many. */
+  onManage?: () => void;
+  manageCount?: string;
   onBack?: () => void;
   onSignIn: () => void;
   onSignOut: () => void;
@@ -181,6 +188,7 @@ export function CommunityPages(props: CommunityPagesProps) {
     bannerSrc: props.bannerSrc,
     description: props.description?.trim() || undefined,
     posts: posts(),
+    owned: !props.settling && props.session?.operator === true,
   });
   const post = () =>
     props.feed?.posts.find(
@@ -192,10 +200,12 @@ export function CommunityPages(props: CommunityPagesProps) {
     action: SongOperatorAction;
     postId: string;
     title: string;
+    artist?: string;
   } | null>(null);
   const editSong = (action: SongOperatorAction) => {
-    const song = post()?.manifest;
-    if (song) setSongEdit({ action, postId: song.postId, title: song.title });
+    const song = post();
+    if (song)
+      setSongEdit({ action, postId: song.manifest.postId, title: song.manifest.title, artist: song.artist });
   };
   const membership = () => props.integrations?.communityMembership;
   const canPost = () =>
@@ -205,6 +215,7 @@ export function CommunityPages(props: CommunityPagesProps) {
       props.liveHost === true ||
       (props.integrations?.publicPosting === "allowed" &&
         props.integrations.publicComposer !== undefined));
+  const mayPost = () => canPost() && (!membership() || membership()!.joined);
   const profile = () => {
     const value = props.integrations?.profile;
     return value &&
@@ -232,16 +243,29 @@ export function CommunityPages(props: CommunityPagesProps) {
     // The videos are in the feed itself: until they are known, it is not called empty.
     return props.integrations.publicVideos?.() ? 0 : undefined;
   };
-  const songsEnd = () => (
-    <Show when={props.feed?.older && props.onSongsEnd}>
-      <LoadAtEnd load={() => props.onSongsEnd!()} />
-    </Show>
-  );
+  const songsEnd = (list: "feed" | "songs") => {
+    const songs = () => (props.feed?.older ? props.onSongsEnd : undefined);
+    const videos = () =>
+      list === "feed" ? props.integrations?.morePublicVideos?.() : undefined;
+    return (
+      <Show when={songs() || videos()}>
+        <LoadAtEnd
+          load={async () => {
+            // The songs say how far back the page goes; without older ones the
+            // videos do. Both are asked for at once, so neither waits its turn.
+            const [more, moreVideos] = await Promise.all([songs()?.(), videos()?.()]);
+            return more || (!songs() && moreVideos === true);
+          }}
+        />
+      </Show>
+    );
+  };
   const library = () =>
     props.feed
       ? songLibrary({
           feed: props.feed,
           communityId: props.communityId,
+          communityName: props.name,
           account: props.session?.mossAddress,
           progress: props.integrations?.songProgress,
           currentUrl: new URL(location.href),
@@ -251,6 +275,7 @@ export function CommunityPages(props: CommunityPagesProps) {
             const dance = props.integrations?.danceNavigation;
             return dance?.available(postId) ? dance.postHref(postId) : undefined;
           },
+          karaokeRewards: (postId) => (openDraws(postId) ? [LOTTERY] : undefined),
         })
       : null;
   const navigateFromSongs = (href: string) => {
@@ -305,29 +330,24 @@ export function CommunityPages(props: CommunityPagesProps) {
           (offer) => offer.postId === cardPost()!.id,
         ) ?? [])
       : [];
-  // Looked at again when the next draw closes, so its gift goes with it.
-  const [now, setNow] = createSignal(Date.now(), { ownedWrite: true });
-  const openDraws = () =>
-    songOffers().filter(
-      (offer) => offer.mode === "quicknet-6343" && offer.cutoffAt > now(),
-    );
-  createEffect(
-    () => [now(), Math.min(...openDraws().map((offer) => offer.cutoffAt))] as const,
-    ([, cutoffAt]) => {
-      if (!Number.isFinite(cutoffAt)) return;
-      const timer = setTimeout(
-        () => setNow(Date.now()),
-        Math.min(Math.max(cutoffAt - Date.now(), 0), 2_147_483_647),
-      );
-      return () => clearTimeout(timer);
-    },
-  );
+  const openDraws = createOpenDraws(() => (props.session && props.rewards ? props.offers : null));
+  // Offers need a session, and only Karaoke can earn, in an open draw.
+  const songGift = (songId: string) =>
+    props.karaoke !== false && openDraws(songId) ? (
+      <a
+        class={rewardGiftClass}
+        href={`/#song-${songId}`}
+        rel="external"
+        aria-label={rewardGiftLabel(1)}
+      >
+        <RewardGift count={1} />
+      </a>
+    ) : undefined;
   const drawRewards = (): SongEarnActivity["rewards"] =>
-    openDraws()
-      .slice(0, 1)
+    [cardPost() && openDraws(cardPost()!.id)]
+      .flatMap((offer) => offer ?? [])
       .map((offer) => ({
-        label: "Lottery",
-        kind: "lottery" as const,
+        ...LOTTERY,
         terms: {
           title: "Karaoke draw",
           content: () => <KaraokeDraw cutoffAt={offer.cutoffAt} chance={offer.chance} />,
@@ -401,7 +421,9 @@ export function CommunityPages(props: CommunityPagesProps) {
         }
       >
         <Show when={props.view !== "publish"}>
-          {props.integrations?.publicFeed?.(props.context())}
+          <Show when={props.integrations?.publicFeed} keyed>
+            {(publicFeed) => publicFeed(props.context())}
+          </Show>
         </Show>
         <CommunityPageShell
           community={community()}
@@ -411,10 +433,11 @@ export function CommunityPages(props: CommunityPagesProps) {
               : { kind: props.error ? "error" : "loading" }
           }
           feedEnd={songsEnd}
+          postActions={(post) => (post.kind === "song" ? songGift(post.id) : undefined)}
           feedErrorDescription={props.feedErrorMessage ?? undefined}
           onRetry={props.onRefresh}
           onCreatePost={
-            canPost() && (!membership() || membership()!.joined)
+            mayPost()
               ? () => props.onNavigate("/#/publish") : undefined
           }
           onJoin={membership()?.join}
@@ -425,6 +448,8 @@ export function CommunityPages(props: CommunityPagesProps) {
           joinLabel={membership()?.label}
           actionNotice={membership()?.notice}
           canJoin={membership() !== undefined}
+          onManage={props.onManage}
+          manageCount={props.manageCount}
           createPostBusy={props.busy}
           createPostLabel="Post"
           profileControl={
@@ -518,6 +543,7 @@ export function CommunityPages(props: CommunityPagesProps) {
                     ? "loading"
                     : "signed-out"
               }
+              sessionEnded={props.sessionEnded}
               trending={collection().remaining}
               trendingState="ready"
               navigate={navigateFromSongs}
@@ -527,7 +553,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           )}
         </Show>
       </Show>
-      <Show when={props.view === "songs" && props.session}>{songsEnd()}</Show>
+      <Show when={props.view === "songs" && props.session}>{songsEnd("songs")}</Show>
       <Show when={props.view === "notifications"}>
         <NotificationsPage>
           <Show when={props.session?.authorId} keyed>
@@ -553,6 +579,9 @@ export function CommunityPages(props: CommunityPagesProps) {
           menuActions={
             cardPost()
               ? [
+                  ...(mayPost() && props.integrations?.useSong
+                    ? [{ label: "Use this song", run: () => props.integrations!.useSong!(cardPost()!.id) }]
+                    : []),
                   {
                     label: "Publication receipt",
                     run: () => {
@@ -577,7 +606,7 @@ export function CommunityPages(props: CommunityPagesProps) {
                     : []),
                   ...(props.integrations?.songOperator
                     ? [
-                        { label: "Edit title", run: () => editSong("title") },
+                        { label: "Edit song", run: () => editSong("title") },
                         { label: "Withdraw song", run: () => editSong("withdraw") },
                       ]
                     : []),
@@ -595,6 +624,7 @@ export function CommunityPages(props: CommunityPagesProps) {
                     action={edit().action}
                     postId={edit().postId}
                     title={edit().title}
+                    artist={edit().artist}
                     operator={props.integrations!.songOperator!}
                     onClose={() => setSongEdit(null)}
                     onWithdrawn={() => props.onNavigate("/#/")}

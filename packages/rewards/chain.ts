@@ -13,7 +13,8 @@ import type {
   RewardsProfile,
 } from "./contracts.ts";
 import { rewardAddress, rewardAmount } from "./validation.ts";
-import { readPaymentGuard } from "./guard-chain.ts";
+import { payOnceAbi, readPaymentGuard } from "./guard-chain.ts";
+import { PAY_ONCE } from "./pay-once.ts";
 
 const clientFor = (p: RewardsProfile) =>
   createPublicClient({
@@ -63,6 +64,15 @@ export function rewardChain(): RewardChain {
       409,
     );
     const result: ConfirmedTransfer[] = [];
+    const paid = receipt.logs.flatMap((log) => {
+      if (log.address.toLowerCase() !== PAY_ONCE.address) return [];
+      try {
+        const event = decodeEventLog({ abi: payOnceAbi, data: log.data, topics: log.topics });
+        return event.eventName === "Paid" ? [event.args] : [];
+      } catch {
+        return [];
+      }
+    });
     for (const log of receipt.logs) {
       if (log.address.toLowerCase() !== p.token) continue;
       let event;
@@ -90,6 +100,11 @@ export function rewardChain(): RewardChain {
         recipient: event.args.to.toLowerCase(),
         token: p.token,
         amountAtomic: event.args.value.toString(),
+        // Any transfer that could be the paid one counts: calling an expense a
+        // payment costs a person a look, the other way round pays twice.
+        ...(paid.some((payment) => payment.payer.toLowerCase() === event.args.from.toLowerCase() &&
+          payment.recipient.toLowerCase() === event.args.to.toLowerCase() &&
+          payment.token.toLowerCase() === p.token && payment.amount === event.args.value) ? { payOnce: true as const } : {}),
       });
     }
     const after = await client.getBlock({ blockNumber: receipt.blockNumber });

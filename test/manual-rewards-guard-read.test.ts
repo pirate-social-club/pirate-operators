@@ -84,8 +84,11 @@ function reader() {
     record: (135n << 8n) | 1n,
     others: {} as Record<string, bigint>,
     latest: 200n,
+    safe: 200n,
+    moveAfter: undefined as [number, bigint] | undefined,
     maxSpan: Infinity,
     searchError: undefined as string | undefined,
+    failOnce: undefined as [bigint, string] | undefined,
     searched: [] as [bigint, bigint][],
     code: code as string,
     logs: [paidLog()],
@@ -104,7 +107,7 @@ function reader() {
           state.calls.push(method);
           switch (method) {
             case "eth_getBlockByNumber": {
-              const n = args[0] === "safe" ? 200n : BigInt(args[0] as string);
+              const n = args[0] === "safe" ? state.safe : BigInt(args[0] as string);
               const moved = n === 135n && ++state.blockReads > state.reorgAfter;
               return {
                 number: `0x${n.toString(16)}`,
@@ -119,7 +122,7 @@ function reader() {
             }
             case "eth_getCode":
               assert.equal(String(args[0]).toLowerCase(), pin.address);
-              assert.equal(BigInt(args[1] as string), 200n);
+              assert.equal(BigInt(args[1] as string), state.safe);
               return state.code;
             case "eth_call": {
               const call = args[0] as { to: string; data: string };
@@ -136,7 +139,7 @@ function reader() {
               );
               assert.ok(payer);
               // Older state is never needed, so a pruned node is enough.
-              assert.equal(BigInt(args[1] as string), 200n);
+              assert.equal(BigInt(args[1] as string), state.safe);
               return encodeAbiParameters([{ type: "uint256" }], [records[payer]!]);
             }
             case "eth_blockNumber":
@@ -154,10 +157,20 @@ function reader() {
                 const from = BigInt(filter.fromBlock),
                   to = BigInt(filter.toBlock);
                 if (state.searchError) throw Error(state.searchError);
+                if (state.failOnce?.[0] === from) {
+                  const reason = state.failOnce[1];
+                  state.failOnce = undefined;
+                  throw Error(reason);
+                }
                 if (Number(to - from) >= state.maxSpan)
                   throw Error("block range too large");
                 state.searched.push([from, to]);
-                return state.logs.filter(
+                const logs = state.logs;
+                // The block of the payment is replaced after this many reads.
+                if (state.moveAfter?.[0] === state.searched.length)
+                  state.logs = logs.map((entry) => ({ ...entry,
+                    blockNumber: `0x${state.moveAfter![1].toString(16)}` as const }));
+                return logs.filter(
                   (entry) =>
                     BigInt(entry.blockNumber) >= from &&
                     BigInt(entry.blockNumber) <= to &&
@@ -313,6 +326,65 @@ test("a search splits a range that is too large, and refuses instead of finding 
     pending.read("101", raw, pin, terms),
     /reward_payment_other_account/,
   );
+});
+
+test("a payment cancelled weeks ago is searched in pieces of 10,000 blocks, and a piece that fails is asked again", async () => {
+  const long = (safe: bigint) => {
+    const r = reader();
+    r.state.record = (150n << 8n) | 2n;
+    r.state.others = { [stranger]: (135n << 8n) | 1n };
+    r.state.logs = [cancelledLog(), paidLog(stranger, "0x3")];
+    r.state.maxSpan = 10_000;
+    r.state.safe = r.state.latest = safe;
+    return r;
+  };
+  const one = long(10_100n);
+  assert.equal((await one.read("101", raw, pin, terms))?.account, stranger);
+  assert.deepEqual(one.state.searched, [[101n, 10_100n]]);
+
+  const two = long(10_101n);
+  assert.equal((await two.read("101", raw, pin, terms))?.account, stranger);
+  assert.deepEqual(two.state.searched, [[101n, 10_100n], [10_101n, 10_101n]]);
+
+  // Thirty days. One refusal in the middle no longer throws the search away.
+  const weeks = long(2_600_100n);
+  weeks.state.failOnce = [1_000_101n, "too many requests"];
+  assert.equal((await weeks.read("101", raw, pin, terms))?.account, stranger);
+  assert.equal(weeks.state.searched.length, 260);
+  let next = 101n;
+  for (const [from, to] of weeks.state.searched) {
+    assert.equal(from, next);
+    next = to + 1n;
+  }
+  assert.equal(next, 2_600_101n);
+});
+
+test("blocks above the safe one are read last and at once, so a payment that moves there is not missed", async () => {
+  const moving = reader();
+  moving.state.record = 0n;
+  moving.state.safe = 10_050n;
+  moving.state.latest = 10_110n;
+  moving.state.maxSpan = 10_000;
+  // First behind block 10,100, where a piece would end, then before it.
+  moving.state.logs = [{ ...paidLog(stranger), blockNumber: "0x2779" }];
+  moving.state.moveAfter = [1, 10_090n];
+  await assert.rejects(moving.read("101", raw, pin, terms), /reward_payment_other_account/);
+  assert.deepEqual(moving.state.searched, [[101n, 10_050n], [10_051n, 10_110n]]);
+
+  // Too many blocks for one read is a refusal, never two reads.
+  const wide = reader();
+  wide.state.record = 0n;
+  wide.state.latest = 10_201n;
+  wide.state.maxSpan = 10_000;
+  await assert.rejects(wide.read("101", raw, pin, terms), /reward_payment_search_failed/);
+  assert.deepEqual(wide.state.searched, [[101n, 200n]]);
+
+  // A payment prepared just now starts above the safe block.
+  const fresh = reader();
+  fresh.state.record = 0n;
+  fresh.state.latest = 205n;
+  assert.equal(await fresh.read("203", raw, pin, terms), null);
+  assert.deepEqual(fresh.state.searched, [[203n, 205n]]);
 });
 
 test("a payment is refused when the contract, record, event, receipt or chain does not agree", async () => {

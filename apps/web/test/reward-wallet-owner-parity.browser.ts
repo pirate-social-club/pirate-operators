@@ -186,10 +186,7 @@ test("real MOSS port delegates pointer and keyboard custody to its external wall
   const errors = await walletFixture(page);
   await page.getByRole("button", { name: "Send", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Send test USDm" });
-  await dialog.getByRole("button", { name: "Next", exact: true }).click();
-  await dialog
-    .getByRole("button", { name: "Continue in wallet", exact: true })
-    .click();
+  await dialog.getByRole("button", { name: "Continue in wallet", exact: true }).click();
   const native = page.getByRole("button", {
     name: "Simulated MOSS control",
     exact: true,

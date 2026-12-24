@@ -415,6 +415,7 @@ test("loopback HTTPS capability probe handles false-to-true warmup, >5s delayed 
   type ProbeMode =
     | "boot_and_warmup"
     | "delayed_true"
+    | "many_songs_without_dance"
     | "persistent_false"
     | "string_true"
     | "wrong_schema"
@@ -495,6 +496,22 @@ test("loopback HTTPS capability probe handles false-to-true warmup, >5s delayed 
             );
         }, 5_500);
         res.once("close", () => clearTimeout(timer));
+        return;
+      }
+      if (mode === "many_songs_without_dance") {
+        res
+          .writeHead(200, { "content-type": "application/json" })
+          .end(
+            JSON.stringify({
+              schema: "pirate.community-capabilities/1",
+              upload: true,
+              publication: true,
+              danceSongs: {
+                off: Array.from({ length: 10_000 }, (_, i) => "0x" + i.toString(16).padStart(64, "0")),
+                unsupported: [],
+              },
+            }),
+          );
         return;
       }
       if (mode === "persistent_false") {
@@ -584,6 +601,11 @@ test("loopback HTTPS capability probe handles false-to-true warmup, >5s delayed 
   const delayed = await waitForPublishingCapabilities(ingress, async () => {}, 10_000);
   assert.deepEqual(delayed, { upload: true, publication: true });
   assert.equal(seen, 1, "single slow successful capability call completed without socket timeout");
+
+  // The answer names each song with Dance off, so it grows with the songs.
+  mode = "many_songs_without_dance";
+  const many = await waitForPublishingCapabilities(ingress, async () => {}, 5_000);
+  assert.deepEqual(many, { upload: true, publication: true });
 
   // 3. Persistent false booleans retry until budget expires, then fail closed as inactive.
   mode = "persistent_false";

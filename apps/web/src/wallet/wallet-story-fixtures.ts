@@ -6,6 +6,9 @@ import type {
 import { CommunityRequestError } from "../live/api.ts";
 import type { RewardsData } from "../live/rewards-data.ts";
 import type { WalletSendIntentV1, WalletSendQuoteV1 } from "./contracts.ts";
+import type { HostedSendOutcome } from "./hosted-send.ts";
+import { liveStatusLocale } from "../live-status-locale.ts";
+import { walletStatusMessage } from "./wallet-status-locale.ts";
 import {
   WalletPortResponseValidationError,
   type WalletSponsoredSendDependencies,
@@ -101,7 +104,7 @@ const unclaimedCredit: RewardCredit = {
   token_decimals: 18,
   amount_atomic: "5000000000000000000",
   paid_atomic: "0",
-  claim: { status: "unclaimed", payout_status: "awaiting_payment" },
+  claim: { status: "unclaimed", payout_status: "awaiting_payment", claim_by: Date.UTC(2026, 10, 8, 18, 0, 0) },
   payment_id: null,
 };
 
@@ -293,7 +296,11 @@ export type WalletSendStoryScenario =
   | "unconfirmed"
   | "authorization-expired"
   | "palm-required"
-  | "unavailable-reload";
+  | "unavailable-reload"
+  | "hosted-details"
+  | "hosted-sent"
+  | "hosted-failed"
+  | "hosted-unknown";
 
 const sendBalanceAtomic = 12_400_000_000_000_000_000n;
 const sendReserveAtomic = "20000000000000000";
@@ -391,12 +398,20 @@ function buildSendRecord(
   };
 }
 
+const hostedAnswers: Partial<Record<WalletSendStoryScenario, HostedSendOutcome>> = {
+  "hosted-details": { outcome: "unknown" },
+  "hosted-sent": { outcome: "approved", hash: `0x${"5a".repeat(32)}`, receipt: "success" },
+  "hosted-failed": { outcome: "approved", hash: `0x${"5a".repeat(32)}`, receipt: "reverted" },
+  "hosted-unknown": { outcome: "unknown" },
+};
+
 /** Local dependency doubles for WalletSponsoredSendSheet stories; never opens MOSS or submits transactions. */
 export function createWalletSendStoryDependencies(
   scenario: WalletSendStoryScenario,
   onReload?: () => void,
 ): WalletSponsoredSendDependencies {
   let authorized = scenario !== "authorization-expired";
+  const hostedAnswer = hostedAnswers[scenario];
   let recorded: WalletSponsoredSendRecord | null =
     scenario === "unresolved-reconcile" || scenario === "sending"
       ? buildSendRecord("submitted", {
@@ -426,8 +441,9 @@ export function createWalletSendStoryDependencies(
         symbol: "test USDm",
         label: "MegaETH testnet",
         explorerTransactionUrl: (hash) => `https://testnet-mega.etherscan.io/tx/${hash}`,
-        feeDescription:
-          "Your wallet uses the quoted fee reserve. Unused reserve returns to your wallet.",
+        feeDescription: hostedAnswer
+          ? walletStatusMessage(liveStatusLocale(), "sendChoose")
+          : "Your wallet uses the quoted fee reserve. Unused reserve returns to your wallet.",
       },
       async sender() {
         return { address };
@@ -494,5 +510,18 @@ export function createWalletSendStoryDependencies(
       return true;
     },
     reload: onReload,
+    ...(hostedAnswer
+      ? {
+          hosted: {
+            open: async (_signal: AbortSignal, asking?: () => void) => {
+              asking?.();
+              return hostedAnswer;
+            },
+            asked: () => null,
+            putAway() {},
+            async history() {},
+          },
+        }
+      : {}),
   };
 }

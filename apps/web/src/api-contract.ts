@@ -144,6 +144,8 @@ export interface PublicSongView {
   audioUrl: string;
   /** Present when the community keeps a cover for this song. */
   artworkUrl?: string;
+  /** Who it is by, when its community says so. Not in the signed manifest. */
+  artist?: string;
   postUrl: string;
   transactionHash: string;
   lyricsText?: string;

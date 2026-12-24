@@ -55,6 +55,8 @@ export interface CommunityPageShellProps {
   /** What went wrong with the last action, said beside its button. */
   actionNotice?: string;
   onManage?: () => void;
+  /** What waits for the manager, beside Manage. */
+  manageCount?: string;
   /**
    * The viewer's profile for this community, drawn as a round button in the
    * banner beside More. The host owns what it opens.
@@ -73,8 +75,8 @@ export interface CommunityPageShellProps {
    * chrome stays rendered while the region it belongs to waits.
    */
   feed?: () => CommunityFeed;
-  /** Stands behind the last song of a list, to ask for the next ones. */
-  feedEnd?: () => JSX.Element;
+  /** Stands behind the last post of a list, to ask for the next ones. */
+  feedEnd?: (list: "feed" | "songs") => JSX.Element;
   feedErrorDescription?: string;
   onRetry?: () => void;
   /**
@@ -107,6 +109,8 @@ export interface CommunityPageShellProps {
   /** Server-backed activity summary supplied by the owning activity lane. */
   aboutLeaderboard?: () => JSX.Element;
   initialTab?: "feed" | "songs" | "about";
+  /** What stands under a post, for one that has it. */
+  postActions?: (post: CommunityPost) => JSX.Element;
   /** Feed posts kept first whatever the sort, newest pin first. */
   pinnedPostIds?: readonly string[];
   renderPost?: (
@@ -277,6 +281,15 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
     ownedWrite: true,
   });
   const community = () => props.community;
+  /** "@handle · 1,204 members · Owner", of which only what is known is said. */
+  const facts = () => {
+    const { handle, members, owned } = community();
+    return [
+      ...(handle ? [`@${handle.replace(/^c\//u, "").replace(/^@/u, "")}`] : []),
+      ...(members !== undefined ? [`${formatCount(members)} members`] : []),
+      ...(owned ? ["Owner"] : []),
+    ].join(" · ");
+  };
   const hasAbout = () =>
     !!(
       community().description ||
@@ -346,6 +359,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
           {
             id: "manage" as const,
             label: "Manage",
+            count: props.manageCount,
             run: () => props.onManage?.(),
           },
         ]
@@ -399,6 +413,9 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
   };
   // Ordering is the authoritative community feed order; no invented score/time.
   const sortedPosts = createMemo(feedPosts);
+  /** Nothing to list so far, and the lead has not said what it holds. */
+  const videosPending = () =>
+    props.feedLead !== undefined && props.feedLeadCount === undefined;
   const songs = createMemo(() =>
     sortedPosts().filter((post) => post.kind === "song"),
   );
@@ -410,7 +427,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
       menuActions?: readonly ContentAction[],
     ) => (
       <CommunityPostCard
-        actions={actions}
+        actions={actions ?? props.postActions?.(post)}
         menuActions={menuActions ?? post.menuActions}
         communityId={props.community.id}
         post={post}
@@ -539,17 +556,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                     </Type>
                   </Show>
                   <Type class="mt-1 block truncate text-sm" variant="caption">
-                    <Show when={community().handle}>
-                      {(handle) => (
-                        <>{`@${handle().replace(/^c\//u, "").replace(/^@/u, "")}`}</>
-                      )}
-                    </Show>
-                    <Show when={community().members !== undefined}>
-                      <span>
-                        {" "}
-                        · {formatCount(community().members!)} members
-                      </span>
-                    </Show>
+                    {facts()}
                   </Type>
                 </div>
               </div>
@@ -762,10 +769,14 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                         when={
                           sortedPosts().length > 0 ||
                           hasAgeLocks() ||
-                          (props.feedLead !== undefined && props.feedLeadCount !== 0)
+                          (props.feedLeadCount ?? 0) > 0
                         }
                         fallback={
-                          <ErrorState page tone="calm" title="No songs yet" />
+                          <Show when={videosPending()} fallback={
+                            <ErrorState page tone="calm" title="No songs yet" />
+                          }>
+                            <FeedPending />
+                          </Show>
                         }
                       >
                         <div
@@ -779,7 +790,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                             {(post) => renderPost(post)}
                           </For>
                         </div>
-                        {props.feedEnd?.()}
+                        {props.feedEnd?.("feed")}
                       </Show>
                     </Show>
                   </Loading>
@@ -796,7 +807,7 @@ export function CommunityPageShell(props: CommunityPageShellProps) {
                       <div class={communityFeedListClass}>
                         <For each={songs()}>{(post) => renderPost(post)}</For>
                       </div>
-                      {props.feedEnd?.()}
+                      {props.feedEnd?.("songs")}
                     </Show>
                   </Loading>
                 </Show>

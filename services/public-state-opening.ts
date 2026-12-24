@@ -126,8 +126,8 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
         if (verdict === "changed") forget(clip.id);
         return { record };
       }
-      const { title, published, block } = clip;
-      return { record, proof: { title, published, block: head(block) } };
+      const { title, artist, published, block } = clip;
+      return { record, proof: { title, ...(artist ? { artist } : {}), published, block: head(block) } };
     });
   // An empty feed would say that there are no songs. That needs a real check.
   if (!views.length || expired()) return "nothing" as const;

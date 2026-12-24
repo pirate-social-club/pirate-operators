@@ -32,7 +32,6 @@ import { RewardClaims } from "../packages/rewards/claims.ts";
 import { RewardPayments } from "../packages/rewards/payments.ts";
 import {
   REWARD_CLAIM_EXPIRY_MS,
-  isRewardCreditExpired,
   rewardAddress,
   rewardId,
   rewardAmount,
@@ -55,6 +54,8 @@ export interface RewardsApiPorts {
   sources?: RewardSources;
   /** Why the sources are missing. Nothing new may be paid until they return. */
   sourcesError?: unknown;
+  /** Throws while the owner has not released this work after a return. */
+  requireReleased?: (work: "drawings" | "payouts") => Promise<void>;
   now?: () => number;
   /** With keys the songs they name, however old. Without, the newest ones. */
   songs?: (songKeys?: readonly string[]) => Promise<RewardSong[]>;
@@ -124,6 +125,32 @@ async function sungSongs(db: D1Database, wallet: string, offers: readonly OfferR
         take.ended >= offer.opens_at && take.ended < offer.cutoff_at))
       .map((offer) => offer.offer_id),
   );
+}
+const READY_PAGE = 500;
+/** Accepted credits that wait for a payment, ordered by account. A page ends
+ * with a whole account, unless one account alone fills it. */
+async function readyCredits(store: RewardStore, account = "", credit = "") {
+  const rows = (
+    await store
+      .statement(
+        `SELECT c.account_id,c.wallet,c.credit_id,c.amount_atomic FROM reward_credits c WHERE c.program_id=? AND c.claim_state='accepted' AND c.payment_id IS NULL AND c.paid_atomic='0' AND (c.account_id,c.credit_id)>(?,?) ORDER BY c.account_id,c.credit_id LIMIT ${READY_PAGE + 1}`,
+        store.program,
+        account,
+        credit,
+      )
+      .all<{
+        account_id: string;
+        wallet: string;
+        credit_id: string;
+        amount_atomic: string;
+      }>()
+  ).results;
+  const behind = rows[READY_PAGE];
+  if (!behind) return { ready: rows, next: null };
+  const whole = rows.filter((row) => row.account_id !== behind.account_id);
+  const ready = whole.length ? whole : rows.slice(0, READY_PAGE);
+  const last = ready.at(-1)!;
+  return { ready, next: `${last.account_id}.${last.credit_id}` };
 }
 /** Uses the pilot's host-only account cookie. No central persona or Privy authentication is accepted. */
 export async function rewardsCommunityApi(
@@ -309,6 +336,7 @@ export async function rewardsCommunityApi(
       insist(ports.sources, "reward_sources_not_qualified", 503);
       const drawings = new ManagedDrawings(store, ports.sources, ports.now);
       if (request.method === "GET") return reply(await drawings.status());
+      await ports.requireReleased?.("drawings");
       const body = await jsonBody(request);
       if (body.action === "open") {
         exact(body, ["action", "offerId", "songKey", "opensAt", "cutoffAt"]);
@@ -330,6 +358,12 @@ export async function rewardsCommunityApi(
       insist(after && url.search === `?after=${after}`, "invalid_reward_page");
       return reply(await ports.olderSongs?.(bytes32(after)) ?? { songs: [], next: null });
     }
+    if (path === "/api/operator/rewards/ready") {
+      get();
+      const after = /^\?after=([a-zA-Z0-9_-]{8,128})\.([a-zA-Z0-9_-]{8,128})$/.exec(url.search);
+      insist(after, "invalid_reward_page");
+      return reply(await readyCredits(store, after[1], after[2]));
+    }
     if (path === "/api/operator/rewards") {
       get();
       const [offers, paymentRows, ready, inventory, funding] =
@@ -346,17 +380,7 @@ export async function rewardsCommunityApi(
               store.program,
             )
             .all<PaymentRow>(),
-          store
-            .statement(
-              "SELECT c.account_id,c.wallet,c.credit_id,c.amount_atomic FROM reward_credits c WHERE c.program_id=? AND c.claim_state='accepted' AND c.payment_id IS NULL AND c.paid_atomic='0' ORDER BY c.account_id,c.credit_id LIMIT 501",
-              store.program,
-            )
-            .all<{
-              account_id: string;
-              wallet: string;
-              credit_id: string;
-              amount_atomic: string;
-            }>(),
+          readyCredits(store),
           store
             .statement(
               "SELECT received_atomic,reserved_atomic,paid_atomic,cost_atomic FROM reward_inventory WHERE program_id=?",
@@ -370,44 +394,29 @@ export async function rewardsCommunityApi(
             )
             .all(),
         ]);
-      insist(ready.results.length <= 500, "reward_operator_page_limit", 409);
       const checkedAt = (ports.now ?? Date.now)();
+      const liabilities = { total: 0n, unclaimed: 0n, held: 0n, accepted: 0n };
+      // Equal credits are counted, not added up: a sum in SQL would overflow.
       const unpaid = await store
         .statement(
-          `SELECT c.amount_atomic,c.paid_atomic,c.claim_state,o.${store.claimStartColumn} AS claim_start_at
+          `SELECT c.claim_state,c.amount_atomic,COUNT(*) AS credits
            FROM reward_credits c
            JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
            WHERE c.program_id=? AND c.paid_atomic='0'
              AND NOT (c.claim_state IN ('unclaimed','subject_conflict') AND o.${store.claimStartColumn} IS NOT NULL AND o.${store.claimStartColumn} + ? <= ?)
-           ORDER BY c.credit_id LIMIT 5001`,
+           GROUP BY c.claim_state,c.amount_atomic`,
           store.program,
           REWARD_CLAIM_EXPIRY_MS,
           checkedAt,
         )
-        .all<{
-          amount_atomic: string;
-          paid_atomic: string;
-          claim_state: string;
-          claim_start_at: number | null;
-        }>();
-      insist(unpaid.results.length <= 5000, "reward_operator_page_limit", 409);
-      const liabilities = { total: 0n, unclaimed: 0n, held: 0n, accepted: 0n };
-      for (const credit of unpaid.results) {
-        if (
-          isRewardCreditExpired(
-            credit.claim_state,
-            credit.claim_start_at,
-            checkedAt,
-          )
-        )
-          continue;
-        const amount =
-          rewardAmount(credit.amount_atomic) - rewardAmount(credit.paid_atomic);
+        .all<{ claim_state: string; amount_atomic: string; credits: number }>();
+      for (const { claim_state, amount_atomic, credits } of unpaid.results) {
+        const amount = rewardAmount(amount_atomic) * BigInt(credits);
         liabilities.total += amount;
         liabilities[
-          credit.claim_state === "unclaimed"
+          claim_state === "unclaimed"
             ? "unclaimed"
-            : credit.claim_state === "subject_conflict"
+            : claim_state === "subject_conflict"
               ? "held"
               : "accepted"
         ] += amount;
@@ -502,7 +511,9 @@ export async function rewardsCommunityApi(
         payments: await Promise.all(
           paymentRows.results.map((p) => store.paymentView(p)),
         ),
-        ready: ready.results,
+        ready: ready.ready,
+        // Where /api/operator/rewards/ready goes on from.
+        readyNext: ready.next,
         inventory,
         liabilities: Object.fromEntries(
           Object.entries(liabilities).map(([key, value]) => [
@@ -580,6 +591,7 @@ export async function rewardsCommunityApi(
         );
         if (body.action === "pay" && ports.sourcesError !== undefined)
           throw ports.sourcesError;
+        if (body.action === "pay") await ports.requireReleased?.("payouts");
         return reply(
           await payments.dispatch(id, body.action, text(body.attemptId, 128)),
         );
@@ -616,6 +628,8 @@ export async function rewardsCommunityApi(
     }
     // A managed pair has one writer. The attended offer routes are not a second one.
     insist(!managed, "reward_drawing_managed", 409);
+    // Everything from here on opens, closes or settles a drawing.
+    await ports.requireReleased?.("drawings");
     insist(ports.sources, "reward_sources_not_qualified", 503);
     const offers = new RewardOffers(store, ports.sources, ports.now);
     const group = ports.profile.mode === "quicknet-6343";

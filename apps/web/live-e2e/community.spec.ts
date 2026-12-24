@@ -1169,20 +1169,28 @@ test("a failed Join is said beside its button on every tab", async ({ page }) =>
 
 test("an empty community that takes videos says it has no songs yet", async ({ page }) => {
   await serve(page, false, false, false, "strict-origin", { membership: false });
-  let answered = false;
+  let answer!: () => void;
+  const held = new Promise<void>((resolve) => { answer = resolve; });
   await page.route(`${origin}/api/capabilities*`, (route) => route.fulfill({
     json: {
       schema: "pirate.community-capabilities/1", signIn: true, creatorConnection: false, upload: true,
       publication: true, policyVersion: policy, rewards: false, study: false, membership: false, publicVideo: true,
     },
   }));
-  await page.route(`${origin}/api/media/feed*`, (route) => {
-    answered = true;
-    return route.fulfill({ json: { version: "pirate.community-media/1", items: [], cursor: null } });
+  await page.route(`${origin}/api/media/feed*`, async (route) => {
+    await held;
+    await route.fulfill({ json: { version: "pirate.community-media/1", items: [], cursor: null } });
   });
+  const asked = page.waitForRequest(`${origin}/api/media/feed*`);
   await page.goto(`${origin}/#/community`);
+  await asked;
+  // Until the videos are known the feed is loading, not blank and not empty.
+  const rows = page.getByRole("main", { name: "Community feed" }).locator("[data-list-skeleton-row]");
+  await expect(rows.first()).toBeVisible();
+  await expect(page.getByText("No songs yet", { exact: true })).toHaveCount(0);
+  answer();
   await expect(page.getByText("No songs yet", { exact: true })).toBeVisible();
-  expect(answered).toBe(true);
+  await expect(rows).toHaveCount(0);
 });
 
 test("a feed that cannot be read again stays on screen and says so, until it can", async ({ page }) => {
@@ -1219,11 +1227,13 @@ test("Study opens from Your songs with bare chrome, and resumes the same lesson 
   const state = await serveStudy(page);
   const studyOrigin = new URL(state.url).origin;
   await page.goto(studyOrigin + "/#/songs");
-  await page
+  const song = page
     .getByRole("list", { name: "Songs to learn", exact: true })
     .getByRole("button")
-    .first()
-    .click();
+    .first();
+  // The community's name stands under the title.
+  await expect(song).toContainText("Study browser fixture");
+  await song.click();
   await page.getByRole("button", { name: "Study", exact: true }).click();
   await readyStudy(page);
   const lessonId = new URL(page.url()).searchParams.get("lesson");

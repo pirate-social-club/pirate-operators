@@ -414,7 +414,7 @@ export const OneAtATimeUnfinished: Story = {
     await userEvent.click(page.getByRole("button", { name: /Pay winners/ }));
     await userEvent.click(await page.findByRole("button", { name: "Pay nightowl.pirate" }));
     await userEvent.click(await page.findByRole("button", { name: "Approve in wallet" }));
-    await expect(await page.findByText("You declined. Nothing was sent.")).toBeVisible();
+    await expect(await page.findByText("Couldn’t confirm the payment. Check your wallet before you pay again.")).toBeVisible();
     await closePayment(page);
     await expect(await page.findByRole("button", { name: "Finish" })).toBeVisible();
     await expect(page.getByRole("button", { name: "Pay wavemaker.pirate" })).toBeDisabled();
@@ -551,6 +551,7 @@ export const ManageFromMore: Story = {
     <CommunityPageShell
       community={{ id: "harbor-collective", name: "Harbor Collective", posts: [] }}
       onManage={fn()}
+      manageCount="3"
     />
   ),
   play: async ({ canvasElement }) => {

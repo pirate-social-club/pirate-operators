@@ -65,6 +65,15 @@ test("Web2 /terms and /privacy serve plain editable pages in the community's nam
   for (const text of [termsText, privacyText])
     assert.equal(/stay with the community|only if you (choose|turn on)/.test(text), false);
   assert.match(privacyText, /It does not include private recordings, transcripts or retry history\./);
+  // The Arabic reader is told what is public, what is private and for how long.
+  assert.match(privacyText, /تصبح نتيجته علنية تحت عنوان محفظتك/);
+  assert.match(privacyText, /ولا تتضمن كلمات الأغنية ولا الكلمات التي سُمعت ولا صوتك\./);
+  assert.match(privacyText, /تكون النتيجة علنية وتبقى\..* وينطبق هذا أيضًا إذا لم تجتزها\./);
+  assert.match(privacyText, /يُنشر الفيديو في منشورات المجتمع إلا إذا أوقفت «Post if it passes»/);
+  // Every Arabic paragraph reads right to left inside the plain text page.
+  for (const text of [termsText, privacyText])
+    for (const paragraph of text.split("\n\n").filter((part) => /[\u0600-\u06ff]/.test(part)))
+      assert.match(paragraph, /^\u2067[^\n\u2067\u2069]+\u2069$/);
   // Said once, in the Dance paragraph.
   assert.equal(/Dance verdicts are public/i.test(privacyText), false);
   assert.match(termsText, /once the operator decides, the Dance verdict is public and permanent\./);

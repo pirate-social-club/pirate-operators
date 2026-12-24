@@ -43,7 +43,7 @@ for (const [name, width, height] of [
     await expect(
       page.getByRole("button", { name: "Refresh balances" }),
     ).toBeVisible();
-    await expect(page.getByText(/Pending rewards: \$0.03/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Claim", exact: true })).toBeVisible();
     await expect(
       page.getByRole("heading", { name: "Lottery winnings" }),
     ).toHaveCount(0);
@@ -55,7 +55,7 @@ for (const [name, width, height] of [
     const dialog = page.getByRole("dialog", { name: "Receive", exact: true });
     await expect(dialog.locator(".font-mono")).toHaveText("0x111111…111111");
     await expect(
-      dialog.getByText("MegaETH testnet address", { exact: true }),
+      dialog.getByText("Send test USDm to this address.", { exact: true }),
     ).toBeVisible();
     await expect(
       dialog.getByRole("button", { name: "Copy address" }),
@@ -80,7 +80,7 @@ for (const [name, width, height] of [
       path: test.info().outputPath(`receive-${name}.png`),
       fullPage: true,
     });
-    await dialog.getByRole("button", { name: "Done", exact: true }).click();
+    await dialog.getByRole("button", { name: "Close", exact: true }).click();
     await expect(dialog).toHaveCount(0);
     expect(
       await page.evaluate(
@@ -139,7 +139,7 @@ test("confirmed payout is separate from balance, pending zero and no extra claim
     page.getByText("Paid", { exact: true }),
   ).toBeVisible();
   await expect(
-    page.getByText("Pending rewards: $0.00", { exact: true }),
+    page.getByText("Rewards", { exact: true }).locator("..").getByText("0", { exact: true }),
   ).toBeVisible();
   await expect(
     page.getByRole("button", { name: "Claim", exact: true }),
@@ -160,13 +160,10 @@ test("hosted Send is explicit navigation; reload/history never replays a transfe
   const errors = await fixture(page);
   await page.getByRole("button", { name: "Send", exact: true }).click();
   let dialog = page.getByRole("dialog", { name: "Send test USDm" });
-  await expect(dialog.getByText(/Max reserves a fee allowance/)).toBeVisible();
-  await dialog.getByRole("button", { name: "Next", exact: true }).click();
-  await dialog
-    .getByRole("button", { name: "Continue in wallet", exact: true })
-    .click();
+  await expect(dialog.getByText("Choose who to pay and how much in your wallet.")).toBeVisible();
+  await dialog.getByRole("button", { name: "Continue in wallet", exact: true }).click();
   await expect(
-    dialog.getByText(/Check your wallet for sends you approved/),
+    dialog.getByText("Check your wallet before you send again."),
   ).toBeVisible();
   // The status surface is conservative while the SDK chunk is still loading.
   // Observe this explicit dispatch before testing reload/replay behavior.
@@ -199,32 +196,52 @@ test("hosted Send is explicit navigation; reload/history never replays a transfe
 test("Send names the wrong account or network, and sends once it is right", async ({ page }) => {
   const errors = await fixture(page);
   const dialog = page.getByRole("dialog", { name: "Send test USDm" });
-  const next = dialog.getByRole("button", { name: "Next", exact: true });
+  const go = dialog.getByRole("button", { name: "Continue in wallet", exact: true });
   await page.evaluate(() => localStorage.setItem("fixture_wallet_account", "0x" + "44".repeat(20)));
   await page.getByRole("button", { name: "Send", exact: true }).click();
-  await next.click();
+  await go.click();
   await expect(dialog.getByRole("alert")).toHaveText(`Open account 0x${"11".repeat(20)} in your wallet.`);
-  await expect(next).toBeEnabled();
+  await expect(go).toBeEnabled();
   await page.evaluate(() => {
     localStorage.removeItem("fixture_wallet_account");
     localStorage.setItem("fixture_wallet_network", "mainnet");
   });
-  await next.click();
+  await go.click();
   await expect(dialog.getByRole("alert")).toHaveText("Switch your wallet to the MegaETH test network.");
   expect(await count(page, "fixture_sends")).toBe(0);
   await page.evaluate(() => localStorage.removeItem("fixture_wallet_network"));
-  await next.click();
-  const go = dialog.getByRole("button", { name: "Continue in wallet", exact: true });
-  await expect(go).toBeVisible();
-  // The account changes again after the review.
+  // The account changes again before the next press.
   await page.evaluate(() => localStorage.setItem("fixture_wallet_account", "0x" + "44".repeat(20)));
   await go.click();
   await expect(dialog.getByRole("alert")).toContainText("Open account");
   expect(await count(page, "fixture_sends")).toBe(0);
   await page.evaluate(() => localStorage.removeItem("fixture_wallet_account"));
-  await next.click();
   await go.click();
   await expect.poll(() => count(page, "fixture_sends")).toBe(1);
+  expect(errors).toEqual([]);
+});
+// A browser that paid a prize remembers the payout account. Asked without a name,
+// the wallet returns that one and offers no way to switch.
+test("Send and the wallet history let the wallet switch from the account it remembers", async ({ page }) => {
+  const errors = await fixture(page);
+  const dialog = page.getByRole("dialog", { name: "Send test USDm" });
+  const payout = "0x" + "44".repeat(20), own = "0x" + "11".repeat(20);
+  const remember = () => page.evaluate((account) => {
+    localStorage.setItem("fixture_wallet_account", account);
+    localStorage.setItem("fixture_switch_accepted", "true");
+  }, payout);
+  const account = () => page.evaluate(() => localStorage.getItem("fixture_wallet_account"));
+  await remember();
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await dialog.getByRole("button", { name: "Open wallet history" }).click();
+  await expect.poll(() => count(page, "fixture_history")).toBe(1);
+  expect(await account()).toBe(own);
+  await remember();
+  await dialog.getByRole("button", { name: "Continue in wallet", exact: true }).click();
+  await expect.poll(() => count(page, "fixture_sends")).toBe(1);
+  expect(await account()).toBe(own);
+  await expect(dialog.getByText(/Open account/)).toHaveCount(0);
+  expect(await count(page, "fixture_switch_offers")).toBe(2);
   expect(errors).toEqual([]);
 });
 test("a send whose answer is lost reads the balance again and offers no second send", async ({ page }) => {
@@ -233,15 +250,14 @@ test("a send whose answer is lost reads the balance again and offers no second s
   await expect(page.getByText("$0.01", { exact: true })).toHaveCount(0);
   await page.getByRole("button", { name: "Send", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Send test USDm" });
-  await dialog.getByRole("button", { name: "Next", exact: true }).click();
   await dialog.getByRole("button", { name: "Continue in wallet", exact: true }).click();
   await expect(page.getByText("$0.01", { exact: true }).first()).toBeVisible();
-  await expect(dialog.getByText("Check your wallet for sends you approved.")).toBeVisible();
+  await expect(dialog.getByText("Check your wallet before you send again.")).toBeVisible();
   // Opening the history with another account open is refused on this screen.
   await page.evaluate(() => localStorage.setItem("fixture_wallet_account", "0x" + "44".repeat(20)));
   await dialog.getByRole("button", { name: "Open wallet history" }).click();
   await expect(dialog.getByRole("alert")).toContainText("Open account");
-  await expect(dialog.getByRole("button", { name: "Next", exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Continue in wallet", exact: true })).toHaveCount(0);
   expect(await count(page, "fixture_sends")).toBe(1);
   expect(errors).toEqual([]);
 });
@@ -249,7 +265,7 @@ test("a prize says by when to claim it, and an unconfirmed payment says it is un
   const at = Date.UTC(2027, 0, 12, 14, 5);
   await page.addInitScript((value) => localStorage.setItem("fixture_claim_by", String(value)), at);
   const errors = await fixture(page);
-  await expect(page.getByText(/^Claim within 30 days, by .*2027/)).toBeVisible();
+  await expect(page.getByText(/^Claim by .*2027/)).toBeVisible();
   await expect(page.getByText(/palm scan/)).toHaveCount(0);
   await page.evaluate(() => {
     localStorage.setItem("fixture_claimed", "true");
@@ -257,7 +273,7 @@ test("a prize says by when to claim it, and an unconfirmed payment says it is un
   });
   await page.getByRole("button", { name: "Refresh balances" }).click();
   await expect(page.getByText("The payment isn’t confirmed yet.", { exact: true })).toBeVisible();
-  await expect(page.getByText(/Waiting to be paid|Claim within/)).toHaveCount(0);
+  await expect(page.getByText(/Waiting to be paid|Claim (by|within)/)).toHaveCount(0);
   expect(errors).toEqual([]);
 });
 test("changed account closes old Receive and reloads before showing the next identity", async ({
@@ -270,7 +286,7 @@ test("changed account closes old Receive and reloads before showing the next ide
     localStorage.setItem("fixture_account", "0x" + "22".repeat(20));
     history.replaceState(null, "", "/wallet?claim=credit_0001");
   });
-  await page.getByRole("button", { name: "Done", exact: true }).click();
+  await page.getByRole("button", { name: "Close", exact: true }).click();
   await page
     .getByRole("button", { name: "Refresh balances", exact: true })
     .click();
@@ -351,9 +367,8 @@ test("a refresh during a send keeps its screen and offers no second send", async
   const errors = await fixture(page);
   await page.getByRole("button", { name: "Send", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "Send test USDm" });
-  await dialog.getByRole("button", { name: "Next", exact: true }).click();
   await dialog.getByRole("button", { name: "Continue in wallet", exact: true }).click();
-  const check = dialog.getByText("Check your wallet for sends you approved.");
+  const check = dialog.getByText("Check your wallet before you send again.");
   await expect(check).toBeVisible();
   await expect.poll(() => count(page, "fixture_sends")).toBe(1);
   const refresh = page.getByRole("button", { name: "Refresh balances" });
@@ -364,7 +379,7 @@ test("a refresh during a send keeps its screen and offers no second send", async
   await page.evaluate(() => (window as unknown as { releaseWalletRead(): void }).releaseWalletRead());
   await expect(refresh).toHaveText("Refresh");
   await expect(check).toBeVisible();
-  await expect(dialog.getByRole("button", { name: "Next", exact: true })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Continue in wallet", exact: true })).toHaveCount(0);
   expect(await count(page, "fixture_sends")).toBe(1);
   expect(errors).toEqual([]);
 });
@@ -378,13 +393,11 @@ test("a wallet that never answers can be left, and Send then says it was asked",
   const dialog = page.getByRole("dialog", { name: "Send test USDm" });
   const reminder = dialog.getByText(/^You asked your wallet to send at .*\. Check there first\.$/);
   const send = page.getByRole("button", { name: "Send", exact: true });
-  const next = dialog.getByRole("button", { name: "Next", exact: true });
   const go = dialog.getByRole("button", { name: "Continue in wallet", exact: true });
   await page.evaluate(() => localStorage.setItem("fixture_sdk_status", "silent"));
   await send.click();
-  await expect(next).toBeVisible();
+  await expect(go).toBeVisible();
   await expect(reminder).toHaveCount(0);
-  await next.click();
   await go.click();
   await expect(dialog.getByText("Your wallet may still send after you close this.")).toBeVisible();
   await page.evaluate(() => localStorage.setItem("fixture_balance", "10000000000000000"));
@@ -394,9 +407,9 @@ test("a wallet that never answers can be left, and Send then says it was asked",
   await send.click();
   await expect(reminder).toBeVisible();
   // The silent wallet still has the lock, and only a reload gives it back.
-  await next.click();
+  await go.click();
   await expect(dialog.getByRole("alert")).toHaveText("Reload this page to use your wallet again.");
-  await expect(next).toHaveCount(0);
+  await expect(go).toHaveCount(0);
   await dialog.getByRole("button", { name: "Reload", exact: true }).click();
   await expect(dialog).toHaveCount(0);
   await send.click();
@@ -410,20 +423,92 @@ test("a wallet that never answers can be left, and Send then says it was asked",
   await expect(dialog.getByText(/^You asked your wallet to send on .*2026.* at .*\. Check there first\.$/)).toBeVisible();
   // It blocks nothing, and a send the wallet confirms leaves the earlier one open.
   await page.evaluate(() => localStorage.setItem("fixture_sdk_status", "approved"));
-  await next.click();
   await go.click();
-  await expect(dialog.getByText(/Transaction to check/)).toBeVisible();
-  await dialog.getByRole("button", { name: "Close", exact: true }).first().click();
+  await expect(dialog.getByRole("heading", { name: "Sent", exact: true })).toBeVisible();
+  await dialog.getByRole("button", { name: "Done", exact: true }).click();
   await send.click();
   await expect(dialog.getByText(/You asked your wallet to send on .*2026/)).toBeVisible();
   await dialog.getByRole("button", { name: "Dismiss", exact: true }).click();
   await expect(dialog.getByText(/You asked your wallet to send/)).toHaveCount(0);
-  await expect(dialog.getByText(/Max reserves a fee allowance/)).toBeVisible();
+  await expect(dialog.getByText("Choose who to pay and how much in your wallet.")).toBeVisible();
   await page.reload();
   await send.click();
-  await expect(next).toBeVisible();
+  await expect(go).toBeVisible();
   await expect(dialog.getByText(/You asked your wallet to send/)).toHaveCount(0);
   expect(await count(page, "fixture_sends")).toBe(2);
+  expect(errors).toEqual([]);
+});
+// Ways one screen for every answer misled:
+// 1. A sent, declined or failed send all read "check your wallet".
+// 2. An answer that proves nothing is called sent or not sent.
+// 3. The wallet answers "cancelled" when its window closes, also in the middle of
+//    sending. Called "not sent", with Try again, that pays twice.
+// 4. The next Send then no longer says to check the earlier one.
+test("a wallet closed in the middle of sending is not called declined, and the next Send says to check it", async ({ page }) => {
+  const errors = await fixture(page);
+  const dialog = page.getByRole("dialog", { name: "Send test USDm" });
+  const send = page.getByRole("button", { name: "Send", exact: true });
+  await page.evaluate(() => localStorage.setItem("fixture_sdk_status", "closed-while-sending"));
+  await send.click();
+  await dialog.getByRole("button", { name: "Continue in wallet", exact: true }).click();
+  await expect(dialog.getByRole("heading", { name: "Waiting for your wallet", exact: true })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => "closeWallet" in window)).toBe(true);
+  await page.evaluate(() => {
+    localStorage.setItem("fixture_balance", "10000000000000000");
+    (window as unknown as { closeWallet(): void }).closeWallet();
+  });
+  await expect(dialog.getByRole("heading", { name: "Couldn’t confirm the send", exact: true })).toBeVisible();
+  await expect(dialog.getByText("Check your wallet before you send again.", { exact: true })).toBeVisible();
+  await expect(dialog.getByText(/Not sent|declined/)).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Try again" })).toHaveCount(0);
+  await expect(dialog.getByRole("button", { name: "Open wallet history", exact: true })).toBeEnabled();
+  await dialog.getByRole("button", { name: "Close", exact: true }).first().click();
+  // The money did leave.
+  await expect(page.getByText("$0.01", { exact: true }).first()).toBeVisible();
+  await page.reload();
+  await send.click();
+  await expect(dialog.getByText(/^You asked your wallet to send at .*\. Check there first\.$/)).toBeVisible();
+  expect(await count(page, "fixture_sends")).toBe(1);
+  expect(errors).toEqual([]);
+});
+test("each answer of the wallet has its own screen, and only a clear one is called sent or failed", async ({ page }) => {
+  const errors = await fixture(page);
+  const dialog = page.getByRole("dialog", { name: "Send test USDm" });
+  const heading = (name: string) => dialog.getByRole("heading", { name, exact: true });
+  const button = (name: string) => dialog.getByRole("button", { name, exact: true });
+  const answer = (status: string, receipt?: string) =>
+    page.evaluate(([value, said]) => {
+      localStorage.setItem("fixture_sdk_status", value!);
+      if (said) localStorage.setItem("fixture_receipt_status", said);
+    }, [status, receipt]);
+  await answer("approved", "reverted");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await expect(dialog.getByText(/You asked your wallet to send/)).toHaveCount(0);
+  await button("Continue in wallet").click();
+  await expect(heading("Send failed")).toBeVisible();
+  await answer("error");
+  await button("Try again").click();
+  await button("Continue in wallet").click();
+  await expect(heading("Couldn’t confirm the send")).toBeVisible();
+  await expect(button("Try again")).toHaveCount(0);
+  await button("Close").first().click();
+  // Nor is a wallet that was closed a no.
+  await answer("cancelled");
+  await page.getByRole("button", { name: "Send", exact: true }).click();
+  await button("Continue in wallet").click();
+  await expect(heading("Couldn’t confirm the send")).toBeVisible();
+  await expect(button("Try again")).toHaveCount(0);
+  await button("Close").first().click();
+  // A receipt that says neither is not a yes.
+  for (const [receipt, title] of [["pending", "Couldn’t confirm the send"], ["success", "Sent"]] as const) {
+    await answer("approved", receipt);
+    await page.getByRole("button", { name: "Send", exact: true }).click();
+    await button("Continue in wallet").click();
+    await expect(heading(title)).toBeVisible();
+    await expect(dialog.getByRole("link", { name: "View transaction" })).toHaveAttribute("href", new RegExp(`/tx/0x${"aa".repeat(32)}$`));
+    await button(title === "Sent" ? "Done" : "Close").first().click();
+  }
+  expect(await count(page, "fixture_sends")).toBe(5);
   expect(errors).toEqual([]);
 });
 test("an answer that comes after closing clears the reminder and reads the balance", async ({ page }) => {
@@ -431,7 +516,6 @@ test("an answer that comes after closing clears the reminder and reads the balan
   const dialog = page.getByRole("dialog", { name: "Send test USDm" });
   await page.evaluate(() => localStorage.setItem("fixture_sdk_status", "late"));
   await page.getByRole("button", { name: "Send", exact: true }).click();
-  await dialog.getByRole("button", { name: "Next", exact: true }).click();
   await dialog.getByRole("button", { name: "Continue in wallet", exact: true }).click();
   await expect(dialog.getByText("Your wallet may still send after you close this.")).toBeVisible();
   await dialog.getByRole("button", { name: "Close", exact: true }).click();
@@ -441,7 +525,7 @@ test("an answer that comes after closing clears the reminder and reads the balan
   });
   await expect(page.getByText("$0.01", { exact: true }).first()).toBeVisible();
   await page.getByRole("button", { name: "Send", exact: true }).click();
-  await expect(dialog.getByRole("button", { name: "Next", exact: true })).toBeVisible();
+  await expect(dialog.getByRole("button", { name: "Continue in wallet", exact: true })).toBeVisible();
   await expect(dialog.getByText(/You asked your wallet to send/)).toHaveCount(0);
   expect(errors).toEqual([]);
 });
@@ -453,12 +537,10 @@ test("another tab cannot use the wallet under an open send, and a switched accou
   const other = second.getByRole("dialog", { name: "Send test USDm" });
   await page.evaluate(() => localStorage.setItem("fixture_sdk_status", "late"));
   await page.getByRole("button", { name: "Send", exact: true }).click();
-  await dialog.getByRole("button", { name: "Next", exact: true }).click();
   await dialog.getByRole("button", { name: "Continue in wallet", exact: true }).click();
   await expect(dialog.getByText("Your wallet may still send after you close this.")).toBeVisible();
   // The wallet's history opens the wallet too, as a sign-in would.
   await second.getByRole("button", { name: "Send", exact: true }).click();
-  await other.getByRole("button", { name: "Next", exact: true }).click();
   await other.getByRole("button", { name: "Open wallet history", exact: true }).click();
   await expect(other.getByText("Your wallet is busy in another tab.")).toBeVisible();
   expect(await count(page, "fixture_history")).toBe(0);
@@ -467,7 +549,7 @@ test("another tab cannot use the wallet under an open send, and a switched accou
     (window as unknown as { answerSend(): void }).answerSend();
   });
   await expect(dialog.getByText("The account in your wallet changed. Check both accounts for this send.")).toBeVisible();
-  await expect(dialog.getByText(/Transaction to check/)).toHaveCount(0);
+  await expect(dialog.getByRole("link", { name: "View transaction" })).toHaveCount(0);
   await expect(dialog.getByText(/not sent|nothing was sent/i)).toHaveCount(0);
   await dialog.getByRole("button", { name: "Close", exact: true }).first().click();
   await page.getByRole("button", { name: "Send", exact: true }).click();
@@ -618,7 +700,7 @@ test("lost prepare response recovers the server intent before any fresh details 
   await expect(dialog.getByLabel("To", { exact: true })).toHaveValue("");
   expect(await count(page, "fixture_guard_calls")).toBe(0);
 });
-test("after a declined send, trying again and cancelling both use the same payment ID", async ({
+test("after the wallet closes on a send, trying again and cancelling both use the same payment ID", async ({
   page,
 }) => {
   await fixture(page, "quoted");
@@ -628,7 +710,7 @@ test("after a declined send, trying again and cancelling both use the same payme
     .getByRole("button", { name: "Send 0.028 test USDm", exact: true })
     .click();
   await expect(
-    dialog.getByRole("heading", { name: "Not sent", exact: true }),
+    dialog.getByRole("heading", { name: "Couldn’t confirm the send", exact: true }),
   ).toBeVisible();
   const before = await page.evaluate(
     () =>

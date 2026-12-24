@@ -104,7 +104,7 @@ async function runner(
   // Storage comes before the address, for every kind of address.
   await expect(page.getByRole("heading", { name: "Connect storage" })).toBeVisible();
   await button(page, "Save").click();
-  await expect(page.getByRole("heading", { name: kinds.length ? "Domains" : "Addresses" })).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Domains" })).toBeVisible();
   return {
     ...f,
     web2,
@@ -160,16 +160,16 @@ for (const kind of ["ens", "hns"] as const) {
       f.state.dropAllocation = !ens;
       await button(page, "Connect wallet").click();
       if (ens) {
-        await expect(page.getByRole("alert")).toContainText("Couldn’t verify");
+        await expect(page.getByRole("alert")).toContainText("Couldn’t confirm");
         expect(f.attempts).toHaveLength(0);
         expect(f.web2.snapshot().communityAddress).toBeNull();
         f.state.invalidName = false;
         await button(page, "Connect wallet").click();
       } else {
-        await expect(page.getByText(/Couldn’t reserve/)).toBeVisible();
+        await expect(page.getByText(/Couldn’t get your web address/)).toBeVisible();
         expect(f.web2.snapshot().selection).toBeNull();
         expect(f.web2.snapshot().communityAddress).toEqual(address);
-        await expect(button(page, "Addresses")).toHaveCount(0);
+        await expect(button(page, "Domains")).toHaveCount(0);
         const retained = f.web2.snapshot().revision;
         f.state.dropAllocation = false;
         await page.reload();
@@ -196,7 +196,7 @@ for (const kind of ["ens", "hns"] as const) {
 test("DNS-only setup still requires proof and omits communityAddress", async ({ page, start }) => {
   const f = await start([], true);
   await expect(page.getByText(/Handshake|ENS name/)).toHaveCount(0);
-  await button(page, "Add domain").click();
+  await button(page, "Add Web2 domain").click();
   await page.getByLabel("Domain").fill("audio.example");
   await button(page, "Continue").click();
   await button(page, "Check").click();
@@ -222,7 +222,7 @@ test("explicitly removing the verified domain allows a named choice and a lost r
   await page.getByLabel("Domain").fill("audio.example");
   await button(page, "Continue").click();
   await button(page, "Check").click();
-  await expect(page.getByText("Domain control verified")).toBeVisible();
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
   await expect(button(page, "Add Handshake TLD")).toHaveCount(0);
   await expect(button(page, "Add ENS name")).toHaveCount(0);
   const challenge = f.web2.snapshot().dns!.challenge!.value;
@@ -283,13 +283,13 @@ test("a rejected allocation never enables approval, and an expired proof needs a
   await button(page, "Continue").click();
   f.state.wrongAllocation = true;
   await button(page, "Connect wallet").click();
-  await expect(page.getByText(/couldn’t authenticate the reserved HTTPS address/)).toBeVisible();
+  await expect(page.getByText(/Your web address couldn’t be confirmed/)).toBeVisible();
   expect(f.web2.snapshot().selection).toBeNull();
   f.state.wrongAllocation = false;
   f.state.now += 61;
   f.state.expired = true;
   await button(page, "Try again").click();
-  await expect(page.getByText(/Couldn’t verify/)).toBeVisible();
+  await expect(page.getByText(/Couldn’t confirm/)).toBeVisible();
   expect(f.attempts).toHaveLength(1);
   expect(f.preparations).toHaveLength(0);
   await expect(button(page, "Approve")).toHaveCount(0);
@@ -311,7 +311,7 @@ test("a conflicting reservation allows a different name without repeating the or
   f.state.reserved = true;
   await button(page, "Connect wallet").click();
   await expect(page.getByRole("alert")).toContainText("already reserved");
-  await button(page, "Addresses").click();
+  await button(page, "Domains").click();
   await button(page, "Change taken.eth").click();
   await page.getByLabel("ENS name").fill("sound.eth");
   await button(page, "Continue").click();

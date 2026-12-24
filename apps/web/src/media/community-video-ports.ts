@@ -2,7 +2,7 @@ import type {
   CanonicalVideoSongFacts,
   PublishedMediaSong,
 } from "../../../../packages/community-media/contracts.ts";
-import type { MediaClient } from "./client.ts";
+import { postingRefusal, type MediaClient } from "./client.ts";
 import type { MediaAttemptStorage } from "./media-attempt.ts";
 import type { VideoComposerPorts } from "./video-flow.ts";
 import type { CommunityOwner } from "./community-contracts.ts";
@@ -141,7 +141,7 @@ export function createCommunityVideoPorts(options: {
           songs: fresh.map((song) => ({
             postId: song.manifest.postId,
             title: song.manifest.title,
-            artist: "",
+            artist: song.artist ?? "",
             artworkSrc: null,
           })),
         };
@@ -161,20 +161,15 @@ export function createCommunityVideoPorts(options: {
             song.songRevision,
           );
         if (!capability.publicPosting.allowed) {
-          const blocked =
-            capability.publicPosting.reason === "derivative_video_blocked";
-          throw new ServiceRefusal(
-            403,
-            blocked
-              ? "derivative_video_blocked"
-              : "media_public_posting_not_permitted",
-            false,
-            {
-              reason_code: blocked
-                ? "derivative_video_blocked"
-                : "capability_unavailable",
-            },
-          );
+          const code = postingRefusal(capability.publicPosting.reason);
+          throw new ServiceRefusal(403, code, false, {
+            reason_code:
+              code === "derivative_video_blocked"
+                ? code
+                : code === "song_withdrawn"
+                  ? "song_not_found"
+                  : "capability_unavailable",
+          });
         }
         const interval = request.body.interval;
         const minSamples =

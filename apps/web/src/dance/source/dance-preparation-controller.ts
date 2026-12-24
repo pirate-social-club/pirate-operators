@@ -264,8 +264,9 @@ export function createDancePreparationController(
           original.targetKey !== danceTargetKey(options.scope)
         )
           throw new DanceOriginalHeldError(original);
+        // Still without an answer, as it was when the request was first sent.
         if (entry.captureUnknown || (original && !original.receiptJson))
-          throw Error("dance_response_unknown");
+          throw new DanceClientError("dance_response_unknown", true);
         let capture = entry.capture;
         if (!capture) {
           const accepted = await requireCommandPorts(options).acceptedCapture();

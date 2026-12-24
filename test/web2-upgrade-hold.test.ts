@@ -24,6 +24,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { build } from "esbuild";
 import { renderFullNativeConfig, type NativeGraph } from "../deploy/linux/full-native-config.ts";
+import { RETURN_HOLD } from "../services/return-hold-file.ts";
 import { UPGRADE_JOURNAL } from "../services/upgrade-hold.ts";
 
 const require = createRequire(import.meta.url), scope = "a".repeat(64);
@@ -56,12 +57,17 @@ const watched = `
 `;
 const application = `
   import { TelegramSignupFreeState as Telegram } from "./services/linux-community.ts";
+  import { heldAfterReturn } from "./services/return-hold.ts";
   ${watched}
   export class TelegramSignupFreeState extends watched(Telegram) {}
   const seen = { jobs: 0, ticks: 0 };
   export default {
     async fetch(request, env) {
       const { pathname } = new URL(request.url);
+      if (pathname === "/returned") {
+        const DB = { withSession: () => ({ prepare: () => ({ bind: () => ({ first: async () => null }) }) }) }; // No release.
+        return Response.json({ held: await heldAfterReturn({ UPGRADE_HOLD: env.UPGRADE_HOLD, DB }, "payouts") });
+      }
       if (pathname === "/arm") {
         await env.JOBS.send({ waiting: true });
         await env.CLOCK.fetch("http://private/status");
@@ -140,7 +146,7 @@ async function installed(t: TestContext) {
   await writeFile(config, renderFullNativeConfig(graph, "serve", "b".repeat(64), undefined, graph.socket,
     false, false, false, false, undefined, stateRoots.configuration));
 
-  const ask = (path: string) => new Promise<Seen>((resolve, reject) => {
+  const ask = <T = Seen>(path: string) => new Promise<T>((resolve, reject) => {
     request({ host: "127.0.0.1", port, path, rejectUnauthorized: false }, async (response) => {
       try {
         let text = "";
@@ -166,8 +172,21 @@ async function installed(t: TestContext) {
       }
     }
   };
-  return { start, ask, journal: join(stateRoots.configuration!, UPGRADE_JOURNAL) };
+  return { start, ask, journal: join(stateRoots.configuration!, UPGRADE_JOURNAL), returnHold: join(stateRoots.configuration!, RETURN_HOLD) };
 }
+
+test("the running site sees the hold of a return, and holds when it cannot read it", { timeout: 90_000 }, async (t) => {
+  const { start, ask, returnHold } = await installed(t);
+  await start();
+  const held = async () => (await ask<{ held: boolean }>("/returned")).held;
+  assert.equal(await held(), false);
+  for (const text of [JSON.stringify({ schema: "pirate.community-return-hold/1", copySha256: scope, returnId: scope }), '{"schema":']) {
+    await writeFile(returnHold, text, { mode: 0o600 });
+    assert.equal(await held(), true, text);
+  }
+  await rm(returnHold);
+  assert.equal(await held(), false);
+});
 
 test("the old version works on beside the journal of an upgrade that has not stopped it", { timeout: 90_000 }, async (t) => {
   const { start, ask, journal } = await installed(t);

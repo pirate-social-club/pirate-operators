@@ -15,7 +15,7 @@ type Settling = keyof typeof settling;
 
 export class CheckoutUnavailable extends Error {
   constructor(readonly status = 0,
-    readonly code?: "live_quote_settling" | "live_quote_changed" | "live_disk_full" | "live_disk_unknown" | "community_registration_confirming",
+    readonly code?: "live_quote_settling" | "live_quote_changed" | "live_disk_full" | "live_disk_unknown" | "community_return_broadcasts_held" | "community_registration_confirming",
     readonly waitingFor?: Settling) {
     super("live_checkout_unavailable");
   }
@@ -25,7 +25,7 @@ export class CheckoutUnavailable extends Error {
 async function refusal(response: Response) {
   const body: unknown = await response.json().catch(() => null);
   const { error, waitingFor } = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
-  if (response.status === 409 && error === "live_quote_changed") return new CheckoutUnavailable(409, error);
+  if (response.status === 409 && (error === "live_quote_changed" || error === "community_return_broadcasts_held")) return new CheckoutUnavailable(409, error);
   if (response.status === 503 && error === "live_quote_settling" &&
       typeof waitingFor === "string" && Object.hasOwn(settling, waitingFor))
     return new CheckoutUnavailable(503, error, waitingFor as Settling);
@@ -65,6 +65,9 @@ export const stillSettling = (error: unknown) =>
 /** The server has no room for a broadcast, so nobody should pay for one. */
 export const diskFull = (error: unknown) =>
   error instanceof CheckoutUnavailable && error.code === "live_disk_full";
+/** The community came back from a copy and its owner has not started Live again. */
+export const liveHeld = (error: unknown) =>
+  error instanceof CheckoutUnavailable && error.code === "community_return_broadcasts_held";
 /** The server cannot say whether it has room. The next try may tell. */
 export const diskUnknown = (error: unknown) =>
   error instanceof CheckoutUnavailable && error.code === "live_disk_unknown";
@@ -72,7 +75,6 @@ export const diskUnknown = (error: unknown) =>
 export const networkUnconfirmed = (error: unknown) =>
   error instanceof CheckoutUnavailable && error.code === "community_registration_confirming";
 export const networkWait = "Waiting for the network to confirm this new community. Paying opens in a few minutes.";
-export const reserveWaitEnded = "Prices are updating. Nothing was reserved.";
 
 function check(value: unknown): asserts value {
   if (!value) throw new CheckoutUnavailable();
@@ -93,7 +95,9 @@ export type Observation = {
 
 // Private reads are scoped to this page and its session. Only the host capture
 // client can start a broadcast. No wallet reply is sent to these endpoints.
-export function liveCheckout(csrf: () => string, lifetime: AbortSignal) {
+// `payer`: this page belongs to whoever pays, so the server reads the session of
+// that wallet and never the member's.
+export function liveCheckout(csrf: () => string, lifetime: AbortSignal, payer = false) {
   async function request<T>(path: string, options: {
     post?: boolean; body?: string; public?: boolean; signal?: AbortSignal;
   } = {}): Promise<T> {
@@ -104,6 +108,7 @@ export function liveCheckout(csrf: () => string, lifetime: AbortSignal) {
       const token = csrf();
       check(token);
       headers.set("x-csrf-token", token);
+      if (payer) headers.set("x-live-payer", "1");
     }
     if (options.body) headers.set("content-type", "application/json");
     const response = await fetch(path, {

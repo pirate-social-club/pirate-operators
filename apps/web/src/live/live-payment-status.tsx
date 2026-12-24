@@ -8,12 +8,14 @@ import {
   Modal, ModalContent, ModalTitle,
 } from "../design-system.ts";
 import { type ErrorStateTone, resolveStatusGlyphKind, StatusGlyph } from "../ui/error-state.tsx";
+import { liveStatusLocale, liveStatusLocaleAttrs, type LocaleCode } from "../live-status-locale.ts";
+import { livePayerCatalog } from "./live-payer-locale.ts";
 import { checkUntilAnswered, type Checking } from "../../../../packages/page/check-until-answered.ts";
 import {
   approvalUnknown, createStoragePayer, roundedUp, storagePrice, transactionHref, type StoragePayer,
 } from "../media/live-storage-payment.tsx";
 import {
-  CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, networkUnconfirmed, stillSettling, whileSettling, type LiveCheckout,
+  CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, stillSettling, whileSettling, type LiveCheckout,
 } from "./live-checkout.ts";
 import { initialPayment, paymentTransition, paymentView, type PaymentState, type Refusal, youCanLeave } from "./live-payment-state.ts";
 
@@ -51,7 +53,7 @@ function CopyPaymentLink(props: { handle: string }) {
   </Show>;
 }
 
-interface Screen {
+export interface Screen {
   mark?: ErrorStateTone;
   title: string;
   detail?: string;
@@ -62,7 +64,9 @@ interface Screen {
 }
 
 /** Full screen on a phone, a dialog of one height on a computer. */
-function PayFrame(props: {
+export function PayFrame(props: {
+  /** Set where the words come from a catalog. The rest of this page is English. */
+  locale?: LocaleCode;
   screen: Screen; tx?: string; extra?: JSX.Element; onClose: () => void;
   /** A request is open in the wallet: its answer must find this page. */
   held?: boolean;
@@ -70,6 +74,7 @@ function PayFrame(props: {
   const desktop = createMediaQuery("(min-width: 768px)");
   const screen = createMemo(() => props.screen);
   const extra = children(() => props.extra);
+  const words = () => props.locale ? liveStatusLocaleAttrs(props.locale) : {};
   const failure = () => ["failed", "recoverable", "uncertain"].includes(screen().mark ?? "");
   // A button that leaves with its screen must not take the focus with it.
   let heading: HTMLElement | undefined;
@@ -102,7 +107,7 @@ function PayFrame(props: {
       <Show when={detail()}><p class="text-muted-foreground">{detail()}</p></Show>
     </Show>
   </div>;
-  const acts = () => !!screen().button || !!screen().rows || !!extra();
+  const acts = () => !!screen().button || !!screen().rows || extra.toArray().some(Boolean);
   const footer = () => <div class="flex w-full flex-col gap-2">
     <Show when={screen().rows}>
       {rows => <dl class="mb-2 grid gap-3">
@@ -122,7 +127,7 @@ function PayFrame(props: {
     {extra()}
   </div>;
   return <Show when={desktop()} fallback={
-    <section aria-label="Storage payment" class="fixed inset-0 z-50 bg-background text-foreground">
+    <section {...words()} aria-label="Storage payment" class="fixed inset-0 z-50 bg-background text-foreground">
       <ActionFooterShell
         fullViewport
         header={<MobilePageHeader class="static border-b-0" density="compact" title="Pay"
@@ -137,7 +142,7 @@ function PayFrame(props: {
     </section>
   }>
     <Modal open onOpenChange={open => { if (!open && !props.held) props.onClose(); }}>
-      <ModalContent closeButtonDisabled={props.held} class="flex min-h-[420px] max-w-[480px] flex-col gap-4">
+      <ModalContent {...words()} closeButtonDisabled={props.held} class="flex min-h-[420px] max-w-[480px] flex-col gap-4">
         <ModalTitle class="sr-only">{title()}</ModalTitle>
         {transaction("absolute end-14 top-4")}
         {body()}
@@ -147,10 +152,18 @@ function PayFrame(props: {
   </Show>;
 }
 
+/** Under the button, where another wallet may be the way on. */
+function OtherWallet(props: { press: () => void }) {
+  const locale = liveStatusLocale();
+  return <Button class="w-full" size="lg" variant="ghost" {...liveStatusLocaleAttrs(locale)} onClick={() => props.press()}>
+    {livePayerCatalog(locale).otherWallet}
+  </Button>;
+}
+
 const confirmationWindowMs = 5 * 60_000;
 const dontPayAgain = "Don’t pay again.";
 /** A new community takes no payment before its registration is final. */
-const unconfirmed: Screen = { mark: "recoverable", title: "This community is being confirmed", detail: "Paying opens in a few minutes." };
+export const unconfirmed: Screen = { mark: "recoverable", title: "This community is being confirmed", detail: "Paying opens in a few minutes." };
 const time = (at: number, day: boolean) => new Intl.DateTimeFormat("en-GB", {
   hour: "2-digit", minute: "2-digit", ...(day ? { day: "numeric", month: "short" } : {}),
 }).format(at);
@@ -158,6 +171,8 @@ const time = (at: number, day: boolean) => new Intl.DateTimeFormat("en-GB", {
 export function LiveOrder(props: {
   handle: string; community: string; client: LiveCheckout;
   payer?: string; current: () => string; signIn?: () => void;
+  /** Ends this payer's session, so that another wallet can sign in. */
+  otherWallet?: () => void;
   ready?: (tx: string) => void;
   released?: () => void;
   leave: () => void;
@@ -446,6 +461,12 @@ export function LiveOrder(props: {
     return !!props.share && !!view()?.open && step?.kind !== "working" && step?.kind !== "approval" &&
       !(step?.kind === "problem" && step.about.sent);
   };
+  /** This wallet cannot pay the order, and nothing was sent from it. */
+  const wrongWallet = () => {
+    const step = payer()?.step(), now = view();
+    return !now?.sent && !now?.recorded && (now?.refused === "not_found" || (!!now?.open &&
+      (step?.kind === "elsewhere" || (step?.kind === "problem" && step.about.title === "Wrong account"))));
+  };
   const held = () => {
     const step = payer()?.step();
     return step?.kind === "working" && (step.on === "wallet" || step.on === "connect");
@@ -455,18 +476,23 @@ export function LiveOrder(props: {
       ? { mark: "recoverable", title: "Couldn’t load this payment", detail: "Check the link.", button: { label: "Try again", press: retry } }
       : { mark: "waiting", title: "Opening this payment" }} />
   }>
-    {value => <PayFrame onClose={props.leave} held={held()} screen={screen(value)} tx={tx()} extra={
+    {value => <PayFrame onClose={props.leave} held={held()} screen={screen(value)} tx={tx()} extra={<>
       <Show when={shares()}>
         <Show when={props.share?.warning && !screen(value).amount}><p class="text-center text-muted-foreground">{props.share?.warning}</p></Show>
         <CopyPaymentLink handle={props.handle} />
       </Show>
-    } />}
+      <Show when={wrongWallet() && props.otherWallet}>
+        {press => <OtherWallet press={press()} />}
+      </Show>
+    </>} />}
   </Show>;
 }
 
+const shortAddress = (address: string) => address.slice(0, 6) + "…" + address.slice(-4);
+
 export function LivePaymentPage(props: {
-  route: string; community: string; session: CommunitySessionView | null;
-  signIn: () => void; leave: () => void;
+  route: string; community: string; session: Pick<CommunitySessionView, "mossAddress" | "csrf"> | null;
+  signIn: () => void; otherWallet?: () => void; leave: () => void;
 }) {
   const route = props.route;
   const session = props.session;
@@ -477,9 +503,9 @@ export function LivePaymentPage(props: {
     return session.csrf;
   };
   onCleanup(() => lifetime.abort());
-  const client = liveCheckout(current, lifetime.signal);
+  const client = liveCheckout(current, lifetime.signal, true);
   const handle = route.split("/").at(-1)!;
-  type Reserving = "ready" | "waiting" | "reserved" | "settling" | "unconfirmed" | "full" | "unknown" | "failed";
+  type Reserving = "ready" | "waiting" | "reserved" | "settling" | "unconfirmed" | "full" | "unknown" | "held" | "failed";
   const [reserving, setReserving] = createSignal<Reserving>("ready");
   const [settling, setSettling] = createSignal(false);
   async function reserve() {
@@ -490,7 +516,7 @@ export function LivePaymentPage(props: {
       current();
       setReserving("reserved");
     } catch (error) {
-      if (!lifetime.signal.aborted) setReserving(networkUnconfirmed(error) ? "unconfirmed" : stillSettling(error) ? "settling" : diskFull(error) ? "full" : diskUnknown(error) ? "unknown" : "failed");
+      if (!lifetime.signal.aborted) setReserving(networkUnconfirmed(error) ? "unconfirmed" : stillSettling(error) ? "settling" : diskFull(error) ? "full" : diskUnknown(error) ? "unknown" : liveHeld(error) ? "held" : "failed");
     }
   }
   const screen = (): Screen => {
@@ -499,7 +525,7 @@ export function LivePaymentPage(props: {
     if (!session) return { title: "Reserve storage", detail: line, button: { label: "Sign in", press: props.signIn } };
     const press = () => void reserve();
     switch (reserving()) {
-      case "ready": return { title: "Reserve storage", detail: line, button: { label: "Reserve", press } };
+      case "ready": return { title: "Reserve storage", detail: line, rows: [["Wallet", shortAddress(session.mossAddress)]], button: { label: "Reserve", press } };
       case "waiting": return { title: "Reserve storage", detail: line, button: { label: "Reserve" } };
       case "reserved": return { mark: "done", title: "Reserved", detail: "Ask the host for the payment link.",
         button: { label: "Done", press: () => props.leave() } };
@@ -507,6 +533,8 @@ export function LivePaymentPage(props: {
         button: { label: "Try again", press } };
       case "unconfirmed": return { ...unconfirmed, button: { label: "Try again", press } };
       case "full": return { mark: "recoverable", title: "No room for a live", detail: "Nothing is reserved. Ask the host to make room.",
+        button: { label: "Try again", press } };
+      case "held": return { mark: "recoverable", title: "Live is on hold", detail: "Nothing is reserved. The owner has to start it again.",
         button: { label: "Try again", press } };
       case "unknown": return { mark: "recoverable", title: "Couldn’t check for room", detail: "Nothing is reserved. Try again in a moment.",
         button: { label: "Try again", press } };
@@ -516,8 +544,12 @@ export function LivePaymentPage(props: {
   };
   return <Show when={route.startsWith("#/live-invite/")} fallback={
     <LiveOrder client={client} community={props.community} handle={handle} leave={props.leave}
-      payer={session?.mossAddress} current={current} signIn={props.signIn} />
+      payer={session?.mossAddress} current={current} signIn={props.signIn} otherWallet={props.otherWallet} />
   }>
-    <PayFrame screen={screen()} onClose={props.leave} />
+    <PayFrame screen={screen()} onClose={props.leave} extra={
+      <Show when={session && reserving() === "ready" && props.otherWallet}>
+        {press => <OtherWallet press={press()} />}
+      </Show>
+    } />
   </Show>;
 }

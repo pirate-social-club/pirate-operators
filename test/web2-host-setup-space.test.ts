@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readFile, readdir, rm, truncate, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -43,6 +43,7 @@ class Machine(m.Host):
         return tuple(given[next(k for k in ("s", "k", "lib", "release", "state", "docker", "containerd") if Path(path).is_relative_to(base / k))])
 choices = {"hostname": "a.example", "serverIpv4": "203.0.113.10", "features": [], "drawingSender": False, "serviceUser": "pirate", "ports": {},
     "shipment": {"directory": str(base / "shipment"), "sha256": sys.argv[5]}}
+if way == "return": choices["returning"] = {"directory": str(base / "opened"), "copySha256": "a" * 64}
 if way == "tools":
     setup = m.Setup(Machine(), choices)
     try: print(json.dumps({"tools": setup.tools()}))
@@ -147,6 +148,23 @@ test("setup prints free and required space for each filesystem and refuses a sho
   await writeFile(journal, JSON.stringify({ ...JSON.parse(saved), install: true }));
   const later = await start("main", one(0));
   assert.deepEqual([later.space, later.error], [[], passed]);
+});
+
+test("a community that comes back needs room for its media a second time, until it is in place", async t => {
+  const { base, start } = await host(t), media = join(base, "opened/state/data/objects");
+  await mkdir(media, { recursive: true });
+  await writeFile(join(media, "song"), "");
+  await truncate(join(media, "song"), 4 * GIB); // Its size without its bytes.
+  const space = (state: number) => ({ s: [1, 100 * GIB], k: [1, 100 * GIB], lib: [1, 100 * GIB], release: [2, 100 * GIB], state: [3, state],
+    docker: [4, 100 * GIB], containerd: [5, 100 * GIB] });
+  const row = `${join(base, "state")}: 9.0 GiB free, 10.0 GiB required`;
+  assert.deepEqual((await start("return", space(9 * GIB))).error, { error: "disk_space_insufficient", filesystems: [row + ", 1.0 GiB short"], remedy });
+  assert.deepEqual((await start("return", space(10 * GIB))).error, passed);
+  // Placed, and the opened copy is gone.
+  const journal = join(base, "s/a-example/steps.json");
+  await writeFile(journal, JSON.stringify({ ...JSON.parse(await readFile(journal, "utf8")), returned: {} }));
+  await rm(join(base, "opened"), { recursive: true });
+  assert.deepEqual((await start("return", space(6 * GIB))).error, passed);
 });
 
 test("the tools step removes a marked folder that an interrupted run left, and no other folder", async t => {

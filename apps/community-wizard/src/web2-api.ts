@@ -200,7 +200,7 @@ export function createWeb2WizardClient(
       value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(all));
     } catch {
       throw Object.assign(
-        Error("The runner reply is incomplete. Reconcile the original request."),
+        Error("The server’s answer was incomplete. Try again."),
         { status: response.status },
       );
     }

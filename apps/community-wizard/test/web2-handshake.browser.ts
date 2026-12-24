@@ -182,7 +182,7 @@ for (const [title, handshake] of [
   ["a signed Handshake name", NAME],
   ["no Handshake name", null],
 ] as const) {
-  test(`Addresses shows ${title} in one line and goes on`, async ({ page, context }) => {
+  test(`Domains shows ${title} in one line and goes on`, async ({ page, context }) => {
     test.setTimeout(120_000);
     const previous = process.cwd();
     process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
@@ -195,7 +195,7 @@ for (const [title, handshake] of [
       f.filebase.accepted.set("token-alpha", 3);
       await page.getByLabel("Filebase key").fill("token-alpha");
       await page.getByRole("button", { name: "Save", exact: true }).click();
-      await expect(heading(page, "Addresses")).toBeVisible();
+      await expect(heading(page, "Domains")).toBeVisible();
 
       const row = page.getByRole("region", { name: "Handshake name" });
       if (handshake) {
@@ -209,7 +209,7 @@ for (const [title, handshake] of [
         await expect(page.getByText(/Handshake/)).toHaveCount(0);
       }
 
-      await page.getByRole("button", { name: "Add domain", exact: true }).click();
+      await page.getByRole("button", { name: "Add Web2 domain", exact: true }).click();
       await page.getByLabel("Domain").fill("songs.example.com");
       await page.getByRole("button", { name: "Continue", exact: true }).click();
       await expect(heading(page, "Connect your domain")).toBeVisible();
@@ -217,7 +217,7 @@ for (const [title, handshake] of [
       f.dnsAnswers.txt.set(challenge.txtName, [challenge.value]);
       f.dnsAnswers.a.set("songs.example.com", ["203.0.113.10"]);
       await page.getByRole("button", { name: "Check", exact: true }).click();
-      await expect(heading(page, "Addresses")).toBeVisible();
+      await expect(heading(page, "Domains")).toBeVisible();
       await page.getByRole("button", { name: "Continue", exact: true }).click();
       await expect(heading(page, "Connect speech")).toBeVisible();
     } finally {

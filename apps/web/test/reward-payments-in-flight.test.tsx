@@ -176,7 +176,7 @@ test("closing while it cancels keeps every button waiting, and the answer closes
   await wallet.cancelling.answer();
   expect(button("Approve in wallet")!.disabled).toBe(false);
   expect(button("Cancel")).toBeNull();
-  expect(text()).not.toContain("You declined");
+  expect(text()).not.toContain("Check your wallet");
   expect(wallet.onPay).toHaveBeenCalledTimes(1);
   expect(wallet.pay.most()).toBe(1);
 });
@@ -237,7 +237,7 @@ test("two payments answering out of order each change only their own", async () 
   await press("Done");
   expect(button(/Buy today’s tickets/)).toBeNull();
   await press(/Finish a payment/);
-  expect(text()).toContain("You declined. Nothing was sent.");
+  expect(text()).toContain("Couldn’t confirm the payment. Check your wallet before you pay again.");
   expect(wallet.pay.most()).toBe(1);
 });
 
@@ -276,7 +276,7 @@ test.each(["not_enough", "wrong_account"] as const)(
     if (second === "not_enough") {
       await press("Add prize money");
       await press("Back");
-      expect(text()).toContain("You declined. Nothing was sent.");
+      expect(text()).toContain("Couldn’t confirm the payment. Check your wallet before you pay again.");
     }
     await press("Cancel");
     await wallet.cancelling.answer();
@@ -314,10 +314,10 @@ test.each(["tickets", "prize"] as const)("%s refused in the wallet says so and c
   await press(kind === "tickets" ? /Buy today’s tickets/ : /Collect prize/);
   await press(action);
   await wallet.pay.answer("cancelled");
-  expect(text()).toContain("You declined. Nothing was sent.");
+  expect(text()).toContain("Couldn’t confirm the payment. Check your wallet before you pay again.");
   expect(button("Cancel")).toBeNull();
   await press(action);
-  expect(text()).not.toContain("You declined");
+  expect(text()).not.toContain("Check your wallet");
   expect(wallet.pay.most()).toBe(1);
 });
 

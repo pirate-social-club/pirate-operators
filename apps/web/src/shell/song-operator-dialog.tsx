@@ -21,23 +21,28 @@ export function SongOperatorDialog(props: {
   action: SongOperatorAction;
   postId: string;
   title: string;
+  artist?: string;
   operator: ShellSongOperator;
   onClose: () => void;
   onWithdrawn: () => void;
 }) {
   const { action, postId, title: original } = props;
+  const by = props.artist ?? "";
   const [title, setTitle] = createSignal(original);
+  const [artist, setArtist] = createSignal(by);
   const [pending, setPending] = createSignal(false);
   const [error, setError] = createSignal("");
   const unchanged = () =>
-    action === "title" && (!title().trim() || title().trim() === original);
+    action === "title" && (!title().trim() || (title().trim() === original && artist().trim() === by));
 
   async function save() {
     if (pending() || unchanged()) return;
     setPending(true);
     setError("");
     try {
-      if (action === "title") await props.operator.retitle(postId, title().trim());
+      if (action === "title") await props.operator.retitle(
+        postId, title().trim(), artist().trim() === by ? undefined : artist().trim(),
+      );
       else await props.operator.withdraw(postId);
     } catch (failure) {
       setError(
@@ -69,7 +74,7 @@ export function SongOperatorDialog(props: {
         >
           <ModalHeader>
             <ModalTitle>
-              {action === "title" ? "Edit title" : "Withdraw song"}
+              {action === "title" ? "Edit song" : "Withdraw song"}
             </ModalTitle>
             {/* What Withdraw does stays while it can be pressed again. */}
             <Show when={!error() || action === "withdraw"}>
@@ -88,6 +93,10 @@ export function SongOperatorDialog(props: {
           <Show when={action === "title"}>
             <TextField value={title()} onChange={setTitle}>
               <TextFieldLabel>Title</TextFieldLabel>
+              <TextFieldInput maxlength={200} />
+            </TextField>
+            <TextField value={artist()} onChange={setArtist}>
+              <TextFieldLabel>Artist</TextFieldLabel>
               <TextFieldInput maxlength={200} />
             </TextField>
           </Show>

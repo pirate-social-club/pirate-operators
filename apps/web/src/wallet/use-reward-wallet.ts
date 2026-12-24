@@ -493,16 +493,16 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
       setVerifyingCreditId(null);
       setVerifierOpened(false);
       setQr("");
-      try {
-        await refreshWallet(() => currentVerification(serial));
-      } catch (error) {
-        if (currentVerification(serial) && rewardAuthorityLost(error)) {
-          loseAuthority();
-          return;
-        }
-      }
-      if (!currentVerification(serial)) return;
+      // The sheet stays and says so; another scan of this palm changes nothing.
+      setRefreshFailed(false);
       setLocalizedNotice("subjectConflict");
+      setPromptCreditId(creditId);
+      try {
+        await refreshWallet(() => currentVerification(serial), true);
+      } catch (error) {
+        if (currentVerification(serial) && rewardAuthorityLost(error))
+          loseAuthority();
+      }
       return;
     }
     if (next.state === "expired") {
@@ -761,6 +761,7 @@ export function useRewardWalletController(props: LiveRewardWalletProps) {
     notice,
     noticeLocalized,
     codeTimedOut: () => active() && notice() === t("codeTimedOut"),
+    palmLinked: () => active() && notice() === t("subjectConflict"),
     intent: () => (active() ? intent() : null),
     promptCreditId: () => (active() ? promptCreditId() : null),
     verifyingCreditId: () => (active() ? verifyingCreditId() : null),

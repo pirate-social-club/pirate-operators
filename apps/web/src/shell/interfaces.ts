@@ -27,7 +27,8 @@ export interface ShellDanceSongSwitch {
 }
 /** Rejects with a message to show. Resolves once the change is saved. */
 export interface ShellSongOperator {
-  retitle(postId: string, title: string): Promise<void>;
+  /** Without an artist, the one it has stays; an empty one takes it away. */
+  retitle(postId: string, title: string, artist?: string): Promise<void>;
   withdraw(postId: string): Promise<void>;
 }
 export interface ShellCommunityMembership {
@@ -71,10 +72,14 @@ export interface ShellIntegrations {
   danceSongSwitch?: ShellDanceSongSwitch;
   /** Controller-only POST /api/operator/songs/:postId/title and /withdraw. */
   songOperator?: ShellSongOperator;
+  /** Opens the video composer with this song. Absent where nobody may post a video. */
+  useSong?: (postId: string) => void;
   /** Reads the public videos and asks before one is removed. It shows none. */
   publicFeed?: (context: ShellFeatureContext) => JSX.Element;
   /** What it read, for the feed. Undefined until it is known. */
   publicVideos?: () => readonly ShellPublicVideo[] | undefined;
+  /** Reads older ones, while there are any. Says whether there are still more. */
+  morePublicVideos?: () => (() => Promise<boolean>) | undefined;
   publicPosting?: "unresolved" | "unavailable" | "allowed";
   publicComposer?: (context: ShellFeatureContext) => JSX.Element;
   privateDance?: (context: ShellFeatureContext) => JSX.Element;

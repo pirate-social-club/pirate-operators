@@ -46,6 +46,8 @@ export interface ProfileSettingsServices {
   publicResults?: () => JSX.Element;
   recordings?: () => JSX.Element;
   telegram?: () => JSX.Element;
+  /** For the community's owner: what waits after it came back from a copy. */
+  returnRelease?: () => JSX.Element;
 }
 export interface CommunityAccountProps {
   integration: CommunityProfileIntegration;
@@ -53,6 +55,8 @@ export interface CommunityAccountProps {
   signIn: () => Promise<void>;
   logout: () => Promise<void>;
   canSignIn: boolean;
+  /** Drawn under the person's name. */
+  communityName?: string;
   /** The community posts videos, so a person's posts include theirs. */
   publicVideo?: boolean;
   /** Existing authenticated session can log out while profile/config reads fail. */
@@ -118,6 +122,7 @@ function activityDependencies(
               kind: "song",
               title: song.manifest.title,
               mediaTitle: song.manifest.title,
+              mediaArtist: song.artist,
               mediaSrc: songArtworkSrc(song),
               body: "",
               publishedAt: at ? new Date(at).toISOString() : undefined,
@@ -415,6 +420,7 @@ export function CommunityProfilePage(
           >
             <ProfileLayout
               name={value().displayName ?? fallbackUserName(value().authorId)}
+              communityName={props.communityName}
               avatarRef={value().avatarRef}
               coverRef={value().coverRef}
               bio={value().bio}

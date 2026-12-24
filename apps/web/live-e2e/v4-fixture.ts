@@ -107,7 +107,7 @@ export async function serveV4(
         body: `
       const record = (kind, primaryType, message) => fetch("/__fixture/sign", {method:"POST",
         body: JSON.stringify({kind, primaryType, message})});
-      export const mega = { async initialise(){},
+      export const mega = { async initialise(){}, async status(){return {status:"disconnected"}},
         async connect(){return {address:"${learner}"}},
         async signMessage(message){const {declined} = await (await record("message", undefined, message)).json();
           return declined ? {status:"cancelled"} : {status:"success",signature:"0x5157"}},

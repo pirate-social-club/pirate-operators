@@ -23,6 +23,7 @@ export const shellCompositionCases = [
   "community-error",
   "community-song",
   "community-videos",
+  "community-videos-waiting",
   "community-long-title",
   "community-publisher",
   "community-telegram",
@@ -140,6 +141,7 @@ export function ShellCompositionPreview(props: {
       "community-error",
       "community-song",
       "community-videos",
+      "community-videos-waiting",
       "community-long-title",
       "song-detail-web2-long-title",
       "song-detail-unavailable",
@@ -165,6 +167,9 @@ export function ShellCompositionPreview(props: {
         }
       : {}),
     ...(props.scenario === "community-videos" ? { publicVideos: () => videos } : {}),
+    ...(props.scenario === "community-videos-waiting"
+      ? { publicFeed: () => null, publicVideos: () => undefined }
+      : {}),
     ...(props.scenario === "library-streaks"
       ? {
           songProgress: {
@@ -186,7 +191,7 @@ export function ShellCompositionPreview(props: {
       props.scenario === "community-error"
     )
       return null;
-    if (props.scenario === "community-empty") return { ...feed, posts: [] };
+    if (props.scenario === "community-empty" || props.scenario === "community-videos-waiting") return { ...feed, posts: [] };
     if (props.scenario === "community-videos") return timedFeed;
     if (
       props.scenario === "community-long-title" ||

@@ -49,7 +49,7 @@ export const RevisitName: Story = {
     await expect(await canvas.findByText("Enter a name.")).toBeVisible();
     await userEvent.type(canvas.getByRole("textbox", { name: "Community name" }), "Harbor Lights");
     await userEvent.click(canvas.getByRole("button", { name: "Continue" }));
-    await expect(await canvas.findByRole("heading", { name: "Addresses" })).toBeVisible();
+    await expect(await canvas.findByRole("heading", { name: "Domains" })).toBeVisible();
     await expect(canvas.getByRole("button", { name: "Continue" })).toBeDisabled();
     await userEvent.click(canvas.getByRole("button", { name: "Name" }));
     await expect(await canvas.findByRole("textbox", { name: "Community name" })).toHaveValue("Harbor Lights");
@@ -81,7 +81,7 @@ export const RetryDomainCheck: Story = {
     await userEvent.click(canvas.getByRole("button", { name: "Check" }));
     await expect((await canvas.findAllByRole("status"))[0]).toHaveTextContent("Not found yet");
     await userEvent.click(canvas.getByRole("button", { name: "Check" }));
-    await expect(await canvas.findByRole("heading", { name: "Addresses" })).toBeVisible();
+    await expect(await canvas.findByRole("heading", { name: "Domains" })).toBeVisible();
     await expect(canvas.getByRole("button", { name: "Continue" })).toBeEnabled();
     await expect(canvas.getByRole("button", { name: `Change domain ${domain}` })).toBeVisible();
   },
