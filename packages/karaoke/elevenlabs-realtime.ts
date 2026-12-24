@@ -1,4 +1,5 @@
 // Independently adopted from api-next a5c63b8 packages/platform-cf/src/elevenlabs-karaoke-stt.ts; see docs/archive/handoffs/karaoke-capture-handoff.md.
+import { SPEECH_UNSENT_HEADER } from "../alignment/speech-proxy.ts";
 import {
   readElevenLabsRefusal,
   type ElevenLabsRefusal,
@@ -139,7 +140,12 @@ export const makeElevenLabsKaraokeSocketConnect = (
       tokenResponse = await Promise.race([mint, expired]);
       timely();
       if (!tokenResponse.ok) {
-        if (CONFIRMED_TOKEN_REFUSALS.has(tokenResponse.status))
+        // The host's speech service, and only it, may say that nothing was sent.
+        if (
+          CONFIRMED_TOKEN_REFUSALS.has(tokenResponse.status) ||
+          (options.tokenFetch &&
+            tokenResponse.headers.get(SPEECH_UNSENT_HEADER) === "true")
+        )
           throw new KaraokeTokenRefusal(
             await readElevenLabsRefusal(
               tokenResponse,

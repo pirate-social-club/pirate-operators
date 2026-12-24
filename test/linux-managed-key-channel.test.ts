@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { createHmac, generateKeyPairSync, randomBytes } from "node:crypto";
-import { access, chmod, link, lstat, mkdir, mkdtemp, readdir, rename, rm, symlink, writeFile } from "node:fs/promises";
+import { access, chmod, link, lstat, mkdir, mkdtemp, readdir, rename, rm, symlink, utimes, writeFile } from "node:fs/promises";
 import { connect, createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,8 @@ import {
   processIdentity,
   type OperationLease,
 } from "../deploy/linux/backend-state.ts";
+import { communitySpeechService } from "../deploy/linux/community-speech-service.ts";
+import { SPEECH_UNSENT_HEADER } from "../packages/alignment/speech-proxy.ts";
 import { verifyRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
 import {
   createManagedKeyClient,
@@ -482,6 +484,76 @@ test("a running client reattaches to each restarted agent after one shared proof
   }
   f.client.dispose();
   await assert.rejects(f.read());
+});
+
+test("a recording waits for a key service that restarts, and is sent once", { timeout: 60_000 }, async (t) => {
+  const f = await reattachFixture(t);
+  let sent = 0, answer = async () => Response.json({ text: "heard" });
+  const speech = communitySpeechService({
+    vault: { useApiKey: (use) => f.client.withKey("master", 1, async () => use("fixture-key")) },
+    send: async () => { sent++; return answer(); },
+  });
+  const ask = () => speech(new Request("https://api.elevenlabs.io/v1/speech-to-text", { method: "POST", body: "sound" }));
+
+  await f.stopAgent();
+  const waiting = ask();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(sent, 0);
+  await rm(f.socket, { force: true });
+  await f.startAgent();
+  assert.deepEqual(await (await waiting).json(), { text: "heard" });
+  assert.equal(sent, 1);
+
+  // The same error after the recording went out: the provider may have it.
+  answer = async () => { throw Object.assign(new Error("reset"), { code: "ECONNRESET" }); };
+  const lost = await ask();
+  assert.equal(sent, 2);
+  assert.equal(lost.status, 503);
+  assert.equal(lost.headers.get(SPEECH_UNSENT_HEADER), null);
+
+  // The wait ends, and the answer says that nothing was sent.
+  await f.stopAgent();
+  const given = await ask();
+  assert.equal(given.headers.get(SPEECH_UNSENT_HEADER), "true");
+  assert.equal(sent, 2);
+
+  // The next ones do not wait in turn while the key service stays away.
+  const began = performance.now();
+  for (let i = 0; i < 3; i++) assert.equal((await ask()).headers.get(SPEECH_UNSENT_HEADER), "true");
+  assert(performance.now() - began < 3_000, "a later recording waited again");
+  assert.equal(sent, 2);
+
+  // It answers again, unseen by any recording. The next restart is waited for.
+  answer = async () => Response.json({ text: "heard" });
+  await rm(f.socket, { force: true });
+  await f.startAgent();
+  await new Promise((resolve) => setTimeout(resolve, 2_500));
+  await f.stopAgent();
+  const again = ask();
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  await rm(f.socket, { force: true });
+  await f.startAgent();
+  assert.deepEqual(await (await again).json(), { text: "heard" });
+  assert.equal(sent, 3);
+});
+
+test("files of long expired numbers are removed, and nothing else", { timeout: 20_000 }, async (t) => {
+  const f = await reattachFixture(t);
+  await f.stopAgent();
+  await rm(f.socket, { force: true });
+  const file = (text: string) => join(f.agentDirectory, text), old = "used-" + hash("old") + ".json",
+    recent = "used-" + hash("recent") + ".json", other = "kept.json";
+  for (const [name, hours] of [[old, 25], [recent, 23], [other, 1_000]] as const) {
+    await writeFile(file(name), "{}", { mode: 0o600 });
+    const time = Date.now() / 1000 - hours * 3600;
+    await utimes(file(name), time, time);
+  }
+  const before = await readdir(f.agentDirectory);
+  await f.startAgent();
+  assert.equal(await f.read(), f.expected);
+  await f.stopAgent();
+  const after = await readdir(f.agentDirectory);
+  assert.deepEqual(before.filter((name) => !after.includes(name)), [old]);
 });
 
 test("a client without reattachment still refuses a replaced socket", { timeout: 20_000 }, async (t) => {
