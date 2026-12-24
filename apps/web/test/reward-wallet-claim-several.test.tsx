@@ -274,7 +274,7 @@ test("the sheet goes when the prize it names lapses", async () => {
   expect(server.asked).toEqual([]);
 });
 
-test("a read that hangs after a lapse, a refusal or Refresh gives both buttons back", async () => {
+test("a read that hangs after a lapse or a refusal gives Claim and Refresh back", async () => {
   vi.useFakeTimers({ now: start });
   const off = (name: string) => button(host, name)!.hasAttribute("disabled");
   const server = community(["lapsed", "lapsed"], start + hour);
@@ -297,19 +297,32 @@ test("a read that hangs after a lapse, a refusal or Refresh gives both buttons b
   expect(page(host).says).toBe(gone);
   expect(server.asked).toEqual([1]);
 
-  // And so does one that somebody asked for.
-  button(host, "Refresh balances")!.click();
-  await vi.advanceTimersByTimeAsync(5_000);
-  expect([off("Claim"), off("Refresh balances")]).toEqual([true, true]);
-  await vi.advanceTimersByTimeAsync(16_000);
-  expect([off("Claim"), off("Refresh balances")]).toEqual([false, false]);
-
   server.hang(false);
   server.settle("expired");
   button(host, "Refresh balances")!.click();
   await vi.waitFor(() => expect(page(host)).toMatchObject({
     card: null, rows: ["Harbor LightsExpired$1.00", "Night FerryExpired$2.00"],
   }));
+});
+
+test("a hanging read that somebody asked for gives Claim and Refresh back", async () => {
+  vi.useFakeTimers();
+  const server = community(["accepted"]);
+  const host = await open(server.data);
+  const off = () => ["Claim", "Refresh balances"].map((name) => button(host, name)!.hasAttribute("disabled"));
+  await vi.waitFor(() => expect(off()).toEqual([false, false]));
+  server.hang(true);
+  button(host, "Refresh balances")!.click();
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(off()).toEqual([true, true]);
+  await vi.advanceTimersByTimeAsync(16_000);
+  expect(off()).toEqual([false, false]);
+  // The numbers from before stay, and the next refresh gets through.
+  expect(page(host).card).toBe("$1.00");
+  server.hang(false);
+  server.settle("accepted");
+  button(host, "Refresh balances")!.click();
+  await vi.waitFor(() => expect(page(host)).toEqual({ card: null, rows: [paid(0)], says: null }));
 });
 
 test("the first load may be slow without being called failed", async () => {
