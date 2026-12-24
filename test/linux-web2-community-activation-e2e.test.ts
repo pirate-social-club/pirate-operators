@@ -2296,6 +2296,8 @@ test(
         mode: 0o600,
       });
 
+      const registrationAuthority = { registrar: registrarAccount.address.toLowerCase() as Address, registrarRevision: "1",
+        maxSafeBlockAgeSeconds: String(wizardPolicy.maxSafeBlockAgeSeconds) };
       // Start real managed key agent admitting all Web2 dynamic record purposes
       // including publishing-activation and private-practice-activation.
       const keyAuth = randomBytes(32);
@@ -2323,47 +2325,9 @@ test(
         capturedRoots: [cohortDir],
         web2Signing: {
           directory: web2SigningDir,
-          admissions: [
-            {
-              purpose: "full-release",
-              generation: 1,
-              durableScope,
-              bootstrapFile,
-            },
-            {
-              purpose: "application-release",
-              generation: 1,
-              durableScope,
-              bootstrapFile,
-            },
-            {
-              purpose: "host-admission",
-              generation: 1,
-              hostFingerprint,
-              releaseArtifactDigest: bootstrapBody.artifactDigest,
-              targetDigest,
-            },
-            {
-              purpose: "install-plan",
-              generation: 1,
-              durableScope,
-              hostFingerprint,
-              releaseArtifactDigest: bootstrapBody.artifactDigest,
-              releaseSourceDigest: bootstrapBody.sourceDigest,
-              targetDigest,
-            },
-            {
-              purpose: "publishing-activation",
-              generation: 1,
-              installPlanFile: originalPlanFile,
-            },
-            {
-              purpose: "private-practice-activation",
-              generation: 1,
-              installPlanFile: originalPlanFile,
-              bindingPolicyFile,
-            },
-          ],
+          // What the installed agent may sign, from its own code.
+          admissions: deriveHostAdmissions({ bootstrapFile, bindingPolicyFile, bootstrap: bootstrapBody, policy: bindingPolicyBody,
+            registrationAuthority }),
         },
       });
       cleanups.push(() => keyAgent.close());
@@ -4841,12 +4805,8 @@ test(
           socket, directory: newAgentDir, installationId, authenticationKey: newAuth, lease: newLease,
           keys: [{ ref: "speech-master-key", generation: 1, path: speechMasterKeyFile, bytes: 32 }],
           signingKeyFile: releaseIssuerKeyFile, trust: releaseTrust, permittedProfileDigests: new Set(), capturedRoots: [cohortDir],
-          // What the installed agent may sign, from its own code.
           web2Signing: { directory: newSigningDir, admissions: deriveHostAdmissions({
-            bootstrapFile, bindingPolicyFile, bootstrap: bootstrapBody, policy: returnedPolicy,
-            registrationAuthority: { registrar: chainAuthority.registrar, registrarRevision: String(chainAuthority.registrarRevision),
-              maxSafeBlockAgeSeconds: String(chainAuthority.maxSafeBlockAgeSeconds) },
-          }) },
+            bootstrapFile, bindingPolicyFile, bootstrap: bootstrapBody, policy: returnedPolicy, registrationAuthority }) },
         });
         cleanups.push(() => newAgent.close());
         keyClient = await createManagedKeyClient({ socket, installationId, authenticationKey: newAuth, lease: newLease,
