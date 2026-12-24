@@ -290,7 +290,12 @@ import { spawn } from "node:child_process";
 
 const STATE_PATH = ${JSON.stringify(statePath)};
 const read = () => JSON.parse(fs.readFileSync(STATE_PATH, "utf8"));
-const write = (s) => fs.writeFileSync(STATE_PATH, JSON.stringify(s, null, 2) + "\\n");
+// Written beside it and renamed, so nobody reads half a file.
+const write = (s) => {
+  const next = STATE_PATH + "." + process.pid;
+  fs.writeFileSync(next, JSON.stringify(s, null, 2) + "\\n", { mode: 0o600 });
+  fs.renameSync(next, STATE_PATH);
+};
 const alive = (pid) => { try { process.kill(pid, 0); return true; } catch { return false; } };
 const sleep = (ms) => {
   const buf = new Int32Array(new SharedArrayBuffer(4));
