@@ -1110,7 +1110,7 @@ function dependencies(
       transport,
       profile: publicPostsProfile(deployment),
       registrationBlock,
-      contentCache: publicIpfsCache(env.MEDIA),
+      contentCache: publicIpfsCache(env.MEDIA, () => mediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin)),
       configurationHistory,
       configurationBlock: async () => {
         const { web2Registration: read, provisional } = await loadHistorySnapshot();

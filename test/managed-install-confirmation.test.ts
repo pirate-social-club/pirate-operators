@@ -134,4 +134,13 @@ test("the deploy command accepts an included first registration only when the re
     await checkCommunity(loaded, "included");
     await checkCommunity(loaded);
   });
+
+  await t.test("a clock behind the chain has its own name, a safe block that is too old does not", async t => {
+    const loaded = await loadManagedWeb2Package(packageDir, pkg.profileHash);
+    const safe = Number((await f.chain.client.getBlock({ blockTag: "safe" })).timestamp);
+    const clock = t.mock.method(Date, "now", () => (safe - 60) * 1000);
+    await assert.rejects(checkCommunity(loaded), { code: "install_clock_behind_chain" });
+    clock.mock.mockImplementation(() => (safe + 3600) * 1000);
+    await assert.rejects(checkCommunity(loaded), { code: "managed_canonical_unavailable" });
+  });
 });

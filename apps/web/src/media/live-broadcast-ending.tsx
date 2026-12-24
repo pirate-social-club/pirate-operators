@@ -26,6 +26,10 @@ export function lossEnding(reason?: string): LiveEndingText {
 
 /** The live has no picture any more, but the server still holds it open. */
 export const uploadStopped: LiveEndingText = { title: "Live stopped", line: "The upload stopped." };
+/** The server ends such a live by itself, with everything that reached it. */
+export const serverFull: LiveEndingText = {
+  title: "Live ended", line: "The server has no room for more. What was sent is kept.",
+};
 export const deviceStopped = (device: "camera" | "microphone"): LiveEndingText =>
   ({ title: "Live stopped", line: `Your ${device} stopped.` });
 /** `unsent`: files are still here. Otherwise only the server's answer is missing. */

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { readFile } from "node:fs/promises";
 import { hash } from "../deploy/linux/backend-state.ts";
 import { canonical, CommunityError, exact, hashJson, insist, object } from "../packages/community/common.ts";
+import { megaethReadClient } from "../packages/community/chain.ts";
 import { managedDigest, managedPrivatePracticeTarget } from "../packages/release/managed-publishing-admission.ts";
 import { readPinnedManagedCommunity } from "../services/shared-recognition-configuration.ts";
 import { required, stack, preflightStack, type Stack } from "./managed-install-stack.ts";
@@ -208,7 +209,16 @@ async function serving(loaded: LoadedManagedWeb2Package, cf: CloudRead, out: Sta
 export async function checkCommunity(loaded: LoadedManagedWeb2Package, confirmation?: SetupConfirmation) {
   const r = loaded.publishing.registrations[0]!.body;
   const expectedLearningRecords = managedPrivatePracticeTarget(loaded.publishing, r.scope.communityId);
-  const read = (initialSetup: boolean) => readPinnedManagedCommunity(r, { expectedLearningRecords, initialSetup });
+  const read = (initialSetup: boolean) => readPinnedManagedCommunity(r, { expectedLearningRecords, initialSetup })
+    .catch(async (error: unknown) => {
+      // The same refusal also means that this computer's clock is behind the
+      // chain. Waiting does not clear that, so it gets its own name.
+      if (error instanceof CommunityError && error.code === "managed_canonical_unavailable") {
+        const { timestamp } = await megaethReadClient(undefined, r.deployment.rpcUrl).getBlock({ blockTag: "safe" });
+        insist(BigInt(Math.floor(Date.now() / 1000)) >= timestamp, "install_clock_behind_chain", 409);
+      }
+      throw error;
+    });
   let current = await read(confirmation === "included");
   // Inclusion covers only the original configuration, never a later one.
   if (confirmation && current.configurationRevision !== 1) current = await read(false);
