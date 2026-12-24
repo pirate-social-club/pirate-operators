@@ -1831,6 +1831,16 @@ for (const [screen, viewport] of Object.entries(screens)) {
       expect(
         await pressed(() => page.getByRole("menuitem", { name: "Report" }).click()),
       ).toBe(`${site.origin}/#song-${SONGS[0]!.postId}`);
+
+      // In Arabic the word that the address was copied is Arabic too.
+      await page.goto(`${site.origin}/?lang=ar#/community`);
+      await page.locator(`[data-community-post="${SONGS[0]!.postId}"]`)
+        .getByRole("button", { name: "Post options" })
+        .click();
+      expect(
+        await pressed(() => page.getByRole("menuitem", { name: "إبلاغ" }).click()),
+      ).toBe(`${site.origin}/#song-${SONGS[0]!.postId}`);
+      await expect(page.getByText("تم نسخ الرابط")).toBeVisible();
     });
 
     test("without a page for reports no menu offers Report", async ({ page }) => {
