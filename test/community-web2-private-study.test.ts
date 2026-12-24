@@ -476,7 +476,8 @@ test("an installed site offers Study and Karaoke only while the chain has the ap
   });
   const look = async () => {
     const caps = await ok<{ study: boolean; learningServiceMode?: string }>(await app.fetch("/api/capabilities"));
-    assert.equal((await app.fetch("/api/feed")).status, 200);
+    // Not the feed: its index refuses a replaced block until it is recovered.
+    assert.equal((await app.fetch("/.well-known/pirate-client.json")).status, 200);
     return [caps.study, caps.learningServiceMode, (await app.fetch("/api/study/song")).status === 503];
   };
   const on = [true, "internal", false], off = [false, undefined, true];
