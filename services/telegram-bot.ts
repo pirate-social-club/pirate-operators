@@ -217,7 +217,17 @@ export class TelegramBot {
   ): Promise<TelegramNativeMessage[]> {
     const actor = update.actor,
       grants = this.views.linking.grants,
-      study = this.views.study;
+      study = this.views.study,
+      linking = this.views.linkingAvailable;
+    // Without account linking no notice is ever sent and no reward is known.
+    const help = (): TelegramNativeMessage[] => [
+      {
+        kind: "text",
+        text: linking
+          ? "Use /songs to practise, /download to save the current song, or /settings for notifications."
+          : "Use /songs to practise, /stop to end a lesson, or /download to save the current song.",
+      },
+    ];
     if (update.kind === "command" && update.command === "start")
       grants.start(actor);
     grants.binding(actor);
@@ -249,6 +259,7 @@ export class TelegramBot {
       if (action.kind === "songs")
         return [await this.views.home(actor, action.page, action.older)];
       if (action.kind === "preferences") {
+        if (!linking) return help();
         if (action.key !== "reminders") await grants.assert(actor);
         grants.store.transaction(() => {
           const receipt = grants.store.get<UpdateReceipt>(receiptKey)!;
@@ -299,6 +310,7 @@ export class TelegramBot {
         return [{ kind: "song", audio: song.publicAudio, title: song.title }];
       }
       case "rewards":
+        if (!linking) return help();
         return [await this.views.rewards(actor)];
       case "connect":
         if (!this.views.linkingAvailable)
@@ -319,6 +331,7 @@ export class TelegramBot {
           },
         ];
       case "settings":
+        if (!linking) return help();
         return [this.views.settings(actor)];
       case "history":
         return [await this.views.history(actor)];
@@ -350,20 +363,15 @@ export class TelegramBot {
           {
             kind: "text",
             text: ended
-              ? `Your lesson has ended.${ended.answerWaiting ? " Your last answer will not be graded." : ""} Use /songs to start another. Notifications are paused too. Change them in /settings.`
-              : "Notifications paused. Change them in /settings.",
+              ? `Your lesson has ended.${ended.answerWaiting ? " Your last answer will not be graded." : ""} Use /songs to start another.${linking ? " Notifications are paused too. Change them in /settings." : ""}`
+              : linking
+                ? "Notifications paused. Change them in /settings."
+                : "You have no open lesson. Use /songs to start one.",
           },
         ];
       }
       default:
-        return [
-          {
-            kind: "text",
-            text: this.views.linkingAvailable
-              ? "Use /songs to practise, /download to save the current song, or /settings for notifications."
-              : "Use /songs to practise, /stop to end a lesson, /download to save the current song, or /settings for notifications.",
-          },
-        ];
+        return help();
     }
   }
   async processUpdate(key: string) {

@@ -24,8 +24,9 @@ const defaultQuota = {
 const erasing = "json_extract(body,'$.erasePending')=1";
 const active = `(state NOT IN ('withdrawn','revoked','expired') OR ${erasing})`;
 /** Posted videos and dances that wait for a reviewer are finished: the member
- * can do nothing more about them. A removal holds its place until it is done. */
-const unfinished = `${active} AND (coalesce(${erasing},0) OR NOT (state='ready' AND
+ * can do nothing more about them. A removal holds its place until it is done, or
+ * until only its public post is left and that is tried at long intervals. */
+const unfinished = `${active} AND json_extract(body,'$.removalRest') IS NULL AND (coalesce(${erasing},0) OR NOT (state='ready' AND
   (purpose='public-feed' OR json_extract(body,'$.submissionId') IS NOT NULL)))`;
 const waiting = "(state='publishing' AND json_extract(body,'$.waitingSince') IS NOT NULL)";
 /** Those that may be sent to storage now, oldest first. The rest wait. One that

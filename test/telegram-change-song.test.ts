@@ -207,7 +207,7 @@ test("/stop ends the lesson, and the bot says how to go on", async (t) => {
   let from = f.sent.length;
   await say("/stop");
   assert.deepEqual(read(from), [
-    "Your lesson has ended. Your last answer will not be graded. Use /songs to start another. Notifications are paused too. Change them in /settings.",
+    "Your lesson has ended. Your last answer will not be graded. Use /songs to start another.",
   ]);
   assert.equal(f.trial.get(actor, id).status, "abandoned");
   assert.deepEqual([jobs(), units()], [["applied", "cancelled"], 1]);
@@ -219,7 +219,7 @@ test("/stop ends the lesson, and the bot says how to go on", async (t) => {
   assert.deepEqual(read(from), [
     "Use /songs to continue.",
     "This lesson has ended. Use /songs to start another.",
-    "Notifications paused. Change them in /settings.",
+    "You have no open lesson. Use /songs to start one.",
   ]);
   assert.deepEqual([f.speechCalls(), units()], [1, 1]);
 
