@@ -277,8 +277,8 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       await expect(page).toHaveURL(paired.origin + "/?setup=linux-web2");
       await expect(heading("Your community is live")).toBeVisible();
       await openSettings(page);
-      await settingsRow(page, "Filebase").click();
-      await expect(storageSection).toContainText("Connected · 3 pins");
+      await settingsRow(page, "Storage").click();
+      await expect(storageSection).toContainText("Connected");
       await expect.poll(daysLeft).toBeCloseTo(30, 1);
       expect(f.applies()).toBe(appliesBefore);
       expect(f.broadcasts()).toBe(broadcastsBefore);
@@ -344,13 +344,13 @@ test.describe("Paired operator expiry and re-pair without site restart", () => {
       await expect(heading("Your community is live")).toBeVisible();
       await openSettings(page);
       await expect.poll(daysLeft).toBeCloseTo(30, 1);
-      await settingsRow(page, "Filebase").click();
-      await expect(storageSection).toContainText("Connected · 3 pins");
+      await settingsRow(page, "Storage").click();
+      await expect(storageSection).toContainText("Connected");
 
       // Confirm live storage checks still work after re-pair without restarting the install.
       f.filebase.accepted.set(savedStorageKey, 5);
-      await storageSection.getByRole("button", { name: "Check storage", exact: true }).click();
-      await expect(storageSection).toContainText("Connected · 5 pins");
+      await storageSection.getByRole("button", { name: "Check again", exact: true }).click();
+      await expect.poll(async () => (await f.state()).mediaStorage?.observation).toMatchObject({ outcome: "ok", pinCount: 5 });
       expect(f.applies()).toBe(appliesBefore);
       expect(f.broadcasts()).toBe(broadcastsBefore);
       await checkMobileAndDesktopLayout(page, "repaired-live-with-storage");

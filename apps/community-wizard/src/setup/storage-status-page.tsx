@@ -1,6 +1,6 @@
 // The live community's Filebase storage, opened from Settings: the saved
 // observation, a check through POST /api/web2/storage-check, and the existing
-// storage detour to replace the token. No secret value is shown.
+// storage detour to replace the key. No secret value is shown.
 import { Show } from "solid-js";
 import { Button } from "../design-system.ts";
 import type { Web2MediaStorageView } from "../../server/web2-storage-setup.ts";
@@ -19,23 +19,20 @@ export interface StorageStatusPageProps {
 
 export function StorageStatusPage(props: StorageStatusPageProps) {
   const status = () => storageRowStatus(props.media);
+  /** Only another key helps then. */
+  const refused = () => props.media.state === "saved" && props.media.observation?.outcome === "declined";
   const disabled = () => Boolean(props.busy || props.checking);
   return (
     <SetupShell>
       <SetupHeading
-        error={status().warning ? status().detail : undefined}
+        error={(refused() ? undefined : props.error?.message) ?? (status().warning ? status().detail : undefined)}
         line={status().detail}
         onBack={props.onBack}
-        title="Filebase"
+        title="Storage"
       />
-      <Show when={props.error}>
-        {(error) => (
-          <div class="flex flex-col gap-1">
-            <SetupAlert>{error().message}</SetupAlert>
-            <Show when={error().code}>{(code) => <SetupErrorCode code={code()} />}</Show>
-          </div>
-        )}
-      </Show>
+      {/* A failed check does not take back that the key was refused. */}
+      <Show when={refused() && props.error}>{(error) => <SetupAlert>{error().message}</SetupAlert>}</Show>
+      <Show when={props.error?.code}>{(code) => <SetupErrorCode code={code()} />}</Show>
       <div class="flex flex-wrap justify-end gap-3 pt-2">
         <Button
           class="px-6"
@@ -45,10 +42,16 @@ export function StorageStatusPage(props: StorageStatusPageProps) {
           size="lg"
           variant="outline"
         >
-          Check storage
+          Check again
         </Button>
-        <Button class="px-6" disabled={disabled()} onClick={props.onReplace} size="lg" variant="outline">
-          Replace token
+        <Button
+          class="px-6"
+          disabled={disabled()}
+          onClick={props.onReplace}
+          size="lg"
+          variant={refused() ? "default" : "outline"}
+        >
+          Replace key
         </Button>
       </div>
     </SetupShell>

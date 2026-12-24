@@ -130,29 +130,9 @@ test("storageRowStatus projects saved observations, errors, and empty state with
     {
       connected: true,
       warning: false,
-      detail: "Connected · 4 pins",
+      detail: "Connected",
       canCheck: true,
     },
-  );
-
-  assert.deepEqual(
-    storageRowStatus({
-      state: "saved",
-      generation: 1,
-      observation: { outcome: "ok", checkedAt: 1000, pinCount: 1 },
-    }),
-    {
-      connected: true,
-      warning: false,
-      detail: "Connected · 1 pin",
-      canCheck: true,
-    },
-  );
-
-  // Too many files to count: no number, and not the old one from the save.
-  assert.equal(
-    storageRowStatus({ state: "saved", generation: 1, pinCount: 4, observation: { outcome: "ok", checkedAt: 1000 } }).detail,
-    "Connected",
   );
 
   assert.deepEqual(
@@ -164,7 +144,7 @@ test("storageRowStatus projects saved observations, errors, and empty state with
     {
       connected: false,
       warning: true,
-      detail: "Key declined by Filebase. Replace token.",
+      detail: "Filebase refused the key.",
       canCheck: true,
     },
   );

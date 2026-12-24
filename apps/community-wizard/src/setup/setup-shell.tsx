@@ -498,7 +498,7 @@ export function SetupField(props: SetupFieldProps) {
 
 export type CopyStatus = "idle" | "pending" | "copied" | "failed";
 
-export function createClipboardCopy(value: () => string) {
+export function createClipboardCopy(value: () => string, onFailed?: () => void) {
   const [status, setStatus] = createSignal<CopyStatus>("idle");
   let timer: ReturnType<typeof setTimeout> | undefined;
   let generation = 0;
@@ -524,7 +524,9 @@ export function createClipboardCopy(value: () => string) {
       setStatus("copied");
       timer = setTimeout(() => setStatus("idle"), 2000);
     } catch {
-      if (current === generation) setStatus("failed");
+      if (current !== generation) return;
+      setStatus("failed");
+      onFailed?.();
     }
   };
   return { status, copy };
@@ -532,8 +534,14 @@ export function createClipboardCopy(value: () => string) {
 
 /** Standalone feedback stacks under the button. A grid row can use
  * class="contents" to span the feedback across all of its columns. */
-export function CopyButton(props: { value: string; label: string; class?: string }) {
-  const { status, copy } = createClipboardCopy(() => props.value);
+export function CopyButton(props: {
+  value: string;
+  label: string;
+  class?: string;
+  /** The owner has to copy it by hand, so a shortened value must be shown whole. */
+  onFailed?: () => void;
+}) {
+  const { status, copy } = createClipboardCopy(() => props.value, () => props.onFailed?.());
   return (
     <span class={props.class ?? "inline-grid min-w-0 justify-items-start"}>
       <Button

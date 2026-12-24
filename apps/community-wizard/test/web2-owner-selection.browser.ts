@@ -744,7 +744,7 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     };
     const wallets = "Posting wallet", space = "Room for new posts";
     const low = postingWallet!.balance!.low;
-    await says(wallets, low ? "Add funds" : "left", postingWallet!.address, low ? "Add funds" : "Pays the network fees");
+    await says(wallets, low ? "Add funds" : "left", postingWallet!.address, low ? "Add funds" : "Pays the fee for each new post.");
     // A read that failed says so and is never shown as an empty wallet. The
     // next one, a minute later, comes without a reload.
     let wallet: object = { ...postingWallet, balance: undefined };
@@ -757,19 +757,19 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     });
     await page.clock.install();
     await page.reload();
-    await says(wallets, "Couldn’t read", "Couldn’t read the balance.");
-    await says(space, "Couldn’t read", "Couldn’t read the server’s disk. Nobody can post or start a new live until it can be read.");
+    await says(wallets, "Couldn’t check", "Couldn’t check the balance.");
+    await says(space, "Couldn’t check", "Couldn’t check the disk. Nobody can post or set up a new live.", "Most are deleted after 30 days");
     postRoom = { left: 3.9 * GB, low: true, live: true };
     wallet = { ...postingWallet, balance: { posts: 0, low: true, waitingSongs: 3 } };
     await page.clock.runFor(63_000);
-    await says(wallets, "Add funds", "Add funds. 3 posts are waiting.", "Left0 posts");
-    await says(space, "Almost full", "About 3 GB left, then new posts and new lives stop. Get a larger disk, or wait: most videos are deleted 30 days after they were posted.");
+    await says(wallets, "Add funds", "Add funds. 3 posts are waiting.", "LeftNo posts");
+    await says(space, "Almost full", "Get a larger disk, or posting stops.", "LeftAbout 3 GB");
     postRoom = { left: 0, low: true, live: false };
     // Fees above the site's limit: posts are named only when one waits.
     wallet = { ...postingWallet, feesTooHigh: true, balance: { posts: 700, low: false, waitingSongs: 1 } };
     await page.clock.runFor(63_000);
     await says(wallets, "Fees too high", "Network fees are too high. Posts are waiting.");
-    await says(space, "Full", "No room left, so new posts have stopped. Get a larger disk, or wait");
+    await says(space, "Full", "Full. Nobody can post.", "LeftNone");
     postRoom = { left: 24 * GB, low: false, live: true };
     wallet = { ...postingWallet, feesTooHigh: true, balance: { posts: 700, low: false, waitingSongs: 0 } };
     await page.clock.runFor(63_000);
@@ -779,7 +779,7 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     await page.getByRole("button", { name: "Back", exact: true }).click();
     wallet = { ...postingWallet, balance: { posts: 25_252, low: false } };
     await page.clock.runFor(63_000);
-    await says(wallets, "25,000 posts left", "About 25,000 posts", "Pays the network fees");
+    await says(wallets, "25,000 posts left", "About 25,000 posts", "Pays the fee for each new post.");
   } finally {
     await page.unrouteAll({ behavior: "ignoreErrors" });
     await f.close();
