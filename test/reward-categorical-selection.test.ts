@@ -319,7 +319,8 @@ test("actual D1 offer attachment freezes defaults; later defaults cannot redirec
     f.state.entries.set(f.a, [entry]);
     const source = categoricalRewardSources({ ...f.input, profile });
     db.setNow(input.opensAt - 1000);
-    f.chain.state.safeNumber = 10n;
+    // One block after the contract's own, so that the chain has a speed.
+    f.chain.state.safeNumber = 11n;
     const attached = await new RewardOffers(db.store, source, db.now).attach(
       input,
     );
@@ -379,7 +380,7 @@ test("actual historical absent-pin offer stays open and byte-identical when only
     };
     delete input.resultSources;
     const source = categoricalRewardSources({ ...f.input, profile });
-    const { resultSources: _pins, closure: _closure, ...historical } = source;
+    const { resultSources: _pins, closure: _closure, longestWindow: _rule, ...historical } = source;
     db.setNow(input.opensAt - 1000);
     await new RewardOffers(db.store, historical, db.now).attach(input);
     const before = await db.store.offer(input.offerId);
