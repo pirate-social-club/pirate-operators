@@ -114,7 +114,11 @@ export async function createWeb2BootstrapInputs(
         now: Date.now,
         chain: {
           client: createPublicClient({
-            transport: http(configuration.rpcTransportUrl, { retryCount: 0 }),
+            transport: http(configuration.rpcTransportUrl, {
+              retryCount: 0,
+              // Longer than the test allows a stop to take, as on a stalled chain.
+              timeout: 60_000,
+            }),
             cacheTime: 0,
           }),
           send: communityIpfsTransport(plan.draft.deployment),

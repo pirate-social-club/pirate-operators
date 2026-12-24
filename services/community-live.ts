@@ -228,19 +228,23 @@ async function releasedOrders(
 
 // A signed payment can be mined long after its price expires, with nobody left to
 // press Verify. The contract takes it at any time, so ask it about every expired
-// order before offering to pay again. They add up over the months, so a few are
-// asked about at a time, and an order without an answer once more after a pause.
+// order before offering to pay again. No order ever leaves the list. They add up
+// over the months, so one question covers them all, and only an order it cannot
+// call unpaid is read in full: a few at a time, and once more after a pause.
 const LATE_PAYMENTS_AT_ONCE = 3;
 const LATE_PAYMENT_PAUSE_MS = 500;
 async function latePayment(
   env: LiveEnv, communityId: string, accountId: string, hostWallet: string, owner: string, now: () => number,
   reader: LiveStartAdmission,
 ) {
-  const { results } = await env.DB.prepare(`SELECT setup_id, nonce FROM live_paid_orders
+  const { results: expired } = await env.DB.prepare(`SELECT setup_id, nonce, payer FROM live_paid_orders
     WHERE community_id=? AND account_id=? AND host_wallet=? AND owner=? AND tx IS NULL AND expires_ms<=?
     ORDER BY expires_ms, setup_id`)
     .bind(communityId, accountId, hostWallet, owner, now())
-    .all<{ setup_id: string; nonce: string }>();
+    .all<{ setup_id: string; nonce: string; payer: string }>();
+  const unpaid = expired.length
+    ? await reader.unpaid?.(expired.map(({ nonce: order, payer }) => ({ order, payer }))) : undefined;
+  const results = expired.filter(({ nonce }) => !unpaid?.has(nonce));
   // Whether it was paid, or null without an answer.
   const paid = async ({ setup_id: setupId, nonce: order }: typeof results[number]) => {
     try {
@@ -267,8 +271,9 @@ async function latePayment(
     unanswered ||= answers.includes(null);
     if (answers.every(answer => answer === null)) break;
   }
-  // An outage proves nothing. Never answer it with an offer to pay.
-  insist(!unanswered, "live_payment_unavailable", 503);
+  // An outage proves nothing. Never answer it with an offer to pay. A payment
+  // that was found leads to its own broadcast, whatever the others would say.
+  insist(found || !unanswered, "live_payment_unavailable", 503);
   return found;
 }
 

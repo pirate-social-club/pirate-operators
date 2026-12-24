@@ -232,6 +232,9 @@ export interface RewardSources {
     profile: RewardsProfile,
   ): Promise<{ receiptHash: string; mode: RewardsProfile["mode"] }>;
   qualifiers(offer: RewardOfferInput): Promise<QualificationEntry[]>;
+  /** The longest a new offer may stay open, in milliseconds, or undefined when
+   * its results are not read block by block. Offers already open are not asked. */
+  longestWindow?(offer: RewardOfferInput): Promise<number | undefined>;
   /** Opted in at attachment. Closed entries and this evidence share a transaction. */
   closure?: {
     requires(offer: RewardOfferInput): boolean;

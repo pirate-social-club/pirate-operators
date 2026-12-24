@@ -88,6 +88,11 @@ export async function get<T>(
   }
   return response.json() as Promise<T>;
 }
+/** Rounded down, so that the time it names is always accepted. */
+function longest(ms: number) {
+  const hours = Math.floor(ms / 3_600_000);
+  return hours < 48 ? `${hours} ${hours === 1 ? "hour" : "hours"}` : `${Math.floor(hours / 24)} days`;
+}
 export async function post<T>(
   path: string,
   body: unknown,
@@ -110,12 +115,16 @@ export async function post<T>(
     body: JSON.stringify(body),
   });
   rejectAuthentication(response);
-  const value = (await response.json()) as T & { error?: string };
+  const value = (await response.json()) as T & {
+    error?: string;
+    longestWindowMs?: number;
+  };
   if (!response.ok)
     // The server's code stays available to callers that retry on it.
     throw new CommunityRequestError(
-      messages[value.error ?? ""] ??
-        "That didn’t work. Try again.",
+      (value.error === "reward_window_too_long" && value.longestWindowMs
+        ? `Entries can stay open for at most ${longest(value.longestWindowMs)}. Choose an earlier closing time.`
+        : messages[value.error ?? ""]) ?? "That didn’t work. Try again.",
       response.status,
       value.error,
     );
@@ -168,6 +177,7 @@ const messages: Record<string, string> = {
   megapot_drawing_pending: "The drawing isn’t finished.",
   megapot_collection_receipt_required:
     "Record the actual winnings collection transaction before crediting this win.",
+  reward_window_unmeasured: "Still working. Try again in a minute.",
   reward_sources_not_qualified:
     "The reward source configuration has not been qualified.",
   study_history_expired: "This history has expired.",

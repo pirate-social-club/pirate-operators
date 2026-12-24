@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { connect } from "node:net";
 import { recordedLifetime } from "./container-lifetime.ts";
 import { checkRegisteredInstallApproval } from "./web2-installation-reselection.ts";
 import { finishCommunityReturn } from "./community-return-finish.ts";
@@ -100,6 +101,7 @@ import {
   web2PrivatePracticeRevisionBinding,
   type Web2PrivatePracticePolicySelection,
 } from "./web2-private-practice-release.ts";
+import { appFailureReason, createAppRounds, createWeb2AppWatch, logAppEvent } from "./web2-app-watch.ts";
 import { readConfirmedPendingPrivatePracticeActivation } from "./web2-pending-private-practice.ts";
 import { waitForPrivatePracticeCapabilities } from "./public-ingress.ts";
 import {
@@ -568,7 +570,7 @@ export async function createWeb2Installation(
     );
     return parsed as PublishingActivationRestartIntent;
   }
-  const controller = await createLocalController(selected.target, lease);
+  let controller = await createLocalController(selected.target, lease);
   // Each Docker command has its own limit. A clock over several of them would
   // also count the evidence saved in between and fail a start on a slow disk.
   const serviceStop = signal ?? new AbortController().signal;
@@ -740,6 +742,105 @@ export async function createWeb2Installation(
       finish();
     }
   };
+  /** Reads of the release files and of the chain cannot be cancelled, and a
+   * stalled chain can take minutes. They change nothing, so a service stop does
+   * not wait for them: systemd would kill it before it gives its lease back. */
+  const untilStopped = async <T>(read: Promise<T>): Promise<T> => {
+    let stop = () => {};
+    const stopped = new Promise<never>((_, reject) => {
+      stop = () => reject(new Error("web2_installer_closed_or_cancelled"));
+    });
+    if (serviceStop.aborted) stop();
+    serviceStop.addEventListener("abort", stop, { once: true });
+    try {
+      return await Promise.race([read, stopped]);
+    } finally {
+      serviceStop.removeEventListener("abort", stop);
+    }
+  };
+  let openStop: string | undefined,
+    restarts = 0;
+  const rounds = createAppRounds(lease);
+  /** The stop is over, by a start of this service or by somebody else's. */
+  const appRuns = async (byService: boolean, evidence = lease) => {
+    if (openStop === undefined) return;
+    openStop = undefined;
+    if (byService) restarts++;
+    logAppEvent("web2-app-started", { byService, restarts });
+    await evidence.record("web2-app-started", { byService, restarts });
+  };
+  const appWatch = createWeb2AppWatch({
+    busy: () => busy || closed || signal?.aborted === true,
+    repair: () => exclusive(repairStoppedApp),
+    answers: () => new Promise<boolean>((resolve) => {
+      const { hostname, port } = new URL(ingress.upstream);
+      const socket = connect({ host: hostname, port: Number(port), timeout: 2_000 });
+      const end = (answer: boolean) => { socket.destroy(); resolve(answer); };
+      socket.once("connect", () => end(true)).once("timeout", () => end(false)).once("error", () => end(false));
+    }),
+  });
+  /** Every start of this service is watched from then on, whether it started
+   * the application or found it running. */
+  async function startApp(...input: Parameters<typeof controller.start>) {
+    const state = await controller.start(...input);
+    appWatch.watch(state.resources);
+    await appRuns(true);
+    return state;
+  }
+  /** The application stopped while this service runs. Start the same container
+   * again with the authority checks of a service start. An upgrade, a backup or
+   * a restore cannot be under way: each needs the lease that this service holds.
+   * Its journal and its maintenance guard would still refuse here. */
+  async function repairStoppedApp() {
+    await open();
+    await assertNoInProgressWeb2Upgrade(selected.planDirectory);
+    for (const intent of [restartIntentPath, privatePracticeRestartIntentPath])
+      if ((await optionalRecord(intent)) !== null) return "activation_unfinished" as const;
+    const round = await rounds.begin();
+    try {
+      return await startStoppedApp(round);
+    } catch (error) {
+      await round.record("web2-app-restart-failed", { reason: appFailureReason(error), restarts }).catch(() => {});
+      throw error;
+    }
+  }
+  async function startStoppedApp(round: OperationLease) {
+    // Docker can come back with a new socket. Accept it as a service start would.
+    if (!(await controller.socketUnchanged()))
+      controller = await createLocalController(selected.target, lease);
+    const own = await createLocalController(selected.target, round);
+    const state = await own.inspect(serviceStop);
+    const stopped = state.resources.filter((row) => row.actual && !row.actual.State.Running);
+    if (!stopped.length && state.resources.every((row) => row.actual)) {
+      appWatch.watch(state.resources);
+      await appRuns(false, round);
+      return "running" as const;
+    }
+    for (const { spec, actual } of stopped) {
+      const byHand = await own.stoppedByHand(actual, serviceStop);
+      const startedAt = String(actual.State.StartedAt ?? "");
+      const facts = {
+        key: spec.key, byHand, exitCode: Number(actual.State.ExitCode),
+        outOfMemory: actual.State.OOMKilled === true,
+      };
+      if (openStop !== startedAt + byHand) logAppEvent("web2-app-stopped", facts);
+      openStop = startedAt + byHand;
+      // Every round says it, because the records of earlier rounds are removed.
+      await round.record("web2-app-stopped", { ...facts, id: String(actual.Id), startedAt, restarts });
+      if (byHand) return "stopped_by_hand" as const;
+    }
+    const scope = createInstalledArtifactVerificationScope();
+    const { body } = selected.activeUpgrade
+      ? await loadActiveUpgrade()
+      : await load(selectionFor(verifyRecord(
+          await readPrivateJSON<SignedRecord<Web2InstallPlan>>(originalPath), selected.trust)));
+    const current = async () =>
+      (await authorize(body.draft, body.planId, body.generation, false, scope, own)).host;
+    const after = await own.start(serviceStop, current);
+    appWatch.watch(after.resources);
+    await appRuns(true, round);
+    return "started" as const;
+  }
   const admissionReader = (draft: LinuxWeb2Draft, planId?: string, retainedGeneration = selected.minimumGeneration) =>
     () =>
       readWeb2HostAdmission({
@@ -763,6 +864,7 @@ export async function createWeb2Installation(
     retainedGeneration = selected.minimumGeneration,
     expectTemplateRevision = false,
     verificationScope?: InstalledArtifactVerificationScope,
+    using = controller,
   ) {
     await open();
     assert(
@@ -771,11 +873,11 @@ export async function createWeb2Installation(
           canonicalDigest(JSON.parse(release.graph.directoryRuntimeBinding)),
       "installed_web2_deployment_changed",
     );
-    await verifyInstalledRelease(
+    await untilStopped(verifyInstalledRelease(
       selected.release,
       selected.trust,
       verificationScope,
-    );
+    ));
     const host = admissionReader(draft, planId, retainedGeneration);
     await host();
     let effectiveChain = chain;
@@ -786,7 +888,7 @@ export async function createWeb2Installation(
     const first = !selected.activeUpgrade && selected.minimumGeneration === 1 &&
       retainedGeneration === 1 && (!originalPlan || originalPlan.generation === 1);
     const initialSetup = chain.initialSetup === true && first &&
-      await pendingWeb2Setup(chain.client, originalPlan ?? null);
+      await untilStopped(pendingWeb2Setup(chain.client, originalPlan ?? null));
     if (selected.privatePracticeTemplate) {
       if (originalPlan) {
         const signedPrivatePractice =
@@ -808,14 +910,14 @@ export async function createWeb2Installation(
             ),
           });
         } else if (selected.wizardDirectory) {
-          const pending = await readConfirmedPendingPrivatePracticeActivation({
+          const pending = await untilStopped(readConfirmedPendingPrivatePracticeActivation({
             wizardDirectory: selected.wizardDirectory,
             privatePracticeActivationFile,
             privatePracticeTemplate: selected.privatePracticeTemplate,
             draft,
             chain: { ...chain, initialSetup },
             firstActivation: first,
-          });
+          }));
           if (pending) {
             effectiveChain = ownWeb2ChainAuthority({
               ...chain,
@@ -829,7 +931,7 @@ export async function createWeb2Installation(
     let registrationWitness: Hex | undefined;
     // The registration and the host do not depend on each other. Both have ended
     // before either refusal is reported.
-    const [chainRead, hostRead] = await Promise.allSettled([authenticateWeb2InstallEnrollment(
+    const [chainRead, hostRead] = await Promise.allSettled([untilStopped(authenticateWeb2InstallEnrollment(
       { ...effectiveChain, initialSetup,
         registrationMayMove: registrationRecordedOnInclusion(originalPlan) },
       draft,
@@ -839,7 +941,7 @@ export async function createWeb2Installation(
       originalPlan && canonicalDigest(originalPlan.draft) === canonicalDigest(draft)
         ? approvalAcceptedAt(originalPlan)
         : undefined,
-    ), controller.inspectHost(serviceStop)]);
+    )), using.inspectHost(serviceStop)]);
     if (chainRead.status === "rejected") throw chainRead.reason;
     if (hostRead.status === "rejected") throw hostRead.reason;
     const evidence = chainRead.value,
@@ -863,7 +965,7 @@ export async function createWeb2Installation(
     verificationScope: InstalledArtifactVerificationScope,
   ) {
     await open();
-    await verifyInstalledRelease(selected.release, selected.trust, verificationScope);
+    await untilStopped(verifyInstalledRelease(selected.release, selected.trust, verificationScope));
     const admitted = admissionReader(body.draft, body.planId, body.generation);
     await admitted();
     const host = await controller.inspectHost(serviceStop);
@@ -1439,7 +1541,7 @@ export async function createWeb2Installation(
         }
         // Containers that already run are only confirmed here. Starting one
         // makes a new check first.
-        const running = await controller.start(serviceStop, current, checked);
+        const running = await startApp(serviceStop, current, checked);
         // If nothing had to be started, that check is also the one before the
         // first question to the application.
         let justChecked = checked !== undefined && running === checked;
@@ -1684,7 +1786,7 @@ export async function createWeb2Installation(
             "web2_host_admission_buffer_insufficient",
             409,
           );
-          await controller.start(
+          await startApp(
             unhurried,
             assertStartBuffer,
           );
@@ -1741,7 +1843,7 @@ export async function createWeb2Installation(
               assertStopBuffer,
             );
           }
-          await controller.start(
+          await startApp(
             unhurried,
             assertStartBuffer,
           );
@@ -2075,7 +2177,7 @@ export async function createWeb2Installation(
             "web2_host_admission_buffer_insufficient",
             409,
           );
-          await controller.start(
+          await startApp(
             unhurried,
             assertStartBuffer,
           );
@@ -2135,7 +2237,7 @@ export async function createWeb2Installation(
               assertStopBuffer,
             );
           }
-          await controller.start(
+          await startApp(
             unhurried,
             assertStartBuffer,
           );
@@ -2386,11 +2488,13 @@ export async function createWeb2Installation(
     async close() {
       assert(!busy, "installation_operation_not_quiescent");
       closed = true;
+      appWatch.stop();
       // Setup lifetime ends; the explicit installed host service still owns
       // Caddy and keeps the community running. No resource or lease is released.
     },
     async shutdownService() {
       closed = true;
+      appWatch.stop();
       await Promise.race([
         idle,
         delay(200000, undefined, { ref: false }).then(() => {

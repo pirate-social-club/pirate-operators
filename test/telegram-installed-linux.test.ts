@@ -3810,6 +3810,24 @@ const config :Workerd.Config=(extensions=[(modules=[
       (e) => e.method === "sendMessage" && e.chatId === "5002",
     )!;
     await stopWorkerd();
+    // The daily cleanup has run and set its next day. While the site is off,
+    // that day comes and one message becomes eight days old.
+    const [cleanupAt] = await queryTelegramJournalRows("cleanup-at");
+    assert.ok(Number(cleanupAt?.value) > Date.now());
+    const [oldUpdate] = await queryTelegramJournalRows("update:");
+    const eightDaysAgo = Date.now() - 8 * 86_400_000;
+    for (const file of await findFilesRecursive(dirs.telegram)) {
+      if (!file.endsWith(".sqlite")) continue;
+      const sql = new DatabaseSync(file);
+      try {
+        if (!sql.prepare("SELECT name FROM sqlite_schema WHERE name='telegram_journal'").get()) continue;
+        sql.prepare("DELETE FROM telegram_journal WHERE key='cleanup-at'").run();
+        sql.prepare("UPDATE telegram_journal SET value=json_set(value,'$.createdAt',?) WHERE key=?")
+          .run(eightDaysAgo, oldUpdate!.key);
+      } finally {
+        sql.close();
+      }
+    }
     await startServeBoot("boot-3");
     // Redeliver /start after cold restart; alarm retries ONLY pin targeting original messageId!
     assert.equal((await postWebhook(learner2Start)).status, 200);
@@ -3832,6 +3850,12 @@ const config :Workerd.Config=(extensions=[(modules=[
       (e) => e.method === "pinChatMessage" && e.chatId === "5002",
     )!;
     assert.equal(learner2Pin.targetMessageId, learner2Picker.messageId);
+    const cleanupDeadline = Date.now() + 15_000;
+    while ((await queryTelegramJournalRows("cleanup-at")).length === 0 && Date.now() < cleanupDeadline)
+      await new Promise((resolve) => setTimeout(resolve, 200));
+    const keptUpdates = (await queryTelegramJournalRows("update:")).map((row) => row.key);
+    assert.ok(!keptUpdates.includes(oldUpdate!.key), "the old message is gone");
+    assert.ok(keptUpdates.length > 0, "newer ones stay");
 
     // 10. DEFECT 1 REGRESSION LIVE ON WORKERD: HTTP 502 uncertain speech on chat 5004 settles cleanly, clears job-ready:, and allows retry!
     assert.equal(
