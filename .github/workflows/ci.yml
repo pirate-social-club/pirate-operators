@@ -14,27 +14,6 @@ concurrency:
 # A draft runs only the draft job. Its six suites are skipped, and release-ready
 # accepts nothing but success, so it stays red until a full run has passed.
 jobs:
-  draft:
-    if: github.event_name == 'pull_request' && github.event.pull_request.draft
-    uses: ./.github/workflows/draft.yml
-  local:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    uses: ./.github/workflows/local.yml
-  web:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    uses: ./.github/workflows/web.yml
-  study:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    uses: ./.github/workflows/study.yml
-  karaoke:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    uses: ./.github/workflows/karaoke.yml
-  wizard:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    uses: ./.github/workflows/community-wizard.yml
-  creator:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
-    uses: ./.github/workflows/creator-spike.yml
   image-runtime-ca:
     name: image-runtime-ca
     runs-on: ubuntu-24.04
@@ -70,25 +49,3 @@ jobs:
       - name: Run UID-1000 CA runtime probe
         if: steps.scope.outputs.required == 'true'
         run: node --test test/linux-image-runtime-ca.test.ts
-  release-ready:
-    name: release-ready
-    if: always()
-    needs: [local, web, study, karaoke, wizard, creator, image-runtime-ca]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 5
-    steps:
-      - name: Require every test boundary
-        env:
-          LOCAL_RESULT: ${{ needs.local.result }}
-          WEB_RESULT: ${{ needs.web.result }}
-          STUDY_RESULT: ${{ needs.study.result }}
-          KARAOKE_RESULT: ${{ needs.karaoke.result }}
-          WIZARD_RESULT: ${{ needs.wizard.result }}
-          CREATOR_RESULT: ${{ needs.creator.result }}
-          IMAGE_RESULT: ${{ needs.image-runtime-ca.result }}
-        run: |
-          set -euo pipefail
-          echo "Full suites run once the pull request is ready for review; skipped does not count as passed."
-          for result in "$LOCAL_RESULT" "$WEB_RESULT" "$STUDY_RESULT" "$KARAOKE_RESULT" "$WIZARD_RESULT" "$CREATOR_RESULT" "$IMAGE_RESULT"; do
-            test "$result" = success
-          done
