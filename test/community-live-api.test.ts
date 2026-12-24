@@ -4509,13 +4509,13 @@ for (const shape of ["empty", "missing", "stream", "closed", "unknown", "short",
       assert.equal(ended.endReason, "grace_expired");
       assert.equal((await write("segment-2.m4s", "late"))!.status, 409);
       const after = feeds();
-      assert.equal(after, before + Number(shape === "unknown" || shape === "stream" || shape === "tail"));
+      assert.equal(after, before + Number(shape === "unknown" || shape === "stream" || shape === "tail" || shape === "long"));
       fixture.setFailSoc(false);
       await recover();
       assert.equal(feeds(), after, "ambiguous final feed writes are read back, never repeated");
       if (shape === "empty" || shape === "missing") {
         assert.equal((await h.call(path))!.status, 404);
-      } else if (shape === "unknown" || shape === "short" || shape === "gap" || shape === "long") {
+      } else if (shape === "unknown" || shape === "short" || shape === "gap") {
         assert.equal((await owner()).replayPending, true);
         assert.equal((await h.call(path + "/live.m3u8"))!.status, 503);
       } else {
@@ -4525,6 +4525,13 @@ for (const shape of ["empty", "missing", "stream", "closed", "unknown", "short",
         if (shape === "tail") {
           assert.ok(text.startsWith(original));
           assert.match(text.slice(original.length), /^#EXTINF:1\.987123456789,\n#EXT-X-PROGRAM-DATE-TIME:2026-12-13T03:00:01\.231Z\nhttps:\/\/gateway\.fixture\/bzz\/[a-f0-9]{64}\/\n#EXT-X-ENDLIST\n$/);
+          assert.equal(await (await h.call(path + "/segment-2.m4s"))!.text(), "fixture-tail");
+        } else if (shape === "long") {
+          // One piece above the target must not cost the whole replay. The target names it.
+          const raised = original.replace("#EXT-X-TARGETDURATION:2\n", "#EXT-X-TARGETDURATION:3\n");
+          assert.notEqual(raised, original);
+          assert.ok(text.startsWith(raised));
+          assert.match(text.slice(raised.length), /^#EXTINF:2\.6,\n#EXT-X-PROGRAM-DATE-TIME:2026-12-13T03:00:01\.231Z\nhttps:\/\/gateway\.fixture\/bzz\/[a-f0-9]{64}\/\n#EXT-X-ENDLIST\n$/);
           assert.equal(await (await h.call(path + "/segment-2.m4s"))!.text(), "fixture-tail");
         } else {
           assert.equal(text, original + (shape === "closed" ? "" : "#EXT-X-ENDLIST\n"));

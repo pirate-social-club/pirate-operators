@@ -46,6 +46,8 @@ export function LiveEnding(props: Omit<LiveEndingText, "action"> & {
   readonly phase: string;
   readonly action?: string;
   readonly onAction?: () => void;
+  /** A second button, under the main one. */
+  readonly other?: { readonly action: string; readonly onAction: () => void };
   /** The main button opens this instead. */
   readonly href?: string;
   readonly onClose: (trigger: HTMLButtonElement) => void;
@@ -103,6 +105,9 @@ export function LiveEnding(props: Omit<LiveEndingText, "action"> & {
             <Button ref={focus} class="h-12 w-full rounded-xl" lang={words()?.lang} dir={words()?.dir} onClick={props.onAction} type="button">{props.action}</Button>
           }>
             {(href) => <a ref={focus} class={`${buttonVariants()} h-12 w-full rounded-xl`} href={href()}>{props.action}</a>}
+          </Show>
+          <Show when={props.other}>
+            {(other) => <Button class="h-12 w-full rounded-xl" lang={words()?.lang} dir={words()?.dir} onClick={other().onAction} type="button" variant="outline">{other().action}</Button>}
           </Show>
         </footer>
       </Show>

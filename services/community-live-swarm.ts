@@ -291,6 +291,23 @@ function unusedInit(media: readonly { path: string }[], index: number) {
   return /^init-r\d+\.m4s$/.test(media[index]!.path) &&
     (index + 1 === media.length || /^init-r\d+\.m4s$/.test(media[index + 1]!.path));
 }
+/** The same bounds as segmentTiming. Anything else could not be named by a target. */
+function checkPieceLength(line: string) {
+  const duration = Number(/^#EXTINF:([0-9.]+),/.exec(line)?.[1]);
+  if (!(duration > 0 && duration <= 60)) throw new CommunityError("invalid_live_media", 400);
+}
+/** A page that stood still records one long piece, on f4 5.8 s under a target of 2. HLS forbids both a
+ * piece above the target and another target, but a wrong target would stay wrong for the whole
+ * recording. So name the longest piece. Every other byte stays, and so does a target that fits. */
+function coverPieces(text: string, added = text) {
+  let longest = 0;
+  for (const [, duration] of added.matchAll(/^#EXTINF:([0-9.]+),/gm)) longest = Math.max(longest, Math.round(Number(duration)) || 0);
+  return text.replace(/^(#EXT-X-TARGETDURATION:)(\d+)(?=\r?$)/m, (line, tag: string, target: string) =>
+    longest > Number(target) ? tag + longest : line);
+}
+
+const cannotClose = new Set<string>();
+
 function rewritePlaylist(text: string, referenceFor: (path: string) => string | undefined, gatewayUrl: string) {
   const gateway = gatewayUrl.replace(/\/+$/, "");
   const referenceUrl = (path: string) => {
@@ -1871,7 +1888,6 @@ export function createSwarmLiveTransport(
     const later = crossed.concat(media.filter(row => row.sequence > prior.sequence));
     const part = broadcast.hostCapture?.continuation;
     const tail = later.filter(row => !/^init-r\d+\.m4s$/.test(row.path));
-    // HLS forbids changing the target duration of an existing playlist.
     const target = Number(/^#EXT-X-TARGETDURATION:(\d+)\r?$/m.exec(original)?.[1]);
     if (tail.length && (alreadyClosed || !Number.isSafeInteger(target) || target < 1)) return;
     for (const [offset, row] of tail.entries()) {
@@ -1881,7 +1897,7 @@ export function createSwarmLiveTransport(
       const meta = await bucket.head(versionKey(broadcast.communityId, broadcast.id, row));
       if (row.sequence < prior.sequence && meta?.customMetadata?.orderedsegment !== "1") return;
       const timing = segmentTiming(meta?.customMetadata?.segmenttiming ?? "");
-      if (!timing || Math.round(Number(timing.duration)) > target) return;
+      if (!timing) return;
       const init = rows.findLast(candidate => candidate.sequence > prior.sequence &&
         candidate.sequence < row.sequence && /^init-r\d+\.m4s$/.test(candidate.path));
       if (part && prior.sequence < part.firstSequence && row.sequence >= part.firstSequence &&
@@ -1995,7 +2011,12 @@ export function createSwarmLiveTransport(
   // in the durable recording and joins the previous camera's playlist.
   async function continueUpload(input: LiveTransportUpload): Promise<LiveTransportUpload> {
     const part = input.continuation;
-    if (!part) return input;
+    if (!part) {
+      if (!input.captureId || input.path !== "live.m3u8") return input;
+      const text = new TextDecoder().decode(input.bytes);
+      for (const line of text.split(/\r?\n/)) if (line.startsWith("#EXTINF:")) checkPieceLength(line);
+      return { ...input, bytes: new TextEncoder().encode(coverPieces(text)) };
+    }
     const init = `init-r${part.revision}.m4s`;
     const segment = (index: number) => `segment-${part.offset + index}.m4s`;
     if (input.path === "init.m4s") return { ...input, path: init };
@@ -2007,18 +2028,17 @@ export function createSwarmLiveTransport(
       { path: input.path, sequence: part.source }));
     if (!object) throw new CommunityError("live_resume_unavailable", 409);
     const prefix = new TextDecoder().decode(await object.arrayBuffer());
-    const target = Number(/^#EXT-X-TARGETDURATION:(\d+)\r?$/m.exec(prefix)?.[1]);
     const lines = new TextDecoder().decode(input.bytes).trimEnd().split(/\r?\n/);
     const map = lines.indexOf('#EXT-X-MAP:URI="init.m4s"');
-    if (map < 0 || !Number.isSafeInteger(target)) throw new CommunityError("invalid_live_media", 400);
+    if (map < 0) throw new CommunityError("invalid_live_media", 400);
     let count = 0;
     const joined = [prefix.trimEnd(), ...(part.suffix ? [part.suffix.trimEnd()] : []),
       "#EXT-X-DISCONTINUITY", `#EXT-X-MAP:URI="${init}"`];
     for (const line of lines.slice(map + 1)) {
       if (!line) continue;
       if (line.startsWith("#EXTINF:")) {
-        const duration = Number(/^#EXTINF:([0-9.]+),$/.exec(line)?.[1]);
-        if (!(duration > 0) || Math.round(duration) > target) throw new CommunityError("invalid_live_media", 400);
+        if (!line.endsWith(",")) throw new CommunityError("invalid_live_media", 400);
+        checkPieceLength(line);
       } else if (line === `segment-${count + 1}.m4s`) {
         joined.push(segment(++count));
         continue;
@@ -2027,7 +2047,7 @@ export function createSwarmLiveTransport(
       joined.push(line);
     }
     if (!count) throw new CommunityError("invalid_live_media", 400);
-    return { ...input, bytes: new TextEncoder().encode(joined.join("\n") + "\n") };
+    return { ...input, bytes: new TextEncoder().encode(coverPieces(joined.join("\n") + "\n")) };
   }
 
   // A committed intent does not say whether its request ever left. Follow the
@@ -2158,10 +2178,18 @@ export function createSwarmLiveTransport(
     const source = rows.findLast(row => row.kind === "playlist" && row.status === "confirmed" &&
       row.sequence < boundary.closing)?.sequence ?? boundary.source;
     const snapshot = await recordingBoundary(broadcast, source);
-    if (!snapshot) return;
+    if (!snapshot) {
+      // Every recovery turn comes back here. One line for each process is enough.
+      if (!cannotClose.has(broadcast.id)) {
+        cannotClose.add(broadcast.id);
+        console.error(JSON.stringify({ level: "error", event: "live_replay_cannot_close", broadcastId: broadcast.id, source }));
+      }
+      return;
+    }
     const { state, prior, original, rewritten, alreadyClosed, suffix, later } = snapshot;
     const close = (text: string, extra: string) =>
-      alreadyClosed ? text : text.trimEnd() + "\n" + extra + "#EXT-X-ENDLIST\n";
+      // Only the appended pieces count: a close saved by an older release keeps its bytes.
+      alreadyClosed ? text : coverPieces(text.trimEnd() + "\n" + extra + "#EXT-X-ENDLIST\n", extra);
     const gatewaySuffix = rewritePlaylist(suffix, path => later.find(row => row.path === path)?.reference, state.gatewayUrl);
     const body = new TextEncoder().encode(close(original, suffix));
     const expected = close(rewritten, gatewaySuffix);
