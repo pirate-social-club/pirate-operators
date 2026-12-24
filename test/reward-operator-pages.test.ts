@@ -129,6 +129,11 @@ test("the operator's page adds up every unpaid credit, at 5,000 and past it", as
     assert.deepEqual(past.liabilities,
       { total: "500100000", unclaimed: "500000000", held: "0", accepted: "100000" });
     assert.equal(past.ready.length, 1);
+    // With 18 decimals a few prizes together are more than an SQL integer holds.
+    await f.db.prepare("UPDATE reward_credits SET amount_atomic='9000000000000000000' WHERE credit_id<=?")
+      .bind("credit_00003").run();
+    assert.deepEqual((await f.get<Overview>("/api/operator/rewards")).liabilities,
+      { total: "27000000000499800000", unclaimed: "27000000000499700000", held: "0", accepted: "100000" });
   } finally {
     await f.dispose();
   }
