@@ -4,6 +4,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { bytesToHex, type Address, type Hex, type LocalAccount } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { filebasePinLs } from "./filebase-pin-ls.ts";
 import { openCommunityMediaVault } from "../../deploy/linux/community-media-bootstrap.ts";
 import type { CommunityPackageStorage } from "../../deploy/linux/community-release-bootstrap.ts";
 import type { LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
@@ -213,21 +214,7 @@ export async function provisionDanceStorage(
       if (request.headers.get("authorization") !== "Bearer " + token)
         return new Response(null, { status: 401 });
       const arg = url.searchParams.get("arg");
-      if (url.pathname === "/api/v0/pin/ls") {
-        if (arg && !pins.has(arg))
-          return Response.json(
-            {
-              Type: "error",
-              Code: 0,
-              Message: `path '/ipfs/${arg}' is not pinned`,
-            },
-            { status: 500 },
-          );
-        const keys = Object.fromEntries(
-          Array.from(arg ? [arg] : pins, (cid) => [cid, { Type: "recursive" }]),
-        );
-        return Response.json({ Keys: keys });
-      }
+      if (url.pathname === "/api/v0/pin/ls") return filebasePinLs(url, pins);
       if (url.pathname === "/api/v0/add") {
         const file = (await request.formData()).get("file");
         assert.ok(file instanceof File);

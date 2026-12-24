@@ -15,6 +15,7 @@ import test, { type TestContext } from "node:test";
 import { base36 } from "multiformats/bases/base36";
 import { CID } from "multiformats/cid";
 import { create as createDigest } from "multiformats/hashes/digest";
+import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import { createWeb2EnsMirrorSetup } from "../apps/community-wizard/server/web2-ens-mirror.ts";
 import type { CommunityMediaGeneration } from "../deploy/linux/community-media-storage.ts";
 import { filebaseIpnsCredential } from "../deploy/linux/filebase-ipns-credential.ts";
@@ -124,8 +125,7 @@ test("only the site's own key is created and used, and another bucket's key cann
       return Response.json({ Name: arg, Id: ipnsKey(7) });
     }
     if (action === "pin/ls")
-      return bucket.pinned ? Response.json({ Keys: { [rootCid]: { Type: "recursive" } } })
-        : Response.json({ Message: `path '${rootCid}' is not pinned`, Code: 0, Type: "error" }, { status: 500 });
+      return filebasePinLs(url, bucket.pinned ? [rootCid] : []);
     if (action === "dag/import") {
       bucket.pinned = true;
       return new Response(JSON.stringify({ Root: { Cid: { "/": rootCid }, PinErrorMsg: "" } }) + "\n");
