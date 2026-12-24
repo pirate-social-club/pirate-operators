@@ -128,7 +128,7 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
       entries: Map<string, Kept>; keep(key: string, entry: Kept): void; refuse(key: string, since: number): void;
       drop(key: string): void; check(key: string, ...rest: unknown[]): Promise<unknown> },
     liveKey = `runninglive:${communityId}`, story: string[] = [], failures = new Map<string, number>(), launched = Date.now(),
-    at = () => `${Math.round((Date.now() - launched) / 1000)}s`,
+    stamp = () => `${Math.round((Date.now() - launched) / 1000)}s`,
     newest = async () => {
       const block = (await chain.rpc("eth_getBlockByNumber", ["latest", false])) as { timestamp: string };
       return Math.round(Date.now() / 1000 - Number(block.timestamp));
@@ -140,20 +140,20 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
     keep.call(this, key, entry);
     mostEntries = Math.max(mostEntries, this.entries.size);
     if (key === liveKey && this.entries.get(key) === entry) lastGood = entry.verifiedAt;
-    else if (before && !this.entries.has(liveKey)) story.push(`${at()} evicted by ${key.split(":")[0]} at ${this.entries.size} entries`);
+    else if (before && !this.entries.has(liveKey)) story.push(`${stamp()} evicted by ${key.split(":")[0]} at ${this.entries.size} entries`);
   };
   watched.refuse = function (key, since) {
     const before = this.entries.has(liveKey);
     refuse.call(this, key, since);
-    if (key === liveKey && before && !this.entries.has(liveKey)) story.push(`${at()} refused`);
+    if (key === liveKey && before && !this.entries.has(liveKey)) story.push(`${stamp()} refused`);
   };
-  watched.drop = function (key) { if (key === liveKey) story.push(`${at()} dropped`); drop.call(this, key); };
+  watched.drop = function (key) { if (key === liveKey) story.push(`${stamp()} dropped`); drop.call(this, key); };
   watched.check = async function (key, ...rest) {
     try { return await check.call(this, key, ...rest); }
     catch (error) {
       const cause = (error as { cause?: { code?: string; message?: string } }).cause,
         why = cause?.code ?? cause?.message?.split("\n")[0] ?? String(error);
-      if (key === liveKey && !failures.has(why)) story.push(`${at()} first renewal that failed with ${why}`);
+      if (key === liveKey && !failures.has(why)) story.push(`${stamp()} first renewal that failed with ${why}`);
       if (key === liveKey) failures.set(why, (failures.get(why) ?? 0) + 1);
       throw error;
     }
@@ -162,7 +162,7 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
     if (status !== 503 || reportedLoss) return;
     reportedLoss = true;
     const held = watched.entries.get(liveKey);
-    story.push(`${at()} first 503: entry ${held ? `still there, ${Math.round((Date.now() - held.verifiedAt) / 1000)}s old` : "gone"}, ` +
+    story.push(`${stamp()} first 503: entry ${held ? `still there, ${Math.round((Date.now() - held.verifiedAt) / 1000)}s old` : "gone"}, ` +
       `last good renewal ${Math.round((Date.now() - lastGood) / 1000)}s ago, newest block ${await newest()}s old, ${watched.entries.size} entries`);
   };
   env.LIVE_WAIT_UNTIL = (work) => {
