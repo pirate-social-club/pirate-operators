@@ -6,12 +6,14 @@
 // sign-in, an upload, a signature, a new broadcast or private media that goes
 // on without a young safe block. A broadcast that runs already goes on.
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { openPublicPage } from "../services/community-application.ts";
 import { saveCheckedState } from "../services/public-checked-state.ts";
 import { createPublicResults } from "../services/public-song-feed.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
-import { web2Owner } from "./fixtures/web2-first-song-chain.ts";
+import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
+import { web2Other, web2Owner } from "./fixtures/web2-first-song-chain.ts";
 
 test("public pages stay open while the chain is only slow, and nothing else does", { timeout: 300_000 }, async (t) => {
   const { f, ids, owner, renewPolicy } = await publishedClips(3),
@@ -238,4 +240,71 @@ test("public pages stay open while the chain is only slow, and nothing else does
     const { items } = (await (await f.application.fetch("/api/media/feed")).json()) as { items: unknown[] };
     assert.deepEqual(items, []);
   });
+});
+
+// Guarded here: a community without any activity that stores no revision, and so
+// shows the songs of a revoked publisher again when a node lags behind it.
+test("a songs-only community never goes back to an earlier configuration", { timeout: 300_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2 }),
+    realNow = Date.now;
+  let late = 0,
+    refreshes: Promise<unknown>[] = [];
+  t.after(async () => {
+    Date.now = realNow;
+    await f.close();
+  });
+  Date.now = () => realNow() + late;
+  await f.publish(await f.login());
+  const { env, db } = f.application,
+    { communityId, publisher, postsContract } = f.application.configuration();
+  assert.equal(env.COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON, undefined);
+  env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
+  const restart = () => { env.PUBLIC_RESULTS = createPublicResults(() => Date.now()); },
+    feed = async () => {
+      const response = await f.application.fetch("/api/feed"),
+        body = (await response.json()) as { posts?: unknown[]; error?: string };
+      await Promise.allSettled(refreshes);
+      refreshes = [];
+      return [response.status, body.posts?.length ?? body.error];
+    },
+    stored = async () =>
+      (await db.prepare("SELECT revision FROM public_configurations ORDER BY revision").all<{ revision: number }>())
+        .results.map(({ revision }) => revision);
+
+  // Every installation has the table of clips, also one that shows none.
+  const clips = await readFile(
+    new URL("../apps/community-wizard/infra/migrations/0015_community_media.sql", import.meta.url), "utf8");
+  await db.batch(clips.replace(/--[^\n]*/g, "").split(/;\s*(?=(?:CREATE|INSERT|DROP|ALTER|PRAGMA)\s|$)/)
+    .map((sql) => sql.trim()).filter(Boolean).map((sql) => db.prepare(sql)));
+  // The release before this one stored no revision for such a community.
+  await db.prepare("DELETE FROM public_configurations").run();
+  restart();
+  assert.deepEqual(await feed(), [200, 1]);
+  assert.deepEqual(await stored(), [1], "the first reading after the upgrade stores it");
+  assert.equal((await f.application.fetch("/api/capabilities/opening")).status, 200);
+  assert.equal(await saveCheckedState({ store: env.PUBLIC_RESULTS!, db, bucket: env.MEDIA, communityId }), "saved");
+
+  const before = await f.chain.rpc("evm_snapshot", []);
+  await f.chain.nextRevision({
+    publisher: web2Other.address.toLowerCase() as typeof publisher,
+    publisherRevocations: [{ postsContract, publisher, fromBlock: "0" }],
+  });
+  restart();
+  assert.deepEqual(await feed(), [200, 0]);
+  assert.deepEqual(await stored(), [1, 2]);
+
+  // Now the chain is a node that has nothing of the second revision.
+  assert.equal(await f.chain.rpc("evm_revert", [before]), true);
+  const refused = [503, "web2_configuration_cache_changed"];
+  restart();
+  assert.deepEqual(await feed(), refused, "with a young safe block");
+  await f.chain.holdSafe();
+  late += 700_000;
+  await f.chain.rpc("evm_setNextBlockTimestamp", [Math.floor(Date.now() / 1_000)]);
+  await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
+  restart();
+  assert.deepEqual(await feed(), refused, "and with an old one");
+  restart();
+  assert.equal(await openPublicPage(env), "nothing");
+  assert.deepEqual(await stored(), [1, 2]);
 });

@@ -15,6 +15,9 @@ export const DATABASES = [
   /^wizard\/web2-configuration-pins\/configuration-pins\.sqlite$/,
 ];
 
+/** Setup makes these once, for every community. No other server can make them again. */
+export const NEEDED_KEYS = [...["channel", "media", "speech", "publisher"].map(name => `keys/roles/${name}.bin`), "keys/issuer/issuer-ed25519.pkcs8.der"];
+
 export const FILES: Record<CopyRoot, RegExp[]> = {
   state: [
     /^installation-owner\.json$/,

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { createWriteStream } from "node:fs";
-import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
+import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { DatabaseSync } from "node:sqlite";
 import { basename, join } from "node:path";
@@ -49,6 +49,10 @@ const KEPT = {
   "state/wizard/telegram-bot/state.json": "{}",
   "state/plans/web2-original.json": "{\"original\":true}",
   "keys/issuer/issuer-ed25519.pkcs8.der": "issuer-key",
+  "keys/roles/channel.bin": "channel-key",
+  "keys/roles/media.bin": "media-key",
+  "keys/roles/speech.bin": "speech-key",
+  "keys/roles/publisher.bin": "publisher-role-key",
   "keys/gen-2-0123456789abcdef-1798067670/owner-approval.json": "{}",
   "keys/custom/signing.key": "a key at a path that only the policy names",
   "setup/public/identities.json": "{}",
@@ -73,7 +77,8 @@ const site = (state: string) => new Miniflare({
     export default { async fetch(request, env) {
       const url = new URL(request.url), n = Number(url.searchParams.get("n"));
       if (url.pathname === "/begin") {
-        await env.DB.batch(["CREATE TABLE credits(id INTEGER PRIMARY KEY AUTOINCREMENT, filler BLOB)",
+        await env.DB.batch(["CREATE TABLE native_application_original(singleton INTEGER)", "CREATE TABLE application_identity(id INTEGER)",
+          "CREATE TABLE credits(id INTEGER PRIMARY KEY AUTOINCREMENT, filler BLOB)",
           "CREATE TABLE media(key TEXT PRIMARY KEY, sha TEXT)",
           "CREATE TABLE debits(id INTEGER PRIMARY KEY AUTOINCREMENT, credit INTEGER)"].map(sql => env.DB.prepare(sql)));
         for (let i = 0; i < 16; i++) await env.DB.batch([
@@ -175,6 +180,7 @@ ${line}
   const search = spawnSync("grep", ["-rlaF", MARKER, opened], { encoding: "utf8" });
   assert.equal(search.status, 1, search.stdout + search.stderr);
   assert.deepEqual(Object.fromEntries(done.leftOut.map(row => [row.path, row.reason])), { ...NEVER, ...NEVER_FOLDERS });
+  assert.deepEqual([about.notComplete, about.leftOut], [done.notComplete, done.leftOut], "opening says what pulling said");
 
   // The runtime starts on the copy. Every transaction in it is whole, none that
   // was finished before the copy is missing, and each object has its own bytes.
@@ -193,6 +199,18 @@ ${line}
   assert(found.media.length > 10);
   assert.deepEqual(found.media.filter(row => kept.get(row.key) !== row.sha), []);
   assert.equal(found.objects.find(row => row.key === "large")!.size, 5 * 1024 ** 2 + 1000);
+
+  // Pulling removes only what a killed run for this site left on an earlier day.
+  const old = new Date(Date.now() - 2 * 86_400_000), mine = `.${SITE}-12-1700000000000.partial`, today = `.${SITE}-13-1700000000000.partial`;
+  const others = [".film.partial", `.${SITE}-notes.partial`, `.${SITE}-2-12-1700000000000.partial`, `.${SITE}-12-1700000000000.partial.partial`];
+  for (const name of [mine, today, ...others]) await writeFile(join(copies, name), "");
+  const linked = `.${SITE}-14-1700000000000.partial`, inside = `.${SITE}-15-1700000000000.partial`;
+  await symlink(join(copies, others[0]!), join(copies, linked));
+  await mkdir(join(copies, inside));
+  for (const name of [mine, inside, ...others]) await utimes(join(copies, name), old, old);
+  await assert.rejects(run(await ssh("ssh-none", "exit 1")), /copy_incomplete/);
+  assert.deepEqual((await readdir(copies)).sort(), [basename(done.copy), today, linked, inside, ...others].sort());
+  for (const name of [today, linked, inside, ...others]) await rm(join(copies, name), { recursive: true });
 
   // Nothing that failed or is cut off gets a name, and the good copy stays.
   const names = await readdir(copies);
@@ -257,7 +275,8 @@ async function copyAndOpen(folder: string, readSpace: () => Promise<{ device: nu
   const done = await writeCommunityCopy({ site: SITE, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(copy),
     state: join(folder, "state"), keys: join(folder, "keys"), setup: join(folder, "setup"), steps: Buffer.from("{}"),
     policy: { keys: [], tokens: [] }, readSpace });
-  await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
+  const { notComplete, leftOut } = await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
+  assert.deepEqual({ notComplete, leftOut }, { notComplete: done.notComplete, leftOut: done.leftOut });
   return { opened, done };
 }
 const roomy = async () => ({ device: 1, free: 2 ** 50 });
@@ -345,7 +364,53 @@ for (const upload of [false, true]) test(`a community without media can be copie
   assert.deepEqual(found.objects.map(row => [row.key, row.right]), upload ? [["song-1", true]] : []);
 });
 
-test("a copy of any length opens, also one that ends exactly with a frame", async t => {
+// Ways to fail: the copy looks whole and cannot bring the community back, or a
+// store that only happens to lie beside the database is counted as one.
+test("no copy without the community's own database, or without a key that setup made", async t => {
+  const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  await put(folder, KEPT);
+  let tries = 0;
+  const attempt = async () => {
+    const place = join(folder, `try-${tries++}`);
+    await mkdir(place);
+    const { publicKey } = await createKey(join(place, "key"));
+    return writeCommunityCopy({ site: SITE, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(join(place, "a.copy")),
+      state: join(folder, "state"), keys: join(folder, "keys"), setup: join(folder, "setup"), steps: Buffer.from("{}"),
+      policy: { keys: [], tokens: [] }, readSpace: roomy });
+  };
+  const refused = (code: string, detail: unknown) => assert.rejects(attempt(), (error: Error & { detail?: unknown }) => {
+    assert.deepEqual([error.message, error.detail], [code, detail]);
+    return true;
+  });
+  const database = async (name: string, sql: string) => {
+    await mkdir(join(folder, name, ".."), { recursive: true, mode: 0o700 });
+    const db = new DatabaseSync(join(folder, name));
+    db.exec(sql);
+    db.close();
+  };
+  await database("state/data/db/main/metadata.sqlite", "CREATE TABLE alarms(n INTEGER)");
+  await refused("copy_community_database_not_one", { found: [] });
+  const own = "CREATE TABLE native_application_original(n INTEGER); CREATE TABLE application_identity(n INTEGER)";
+  await database("state/data/db/main/one.sqlite", own);
+  assert.equal((await attempt()).databases, 2);
+  await database("state/data/db/other/two.sqlite", own);
+  await assert.rejects(attempt(), (error: Error & { detail?: { found?: string[] } }) => {
+    assert.equal(error.message, "copy_community_database_not_one");
+    assert.deepEqual(error.detail?.found?.sort(), ["state/data/db/main/one.sqlite", "state/data/db/other/two.sqlite"]);
+    return true;
+  });
+  await rm(join(folder, "state/data/db/other"), { recursive: true });
+  for (const path of ["keys/roles/channel.bin", "keys/roles/media.bin", "keys/roles/speech.bin", "keys/roles/publisher.bin",
+    "keys/issuer/issuer-ed25519.pkcs8.der"]) {
+    await rm(join(folder, path));
+    await refused("copy_key_missing", { path });
+    await put(folder, { [path]: "key" });
+  }
+  assert.deepEqual((await readdir(join(folder, "state"))).filter(name => name.startsWith("copy-work")), []);
+});
+
+test("a copy of any length arrives, also one that ends exactly with a frame", async t => {
   const folder = await mkdtemp(join(tmpdir(), "community-copy-"));
   t.after(() => rm(folder, { recursive: true, force: true }));
   const { privateKey, publicKey } = await createKey(join(folder, "key"));
@@ -355,7 +420,8 @@ test("a copy of any length opens, also one that ends exactly with a frame", asyn
     const body = Buffer.alloc(total - around, total % 251), writer = copyWriter(out, SITE, readPublicKey(await readFile(publicKey)));
     await writer.file("file", body.length, [body]);
     await writer.finish({});
-    await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
+    // It does not say what is missing, so opening refuses it and keeps what is there.
+    await assert.rejects(openCopy({ copy, privateKeyFile: privateKey, folder: opened }), /copy_report_missing/);
     assert(body.equals(await readFile(join(opened, "file"))), String(total));
   }
 });
@@ -383,6 +449,7 @@ test("the server's script finds the installation, takes its lock and works as th
     "state/inputs/feed.key": "feed-key", "state/inputs/writer.txt": MARKER,
     "state/inputs/publisher.hex": "publisher-key-marker",
     [`keys/${SITE}/issuer/issuer-ed25519.pkcs8.der`]: "issuer-key-marker",
+    ...Object.fromEntries(["channel", "media", "speech", "publisher"].map(name => [`keys/${SITE}/roles/${name}.bin`, "role-key"])),
     [`setup/${SITE}/public/identities.json`]: "{\"hostname\":1}",
     [`setup/${SITE}/steps.json`]: "{\"choices\":1}", [`setup/${SITE}/lock`]: "",
     [`setup/${SITE}/attended/output`]: "owner-link-marker",
@@ -391,6 +458,10 @@ test("the server's script finds the installation, takes its lock and works as th
     [`setup/${SITE}/tools-k3_x9ab2/.pirate-stage-marker.json`]: "{}",
     [`setup/${SITE}/tools-k3_x9ab2/release/source/package.json`]: "{}",
   });
+  await mkdir(join(state, "data/db"), { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(join(state, "data/db/community.sqlite"));
+  db.exec("CREATE TABLE native_application_original(n INTEGER); CREATE TABLE application_identity(n INTEGER)");
+  db.close();
   for (const part of ["state", `keys/${SITE}`]) execFileSync("chown", ["-R", `${owner.uid}:${owner.gid}`, join(folder, part)]);
   execFileSync("chown", ["-R", `${owner.uid}:${owner.gid}`, join(folder, "setup", SITE, "public")]);
   for (const part of ["setup", `setup/${SITE}`]) await chmod(join(folder, part), 0o755);
