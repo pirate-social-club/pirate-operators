@@ -517,9 +517,9 @@ After a power cut, run `findmnt /boot`. If it prints nothing although the file h
 
 ### System updates during setup
 
-Leave Ubuntu's automatic updates on. They are security updates. A new server often updates itself in its first hour, and the update restarts services. So setup waits while an update runs and says `waiting_for_system_update`. No automatic update begins while setup works. As soon as the program ends, for whatever reason, or while it waits on the names page, updates can run again. After half an hour of waiting it ends with `system_update_running`. Run the same command again later. Do not install packages by hand while setup works.
+Leave Ubuntu's automatic updates on. They are security updates. A new server often updates itself in its first hour, and the update restarts services. So setup waits while an update runs and says `waiting_for_system_update`. No automatic update begins while setup works. As soon as the program ends, for whatever reason, or while it waits on the names page or for a typed answer, updates can run again. After half an hour of waiting it ends with `system_update_running`. Run the same command again later. Do not install packages by hand while setup works.
 
-Setup also writes `/etc/needrestart/conf.d/50-pirate-web2.conf`. With it an update does not restart the setup page, the site or an unfinished upgrade. [What that means for the site](#system-updates-on-the-permanent-site) is below.
+Setup also writes `/etc/needrestart/conf.d/50-pirate-web2-<site>.conf`. With it an update does not restart the setup page, the site or an unfinished upgrade. [What that means for the site](#system-updates-on-the-permanent-site) is below.
 
 ### Run setup for the first time
 
@@ -862,7 +862,7 @@ One registration reserves `registrationGas` times `maxFeePerGas`, plus `extraFee
 
 ### Registration service
 
-`BOOTSTRAP_REQUEST` is a private file outside `directory`. Add `registrarRevision` beside the policy only when the revision is not `9`.
+`BOOTSTRAP_REQUEST` is a private file outside `directory`. Make `directory` first, with `mkdir -m 0700`. If it is missing or open to others, `plan` answers `bootstrap_directory_missing_or_not_private` and nothing has begun. Add `registrarRevision` beside the policy only when the revision is not `9`.
 
 ```json
 {
@@ -1012,7 +1012,7 @@ sudo sha256sum /var/lib/pirate-web2-operator/*.json
 
 Those are two more fields of the same object in `choices.json`. Change nothing else there except the ENS fields, because setup refuses other changed choices.
 
-Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The operator sends the key to the server’s memory, straight from Infisical. `IDENTIFY_HOST` is the host in the binding.
+Setup compares the recognition key with the profile before anything is signed. A mistake there could not be corrected after registration. The operator sends the key to the server’s memory, straight from Infisical. Before that, the administrator logs in to the server with the account in `ADMIN_DESTINATION` and stays logged in until setup has started. Without an open login of that account, Ubuntu removes the file as soon as it has been sent. `IDENTIFY_HOST` is the host in the binding.
 
 ```sh
 (
@@ -1033,7 +1033,7 @@ Redirecting stdin from `/dev/null` makes setup stop cleanly at `awaiting_review`
 
 | It stops with | What to do |
 | --- | --- |
-| `awaiting_recognition_check` | There was no key file. Every run removes it, also one that stops. Send the key again and rerun |
+| `awaiting_recognition_check` | There was no key file. Every run removes it, also one that stops, and the server removes it when the last login of the account that sent it ends. Keep one open, send the key again and rerun |
 | `host_setup_recognition_access_key_raw_sha256`, `host_setup_recognition_access_key_mismatch` | The binding has the wrong key digest. Make the binding, the evidence, the profile and `services.json` again |
 | `preflight_refused` | Correct the listed check and rerun. The missing storage and speech keys are expected and are not listed |
 | `waiting_for_current_block` | The newest block is too old. Rerun after a minute |

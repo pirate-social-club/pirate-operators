@@ -14,14 +14,16 @@ import tempfile
 import time
 
 # needrestart restarts every service that uses a library which an update replaced.
+# The site is named whole: the unit of a site called agent.… looks like a key agent.
 RULES = """\
 # Written by the setup and the upgrade of the community on this server.
 # An update may restart the key agent: the site finds it again by itself. It must
 # leave alone the site, because a restart ends a live that is running for good, and
 # the setup page, because a restart ends the only session of the owner.
-$nrconf{override_rc}->{qr(^pirate-web2-(?!agent-).+\\.service$)} = 0;
+$nrconf{override_rc}->{qr(^pirate-web2-SITE\\.service$)} = 0;
+$nrconf{override_rc}->{qr(^pirate-web2-attended\\.service$)} = 0;
 # An upgrade that goes on after a restart of the server.
-$nrconf{override_rc}->{qr(^community-upgrade-.+\\.service$)} = 0;
+$nrconf{override_rc}->{qr(^community-upgrade-SITE\\.service$)} = 0;
 """
 
 
@@ -29,7 +31,7 @@ class Updates:
     def __init__(self, root="/"):
         root = Path(root)
         self.daily, self.dpkg = root / "var/lib/apt/daily_lock", root / "var/lib/dpkg/lock-frontend"
-        self.rules, self.fstab = root / "etc/needrestart/conf.d/50-pirate-web2.conf", root / "etc/fstab"
+        self.rules, self.fstab = root / "etc/needrestart/conf.d", root / "etc/fstab"
         self.fd = None
 
     def hold(self, seconds, waiting):
@@ -87,19 +89,20 @@ class Updates:
             return False
         return True
 
-    def write_rules(self):
+    def write_rules(self, site):
         """needrestart stops at a broken file, so the name appears with the whole text."""
-        if self.rules.is_file() and self.rules.read_text() == RULES:
+        file, text = self.rules / f"50-pirate-web2-{site}.conf", RULES.replace("SITE", site)
+        if file.is_file() and file.read_text() == text:
             return
-        self.rules.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-        fd, draft = tempfile.mkstemp(dir=self.rules.parent, prefix=".write-")
+        self.rules.mkdir(mode=0o755, parents=True, exist_ok=True)
+        fd, draft = tempfile.mkstemp(dir=self.rules, prefix=".write-")
         try:
             with os.fdopen(fd, "w") as f:
-                f.write(RULES)
+                f.write(text)
                 os.fchmod(fd, 0o644)
                 f.flush()
                 os.fsync(fd)
-            os.replace(draft, self.rules)
+            os.replace(draft, file)
         except BaseException:
             os.unlink(draft)
             raise
