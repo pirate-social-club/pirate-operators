@@ -3,7 +3,7 @@
 // the supported operator CLI, over a local chain and a Docker stand-in.
 import { type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { createServer as createNetServer } from "node:net";
@@ -1701,8 +1701,9 @@ export async function prepareDisposableSong(
   const lyricsPin = await preparePin(lyricsBytes, "application/json");
   hosted.pins.set(lyricsPin.uri, lyricsBytes);
 
-  const reservationId = hashText("upgrade-fixture-reservation") as Hex;
-  const recordingId = hashText("upgrade-fixture-recording") as Hex;
+  const own = options.postId ?? "";
+  const reservationId = hashText(`upgrade-fixture-reservation${own}`) as Hex;
+  const recordingId = hashText(`upgrade-fixture-recording${own}`) as Hex;
   const intentJson = canonical({
     communityId: config.communityId,
     postId,
@@ -1828,10 +1829,13 @@ export async function seedDisposableSong(input: {
   ownerWallet: Address;
   transactionHash: Hex;
   now: number;
+  /** For a further song: its own rows beside those of the first one. */
+  further?: boolean;
 }) {
   const { db, media, song, now } = input;
-  const submissionId = "11111111-1111-4111-8111-111111111111";
-  const jobId = "22222222-2222-4222-8222-222222222222";
+  const submissionId = input.further ? randomUUID() : "11111111-1111-4111-8111-111111111111";
+  const jobId = input.further ? randomUUID() : "22222222-2222-4222-8222-222222222222";
+  const own = input.further ? song.postId : "1";
   await media.put(`submissions/${submissionId}/audio.mp3`, song.audioBytes, {
     httpMetadata: { contentType: "audio/mpeg" },
   });
@@ -1849,8 +1853,8 @@ export async function seedDisposableSong(input: {
         input.accountId,
         song.authorId,
         song.postId,
-        "idem-upgrade-fixture-1",
-        hashText("req-upgrade-fixture-1"),
+        `idem-upgrade-fixture-${own}`,
+        hashText(`req-upgrade-fixture-${own}`),
         JSON.stringify({
           title: song.manifest.title,
           language: song.manifest.language,
@@ -1877,7 +1881,7 @@ export async function seedDisposableSong(input: {
       .bind(
         jobId,
         submissionId,
-        hashText("job-input-upgrade-fixture-1"),
+        hashText(`job-input-upgrade-fixture-${own}`),
         JSON.stringify({
           communityId: song.manifest.communityId,
           policy: { version: CATALOG_OWNER_POLICY_VERSION },

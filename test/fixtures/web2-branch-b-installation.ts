@@ -132,6 +132,7 @@ import {
   prepareDisposableSong,
   publishDisposableSong,
   sendDisposableSong,
+  type DisposableSong,
   restoreWritable,
   seedDisposableSong,
   waitForUpstreamReady,
@@ -1691,22 +1692,25 @@ export async function createBranchBInstallation(
   state.counts = { create: 0, start: 0, stop: 0, rm: 0 };
   await docker.writeState(state);
 
-  /** Further songs with these lyrics, all on the chain when it returns. Many
+  /** Further finished songs with these lyrics, while generation 4 serves. Many
    * share a block, because each block moves the chain's clock on by a second. */
   const publishSongs = async (lyrics: string[]) => {
     const anvil = (method: string, ...params: unknown[]) =>
       hosted.client.request({ method: method as never, params: params as never });
     await anvil("evm_setAutomine", false);
+    const songs: { song: DisposableSong; transactionHash: Hex }[] = [];
     let sent: Hex[] = [];
     for (const [index, words] of lyrics.entries()) {
-      const more = await prepareDisposableSong(hosted, input.config, {
+      const song = await prepareDisposableSong(hosted, input.config, {
         authorId: owner.authorId,
         audioBytes,
         configurationRevision: 2,
         lyrics: words,
         postId: hashText(`further-song-${index}`) as Hex,
       });
-      sent.push(await sendDisposableSong(publisherWallet, more));
+      const transactionHash = await sendDisposableSong(publisherWallet, song);
+      songs.push({ song, transactionHash });
+      sent.push(transactionHash);
       if (sent.length === 50 || index === lyrics.length - 1) {
         await anvil("anvil_mine", "0x2");
         await hosted.mine(sent);
@@ -1714,6 +1718,20 @@ export async function createBranchBInstallation(
       }
     }
     await anvil("evm_setAutomine", true);
+    await stopContainer(gen4ContainerId);
+    await withStoppedState(async (db, media) => {
+      for (const row of songs)
+        await seedDisposableSong({
+          db,
+          media,
+          ...row,
+          accountId: owner.accountId,
+          ownerWallet,
+          now: hosted.state.clock,
+          further: true,
+        });
+    });
+    await startContainer(gen4ContainerId);
   };
 
   return {
