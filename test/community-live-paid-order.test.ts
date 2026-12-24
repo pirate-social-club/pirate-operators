@@ -820,6 +820,88 @@ test("paid grace expiry: cold recovery appends both sides of a lagging snapshot 
   assert.equal(f.bee.started.length,4);
 });
 
+// The second Live on f4: the host's computer stood still, and piece 269 became 5.8 s long under a
+// target of 2 s. After a Resume the server refused the playlist with it, and every later one.
+const stalled=[1.979200124741,5.820800065994,1.174499988556];
+const lines=(durations:number[],name:(n:number)=>string)=>durations.map((duration,i)=>
+  "#EXTINF:"+duration+",\n#EXT-X-PROGRAM-DATE-TIME:"+time(i+1)+"\n"+name(i+1)+"\n").join("");
+const pageHeader='#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.m4s"\n';
+async function withStalledPiece(t:TestContext,resumed:boolean) {
+  const f=await start(t);
+  let epoch=f.capture;
+  if(resumed) {
+    await f.put("init.m4s");
+    for(let n=1;n<=2;n++) await f.put(segment(n));
+    await f.play(2);
+    await f.drain();
+    const {revision}=await f.interrupt(11_000);
+    epoch=crypto.randomUUID();
+    await f.route("/resume",JSON.stringify({revision}),f.worker(),epoch);
+  }
+  const port=f.worker(),name=(n:number)=>"page-"+segment(n);
+  await f.put("init.m4s","page-init",port,{id:epoch});
+  const piece=(n:number,duration:number)=>f.route("/file/"+segment(n),name(n),port,epoch,{
+    "x-live-capture-completed-at-ms":String(Date.now()),"x-live-segment-timing":duration+","+time(n)});
+  const play=(durations:number[],end=false)=>f.put("live.m3u8",
+    pageHeader+lines(durations,segment)+(end?"#EXT-X-ENDLIST\n":""),port,{id:epoch});
+  const recorded=(durations:number[],target:number)=>(resumed
+    ? render(manifest(2))+'#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="'+uri("page-init")+'"\n'
+    : pageHeader.replace("init.m4s",uri("page-init"))).replace("TARGETDURATION:2","TARGETDURATION:"+target)+
+    lines(durations,n=>uri(name(n)));
+  return {f,epoch,piece,play,recorded};
+}
+for (const resumed of [true,false]) {
+  const when=resumed?"after a Resume":"without a Resume";
+  test("paid long piece: the live goes on "+when+", and its replay has everything",async t=>{
+    const {f,epoch,piece,play,recorded}=await withStalledPiece(t,resumed);
+    const all=[...stalled,...Array<number>(10).fill(2)];
+    for(let n=1;n<=all.length;n++) {
+      await piece(n,all[n-1]!);
+      await play(all.slice(0,n));
+    }
+    await f.drain();
+    // Viewers get a target that covers the longest piece.
+    assert.equal(f.bee.history.at(-1),recorded(all,6));
+    await play(all,true);
+    await f.drain();
+    await replay(f,recorded(all,6)+"#EXT-X-ENDLIST\n",epoch);
+  });
+
+  test("paid long piece: a host who vanished "+when+" leaves a replay with everything that was stored",async t=>{
+    const {f,piece,play,recorded}=await withStalledPiece(t,resumed);
+    // As on f4: the last playlist that was taken ends before the pieces that follow it.
+    await piece(1,2);
+    await play([2]);
+    await f.drain();
+    for(const [i,duration] of stalled.entries()) await piece(i+2,duration);
+    await f.drain();
+    await f.interrupt(41_000);
+    await f.worker().recover();
+    assert.equal((await f.state()).current.replayPending,undefined,"the replay was never closed");
+    const closed=recorded([2,...stalled],6)+"#EXT-X-ENDLIST\n";
+    assert.equal(f.bee.history.at(-1),closed);
+    assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(closed));
+    assert.deepEqual(f.bee.history.slice(0,-1).at(-1),recorded([2],2),"a target that fits stays");
+  });
+
+  test("paid long piece: a page that reloads right behind it "+when+" can resume",async t=>{
+    const {f,piece,play,recorded}=await withStalledPiece(t,resumed);
+    await piece(1,2);
+    await play([2]);
+    await f.drain();
+    for(const [i,duration] of stalled.entries()) await piece(i+2,duration);
+    const {revision}=await f.interrupt(11_000);
+    const next=crypto.randomUUID(),port=f.worker();
+    await f.route("/resume",JSON.stringify({revision}),port,next);
+    await f.put("init.m4s","next-init",port,{id:next});
+    await f.put(segment(1),"next-segment",port,{id:next});
+    await f.put("live.m3u8",manifest(1,true),port,{id:next});
+    await f.drain();
+    await replay(f,recorded([2,...stalled],6)+'#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI="'+uri("next-init")+
+      '"\n#EXTINF:2,\n#EXT-X-PROGRAM-DATE-TIME:'+time(1)+"\n"+uri("next-segment")+"\n#EXT-X-ENDLIST\n",next);
+  });
+}
+
 test("paid interruption: a missing timing on a crossed segment never fabricates replay",async t=>{
   const f=await start(t);
   await f.put("init.m4s");

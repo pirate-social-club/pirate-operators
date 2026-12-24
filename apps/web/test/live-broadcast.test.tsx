@@ -1491,6 +1491,29 @@ test("a microphone that stops is named, and the host can leave without a questio
   expect(press()).toBe(true);
 });
 
+test("a live whose upload was refused for good offers Resume at once, beside End live", async () => {
+  const active = vi.fn<NonNullable<LiveBroadcastPorts["active"]>>(async () => null);
+  const resume = vi.fn<NonNullable<LiveBroadcastPorts["resume"]>>(async () => sampleBroadcast);
+  const ui = await mountMobileLive({ active, resume }, sampleSetup);
+  const button = (label: string) => [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
+  active.mockResolvedValue({ id: sampleBroadcast.id, title: sampleBroadcast.title, revision: 9, interrupted: true });
+  ui.failUpload(new LiveUploadRejected(400));
+  await advance();
+  expect(ui.host.textContent).toContain("Live stopped");
+  expect(ui.endButton()).toBeTruthy();
+  button("Resume live")!.click();
+  await advance();
+  // The camera is open again, and one more press goes on with the same live.
+  expect(ui.openPreview).toHaveBeenCalledTimes(2);
+  expect(button("Resume live")?.disabled).toBe(false);
+  button("Resume live")!.click();
+  await advance();
+  expect(resume.mock.calls.map(([host]) => [host.id, host.revision])).toEqual([[sampleBroadcast.id, 9]]);
+  expect(ui.startCapture).toHaveBeenCalledTimes(2);
+  expect(ui.host.querySelector("[data-live-phase]")?.getAttribute("data-live-phase")).toBe("broadcasting");
+  expect(ui.endBroadcast).not.toHaveBeenCalled();
+});
+
 test("a server that fills up during a live says so and ends it, with nothing left to press", async () => {
   // It stops the upload, or End live finds it full.
   for (const found of ["upload", "end"]) {

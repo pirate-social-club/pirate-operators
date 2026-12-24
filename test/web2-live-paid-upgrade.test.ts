@@ -425,6 +425,41 @@ test("an upgrade refused for a replay says until when", async t => {
   assert.equal(await message(), "web2_live_paid_replay_unsettled");
 });
 
+// On f4 the installed release could not close a recording with one long piece. The release that can
+// must not wait three days for the deadline.
+test("a replay that nothing has begun to close does not keep out the release that closes it", async t => {
+  const f = await database(t);
+  const stuck = { replayPending: true, endReason: "grace_expired", replayUntilMs: now + 259_200_000, recovery: { source: 2, closing: 5 } };
+  const playlist = (setup: string, sequence: number, status: string, slot: string | null) => f.db.prepare(`INSERT INTO live_swarm_publication_events
+    (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,feed_index)
+    VALUES (?,?,?,'live.m3u8','playlist',?,1,1,?)`).run(community, "b-" + setup, sequence, status, slot);
+  f.broadcast("stuck", "ended", stuck, null);
+  f.event("stuck", "confirmed");
+  playlist("stuck", 2, "confirmed", "0000000000000000");
+  playlist("stuck", 3, "skipped", null);
+  const rows = () => f.db.prepare("SELECT broadcast_json FROM live_broadcasts").all(), before = rows();
+  await f.check();
+  assert.deepEqual(rows(), before);
+  const refuses = async (setup: string) => {
+    await assert.rejects(f.check(), /^Error: web2_live_paid_replay_unsettled/);
+    f.db.prepare("DELETE FROM live_swarm_publication_events WHERE broadcast_id=?").run("b-" + setup);
+    f.db.prepare("DELETE FROM live_broadcasts WHERE setup_id=?").run(setup);
+    await f.check();
+  };
+  // Its closing write may be on the way.
+  f.broadcast("closing", "ended", { ...stuck, recovery: { ...stuck.recovery, intent: { index: "1", hash: "a", sentAtMs: now } } }, null);
+  await refuses("closing");
+  // The outcome of its last feed write is unknown.
+  f.broadcast("written", "ended", stuck, null);
+  playlist("written", 2, "failed", "0000000000000001");
+  await refuses("written");
+  f.broadcast("storing", "ended", stuck, null);
+  f.event("storing", "uploading");
+  await refuses("storing");
+  f.broadcast("undated", "ended", { ...stuck, replayUntilMs: 0.5 }, null);
+  await refuses("undated");
+});
+
 test("an upgrade needs exactly one application database to judge paid state", async t => {
   const f = await database(t);
   const empty = join(f.root, "..", "empty");
