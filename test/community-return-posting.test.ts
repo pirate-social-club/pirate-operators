@@ -4,7 +4,8 @@
  * that knows the credential; Filebase and the recognition provider are too.
  * Ways to fail: the return leaves out what the key agent asks for, so the site
  * starts and nobody can post; the credential is given out without the approval;
- * a packet that nobody had approved comes back alone and shuts out every later one. */
+ * a packet that nobody had approved comes back alone and shuts out every later one;
+ * a grant with the largest limits of an older release no longer posts. */
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
 import { createWriteStream } from "node:fs";
@@ -26,6 +27,7 @@ import { createKey, openCopy } from "../harness/community-copy.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import { planDocument, policyDocument, type HostedPolicy } from "../packages/community/hosted-enrollment.ts";
 import type { ManagedPublishingRegistration } from "../packages/release/managed-publishing-admission.ts";
+import { OLD_LARGEST_LIMITS } from "./fixtures/old-publishing-limits.ts";
 import { siteAddresses, siteKeys } from "./fixtures/site-keys.ts";
 import { web2Publisher } from "./fixtures/web2-first-song-chain.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
@@ -36,7 +38,7 @@ const APPROVAL = ["request", "proof"].map((name) => `service/service-secrets/man
 /** The site that posts songs is lost after its first installation and comes back.
  * Without `approved` the copy is made before the owner approved the staged packet. */
 async function returnedSite(t: TestContext, { approved = true } = {}) {
-  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true, limits: OLD_LARGEST_LIMITS });
   t.after(f.close);
   const root = await realpath(await mkdtemp(join(tmpdir(), "back-")));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -161,6 +163,10 @@ test("a site that came back posts with the credential of its own key agent", { t
   await f.assertPublicSong(song);
   assert(asked.length > 0 && asked.every((state) => state === "attached"), JSON.stringify(asked));
   assert.equal(f.chain.broadcastTransactions.length, 1);
+  // The song was charged to the numbers that the owner had signed.
+  const { results } = await f.application.db.prepare("SELECT asset,ceiling FROM spending_budgets").all<{ asset: string; ceiling: string }>();
+  assert.deepEqual(Object.fromEntries(results.map((row) => [row.asset, row.ceiling])), { songs: "100000", pin_adds: "1000000",
+    pin_bytes: "109951162777600", recognition_requests: "1000000", post_fee_wei: "10000000000000000000" });
 });
 
 test("a site whose copy has a packet without an approval takes the next packet and posts", { timeout: 240_000 }, async (t) => {
