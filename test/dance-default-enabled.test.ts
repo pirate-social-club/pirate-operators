@@ -746,6 +746,8 @@ test("a kept song proof ends with its 90 s, a new configuration or a replaced bl
   });
 
   await t.test("a replaced block has the list proved again, and refuses nobody", async () => {
+    // The chain made a block every second until here, past the height compared below.
+    await f.chain.rpc("evm_setAutomine", [true]);
     const place = () => db.prepare("SELECT next_block,checkpoint_hash FROM chain_scan_state WHERE contract_address=?")
         .bind(f.application.configuration().postsContract).first<{ next_block: string; checkpoint_hash: string }>(),
       height = async () => Number(await f.chain.rpc("eth_blockNumber")),
