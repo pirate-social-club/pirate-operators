@@ -1,0 +1,24 @@
+name: probe-first-song-wait
+on:
+  push:
+    branches: ['probe/first-song-wait-*-20261224']
+permissions:
+  contents: read
+jobs:
+  web:
+    strategy:
+      fail-fast: false
+      matrix:
+        script: [test, 'test:components', typecheck]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          wait $a; wait $b
+          npm run ${{ matrix.script }} --prefix apps/web
