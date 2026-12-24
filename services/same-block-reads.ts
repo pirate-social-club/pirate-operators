@@ -23,8 +23,10 @@ const nameOf = (method: string, args: Record<string, unknown>) =>
     return abis.get(value);
   });
 
-/** What the chain answered at one exact safe block, in this process only, and
- * only for requests that show something (`showsOnly`).
+/** What the chain answered at one exact safe block, in this process only. One
+ * instance is shared by the requests that show something (`showsOnly`). The
+ * question before a post (`asksBeforePost`) has one of its own, which ends with
+ * that request: its later looks may stand on its first, and on nothing else.
  *
  * The caller's whole proof runs every time, with its clock and all its checks.
  * It asks for the chain id and the safe block, and if that block has the very
@@ -52,7 +54,7 @@ export class SameBlockReads {
       block = undefined;
       fresh = new Map();
       if (typeof found.hash !== "string" || typeof found.number !== "bigint") return;
-      const key = `${about}:${found.hash}`,
+      const key = `${about}:${found.number}:${found.hash}`,
         began = performance.now();
       // No request may wait on a promise of another one, so it watches this memory.
       while (!this.blocks.has(key) && this.proving.has(key) &&
