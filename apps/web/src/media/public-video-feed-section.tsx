@@ -17,6 +17,11 @@ import {
 /** Pages read at once to reach as far back as the songs do, at most. */
 const PAGES = 3;
 
+interface VideoPage {
+  readonly videos: readonly ShellPublicVideo[];
+  readonly cursor: string | null;
+}
+
 /** Reads the public videos for the community feed and asks before one is
  * removed. The feed lists them among its songs.
  * Uses credentials: "omit" so public visibility never depends on an author session. */
@@ -67,7 +72,7 @@ export function PublicVideoFeedSection(props: {
   async function page(
     from: string | null,
     signal: AbortSignal,
-  ): Promise<{ videos: ShellPublicVideo[]; cursor: string | null }> {
+  ): Promise<VideoPage> {
     const response = await transport(
       `/api/media/feed${from === null ? "" : `?cursor=${encodeURIComponent(from)}`}`,
       { credentials: "omit", cache: "no-store", signal },
@@ -92,9 +97,12 @@ export function PublicVideoFeedSection(props: {
       let videos: ShellPublicVideo[] = [], from: string | null = null, pages = 0;
       do {
         // A later page that fails is asked for again at the end of the list.
-        const answer = await page(from, request.signal).catch((error: unknown) => {
-          if (pages === 0) throw error;
-        });
+        const answer: VideoPage | undefined = await page(from, request.signal).catch(
+          (error: unknown) => {
+            if (pages === 0) throw error;
+            return undefined;
+          },
+        );
         if (!answer) break;
         videos = [...videos, ...answer.videos];
         from = answer.cursor;
