@@ -12,6 +12,7 @@ import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
 import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, postRoom, readMediaDisk, uploadsLeave } from "../packages/community-media/room.ts";
 import { CommunityError } from "../packages/community/common.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
+import { BoundMediaProcessor, communityMediaRender } from "../packages/community-media/processor-transport.ts";
 import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
@@ -823,4 +824,115 @@ test("recovery propagates unrelated save failures", async (t) => {
     };
     await assert.rejects(f.service.recover(), (error) => error === failure);
   }
+});
+
+// How a video that waits to be posted can be lost or left over:
+// 1. Its limit from the upload passes while the wallet is empty or the row is
+//    long, and it is erased without a word. An earlier release stored that limit.
+// 2. The process stops while it is made ready, and the sweep or the renderer,
+//    which reads the row itself, takes it for old.
+// 3. It fails after that limit, and the notice goes in the same minute.
+// 4. Nothing ends any more: uploads that never came, private takes, failed ones.
+// 5. Its song is withdrawn for good, and it waits for ever.
+const LONG = PUBLIC_RETENTION_MS + 86_400_000;
+
+test("a video waits for an empty wallet or a long row as long as it takes, and is posted", async (t) => {
+  const f = await videos(t);
+  const { client } = f.service.ports.video!.posting(), { getBalance } = client;
+  // The installed renderer's own request and checks. Only FFmpeg is a stand-in.
+  const encoder = f.ports.processor!;
+  f.ports.processor = new BoundMediaProcessor({
+    fetch: async (input, init) =>
+      communityMediaRender(
+        new Request(input, { ...init, body: await new Response(init?.body).arrayBuffer() }),
+        encoder,
+        {
+          authorize: async () => true,
+          current: (_community, id) => f.repository.get(id),
+          song: async () => f.song,
+          now: f.now,
+        },
+      ),
+  });
+  client.getBalance = async () => 0n;
+  const unpaid = await f.ready({ ...upload, requestId: "empty_wallet" });
+  assert.deepEqual([unpaid.state, unpaid.videoPost], ["publishing", undefined]);
+  // The owner's page counts what waits for the wallet by this code.
+  assert.equal(unpaid.error, "publication_publisher_balance_low");
+  Object.assign(f.ports.quota, { perCommunityDaily: 1 });
+  await f.repository.save(unpaid, { storedAt: f.now() });
+  const inRow = await f.ready({ ...upload, requestId: "long_row" });
+  assert.equal(inRow.waitingSince, f.now());
+  await f.repository.save(await f.repository.get(unpaid.id), { storedAt: undefined });
+  // An earlier release stored this limit for both.
+  const old = f.now() + PUBLIC_RETENTION_MS;
+  for (const { id } of [unpaid, inRow])
+    await f.repository.save(await f.repository.get(id), { expiresAt: old });
+  // The process stopped in the middle of this one, and this one never arrived.
+  const stopped = await f.reserve({ ...upload, requestId: "stopped_midway" });
+  await f.service.upload(stopped.id, actor, f.source);
+  await f.repository.save(await f.repository.get(stopped.id), {
+    state: "processing", claim: "gone", leaseUntil: f.now() + 1, attempts: 1,
+  });
+  const unsent = await f.reserve({ ...upload, requestId: "never_arrived" });
+  const take = await f.ready({ requestId: "private_take" });
+
+  f.setNow(f.now() + LONG);
+  const woken: string[] = [];
+  f.ports.enqueue = async (id: string) => void woken.push(id);
+  await f.service.recover();
+  for (const { id } of [unsent, take])
+    assert.equal((await f.repository.get(id)).state, "expired");
+  for (const { id } of [unpaid, inRow])
+    assert.equal((await f.repository.get(id)).expiresAt, Number.MAX_SAFE_INTEGER);
+  const kept = [unpaid.id, inRow.id, stopped.id].sort();
+  assert.deepEqual([...woken].sort(), kept);
+  const { items } = await f.service.ownerVideos(actor);
+  assert.deepEqual(items.map(({ id }) => id).sort(), kept);
+  for (const id of kept)
+    assert.ok(["processing", "queued"].includes((await f.service.status(id, actor)).state));
+
+  client.getBalance = getBalance;
+  f.ports.quota = { ...f.ports.quota, perCommunityDaily: 10 } as typeof f.ports.quota;
+  for (const id of kept) {
+    await f.service.process(id);
+    f.posts.mine();
+    await f.service.process(id);
+    const posted = await f.repository.get(id);
+    assert.equal(posted.state, "ready");
+    assert.ok(posted.videoPost?.transactionHash);
+  }
+});
+
+test("a video that fails late is told to its author for thirty days, and then goes", async (t) => {
+  const f = await videos(t);
+  const { id } = await f.reserve({ ...upload, requestId: "fails_late" });
+  await f.service.upload(id, actor, f.source);
+  f.setNow(f.now() + LONG);
+  f.ports.processor = { render: async () => { throw new MediaError("media_video_invalid", 422); } };
+  await f.service.process(id);
+  const told = async () => (await f.repository.failedVideos(actor.accountId, 5)).map((video) => video.id);
+  await f.service.recover();
+  assert.deepEqual(await told(), [id]);
+  const status = await f.service.status(id, actor);
+  assert.deepEqual([status.state, status.canRetry], ["failed", true]);
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.service.recover();
+  assert.deepEqual(await told(), []);
+  assert.equal((await f.media.list({ prefix: f.service.prefix(id) })).objects.length, 0);
+});
+
+test("a waiting video whose song was withdrawn fails with that reason", async (t) => {
+  const f = await videos(t);
+  const { client } = f.service.ports.video!.posting();
+  client.getBalance = async () => 0n;
+  const { id } = await f.ready({ ...upload, requestId: "song_goes" });
+  f.setNow(f.now() + LONG);
+  const { song } = f.service.ports;
+  f.service.ports.song = async (...asked) => ({ ...(await song(...asked)), withdrawn: true });
+  await f.service.process(id);
+  const [failed] = await f.repository.failedVideos(actor.accountId, 5);
+  assert.deepEqual([failed?.id, failed?.error], [id, "song_withdrawn"]);
+  await f.service.recover();
+  assert.equal((await f.service.status(id, actor)).state, "failed");
 });

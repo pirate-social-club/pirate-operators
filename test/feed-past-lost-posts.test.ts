@@ -9,6 +9,10 @@
 // - a song is passed over although its files are only slow: one of the new bucket,
 //   one that another gateway still has, or any at all while the owner has not
 //   given up the old bucket;
+// - one minute in which every gateway fails decides for good: at once, or after a
+//   restart, or although the file was read in between;
+// - the same file is stored in the new bucket during the second look, and the song is
+//   given up all the same;
 // - after a second return nothing says any more that the first bucket is gone. The
 //   feed stops again, a song that the first loss left without files waits for
 //   ever, or a song of the second bucket, which still exists, is passed over;
@@ -16,6 +20,7 @@
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import type { Hex } from "viem";
+import { FILES_LOST_PATH } from "../packages/community/lost-files.ts";
 import { loadJob } from "../packages/community/publication-store.ts";
 import { communityQueue, communityScheduled } from "../services/community-application.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
@@ -64,10 +69,13 @@ async function site(t: TestContext) {
     const response = await f.application.fetch("/api/feed");
     return { status: response.status, text: await response.text() };
   };
-  /** One tick. Its queue is delivered only with `deliver`. */
-  const tick = async (deliver = false) => {
-    await db.prepare("UPDATE publication_jobs SET due_at=0,lease_until=0 WHERE phase NOT IN ('published','failed')").run();
-    await communityScheduled(env).catch((error: unknown) => { said.push(String(error)); });
+  /** One tick. Its queue is delivered only with `deliver`. The minutes between two
+   * looks at a file are over, unless a new process looks with its clock `ahead`. */
+  const tick = async (deliver = false, ahead?: number) => {
+    if (ahead === undefined) await db.prepare(`UPDATE transaction_guards SET guard_id=substr(guard_id,1,length(guard_id)-13)||(CAST(substr(guard_id,-13) AS INTEGER)-300000)
+      WHERE guard_id LIKE 'files-unread:%'`).run();
+    await db.prepare("UPDATE publication_jobs SET due_at=0,lease_until=0 WHERE phase NOT IN ('published','failed') AND COALESCE(lease_token,'') NOT LIKE 'files-lost:%'").run();
+    await communityScheduled(ahead === undefined ? env : { ...env, CLOCK_NOW: () => Date.now() + ahead }).catch((error: unknown) => { said.push(String(error)); });
     for (const body of jobs.splice(0)) if (deliver && body.jobId)
       await communityQueue({ messages: [{ body, ack() {}, retry() {} }] } as never, env).catch((error: unknown) => { said.push(String(error)); });
     await chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] });
@@ -118,6 +126,67 @@ test("the feed goes on past a song that was posted after the copy", { timeout: 3
   await s.settle("the feed", async () => (await s.feed()).status === 200);
   assert.deepEqual(await s.passed(), [postId]);
   await s.goesOn(postId);
+});
+
+test("one failed look at a lost bucket's files decides nothing, and an answer starts from zero", { timeout: 300_000 }, async (t) => {
+  const s = await site(t), { contents } = s.chain, back = await s.copy(), minute = 60_000,
+    gone = await s.publish(), before = new Set(contents.keys());
+  await back();
+  const slow = await s.publish(), files = [...contents].filter(([cid]) => !before.has(cid)),
+    at = async (minutes: number) => {
+      await s.tick(false, minutes * minute);
+      return s.passed();
+    };
+  assert.ok(files.length > 0);
+  await back();
+  await s.f.replaceStorage();
+  await stops(s);
+  assert.deepEqual(await at(0), [], "the first look decides nothing");
+  assert.deepEqual(await at(4), [], "nor does another one too soon");
+  await stops(s);
+  for (const [cid, bytes] of files) contents.set(cid, bytes);
+  assert.deepEqual(await at(5.1), [gone.postId], "the second look decides, and the other song has an answer");
+  for (const [cid] of files) contents.delete(cid);
+  assert.deepEqual(await at(5.2), [gone.postId]);
+  assert.deepEqual(await at(9), [gone.postId], "its first failed look before the answer does not count");
+  for (const [cid, bytes] of files) contents.set(cid, bytes);
+  const { status, text } = await s.feed();
+  assert.equal(status, 200, text);
+  assert.deepEqual(await s.indexed(), [slow.postId]);
+});
+
+test("a song whose file is stored again during the second look is waited for", { timeout: 300_000 }, async (t) => {
+  const s = await site(t), { contents } = s.chain, { env } = s.f.application, before = new Set(contents.keys()),
+    back = await s.copy(), { postId } = await s.publish(), files = [...contents].filter(([cid]) => !before.has(cid));
+  await back();
+  await s.f.replaceStorage();
+  await stops(s);
+  await s.tick();
+  assert.deepEqual(await s.passed(), []);
+  // The pin service has answered, and the gateways are asked now.
+  const service = env.COMMUNITY_PIN_SERVICE!;
+  let stored = false;
+  env.COMMUNITY_PIN_SERVICE = { fetch: async (request: Request) => {
+    const asked = new URL(request.url).pathname === FILES_LOST_PATH
+        ? (await request.clone().json() as { body: { manifestUri?: string } }).body.manifestUri : undefined,
+      response = await service.fetch(request);
+    if (asked && !stored) {
+      stored = true;
+      s.f.pinJournal((journal) => {
+        journal.prepare("INSERT INTO funded_pins VALUES('again','r','g',?,'confirmed',NULL,NULL,1)").run(JSON.stringify({ uri: asked }));
+        journal.prepare("INSERT INTO pin_credentials VALUES('again',2)").run();
+      });
+    }
+    return response;
+  } } as unknown as Fetcher;
+  await s.tick();
+  assert.ok(stored);
+  for (let run = 0; run < 2; run++) await s.tick();
+  assert.deepEqual(await s.passed(), []);
+  for (const [cid, bytes] of files) contents.set(cid, bytes);
+  const { status, text } = await s.feed();
+  assert.equal(status, 200, text);
+  assert.deepEqual(await s.indexed(), [postId]);
 });
 
 // The lost site has finished the song, so the recognition service holds it as posted.

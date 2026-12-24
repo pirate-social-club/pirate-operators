@@ -27,6 +27,7 @@ import {
   mayRetry,
   startsAfresh,
   mediaText,
+  outOfTime,
   NEW_CHOREOGRAPHY_CLIP_POLICY,
   UNSUBMITTED_TTL_MS,
   MAX_MEDIA_BYTES,
@@ -326,7 +327,7 @@ export class CommunityMedia {
   }
   async usable(record: MediaRecord, head?: VideoHead) {
     requireMedia(
-      !terminal(record) && this.ports.now() < record.expiresAt,
+      !terminal(record) && !outOfTime(record, this.ports.now()),
       "media_unavailable",
       410,
     );
@@ -504,7 +505,7 @@ export class CommunityMedia {
   }
   statusOf(record: MediaRecord): MediaStatus {
     const expired =
-      this.ports.now() >= record.expiresAt ||
+      outOfTime(record, this.ports.now()) ||
       (["uploading", "receiving"].includes(record.state) &&
         this.ports.now() >= record.uploadExpiresAt);
     return {

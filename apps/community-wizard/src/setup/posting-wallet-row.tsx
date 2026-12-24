@@ -1,4 +1,4 @@
-// Live-page row of the wallet that pays the network fees of every post. Songs
+// Live-page row of the wallet that pays the network fees of every post. Posts
 // that wait for funds go on by themselves after a refill, so it has no button.
 import { Show } from "solid-js";
 import { cn, IconWarningCircle, TokenETH } from "../design-system.ts";
@@ -14,11 +14,11 @@ function about(posts: number): string {
 export function postingWalletDetail(wallet: Web2PostingWalletView): string {
   const balance = wallet.balance;
   if (!balance) return "Couldn’t read the balance.";
-  if (wallet.feesTooHigh) return `Network fees are too high.${balance.waitingSongs ? " Songs are waiting." : ""}`;
+  if (wallet.feesTooHigh) return `Network fees are too high.${balance.waitingSongs ? " Posts are waiting." : ""}`;
   const posts = `${about(balance.posts)} ${balance.posts === 1 ? "post" : "posts"}`;
   if (!balance.low) return `Enough for about ${posts}`;
-  const songs = balance.waitingSongs;
-  if (songs) return `Add funds. ${songs} ${songs === 1 ? "song is" : "songs are"} waiting.`;
+  const waiting = balance.waitingSongs;
+  if (waiting) return `Add funds. ${waiting} ${waiting === 1 ? "post is" : "posts are"} waiting.`;
   return balance.posts === 0 ? "Add funds to post." : `Add funds. About ${posts} left.`;
 }
 

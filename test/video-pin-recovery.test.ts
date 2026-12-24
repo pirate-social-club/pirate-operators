@@ -337,6 +337,33 @@ test("an owner without the old bucket goes on with another one, and a removal th
   assert.deepEqual(await save(second.vault, "offline-fixture", null), { state: "saved", generation: 3, recovered: false });
 });
 
+// Ways to fail: the second bucket, which says nothing about the file, is asked for it.
+// Its "not pinned" is noted as removed, or a file of the same content is removed there.
+for (const retained of [true, false])
+  test(`after a second return a file of the first bucket is asked of no other: ${retained ? "with" : "without"} the same content there`, async (t) => {
+    const f = await setup(t);
+    assert.equal((await f.run()).status, 200);
+    f.provider.offline = true;
+    await assert.rejects(f.run(post, true));
+    f.provider.offline = false;
+    const first = await comeBack(t, f, false);
+    assert.equal((await save(first.vault, "wrong-bucket", null, true)).state, "saved");
+    await first.pins.close();
+    // The next start notes the choice, before the site is lost once more.
+    await (await openCommunityPinExecutor({ stateRoot: first.stateRoot, lease: f.lease, vault: first.vault, installationId, send: f.send })).close();
+    const journalPath = join(first.stateRoot, "community-pin-journal/pin-journal.sqlite"),
+      second = await comeBack(t, { ...f, journalPath }, false);
+    assert.equal((await save(second.vault, "offline-fixture", null)).state, "saved");
+    assert.equal(await second.vault.goneThrough(), 0);
+    f.provider.retained = retained;
+    const before = [f.provider.lookups, f.provider.removals];
+    assert.deepEqual(await (await second.run(true)).json(), { removed: true });
+    assert.deepEqual([f.provider.lookups, f.provider.removals, f.provider.retained], [...before, retained]);
+    const journal = new DatabaseSync(join(second.stateRoot, "community-pin-journal/pin-journal.sqlite"), { readOnly: true });
+    t.after(() => journal.close());
+    assert.equal(journal.prepare("SELECT count(*) AS n FROM pin_removals_impossible").get()!.n, 1);
+  });
+
 test("the word of the owner does not count if the token sees the files of the lost site", async (t) => {
   const f = await setup(t);
   assert.equal((await f.run()).status, 200);

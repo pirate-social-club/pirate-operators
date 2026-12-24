@@ -36,6 +36,8 @@ import {
   type VideoRole,
 } from "../packages/community-media/video-pin.ts";
 import {
+  failedLimit,
+  NO_LIMIT,
   requireMedia,
   terminal,
 } from "../packages/community-media/validation.ts";
@@ -53,14 +55,24 @@ import { executePostingAndLook } from "./posting-receipt.ts";
 
 const encode = (value: unknown) => new TextEncoder().encode(canonical(value));
 
+/** Its post may be on its way or public. Missing means an older journal. */
+function maybeSent({ videoPost }: MediaRecord) {
+  const create: DispatchOperation | undefined = videoPost?.operation;
+  return !!videoPost?.transactionHash || (!!create && create.retryAt !== null);
+}
+
 async function current(service: CommunityMedia, record: MediaRecord) {
   const song = await service.usable(record);
+  // A post that may be out is finished. Then the video is as any other that was
+  // public when its song was withdrawn: kept, and shown to nobody here.
+  requireMedia(!song.withdrawn || maybeSent(record), "song_withdrawn", 410);
   requireMedia(
     record.purpose === "public-feed" &&
       record.publicConsent &&
       record.publicationConsent === VIDEO_CONSENT &&
       song.allowsDerivatives !== false &&
-      (await service.capability({ accountId: record.accountId }, song)).allowed,
+      (song.withdrawn ||
+        (await service.capability({ accountId: record.accountId }, song)).allowed),
     "media_public_posting_not_permitted",
     403,
   );
@@ -70,6 +82,7 @@ async function current(service: CommunityMedia, record: MediaRecord) {
     "media_state_changed",
     409,
   );
+  return song;
 }
 
 async function changePin(
@@ -373,7 +386,7 @@ async function publishInTurn(
       });
     return;
   }
-  await current(service, record);
+  const { withdrawn } = await current(service, record);
   if (!journal?.operation) {
     const object = await bucket.get(record.renditionKey);
     requireMedia(
@@ -456,6 +469,12 @@ async function publishInTurn(
     const sent = await send(record).catch(async (error: unknown) => {
       // Once a send was noted, only a later run may judge it.
       if (!mayReplace) throw error;
+      // Nothing new is signed for a withdrawn song. What was sent may have failed
+      // or lost its nonce, and endUnpostable finds out which.
+      if (withdrawn) {
+        if (error instanceof CommunityError && error.code === "publication_reverted") throw error;
+        throw new CommunityError("song_withdrawn", 410);
+      }
       record = await replaceUnsentCreate(service, record, posting, error);
       await finishCreateReplacement(record, posting);
       return send(record);
@@ -477,10 +496,51 @@ async function publishInTurn(
     sourceKey: undefined,
     videoPost: journal,
     readyAt: service.ports.now(),
-    expiresAt: Number.MAX_SAFE_INTEGER,
+    expiresAt: NO_LIMIT,
     error: undefined,
   });
   if (journal.routinePending) await projectVideoRoutine(service, ready);
+}
+
+/** Ends a video that can never be posted, with its reason: its song was withdrawn
+ * before anything was sent, or the chain refused its post. The fee is settled
+ * before the state is saved, so after a stop the next run does both again.
+ * False while its post may still be public. */
+export async function endUnpostable(
+  service: CommunityMedia,
+  record: MediaRecord,
+  reason: string,
+): Promise<boolean> {
+  const reverted = reason === "publication_reverted";
+  if (!reverted && reason !== "song_withdrawn") return false;
+  const { repository } = service.ports;
+  let journal = record.videoPost;
+  if (journal?.transactionHash) return false;
+  if (journal?.operation) {
+    const posting = videoPosting(service, () => record, 1),
+      create: DispatchOperation = journal.operation;
+    // A delivery that is about to send this must lose its last write first.
+    record = await repository.save(record, {});
+    await finishCreateReplacement(record, posting);
+    const ended: DispatchOperation = { ...create };
+    if (await closeUnsentVideoCreate(operation(create), posting, create.retryAt))
+      ended.retryAt = null;
+    else {
+      if (!reverted) return false;
+      const { revertedHash } = await reconcileWithdrawnVideoCreate(record, operation(create), posting);
+      if (!revertedHash) return false;
+      ended.revertedHash = revertedHash;
+    }
+    journal = { ...journal, operation: ended };
+  } else if (reverted) return false;
+  await repository.save(record, {
+    ...failedLimit(record, service.ports.now()),
+    state: "failed",
+    waitingSince: undefined,
+    error: reason,
+    ...(journal ? { videoPost: journal } : {}),
+  });
+  return true;
 }
 
 // A failed selection or reference registration must not publish a second post.
@@ -504,8 +564,9 @@ export async function projectVideoRoutine(
     video.reads,
     song,
   );
-  await current(service, ready);
-  await onRoutineReady(ready);
+  // Registering costs a fee, and nobody can dance to a withdrawn song.
+  const { withdrawn } = await current(service, ready);
+  if (!withdrawn) await onRoutineReady(ready);
   await repository.save(ready, {
     videoPost: { ...ready.videoPost, routinePending: false },
   });

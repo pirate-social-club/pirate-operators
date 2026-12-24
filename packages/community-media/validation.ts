@@ -1,3 +1,4 @@
+import { VIDEO_CONSENT } from "./contracts.ts";
 import type {
   MediaBinding,
   MediaDurationPolicy,
@@ -29,7 +30,8 @@ export function returnedTry(
   code: string,
 ): Partial<Pick<MediaRecord, "attempts" | "interruptions">> {
   const attempts = Math.max(0, record.attempts - 1);
-  // Nothing was rendered, so this can go on until the recording expires.
+  // Nothing was rendered, so this can go on: a public video waits as long as it
+  // takes, a private recording until it expires.
   if (code === "media_processor_busy" || code === "media_renderer_unreachable")
     return { attempts };
   const interruptions = (record.interruptions ?? 0) + 1;
@@ -50,8 +52,9 @@ const RECORDING_FAULTS: ReadonlySet<string> = new Set([
  * it keeps its bound. */
 export const startsAfresh = (record: Pick<MediaRecord, "purpose" | "error">) =>
   record.purpose === "public-feed" && !RECORDING_FAULTS.has(record.error ?? "");
-export const mayRetry = (record: Pick<MediaRecord, "purpose" | "error" | "attempts">) =>
-  record.attempts < MAX_ATTEMPTS || startsAfresh(record);
+/** One whose post was signed has used up its one post, so it goes up anew instead. */
+export const mayRetry = (record: Pick<MediaRecord, "purpose" | "error" | "attempts" | "videoPost">) =>
+  !record.videoPost?.operation && (record.attempts < MAX_ATTEMPTS || startsAfresh(record));
 export function isRetryableMediaRenderError(code: string): boolean {
   return RETRYABLE_MEDIA_RENDER_ERRORS.has(code);
 }
@@ -269,6 +272,25 @@ export function readyFacts(record: MediaRecord): ReadyMedia {
 export function terminal(record: MediaRecord) {
   return ["withdrawn", "revoked", "expired"].includes(record.state);
 }
+/** The community has the whole video and is to post it. From here on it ends only
+ * by being posted, by failing, which its author is told, or by being removed. The
+ * state decides, so it also holds for videos that an earlier release accepted. */
+export const awaitsPosting = (record: MediaRecord) =>
+  record.purpose === "public-feed" &&
+  record.publicationConsent === VIDEO_CONSENT &&
+  ["queued", "processing", "publishing"].includes(record.state);
+/** Whether its time is over. One that waits to be posted has no limit. */
+export const outOfTime = (record: MediaRecord, now: number) =>
+  now >= record.expiresAt && !awaitsPosting(record);
+/** Stored for a public video that is being posted or is posted. */
+export const NO_LIMIT = Number.MAX_SAFE_INTEGER;
+/** The limit of a video that fails now. It had none while it waited, and its
+ * author needs time to read the notice and try again. */
+export const failedLimit = (
+  record: MediaRecord,
+  now: number,
+): Partial<Pick<MediaRecord, "expiresAt">> =>
+  awaitsPosting(record) ? { expiresAt: now + PUBLIC_RETENTION_MS } : {};
 /** Bounded even when Content-Length is missing or dishonest. */
 export async function readMediaBody(
   request: { body: ReadableStream<Uint8Array> | null },

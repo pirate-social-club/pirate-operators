@@ -3,6 +3,8 @@ import {
   digest,
   isRetryableMediaRenderError,
   MediaError,
+  NO_LIMIT,
+  outOfTime,
   publicSongBinding,
   requireMedia,
   sha256,
@@ -10,6 +12,7 @@ import {
 import { reconcileMediaArtifact } from "./community-media-reconciliation.ts";
 
 import {
+  endUnpostable,
   publishVideo,
   projectVideoRoutine,
   videoAwaitsReceipt,
@@ -25,6 +28,13 @@ const RECEIPT_WAKE_SECONDS = [2, 3, 5, 10] as const;
 // only reconciles the add that was already made.
 const PIN_WAKE_SECONDS = [2, 3, 5, 10] as const;
 
+/** Why the community cannot pay for a post now. Kept on the video, as on a song,
+ * so that the owner's page can count what waits for it. */
+const UNPAID: ReadonlySet<string | undefined> = new Set([
+  "publication_publisher_balance_low",
+  "publication_fee_exceeds_cap",
+]);
+
 /** Save the request before sending it, so the count holds across restarts and
  * concurrent deliveries. Returns the delay, or null when the sweep decides. */
 async function pendingPublication(
@@ -33,6 +43,10 @@ async function pendingPublication(
   code: string,
 ) {
   const { repository } = service.ports;
+  if (saved.state !== "publishing") return null;
+  // What cannot be settled now stays as it is, and the next sweep tries again.
+  if (await endUnpostable(service, saved, code).catch(() => false)) return null;
+  saved = await repository.get(saved.id);
   if (saved.state !== "publishing") return null;
   // One that waits for its turn is woken by the sweep when that comes.
   const pinning = code === "video_pin_pending" && !saved.videoPost?.operation &&
@@ -46,10 +60,15 @@ async function pendingPublication(
     (pinning || videoAwaitsReceipt(saved, service.ports.now() + delay * 1000));
   // A durable publishing row is retried by the same scheduled sweep as queued
   // renders. Never re-render or replace a prepared transaction.
-  if (!look && saved.error) return null;
+  const reason = UNPAID.has(code)
+    ? code
+    : saved.error && !UNPAID.has(saved.error)
+      ? saved.error
+      : "media_publication_pending";
+  if (!look && saved.error === reason) return null;
   try {
     await repository.save(saved, {
-      error: saved.error ?? "media_publication_pending",
+      error: reason,
       ...(look ? { [pinning ? "pinWakes" : "receiptWakes"]: wakes + 1 } : {}),
     });
     if (!look) return null;
@@ -160,7 +179,7 @@ export async function processCommunityMedia(
         }
         const now = service.ports.now();
         requireMedia(
-          now < record.leaseUntil! && now < record.expiresAt,
+          now < record.leaseUntil! && !outOfTime(record, now),
           "media_processing_lease_expired",
           409,
         );
@@ -217,6 +236,7 @@ export async function processCommunityMedia(
     );
     const readyRecord = await service.ports.repository.save(record, {
       state: record.publicationConsent ? "publishing" : "ready",
+      expiresAt: record.publicationConsent ? NO_LIMIT : record.expiresAt,
       renditionKey: outputKey,
       rendition: output.facts,
       readyAt: service.ports.now(),

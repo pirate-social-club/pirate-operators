@@ -12,8 +12,8 @@
 // A song whose manifest cannot be read waits instead, and its nonce with it: the
 // song index stops at a post it cannot read, and the feed with it. If its files
 // were in a bucket that is recorded as lost, it would wait for ever. Then the
-// song ends, the site keeps its post from the index, and the post goes out to
-// use up the nonce.
+// song ends once two looks some minutes apart have failed, the site keeps its
+// post from the index, and the post goes out to use up the nonce.
 import {
   parseTransaction,
   recoverTransactionAddress,
@@ -52,6 +52,7 @@ import {
   type StoredPost,
   type StoredTransaction,
 } from "./outdated-publisher-nonce.ts";
+import { filesGone } from "./unread-files.ts";
 
 /** Posts looked at in one run. The next run goes on after them. */
 const POSTS_PER_RUN = 20;
@@ -293,17 +294,21 @@ export async function manifestReadable(db: D1Database, jobId: string, transport:
   }
 }
 
-const postIdOf = (song: ExternalOperation) =>
+export const postIdOf = (song: Pick<ExternalOperation, "request_json">) =>
   (JSON.parse(song.request_json) as { publication: FirstPublication }).publication.postId;
 
 /** The files of this song are gone for good. Its author may post it again, and
- * its post, which can still go out or is there already, is never shown. */
-export async function loseFiles(post: StoredPost, ports: PostingPorts, transactionHash: Hex, nonce: number, now: number) {
+ * its post, which can still go out or is there already, is never shown. `write`
+ * makes this one write under a condition. */
+export async function loseFiles(
+  post: StoredPost, ports: PostingPorts, transactionHash: Hex, nonce: number, now: number,
+  write: (statements: D1PreparedStatement[]) => Promise<unknown> = (statements) => ports.db.batch(statements),
+) {
   const { db } = ports, { communityId } = ports.config, code = STORAGE_REPLACED,
     postId = await db.prepare("SELECT json_extract(request_json,'$.publication.postId') AS id FROM external_operations WHERE operation_id=?")
       .bind(post.operation_id).first<string>("id");
   insist(postId, "publication_nonce_record_missing", 503);
-  await db.batch([
+  await write([
     db.prepare("INSERT INTO transaction_guards(guard_id,valid) VALUES(?,1) ON CONFLICT DO NOTHING")
       .bind(filesLostGuard(communityId, postId)),
     db
@@ -353,6 +358,8 @@ export async function restoreReplacedPosts(
     errors: unknown[] = [],
     marked = async (song: ExternalOperation) =>
       (await postsWithoutFiles(db, ports.config.communityId)).has(postIdOf(song)),
+    gone = (song: ExternalOperation, readable: boolean) =>
+      filesGone(db, { communityId: ports.config.communityId, postId: postIdOf(song), jobId: song.job_id }, readable, clock()),
     indexed = async (song: ExternalOperation) =>
       await db.prepare("SELECT 1 FROM public_post_revisions WHERE community_id=? AND post_id=?")
         .bind(ports.config.communityId, postIdOf(song)).first() !== null;
@@ -378,10 +385,10 @@ export async function restoreReplacedPosts(
     // Sent before the site was lost, and not known to the copy it returned from.
     // The index cannot read it, and stops there. Another gateway may still have it.
     if ("song" in found && !ended && !refused && !(await indexed(found.song)) &&
-      (await stored(post, ports)).revision === BigInt(ports.config.configurationRevision) && await filesLost(post.id) &&
-      !(await manifestReadable(db, post.id, transport))) {
-      await loseFiles(post, ports, hash, nonce, clock());
-      return false;
+      (await stored(post, ports)).revision === BigInt(ports.config.configurationRevision) && await filesLost(post.id)) {
+      const readable = await manifestReadable(db, post.id, transport);
+      if (await gone(found.song, readable)) await loseFiles(post, ports, hash, nonce, clock());
+      if (!readable) return false;
     }
     // The network could still take a refused post in again where it succeeds.
     if (refused && !final) return false;
@@ -452,7 +459,8 @@ export async function restoreReplacedPosts(
       let ready = true;
       if (decision.kind === "send" && "song" in found && tx.revision === present && !(await marked(found.song))) {
         ready = await manifestReadable(db, found.post.id, transport);
-        if (!ready && await filesLost(found.post.id)) {
+        const given = !ready && await filesLost(found.post.id);
+        if ((ready || given) && await gone(found.song, ready)) {
           await loseFiles(found.post, ports, hash, open, clock());
           ready = true; // Nobody is shown it, and it frees its nonce.
         } else if (!ready) say("publication_files_unreadable", found.post, hash, open);

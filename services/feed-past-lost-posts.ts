@@ -9,6 +9,7 @@ import type { ExternalOperation } from "../packages/community/publication-store.
 import { syncPublicSongs, type PublicReadPorts } from "./community-public.ts";
 import { outcome, settle, stored, type StoredPost } from "./outdated-publisher-nonce.ts";
 import { loseFiles } from "./replaced-posts.ts";
+import { filesGone, lookedJustNow } from "./unread-files.ts";
 
 /** Whether a manifest is in no present bucket and was in one that the owner has
  * recorded as gone. Only the site's own pin service can tell. */
@@ -19,10 +20,10 @@ const ENDED = new Set(["published", "failed"]);
 const READS = 8;
 
 /** The song index stops at a post whose manifest it cannot read. If that file was
- * in a bucket that is recorded as gone, it can never be read, so the post is
- * marked and the index goes past it. Of a returned site, this also finds the posts
- * that the lost one made after the copy. Any other manifest is waited for. Asks
- * nothing unless a reader has found the index stopped. */
+ * in a bucket that is recorded as gone, and two looks some minutes apart have
+ * failed, the post is marked and the index goes past it. Of a returned site, this
+ * also finds the posts that the lost one made after the copy. Any other manifest is
+ * waited for. Asks nothing unless a reader has found the index stopped. */
 export async function passLostPosts(
   ports: PostingPorts,
   reads: PublicReadPorts,
@@ -49,25 +50,32 @@ export async function passLostPosts(
   for (const log of page as unknown as { args: Record<string, unknown>; transactionHash: string; blockNumber: bigint }[]) {
     if (log.args.kind !== 0) continue;
     const event = publicationEvent(log.args, reads.profile);
-    if (marked.has(event.postId)) continue;
+    if (marked.has(event.postId) || await lookedJustNow(db, communityId, event.postId, clock())) continue;
     const { timestamp } = await reads.client.getBlock({ blockNumber: log.blockNumber }),
-      { transactionHash } = log;
-    if (await manifestLost(event.manifestURI, Number(timestamp)))
-      lost.push({ event, transactionHash, job: await jobOf(primary, event.postId) });
+      { transactionHash } = log, stillLost = () => manifestLost(event.manifestURI, Number(timestamp));
+    if (await stillLost()) lost.push({ event, transactionHash, stillLost, job: await jobOf(primary, event.postId) });
   }
   for (let at = 0; at < lost.length; at += READS) {
     // Another gateway may still have it. Then it is shown like any other.
-    const gone = (await Promise.all(lost.slice(at, at + READS).map(async (post) =>
-      await fetchPublicIpfs(post.event.manifestURI, post.event.manifestSha256, 1024 * 1024, reads.transport)
-        .then(() => [], () => [post])))).flat();
-    for (const post of gone) await pass(post, ports, clock);
-    if (gone.length) return; // The next run goes on.
+    const looks = await Promise.all(lost.slice(at, at + READS).map(async (post) => ({
+      post,
+      readable: await fetchPublicIpfs(post.event.manifestURI, post.event.manifestSha256, 1024 * 1024, reads.transport).then(() => true, () => false),
+    })));
+    for (const { post, readable } of looks) {
+      const song = { communityId, postId: post.event.postId, jobId: post.job?.job_id };
+      if (!(await filesGone(db, song, readable, clock()))) continue;
+      // Its own run may have stored the same file in the present bucket meanwhile.
+      if (await post.stillLost()) await pass(post, ports, clock);
+      else await filesGone(db, song, true, clock());
+    }
+    if (looks.some(({ readable }) => !readable)) return; // The next run goes on.
   }
 }
 
 interface Post {
   event: ReturnType<typeof publicationEvent>;
   transactionHash: string;
+  stillLost: () => Promise<boolean>;
   job: Awaited<ReturnType<typeof jobOf>>;
 }
 
