@@ -167,7 +167,7 @@ export function ManagementShell(props: ManagementShellProps) {
           onBackClick={() => props.onBack()}
           trailingAction={props.badge ? <Badge text={props.badge} /> : undefined}
         />
-        <main class="flex min-w-0 flex-1 flex-col p-5 md:p-8">
+        <main class="flex min-w-0 flex-1 flex-col p-5 [--state-above:calc(env(safe-area-inset-top)_+_4.75rem)] [--state-below:1.25rem] md:p-8 md:[--state-above:5.5rem]">
           <div class="flex w-full max-w-[640px] flex-1 flex-col gap-6">
             {/* The phone header shows this name; only one h1 exists. */}
             <div class="flex items-center gap-2 max-md:sr-only">

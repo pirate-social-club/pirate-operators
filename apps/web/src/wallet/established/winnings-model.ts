@@ -76,7 +76,7 @@ export function claimCard(
 }
 
 export type ActivityState =
-  | "paid" | "sending" | "notPaid" | "notConfirmed" | "cannotClaim" | "expired"
+  | "paid" | "sending" | "notPaid" | "notConfirmed" | "expired"
   | "entered" | "notEntered" | "noPrize" | "checking";
 
 export type ActivityView = Readonly<{
@@ -108,6 +108,8 @@ export function activityViews(
   for (const credit of credits) {
     const { claim } = credit;
     if (claim === null || claim.status === "unclaimed") continue;
+    // Only an older version marked a prize for good. No live site has one.
+    if (claim.status === "subject_conflict") continue;
     const amount = dollars(credit.amount_atomic, credit.token_decimals);
     const row = (state: ActivityState, line: string, end = amount, more?: string) =>
       rows.push({
@@ -115,8 +117,6 @@ export function activityViews(
         row: { id: credit.credit_id, kind: "prize", state, name: credit.song_title || t("prize"), line, end, ...(more ? { more } : {}) },
       });
     if (claim.status === "expired") row("expired", t("expired"));
-    else if (claim.status === "subject_conflict")
-      row("cannotClaim", t("cannotClaim"), amount, t("cannotClaimLine"));
     else if (claim.payout_status === "confirmed")
       row("paid", credit.won_at ? day(credit.won_at, locale) : "", `+${amount}`);
     else if (claim.payout_status === "sending") row("sending", t("sending"));
@@ -148,7 +148,6 @@ export class ClaimStillOpenError extends Error {}
 export type ClaimStep =
   | Readonly<{ kind: "done" }>
   | Readonly<{ kind: "verify" }>
-  | Readonly<{ kind: "held" }>
   | Readonly<{ kind: "unavailable" }>;
 
 export function claimStep(outcome: RewardClaimOutcome): ClaimStep {
@@ -158,10 +157,7 @@ export function claimStep(outcome: RewardClaimOutcome): ClaimStep {
     case "verification_missing":
     case "verification_stale":
       return { kind: "verify" };
-    // Evidence for more than one Very subject is refused permanently; another
-    // scan cannot fix it, so never send the user back round the scan.
     case "subject_conflict":
-      return { kind: "held" };
     case "expired":
     default:
       return { kind: "unavailable" };

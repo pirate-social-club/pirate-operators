@@ -33,10 +33,13 @@ export type {
 export class CommunityRequestError extends ShownError {
   readonly status: number;
   readonly code: string | undefined;
-  constructor(message: string, status: number, code?: string) {
+  /** How long the server asks to wait, where it says so. */
+  readonly retryAfterSeconds: number | undefined;
+  constructor(message: string, status: number, code?: string, retryAfterSeconds?: number) {
     super(message);
     this.status = status;
     this.code = code;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 function rejectAuthentication(response: Response) {
@@ -125,6 +128,7 @@ export async function post<T>(
   const value = (await response.json()) as T & {
     error?: string;
     longestWindowMs?: number;
+    retryAfterSeconds?: number;
   };
   if (!response.ok)
     // The server's code stays available to callers that retry on it.
@@ -136,6 +140,7 @@ export async function post<T>(
           : messages[value.error ?? ""]) ?? "That didn’t work. Try again.",
       response.status,
       value.error,
+      value.retryAfterSeconds,
     );
   return value;
 }

@@ -41,7 +41,7 @@ export function StudyRouteLoadingState(props: StudyRouteLoadingStateProps) {
         aria-label={props.label ?? "Loading"}
         role="status"
       >
-        <Spinner class="size-6 text-muted-foreground" decorative />
+        <Spinner class="size-14 text-muted-foreground" decorative />
         <span class="sr-only">{props.label ?? "Loading"}</span>
       </div>
     </LearningActivityFrame>

@@ -4,6 +4,7 @@ import type { JSX } from "@solidjs/web";
 import {
   AppHeader,
   Button,
+  cn,
   IconButton,
   IconList,
   Sheet,
@@ -402,13 +403,16 @@ export function CommunityAppShell(props: {
             <div
               id="app-content"
               tabindex={-1}
-              class={
+              class={cn(
+                // What a phone's header and bottom bar take from a state of the whole page.
+                "[--state-above:var(--shell-above,0rem)] [--state-below:var(--shell-below,0rem)]",
+                !props.composing && !props.fullScreen && !policy().hideMobileFooter && "max-md:[--shell-below:5rem]",
                 props.fullScreen
                   ? "relative min-h-[100dvh] w-full md:min-h-screen"
                   : hideMobileHeader() || props.composing
                     ? "min-h-[100dvh] w-full md:min-h-screen"
-                    : "min-h-[100dvh] w-full pt-[calc(env(safe-area-inset-top)+4rem)] md:min-h-screen md:pt-0"
-              }
+                    : "min-h-[100dvh] w-full pt-[calc(env(safe-area-inset-top)+4rem)] max-md:[--shell-above:calc(env(safe-area-inset-top)_+_4rem)] md:min-h-screen md:pt-0",
+              )}
             >
               {props.children}
             </div>

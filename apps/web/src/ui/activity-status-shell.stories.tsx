@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { fn } from "storybook/test";
+import { expect, fn } from "storybook/test";
 import { expectLearningActivityFrameGeometry } from "../test-support/activity-frame-geometry.ts";
 import { ActivityStatusShell } from "./activity-status-shell.tsx";
 
@@ -36,6 +36,7 @@ export const StudyEnded: Story = {
   },
   play: async ({ canvasElement }) => {
     await expectLearningActivityFrameGeometry(canvasElement);
+    await expect(canvasElement.querySelector("[data-status-glyph]")!.getBoundingClientRect().width).toBe(56);
   },
 };
 

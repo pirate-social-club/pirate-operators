@@ -141,11 +141,32 @@ export class RewardClaims {
       .map((row) =>
         row.expires_at - (row.provider_id ? PENDING_INTENT_TTL_MS : OPENING_INTENT_TTL_MS))
       .filter((time) => time <= at && time > at - SCAN_WINDOW_MS);
-    insist(
-      at - Math.max(0, ...opened) >= scanPause(opened.length),
-      "reward_scan_too_soon",
-      429,
-    );
+    const left = Math.max(0, ...opened) + scanPause(opened.length) - at;
+    // The pause must never cost a prize whose last minutes are running.
+    if (left <= 0 || (await this.prizeEndsSoon(accountId, at))) return;
+    throw new CommunityError("reward_scan_too_soon", 429, {
+      retryAfterSeconds: Math.ceil(left / 1000),
+    });
+  }
+  /** Any wallet of the account counts, as it does for the pause. */
+  private async prizeEndsSoon(accountId: string, at: number) {
+    const start = `o.${this.store.claimStartColumn}`;
+    return !!(await this.store
+      .statement(
+        `SELECT 1 AS present
+         FROM reward_credits c
+         JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
+         WHERE c.program_id=? AND c.account_id=? AND c.claim_state='unclaimed'
+           AND ${start} + ? > ? AND ${start} + ? <= ?
+         LIMIT 1`,
+        this.store.program,
+        accountId,
+        REWARD_CLAIM_EXPIRY_MS,
+        at,
+        REWARD_CLAIM_EXPIRY_MS,
+        at + SCAN_WINDOW_MS,
+      )
+      .first());
   }
   private async expireIntent(intentId: string) {
     await this.store.atomic(async () => {

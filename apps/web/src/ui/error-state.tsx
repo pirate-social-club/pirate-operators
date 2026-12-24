@@ -251,6 +251,15 @@ export interface ErrorStateAction {
   disabled?: boolean;
 }
 
+/**
+ * The height of a state that is all its page has. On a phone it stands in the
+ * middle between the page's header and the bottom bar; on a computer in the
+ * middle of the window, so as much is left out below as there is above. The
+ * frame around it says what it takes: `--state-above` and `--state-below`.
+ */
+export const WHOLE_PAGE_HEIGHT =
+  "min-h-[calc(100dvh_-_var(--state-above,0rem)_-_var(--state-below,0rem))] md:min-h-[calc(100dvh_-_2_*_var(--state-above,0rem))]";
+
 export interface ErrorStateProps {
   title: string;
   description?: string;
@@ -264,8 +273,9 @@ export interface ErrorStateProps {
   /**
    * The state of a whole page or list (Paper Patterns/States/PageStates): a
    * large mark, one line and at most the button that changes something.
+   * `whole` when nothing but the page's heading stands with it.
    */
-  page?: boolean;
+  page?: boolean | "whole";
   error?: boolean;
   icon?: JSX.Element;
   lang?: string;
@@ -323,7 +333,10 @@ export function ErrorState(props: ErrorStateProps) {
       class={cn(
         "flex flex-col gap-4",
         props.page
-          ? "min-h-[50dvh] w-full items-center justify-center px-6 py-12 text-center"
+          ? cn(
+              props.page === "whole" ? WHOLE_PAGE_HEIGHT : "min-h-[50dvh]",
+              "w-full items-center justify-center px-6 py-12 text-center",
+            )
           : props.centered
             ? "items-center text-center"
             : "items-start",

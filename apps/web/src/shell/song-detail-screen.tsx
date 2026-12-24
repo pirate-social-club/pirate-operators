@@ -141,6 +141,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
       <main
         class={cn(
           "mx-auto w-full min-w-0 max-w-[640px] px-5 pt-[calc(env(safe-area-inset-top)+4.5rem)] md:px-0 md:pt-6 md:pb-12",
+          "[--state-above:calc(env(safe-area-inset-top)_+_4.5rem)] [--state-below:3rem] md:[--state-above:5rem]",
           discussion() ? "pb-24" : "pb-12",
           props.mainClass,
         )}
@@ -240,7 +241,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                 when={props.error}
                 fallback={
                   <ErrorState
-                    page
+                    page="whole"
                     headingLevel="h1"
                     title="This post is gone"
                     tone="calm"
@@ -248,7 +249,7 @@ export function SongDetailScreen(props: SongDetailScreenProps) {
                 }
               >
                 <ErrorState
-                  page
+                  page="whole"
                   error
                   headingLevel="h1"
                   title="Couldn’t load this post"

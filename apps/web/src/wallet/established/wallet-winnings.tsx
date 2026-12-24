@@ -119,7 +119,7 @@ function ActivityRow(props: { view: ActivityView; onMore: () => void }) {
           <Type
             as="span"
             variant="caption"
-            class={cn("text-sm", props.view.state === "cannotClaim" && "text-warning")}
+            class="text-sm"
           >
             {props.view.line}
           </Type>
@@ -248,8 +248,6 @@ export function WalletWinnings(props: WalletWinningsProps) {
           await navigate(verifyToClaimUrl(creditId));
           return;
         }
-        // The palm belongs to another account, for every prize of this one.
-        if (step.kind === "held") break;
         if (step.kind === "unavailable") lapsed = true;
       }
       if (!alive) return;
@@ -439,7 +437,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
         {(view) => (
           <Sheet
             dir={attrs().dir}
-            mark={view().state === "cannotClaim" ? "recoverable" : "uncertain"}
+            mark="uncertain"
             title={view().line}
             line={view().more!}
             onClose={() => setMore(undefined)}
@@ -460,7 +458,7 @@ export function WalletWinnings(props: WalletWinningsProps) {
 
 function Sheet(props: {
   dir?: "ltr" | "rtl";
-  mark?: "recoverable" | "uncertain";
+  mark?: "uncertain";
   title: string;
   line: string;
   onClose: () => void;
@@ -480,17 +478,14 @@ function Sheet(props: {
         class="flex w-full flex-col gap-5 px-5 pb-6 pt-4 md:max-w-[480px] md:p-6"
       >
         <div aria-hidden="true" class="mx-auto h-1 w-12 shrink-0 rounded-full bg-muted md:hidden" />
-        <Show when={props.mark}>
-          {(mark) => (
-            <div class="mx-auto">
-              <StatusGlyph kind={mark()} size="page" />
-            </div>
-          )}
-        </Show>
-        <ModalHeader class="gap-1.5 pe-0 text-center md:px-8">
-          <ModalTitle>{props.title}</ModalTitle>
-          <ModalDescription>{props.line}</ModalDescription>
-        </ModalHeader>
+        {/* With a mark, the room of a state of the human check (human-check.tsx). */}
+        <div class={props.mark ? "flex min-h-44 flex-col items-center justify-center gap-4" : "contents"}>
+          <Show when={props.mark}>{(mark) => <StatusGlyph kind={mark()} size="page" />}</Show>
+          <ModalHeader class="gap-1.5 space-y-0 pe-0 text-center md:px-8">
+            <ModalTitle>{props.title}</ModalTitle>
+            <ModalDescription>{props.line}</ModalDescription>
+          </ModalHeader>
+        </div>
         <div class="flex w-full flex-col gap-2">{props.children}</div>
       </ModalContent>
     </Modal>

@@ -131,7 +131,7 @@ export function NotificationsContent(props: { view: NotificationsView }) {
         </Match>
         <Match when={props.view.status === "failed"}>
           <ErrorState
-            page
+            page="whole"
             error
             tone="failed"
             title="Couldn’t load notifications"
@@ -142,7 +142,7 @@ export function NotificationsContent(props: { view: NotificationsView }) {
           {(view) => (
             <>
               <Show when={view().todos.length === 0 && view().results.length === 0}>
-                <ErrorState page tone="calm" title="Nothing yet" />
+                <ErrorState page="whole" tone="calm" title="Nothing yet" />
               </Show>
               <Show when={view().todos.length > 0}>
                 <ul aria-label="To do" class={cn("list-none p-0", view().results.length > 0 && "mb-3")}>

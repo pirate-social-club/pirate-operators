@@ -3,6 +3,7 @@ import { createEffect, createSignal, onCleanup, Show } from "solid-js";
 import {
   Avatar,
   Button,
+  cn,
   IconArrowLeft,
   IconButton,
   IconCaretRight,
@@ -82,7 +83,13 @@ export function CommunityAccountSettings(
   };
   return (
     <main
-      class="mx-auto flex w-full max-w-[640px] flex-col pb-24 md:pb-12 md:pt-4"
+      class={cn(
+        "mx-auto flex w-full max-w-[640px] flex-col pb-24 md:pb-12 md:pt-4",
+        "[--state-below:calc(var(--shell-below,0rem)_+_8rem)]",
+        props.profile
+          ? "[--state-above:calc(var(--shell-above,0rem)_+_6rem)] md:[--state-above:7rem]"
+          : "[--state-above:calc(env(safe-area-inset-top)_+_4.5rem)] md:[--state-above:5.5rem]",
+      )}
       data-route-path={props.profile ? "/me" : "/settings"}
     >
       <Show
