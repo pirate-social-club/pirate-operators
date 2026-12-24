@@ -28,6 +28,7 @@ import {
   type SignedRecord,
   type TrustAnchor,
 } from "./installed-records.ts";
+import { returnPermitted } from "./community-return-plan.ts";
 import type { FullRelease } from "./installed-release.ts";
 import { policyMaintenance, requireMaintenanceGraph } from "./web2-maintenance-transition.ts";
 import { requireLiveGraph, verifyLiveSigningPolicy } from "./web2-live-release.ts";
@@ -530,35 +531,51 @@ export async function verifyWeb2PlanForSigning(
       assertAbsolutePrivatePath(policyBody.bindingDirectory);
       const originalPlanRecord = await readPrivateJSON<
         SignedRecord<Web2InstallPlan>
-      >(join(policyBody.bindingDirectory, "web2-original.json"), 16 * 1024 ** 2);
-      const originalPlan = verifyRecord(originalPlanRecord, trust);
-      assert(
-        originalPlan.schema === "pirate.linux-web2-install-plan/1" &&
-          originalPlan.installationId === body.installationId &&
-          originalPlan.planId === planId &&
-          originalPlan.durableScope === admission.durableScope &&
-          originalPlan.hostFingerprint === admission.hostFingerprint &&
-          Number.isSafeInteger(originalPlan.generation) &&
-          originalPlan.generation > 0 &&
-          originalPlan.generation < admission.generation &&
-          canonicalDigest(originalPlan.draft) === canonicalDigest(draft),
-      );
-      const activationRecord = await readPrivateJSON<SignedRecord<unknown>>(
-        join(
-          dirname(policyBody.currentAdmissionFile),
-          "web2-private-practice-activation.json",
-        ),
-        16 * 1024 ** 2,
-      );
-      const activation = web2PrivatePracticeActivationBody(
-        verifyRecord(activationRecord, trust),
-        originalPlan,
-        templatePrivatePractice,
-      );
-      assert(
-        activation.configurationRevision === evidence.configurationRevision &&
-          activation.configurationSha256 === "0x" + expectedSuccessorDigest,
-      );
+      >(join(policyBody.bindingDirectory, "web2-original.json"), 16 * 1024 ** 2).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return undefined;
+        throw error;
+      });
+      let activated = templatePrivatePractice;
+      if (originalPlanRecord) {
+        const originalPlan = verifyRecord(originalPlanRecord, trust);
+        assert(
+          originalPlan.schema === "pirate.linux-web2-install-plan/1" &&
+            originalPlan.installationId === body.installationId &&
+            originalPlan.planId === planId &&
+            originalPlan.durableScope === admission.durableScope &&
+            originalPlan.hostFingerprint === admission.hostFingerprint &&
+            Number.isSafeInteger(originalPlan.generation) &&
+            originalPlan.generation > 0 &&
+            originalPlan.generation < admission.generation &&
+            canonicalDigest(originalPlan.draft) === canonicalDigest(draft),
+        );
+        const activationRecord = await readPrivateJSON<SignedRecord<unknown>>(
+          join(
+            dirname(policyBody.currentAdmissionFile),
+            "web2-private-practice-activation.json",
+          ),
+          16 * 1024 ** 2,
+        );
+        const activation = web2PrivatePracticeActivationBody(
+          verifyRecord(activationRecord, trust),
+          originalPlan,
+          templatePrivatePractice,
+        );
+        assert(
+          activation.configurationRevision === evidence.configurationRevision &&
+            activation.configurationSha256 === "0x" + expectedSuccessorDigest,
+        );
+        activated = activation.privatePractice;
+      } else {
+        // A community that comes back was activated under the lost machine's plan.
+        // The chain's settings are checked above, and the host signs a new activation.
+        assert(admission.generation === 1 && body.generation === 1 && evidence.configurationRevision === 2 &&
+          await returnPermitted(policyBody.bindingDirectory, trust, {
+            installationId: String(body.installationId), durableScope: admission.durableScope,
+            communityId: draft.enrollment.communityId, hostFingerprint: admission.hostFingerprint,
+          }));
+        await assertNoActiveTemplateActivation(policyBody);
+      }
       assert(bound.release);
       const fullRelease = verifyRecord(bound.release, trust);
       assert(
@@ -569,7 +586,7 @@ export async function verifyWeb2PlanForSigning(
         fullRelease,
         draft,
         admission.durableScope,
-        activation.privatePractice,
+        activated,
       );
     } else if (bound.release) {
       const fullRelease = verifyRecord(bound.release, trust);

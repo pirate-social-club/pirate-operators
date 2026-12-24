@@ -245,6 +245,9 @@ export function CommunityAccountSettings(
                     class="size-4 shrink-0 text-muted-foreground rtl:rotate-180"
                   />
                 </button>
+                <Show when={props.services?.returnRelease}>
+                  {props.services?.returnRelease?.()}
+                </Show>
                 <Show when={props.services?.telegram}>
                   <div class="py-3">{props.services?.telegram?.()}</div>
                 </Show>
