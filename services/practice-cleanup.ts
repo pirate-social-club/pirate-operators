@@ -41,16 +41,22 @@ async function finishBrokenOff(store: Store, finish: (ticketId: string) => Promi
      WHERE key>='attempt:' AND key<'attempt;' AND json_extract(value,'$.finalized')=0
        AND key>? AND json_extract(value,'$.startedAt')<=? ORDER BY key LIMIT ?`,
     store.get<string>(cursorKey) ?? "", store.now() - BROKEN_OFF_S, STEP);
-  let finished = 0;
+  let finished = 0, reason: string | undefined;
   for (const key of due) {
-    await finish(key.slice("attempt:".length)).catch(() => undefined);
+    let why = "take_incomplete"; // Its ticket or its song is missing.
+    await finish(key.slice("attempt:".length)).catch((error: unknown) => {
+      // Codes only: other words could quote what was heard.
+      const code = error instanceof Error ? error.message : "";
+      why = /^[a-z][a-z0-9_]{2,49}$/.test(code) ? code : "unknown";
+    });
     if (store.get<Attempt>(key)?.finalized) finished++;
+    else reason ??= why;
   }
   // One that cannot be finished keeps its words and is tried again next round,
   // behind the others.
   if (due.length === STEP) store.set(cursorKey, due.at(-1));
   else store.delete(cursorKey);
-  return { finished, stuck: due.length - finished };
+  return { finished, reason };
 }
 
 function eraseTakes(store: Store) {
@@ -92,10 +98,10 @@ function eraseLessons(store: Store) {
 }
 
 /** One step. Throws after its work if a take could not be finished, so that the
- * operator hears of words that stay. */
+ * operator hears of words that stay, and why. */
 export async function cleanUpPractice(store: Store, finish: (ticketId: string) => Promise<void>) {
-  const { finished, stuck } = await finishBrokenOff(store, finish);
+  const { finished, reason } = await finishBrokenOff(store, finish);
   const done = { finished, takes: eraseTakes(store), lessons: eraseLessons(store) };
-  if (stuck) throw new Error("practice_cleanup_unfinished");
+  if (reason) throw new Error("practice_cleanup_unfinished_" + reason);
   return done;
 }
