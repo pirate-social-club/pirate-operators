@@ -1280,7 +1280,7 @@ class DanceDecisionReconciler {
     const nowValues = this.now ? [commitNow] : [];
     const commitFences: DanceFence[] = [
       ...postcheck.fences,
-      ...(this.media.ports.video ? [mediaCapacity(releasedRecord,this.media.ports.quota)] : []),
+      ...(this.media.ports.video ? [mediaCapacity(releasedRecord,await this.media.quota())] : []),
       {
         sql: `EXISTS(SELECT 1 FROM dance_reviews r
           JOIN dance_decision_intents i ON i.review_id=r.review_id

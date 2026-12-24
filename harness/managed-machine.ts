@@ -53,6 +53,10 @@ const unavailable = "machine_custody_unavailable";
 const approval = "machine_approval_required";
 const unknown = "machine_outcome_unknown";
 const expired = "machine_deadline_elapsed";
+/** The one refusal of attach and health that only waiting clears. Both check the
+ * registration before they change anything, so the caller may repeat them. */
+const unsettled = "managed_registration_not_safe";
+const settles = (operation: string) => ["attach", "health", "attach-health"].includes(operation);
 const id = /^[a-f0-9]{32}(?![\s\S])/;
 
 /** Song recovery runs its own command. The two reading actions take no reviewed
@@ -67,12 +71,13 @@ const refusal = /^(?:recognition|install)_[a-z0-9_]{1,80}(?![\s\S])/;
 function operationAllowed(action: unknown): asserts action is string {
   // Creation requires a separate authorization. Only the install CLI opens the signer.
   insist(typeof action === "string" &&
-    (["recover", "init", "seal", "init-seal", "attach", "health"].includes(action) || recovery.has(action)), existing);
+    (["recover", "init", "seal", "init-seal", "attach", "health", "attach-health"].includes(action) || recovery.has(action)), existing);
 }
 
 const seals = (operation: string) => operation === "seal" || operation === "init-seal";
-/** Preparing and sealing in one process still needs both approvals. */
-const approvedParts = (operation: string) => operation === "init-seal" ? ["init", "seal"] : [operation];
+/** Two operations in one process still need both approvals. */
+const approvedParts = (operation: string) => operation === "init-seal" ? ["init", "seal"] :
+  operation === "attach-health" ? ["attach", "health"] : [operation];
 
 function reviewedValues({ operation, reservation, evidence }: Request) {
   if (recovery.get(operation)?.changes) {
@@ -254,13 +259,19 @@ export async function launchManagedMachine(request: Request, ports: MachinePorts
     if ("error" in report) throw new CommunityError(String(report.error), 409);
     return { action: operation, commitment, targetDigest, ...report };
   }
-  return protectedStep(unknown, async () => {
+  const result = await protectedStep(unknown, async () => {
     const receipt = object(JSON.parse(await ports.dispatch(request, env)));
+    if (settles(operation) && receipt.error === unsettled) {
+      exact(receipt, ["error"]);
+      return null;
+    }
     const sealing = seals(operation);
     exact(receipt, sealing ? ["action", "commitment", "sealDigest"] : ["action", "commitment"]);
     insist(receipt.action === operation && receipt.commitment === commitment, unknown);
     return { action: operation, commitment, targetDigest, ...(sealing ? { sealDigest: managedDigest(receipt.sealDigest) } : {}) };
   });
+  if (!result) throw new CommunityError(unsettled, 503);
+  return result;
 }
 
 async function main() {
@@ -315,6 +326,9 @@ async function main() {
         // A recovery refusal is one fixed code. A killed child has no exit code
         // and stays unknown, as does every other failure.
         if (song && typeof error.code === "number" && !error.signal && !error.stdout) return { stdout: String(error.stderr), stderr: "" };
+        const said = String(error.stderr).trim().split("\n").at(-1);
+        if (settles(req.operation) && error.code === 1 && !error.signal && !error.stdout &&
+          said === JSON.stringify({ error: unsettled })) return { stdout: said, stderr: "" };
         throw error;
       });
       insist(!result.stderr, unknown);
@@ -325,7 +339,7 @@ async function main() {
 
 if (import.meta.main) {
   main().then(receipt => process.stdout.write(JSON.stringify(receipt) + "\n")).catch(error => {
-    const codes = [existing, changed, unverified, unavailable, approval, unknown, expired];
+    const codes = [existing, changed, unverified, unavailable, approval, unknown, expired, unsettled];
     const code = error instanceof CommunityError && (codes.includes(error.code) || refusal.test(error.code)) ? error.code : changed;
     process.stderr.write(JSON.stringify({error: code}) + "\n");
     process.exitCode = 1;

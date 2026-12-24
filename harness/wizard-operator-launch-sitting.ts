@@ -344,9 +344,9 @@ export async function runLaunchSitting(options: {
     await confirm("before-publishing", (a) => allTrue(a, "deliveryRecorded", "agentStartedFirst", "termsCompared"),
       () => setupState(setup.publishing));
     // Passing only permits the reviewer to consider Approval 4, so its saved batch must already match the launch plan.
-    await confirm("before-activation", (a) => allTrue(a, "attachPassed", "healthPassed", "batchCompared"),
+    await confirm("before-activation", (a) => allTrue(a, "batchCompared"),
       () => setupState(setup.activation));
-    await confirm("setup-finished", (a) => allTrue(a, "setupFinished", "walletWindowsClosed"),
+    await confirm("setup-finished", (a) => allTrue(a, "setupFinished", "walletWindowsClosed", "attachPassed", "healthPassed"),
       () => setupState(setup.finished));
   }
 

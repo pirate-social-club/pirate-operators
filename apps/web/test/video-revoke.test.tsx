@@ -29,12 +29,7 @@ const video2 = {
   playbackUrl: "/api/media/22222222-2222-4222-8222-222222222222/playback",
   durationMs: 5000,
 };
-const validConfig = {
-  schema: "pirate.community-config/4",
-  communityId,
-  app: { origin: location.origin },
-  controller: controllerWallet.toLowerCase(),
-};
+const ownerSession = { authenticated: true, mossAddress: controllerWallet.toLowerCase(), operator: true };
 
 function pendingResponse() {
   let resolve!: (value: Response) => void;
@@ -56,7 +51,8 @@ afterEach(() => {
 
 function mountSection(options: {
   session?: VideoModerationSession | null;
-  config?: () => Response | Promise<Response>;
+  /** What the server says of the session after it refused a removal. */
+  server?: () => Response | Promise<Response>;
   items?: (typeof video1)[];
   revoke?: (id: string, init?: RequestInit) => Response | Promise<Response>;
 } = {}) {
@@ -65,6 +61,7 @@ function mountSection(options: {
     mossAddress: controllerWallet,
     csrf: "csrf-controller-1",
     authorityKey: `${communityId}:controller:csrf-controller-1`,
+    operator: true,
   };
   const [session, setSession] = createSignal<VideoModerationSession | null>(
     options.session === undefined ? defaultSession : options.session,
@@ -79,9 +76,8 @@ function mountSection(options: {
   const onRevoked = vi.fn();
   const transport: typeof fetch = async (input, init) => {
     const url = String(input);
-    if (url === "/.well-known/pirate-community.json") {
-      return options.config ? options.config() : Response.json(validConfig);
-    }
+    if (url === "/api/session")
+      return options.server ? options.server() : Response.json(ownerSession);
     if (url === "/api/media/feed") {
       state.feedReads++;
       state.feedSignals.push(init?.signal);
@@ -174,23 +170,8 @@ test.each([
       mossAddress: memberWallet,
       csrf: "csrf-member",
       authorityKey: `${communityId}:member:csrf-member`,
+      operator: false,
     },
-  },
-  {
-    label: "mismatched communityId",
-    config: () => Response.json({ ...validConfig, communityId: "0x" + "9".repeat(64) }),
-  },
-  {
-    label: "mismatched origin",
-    config: () => Response.json({ ...validConfig, app: { origin: "https://other.invalid" } }),
-  },
-  {
-    label: "unknown config schema",
-    config: () => Response.json({ ...validConfig, schema: "pirate.community-config/99" }),
-  },
-  {
-    label: "failed config fetch",
-    config: () => new Response(null, { status: 503 }),
   },
 ])(
   "hides revoke controls outside verified controller authority ($label)",
@@ -300,22 +281,18 @@ test("403 csrf_required and non-review 403 while still controller avoid ownershi
   expect(state.revokes).toHaveLength(2);
 });
 
-test("403 after controller loss or 401 hides revoke controls and closes confirmation", async () => {
-  let controllerActive = true;
+test.each([
+  { label: "no longer the owner", server: () => Response.json({ ...ownerSession, operator: undefined }) },
+  { label: "another account", server: () => Response.json({ ...ownerSession, mossAddress: memberWallet }) },
+  { label: "signed out", server: () => Response.json({ error: "session_required" }, { status: 401 }) },
+  { label: "no answer", server: () => new Response(null, { status: 503 }) },
+])("403 hides revoke controls and closes confirmation unless the server still names the owner ($label)", async ({ server }) => {
   const { host, onRevoked, findButton, buttons, menus, askToRemove } = mountSection({
-    config: () =>
-      Response.json({
-        ...validConfig,
-        controller: controllerActive
-          ? controllerWallet.toLowerCase()
-          : memberWallet.toLowerCase(),
-      }),
+    server,
     revoke: () =>
       Response.json({ error: "media_review_forbidden" }, { status: 403 }),
   });
   await askToRemove(0);
-  await findButton("Confirm removal");
-  controllerActive = false;
   (await findButton("Confirm removal")).click();
   await vi.waitFor(() => expect(buttons("Confirm removal")).toHaveLength(0));
   expect(menus()).toHaveLength(0);

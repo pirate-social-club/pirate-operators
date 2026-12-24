@@ -118,7 +118,22 @@ export function requireMaintenanceContinuity(prior: Policy, next: Policy) {
   }
 }
 
+/** The raised day's total of speech units, or undefined for the signed one. */
+export function policySpeechUnits(
+  policy: Pick<Policy, "speechDailyUnits" | "privatePractice" | "privatePracticeTemplate">,
+): number | undefined {
+  if (!Object.hasOwn(policy, "speechDailyUnits")) return;
+  const units = policy.speechDailyUnits,
+    learning = (policy.privatePractice ?? policy.privatePracticeTemplate)?.learning;
+  assert(typeof units === "number" && Number.isSafeInteger(units) && learning?.speechBudget.className === "SpeechBudget" &&
+    units >= learning.speechAdmission.dailyUnits,
+    "web2_speech_units_invalid");
+  return units;
+}
+
+/** What the policy adds to the graph at materialization, and nothing else. */
 export function requireMaintenanceGraph(policy: Policy, graph: NativeGraph) {
+  assert(graph.speechDailyUnits === policySpeechUnits(policy), "web2_speech_units_launch_mismatch");
   const change = policyMaintenance(policy);
   validateMaintenanceGraph(graph);
   assert(graph.installationId === policy.installationId &&

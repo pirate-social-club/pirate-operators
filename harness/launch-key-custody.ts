@@ -290,7 +290,7 @@ export async function clearLeftKey(parent: string = MEMORY): Promise<"none" | "r
 
 /** For this process and all that it starts. A crash handler that takes dumps
  * through a pipe ignores the limit, so the filter leaves it no memory either. */
-const noCoreDumps = () => step(codes.dumps, async () => {
+export const noCoreDumps = () => step(codes.dumps, async () => {
   execFileSync("/usr/bin/prlimit", ["--pid", String(process.pid), "--core=0:0"], { env: {}, stdio: "ignore" });
   await writeFile("/proc/self/coredump_filter", "0");
   insist(/^Max core file size +0 +0 /m.test(readFileSync("/proc/self/limits", "utf8")) &&

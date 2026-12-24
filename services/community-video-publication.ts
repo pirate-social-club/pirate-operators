@@ -76,6 +76,7 @@ async function changePin(
   role: VideoRole,
   intent: PinIntent,
   bytes?: Uint8Array,
+  onSent?: () => void,
 ) {
   const port = service.ports.video!;
   const request = await videoPinRequest(
@@ -87,6 +88,8 @@ async function changePin(
     bytes,
   );
   const response = await port.pin(request);
+  // 202: the storage has the request and has not confirmed it yet.
+  if (response.status === 200 || response.status === 202) onSent?.();
   insist(response.status === 200, "video_pin_pending", 503);
   const body = (await response.json()) as {
     retained?: PinIntent;
@@ -248,10 +251,61 @@ function videoPosting(
   };
 }
 
+/** The longest rest of a video that is refused at its turn again and again. */
+const LONGEST_REST_MS = 3_600_000;
+/** What one run did with the day's places in the owner's storage. */
+interface StoragePlace {
+  record: MediaRecord;
+  /** Which videos may take a place now, for one that has none. */
+  turn?: ReturnType<CommunityMedia["ports"]["repository"]["storageTurn"]>;
+  taken?: true;
+  sent?: true;
+}
+
 export async function publishVideo(
   service: CommunityMedia,
   record: MediaRecord,
   times = new StageTimes(),
+) {
+  const place: StoragePlace = { record };
+  try {
+    await publishInTurn(service, record, times, place);
+  } catch (error) {
+    await leaveTurn(service, record, place).catch(() => {});
+    throw error;
+  }
+}
+
+/** A place counts only for what was sent. Whatever refused a waiting video at
+ * its turn, it goes behind the others and rests longer each time. */
+async function leaveTurn(
+  service: CommunityMedia,
+  before: MediaRecord,
+  { record, turn, taken, sent }: StoragePlace,
+) {
+  const { repository, now } = service.ports;
+  if (!turn || sent) return;
+  const waited = before.waitingSince !== undefined;
+  // Another took the last place first. That is no refusal, so it stays in front.
+  if (!taken && (!waited || !(await repository.allowed(turn)))) return;
+  const missedTurns = (before.missedTurns ?? 0) + 1;
+  await repository.save(record, {
+    storedAt: undefined,
+    ...(waited
+      ? {
+          missedTurns,
+          waitingSince: now() + Math.min(LONGEST_REST_MS, 60_000 * 2 ** Math.min(10, missedTurns - 1)),
+          error: "media_waiting_for_storage",
+        }
+      : {}),
+  });
+}
+
+async function publishInTurn(
+  service: CommunityMedia,
+  record: MediaRecord,
+  times: StageTimes,
+  place: StoragePlace,
 ) {
   const { repository, video, bucket } = service.ports;
   requireMedia(
@@ -279,6 +333,20 @@ export async function publishVideo(
       erasePending: true,
       error: "publication_configuration_outdated",
     });
+    return;
+  }
+  // Every new video costs the community's owner storage. Over the day's number
+  // it keeps its place here and goes later, oldest first.
+  const turn = journal?.operation || record.storedAt !== undefined
+    ? undefined
+    : repository.storageTurn(record, service.ports.now(), service.ports.quota);
+  place.turn = turn;
+  if (turn && !(await repository.allowed(turn))) {
+    if (record.waitingSince === undefined)
+      await repository.save(record, {
+        waitingSince: service.ports.now(),
+        error: "media_waiting_for_storage",
+      });
     return;
   }
   await current(service, record);
@@ -317,9 +385,20 @@ export async function publishVideo(
     // The community pays to store a video. With too little in the wallet for its
     // post nothing is stored, and the sweep asks again until it is refilled.
     await requirePayable(planned(record, identity, manifest, posting), posting);
-    if (!journal) {
-      journal = { ...identity, manifest };
-      record = await repository.save(record, { videoPost: journal });
+    if (!journal || turn) {
+      journal ??= { ...identity, manifest };
+      record = await repository.save(
+        record,
+        {
+          videoPost: journal,
+          storedAt: service.ports.now(),
+          waitingSince: undefined,
+          ...(record.waitingSince === undefined ? {} : { error: undefined }),
+        },
+        turn,
+      );
+      place.record = record;
+      place.taken = true;
     }
     insist(
       canonical(journal) === canonical({ ...identity, manifest }),
@@ -329,7 +408,9 @@ export async function publishVideo(
     const pinned = journal;
     await current(service, record);
     await times.measure("pin_video", () =>
-      changePin(service, posting, pinned, "video", intent, bytes));
+      changePin(service, posting, pinned, "video", intent, bytes, () => {
+        place.sent = true;
+      }));
     await current(service, record);
     await times.measure("pin_manifest", () =>
       changePin(service, posting, pinned, "manifest", manifest, content));

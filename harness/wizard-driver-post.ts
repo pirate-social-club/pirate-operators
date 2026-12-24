@@ -36,7 +36,7 @@ export function createDriverPostGate() {
         return false;
       }
       // Preparation pins content. Refuse the automatic request outright.
-      // The driver remounts the page after scoped health, with a new budget.
+      // The driver remounts the page for the activation, with a new budget.
       if (action === "activation-prepare" && scope === "publish") {
         held = true;
         return false;

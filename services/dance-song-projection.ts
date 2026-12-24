@@ -170,6 +170,28 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
   return { config, source, verifiedSongs, measurePost };
 }
 
+/** A song key is a hash that names one post for ever, so what was found stays. */
+const postsBySongKey = new Map<string, string>();
+/** The post behind a song key. The feed lists only the newest 100 songs, and a
+ * song is not gone because it is older. Every fact is still proved later. */
+async function songPost(db: D1Database, config: CommunityConfig, songKey: string) {
+  const known = postsBySongKey.get(songKey);
+  if (known) return known;
+  const { results } = await db
+    .prepare("SELECT DISTINCT post_id FROM public_post_revisions WHERE community_id=?")
+    .bind(config.communityId)
+    .all<{ post_id: Hex }>();
+  const found = results.find(({ post_id: postId }) =>
+    songKeyOf({
+      chainId: config.chainId,
+      posts: config.postsContract,
+      communityId: config.communityId,
+      postId,
+    }) === songKey)?.post_id;
+  if (found) postsBySongKey.set(songKey, found);
+  return found;
+}
+
 /** Exact song facts for the existing media capability/reservation port. This
  * rereads the fresh authenticated configuration and verified Posts proof on
  * every use; the public history cache may supply older revisions, but never
@@ -183,7 +205,9 @@ export function createDancePublishedSongProjection(
     insist(Number.isSafeInteger(songRevision) && songRevision > 0, "dance_song_revision_changed", 409);
     // A recording made before its song was withdrawn can still be finished and
     // reviewed. The mark keeps it from the public and refuses a new one.
-    const records = await verifiedSongs(publishedSongs, undefined, head);
+    // Without a post the index may be behind, and the list brings it up to date.
+    const postId = await songPost(input.db, config, songKey);
+    const records = await verifiedSongs(publishedSongs, postId, head);
     const matches = records.filter(({ post }) =>
       songKeyOf({
         chainId: config.chainId,

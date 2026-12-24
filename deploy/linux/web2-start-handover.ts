@@ -42,3 +42,11 @@ export function acceptStartHandover(scope: InstalledArtifactVerificationScope) {
     closeSync(FD);
   }
 }
+
+/** For one later read of the same process that only observes: it compares every
+ * path with what the start read, and reads all bytes only if one moved. */
+export function scopeAfterStart(start: InstalledArtifactVerificationScope) {
+  const scope = createInstalledArtifactVerificationScope();
+  acceptVerifiedArtifacts(scope, handOverVerifiedArtifacts(start));
+  return scope;
+}

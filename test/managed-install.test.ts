@@ -279,7 +279,7 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   // Exercise the existing install result contract with synthetic machine custody
   // and the same simulated inspection and Worker transport as the install fixture.
   let sessions = 0;
-  async function existing(operation: "recover" | "init" | "seal" | "init-seal" | "attach" | "health",
+  async function existing(operation: "recover" | "init" | "seal" | "init-seal" | "attach" | "health" | "attach-health",
     dispatch?: MachinePorts["dispatch"]): ReturnType<typeof launchManagedMachine> {
     const { accountId, cloudTokenId, profileHash, custody: { bindingDigest } } = config;
     const commitment = hashJson(config), projectId = "12345678-1234-1234-1234-123456789012";
@@ -572,8 +572,11 @@ test("fresh install reconciles a lost deployment and Wizard attachment without r
   assert.equal((await managedGrant.attach(selection.selectionDigest)).state, "unknown");
   await existing("attach");
   await assert.rejects(run("health"));
+  // Both in one process. If health fails, the same command goes on.
+  await assert.rejects(run("attach-health"));
+  await assert.rejects(readFile(join(stateDir, "publishing-ready.json")), { code: "ENOENT" });
   await f.setManagedProfileHash(pkg.profileHash);
-  await existing("health");
+  await existing("attach-health");
   const ready = await readPrivateJSON<{ selectionDigest: string; admissionReference: string; serviceProfileHash: string }>(
     join(stateDir, "publishing-ready.json"));
   assert.equal(ready.selectionDigest, selection.selectionDigest);

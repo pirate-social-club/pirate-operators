@@ -208,6 +208,7 @@ export async function openInstalledCommunityStorage(
         })(request);
       },
       () => binding.lease.assertHeld(),
+      policy.graph.stateRoots.objects,
     );
     return {
       vault,

@@ -6,16 +6,55 @@ import { LiveWatchPage } from "./live-watch.tsx";
 const postId = "0x" + "ab".repeat(32);
 const slug = "saturday-studio-session-abababab";
 
+// Stands in for the phone's own player with a picture on screen: no file is read.
+function phonePlayer(position = 60, edge = 72) {
+  const video = HTMLMediaElement.prototype;
+  const ranges = { length: 1, start: () => 0, end: () => edge };
+  let currentTime = position;
+  let paused = true;
+  const stand: Record<string, PropertyDescriptor> = {
+    canPlayType: { value: () => "maybe" },
+    src: { get: () => "", set: () => undefined },
+    readyState: { get: () => 4 },
+    seekable: { get: () => ranges },
+    currentTime: { get: () => currentTime, set: (at: number) => { currentTime = at; } },
+    paused: { get: () => paused },
+    play: {
+      value(this: HTMLMediaElement) {
+        // The page plays again on "loadeddata" while the player is paused.
+        if (paused) queueMicrotask(() => this.dispatchEvent(new Event("loadeddata")));
+        paused = false;
+        return Promise.resolve();
+      },
+    },
+  };
+  const held: [object, string, PropertyDescriptor | undefined][] = [];
+  const replace = (target: object, key: string, next: PropertyDescriptor) => {
+    held.push([target, key, Object.getOwnPropertyDescriptor(target, key)]);
+    Object.defineProperty(target, key, { configurable: true, ...next });
+  };
+  for (const [key, next] of Object.entries(stand)) replace(video, key, next);
+  for (const key of ["MediaSource", "ManagedMediaSource", "WebKitMediaSource"])
+    replace(window, key, { value: undefined });
+  return () => {
+    for (const [target, key, was] of held.reverse()) {
+      if (was) Object.defineProperty(target, key, was);
+      else delete (target as Record<string, unknown>)[key];
+    }
+  };
+}
+
 // The viewer polls the same metadata endpoint until unmount. Intercept only
 // this fixture's request and restore fetch on story teardown.
 function replay(
-  state: "preparing" | "expired" | "unavailable" | "gone" | "recover-preparing" | "interrupted" | "reconnecting",
+  state: "replay" | "mic-off" | "behind" | "preparing" | "expired" | "unavailable" | "gone" | "recover-preparing" | "interrupted" | "reconnecting",
 ) {
   return () => {
     const pending = state === "preparing" || state === "recover-preparing";
-    const isInterrupted = state === "interrupted" || state === "reconnecting";
+    const isInterrupted = state === "interrupted" || state === "reconnecting" || state === "mic-off" || state === "behind";
     const now = Date.now();
-    const endedAtMs = now - (pending ? 60_000 : 4 * 86_400_000);
+    const playing = state === "replay" || state === "mic-off" || state === "behind";
+    const endedAtMs = now - (pending ? 60_000 : playing ? 3_600_000 : 4 * 86_400_000);
     const broadcast: PublicLiveBroadcastView = isInterrupted
       ? {
           schema: "pirate.community-live-broadcast/1",
@@ -26,6 +65,7 @@ function replay(
           title: "Saturday studio session",
           state: "live",
           interrupted: state === "interrupted",
+          ...(state === "mic-off" ? { micOff: true as const } : {}),
           startedAtMs: now - 10 * 60_000,
           replayUntilMs: now + 72 * 3_600_000,
           playlistPath: "live.m3u8",
@@ -39,11 +79,12 @@ function replay(
           title: "Saturday studio session",
           state: "ended",
           replayPending: pending,
-          startedAtMs: endedAtMs - 3_600_000,
+          startedAtMs: endedAtMs - (playing ? 42 : 60) * 60_000,
           endedAtMs,
           replayUntilMs: endedAtMs + 72 * 3_600_000,
           playlistPath: "live.m3u8",
         };
+    const stopPlayer = playing ? phonePlayer(state === "behind" ? 10 : 60) : undefined;
     let attempts = 0;
     const original = window.fetch;
     const playlistUrl = "/api/public/live/" + postId + "/live.m3u8";
@@ -85,6 +126,7 @@ function replay(
       return Response.json({ broadcast });
     };
     return () => {
+      stopPlayer?.();
       window.fetch = original;
       if (isInterrupted) {
         XMLHttpRequest.prototype.open = originalXhrOpen;
@@ -105,11 +147,42 @@ const meta = {
 export default meta;
 type Story = StoryObj<typeof meta>;
 
+/** How long it is, and until when it can be watched. */
+export const Replay: Story = {
+  beforeEach: replay("replay"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByText("Replay · 42 minutes")).toBeVisible();
+    await expect(canvas.getByText(/^Available until /)).toBeVisible();
+    await expect(canvas.queryByText("Preparing recording")).toBeNull();
+  },
+};
+
+/** The silence is meant: the host turned the microphone off. */
+export const MicOff: Story = {
+  beforeEach: replay("mic-off"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByText("Mic off")).toBeVisible();
+    await expect(canvas.getByText("Live")).toBeVisible();
+  },
+};
+
+/** The phone's own player, after a pause: it does not return by itself. */
+export const BackToLive: Story = {
+  beforeEach: replay("behind"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByRole("button", { name: "Back to live" }, { timeout: 5_000 })).toBeVisible();
+  },
+};
+
 export const PreparingReplay: Story = {
   beforeEach: replay("preparing"),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
-    await expect(await canvas.findByText("The replay is not ready yet.")).toBeVisible();
+    await expect(await canvas.findByText("Preparing the replay")).toBeVisible();
+    await expect(canvas.getByText("It shows here when it’s ready.")).toBeVisible();
     await expect(canvas.getByRole("heading", { name: "Saturday studio session" })).toBeVisible();
   },
 };
@@ -158,7 +231,7 @@ export const UnavailableRecovery: Story = {
     const canvas = within(canvasElement);
     await expect(await canvas.findByRole("alert")).toHaveTextContent("Live post unavailable");
     await userEvent.click(canvas.getByRole("button", { name: "Try again" }));
-    await expect(await canvas.findByText("The replay is not ready yet.")).toBeVisible();
+    await expect(await canvas.findByText("Preparing the replay")).toBeVisible();
   },
 };
 

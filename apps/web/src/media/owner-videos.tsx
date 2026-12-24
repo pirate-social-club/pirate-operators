@@ -190,7 +190,9 @@ function VideoList(
                 ? ""
                 : video.state === "failed"
                   ? " · Upload failed"
-                  : " · In progress"}
+                  : video.waiting
+                    ? " · Waiting for its turn"
+                    : " · In progress"}
             </Type>
             <Show when={video.state === "ready" && video.title !== null}>
               <video
