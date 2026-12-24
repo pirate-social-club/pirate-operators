@@ -30,6 +30,8 @@ interface Server {
   /** The full answer about the community never comes; the quick one does. */
   fullAnswer?: "waits";
   publisher?: boolean;
+  /** The community no longer takes the session that was read a moment ago. */
+  sessionEnds?: boolean;
   /** A song older than the feed lists. The link to it can also fail once. */
   olderSong?: "there" | "fails" | "slow" | "removed";
 }
@@ -83,6 +85,10 @@ async function answer(input: RequestInfo | URL): Promise<Response> {
     return server.olderSong === "fails" ? fail(503, "posts_not_confirmed") : Response.json({
       manifest: { schema: "pirate.community-post/3", postId: olderId, authorId: "0x" + "5".repeat(64), title: "First Tide", language: "en", rating: "general" },
       audioUrl: "/api/public/posts/" + olderId + "/audio", postUrl: "/#song-" + olderId, transactionHash: id });
+  if (url.pathname === "/api/community/join" && server.sessionEnds) {
+    server.session = "out";
+    return fail(401, "session_required");
+  }
   if (url.pathname === "/api/logout") {
     server.session = "out";
     return Response.json({});
@@ -246,6 +252,16 @@ test.each([
   expect(marks()).toEqual(["calm"]);
   expect(buttons("Sign in")).toHaveLength(1);
 });
+
+test.each(["/#/songs", `/?study=${postId}`, `/?sing=${postId}`])(
+  "a session that ends is said once, by the page itself, on %s", async (url) => {
+    await open(url, { session: "in", sessionEnds: true });
+    await shows("You were signed out");
+    await turn(200);
+    expect(document.body.textContent!.split("You were signed out")).toHaveLength(2);
+    expect(buttons("Sign in")).toHaveLength(1);
+  },
+);
 
 test("a refused session reads as signed out, with a way back in", async () => {
   await open("/#/account", { session: "refused" });

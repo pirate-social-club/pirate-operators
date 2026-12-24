@@ -663,7 +663,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   function sessionLost() {
     setSessionEnded(true);
     queueMicrotask(() => {
-      if (gate().kind !== "signed-out" && !practiceOpen()) toast.info("You were signed out");
+      if (gate().kind !== "signed-out" && gateRoute() !== "songs" && !practiceOpen()) toast.info("You were signed out");
     });
   }
   function pauseFeed() {
@@ -2720,6 +2720,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             route={learningRoute()}
             artworkSrc={learningArtwork()}
             account={learningAccount()}
+            sessionEnded={sessionEnded()}
             csrf={session()?.csrf ?? ""}
             wallet={mossWallet}
             serviceMode={activityCapabilities()?.learningServiceMode}
@@ -2852,6 +2853,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               linkedSong={linkedSong()}
               session={session()}
               sessionPending={!sessionReady()}
+              sessionEnded={sessionEnded()}
               accountHandle={accountHandle()}
               accountAvatarSrc={accountAvatarSrc()}
               settling={settling()}
@@ -2887,6 +2889,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                         <DeferredFeatureBoundary
                           feature="Community videos"
                           loadingFallback={null}
+                          // It says so itself; the feed then waits for no videos.
+                          onError={() => queueMicrotask(() => setPublicVideos([]))}
                         >
                           <LazyPublicVideoFeedSection
                             refreshKey={videoFeedVersion()}

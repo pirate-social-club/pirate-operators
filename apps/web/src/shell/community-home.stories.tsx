@@ -51,6 +51,15 @@ export const InitialLoadUnavailable: Story = {
 export const FeedUnavailable: Story = {
   args: { scenario: "community-error" },
 };
+/** No songs, and the videos are still being read. */
+export const VideosWaiting: Story = {
+  args: { scenario: "community-videos-waiting" },
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(await page.findByText("Loading community posts…")).toBeInTheDocument();
+    await expect(page.queryByText("No songs yet")).toBeNull();
+  },
+};
 export const NoSongsYet: Story = { args: { scenario: "community-empty" } };
 export const SignedInPublisher: Story = {
   args: { scenario: "community-publisher" },

@@ -18,7 +18,7 @@ function recordingContentType(recorder: MediaRecorder): SupportedContentType {
   const supported = CONTENT_TYPES.find((candidate) => candidate === normalized);
   if (!supported)
     throw new Error(
-      "This browser does not expose a supported audio recording format.",
+      "This browser can’t record. Try another browser.",
     );
   return supported;
 }
