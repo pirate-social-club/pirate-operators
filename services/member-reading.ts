@@ -1,6 +1,8 @@
+import { CommunityError } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import { ChainUnreachable, reported } from "./public-chain-watch.ts";
 import { retireOtherConfigurations } from "./public-result-local.ts";
-import type { PublicResultStore } from "./public-result-store.ts";
+import { PUBLIC_RESULT_FRESH_MS, type PublicResultStore } from "./public-result-store.ts";
 import { publicPage } from "./public-slow-chain.ts";
 
 const MEMBER_PATHS = new Set([
@@ -96,4 +98,60 @@ export async function reusedAuthority<T extends Authority>(
     if (!store.unreachable(error)) store.refuse(key, startedAt);
     throw error;
   }
+}
+
+/** How old the configuration may get that a running broadcast stands on. It is
+ * read again every 15 s beside the requests, so a host or a site that lost its
+ * right on the chain stops within about that time. Only while the chain cannot
+ * be asked does it get older, and then everything stops after these 5 minutes.
+ * Until then nothing is paid, started or signed on it: the storage is paid for,
+ * and the host's session, the stored broadcast and its purchase are read from
+ * the database for every request. */
+export const RUNNING_LIVE_MAX_MS = 5 * 60_000;
+/** After a reading that failed, the next one waits this long. */
+const RUNNING_LIVE_RETRY_MS = 5_000;
+const runningLiveKey = (communityId: string) => `runninglive:${communityId}`;
+const lastAsked = new WeakMap<PublicResultStore, number>();
+
+/** What starts a broadcast has just read this, so its first piece need not. */
+export const keepForRunningLive = (store: PublicResultStore, config: CommunityConfig, startedAt: number) =>
+  store.put(runningLiveKey(config.communityId), { config: structuredClone(config) }, startedAt);
+
+/** The configuration for a request of a broadcast that already runs. Only the
+ * first one in a new process waits for the chain, and those beside it with it.
+ * Another configuration that any request finds ends the kept one, and so does
+ * every refusal. A chain that has stopped has refused nothing. */
+export async function runningLiveConfiguration(
+  store: PublicResultStore,
+  communityId: string,
+  read: () => Promise<CommunityConfig>,
+  background: (work: Promise<unknown>) => void,
+): Promise<CommunityConfig> {
+  const key = runningLiveKey(communityId),
+    verify = async () => {
+      try {
+        return { config: await read() };
+      } catch (error) {
+        if (error instanceof CommunityError && error.code === "community_authority_unavailable")
+          throw new ChainUnreachable("chain_unreachable", { cause: error });
+        throw error;
+      }
+    };
+  let kept = store.peek<{ config: CommunityConfig }>(key, RUNNING_LIVE_MAX_MS + 1);
+  if (!kept) {
+    try {
+      kept = await store.read(key, verify, background);
+    } catch (error) {
+      throw reported(error);
+    }
+  } else if (!store.peek(key, PUBLIC_RESULT_FRESH_MS)) {
+    const now = store.now(),
+      since = now - (lastAsked.get(store) ?? -Infinity);
+    if (since < 0 || since >= RUNNING_LIVE_RETRY_MS) {
+      lastAsked.set(store, now);
+      background(store.refresh(key, verify));
+    }
+  }
+  // Several requests share it, and none may change it for another.
+  return structuredClone(kept.config);
 }

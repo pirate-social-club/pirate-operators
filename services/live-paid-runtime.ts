@@ -49,8 +49,11 @@ export function withInstalledPaidLive(
     };
     // One writer for the request. Never reuse another request's waitUntil.
     let writer: ReturnType<typeof createSwarmLiveTransport> | undefined;
+    const liveWriter = () => writer ??= createSwarmLiveTransport(env.DB, env.MEDIA, selected, {
+      recoverOnStart: false, waitUntil: env.LIVE_WAIT_UNTIL,
+    });
     return {
-      ...ports, liveOrderQuote,
+      ...ports, liveOrderQuote, liveWriter,
       liveStartAdmission: {
         ...admission,
         async canOffer(binding, order) {
@@ -75,10 +78,7 @@ export function withInstalledPaidLive(
       },
       releaseRuntime(config) {
         const authorized = runtime(config);
-        writer ??= createSwarmLiveTransport(env.DB, env.MEDIA, selected, {
-          recoverOnStart: false, waitUntil: env.LIVE_WAIT_UNTIL,
-        });
-        return { ...authorized, liveTransport: writer };
+        return { ...authorized, liveTransport: liveWriter() };
       },
     };
   } catch {
