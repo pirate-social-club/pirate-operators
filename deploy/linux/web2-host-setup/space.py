@@ -1,6 +1,7 @@
 """Refuse before the host changes if a filesystem is too small for the install."""
 import hashlib
 import json
+import os
 from pathlib import Path
 import tempfile
 
@@ -53,6 +54,12 @@ class SpaceSteps(Record):
         # The containerd store keeps images outside Docker's own folder.
         return (folder,) if row.get("Driver") == "overlay2" else (folder, self.h.containerd_data)
 
+    def opened_size(self):
+        """What an opened copy adds: it stays until its content is in place."""
+        if "returning" not in self.c:
+            return 0
+        return sum((Path(folder) / name).lstat().st_size for folder, _, names in os.walk(self.c["returning"]["directory"]) for name in names)
+
     def space(self):
         """Print free and required space for each filesystem, then refuse if one
         is short. Folders on one filesystem share it, so their needs add up."""
@@ -68,7 +75,7 @@ class SpaceSteps(Record):
         needs = [
             ((self.root,), left("shipment", sum(row["size"] for row in files.values())) + left("tools", archive)),
             ((release,), archive),
-            ((Path(plans).parent,), 0), ((self.keys,), 0), ((self.library,), 0),
+            ((Path(plans).parent,), left("returned", self.opened_size())), ((self.keys,), 0), ((self.library,), 0),
             # Docker can hold the image packed and unpacked.
             (self.docker_folders(), left("image", 2 * image)),
         ]

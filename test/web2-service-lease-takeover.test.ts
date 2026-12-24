@@ -37,6 +37,7 @@ import { fileURLToPath } from "node:url";
 import * as backend from "../backend-production-web2.ts";
 import { processIdentity } from "../deploy/linux/backend-state.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
+import { assertStartAllowed, RETURN_GUARD } from "../deploy/linux/maintenance-guard.ts";
 import {
   acquireWeb2ServiceControl,
   type AcquireWeb2ServiceControlOptions,
@@ -211,6 +212,20 @@ test("a maintenance guard stops the takeover until it is gone", async (t) => {
   await f.refuses(/deployment_in_maintenance_reconcile_original_operation/);
   await rm(guard);
   await (await f.start()).closeControl();
+});
+
+test("after a power cut in a return the Wizard opens again, and the site still cannot start", async (t) => {
+  const f = await control(t);
+  await (await hold(t, f.directory, f.service)).kill();
+  await f.edit((lock) => { lock.bootId = OTHER_BOOT; });
+  const guard = join(f.maintenanceDirectory, "maintenance-guard.json");
+  await writeFile(guard, JSON.stringify({ schema: RETURN_GUARD, copySha256: "a".repeat(64) }), { mode: 0o600 });
+  await (await f.start()).closeControl();
+  await assert.rejects(assertStartAllowed(f.maintenanceDirectory), /deployment_in_maintenance/);
+  // A guard that the cut left half written says nothing, so it stops everything.
+  await (await hold(t, f.directory, f.service)).kill();
+  await writeFile(guard, '{"schema":"pirate.comm');
+  await f.refuses(/JSON/);
 });
 
 test("each owner takes over only its own kind", async (t) => {
