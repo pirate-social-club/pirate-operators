@@ -131,13 +131,13 @@ test("the deploy command accepts an included first registration only when the re
     await assert.rejects(checkCommunity(loaded), { code: "managed_registration_not_safe" });
     let before = await f.chain.rpc("evm_snapshot", []);
     const first = structuredClone(f.chain.current());
+    await f.chain.transferController(web2Other, learningRecords);
+    await assert.rejects(checkCommunity(loaded, "included", true), { code: "managed_canonical_scope_changed" }, "another owner");
+    assert.equal(await f.chain.rpc("evm_revert", [before]), true);
+    before = await f.chain.rpc("evm_snapshot", []);
     const other = await f.chain.deployLearningResultsV5();
     await f.chain.publishRevision(() => ({ ...first, configurationRevision: 2, learningRecords: other }));
     await assert.rejects(checkCommunity(loaded, "included", true), { code: "managed_canonical_scope_changed" }, "another contract");
-    assert.equal(await f.chain.rpc("evm_revert", [before]), true);
-    before = await f.chain.rpc("evm_snapshot", []);
-    await f.chain.transferController(web2Other, learningRecords);
-    await assert.rejects(checkCommunity(loaded, "included", true), { code: "managed_canonical_scope_changed" }, "another owner");
     assert.equal(await f.chain.rpc("evm_revert", [before]), true);
     await f.chain.publishRevision(() => ({ ...first, configurationRevision: 2, learningRecords }));
     await checkCommunity(loaded, "included", true);
