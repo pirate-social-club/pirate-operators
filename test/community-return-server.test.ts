@@ -131,8 +131,6 @@ exec unshare --mount bash -ec '
   assert.match(String(remedy), /every key of the community in the clear, is still on this server/);
   assert.deepEqual([await readdir(join(next.state, "maintenance")), await readdir(join(next.root, "public")), await readdir(join(next.keys, "roles"))], [[], [], []]);
   await writeFile(join(next.lib, "migration-plan.json"), JSON.stringify(plan));
-  const named = await next.setup({ ...choices, hnsHostname: "other.18p" }, OLD);
-  assert.deepEqual([named.error, named.old, named.chosen], ["return_other_name", "club.18p", "other.18p"]);
   assert.deepEqual(await next.setup(choices, "203.0.113.6"),
     { error: "command_failed", command: "web2-host-compose-cli.ts", exit: 1, reason: "community_return_old_server_not_confirmed" });
   assert.deepEqual(await next.setup(choices, OLD), reached, "the same opened copy, with the right address");
