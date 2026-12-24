@@ -236,13 +236,16 @@ export const QueueCouldNotLoad: Story = {
   },
 };
 
-export const Rewards: Story = {};
+// Archived: buying tickets and collecting a prize by hand, and the Rewards page they
+// start from. Nobody plans to build these pages; after launch rewards run by themselves.
+export const Rewards: Story = { name: "Rewards (archived)" };
 
-export const RewardsEmpty: Story = { args: { rewards: "empty" } };
+export const RewardsEmpty: Story = { name: "Rewards empty (archived)", args: { rewards: "empty" } };
 
-export const RewardsLoading: Story = { args: { rewards: "loading" } };
+export const RewardsLoading: Story = { name: "Rewards loading (archived)", args: { rewards: "loading" } };
 
 export const RewardsCouldNotLoad: Story = {
+  name: "Rewards could not load (archived)",
   args: { rewards: "failed" },
   play: async ({ canvasElement }) => {
     const page = whole(canvasElement);
@@ -252,6 +255,7 @@ export const RewardsCouldNotLoad: Story = {
 };
 
 export const BuyTickets: Story = {
+  name: "Buy tickets (archived)",
   play: async ({ canvasElement }) => {
     const page = whole(canvasElement);
     await userEvent.click(page.getByRole("button", { name: /Buy today’s tickets/ }));
@@ -264,6 +268,7 @@ export const BuyTickets: Story = {
 };
 
 export const NotEnoughMoney: Story = {
+  name: "Not enough money (archived)",
   args: { outcome: "not_enough" },
   play: async ({ canvasElement }) => {
     const page = whole(canvasElement);
@@ -278,6 +283,7 @@ export const NotEnoughMoney: Story = {
 };
 
 export const CollectPrize: Story = {
+  name: "Collect prize (archived)",
   play: async ({ canvasElement }) => {
     const page = whole(canvasElement);
     await userEvent.click(page.getByRole("button", { name: /Collect prize/ }));
@@ -324,6 +330,7 @@ export const PayOneAtATime: Story = {
 
 /** A payment that may have gone out cannot be paid again. */
 export const PaymentUncertain: Story = {
+  name: "Payment uncertain (archived)",
   args: { outcome: "uncertain" },
   play: async ({ canvasElement, args }) => {
     const page = whole(canvasElement);
@@ -340,6 +347,7 @@ export const PaymentUncertain: Story = {
 };
 
 export const MoneyToDo: Story = {
+  name: "Money to do (archived)",
   args: { money: true },
   play: async ({ canvasElement }) => {
     const page = whole(canvasElement);
