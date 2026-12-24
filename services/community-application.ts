@@ -92,6 +92,7 @@ import {
 import { includedWeb2Configuration, notYetSafe } from "./community-included-configuration.ts";
 import { knownReplaced, postingOnInclusion, registrationSettled, relyOn, reliedBlockReplaced, sayRegistrationReplaced } from "./posting-reliance.ts";
 import { postGone, restoreReplacedPosts } from "./replaced-posts.ts";
+import { endUnsentPosts } from "./unsent-posts.ts";
 import { recoverableWeb2Registration } from "../packages/community-setup/linux-web2-profile.ts";
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
 import {
@@ -3826,13 +3827,15 @@ async function maintainWeb2Community(
               ? parseCanonicalDanceSourceV2(env.DANCE_PRIVATE_V2_SOURCE_JSON).source.domain.verifier
               : undefined;
           // First posts that were confirmed and whose block was replaced.
-          const [restored, freed] = [
-            await restoreReplacedPosts(posting, { clock, history, danceVerifier }).then(() => null, (error: unknown) => ({ error })),
-            await freeOutdatedNonce(posting, { clock, history, danceVerifier })
-              .then(() => null, (error: unknown) => ({ error })),
-          ];
-          if (restored && freed) throw new AggregateError([restored.error, freed.error], "lost_posts_failed");
-          if (restored ?? freed) throw (restored ?? freed)!.error;
+          const errors: unknown[] = [];
+          for (const work of [
+            () => restoreReplacedPosts(posting, { clock, history, danceVerifier }),
+            () => endUnsentPosts(posting, clock),
+            () => freeOutdatedNonce(posting, { clock, history, danceVerifier }),
+          ])
+            await work().catch((error: unknown) => errors.push(error));
+          if (errors.length > 1) throw new AggregateError(errors, "lost_posts_failed");
+          if (errors.length) throw errors[0];
         })
       : [];
   // Start media only after checking fresh community authority. Await every

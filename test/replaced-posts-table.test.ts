@@ -12,7 +12,10 @@
 //   ever, or stays open;
 // - a withdrawn video stays public because its removal was lost or refused;
 // - any of these only works in the process that made the post;
-// - the nonce of any of them stays taken.
+// - the nonce of any of them stays taken;
+// - a post whose nonce another one took between its signature and its claim
+//   stays in processing, is posted twice, or keeps its fee held;
+// - after a return from a copy, a removal that the chain already has never ends.
 //
 // One state is not here: the catalogue had committed the song, and its answer
 // was lost as well. Only the recognition service can end that one.
@@ -49,7 +52,7 @@ async function site(t: TestContext) {
   t.after(f.close);
   const said: string[] = [];
   t.mock.method(console, "warn", (line: unknown) => { said.push(String(line)); });
-  t.mock.method(console, "error", () => {});
+  t.mock.method(console, "error", (line: unknown) => { said.push(String(line)); });
   const { chain, effects } = f, { env, db, deployment } = f.application, { client } = chain,
     { communityId, postsContract } = chain.current(), author = await f.login(),
     transport = env.CATALOG_TRANSPORT!, waiting: object[] = [];
@@ -60,7 +63,8 @@ async function site(t: TestContext) {
   /** The pauses before anything is sent or looked at again are over. */
   const minutesPass = () => db.batch([
     db.prepare("DELETE FROM transaction_guards WHERE guard_id LIKE 'outdated-resend:%'"),
-    db.prepare("UPDATE publication_jobs SET due_at=0 WHERE phase NOT IN ('published','failed')"),
+    // A run that failed keeps its lease for three minutes.
+    db.prepare("UPDATE publication_jobs SET due_at=0,lease_until=0 WHERE phase NOT IN ('published','failed')"),
     ...["operation", "hide"].map((key) => db.prepare(
       `UPDATE community_media SET body=json_replace(body,'$.videoPost.${key}.retryAt',1) WHERE json_type(body,'$.videoPost.${key}.retryAt')='integer'`)),
   ]);
@@ -162,10 +166,29 @@ async function site(t: TestContext) {
   const withdraw = async (id: string) => {
     const response = await author.write(`/api/media/${id}`, "DELETE", "");
     assert.equal(response.status, 200, await response.clone().text());
+    // The answer does not wait for the chain.
+    for (let look = 0; look < 100 && !(await video(id)).videoPost?.hide; look++) await new Promise((resolve) => setTimeout(resolve, 100));
     await mine("0x2");
   };
-  const revision = async (id: string) => (await client.readContract({ address: postsContract, abi: postsAbi, functionName: "getPost",
-    args: [communityId, (await video(id)).videoPost!.postId] })).revision;
+  /** The site stopped after it had signed this post and before it claimed the
+   * nonce, so another post can take it. `noted`: it had noted a send already. */
+  const unclaim = async (hash: Hex, id?: string, noted = true) => {
+    await db.prepare("DELETE FROM transaction_guards WHERE guard_id LIKE 'publisher:%' AND substr(guard_id,-66)=?").bind(hash).run();
+    if (id && !noted)
+      await db.prepare("UPDATE community_media SET body=json_set(body,'$.videoPost.operation.retryAt',json('null')) WHERE id=?").bind(id).run();
+  };
+  const fees = async (id: string) => {
+    const { operation, unsentCreate } = (await video(id)).videoPost! as { operation?: Operation; unsentCreate?: Operation };
+    const actual = (each?: Operation) => each && db.prepare("SELECT actual FROM spending_reservations WHERE reservation_id=? AND status='settled'")
+      .bind(each.operation_id + ":fee").first<string>("actual");
+    return [await actual(unsentCreate), await actual(operation)];
+  };
+  /** 0 while the chain does not have the video at all. */
+  const revision = async (id: string) => client.readContract({ address: postsContract, abi: postsAbi, functionName: "getPost",
+    args: [communityId, (await video(id)).videoPost!.postId] }).then((post) => post.revision, (error: unknown) => {
+    if (String(error).includes("UnknownPost")) return 0n;
+    throw error;
+  });
 
   // A command of the Dance contract, journaled as sendDanceCommand does it.
   await chain.rpc("anvil_setCode", [verifier, CARRIES_OUT]);
@@ -213,7 +236,7 @@ async function site(t: TestContext) {
     assert.equal(chain.rpcMethods.length, before, "a settled site asks the chain nothing");
   };
   return { f, chain, effects, client, db, settle, settleDance, restart, receipt, mark, undo, include, mine, song, phase, view, published,
-    operation, unposted, installPolicy, video, show, withdraw, revision, dance, danceState, quiet };
+    operation, unposted, installPolicy, unclaim, fees, author, communityId, video, show, withdraw, revision, dance, danceState, quiet };
 }
 
 const songStates = ["sent and not confirmed", "catalogue entry not asked for", "catalogue silent", "stopped before the last write", "published"] as const;
@@ -225,30 +248,18 @@ const ended = async (s: Site) => {
   await s.quiet();
   assert.equal(await s.phase((await s.song("published")).id), "published", "and the next song is posted");
 };
-function approvals(s: Site) {
-  const { chain, client } = s;
-  let activation: Hex | undefined;
-  /** The owner's next approval. The post after it is signed for it. */
-  const approve = async () => {
-    const snapshot = await s.mark(), from = await client.getBlockNumber();
-    await chain.nextRevision();
-    s.installPolicy(chain.current().configurationRevision);
-    const { transactions } = await client.getBlock({ blockNumber: from + 1n });
-    assert.equal(transactions.length, 1);
-    activation = await chain.rpc("eth_getRawTransactionByHash", [transactions[0]]) as Hex;
-    chain.releaseSafe();
-    return snapshot;
-  };
-  /** The network takes in the posts first and the approval after them. */
-  const refuse = async (snapshot: unknown, raws: Hex[]) => {
-    await s.undo(snapshot);
-    for (const raw of raws) assert.equal((await s.include(raw)).status, "reverted");
-    assert.equal((await s.include(activation!)).status, "success");
-    await s.mine();
-    chain.releaseSafe();
-  };
-  return { approve, refuse };
-}
+/** The network takes the posts in where the contract refuses them. Before a
+ * community's registration or activation is there it refuses every post. */
+const refuse = async (s: Site, snapshot: unknown, raws: Hex[]) => {
+  const { chain } = s, { postsContract } = chain.current();
+  await s.undo(snapshot);
+  const code = await chain.rpc("eth_getCode", [postsContract, "latest"]);
+  await chain.rpc("anvil_setCode", [postsContract, REFUSES]);
+  for (const raw of raws) assert.equal((await s.include(raw)).status, "reverted");
+  await chain.rpc("anvil_setCode", [postsContract, code]);
+  await s.mine();
+  chain.releaseSafe();
+};
 
 test("a song that the network left out or moved comes to its end", { timeout: 600_000 }, async (t) => {
   const s = await site(t), { chain } = s;
@@ -341,11 +352,9 @@ test("a Dance command that the network left out comes to its end", { timeout: 60
 
 test("a song that the contract refuses in its new block comes to its end", { timeout: 600_000 }, async (t) => {
   const s = await site(t);
-  const { approve, refuse } = approvals(s);
   for (const [index, state] of songStates.entries()) {
-    // Before the song: one that is not signed yet ends when the approval arrives.
-    const snapshot = await approve(), { id, raw } = await s.song(state);
-    await refuse(snapshot, [raw]);
+    const { id, raw, snapshot } = await s.song(state);
+    await refuse(s, snapshot, [raw]);
     if (state !== "sent and not confirmed") assert.equal((await s.view(id)).phase, "publication", state);
     if (index % 2) s.restart();
     await s.settle(`${state}, refused`, async () => await s.phase(id) === "failed");
@@ -358,33 +367,33 @@ test("a song that the contract refuses in its new block comes to its end", { tim
 });
 
 test("a video that the contract refuses in its new block comes to its end", { timeout: 600_000 }, async (t) => {
-  const s = await site(t), { approve, refuse } = approvals(s);
+  const s = await site(t), { chain } = s;
   for (const state of ["sent", "shown", "removal sent", "removed"] as const) {
-    const id = await s.unposted(), snapshot = await approve();
+    const id = await s.unposted(), snapshot = await s.mark();
     if (state === "sent") chain.dropNextBroadcast();
     await s.show(id);
     if (state === "removal sent" || state === "removed") await s.withdraw(id);
     if (state === "removed") await s.settle("a removal, at first", async () => (await s.video(id)).videoPost!.removed);
     const { operation, hide } = (await s.video(id)).videoPost!;
-    await refuse(snapshot, [operation!, ...(hide ? [hide] : [])].map((each) => replayOf(each).signedTransaction));
+    await refuse(s, snapshot, [operation!, ...(hide ? [hide] : [])].map((each) => replayOf(each).signedTransaction));
     await s.settle(`a video, ${state}, refused`, async () => (await s.video(id)).videoPost!.operation!.revertedHash);
     assert.equal((await s.video(id)).state, hide ? "withdrawn" : "expired");
-    assert.equal(await s.revision(id).catch(() => 0n), 0n);
+    assert.equal(await s.revision(id), 0n);
   }
   await ended(s);
 });
 
 test("a removal that the contract refuses in its new block comes to its end", { timeout: 600_000 }, async (t) => {
-  const s = await site(t), { approve, refuse } = approvals(s);
+  const s = await site(t);
   // Only the removal is refused: the video is still there and has to go.
   for (const finished of [false, true]) {
     const id = await s.unposted();
     await s.show(id);
     await s.mine();
-    const snapshot = await approve();
+    const snapshot = await s.mark();
     await s.withdraw(id);
     if (finished) await s.settle("a removal, at first", async () => (await s.video(id)).videoPost!.removed);
-    await refuse(snapshot, [replayOf((await s.video(id)).videoPost!.hide!).signedTransaction]);
+    await refuse(s, snapshot, [replayOf((await s.video(id)).videoPost!.hide!).signedTransaction]);
     assert.equal(await s.revision(id), 1n);
     await s.settle("a refused removal", async () => await s.revision(id) === 2n && (await s.video(id)).videoPost!.removed);
     assert.deepEqual((await s.video(id)).videoPost!.hideHistory?.map(({ reason }) => reason), ["reverted"]);
@@ -403,6 +412,87 @@ test("a Dance command that the contract refuses in its new block comes to its en
     await s.mine();
     chain.releaseSafe();
     await s.settleDance("a refused Dance command", async () => await s.danceState(id) === "canceled");
+  }
+  await ended(s);
+});
+
+test("a post whose nonce the removal of another video took comes to its end", { timeout: 600_000 }, async (t) => {
+  const s = await site(t), { chain, db } = s;
+  /** Another video, and the wish to remove it at once after the next post. */
+  const shown = async () => {
+    const id = await s.unposted();
+    await s.show(id);
+    await s.mine();
+    assert.equal(await s.revision(id), 1n);
+    return id;
+  };
+  const gone = async (id: string) => await s.revision(id) === 2n && (await s.video(id)).videoPost!.removed;
+  for (const noted of [false, true])
+    for (const outdated of [false, true]) {
+      const old = await shown(), id = await s.unposted(), what = `a video, ${noted ? "" : "not "}noted${outdated ? ", outdated" : ""}`;
+      chain.dropNextBroadcast();
+      await s.show(id);
+      const first = (await s.video(id)).videoPost!.operation!;
+      await s.unclaim(replayOf(first).transactionHash, id, noted);
+      await s.withdraw(old);
+      if (outdated) {
+        await chain.nextRevision();
+        s.installPolicy(chain.current().configurationRevision);
+      }
+      s.restart();
+      await s.settle(`${what}: the removal`, () => gone(old));
+      if (outdated) {
+        await s.settle(what, async () => (await s.video(id)).state === "expired" && (await s.video(id)).videoPost!.removed);
+        assert.equal(await s.revision(id), 0n);
+        continue;
+      }
+      await s.settle(what, async () => (await s.video(id)).state === "ready");
+      assert.equal(await s.revision(id), 1n);
+      const { gasUsed, effectiveGasPrice } = (await s.receipt(replayOf((await s.video(id)).videoPost!.operation!).transactionHash))!;
+      assert.deepEqual(await s.fees(id), ["0", (gasUsed * effectiveGasPrice).toString()], "only the one that was sent is paid for");
+      assert.equal(await s.receipt(replayOf(first).transactionHash), null);
+      await s.withdraw(id);
+      await s.settle(`${what}: and it can be removed`, () => gone(id));
+    }
+
+  const old = await shown(), song = await s.song("sent and not confirmed");
+  await s.unclaim(song.hash);
+  await s.withdraw(old);
+  await s.settle("the removal", () => gone(old));
+  await s.settle("a song", async () => await s.phase(song.id) === "failed");
+  assert.equal((await s.view(song.id)).errorCode, "publication_nonce_taken");
+  const { status, fee, actual } = await s.operation(song.id);
+  assert.deepEqual([status, fee, actual], ["failed", "settled", "0"]);
+  assert.equal((await db.prepare("SELECT count(*) AS n FROM spending_reservations WHERE asset='post_fee_wei' AND status='reserved'").first<number>("n")), 0);
+  await ended(s);
+});
+
+test("a removal that the chain has and a returned copy does not know comes to its end", { timeout: 600_000 }, async (t) => {
+  const s = await site(t), { db } = s;
+  for (const withdrawn of [true, false]) {
+    const id = await s.unposted();
+    await s.show(id);
+    await s.mine();
+    const row = (await db.prepare("SELECT * FROM community_media WHERE id=?").bind(id).first<Record<string, string | number>>())!;
+    await s.withdraw(id);
+    await s.settle("the removal, at first", async () => await s.revision(id) === 2n && (await s.video(id)).videoPost!.removed);
+    const hide = (await s.video(id)).videoPost!.hide!;
+    // The copy is older than the signed removal.
+    const record = { ...JSON.parse(String(row.body)), ...(withdrawn ? { state: "withdrawn", erasePending: true } : {}) },
+      columns = Object.entries({ ...row, state: record.state, body: JSON.stringify(record) }).filter(([name]) => name !== "id");
+    await db.batch([
+      db.prepare(`UPDATE community_media SET ${columns.map(([name]) => `${name}=?`).join(",")} WHERE id=?`).bind(...columns.map(([, value]) => value), id),
+      db.prepare("DELETE FROM transaction_guards WHERE substr(guard_id,-66)=?").bind(replayOf(hide).transactionHash),
+    ]);
+    s.restart();
+    const sent = s.effects.broadcasts;
+    if (!withdrawn) assert.equal((await s.author.write(`/api/media/${id}`, "DELETE", "")).status, 200);
+    await s.settle(`a returned copy, ${withdrawn ? "withdrawn before" : "removed after"}`, async () => {
+      const { videoPost, erasePending } = await s.video(id) as Video & { erasePending?: boolean };
+      return videoPost!.removed && erasePending === false;
+    });
+    assert.equal(s.effects.broadcasts, sent, "nothing is signed or sent again");
+    assert.equal(await s.revision(id), 2n);
   }
   await ended(s);
 });
