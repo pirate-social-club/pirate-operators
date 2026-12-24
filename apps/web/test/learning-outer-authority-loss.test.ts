@@ -256,3 +256,36 @@ test("disposing a committed ticket POST with a delayed body preserves uncertaint
     globalThis.fetch = original;
   }
 });
+
+test("a Karaoke page opens with two reads and no session check, and every later read keeps both", async () => {
+  const original = fetch,
+    asked: string[] = [];
+  let changed = false;
+  globalThis.fetch = (async (path, init) => {
+    asked.push(String(path).split("?")[0]!);
+    if (path === "/api/session") return Response.json({ mossAddress: owner });
+    assert.equal(new Headers(init?.headers).get("x-study-account"), owner);
+    return changed
+      ? Response.json({ error: "study_account_changed" }, { status: 409 })
+      : Response.json({ state: "none" });
+  }) as typeof fetch;
+  const losses: unknown[] = [],
+    port = createOperatorKaraokePort({
+      postId: "same-song",
+      account: owner,
+      csrf: () => "captured-csrf",
+      onAuthorityLoss: (error) => losses.push(error),
+    });
+  try {
+    await Promise.all([port.song(), port.attempt(true)]);
+    assert.deepEqual(asked.splice(0), ["/api/public/posts/same-song/karaoke", "/api/karaoke/attempt"]);
+    await port.attempt();
+    assert.deepEqual(asked.splice(0), ["/api/session", "/api/karaoke/attempt", "/api/session"]);
+    changed = true;
+    await assert.rejects(port.attempt(true));
+    assert.equal(losses.length, 1, "the server's refusal still ends the page");
+  } finally {
+    port.dispose();
+    globalThis.fetch = original;
+  }
+});

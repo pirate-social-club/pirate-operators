@@ -57,8 +57,9 @@ class Clean:
         say(status="removing_old_versions", next="The site runs. This takes some minutes, because it goes in steps. Ctrl-C ends only this.")
         self.backups(Path(facts["maintenanceDirectory"]) / "backups", Path(last["backupManifestPath"]).parent, facts["nextGeneration"])
         # It ran, but no upgrade of this command brought it: the first installation.
+        # `release` names its folder from the start, `place` only at the end of the copy.
         ran = {row["facts"]["priorRoot"] for row in rows.values() if row.get("stage") == "done"}
-        first = {state for state, row in rows.items() if row.get("stage") != "done" and row.get("place", {}).get("root") in ran}
+        first = {state for state, row in rows.items() if row.get("stage") != "done" and row.get("release", {}).get("root") in ran}
         kept = {now, before, h.state, *first}
         self.copies(kept, {facts["priorRoot"], *(rows[s]["place"]["root"] for s in kept if s and "place" in rows[s])}, before)
         if self.alone:

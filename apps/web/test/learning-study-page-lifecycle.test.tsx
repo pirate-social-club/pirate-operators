@@ -37,7 +37,7 @@ test("the actual Study page starts loading after component construction", async 
 });
 // Offline, the browser's own words must never reach the page: neither when the
 // song cannot be read, nor when the song is there and the lesson cannot start.
-test.each(["/api/session", "/api/study/lessons"])(
+test.each(["/api/study/song", "/api/study/lessons"])(
   "Study opened offline at %s says so in our words",
   async (down) => {
     vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {

@@ -20,6 +20,19 @@ const song: StudySong = {
   postId: `0x${"3".repeat(64)}`,
   lyricRevision: 1,
 };
+const feedSong = {
+  manifest: {
+    schema: "pirate.community-post/2",
+    ...song,
+    authorId: `0x${"8".repeat(64)}`,
+    title: "Fixture song",
+    rating: "general",
+    language: "en",
+  },
+  audioUrl: "/fixture.mp3",
+  postUrl: "/posts/fixture",
+  lyricsText: "Hold me close",
+};
 function newLesson(): StudyLesson {
   return {
     schema: "pirate.study.lesson/1",
@@ -248,25 +261,16 @@ export async function serveStudy(
       });
     if (path === "/api/media/feed")
       return json({ error: "not_found" }, 404);
+    // One song as the feed shows it; any other is unknown to the server.
+    if (/^\/api\/public\/posts\/0x[0-9a-f]{64}$/.test(path))
+      return path.endsWith(`/${song.postId}`)
+        ? json(feedSong)
+        : json({ error: "public_song_not_found" }, 404);
     if (path === "/api/feed")
       return json({
         schema: "pirate.community-feed/1",
         communityId: song.communityId,
-        posts: [
-          {
-            manifest: {
-              schema: "pirate.community-post/2",
-              ...song,
-              authorId: `0x${"8".repeat(64)}`,
-              title: "Fixture song",
-              rating: "general",
-              language: "en",
-            },
-            audioUrl: "/fixture.mp3",
-            postUrl: "/posts/fixture",
-            lyricsText: "Hold me close",
-          },
-        ],
+        posts: [feedSong],
       });
     if (path === "/api/karaoke/enrollment") {
       expect(authenticated).toBe(true);
