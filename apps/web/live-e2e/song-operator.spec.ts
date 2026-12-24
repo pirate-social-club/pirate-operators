@@ -50,6 +50,7 @@ test("the operator corrects the title, and a refusal keeps the dialog open", asy
   await expect(save).toBeDisabled();
   await dialog.getByLabel("Title").fill("Corrected title");
   await dialog.getByLabel("Artist").fill("The Tidewater");
+  await page.screenshot({ path: test.info().outputPath("edit-song.png") });
   saved.refuse = true;
   await save.click();
   await expect(dialog.getByRole("alert")).toHaveText(
