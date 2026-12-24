@@ -236,7 +236,7 @@ test("a name that would be missing, or needs a new record, is said before anybod
 
   // A site without names stays without, and only what its own host signed counts.
   const backend = "state/service/service-secrets/backend.json";
-  await sign({ ...policy, ingress: {}, ensMirrorAdmissionSha256: undefined });
+  await sign({ installationId, origin, ingress: {} });
   await cp(f.at(backend), join(opened, backend));
   assert.deepEqual(await copiedNames(opened), { hns: null, ens: null });
   const saved = JSON.parse(await readFile(join(opened, backend), "utf8"));
