@@ -14,6 +14,7 @@ import {
   type Hex,
 } from "viem";
 import type { CanonicalDanceSourceV2Json } from "../deploy/linux/web2-private-practice-release.ts";
+import { agreesWithReceipt } from "../packages/community/canonical-transaction.ts";
 import { amount, insist, object } from "../packages/community/common.ts";
 import { danceCapturePolicyAbi, danceVerdictsAbi, danceVerdictsBuild, danceVerdictsRuntimeTemplate } from "../packages/dance-chain/v2/abi.ts";
 import { danceSourceHash } from "../packages/dance-chain/v2/wire.ts";
@@ -79,7 +80,8 @@ const same = (a: unknown, b: unknown) => String(a).toLowerCase() === String(b).t
 async function block(rpc: PilotRpc, tag: string) {
   const b = object(await rpc.request("eth_getBlockByNumber", [tag, false])), hash = bytes(b.hash);
   insist(hash.length === 66, "launch_contract_rpc_reply");
-  return { number: quantity(b.number), hash, timestamp: quantity(b.timestamp), baseFee: b.baseFeePerGas };
+  return { number: quantity(b.number), hash, timestamp: quantity(b.timestamp), baseFee: b.baseFeePerGas,
+    transactions: b.transactions };
 }
 type Block = Awaited<ReturnType<typeof block>>;
 const at = (b: Block) => ({ blockHash: b.hash, requireCanonical: true });
@@ -327,13 +329,14 @@ async function readProof(
   const included = await block(rpc, toHex(number)), status = quantity(receipt.status);
   const gasUsed = quantity(receipt.gasUsed), gasPrice = quantity(receipt.effectiveGasPrice);
   // Every field is parsed before it is compared, so an unreadable one is not called a change.
-  const hashes = [receipt.transactionHash, tx.hash].map(bytes), blocks = [receipt.blockHash, tx.blockHash].map(bytes);
+  const hashes = [receipt.transactionHash, tx.hash].map(bytes), index = Number(quantity(receipt.transactionIndex));
   const senders = [receipt.from, tx.from].map(bytes), targets = [receipt.to, tx.to].map(bytes);
   const fields = [tx.nonce, tx.value, tx.chainId, tx.type, tx.gas, tx.maxFeePerGas, tx.maxPriorityFeePerGas].map(quantity);
   const reviewed = [BigInt(nonce), 0n, 6343n, 2n, expected.gas, expected.maxFeePerGas, expected.maxPriorityFeePerGas];
   insist(
     bytes(tx.input) === expected.data && included.number === number &&
-      hashes.every((hash) => hash === transactionHash) && blocks.every((hash) => hash === included.hash) &&
+      hashes.every((hash) => hash === transactionHash) && bytes(receipt.blockHash) === included.hash &&
+      agreesWithReceipt(tx, receipt) && Array.isArray(included.transactions) && included.transactions[index] === transactionHash &&
       senders.every((from) => from === inputs.sender) && targets.every((to) => to === expected.to) &&
       fields.every((value, index) => value === reviewed[index]) &&
       gasUsed <= expected.gas && gasPrice <= expected.maxFeePerGas && (status === 0n || status === 1n),

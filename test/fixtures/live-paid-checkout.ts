@@ -159,7 +159,9 @@ function remoteCheckout(
         return "0x" + BigInt(quote!).toString(16).padStart(64, "0");
       }
       case "eth_getLogs": return mined ? [event] : [];
-      case "eth_getTransactionByHash": return { ...where, ...v.tx, chainId: "0x64", value: "0x0" };
+      // One provider keeps its answer from before the block was closed, for ever.
+      case "eth_getTransactionByHash": return { ...where, ...(origin === a && { blockHash: "0x" + "f".repeat(64) }),
+        ...v.tx, chainId: "0x64", value: "0x0" };
       case "eth_getTransactionReceipt":
         return { ...where, transactionHash: tx, from: payer, to: buy.to, status: "0x1", logs: [event] };
       case "eth_getBlockByNumber":

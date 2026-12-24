@@ -17,6 +17,8 @@ import {
 import {
   CanonicalTransactionError,
   canonicalReceiptTransaction,
+  isBlockHash,
+  isEarlyReceipt,
 } from "../../../packages/community/canonical-transaction.ts";
 import {
   bytes32,
@@ -891,6 +893,7 @@ export async function createWeb2ActivationSetup(
         503,
       );
     }
+    insist(!isEarlyReceipt(receipt), "web2_activation_transaction_pending", 503);
     insist(
       receipt.status === "success",
       "web2_activation_transaction_reverted",
@@ -1003,6 +1006,7 @@ export async function createWeb2ActivationSetup(
           503,
         );
       }
+      insist(!isEarlyReceipt(regReceipt), "web2_activation_transaction_pending", 503);
       insist(
         regReceipt.status === "success" &&
           regReceipt.transactionHash.toLowerCase() === regTxHash &&
@@ -1297,7 +1301,7 @@ export async function createWeb2ActivationSetup(
       if (receipt.status !== "reverted" || receipt.transactionHash.toLowerCase() !== txHash ||
           typeof safe.number !== "bigint" || receipt.blockNumber > safe.number) return null;
       const block = await chain.client.getBlock({ blockNumber: receipt.blockNumber });
-      return block.hash?.toLowerCase() === receipt.blockHash.toLowerCase() ? receipt.blockNumber : null;
+      return isBlockHash(block.hash) && block.hash.toLowerCase() === receipt.blockHash.toLowerCase() ? receipt.blockNumber : null;
     } catch {
       throw new CommunityError("web2_activation_directory_unavailable", 503);
     }

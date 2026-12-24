@@ -357,6 +357,21 @@ test("canonicalReceiptTransaction rejects absent/null, wrong/duplicate hash, ind
     },
     "canonical_transaction_metadata_mismatch",
   );
+  // The placeholder in both the receipt and the block agrees, and proves nothing.
+  const early = `0x${"ff".repeat(32)}` as Hex;
+  await runCase(
+    { ...baseReceipt, blockHash: early },
+    100n,
+    { number: 100n, hash: early, transactions: [{ ...baseTx, blockHash: early }] },
+    "canonical_transaction_receipt_mismatch",
+  );
+  for (const wrong of [{ blockNumber: 99n }, { transactionIndex: 1 }])
+    await runCase(
+      baseReceipt,
+      100n,
+      { number: 100n, hash: blockHash, transactions: [{ ...baseTx, blockHash: early, ...wrong }] },
+      "canonical_transaction_metadata_mismatch",
+    );
   await runCase(
     baseReceipt,
     100n,
@@ -481,6 +496,19 @@ test("observePublication succeeds under stale by-hash and enforces input, sender
     input,
   );
   assert.equal(ok?.transactionHash, hash);
+  // The block lists the song with the placeholder from before it was closed.
+  for (const early of [`0x${"ff".repeat(32)}` as Hex, null])
+    assert.deepEqual(
+      await observePublication(
+        makeClient({ blockHash: early as Hex }),
+        profile,
+        config,
+        hash,
+        config.publisher,
+        input,
+      ),
+      ok,
+    );
 
   for (const override of [
     { input: "0x1234" as Hex },
@@ -751,7 +779,8 @@ test("verifySharedSourceV4 succeeds under stale by-hash and maps canonical misma
   };
   const expectedSourceSha256 = sharedSourceSha256V4(source);
   const deployBlockHex = `0x${deployReceipt.blockNumber.toString(16)}`;
-  let omitFullTx = false;
+  let omitFullTx = false,
+    earlyFullTx = false;
   const proxy = await startJsonRpcServer(async (body) => {
     if (
       body.method === "eth_getTransactionByBlockNumberAndIndex" ||
@@ -771,6 +800,20 @@ test("verifySharedSourceV4 succeeds under stale by-hash and maps canonical misma
     if (body.method === "eth_getTransactionByHash" && parsed.result) {
       return {
         result: { ...parsed.result, blockHash: `0x${"ab".repeat(32)}` },
+      };
+    }
+    if (
+      earlyFullTx &&
+      body.method === "eth_getBlockByNumber" &&
+      body.params?.[1] === true &&
+      parsed.result
+    ) {
+      const transactions = parsed.result.transactions as object[];
+      return {
+        result: {
+          ...parsed.result,
+          transactions: transactions.map((tx) => ({ ...tx, blockHash: `0x${"ff".repeat(32)}` })),
+        },
       };
     }
     if (
@@ -798,6 +841,22 @@ test("verifySharedSourceV4 succeeds under stale by-hash and maps canonical misma
     deployedAddress.toLowerCase(),
   );
 
+  // The node keeps its answer from before the block was closed.
+  earlyFullTx = true;
+  assert.deepEqual(
+    (
+      await verifySharedSourceV4({
+        source,
+        expectedSourceSha256,
+        rpcUrl: proxy.url,
+        maxAgeSeconds: 300,
+        now: () => BigInt(now) + 10n,
+      })
+    ).source,
+    verified.source,
+  );
+
+  earlyFullTx = false;
   omitFullTx = true;
   await assert.rejects(
     verifySharedSourceV4({

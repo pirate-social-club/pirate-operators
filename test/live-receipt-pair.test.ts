@@ -110,6 +110,20 @@ test("different heads use the lower watermark regardless of reader order", async
   }
 });
 
+test("a provider that keeps an early answer agrees with one that does not", async () => {
+  const early: ReadRpc = async (method, params) => {
+    const result = await view().rpc(method, params);
+    return method === "eth_getTransactionByHash"
+      ? { ...(result as object), blockHash: null, blockNumber: null, transactionIndex: null }
+      : result;
+  };
+  for (const pinned of [null, pin])
+    assert.deepEqual(
+      await readLiveReceiptPair([early, view().rpc], order, pinned),
+      await readLiveReceiptPair([view().rpc, view().rpc], order, pinned),
+    );
+});
+
 test("only two empty discoveries return null", async () => {
   const empty = view({ hits: 0 }).rpc;
   assert.equal(await readLiveReceiptPair([empty, view({ hits: 0 }).rpc], order, null), null);
