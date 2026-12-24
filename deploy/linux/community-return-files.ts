@@ -2,9 +2,11 @@ import assert from "node:assert/strict";
 import { createHash, randomBytes } from "node:crypto";
 import { copyFile, lstat, mkdir, open, readdir, readFile, rename, rm } from "node:fs/promises";
 import { dirname, join, relative } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { DATABASES, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { RETURNED_TOKENS, type ReturnedTokens } from "./community-media-storage.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
 
@@ -62,6 +64,23 @@ export function returnedActivation(raw: string) {
   const saved = JSON.parse(raw) as { schema: string; transactionHash: string | null };
   assert(saved.schema === "pirate.web2-activation-sidecar/1", "community_return_activation_invalid");
   return { ...saved, live: false, ...(saved.transactionHash === null ? {} : { confirmedOnChain: false, activationPending: true }) };
+}
+
+/** Each names the Filebase token of a file by its number. */
+const PINS = { "wizard/community-pin-journal/pin-journal.sqlite": "pin_credentials",
+  "wizard/web2-configuration-pins/configuration-pins.sqlite": "setup_pins" };
+/** The highest token number in the copy. The tokens are not in it, and a new
+ * server counts from 1 again, so an old number would name nothing or another token. */
+function lastToken(state: string, names: string[]) {
+  let last = 0;
+  for (const [path, table] of Object.entries(PINS)) if (names.includes(path)) {
+    const db = new DatabaseSync(join(state, path), { readOnly: true });
+    try {
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table))
+        last = Math.max(last, Number(db.prepare(`SELECT max(generation) AS last FROM ${table}`).get()!.last ?? 0));
+    } finally { db.close(); }
+  }
+  return last;
 }
 
 /** These come back changed. */
@@ -174,6 +193,13 @@ export async function placeCommunityReturn(input: {
     await write(target, text === undefined ? { file: from } : { text });
     written[root].push(target);
     count++;
+  }
+  // With only one token ever, the first one of this server has its number already.
+  const last = lastToken(join(opened, "state"), names.state);
+  if (last > 1) {
+    const target = join(input.state, "wizard/community-media-vault", RETURNED_TOKENS);
+    await write(target, { text: JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last } satisfies ReturnedTokens) });
+    written.state.push(target);
   }
   // The old token is revoked and is not in the copy. The storage node gets a new one.
   const token = await readOr(join(input.state, TOKEN)) ?? randomBytes(32).toString("hex");
