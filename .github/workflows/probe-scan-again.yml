@@ -1,0 +1,53 @@
+name: probe-scan-again
+on:
+  push:
+    branches: ["probe/scan-again-*"]
+permissions:
+  contents: read
+jobs:
+  part:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { part: types }
+          - { part: web }
+          - { part: worker-pins, tests: "test/managed-worker-bundle-pins.test.ts" }
+          - { part: rewards, tests: "test/manual-rewards*.test.ts test/reward-*.test.ts test/very-reward-scope.test.ts test/web2-rewards-scope1*.test.ts test/web2-scheduled-reward-reconciliation.test.ts" }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & b=$!
+          npm ci --ignore-scripts --prefix apps/web && wait $a && wait $b
+      - if: matrix.part == 'rewards'
+        uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - if: matrix.part == 'rewards'
+        run: |
+          forge build
+          npm run build --prefix apps/community-wizard
+      - if: matrix.part == 'types'
+        run: npm run typecheck
+      - if: matrix.part == 'web'
+        working-directory: apps/web
+        run: npm run typecheck && npm test
+      - if: matrix.tests
+        env:
+          TESTS: ${{ matrix.tests }}
+        run: |
+          sudo --preserve-env=PATH,HOME,TESTS unshare --net bash -c '
+            ip link set lo up; export TMPDIR="$(mktemp -d)" PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 $TESTS'
