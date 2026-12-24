@@ -27,8 +27,9 @@ const keyOf = (kind: Kind, communityId: string, id: string) => `${kind}:${commun
 /** One song as the chain has proved it, for 90 s at most, like the public feed,
  * and only under the caller's own configuration and for exactly the song rows
  * there are now. It says what a published song is, never what anybody may do:
- * whoever asks is checked by the caller every time, and a post, a take, a
- * reward or a payment proves its song again. */
+ * whoever asks is checked by the caller every time, and a new lesson, a take and
+ * a post prove their song again. Never use it for permission, money, or anything
+ * that is signed. */
 export function keptSongProofs(input: {
   store: PublicResultStore;
   db: D1Database;

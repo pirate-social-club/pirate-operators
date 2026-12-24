@@ -78,8 +78,8 @@ export interface StudyCommunityPorts {
   db: D1Database;
   config: CommunityConfig;
   reads: PublicReadPorts;
-  /** The published song as it was proved a moment ago. The accepting write still
-   * compares the song's own row. */
+  /** The published song as it was proved a moment ago. Only for a request that
+   * shows it: a new lesson is bound by a signature and proves its song itself. */
   provedSong?: (postId: string) => ReturnType<typeof publicSongs>;
   now?: () => number;
 }

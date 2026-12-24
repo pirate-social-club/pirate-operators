@@ -166,7 +166,7 @@ test(
       base = "/api/study/lessons/" + id;
     // Ways this can fail: the song is proved again although the feed just did; a
     // withdrawn song can still be opened or started from the kept proof; a lesson
-    // starts under a configuration nobody read; a page whose session was replaced
+    // starts on a kept proof; a page whose session was replaced
     // gets the lesson, which Study's page now asks for beside its session check.
     await t.test("a song proved a moment ago opens Study, and a replaced session does not", async () => {
       const latest = "/api/study/lessons?song=" + encodeURIComponent(JSON.stringify(song)),
@@ -193,7 +193,8 @@ test(
       assert.deepEqual([opened.status, opened.body, opened.chain], [200, song, 0]);
       assert.deepEqual([read.status, read.body.lessonId], [200, id]);
       assert.equal(started.status, 200);
-      assert.ok(started.chain > 0, "a new lesson reads the configuration itself");
+      // Reading a lesson proves the configuration only.
+      assert.ok(started.chain > read.chain, "a new lesson proves the configuration and its song itself");
 
       const again = await f.login(),
         replaced = await measured(() => app.fetch(latest, { headers: {

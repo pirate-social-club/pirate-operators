@@ -215,7 +215,7 @@ import { attended, type PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
-import { keptAuthority, reusedAuthority, type KeptAuthority } from "./member-reading.ts";
+import { keptAuthority, memberReading, reusedAuthority, type KeptAuthority } from "./member-reading.ts";
 import { retireCommunity } from "./public-result-local.ts";
 import { publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
@@ -3152,7 +3152,7 @@ async function communityFetchBusiness(
     if(privateStudyRoute) currentPrivateStudy();
     const study = await (privateStudyRoute ? studyV5PrivateHttp : studyCommunityApi)(
       request,
-      { ...karaokePorts, env, ...(privateStudyRoute && keptSongs ? { provedSong: provedSong(keptSongs, env.DB, config, publicReads) } : {}) },
+      { ...karaokePorts, env, ...(privateStudyRoute && keptSongs && memberReading(request) ? { provedSong: provedSong(keptSongs, env.DB, config, publicReads) } : {}) },
       context,
       security,
       ...(privateStudyRoute ? [currentPrivateStudy] as const : []),
