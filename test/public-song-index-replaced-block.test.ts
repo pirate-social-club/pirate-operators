@@ -3,7 +3,8 @@
 // Guarded here: a feed that stays refused until somebody repairs it by hand, a
 // song that outlives its block, a song published again that is not shown, a
 // withdrawn song that comes back, a kept list that ends during the repair, and a
-// repair that reads everything since the last song again.
+// repair that reads everything since the last song again. Also a block replaced
+// between its check and the read of the next ones, whose song would be missing.
 import assert from "node:assert/strict";
 import test from "node:test";
 import { keccak256, type Hex } from "viem";
@@ -63,11 +64,15 @@ test("the feed recovers by itself when the chain replaces the index's saved bloc
     await rpc("evm_mine");
   };
 
-  await t.test("its song goes with the block, in the very next feed", async () => {
+  await t.test("its song goes with the block, in the very next feed", async (t) => {
+    const warn = t.mock.method(console, "warn");
     await replaceFrom(Number((await row(newer))!.block_number));
     assert.deepEqual(await feed(), [200, []]);
     assert.equal(await row(newer), null);
     assert.ok(await row(older), "what is below stays indexed");
+    const moves = warn.mock.calls.map((call) => String(call.arguments[0])).filter((line) => line.includes("public_song_index_moved_back"));
+    assert.equal(moves.length, 1, "the operator can see that the index went back");
+    assert.equal((JSON.parse(moves[0]!) as { toBlock: string }).toBlock, (await row(older))!.block_number);
   });
 
   await t.test("the song is back once another block has it", async () => {
@@ -96,6 +101,23 @@ test("the feed recovers by itself when the chain replaces the index's saved bloc
     await refreshed();
     env.PUBLIC_RESULTS = undefined;
     env.LIVE_WAIT_UNTIL = undefined;
+  });
+
+  await t.test("a block replaced just after its check brings its song too", async () => {
+    const saved = Number((await place()).next_block) - 1;
+    assert.equal(await hashAt(saved), (await place()).checkpoint_hash);
+    await rpc("evm_mine");
+    let replaced = false;
+    f.chain.afterNextRead(BigInt(saved), async () => {
+      const head = Number(await rpc("eth_blockNumber"));
+      await rpc("anvil_reorg", [head - saved + 1, [[signed, 0]]]);
+      replaced = true;
+    });
+    assert.deepEqual(await feed(), [200, [newer]]);
+    assert.ok(replaced);
+    assert.equal(Number((await row(newer))!.block_number), saved, "it is in the replaced block, not after it");
+    await replaceFrom(saved);
+    assert.deepEqual(await feed(), [200, []]);
   });
 
   await t.test("a withdrawn song does not come back with its new block", async () => {

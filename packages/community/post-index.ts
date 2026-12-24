@@ -148,6 +148,15 @@ async function placeOnChain(
           )
           .bind(...earlierKey(profile), next),
       ]);
+    if (moved)
+      console.warn(
+        JSON.stringify({
+          event: "public_song_index_moved_back",
+          fromBlock: (BigInt(cursor.next_block) - 1n).toString(),
+          // Null: it begins again.
+          toBlock: place ? String(place.block) : null,
+        }),
+      );
     // When it was not moved, another reader was first.
     cursor = await loadCursor(db, profile);
     if (moved || (await cursorOnChain(client, cursor))) return cursor;
@@ -298,8 +307,13 @@ export async function syncPublicPosts(
       writes.push(savePlace(db, earlierKey(profile), behind, hash));
       earlier = (behind + 1n).toString();
     }
-    if (!(await writeFrom(db, profile, cursor, writes))) {
-      // Another reader moved the cursor first, forward or back.
+    // The saved block once more: if it was replaced since the check above, its new
+    // songs are not on this page, and the new checkpoint would hide that for good.
+    if (
+      !(await cursorOnChain(client, cursor)) ||
+      !(await writeFrom(db, profile, cursor, writes))
+    ) {
+      // Or another reader moved the cursor first, forward or back.
       cursor = await loadCursor(db, profile);
       insist(
         !cursor || cursor.checkpoint_hash,

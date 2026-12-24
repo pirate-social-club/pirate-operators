@@ -124,6 +124,7 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
     broadcastAckLost = false,
     holdReadsAfterBroadcast = false;
   let afterVerification: (()=>Promise<void>) | undefined;
+  let afterBlock: { block: bigint; action: () => Promise<void> } | undefined;
   const broadcastTransactions: Hex[] = [];
   const sends = pendingSends();
   const gateway = httpServer(async (req, res) => {
@@ -196,6 +197,13 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
         // unreadable reply accepts nothing and is still passed on unchanged.
         if (broadcast && response.ok)
           sends.observe(Array.isArray(calls) ? calls : [calls], bytes.toString());
+        if (afterBlock && (Array.isArray(calls) ? calls : [calls]).some((call) =>
+          call.method === "eth_getBlockByNumber" && /^0x[0-9a-f]+$/.test(String(call.params?.[0])) &&
+          BigInt(call.params![0]!) === afterBlock!.block)) {
+          const { action } = afterBlock;
+          afterBlock = undefined;
+          await action();
+        }
         if ((Array.isArray(calls) ? calls : [calls]).some(c=>c.method === "eth_call") && afterVerification) {
           const after=afterVerification;afterVerification=undefined;await after();
         }
@@ -483,6 +491,8 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       /** Hold every RPC reply this long, as a remote node would. */
       delayReplies: (ms: number) => { replyDelayMs = ms; },
       afterNextVerification:(action:()=>Promise<void>)=>{afterVerification=action;},
+      /** Once this block was read, and before its reader has the answer. */
+      afterNextRead: (block: bigint, action: () => Promise<void>) => { afterBlock = { block, action }; },
       unavailable: (value: boolean) => {
         unavailable = value;
       },
