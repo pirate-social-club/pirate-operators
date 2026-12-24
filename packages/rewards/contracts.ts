@@ -327,3 +327,16 @@ export interface RewardVerificationProvider {
     expiresAt: number,
   ): Promise<string | null>;
 }
+/** One winner as the wallet that pays sees them. */
+export interface RewardWinnerView {
+  id: string;
+  /** The name of their profile, or null. */
+  name: string | null;
+  /** Their own address, shortened: enough to find their ready claim. */
+  wallet: string;
+  amountAtomic: string;
+  /** "finish": in a payment that is set up and not on its way. It holds up all others. */
+  state: "unclaimed" | "ready" | "finish" | "paying" | "paid" | "expired";
+  /** When the time to claim ends or ended, while nothing was claimed. */
+  claimBy: number | null;
+}
