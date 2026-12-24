@@ -1,4 +1,4 @@
-import { get, post } from "./api.ts";
+import { CommunityRequestError, get, post } from "./api.ts";
 import type { RewardCloseReadinessV1 } from "../wallet/contracts.ts";
 import type {
   WalletSendAdapterV1,
@@ -75,6 +75,25 @@ import {
   type RewardReadLifetime,
 } from "../wallet/private-reward-scope.ts";
 
+const BUSY_TRIES = 5;
+/** Others were writing and nothing was saved. Both requests may be sent again:
+ * a claim counts once, and an open scan is given back. */
+async function whileBusy<T>(send: () => Promise<T>): Promise<T> {
+  for (let tries = 1; ; tries++) {
+    try {
+      return await send();
+    } catch (error) {
+      if (
+        tries === BUSY_TRIES ||
+        !(error instanceof CommunityRequestError) ||
+        error.code !== "reward_program_busy"
+      )
+        throw error;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 500 + Math.random() * 1000));
+  }
+}
+
 export function rewardsData(csrf: string) {
   return {
     async wallet(lifetime?: RewardReadLifetime) {
@@ -133,19 +152,23 @@ export function rewardsData(csrf: string) {
       throw Error("Couldn’t load the rewards.");
     },
     claim: (id: string) =>
-      post<{ outcome: ClaimOutcome; credit: RewardCredit }>(
-        `/api/rewards/credits/${encodeURIComponent(id)}/claim`,
-        {},
-        csrf,
+      whileBusy(() =>
+        post<{ outcome: ClaimOutcome; credit: RewardCredit }>(
+          `/api/rewards/credits/${encodeURIComponent(id)}/claim`,
+          {},
+          csrf,
+        ),
       ),
     intent: (signal?: AbortSignal) =>
-      post<VerificationIntent>(
-        "/api/rewards/claim-verification-intents",
-        {},
-        csrf,
-        undefined,
-        undefined,
-        signal,
+      whileBusy(() =>
+        post<VerificationIntent>(
+          "/api/rewards/claim-verification-intents",
+          {},
+          csrf,
+          undefined,
+          undefined,
+          signal,
+        ),
       ),
     poll: (id: string) =>
       post<VerificationIntent>(

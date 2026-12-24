@@ -2096,7 +2096,7 @@ test(
         };
         await walletJourney({
           ...(store === "CHANGED" ? { publisherChange } : {}),
-          origin, signer, learner, peer, db, offerId: reserve.offerId, cutoffAt, state,
+          origin, signer, learner, peer, db, profile: group, offerId: reserve.offerId, cutoffAt, state,
           pool: evidence.pool, veryUrls: palmCalls, checkPending,
           send: (request, chain, away) => communityFetch(request, away ? { ...installed, ...stale } : installed, {
             ...ports, now: () => state.now, publicReads,
