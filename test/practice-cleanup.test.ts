@@ -31,8 +31,10 @@ import type { StudyAttempt } from "../packages/study/contracts.ts";
 import type { StudyLesson, StudyLessonSubmission } from "../packages/study/lesson.ts";
 import { communityScheduled } from "../services/community-application.ts";
 import { karaokeRoute } from "../services/karaoke.ts";
+import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import type { Env } from "../services/runtime.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
+import { telegramAuthorityStoreFixture } from "./telegram-authority-store-fixture.ts";
 import { json, path, privateStudyV5Fixture, recording } from "./study-private-v5-runtime-fixture.ts";
 
 const DAY = 86400, HEARD = "mondegreen";
@@ -220,14 +222,21 @@ test("the first runs after an update clear what is already too old, a part at a 
   await operator.update();
 
   const histories = async () => (await operator.records()).filter(({ key }) => key.startsWith("history:")).length;
-  const errors = t.mock.method(console, "error", () => {});
-  await communityScheduled(f.application.env);
+  // The installed site keeps a clock for each job, and tells the operator from it.
+  let clock = 0;
+  const log: string[] = [], jobs = new ScheduledJobs(() => clock, (line) => log.push(line));
+  const minute = async () => {
+    await communityScheduled(f.application.env, undefined, jobs);
+    clock += 60_000;
+  };
+  await minute();
   const rest = await histories();
   assert.ok(rest > 0 && rest < 45, "one step takes a part: " + rest);
-  await communityScheduled(f.application.env);
-  await communityScheduled(f.application.env);
+  await minute();
+  await minute();
   assert.equal(await histories(), 0);
-  assert.ok(errors.mock.calls.some(({ arguments: [line] }) => String(line).includes("practice_cleanup_unfinished")),
+  assert.ok(log.some((line) => line.includes("practice_cleanup_unfinished")));
+  assert.ok(jobs.failing().some(({ job }) => job === "practice_cleanup"),
     "the operator hears of the take that cannot be finished");
   const records = await operator.records();
   assert.deepEqual(records.filter(({ value }) => JSON.stringify(value).includes(HEARD)).map(({ key }) => key), ["words:" + torn]);
@@ -255,15 +264,17 @@ test("a Study lesson goes as a whole after its last recording, and its prize ent
       server.close(() => resolve(port));
     });
   });
-  const f = await privateStudyV5Fixture(port, { dailyUnits: 100 });
+  // The operator's real store on real SQLite, on the fixture's clock.
+  const { store, database } = telegramAuthorityStoreFixture({ now: () => 0, sources: [], rpcUrl: "" });
+  const f = await privateStudyV5Fixture(port, { dailyUnits: 100, operatorStore: store });
   try {
-    f.store.now = () => Math.floor(f.clock() / 1000);
+    store.now = () => Math.floor(f.clock() / 1000);
     const cleanUp = async () => {
       const response = await karaokeRoute(new Request("http://service/practice-cleanup", { method: "POST" }),
-        { ...f.operatorEnv, SERVICE_MODE: "internal" } as unknown as Env, f.store as never, {} as DurableObjectState);
+        { ...f.operatorEnv, SERVICE_MODE: "internal" } as unknown as Env, store, {} as DurableObjectState);
       assert.equal(response?.status, 200);
     };
-    const about = (id: string) => f.store.entries("").filter(({ key, value }) =>
+    const about = (id: string) => store.entries("").filter(({ key, value }) =>
       (key + JSON.stringify(value)).includes(id)).map(({ key }) => key.split(":")[0]!);
     const entries = async () => (await f.db.prepare(
       "SELECT key,value FROM karaoke_state WHERE key>='studyV5RewardResult:' AND key<'studyV5RewardResult;'").all()).results;
@@ -300,5 +311,6 @@ test("a Study lesson goes as a whole after its last recording, and its prize ent
     assert.deepEqual(about(open.lessonId), []);
   } finally {
     await f.dispose();
+    database.close();
   }
 });
