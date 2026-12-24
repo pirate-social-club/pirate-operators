@@ -55,6 +55,8 @@ export interface RewardsApiPorts {
   sources?: RewardSources;
   /** Why the sources are missing. Nothing new may be paid until they return. */
   sourcesError?: unknown;
+  /** Throws while the owner has not released this work after a return. */
+  requireReleased?: (work: "drawings" | "payouts") => Promise<void>;
   now?: () => number;
   /** With keys the songs they name, however old. Without, the newest ones. */
   songs?: (songKeys?: readonly string[]) => Promise<RewardSong[]>;
@@ -309,6 +311,7 @@ export async function rewardsCommunityApi(
       insist(ports.sources, "reward_sources_not_qualified", 503);
       const drawings = new ManagedDrawings(store, ports.sources, ports.now);
       if (request.method === "GET") return reply(await drawings.status());
+      await ports.requireReleased?.("drawings");
       const body = await jsonBody(request);
       if (body.action === "open") {
         exact(body, ["action", "offerId", "songKey", "opensAt", "cutoffAt"]);
@@ -580,6 +583,7 @@ export async function rewardsCommunityApi(
         );
         if (body.action === "pay" && ports.sourcesError !== undefined)
           throw ports.sourcesError;
+        if (body.action === "pay") await ports.requireReleased?.("payouts");
         return reply(
           await payments.dispatch(id, body.action, text(body.attemptId, 128)),
         );
@@ -616,6 +620,8 @@ export async function rewardsCommunityApi(
     }
     // A managed pair has one writer. The attended offer routes are not a second one.
     insist(!managed, "reward_drawing_managed", 409);
+    // Everything from here on opens, closes or settles a drawing.
+    await ports.requireReleased?.("drawings");
     insist(ports.sources, "reward_sources_not_qualified", 503);
     const offers = new RewardOffers(store, ports.sources, ports.now);
     const group = ports.profile.mode === "quicknet-6343";

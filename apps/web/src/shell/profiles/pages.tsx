@@ -46,6 +46,8 @@ export interface ProfileSettingsServices {
   publicResults?: () => JSX.Element;
   recordings?: () => JSX.Element;
   telegram?: () => JSX.Element;
+  /** For the community's owner: what waits after it came back from a copy. */
+  returnRelease?: () => JSX.Element;
 }
 export interface CommunityAccountProps {
   integration: CommunityProfileIntegration;

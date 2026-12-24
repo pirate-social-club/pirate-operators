@@ -3,8 +3,10 @@ import { randomBytes } from "node:crypto";
 import { connect } from "node:net";
 import { recordedLifetime } from "./container-lifetime.ts";
 import { checkRegisteredInstallApproval } from "./web2-installation-reselection.ts";
+import { finishCommunityReturn } from "./community-return-finish.ts";
+import { returnPermitted, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { dirname, join } from "node:path";
-import { open, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { setTimeout as delay } from "node:timers/promises";
 import {needsRegistrationWitness} from "./web2-plan-signing.ts";
 import type { Hex } from "viem";
@@ -889,8 +891,11 @@ export async function createWeb2Installation(
     const initialSetup = chain.initialSetup === true && first &&
       await untilStopped(pendingWeb2Setup(chain.client, originalPlan ?? null));
     if (selected.privatePracticeTemplate) {
-      if (originalPlan) {
-        const signedPrivatePractice =
+      if (originalPlan || await returnPermitted(selected.planDirectory, selected.trust, {
+        installationId: release.graph.installationId, durableScope: release.graph.durableScope,
+        communityId: draft.enrollment.communityId, hostFingerprint: selected.hostFingerprint,
+      })) {
+        const signedPrivatePractice = originalPlan &&
           await readSignedPrivatePracticeActivation(originalPlan);
         if (signedPrivatePractice) {
           effectiveChain = ownWeb2ChainAuthority({
@@ -1335,20 +1340,45 @@ export async function createWeb2Installation(
     }
     return probe;
   }
+  let approved: { planDigest: string; again(): Promise<void> } | undefined;
+  /** Only for a community that comes back from a copy, and only once. */
+  async function finishReturn(record: SignedRecord<Web2InstallPlan>, body: Web2InstallPlan, current: () => Promise<HostCheck>) {
+    const finished = await finishCommunityReturn({
+      maintenance: selected.target.maintenanceDirectory, plans: selected.planDirectory, hostFingerprint: selected.hostFingerprint,
+      stores: { database: release.graph.stateRoots.database!, telegram: release.graph.stateRoots.telegram,
+        // The signed release names no store of a practice that is switched on later.
+        operator: release.graph.stateRoots.operator ?? selected.privatePracticeTemplate?.learning?.karaokeOperator?.stateRoot },
+      plan: nativeCanonical({ schema: "pirate.web2-native-application-original/1", record,
+        release: selected.applicationRelease, trust: selected.trust, durableScope: release.graph.durableScope }),
+      // verifyInstalledRelease compared this file with the signed release.
+      migrationPlan: JSON.parse(await readFile(release.graph.migrationPlanFile, "utf8")) as ReturnMigrationPlan,
+      transactions: async (address) => chain.client.getTransactionCount({ address: address as Hex }),
+      async assertStopped() {
+        await lease.assertHeld();
+        assert((await current()).resources.every((r) => r.actual === null), "community_return_server_in_use");
+      },
+      async assertApproved(plan) {
+        assert(approved?.planDigest === canonicalDigest(body) && canonicalDigest(plan.record.body) === approved.planDigest,
+          "community_return_not_approved");
+        await approved.again();
+      },
+      now,
+    });
+    if (finished) await lease.record("community-return-finished", finished);
+  }
   const service: Web2InstalledService = {
     handshakeRedirectServed: () => edge?.servesRedirect(),
     checkRegisteredApproval: (selection, commitment, verificationScope) =>
       exclusive(async () => {
         const { body, selectedBody } = await load(structuredClone(selection));
-        const { evidence } = await authorize(
-          body.draft,
-          body.planId,
-          body.generation,
-          false,
-          verificationScope,
-        );
-        assert(evidence.schema === "pirate.linux-web2-enrollment-evidence/1", "registration_not_confirmed");
-        await checkRegisteredInstallApproval(chain, body.draft, summary(selectedBody), commitment, evidence);
+        const check = async (scope?: InstalledArtifactVerificationScope) => {
+          const { evidence } = await authorize(body.draft, body.planId, body.generation, false, scope);
+          assert(evidence.schema === "pirate.linux-web2-enrollment-evidence/1", "registration_not_confirmed");
+          await checkRegisteredInstallApproval(chain, body.draft, summary(selectedBody), commitment, evidence);
+        };
+        approved = undefined;
+        await check(verificationScope);
+        approved = { planDigest: canonicalDigest(selectedBody), again: () => check() };
       }),
     prepare: (value, _reselection, verificationScope) =>
       exclusive(async () => {
@@ -1434,7 +1464,7 @@ export async function createWeb2Installation(
         const scope =
           verificationScope ?? createInstalledArtifactVerificationScope();
         const owned = structuredClone(selection),
-          { body, originalBody } = await load(owned);
+          { record, body, originalBody } = await load(owned);
         assert(!ingressFailure, "original_ingress_custody_unresolved");
         const current = async () =>
           (await authorize(body.draft, body.planId, body.generation, false, scope)).host;
@@ -1481,7 +1511,10 @@ export async function createWeb2Installation(
           const prior = await optionalRecord(
             join(selected.planDirectory, "web2-start-intent.json"),
           );
-          if (!prior) await checkVacancy?.(body, false);
+          if (!prior) {
+            await checkVacancy?.(body, false);
+            await finishReturn(record, body, current);
+          }
           neverStarted = !prior;
           await retain(selected.planDirectory, "web2-launch", {
             schema: "pirate.linux-web2-launch/1",

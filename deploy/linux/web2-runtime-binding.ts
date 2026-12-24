@@ -1,6 +1,7 @@
 import type { Hex } from "viem";
 import { bytes32, canonical, hashJson, insist } from "../../packages/community/common.ts";
 import { directoryInstanceId } from "../../packages/community/shared-identity.ts";
+import { returnPermitted } from "./community-return-plan.ts";
 import { checkSavedWeb2RecoverySelection, requiresWeb2RecoveryOriginal } from "./web2-recovery-journal.ts";
 import { authenticateReselection, checkWeb2CutoverHost } from "./web2-installation-reselection.ts";
 import type { LinuxWeb2PlanSummary, LinuxWeb2Reselection } from "../../packages/community-setup/linux-web2-profile.ts";
@@ -599,8 +600,14 @@ export async function createWeb2RuntimeBinder(
     if (!raw.length) {
       const scoped = pendingActivationScope.getStore();
       const targetDraft = draft ?? scoped?.draft;
-      const allowPending = allowPendingActivation || Boolean(scoped?.allowPendingActivation);
-      if (!allowPending || !targetDraft) return undefined;
+      if (!targetDraft) return undefined;
+      // Everywhere else the first plan comes before the activation.
+      const allowPending = allowPendingActivation || Boolean(scoped?.allowPendingActivation) ||
+        await returnPermitted(policy.bindingDirectory, captured.trust, {
+          installationId: policy.installationId, durableScope: policy.graph.durableScope,
+          communityId: targetDraft.enrollment.communityId, hostFingerprint: policy.hostFingerprint,
+        });
+      if (!allowPending) return undefined;
       const pending = await readConfirmedPendingPrivatePracticeActivation({
         wizardDirectory,
         privatePracticeActivationFile,
@@ -642,7 +649,7 @@ export async function createWeb2RuntimeBinder(
         chain: authority,
         grants: authority.initialSetup ? publishing.grants : publishing.settledGrants ?? publishing.grants,
         registrationMayMove: async () => registrationRecordedOnInclusion(await originalPlan()),
-        resolvePrivatePracticeRevision: () => resolvePrivatePracticeRevision(undefined, false, authority),
+        resolvePrivatePracticeRevision: () => resolvePrivatePracticeRevision(draft, false, authority),
       },
       now: () => Math.floor(now() / 1000),
     });
