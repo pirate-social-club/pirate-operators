@@ -1,0 +1,89 @@
+name: probe-karaoke-long-line
+# Probe branch only, never to be merged.
+on:
+  push:
+    branches: ["probe/karaoke-long-line-*"]
+permissions:
+  contents: read
+jobs:
+  types:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: &node
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            apps/web/package-lock.json
+            apps/community-wizard/package-lock.json
+      - &install
+        run: |
+          npm ci --ignore-scripts & a=$!
+          npm ci --ignore-scripts --prefix apps/web & b=$!
+          npm ci --ignore-scripts --prefix apps/community-wizard & c=$!
+          wait $a; wait $b; wait $c
+      - run: npm run typecheck
+      - if: always()
+        run: npm run typecheck --prefix apps/web
+      - if: always()
+        run: node_modules/.bin/tsc --noEmit
+        working-directory: apps/community-wizard
+  web:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: *node
+      - *install
+      - run: npm test --prefix apps/web
+      - if: always()
+        run: npm run test:components --prefix apps/web
+      - if: always()
+        run: npx playwright install --with-deps chromium
+        working-directory: apps/web
+      - if: always()
+        run: npm run build:live && npx playwright test --config playwright.live.config.ts learning-entry karaoke-landmarks dance-song-switch home-feed community.spec
+        working-directory: apps/web
+  root:
+    name: root ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: karaoke
+            tests: test/karaoke-long-line.test.ts test/karaoke-live-song.test.ts test/karaoke-live-journey.test.ts test/payments-protocol.test.ts
+          - part: alignment
+            tests: test/karaoke-automatic-alignment.test.ts test/old-posts-contract.test.ts test/song-alignment-operation.test.ts
+          - part: pins
+            tests: test/managed-worker-bundle-pins.test.ts test/managed-worker-build.test.ts test/learning-public-readback.test.ts test/dance-default-enabled.test.ts
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: *node
+      - *install
+      - uses: foundry-rs/foundry-toolchain@v1
+        with:
+          version: v1.9.0
+      - run: |
+          forge build & a=$!
+          npm run build --prefix apps/community-wizard & b=$!
+          wait $a; wait $b
+      - run: harness/ci/install-caddy.sh && sudo apt-get update -q && sudo apt-get install -qy ffmpeg
+      - env:
+          TEST_SHARD: 1/1
+          TESTS: ${{ matrix.tests }}
+        run: |
+          sudo --preserve-env=PATH,HOME,TEST_SHARD,TESTS,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 unshare --net bash -c '
+            set -euo pipefail
+            ip link set lo up
+            TMPDIR="$(mktemp -d)"
+            PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
+            export TMPDIR PIRATE_TEST_RUN_PARENT
+            node --require=./harness/ci/miniflare-sync-wait.cjs --test --test-concurrency=2 $TESTS
+          '
