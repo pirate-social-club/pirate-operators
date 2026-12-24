@@ -166,8 +166,8 @@ class ComposeSteps(WriterSteps):
             facts["returning"] = True
         if self.done.get("returned", {}).get("speechUnits"):
             facts["speechUnits"] = self.done["returned"]["speechUnits"]
-        if self.done.get("returned", {}).get("learningRelease"):
-            facts["learningRelease"] = self.done["returned"]["learningRelease"]
+        if self.done.get("returned", {}).get("learning"):
+            facts["learning"] = self.done["returned"]["learning"]
         return facts
 
     def layout(self):

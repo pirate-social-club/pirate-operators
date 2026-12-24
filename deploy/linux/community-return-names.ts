@@ -42,11 +42,18 @@ async function copiedPolicy(opened: string) {
 /** The speech units that upgrades raised. Setup's own files know only the first ones. */
 export const copiedSpeechUnits = async (opened: string) => policySpeechUnits((await copiedPolicy(opened)).policy);
 
-/** The release that the site had first. Upgrades keep it, because every lesson and
- * result of Study names a digest that contains it. */
-export async function copiedLearningRelease(opened: string) {
-  const { policy } = await copiedPolicy(opened);
-  return (policy.privatePractice ?? policy.privatePracticeTemplate)?.learning?.releaseHash;
+/** What setup makes new for each site, although stored practice names a digest of it.
+ * A Study lesson and its result name the release that the site had first. A Karaoke
+ * ticket names the window, and its result is refused under another one. Upgrades keep both. */
+export interface CopiedLearning {
+  releaseHash: string;
+  window: { quoteValidFrom: number; quoteValidUntil: number; cutoff?: number };
+}
+export async function copiedLearning(opened: string): Promise<CopiedLearning | undefined> {
+  const { policy } = await copiedPolicy(opened), learning = (policy.privatePractice ?? policy.privatePracticeTemplate)?.learning;
+  if (!learning) return undefined;
+  const { quoteValidFrom, quoteValidUntil, cutoff } = learning.karaokeOperator;
+  return { releaseHash: learning.releaseHash, window: { quoteValidFrom, quoteValidUntil, ...(cutoff === undefined ? {} : { cutoff }) } };
 }
 
 export async function copiedNames(opened: string): Promise<CopiedNames> {

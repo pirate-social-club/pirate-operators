@@ -102,7 +102,9 @@ exec unshare --mount bash -ec '
   db.close();
   await put(join(old.state, "service/web2-local-installation.json"), { release: { body: { sourceHead: "4".repeat(40) } } });
   // Upgrades added the Handshake name and raised speech units, so only the signed policy tells them.
-  const speechUnits = { speechDailyUnits: 90, speechGuestDailyUnits: 5 }, learning = { releaseHash: "0x" + "7".repeat(64), speechBudget: { className: "SpeechBudget" },
+  const speechUnits = { speechDailyUnits: 90, speechGuestDailyUnits: 5 }, kept = { releaseHash: "0x" + "7".repeat(64),
+    window: { quoteValidFrom: 1_700_000_000, quoteValidUntil: 2_000_000_000, cutoff: 2_000_000_000 } },
+    learning = { releaseHash: kept.releaseHash, karaokeOperator: kept.window, speechBudget: { className: "SpeechBudget" },
     speechAdmission: { dailyUnits: 50, websiteStudyReservedUnits: 10, telegramTrialUnits: 0, perAccountDailyUnits: 5 } };
   execFileSync("chown", ["-R", "0:0", old.keys]);
   await mkdir(join(old.keys, "redirects"), { mode: 0o700 });
@@ -148,7 +150,7 @@ exec unshare --mount bash -ec '
   assert(!("redirect" in steps.identities), "no second key for the name");
   assert.deepEqual(steps.returned.names.hns.redirect.records, ["club.18p. A 203.0.113.10", "_443._tcp.club.18p. TLSA 3 1 1 " + leaf.allowedSpkiSha256[0]]);
 
-  assert.deepEqual([steps.returned.speechUnits, steps.returned.learningRelease], [speechUnits, learning.releaseHash]);
+  assert.deepEqual([steps.returned.speechUnits, steps.returned.learning], [speechUnits, kept]);
 
   // The permit is signed in the folder of the composed files.
   const host = join(next.root, "public/host-new");

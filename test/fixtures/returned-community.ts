@@ -12,6 +12,7 @@ import type { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { writeCommunityCopy } from "../../deploy/linux/community-copy.ts";
 import { readPublicKey } from "../../deploy/linux/community-copy-format.ts";
+import type { CopiedLearning } from "../../deploy/linux/community-return-names.ts";
 import type { ReturnMigrationPlan } from "../../deploy/linux/community-return-plan.ts";
 import { selectWeb2PrivateDance, validateWeb2SchemaPlan } from "../../deploy/linux/web2-initialization.ts";
 import { canonicalDigest, canonicalPublicKeyIdentity, signRecord, type TrustAnchor } from "../../deploy/linux/installed-records.ts";
@@ -41,12 +42,16 @@ export async function recordRelease(db: DatabaseSync, plan: ReturnMigrationPlan)
   db.prepare("INSERT INTO _pirate_web2_schema VALUES(1,?)").run(manifestSha256);
 }
 
-/** The practice settings that setup's `composeHost` makes for a site that comes back. The
- * services file gives the same ones again, but the release is this one, unless the copy names another. */
-export function composedPractice(policy: Web2RuntimeBindingPolicy, placed: { learningRelease?: string }) {
+/** The practice settings that setup's `composeHost` makes for a site that comes back. The services
+ * file gives the same ones again, but the release and the window are new, unless the copy names others. */
+export function composedPractice(policy: Web2RuntimeBindingPolicy, placed: { learning?: CopiedLearning }) {
   const composed = structuredClone(policy);
   for (const { learning } of [composed.privatePractice, composed.privatePracticeTemplate].filter((row) => row !== undefined))
-    if (learning) learning.releaseHash = placed.learningRelease ?? policy.bootstrapArtifactDigest;
+    if (learning) {
+      const from = Math.floor(Date.now() / 1000) - 60, until = from + 86_400;
+      learning.releaseHash = placed.learning?.releaseHash ?? policy.bootstrapArtifactDigest;
+      Object.assign(learning.karaokeOperator, { quoteValidFrom: from, quoteValidUntil: until, cutoff: until }, placed.learning?.window);
+    }
   return composed;
 }
 

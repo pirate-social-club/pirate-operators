@@ -359,13 +359,17 @@ test("speech units that upgrades had raised come back beside the signed limits",
   assert(!("speechDailyUnits" in (await plain.compose({}, { speechUnits: raised })).provision.bindingPolicyBody));
 });
 
-// Ways to fail: lessons of a returned site name a release that its policy does not; a
-// first setup gets no release or another one than its own.
-test("a returned site keeps the learning release of the lost one", async t => {
-  const { compose } = await composed(t, ["study", "dance"]), learningRelease = h("7");
-  const release = async (facts: Partial<HostFacts>) =>
-    (await compose({}, facts)).provision.bindingPolicyBody.privatePracticeTemplate!.learning!.releaseHash;
-  assert.deepEqual([await release({ returning: true, learningRelease }), await release({})], [learningRelease, h("1")]);
+// Ways to fail: lessons and Karaoke tickets of a returned site name a release or a window
+// that its policy does not; a first setup gets another release than its own.
+test("a returned site keeps what the lessons and takes of the lost one name", async t => {
+  const { compose } = await composed(t, ["study", "karaoke", "dance"]);
+  const window = { quoteValidFrom: 1_700_000_000, quoteValidUntil: 2_000_000_000, cutoff: 2_000_000_000 };
+  const learning = async (facts: Partial<HostFacts>) =>
+    (await compose({}, facts)).provision.bindingPolicyBody.privatePracticeTemplate!.learning!;
+  const kept = await learning({ returning: true, learning: { releaseHash: h("7"), window } });
+  assert.equal(kept.releaseHash, h("7"));
+  assert.deepEqual({ ...kept.karaokeOperator, ...window }, kept.karaokeOperator);
+  assert.equal((await learning({})).releaseHash, h("1"));
 });
 
 // Ways to fail: a used site must first refill the first amount; a return asks for more than

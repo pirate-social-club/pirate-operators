@@ -15,6 +15,7 @@ import { quicknetRelayOrigins, quicknetRuntimePin, web2RewardProfile } from "../
 import { parseCanonicalDanceSourceV2 } from "../../services/dance-canonical-verdict-publisher.ts";
 import { parseSpeechAdmissionPolicy } from "../../services/study-speech-admission.ts";
 import { hash } from "./backend-state.ts";
+import type { CopiedLearning } from "./community-return-names.ts";
 import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
 import { canonicalDigest } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
@@ -64,8 +65,8 @@ export interface HostFacts {
   redirect?: HnsRedirectTls;
   /** The amounts that upgrades of a community that comes back had raised. */
   speechUnits?: SpeechRaises;
-  /** The `releaseHash` that the lost site ran with. Its lessons can be opened only with the same one. */
-  learningRelease?: string;
+  /** What the lost site's lessons and Karaoke takes name. They go on only with the same values. */
+  learning?: CopiedLearning;
   /** This community comes back from a copy, so its publisher has paid for posts already. */
   returning?: true;
   /** The Swarm writer on this same server, as its own installer reported it. */
@@ -296,7 +297,7 @@ export async function composeHost(input: {
     learning = fields(row.learning, ["contract", "paymentToken", "speechAdmission"]);
     practice.learning = {
       study: has("study"), karaoke: has("karaoke"), contract: address(learning.contract),
-      releaseHash: facts.learningRelease ?? bootstrap.artifactDigest, speechAdmission: speechLimits(learning.speechAdmission, identities.communityId),
+      releaseHash: facts.learning?.releaseHash ?? bootstrap.artifactDigest, speechAdmission: speechLimits(learning.speechAdmission, identities.communityId),
       speechBudget: { service: "operator", className: "SpeechBudget" },
       karaokeOperator: {
         service: "operator", address: identities.addresses.operator, issuerAddress: publisher,
@@ -305,6 +306,7 @@ export async function composeHost(input: {
         paymentToken: address(learning.paymentToken), paymentsContract: ZERO, paymentChainId: 6343, signatureChainId: 6343,
         rpcUrl: services.rpcUrl, realtimeSpeechUrl: "wss://api.elevenlabs.io/v1/speech-to-text/realtime",
         quoteValidFrom: issuedAt / 1000, quoteValidUntil: expiresAt / 1000, cutoff: expiresAt / 1000,
+        ...facts.learning?.window,
       },
     };
   }

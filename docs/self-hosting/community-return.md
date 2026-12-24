@@ -82,7 +82,7 @@ Nobody can post when the site starts, and Study, Karaoke and Dance are off. Keep
 
 Study, Karaoke and Dance come back only if the chain still names the contract, the owner and the settings that are in the copy. If one of them is different, the Wizard cannot make the new plan and answers `install_current_authority_changed`. The site then does not start at all. Practice that was switched on after the copy was made is such a case, so use the newest copy.
 
-Members go on with the Study lessons that were half finished in the copy. For this, setup takes from the copy the release that the site was first installed with, as every upgrade does. The owner does not sign that value: the community's own issuer signed it, before the loss and again now. A site that was upgraded and then returned with an earlier version of setup has the wrong value for good. There a half-finished lesson says that it cannot be opened again and offers a new one.
+Members go on with the Study lessons that were half finished in the copy. Karaoke takes that were being sung are settled. For this, setup takes from the copy the release that the site was first installed with and the time window of its Karaoke tickets, as every upgrade does. The owner does not sign these values: the community's own issuer signed them, before the loss and again now. A site that was upgraded and then returned with an earlier version of setup has the wrong values for good. There a half-finished lesson says that it cannot be opened again and offers a new one.
 
 ## 5. The owner starts what is on hold
 
