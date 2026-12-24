@@ -13,7 +13,7 @@ import {
 } from "./web2-docker-transition.ts";
 import { verifyBeeSuccessor } from "./web2-bee-shipment.ts";
 import { randomBytes } from "node:crypto";
-import { open, readFile, realpath, rename, rm } from "node:fs/promises";
+import { lstat, open, readFile, readdir, realpath, rename, rm } from "node:fs/promises";
 import { request as httpsRequest } from "node:https";
 import { dirname, isAbsolute, join, normalize } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -431,6 +431,32 @@ async function writeAtomicPrivateBytes(path: string, bytes: Buffer) {
     await syncDirectory(dirname(path));
   } finally {
     await rm(temporary, { force: true });
+  }
+}
+
+const UNFINISHED_RECORD =
+  /^(?:web2-(?:upgrade|restore)[a-z-]*\.(?:json|caddyfile)|maintenance-guard\.json)\.tmp-[a-f0-9]{24}$/;
+
+/** A power cut can leave the file that `writeAtomicPrivateBytes` was writing.
+ * Renewal takes it for unfinished work and refuses. The caller holds the lease of
+ * the installation, so nobody is writing one now. Only a private file of this
+ * account under such a name is removed; anything else stays and is refused. */
+export async function removeUnfinishedUpgradeRecords(...directories: string[]) {
+  for (const directory of new Set(directories)) {
+    let removed = false;
+    const names = await readdir(directory).catch((error) => {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw error;
+    });
+    for (const name of names) {
+      if (!UNFINISHED_RECORD.test(name)) continue;
+      const path = join(directory, name), info = await lstat(path);
+      if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid!() ||
+        (info.mode & 0o777) !== 0o600) continue;
+      await rm(path);
+      removed = true;
+    }
+    if (removed) await syncDirectory(directory);
   }
 }
 
@@ -6248,7 +6274,9 @@ async function runWeb2BackupRestore(
   const priorPolicyDigest = canonicalDigest(inputs.priorPolicy);
   const planDirectory = priorPolicy.bindingDirectory;
   const inspectQueue = () =>
-    inspectQueueStateForRestore(priorPolicy.graph.stateRoots.jobs!, neverOpened());
+    inspectQueueStateForRestore(
+      priorPolicy.graph.stateRoots.jobs!, neverOpened() || startWasCut,
+    );
   const originalPath = join(planDirectory, "web2-original.json");
   const originalNativePath = join(planDirectory, "web2-original-native.json");
   const launchPath = join(planDirectory, "web2-launch.json");
@@ -6299,6 +6327,9 @@ async function runWeb2BackupRestore(
     await optionalWeb2RestoreRecord<Web2RestoreJournal>(restoreJournalPath);
   const existingRestoreCompleted =
     await optionalWeb2RestoreRecord<Web2RestoreCompletedReceipt>(restoreCompletedPath);
+  // This phase is saved with a checked queue and every writer stopped. After a cut
+  // the predecessor may have run, so the jobs that wait now are its own.
+  const startWasCut = restoreJournal?.phase === "starting_predecessor";
   // The service refuses to open the site while the journal exists. A person who
   // finished the upgrade and opened it has removed that journal. It is also gone
   // when only the cleanup of a finished restore is left. A receipt beside a
