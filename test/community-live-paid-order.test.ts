@@ -678,23 +678,26 @@ for (const newer of ["confirmed","pending"] as const) {
   test("paid interruption: an older failed playlist is settled at once behind a "+newer+" one, whoever has the lease",async t=>{
     const f=await start(t);
     await f.put("init.m4s");
-    for(let n=1;n<=2;n++) await f.put(segment(n));
-    await f.drain();
-    await leaseFor(f,60_000);
+    for(let n=1;n<=3;n++) await f.put(segment(n));
+    // Only a confirmed playlist puts it on air. Before that there is nothing to resume.
     await f.play(1);
+    await f.drain();
+    assert.equal((await f.state()).admission,"live");
+    await leaseFor(f,60_000);
+    await f.play(2);
     await f.db.prepare("UPDATE live_swarm_publication_events SET status='failed',attempts=3 "+
-      "WHERE community_id=? AND broadcast_id=? AND kind='playlist'").bind(...f.scope).run();
+      "WHERE community_id=? AND broadcast_id=? AND kind='playlist' AND status='pending'").bind(...f.scope).run();
     if(newer==="confirmed") {
       await leaseFor(f,0);
-      await f.play(2);
+      await f.play(3);
       await f.drain();
       await leaseFor(f,60_000);
-    } else await f.play(2);
+    } else await f.play(3);
     const status=async()=>(await snapshots(f)).map(row=>row.status),sent=f.bee.feeds.length;
-    assert.deepEqual(await status(),["failed",newer]);
+    assert.deepEqual(await status(),["confirmed","failed",newer]);
     const {revision}=await f.interrupt(11_000);
     await assert.rejects(f.route("/resume",JSON.stringify({revision}),f.worker(),crypto.randomUUID()),errorCode("live_resume_pending"));
-    assert.deepEqual(await status(),["skipped",newer]);
+    assert.deepEqual(await status(),["confirmed","skipped",newer]);
     assert.equal(f.bee.feeds.length,sent);
   });
 }
