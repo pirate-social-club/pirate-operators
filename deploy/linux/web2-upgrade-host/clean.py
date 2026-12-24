@@ -1,6 +1,7 @@
 """What finished upgrades leave behind. The running version and the one before it
 stay, with what a way back needs. Anything unclear stays too. Nothing is deleted
 that the first setup made, or that a restore has put aside for the members."""
+import errno
 import fcntl
 import json
 import os
@@ -161,12 +162,21 @@ class Clean:
                 os.close(lock)
 
 
+def not_removed(error):
+    """Which folder or file, and why. Stop, Refused and OSError keep that in different places."""
+    detail = dict(getattr(error, "facts", None) or getattr(error, "detail", None) or {})
+    if isinstance(error, OSError):
+        detail = {"cause": errno.errorcode.get(error.errno), **({"path": str(error.filename)} if error.filename else {})}
+    say(warning="old_versions_not_removed", **{
+        **detail, "reason": getattr(error, "reason", None) or getattr(error, "code", None) or type(error).__name__,
+        "next": f"The site is not affected. {detail.get('next', 'The next run of the command tries again.')}"})
+
+
 def clean(h, busy=None):
     """Whether old versions are gone. It never fails a command: the upgrade is done,
     or the space check says what is missing."""
     try:
         return Clean(h, busy).run()
     except Exception as error:
-        say(warning="old_versions_not_removed", reason=getattr(error, "reason", type(error).__name__),
-            next="The site is not affected. The next run of the command tries again.")
+        not_removed(error)
         return False
