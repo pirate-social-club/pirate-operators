@@ -2,7 +2,7 @@
 // admission buffer checks, durable restart recovery, single-flight observation,
 // and loopback HTTPS /api/capabilities verification.
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { createPublicClient, createWalletClient, http, keccak256, recoverTypedDataAddress, stringToHex, type Hex } from "viem";
@@ -195,6 +195,7 @@ async function createDockerStub(
 ) {
   const statePath = join(root, "docker-state.json");
   const logPath = join(root, "docker-log.jsonl");
+  const holdPath = join(root, "docker-hold");
   const configObj = {
     Labels: {
       "io.pirate.installation": installationId,
@@ -212,7 +213,7 @@ async function createDockerStub(
 
   const scriptPath = join(root, "fake-docker.mjs");
   const script = `#!${process.execPath}
-import { readFileSync, writeFileSync, appendFileSync } from "node:fs";
+import { existsSync, readFileSync, writeFileSync, appendFileSync } from "node:fs";
 import { hostname } from "node:os";
 
 const STATE_PATH = ${JSON.stringify(statePath)};
@@ -251,6 +252,7 @@ if (cmd[0] === "info") {
   const s = load();
   process.stdout.write(s.containerId + "\\n");
 } else if (cmd[0] === "inspect") {
+  while (existsSync(${JSON.stringify(holdPath)})) await new Promise((r) => setTimeout(r, 20));
   const s = load();
   const row = {
     Id: s.containerId,
@@ -329,6 +331,11 @@ if (cmd[0] === "info") {
     readState,
     writeState,
     readLogs,
+    /** Questions about the container get no answer until this is released. */
+    async holdAnswers() {
+      await writeFile(holdPath, "", { mode: 0o600 });
+      return () => rm(holdPath, { force: true });
+    },
   };
 }
 
@@ -3432,5 +3439,86 @@ test(
     assert.equal(observed.state, "running");
     const { stopCount, startCount } = await h.docker.readState();
     assert.deepEqual([stopCount, startCount], [1, 1]);
+  },
+);
+
+// The service's watcher and approval 4 want the same lock. Ways it can go wrong:
+// 1. The approval is refused because the watcher is looking at that moment.
+// 2. A second operation is let in as well, or waits behind the first.
+// 3. A watcher that hangs holds the approval for minutes.
+// 4. A refused approval has changed something, or cannot be repeated.
+async function approvalWhileWatcherLooks(t: TestContext) {
+  const offline = await renewalInstallation();
+  const h = await createInstallationHarness(t, { offline, practice: renewalPractice(offline.draft, tmpdir()) });
+  offline.register();
+  await offline.retainFirst(join(h.planDir, "wizard"));
+  const publishing = await h.writeSignedActivation(1, offline.first);
+  const application = spawn("sleep", ["600"], { stdio: "ignore" });
+  t.after(() => { application.kill("SIGKILL"); });
+  await once(application, "spawn");
+  await h.docker.writeState({ ...(await h.docker.readState()), pid: application.pid! });
+  await h.firstService.shutdownService();
+  const { service } = await h.openService();
+  t.after(() => service.shutdownService().catch(() => {}));
+  await service.resumeOriginal();
+  const study = await h.activatePractice();
+
+  // Somebody restarts the container. The watcher sees another process and asks Docker.
+  const release = await h.docker.holdAnswers();
+  t.after(release);
+  const before = await h.docker.readState();
+  await h.docker.writeState({ ...before, pid: process.pid });
+  const asked = (await h.docker.readLogs()).length;
+  application.kill("SIGKILL");
+  const deadline = Date.now() + 30_000;
+  while (!(await h.docker.readLogs()).slice(asked).some(({ cmd }) => cmd[0] === "inspect")) {
+    assert(Date.now() < deadline, "the watcher did not look");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  const record = (name: string) => join(h.planDir, `web2-${name}.json`);
+  const restarts = async () => {
+    const { stopCount, startCount } = await h.docker.readState();
+    return [stopCount - before.stopCount, startCount - before.startCount];
+  };
+  const applied = async () => {
+    for (const [name, digest] of [["publishing", publishing], ["private-practice", study]])
+      assert.equal(JSON.parse(await readFile(record(`${name}-activation-applied`), "utf8")).activationDigest, digest);
+    assert.deepEqual(await restarts(), [1, 1]);
+  };
+  return { h, service, study, release, record, restarts, applied };
+}
+
+test(
+  "approval 4 waits for the service's own watcher, and a second operation is still refused",
+  { timeout: 365_000 },
+  async (t) => {
+    const { h, service, study, release, applied } = await approvalWhileWatcherLooks(t);
+    const approval = service.activatePrivatePractice!(h.selection, study);
+    const second = assert.rejects(service.checkPublishingActivation!(h.selection), /web2_installation_operation_in_progress/);
+    approval.catch(() => {});
+    second.catch(() => {});
+    await new Promise((resolve) => setTimeout(resolve, 500));
+    await release();
+    assert.equal((await approval).state, "running");
+    await second;
+    await applied();
+  },
+);
+
+test(
+  "approval 4 is refused after a short wait for a watcher that hangs, and the same approval then finishes",
+  { timeout: 365_000 },
+  async (t) => {
+    const { h, service, study, release, record, restarts, applied } = await approvalWhileWatcherLooks(t);
+    const asked = performance.now();
+    await assert.rejects(service.activatePrivatePractice!(h.selection, study), /web2_installation_operation_in_progress/);
+    const waited = performance.now() - asked;
+    assert(waited > 2_000 && waited < 30_000, `it waited ${Math.round(waited)} ms`);
+    assert.deepEqual(await restarts(), [0, 0]);
+    for (const name of ["private-practice-activation-restart", "private-practice-activation-applied"])
+      await assert.rejects(lstat(record(name)), { code: "ENOENT" });
+    await release();
+    assert.equal((await service.activatePrivatePractice!(h.selection, study)).state, "running");
+    await applied();
   },
 );
