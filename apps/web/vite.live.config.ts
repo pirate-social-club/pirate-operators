@@ -3,6 +3,7 @@ import { defineConfig, type Plugin } from "vite";
 import solid from "@solidjs/vite-plugin";
 import tailwindcss from "@tailwindcss/vite";
 import { alias, dedupe } from "./vite.shared.ts";
+import { buildNamedFiles } from "./scripts/lib/build-named-files.ts";
 
 /** Builds early-reads.ts as a file of its own and names it first in the page,
  * so that it runs without waiting for the application. */
@@ -30,7 +31,7 @@ function earlyReads(): Plugin {
 export default defineConfig({
   root: "src/live",
   base: "/",
-  plugins: [tailwindcss(), solid(), earlyReads()],
+  plugins: [tailwindcss(), solid(), earlyReads(), buildNamedFiles()],
   resolve: { alias, dedupe },
   build: {
     outDir: "../../dist/live",

@@ -894,7 +894,7 @@ async function filesOfOneRelease(
     new URL("../deploy/linux/assets.worker.mjs", import.meta.url).href
   )) as { default: { fetch(request: Request, env: unknown): Promise<Response> } };
   const release = (files: Record<string, string>) => {
-    const seen = { database: 0 };
+    const seen = { database: 0, failing: false };
     const count = <T extends object>(target: T): T => new Proxy(target, {
       get(from, name) {
         const value = Reflect.get(from, name) as unknown;
@@ -914,7 +914,10 @@ async function filesOfOneRelease(
         new Response(request.method === "HEAD" ? null : files[new URL(request.url).pathname.slice(1)]) },
     };
     const env = { ...installed, DB: count(installed.DB),
-      ASSETS: { fetch: (request: Request) => worker.fetch(request, assets) } };
+      ASSETS: { fetch: async (request: Request) => {
+        if (seen.failing) throw new Error("file service gone");
+        return worker.fetch(request, assets);
+      } } };
     return { seen, get: (path: string, accept = "*/*", method = "GET", host = origin) =>
       application.fetch(new Request(host + path, { method, headers: { accept } }), env as never) };
   };
@@ -948,6 +951,14 @@ async function filesOfOneRelease(
   assert.ok(before.seen.database > 0);
   assert.equal((await before.get("/" + names[0], "*/*", "GET", "https://other.example")).status, 403);
   assert.notEqual((await before.get("/" + names[0], "*/*", "POST")).status, 200);
+
+  // A file service that fails is this site's own 503, never the runtime's error.
+  before.seen.failing = true;
+  const failed = await before.get("/" + names[0]);
+  assert.deepEqual([failed.status, await failed.json()], [503, { error: "community_service_unavailable" }]);
+  assert.equal(failed.headers.get("cache-control"), "no-store");
+  for (const name of ["content-security-policy", "x-content-type-options", "referrer-policy", "x-frame-options", "permissions-policy"])
+    assert.equal(failed.headers.get(name), page.headers.get(name), name);
 
   const after = release({ "index.html": "<html>new</html>", "app/assets/part-New00000.js": "new" });
   assert.equal(await (await after.get("/", "text/html")).text(), "<html>new</html>");

@@ -1346,8 +1346,13 @@ export async function releaseFile(
   const url = new URL(request.url);
   if ((request.method !== "GET" && request.method !== "HEAD") || url.origin !== origin ||
     !HASHED_STATIC_ASSET_PATH.test(url.pathname)) return undefined;
-  const file = await env.ASSETS.fetch(new Request(url.origin + url.pathname, { method: request.method }));
-  return applyStaticAssetHeaders(file, url.pathname, headers(env));
+  try {
+    const file = await env.ASSETS.fetch(new Request(url.origin + url.pathname, { method: request.method }));
+    return applyStaticAssetHeaders(file, url.pathname, headers(env));
+  } catch (error) {
+    logUnnamedError(request, error);
+    return Response.json({ error: "community_service_unavailable" }, { status: 503, headers: headers(env) });
+  }
 }
 
 type Web2InstalledOriginal = Awaited<ReturnType<typeof web2ApplicationOriginal>>;
