@@ -108,7 +108,7 @@ import {
   text,
 } from "../packages/community/common.ts";
 import { readConfigurationHistory } from "../packages/community/directory-reader.ts";
-import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
+import type { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { memoryWeb2HistoryCheckpoints } from "../packages/community/web2-directory-checkpoint.ts";
 import { readAndCacheWeb2Configuration } from "./community-web2-configuration-cache.ts";
 import {
@@ -198,6 +198,7 @@ import { authenticatedRegistrationBlock } from "./community-registration-block.t
 import type { PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
+import { keptAuthority, reusedAuthority, type KeptAuthority } from "./member-reading.ts";
 import { retireCommunity } from "./public-result-local.ts";
 import { publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
@@ -949,6 +950,8 @@ function dependencies(
   /** Asked only when the safe block is too old: whether this request may go on
    * while the chain is only slow to confirm. */
   slowAllowed: () => Promise<boolean> = async () => false,
+  /** Whether it may stand on a configuration this process proved just now. */
+  kept: KeptAuthority = "untouched",
 ): CommunityDependencies {
   const deployment=deploymentProfile(env);
   const privatePractice=communityPrivatePractice(env,deployment);
@@ -963,6 +966,9 @@ function dependencies(
     history: CommunityConfig[];
     /** Read above the safe block. Nothing durable may keep its block. */
     provisional?: true;
+    /** For its own request only: read while the chain was slow, or before a
+     * first installation has its activities. */
+    once?: true;
     web2Registration?: {
       profile: ReturnType<typeof parseWeb2ProfileDocument>;
       through: bigint;
@@ -978,25 +984,26 @@ function dependencies(
           now: () => BigInt(Math.floor(Date.now() / 1000)),
           maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds),
         };
-      const read = privatePractice
-        ? await readAndCacheWeb2Configuration({
-            db: env.DB,
-            client,
-            profile,
-            policy,
-            transport,
-            cache: configurationBytes,
-            checkpoints: directoryCheckpoints,
-            origin: deployment.origin,
-            slowAllowed,
-          })
-        : await readWeb2Community(client, profile, policy, transport, configurationBytes, directoryCheckpoints);
+      // With or without activities: the stored revision is what refuses an
+      // earlier one, and with it the songs of a publisher revoked since.
+      const read = await readAndCacheWeb2Configuration({
+        db: env.DB,
+        client,
+        profile,
+        policy,
+        transport,
+        cache: configurationBytes,
+        checkpoints: directoryCheckpoints,
+        origin: deployment.origin,
+        slowAllowed,
+      });
       if (read.eligibility.status !== "available") {
         insist(await slowAllowed(), "community_authority_unavailable", 503);
         await requireOnlySlow(client, profile, read, policy);
         slow = true;
       }
       return {
+        ...(read.eligibility.status === "available" ? {} : { once: true as const }),
         history: [...read.history],
         web2Registration: {
           profile,
@@ -1059,13 +1066,17 @@ function dependencies(
       }
     }
     if (!settled) throw refusal;
-    return settled;
+    return web2 && behind ? { ...settled, once: true } : settled;
   };
+  const readOrReuse = () =>
+    isWeb2Deployment(deployment) && env.PUBLIC_RESULTS
+      ? reusedAuthority(env.PUBLIC_RESULTS, deployment.directoryProfile.communityId, kept, readHistorySnapshot)
+      : readHistorySnapshot();
   const readHistory = async (): Promise<CommunityConfig[]> =>
-    (await readHistorySnapshot()).history;
+    (await readOrReuse()).history;
   let historySnapshot: Promise<HistoryRead> | undefined;
   const loadHistorySnapshot = () =>
-    (historySnapshot ??= timing.measure("configuration", readHistorySnapshot));
+    (historySnapshot ??= timing.measure("configuration", readOrReuse));
   const configurationHistory = async (): Promise<CommunityConfig[]> =>
     (await loadHistorySnapshot()).history;
   let registrationBlockPromise: Promise<bigint | undefined> | undefined;
@@ -1298,7 +1309,8 @@ export async function communityFetch(
       /^\/api\/(?:operator\/)?rewards(?:\/|$)/.test(pathname) ||
         (paidLiveSelected(businessEnv) && livePaymentPath(request.method, pathname)) ? "settled" : "included",
       async () => takingAway(request) || runningBroadcast(request) ||
-        publicReading(request, env.DB, deployment.directoryProfile.communityId));
+        publicReading(request, env.DB, deployment.directoryProfile.communityId),
+      keptAuthority(request));
     let actual = base;
     if (isWeb2Deployment(deployment)) {
       insist(!request.headers.has("X-Pirate-Native-Request"), "web2_native_profile_unqualified", 503);
