@@ -235,6 +235,18 @@ test("song staging trims before song audio cache in LRU order, keeps GET /api/up
   await f.community.media.put(lyricCacheKey, new Uint8Array(lyricPin.byteLength));
 
   let clock = Date.now() + 1_000;
+  await noteMediaNotBefore(
+    f.community.db,
+    stagingNotBeforeKey(f.configuration.communityId, song1.row.submission_id),
+    clock,
+    true,
+  );
+  await noteMediaNotBefore(
+    f.community.db,
+    stagingNotBeforeKey(f.configuration.communityId, song2.row.submission_id),
+    clock + 1_000,
+    true,
+  );
   const contentCache = publicIpfsCache(f.community.media);
   const publicPorts = {
     client: f.posts.client,
@@ -412,7 +424,14 @@ test("song staging and cache stay on disk when storage lacks the pin or gateway 
   const pin = await preparePin(f.managed.audio, "audio/mpeg");
   const cid = pin.uri.slice(7);
 
-  let clock = Date.now() + MEDIA_CACHE_MIN_AGE_MS + 1_000;
+  const postedAt = Date.now();
+  await noteMediaNotBefore(
+    f.community.db,
+    stagingNotBeforeKey(f.configuration.communityId, song.row.submission_id),
+    postedAt,
+    true,
+  );
+  let clock = postedAt + MEDIA_CACHE_MIN_AGE_MS + 1_000;
   await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
   const heldCids = new Set<string>();
   let pinThrows = false;
@@ -883,6 +902,18 @@ test("cache listing reads past 20 pages, refuses to drop a song played mid-readb
   const cacheKey2 = publicIpfsCacheKey(pin2.uri, pin2.sha256);
 
   let clock = Date.now() + 1_000;
+  await noteMediaNotBefore(
+    f.community.db,
+    stagingNotBeforeKey(f.configuration.communityId, song1.row.submission_id),
+    clock,
+    true,
+  );
+  await noteMediaNotBefore(
+    f.community.db,
+    stagingNotBeforeKey(f.configuration.communityId, song2.row.submission_id),
+    clock + 1_000,
+    true,
+  );
   const contentCache = publicIpfsCache(f.community.media);
   const publicPorts = {
     client: f.posts.client,
@@ -911,11 +942,15 @@ test("cache listing reads past 20 pages, refuses to drop a song played mid-readb
   const heldCids = new Set(f.managed.retained.keys());
   // 1. Delete failure rolls back stagingTrimmed marker in D1.
   let failDelete = true;
+  let deleteAttempted = false;
   const flakyBucket = new Proxy(f.community.media, {
     get(target, prop) {
       if (prop === "delete") {
         return async (...args: Parameters<R2Bucket["delete"]>) => {
-          if (failDelete) throw new Error("disk_busy");
+          if (failDelete) {
+            deleteAttempted = true;
+            throw new Error("disk_busy");
+          }
           return target.delete(...args);
         };
       }
@@ -937,6 +972,7 @@ test("cache listing reads past 20 pages, refuses to drop a song played mid-readb
     }),
     false,
   );
+  assert.equal(deleteAttempted, true, "flakyBucket.delete must be attempted");
   assert.equal(
     await f.community.db
       .prepare("SELECT value FROM karaoke_state WHERE key=?")
@@ -947,7 +983,8 @@ test("cache listing reads past 20 pages, refuses to drop a song played mid-readb
   );
   assert.ok(await f.community.media.head(song1.row.object_key));
 
-  // Clear both staging copies now (advance 1 day past the failed retry backoff).
+  // Clear both staging copies now (advance 1 day past the failed retry backoff)
+  // while leaving both playable song cache copies under the cap.
   failDelete = false;
   clock += refusalBackoffMs(1);
   await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
@@ -961,11 +998,13 @@ test("cache listing reads past 20 pages, refuses to drop a song played mid-readb
         posting: () => ({ config: f.configuration, publisher: f.ports.posting.publisher }),
         pin: pinHandler(heldCids),
         transport: f.managed.service.pinTransport,
-        cacheLimitBytes: 0,
+        cacheLimitBytes: audio1.length + audio2.length,
       }),
       true,
     );
   }
+  assert.equal(await f.community.media.head(song1.row.object_key), null);
+  assert.equal(await f.community.media.head(song2.row.object_key), null);
 
   // 2. Refused song1 drop stays excluded across 24 hours and restarts so healthy song2 is never evicted.
   heldCids.delete(pin1.uri.slice(7));

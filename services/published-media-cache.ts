@@ -623,7 +623,12 @@ export async function trimPublishedMediaCache(
   const now = ports.now();
   if (!Number.isSafeInteger(now) || now <= 0) return false;
 
-  const candidates = await collectPublishedCandidates(ports);
+  let candidates: CacheCandidate[];
+  try {
+    candidates = await collectPublishedCandidates(ports);
+  } catch {
+    return false;
+  }
   if (!candidates.length) {
     try {
       const clockState = await readMediaCacheClock(ports.db, ports.communityId);
