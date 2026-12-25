@@ -11,10 +11,10 @@ check_script() {
   local script="harness/$1.test.mjs"
   shift
   echo "Running $script"
-  "$@" "$node_bin" "$script" | tee "$log"
+  "$@" "$node_bin" "$script" | tee "$log" || return 1
   # A script that exits without reaching its assertions is not a pass.
-  grep -Eq '^[1-9][0-9]* passed, 0 failed$' "$log"
-  if grep -q '^SKIPPED ' "$log"; then exit 1; fi
+  grep -Eq '^[1-9][0-9]* passed, 0 failed$' "$log" || return 1
+  if grep -q '^SKIPPED ' "$log"; then return 1; fi
   if [[ -n ${GITHUB_STEP_SUMMARY:-} ]]; then
     printf '%s — %s\n\n' "$script" "$(tail -1 "$log")" >> "$GITHUB_STEP_SUMMARY"
   fi
@@ -22,11 +22,13 @@ check_script() {
 
 case "${1:-}" in
   offline)
+    failed=0
     for name in managed-worker-update managed-worker-update-package \
       managed-install-cloud-receipt managed-machine-worker-update managed-worker-update-callers
     do
-      check_script "$name" sudo --preserve-env=HOME,PATH unshare --net --setgid "$gid" --setuid "$uid" --
+      check_script "$name" sudo --preserve-env=HOME,PATH unshare --net --setgid "$gid" --setuid "$uid" -- || failed=1
     done
+    exit "$failed"
     ;;
   wrapper)
     # The wrapper starts its own no-swap scope. Start outside that scope so

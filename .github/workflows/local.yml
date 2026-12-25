@@ -174,9 +174,11 @@ jobs:
           npm ci --ignore-scripts
           npm ci --ignore-scripts --prefix apps/community-wizard
       - name: Managed Worker updates and receipts without network access
+        id: managed-offline
         timeout-minutes: 2
         run: harness/ci/managed-update-tests.sh offline
       - name: Managed Worker update wrapper in a real user session
+        if: always() && !cancelled() && steps.managed-offline.outcome != 'skipped'
         timeout-minutes: 2
         run: harness/ci/managed-update-tests.sh wrapper
       - name: Set up a bare host from the six release files
