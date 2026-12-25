@@ -1,7 +1,7 @@
 import { test, expect, type Locator, type Page } from "@playwright/test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -82,14 +82,19 @@ const wire = (value: unknown): unknown =>
   JSON.parse(JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? String(v) : v)));
 
 function makeFilebase() {
-  const buckets = new Map<string, { pins: Set<string>; full: boolean }>();
+  const buckets = new Map<string, { pins: Set<string>; full: boolean; gatewayRefused: boolean }>();
+  const allBuckets: Array<{ pins: Set<string>; full: boolean; gatewayRefused: boolean }> = [];
   const published = new Map<string, Uint8Array>();
   let adds = 0;
   let nextAddFault: AddFault | undefined;
   return {
     get adds() { return adds; },
     key(token: string, sibling?: string) {
-      buckets.set(token, sibling ? buckets.get(sibling)! : { pins: new Set(), full: false });
+      const bucket = sibling ? buckets.get(sibling)! : { pins: new Set<string>(), full: false, gatewayRefused: false };
+      assert.ok(bucket);
+      if (!sibling) allBuckets.push(bucket);
+      buckets.set(token, bucket);
+      return bucket;
     },
     revoke(token: string) { assert.ok(buckets.delete(token)); },
     setFull(token: string, full: boolean) {
@@ -97,13 +102,20 @@ function makeFilebase() {
       assert.ok(bucket);
       bucket.full = full;
     },
+    setGatewayRefused(token: string, refused: boolean) {
+      const bucket = buckets.get(token);
+      assert.ok(bucket);
+      bucket.gatewayRefused = refused;
+    },
     has(token: string, cid: string) { return buckets.get(token)?.pins.has(cid) ?? false; },
     failNextAdd(fault: AddFault) { nextAddFault = fault; },
     async send(request: Request) {
       const url = new URL(request.url);
       if (url.pathname.startsWith("/ipfs/")) {
-        const bytes = published.get(url.pathname.slice(6));
-        return bytes ? new Response(bytes.slice()) : new Response("missing", { status: 404 });
+        const cid = url.pathname.slice(6);
+        const bytes = published.get(cid);
+        const served = bytes && allBuckets.some((b) => !b.gatewayRefused && b.pins.has(cid));
+        return served ? new Response(bytes.slice()) : new Response("missing", { status: 403 });
       }
       const token = request.headers.get("authorization")?.slice("Bearer ".length) ?? "";
       const bucket = buckets.get(token);
@@ -352,6 +364,8 @@ async function setupFixture() {
   let rev1:
     | { communityKey: Hex; installationId: Hex; uri: string; sha256: Hex; origin: string }
     | undefined;
+  let rev1Pin: { operationId: Hex; uri: string } | undefined;
+  let rev2Pin: { operationId: Hex; uri: string } | undefined;
   let identityPayload: Record<string, unknown> = {};
   let planSummary: LinuxWeb2PlanSummary | undefined;
   let pauseFirstPin = false;
@@ -569,7 +583,7 @@ async function setupFixture() {
     state: "running" as const,
   });
 
-  const setup = await createWeb2Setup(join(root, "wizard"), {
+  const createSetup = () => createWeb2Setup(join(root, "wizard"), {
     ...base,
     dns,
     transport,
@@ -594,6 +608,8 @@ async function setupFixture() {
     },
     pinConfiguration: async (pin) => {
       lastPin = { operationId: pin.operationId, uri: pin.uri };
+      if (!rev1Pin) rev1Pin = lastPin;
+      else if (pin.operationId !== rev1Pin.operationId) rev2Pin = lastPin;
       if (pauseFirstPin) throw new Error("paused before first configuration upload");
       await pins.pin(pin);
     },
@@ -645,6 +661,7 @@ async function setupFixture() {
       activate: async () => assert.fail("unexpected activation"),
     },
   });
+  let setup = await createSetup();
   cleanups.push(() => setup.settled());
 
   const send = (action: string, body: Record<string, unknown> = {}) =>
@@ -652,12 +669,39 @@ async function setupFixture() {
   const selection = { controller, publisher: PUBLISHER, noticeAccepted: true };
 
   return {
-    setup,
+    get setup() { return setup; },
     filebase,
     pins,
     send,
+    selection,
     lastPin: () => lastPin!,
+    rev1Pin: () => rev1Pin!,
+    rev2Pin: () => rev2Pin!,
     failRegistrarPrepare: (fail: boolean) => { failRegistrarPrepare = fail; },
+    /** Stages a live community with both rev 1 and rev 2 confirmed in bucket 1. */
+    async stageLive() {
+      await send("prepare", selection);
+      await send("authorize", { signature: SIGNATURE });
+      await send("installation-prepare");
+      await send("install", { planId: "plan-1", planDigest: "a".repeat(64), approved: true, installationSignature: SIGNATURE });
+      const prepared = await send("publishing-prepare", { ownerWallet: controller, rolesReviewed: true });
+      const typed = ownerAuthorizationTypedData(prepared.publishing!.authorization, {
+        schema: "pirate.community-config/4",
+        chainId: 6343,
+        directory,
+        communityId: COMMUNITY_ID,
+      });
+      const sig = await ownerAccount.signTypedData(typed);
+      await send("publishing-authorize", { signature: sig, requestDigest: prepared.publishing!.requestDigest, reviewed: true });
+      await send("publishing-attach");
+      await send("activation-prepare");
+      const sidecarPath = join(root, "wizard", "web2-activation-sidecar.json");
+      const sidecar = JSON.parse(await readFile(sidecarPath, "utf8")) as Record<string, unknown>;
+      await writeFile(sidecarPath, canonical({ ...sidecar, transactionHash: h("4"), confirmedOnChain: true, activationPending: false, live: true }) + "\n", { mode: 0o600 });
+      await setup.settled();
+      setup = await createSetup();
+      assert.equal(setup.snapshot().activation?.live, true);
+    },
     /** Saves the rev 1 enrollment request without having touched setup_pins yet,
      * so loading the Wizard page triggers the first configuration upload. */
     async stageRev1() {
@@ -880,7 +924,99 @@ for (const cfg of configurations) {
     expect(journal?.generation).toBe(2);
     expect(f.filebase.has("token-2", pin.uri.slice(7))).toBe(true);
   });
+  test(`${cfg.name}: refusing gateway shows Change storage key on Setup stopped and switches to a fresh bucket`, async ({ page }) => {
+    const f = await setupFixture();
+    await cfg.stage(f);
+    f.filebase.setGatewayRefused("token-1", true);
+
+    await openWizard(page, f.setup);
+    await shown(heading(page, "Setup stopped"));
+    await expect(page.locator('[data-error-code="public_ipfs_unavailable"]')).toBeVisible();
+    await shown(button(page, "Try again"));
+    await shown(button(page, "Change storage key"));
+
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(() => document.fonts.ready);
+    expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+
+    f.filebase.key("token-2");
+    await button(page, "Change storage key").click();
+    await shown(heading(page, "Connect storage"));
+    await page.getByLabel("Filebase key").fill("token-2");
+    await button(page, "Save").click();
+
+    await shown(heading(page, cfg.nextHeading));
+    const pin = f.lastPin();
+    const journal = await f.pins.journal(pin.operationId);
+    expect(journal?.state).toBe("confirmed");
+    expect(journal?.generation).toBe(2);
+    expect(f.filebase.has("token-2", pin.uri.slice(7))).toBe(true);
+    expect(f.filebase.has("token-2", f.rev1Pin().uri.slice(7))).toBe(true);
+  });
 }
+
+test("confirmed upload whose old key was revoked shows coded Setup stopped with Change storage key and recovers with a rotated key", async ({ page }) => {
+  const f = await setupFixture();
+  f.failRegistrarPrepare(true);
+  await assert.rejects(f.send("prepare", f.selection), /hosted_request_refused/);
+  f.failRegistrarPrepare(false);
+  expect((await f.pins.journal(f.rev1Pin().operationId))?.state).toBe("confirmed");
+  const addsAfterConfirm = f.filebase.adds;
+
+  f.filebase.key("token-1b", "token-1");
+  f.filebase.revoke("token-1");
+
+  await openWizard(page, f.setup);
+  await shown(heading(page, "Setup stopped"));
+  await expect(page.locator("[data-error-code]")).toBeVisible();
+  await shown(button(page, "Change storage key"));
+
+  await button(page, "Change storage key").click();
+  await shown(heading(page, "Connect storage"));
+  await page.getByLabel("Filebase key").fill("token-1b");
+  await button(page, "Save").click();
+
+  await shown(heading(page, "Register your community"));
+  expect(f.filebase.adds).toBe(addsAfterConfirm);
+  expect((await f.pins.journal(f.rev1Pin().operationId))?.generation).toBe(2);
+});
+
+test("replacing the storage key from Settings on a live site puts both configurations into a new bucket and never sends twice for the same bucket", async ({ page }) => {
+  const f = await setupFixture();
+  await f.stageLive();
+  const rev1Cid = f.rev1Pin().uri.slice(7);
+  const rev2Cid = f.rev2Pin().uri.slice(7);
+  const addsBefore = f.filebase.adds;
+
+  await openWizard(page, f.setup);
+  await shown(heading(page, "Your community is live"));
+  await button(page, "Settings").click();
+  await shown(heading(page, "Settings"));
+  await page.getByRole("button", { name: /Storage/ }).click();
+  await shown(heading(page, "Storage"));
+  await button(page, "Replace key").click();
+  await shown(heading(page, "Connect storage"));
+
+  f.filebase.key("token-2");
+  await page.getByLabel("Filebase key").fill("token-2");
+  await button(page, "Save").click();
+
+  await shown(heading(page, "Storage"));
+  expect(f.filebase.has("token-2", rev1Cid)).toBe(true);
+  expect(f.filebase.has("token-2", rev2Cid)).toBe(true);
+  expect(f.filebase.has("token-1", rev1Cid)).toBe(true);
+  expect(f.filebase.has("token-1", rev2Cid)).toBe(true);
+  expect(f.filebase.adds).toBe(addsBefore + 2);
+
+  // Rotating to another key for the same bucket 2 sends neither file twice.
+  f.filebase.key("token-2b", "token-2");
+  await button(page, "Replace key").click();
+  await shown(heading(page, "Connect storage"));
+  await page.getByLabel("Filebase key").fill("token-2b");
+  await button(page, "Save").click();
+  await shown(heading(page, "Storage"));
+  expect(f.filebase.adds).toBe(addsBefore + 2);
+});
 
 test("Setup stopped for a non-storage reason does not show Change storage key", async ({ page }) => {
   const f = await setupFixture();
