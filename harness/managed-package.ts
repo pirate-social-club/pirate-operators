@@ -2,243 +2,21 @@ import { ownedManagedPackageDependencies } from "./managed-install-dependencies.
 import { hashWorkerSources, loadWorkerBuild, workerSources, type WorkerBuildPin } from "./managed-worker-prebundle.ts";
 import { preparedDeliveryModule } from './managed-configuration-delivery.ts';
 import { sha256, type Hex } from "viem";
-import { firstSongGrant, releaseGrantPath } from "./first-song-upgrade.ts";
 import { ownedModuleGraph } from "./owned-module-graph.ts";
 import { chmod, lstat, realpath, readFile, copyFile, writeFile } from "node:fs/promises";
 import { join, resolve, relative, isAbsolute, basename } from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { build } from "esbuild";
 import { privateDirectory } from "../apps/community-wizard/server/state.ts";
 import { bytes32, canonical, exact, hashJson, hashText, insist, object, text } from "../packages/community/common.ts";
 import { SUPPORTED_SIGNING_PURPOSES } from "../packages/community-setup/operator-signing-preflight.ts";
 export const MANAGED_GATE_EXECUTION_SECONDS = 900;
 export const managedPrefix = "pirate-managed-firstsong-20261105";
-export const managedOrigin = `https://${managedPrefix}.piratesocialclub.workers.dev`;
 import { MANAGED_MIGRATIONS, managedMigrations } from "./package-migrations.ts";
-import { managedUpdate } from "./managed-update-pin.ts";
-import { publishedStateRepairPath } from "./published-state.ts";
 import {
   linkRetainedDependencies,
   managedDependencyModules,
   verifyManagedDependencies,
 } from "./community-dependencies.ts";
-import {
-  managedPublishingProfile,
-  publishingReleaseSelection,
-  type PublishingReleaseSelection,
-} from "./publishing-release-profile.ts";
-/** Default builds are the deployed registered profile; owner publishing adds 0004. */
-export async function managedPackage(
-  options: { publishing?: PublishingReleaseSelection } = {},
-) {
-  const publishing = options.publishing
-    ? publishingReleaseSelection(options.publishing)
-    : undefined;
-  const migrations = managedMigrations(!!publishing);
-  // The retained binary is the one the managed deployment runs.
-  const cli = await promisify(execFile)(
-    join(managedDependencyModules, ".bin/alchemy"),
-    ["--version"],
-    {
-      cwd: resolve("apps/managed-moderation"),
-      timeout: 30000,
-      maxBuffer: 65536,
-      env: {
-        PATH: process.env.PATH,
-        HOME: process.env.HOME,
-        CI: "true",
-        DO_NOT_TRACK: "1",
-        NO_COLOR: "1",
-      },
-    },
-  );
-  insist(/2\.0\.0-beta\.85/.test(cli.stdout), "managed_cli_version_mismatch");
-  const bundle = await build({
-    entryPoints: ["services/managed-moderation.ts"],
-    bundle: true,
-    write: false,
-    platform: "browser",
-    format: "esm",
-    target: "es2024",
-    external: ["node:*"],
-    minify: true,
-    metafile: true,
-    logLevel: "silent",
-    legalComments: "none",
-  });
-  const bytes = bundle.outputFiles![0]!.contents;
-  const operations = await build({
-    entryPoints: ["harness/managed-service.ts"],
-    bundle: true,
-    write: false,
-    platform: "node",
-    packages: "external",
-    metafile: true,
-    logLevel: "silent",
-  });
-  const files = [
-    ...(await ownedModuleGraph("harness/published-replay.ts")),
-    ...Object.keys(operations.metafile!.inputs).filter(
-      (p) => !p.includes("node_modules/"),
-    ),
-    ...Object.keys(bundle.metafile!.inputs).filter(
-      (p) => !p.includes("node_modules/"),
-    ),
-    "harness/published-replay.ts",
-    "package.json",
-    "package-lock.json",
-    "apps/managed-moderation/package.json",
-    "apps/managed-moderation/package-lock.json",
-    "apps/managed-moderation/alchemy.run.ts",
-    "apps/managed-moderation/encrypted-state.ts",
-    "apps/managed-moderation/protected-data.ts",
-    ...migrations.map((name) => `apps/managed-moderation/migrations/${name}`),
-    "docs/deployments/first-song-managed-20261105.published-state.json",
-    publishedStateRepairPath,
-    releaseGrantPath,
-    "docs/deployments/first-song-managed-20261105.dedicated-signer-readiness.json",
-    "apps/community-wizard/infra/encrypted-state.ts",
-    "apps/community-wizard/infra/protected-data.ts",
-    "apps/community-wizard/server/infisical-auth.ts",
-    "apps/community-wizard/server/operator.ts",
-    "apps/community-wizard/server/state.ts",
-    "apps/community-wizard/server/model.ts",
-    "apps/community-wizard/server/state-inspection.ts",
-    "apps/community-wizard/server/diagnostics.ts",
-    "apps/community-wizard/package-lock.json",
-    "harness/managed-package.ts",
-    "harness/managed-update-pin.ts",
-    "harness/managed-service.ts",
-    "harness/managed-inventory.ts",
-    "harness/managed-update.ts",
-    "harness/worker-modules.ts",
-    "docs/deployments/first-song-managed-20261105.moderation-plan-v1.json",
-    "docs/deployments/first-song-managed-20261105.moderation-setup.json",
-    "docs/deployments/first-song-managed-20261105.moderation-plan-v9.json",
-    "docs/deployments/first-song-managed-20261105.owner-publishing-rollout.json",
-  ];
-  const hashes = Object.fromEntries(
-    await Promise.all(
-      [...new Set(files)]
-        .sort()
-        .map(async (path) => [path, hashText(await readFile(path, "utf8"))]),
-    ),
-  );
-  const contracts = JSON.parse(
-    await readFile(
-      "docs/deployments/first-song-managed-20261105.contracts.json",
-      "utf8",
-    ),
-  );
-  const pairings = [
-    {
-      communityId: contracts.communityId,
-      registry: contracts.registry.address,
-      directory: contracts.directory.address,
-      controller: contracts.registry.admin.toLowerCase(),
-      communityOrigin: contracts.profile.origin,
-      serviceOrigin: managedOrigin,
-      enabled: true,
-      budgetPeriod: "first-song-20261105-v1",
-      requestCap: 24,
-    },
-  ];
-  const directoryProfiles = [
-    {
-      chainId: 6343,
-      communityId: contracts.communityId,
-      registry: contracts.registry.address,
-      directory: contracts.directory.address,
-      deploymentBlock: contracts.directory.blockNumber,
-      directoryCodeHash: contracts.directory.runtimeCodeHash,
-    },
-  ];
-  const releaseGrant = await firstSongGrant();
-  const base = {
-    schema: "pirate.managed-service-plan/1",
-    accountId: "08a4c22cf52e2ecae883e36f80a33f4a",
-    prefix: managedPrefix,
-    origin: managedOrigin,
-    update: managedUpdate,
-    resources: {
-      worker: managedPrefix,
-      database: `${managedPrefix}-db`,
-      media: `${managedPrefix}-media`,
-      jobs: `${managedPrefix}-jobs`,
-      consumer: managedPrefix,
-    },
-    sourceHashes: hashes,
-    releaseGrant,
-    curatedState: JSON.parse(
-      await readFile(
-        "docs/deployments/first-song-managed-20261105.published-state.json",
-        "utf8",
-      ),
-    ),
-    // The reviewed managed-state successor; the published state stays as is.
-    curatedStateRepair: JSON.parse(
-      await readFile(publishedStateRepairPath, "utf8"),
-    ),
-    registrationCredential: {
-      ...JSON.parse(
-        await readFile(
-          "docs/deployments/first-song-managed-20261105.dedicated-signer-readiness.json",
-          "utf8",
-        ),
-      ).source,
-      targetChain: 1315,
-    },
-    migrations,
-    bundleSha256: hashText(bundle.outputFiles![0]!.text),
-    bundleBytes: bytes.length,
-    pairings,
-    directoryProfiles,
-    moderationSigner: "0xa67ac40bc3d5e1b25d7da5ca2e8585f335a37329",
-    serviceBudgetPeriod: "first-song-20261105-v1",
-    serviceRequestCap: 24,
-    acrHost: "identify-eu-west-1.acrcloud.com",
-    providerCredentials: {
-      projectId: "fac45f92-9450-42fb-8c2f-f20d043fdfab",
-      environment: "staging",
-      sourcePath: "/services/api-next",
-      targetPath: `/services/${managedPrefix}`,
-    },
-    stateProtection: {
-      projectId: "43d2261a-f739-428f-92f2-5f907db24c07",
-      environment: "staging",
-      path: "/communities/first-song-20261105-runner",
-    },
-    secretNames: [
-      "ACRCLOUD_ACCESS_KEY",
-      "ACRCLOUD_ACCESS_SECRET",
-      "OPENAI_API_KEY",
-      "MODERATION_SIGNER_PRIVATE_KEY",
-      "FILEBASE_IPFS_TOKEN",
-      "REGISTRATION_OPERATOR_PRIVATE_KEY",
-    ],
-    bounds: {
-      executionSeconds: MANAGED_GATE_EXECUTION_SECONDS,
-      healthSeconds: 60,
-      providerRequests: 24,
-      registrationTransactions: 1,
-      publicPins: 5,
-      maximumRegistrationFee: releaseGrant.registration.maximumTotalFee,
-      paymentDeposits: 0,
-    },
-    recovery:
-      "Keep the same encrypted Alchemy state and D1 provider journals. Reconcile task-owned resources after an interrupted apply. Unknown paid provider sends cannot be replayed.",
-  };
-  // Owner publishing replaces the registered grant and registration signer
-  // requirements with the owner grant; the rest of the profile is unchanged.
-  const profile = (
-    publishing ? managedPublishingProfile(base, publishing) : base
-  ) as typeof base & {
-    ownerGrant?: PublishingReleaseSelection["ownerGrant"];
-    signerSource?: Record<string, unknown>;
-  };
-  return { profile, profileHash: hashJson(profile), bytes };
-}
 /** copyFile keeps the mode of the source, which depends on the umask of the checkout. */
 async function copyMigration(source: string, target: string) {
   await copyFile(source, target);
@@ -315,9 +93,6 @@ export const MANAGED_WEB2_WORKER_ENTRIES = [
   { kind: "publishing", entry: "services/managed-publishing-worker.ts" },
   { kind: "recognition", entry: "services/shared-recognition-worker.ts" },
 ] as const;
-
-export type ManagedWeb2WorkerKind =
-  (typeof MANAGED_WEB2_WORKER_ENTRIES)[number]["kind"];
 
 export async function buildManagedWeb2WorkerBundle(
   entry: (typeof MANAGED_WEB2_WORKER_ENTRIES)[number]["entry"],

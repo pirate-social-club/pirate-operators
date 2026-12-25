@@ -159,17 +159,11 @@ test("the application client retries reads and never resends a submission", asyn
   }
 });
 
-test("each release tool loads the network defaults before any other module", async () => {
-  for (const [path, specifier] of [
-    ["harness/community-release.ts", "./node-network.ts"],
-    ["harness/managed-service.ts", "./node-network.ts"],
-    ["harness/megaeth/owner-policy-activation.ts", "../node-network.ts"],
-  ] as const) {
-    const first = (await readFile(path, "utf8"))
-      .split("\n")
-      .find((line) => line.startsWith("import "));
-    assert.equal(first, `import "${specifier}";`, path);
-  }
+test("the signing helper tool loads the network defaults before any other module", async () => {
+  const first = (await readFile("harness/operator-signing-helper-cli.ts", "utf8"))
+    .split("\n")
+    .find((line) => line.startsWith("import "));
+  assert.equal(first, `import "./node-network.ts";`);
 });
 
 test("release tools prefer IPv4 and give each address family three seconds to connect", () => {

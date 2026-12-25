@@ -1,15 +1,21 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { decrypt, encrypt, hostedProvider } from "../harness/very/transport.ts";
-import { CONTEXT, MAX_BYTES } from "../harness/very/proof.ts";
+import {
+  decrypt,
+  encrypt,
+  hostedProvider,
+} from "../packages/rewards/very-transport.ts";
+import { CONTEXT, MAX_BYTES } from "../packages/rewards/very-proof.ts";
+
+const EXPIRES_AT = 1_800_000_000_500;
 
 test("published bridge encryption and hosted verification wire shapes", async () => {
   const key = randomBytes(32);
   const calls: string[] = [];
   const provider = hostedProvider(async (url, init) => {
     calls.push(String(url));
-    assert.equal(init?.redirect, "error");
+    assert.equal(init?.redirect, "manual");
     assert.ok(init?.signal);
     if (String(url).endsWith("/sessions")) {
       const launch = JSON.parse(decrypt(JSON.parse(String(init?.body)), key));
@@ -21,6 +27,10 @@ test("published bridge encryption and hosted verification wire shapes", async ()
         "1000001",
       );
       assert.equal(JSON.parse(launch.idpQuery).options.pseudonym, "17");
+      assert.equal(
+        JSON.parse(launch.idpQuery).options.expiredAtLowerBound,
+        "1800000001",
+      );
       return Response.json({
         sessionId: "fixture-session",
         sessionAuthToken: "discard-this",
@@ -36,7 +46,13 @@ test("published bridge encryption and hosted verification wire shapes", async ()
     });
     return Response.json({ status: "valid" });
   });
-  const session = await provider.open("app", "1000001", "17", key);
+  const session = await provider.open(
+    "app",
+    "1000001",
+    "17",
+    key,
+    EXPIRES_AT,
+  );
   assert.deepEqual(session, { id: "fixture-session" });
   assert.equal(await provider.poll(session, key), "fixture-proof");
   await provider.verify("fixture-proof");
@@ -106,6 +122,6 @@ test("pending bridge results wait; unknown states and unsafe session handles fai
   await assert.rejects(
     hostedProvider(async () =>
       Response.json({ sessionId: "../other?key=secret" }),
-    ).open("app", "1000001", "17", key),
+    ).open("app", "1000001", "17", key, EXPIRES_AT),
   );
 });

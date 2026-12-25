@@ -7,7 +7,6 @@ import { communityId } from "../packages/community/manifest-core.ts";
 import { validateSharedProfile, sharedBinding, sharedProfileDocument, parseSharedProfileDocument } from "../packages/community/shared-directory.ts";
 import { validateSharedConfig } from "../packages/community/shared-config-manifest.ts";
 import { configurationState } from "../packages/community/config-manifest.ts";
-import { selectSharedProfile } from "../harness/megaeth/adopt-profile-shared.ts";
 
 test("shared identity is key/chain scoped, not registry scoped or an old ID reinterpretation", async () => {
   const f = await sharedDirectoryFixture(), p = f.profile;
@@ -45,13 +44,6 @@ test("configuration binds hosting origin independently from issuance namespace",
     app: { ...f.config.app, origin: "https://other.example" }, feed: { ...f.config.feed, endpoint: "https://other.example/api/feed" } },
     { ...f.profile, hostingOrigin: "https://other.example" }, state, 52n), /shared_binding_changed/);
 });
-test("explicit profile selection refuses every existing-installation implicit migration", async () => {
-  const f = await sharedDirectoryFixture();
-  assert.equal(selectSharedProfile(f.profile).releaseAccepted, false);
-  assert.throws(() => selectSharedProfile(f.profile, { communityId: communityId(31337, f.profile.registry) }), /migration_required/);
-  assert.throws(() => selectSharedProfile(f.profile, f.profile), /migration_required/);
-});
-
 test("profile JSON has exact canonical decimal block and complete commit/digest strings", async () => {
   const f = await sharedDirectoryFixture(), doc = sharedProfileDocument(f.profile);
   assert.deepEqual(parseSharedProfileDocument(doc), f.profile);

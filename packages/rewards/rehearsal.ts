@@ -85,21 +85,6 @@ export function rewardProfileAncestors(
   return found;
 }
 
-/** True only when `next` is exactly one rehearsal rollover of `previous`. */
-export function isRehearsalRollover(
-  previous: RewardsProfile,
-  next: RewardsProfile,
-) {
-  const parent = rewardProfileAncestors(next)[0];
-  // The new rehearsal keeps the retired one's prize, so a rollover cannot
-  // enlarge the program's obligations.
-  return (
-    !!parent &&
-    canonical(parent) === canonical(previous) &&
-    next.rehearsal!.prizeUsdcAtomic === parent.rehearsal!.prizeUsdcAtomic
-  );
-}
-
 export function assertRehearsalOffer(
   profile: RewardsProfile,
   input: RewardOfferInput,

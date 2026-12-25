@@ -14,8 +14,8 @@ import type { KaraokeManifest } from "../protocol/payments.ts";
 export function sourceAuthenticator(input: { client: PublicClient; posts: PostsProfile; head: bigint;
   history: readonly CommunityConfig[]; transport?: IpfsTransport; db?: D1Database;
   /** The lines that this community's own stored timing gives no length. Exactly
-   * these must be missing. Without it none may be: a public reader, such as
-   * harness/reference-results, calls an honest result of such a song unverified. */
+   * these must be missing. Without it none may be: a public reader
+   * calls an honest result of such a song unverified. */
   withoutLength?: (lyrics: LyricManifest) => Promise<ReadonlySet<string>> }) {
   return async (manifest: KaraokeManifest): Promise<boolean> => {
     if (!manifest.song || !manifest.source || manifest.song.chainId !== 6343 ||

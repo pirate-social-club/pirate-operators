@@ -12,22 +12,20 @@ import {
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { promisify } from "node:util";
-import { fileDigest } from "./creator-state.ts";
 import { insist } from "../packages/community/common.ts";
 
 export const communityDependencyRoot = join(
   homedir(),
   ".local/state/pirate-first-song-managed-20261105/retained-dependencies",
 );
-export const communityDependencyModules = join(
-  communityDependencyRoot,
-  "community-wizard/node_modules",
-);
 export const managedDependencyModules = join(
   communityDependencyRoot,
   "managed-moderation/node_modules",
 );
+const fileDigest = (bytes: Uint8Array | string) =>
+  `0x${createHash("sha256").update(bytes).digest("hex")}`;
 const preservationDigest =
   "0x2d3441931fdb2e08aa3a51780e23d1afc07a60e06a2fe520a83a36d68d0d8c7d";
 /** One retained package's lock equals the lock this source was reviewed with. */
@@ -67,14 +65,6 @@ async function verifyRetainedTrees() {
     );
     insist(false, "retained_dependencies_unverified", 409);
   }
-}
-export async function verifyCommunityDependencies() {
-  await retainedLock(
-    "community-wizard/package-lock.json",
-    "apps/community-wizard/package-lock.json",
-    "community_dependency_lock_changed",
-  );
-  await verifyRetainedTrees();
 }
 /**
  * The managed runner uses the same retained, recorded dependency tree as the
