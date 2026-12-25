@@ -1,9 +1,20 @@
-import { removeVideo, storageHolds, videoRemoved } from "./community-video-publication.ts";
+import {
+  clearVideoTrim,
+  deferVideoTrim,
+  forgetVerifiedLocalVideo,
+  PINNED_RETRY_MS,
+  removeVideo,
+  storageHolds,
+  videoRemoved,
+  videoTrimAt,
+} from "./community-video-publication.ts";
+import { forgetVerifiedR2Audio } from "./community-public.ts";
 import type { CommunityMedia } from "./community-media.ts";
 import { MEDIA_LEASE_MS } from "./community-media-jobs.ts";
 import { publicIpfsCacheKey } from "./public-ipfs-cache.ts";
 import { fetchPublicIpfs } from "../packages/community/ipfs.ts";
 import { CommunityError } from "../packages/community/common.ts";
+import { POST_ROOM_LOW } from "../packages/community-media/room.ts";
 import {
   VIDEO_CONSENT,
   type MediaRecord,
@@ -32,22 +43,32 @@ function legacyVideoKey(record: MediaRecord) {
 
 async function eraseLocalMedia(service: CommunityMedia, record: MediaRecord) {
   let cursor: string | undefined;
+  if (record.renditionKey)
+    forgetVerifiedLocalVideo(service.ports.bucket, record.renditionKey);
   do {
     const page = await service.ports.bucket.list({
       prefix: service.prefix(record.id),
       cursor,
     });
-    if (page.objects.length)
-      await service.ports.bucket.delete(page.objects.map((o) => o.key));
+    if (page.objects.length) {
+      const keys = page.objects.map((o) => o.key);
+      for (const key of keys) forgetVerifiedLocalVideo(service.ports.bucket, key);
+      await service.ports.bucket.delete(keys);
+      for (const key of keys) forgetVerifiedLocalVideo(service.ports.bucket, key);
+    }
     cursor = page.truncated ? page.cursor : undefined;
   } while (cursor);
   if (record.videoPost) {
     const { manifest } = record.videoPost;
+    const legacy = legacyVideoKey(record);
+    forgetVerifiedR2Audio(service.ports.bucket, legacy);
     await service.ports.bucket.delete([
-      legacyVideoKey(record),
+      legacy,
       publicIpfsCacheKey(manifest.uri, manifest.sha256),
     ]);
+    forgetVerifiedR2Audio(service.ports.bucket, legacy);
   }
+  clearVideoTrim(record.id);
 }
 
 export async function eraseCommunityMedia(
@@ -182,10 +203,21 @@ async function awaitsOutdatedReceipt(service: CommunityMedia, record: MediaRecor
  * the reading share one limit, well inside the scheduler's 30 seconds. */
 const TRIM_MS = 15_000;
 const STORAGE_ASK_MS = 5_000;
-const PINNED_RETRY_MS = 24 * 60 * 60_000;
-/** When a video that was not confirmed may be tried again. */
-const nextTrim = new Map<string, number>();
-const triedAt = (record: MediaRecord) => nextTrim.get(record.id) ?? 0;
+const triedAt = (record: MediaRecord) => videoTrimAt(record.id);
+
+/** Whether the disk still has room for uploads without trimming old copies.
+ * When a host reports room, nothing leaves at 30 days while at least
+ * POST_ROOM_LOW stays free; if reading room fails, stay cautious and keep it. */
+async function hasRoomToKeep(service: CommunityMedia) {
+  const probe = service.ports.diskRoom ?? service.ports.room;
+  if (!probe) return false;
+  try {
+    const free = await probe();
+    return free === undefined || free >= POST_ROOM_LOW;
+  } catch {
+    return true;
+  }
+}
 
 /** Ends the wait after this time, also when the work does not heed its signal. A
  * signal alone is not enough: Node may discard one made of others before it fires. */
@@ -251,7 +283,7 @@ async function pinnedCopyReads(service: CommunityMedia, record: MediaRecord, end
 async function trimOne(service: CommunityMedia, due: MediaRecord[]) {
   const [record] = due.sort((a, b) => triedAt(a) - triedAt(b));
   if (!record) return;
-  nextTrim.set(record.id, service.ports.now() + PINNED_RETRY_MS);
+  deferVideoTrim(record.id, service.ports.now() + PINNED_RETRY_MS);
   const end = performance.now() + TRIM_MS;
   const local = !!(await service.ports.bucket.head(record.renditionKey!));
   // Also when the index lost the local file, confirm storage and read it back
@@ -266,7 +298,7 @@ async function trimOne(service: CommunityMedia, due: MediaRecord[]) {
     current.renditionTrimmed ||
     current.renditionKey !== record.renditionKey
   ) {
-    nextTrim.delete(record.id);
+    clearVideoTrim(record.id);
     return;
   }
   if (
@@ -275,6 +307,7 @@ async function trimOne(service: CommunityMedia, due: MediaRecord[]) {
   )
     return;
   if (local) {
+    forgetVerifiedLocalVideo(service.ports.bucket, record.renditionKey!);
     try {
       await service.ports.bucket.delete(record.renditionKey!);
     } catch {
@@ -288,8 +321,11 @@ async function trimOne(service: CommunityMedia, due: MediaRecord[]) {
       );
       return;
     }
+    forgetVerifiedLocalVideo(service.ports.bucket, record.renditionKey!);
+  } else {
+    forgetVerifiedLocalVideo(service.ports.bucket, record.renditionKey!);
   }
-  nextTrim.delete(record.id);
+  clearVideoTrim(record.id);
   // Until then its bytes count as stored.
   await service.ports.repository.noteTrimmed(record);
 }
@@ -391,8 +427,11 @@ export async function recoverCommunityMedia(
     service.ports.now(), TURNS_AT_ONCE, await service.places()));
   await dropFailedFiles(service);
   // One key per row. A failed deletion remains eligible next sweep.
-  if (disposable.size)
+  if (disposable.size) {
+    for (const key of disposable) forgetVerifiedR2Audio(service.ports.bucket, key);
     await service.ports.bucket.delete([...disposable]).catch(() => {});
+    for (const key of disposable) forgetVerifiedR2Audio(service.ports.bucket, key);
+  }
   // Retention is independent of the transport. Queued rows are already the
   // durable wake intent, so failure leaves them eligible on the next sweep.
   for (const id of wakes) {
@@ -403,6 +442,6 @@ export async function recoverCommunityMedia(
     }
   }
   // Last, because it can take long and nothing else may wait for it.
-  await trimOne(service, due);
+  if (due.length && !(await hasRoomToKeep(service))) await trimOne(service, due);
   return records.length === 100 ? records.at(-1)!.id : null;
 }

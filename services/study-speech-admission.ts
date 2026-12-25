@@ -312,6 +312,9 @@ export class CommunitySpeechAdmission {
       storage.sql.exec(
         "CREATE INDEX IF NOT EXISTS speech_reservations_day ON speech_reservations(day,state,channel)",
       );
+      storage.sql.exec(
+        "CREATE TABLE IF NOT EXISTS speech_member_day_exhausted (day INTEGER NOT NULL, member_digest TEXT NOT NULL, PRIMARY KEY (day, member_digest))",
+      );
       const old = storage.sql
         .exec<{
           policy: string;
@@ -446,7 +449,14 @@ export class CommunitySpeechAdmission {
       // reservation returns its units to both, and a refusal costs neither.
       if (member !== undefined)
         check(
-          usage.member + input.units <= this.limits.perAccountDailyUnits!,
+          this.storage.sql
+            .exec(
+              "SELECT 1 FROM speech_member_day_exhausted WHERE day=? AND member_digest=?",
+              day,
+              member,
+            )
+            .toArray().length === 0 &&
+            usage.member + input.units <= this.limits.perAccountDailyUnits!,
           SPEECH_MEMBER_LIMIT,
         );
       if (input.channel !== "website-study")
@@ -507,6 +517,7 @@ export class CommunitySpeechAdmission {
     requestId: string,
     state: "succeeded" | "refused" | "unknown",
     evidenceDigest: string,
+    exhaustMemberDay = false,
   ) {
     check(
       /^0x[0-9a-f]{64}$/.test(evidenceDigest),
@@ -515,11 +526,20 @@ export class CommunitySpeechAdmission {
     return this.storage.transactionSync(() => {
       const row = this.read(requestId);
       check(row, "speech_reservation_not_found");
+      const exhaust = (target: SpeechReservation) => {
+        if (exhaustMemberDay && state === "succeeded" && target.memberDigest)
+          this.storage.sql.exec(
+            "INSERT OR IGNORE INTO speech_member_day_exhausted VALUES(?,?)",
+            target.day,
+            target.memberDigest,
+          );
+      };
       if (row.state === state) {
         check(
           row.evidenceDigest === evidenceDigest,
           "speech_resolution_changed",
         );
+        exhaust(row);
         return row;
       }
       check(
@@ -528,7 +548,9 @@ export class CommunitySpeechAdmission {
           (row.state === "reserved" && state === "refused"),
         "speech_resolution_conflict",
       );
-      return this.save({ ...row, state, evidenceDigest });
+      const saved = this.save({ ...row, state, evidenceDigest });
+      exhaust(saved);
+      return saved;
     });
   }
 }

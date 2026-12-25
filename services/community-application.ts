@@ -946,6 +946,7 @@ function web2PrivateDanceV2Factory(
         config: captured,
         song,
         video,
+        room: () => mediaRoom(env.COMMUNITY_PIN_SERVICE, captured.app.origin),
         // Whoever has just read the chain for this request need not read it twice.
         freshConfiguration: justRead ? checkedConfig : freshConfig,
         current,
@@ -992,6 +993,16 @@ function web2PrivateDanceV2Factory(
       renderer: selectedInputs.renderer,
       video,
       room: () => mediaRoom(env.COMMUNITY_PIN_SERVICE, captured.app.origin),
+      ...(env.COMMUNITY_PIN_SERVICE
+        ? {
+            diskRoom: () =>
+              readMediaDisk(
+                env.COMMUNITY_PIN_SERVICE,
+                captured.app.origin,
+                10_000,
+              ).then((disk) => disk?.uploads),
+          }
+        : {}),
       song,
       songByPostId,
       currentConfiguration: freshConfig,
@@ -1000,6 +1011,7 @@ function web2PrivateDanceV2Factory(
       enqueue: async (job, options) => {
         await env.JOBS.send(job, options);
       },
+      background: env.LIVE_WAIT_UNTIL,
       now,
     });
   };

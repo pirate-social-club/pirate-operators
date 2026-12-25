@@ -57,8 +57,9 @@ export class SpeechBudget extends DurableObject<{
     requestId: string,
     state: "succeeded" | "refused" | "unknown",
     evidenceDigest: string,
+    exhaustMemberDay = false,
   ) {
-    return this.admission().resolve(requestId, state, evidenceDigest);
+    return this.admission().resolve(requestId, state, evidenceDigest, exhaustMemberDay);
   }
   async claim() {
     check(!this.env.SPEECH_ADMISSION_CONFIG, "speech_admission_required");
