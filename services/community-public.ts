@@ -606,6 +606,10 @@ export async function publicSongResource(
   db: D1Database,
   config: CommunityConfig,
   ports: PublicReadPorts,
+  provedAudio?: {
+    readonly record: Awaited<ReturnType<typeof publicSongs>>[number];
+    readonly revalidate: () => Promise<void>;
+  },
 ) {
   const url = new URL(request.url),
     match = /^\/api\/public\/posts\/(0x[0-9a-f]{64})(?:\/(audio|proof|artwork))?$/.exec(
@@ -630,10 +634,15 @@ export async function publicSongResource(
       },
     });
   }
-  const records = await publicSongs(db, config, ports, match[1], undefined, "posted");
-  insist(records.length === 1, "public_song_not_found", 404);
-  const record = records[0]!,
-    headers = new Headers({
+  let record: Awaited<ReturnType<typeof publicSongs>>[number];
+  if (match[2] === "audio" && provedAudio) {
+    record = provedAudio.record;
+  } else {
+    const records = await publicSongs(db, config, ports, match[1], undefined, "posted");
+    insist(records.length === 1, "public_song_not_found", 404);
+    record = records[0]!;
+  }
+  const headers = new Headers({
       "cache-control": "no-store",
       "x-content-type-options": "nosniff",
       "access-control-allow-origin": "*",
@@ -668,6 +677,7 @@ export async function publicSongResource(
   headers.set("accept-ranges", "bytes");
   headers.set("etag", audioEtag);
   if (etagMatches(request.headers.get("if-none-match"), audioEtag)) {
+    await provedAudio?.revalidate();
     headers.delete("content-type");
     return new Response(null, { status: 304, headers });
   }
@@ -680,7 +690,8 @@ export async function publicSongResource(
   let partial = false;
   if (range) {
     const parts = /^bytes=(\d*)-(\d*)$/.exec(range);
-    const invalidRange = () => {
+    const invalidRange = async () => {
+      await provedAudio?.revalidate();
       headers.set("content-range", `bytes */${audio.byteLength}`);
       return new Response(null, { status: 416, headers });
     };
@@ -722,6 +733,10 @@ export async function publicSongResource(
       nowMs >= known.verifiedAt &&
       nowMs - known.verifiedAt < VERIFIED_R2_TTL_MS
     ) {
+      let warmResult:
+        | { readonly kind: "head" }
+        | { readonly kind: "stream"; readonly body: ReadableStream<Uint8Array> }
+        | undefined;
       try {
         if (request.method === "HEAD") {
           const head = await r2.head(cacheKey);
@@ -731,7 +746,7 @@ export async function publicSongResource(
             head.version === known.version &&
             head.size === audio.byteLength
           ) {
-            return new Response(null, { status: partial ? 206 : 200, headers });
+            warmResult = { kind: "head" };
           }
         } else {
           const object = await r2.get(cacheKey, {
@@ -743,24 +758,41 @@ export async function publicSongResource(
               object.version === known.version &&
               object.size === audio.byteLength
             ) {
-              const watched = watchVerifiedR2Stream(
-                object.body,
-                expectedBytes,
-                () => {
-                  const currentEntry = bucketVerifiedAudio(r2).get(cacheKey);
-                  if (currentEntry === known) bucketVerifiedAudio(r2).delete(cacheKey);
-                },
-              );
-              return new Response(watched as unknown as BodyInit, {
-                status: partial ? 206 : 200,
-                headers,
-              });
+              warmResult = {
+                kind: "stream",
+                body: watchVerifiedR2Stream(
+                  object.body,
+                  expectedBytes,
+                  () => {
+                    const currentEntry = bucketVerifiedAudio(r2).get(cacheKey);
+                    if (currentEntry === known) bucketVerifiedAudio(r2).delete(cacheKey);
+                  },
+                ),
+              };
+            } else {
+              await object.body.cancel().catch(() => {});
             }
-            await object.body.cancel().catch(() => {});
           }
         }
       } catch {
         // Fall through to verified IPFS fetch when local storage errors on a warm lookup.
+      }
+      if (warmResult) {
+        try {
+          await provedAudio?.revalidate();
+        } catch (error) {
+          if (warmResult.kind === "stream") {
+            await warmResult.body.cancel().catch(() => {});
+          }
+          throw error;
+        }
+        if (warmResult.kind === "head") {
+          return new Response(null, { status: partial ? 206 : 200, headers });
+        }
+        return new Response(warmResult.body as unknown as BodyInit, {
+          status: partial ? 206 : 200,
+          headers,
+        });
       }
       bucketVerifiedAudio(r2).delete(cacheKey);
     } else if (known) {
@@ -811,6 +843,7 @@ export async function publicSongResource(
       verifiedAt: now(),
     });
   }
+  await provedAudio?.revalidate();
   if (!partial) {
     return new Response(request.method === "HEAD" ? null : bytes, { headers });
   }

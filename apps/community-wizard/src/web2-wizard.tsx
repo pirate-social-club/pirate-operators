@@ -91,10 +91,11 @@ import {
 } from "./setup/session-status.ts";
 import { ownerNeeds, type OwnerNeed } from "./setup/owner-needs.ts";
 import { SettingsGroup, SettingsPage, SettingsRow } from "./setup/settings-page.tsx";
-import { ensValue, handshakeValue, roomValue, speechValue, storageValue, telegramValue, walletValue } from "./setup/settings-values.ts";
+import { backupCopyValue, ensValue, handshakeValue, roomValue, speechValue, storageValue, telegramValue, walletValue } from "./setup/settings-values.ts";
 import { PublishingWaitPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
 import { HandshakePage } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
+import { BackupCopyPage } from "./setup/backup-copy-page.tsx";
 import { PostingWalletPage } from "./setup/posting-wallet-page.tsx";
 import { PostRoomPage } from "./setup/post-room-page.tsx";
 import { StorageStatusPage } from "./setup/storage-status-page.tsx";
@@ -226,7 +227,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   /** What waited for the owner when they left Settings. It does not open Settings again. */
   const [needsLeft, setNeedsLeft] = createSignal<readonly OwnerNeed[]>([]);
   /** The page open above Settings, for the rows that have no other state of their own. */
-  const [settingsDetail, setSettingsDetail] = createSignal<"storage" | "wallet" | "room">();
+  const [settingsDetail, setSettingsDetail] = createSignal<"storage" | "wallet" | "room" | "backup">();
   const [telegramScreen, setTelegramScreen] = createSignal<"auto" | "live" | "connect" | "bot">("auto");
   const [telegramReplacing, setTelegramReplacing] = createSignal(false);
   const [telegramToken, setTelegramToken] = createSignal("");
@@ -2076,7 +2077,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const f = failure();
     const page = f && f.kind !== "approval" ? undefined : shownPage();
     if (page?.page === "publishing-gap") return "publishing";
-    if (page?.page === "live" && (view()?.postingWallet || view()?.postRoom)) return "posting-wallet";
+    if (page?.page === "live" && (view()?.postingWallet || view()?.postRoom || view()?.backupCopy)) return "posting-wallet";
     // Another tab can give these approvals. Approval 3 is prepared anew by its press.
     if (page?.page === "approve" && page.kind !== "publish") return "approval";
     if (page?.page === "wait" && page.kind === "approval-renewal" && !page.auto) return "approval";
@@ -2727,7 +2728,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                           </Show>
                         </SettingsGroup>
                       </Show>
-                      <Show when={view()?.postingWallet || view()?.postRoom}>
+                      <Show when={view()?.postingWallet || view()?.postRoom || view()?.backupCopy}>
                         <SettingsGroup label="Server">
                           <Show when={view()?.postingWallet}>
                             {(paying) => (
@@ -2737,6 +2738,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                           <Show when={view()?.postRoom}>
                             {(room) => (
                               <SettingsRow name="Room for new posts" onOpen={() => setSettingsDetail("room")} value={roomValue(room())} />
+                            )}
+                          </Show>
+                          <Show when={view()?.backupCopy}>
+                            {(copy) => (
+                              <SettingsRow name="Backup copy" onOpen={() => setSettingsDetail("backup")} value={backupCopyValue(copy())} />
                             )}
                           </Show>
                         </SettingsGroup>
@@ -2763,6 +2769,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                 </Match>
                 <Match when={settingsDetail() === "room" && view()?.postRoom}>
                   {(room) => <PostRoomPage onBack={leaveDetail} room={room()} />}
+                </Match>
+                <Match when={settingsDetail() === "backup" && view()?.backupCopy}>
+                  {(copy) => <BackupCopyPage onBack={leaveDetail} copy={copy()} />}
                 </Match>
                 <Match when={handshakeOpen() && handshake()}>
                   {(name) => (

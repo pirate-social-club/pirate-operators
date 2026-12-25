@@ -432,7 +432,7 @@ Do this before the setup program, because the writer first reads the Gnosis chai
    ```
 
 6. In step 5, the `live` section of `services.json` then holds only `hostWallet` and `gnosisRpcUrls`. Setup fills in the two addresses and the owner of the storage, and gives the writer the site’s values.
-7. Once setup is done, and again after each Live, keep a copy of the writer’s key away from the server. Whoever has it owns the storage that people paid for. Run this on the operator’s machine. It asks for a new password for the copy, and nothing readable is written to a disk. Then it opens the copy once and names the key that is inside, which must be the `paidOwner` that the installer printed. If anything fails, it says so and leaves no file.
+7. Once setup is done, and again after each Live, keep a copy of the writer’s key away from the server. Whoever has it owns the storage that people paid for. Run this on the operator’s machine. It asks for a new password for the copy, and nothing readable is written to a disk. Then it opens the copy once, checks that all seven files are inside and not empty, and names the key that is inside, which must be the `paidOwner` that the installer printed. If anything fails, it says so and leaves no file.
 
    ```sh
    (
@@ -442,8 +442,11 @@ Do this before the setup program, because the writer first reads the Gnosis chai
      trap 'rm -f "$COPY.part"; test -e "$COPY" || echo "NO COPY WAS MADE" >&2' EXIT
      ssh ADMIN@SERVER sudo -n tar -C / -czf - var/lib/pirate-writer-bee/keys var/lib/pirate-writer-bindings var/lib/pirate-writer-setup etc/pirate-writer |
        gpg --symmetric --cipher-algo AES256 --output "$COPY.part"
-     gpg --decrypt "$COPY.part" | tar -xzOf - var/lib/pirate-writer-bee/keys/swarm.key etc/pirate-writer/bee.password |
-       sed -n 's/.*"address": *"\([0-9a-fA-F]\{40\}\)".*/The copy holds the key of 0x\1/p' | grep .
+     gpg --decrypt "$COPY.part" | python3 -I -c \
+       'import json,re,sys,tarfile; need=sys.argv[1:]; tar=tarfile.open(fileobj=sys.stdin.buffer,mode="r|gz"); found={m.name.removeprefix("./"):(tar.extractfile(m).read(1<<20).strip() if m.isreg() else b"") for m in tar if m.name.removeprefix("./") in need}; tar.close(); sys.stdin.buffer.read(); bad=[n for n in need if not found.get(n)]; bad and sys.exit("missing or empty: "+", ".join(bad)); addr=json.loads(found[need[0]]).get("address",""); (isinstance(addr,str) and re.fullmatch(r"[0-9a-fA-F]{40}",addr)) or sys.exit("unreadable swarm.key"); print("The copy holds the key of 0x"+addr)' \
+       var/lib/pirate-writer-bee/keys/swarm.key var/lib/pirate-writer-bee/keys/libp2p_v2.key var/lib/pirate-writer-bee/keys/pss.key \
+       etc/pirate-writer/bee.password var/lib/pirate-writer-bindings/batch-bindings.json \
+       var/lib/pirate-writer-setup/binding-file.json var/lib/pirate-writer-setup/node.json
      mv "$COPY.part" "$COPY"
    )
    ```

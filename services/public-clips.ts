@@ -9,7 +9,12 @@ import { atMost, CLIPS_AT_A_TIME } from "./at-most.ts";
 import { activeCommunityAccount, activeCommunityAccounts } from "./dance-private-catalogue.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import { reported, watched } from "./public-chain-watch.ts";
-import { localSongs, retireOtherConfigurations, settledSongs } from "./public-result-local.ts";
+import {
+  localSongs,
+  retireCommunity,
+  retireOtherConfigurations,
+  settledSongs,
+} from "./public-result-local.ts";
 import { OPENED_AGE_MS, type PublicCheck, type PublicResultStore } from "./public-result-store.ts";
 
 /** A visitor's refresh leaves out a clip proved less than this long ago. */
@@ -280,10 +285,7 @@ async function proveUnder<T>(
   } catch (error) {
     // The community has moved to another configuration meanwhile.
     if (error instanceof CommunityError && error.code === "dance_private_configuration_changed")
-      input.store.retire(
-        (value) => (value as Partial<Page>).config?.communityId === input.communityId,
-        check.startedAt,
-      );
+      retireCommunity(input.store, input.communityId, check.startedAt);
     throw error;
   }
   return keep();
