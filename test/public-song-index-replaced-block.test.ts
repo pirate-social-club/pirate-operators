@@ -146,12 +146,15 @@ test("the feed recovers by itself when the chain replaces the index's saved bloc
     assert.deepEqual(await feed(), [200, []]);
     const original = Number((await row(newer))!.block_number);
     await rpc("evm_revert", [snapshot]);
+    const clean = await rpc("evm_snapshot");
     await publishAgain();
     await rpc("anvil_mine", ["0x271a", "0x0"]);
     assert.deepEqual(await feed(), [200, []]);
     assert.equal(Number((await row(newer))!.block_number), original - 10_010);
     f.chain.contents.set(cid, bytes);
-    await replaceFrom(original - 10_010);
+    // Rebuild the empty fork without advancing its clock by 10,012 seconds.
+    await rpc("evm_revert", [clean]);
+    await rpc("anvil_mine", ["0x271c", "0x0"]);
     assert.deepEqual(await feed(), [200, []]);
   });
 
