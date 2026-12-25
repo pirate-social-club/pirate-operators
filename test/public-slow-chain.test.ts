@@ -310,6 +310,8 @@ test("public pages stay open while the chain is only slow, and nothing else does
       own = (await ask("/api/media", owner)) as { items: { id: string }[] };
     assert.deepEqual([session.operator, session.publisher, session.danceBootstrap], [true, false, false]);
     assert.deepEqual([author.operator, author.publisher, author.danceBootstrap], [undefined, false, false]);
+    assert.equal(session.communityId, undefined);
+    assert.equal(author.communityId, undefined);
     assert.ok(own.items.some(({ id }) => id === shown), "the author finds the clip");
     assert.equal((await f.application.fetch("/api/media")).status, 401);
     for (const [remove, page] of [

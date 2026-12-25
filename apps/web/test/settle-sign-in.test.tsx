@@ -563,6 +563,33 @@ test("slow-chain recovery while post-verify /api/session is in flight still refr
   expect(times("/api/session")).toBe(3);
 });
 
+test("session-only degraded read with healthy capabilities omits communityId and refreshes so an owner regains Post", async () => {
+  await open(
+    {
+      capabilitiesQueue: [{}],
+      defaultCapabilities: {},
+      sessionQueue: [
+        401,
+        // Degraded/slow-chain session omits communityId and publisher while capabilities stay healthy.
+        { communityId: null, mossAddress: WALLET_A, publisher: false },
+        // Follow-up refresh restores full session with publisher: true.
+        { communityId: COMMUNITY_A, mossAddress: WALLET_A, publisher: true },
+      ],
+      defaultSession: { communityId: COMMUNITY_A, mossAddress: WALLET_A, publisher: true },
+    },
+    "/#/publish",
+  );
+  const signIn = await until(() => button("Sign in"));
+  await until(() => times("/api/capabilities") === 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  signIn.click();
+  await until(() => bodyText().includes("Signed in") && Boolean(document.querySelector("#song-track-title")));
+  expect(times(CONFIG)).toBe(2);
+  expect(times("/api/public/community")).toBe(2);
+  expect(times("/api/session")).toBe(3);
+});
+
 test("failed initial /api/capabilities retries non-blockingly on fast-path sign-in", async () => {
   let releaseRetry!: () => void;
   await open({
@@ -624,8 +651,8 @@ test("wallet page sign-in completes with held capabilities retry without repeati
 
   releaseRetry();
   await until(() =>
-    Boolean(document.querySelector("[data-member-wallet]")) &&
-    bodyText().includes("MegaETH testnet"),
+    Boolean(document.querySelector('[data-member-wallet] [data-wallet-hub][data-variant="pilot"]')) &&
+    Boolean(button("Receive")),
   );
   expect(times("/api/capabilities")).toBe(2);
 });
