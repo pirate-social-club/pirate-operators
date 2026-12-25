@@ -295,7 +295,7 @@ def after_switch_silent(site, finished=True):
             f"journalctl -n 100 -u pirate-web2-{site}.service -u pirate-web2-agent-{site}.service")
     return (f"{lead} No data is lost. Read: {logs}. "
             f"If the cause is on this server (clock, disk space, or ports 80 and 443), fix it, start pirate-web2-{site}.service if it is stopped, and repeat this command. "
-            f"If the cause is in the new release, check that its container stays Up (docker ps --filter name=pirate-web2-{site}-gen-) and install a repaired release with community-upgrade. "
+            f"If the cause is in the new release, check its container (docker ps -a --filter name=pirate-web2-{site}-gen-): if it stays Up or is only stopped after a reboot, install a repaired release with community-upgrade (the update verifies and starts a stopped container itself). "
             "Do not restore the pre-upgrade backup: a site with paid Live cannot be put back to that copy once the upgrade has finished; "
             "if neither works, return the site on a fresh server from an encrypted backup pulled before the upgrade (everything since that backup is lost). "
             'See the upgrade guide under "If the site does not answer after the upgrade".')

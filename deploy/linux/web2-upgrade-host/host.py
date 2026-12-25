@@ -529,8 +529,9 @@ class Host(Machine):
         if self.continuing or self.inside_boot_unit():
             return
         unit = self.boot_unit()
-        self.run(["/usr/bin/systemctl", "stop", unit], check=False)
-        self.run(["/usr/bin/systemctl", "reset-failed", unit], check=False)
+        for action, reason in (("stop", "boot_unit_not_stopped"), ("reset-failed", "boot_unit_not_reset")):
+            res = self.run(["/usr/bin/systemctl", action, unit], check=False)
+            require(res.returncode == 0, reason, 5, unit=unit, exit=res.returncode)
         (RUN / f"community-upgrade-{self.id}.failures").unlink(missing_ok=True)
 
     def disarm(self):

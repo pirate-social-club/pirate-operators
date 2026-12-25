@@ -989,7 +989,8 @@ class Upgrade(unittest.TestCase):
     def assert_after_switch_guidance(self, text):
         self.assertIn("pirate-web2-site.service", text)
         self.assertIn("clock, disk space, or ports 80 and 443", text)
-        self.assertIn("docker ps --filter name=pirate-web2-site-gen-", text)
+        self.assertIn("docker ps -a --filter name=pirate-web2-site-gen-", text)
+        self.assertIn("starts a stopped container itself", text)
         self.assertIn("repaired release", text)
         self.assertIn("Do not restore", text)
         self.assertIn("paid Live", text)
@@ -1709,6 +1710,67 @@ class Upgrade(unittest.TestCase):
                     self.assertEqual((code_b, err["error"], c.armed_for(), c.row(B).get("stopped")),
                                      (1, "old_service_did_not_release", None, False))
                     self.assertIn(WEB, c.running, "an active unit stopped by B must be started again on refusal")
+
+        # 3d. Resumed hold cut: A was down (priorActive=False, stopped=True), power cut BEFORE disable,
+        #     reboot brings A up active, B resumes -> must persist priorActive=True BEFORE terminating A,
+        #     so a leftover refusal restarts A (and keeps recovery armed if restart fails).
+        for reopen_fails in (False, True):
+            with self.subTest(resumed_hold_reopen_fails=reopen_fails), tempfile.TemporaryDirectory() as folder:
+                c = make_failed_a(folder, "forward_web")
+                stop_idx = b_steps.index("save stopped") + 1
+                c.cut, c.after = c.count + stop_idx, True
+                with self.assertRaises(Cut):
+                    c.run_release(B, "/srv/rel-b")
+                c.cut = None
+                self.assertEqual((c.row(B).get("priorActive"), c.row(B).get("stopped"), WEB in c.on), (False, True, True))
+                c.broken.clear()
+                c.restart()
+                self.assertIn(WEB, c.running, "A started cleanly on reboot before disable")
+                c.left.append("community-pin.sock")
+                c.break_on_reopen = reopen_fails
+                code_b, said_b = c.run_release(B, "/srv/rel-b", "--continue")
+                err = json.loads(said_b.splitlines()[-1])
+                if reopen_fails:
+                    self.assertEqual((code_b, err["error"], c.armed_for(), c.row(B).get("priorActive"), c.row(B).get("stopped")),
+                                     (5, "command_failed", B, True, True))
+                    self.assertNotIn(WEB, c.running)
+                    c.broken.clear()
+                    c.left.clear()
+                    c.break_on_reopen = False
+                    self.assertEqual(c.run_release(B, "/srv/rel-b", "--continue")[0], 0)
+                    self.assertEqual((c.boot, c.row(B)["stage"], c.armed_for()), (3, "done", None))
+                else:
+                    self.assertEqual((code_b, err["error"], c.armed_for(), c.row(B).get("stopped")),
+                                     (1, "old_service_did_not_release", None, False))
+                    self.assertIn(WEB, c.running, "resumed hold must restart A when A came up before terminate")
+
+        # 3e. retire_boot_unit checks both systemctl stop and reset-failed before marking A superseded.
+        for fail_action, expected_reason in (("stop", "boot_unit_not_stopped"), ("reset-failed", "boot_unit_not_reset")):
+            with self.subTest(retire_boot_fails=fail_action), tempfile.TemporaryDirectory() as folder:
+                run_dir = Path(folder) / "run"
+                run_dir.mkdir(mode=0o700)
+                failures = run_dir / "community-upgrade-site.failures"
+                failures.write_text("6")
+                prior = Path(folder) / "steps.json"
+                prior.write_text(json.dumps({"stage": "forward"}))
+                h = host.Host("site", B)
+                h.takeover = [(prior, {"stage": "forward"})]
+                h.inside_boot_unit = lambda: False
+                seen = []
+                def fake_run(argv, check=True):
+                    seen.append(argv[1])
+                    return subprocess.CompletedProcess(argv, 1 if argv[1] == fail_action else 0, b"", b"")
+                h.run = fake_run
+                with mock.patch.object(host, "RUN", run_dir), self.assertRaises(base.Stop) as caught:
+                    h.retire_superseded()
+                self.assertEqual((caught.exception.reason, caught.exception.status), (expected_reason, 5))
+                self.assertEqual(json.loads(prior.read_bytes())["stage"], "forward")
+                self.assertTrue(failures.exists())
+                h.run = lambda argv, check=True: subprocess.CompletedProcess(argv, 0, b"", b"")
+                with mock.patch.object(host, "RUN", run_dir):
+                    h.retire_superseded()
+                self.assertEqual(json.loads(prior.read_bytes())["stage"], "superseded")
+                self.assertFalse(failures.exists())
 
         # 3b. Power cut in B after disable (stage ready, stopped=True, priorDown=True) + expiry on resume unwinds cleanly and unlocks C.
         with tempfile.TemporaryDirectory() as folder:
