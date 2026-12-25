@@ -180,9 +180,12 @@ test("the chain calls of each request that a page makes", { timeout: 300_000 }, 
     assert.equal((await get("/api/capabilities")).status, 200);
     Date.now = () => realNow() + 601_000;
     const late = await get("/api/notifications", controller.cookie),
+      member = await get("/api/notifications", other.cookie),
       page = await get("/api/capabilities");
     Date.now = realNow;
-    assert.doesNotMatch(late.text, /removal_unfinished/);
+    // The bell alone goes by the last known owner, who must hear of such trouble.
+    assert.match(late.text, /removal_unfinished/);
+    assert.doesNotMatch(member.text, /removal_unfinished/);
     assert.notEqual((JSON.parse(page.text) as { upload?: boolean }).upload, true);
   });
 

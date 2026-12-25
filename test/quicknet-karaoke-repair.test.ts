@@ -410,6 +410,7 @@ test("6343 a singer still singing at the cutoff cannot hold the drawing open", a
   assert.deepEqual((await f.offers.close(f.id)).entries, []);
   const plan = await f.offers.sealPlan(f.id);
   assert.equal(f.result(), undefined);
+  f.operatorStore.set("audioRelay:" + f.ticket.body.ticketId, { resolvedThroughMs: 22000, failedLineIds: [] });
   // The song then ends normally. Its result is completed, but after the cutoff.
   f.at((f.start + 40) * 1000);
   assert.deepEqual(await repairKaraokeRewardResults(f.ports, f.terms), []);

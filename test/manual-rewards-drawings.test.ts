@@ -215,6 +215,9 @@ suite("a managed drawing opens once from two tabs, seals, settles and frees the 
   await open({ round: "1" }, 400);
   await open({ songKey: rewardHash(999) }, 409);
   await open({ opensAt: f.now() + 30 * MINUTE - 1 }, 409);
+  // A month too late: nobody could cancel it, and it would hold up every other one.
+  const fortnight = 14 * 24 * 60 * MINUTE;
+  assert.equal((await open({ cutoffAt: f.now() + fortnight + 1 }, 409)).error, "reward_drawing_too_far");
   assert.deepEqual(await f.intents(), []);
 
   const [a, b] = await Promise.all([open(), open()]);
