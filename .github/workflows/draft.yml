@@ -37,10 +37,10 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           cache: npm
@@ -86,10 +86,10 @@ jobs:
       matrix:
         machine: ${{ fromJSON('{"1":["1/1"],"2":["1/2","2/2"],"3":["1/3","2/3","3/3"],"4":["1/4","2/4","3/4","4/4"]}')[inputs.machines || '1'] }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           cache: npm
@@ -107,7 +107,7 @@ jobs:
         run: node harness/ci/${{ inputs.lane && 'lane' || 'draft' }}-tests.mjs select
       - name: Restore what failed last in this lane
         if: inputs.lane
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .local/lane-failed
           key: lane-failed/${{ inputs.lane }}/named/${{ matrix.machine }}/${{ github.run_id }}-${{ github.run_attempt }}
@@ -135,7 +135,7 @@ jobs:
           for check in $root $web $wizard $creator; do wait $check || failed=1; done
           node --test test/managed-worker-bundle-pins.test.ts || failed=1
           exit $failed
-      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         if: steps.near.outputs.root == 'true' || steps.near.outputs.solidity == 'true'
         id: foundry
         continue-on-error: true
@@ -143,7 +143,7 @@ jobs:
           version: v1.9.0
       - name: Retry pinned Foundry installation
         if: steps.foundry.outcome == 'failure'
-        uses: foundry-rs/foundry-toolchain@v1
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
           version: v1.9.0
       - name: Bootstrap dependencies and Solidity compiler
@@ -172,7 +172,7 @@ jobs:
       - name: Restore media test tool apt cache
         if: steps.near.outputs.root == 'true'
         id: ffmpeg-apt-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         timeout-minutes: 3
         with:
           path: ${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}
@@ -206,7 +206,7 @@ jobs:
         run: node harness/ci/lane-tests.mjs run apps
       - name: Keep what failed for the next run of this lane
         if: ${{ always() && inputs.lane && hashFiles('.local/lane-failed/*.json') != '' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         continue-on-error: true
         with:
           path: .local/lane-failed
@@ -224,8 +224,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           cache: npm
@@ -242,12 +242,12 @@ jobs:
         run: node harness/ci/lane-tests.mjs select
       - name: Restore what failed last in this lane
         if: steps.named.outputs.has_browser == 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: .local/lane-failed
           key: lane-failed/${{ inputs.lane }}/browser/${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: lane-failed/${{ inputs.lane }}/browser/
-      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         if: steps.named.outputs.setup == 'true'
         with:
           version: v1.9.0
@@ -266,7 +266,7 @@ jobs:
       # web.yml saves both caches.
       - name: Restore Playwright system apt cache
         if: steps.named.outputs.has_browser == 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         timeout-minutes: 3
         with:
           path: ${{ steps.pw-cache-keys.outputs.apt_cache_dir }}
@@ -277,7 +277,7 @@ jobs:
         run: harness/ci/install-ci-deps.sh apt --profile playwright-chromium --app-dir apps/web --cache-dir "${{ steps.pw-cache-keys.outputs.apt_cache_dir }}"
       - name: Restore Playwright Chromium browser cache
         if: steps.named.outputs.has_browser == 'true'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         timeout-minutes: 3
         with:
           path: ~/.cache/ms-playwright
@@ -309,13 +309,13 @@ jobs:
         run: node harness/ci/lane-tests.mjs run browser
       - name: Keep what failed for the next run of this lane
         if: ${{ always() && hashFiles('.local/lane-failed/*.json') != '' }}
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         continue-on-error: true
         with:
           path: .local/lane-failed
           key: lane-failed/${{ inputs.lane }}/browser/${{ github.run_id }}-${{ github.run_attempt }}
       - name: Retain failed browser evidence
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: failure()
         with:
           name: lane-browser-failure
