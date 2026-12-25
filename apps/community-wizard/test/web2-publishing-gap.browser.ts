@@ -73,15 +73,18 @@ test("the owner can leave after registration, and the page notices when publishi
       expect(await page.evaluate(setupLayoutProblems, { rail: false }), `gap at ${width}`).toEqual([]);
     }
 
-    // A reload keeps the page. It then only reads: not before 3 seconds, and
-    // at once when the tab is shown again.
+    // A reload keeps the page. It then only reads: not before 1 second, and
+    // at once when the tab is shown again. Pause the clock across reload so
+    // real time cannot shrink the measured window or mask a longer interval.
+    await context.clock.pauseAt(await page.evaluate(() => Date.now()));
     await page.reload();
     await expect(heading("Waiting for publishing")).toBeVisible();
     actions = 0;
     const opened = stateReads;
-    await context.clock.fastForward(1_000);
+    await context.clock.runFor(900);
     expect(stateReads).toBe(opened);
-    await nextRead(() => context.clock.fastForward(3_000));
+    await nextRead(() => context.clock.runFor(100));
+    await context.clock.resume();
     const hidden = stateReads;
     await show("hidden");
     expect(stateReads).toBe(hidden);

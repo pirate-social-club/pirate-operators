@@ -4,7 +4,12 @@ import { logUnnamedError } from "../packages/community/unnamed-error-log.ts";
 import { VIDEO_CONSENT, type MediaRecord } from "../packages/community-media/contracts.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { MediaError, terminal } from "../packages/community-media/validation.ts";
-import type { CommunityMedia, ProvedClip, PublicClipReuse } from "./community-media.ts";
+import {
+  createPublicPageLook,
+  type CommunityMedia,
+  type ProvedClip,
+  type PublicClipReuse,
+} from "./community-media.ts";
 import { atMost, CLIPS_AT_A_TIME } from "./at-most.ts";
 import { activeCommunityAccount, activeCommunityAccounts } from "./dance-private-catalogue.ts";
 import type { PublicReadPorts } from "./community-public.ts";
@@ -100,19 +105,32 @@ export function openClips(
   config: CommunityConfig,
   songs: string,
   limit: number,
-  clips: readonly { readonly record: MediaRecord; readonly proof?: ProvedClip }[],
+  clips: readonly {
+    readonly record: MediaRecord;
+    readonly proof?: ProvedClip;
+    readonly provedAt?: number;
+  }[],
   at: number,
+  provedAt?: number,
 ) {
   const key = keys(config.communityId),
     verifiedAt = at - OPENED_AGE_MS;
-  for (const { record, proof } of clips) {
+  for (const { record, proof, provedAt: clipProvedAt } of clips) {
     const known: Refused = { config, record: canonical(withoutTrimNote(record)), songs, opened: true };
-    if (proof) store.put(key.clip(record.id), { ...known, ...proof }, verifiedAt);
-    else store.put(key.refused(record.id), known, verifiedAt);
+    if (proof)
+      store.putOpened(
+        key.clip(record.id),
+        { ...known, ...proof },
+        verifiedAt,
+        clipProvedAt ?? provedAt,
+      );
+    else if (!store.peek(key.clip(record.id)))
+      store.putOpened(key.refused(record.id), known, verifiedAt, provedAt);
   }
   const page: Page = { config, whole: false };
   // An empty page would say that there are no videos. That needs a real check.
-  if (clips.some(({ proof }) => proof)) store.put(key.page(limit), page, verifiedAt);
+  if (clips.some(({ proof }) => proof))
+    store.putOpened(key.page(limit), page, verifiedAt, provedAt);
 }
 
 /** Whether the chain has refused this clip and not proved it again since. */
@@ -194,14 +212,20 @@ async function provePage(
       settled,
     } = await settledSongs(db, communityId, async () => {
       const records = await firstRows(media.ports.repository, limit, author),
-        songs = await localSongs(db, communityId);
+        songs = await localSongs(db, communityId),
+        page = createPublicPageLook(
+          records.filter((record) => {
+            const known = store.peek<Proof>(key.clip(record.id), young);
+            return !(known && same(known, record, songs) && canonical(known.config) === canonical(config));
+          }),
+        );
       return atMost(CLIPS_AT_A_TIME, records, async (record): Promise<Answer> => {
         // It keeps its own age: this page does not make it any younger.
         const known = store.peek<Proof>(key.clip(record.id), young);
         if (known && same(known, record, songs) && canonical(known.config) === canonical(config))
           return { record, young: true };
         try {
-          return await watched(() => media.provePublicClip(record.id));
+          return await watched(() => media.provePublicClip(record.id, page));
         } catch (error) {
           return { record, refused: !store.unreachable(error) };
         }

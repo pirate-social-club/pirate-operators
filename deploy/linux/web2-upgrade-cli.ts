@@ -6,13 +6,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { web2TelegramPolicyIsWizardManaged } from "./web2-telegram-release.ts";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createPublicClient, http, type Hex } from "viem";
 import { canonical, exact, object } from "../../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
-import { memoryIpfsCache } from "../../packages/community/ipfs.ts";
+import { memoryIpfsCache, type IpfsTransport } from "../../packages/community/ipfs.ts";
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import { privateFile } from "./backend-state.ts";
@@ -29,6 +30,8 @@ import {
   type Web2SigningPurpose,
 } from "./managed-key-channel.ts";
 import { pinataFallbackTransport } from "./web2-production-bootstrap.ts";
+import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
+import { repairWeb2ConfigurationPins } from "./web2-configuration-pin-repair.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { openUpgradeTelegram, type TelegramExpectation } from "./web2-upgrade-telegram.ts";
@@ -139,6 +142,7 @@ export async function runWeb2UpgradeOperation(
   },
   expectedOperationSha256?: string,
   waitForChainUntil?: number,
+  startStoppedPredecessor?: boolean,
 ): Promise<
   | Web2StatePreservingUpgradeOutcome
   | Web2UpgradeOfflineStatus
@@ -516,6 +520,7 @@ export async function runWeb2UpgradeOperation(
         chain,
         now: Date.now,
         ...(waitForChainUntil === undefined ? {} : { waitForChainUntil }),
+        ...(startStoppedPredecessor ? { startStoppedPredecessor: true } : {}),
         ...(openDanceRenderer ? { openDanceRenderer } : {}),
         priorPolicy: cfg.priorPolicy,
         successorBootstrap: cfg.successorBootstrap,
@@ -532,6 +537,40 @@ export async function runWeb2UpgradeOperation(
                     "web2_upgrade_service_speech_key_length_invalid",
                   );
                 });
+              },
+              repairConfigurationPins: async (repair) => {
+                if (
+                  !repair.media ||
+                  !existsSync(join(repair.wizardDirectory, "community-media-vault"))
+                )
+                  return;
+                const pinSend: IpfsTransport = (request) =>
+                  new URL(request.url).origin === "https://rpc.filebase.io"
+                    ? rawFetch(request)
+                    : send(request);
+                const vault = await openCommunityMediaVault({
+                  stateRoot: repair.wizardDirectory,
+                  lease,
+                  channel,
+                  keyRef: repair.media.keyRef,
+                  keyGeneration: repair.media.keyGeneration,
+                  installationId: cfg.installationId,
+                  send: pinSend,
+                });
+                try {
+                  await repairWeb2ConfigurationPins({
+                    wizardDirectory: repair.wizardDirectory,
+                    vault,
+                    lease,
+                    installationId: cfg.installationId,
+                    send: pinSend,
+                    originalPlan: repair.originalPlan,
+                    activePrivatePractice: repair.activePrivatePractice,
+                    privatePracticePolicy: repair.privatePracticePolicy,
+                  });
+                } finally {
+                  vault.dispose();
+                }
               },
             }
           : {}),
@@ -579,6 +618,7 @@ if (
   let expectedDigestArg: string | undefined;
   let allowAbsentPreSwapSuccessor = false;
   let successorNeverOpened = false;
+  let startStoppedPredecessor = false;
   let waitForChainUntil: number | undefined;
   for (let i = 0; i < args.length; ) {
     const flag = args[i];
@@ -589,6 +629,11 @@ if (
     }
     if (flag === "--successor-never-opened") {
       successorNeverOpened = true;
+      i += 1;
+      continue;
+    }
+    if (flag === "--start-stopped-predecessor") {
+      startStoppedPredecessor = true;
       i += 1;
       continue;
     }
@@ -607,7 +652,7 @@ if (
     !(allowAbsentPreSwapSuccessor || successorNeverOpened) || actionArg === "restore-backup",
     "web2_upgrade_cli_args_invalid",
   );
-  assert(waitForChainUntil === undefined || actionArg === "upgrade", "web2_upgrade_cli_args_invalid");
+  assert((waitForChainUntil === undefined && !startStoppedPredecessor) || actionArg === "upgrade", "web2_upgrade_cli_args_invalid");
   assert(
     configArg?.startsWith("/") &&
       (actionArg === "upgrade" ||
@@ -616,7 +661,7 @@ if (
         actionArg === "restore-backup" ||
         actionArg === "abort-restore-pre-swap" ||
         actionArg === "release-control"),
-    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status|restore-backup|abort-restore-pre-swap|release-control> [--operation-sha256 <sha256>] [--backup <path>] [--expected-manifest-sha256 <sha256>] [--allow-absent-pre-swap-successor] [--successor-never-opened] [--wait-for-chain-until <unix-ms>]",
+    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status|restore-backup|abort-restore-pre-swap|release-control> [--operation-sha256 <sha256>] [--backup <path>] [--expected-manifest-sha256 <sha256>] [--allow-absent-pre-swap-successor] [--successor-never-opened] [--wait-for-chain-until <unix-ms>] [--start-stopped-predecessor]",
   );
   const cancellation = new AbortController();
   const abort = () =>
@@ -642,6 +687,7 @@ if (
         : undefined,
       operationDigest,
       waitForChainUntil,
+      startStoppedPredecessor,
     );
     process.stdout.write(JSON.stringify(result) + "\n");
   } finally {

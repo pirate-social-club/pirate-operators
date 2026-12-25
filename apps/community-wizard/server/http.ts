@@ -350,7 +350,9 @@ export function createWizardServer(
             error:
               (error.code === STATE_WRITER_CODE
                 ? stateWriterMessage(error.details)
-                : web2Corrections[error.code]) ??
+                : error.code === "pin_provider_unavailable"
+                  ? storageUploadMessage(error.details)
+                  : web2Corrections[error.code]) ??
               (error instanceof KeyServiceRefused ? refusalText(error.code) : UNKNOWN_FAULT),
           });
         }
@@ -404,9 +406,20 @@ function codedAssertionError(error: unknown): string | null {
 
 /** Trying again does not help with many of the faults without their own text. */
 const UNKNOWN_FAULT = "This step didn’t finish. Try again. If this message returns, ask the administrator.";
+const storageUploadMessage = (details?: Readonly<Record<string, unknown>>) =>
+  details?.status === 402
+    ? "This storage bucket is full. Use another storage key, or free space and try again."
+    : web2Corrections.pin_provider_unavailable;
 const web2Corrections: Record<string,string> = {
   web2_signed_home_required: "This server doesn’t match its signed installation. Ask the administrator.",
   web2_storage_check_required: "Check the saved Filebase key, or replace it.",
+  community_storage_access_unconfirmed: "Couldn’t check Filebase storage. Try again, or change the storage key.",
+  pin_provider_unavailable: "Filebase refused the upload. Try again, or change the storage key.",
+  ipfs_unavailable: "Couldn’t reach Filebase storage. Try again, or change the storage key.",
+  pin_not_retained: "Storage didn’t keep the file. Try again, or change the storage key.",
+  media_storage_generation_changed: "Storage was changed in another tab. Try again with the current storage.",
+  public_ipfs_unavailable: "Couldn’t read the file back from storage. Try again, or change the storage key.",
+  web2_configuration_pin_uncertain: "Couldn’t confirm the file in storage. Try again, or change the storage key.",
   web2_speech_check_required: "Check the saved ElevenLabs key, or replace it.",
   web2_speech_credential_required: "Save your ElevenLabs key first.",
   [STATE_WRITER_CODE]:stateWriterMessage(),
@@ -416,6 +429,11 @@ const web2Corrections: Record<string,string> = {
   community_return_keys_in_use:"The old server is still running and still sends transactions with the community’s keys. Don’t try again before the administrator has destroyed it. Then wait five minutes.",
   community_return_address_unread:"Couldn’t look up the community’s address. Try again in a minute.",
   community_return_other_release:"This server runs another version than the lost server. Nothing changed. Stop and ask the administrator.",
+  owner_authorization_outside_window:"Publishing has expired. Ask the administrator to renew it.",
+  install_enrollment_authorization_expired:"This approval expired.",
+  media_storage_credential_missing:"Couldn’t check Filebase storage. Try again, or change the storage key.",
+  media_storage_bucket_gone:"That storage bucket is no longer used. Change the storage key.",
+  pin_credentials_missing:"Couldn’t check Filebase storage. Try again, or change the storage key.",
   backend_home_changed:"This server doesn’t match its signed installation. Ask the administrator.",
   web2_approval_expired:"This approval expired.",
   owner_grant_outside_window:"Publishing has expired. Ask the administrator to renew it.",

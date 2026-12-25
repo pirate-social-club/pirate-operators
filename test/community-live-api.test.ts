@@ -18,6 +18,7 @@ import {
   UNREGISTERED_OWNER_POLICY_HASH,
   UNREGISTERED_OWNER_POLICY_VERSION,
 } from "../packages/community/owner-policy.ts";
+import { LIVE_MIN_SESSION_MS } from "../packages/community/live.ts";
 import { communityLiveApi, liveFeedPosts } from "../services/community-live.ts";
 import { communityFetch, communityScheduled, type CommunityDependencies, type CommunityEnv } from "../services/community-application.ts";
 import { firstSong } from "../services/first-song-profile.ts";
@@ -3371,7 +3372,8 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
       for (const auth of [hostAuth, ownerAuth, otherAuth]) {
         const session = (await (
           await callApp(allAbsentEnv, "/api/session", { headers: { cookie: auth.cookie } })
-        ).json()) as { liveHost?: boolean };
+        ).json()) as { communityId?: string; liveHost?: boolean };
+        assert.equal(session.communityId, configuration.communityId);
         assert.equal(session.liveHost, false);
         const setup = await callApp(allAbsentEnv, "/api/live/setup", {
           method: "POST",
@@ -3690,8 +3692,10 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
       await assertCommunityHealthy(completeEnv);
       const hostSession = (await (
         await callApp(completeEnv, "/api/session", { headers: { cookie: hostAuth.cookie } })
-      ).json()) as { liveHost?: boolean };
+      ).json()) as { liveHost?: boolean; expiresAt?: number };
       assert.equal(hostSession.liveHost, true);
+      assert.equal(typeof hostSession.expiresAt, "number");
+      assert.ok(hostSession.expiresAt! > Date.now());
       for (const nonHost of [ownerAuth, otherAuth]) {
         const nonHostSession = (await (
           await callApp(completeEnv, "/api/session", { headers: { cookie: nonHost.cookie } })
@@ -4669,3 +4673,55 @@ for (const [tail, lostInit] of [[false, false], [true, false], [false, true]] as
     }
   });
 }
+
+test("go live rejects a host session ending within LIVE_MIN_SESSION_MS without touching a running Live", { timeout: 45_000 }, async (t) => {
+  const fixture = await startSwarmFixture();
+  const h = await swarmServiceHarness(fixture);
+  t.after(async () => {
+    h.closeTransport();
+    await fixture.close();
+    await h.community.dispose();
+  });
+  const setExpiry = (expiresAt: number) =>
+    h.community.db.prepare("UPDATE community_sessions SET expires_at=?").bind(expiresAt).run();
+  const capture = crypto.randomUUID();
+  const headers = { ...h.ownerHeaders, "x-live-capture": capture, "content-type": "application/json" };
+
+  // Ending inside LIVE_MIN_SESSION_MS: setup is refused before anything is paid.
+  await setExpiry(Date.now() + LIVE_MIN_SESSION_MS - 60_000);
+  const shortSetup = await h.call("/api/live/setup", "POST", JSON.stringify({ requestId: "expiring-live-setup-1", title: "Too short" }), headers);
+  assert.equal(shortSetup?.status, 401);
+  assert.deepEqual(await shortSetup!.json(), { error: "live_session_expiring" });
+
+  // Enough remaining lifetime: setup succeeds.
+  await setExpiry(Date.now() + LIVE_MIN_SESSION_MS + 60_000);
+  const setup = await h.createSetup("expiring-live-setup-ok");
+
+  // If the session later falls inside LIVE_MIN_SESSION_MS before go-live, starting a new broadcast is refused.
+  await setExpiry(Date.now() + LIVE_MIN_SESSION_MS - 60_000);
+  const shortStart = await h.call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, headers);
+  assert.equal(shortStart?.status, 401);
+  assert.deepEqual(await shortStart!.json(), { error: "live_session_expiring" });
+
+  // Fresh sign-in allows starting the broadcast.
+  await setExpiry(Date.now() + LIVE_MIN_SESSION_MS + 60_000);
+  const started = await h.call(`/api/live/setup/${setup.id}/go-live`, "POST", undefined, headers);
+  assert.equal(started?.status, 201);
+  const { broadcast } = (await started!.json()) as { broadcast: { id: string } };
+
+  // Once live, a session ending soon is never cut off: active, uploads, heartbeat and end still work.
+  await setExpiry(Date.now() + 60_000);
+  assert.equal((await h.call("/api/live/active", "GET", undefined, headers))?.status, 200);
+  const put = (path: string, content: string) => {
+    const bytes = new TextEncoder().encode(content);
+    return h.call(`/api/live/broadcast/${broadcast.id}/file/${path}`, "PUT", bytes, {
+      ...headers, "content-length": String(bytes.length), "content-type": "application/octet-stream",
+    });
+  };
+  const playlist = '#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MAP:URI="init.m4s"\n#EXTINF:2,\nsegment-1.m4s\n#EXT-X-ENDLIST\n';
+  assert.equal((await put("init.m4s", "init"))?.status, 201);
+  assert.equal((await put("segment-1.m4s", "seg"))?.status, 201);
+  assert.equal((await put("live.m3u8", playlist))?.status, 201);
+  assert.equal((await h.call(`/api/live/broadcast/${broadcast.id}/heartbeat`, "POST", '{"failed":false}', headers))?.status, 200);
+  assert.equal((await h.call(`/api/live/broadcast/${broadcast.id}/end`, "POST", "{}", headers))?.status, 200);
+});

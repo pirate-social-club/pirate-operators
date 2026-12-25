@@ -5,6 +5,7 @@
  * other named Dance maintenance records, so an installed community needs no
  * migration. A song without a row is on. */
 import { insist } from "../packages/community/common.ts";
+import { filesLostGuard, unresolvedKey } from "../packages/community/lost-files.ts";
 import type { DanceFence } from "../packages/dance/contracts.ts";
 import { songChangeKey } from "./song-changes.ts";
 
@@ -135,6 +136,30 @@ export async function danceFencesHold(
   return !!(await db
     .prepare(`SELECT 1 AS held WHERE ${fences.map((f) => `(${f.sql})`).join(" AND ")}`)
     .bind(...fences.flatMap((f) => f.values))
+    .first());
+}
+
+/** Whether a published song of this community is not yet in public_post_revisions. */
+export async function hasUnindexedPublishedSong(
+  db: D1Database,
+  community: string,
+) {
+  return !!(await db
+    .prepare(
+      `SELECT 1 FROM publication_jobs j
+       JOIN media_submissions s ON s.submission_id=j.submission_id
+       WHERE j.phase='published'
+         AND json_extract(j.authority_json,'$.communityId')=?1
+         AND NOT EXISTS(SELECT 1 FROM public_post_revisions p
+           WHERE p.community_id IN (?1,?2) AND p.post_id=s.post_id)
+         AND NOT EXISTS(SELECT 1 FROM transaction_guards g
+           WHERE g.guard_id=?3||s.post_id)
+         AND NOT EXISTS(SELECT 1 FROM karaoke_state c
+           WHERE c.key=${songChangeKey("?1", "s.post_id")}
+           AND json_extract(c.value,'$.withdrawnAt') IS NOT NULL)
+       LIMIT 1`,
+    )
+    .bind(community, unresolvedKey(community), filesLostGuard(community, ""))
     .first());
 }
 

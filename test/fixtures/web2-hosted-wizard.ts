@@ -132,7 +132,7 @@ export async function hostedWizardFixture(
     scriptedApprovalExpiry?: boolean;
     failFirstApply?: boolean;
     /** Reads the public address as the scripted start replies. */
-    observeStart?(communityId: Hex): Promise<"running" | "unavailable">;
+    observeStart?(communityId: Hex): Promise<"running" | "starting" | "unavailable">;
     missingCustody?: boolean;
     /** False only to test fail-closed refusal when no speech vault is configured. */
     speech?: boolean;
@@ -162,6 +162,8 @@ export async function hostedWizardFixture(
     preVerifyDns?: boolean;
     /** The hostname the server was set up for, as the packaged service passes it. */
     serverHostname?: string;
+    /** True when this server came back from a copy of a lost server. */
+    returned?: boolean;
   } = {},
 ) {
   const directory = await mkdtemp(join(tmpdir(), "pw2-wizard-"));
@@ -576,6 +578,8 @@ export async function hostedWizardFixture(
       bots: new Map<string, { id: string; username: string }>(),
       webhooks: new Map<string, string>(),
       getMeUnavailable: false,
+      getWebhookInfoUnavailable: false,
+      getWebhookInfoFailOnce: false,
       setWebhookUnavailable: false,
       setWebhookFailOnce: false,
       setWebhookApplyThenLoseOnce: false,
@@ -610,6 +614,20 @@ export async function hostedWizardFixture(
             ok: true,
             result: { id: Number(bot.id), is_bot: true, username: bot.username },
           }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "getWebhookInfo") {
+        if (telegram.getWebhookInfoFailOnce) {
+          telegram.getWebhookInfoFailOnce = false;
+          return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
+        }
+        if (telegram.getWebhookInfoUnavailable)
+          return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
+        if (!bot)
+          return new Response(JSON.stringify({ ok: false, error_code: 401 }), { status: 401 });
+        return new Response(
+          JSON.stringify({ ok: true, result: { url: telegram.webhooks.get(bot.id) ?? "" } }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }
@@ -804,6 +822,7 @@ export async function hostedWizardFixture(
       ...(options.signingPreflightTransport ? {} : { checkSigningOrigin: options.checkSigningOrigin ?? (async () => {}) }),
       notice,
       hostInstallationId:hostInstallationId,
+      ...(options.returned ? { returned: true } : {}),
       ...(signing && options.publishing ? { publishingDelivery: async () => {
         if (await options.publishingDelivery?.() === "waiting") return "waiting" as const;
         const saved = await readFile(join(directory, "web2-wizard-original.json"), "utf8").then(JSON.parse, () => null);

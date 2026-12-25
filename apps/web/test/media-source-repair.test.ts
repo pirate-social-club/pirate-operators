@@ -1688,6 +1688,135 @@ test(
 );
 
 test(
+  "composer control calls time out and retry once idempotently while file upload gets no short limit",
+  { timeout: 5000 },
+  async () => {
+    const hangUntilAbort = (signal?: AbortSignal | null) =>
+      new Promise<Response>((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(signal.reason), { once: true });
+      });
+    const record = await seed("reserve");
+    const calls: string[] = [];
+    const requestIds: string[] = [];
+    let reserveAttempt = 0, statusAttempt = 0, abandonAttempt = 0;
+    const client = mediaClient(
+      () => "csrf-fixture",
+      async (input, init) => {
+        const path = String(input);
+        const method = init?.method ?? "GET";
+        calls.push(`${method} ${path}`);
+        if (method === "POST" && path === "/api/media") {
+          requestIds.push((JSON.parse(String(init?.body)) as { requestId: string }).requestId);
+          if (++reserveAttempt === 1) return hangUntilAbort(init?.signal);
+          return Response.json(status("uploading"));
+        }
+        if (method === "GET" && path === "/api/media/media-fixture") {
+          if (++statusAttempt === 1) return hangUntilAbort(init?.signal);
+          return Response.json(status("queued"));
+        }
+        if (method === "POST" && path === "/api/media/media-fixture/retry") {
+          return hangUntilAbort(init?.signal);
+        }
+        if (method === "PUT" && path === "/api/media/media-fixture/upload") {
+          // Longer than 2x timeoutMs: must NOT be aborted by the control timeout.
+          await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(resolve, 250);
+            init?.signal?.addEventListener("abort", () => {
+              clearTimeout(timer);
+              reject(init.signal?.reason);
+            }, { once: true });
+          });
+          return Response.json(status("queued"));
+        }
+        if (method === "DELETE" && path === "/api/media/media-fixture?unless=held") {
+          if (++abandonAttempt === 1) return hangUntilAbort(init?.signal);
+          return Response.json(status("withdrawn"));
+        }
+        throw new Error(`Unexpected ${method} ${path}`);
+      },
+      { timeoutMs: 100 },
+    );
+
+    const reserved = await client.reserve(record.intent, record.accountId);
+    assert.equal(reserved.state, "uploading");
+    assert.deepEqual(requestIds, [record.intent.requestId, record.intent.requestId]);
+
+    const checked = await client.status("media-fixture", record.accountId);
+    assert.equal(checked.state, "queued");
+
+    // Timed-out retry falls back to GET status instead of a blind second POST /retry.
+    const retried = await client.retry("media-fixture", record.accountId);
+    assert.equal(retried.state, "queued");
+
+    // File upload outlives control timeout without abort or duplicate PUT.
+    const uploaded = await client.upload("media-fixture", record.file, undefined, record.accountId);
+    assert.equal(uploaded.state, "queued");
+
+    const abandoned = await client.abandon("media-fixture", record.accountId);
+    assert.equal(abandoned.state, "withdrawn");
+
+    assert.deepEqual(calls, [
+      "POST /api/media",
+      "POST /api/media",
+      "GET /api/media/media-fixture",
+      "GET /api/media/media-fixture",
+      "POST /api/media/media-fixture/retry",
+      "GET /api/media/media-fixture",
+      "PUT /api/media/media-fixture/upload",
+      "DELETE /api/media/media-fixture?unless=held",
+      "DELETE /api/media/media-fixture?unless=held",
+    ]);
+  },
+);
+
+test(
+  "stop and withdraw immediately abort a hung reserve call without losing the recording or sending twice",
+  { timeout: 2000 },
+  async () => {
+    const store = memory(await seed("reserve"));
+    let reserveCalls = 0, deleteCalls = 0;
+    const entered = deferred<void>();
+    const lane = new MediaAttemptController({
+      storage: store.storage,
+      accountId: "account-fixture",
+      communityId: "community-fixture",
+      client: mediaClient(
+        () => "csrf-fixture",
+        async (input, init) => {
+          const method = init?.method ?? "GET";
+          if (method === "POST" && String(input) === "/api/media") {
+            reserveCalls++;
+            if (reserveCalls === 1) {
+              entered.resolve();
+              return new Promise<Response>((_resolve, reject) => {
+                init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), { once: true });
+              });
+            }
+            return Response.json(status("uploading"));
+          }
+          if (method === "DELETE") {
+            deleteCalls++;
+            return Response.json(status("withdrawn"));
+          }
+          throw new Error(`Unexpected ${method} ${input}`);
+        },
+        { timeoutMs: 60_000 },
+      ),
+    });
+
+    const restoreTask = lane.restore().catch((error) => error);
+    await entered.promise;
+    // Withdraw aborts the hung reserve immediately (well before 60 s) and finishes cleanly.
+    await lane.withdraw();
+    await restoreTask;
+    assert.equal(reserveCalls, 2);
+    assert.equal(deleteCalls, 1);
+    assert.equal(store.value()?.status?.state, "withdrawn");
+    assert.ok(store.value()?.file instanceof File);
+  },
+);
+
+test(
   "a legacy retained text ID without hash proof cannot trigger a foreign read",
   { timeout: 2000 },
   async () => {

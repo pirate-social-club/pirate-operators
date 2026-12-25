@@ -492,10 +492,14 @@ function CommunityHostView(
       if (restored && !chose) setOnSong(true);
     },
   );
-  const client = mediaClient(() => {
-    owner.assert();
-    return owner.current.session.csrf;
-  });
+  const client = mediaClient(
+    () => {
+      owner.assert();
+      return owner.current.session.csrf;
+    },
+    undefined,
+    { signal: owner.signal },
+  );
   const video =
     props.video ??
     (props.videoEnabled

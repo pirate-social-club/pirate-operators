@@ -68,6 +68,7 @@ import type {
 } from "./web2-ens-mirror.ts";
 import type { Web2HandshakeRecords, Web2HandshakeView } from "./web2-handshake-records.ts";
 import type { CommunityMediaStorage } from "../../../deploy/linux/community-media-storage.ts";
+import type { Web2ConfigurationPins } from "../../../deploy/linux/web2-configuration-pins.ts";
 import type { CommunitySpeechCredential } from "../../../deploy/linux/community-speech-credential.ts";
 import type {
   DnsView,
@@ -162,6 +163,8 @@ export interface Web2WizardView {
   revision: number;
   phase: Phase;
   busy: boolean;
+  /** This server came back from a copy of a lost server. */
+  returned?: true;
   signingOrigin:string|null;
   serverPublisher: {
     address: `0x${string}`;
@@ -321,6 +324,13 @@ export interface Web2SetupInputs {
     bytes: Uint8Array;
     sha256: Hex;
   }): Promise<void>;
+  /** Optional durable pin store hooks so a replacement key becomes active only
+   * after every configuration file is confirmed in its bucket, and missing files
+   * under a first/returned key surface as needing attention. */
+  configurationPins?: Pick<
+    Web2ConfigurationPins,
+    "stageWithToken" | "commitGeneration" | "isConfirmedAt" | "journal"
+  >;
   installation?: LinuxWeb2Installation;
   /** Community-owned media credential custody, constructed by the bootstrap
    * with the real key channel. Absent only where no vault exists. */
@@ -345,6 +355,8 @@ export interface Web2SetupInputs {
   hostedOrigin?: HostedOriginPorts;
   /** Trusted persistent host identity; distinct from the Directory installation ID. */
   hostInstallationId?: string;
+  /** True when this server came back from a copy of a lost server. */
+  returned?: boolean;
   transport?: typeof fetch;
   clock?: () => number;
   /** Time between the reads that settle an unfunded registration. */
@@ -594,9 +606,57 @@ export async function createWeb2Setup(
     speech: input.speechCredential ?? null,
   });
   // The vault is the durable record; this cache mirrors it for the synchronous
-  // view. It refreshes at startup (restart recovery) and after each storage
-  // action, the only paths through which generations change.
-  let storageCache = await storage.read();
+  // view. It refreshes at startup (restart recovery) and after each storage or
+  // setup action so active generation and configuration confirmation stay exact.
+  async function configurationDocuments(): Promise<
+    Array<{ operationId: Hex; uri: string; bytes: Uint8Array; sha256: Hex }>
+  > {
+    if (!journal.plan) return [];
+    const plan = parsePlan(journal.plan);
+    const docs: Array<{ operationId: Hex; uri: string; bytes: Uint8Array; sha256: Hex }> = [
+      {
+        operationId: plan.commitment,
+        uri: plan.uri,
+        bytes: new TextEncoder().encode(canonical(plan.config)),
+        sha256: hashJson(plan.config),
+      },
+    ];
+    if (journal.request && journal.prepared && journal.deployment && journal.controllerSignature) {
+      const rev2 = await activation.configurationDocument(
+        enrollmentDraft(),
+        input.configurationPins
+          ? async (operationId) => Boolean(await input.configurationPins!.journal(operationId))
+          : undefined,
+      );
+      if (rev2) docs.push(rev2);
+    }
+    return docs;
+  }
+  async function readStorage(): Promise<Web2MediaStorageView | null> {
+    const view = await storage.read();
+    if (
+      !view ||
+      view.state !== "saved" ||
+      !view.generation ||
+      !input.configurationPins ||
+      !journal.plan ||
+      (!journal.enrollment && !journal.prepared)
+    )
+      return view;
+    let docs: Array<{ operationId: Hex; uri: string; bytes: Uint8Array; sha256: Hex }>;
+    try {
+      docs = await configurationDocuments();
+    } catch {
+      return view;
+    }
+    for (const doc of docs) {
+      if (!(await input.configurationPins.isConfirmedAt(doc.operationId, view.generation))) {
+        return { ...view, configurationMissing: true };
+      }
+    }
+    return view;
+  }
+  let storageCache = await readStorage();
   let speechCache = await speech.read();
   let telegramCache: Web2TelegramBotView | null = input.telegram
     ? await input.telegram.read()
@@ -661,7 +721,7 @@ export async function createWeb2Setup(
   }
   async function requireApprovalInputs() {
     if (input.serviceHomeMatched === undefined) return;
-    storageCache = await storage.read();
+    storageCache = await readStorage();
     speechCache = await speech.read();
     const block = approvalBlock();
     if (block) throw new CommunityError(block, 409);
@@ -922,6 +982,7 @@ export async function createWeb2Setup(
       revision: journal.revision,
       phase: journal.phase,
       busy,
+      ...(input.returned ? { returned: true as const } : {}),
       signingOrigin,
       serverPublisher,
       publishing: publishingView,
@@ -1642,7 +1703,10 @@ export async function createWeb2Setup(
           journal.revision++;
           journal.pending = "installation-prepare";
           await save();
-          await pinConfigurationsAgain();
+          const activeStorage = input.mediaStorage?.activeGeneration
+            ? await input.mediaStorage.activeGeneration()
+            : null;
+          if (activeStorage !== null) await pinConfigurationsAgain(activeStorage);
           const proposed = await input.installation.prepare(
             structuredClone(journal.installDraft),
             structuredClone(journal.installationReselection) ?? undefined,
@@ -1814,6 +1878,9 @@ export async function createWeb2Setup(
       )
         throw await withStateWriters(error);
     } finally {
+      storageCache = await readStorage().catch(() => storageCache);
+      if (input.telegram)
+        telegramCache = await input.telegram.read().catch(() => telegramCache);
       if (needsRegistrar()) await registrarOpen();
       busy = false;
     }
@@ -1833,12 +1900,21 @@ export async function createWeb2Setup(
     bytes: new TextEncoder().encode(canonical(plan.config)),
     sha256: hashJson(plan.config),
   });
-  /** The old bucket also held the community's own configuration, and nobody can post
-   * while that cannot be read. Repeating this stores nothing twice. */
-  async function pinConfigurationsAgain() {
-    if (!journal.prepared || !journal.enrollment || !(await input.mediaStorage?.goneThrough())) return;
-    await pinRegistered(parsePlan(journal.plan));
-    await activation.pinAgain(enrollmentDraft());
+  /** Every active bucket must hold the community's own configuration files,
+   * and nobody can post while those cannot be read. Already-confirmed files at
+   * `generation` are skipped without contacting Filebase. */
+  async function pinConfigurationsAgain(generation?: number | null) {
+    const docs = await configurationDocuments();
+    for (const doc of docs) {
+      if (
+        generation !== undefined &&
+        generation !== null &&
+        input.configurationPins &&
+        (await input.configurationPins.isConfirmedAt(doc.operationId, generation))
+      )
+        continue;
+      await input.pinConfiguration(doc);
+    }
   }
   // Storage actions never touch the enrollment journal: the vault carries
   // its own immutable generations, so no revision fencing or journal mutation
@@ -1850,12 +1926,51 @@ export async function createWeb2Setup(
     busy = true;
     let outcome: Web2StorageOutcome;
     try {
-      outcome = await storage.act(action, body);
-      storageCache = await storage.read();
-      if (outcome.state === "saved") await pinConfigurationsAgain();
+      if (action === "storage-save" && input.configurationPins) {
+        const docs = await configurationDocuments();
+        const staged: Array<{
+          operationId: Hex;
+          uri: string;
+          bytes: Uint8Array;
+          sha256: Hex;
+          result: Awaited<ReturnType<NonNullable<Web2SetupInputs["configurationPins"]>["stageWithToken"]>>;
+        }> = [];
+        let stagedGeneration = 0;
+        outcome = await storage.act(action, body, {
+          beforeCommit: docs.length
+            ? async ({ token, generation }) => {
+                staged.length = 0;
+                for (const doc of docs) {
+                  const result = await input.configurationPins!.stageWithToken(doc, token);
+                  staged.push({ ...doc, result });
+                }
+                stagedGeneration = generation;
+              }
+            : undefined,
+        });
+        if (outcome.state === "saved") {
+          if (staged.length && stagedGeneration === outcome.generation) {
+            await input.configurationPins.commitGeneration(staged, outcome.generation);
+          } else {
+            await pinConfigurationsAgain(outcome.generation);
+          }
+        }
+        storageCache = await readStorage();
+      } else {
+        outcome = await storage.act(action, body);
+        storageCache = await readStorage();
+        if (outcome.state === "saved") {
+          await pinConfigurationsAgain(outcome.generation);
+          storageCache = await readStorage();
+        } else if (action === "storage-check" && outcome.state === "ok" && storageCache?.configurationMissing) {
+          await pinConfigurationsAgain(storageCache.generation);
+          storageCache = await readStorage();
+        }
+      }
       await refreshEnsMirror();
       if (needsRegistrar()) await registrarOpen();
     } finally {
+      storageCache = await readStorage().catch(() => storageCache);
       busy = false;
     }
     // The snapshot is composed only after busy clears: the operator must never

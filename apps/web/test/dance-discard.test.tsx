@@ -23,9 +23,10 @@ afterEach(() => {
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   document.body.replaceChildren();
+  history.replaceState(null, "", "/");
 });
 
-async function blockedSong(from: "other" | "same" = "other") {
+async function blockedSong(from: "other" | "same" = "other", error?: string) {
   const x = simulatedTerminalJourney();
   await x.prepareTake();
   x.cB.expiresAtMs = x.cA.expiresAtMs + 60_000;
@@ -56,7 +57,14 @@ async function blockedSong(from: "other" | "same" = "other") {
         media: {
           ...ports.media,
           // The video never finished arriving.
-          status: async () => ({ id: "media", purpose: "private-review", state: "failed", canRetry: false, expiresAt: x.cA.expiresAtMs }),
+          status: async () => ({
+            id: "media",
+            purpose: "private-review",
+            state: "failed",
+            canRetry: false,
+            ...(error ? { error } : {}),
+            expiresAt: x.cA.expiresAtMs,
+          }),
           withdraw: async (...input) => {
             if (!answers) throw new TypeError("Failed to fetch");
             withdrawn = true;
@@ -125,3 +133,28 @@ test("this song's own dance can be discarded when its video failed", async () =>
   await vi.waitFor(() => expect(page.button("Record")).toBeDefined());
   expect(page.withdrawn()).toBe(true);
 });
+
+test.each([
+  ["/", "Too short. Record again.", "Record again", null],
+  ["/?lang=ar", "قصير جدًا. سجّل مرة أخرى.", "سجّل مرة أخرى", "rtl"],
+] as const)(
+  "a dance recording that is too short says so and offers Record again (%s)",
+  async (query, title, action, dir) => {
+    history.replaceState(null, "", query);
+    const page = await blockedSong("same", "media_video_too_short");
+    await page.press("Resume upload");
+    await page.says(title);
+    expect(document.body.textContent).not.toContain("This isn’t here.");
+    expect(page.button("Discard this dance")).toBeUndefined();
+    const retry = page.button(action);
+    expect(retry).toBeDefined();
+    if (dir === "rtl") {
+      const alert = document.body.querySelector<HTMLElement>('[role="alert"]');
+      expect([alert?.lang, alert?.dir]).toEqual(["ar", "rtl"]);
+      expect([retry?.lang, retry?.dir]).toEqual(["ar", "rtl"]);
+    }
+    await page.press(action);
+    await vi.waitFor(() => expect(page.button("Record")).toBeDefined());
+    expect(page.withdrawn()).toBe(true);
+  },
+);

@@ -49,9 +49,15 @@ export interface CreatorConnectionView {
 }
 export interface CommunitySessionView {
   authenticated: true;
+  /** Present when the server verified full community configuration for this
+   * session; omitted on slow-chain/degraded or older servers so sign-in falls
+   * back to a full refresh. */
+  communityId?: string;
   authorId: string;
   mossAddress: string;
   csrf: string;
+  /** Session expiry time in Unix milliseconds. */
+  expiresAt?: number;
   /** Preserved for the deferred creator connection; the launch client ignores it. */
   creator: { evmAddress: string; verifiedAt: number } | null;
   /** Preserved for the deferred creator connection; the launch client ignores it. */
@@ -172,11 +178,13 @@ export interface PublicSongView {
   transactionHash: string;
   lyricsText?: string;
   /** What names this song in Study and Dance, from its published manifest.
-   * `lyricRevision` is there when Study can open it. */
+   * `lyricRevision` is there when Study can open it; `study: false` when its
+   * lyrics have fewer than four Study lines. */
   practice?: {
     readonly chainId: number;
     readonly postsContract: string;
     readonly lyricRevision?: number;
+    readonly study?: false;
   };
 }
 export interface PublicLivePostView {

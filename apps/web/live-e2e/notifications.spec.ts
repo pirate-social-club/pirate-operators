@@ -11,6 +11,7 @@
 //  8. A page that stays open never hears of anything new.
 //  9. Dances already shown count as new because a newer one was judged.
 import { expect, test } from "@playwright/test";
+import { origin as accountOrigin, serveAccounts } from "./account-fixture.ts";
 import { communityId, origin, serveCommunity as serve } from "./community-fixture.ts";
 
 const passed = "0x" + "a".repeat(64);
@@ -24,6 +25,7 @@ const items = () => [
   { kind: "dances_waiting", id: "2", at: Date.now() - 53 * hour, count: 2, firstEndsAt: Date.now() + 118 * hour },
   { kind: "site_job_failing", id: "ens_page:1", at: Date.now() - 54 * hour, job: "ens_page" },
   { kind: "site_job_failing", id: "backup_copy:1", at: Date.now() - 54.5 * hour, job: "backup_copy" },
+  { kind: "site_job_failing", id: "backup_copy:2", at: Date.now() - 54.75 * hour, job: "backup_copy", reason: "backup_copy_unreadable" },
   { kind: "site_job_failing", id: "live_storage:1", at: Date.now() - 55 * hour, job: "live_storage" },
   { kind: "posting_funds_low", id: "1", at: Date.now() - 56 * hour },
   { kind: "speech_refused", id: "3", at: Date.now() - 58 * hour },
@@ -70,6 +72,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "2 dances to review. The first expires in 4 days.2dNew",
       "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.2dNew",
       "No backup for two days. Ask your server operator.2dNew",
+      "Couldn’t check the last backup. Ask your server operator.2dNew",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2dNew",
       "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.2dNew",
       "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.2dNew",
@@ -98,6 +101,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "2 dances to review. The first expires in 4 days.2d",
       "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.2d",
       "No backup for two days. Ask your server operator.2d",
+      "Couldn’t check the last backup. Ask your server operator.2d",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2d",
       "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.2d",
       "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.2d",
@@ -227,6 +231,7 @@ test("owner posting, speech, .eth renewal, backup copy and live disk notices als
       { kind: "speech_refused", id: "3", at: Date.now() - 2 * hour },
       { kind: "site_job_failing", id: "ens_page:1", at: Date.now() - 3 * hour, job: "ens_page" },
       { kind: "site_job_failing", id: "backup_copy:1", at: Date.now() - 3.5 * hour, job: "backup_copy" },
+      { kind: "site_job_failing", id: "backup_copy:2", at: Date.now() - 3.75 * hour, job: "backup_copy", reason: "backup_copy_unreadable" },
       { kind: "site_job_failing", id: "live_storage:2", at: Date.now() - 4 * hour, job: "live_storage", reason: "live_disk_full" },
     ],
   });
@@ -237,9 +242,10 @@ test("owner posting, speech, .eth renewal, backup copy and live disk notices als
     "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر.2hNew",
     "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها.3hNew",
     "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم.3hNew",
+    "تعذّر التحقّق من آخر نسخة احتياطية. اسأل مشغّل الخادم.3hNew",
     "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.4hNew",
   ]);
-  for (let i = 0; i < 5; i++) {
+  for (let i = 0; i < 6; i++) {
     const label = rows.nth(i).locator('[lang="ar"][dir="rtl"]');
     await expect(label).toHaveCount(1);
   }
@@ -257,4 +263,55 @@ test("an unknown kind of notice shows nothing instead of Your dance didn't pass"
   await page.goto(origin + "/#/notifications");
   await expect(page.getByText("Nothing yet", { exact: true })).toBeVisible();
   await expect(page.getByText("Your dance didn't pass")).toHaveCount(0);
+});
+
+test("low post room (< 5 GiB) warns the owner in English and Arabic", async ({ page }) => {
+  await serve(page, true, false, true, "strict-origin", {
+    ...options(),
+    notifications: [{ kind: "site_job_failing", id: "media_space:1", at: Date.now() - hour, job: "media_space", reason: "post_room_low" }],
+  });
+  await page.goto(origin + "/#/notifications");
+  const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
+  await expect(rows).toHaveText([
+    "Less than 5 GiB is left for new posts. Free some disk space or use a larger disk before posting stops.1hNew",
+  ]);
+  await page.goto(origin + "/?lang=ar#/notifications");
+  await expect(rows).toHaveText([
+    "بقي أقل من 5 GiB للمنشورات الجديدة. أفرغ مساحة على القرص أو استخدم قرصًا أكبر قبل أن يتوقّف النشر.1h",
+  ]);
+  await expect(rows.first().locator('[lang="ar"][dir="rtl"]')).toHaveCount(1);
+});
+
+test("notifications after sign-in ended asks to sign in again instead of Couldn't load notifications and loads after signing in", async ({ page }) => {
+  const app = await serveAccounts(page);
+  app.signedInAs("first");
+  let signedIn = true;
+  await page.route(`${accountOrigin}/api/auth/verify`, async (route) => {
+    signedIn = true;
+    await route.fallback();
+  });
+  await page.route(`${accountOrigin}/api/notifications`, (route) =>
+    signedIn
+      ? route.fulfill({
+          json: {
+            schema: "pirate.community-notifications/1",
+            communityId,
+            items: [items()[0]!],
+          },
+        })
+      : route.fulfill({ status: 401, contentType: "application/json", body: '{"error":"session_required"}' }),
+  );
+  await page.goto(accountOrigin + "/#/songs");
+  await expect(page.getByRole("link", { name: "Notifications" })).toBeVisible();
+  // Session expires on the server while the tab is still open.
+  signedIn = false;
+  app.signedInAs(null);
+  await page.getByRole("link", { name: "Notifications" }).click();
+  await expect(page.getByText("You were signed out", { exact: true })).toBeVisible();
+  await expect(page.getByText("Couldn’t load notifications")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
+  await page.getByRole("main").getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("list", { name: "Activity" }).getByRole("listitem")).toHaveText([
+    "You won 12.5 test USDm1hNew",
+  ]);
 });

@@ -12,6 +12,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { request as httpsRequest } from "node:https";
 import { dirname, isAbsolute, join } from "node:path";
+import { existsSync } from "node:fs";
 import { mkdir, open, readFile, realpath, rename, rm } from "node:fs/promises";
 import { createPublicClient, http, type Hex } from "viem";
 import { readRetryingFetch } from "../../packages/community/chain.ts";
@@ -1049,6 +1050,15 @@ export async function createProductionWeb2BootstrapInputs(
           : undefined;
         const redirect = bindingPolicy.ingress?.hnsRedirect;
         let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
+        const getPins = async () => {
+          if (!pins) {
+            pins = await openWeb2ConfigurationPins({ stateRoot: input.directory, vault: mediaStorage, lease,
+              installationId: cfg.installationId, ...(proofSeam.pinTransport ? { send: proofSeam.pinTransport } : {}) });
+            const owned = pins;
+            closeCallbacks.push(() => owned.close());
+          }
+          return pins;
+        };
         const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
           // Only this start's guard can supply the comparison. Missing evidence fails closed.
           serviceHomeMatched: input.serviceHomeMatched === true,
@@ -1056,6 +1066,7 @@ export async function createProductionWeb2BootstrapInputs(
           waitingSongs: (communityId) => songsWaitingToPost(bindingPolicy.graph.stateRoots.database!, communityId),
           postRoom: () => readPostRoom(bindingPolicy),
           backupCopy: () => readBackupCopy(bindingPolicy.target.stateRoot),
+          ...(existsSync(join(bindingPolicy.bindingDirectory, "web2-return.json")) ? { returned: true } : {}),
           // The site runs without it, but Status must not hide that.
           ensMirrorDown: !named && !ensMirror && bindingPolicy.ensMirrorAdmissionSha256 !== undefined,
           ...(named ? {} : { handshake: redirect ? handshakeRecords(redirect, cfg.dns.serverIpv4) : null }),
@@ -1081,13 +1092,13 @@ export async function createProductionWeb2BootstrapInputs(
             : {}),
           ...(proofSeam.hostedTransport ? { transport: proofSeam.hostedTransport } : {}),
           pinConfiguration: async (pin) => {
-            if (!pins) {
-              pins = await openWeb2ConfigurationPins({ stateRoot: input.directory, vault: mediaStorage, lease,
-                installationId: cfg.installationId, ...(proofSeam.pinTransport ? { send: proofSeam.pinTransport } : {}) });
-              const owned = pins;
-              closeCallbacks.push(() => owned.close());
-            }
-            await pins.pin(pin);
+            await (await getPins()).pin(pin);
+          },
+          configurationPins: {
+            stageWithToken: async (pin, token) => (await getPins()).stageWithToken(pin, token),
+            commitGeneration: async (entries, generation) => (await getPins()).commitGeneration(entries, generation),
+            isConfirmedAt: async (operationId, generation) => (await getPins()).isConfirmedAt(operationId, generation),
+            journal: async (operationId) => (await getPins()).journal(operationId),
           } });
         const closeRuntime = runtime.close.bind(runtime);
         runtime.close = async () => {

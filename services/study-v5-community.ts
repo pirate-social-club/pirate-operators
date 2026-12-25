@@ -35,6 +35,7 @@ import type { DancePrivateRequestSession } from "./dance-private-session.ts";
 import type { StudyCommunityPorts } from "./study-community.ts";
 import { privateStudyV5Profile } from "./study-v5-profile.ts";
 import { publicSongs, publicLyricManifest } from "./community-public.ts";
+import { songChange } from "./song-changes.ts";
 import { makeStudyService } from "./study-spoken.ts";
 import { makeStudyLessonService } from "./study-lessons.ts";
 import {
@@ -172,6 +173,11 @@ export function livePrivateStudyV5(
     const row = await store.row(owner, id),
       state = store.state(row);
     entry(state);
+    studyCheck(
+      !(await songChange(db, owner.communityId, state.song.postId)).withdrawnAt,
+      "public_song_not_found",
+      404,
+    );
     return { row, state };
   }
   /** Has the operator hold this lesson. Everything that needs it there asks by

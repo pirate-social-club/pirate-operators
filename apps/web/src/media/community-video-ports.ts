@@ -42,7 +42,7 @@ export function createCommunityVideoPorts(options: {
   const { owner, http } = options;
   /** The songs that the open picker already has. */
   const picked = new Set<string>();
-  const proof = async (postId: string, signal?: AbortSignal) => {
+  const feedSong = (postId: string) => {
     owner.assert();
     if (!/^0x[0-9a-f]{64}$/.test(postId))
       throw new Error("A canonical published Post ID is required.");
@@ -51,6 +51,10 @@ export function createCommunityVideoPorts(options: {
     );
     if (post.length !== 1)
       throw new Error("The published song is unavailable in this community.");
+    return post[0];
+  };
+  const proof = async (postId: string, signal?: AbortSignal) => {
+    const post = feedSong(postId);
     const result = await http<Proof>(
       `/api/public/posts/${postId}/proof`,
       {},
@@ -61,8 +65,8 @@ export function createCommunityVideoPorts(options: {
       result.schema !== "pirate.community-publication-proof/1" ||
       result.post.communityId !== owner.communityId ||
       result.post.postId !== postId ||
-      result.post.authorId !== post[0].manifest.authorId ||
-      result.transactionHash !== post[0].transactionHash ||
+      result.post.authorId !== post.manifest.authorId ||
+      result.transactionHash !== post.transactionHash ||
       !Number.isSafeInteger(result.post.revision) ||
       audio.length !== 1 ||
       !/^0x[0-9a-f]{64}$/.test(audio[0].sha256) ||
@@ -72,17 +76,20 @@ export function createCommunityVideoPorts(options: {
     )
       throw new Error("Canonical audio proof changed.");
     owner.assert();
-    return { proof: result, audio: audio[0], song: post[0] };
+    return { proof: result, audio: audio[0], song: post };
   };
   const facts = async (postId: string, signal?: AbortSignal) => {
-    const published = await proof(postId, signal),
-      value = options.canonicalFacts
-        ? await options.canonicalFacts(postId, signal)
-        : await http<CanonicalVideoSongFacts>(
-            `/api/media/songs/${postId}`,
-            {},
-            signal,
-          );
+    feedSong(postId);
+    // Ask /api/media/songs first so catalog_pending replies from D1 without
+    // requesting uncached /proof on every waiting poll.
+    const value = options.canonicalFacts
+      ? await options.canonicalFacts(postId, signal)
+      : await http<CanonicalVideoSongFacts>(
+          `/api/media/songs/${postId}`,
+          {},
+          signal,
+        );
+    const published = await proof(postId, signal);
     if (
       value.version !== "pirate.community-video-song-facts/1" ||
       value.communityId !== owner.communityId ||
@@ -155,11 +162,26 @@ export function createCommunityVideoPorts(options: {
             false,
             { reason_code: "capability_unavailable" },
           );
-        const song = await facts(request.body.song_post_id, signal),
-          capability = await options.media.capability(
-            song.songKey,
-            song.songRevision,
-          );
+        let song: CanonicalVideoSongFacts;
+        try {
+          song = await facts(request.body.song_post_id, signal);
+        } catch (error) {
+          if (
+            error instanceof CommunityPortError &&
+            error.code === "catalog_pending"
+          )
+            return {
+              state: "measuring",
+              song_post_id: request.body.song_post_id,
+              retry_after_ms: 5_000,
+            };
+          throw error;
+        }
+        const capability = await options.media.capability(
+          song.songKey,
+          song.songRevision,
+          signal,
+        );
         if (!capability.publicPosting.allowed) {
           const code = postingRefusal(capability.publicPosting.reason);
           throw new ServiceRefusal(403, code, false, {
@@ -200,10 +222,18 @@ export function createCommunityVideoPorts(options: {
             );
           } catch (error) {
             if (error instanceof CommunityPortError) {
+              if (error.code === "catalog_pending")
+                return {
+                  state: "measuring",
+                  song_post_id: request.body.song_post_id,
+                  retry_after_ms: 5_000,
+                };
               if (error.code === "derivative_video_blocked")
                 throw new ServiceRefusal(403, "derivative_video_blocked", false, {
                   reason_code: "derivative_video_blocked",
                 });
+              if (error.status >= 500)
+                throw new ServiceRefusal(error.status, error.code, true);
               throw new ServiceRefusal(error.status, error.code, false, {
                 reason_code: "capability_unavailable",
               });

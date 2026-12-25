@@ -27,6 +27,7 @@ const noticeItems = () => [
   { kind: "speech_refused", id: "2", at: Date.now() - 120_000 },
   { kind: "site_job_failing", id: "ens_page:1", at: Date.now() - 180_000, job: "ens_page" },
   { kind: "site_job_failing", id: "backup_copy:1", at: Date.now() - 240_000, job: "backup_copy" },
+  { kind: "site_job_failing", id: "backup_copy:2", at: Date.now() - 300_000, job: "backup_copy", reason: "backup_copy_unreadable" },
 ];
 
 function stubNotifications() {
@@ -45,7 +46,7 @@ test("owner notices name the server operator in one English sentence each and pu
   stubNotifications();
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
-  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(4));
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(5));
 
   const texts = Array.from(host.querySelectorAll("li"), (li) =>
     li.querySelector("span.flex-1")!.textContent!.trim(),
@@ -55,6 +56,7 @@ test("owner notices name the server operator in one English sentence each and pu
     "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.",
     "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.",
     "No backup for two days. Ask your server operator.",
+    "Couldn’t check the last backup. Ask your server operator.",
   ]);
   for (const text of texts) {
     expect(text.toLowerCase()).toContain("ask your server operator");
@@ -63,7 +65,9 @@ test("owner notices name the server operator in one English sentence each and pu
   for (const text of texts.slice(0, 3)) {
     expect(sentenceCount(text)).toBe(1);
   }
-  expect(sentenceCount(texts[3]!)).toBe(2);
+  for (const text of texts.slice(3)) {
+    expect(sentenceCount(text)).toBe(2);
+  }
   const speech = texts[1]!;
   expect(speech.indexOf("ElevenLabs")).toBeLessThan(speech.indexOf("ask your server operator"));
   expect(speech.indexOf("credits or limit")).toBeLessThan(speech.indexOf("ask your server operator"));
@@ -74,16 +78,17 @@ test("owner notices also render in one Arabic RTL sentence each without Settings
   history.replaceState(null, "", "/?lang=ar");
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
-  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(4));
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(5));
 
   const labels = Array.from(host.querySelectorAll('li span[lang="ar"][dir="rtl"]'));
-  expect(labels.length).toBe(4);
+  expect(labels.length).toBe(5);
   const texts = labels.map((el) => el.textContent!.trim());
   expect(texts).toEqual([
     "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد.",
     "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر.",
     "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها.",
     "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم.",
+    "تعذّر التحقّق من آخر نسخة احتياطية. اسأل مشغّل الخادم.",
   ]);
   for (const text of texts) {
     expect(text).toContain("مشغّل الخادم");
@@ -93,7 +98,9 @@ test("owner notices also render in one Arabic RTL sentence each without Settings
     expect(text).toContain("اطلب من مشغّل الخادم");
     expect(sentenceCount(text)).toBe(1);
   }
-  expect(sentenceCount(texts[3]!)).toBe(2);
+  for (const text of texts.slice(3)) {
+    expect(sentenceCount(text)).toBe(2);
+  }
   const speech = texts[1]!;
   expect(speech.indexOf("ElevenLabs")).toBeLessThan(speech.indexOf("اطلب من مشغّل الخادم"));
 });

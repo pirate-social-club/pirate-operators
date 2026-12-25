@@ -46,7 +46,7 @@ interface ConfigurationInput {
   store: PublicResultStore;
   communityId: string;
   configuration: () => Promise<CommunityConfig>;
-  reads?: Pick<PublicReadPorts, "configurationBlock">;
+  reads?: Pick<PublicReadPorts, "configurationBlock" | "configurationProvisional">;
   /** Builds a fresh unmemoized configuration+reads snapshot for each proof
    * attempt so retries never re-stamp a memoized Directory history. */
   attempt?: () => {
@@ -67,9 +67,14 @@ async function openingConfiguration(input: ConfigurationInput, check: PublicChec
     beforeGen = authorityGeneration(store, input.communityId);
   try {
     const config = await input.configuration(),
+      provisional = (await input.reads?.configurationProvisional?.()) === true,
       block = await input.reads?.configurationBlock?.(),
-      kept: KeptConfiguration = { config, block },
-      observed = observeConfiguration(store, config, check.startedAt, beforeGen);
+      kept: KeptConfiguration = { config, block };
+    if (provisional) {
+      check.incomplete();
+      return { ...kept, authorityGeneration: beforeGen, accepted: false };
+    }
+    const observed = observeConfiguration(store, config, check.startedAt, beforeGen);
     if (observed.accepted) {
       store.put(key, kept, check.startedAt);
     } else {
@@ -132,11 +137,12 @@ export function openSongs(
   opening: Omit<KeptConfiguration, "opened">,
   feed: Omit<SongFeed, "opened" | "config">,
   at: number,
+  provedAt?: number,
 ) {
   const { config } = opening,
     verifiedAt = at - OPENED_AGE_MS;
-  store.put(configurationKey(config.communityId), { ...opening, opened: true }, verifiedAt);
-  store.put(songsKey(config.communityId), { ...feed, config, opened: true }, verifiedAt);
+  store.putOpened(configurationKey(config.communityId), { ...opening, opened: true }, verifiedAt, provedAt);
+  store.putOpened(songsKey(config.communityId), { ...feed, config, opened: true }, verifiedAt, provedAt);
 }
 
 /** The songs of the public feed. What the chain proved may be reused; the
