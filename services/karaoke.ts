@@ -28,10 +28,12 @@ import {
   type KaraokeResultBody,
   type SignedPurchase,
 } from "../packages/protocol/payments.ts";
+import type { KaraokeRelaySnapshot } from "../packages/karaoke/audio-relay.ts";
 import type { KaraokeRecognizedWord } from "../packages/scoring/scoring.ts";
 import {
   resultBody,
   INTERNAL_COMPLETION_GRACE_S,
+  SILENT_S,
   type Attempt,
 } from "./karaoke-result.ts";
 import {
@@ -157,6 +159,45 @@ function end(
     paymentDeadline: Math.min(endedAt, nominalEnd) + PAYMENT_GRACE_S,
   };
 }
+const nominalEndOf = (attempt: Attempt, manifest: KaraokeManifest) =>
+  attempt.startedAt + Math.ceil(songEndMs(manifest) / 1000);
+
+/** Whether the singer's page went quiet well before the song ended, without a
+ * pause. A phone that loses its network does not close its connection, so the
+ * take still looks connected here, or closes long after. */
+function wentSilent(store: Store, attempt: Attempt, manifest: KaraokeManifest) {
+  if (attempt.sendingAt == null ||
+    attempt.sendingAt >= nominalEndOf(attempt, manifest) - SILENT_S) return false;
+  const heardMs = store.get<KaraokeRelaySnapshot>(
+    `audioRelay:${attempt.ticketId}`)?.lastAudioEndMs ?? 0;
+  return heardMs < songEndMs(manifest) - SILENT_S * 1000;
+}
+
+/** A process that ended told nobody that its connections were gone. When the
+ * service starts, a take without one is disconnected from now, so that its singer
+ * still has the usual time to return. After the song's end that time is over. */
+export function dropLostConnections(
+  store: Store,
+  sockets: (ticketId: string) => WebSocket[],
+) {
+  const unfinished = store.sql.exec<{ key: string }>(
+    `SELECT key FROM records INDEXED BY records_unfinished_take
+     WHERE key>='attempt:' AND key<'attempt;' AND json_extract(value,'$.finalized')=0`,
+  ).toArray();
+  for (const { key } of unfinished) {
+    const { attempt, manifest } = load(store, key.slice("attempt:".length));
+    if (!attempt?.connected || attempt.ended || !manifest) continue;
+    if (sockets(attempt.ticketId).some((ws) =>
+      (ws.deserializeAttachment() as { generation?: number } | null)?.generation ===
+        attempt.generation)) continue;
+    const now = store.now(), nominalEnd = nominalEndOf(attempt, manifest);
+    // One that was still sending when the song ended was not cut off.
+    const disconnectedAt = now < nominalEnd ? now
+      : Math.max(nominalEnd - 1, attempt.sendingAt ?? 0);
+    store.set(key, { ...attempt, connected: false, disconnectedAt });
+  }
+}
+
 /** For the unpaid-run stop: a purchase received and still being redeemed counts. */
 const purchaseReceived = (store: Store, ticketId: Hex, segmentId: string) => {
   const state = redemptionRow(
@@ -174,20 +215,21 @@ export function settle(store: Store, env: Env, ticketId: string) {
   const { ticket, manifest, attempt } = load(store, ticketId);
   if (!ticket || !manifest || !attempt || attempt.closing) return attempt;
   const now = store.now();
-  const nominalEnd = attempt.startedAt + Math.ceil(songEndMs(manifest) / 1000);
+  const nominalEnd = nominalEndOf(attempt, manifest);
   const internal = env.SERVICE_MODE === "internal";
   if (!attempt.ended) {
     const events: [number, Status][] = [];
     if (attempt.disconnectedAt !== null)
       events.push([attempt.disconnectedAt + RECONNECT_WINDOW_S, "abandoned"]);
-    const completed =
+    const stayed =
       attempt.connected ||
       (internal &&
         attempt.disconnectedAt !== null &&
         attempt.disconnectedAt >= nominalEnd);
+    // Frames held up by the network can still arrive during the grace.
     events.push([
-      nominalEnd + (internal && completed ? INTERNAL_COMPLETION_GRACE_S : 0),
-      completed ? "completed" : "abandoned",
+      nominalEnd + (internal && stayed ? INTERNAL_COMPLETION_GRACE_S : 0),
+      stayed && !wentSilent(store, attempt, manifest) ? "completed" : "abandoned",
     ]);
     events.push([
       Math.min(
@@ -711,7 +753,9 @@ export async function karaokeRoute(
   const generation = (attempt?.generation ?? 0) + 1;
   for (const old of ctx.getWebSockets(ticketId)) old.close(4409, "superseded");
   const next: Attempt = attempt
-    ? { ...attempt, connected: true, disconnectedAt: null, generation }
+    ? { ...attempt, connected: true, disconnectedAt: null, generation,
+        // The new connection counts as heard, unless the singer had paused.
+        ...(attempt.sendingAt == null ? {} : { sendingAt: store.now() }) }
     : {
         ticketId: ticket.ticketId,
         attemptId: digest(ticket.ticketId),

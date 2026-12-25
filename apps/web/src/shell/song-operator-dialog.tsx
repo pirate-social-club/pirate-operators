@@ -81,7 +81,7 @@ export function SongOperatorDialog(props: {
               <ModalDescription>
                 {action === "title"
                   ? "The publication receipt keeps the original title."
-                  : `“${original}” leaves this site. Open drawings finish and prizes can still be claimed.`}
+                  : `“${original}” leaves this site. Open drawings finish and prizes can still be claimed. You can’t undo this.`}
               </ModalDescription>
             </Show>
             <Show when={error()}>

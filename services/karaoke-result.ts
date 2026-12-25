@@ -26,6 +26,10 @@ import type { KaraokeRelaySnapshot } from "../packages/karaoke/audio-relay.ts";
 // Ingress allowance only; the signed performance cutoff stays at the song end.
 export const INTERNAL_COMPLETION_GRACE_S = 2;
 
+/** A singer's page sends frames all the time. One that has sent none for so long
+ * at the song's end, and did not pause, has lost its connection. */
+export const SILENT_S = 10;
+
 export interface Attempt {
   ticketId: Hex;
   attemptId: Hex;
@@ -33,6 +37,9 @@ export interface Attempt {
   connected: boolean;
   disconnectedAt: number | null;
   lastAudioAt: number | null;
+  /** When the last microphone frame arrived; null while the singer has paused.
+   * Absent until one arrives, and on takes from before this was kept. */
+  sendingAt?: number | null;
   failedLineIds: string[];
   ended: null | {
     endedAt: number;
