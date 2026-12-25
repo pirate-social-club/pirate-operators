@@ -7,6 +7,7 @@ import { createSignal, flush } from "solid-js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
 import type { MediaClient, MediaFeedItem } from "../src/media/client.ts";
+import { claimEarlyVideo, disposeEarlyVideo, type EarlyVideo } from "../src/live/early-read.ts";
 import { FeedVideoPlayer } from "../src/media/feed-video-player.tsx";
 import { MediaFeed } from "../src/media/MediaFeed.tsx";
 
@@ -82,6 +83,17 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const dispose of disposers.splice(0)) dispose();
+  disposeEarlyVideo();
+  const globals = globalThis as {
+    pirateEarlyReads?: unknown;
+    pirateEarlyVideo?: unknown;
+    pirateEarlyCancelled?: unknown;
+    pirateEarlyVideoClaimed?: unknown;
+  };
+  delete globals.pirateEarlyReads;
+  delete globals.pirateEarlyVideo;
+  delete globals.pirateEarlyCancelled;
+  delete globals.pirateEarlyVideoClaimed;
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -1166,4 +1178,441 @@ test("failed feed video can be tapped to try again in English and Arabic and aut
   } finally {
     history.replaceState(null, "", original);
   }
+});
+
+function installEarlyVideo(options: {
+  url: string;
+  at?: number;
+  readyState?: number;
+  networkState?: number;
+  error?: MediaError | null;
+}) {
+  const video = document.createElement("video");
+  video.src = options.url;
+  Object.defineProperty(video, "readyState", {
+    configurable: true,
+    get: () => options.readyState ?? 0,
+  });
+  Object.defineProperty(video, "networkState", {
+    configurable: true,
+    get: () => options.networkState ?? HTMLMediaElement.NETWORK_LOADING,
+  });
+  Object.defineProperty(video, "error", {
+    configurable: true,
+    get: () => options.error ?? null,
+  });
+  let cancelled = 0;
+  let disarmed = 0;
+  const entry: EarlyVideo = {
+    url: options.url,
+    video,
+    at: options.at ?? performance.now(),
+    cancel: () => {
+      cancelled++;
+    },
+    disarm: () => {
+      disarmed++;
+    },
+  };
+  (globalThis as { pirateEarlyVideo?: EarlyVideo }).pirateEarlyVideo = entry;
+  return {
+    video,
+    cancelled: () => cancelled,
+    disarmed: () => disarmed,
+  };
+}
+
+test("adopted early video with buffered frame plays once without reloading and unlocks onShown and next videos", async () => {
+  const item1 = makeItem(1);
+  const item2 = makeItem(2);
+  const item3 = makeItem(3);
+  const early = installEarlyVideo({
+    url: item1.playbackUrl,
+    readyState: 2,
+    networkState: HTMLMediaElement.NETWORK_IDLE,
+  });
+  const state: MediaState = { paused: true };
+  installPausedGetter(early.video, state);
+
+  const loadedSrcs: Array<string | null> = [];
+  const playedVideos: HTMLMediaElement[] = [];
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    loadedSrcs.push(this.getAttribute("src"));
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    playedVideos.push(this);
+    if (this === early.video) state.paused = false;
+    return Promise.resolve();
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+
+  let shown = 0;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(
+    () => (
+      <MediaFeed
+        client={{
+          feed: async () => ({
+            version: MEDIA_VERSION,
+            items: [item1, item2, item3],
+            cursor: null,
+          }),
+        }}
+        onShown={() => shown++}
+        onShare={() => {}}
+        onSong={() => {}}
+        onBrowse={() => {}}
+      />
+    ),
+    host,
+  );
+  disposers.push(dispose);
+  await settle();
+
+  expect(early.disarmed()).toBe(1);
+  expect(early.cancelled()).toBe(0);
+  expect(host.querySelector(`[data-media-post="${item1.id}"] video`)).toBe(early.video);
+  // Adopted first video was not reloaded, while videos 2 and 3 unlocked and preloaded.
+  expect(loadedSrcs).not.toContain(item1.playbackUrl);
+  expect(loadedSrcs).toContain(item2.playbackUrl);
+  expect(loadedSrcs).toContain(item3.playbackUrl);
+  expect(playedVideos).toEqual([early.video]);
+  expect(shown).toBe(1);
+});
+
+test("adopted early video that already errored shows tap-to-retry without auto-retrying on mount and unlocks next videos", async () => {
+  const item1 = makeItem(1);
+  const item2 = makeItem(2);
+  let currentError: MediaError | null = { code: 4, message: "decode failed" } as MediaError;
+  let netState: number = HTMLMediaElement.NETWORK_NO_SOURCE;
+  const early = installEarlyVideo({
+    url: item1.playbackUrl,
+    readyState: 0,
+    error: currentError,
+    networkState: netState,
+  });
+  Object.defineProperty(early.video, "error", {
+    configurable: true,
+    get: () => currentError,
+  });
+  Object.defineProperty(early.video, "networkState", {
+    configurable: true,
+    get: () => netState,
+  });
+  const state: MediaState = { paused: true };
+  installPausedGetter(early.video, state);
+
+  const loadedSrcs: Array<string | null> = [];
+  let plays = 0;
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    loadedSrcs.push(this.getAttribute("src"));
+    if (this === early.video) currentError = null;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    plays++;
+    if (this === early.video) state.paused = false;
+    return Promise.resolve();
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+
+  let shown = 0;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(
+    () => (
+      <MediaFeed
+        client={{
+          feed: async () => ({
+            version: MEDIA_VERSION,
+            items: [item1, item2],
+            cursor: null,
+          }),
+        }}
+        onShown={() => shown++}
+        onShare={() => {}}
+        onSong={() => {}}
+        onBrowse={() => {}}
+      />
+    ),
+    host,
+  );
+  disposers.push(dispose);
+  await settle();
+
+  expect(early.disarmed()).toBe(1);
+  // Zero duplicate playback request on initial mount; next video still unlocked.
+  expect(loadedSrcs.filter((src) => src === item1.playbackUrl)).toEqual([]);
+  expect(loadedSrcs).toContain(item2.playbackUrl);
+  expect(shown).toBe(1);
+  const retryButton = () =>
+    [
+      ...host.querySelectorAll<HTMLButtonElement>(`[data-media-post="${item1.id}"] button`),
+    ].find((b) => b.textContent?.trim() === "Tap to try again");
+  expect(retryButton()).toBeDefined();
+
+  // Ordinary non-persisted pageshow must not consume reconnect retry.
+  window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: false }));
+  await settle();
+  expect(loadedSrcs.filter((src) => src === item1.playbackUrl)).toEqual([]);
+  expect(retryButton()).toBeDefined();
+
+  // Online reconnect retries once, and a post-retry idle suspend before metadata must not double-load.
+  window.dispatchEvent(new Event("online"));
+  await settle();
+  expect(loadedSrcs.filter((src) => src === item1.playbackUrl)).toHaveLength(1);
+  netState = HTMLMediaElement.NETWORK_IDLE;
+  early.video.dispatchEvent(new Event("suspend"));
+  await settle();
+  expect(loadedSrcs.filter((src) => src === item1.playbackUrl)).toHaveLength(1);
+
+  // If that reconnect fails, manual tap reloads once and a subsequent idle suspend before metadata does not double-load.
+  currentError = { code: 2 } as MediaError;
+  netState = HTMLMediaElement.NETWORK_NO_SOURCE;
+  early.video.dispatchEvent(new Event("error"));
+  await settle();
+  expect(retryButton()).toBeDefined();
+  retryButton()!.click();
+  await settle();
+  expect(loadedSrcs.filter((src) => src === item1.playbackUrl)).toHaveLength(2);
+  netState = HTMLMediaElement.NETWORK_IDLE;
+  early.video.dispatchEvent(new Event("suspend"));
+  await settle();
+  expect(loadedSrcs.filter((src) => src === item1.playbackUrl)).toHaveLength(2);
+  early.video.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+  expect(plays).toBe(1);
+});
+
+test("persisted pageshow retries an adopted error once while non-persisted pageshow is ignored", async () => {
+  const url = "/api/media/00000000-0000-4000-8000-000000000098/playback";
+  let currentError: MediaError | null = { code: 2 } as MediaError;
+  let netState: number = HTMLMediaElement.NETWORK_NO_SOURCE;
+  const early = installEarlyVideo({ url, readyState: 0, error: currentError, networkState: netState });
+  Object.defineProperty(early.video, "error", { configurable: true, get: () => currentError });
+  Object.defineProperty(early.video, "networkState", { configurable: true, get: () => netState });
+  let loads = 0;
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {
+    loads++;
+    currentError = null;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() => Promise.resolve());
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(
+    () => <FeedVideoPlayer videoUrl={url} isPlaying isMuted priorityLoad onTogglePlay={() => {}} />,
+    host,
+  );
+  disposers.push(dispose);
+  await settle();
+  expect(loads).toBe(0);
+
+  window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: false }));
+  await settle();
+  expect(loads).toBe(0);
+
+  window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  await settle();
+  expect(loads).toBe(1);
+  netState = HTMLMediaElement.NETWORK_IDLE;
+  early.video.dispatchEvent(new Event("suspend"));
+  await settle();
+  expect(loads).toBe(1);
+});
+
+test("adopted idle recovery handles hidden return, swipe-back, Play tap without double-load, and metadata-ready control", async () => {
+  const url = "/api/media/00000000-0000-4000-8000-000000000099/playback";
+  let loads = 0;
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {
+    loads++;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() => Promise.resolve());
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+
+  // 1. Already idle at attach reloads once and does not loop on later suspend.
+  const idleEarly = installEarlyVideo({
+    url,
+    readyState: 0,
+    networkState: HTMLMediaElement.NETWORK_IDLE,
+  });
+  const host1 = document.createElement("div");
+  document.body.append(host1);
+  const dispose1 = render(
+    () => <FeedVideoPlayer videoUrl={url} isPlaying isMuted priorityLoad onTogglePlay={() => {}} />,
+    host1,
+  );
+  disposers.push(dispose1);
+  await settle();
+  expect(loads).toBe(1);
+  idleEarly.video.dispatchEvent(new Event("suspend"));
+  await settle();
+  expect(loads).toBe(1);
+  dispose1();
+  await settle();
+
+  // 2. Suspend while tab is hidden, then visibilitychange alone (no second suspend) recovers once.
+  loads = 0;
+  let netState: number = HTMLMediaElement.NETWORK_LOADING;
+  const hiddenEarly = installEarlyVideo({ url, readyState: 0 });
+  Object.defineProperty(hiddenEarly.video, "networkState", { configurable: true, get: () => netState });
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+  const host2 = document.createElement("div");
+  document.body.append(host2);
+  const dispose2 = render(
+    () => <FeedVideoPlayer videoUrl={url} isPlaying isMuted priorityLoad onTogglePlay={() => {}} />,
+    host2,
+  );
+  disposers.push(dispose2);
+  await settle();
+  expect(loads).toBe(0);
+
+  netState = HTMLMediaElement.NETWORK_IDLE;
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+  hiddenEarly.video.dispatchEvent(new Event("suspend"));
+  await settle();
+  expect(loads).toBe(0);
+
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  expect(loads).toBe(1);
+  document.dispatchEvent(new Event("visibilitychange"));
+  hiddenEarly.video.dispatchEvent(new Event("suspend"));
+  await settle();
+  expect(loads).toBe(1);
+  dispose2();
+  await settle();
+
+  // 3. Suspend while row is inactive, then swipe-back alone (no second suspend) recovers once.
+  loads = 0;
+  netState = HTMLMediaElement.NETWORK_LOADING;
+  const inactiveEarly = installEarlyVideo({ url, readyState: 0 });
+  Object.defineProperty(inactiveEarly.video, "networkState", { configurable: true, get: () => netState });
+  const [active, setActive] = createSignal(true);
+  const host3 = document.createElement("div");
+  document.body.append(host3);
+  const dispose3 = render(
+    () => (
+      <FeedVideoPlayer
+        videoUrl={url}
+        isPlaying={active()}
+        isMuted
+        priorityLoad
+        onTogglePlay={() => setActive((v) => !v)}
+      />
+    ),
+    host3,
+  );
+  disposers.push(dispose3);
+  await settle();
+  expect(loads).toBe(0);
+
+  setActive(false);
+  await settle();
+  netState = HTMLMediaElement.NETWORK_IDLE;
+  inactiveEarly.video.dispatchEvent(new Event("suspend"));
+  await settle();
+  expect(loads).toBe(0);
+
+  setActive(true);
+  await settle();
+  expect(loads).toBe(1);
+  // Repeated swipe-away and swipe-back does not auto-load again.
+  setActive(false);
+  await settle();
+  setActive(true);
+  await settle();
+  expect(loads).toBe(1);
+  // Explicit pause + Play tap still tries again once.
+  surfaceButton(host3).click();
+  await settle();
+  expect(active()).toBe(false);
+  surfaceButton(host3).click();
+  await settle();
+  expect(active()).toBe(true);
+  expect(loads).toBe(2);
+  dispose3();
+  await settle();
+
+  // 4. Explicit Play tap on paused adopted-pending idle clip triggers exactly one load (not two).
+  loads = 0;
+  netState = HTMLMediaElement.NETWORK_LOADING;
+  const tapEarly = installEarlyVideo({ url, readyState: 0 });
+  Object.defineProperty(tapEarly.video, "networkState", { configurable: true, get: () => netState });
+  const [tapPlaying, setTapPlaying] = createSignal(true);
+  const host4 = document.createElement("div");
+  document.body.append(host4);
+  const dispose4 = render(
+    () => (
+      <FeedVideoPlayer
+        videoUrl={url}
+        isPlaying={tapPlaying()}
+        isMuted
+        priorityLoad
+        onTogglePlay={() => setTapPlaying((v) => !v)}
+      />
+    ),
+    host4,
+  );
+  disposers.push(dispose4);
+  await settle();
+  surfaceButton(host4).click();
+  await settle();
+  netState = HTMLMediaElement.NETWORK_IDLE;
+  surfaceButton(host4).click();
+  await settle();
+  expect(loads).toBe(1);
+  dispose4();
+  await settle();
+
+  // 5. Metadata-ready adopted control never reloads on visibility or swipe-back.
+  loads = 0;
+  installEarlyVideo({ url, readyState: 1, networkState: HTMLMediaElement.NETWORK_IDLE });
+  const [readyPlaying, setReadyPlaying] = createSignal(true);
+  const host5 = document.createElement("div");
+  document.body.append(host5);
+  const dispose5 = render(
+    () => (
+      <FeedVideoPlayer
+        videoUrl={url}
+        isPlaying={readyPlaying()}
+        isMuted
+        priorityLoad
+        onTogglePlay={() => setReadyPlaying((v) => !v)}
+      />
+    ),
+    host5,
+  );
+  disposers.push(dispose5);
+  await settle();
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "hidden" });
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+  document.dispatchEvent(new Event("visibilitychange"));
+  setReadyPlaying(false);
+  await settle();
+  setReadyPlaying(true);
+  await settle();
+  expect(loads).toBe(0);
+});
+
+test("claimEarlyVideo rejects stale (>=30 s) or mismatched URLs and cancels them", () => {
+  const now = performance.now();
+  const stale = installEarlyVideo({ url: "/a.mp4", at: now - 30_000 });
+  expect(claimEarlyVideo("/a.mp4")).toBeUndefined();
+  expect(stale.cancelled()).toBe(1);
+  expect(stale.disarmed()).toBe(0);
+
+  const wrong = installEarlyVideo({ url: "/a.mp4", at: now });
+  expect(claimEarlyVideo("/b.mp4")).toBeUndefined();
+  expect(wrong.cancelled()).toBe(1);
 });
