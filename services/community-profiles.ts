@@ -11,6 +11,7 @@ import {
 } from "../packages/community/common.ts";
 import { accountBlock } from "./community-account-block.ts";
 import { removeProfileMedia } from "./community-profile-removal.ts";
+import type { MediaRoom } from "../packages/community-media/room.ts";
 import type { PublicSongView } from "../packages/community/application-api.ts";
 import {
   readProfileImage,
@@ -42,6 +43,8 @@ export interface CommunityProfilePorts {
   /** The wallets that run the community's prizes. */
   prizeWallets?: () => readonly string[];
   media?: R2Bucket;
+  /** What uploads may still take of this server's disk. */
+  room?: MediaRoom;
   now?: () => number;
 }
 /** Exact-base HTTP mount is coordinator-owned. Public DTOs are allowlisted. */
@@ -126,6 +129,7 @@ export async function communityProfilesApi(
             body,
             ports.media,
             ports.now ?? Date.now,
+            ports.room,
           ),
         );
       }

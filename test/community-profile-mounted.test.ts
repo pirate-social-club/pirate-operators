@@ -626,6 +626,37 @@ test("a lost D1 batch acknowledgement cannot delete committed profile images", a
   assert.equal((await f.media.list()).objects.length, 2);
 });
 
+test("pictures are refused while the disk has no room for them, words are not", async (t) => {
+  const f = await fixture();
+  t.after(f.dispose);
+  let uploads = 0;
+  f.env.COMMUNITY_PIN_SERVICE = {
+    fetch: async () => Response.json({ bytes: 1 << 30, uploads }),
+  } as unknown as Fetcher;
+  const command = upload();
+  const full = await f.save(command);
+  assert.deepEqual(
+    [full.status, await full.json()],
+    [429, { error: "media_capacity_full" }],
+  );
+  assert.equal((await f.media.list()).objects.length, 0);
+  assert.equal((await f.owner()).profile.revision, 0);
+  const words = { ...upload(), uploads: undefined };
+  assert.equal((await f.save(words)).status, 200);
+  uploads = 1 << 20;
+  // The refusal left nothing behind, so the same command can still succeed.
+  assert.equal((await f.save({ ...command, expectedRevision: 1 })).status, 200);
+  const { objects } = await f.media.list();
+  assert.equal(objects.length, 2);
+  // Both pictures count together: room for the larger alone is not enough.
+  const sizes = objects.map(({ size }) => size);
+  uploads = sizes[0]! + sizes[1]! - 1;
+  const next = { ...upload(), expectedRevision: 2 };
+  assert.equal((await f.save(next)).status, 429);
+  uploads++;
+  assert.equal((await f.save(next)).status, 200);
+});
+
 const removalPath = "/api/profile/operator/remove-media";
 async function removalFixture() {
   const f = await fixture();

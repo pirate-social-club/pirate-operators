@@ -114,7 +114,8 @@ export function createProfileController(options: {
         });
     }
   };
-  const send = async () => {
+  /** True when the server had no room for the pictures, so nothing was saved. */
+  const send = async (): Promise<boolean | undefined> => {
     sync();
     if (!pending || state.mutation === "saving" || state.view.kind !== "ready")
       return;
@@ -161,6 +162,15 @@ export function createProfileController(options: {
     try {
       result = await options.client.save(body, identity.csrf, task.signal);
     } catch (error) {
+      if (
+        task.current() &&
+        error instanceof ProfileRequestError &&
+        error.code === "media_capacity_full"
+      ) {
+        pending = null;
+        emit({ ...state, mutation: "idle" });
+        return true;
+      }
       recover(error, true);
       return;
     }
@@ -193,9 +203,11 @@ export function createProfileController(options: {
         mutationId: crypto.randomUUID(),
         expectedRevision: state.view.owner.profile.revision,
       });
+      if (await send()) throw new Error("profile_save_unavailable");
+    },
+    async retry() {
       await send();
     },
-    retry: send,
     clear() {
       reset();
     },

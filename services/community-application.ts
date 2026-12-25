@@ -2419,6 +2419,7 @@ async function communityFetchBusiness(
       },
       now: ports.now,
       media: env.MEDIA,
+      room: () => mediaRoom(env.COMMUNITY_PIN_SERVICE, context.origin),
     });
     if (profileResponse) {
       for (const [name, value] of security)
