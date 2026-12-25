@@ -67,7 +67,16 @@ export type Web2Action =
   | "ens-refresh"
   | "ens-select"
   | "ens-publish"
-  | "ens-check";
+  | "ens-check"
+  | "coin-refresh"
+  | "coin-estimate"
+  | "coin-keep"
+  | "coin-skip"
+  | "coin-funds"
+  | "coin-forget"
+  | "coin-prepare-launch"
+  | "coin-confirm-launch"
+  | "coin-set-rules";
 const actions: readonly string[] = [
   "signing-preflight",
   "prepare",
@@ -115,6 +124,15 @@ const actions: readonly string[] = [
   "ens-select",
   "ens-publish",
   "ens-check",
+  "coin-refresh",
+  "coin-estimate",
+  "coin-keep",
+  "coin-skip",
+  "coin-funds",
+  "coin-forget",
+  "coin-prepare-launch",
+  "coin-confirm-launch",
+  "coin-set-rules",
 ];
 const record = (v: unknown): v is Record<string, unknown> =>
   v !== null && typeof v === "object" && !Array.isArray(v);

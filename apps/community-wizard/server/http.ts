@@ -165,6 +165,7 @@ export function createWizardServer(
         await integrations.web2.refreshPostingWallet?.();
         await integrations.web2.refreshPostRoom?.();
         await integrations.web2.refreshBackupCopy?.();
+        await integrations.web2.refreshCoin?.();
         if (typeof integrations.web2.snapshotWithTime === "function") {
           const { view, serverTimeSeconds } = integrations.web2.snapshotWithTime();
           res.setHeader("X-Pirate-Server-Time-Seconds", String(serverTimeSeconds));
@@ -172,6 +173,24 @@ export function createWizardServer(
         } else {
           json(200, { available: true, csrf, view: integrations.web2.snapshot() });
         }
+        return;
+      }
+      const coinPictureMatch =
+        req.method === "GET"
+          ? /^\/api\/web2\/coin-picture\/([0-9a-f]{64})$/.exec(path)
+          : null;
+      if (coinPictureMatch) {
+        if (!integrations.web2) throw new CommunityError("web2_setup_unavailable", 503);
+        await integrations.authorizeWeb2!(req, "read");
+        const bytes = await integrations.web2.readCoinPicture?.(coinPictureMatch[1]!);
+        if (!bytes) throw new SetupError("Not found.", 404);
+        res
+          .writeHead(200, {
+            "Content-Type": "image/jpeg",
+            "Cache-Control": "private, max-age=31536000, immutable",
+            "X-Content-Type-Options": "nosniff",
+          })
+          .end(Buffer.from(bytes));
         return;
       }
       if (req.method === "GET" && path === "/api/state") {
@@ -510,6 +529,31 @@ const web2Corrections: Record<string,string> = {
   web2_waiting_network_confirmation: "Waiting for network confirmation.",
   web2_controller_not_selected: "This server is set up for a different wallet. Connect that wallet to continue.",
   web2_wallet_change_unavailable: "The wallet can’t be changed anymore. Continue with the wallet you connected.",
+  coin_unavailable: "The coin service isn’t available on this server right now.",
+  coin_mainnet_refused: "Main network coins aren’t enabled on this server yet.",
+  coin_key_missing: "The coin signing key is missing on this server. Ask the administrator.",
+  coin_key_invalid: "The coin signing key can’t be read on this server. Ask the administrator.",
+  coin_key_mismatch: "The coin signing key doesn’t match the saved database. Ask the administrator.",
+  coin_db_missing: "The coin database is missing on this server. Ask the administrator.",
+  coin_db_corrupt: "The coin database can’t be read on this server. Ask the administrator.",
+  coin_community_required: "Your community must be live first.",
+  coin_owner_required: "Connect the community owner wallet first.",
+  coin_not_live: "Your coin isn’t live yet.",
+  coin_already_live: "Your coin is already live.",
+  name_invalid: "Enter a name.",
+  symbol_invalid: "2 to 10 letters or numbers.",
+  picture_invalid: "The coin picture couldn’t be saved. Choose another picture.",
+  amount_invalid: "Check the amount.",
+  per_day_invalid: "Check the coins a day.",
+  not_enough: "Not enough money in the wallet.",
+  price_changed: "The price changed.",
+  launch_time_missing: "Waiting for the network to confirm your coin.",
+  starter_missing: "Coin setup isn’t available on this network.",
+  no_connection: "Couldn’t reach the network. Try again.",
+  fee_account_empty: "The server’s delivery fee account is empty.",
+  wrong_wallet: "Use the wallet that launched the coin.",
+  try_again: "Try again in a moment.",
+  failed: "That didn’t work. Try again.",
 };
 async function asset(res: ServerResponse, path: string, type: string) {
   const contents = await readFile(path);

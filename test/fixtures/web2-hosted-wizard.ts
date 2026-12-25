@@ -74,6 +74,7 @@ import {
   createWeb2TelegramSetup,
   type Web2TelegramSetup,
 } from "../../apps/community-wizard/server/web2-telegram-setup.ts";
+import type { Web2CoinOwnerPort } from "../../apps/community-wizard/server/web2-coin-setup.ts";
 import { createWizardServer } from "../../apps/community-wizard/server/http.ts";
 import { LinuxInputError } from "../../packages/community-setup/shared-linux-profile.ts";
 import type { LinuxWeb2Draft, LinuxWeb2PlanSummary } from "../../packages/community-setup/linux-web2-profile.ts";
@@ -143,6 +144,9 @@ export async function hostedWizardFixture(
     preVerifySpeech?: boolean;
     /** False only to test hosts without Telegram setup configured. */
     telegram?: boolean;
+    /** Optional community coin owner port (absent by default so existing sites
+     * without a coin behave identically). */
+    coin?: Web2CoinOwnerPort;
     activation?(attachment: Web2PublishingAttachment): Promise<void | string>;
     checkPublishingActivation?: LinuxWeb2Installation["checkPublishingActivation"];
     activatePublishing?: LinuxWeb2Installation["activatePublishing"];
@@ -846,6 +850,7 @@ export async function hostedWizardFixture(
       mediaStorage: undefined as CommunityMediaStorage | undefined,
       speechCredential: undefined as CommunitySpeechCredential | undefined,
       telegram: undefined as Web2TelegramSetup | undefined,
+      coin: options.coin,
       dns: undefined as import("../../apps/community-wizard/server/web2-dns-setup.ts").Web2DnsSetup | undefined,
       async pinConfiguration(value: { uri: string; bytes: Uint8Array }) {
         chain.contents.set(value.uri.slice(7), value.bytes);
