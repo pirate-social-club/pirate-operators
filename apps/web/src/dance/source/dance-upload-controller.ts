@@ -21,6 +21,7 @@ export type DanceUploadView = {
     | "terminal"
     | "expired";
   readonly session: DanceSession;
+  readonly error?: string;
 };
 export function validateDanceMedia(
   status: MediaStatus,
@@ -67,7 +68,12 @@ function observation(
     return { kind: "expired", session };
   if (["queued", "receiving", "processing"].includes(status.state))
     return { kind: "processing", session };
-  if (status.state === "failed") return { kind: "unavailable", session };
+  if (status.state === "failed")
+    return {
+      kind: "unavailable",
+      session,
+      ...(status.error ? { error: status.error } : {}),
+    };
   return { kind: "reconciling", session };
 }
 export function createDanceUploadController(

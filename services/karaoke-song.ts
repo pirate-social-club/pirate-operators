@@ -4,6 +4,7 @@
 import { sha256, type Hex } from "viem";
 import {
   bytes32,
+  CommunityError,
   exact,
   hashJson,
   insist,
@@ -50,7 +51,12 @@ export async function publishedLyrics(
   config: CommunityConfig,
   reads: PublicReadPorts,
   postId: Hex,
-  songs: typeof publicSongs = publicSongs,
+  songs: (
+    db: D1Database,
+    config: CommunityConfig,
+    reads: PublicReadPorts,
+    postId: Hex,
+  ) => ReturnType<typeof publicSongs> = publicSongs,
 ): Promise<LyricManifest> {
   const records = await songs(db, config, reads, postId);
   insist(records.length === 1, "public_song_not_found", 404);
@@ -368,32 +374,36 @@ export async function publishedKaraoke(
   reads: PublicReadPorts,
   postId: Hex,
   started = false,
+  proved?: (postId: string) => ReturnType<typeof publicSongs>,
 ): Promise<KaraokeManifest> {
-  const lyrics = await publishedLyrics(
-      db,
-      config,
-      reads,
-      postId,
-      started ? publishedSongs : publicSongs,
-    ),
-    row = await db
-      .prepare(
-        "SELECT state,result_json FROM song_alignments WHERE community_id=? AND post_id=? AND lyrics_revision=?",
-      )
-      .bind(config.communityId, postId, lyrics.revision)
-      .first<{ state: string; result_json: string | null }>();
-  insist(
-    row?.state === "complete" && row.result_json,
-    "karaoke_timing_unavailable",
-    404,
-  );
-  return publishedKaraokeManifest(
-    lyrics,
-    JSON.parse(row.result_json) as Parameters<
-      typeof publishedKaraokeManifest
-    >[1],
-    KARAOKE_MAX_SEGMENT_MS,
-  );
+  try {
+    const lyrics = await publishedLyrics(
+        db,
+        config,
+        reads,
+        postId,
+        proved ? () => proved(postId) : started ? publishedSongs : publicSongs,
+      ),
+      row = await db
+        .prepare(
+          "SELECT state,result_json FROM song_alignments WHERE community_id=? AND post_id=? AND lyrics_revision=?",
+        )
+        .bind(config.communityId, postId, lyrics.revision)
+        .first<{ state: string; result_json: string | null }>();
+    insist(row?.state === "complete" && row.result_json, "karaoke_timing_unavailable", 404);
+    return publishedKaraokeManifest(
+      lyrics,
+      JSON.parse(row.result_json) as Parameters<typeof publishedKaraokeManifest>[1],
+      KARAOKE_MAX_SEGMENT_MS,
+    );
+  } catch (error) {
+    if (
+      (error instanceof CommunityError && error.code === "karaoke_lyrics_unavailable") ||
+      (error instanceof Error && (error.message === "invalid_timed_lyrics" || error.message === "karaoke_line_too_long"))
+    )
+      throw new CommunityError("karaoke_timing_unavailable", 404);
+    throw error;
+  }
 }
 
 /** The instrumental stem, for a signed-in learner's Karaoke playback. */

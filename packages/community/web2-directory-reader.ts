@@ -284,8 +284,14 @@ async function readDirectory(
   const through = safe.number,
     safeHash = sharedBytes32(safe.hash),
     blockTimestamp = safe.timestamp;
-  if (registration) insist(registration.blockNumber >= p.deploymentBlock &&
-    registration.blockNumber <= through, "directory_registration_event_mismatch", 503);
+  if (registration) {
+    insist(registration.blockNumber >= p.deploymentBlock, "directory_registration_event_mismatch", 503);
+    if (registration.blockNumber > through) {
+      const error = new CommunityError("directory_registration_event_mismatch", 503);
+      error.cause = { reason: "registration_ahead_of_head" as const };
+      throw error;
+    }
+  }
   const cleanup = {
     registration,
     background: [] as Promise<unknown>[],

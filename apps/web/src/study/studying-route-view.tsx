@@ -781,7 +781,7 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
     });
 
   return (
-    <main class="min-h-dvh bg-background text-foreground">
+    <main class="min-h-dvh bg-background text-foreground focus:outline-none" tabindex={-1}>
       <h1 class="sr-only">Study session</h1>
       <Show
         when={!authRequired()}
