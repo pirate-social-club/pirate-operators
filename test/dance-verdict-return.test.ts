@@ -1311,6 +1311,22 @@ test("verdict comparison under one shared offer: public-off pass, eligible publi
     assert.deepEqual(items, told ? [{ kind: "site_job_failing", id: "drawing:5", at: 5, job: "drawing" }] : []);
   }
 
+  // Dances that wait are told to the controller alone, and once more when the first is about to expire.
+  const waiting = async (user: typeof f.dancerA, now: number) => {
+    const response = await communityNotificationsApi(
+      new Request(`${f.context.origin}/api/notifications`, { headers: { cookie: user.cookieHeader } }),
+      { db: f.db, context: f.context, rewards: null, dance: true, now: () => now, controller: async () => f.operator.wallet },
+    );
+    return ((await response.json()) as CommunityNotifications).items.flatMap((item) => (item.kind === "dances_waiting" ? [item] : []));
+  };
+  const ends = queue.items.map((item) => item.reviewDeadlineMs), firstEndsAt = Math.min(...ends);
+  assert.deepEqual(await waiting(f.dancerA, f.nowMs()), []);
+  const [told] = await waiting(f.operator, f.nowMs());
+  assert.deepEqual([told?.count, told?.firstEndsAt], [4, firstEndsAt]);
+  const [again] = await waiting(f.operator, firstEndsAt - 60_000);
+  assert.ok(Number(again?.id) > Number(told?.id));
+  assert.deepEqual(await waiting(f.operator, Math.max(...ends)), []);
+
   // Operator commits Pass; verify blind receipt + idempotent retry + conflict guards.
   const passARes = await f.apiCall(`/api/dance/reviews/${takeA.capture.captureId}/verdict`, {
     method: "POST",

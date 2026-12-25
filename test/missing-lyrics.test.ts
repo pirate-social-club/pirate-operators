@@ -303,6 +303,33 @@ test("one missing lyrics file stops nothing, and the bot still knows a song behi
   });
 });
 
+// Way to fail: a bot that slept says nothing until the chain confirms quickly again.
+test("a bot that starts anew answers while the chain is only slow to confirm", { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2,
+      lyrics: Array.from({ length: 12 }, (_, line) => `We sail past island number ${line + 1}`).join("\n") }),
+    realNow = Date.now;
+  let late = 0;
+  t.after(async () => {
+    Date.now = realNow;
+    await f.close();
+  });
+  Date.now = () => realNow() + late;
+  await f.publish(await f.login());
+  const pass = async (seconds: number) => {
+    late += seconds * 1_000;
+    await f.chain.rpc("evm_setNextBlockTimestamp", [Math.floor(Date.now() / 1_000)]);
+    await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
+  };
+  await f.chain.holdSafe();
+  await pass(Number(f.application.deployment.freshness.maxSafeBlockAgeSeconds) + 100);
+  const bot = mountedBot(f);
+  t.after(bot.close);
+  const list = await bot.say("/start"),
+    [song] = list.buttons.filter((button) => button.callback_data);
+  assert.ok(song, list.text);
+  assert.match((await bot.press(list, song)).text, /^Say it back:\n/);
+});
+
 // Only the clock, the timers and the gateways are simulated.
 test("many files that no gateway answers for cost a list one short wait, and it is kept", async (t) => {
   const copies = new Map<string, Uint8Array<ArrayBuffer>>(),

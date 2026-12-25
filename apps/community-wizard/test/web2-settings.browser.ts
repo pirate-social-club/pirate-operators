@@ -103,6 +103,11 @@ for (const direction of ["ltr", "rtl"] as const) {
           if (reload) await page.reload();
           await openSettings(page);
           await layout("settings");
+          // The styles of the older pages stop outside setup.
+          expect(await page.evaluate(() => {
+            const group = getComputedStyle(document.querySelector("main h2")!);
+            return [getComputedStyle(document.documentElement).lineHeight, group.letterSpacing, group.marginBottom, /georgia/i.test(group.fontFamily)];
+          })).toEqual(["24px", "normal", "0px", false]);
           for (const [open, title] of [
             ["club.hns-test", "Handshake records"],
             ["harbor.eth", "harbor.eth"],

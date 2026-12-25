@@ -45,8 +45,9 @@ export async function hasMediaRoom(room: MediaRoom | undefined, bytes: number) {
 /** `bytes`: for a Live that is paid or on air, which may use what uploads leave.
  * `uploads`: for everything new. `below`: how much of the reserve itself is used up. `writerFull`: the Swarm
  * writer on this server has no room left on its own disk. `writerUnknown`: one
- * is there, and does not say that it can take a Live. */
-export interface MediaDisk { bytes: number; uploads: number; below: number; writerFull?: true; writerUnknown?: true }
+ * is there, and does not say that it can take a Live. `ensOverdue`: the page at the .eth
+ * name was not renewed for two days. */
+export interface MediaDisk { bytes: number; uploads: number; below: number; writerFull?: true; writerUnknown?: true; ensOverdue?: true }
 export const mediaDisk = (free: number, databases: number): MediaDisk =>
   ({ bytes: Math.max(0, free - DISK_RESERVE), uploads: Math.max(0, free - uploadsLeave(databases)), below: Math.max(0, DISK_RESERVE - free) });
 
@@ -62,9 +63,9 @@ export async function readMediaDisk(host: MediaHost, origin: string, waitMs = 2_
       new Request(origin + MEDIA_ROOM_PATH, { signal: AbortSignal.timeout(waitMs) }),
     );
     if (response?.status !== 200) return undefined;
-    const { bytes, uploads, below, writerFull, writerUnknown } = (await response.json()) as Record<string, unknown>;
+    const { bytes, uploads, below, writerFull, writerUnknown, ensOverdue } = (await response.json()) as Record<string, unknown>;
     return size(bytes) ? { bytes, uploads: size(uploads) ? uploads : bytes, below: size(below) ? below : 0, ...(writerFull === true ? { writerFull } : {}),
-      ...(writerUnknown === true ? { writerUnknown } : {}) } : undefined;
+      ...(writerUnknown === true ? { writerUnknown } : {}), ...(ensOverdue === true ? { ensOverdue } : {}) } : undefined;
   } catch {
     return undefined;
   }
@@ -74,4 +75,13 @@ export async function readMediaDisk(host: MediaHost, origin: string, waitMs = 2_
  * host. A disk that stalls for some seconds refuses no post. */
 export async function mediaRoom(host: MediaHost, origin: string): Promise<number | undefined> {
   return host && ((await readMediaDisk(host, origin, 10_000))?.uploads ?? 0);
+}
+
+/** The same for the check in the background. The site starts a moment before its host listens,
+ * so no answer is no fault until it stays away for some seconds. */
+export async function settledMediaRoom(host: MediaHost, origin: string, againAfterMs = 3_000): Promise<number | undefined> {
+  const disk = await readMediaDisk(host, origin, 10_000);
+  if (!host || disk) return disk?.uploads;
+  await new Promise((resolve) => setTimeout(resolve, againAfterMs));
+  return mediaRoom(host, origin);
 }

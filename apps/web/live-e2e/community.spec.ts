@@ -190,6 +190,9 @@ test("owner broadcasts, signed-out viewer watches live, and the same post become
     membership: false,
     liveStore,
   });
+  // People also type or shorten the address: without its last slash it is the same page.
+  await viewer.goto(postUrl.slice(0, -1));
+  await expect(viewer.locator("[data-live-watch]")).toBeVisible();
   await viewer.goto(postUrl);
   await expect(viewer.locator("[data-live-watch]")).toBeVisible();
   const playbackDiagnostics = async () => ({

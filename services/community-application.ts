@@ -299,7 +299,7 @@ import {
   type CommunityQueueJob,
 } from "./community-private-dance.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
-import { mediaRoom } from "../packages/community-media/room.ts";
+import { mediaRoom, readMediaDisk, settledMediaRoom } from "../packages/community-media/room.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
@@ -4070,12 +4070,16 @@ async function maintainWeb2Community(
     // so the operator hears of it as of any other fault.
     run("media_space", async () => {
       // Songs need room on every site, also on one without Dance.
-      await requireSongRoom(() => mediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin));
+      await requireSongRoom(() => settledMediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin));
       // Why there is no runtime is told by the job above, not as a full disk.
       const runtime = await web2DanceRuntime(env, deployment, ports, config, provided).catch(() => null);
       await runtime?.requireSpace();
     }, () => ({ quick: 0, longestMs: 60_000 })),
     run("live_storage", () => requireLiveWriter(env, deployment.origin), () => ({ quick: 0, longestMs: 60_000 })),
+    // The host renews the page at the .eth name and says when that has failed for two days.
+    run("ens_page", async () =>
+      insist(!(await readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin))?.ensOverdue, "ens_page_not_renewed", 503),
+      () => ({ quick: 0, longestMs: 60_000 })),
     (async () => [
       ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
         env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),
@@ -4527,7 +4531,8 @@ export class TelegramSignupFreeStateImplementation {
     trustProxyErrorHeader?: boolean;
   }) {
     const env = this.env,
-      ports = dependencies(env),
+      // A lesson is private practice, so it goes on while the chain is only slow to confirm.
+      ports = dependencies(env, undefined, "settled", async () => true),
       config = await ports.configuration(),
       deployment = ports.deployment ?? deploymentProfile(env),
       origin = deployment.origin,

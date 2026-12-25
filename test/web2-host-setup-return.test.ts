@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { mkdir, mkdtemp, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -61,6 +62,46 @@ except m.Stop as stop: print(json.dumps(stop.report))`, program, choices, base, 
   assert.deepEqual([done.sent[0][1].opened, done.sent[0][1].oldServer, done.sent[0][1].copySha256, done.sent[0][1].migrationPlan],
     [opened, "203.0.113.5", copySha256, "/tools/release/migration-plan.json"]);
   assert(!(await readdir(base)).includes("opened"));
+});
+
+// Way to fail: somebody answers, the copy is placed, and only then setup stops for a writer that still reads the chain.
+test("a return with Live looks at the storage writer before it asks or places anything", async (t) => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "setup-return-"))), opened = join(base, "opened");
+  t.after(() => rm(base, { recursive: true, force: true }));
+  await mkdir(opened, { mode: 0o700 });
+  await writeFile(join(base, "install-writer.py"), "", { mode: 0o644 });
+  const go = async (live: object, status: string) => {
+    const services = JSON.stringify({ live });
+    await writeFile(join(base, "services.json"), services);
+    const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, sys
+from pathlib import Path
+s = importlib.util.spec_from_file_location("setup", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+base, status, calls = Path(sys.argv[2]), sys.argv[4], []
+class Checked(m.Setup):
+    def node(self, script, *args, **options): calls.append("place"); return {}
+class Machine(m.Host):
+    setup = keys = library = base
+    writer = base / "install-writer.py"
+    def interactive(self): return True
+    def ask(self, prompt): calls.append("ask"); return "203.0.113.5"
+    def own(self, path): pass
+    def root(self, argv, **options):
+        calls.append(argv[4]); return (0 if status == "ready" else 3), json.dumps({"status": status, "site": "a.example", "public": {}})
+s = Checked(Machine(), {"hostname": "a.example", "serverIpv4": "203.0.113.10", "features": ["live"], **json.loads(sys.argv[3])})
+(s.root / "requests").mkdir(parents=True, exist_ok=True)
+s.state, s.done["tools"] = base, "/tools"
+try: s.returned(); error = None
+except m.Stop as stop: error = stop.report["error"]
+print(json.dumps([error, calls]))`, program, base, JSON.stringify({ returning: { directory: opened, copySha256: "a".repeat(64) },
+      services: { file: join(base, "services.json"), sha256: createHash("sha256").update(services).digest("hex") } }), status]);
+    return JSON.parse(stdout) as unknown;
+  };
+  const here = { hostWallet: "0x9", gnosisRpcUrls: [] };
+  assert.deepEqual(await go(here, "synchronizing"), ["live_writer_not_ready", ["--status"]]);
+  assert.deepEqual(await go(here, "ready"), [null, ["--status", "ask", "place"]]);
+  // A writer somewhere else is not on this server to be asked.
+  assert.deepEqual(await go({ ...here, swarmNodeUrl: "https://writer.example" }, "synchronizing"), [null, ["ask", "place"]]);
 });
 
 /** One step of the shipped program, with the answers of the release's checks invented. */
