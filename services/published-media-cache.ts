@@ -77,6 +77,8 @@ export interface PublishedMediaCachePorts {
   diskRoom?: () => Promise<number | undefined>;
   /** Upper bound on cached published bytes; defaults to PUBLISHED_MEDIA_CACHE_BYTES (20 GiB). */
   cacheLimitBytes?: number;
+  /** Ends any kept song-audio proof in PUBLIC_RESULTS when its cached file is dropped. */
+  onDropSongAudio?: (postId: string) => void;
 }
 
 type CacheCandidate =
@@ -522,11 +524,15 @@ function compareCandidates(a: CacheCandidate, b: CacheCandidate) {
   return a.retryKey < b.retryKey ? -1 : a.retryKey > b.retryKey ? 1 : 0;
 }
 
-function forgetCheckedLocalCopy(bucket: R2Bucket, candidate: CacheCandidate) {
+function forgetCheckedLocalCopy(
+  ports: PublishedMediaCachePorts,
+  candidate: CacheCandidate,
+) {
   if (candidate.kind === "video") {
-    forgetVerifiedLocalVideo(bucket, candidate.objectKey);
+    forgetVerifiedLocalVideo(ports.bucket, candidate.objectKey);
   } else if (candidate.kind === "song_cache") {
-    forgetVerifiedR2Audio(bucket, candidate.objectKey);
+    forgetVerifiedR2Audio(ports.bucket, candidate.objectKey);
+    ports.onDropSongAudio?.(candidate.postId);
   }
 }
 
@@ -690,7 +696,7 @@ export async function trimPublishedMediaCache(
     return false;
   }
   if (local) {
-    forgetCheckedLocalCopy(ports.bucket, candidate);
+    forgetCheckedLocalCopy(ports, candidate);
     try {
       await ports.bucket.delete(candidate.objectKey);
     } catch {
@@ -698,9 +704,9 @@ export async function trimPublishedMediaCache(
       console.warn(candidateNotice(candidate, "local_copy_not_deleted"));
       return false;
     }
-    forgetCheckedLocalCopy(ports.bucket, candidate);
+    forgetCheckedLocalCopy(ports, candidate);
   } else {
-    forgetCheckedLocalCopy(ports.bucket, candidate);
+    forgetCheckedLocalCopy(ports, candidate);
   }
   clearVideoTrim(candidate.retryKey);
   return true;

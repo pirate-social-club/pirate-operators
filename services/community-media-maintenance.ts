@@ -308,6 +308,7 @@ export async function recoverCommunityMedia(
       mediaPrefix: (id) => service.prefix(id),
       diskRoom: service.ports.diskRoom,
       cacheLimitBytes: service.ports.cacheLimitBytes,
+      onDropSongAudio: service.ports.onDropSongAudio,
     });
   }
   return records.length === 100 ? records.at(-1)!.id : null;

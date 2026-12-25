@@ -69,6 +69,8 @@ export interface CommunityMediaPorts {
   diskRoom?(): Promise<number | undefined>;
   /** Upper bound on cached published media bytes; defaults to PUBLISHED_MEDIA_CACHE_BYTES. */
   cacheLimitBytes?: number;
+  /** Ends any kept song-audio proof in PUBLIC_RESULTS when its cached file is dropped. */
+  onDropSongAudio?(postId: string): void;
   /** The account of the community's owner, once there is one. */
   owner?(): Promise<string | undefined>;
   /** Frozen by community/Dance admission, never selected by the browser. */

@@ -113,6 +113,7 @@ export class CommunityPrivateDance {
     video?: CommunityMediaPorts["video"];
     room?: CommunityMediaPorts["room"];
     diskRoom?: CommunityMediaPorts["diskRoom"];
+    onDropSongAudio?: CommunityMediaPorts["onDropSongAudio"];
     owner?: CommunityMediaPorts["owner"];
     publicPosting?: CommunityMediaPorts["publicPosting"];
     onRoutineReady?: CommunityMediaPorts["onRoutineReady"];
@@ -173,6 +174,7 @@ export class CommunityPrivateDance {
       video: input.video,
       room: input.room,
       diskRoom: input.diskRoom,
+      onDropSongAudio: input.onDropSongAudio,
       owner: input.owner,
       publicPosting:
         input.publicPosting ??
@@ -562,6 +564,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
   policy:DancePrivatePolicyV2;referenceAccess?:DanceReferenceAccess;keptSongs?:KeptSongProofs;renderer:Pick<Fetcher,"fetch">;
   song?:CommunityMediaPorts["song"];songByPostId?:CommunityMediaPorts["songByPostId"];
   video?:CommunityMediaPorts["video"];room?:CommunityMediaPorts["room"];diskRoom?:CommunityMediaPorts["diskRoom"];
+  onDropSongAudio?:CommunityMediaPorts["onDropSongAudio"];
   publicPosting?:CommunityMediaPorts["publicPosting"];currentConfiguration?:()=>Promise<CommunityConfig>;
   operator?:(actor:DancePrivateActor)=>Promise<{allowed:boolean;fences:readonly import("../packages/dance/contracts.ts").DanceFence[]}>;
   verdictPublisher?:DancePrivateVerdictPublisher;
@@ -580,7 +583,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
     privateV2:catalogue,source3,current:input.current,active:actor=>catalogue.active(actor),
     song:input.song ?? ((key,revision)=>catalogue.publishedSong(key,revision)),songByPostId:input.songByPostId,
     reservation:(actor,intent,song)=>source3.reservation(actor,intent,song),preview:(actor,media)=>source3.preview(actor,media),
-    video:input.video,room:input.room,diskRoom:input.diskRoom,
+    video:input.video,room:input.room,diskRoom:input.diskRoom,onDropSongAudio:input.onDropSongAudio,
     owner:async()=>(await input.db.prepare("SELECT account_id FROM credential_bindings WHERE namespace='moss' AND network=6343 AND subject=?")
       .bind(capturedConfig.controller.toLowerCase()).first<{account_id:string}>())?.account_id,
     publicPosting:input.publicPosting,verdictPublisher:input.verdictPublisher,
