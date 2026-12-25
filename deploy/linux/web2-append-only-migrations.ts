@@ -115,11 +115,11 @@ export const REVIEWED_APPEND_ONLY_MIGRATIONS: readonly ReviewedMigration[] = [
     sha256: "f92af483254919e72f6c7814fe9d2a551fbd1afcb92a3f27fc600ba3ee96fc07",
     statements: 1,
     needs: [QUICKNET],
-    feature: [REWARDS],
+    feature: ["0032_drawing_sender.sql"],
   },
   {
     name: "0033_community_coin_receipts.sql",
-    sha256: "9daf65844c960a731042bda1d3f92263b3661e61e9f359403cfeecd1559a834f",
+    sha256: "86f3b2ebde387465ace1e133ebdaf59d0bc1b7e02bee291496bab62f1733d7a3",
     statements: 2,
   },
 ];

@@ -4470,7 +4470,16 @@ export async function communityScheduled(
         read.app.origin === deployment.origin, "community_configuration_changed", 503);
       config = read;
     }, () => urgent, 0);
-    if (!config) return report([...authority, ...await cleanOwnRecords(env, deployment, ports, run)]);
+    if (!config) {
+      if (isCommunityCoinActive(env, ports)) {
+        await drainPendingCoinReceipts(
+          env,
+          deployment.directoryProfile.communityId,
+          (ports.now ?? Date.now)(),
+        ).catch(() => {});
+      }
+      return report([...authority, ...await cleanOwnRecords(env, deployment, ports, run)]);
+    }
     const now = ports.now?.() ?? env.PUBLIC_RESULTS?.now() ?? Date.now();
     const lastKaraokeCheck = jobs ? karaokeRevisionChecks.get(jobs) : undefined;
     const karaokeSyncIdle =

@@ -59,7 +59,7 @@ interface ReceiptRow {
   member: string;
   activity: CoinActivityKind;
   completed_at: number;
-  status: "pending" | "confirmed" | "closed" | "fault";
+  status: "pending" | "confirmed" | "fault";
   attempts: number;
   next_attempt_at: number;
   created_at: number;
@@ -404,20 +404,18 @@ async function deliverReceiptRow(
 
   const code = await readErrorCode(response);
 
-  // Only 200, coin_not_live, and coin_not_started end a receipt.
+  // Only 200, coin_not_live, and coin_not_started end a receipt. On final
+  // coin_not_live or coin_not_started, delete the receipt so a site without a
+  // coin keeps zero rows after the first answer.
   if (
     response.status === 409 &&
     (code === "coin_not_live" || code === "coin_not_started")
   ) {
     await env.DB.prepare(
-      `UPDATE coin_completion_receipts
-       SET status = 'closed',
-           attempts = attempts + 1,
-           updated_at = ?,
-           last_error = ?
+      `DELETE FROM coin_completion_receipts
        WHERE source = ? AND status = 'pending'`,
     )
-      .bind(nowSec, code, row.source)
+      .bind(row.source)
       .run();
     return { response: { status: "none" }, transportFailed: false };
   }
@@ -492,7 +490,6 @@ export async function deliverCoinReceiptBySource(
     const parsed = parseCompletionResult(row.result_json);
     return parsed ? { status: "confirmed", result: parsed } : { status: "none" };
   }
-  if (row.status === "closed") return { status: "none" };
   if (row.status === "fault") return { status: "pending" };
   const outcome = await deliverReceiptRow(env, row, nowMs, timeoutMs);
   return outcome.response;
@@ -701,7 +698,6 @@ export async function readMemberCoinCompletion(
     const parsed = parseCompletionResult(row.result_json);
     return parsed ? { status: "confirmed", result: parsed } : { status: "none" };
   }
-  if (row.status === "closed") return { status: "none" };
   if (row.status === "fault") return { status: "pending" };
   const outcome = await deliverReceiptRow(
     env,

@@ -19,7 +19,7 @@
 //    remain absent (404).
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmod, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
@@ -413,6 +413,8 @@ async function openCoinServiceFixture(
   chain: PretendChain,
   options: { launchLive?: boolean } = {},
 ) {
+  await mkdir(wizardDir, { recursive: true, mode: 0o700 });
+  await chmod(wizardDir, 0o700);
   let storage: Awaited<ReturnType<typeof ensureCoinStorage>> | null = null;
   const service = createCommunityCoinService({
     network: "test",
@@ -624,6 +626,12 @@ test("Study, Karaoke, and Dance qualification and atomic receipt insertion rules
     },
   });
   const owner = { accountId: "acc-study", communityId: COMMUNITY_ID };
+  await db
+    .prepare(
+      "INSERT INTO community_accounts(account_id,author_id,created_at) VALUES(?,?,?)",
+    )
+    .bind(owner.accountId, "author-study", nowMs)
+    .run();
   const song = {
     chainId: 6343,
     postsContract: ("0x" + "73".repeat(20)) as Address,
@@ -819,7 +827,7 @@ test("end-to-end earning across days, second-activity same day, picture proxy, w
   );
   assert.equal(missingPic.status, 404);
 
-  // Pre-launch activity closes with coin_not_started and returns status: none.
+  // Pre-launch activity deletes the receipt on coin_not_started and returns status: none.
   const preLaunch = studyCoinReceipt(
     COMMUNITY_ID,
     MEMBER_A,
@@ -841,7 +849,7 @@ test("end-to-end earning across days, second-activity same day, picture proxy, w
     .prepare("SELECT status, last_error FROM coin_completion_receipts WHERE source = ?")
     .bind("study:lesson-prelaunch")
     .first<{ status: string; last_error: string }>();
-  assert.deepEqual(preRow, { status: "closed", last_error: "coin_not_started" });
+  assert.equal(preRow, null);
 
   // Day 0 Study earns 1,000 WAVE and starts a 1-day streak.
   const day0Study = studyCoinReceipt(
@@ -1213,7 +1221,8 @@ test("outage, 503 try_again, timeout backoff up to 1 hour, scheduled drain, and 
   assert.equal(parsed.first, true);
   assert.equal(parsed.coins, 1_000);
 
-  // Site without a live coin closes receipts on 409 coin_not_live.
+  // Site without a live coin deletes receipts on 409 coin_not_live so zero
+  // rows remain after the first answer.
   const noCoinDir = join(dir, "wizard-empty");
   const noCoinChain = new PretendChain();
   const { fetcher: emptyFetcher } = await openCoinServiceFixture(
@@ -1237,9 +1246,9 @@ test("outage, 503 try_again, timeout backoff up to 1 hour, scheduled drain, and 
     t0,
   );
   assert.deepEqual(closed, { status: "none" });
-  const closedRow = await db
+  const deletedRow = await db
     .prepare("SELECT status, last_error FROM coin_completion_receipts WHERE source = ?")
     .bind(r3.source)
     .first<{ status: string; last_error: string }>();
-  assert.deepEqual(closedRow, { status: "closed", last_error: "coin_not_live" });
+  assert.equal(deletedRow, null);
 });

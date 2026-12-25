@@ -4,7 +4,7 @@ CREATE TABLE coin_completion_receipts (
   member TEXT NOT NULL CHECK(member = lower(member) AND length(member) = 42),
   activity TEXT NOT NULL CHECK(activity IN ('study','karaoke','dance')),
   completed_at INTEGER NOT NULL CHECK(completed_at > 0),
-  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','confirmed','closed','fault')),
+  status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','confirmed','fault')),
   attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0),
   next_attempt_at INTEGER NOT NULL DEFAULT 0 CHECK(next_attempt_at >= 0),
   created_at INTEGER NOT NULL CHECK(created_at > 0),

@@ -95,6 +95,7 @@ const sha256Text = (text: string) =>
 
 function buildMigrationPlanDoc(options: {
   privateDance: boolean;
+  rewards?: boolean;
   studyGraderV5?: boolean;
   liveSwarm?: boolean;
   livePaid?: boolean;
@@ -104,6 +105,7 @@ function buildMigrationPlanDoc(options: {
   frozenSchema: string | null;
   releaseSha256: string;
 }): MigrationPlanDocument {
+  const withRewards = options.rewards !== false;
   const allNames = options.frozenSchema
     ? (JSON.parse(
         readFileSync(join(options.frozenSchema, "migrations.json"), "utf8"),
@@ -114,12 +116,12 @@ function buildMigrationPlanDoc(options: {
         .trim()
         .split("\n");
   const selectedNames = communityMigrations(allNames, {
-    rewards: true,
-    ownerPublishing: true,
-    v4: true,
-    rewardClosure: true,
-    media: true,
-    dance: true,
+    rewards: withRewards,
+    ownerPublishing: withRewards,
+    v4: withRewards,
+    rewardClosure: withRewards,
+    media: withRewards,
+    dance: withRewards,
     ...(options.privateDance ? { privateDance: true } : {}),
     ...(options.liveSwarm ? { liveSwarm: true } : {}),
     ...(options.livePaid ? { livePaid: true } : {}),
@@ -553,12 +555,13 @@ test("every ledger a release can have goes to the newest in one step, and to the
     [live, all, ["0030", "0031", "0032", "0033"]],
     [{ ...live, ...quicknet }, all, ["0031", "0032", "0033"]],
     [{ ...paid, ...quicknet }, all, ["0032", "0033"]],
+    [{ ...paid, ...quicknet }, { ...paid, ...quicknet, ...coin }, ["0033"]],
     [preCoinAll, all, ["0033"]],
+    [quicknet, { ...quicknet, ...coin }, ["0033"]],
     [quicknet, { ...drawing, ...coin }, ["0032", "0033"]],
-    [paid, { ...paid, ...coin }, ["0033"]],
     [drawing, { ...drawing, ...coin }, ["0033"]],
     [all, all, []],
-    [{ ...paid, ...coin }, { ...paid, ...coin }, []],
+    [{ ...paid, ...quicknet, ...coin }, { ...paid, ...quicknet, ...coin }, []],
     [{ ...drawing, ...coin }, { ...drawing, ...coin }, []],
     [{ ...live, ...drawing, ...coin }, { ...live, ...drawing, ...coin }, []],
   ] as const;
@@ -577,6 +580,25 @@ test("every ledger a release can have goes to the newest in one step, and to the
       }
       assert(step.profileId);
       assert.equal(step.requiresPrivateDance, privateDance);
+      const equal = await verifyAppendOnlySchemaEquivalence(prior, next);
+      assert.equal(equal.upgradedSchemaSha256, equal.freshSuccessorSchemaSha256);
+    }
+    // Sites without Rewards (with or without paid Live) also accept 0033 cleanly.
+    for (const [priorOpts, nextOpts, expected] of [
+      [{ rewards: false }, { rewards: false, ...coin }, ["0033"]],
+      [{ rewards: false, ...live }, { rewards: false, ...paid, ...coin }, ["0031", "0033"]],
+      [{ rewards: false, ...paid }, { rewards: false, ...paid, ...coin }, ["0033"]],
+    ] as const) {
+      const prior = plan(priorOpts);
+      const next = plan(nextOpts);
+      const step = await validateAppendOnlyMigrationTransition(
+        prior.migrations,
+        next.migrations,
+      );
+      assert.deepEqual(
+        step.appended.map((m) => m.name.slice(0, 4)),
+        expected,
+      );
       const equal = await verifyAppendOnlySchemaEquivalence(prior, next);
       assert.equal(equal.upgradedSchemaSha256, equal.freshSuccessorSchemaSha256);
     }
