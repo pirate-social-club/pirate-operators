@@ -1707,15 +1707,40 @@ test(
         "posted",
       );
 
-      // 1. Concurrent warm listener + staggered cold listener entering mid-repair
-      // on a frozen clock share ONE chain check; delayed keepAudioSongs is skipped;
-      // staggered listener gets no verifyFresh so gated R2 writeback does not repeat RPCs.
+      // 1. Concurrent warm listener, staggered cold listener, AND warm-entry
+      // listener paused in verifyLocalAudioSong (hitting the post-await drop
+      // branch when held ages out) share ONE chain check; delayed keepAudioSongs
+      // is skipped; joined listeners omit verifyFresh so gated R2 writeback does
+      // not repeat RPCs.
       await publicSongAudio(input, intent.postId);
       const listenerA = await publicSongAudio(input, intent.postId);
       const listenerWarmB = await publicSongAudio(input, intent.postId);
       assert.ok(listenerA.verifyFresh && listenerWarmB.verifyFresh);
 
-      now += 5_000;
+      now += PUBLIC_RESULT_MAX_MS - 1_000;
+      const dbBox1 = { DB: db };
+      const b1InD1 = Promise.withResolvers<void>();
+      const b1ResumeD1 = Promise.withResolvers<void>();
+      activeReleases.push(() => b1ResumeD1.resolve());
+      let restoreDb1: (() => void) | undefined = interceptPrimaryBatches(dbBox1, async (sqls, run) => {
+        if (restoreDb1 && sqls.some((s) => s.includes("public_post_revisions"))) {
+          restoreDb1?.();
+          restoreDb1 = undefined;
+          b1InD1.resolve();
+          await b1ResumeD1.promise;
+        }
+        return run();
+      });
+      const overlappedB = publicSongAudio({ ...input, db: dbBox1.DB }, intent.postId);
+      await Promise.race([
+        b1InD1.promise,
+        overlappedB.then(() => {
+          throw new Error("overlappedB settled before pausing in verifyLocalAudioSong");
+        }),
+      ]);
+
+      // Age held past 90 s so overlappedB enters the post-await drop branch when resumed.
+      now += 2_000;
       const callsBefore = receiptCalls;
       const receiptEntered = Promise.withResolvers<void>();
       const receiptRelease = Promise.withResolvers<void>();
@@ -1732,6 +1757,7 @@ test(
           throw new Error("restoreA settled before entering getTransactionReceipt");
         }),
       ]);
+      b1ResumeD1.resolve();
       const restoreWarmB = listenerWarmB.verifyFresh();
       const staggeredB = publicSongAudio(input, intent.postId);
       await keepAudioSongs(
@@ -1748,24 +1774,31 @@ test(
       await new Promise((resolve) => setTimeout(resolve, 10));
       receiptRelease.resolve();
 
-      const [freshA, freshWarmB, freshStaggeredB] = await Promise.all([
+      const [freshA, freshWarmB, freshStaggeredB, freshOverlappedB] = await Promise.all([
         restoreA,
         restoreWarmB,
         staggeredB,
+        overlappedB,
       ]);
       await flushRefreshes();
       await freshA.revalidate();
       await freshWarmB.revalidate();
       await freshStaggeredB.revalidate();
+      await freshOverlappedB.revalidate();
       assert.equal(
         freshStaggeredB.verifyFresh,
         undefined,
         "staggered listener joining active repair must not re-drop and repeat RPCs before writeback",
       );
       assert.equal(
+        freshOverlappedB.verifyFresh,
+        undefined,
+        "warm-entry listener resuming mid-repair must join without verifyFresh or detaching repair",
+      );
+      assert.equal(
         receiptCalls - callsBefore,
         1,
-        "concurrent warm and staggered listeners must share one fresh chain check",
+        "concurrent warm, staggered, and D1-overlapped listeners must share one fresh chain check",
       );
       assert.ok(store.peek(key), "restored fresh proof must remain kept in store");
 
@@ -1857,6 +1890,32 @@ test(
       assert.ok(proofB && proofB !== proofA, "feed prewarm replaced kept entry at same timestamp");
 
       revoked = true;
+      const dbBox5 = { DB: db };
+      const b5InD1 = Promise.withResolvers<void>();
+      const b5ResumeD1 = Promise.withResolvers<void>();
+      activeReleases.push(() => b5ResumeD1.resolve());
+      let restoreDb5: (() => void) | undefined = interceptPrimaryBatches(dbBox5, async (sqls, run) => {
+        if (restoreDb5 && sqls.some((s) => s.includes("public_post_revisions"))) {
+          restoreDb5?.();
+          restoreDb5 = undefined;
+          b5InD1.resolve();
+          await b5ResumeD1.promise;
+        }
+        return run();
+      });
+      const revOverlappedB = publicSongAudio({ ...input, db: dbBox5.DB }, intent.postId);
+      await Promise.race([
+        b5InD1.promise,
+        revOverlappedB.then(
+          () => {
+            throw new Error("revOverlappedB resolved before pausing in verifyLocalAudioSong");
+          },
+          (err) => {
+            throw err;
+          },
+        ),
+      ]);
+
       const revEntered = Promise.withResolvers<void>();
       const revRelease = Promise.withResolvers<void>();
       activeReleases.push(() => revRelease.resolve());
@@ -1877,6 +1936,7 @@ test(
           },
         ),
       ]);
+      b5ResumeD1.resolve();
       const revStaggeredB = publicSongAudio(input, intent.postId);
       await new Promise((resolve) => setTimeout(resolve, 10));
       revRelease.resolve();
@@ -1886,13 +1946,17 @@ test(
         (err: unknown) => err instanceof CommunityError && err.status === 404 && err.code === "public_song_not_found",
       );
       await assert.rejects(
+        () => revOverlappedB,
+        (err: unknown) => err instanceof CommunityError && err.status === 404 && err.code === "public_song_not_found",
+      );
+      await assert.rejects(
         () => revStaggeredB,
         (err: unknown) => err instanceof CommunityError && err.status === 404 && err.code === "public_song_not_found",
       );
       assert.equal(
         configCalls - configsBeforeRev,
         1,
-        "staggered listener during revoked repair must fast-404 with zero second RPC",
+        "staggered and D1-overlapped listeners during revoked repair must fast-404 with zero second RPC",
       );
       assert.equal(store.peek(key), undefined, "revoked repair must retire kept proof");
       await assert.rejects(

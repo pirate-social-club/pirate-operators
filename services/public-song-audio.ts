@@ -494,7 +494,7 @@ export async function publicSongAudio(
       }
       if (local === "ok" && isProofFreshAndCurrent(store, held)) {
         checkedHeld = held;
-      } else {
+      } else if (store.peek<KeptAudioSong>(key) === held) {
         store.drop(key);
       }
     }
@@ -776,7 +776,10 @@ export async function publicSongAudio(
     return proveFreshUnshared(minRestorationId);
   };
 
-  return entryRepair
-    ? readShared(false, entryRepair.id, entryRepair.songGeneration)
+  const repair =
+    entryRepair ??
+    (!store.peek<KeptAudioSong>(key) ? activeRestorations.get(store)?.get(key) : undefined);
+  return repair
+    ? readShared(false, repair.id, repair.songGeneration)
     : readShared(true);
 }
