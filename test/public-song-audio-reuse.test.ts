@@ -1187,13 +1187,13 @@ async function postedV4Fixture(t: test.TestContext) {
 test("provisional configuration reads never latch a higher revision ahead of settled fallback", async (t) => {
   const { db, configuration, reads, jobId, intent } = await postedV4Fixture(t);
   await db
-    .prepare("UPDATE publication_jobs SET phase='published' WHERE job_id=?")
-    .bind(jobId)
-    .run();
-  await db
     .prepare(
       "UPDATE publication_catalog_obligations SET state='complete',promotion_receipt_json='{\"txHash\":\"0x1\"}' WHERE job_id=?",
     )
+    .bind(jobId)
+    .run();
+  await db
+    .prepare("UPDATE publication_jobs SET phase='published' WHERE job_id=?")
     .bind(jobId)
     .run();
 
@@ -1230,8 +1230,34 @@ test("provisional configuration reads never latch a higher revision ahead of set
   await provAudio.revalidate();
   assert.equal(store.peek(`songaudio:${rev1.communityId}:${intent.postId}`), undefined);
 
+  // 1b. A provisional proof waiting on R2 must stop if a live route retires its song.
+  const liveRefusalStore = new PublicResultStore({ now: () => now, unreachable: chainUnreachable });
+  const heldAcrossRefusal = await publicSongAudio(
+    {
+      store: liveRefusalStore,
+      db,
+      communityId: rev1.communityId,
+      configuration: async () => rev2,
+      reads: provReads,
+      background: () => {},
+    },
+    intent.postId,
+  );
+  const songGenBefore = songAudioGeneration(liveRefusalStore, rev1.communityId, intent.postId);
+  retireSongAudio(liveRefusalStore, rev1.communityId, intent.postId, now);
+  assert.ok(
+    songAudioGeneration(liveRefusalStore, rev1.communityId, intent.postId) > songGenBefore,
+    "retireSongAudio must not no-op on a tracked provisional song proof",
+  );
+  await assert.rejects(
+    () => heldAcrossRefusal.revalidate(),
+    (err: unknown) => err instanceof CommunityError && err.status === 404 && err.code === "public_song_not_found",
+  );
+
   // 2. Reorg drops provisional rev 2 and falls back to settled rev 1: must NOT
-  // reject rev 1 < rev 2 with 503 public_audio_proof_expired.
+  // reject rev 1 < rev 2 with 503 public_audio_proof_expired, AND landing the
+  // first settled config must fence any provisional rev 2 proof waiting on R2.
+  const authGenBeforeSettle = authorityGeneration(store, rev1.communityId);
   const settledReads = { ...reads, configurationProvisional: async () => false };
   const settledConfig = await publicConfiguration({
     store,
@@ -1241,6 +1267,14 @@ test("provisional configuration reads never latch a higher revision ahead of set
     background: () => {},
   });
   assert.equal(settledConfig.configurationRevision, rev1.configurationRevision);
+  assert.ok(
+    authorityGeneration(store, rev1.communityId) > authGenBeforeSettle,
+    "first settled configuration must advance authorityGeneration past earlier provisional proofs",
+  );
+  await assert.rejects(
+    () => provAudio.revalidate(),
+    (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
+  );
   assert.ok(store.peek(`configuration:${rev1.communityId}`));
 
   const settledAudio = await publicSongAudio(

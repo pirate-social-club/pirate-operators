@@ -170,9 +170,10 @@ export function observeConfiguration(
     return { accepted: true, generation: state.generation };
   }
 
-  // Strictly newer configurationRevision always advances authority.
+  // Strictly newer configurationRevision always advances authority (including
+  // the first settled observation, so earlier provisional proofs are fenced).
   if (nextRevision > state.revision) {
-    if (state.revision !== -1) state.generation++;
+    state.generation++;
     state.revision = nextRevision;
     state.canonical = nextCanonical;
     state.observedAt = since;
@@ -195,7 +196,7 @@ export function observeConfiguration(
   if (state.observedAt <= now && since < state.observedAt) {
     return { accepted: false, generation: state.generation };
   }
-  if (state.canonical !== undefined) state.generation++;
+  state.generation++;
   state.canonical = nextCanonical;
   state.observedAt = since;
   store.retire((value) => {
@@ -390,6 +391,17 @@ export function retireSongAudio(
   if (!state) return;
   lruAdd(state.refusedSongs, postId);
   store.refuse(`songaudio:${communityId}:${postId}`, since);
+}
+
+/** Records a song as tracked in the bounded LRU without clearing refusal
+ * state, so live refusals still fence in-flight provisional R2 revalidations. */
+export function trackKnownSongAudio(
+  store: PublicResultStore,
+  communityId: string,
+  postId: string,
+) {
+  const state = communityAuthorityState(store, communityId);
+  lruAdd(state.knownSongs, postId);
 }
 
 /** Marks a song as validly proved and clears any prior refusal marker. */

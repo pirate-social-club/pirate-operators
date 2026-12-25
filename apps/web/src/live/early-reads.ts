@@ -66,10 +66,30 @@ function warmFirstVideo(
       ) {
         return;
       }
+      const isValidPosts = (value: unknown) =>
+        Array.isArray(value) &&
+        value.every((item) => {
+          if (!item || typeof item !== "object") return false;
+          const post = item as Record<string, unknown>;
+          const manifest = post.manifest as Record<string, unknown> | null | undefined;
+          return (
+            !!manifest &&
+            typeof manifest === "object" &&
+            typeof manifest.postId === "string" &&
+            typeof manifest.authorId === "string" &&
+            typeof manifest.title === "string" &&
+            typeof post.audioUrl === "string" &&
+            (post.artworkUrl === undefined || typeof post.artworkUrl === "string") &&
+            (post.artist === undefined || typeof post.artist === "string")
+          );
+        });
       if (
         !community ||
         typeof community !== "object" ||
         community.communityId !== client.communityId ||
+        typeof community.name !== "string" ||
+        !community.name.trim() ||
+        !isValidPosts(community.posts) ||
         (Array.isArray(community.livePosts) &&
           community.livePosts.some(
             (post) =>

@@ -1127,6 +1127,50 @@ test("FeedVideoPlayer adopts a fresh early video without reloading and dispatche
   expect(shownCount).toBe(1);
 });
 
+test("FeedVideoPlayer adopts a failed early video, shows error state, and notifies MediaFeed via microtask", async () => {
+  const item = makeItem(1);
+  const earlyVideo = document.createElement("video");
+  earlyVideo.src = item.playbackUrl;
+  Object.defineProperty(earlyVideo, "error", {
+    configurable: true,
+    value: { code: 4, message: "MEDIA_ERR_SRC_NOT_SUPPORTED" },
+  });
+  const globals = globalThis as { pirateEarlyVideo?: EarlyVideo };
+  globals.pirateEarlyVideo = {
+    url: item.playbackUrl,
+    video: earlyVideo,
+    at: performance.now(),
+    cancel: () => {},
+    disarm: () => {},
+  };
+  const loadSpy = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+
+  let shownCount = 0;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(
+    () => (
+      <MediaFeed
+        client={{ feed: async () => ({ version: MEDIA_VERSION, items: [item], cursor: null }) }}
+        onShare={() => {}}
+        onSong={() => {}}
+        onBrowse={() => {}}
+        onShown={() => {
+          shownCount += 1;
+        }}
+      />
+    ),
+    host,
+  );
+  disposers.push(dispose);
+  await settle();
+
+  expect(loadSpy).not.toHaveBeenCalled();
+  expect(host.querySelector('[role="alert"]')).not.toBeNull();
+  expect(shownCount).toBe(1);
+});
+
 test("claimEarlyVideo cancels mismatched or expired early videos and disposeEarlyVideo prevents late warmup", () => {
   const globals = globalThis as {
     pirateEarlyVideo?: EarlyVideo;

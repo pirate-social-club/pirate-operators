@@ -37,6 +37,7 @@ export function FeedVideoPlayer(props: Props) {
   let pending = false;
   let ready = false; // DOM events can run before the loading signal has flushed.
   let inUserGesture = false;
+  let disposed = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const onLoadedMetadata = () => {
@@ -63,6 +64,7 @@ export function FeedVideoPlayer(props: Props) {
     pending = false;
   }
   onCleanup(() => {
+    disposed = true;
     cancel();
     video.removeEventListener("loadedmetadata", onLoadedMetadata);
     video.removeEventListener("error", onError);
@@ -131,15 +133,33 @@ export function FeedVideoPlayer(props: Props) {
     if (video.parentNode !== slot) slot.appendChild(video);
     // Adopted early video already started this exact URL: keep its single range
     // request and synchronize state/events now that the element is mounted.
+    // Defer synthetic events one microtask so Solid commits MediaFeed's active()
+    // before onFirstFrame runs (preserving onShown and next-video preloading).
     if (before === undefined && adopted && url === initialUrl) {
       video.muted = untrack(() => props.isMuted);
       if (video.error) {
-        video.dispatchEvent(new Event("error"));
+        onError();
+        const errorGen = generation;
+        queueMicrotask(() => {
+          if (!disposed && video.isConnected && generation === errorGen && video.error) {
+            video.dispatchEvent(new Event("error"));
+          }
+        });
       } else if (video.readyState >= 1) {
         ready = true;
         setLoading(false);
+        const readyGen = generation;
         if (video.readyState >= 2) {
-          video.dispatchEvent(new Event("loadeddata"));
+          queueMicrotask(() => {
+            if (
+              !disposed &&
+              video.isConnected &&
+              generation === readyGen &&
+              video.readyState >= 2
+            ) {
+              video.dispatchEvent(new Event("loadeddata"));
+            }
+          });
         }
         if (untrack(() => props.isPlaying)) void play();
       }

@@ -15,6 +15,7 @@ import {
   songAudioGeneration,
   songAudioRefused,
   songGenerationFromSnapshot,
+  trackKnownSongAudio,
   type SongGenerationSnapshot,
 } from "./public-result-local.ts";
 import {
@@ -537,7 +538,8 @@ export async function publicSongAudio(
         check.incomplete();
         throw new AuthoritySupersededError();
       }
-      if (!provisional) clearSongAudioRefusal(store, communityId, postId);
+      if (provisional) trackKnownSongAudio(store, communityId, postId);
+      else clearSongAudioRefusal(store, communityId, postId);
       return {
         config,
         authorityGeneration: authGen,
@@ -648,7 +650,8 @@ export async function publicSongAudio(
       record,
     };
     insist(isProofLive(store, own), "public_audio_proof_expired", 503);
-    if (!provisional) clearSongAudioRefusal(store, communityId, postId);
+    if (provisional) trackKnownSongAudio(store, communityId, postId);
+    else clearSongAudioRefusal(store, communityId, postId);
     return {
       config: own.config,
       record: own.record,
