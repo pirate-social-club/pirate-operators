@@ -411,100 +411,6 @@ async function launch(
   progress: ReturnType<typeof launchDiagnostics>,
   options?: Web2StaleSafeWaitOptions,
 ) {
-  const launchAbort = new AbortController();
-  let stopped = false,
-    active: { stop(): Promise<void>; absent(): boolean } | undefined,
-    custodyCleared: (() => void) | undefined;
-  const stop = () => {
-    stopped = true;
-    launchAbort.abort(Error("web2_native_cancelled"));
-    const owner = active;
-    void owner?.stop().then(
-      () => custodyCleared?.(),
-      () => {
-        process.exitCode = 1;
-        if (owner.absent()) {
-          custodyCleared?.();
-          return;
-        }
-        process.stderr.write(
-          "Native process custody remains held; correct the failure before signalling cleanup again.\n",
-        );
-      },
-    );
-  };
-  process.on("SIGTERM", stop);
-  process.on("SIGINT", stop);
-  try {
-    // Prepare and start in a nested scope so startup objects (config, the
-    // 29,000-entry release.files inventory, verificationScope, graph, plan,
-    // RPC client and IPFS cache) are eligible for GC before awaiting terminal.
-    const served = await prepareAndStartServe(
-      configPath,
-      progress,
-      launchAbort,
-      () => stopped,
-      (owner) => { active = owner; },
-      options,
-    );
-    let primaryFailed = false;
-    try {
-      progress.step = "terminal";
-      const result = await served.terminal;
-      assert(
-        stopped && result.code === 0 && result.signal === null,
-        "unexpected_web2_native_exit",
-      );
-    } catch (error) {
-      primaryFailed = true;
-      progress.failure(error);
-      throw error;
-    } finally {
-      try {
-        await served.owner.stop();
-      } catch (error) {
-        progress.step = "cleanup";
-        progress.failure(error);
-        if (!primaryFailed) throw error;
-      } finally {
-        if (served.owner.absent()) active = undefined;
-      }
-    }
-  } catch (error) {
-    if (active) {
-      // Keep the actual owner reachable on uncertain cleanup. No fresh process,
-      // adoption, automatic retry or false terminal proof follows this failure.
-      process.exitCode = 1;
-      process.stderr.write(
-        "Native launcher retains unresolved child custody; signal this same owner after correcting the failure.\n",
-      );
-      const hold = setInterval(() => {}, 60000);
-      try {
-        await new Promise<void>((resolve) => {
-          custodyCleared = resolve;
-        });
-      } finally {
-        clearInterval(hold);
-      }
-    }
-    throw error;
-  } finally {
-    process.removeListener("SIGTERM", stop);
-    process.removeListener("SIGINT", stop);
-  }
-}
-
-async function prepareAndStartServe(
-  configPath: string,
-  progress: ReturnType<typeof launchDiagnostics>,
-  launchAbort: AbortController,
-  isStopped: () => boolean,
-  setActive: (owner: { stop(): Promise<void>; absent(): boolean } | undefined) => void,
-  options?: Web2StaleSafeWaitOptions,
-): Promise<{
-  terminal: Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>;
-  owner: { stop(): Promise<void>; absent(): boolean };
-}> {
   const config = await readPrivateJSON<Web2LaunchConfiguration>(
     configPath,
     16 * 1024 ** 2,
@@ -679,6 +585,7 @@ async function prepareAndStartServe(
   };
   progress.step = "rpc-client";
   const { client, content } = startupReads(deployment, send);
+  const launchAbort = new AbortController();
   const waitSignal = options?.signal
     ? AbortSignal.any([launchAbort.signal, options.signal])
     : launchAbort.signal;
@@ -797,6 +704,30 @@ async function prepareAndStartServe(
     progress.step = stage + "-admission-recheck";
     await admission();
   };
+  let stopped = false,
+    active: { stop(): Promise<void>; absent(): boolean } | undefined,
+    custodyCleared: (() => void) | undefined;
+  const stop = () => {
+    stopped = true;
+    launchAbort.abort(Error("web2_native_cancelled"));
+    const owner = active;
+    void owner?.stop().then(
+      () => custodyCleared?.(),
+      () => {
+        process.exitCode = 1;
+        if (owner.absent()) {
+          custodyCleared?.();
+          return;
+        }
+        process.stderr.write(
+          "Native process custody remains held; correct the failure before signalling cleanup again.\n",
+        );
+      },
+    );
+  };
+  process.on("SIGTERM", stop);
+  process.on("SIGINT", stop);
+  try {
   await current("preflight");
   progress.step = "state-roots";
   for (const root of Object.values(graph.stateRoots))
@@ -878,13 +809,10 @@ async function prepareAndStartServe(
       hash(await readFile(executable)) === release.files.workerd,
     "web2_native_binary_changed",
   );
-  async function phase(mode: "initialize" | "serve"): Promise<{
-    terminal: Promise<{ code: number | null; signal: NodeJS.Signals | null; error?: Error }>;
-    owner: { stop(): Promise<void>; absent(): boolean };
-  } | void> {
+  async function phase(mode: "initialize" | "serve") {
     progress.phase = mode;
     progress.step = "start";
-    assert(!isStopped(), "web2_native_cancelled");
+    assert(!stopped, "web2_native_cancelled");
     await current("pre-config");
     progress.step = "native-config";
     const bootId = randomBytes(32).toString("hex"),
@@ -919,7 +847,7 @@ async function prepareAndStartServe(
     await syncDirectory(scratch);
     await current("pre-spawn");
     progress.step = "spawn";
-    assert(!isStopped(), "web2_native_cancelled");
+    assert(!stopped, "web2_native_cancelled");
     // The signed graph uses absolute schema/module paths. Cap'n Proto resolves
     // leading-slash imports against an explicit import root, not the host root.
     // Docker does not inherit the host service's UMask. Both workerd
@@ -1027,9 +955,8 @@ async function prepareAndStartServe(
       },
     };
     // Ownership is reachable before any asynchronous identity or disk read.
-    setActive(owner);
+    active = owner;
     let primaryFailed = false;
-    let handoffServe = false;
     try {
       await spawned;
       progress.step = "identity";
@@ -1119,34 +1046,58 @@ async function prepareAndStartServe(
       }
       await syncDirectory(scratch);
       if (mode === "serve") {
-        handoffServe = true;
-        return { terminal, owner };
+        progress.step = "terminal";
+        const result = await terminal;
+        assert(
+          stopped && result.code === 0 && result.signal === null,
+          "unexpected_web2_native_exit",
+        );
       }
     } catch (error) {
       primaryFailed = true;
       progress.failure(error);
       throw error;
     } finally {
-      if (!handoffServe) {
-        try {
-          await owner.stop();
-        } catch (error) {
-          // Report both before a possible custody hold. Keep the first rejection.
-          progress.step = "cleanup";
-          progress.failure(error);
-          if (!primaryFailed) throw error;
-        } finally {
-          if (custodyAbsent) setActive(undefined);
-        }
+      try {
+        await owner.stop();
+      } catch (error) {
+        // Report both before a possible custody hold. Keep the first rejection.
+        progress.step = "cleanup";
+        progress.failure(error);
+        if (!primaryFailed) throw error;
+      } finally {
+        if (custodyAbsent) active = undefined;
       }
     }
   }
-  // The real idempotent initializer checks the retained ledger/original on every
-  // boot before queue/scheduler ingress opens. It does not reset application data.
-  await phase("initialize");
-  const served = await phase("serve");
-  assert(served, "web2_native_serve_unavailable");
-  return served;
+  try {
+    // The real idempotent initializer checks the retained ledger/original on every
+    // boot before queue/scheduler ingress opens. It does not reset application data.
+    await phase("initialize");
+    await phase("serve");
+  } catch (error) {
+    if (active) {
+      // Keep the actual owner reachable on uncertain cleanup. No fresh process,
+      // adoption, automatic retry or false terminal proof follows this failure.
+      process.exitCode = 1;
+      process.stderr.write(
+        "Native launcher retains unresolved child custody; signal this same owner after correcting the failure.\n",
+      );
+      const hold = setInterval(() => {}, 60000);
+      try {
+        await new Promise<void>((resolve) => {
+          custodyCleared = resolve;
+        });
+      } finally {
+        clearInterval(hold);
+      }
+    }
+    throw error;
+  }
+  } finally {
+    process.removeListener("SIGTERM", stop);
+    process.removeListener("SIGINT", stop);
+  }
 }
 if (
   process.argv[1] &&

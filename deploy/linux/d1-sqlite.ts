@@ -99,8 +99,6 @@ export function openSqliteD1(file: string): SqliteD1 {
   db.exec("PRAGMA journal_mode=WAL");
   db.exec("PRAGMA foreign_keys=ON");
   db.exec("PRAGMA busy_timeout=5000");
-  db.exec("PRAGMA cache_size=-16000");
-  db.exec("PRAGMA temp_store=MEMORY");
   const statementsCache = new Map<string, StatementSync>();
   const prepared = (sql: string): StatementSync => {
     let stmt = statementsCache.get(sql);
