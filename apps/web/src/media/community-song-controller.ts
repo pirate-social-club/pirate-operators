@@ -314,6 +314,7 @@ function waitsOnPermission(
  * provider or synthesized receipt. */
 export class CommunitySongController {
   private record: CommunitySongDraft | null = null;
+  private verifiedJobId?: string;
   private busy = false;
   private generation = 0;
   private operationGeneration = 0;
@@ -906,11 +907,11 @@ export class CommunitySongController {
       { headers: { "x-pirate-posting-steps": "1" } },
       signal,
     );
-    // The server never takes "posted" back, so neither does this page: a later
-    // answer without it may be an older server's, as during a deployment. Only
-    // that fact is carried over; the rest of the answer counts as it came.
+    // An older server can omit "posted". A detailed return to publication
+    // without it means the block was lost and the host is posting again.
+    const reposting = answer.phase === "publication" && answer.steps?.length && !answer.posted;
     const job: CommunityJobView =
-      draft.job?.posted === true && draft.job.jobId === answer.jobId
+      !reposting && draft.job?.posted === true && draft.job.jobId === answer.jobId
         ? { ...answer, posted: true }
         : answer;
     // A page opened before an update must survive what the server says after it.
@@ -955,19 +956,27 @@ export class CommunitySongController {
       phase: "publish" as const,
       reasonCode: reason,
     };
-    const elapsed = (job.observedAt ?? 0) - (job.publishedAt ?? 0);
+    if (reposting) this.verifiedJobId = undefined;
+    const elapsed = (job.observedAt ?? 0) - (job.postedAt ?? job.publishedAt ?? 0);
     // The list takes a posted song before its job has ended. Until it does, a
     // read of the list that fails changes nothing: the song stays posted.
     const early = job.phase !== "published" && reason === "publication_posted" &&
       RUNNING_PHASES.includes(job.phase) ? saved : null;
     if (job.phase === "published" || early) {
+      const linked = {
+        status: "published" as const,
+        submissionId: draft.submissionId,
+        postId: draft.postId!,
+        postHref: `/#song-${draft.postId}`,
+      };
+      const unanswered = () => this.verifiedJobId === job.jobId ? linked : early!;
       const look = <T>(path: string) => {
         const read = this.http<T>(path, {}, signal);
         return early ? read.catch(() => null) : read;
       };
       const feed = await look<CommunityFeed>("/api/feed");
       this.assertActive();
-      if (!feed) return early!;
+      if (!feed) return unanswered();
       const matches = feed.posts.filter(
         (post) =>
           post.manifest.postId === draft.postId &&
@@ -976,7 +985,7 @@ export class CommunitySongController {
       // A posted song that the feed does not show yet stays posted.
       if (feed.communityId !== draft.communityId || matches.length !== 1)
         return (
-          (detailed && elapsed < 60_000 && reason !== "publication_outdated_posted" ? null : saved) || {
+          (detailed && !early && elapsed < 60_000 && reason !== "publication_outdated_posted" ? null : saved) || {
             status: "reconciling",
             submissionId: draft.submissionId,
             resumable: false,
@@ -989,7 +998,7 @@ export class CommunitySongController {
         post: { communityId: string; postId: string; authorId: string };
         transactionHash: string;
       }>(`/api/public/posts/${draft.postId}/proof`);
-      if (!proof) return early!;
+      if (!proof) return unanswered();
       if (
         proof.schema !== "pirate.community-publication-proof/1" ||
         proof.post.communityId !== draft.communityId ||
@@ -999,12 +1008,8 @@ export class CommunitySongController {
       )
         throw new Error("Published feed/proof identity changed.");
       this.assertActive();
-      return {
-        status: "published",
-        submissionId: draft.submissionId,
-        postId: draft.postId!,
-        postHref: `/#song-${draft.postId}`,
-      };
+      this.verifiedJobId = job.jobId;
+      return linked;
     }
     if (saved) return saved;
     // The server says these two on any running phase, "uncertain" included.
@@ -1070,7 +1075,8 @@ export class CommunitySongController {
         return receipt;
       if ((job.observedAt ?? 0) - (job.publishedAt ?? 0) >= 15_000)
         return { ...receipt, karaokePending: true };
-    } else if (!RUNNING_PHASES.includes(job.phase)) return receipt;
+    } else if (!RUNNING_PHASES.includes(job.phase) ||
+        (job.postedAt != null && (job.observedAt ?? 0) - job.postedAt >= 60_000)) return receipt;
     return {
       status: "processing", submissionId: job.submissionId, phase: "publish",
       steps: job.steps, observedAt: job.observedAt,

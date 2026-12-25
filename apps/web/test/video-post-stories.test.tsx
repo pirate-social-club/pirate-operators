@@ -190,7 +190,7 @@ function twoTabs(detailed = false, videoId?: string) {
     save: async (record) => { saved = record; },
     remove: async () => { saved = null; },
   };
-  const host = { online: true, slow: false, reserved: [] as string[], received: [] as string[], withdrawn: [] as string[] };
+  const host = { online: true, slow: false, waiting: false, beforeRead: async () => {}, reserved: [] as string[], received: [] as string[], withdrawn: [] as string[] };
   const states = new Map<string, string>();
   const transport: typeof fetch = async (input, init) => {
     const path = String(input);
@@ -219,6 +219,11 @@ function twoTabs(detailed = false, videoId?: string) {
       states.set(id, "queued");
     }
     if (detailed && states.get(id) === "queued") {
+      if (init?.method !== "PUT") await host.beforeRead();
+      if (host.waiting)
+        return Response.json({ id, state: "processing", purpose: "public-feed", canRetry: false,
+          expiresAt: 4_102_444_800_000, error: "publication_publisher_balance_low",
+          steps: [{ key: "saving", state: "waiting", startedAt: 1000 }] });
       const ready = init?.method !== "PUT";
       return Response.json({ id, state: ready ? "ready" : "queued", purpose: "public-feed", canRetry: false,
         expiresAt: 4_102_444_800_000, observedAt: 2000,
@@ -521,3 +526,34 @@ test.each([undefined, "33333333-3333-4333-8333-333333333333"])(
     }
     expect(host.received).toEqual(["steps.mp4"]);
   }, 20_000);
+
+test("another video can be posted while the host waits for funds for the first", async () => {
+  const { host, open } = twoTabs(true);
+  host.waiting = true;
+  const first = await open("first.mp4");
+  await first.post();
+  await first.press("Post another video");
+  await first.press("Next");
+  await chooseFile(first.root, "second.mp4");
+  await first.post();
+  await vi.waitFor(() => expect(host.received).toEqual(["first.mp4", "second.mp4"]), { timeout: 5000 });
+  expect(host.withdrawn).toEqual([]);
+  expect(host.reserved).toHaveLength(2);
+}, 20_000);
+
+test("reopening a ready video waits for the host, which can have lost its block", async () => {
+  const { host, open, mount } = twoTabs(true);
+  const first = await open("before.mp4");
+  await first.post();
+  await vi.waitFor(() => expect(first.root.querySelector("h2")?.textContent).toBe("Posted"), { timeout: 8000 });
+  let resume!: () => void;
+  host.beforeRead = () => new Promise<void>(resolve => { resume = resolve; });
+  const next = mount();
+  await vi.waitFor(() => expect(resume).toBeDefined());
+  flush();
+  expect(next.root.textContent).not.toContain("Posted");
+  host.waiting = true;
+  resume();
+  await vi.waitFor(() => expect(next.root.textContent).toContain("Waiting for funds to post."));
+  expect(host.received).toEqual(["before.mp4"]);
+}, 20_000);

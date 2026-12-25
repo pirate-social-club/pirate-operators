@@ -1,4 +1,5 @@
 import { postingColumns, songPosting, type PostingColumns } from "./posting-steps.ts";
+import { ALIGNMENT_RETRY_MS } from "./karaoke-auto-alignment.ts";
 import { saveUploadArtist } from "./song-changes.ts";
 import { CATALOG_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
@@ -180,7 +181,7 @@ export async function communityReleaseApi(
         (SELECT p.prepared_json FROM external_operations p WHERE p.job_id=j.job_id AND p.step='publication') AS post_json,
         ${confirmedPost("j")} AS on_chain FROM publication_jobs j JOIN media_submissions s ON s.submission_id=j.submission_id WHERE j.job_id=? AND s.account_id=?`,
     )
-      .bind(id, session.account_id)
+      .bind(...(detailed && karaoke ? [Date.now() - ALIGNMENT_RETRY_MS] : []), id, session.account_id)
       .first<PostingColumns & {
         job_id: string;
         submission_id: string;
@@ -236,7 +237,7 @@ export async function communityReleaseApi(
     // for its author the song is being posted, and nothing is asked of them.
     if (owned.post_json && !["failed", "held"].includes(owned.phase) &&
         owned.on_chain && await postLost(owned.post_json)) {
-      const reposting = { ...owned, phase: "publication", error_code: null };
+      const reposting = { ...owned, phase: "publication", error_code: null, on_chain: 0 };
       return reply({
         schema: "pirate.publication-job-view/1",
         jobId: owned.job_id,

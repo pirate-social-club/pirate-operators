@@ -95,7 +95,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
   const phone = createPhoneLayout();
   const page = !mobile && !untrack(phone);
   const words = postingWords();
-  const following = () => !uploading() && completedUpload() && !!record()?.status?.steps?.length;
+  const following = () => !busy() && completedUpload() && !!record()?.status?.steps?.length;
   const ready = () => record()?.status?.state === "ready";
   const videoLink = () => linkedVideo(`#video-${record()?.status?.id}`);
   let picker: HTMLInputElement | undefined;
@@ -479,7 +479,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
       <Show when={following()}>
         <SongStateFrame video closeLabel={words.closeVideo} onClose={props.onExit}
           reserveAction={!ready()}
-          action={ready() && (
+          action={ready() ? (
             <Show when={videoLink()} fallback={<Button class="w-full" size="lg" onClick={posted}>{words.home}</Button>}>
               {(id) => (
                 <a class={cn(buttonVariants({ size: "lg" }), "w-full")} href={`/#video-${id()}`}>
@@ -487,6 +487,11 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
                 </a>
               )}
             </Show>
+          ) : (
+            <Button class="w-full" size="lg" variant="outline" disabled={!flow.canPostAnother()}
+              onClick={() => send({ type: "START_OVER" })}>
+              {words.anotherVideo}
+            </Button>
           )}>
           <Show when={ready()} fallback={
             <PostingSteps video steps={record()!.status!.steps!} observedAt={record()!.status!.observedAt}

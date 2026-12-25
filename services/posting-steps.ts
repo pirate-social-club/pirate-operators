@@ -2,6 +2,7 @@ import type { PostingStep } from "../apps/web/src/api-contract.ts";
 import type { MediaRecord } from "../packages/community-media/contracts.ts";
 import { jobSteps, type PublicationStep } from "../packages/community/publication-store.ts";
 import { songChangeKey } from "./song-changes.ts";
+import { lostAndSpent } from "./karaoke-tries.ts";
 
 const community = "json_extract(j.authority_json,'$.communityId')";
 // Read in the same snapshot as the job. No provider calls, requests or receipts.
@@ -11,7 +12,7 @@ export function postingColumns(karaoke: boolean) {
       'start',o.started_at,'end',o.completed_at))
       FROM external_operations o WHERE o.job_id=j.job_id) AS operations,
     ${karaoke ? `(SELECT COALESCE((
-      SELECT json_object('state',a.state,'start',a.started_at)
+      SELECT json_object('state',CASE WHEN ${lostAndSpent} THEN 'unavailable' ELSE a.state END,'start',a.started_at)
       FROM public_post_revisions p JOIN json_each(p.manifest_json,'$.media') l
         ON json_extract(l.value,'$.role')='lyrics'
       JOIN song_alignments a ON a.community_id=p.community_id AND a.post_id=p.post_id
@@ -39,11 +40,11 @@ export interface PostingColumns {
   alignment: string | null;
 }
 
-const unpaid = (code?: string | null) =>
+export const unpaid = (code?: string | null) =>
   code === "publication_fee_exceeds_cap" || code === "publication_publisher_balance_low";
 
 export function songPosting(job: PostingColumns & {
-  authority_json: string; phase: string; progress_json: string; error_code: string | null;
+  authority_json: string; phase: string; progress_json: string; error_code: string | null; on_chain: number;
 }) {
   const operations: Operation[] = JSON.parse(job.operations);
   const sequence = jobSteps(job);
@@ -88,7 +89,9 @@ export function songPosting(job: PostingColumns & {
       state: !published ? "todo" : alignment.state === "complete" ? "done"
         : alignment.state === "unavailable" ? "unavailable" : "current" });
   }
-  return { steps, observedAt: Date.now(), ...(published ? { publishedAt: job.updated_at } : {}) };
+  const postedAt = job.on_chain ? op("publication")?.end : null;
+  return { steps, observedAt: Date.now(), ...(postedAt != null ? { postedAt } : {}),
+    ...(published ? { publishedAt: job.updated_at } : {}) };
 }
 
 export function videoPostingSteps(record: MediaRecord, observedAt: number) {

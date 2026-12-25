@@ -44,14 +44,16 @@ async function sent() {
   const server = service();
   const context = hostContext();
   let over: Record<string, unknown> = {};
+  const unavailable = new Set<string>();
   const transport: typeof fetch = async (url, init) => {
+    if (unavailable.has(String(url))) return Response.json({}, { status: 503 });
     const reply = await server.transport(url, init);
     if (!String(url).startsWith("/api/jobs/") || !reply.ok) return reply;
     return Response.json({ ...(await reply.json() as object), ...over });
   };
   const owner = captureCommunityOwner(() => context);
   let draft: CommunitySongDraft | null = null;
-  const controller = new CommunitySongController({
+  const open = () => new CommunitySongController({
     owner,
     store: {
       exclusive: (work) => work(),
@@ -61,13 +63,14 @@ async function sent() {
     },
     http: communityHttp(owner, transport),
   });
+  const controller = open();
   await controller.post({
     title: "Posted", lyrics: "Fixture lyrics", language: "en",
     file: mp3("master"), instrumental: mp3("instrumental"), vocals: mp3("vocals"),
   });
   server.state.inFeed = false;
   return {
-    server, controller, writes: server.writes(), draft: () => draft,
+    server, controller, open, unavailable, writes: server.writes(), draft: () => draft,
     answers(next: { phase: string; errorCode: string | null }, more: Record<string, unknown> = {}) {
       server.state.phase = next.phase;
       server.state.errorCode = next.errorCode;
@@ -233,5 +236,52 @@ test("a listed song follows its journal through confirmation and waits at most 1
   page.server.state.inFeed = false;
   assert.equal((await report("published", 59_999, "done")).status, "reconciling");
   assert.deepEqual(await report("published", 60_000, "done"), posted);
+  assert.equal(page.server.writes(), page.writes);
+});
+
+const confirming = { phase: "catalog_confirm", errorCode: "catalog_pending" };
+const publishing = [{ key: "publishing", state: "current", startedAt: 1 }];
+
+test("only a proved link survives unanswered feed and proof reads during confirmation", async () => {
+  const page = await sent();
+  page.server.state.posted = page.server.state.inFeed = page.server.state.listsPosted = true;
+  page.answers(confirming, { steps: publishing, postedAt: 100_000, observedAt: 101_000 });
+  const { postId } = page.server.uploads[0]!, proof = `/api/public/posts/${postId}/proof`;
+  const source = page.controller.source();
+  const link = async () => {
+    const view = await source.refresh();
+    assert.ok(view?.status === "processing");
+    return view.postHref;
+  };
+  page.unavailable.add(proof);
+  assert.equal(await link(), undefined);
+  page.unavailable.clear();
+  assert.equal(await link(), `/#song-${postId}`);
+  for (const path of [proof, "/api/feed"]) {
+    page.unavailable.add(path);
+    assert.equal(await link(), `/#song-${postId}`);
+    page.unavailable.clear();
+  }
+  assert.equal(page.server.writes(), page.writes);
+});
+
+test("the receipt gives a way out after a minute across reload, unless the block was lost", async () => {
+  const page = await sent();
+  page.server.state.posted = true;
+  const progress = { steps: publishing, postedAt: 100_000, observedAt: 159_999 };
+  page.answers(confirming, progress);
+  const first = await page.controller.source().refresh();
+  assert.ok(first && !songSaved(first));
+  page.answers(confirming, { ...progress, observedAt: 160_000 });
+  assert.deepEqual(await page.open().source().refresh(), posted);
+  page.server.state.inFeed = page.server.state.listsPosted = true;
+  const reloaded = page.open();
+  assert.equal((await reloaded.source().refresh())?.status, "published");
+  page.server.state.posted = false;
+  page.answers({ phase: "publication", errorCode: null }, { steps: publishing, observedAt: 200_000 });
+  const lost = await reloaded.source().refresh();
+  assert.ok(lost?.status === "processing" && !songSaved(lost));
+  assert.equal(lost.postHref, undefined);
+  assert.equal(lost.steps?.[0]?.state, "current");
   assert.equal(page.server.writes(), page.writes);
 });

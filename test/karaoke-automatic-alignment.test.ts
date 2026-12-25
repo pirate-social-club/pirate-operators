@@ -470,10 +470,11 @@ test(
 
     f.host.answer = async () =>
       Response.json({ detail: { status: "down" } }, { status: 503 });
-    await f.publish(await f.login());
+    const owner = await f.login(), { jobId } = await f.publish(owner);
     const postId = await f.posted();
     assert.equal(f.host.sent.length, 1);
     assert.deepEqual(await states(), ["uncertain"]);
+    assert.equal(await timing(f, owner.cookie, jobId), "current");
     assert.equal(await f.withoutKaraoke(), undefined, "it is tried again");
     f.budget.advance(86_400);
     await f.tick();
@@ -551,6 +552,12 @@ test(
     await f.tick();
     assert.equal(f.host.sent.length, 4);
     assert.deepEqual(await f.withoutKaraoke(), [postId]);
+    assert.equal(await timing(f, owner.cookie, jobId), "unavailable");
+    await f.cutOff("running");
+    assert.equal(await timing(f, owner.cookie, jobId), "current");
+    await f.wait();
+    assert.equal(await timing(f, owner.cookie, jobId), "unavailable");
+    assert.equal(f.host.sent.length, 4);
   },
 );
 

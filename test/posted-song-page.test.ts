@@ -75,6 +75,11 @@ test("the page says posted from the confirmed receipt on, and links the song as 
       assert.equal(paused.postHref, linked().postHref);
       assert.equal(paused.steps?.find(step => step.key === "publishing")?.state, "current");
       await assert.rejects(controller.resume(), /cannot be resumed/);
+      // A catalogue outage cannot keep the author in the form forever.
+      await db.prepare("UPDATE external_operations SET completed_at=? WHERE job_id=? AND step='publication'")
+        .bind(Date.now() - 61_000, jobId).run();
+      const reopened = await page(f, author, { jobId, submissionId, audio: new Uint8Array(417) });
+      assert.deepEqual(await reopened.controller.source().refresh(), linked());
     },
   });
   assert.ok(seen.before > 0 && seen.open === 1, JSON.stringify(seen));

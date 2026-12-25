@@ -558,6 +558,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     reviewVisible: () => file() !== null && !record(),
     uploadUnconfirmed: () => Boolean(record()?.pending),
     uploading,
+    canPostAnother: () => snapshot().matches("retained"),
     canStartOver: () =>
       !busy() && mediaMayStartOver(record()),
     // The stop is saved before the status read, so a failed read changes nothing.

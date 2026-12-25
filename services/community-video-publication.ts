@@ -52,6 +52,7 @@ import { reconcileWithdrawnVideoCreate } from "./community-video-revert.ts";
 import type { CommunityMedia } from "./community-media.ts";
 import { StageTimes } from "./post-timing.ts";
 import { executePostingAndLook } from "./posting-receipt.ts";
+import { unpaid } from "./posting-steps.ts";
 
 const encode = (value: unknown) => new TextEncoder().encode(canonical(value));
 
@@ -247,6 +248,7 @@ async function dispatch(
       onDispatchWrite?.();
       record = await service.ports.repository.save(record, {
         videoPost: { ...journal, [key]: { ...input, retryAt } },
+        ...(key === "operation" && unpaid(record.error) ? { error: undefined } : {}),
       });
     },
   };
@@ -435,12 +437,14 @@ async function publishInTurn(
           videoPost: journal,
           storedAt: service.ports.now(),
           waitingSince: undefined,
-          ...(record.waitingSince === undefined ? {} : { error: undefined }),
+          ...(record.waitingSince !== undefined || unpaid(record.error) ? { error: undefined } : {}),
         },
         turn,
       );
       place.record = record;
       place.taken = true;
+    } else if (unpaid(record.error)) {
+      record = await repository.save(record, { error: undefined });
     }
     insist(
       canonical(journal) === canonical({ ...identity, manifest }),
