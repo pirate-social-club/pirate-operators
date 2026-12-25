@@ -41,9 +41,11 @@ import {
 import {
   clearVideoTrim,
   deferVideoTrim,
+  forgetVerifiedLocalVideo,
   PINNED_RETRY_MS,
   videoTrimAt,
 } from "./community-video-publication.ts";
+import { forgetVerifiedR2Audio } from "./community-public.ts";
 import {
   ipfsPlayedKey,
   noteStagingTrimmed,
@@ -522,6 +524,49 @@ function compareCandidates(a: CacheCandidate, b: CacheCandidate) {
   return a.retryKey < b.retryKey ? -1 : a.retryKey > b.retryKey ? 1 : 0;
 }
 
+function forgetCheckedLocalCopy(bucket: R2Bucket, candidate: CacheCandidate) {
+  if (candidate.kind === "video") {
+    forgetVerifiedLocalVideo(bucket, candidate.objectKey);
+  } else if (candidate.kind === "song_cache") {
+    forgetVerifiedR2Audio(bucket, candidate.objectKey);
+  }
+}
+
+async function candidateStillActive(
+  ports: PublishedMediaCachePorts,
+  candidate: CacheCandidate,
+): Promise<boolean> {
+  if (candidate.kind === "video") {
+    const current = await ports.repository!
+      .get(candidate.record.id)
+      .catch(() => null);
+    return (
+      current !== null &&
+      current.revision === candidate.record.revision &&
+      current.state === "ready" &&
+      !current.renditionTrimmed &&
+      current.renditionKey === candidate.objectKey
+    );
+  }
+  if (candidate.kind === "song_staging") {
+    const row = await ports.db
+      .prepare(
+        `SELECT 1 AS ok FROM media_submissions s
+         JOIN publication_jobs j ON j.submission_id = s.submission_id
+         WHERE s.submission_id = ? AND s.upload_state = 'sealed'
+           AND s.object_key = ? AND j.phase = 'published'
+           AND NOT EXISTS (
+             SELECT 1 FROM karaoke_state k
+             WHERE k.key = 'mediaCache:stagingTrimmed:' || s.submission_id
+           )`,
+      )
+      .bind(candidate.submissionId, candidate.objectKey)
+      .first<{ ok: number }>();
+    return row?.ok === 1;
+  }
+  return true;
+}
+
 async function markTrimmed(
   ports: PublishedMediaCachePorts,
   candidate: CacheCandidate,
@@ -566,28 +611,32 @@ export async function trimPublishedMediaCache(
   deferVideoTrim(candidate.retryKey, now + PINNED_RETRY_MS);
   const end = performance.now() + TRIM_MS;
 
-  // The index may have lost a file that was never deleted here. Only the
-  // storage can say that it is not gone, so it stays unnamed as trimmed until
-  // storage confirms it holds the pin.
-  if (!(await ports.bucket.head(candidate.objectKey))) {
-    if (!(await inStorage(ports, candidate, end))) return false;
+  const local = !!(await ports.bucket.head(candidate.objectKey));
+  // Also when the index lost the local file, confirm storage and read it back
+  // before clearing the backup warning.
+  if (!(await inStorage(ports, candidate, end))) return false;
+  // A member may have withdrawn or changed the item while storage ran.
+  if (!(await candidateStillActive(ports, candidate))) {
     clearVideoTrim(candidate.retryKey);
-    await markTrimmed(ports, candidate, now);
-    return true;
+    return false;
   }
-
   if (
-    !(await inStorage(ports, candidate, end)) ||
     !(await pinnedCopyReads(ports, candidate, end)) ||
     !(await inStorage(ports, candidate, end))
   )
     return false;
 
-  try {
-    await ports.bucket.delete(candidate.objectKey);
-  } catch {
-    console.warn(candidateNotice(candidate, "local_copy_not_deleted"));
-    return false;
+  if (local) {
+    forgetCheckedLocalCopy(ports.bucket, candidate);
+    try {
+      await ports.bucket.delete(candidate.objectKey);
+    } catch {
+      console.warn(candidateNotice(candidate, "local_copy_not_deleted"));
+      return false;
+    }
+    forgetCheckedLocalCopy(ports.bucket, candidate);
+  } else {
+    forgetCheckedLocalCopy(ports.bucket, candidate);
   }
   clearVideoTrim(candidate.retryKey);
   await markTrimmed(ports, candidate, now);

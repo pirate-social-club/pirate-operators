@@ -1245,6 +1245,7 @@ test("the local copy stays when storage loses the file during the local look", a
   });
   const notices: string[] = [];
   t.mock.method(console, "warn", (line: string) => { notices.push(JSON.parse(line).event); });
+  f.service.ports.cacheLimitBytes = 0;
   f.setNow(f.now() + PUBLIC_RETENTION_MS);
   await f.service.recover();
   assert.deepEqual(notices, ["video_missing_in_storage"]);
@@ -1276,6 +1277,7 @@ test("a video withdrawn before readback is left alone without fetching it back",
       return pin(request);
     };
     try {
+      f.service.ports.cacheLimitBytes = 0;
       f.setNow(f.now() + PUBLIC_RETENTION_MS);
       await f.service.recover();
       assert.equal(withdrew, true);

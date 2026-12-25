@@ -1303,27 +1303,29 @@ exec unshare --mount bash -ec '
   try { await assert.rejects(run(), /setup_or_upgrade_running/); } finally { process.kill(Number(held)); }
 });
 
-test("community copy exempts verified-trimmed published song staging and recent or routine trimmed videos, never unpublished staging or stems", async t => {
+test("community copy exempts verified-trimmed published song staging and recent or routine trimmed videos, never unpublished staging, stems, covers or profile pictures", async t => {
   const { folder, database, notComplete } = await smallSite(t);
   const now = Date.now();
   await database("state/data/db/one.sqlite", `
-    CREATE TABLE media_submissions(submission_id TEXT PRIMARY KEY, object_key TEXT, upload_state TEXT);
-    CREATE TABLE publication_jobs(submission_id TEXT PRIMARY KEY, phase TEXT);
+    CREATE TABLE media_submissions(submission_id TEXT PRIMARY KEY, post_id TEXT, object_key TEXT, upload_state TEXT);
+    CREATE TABLE publication_jobs(submission_id TEXT PRIMARY KEY, phase TEXT, authority_json TEXT);
     CREATE TABLE karaoke_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE media_stems(object_key TEXT, state TEXT);
+    CREATE TABLE community_profiles(community_id TEXT, avatar_ref TEXT, cover_ref TEXT);
     CREATE TABLE community_media(state TEXT, purpose TEXT, expires_at INTEGER, ready_at INTEGER, body TEXT);
     INSERT INTO media_submissions VALUES
-      ('sub_pub_trimmed', 'staging/sub_pub_trimmed/1', 'sealed'),
-      ('sub_pub_kept', 'staging/sub_pub_kept/1', 'sealed'),
-      ('sub_unpub_spoofed', 'staging/sub_unpub_spoofed/1', 'sealed');
+      ('sub_pub_trimmed', 'post_1', 'staging/sub_pub_trimmed/1', 'sealed'),
+      ('sub_pub_kept', 'post_2', 'staging/sub_pub_kept/1', 'sealed'),
+      ('sub_unpub_spoofed', 'post_3', 'staging/sub_unpub_spoofed/1', 'sealed');
     INSERT INTO publication_jobs VALUES
-      ('sub_pub_trimmed', 'published'),
-      ('sub_pub_kept', 'published'),
-      ('sub_unpub_spoofed', 'pin_audio');
+      ('sub_pub_trimmed', 'published', '{"communityId":"c","artwork":{"version":1}}'),
+      ('sub_pub_kept', 'published', '{}'),
+      ('sub_unpub_spoofed', 'pin_audio', '{}');
     INSERT INTO karaoke_state VALUES
       ('mediaCache:stagingTrimmed:sub_pub_trimmed', '${now}'),
       ('mediaCache:stagingTrimmed:sub_unpub_spoofed', '${now}');
     INSERT INTO media_stems VALUES ('stems/sub_pub_trimmed/vocals', 'sealed');
+    INSERT INTO community_profiles VALUES ('c', '/api/public/authors/a/avatar/1', NULL);
     INSERT INTO community_media VALUES
       ('ready', 'public-feed', 9e15, ${now}, '${JSON.stringify({ renditionKey: "video/recent-trimmed", renditionTrimmed: true })}'),
       ('ready', 'public-feed', 9e15, ${now}, '${JSON.stringify({ renditionKey: "video/routine-trimmed", danceIntent: "new_choreography", renditionTrimmed: true })}'),
@@ -1335,6 +1337,8 @@ test("community copy exempts verified-trimmed published song staging and recent 
   await put(folder, { "state/data/objects/media/blobs/0b": "{}" });
   const missing = (await notComplete()).map(row => row.object).sort();
   assert.deepEqual(missing, [
+    "profile-media/c/api/public/authors/a/avatar/1",
+    "song-artwork/c/post_1/1",
     "staging/sub_pub_kept/1",
     "staging/sub_unpub_spoofed/1",
     "stems/sub_pub_trimmed/vocals",

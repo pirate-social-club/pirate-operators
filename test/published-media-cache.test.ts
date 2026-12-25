@@ -203,8 +203,8 @@ test("song staging trims before song audio cache in LRU order, keeps GET /api/up
     .run();
 
   // Place server-only artwork, profile media, and a cached lyric manifest in R2.
-  const artworkKey = `song-artwork/${f.configuration.communityId}/${song1.row.post_id}`;
-  const profileKey = `profile-media/${f.configuration.communityId}/avatar-1`;
+  const artworkKey = `song-artwork/${f.configuration.communityId}/${song1.row.post_id}/1`;
+  const profileKey = `profile-media/${f.configuration.communityId}/api/public/authors/author-1/avatar/v1`;
   const lyricPin = await preparePin(
     new TextEncoder().encode('{"schema":"pirate.lyrics/1"}'),
     "application/json",
@@ -531,4 +531,173 @@ test("host renderer verified audio cache caps disk bytes by LRU and refreshes mt
   await cache.write(shaHuge, huge);
   const filesAfterHuge = (await readdir(directory)).sort();
   assert.deepEqual(filesAfterHuge, [`${shaB}.audio`, `${shaC}.audio`].sort());
+});
+
+test("evicting cached published song audio immediately ends its 1-hour warm verification entry, and warm or 304 song plays update LRU", async (t) => {
+  const f = await ownerSongFixture();
+  t.after(f.dispose);
+  const song = await f.addSong("Warm Cache Song", "warm-cache-song-key");
+  assert.equal((await f.drive(song.sealed.jobId)).phase, "published");
+  const pin = await preparePin(f.managed.audio, "audio/mpeg");
+  const cacheKey = publicIpfsCacheKey(pin.uri, pin.sha256);
+
+  const counts = { fullReads: 0, rangeReads: 0, headReads: 0 };
+  let corruptWithSameMeta = false;
+  let savedHead: R2Object | null = null;
+  const realBucket = f.community.media;
+  const wrappedBucket = new Proxy(realBucket, {
+    get(target, prop) {
+      if (prop === "head") {
+        return async (asked: string) => {
+          if (asked === cacheKey) {
+            counts.headReads++;
+            if (corruptWithSameMeta && savedHead) return savedHead;
+          }
+          return target.head(asked);
+        };
+      }
+      if (prop === "get") {
+        return async (asked: string, options?: R2GetOptions) => {
+          if (asked === cacheKey) {
+            const isRange = Boolean(options && "range" in options && options.range);
+            if (isRange) counts.rangeReads++;
+            else counts.fullReads++;
+            if (corruptWithSameMeta && savedHead) {
+              const flipped = new Uint8Array(savedHead.size).fill(0xff);
+              return {
+                etag: savedHead.etag,
+                version: savedHead.version,
+                size: savedHead.size,
+                body: new Response(flipped).body!,
+              } as unknown as R2ObjectBody;
+            }
+          }
+          return target.get(asked, options);
+        };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  let clock = 1_800_000_000_000;
+  const publicPorts = {
+    client: f.posts.client,
+    profile: f.posts.profile,
+    transport: f.managed.service.pinTransport,
+    contentCache: publicIpfsCache(wrappedBucket),
+    now: () => clock,
+  };
+  await publicSongs(f.community.db, f.configuration, publicPorts);
+  const audioUrl = `${f.configuration.app.origin}/api/public/posts/${song.row.post_id}/audio`;
+  const playedKey = ipfsPlayedKey(
+    f.configuration.communityId,
+    pin.uri,
+    pin.sha256,
+  );
+
+  // 1. Cold fetch caches audio; next read verifies locally and warms #702's 1-hour entry.
+  const first = await publicSongResource(
+    new Request(audioUrl, { headers: { range: "bytes=0-15" } }),
+    f.community.db,
+    f.configuration,
+    publicPorts,
+  );
+  assert.equal(first?.status, 206);
+  await first!.arrayBuffer();
+  clock += 5_000;
+  const second = await publicSongResource(
+    new Request(audioUrl, { headers: { range: "bytes=0-15" } }),
+    f.community.db,
+    f.configuration,
+    publicPorts,
+  );
+  assert.equal(second?.status, 206);
+  await second!.arrayBuffer();
+
+  // 2. Warm range read hits #702's 1-hour entry AND updates play timestamp; 304 updates it too.
+  counts.fullReads = 0;
+  counts.rangeReads = 0;
+  clock += 5_000;
+  const warm = await publicSongResource(
+    new Request(audioUrl, { headers: { range: "bytes=16-31" } }),
+    f.community.db,
+    f.configuration,
+    publicPorts,
+  );
+  assert.equal(warm?.status, 206);
+  assert.deepEqual(
+    new Uint8Array(await warm!.arrayBuffer()),
+    f.managed.audio.slice(16, 32),
+  );
+  assert.deepEqual([counts.fullReads, counts.rangeReads], [0, 1]);
+  assert.equal(
+    (await readMediaPlayed(f.community.db, f.configuration.communityId)).get(playedKey),
+    clock,
+  );
+
+  clock += 5_000;
+  const notModified = await publicSongResource(
+    new Request(audioUrl, { headers: { "if-none-match": `"${pin.sha256}"` } }),
+    f.community.db,
+    f.configuration,
+    publicPorts,
+  );
+  assert.equal(notModified?.status, 304);
+  assert.equal(
+    (await readMediaPlayed(f.community.db, f.configuration.communityId)).get(playedKey),
+    clock,
+  );
+
+  // 3. Evict staging (priority 0) then cached song audio (priority 1) through wrappedBucket.
+  savedHead = await realBucket.head(cacheKey);
+  assert.ok(savedHead);
+  const heldCids = new Set(f.managed.retained.keys());
+  const trim = () =>
+    trimPublishedMediaCache({
+      db: f.community.db,
+      bucket: wrappedBucket,
+      communityId: f.configuration.communityId,
+      now: () => clock,
+      posting: () => ({
+        config: f.configuration,
+        publisher: f.ports.posting.publisher,
+      }),
+      pin: pinHandler(heldCids),
+      transport: f.managed.service.pinTransport,
+      cacheLimitBytes: 0,
+    });
+  assert.equal(await trim(), true);
+  assert.equal(await trim(), true);
+  assert.equal(await realBucket.head(cacheKey), null);
+
+  // 4. Immediately (0 ms later) with corrupt bytes reusing the old ETag/version/size,
+  // HEAD and GET must not use the dropped warm entry; full verification rejects them and restores from IPFS.
+  counts.fullReads = 0;
+  counts.rangeReads = 0;
+  counts.headReads = 0;
+  corruptWithSameMeta = true;
+  const afterDropHead = await publicSongResource(
+    new Request(audioUrl, { method: "HEAD" }),
+    f.community.db,
+    f.configuration,
+    publicPorts,
+  );
+  assert.equal(afterDropHead?.status, 200);
+  assert.deepEqual([counts.headReads, counts.rangeReads, counts.fullReads], [0, 0, 1]);
+
+  counts.fullReads = 0;
+  counts.rangeReads = 0;
+  const afterDropGet = await publicSongResource(
+    new Request(audioUrl, { headers: { range: "bytes=0-15" } }),
+    f.community.db,
+    f.configuration,
+    publicPorts,
+  );
+  assert.equal(afterDropGet?.status, 206);
+  assert.deepEqual(
+    new Uint8Array(await afterDropGet!.arrayBuffer()),
+    f.managed.audio.slice(0, 16),
+  );
+  assert.deepEqual([counts.rangeReads, counts.fullReads], [0, 1]);
 });
