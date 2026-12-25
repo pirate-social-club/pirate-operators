@@ -2,6 +2,7 @@
 // Study client/action. Same-origin cookies and the server own private authority.
 import { createEffect, createSignal, onCleanup } from "solid-js";
 import { learningRequest } from "../karaoke/operator-learning-http.ts";
+import { recheckSessionOn401 } from "../live/session-recheck.ts";
 
 export interface StudyHistorySession {
   communityId: string;
@@ -120,6 +121,7 @@ export function createSavedStudyHistory(
               (error.status === 401 || error.status === 403)))
         )
           setSaved(null);
+        if (error.status === 401) void recheckSessionOn401();
         throw error;
       });
       if (!current())

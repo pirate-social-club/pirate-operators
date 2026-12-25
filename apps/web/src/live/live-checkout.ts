@@ -16,7 +16,7 @@ type Settling = keyof typeof settling;
 export class CheckoutUnavailable extends Error {
   constructor(readonly status = 0,
     readonly code?: "live_quote_settling" | "live_quote_changed" | "live_disk_full" | "live_disk_unknown" | "community_return_broadcasts_held" | "community_registration_confirming" |
-      "live_payment_on_its_way" | "live_price_ending",
+      "live_payment_on_its_way" | "live_price_ending" | "live_session_expiring",
     readonly waitingFor?: Settling, readonly untilMs?: number) {
     super("live_checkout_unavailable");
   }
@@ -33,6 +33,7 @@ async function refusal(response: Response) {
   if (response.status === 503 && error === "live_quote_settling" &&
       typeof waitingFor === "string" && Object.hasOwn(settling, waitingFor))
     return new CheckoutUnavailable(503, error, waitingFor as Settling);
+  if (response.status === 401 && error === "live_session_expiring") return new CheckoutUnavailable(401, error);
   if (response.status === 503 && (error === "community_registration_confirming" || error === "live_disk_full" || error === "live_disk_unknown")) return new CheckoutUnavailable(503, error);
   return new CheckoutUnavailable(response.status);
 }
