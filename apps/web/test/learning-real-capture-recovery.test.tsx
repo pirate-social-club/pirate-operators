@@ -63,11 +63,13 @@ async function mounted() {
     createMediaElementSource: () => ({ connect() {}, disconnect() {} }),
   });
   Object.defineProperty(context, "state", { get: () => contextState });
-  const play = vi
-    .spyOn(HTMLMediaElement.prototype, "play")
-    .mockImplementation(async () => {
-      paused = false;
-    });
+  const play = vi.fn();
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async function (
+    this: HTMLMediaElement,
+  ) {
+    paused = false;
+    if (!this.muted) play();
+  });
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {
     paused = true;
   });

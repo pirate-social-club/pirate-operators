@@ -110,16 +110,25 @@ const mediaReady = (host: HTMLElement) =>
   host.querySelector("audio")?.dispatchEvent(new Event("canplay"));
 
 test("starts the backing track once the scored microphone session becomes active", async () => {
-  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
-  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  const audiblePlay = vi.fn();
+  const play = vi
+    .spyOn(HTMLMediaElement.prototype, "play")
+    .mockImplementation(async function (this: HTMLMediaElement) {
+      if (!this.muted) audiblePlay();
+    });
+  const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   const { host, setStatus } = mount();
+  flush();
+  pause.mockClear();
   button(host, "Start")!.click();
   await vi.waitFor(() =>
     expect(button(host, "Start")?.disabled).toBe(true),
   );
-  expect(play).not.toHaveBeenCalled();
+  expect(play).toHaveBeenCalledOnce();
+  expect(pause).toHaveBeenCalledOnce();
+  expect(audiblePlay).not.toHaveBeenCalled();
   setStatus("active");
-  await vi.waitFor(() => expect(play).toHaveBeenCalledOnce());
+  await vi.waitFor(() => expect(audiblePlay).toHaveBeenCalledOnce());
 });
 
 test("closing leaves at once before singing and asks first during it", async () => {
@@ -227,7 +236,12 @@ test("keeps route recovery status visible and actionable while a take is active"
 });
 
 test("centers an ordinary pause and waits for a running context before restarting media", async () => {
-  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+  const play = vi.fn();
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async function (
+    this: HTMLMediaElement,
+  ) {
+    if (!this.muted) play();
+  });
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   let resolve: ((value: boolean) => void) | undefined;
   const resume = vi.fn(
@@ -266,7 +280,12 @@ test("centers an ordinary pause and waits for a running context before restartin
 });
 
 test("a recovery resolving after the take ends never restarts playback", async () => {
-  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue();
+  const play = vi.fn();
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async function (
+    this: HTMLMediaElement,
+  ) {
+    if (!this.muted) play();
+  });
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   let resolve: ((value: boolean) => void) | undefined;
   const { host, setStatus, setInterrupted } = mount(
@@ -305,12 +324,18 @@ test("a blocking start failure stays visible while media is still loading", asyn
 });
 
 test("centers a direct playback retry and pauses scoring when the browser refuses audio", async () => {
-  const play = vi
-    .spyOn(HTMLMediaElement.prototype, "play")
-    .mockRejectedValueOnce(
-      new DOMException("User activation required", "NotAllowedError"),
-    )
-    .mockResolvedValue();
+  let refusedOnce = false;
+  const play = vi.fn();
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async function (
+    this: HTMLMediaElement,
+  ) {
+    if (this.muted) return;
+    play();
+    if (!refusedOnce) {
+      refusedOnce = true;
+      throw new DOMException("User activation required", "NotAllowedError");
+    }
+  });
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   const { host, setStatus, onPause } = mount(
     vi.fn(async () => true),
@@ -342,7 +367,11 @@ test("centers a direct playback retry and pauses scoring when the browser refuse
 
 test("a song file that fails while singing stops the take, and Try again loads it at the same place", async () => {
   const order: string[] = [];
-  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async () => { order.push("play"); });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async function (
+    this: HTMLMediaElement,
+  ) {
+    if (!this.muted) order.push("play");
+  });
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(function (this: HTMLMediaElement) {
     order.push("load");
@@ -372,7 +401,11 @@ test("a song file that fails while singing stops the take, and Try again loads i
 
 test("a song file that fails while scoring reconnects can be tried again once it is back", async () => {
   const order: string[] = [];
-  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async () => { order.push("play"); });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async function (
+    this: HTMLMediaElement,
+  ) {
+    if (!this.muted) order.push("play");
+  });
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => { order.push("load"); });
   const { host, setStatus } = mount();
@@ -608,9 +641,12 @@ test("a new grant waits for the microphone tail and freezes the reported clock w
 test("mounted renewal keeps one scored take and waits for the real playing event to resume capture", async () => {
   let now = 1_000_000;
   vi.spyOn(Date, "now").mockImplementation(() => now);
-  const play = vi
-    .spyOn(HTMLMediaElement.prototype, "play")
-    .mockResolvedValue(undefined);
+  const play = vi.fn();
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async function (
+    this: HTMLMediaElement,
+  ) {
+    if (!this.muted) play();
+  });
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(function (
     this: HTMLMediaElement,
@@ -664,9 +700,12 @@ test("mounted renewal keeps one scored take and waits for the real playing event
 async function mountPendingRenewal() {
   let now = 1_000_000;
   vi.spyOn(Date, "now").mockImplementation(() => now);
-  const play = vi
-    .spyOn(HTMLMediaElement.prototype, "play")
-    .mockResolvedValue(undefined);
+  const play = vi.fn();
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async function (
+    this: HTMLMediaElement,
+  ) {
+    if (!this.muted) play();
+  });
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   const load = vi
     .spyOn(HTMLMediaElement.prototype, "load")
@@ -855,11 +894,13 @@ async function mountProductionRecovery() {
   let graph: KaraokePlaybackGraph | undefined;
   const acquire = vi.spyOn(KaraokePlaybackGraph.prototype, "acquire");
   let paused = true;
-  const play = vi
-    .spyOn(HTMLMediaElement.prototype, "play")
-    .mockImplementation(async () => {
-      paused = false;
-    });
+  const play = vi.fn();
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async function (
+    this: HTMLMediaElement,
+  ) {
+    paused = false;
+    if (!this.muted) play();
+  });
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {
     paused = true;
   });
