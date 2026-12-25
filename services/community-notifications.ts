@@ -2,7 +2,7 @@ import { accountSession, type AuthContext } from "../packages/community/accounts
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../apps/web/src/api-contract.ts";
 import { insist } from "../packages/community/common.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
-import { reviewedDances } from "../packages/dance/store.ts";
+import { dancesToReview, reviewedDances } from "../packages/dance/store.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { RewardStore } from "../packages/rewards/store.ts";
 
@@ -10,6 +10,8 @@ const LIMIT = 50;
 /** Taking a video out of storage and off the chain takes a few runs of the
  * schedule at most. After this long the operator is told. */
 const REMOVAL_LATE_MS = 10 * 60_000;
+/** The operator is told a second time when a dance has less than this left. */
+const DANCE_ENDS_SOON_MS = 2 * 86_400_000;
 
 /** What a member has to look at, read from the records that already hold it, so
  * a restart or an upgrade loses nothing and a claimed prize leaves by itself.
@@ -34,7 +36,7 @@ export async function communityNotificationsApi(
     session = await accountSession(request, db, context),
     wallet = session.wallet.toLowerCase(),
     now = (ports.now ?? Date.now)();
-  const [prizes, dances, videos, removals] = await Promise.all([
+  const [prizes, dances, videos, removals, waiting] = await Promise.all([
     ports.rewards
       ? new RewardStore(db, ports.rewards).claimable(session.account_id, wallet, now, LIMIT)
       : [],
@@ -47,9 +49,10 @@ export async function communityNotificationsApi(
     ports.dance
       ? new MediaRepository(db, context.communityId).lateRemovals(now - REMOVAL_LATE_MS, LIMIT)
       : [],
+    ports.dance ? dancesToReview(db, context.communityId, session.account_id, now) : null,
   ]);
   const failing = ports.failing?.() ?? [],
-    operator = failing.length + removals.length > 0 &&
+    operator = (failing.length + removals.length > 0 || waiting !== null) &&
       (await ports.controller?.().catch(() => undefined))?.toLowerCase() === wallet;
   // The first two kinds are the ones Telegram notices already use.
   const items: CommunityNotification[] = [
@@ -85,6 +88,13 @@ export async function communityNotificationsApi(
       id,
       at,
     })),
+    ...(operator && waiting ? [{
+      kind: "dances_waiting" as const,
+      id: `${waiting.newestAt}${waiting.firstEndsAt - now < DANCE_ENDS_SOON_MS ? ":soon" : ""}`,
+      at: waiting.newestAt,
+      count: waiting.count,
+      firstEndsAt: waiting.firstEndsAt,
+    }] : []),
   ].sort((a, b) => b.at - a.at);
   const value: CommunityNotifications = {
     schema: "pirate.community-notifications/1",

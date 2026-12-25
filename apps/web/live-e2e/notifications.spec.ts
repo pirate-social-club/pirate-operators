@@ -8,6 +8,7 @@
 //  6. A failed read says there is nothing, or cannot be tried again.
 //  7. The bell has no dot while something is new, keeps it once the page was
 //     opened, or shows one to a visitor or when nothing is new.
+//  8. A page that stays open never hears of anything new.
 import { expect, test } from "@playwright/test";
 import { communityId, origin, serveCommunity as serve } from "./community-fixture.ts";
 
@@ -19,6 +20,8 @@ const items = () => [
   { kind: "dance_reviewed", id: "0x" + "b".repeat(64), at: Date.now() - 26 * hour, verdict: "not_passed" },
   { kind: "site_job_failing", id: "drawing:1", at: Date.now() - 50 * hour, job: "drawing" },
   { kind: "site_job_failing", id: "practice_cleanup:1", at: Date.now() - 52 * hour, job: "practice_cleanup", reason: "practice_cleanup_unfinished_take_incomplete" },
+  { kind: "dances_waiting", id: "2", at: Date.now() - 53 * hour, count: 2, firstEndsAt: Date.now() + 118 * hour },
+  { kind: "site_job_failing", id: "ens_page:1", at: Date.now() - 54 * hour, job: "ens_page" },
   { kind: "site_job_failing", id: "live_storage:1", at: Date.now() - 55 * hour, job: "live_storage" },
   { kind: "removal_unfinished", id: "video-0", at: Date.now() - 60 * hour },
   { kind: "video_failed", id: "video-1", at: Date.now() - 74 * hour, reason: "media_video_too_short" },
@@ -59,6 +62,8 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Your dance didn't pass1dNew",
       "The prize drawing isn’t working. The site keeps trying.2dNew",
       "Removing old practice history isn’t working. The site keeps trying. Reason: practice_cleanup_unfinished_take_incomplete.2dNew",
+      "2 dances to review. The first expires in 4 days.2dNew",
+      "Your .eth page wasn’t renewed for two days. If this goes on, it stops opening. Look at its name in setup’s Settings.2dNew",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2dNew",
       "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.2dNew",
       "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3dNew",
@@ -81,6 +86,8 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Your dance didn't pass1d",
       "The prize drawing isn’t working. The site keeps trying.2d",
       "Removing old practice history isn’t working. The site keeps trying. Reason: practice_cleanup_unfinished_take_incomplete.2d",
+      "2 dances to review. The first expires in 4 days.2d",
+      "Your .eth page wasn’t renewed for two days. If this goes on, it stops opening. Look at its name in setup’s Settings.2d",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2d",
       "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.2d",
       "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3d",
@@ -147,6 +154,21 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
     await expect(bell).toBeVisible();
     await expect(dot).toHaveCount(0);
   });
+
+test("the bell of a page that stays open gets its dot by itself", async ({ page }) => {
+  await page.clock.install();
+  await serve(page, true, false, true, "strict-origin", { ...options(), notifications: [] });
+  const read = page.waitForResponse(`${origin}/api/notifications`);
+  await page.goto(origin + "/#/songs");
+  await read;
+  const dot = page.getByRole("link", { name: "Notifications" }).locator(".bg-primary");
+  await expect(dot).toHaveCount(0);
+  await page.route(`${origin}/api/notifications`, (route) => route.fulfill({
+    json: { schema: "pirate.community-notifications/1", communityId, items: items() },
+  }));
+  await page.clock.fastForward(5 * 60_000);
+  await expect(dot).toBeVisible();
+});
 
 test("a visitor's bell has no dot and asks for nothing", async ({ page }) => {
   const state = await serve(page, false, false, true, "strict-origin", options());

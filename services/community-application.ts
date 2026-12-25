@@ -299,7 +299,7 @@ import {
   type CommunityQueueJob,
 } from "./community-private-dance.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
-import { mediaRoom, settledMediaRoom } from "../packages/community-media/room.ts";
+import { mediaRoom, readMediaDisk, settledMediaRoom } from "../packages/community-media/room.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
@@ -4076,6 +4076,10 @@ async function maintainWeb2Community(
       await runtime?.requireSpace();
     }, () => ({ quick: 0, longestMs: 60_000 })),
     run("live_storage", () => requireLiveWriter(env, deployment.origin), () => ({ quick: 0, longestMs: 60_000 })),
+    // The host renews the page at the .eth name and says when that has failed for two days.
+    run("ens_page", async () =>
+      insist(!(await readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin))?.ensOverdue, "ens_page_not_renewed", 503),
+      () => ({ quick: 0, longestMs: 60_000 })),
     (async () => [
       ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
         env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),

@@ -684,6 +684,25 @@ export class DanceStore implements DanceCaptureRepositoryV2 {
     return hashJson({ version: DANCE_VERSION, operation, body });
   }
 }
+/** The dances that wait for this reviewer, who may not judge an own one. The last
+ * one sent is `newestAt`, and the first to expire ends at `firstEndsAt`. */
+export async function dancesToReview(
+  db: D1Database,
+  communityId: string,
+  reviewerAccountId: string,
+  now: number,
+) {
+  const row = await db
+    .prepare(
+      `SELECT count(*) AS count,min(ends) AS firstEndsAt,max(sent) AS newestAt FROM (
+        SELECT json_extract(receipt_json,'$.reviewDeadlineMs') AS ends,json_extract(receipt_json,'$.trustedSubmittedAtMs') AS sent
+        FROM dance_reviews WHERE community_id=? AND account_id<>? AND state='awaiting_review' AND local_denied=0
+      ) WHERE ends>?`,
+    )
+    .bind(communityId, reviewerAccountId, now)
+    .first<{ count: number; firstEndsAt: number; newestAt: number }>();
+  return row?.count ? row : null;
+}
 /** A dancer's own final verdicts, newest first: only what their result page
  * already calls Passed or Not passed, never a decision still being recorded. */
 export async function reviewedDances(
