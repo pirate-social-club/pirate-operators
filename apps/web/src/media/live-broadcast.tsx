@@ -1,4 +1,3 @@
-import type { JSX } from "@solidjs/web";
 import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch, untrack } from "solid-js";
 import {
   Button,
@@ -63,7 +62,7 @@ type Stall = LiveEndingText & (
 const sameHost = (a: ActiveLiveHost | null, b: ActiveLiveHost | null) =>
   a?.id === b?.id && a?.revision === b?.revision && a?.interrupted === b?.interrupted;
 const CAMERA_OFF: Stall = {
-  title: "Camera is off", line: "Allow camera and microphone, then try again.", retry: "camera",
+  title: "Camera is off", line: "Allow camera and microphone in your browser.", retry: "camera",
 };
 /** Why the browser gave no picture. Only a refusal is about permission. */
 function cameraStall(failure?: unknown): Stall {
@@ -134,7 +133,8 @@ export interface LiveBroadcastFlowProps {
   readonly onGoLive?: (broadcast: LiveBroadcastView) => void;
   /** Recovered setup for the same owner/browser session. */
   readonly initialSetup?: LiveSetupView;
-  readonly purchaseLink?: () => JSX.Element;
+  /** Where the payment can be looked up, once there is one. */
+  readonly paymentHref?: string;
   /** An interrupted paid host can only resume the original post. */
   readonly resumeHost?: ActiveLiveHost;
   /** Setup-time advisory shown before Go live, such as browser streaming support. */
@@ -757,7 +757,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         if (reason === "live_capture_capability_unavailable") {
           leaveCamera({
             title: "Can’t stream from this browser",
-            line: props.initialSetup ? "Open Live on another device with this account. Don’t pay again." : "Open Live on another device.",
+            line: props.initialSetup ? "Don’t pay again. Open it on another device with this account." : "Open Live on another device.",
           });
           return;
         }
@@ -1202,9 +1202,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         <Match when={blocked()}>
           {(ending) => (
             <LiveEnding {...ending()} action={ending().action ?? "Close"} onAction={props.onClose}
-              onClose={props.onClose} phase={phase()} phone={phone()}>
-              {props.purchaseLink?.()}
-            </LiveEnding>
+              onClose={props.onClose} phase={phase()} phone={phone()}
+              other={props.paymentHref ? { action: "View payment", href: props.paymentHref } : undefined} />
           )}
         </Match>
         <Match when={interrupted()}>
