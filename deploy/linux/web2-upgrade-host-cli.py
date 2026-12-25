@@ -313,8 +313,11 @@ def upgrade(folder, digest, flags, site, units=None):
                 "Some routers never allow that. Open the site from another network.")
         why = h.done.get("refused") if stage == "rolled_back" else None
         back = "The old version is back with its data. A repeat asks the owner for a new approval."
+        silent = ("The new version is installed, but the site does not answer. No data is lost. A repeat only looks again. "
+                  f"Read: journalctl -n 100 -u pirate-web2-{site}.service. Do not restore the backup. The upgrade guide says what to do "
+                  'under "If the site does not answer after the upgrade".')
         say(status=stage, siteOk=ok, receipts=str(h.state / "receipts.jsonl"), **({"reason": why} if why else {}),
-            **({"next": " ".join(filter(None, [back, UNFINISHED.get(why)]))} if stage == "rolled_back" else {}),
+            **({"next": " ".join(filter(None, [back, UNFINISHED.get(why)]))} if stage == "rolled_back" else {"next": silent} if not ok else {}),
             **(workers(h.facts.get("priorRoot", ""), h.done["release"]) if ok and stage == "done" and h.facts and "release" in h.done else {}))
         if ok and stage == "done":
             # The upgrade is over. From here on Ctrl-C ends only the clean-up.
