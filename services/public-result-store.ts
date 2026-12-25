@@ -9,6 +9,10 @@ interface Entry {
   readonly value: unknown;
   /** When its verification began, so no answer is older than it claims. */
   readonly verifiedAt: number;
+  /** When a saved state was originally proved, if restored rather than proved here. */
+  readonly provedAt?: number;
+  /** True when restored from a saved state rather than proved by this process. */
+  readonly opened?: true;
 }
 
 /** What one verification may say about the answer it is replacing. */
@@ -223,6 +227,30 @@ export class PublicResultStore {
     this.keep(key, { value, verifiedAt });
   }
 
+  /** Fills a key from a saved state, never replacing a held live answer, a
+   * refusal, or anything dropped or proved more recently in this process. */
+  putOpened(
+    key: string,
+    value: unknown,
+    verifiedAt: number,
+    provedAt?: number,
+  ) {
+    if (this.refusals.has(key)) return;
+    const now = this.now(),
+      held = this.held(key, PUBLIC_RESULT_MAX_MS);
+    if (held && !held.opened) return;
+    const stamp = provedAt ?? verifiedAt,
+      floor = this.floors.get(key);
+    if (floor !== undefined && floor <= now && (stamp > now || floor > stamp)) return;
+    if (
+      held?.opened &&
+      (held.provedAt ?? held.verifiedAt) <= now &&
+      (held.provedAt ?? held.verifiedAt) > stamp
+    )
+      return;
+    this.keep(key, { value, verifiedAt, provedAt, opened: true });
+  }
+
   /** Forgets an answer that a check begun at `since` has refused. */
   refuse(key: string, since: number) {
     if (!this.forget(key, since)) return;
@@ -332,8 +360,12 @@ export class PublicResultStore {
 
   private keep(key: string, entry: Entry) {
     // The second of two checks may end after a newer one.
-    const now = this.now();
-    for (const time of [this.entries.get(key)?.verifiedAt, this.floors.get(key)])
+    const now = this.now(),
+      existing = this.entries.get(key),
+      existingTime = existing?.opened
+        ? existing.provedAt ?? existing.verifiedAt
+        : existing?.verifiedAt;
+    for (const time of [existingTime, this.floors.get(key)])
       // A time still to come is from before the clock went back.
       if (time !== undefined && time <= now && time > entry.verifiedAt) return;
     this.refusals.delete(key);

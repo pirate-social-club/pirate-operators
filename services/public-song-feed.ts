@@ -132,11 +132,12 @@ export function openSongs(
   opening: Omit<KeptConfiguration, "opened">,
   feed: Omit<SongFeed, "opened" | "config">,
   at: number,
+  provedAt?: number,
 ) {
   const { config } = opening,
     verifiedAt = at - OPENED_AGE_MS;
-  store.put(configurationKey(config.communityId), { ...opening, opened: true }, verifiedAt);
-  store.put(songsKey(config.communityId), { ...feed, config, opened: true }, verifiedAt);
+  store.putOpened(configurationKey(config.communityId), { ...opening, opened: true }, verifiedAt, provedAt);
+  store.putOpened(songsKey(config.communityId), { ...feed, config, opened: true }, verifiedAt, provedAt);
 }
 
 /** The songs of the public feed. What the chain proved may be reused; the

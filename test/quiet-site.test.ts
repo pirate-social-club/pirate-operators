@@ -1,34 +1,32 @@
-// Idle-site chain quietness, fast wake after a pause, shared song lookups within
-// a video page, cached diagnostics, capabilities configuration reuse, and
-// concurrency bounds on uncached public routes.
+// Idle-site chain quietness, fast wake after a pause without overwriting newer
+// proofs, shared song lookups within a video page, cached diagnostics, and
+// capabilities configuration reuse.
 //
 // Ways this can fail:
 //  1. Idle minute ticks still renew /api/feed or /api/media/feed after 10
-//     minutes without a visitor, or /health or configuration-diagnostics count
-//     as visitors, or the first visitor after a pause waits for full receipt
-//     verification instead of opening the saved state in two chain rounds.
+//     minutes without a visitor, /health or configuration-diagnostics count
+//     as visitors, waking fires on a warm site or non-default page size or
+//     retries without pausing, or an older saved state replaces a newer live
+//     proof (making a just-published song disappear).
 //  2. Idle minute maintenance re-reads the Directory or syncs public posts when
-//     D1 has nothing waiting, or skips urgent work (public clip withdrawals,
-//     waiting songs needing Dance or Karaoke, or due publication jobs).
+//     D1 has nothing waiting, delays Karaoke's first check after a restart by
+//     an hour, or skips urgent work (public clip withdrawals, waiting songs
+//     needing Dance or Karaoke, or due publication jobs).
 //  3. Multiple videos of the same song on one page look up that song once per
 //     clip instead of sharing one lookup, or a shared timeout marks clips
 //     refused instead of unreachable.
 //  4. /api/public/configuration-diagnostics runs concurrent gateway fetches,
 //     re-fetches within a minute, or hangs waiting callers forever.
 //  5. /api/capabilities makes an extra fresh configuration read when quicknet
-//     rewards are enabled, or uncached paginated feeds, single posts, and
-//     sign-in endpoints allow unbounded concurrent chain work or block normal
-//     visitors.
+//     rewards are enabled.
 //  6. Logical JSON-RPC calls per minute exceed the quiet-site budget on an
-//     empty site or on a site with ten songs and ten videos.
+//     advancing chain for an empty site or for ten songs with ten videos.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { encodeFunctionData, type Address, type Hex } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
 import { buildWeb2PrivatePracticeFromPolicy } from "../deploy/linux/web2-private-practice-release.ts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
-import { loginChallenge, loginVerify } from "../packages/community/accounts.ts";
 import {
   canonical,
   CommunityError,
@@ -55,6 +53,7 @@ import { quicknetOffchainSource } from "../packages/rewards/quicknet-authority.t
 import {
   communityFetch,
   communityTick,
+  openPublicPage,
   type CommunityDependencies,
   type CommunityEnv,
 } from "../services/community-application.ts";
@@ -65,10 +64,6 @@ import {
   type CommunityMediaPorts,
 } from "../services/community-media.ts";
 import type { CommunityPrivateDance } from "../services/community-private-dance.ts";
-import {
-  ConcurrentPlaces,
-  PUBLIC_REQUEST_LIMITS,
-} from "../services/concurrent-places.ts";
 import {
   CONFIGURATION_HEALTH_TTL_MS,
   createConfigurationHealth,
@@ -90,6 +85,187 @@ import { installedEvidence } from "./quicknet-installed-evidence.ts";
 
 const MINUTE = 60_000;
 const settle = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+async function mineOneBlock(
+  f: Pick<Awaited<ReturnType<typeof web2FirstSongFixture>>, "chain">,
+) {
+  const before = (await f.chain.client.getBlock({ blockTag: "safe" })).number;
+  await f.chain.rpc("anvil_mine", ["0x1", "0x0"]);
+  const after = (await f.chain.client.getBlock({ blockTag: "safe" })).number;
+  assert.equal(after, before + 1n, "safe block advanced by one");
+}
+
+async function measureRpcLogs<T>(
+  directoryAddress: string,
+  postsAddress: string,
+  work: () => Promise<T>,
+) {
+  const realFetch = globalThis.fetch;
+  const directory = directoryAddress.toLowerCase();
+  const posts = postsAddress.toLowerCase();
+  let directoryLogScans = 0;
+  let postsLogScans = 0;
+  let otherLogScans = 0;
+  globalThis.fetch = async (input, init) => {
+    if (typeof init?.body === "string") {
+      try {
+        const parsed = JSON.parse(init.body) as
+          | { method?: string; params?: unknown[] }
+          | { method?: string; params?: unknown[] }[];
+        for (const call of Array.isArray(parsed) ? parsed : [parsed]) {
+          if (call?.method !== "eth_getLogs") continue;
+          const filter = call.params?.[0] as
+            | { address?: string | string[] }
+            | undefined;
+          const addresses = Array.isArray(filter?.address)
+            ? filter.address
+            : filter?.address
+              ? [filter.address]
+              : [];
+          if (addresses.some((a) => a.toLowerCase() === directory))
+            directoryLogScans++;
+          else if (addresses.some((a) => a.toLowerCase() === posts))
+            postsLogScans++;
+          else otherLogScans++;
+        }
+      } catch {
+        // Non-JSON request body.
+      }
+    }
+    return realFetch(input, init);
+  };
+  try {
+    const result = await work();
+    return { result, directoryLogScans, postsLogScans, otherLogScans };
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+
+async function publishExtraSong(
+  f: Awaited<ReturnType<typeof web2FirstSongFixture>>,
+  like: PostManifest,
+  db: D1Database,
+  label: string,
+): Promise<Hex> {
+  const { client, contents } = f.chain;
+  const postId = hashJson(["quiet-site extra song", label]) as Hex;
+  const media = await Promise.all(
+    like.media.map(async (file) => {
+      if (file.role !== "lyrics") return file;
+      const lyrics = JSON.parse(
+        new TextDecoder().decode(contents.get(file.uri.slice(7))!),
+      );
+      const text = new TextEncoder().encode(canonical({ ...lyrics, postId }));
+      const own = await preparePin(text, "application/json");
+      contents.set(own.uri.slice(7), text);
+      return {
+        ...file,
+        uri: own.uri,
+        sha256: own.sha256,
+        byteLength: text.length,
+      };
+    }),
+  );
+  const post: PostManifest = {
+    ...like,
+    postId,
+    title: `Extra song ${label}`,
+    media,
+    ...(like.recognition
+      ? {
+          recognition: {
+            ...like.recognition,
+            reservationId: hashJson([
+              "quiet-site extra reservation",
+              label,
+            ]) as Hex,
+            intentSha256: hashJson(["quiet-site extra intent", label]) as Hex,
+          },
+        }
+      : {}),
+  };
+  const bytes = new TextEncoder().encode(canonical(post));
+  const pin = await preparePin(bytes, "application/json");
+  contents.set(pin.uri.slice(7), bytes);
+  const id = `extra-${postId.slice(2, 34)}`;
+  const copy = async (
+    table: string,
+    where: string,
+    value: string,
+    changes: Record<string, string>,
+  ) => {
+    const row = {
+      ...(await db
+        .prepare(`SELECT * FROM ${table} WHERE ${where}=?`)
+        .bind(value)
+        .first<Record<string, string | number | null>>())!,
+      ...changes,
+    };
+    const names = Object.keys(row);
+    await db
+      .prepare(`INSERT INTO ${table}(${names}) VALUES(${names.map(() => "?")})`)
+      .bind(...Object.values(row))
+      .run();
+  };
+  const source = (await db
+    .prepare(
+      `SELECT s.submission_id,j.job_id FROM media_submissions s
+       JOIN publication_jobs j ON j.submission_id=s.submission_id WHERE s.post_id=?`,
+    )
+    .bind(like.postId)
+    .first<{ submission_id: string; job_id: string }>())!;
+  await copy("media_submissions", "submission_id", source.submission_id, {
+    submission_id: id,
+    post_id: postId,
+    object_key: id,
+    idempotency_key: id,
+  });
+  await copy("publication_jobs", "job_id", source.job_id, {
+    job_id: id,
+    submission_id: id,
+  });
+  if (post.recognition)
+    await copy("publication_catalog_obligations", "job_id", source.job_id, {
+      job_id: id,
+      reservation_id: post.recognition.reservationId,
+      intent_sha256: post.recognition.intentSha256,
+    });
+  const transactionHash = await client.sendRawTransaction({
+    serializedTransaction: await web2Publisher.signTransaction({
+      chainId: 6343,
+      type: "eip1559",
+      nonce: await client.getTransactionCount({
+        address: web2Publisher.address,
+        blockTag: "pending",
+      }),
+      gas: 1_000_000n,
+      maxFeePerGas: 10_000_000_000n,
+      maxPriorityFeePerGas: 0n,
+      to: like.postsContract as Hex,
+      data: encodeFunctionData({
+        abi: postsAbi,
+        functionName: "publishRevision",
+        args: [
+          like.communityId as Hex,
+          postId,
+          0n,
+          BigInt(like.configurationRevision),
+          like.authorId as Hex,
+          0,
+          pin.sha256,
+          pin.uri,
+        ],
+      }),
+    }),
+  });
+  const receipt = await client.waitForTransactionReceipt({
+    hash: transactionHash,
+  });
+  assert.equal(receipt.status, "success");
+  await f.chain.rpc("anvil_mine", ["0x40", "0x0"]);
+  return postId;
+}
 
 async function applySql(db: D1Database, sql: string) {
   await db.batch(
@@ -227,7 +403,10 @@ async function installAllActivities(
   return { speechChecks: () => speechChecks };
 }
 
-test("configuration-diagnostics keeps one answer for a minute and runs one gateway check at a time", async (t) => {
+test(
+  "configuration-diagnostics keeps one answer for a minute and runs one gateway check at a time",
+  { timeout: 60_000 },
+  async (t) => {
   let now = 1_000_000;
   let fetches = 0;
   let active = 0;
@@ -252,17 +431,22 @@ test("configuration-diagnostics keeps one answer for a minute and runs one gatew
 
   // Ten concurrent callers trigger only one gateway sweep.
   const backgroundWork: Promise<unknown>[] = [];
-  const calls = Array.from({ length: 10 }, () =>
-    health((work) => {
-      backgroundWork.push(work);
-    }),
-  );
-  for (let i = 0; i < 20; i++) await settle();
-  assert.equal(fetches, publicGateways.length);
-  assert.equal(maxActive, publicGateways.length);
-  gate.resolve();
-  const answers = await Promise.all(calls);
-  await Promise.all(backgroundWork);
+  let answers: Awaited<ReturnType<typeof health>>[];
+  try {
+    const calls = Array.from({ length: 10 }, () =>
+      health((work) => {
+        backgroundWork.push(work);
+      }),
+    );
+    for (let i = 0; i < 20; i++) await settle();
+    assert.equal(fetches, publicGateways.length);
+    assert.equal(maxActive, publicGateways.length);
+    gate.resolve();
+    answers = await Promise.all(calls);
+    await Promise.all(backgroundWork);
+  } finally {
+    gate.resolve();
+  }
   assert.equal(fetches, publicGateways.length);
   for (const answer of answers) assert.deepEqual(answer, answers[0]);
 
@@ -285,23 +469,26 @@ test("configuration-diagnostics keeps one answer for a minute and runs one gatew
   const hungGate = Promise.withResolvers<void>();
   gate = hungGate;
   const hung = health();
-  for (let i = 0; i < 10; i++) await settle();
-  const waiter = health();
-  for (let i = 0; i < 5; i++) await settle();
-  now += 17_000;
-  await assert.rejects(
-    waiter,
-    (error: unknown) =>
-      error instanceof CommunityError &&
-      error.code === "configuration_diagnostics_busy" &&
-      error.status === 503,
-  );
-  gate = Promise.withResolvers<void>();
-  gate.resolve();
-  const recovered = await health();
-  assert.deepEqual(recovered, answers[0]);
-  hungGate.resolve();
-  await hung;
+  try {
+    for (let i = 0; i < 10; i++) await settle();
+    const waiter = health();
+    for (let i = 0; i < 5; i++) await settle();
+    now += 17_000;
+    await assert.rejects(
+      waiter,
+      (error: unknown) =>
+        error instanceof CommunityError &&
+        error.code === "configuration_diagnostics_busy" &&
+        error.status === 503,
+    );
+    gate = Promise.withResolvers<void>();
+    gate.resolve();
+    const recovered = await health();
+    assert.deepEqual(recovered, answers[0]);
+  } finally {
+    hungGate.resolve();
+    await hung.catch(() => {});
+  }
 
   // Mounted HTTP route GET /api/public/configuration-diagnostics also coalesces
   // and caches per PUBLIC_RESULTS store.
@@ -389,81 +576,15 @@ test("configuration-diagnostics keeps one answer for a minute and runs one gatew
     assert.equal(third.status, 200);
     assert.equal(httpFetches, publicGateways.length * 2);
   } finally {
+    httpGate.resolve();
     globalThis.fetch = realFetch;
   }
 });
 
-test("ConcurrentPlaces bounds active work, lets normal bursts wait, rejects excess with 503, and reclaims lost slots", async () => {
-  let now = 5_000_000;
-  const places = new ConcurrentPlaces({
-    limits: { page: { active: 2, waiting: 4 } },
-    now: () => now,
-    wait: settle,
-    waitMs: 5_000,
-  });
-  let running = 0;
-  let maxRunning = 0;
-  const gate = Promise.withResolvers<void>();
-  const outcomes = Array.from({ length: 8 }, (_, index) =>
-    places
-      .run("page", async () => {
-        running++;
-        maxRunning = Math.max(maxRunning, running);
-        await gate.promise;
-        running--;
-        return index;
-      })
-      .then(
-        (value) => ({ ok: true as const, value }),
-        (error: unknown) => ({
-          ok: false as const,
-          code: error instanceof CommunityError ? error.code : "other",
-          status: error instanceof CommunityError ? error.status : 0,
-        }),
-      ),
-  );
-  for (let i = 0; i < 20; i++) await settle();
-  assert.equal(maxRunning, 2);
-  gate.resolve();
-  const settled = await Promise.all(outcomes);
-  assert.equal(maxRunning, 2);
-  assert.equal(settled.filter((item) => item.ok).length, 6);
-  const rejected = settled.filter((item) => !item.ok);
-  assert.deepEqual(
-    rejected,
-    [
-      { ok: false, code: "public_result_busy", status: 503 },
-      { ok: false, code: "public_result_busy", status: 503 },
-    ],
-  );
-
-  // A waiter whose active slots stay blocked past waitMs fails cleanly.
-  const stuck = Promise.withResolvers<void>();
-  const hold1 = places.run("page", () => stuck.promise);
-  const hold2 = places.run("page", () => stuck.promise);
-  for (let i = 0; i < 10; i++) await settle();
-  const waiter = places.run("page", async () => "late");
-  for (let i = 0; i < 5; i++) await settle();
-  now += 5_001;
-  await assert.rejects(
-    waiter,
-    (error: unknown) =>
-      error instanceof CommunityError &&
-      error.code === "public_result_busy" &&
-      error.status === 503,
-  );
-
-  // A lost slot (never finishing) is reclaimed after 60 s.
-  now += 60_000;
-  assert.equal(
-    await places.run("page", async () => "recovered"),
-    "recovered",
-  );
-  stuck.resolve();
-  await Promise.all([hold1, hold2]);
-});
-
-test("capabilities reuses the kept configuration for quicknet rewards and uncached public routes bound concurrency", async (t) => {
+test(
+  "capabilities reuses the kept configuration for quicknet rewards",
+  { timeout: 60_000 },
+  async (t) => {
   const runtime = await communityRuntime({ installed: true });
   t.after(() => runtime.dispose());
   const { db, media } = runtime;
@@ -538,7 +659,7 @@ test("capabilities reuses the kept configuration for quicknet rewards and uncach
     policyHash: dancePolicyHash,
   };
   const cutoffAt = Math.floor(Date.now() / 1000) * 1000 + 180 * MINUTE;
-  let now = cutoffAt - 60 * MINUTE;
+  const now = cutoffAt - 60 * MINUTE;
   const { client, pool } = await installedEvidence(
     profile,
     { outgoing: async () => [], guard: async () => null } as unknown as RewardChain,
@@ -565,50 +686,13 @@ test("capabilities reuses the kept configuration for quicknet rewards and uncach
     },
   } as unknown as CommunityEnv;
 
-  // Create one author account so /api/public/authors/<id>/activity reaches its
-  // publicPosts handler.
-  const memberAccount = privateKeyToAccount(hashText("quiet-site-member"));
-  const challenge = await loginChallenge(
-    db,
-    { communityId: config.communityId, origin: deployment.origin },
-    memberAccount.address,
-    now,
-  );
-  const signature = await memberAccount.signMessage({
-    message: challenge.message,
-  });
-  await loginVerify(
-    db,
-    { communityId: config.communityId, origin: deployment.origin },
-    challenge.id,
-    signature,
-    verifyLoginOffline,
-    now,
-  );
-  const authorRow = await db
-    .prepare("SELECT author_id FROM community_accounts LIMIT 1")
-    .first<{ author_id: string }>();
-  assert.ok(authorRow);
-
   let configCalls = 0;
   let freshCalls = 0;
-  let active = 0;
-  let maxActive = 0;
-  let gate: PromiseWithResolvers<void> | undefined;
-  let onActive: (() => void) | undefined;
   const ports: CommunityDependencies = {
     deployment,
     configuration: async () => {
       configCalls++;
-      active++;
-      maxActive = Math.max(maxActive, active);
-      onActive?.();
-      try {
-        if (gate) await gate.promise;
-        return config;
-      } finally {
-        active--;
-      }
+      return config;
     },
     freshConfiguration: async () => {
       freshCalls++;
@@ -643,7 +727,6 @@ test("capabilities reuses the kept configuration for quicknet rewards and uncach
       }) as unknown as CommunityPrivateDance,
   };
 
-  // Part A: /api/capabilities reuses config for quicknet-6343 rewards (0 fresh calls).
   const capRes = await communityFetch(
     new Request(`${deployment.origin}/api/capabilities`),
     env,
@@ -654,128 +737,12 @@ test("capabilities reuses the kept configuration for quicknet rewards and uncach
   assert.equal(capBody.rewards, true);
   assert.equal(configCalls, 1);
   assert.equal(freshCalls, 0, "capabilities must not call freshConfiguration");
-
-  // Part B: Concurrency limits on paginated feeds, single posts, and sign-in.
-  const checkLimit = async (
-    label: string,
-    kind: keyof typeof PUBLIC_REQUEST_LIMITS,
-    makeRequest: () => Request,
-    expectedOkStatus?: number,
-  ) => {
-    const { active: cap, waiting } = PUBLIC_REQUEST_LIMITS[kind];
-    const total = cap + waiting + 2;
-    active = 0;
-    maxActive = 0;
-    gate = Promise.withResolvers<void>();
-    const ready = Promise.withResolvers<void>();
-    let earlyBusy = 0;
-    const maybeReady = () => {
-      if (active === cap && earlyBusy === 2) ready.resolve();
-    };
-    onActive = maybeReady;
-    const pending = Array.from({ length: total }, () =>
-      communityFetch(makeRequest(), env, ports).then(async (response) => {
-        const body = (await response.clone().json().catch(() => ({}))) as {
-          error?: string;
-        };
-        if (response.status === 503 && body.error === "public_result_busy") {
-          earlyBusy++;
-          maybeReady();
-        }
-        return { response, body };
-      }),
-    );
-    await ready.promise;
-    onActive = undefined;
-    assert.equal(maxActive, cap, `${label}: active work must stay at ${cap}`);
-    gate.resolve();
-    const responses = await Promise.all(pending);
-    gate = undefined;
-    assert.equal(maxActive, cap, `${label}: active work never exceeded ${cap}`);
-    const busy: Response[] = [];
-    const admitted: Response[] = [];
-    for (const { response, body } of responses) {
-      if (response.status === 503 && body.error === "public_result_busy")
-        busy.push(response);
-      else admitted.push(response);
-    }
-    assert.equal(busy.length, 2, `${label}: excess requests fail busy`);
-    for (const response of busy)
-      assert.equal(response.headers.get("retry-after"), "5", label);
-    assert.equal(admitted.length, cap + waiting, `${label}: admitted count`);
-    if (expectedOkStatus !== undefined)
-      for (const response of admitted)
-        assert.equal(response.status, expectedOkStatus, label);
-  };
-
-  const cursor = btoa(JSON.stringify({ readyAt: 1, id: "clip-1" }));
-  await checkLimit(
-    "paged media feed",
-    "feed_page",
-    () =>
-      new Request(
-        `${deployment.origin}/api/media/feed?cursor=${encodeURIComponent(cursor)}`,
-      ),
-    200,
-  );
-  await checkLimit(
-    "older song page",
-    "feed_page",
-    () =>
-      new Request(
-        `${deployment.origin}/api/public/songs?after=${hashText("song-cursor")}`,
-      ),
-  );
-  await checkLimit(
-    "author activity",
-    "feed_page",
-    () =>
-      new Request(
-        `${deployment.origin}/api/public/authors/${authorRow.author_id}/activity`,
-      ),
-  );
-  await checkLimit(
-    "single post",
-    "post",
-    () =>
-      new Request(
-        `${deployment.origin}/api/public/posts/${hashText("single-post")}`,
-      ),
-  );
-  await checkLimit(
-    "auth challenge",
-    "auth",
-    () =>
-      new Request(`${deployment.origin}/api/auth/challenge`, {
-        method: "POST",
-        headers: {
-          origin: deployment.origin,
-          "content-type": "application/json",
-        },
-        body: JSON.stringify({ address: memberAccount.address }),
-      }),
-    200,
-  );
-
-  // Wrong Origin on sign-in is refused immediately without touching configuration.
-  const beforeWrong = configCalls;
-  const badOrigin = await communityFetch(
-    new Request(`${deployment.origin}/api/auth/challenge`, {
-      method: "POST",
-      headers: {
-        origin: "https://other.example",
-        "content-type": "application/json",
-      },
-      body: JSON.stringify({ address: memberAccount.address }),
-    }),
-    env,
-    ports,
-  );
-  assert.equal(badOrigin.status, 403);
-  assert.equal(configCalls, beforeWrong);
 });
 
-test("videos of the same song share one song lookup within a page", async () => {
+test(
+  "videos of the same song share one song lookup within a page",
+  { timeout: 30_000 },
+  async () => {
   const communityId = hashText("shared-song-community");
   const makeRecord = (id: string, songKey: string, readyAt: number): MediaRecord =>
     ({
@@ -954,13 +921,19 @@ test(
       refreshes.push(work);
     };
 
-    // First idle tick warms the directory checkpoint; second measures steady-state
-    // logical JSON-RPC calls per minute on an empty site.
+    // First idle tick warms the directory checkpoint; advance by one minute and
+    // mine a block so the measured tick runs against a moving safe block.
     await communityTick(env);
     now += MINUTE;
+    await mineOneBlock(f);
+    const { deployment } = f.application;
     const rpcStart = f.chain.rpcMethods.length;
     const tagStart = f.chain.blockTags.length;
-    await communityTick(env);
+    const emptyLogAudit = await measureRpcLogs(
+      deployment.directoryProfile.directory,
+      deployment.posts.address,
+      () => communityTick(env),
+    );
     const emptyIdleRpc = f.chain.rpcMethods.slice(rpcStart);
     const emptyIdleTags = f.chain.blockTags.slice(tagStart);
     t.diagnostic(
@@ -969,6 +942,8 @@ test(
         logicalRpcCalls: emptyIdleRpc.length,
         safeReads: emptyIdleTags.filter((tag) => tag === "safe").length,
         logScans: emptyIdleRpc.filter((m) => m === "eth_getLogs").length,
+        directoryLogScans: emptyLogAudit.directoryLogScans,
+        postsLogScans: emptyLogAudit.postsLogScans,
       }),
     );
     assert.equal(
@@ -977,13 +952,18 @@ test(
       "only the single authority check reads safe on an empty idle minute",
     );
     assert.equal(
-      emptyIdleRpc.filter((m) => m === "eth_getLogs").length,
+      emptyLogAudit.directoryLogScans,
+      1,
+      "moving chain triggers exactly one directory log scan",
+    );
+    assert.equal(
+      emptyLogAudit.postsLogScans,
       0,
-      "empty idle tick runs no song or video log scans",
+      "empty idle tick runs zero Posts log scans",
     );
     assert.ok(
-      emptyIdleRpc.length <= 25,
-      `empty idle minute used ${emptyIdleRpc.length} RPCs (expected <= 25)`,
+      emptyIdleRpc.length <= 26,
+      `empty idle minute used ${emptyIdleRpc.length} RPCs (expected <= 26)`,
     );
     assert.equal(speechChecks(), 0, "empty idle tick never probes speech");
 
@@ -1016,11 +996,12 @@ test(
       globalThis.fetch = realFetch;
     }
     now += MINUTE;
+    await mineOneBlock(f);
     const afterProbeStart = f.chain.rpcMethods.length;
     await communityTick(env);
     const afterProbeRpcs = f.chain.rpcMethods.length - afterProbeStart;
     assert.ok(
-      afterProbeRpcs <= 25,
+      afterProbeRpcs <= 26,
       `probes woke feed renewal (${afterProbeRpcs} RPCs)`,
     );
   },
@@ -1261,11 +1242,13 @@ test(
       `5-clip same-song cursor page used ${page2Rpcs.length} RPCs`,
     );
 
-    // Active minute tick (visitor arrived 1 minute ago): renews feeds and saves
-    // checked state to R2.
+    // Active minute tick (visitor arrived 1 minute ago) on a moving chain:
+    // renews feeds and saves checked state to R2.
+    const { deployment } = f.application;
     assert.equal((await f.application.fetch("/api/feed")).status, 200);
     await settleRefreshes();
     now += MINUTE;
+    await mineOneBlock(f);
     const activeTickStart = f.chain.rpcMethods.length;
     await communityTick(env);
     const activeTickRpcs = f.chain.rpcMethods.slice(activeTickStart);
@@ -1274,14 +1257,57 @@ test(
     assert.equal(saved.songs.posts.length, 10);
     assert.equal(saved.clips.length, 10);
 
-    // Idle minute tick (10 minutes without a visitor): feeds expired and are
-    // NOT renewed; only the single authority check runs.
+    // Count R2 CheckedState reads to prove wakePublicPage stays silent on warm
+    // sites, ignores non-default page sizes, and pauses when a needed key stays
+    // missing.
+    const realBucket = env.MEDIA;
+    const checkedStateKey = `public-checked-state/v1/${encodeURIComponent(config.communityId)}.json`;
+    let checkedStateReads = 0;
+    env.MEDIA = new Proxy(realBucket, {
+      get(target, prop) {
+        const value: unknown = Reflect.get(target, prop);
+        if (prop === "get") {
+          return (...args: unknown[]) => {
+            if (args[0] === checkedStateKey) checkedStateReads++;
+            return Reflect.apply(value as (...a: unknown[]) => unknown, target, args);
+          };
+        }
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    t.after(() => {
+      env.MEDIA = realBucket;
+    });
+
+    // Warm site (songs and configuration are still held, 50 s old): neither a
+    // non-default page size nor clip playback triggers openPublicPage.
+    now += 50_000;
+    checkedStateReads = 0;
+    assert.equal((await f.application.fetch("/api/media/feed?limit=5")).status, 200);
+    assert.equal(
+      (await f.application.fetch(`/api/media/${clipIds[0]}/playback`)).status,
+      200,
+    );
+    await settleRefreshes();
+    assert.equal(
+      checkedStateReads,
+      0,
+      "wakePublicPage must not run while songs or configuration are held",
+    );
+
+    // Idle minute tick (10 minutes without a visitor) on a moving chain: feeds
+    // expired and are NOT renewed; only the single authority check runs.
     now += PUBLIC_WARM_IDLE_MS;
     assert.equal(store.peek(`songs:${config.communityId}`), undefined);
     assert.equal(store.peek(`clips:${config.communityId}:20`), undefined);
+    await mineOneBlock(f);
     const idleTickStart = f.chain.rpcMethods.length;
     const idleTagStart = f.chain.blockTags.length;
-    await communityTick(env);
+    const idleLogAudit = await measureRpcLogs(
+      deployment.directoryProfile.directory,
+      deployment.posts.address,
+      () => communityTick(env),
+    );
     const idleTickRpcs = f.chain.rpcMethods.slice(idleTickStart);
     const idleTickTags = f.chain.blockTags.slice(idleTagStart);
     t.diagnostic(
@@ -1293,19 +1319,47 @@ test(
         idleMinuteRpcs: idleTickRpcs.length,
         idleSafeReads: idleTickTags.filter((tag) => tag === "safe").length,
         idleLogScans: idleTickRpcs.filter((m) => m === "eth_getLogs").length,
+        idleDirectoryLogScans: idleLogAudit.directoryLogScans,
+        idlePostsLogScans: idleLogAudit.postsLogScans,
       }),
     );
     assert.equal(store.peek(`songs:${config.communityId}`), undefined);
     assert.equal(store.peek(`clips:${config.communityId}:20`), undefined);
     assert.equal(idleTickTags.filter((tag) => tag === "safe").length, 1);
     assert.equal(
-      idleTickRpcs.filter((m) => m === "eth_getLogs").length,
+      idleLogAudit.directoryLogScans,
+      1,
+      "moving chain triggers exactly one directory log scan on idle tick",
+    );
+    assert.equal(
+      idleLogAudit.postsLogScans,
       0,
+      "idle tick runs zero Posts log scans",
     );
     assert.ok(
-      idleTickRpcs.length <= 25,
-      `10+10 idle minute used ${idleTickRpcs.length} RPCs (expected <= 25)`,
+      idleTickRpcs.length <= 26,
+      `10+10 idle minute used ${idleTickRpcs.length} RPCs (expected <= 26)`,
     );
+    assert.ok(
+      activeTickRpcs.length < 260,
+      `10+10 active minute used ${activeTickRpcs.length} RPCs on moving chain`,
+    );
+
+    // Non-default page size on a quiet site must not trigger wakePublicPage.
+    checkedStateReads = 0;
+    assert.equal((await f.application.fetch("/api/media/feed?limit=5")).status, 200);
+    await settleRefreshes();
+    assert.equal(
+      checkedStateReads,
+      0,
+      "wakePublicPage only wakes /api/media/feed at the default page size (20)",
+    );
+
+    // Let store expire again so the next visitor tests the clean idle wake.
+    now += PUBLIC_WARM_IDLE_MS;
+    assert.equal(store.peek(`songs:${config.communityId}`), undefined);
+    assert.equal(store.peek(`configuration:${config.communityId}`), undefined);
+    assert.equal(store.peek(`clips:${config.communityId}:20`), undefined);
 
     // First visitor after the 10-minute pause: even with every
     // eth_getTransactionReceipt held at a gate (so no full cold check can
@@ -1373,7 +1427,134 @@ test(
     // Next minute tick resumes renewing feeds because a visitor arrived.
     now += MINUTE;
     await communityTick(env);
+    await settleRefreshes();
     assert.ok(store.peek(`songs:${config.communityId}`));
+
+    // An older saved state must never replace a newer live answer regardless of
+    // its synthetic timestamp: a song just published does not disappear from
+    // /api/feed when openPublicPage runs 50 s after the live proof (with no
+    // prior drop/floor on songs).
+    now += MINUTE;
+    const eleventhId = await publishExtraSong(
+      f,
+      firstPost,
+      db,
+      "must-not-disappear",
+    );
+    env.PUBLIC_RESULTS_RENEW = true;
+    try {
+      const liveElevenRes = await f.application.fetch("/api/feed");
+      assert.equal(liveElevenRes.status, 200);
+      const liveEleven = (await liveElevenRes.json()) as {
+        posts: { manifest: { postId: Hex } }[];
+      };
+      assert.equal(liveEleven.posts.length, 11);
+      assert.ok(
+        liveEleven.posts.some((p) => p.manifest.postId === eleventhId),
+        "newly published song is on the live page",
+      );
+    } finally {
+      env.PUBLIC_RESULTS_RENEW = undefined;
+    }
+    const olderSaved = await loadCheckedState(
+      realBucket,
+      config.communityId,
+      () => {},
+    );
+    assert.equal(
+      olderSaved?.songs.posts.length,
+      10,
+      "R2 CheckedState still holds only the older 10 songs",
+    );
+    now += 50_000;
+    checkedStateReads = 0;
+    assert.equal((await f.application.fetch("/api/media/feed?limit=5")).status, 200);
+    await settleRefreshes();
+    assert.equal(checkedStateReads, 0);
+    assert.equal(await openPublicPage(env), "opened");
+    const afterOpenFeed = store.peek<{
+      posts: { manifest: { postId: Hex } }[];
+      opened?: true;
+    }>(`songs:${config.communityId}`);
+    assert.ok(afterOpenFeed);
+    assert.equal(
+      afterOpenFeed.opened,
+      undefined,
+      "older saved state did not replace live proof",
+    );
+    assert.equal(afterOpenFeed.posts.length, 11);
+    const visibleRes = await f.application.fetch("/api/feed");
+    assert.equal(visibleRes.status, 200);
+    const visibleFeed = (await visibleRes.json()) as {
+      posts: { manifest: { postId: Hex } }[];
+    };
+    assert.equal(visibleFeed.posts.length, 11);
+    assert.ok(
+      visibleFeed.posts.some((p) => p.manifest.postId === eleventhId),
+      "a song just published does not disappear from the page",
+    );
+    await settleRefreshes();
+    // Enable Dance for the 11th song so steady-state urgent/restart checks start clean.
+    now += MINUTE;
+    await communityTick(env);
+    await settleRefreshes();
+
+    // When openPublicPage opens songs but the visitor's needed key is still
+    // missing afterwards, wakePublicPage pauses before trying again.
+    const fullSavedObject = await realBucket.get(checkedStateKey);
+    assert.ok(fullSavedObject);
+    const fullSavedText = await fullSavedObject.text();
+    const withoutClips = JSON.stringify({
+      ...(JSON.parse(fullSavedText) as Record<string, unknown>),
+      clips: [],
+    });
+    await realBucket.put(checkedStateKey, withoutClips, {
+      httpMetadata: { contentType: "application/json" },
+    });
+    now += PUBLIC_WARM_IDLE_MS;
+    checkedStateReads = 0;
+    const missingGate = Promise.withResolvers<void>();
+    const realFetchMissing = globalThis.fetch;
+    globalThis.fetch = async (input, init) => {
+      if (
+        typeof init?.body === "string" &&
+        init.body.includes("eth_getTransactionReceipt")
+      ) {
+        await missingGate.promise;
+      }
+      return realFetchMissing(input, init);
+    };
+    try {
+      const wakeClipReq = f.application.fetch("/api/media/feed");
+      // Wait for openPublicPage (queued in refreshes) to settle while receipts
+      // stay held so clips:<id>:20 is still missing when openPublicPage ends.
+      for (let i = 0; i < 40 && refreshes.length === 0; i++)
+        await new Promise((done) => setTimeout(done, 25));
+      assert.ok(refreshes.length >= 1, "wakePublicPage started openPublicPage");
+      await refreshes[0];
+      assert.equal(checkedStateReads, 1);
+      assert.equal(store.peek(`clips:${config.communityId}:20`), undefined);
+      missingGate.resolve();
+      assert.equal((await wakeClipReq).status, 200);
+      await settleRefreshes();
+    } finally {
+      missingGate.resolve();
+      globalThis.fetch = realFetchMissing;
+      await realBucket.put(checkedStateKey, fullSavedText, {
+        httpMetadata: { contentType: "application/json" },
+      });
+    }
+    // Even if store is cleared immediately within REOPEN_RETRY_MS (10 s),
+    // wakePublicPage stays paused and does not re-read CheckedState.
+    store.drop(`songs:${config.communityId}`);
+    store.drop(`configuration:${config.communityId}`);
+    assert.equal((await f.application.fetch("/api/feed")).status, 200);
+    await settleRefreshes();
+    assert.equal(
+      checkedStateReads,
+      1,
+      "wakePublicPage paused after neededKey stayed missing",
+    );
 
     // Advance past 10 idle minutes again and verify urgent maintenance jobs
     // still run on the next minute tick even while feeds stay quiet:
@@ -1506,6 +1687,36 @@ test(
       withdrawnBody.renditionKey,
       undefined,
       "withdrawn public clip removed local rendition on the idle tick",
+    );
+
+    // After a restart (fresh store and ScheduledJobs), Karaoke's first idle
+    // revision check runs immediately on the first tick, then pauses for an hour.
+    await db
+      .prepare("DELETE FROM publication_jobs WHERE job_id='job-due-quiet-1'")
+      .run();
+    now += MINUTE;
+    await mineOneBlock(f);
+    env.PUBLIC_RESULTS = createPublicResults(() => now);
+    const firstAfterRestart = await measureRpcLogs(
+      deployment.directoryProfile.directory,
+      deployment.posts.address,
+      () => communityTick(env),
+    );
+    assert.ok(
+      firstAfterRestart.postsLogScans >= 1,
+      "first idle tick after a restart runs Karaoke's revision sync immediately",
+    );
+    now += MINUTE;
+    await mineOneBlock(f);
+    const secondAfterRestart = await measureRpcLogs(
+      deployment.directoryProfile.directory,
+      deployment.posts.address,
+      () => communityTick(env),
+    );
+    assert.equal(
+      secondAfterRestart.postsLogScans,
+      0,
+      "second idle tick after a restart skips Karaoke's idle revision sync for an hour",
     );
   },
 );

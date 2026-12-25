@@ -304,12 +304,8 @@ export async function communityProfilesApi(
       window: "current-public-catalogue",
     });
   } catch (error) {
-    if (error instanceof CommunityError) {
-      const response = reply({ error: error.code }, error.status);
-      if (error.code === "public_result_busy")
-        response.headers.set("retry-after", "5");
-      return response;
-    }
+    if (error instanceof CommunityError)
+      return reply({ error: error.code }, error.status);
     return reply({ error: "profile_unavailable" }, 503);
   }
 }
