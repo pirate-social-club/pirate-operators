@@ -1052,3 +1052,115 @@ test("a refused unmuted autoplay mutes that one video, and the next is asked to 
   await swipe("ArrowUp");
   expect(playCalls[0]).toEqual({ src: item2.playbackUrl, muted: false });
 });
+
+test("failed feed video can be tapped to try again in English and Arabic and auto-retries once without looping", async () => {
+  const state: MediaState = { paused: true };
+  let loads = 0, plays = 0;
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {
+    loads++;
+    state.paused = true;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() => {
+    plays++;
+    state.paused = false;
+    return Promise.resolve();
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {
+    state.paused = true;
+  });
+
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(
+    () => (
+      <FeedVideoPlayer
+        videoUrl="/clip-fail.mp4"
+        isPlaying
+        isMuted
+        priorityLoad
+        onTogglePlay={() => {}}
+      />
+    ),
+    host,
+  );
+  disposers.push(dispose);
+  await settle();
+  const video = host.querySelector<HTMLVideoElement>("video")!;
+  installPausedGetter(video, state);
+  expect(loads).toBe(1);
+
+  // Initial load fails -> shows "Tap to try again" button.
+  video.dispatchEvent(new Event("error"));
+  await settle();
+  const retryButton = () =>
+    [...host.querySelectorAll<HTMLButtonElement>("button")].find(
+      (b) => b.textContent?.trim() === "Tap to try again",
+    );
+  expect(retryButton()).toBeDefined();
+  expect(host.querySelector('[role="alert"]')?.textContent?.trim()).toBe("Tap to try again");
+
+  // Reconnect triggers exactly one automatic retry.
+  window.dispatchEvent(new Event("online"));
+  await settle();
+  expect(loads).toBe(2);
+
+  // If that auto-retry fails too, further online/visibility/pageshow events do NOT loop.
+  video.dispatchEvent(new Event("error"));
+  await settle();
+  expect(retryButton()).toBeDefined();
+  window.dispatchEvent(new Event("online"));
+  window.dispatchEvent(new Event("pageshow"));
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  expect(loads).toBe(2);
+
+  // Tapping manually retries again and plays once metadata loads.
+  retryButton()!.click();
+  await settle();
+  expect(loads).toBe(3);
+  video.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+  expect(plays).toBe(1);
+  expect(retryButton()).toBeUndefined();
+
+  // After recovering, a later failure gets one auto-retry on page show again.
+  video.dispatchEvent(new Event("error"));
+  await settle();
+  expect(retryButton()).toBeDefined();
+  Object.defineProperty(document, "visibilityState", { configurable: true, value: "visible" });
+  document.dispatchEvent(new Event("visibilitychange"));
+  await settle();
+  expect(loads).toBe(4);
+  dispose();
+
+  // Arabic copy renders with lang="ar" and dir="rtl".
+  const original = location.href;
+  history.replaceState(null, "", "/?lang=ar");
+  try {
+    const arHost = document.createElement("div");
+    document.body.append(arHost);
+    const arDispose = render(
+      () => (
+        <FeedVideoPlayer
+          videoUrl="/clip-ar.mp4"
+          isPlaying
+          isMuted
+          priorityLoad
+          onTogglePlay={() => {}}
+        />
+      ),
+      arHost,
+    );
+    disposers.push(arDispose);
+    await settle();
+    const arVideo = arHost.querySelector<HTMLVideoElement>("video")!;
+    arVideo.dispatchEvent(new Event("error"));
+    await settle();
+    const alert = arHost.querySelector<HTMLElement>('[role="alert"]');
+    expect(alert?.textContent?.trim()).toBe("اضغط للمحاولة مرة أخرى");
+    expect(alert?.getAttribute("lang")).toBe("ar");
+    expect(alert?.getAttribute("dir")).toBe("rtl");
+  } finally {
+    history.replaceState(null, "", original);
+  }
+});
