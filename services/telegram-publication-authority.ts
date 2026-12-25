@@ -10,22 +10,15 @@ import { digest } from "../packages/protocol/index.ts";
 import {
   telegramStudyFence,
   type TelegramStudyContext,
-  type TelegramStudyDenial,
 } from "../packages/study/telegram-publication.ts";
 import {
   TelegramError,
   telegramCheck,
   type BotRegistration,
-  type BotScope,
-  type TelegramGrant,
 } from "../packages/telegram/contracts.ts";
 import { privateHeaders, readJson } from "../packages/telegram/security.ts";
 import { connectedPracticeAuthorization } from "./learning-sign-in.ts";
 import type { StudyEnv } from "./study-community.ts";
-import {
-  denyManagedStudyPublication,
-  type StudyOperatorPorts,
-} from "./study-operator-client.ts";
 import type { TelegramGrants } from "./telegram-grants.ts";
 import { TelegramManagedPublication } from "./telegram-managed-publication.ts";
 
@@ -163,43 +156,6 @@ export function telegramPublicationAuthority(input: {
       // Do not include grant or actor fields in errors or logs.
       return reply({ error: "study_telegram_fence_unavailable" }, 503);
     }
-  };
-}
-
-export function telegramPublicationInvalidation(ports: StudyOperatorPorts) {
-  const base = {
-    schema: "pirate.study.telegram-publication-denial/1" as const,
-    communityId: ports.authority.communityId,
-  };
-  const send = async (scope: string, denial: TelegramStudyDenial) => {
-    insist(
-      scope === base.communityId,
-      "study_telegram_fence_context_changed",
-      403,
-    );
-    await denyManagedStudyPublication(ports, denial);
-  };
-  return {
-    grant: (grant: TelegramGrant) =>
-      send(grant.communityId, {
-        ...base,
-        kind: "grant",
-        botId: grant.botId,
-        grantId: grant.id,
-      }),
-    scope: (scope: BotScope) =>
-      send(scope.communityId, {
-        ...base,
-        kind: "scope",
-        botId: scope.botId,
-        generation: scope.generation,
-      }),
-    authorization: (authorizationId: Hex) =>
-      send(base.communityId, {
-        ...base,
-        kind: "authorization",
-        authorizationId,
-      }),
   };
 }
 

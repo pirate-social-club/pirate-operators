@@ -149,9 +149,6 @@ export const addrKey = (coinType: bigint): Hex =>
 export const textKey = (key: string): Hex =>
   keccak256(encodeAbiParameters([{ type: "string" }, { type: "string" }], ["text", key]));
 
-export const contenthashKey = (): Hex =>
-  keccak256(encodeAbiParameters([{ type: "string" }], ["contenthash"]));
-
 export const RRTYPE = { A: 1, CNAME: 5, TXT: 16, AAAA: 28 } as const;
 export type DnsType = keyof typeof RRTYPE;
 export const DNS_TYPES = Object.keys(RRTYPE) as DnsType[];

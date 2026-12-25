@@ -42,10 +42,6 @@ export interface CanonicalVideoSongFacts extends PublishedMediaSong {
   postRevision: number;
   audioRevision: number;
 }
-export interface MediaIntervalPreflightInput {
-  clip_start_samples: number;
-  clip_duration_samples: number;
-}
 export type MediaIntervalPreflightResult = {
   readonly state: "ready";
   readonly song_post_id: string;

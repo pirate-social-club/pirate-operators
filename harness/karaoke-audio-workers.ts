@@ -154,5 +154,3 @@ export async function karaokeAudioWorkers(
   await mf.ready;
   return { mf, persist, chainId: 31337 as const };
 }
-
-export const SIMULATED_ELEVENLABS_KEY = "simulated-elevenlabs-key";

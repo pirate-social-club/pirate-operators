@@ -100,4 +100,3 @@ export function createWeb2StorageSetup(input: {
     },
   };
 }
-export type Web2StorageSetup = ReturnType<typeof createWeb2StorageSetup>;
