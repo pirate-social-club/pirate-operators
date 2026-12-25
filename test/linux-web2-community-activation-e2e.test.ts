@@ -4895,8 +4895,10 @@ test(
           const { outcome } = await owner.send("storage-save", { token, requestId: letter.repeat(32), baseGeneration });
           assert.deepEqual(outcome, { action: "storage-save", state: "saved", generation: baseGeneration + 1, recovered: false });
         };
-        filebase.key("token-of-another-bucket");
-        const storageKey = { token: "token-of-another-bucket", requestId: "c".repeat(32), baseGeneration: null };
+        const retKey = (id: string) => Buffer.from(`${id}:secret-${id}:returned-bucket`).toString("base64");
+        const tokenReturned = retKey("r1"), tokenBeforePlan = retKey("r2"), tokenRunning = retKey("r3");
+        filebase.key(tokenReturned);
+        const storageKey = { token: tokenReturned, requestId: "c".repeat(32), baseGeneration: null };
         await owner.send("storage-save", storageKey);
         assert.ok(configurations.every((cid) => !ipfsDocs.has(cid)), "nothing is saved or stored before the owner chooses");
         // One error of Filebase must not end the return.
@@ -4904,7 +4906,7 @@ test(
         await assert.rejects(owner.send("storage-save", { ...storageKey, oldStorageGone: true }), /pin_provider_unavailable/);
         await owner.send("storage-save", { ...storageKey, oldStorageGone: true });
         assert.ok(configurations.every((cid) => ipfsDocs.has(cid)), "nobody can post without the community's configuration");
-        await replaceKey("d", "token-before-the-plan", "token-of-another-bucket", 2);
+        await replaceKey("d", tokenBeforePlan, tokenReturned, 2);
         await owner.send("speech-save", { apiKey: SIM_API_KEY, requestId: "b".repeat(32), baseGeneration: null });
         // Without the approval of the publishing inputs there is no plan. The page and the log name the reason.
         const approvals = ["request", "proof"].map((name) => managedInputsFile + ".attended-" + name);
@@ -4956,7 +4958,7 @@ test(
           [true, "private-v5", "internal", "pirate.dance-capability/2", true, true]);
 
         // The owner replaces the key of the running site.
-        await replaceKey("e", "token-of-the-running-site", "token-before-the-plan", 3);
+        await replaceKey("e", tokenRunning, tokenBeforePlan, 3);
         assert.equal(filebase.adds, 3, "one error, and each configuration once");
 
         // The member and the results are the same ones. Nobody is still signed in.
