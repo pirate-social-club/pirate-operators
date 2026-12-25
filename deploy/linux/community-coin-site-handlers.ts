@@ -337,16 +337,21 @@ export function createCommunityCoinSiteDispatcher(
             }
           | null = null;
         if (scanned && chainData?.ready) {
-          const reason: "ok" | "daily_cap" | "empty" | "paused" = paused
-            ? "paused"
-            : chainData.ready.coins >= chainData.coins
+          const readyCoins = paused
+            ? Math.min(chainData.ready.coins, chainData.onChainCoins)
+            : chainData.ready.coins;
+          const reason: "ok" | "daily_cap" | "empty" | "paused" =
+            readyCoins >= chainData.coins
               ? "ok"
-              : chainData.ready.moreTomorrow
-                ? "daily_cap"
-                : "empty";
+              : paused
+                ? "paused"
+                : chainData.ready.moreTomorrow
+                  ? "daily_cap"
+                  : "empty";
           ready = {
-            coins: chainData.ready.coins,
-            moreTomorrow: chainData.ready.moreTomorrow,
+            coins: readyCoins,
+            moreTomorrow:
+              reason === "daily_cap" ? chainData.ready.moreTomorrow : false,
             reason,
           };
         }
@@ -467,11 +472,23 @@ export function createCommunityCoinSiteDispatcher(
                 if (!isCoinNetworkUnavailable(error)) throw error;
                 return null;
               });
+            const paused =
+              storage.readMeta().deliveryPaused ||
+              Boolean(view?.onChainPaused) ||
+              (await input.delivery.blockReason(storage)) !== null;
+            const ready = view?.ready
+              ? paused
+                ? {
+                    coins: Math.min(view.ready.coins, view.onChainCoins),
+                    moreTomorrow: false,
+                  }
+                : view.ready
+              : null;
             return {
               allDelivered: view ? view.coins <= onChainCoins : false,
               onChainCoins,
               balance: view ? view.coins : null,
-              ready: view ? view.ready : null,
+              ready,
             };
           }
           await input.delivery.assertDeliveryAllowed(storage);
@@ -596,18 +613,21 @@ export function createCommunityCoinSiteDispatcher(
           if (!Number.isSafeInteger(amount)) {
             throw new CommunityError("amount_invalid", 400);
           }
-          const checked = program.checkedWallet(member);
-          if (!checked) throw new CommunityError("palm_scan_needed", 409);
-          if (checked.toLowerCase() !== wallet) {
-            throw new CommunityError("wallet_changed", 409);
+          const already = await program.onChainCoinBalance(wallet);
+          if (already < amount) {
+            const checked = program.checkedWallet(member);
+            if (!checked) throw new CommunityError("palm_scan_needed", 409);
+            if (checked.toLowerCase() !== wallet) {
+              throw new CommunityError("wallet_changed", 409);
+            }
+            await input.delivery.bringOnChain(
+              storage,
+              program,
+              member,
+              wallet,
+              amount,
+            );
           }
-          await input.delivery.bringOnChain(
-            storage,
-            program,
-            member,
-            wallet,
-            amount,
-          );
           const prepared = await program.prepareSend(wallet, token, to, amount);
           return {
             chainId: input.chainId,
@@ -688,14 +708,21 @@ export function createCommunityCoinSiteDispatcher(
           );
         }
         const { storage, program } = session;
+        const meta = storage.readMeta();
+        const lastDelivery = meta.lastDeliveryResult;
+        const now =
+          lastDelivery !== null &&
+          !input.delivery.isRunning() &&
+          program.coin()?.state === "live"
+            ? (await program.chainTime().catch(() => null)) ?? input.clock()
+            : input.clock();
         if ((await input.delivery.blockReason(storage)) !== null) {
-          const meta = storage.readMeta();
           return Response.json(
             {
               started: false,
               running: input.delivery.isRunning(),
-              lastDelivery: meta.lastDeliveryResult,
-              nextDueAt: nextDeliveryDueAt(meta.lastDeliveryResult),
+              lastDelivery,
+              nextDueAt: nextDeliveryDueAt(lastDelivery, now),
             },
             { status: 200, headers: noStore },
           );
@@ -704,6 +731,7 @@ export function createCommunityCoinSiteDispatcher(
           storage,
           program,
           false,
+          now,
         );
         return Response.json(started, { status: 200, headers: noStore });
       }

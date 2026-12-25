@@ -48,6 +48,7 @@ export interface CoinOwnerChainView {
 
 export interface CoinMemberChainView {
   coins: number;
+  onChainCoins: number;
   coinWorthUsd: number;
   usdm: string;
   eth: string;

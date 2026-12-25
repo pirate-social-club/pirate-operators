@@ -19,8 +19,12 @@ export type DeliveryBlockReason =
   | "coin_delivery_paused"
   | "coin_delivery_held";
 
-export function nextDeliveryDueAt(last: CoinDeliverySummary | null): number {
+export function nextDeliveryDueAt(
+  last: CoinDeliverySummary | null,
+  now?: number,
+): number {
   if (!last) return 0;
+  if (now !== undefined && last.at > now) return 0;
   const interval =
     last.waitingCount > 0 || last.failedCount > 0
       ? COIN_DAY_SECONDS
@@ -32,6 +36,7 @@ export interface CoinDeliveryControllerInputs {
   configurationRoot?: string;
   clock: () => number;
   isClosed: () => boolean;
+  shutdownSignal?: AbortSignal;
   assertHeld?: () => Promise<void> | void;
 }
 
@@ -98,16 +103,43 @@ export function createCoinDeliveryController(
     let after = await program.onChainCoinBalance(wallet);
     for (let i = 0; i < 4 && after < minCoins; i++) {
       if (input.isClosed()) break;
-      await new Promise((ok) => setTimeout(ok, 250));
+      const aborted = await new Promise<boolean>((resolve) => {
+        if (input.shutdownSignal?.aborted) {
+          resolve(true);
+          return;
+        }
+        const timer = setTimeout(() => {
+          input.shutdownSignal?.removeEventListener("abort", onAbort);
+          resolve(false);
+        }, 250);
+        const onAbort = () => {
+          clearTimeout(timer);
+          resolve(true);
+        };
+        input.shutdownSignal?.addEventListener("abort", onAbort, { once: true });
+      });
+      if (aborted || input.isClosed()) break;
       after = await program.onChainCoinBalance(wallet);
     }
     if (after < minCoins) {
       const chainView = await program
         .memberChainView(member, wallet)
         .catch(() => null);
+      const paused =
+        storage.readMeta().deliveryPaused ||
+        Boolean(chainView?.onChainPaused) ||
+        (await blockReason(storage)) !== null;
+      const ready = chainView?.ready
+        ? paused
+          ? {
+              coins: Math.min(chainView.ready.coins, chainView.onChainCoins),
+              moreTomorrow: false,
+            }
+          : chainView.ready
+        : null;
       throw new CoinCodedError("rest_later", 409, {
         onChainCoins: after,
-        ready: chainView?.ready ?? null,
+        ready,
       });
     }
     return after;
@@ -117,6 +149,7 @@ export function createCoinDeliveryController(
     storage: CoinStorageHandle,
     program: CoinProgramPort,
     manual: boolean,
+    nowSeconds?: number,
   ): {
     started: boolean;
     running: boolean;
@@ -125,7 +158,8 @@ export function createCoinDeliveryController(
   } {
     const meta = storage.readMeta();
     const lastDelivery = meta.lastDeliveryResult;
-    const nextDueAt = nextDeliveryDueAt(lastDelivery);
+    const now = nowSeconds ?? input.clock();
+    const nextDueAt = nextDeliveryDueAt(lastDelivery, now);
     if (activeSweep) {
       return { started: false, running: true, lastDelivery, nextDueAt };
     }
@@ -133,7 +167,7 @@ export function createCoinDeliveryController(
     if (coin?.state !== "live") {
       return { started: false, running: false, lastDelivery, nextDueAt };
     }
-    if (!manual && input.clock() < nextDueAt) {
+    if (!manual && now < nextDueAt) {
       return { started: false, running: false, lastDelivery, nextDueAt };
     }
     activeSweep = (async () => {
@@ -141,8 +175,10 @@ export function createCoinDeliveryController(
         await assertDeliveryAllowed(storage);
         const result = await program.deliverAll();
         await assertDeliveryAllowed(storage);
+        const completedAt = await program.chainTime();
+        await assertDeliveryAllowed(storage);
         storage.recordDelivery({
-          at: input.clock(),
+          at: completedAt,
           waitingCount: result.waiting.length,
           failedCount: result.failed.length,
         });

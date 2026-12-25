@@ -32,6 +32,7 @@ import {
 } from "../../packages/community-coin/network.ts";
 import {
   CoinCodedError,
+  CoinDeliveryAbortError,
   type CoinProgramPort,
   type CoinToken,
   type CoinTransferItem,
@@ -163,13 +164,177 @@ export async function checkStandaloneOutcome(
     : { status: "not_found" };
 }
 
+function abortError(signal: AbortSignal): CoinDeliveryAbortError {
+  if (signal.reason instanceof CoinDeliveryAbortError) return signal.reason;
+  return new CoinDeliveryAbortError("coin_stopping", 503);
+}
+
+function raceWithShutdown<T>(
+  promise: Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    return Promise.reject(abortError(signal));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(abortError(signal));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
+function sleepWithShutdown(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(abortError(signal));
+  return new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(abortError(signal!));
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+function isReceiptNotFoundError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const name = (error as { name?: unknown }).name;
+  if (
+    name === "TransactionReceiptNotFoundError" ||
+    name === "TransactionNotFoundError"
+  ) {
+    return true;
+  }
+  if (
+    "walk" in error &&
+    typeof (error as { walk?: unknown }).walk === "function"
+  ) {
+    const walked = (
+      error as { walk: (fn: (e: unknown) => boolean) => unknown }
+    ).walk(
+      (e) =>
+        e !== null &&
+        typeof e === "object" &&
+        ((e as { name?: unknown }).name === "TransactionReceiptNotFoundError" ||
+          (e as { name?: unknown }).name === "TransactionNotFoundError"),
+    );
+    if (walked) return true;
+  }
+  return false;
+}
+
+function wrapReadForShutdown(
+  rawRead: Chain["read"],
+  shutdownSignal?: AbortSignal,
+): Chain["read"] {
+  if (!shutdownSignal) return rawRead;
+  return new Proxy(rawRead, {
+    get(target, prop) {
+      if (prop === "waitForTransactionReceipt") {
+        return async (
+          params: Parameters<Chain["read"]["waitForTransactionReceipt"]>[0],
+        ) => {
+          if (shutdownSignal.aborted) throw abortError(shutdownSignal);
+          if (typeof target.getTransactionReceipt === "function") {
+            const timeoutMs =
+              typeof params?.timeout === "number" && params.timeout > 0
+                ? params.timeout
+                : 30_000;
+            const pollingMs =
+              typeof params?.pollingInterval === "number" &&
+              params.pollingInterval > 0
+                ? params.pollingInterval
+                : typeof target.pollingInterval === "number" &&
+                    target.pollingInterval > 0
+                  ? target.pollingInterval
+                  : 300;
+            const deadline = Date.now() + timeoutMs;
+            while (true) {
+              if (shutdownSignal.aborted) throw abortError(shutdownSignal);
+              try {
+                const receipt = await raceWithShutdown(
+                  target.getTransactionReceipt({ hash: params.hash }),
+                  shutdownSignal,
+                );
+                if (receipt) return receipt;
+              } catch (error) {
+                if (error instanceof CoinDeliveryAbortError) throw error;
+                if (!isReceiptNotFoundError(error)) throw error;
+              }
+              const remaining = deadline - Date.now();
+              if (remaining <= 0) {
+                throw new Error("wait_for_receipt_timeout");
+              }
+              await sleepWithShutdown(
+                Math.min(pollingMs, remaining),
+                shutdownSignal,
+              );
+            }
+          }
+          return raceWithShutdown(
+            target.waitForTransactionReceipt(params),
+            shutdownSignal,
+          );
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      if (typeof value === "function") {
+        return (...args: unknown[]) => {
+          if (shutdownSignal.aborted) {
+            return Promise.reject(abortError(shutdownSignal));
+          }
+          const result = (value as (...a: unknown[]) => unknown).apply(
+            target,
+            args,
+          );
+          if (
+            result &&
+            typeof (result as PromiseLike<unknown>).then === "function"
+          ) {
+            return raceWithShutdown(
+              result as Promise<unknown>,
+              shutdownSignal,
+            );
+          }
+          return result;
+        };
+      }
+      return value;
+    },
+  });
+}
+
 function wrapChainWithGuard(
   raw: Chain,
   beforeSend?: () => Promise<void>,
+  shutdownSignal?: AbortSignal,
 ): Chain {
-  if (!beforeSend) return raw;
+  if (!beforeSend && !shutdownSignal) return raw;
+  const guardedRead =
+    shutdownSignal && raw.read
+      ? wrapReadForShutdown(raw.read, shutdownSignal)
+      : raw.read;
+  const isRealChain = raw instanceof Chain;
   return new Proxy(raw, {
-    get(target, prop) {
+    get(target, prop, receiver) {
+      if (prop === "read") {
+        return guardedRead;
+      }
       if (prop === "deliver") {
         return async (
           server: WalletClient,
@@ -177,8 +342,11 @@ function wrapChainWithGuard(
           send: Parameters<Chain["deliver"]>[2],
           mayPay?: Parameters<Chain["deliver"]>[3],
         ) => {
-          await beforeSend();
-          return target.deliver(server, rewards, send, mayPay);
+          if (beforeSend) await beforeSend();
+          const call = isRealChain
+            ? target.deliver.call(receiver, server, rewards, send, mayPay)
+            : target.deliver(server, rewards, send, mayPay);
+          return raceWithShutdown(call, shutdownSignal);
         };
       }
       if (prop === "collect") {
@@ -187,9 +355,29 @@ function wrapChainWithGuard(
           launched: Parameters<Chain["collect"]>[1],
           mayPay?: Parameters<Chain["collect"]>[2],
         ) => {
-          await beforeSend();
-          return target.collect(server, launched, mayPay);
+          if (beforeSend) await beforeSend();
+          const call = isRealChain
+            ? target.collect.call(receiver, server, launched, mayPay)
+            : target.collect(server, launched, mayPay);
+          return raceWithShutdown(call, shutdownSignal);
         };
+      }
+      if (
+        isRealChain &&
+        (prop === "paid" ||
+          prop === "look" ||
+          prop === "block" ||
+          prop === "leftToday")
+      ) {
+        return (...args: unknown[]) => {
+          const fn = Reflect.get(target, prop, target) as (
+            ...a: unknown[]
+          ) => Promise<unknown>;
+          return raceWithShutdown(fn.apply(receiver, args), shutdownSignal);
+        };
+      }
+      if (prop === "nextBlock" && shutdownSignal) {
+        return () => raceWithShutdown(target.nextBlock(), shutdownSignal);
       }
       const value = Reflect.get(target, prop, target);
       return typeof value === "function" ? value.bind(target) : value;
@@ -200,6 +388,7 @@ function wrapChainWithGuard(
 function wrapServerWithGuard(
   raw: WalletClient,
   beforeSend?: () => Promise<void>,
+  shutdownSignal?: AbortSignal,
 ): WalletClient {
   return new Proxy(raw, {
     get(target, prop) {
@@ -216,8 +405,11 @@ function wrapServerWithGuard(
         return async (...args: unknown[]) => {
           assertTestChainId(target.chain?.id);
           if (beforeSend) await beforeSend();
-          return (target.writeContract as (...a: unknown[]) => Promise<Hex>)(
-            ...args,
+          return raceWithShutdown(
+            (target.writeContract as (...a: unknown[]) => Promise<Hex>)(
+              ...args,
+            ),
+            shutdownSignal,
           );
         };
       }
@@ -232,6 +424,7 @@ export interface CoinProgramAdapterOptions {
   chain?: Chain;
   server?: WalletClient;
   beforeSend?: () => Promise<void>;
+  shutdownSignal?: AbortSignal;
 }
 
 /** Real CoinProgramPort backed by packages/community-coin/{coin,chain,ledger,days}.ts. */
@@ -244,11 +437,20 @@ export function createCoinProgramAdapter(
   assertTestChainId(net.chainId);
   const rawChain = options.chain ?? new Chain(net);
   assertTestChainId(rawChain.net?.chainId);
-  const rawServer = options.server ?? serverWallet(net, storage.account);
+  const rawServer =
+    options.server ?? serverWallet(rawChain.net, storage.account);
   assertTestChainId(rawServer.chain?.id);
 
-  const chain = wrapChainWithGuard(rawChain, options.beforeSend);
-  const server = wrapServerWithGuard(rawServer, options.beforeSend);
+  const chain = wrapChainWithGuard(
+    rawChain,
+    options.beforeSend,
+    options.shutdownSignal,
+  );
+  const server = wrapServerWithGuard(
+    rawServer,
+    options.beforeSend,
+    options.shutdownSignal,
+  );
   const community = new Community(
     storage.dbPath,
     storage.communityId,
@@ -271,7 +473,7 @@ export function createCoinProgramAdapter(
     week: (member, now) => community.ledger.week(member, now),
     history: (member) => community.ledger.history(member),
     catchUp: () => community.catchUp(),
-    chainTime: () => rawChain.time(),
+    chainTime: () => raceWithShutdown(rawChain.time(), options.shutdownSignal),
     estimate: estimateFn,
     keep: (wish) => community.keep(wish),
     funds: (owner, dollars, what) => community.funds(owner, dollars, what),
@@ -375,27 +577,36 @@ export function createCoinProgramAdapter(
       const checked = community.ledger.wallet(member);
       const isWalletChecked =
         checked !== null && checked.toLowerCase() === wallet.toLowerCase();
-      const [coins, usdmWei, ethWei, onChainPaused, ready, chainTime] =
-        await Promise.all([
-          community.balance(member, wallet),
-          rawChain.held(rawChain.net.usdm, wallet),
-          rawChain.read.getBalance({ address: wallet }),
-          rawChain.read.readContract({
-            address: c.rewards,
-            abi: rewardsAbi,
-            functionName: "paused",
-          }) as Promise<boolean>,
-          isWalletChecked
-            ? community.ready(member, wallet)
-            : Promise.resolve(null),
-          rawChain.time(),
-        ]);
+      const [
+        coins,
+        onChainCoinWei,
+        usdmWei,
+        ethWei,
+        onChainPaused,
+        ready,
+        chainTime,
+      ] = await Promise.all([
+        community.balance(member, wallet),
+        rawChain.held(c.coin, wallet),
+        rawChain.held(rawChain.net.usdm, wallet),
+        rawChain.read.getBalance({ address: wallet }),
+        rawChain.read.readContract({
+          address: c.rewards,
+          abi: rewardsAbi,
+          functionName: "paused",
+        }) as Promise<boolean>,
+        isWalletChecked
+          ? community.ready(member, wallet)
+          : Promise.resolve(null),
+        rawChain.time(),
+      ]);
       const [coinWorthUsd, ethWorthUsd] = await Promise.all([
         rawChain.worth(c.coin, coins),
         rawChain.ethWorth(ethWei),
       ]);
       return {
         coins,
+        onChainCoins: whole(onChainCoinWei),
         coinWorthUsd,
         usdm: formatUnits(usdmWei, 18),
         eth: formatEther(ethWei),

@@ -186,6 +186,9 @@ async function main() {
       createCoinProgramAdapter(storage, {
         chain,
         beforeSend: hooks.beforeSend,
+        ...(hooks.shutdownSignal
+          ? { shutdownSignal: hooks.shutdownSignal }
+          : {}),
       }),
   });
 

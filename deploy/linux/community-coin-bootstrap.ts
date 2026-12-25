@@ -64,6 +64,7 @@ export interface OpenedCommunityCoin {
   error?: string;
   owner: CommunityCoinOwnerPort;
   readonly socketPath: string | null;
+  beginShutdown(): void;
   close(): Promise<void>;
 }
 
@@ -171,6 +172,9 @@ export async function openInstalledCommunityCoin(
         net,
         chain: getChain(),
         beforeSend: hooks.beforeSend,
+        ...(hooks.shutdownSignal
+          ? { shutdownSignal: hooks.shutdownSignal }
+          : {}),
       }));
 
   // Verify existing storage/key custody eagerly on start (returns null without
@@ -273,6 +277,10 @@ export async function openInstalledCommunityCoin(
     get socketPath() {
       return listener?.socketPath ?? null;
     },
+    beginShutdown() {
+      closed = true;
+      service.beginShutdown();
+    },
     async close() {
       closed = true;
       service.beginShutdown();
@@ -312,6 +320,7 @@ export async function openInstalledCommunityCoinOrDegrade(
       error: code,
       owner: degradedCoinOwnerPort(code, networkName, chainId),
       socketPath: null,
+      beginShutdown() {},
       async close() {},
     };
   }

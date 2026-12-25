@@ -42,7 +42,17 @@ import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { build } from "esbuild";
-import type { Address, Hex } from "viem";
+import {
+  decodeFunctionData,
+  encodeFunctionResult,
+  erc20Abi,
+  keccak256,
+  parseTransaction,
+  toHex,
+  zeroAddress,
+  type Address,
+  type Hex,
+} from "viem";
 import {
   openInstalledCommunityCoin,
   openInstalledCommunityCoinOrDegrade,
@@ -81,11 +91,19 @@ import {
   type TrustAnchor,
 } from "../deploy/linux/installed-records.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
-import type { Chain, Launched, MayPay, Paid } from "../packages/community-coin/chain.ts";
+import {
+  Chain,
+  serverWallet,
+  type Launched,
+  type MayPay,
+  type Paid,
+} from "../packages/community-coin/chain.ts";
 import { DAY, EPOCH } from "../packages/community-coin/days.ts";
 import type { Send } from "../packages/community-coin/ledger.ts";
 import {
   networks,
+  rewardsAbi,
+  starterAbi,
   TEST_CHAIN_ID,
   type Network,
 } from "../packages/community-coin/network.ts";
@@ -697,6 +715,9 @@ async function startRealCoinHost(options: {
       createCoinProgramAdapter(storage, {
         chain: options.chain as unknown as Chain,
         beforeSend: hooks.beforeSend,
+        ...(hooks.shutdownSignal
+          ? { shutdownSignal: hooks.shutdownSignal }
+          : {}),
       }),
     ...(options.lazySocket ? { onStorageReady: ensureSocket } : {}),
   });
@@ -2875,4 +2896,1178 @@ test("chain reversal: conflicting payment amount waits ten blocks and never pays
       { n: 1, coins: 600, state: "open" },
     ]);
   }
+});
+
+async function allocateFreePort(): Promise<number> {
+  return new Promise<number>((resolve, reject) => {
+    const srv = createServer()
+      .once("error", reject)
+      .listen(0, "127.0.0.1", () => {
+        const addr = srv.address();
+        srv.close(() =>
+          typeof addr === "object" && addr
+            ? resolve(addr.port)
+            : reject(new Error("no_port")),
+        );
+      });
+  });
+}
+
+/** Local Ethereum JSON-RPC server speaking MegaETH testnet (chain 6343) for
+ * real `Chain` + `serverWallet` shutdown and receipt-wait cancellation proofs. */
+async function startMockEthRpc(
+  t: TestContext,
+  options: {
+    signerAddress: Address;
+    chainTime: number;
+    initialPurseCoins: number;
+    ceiling?: number;
+  },
+) {
+  let blockNumber = 100n;
+  let chainTime = options.chainTime;
+  let nonce = 0;
+  let used = 0;
+  const ceiling = options.ceiling ?? 1_000_000;
+  let autoConfirm = false;
+  const held = new Map<string, number>([
+    [REWARDS_ADDR.toLowerCase(), options.initialPurseCoins],
+  ]);
+  const paid = new Map<Hex, { to: Address; coins: number; block: bigint }>();
+  const receipts = new Map<Hex, Record<string, unknown>>();
+  const submitted: Array<{ txHash: Hex; id: Hex; to: Address; coins: number }> =
+    [];
+  let receiptPolls = 0;
+  let notifyReceiptPoll: (() => void) | undefined;
+  const firstReceiptPoll = new Promise<void>((resolve) => {
+    notifyReceiptPoll = resolve;
+  });
+
+  const confirmTx = (entry: {
+    txHash: Hex;
+    id: Hex;
+    to: Address;
+    coins: number;
+  }) => {
+    if (receipts.has(entry.txHash)) return;
+    const rk = REWARDS_ADDR.toLowerCase();
+    const tk = entry.to.toLowerCase();
+    held.set(rk, (held.get(rk) ?? 0) - entry.coins);
+    held.set(tk, (held.get(tk) ?? 0) + entry.coins);
+    used += entry.coins;
+    blockNumber += 1n;
+    paid.set(entry.id, {
+      to: tk as Address,
+      coins: entry.coins,
+      block: blockNumber,
+    });
+    receipts.set(entry.txHash, {
+      transactionHash: entry.txHash,
+      transactionIndex: "0x0",
+      blockHash: ("0x" + blockNumber.toString(16).padStart(64, "0")) as Hex,
+      blockNumber: toHex(blockNumber),
+      from: options.signerAddress,
+      to: REWARDS_ADDR,
+      cumulativeGasUsed: "0x5208",
+      gasUsed: "0x5208",
+      effectiveGasPrice: "0x3b9aca00",
+      contractAddress: null,
+      logs: [],
+      logsBloom: "0x" + "00".repeat(256),
+      status: "0x1",
+      type: "0x2",
+    });
+  };
+
+  const handleOne = (req: { id: unknown; method: string; params?: unknown[] }) => {
+    const params = req.params ?? [];
+    try {
+      switch (req.method) {
+        case "eth_chainId":
+          return { jsonrpc: "2.0", id: req.id, result: toHex(TEST_CHAIN_ID) };
+        case "eth_blockNumber":
+          return { jsonrpc: "2.0", id: req.id, result: toHex(blockNumber) };
+        case "eth_getBlockByNumber":
+          return {
+            jsonrpc: "2.0",
+            id: req.id,
+            result: {
+              number: toHex(blockNumber),
+              hash: ("0x" + blockNumber.toString(16).padStart(64, "0")) as Hex,
+              parentHash: (
+                "0x" +
+                (blockNumber > 0n ? blockNumber - 1n : 0n)
+                  .toString(16)
+                  .padStart(64, "0")
+              ) as Hex,
+              nonce: "0x0000000000000000",
+              sha3Uncles: "0x" + "00".repeat(32),
+              logsBloom: "0x" + "00".repeat(256),
+              transactionsRoot: "0x" + "00".repeat(32),
+              stateRoot: "0x" + "00".repeat(32),
+              receiptsRoot: "0x" + "00".repeat(32),
+              miner: zeroAddress,
+              difficulty: "0x0",
+              totalDifficulty: "0x0",
+              extraData: "0x",
+              size: "0x100",
+              gasLimit: "0x1c9c380",
+              gasUsed: "0x0",
+              timestamp: toHex(chainTime),
+              baseFeePerGas: "0x3b9aca00",
+              transactions: [],
+              uncles: [],
+            },
+          };
+        case "eth_fillTransaction":
+          return {
+            jsonrpc: "2.0",
+            id: req.id,
+            error: { code: -32601, message: "Method not found" },
+          };
+        case "eth_getTransactionCount":
+          return { jsonrpc: "2.0", id: req.id, result: toHex(nonce) };
+        case "eth_estimateGas":
+          return { jsonrpc: "2.0", id: req.id, result: "0x493e0" };
+        case "eth_gasPrice":
+        case "eth_maxPriorityFeePerGas":
+          return { jsonrpc: "2.0", id: req.id, result: "0x3b9aca00" };
+        case "eth_getBalance":
+          return {
+            jsonrpc: "2.0",
+            id: req.id,
+            result: toHex(10n ** 18n),
+          };
+        case "eth_call": {
+          const callObj = params[0] as { to?: Address; data?: Hex };
+          const blockTag = params[1];
+          const atBlock =
+            typeof blockTag === "string" && blockTag.startsWith("0x")
+              ? BigInt(blockTag)
+              : blockNumber;
+          const target = callObj.to?.toLowerCase();
+          const data = callObj.data ?? "0x";
+          if (target === STARTER_ADDR.toLowerCase()) {
+            const decoded = decodeFunctionData({ abi: starterAbi, data });
+            if (decoded.functionName === "collect") {
+              return {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: encodeFunctionResult({
+                  abi: starterAbi,
+                  functionName: "collect",
+                  result: [0n, 0n],
+                }),
+              };
+            }
+          }
+          if (target === REWARDS_ADDR.toLowerCase()) {
+            const decoded = decodeFunctionData({ abi: rewardsAbi, data });
+            if (decoded.functionName === "look") {
+              const [who, ids] = decoded.args as unknown as [
+                Address,
+                readonly Hex[],
+              ];
+              const there = BigInt(held.get(who.toLowerCase()) ?? 0) * E18;
+              const was = ids.map((id) => {
+                const p = paid.get(id);
+                return p && p.block <= atBlock
+                  ? { to: p.to, amount: BigInt(p.coins) * E18 }
+                  : { to: zeroAddress, amount: 0n };
+              });
+              return {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: encodeFunctionResult({
+                  abi: rewardsAbi,
+                  functionName: "look",
+                  result: [there, was],
+                }),
+              };
+            }
+            if (decoded.functionName === "leftToday") {
+              return {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: encodeFunctionResult({
+                  abi: rewardsAbi,
+                  functionName: "leftToday",
+                  result: BigInt(Math.max(0, ceiling - used)) * E18,
+                }),
+              };
+            }
+            if (decoded.functionName === "send") {
+              return { jsonrpc: "2.0", id: req.id, result: "0x" };
+            }
+            if (decoded.functionName === "paused") {
+              return {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: encodeFunctionResult({
+                  abi: rewardsAbi,
+                  functionName: "paused",
+                  result: false,
+                }),
+              };
+            }
+            if (decoded.functionName === "signer") {
+              return {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: encodeFunctionResult({
+                  abi: rewardsAbi,
+                  functionName: "signer",
+                  result: options.signerAddress,
+                }),
+              };
+            }
+          }
+          if (target === COIN_ADDR.toLowerCase()) {
+            const decoded = decodeFunctionData({ abi: erc20Abi, data });
+            if (decoded.functionName === "balanceOf") {
+              const [who] = decoded.args;
+              return {
+                jsonrpc: "2.0",
+                id: req.id,
+                result: encodeFunctionResult({
+                  abi: erc20Abi,
+                  functionName: "balanceOf",
+                  result: BigInt(held.get(who.toLowerCase()) ?? 0) * E18,
+                }),
+              };
+            }
+          }
+          return {
+            jsonrpc: "2.0",
+            id: req.id,
+            error: { code: -32000, message: `unhandled eth_call to ${target}` },
+          };
+        }
+        case "eth_sendRawTransaction": {
+          const rawTx = params[0] as Hex;
+          const parsed = parseTransaction(rawTx);
+          const decoded = decodeFunctionData({
+            abi: rewardsAbi,
+            data: parsed.data!,
+          });
+          assert.equal(decoded.functionName, "send");
+          const [id, to, amount] = decoded.args as unknown as [
+            Hex,
+            Address,
+            bigint,
+          ];
+          const txHash = keccak256(rawTx);
+          nonce += 1;
+          const entry = {
+            txHash,
+            id,
+            to: to.toLowerCase() as Address,
+            coins: Number(amount / E18),
+          };
+          submitted.push(entry);
+          if (autoConfirm) confirmTx(entry);
+          return { jsonrpc: "2.0", id: req.id, result: txHash };
+        }
+        case "eth_getTransactionReceipt": {
+          const txHash = params[0] as Hex;
+          receiptPolls += 1;
+          notifyReceiptPoll?.();
+          return {
+            jsonrpc: "2.0",
+            id: req.id,
+            result: receipts.get(txHash) ?? null,
+          };
+        }
+        default:
+          return {
+            jsonrpc: "2.0",
+            id: req.id,
+            error: { code: -32601, message: `unhandled ${req.method}` },
+          };
+      }
+    } catch (error) {
+      return {
+        jsonrpc: "2.0",
+        id: req.id,
+        error: {
+          code: -32000,
+          message: error instanceof Error ? error.message : String(error),
+        },
+      };
+    }
+  };
+
+  const server = createHttpServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(chunk as Buffer);
+    const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as
+      | { id: unknown; method: string; params?: unknown[] }
+      | Array<{ id: unknown; method: string; params?: unknown[] }>;
+    const body = Array.isArray(parsed)
+      ? parsed.map(handleOne)
+      : handleOne(parsed);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(body));
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject).listen(0, "127.0.0.1", () => resolve());
+  });
+  t.after(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  );
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+
+  return {
+    url: `http://127.0.0.1:${addr.port}`,
+    held,
+    paid,
+    submitted,
+    firstReceiptPoll,
+    get receiptPolls() {
+      return receiptPolls;
+    },
+    setAutoConfirm(value: boolean) {
+      autoConfirm = value;
+    },
+    confirmAllSubmitted() {
+      for (const entry of submitted) confirmTx(entry);
+    },
+    advanceBlocks(n: bigint) {
+      blockNumber += n;
+    },
+    setChainTime(tSec: number) {
+      chainTime = tSec;
+    },
+  };
+}
+
+test(
+  "host shutdown signals coin beginShutdown first, ends in-flight receipt wait promptly, signs nothing new, and settles open payment on restart",
+  { timeout: 30_000 },
+  async (t) => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "coin-n-")));
+    await chmod(root, 0o700);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const wizard = join(root, "w");
+    const configDir = join(root, "c");
+    const secrets = join(root, "s");
+    for (const d of [wizard, configDir, secrets]) {
+      await mkdir(d, { mode: 0o700 });
+    }
+    const readbackKey = join(secrets, "r.key");
+    await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+    const w1 = ("0x" + "31".repeat(20)) as Address;
+    const w2 = ("0x" + "32".repeat(20)) as Address;
+    const w3 = ("0x" + "33".repeat(20)) as Address;
+    const s1 = ("0x" + "d1".repeat(32)) as Hex;
+    const s2 = ("0x" + "d2".repeat(32)) as Hex;
+    const s3 = ("0x" + "d3".repeat(32)) as Hex;
+
+    // Seed a live coin and three scanned members with earned day 0 coins.
+    const seedChain = new PretendChain();
+    const now = dayAt(2);
+    seedChain.clock = now;
+    const seeder = await startRealCoinHost({
+      wizard,
+      readbackKeyFile: readbackKey,
+      configurationRoot: configDir,
+      chain: seedChain,
+      clock: () => now,
+    });
+    const { kept } = await launchCoinViaOwner(seeder, seedChain, 50_000);
+    for (const [m, w, s] of [
+      [MEMBER_1, w1, s1],
+      [MEMBER_2, w2, s2],
+      [MEMBER_3, w3, s3],
+    ] as const) {
+      assert.equal(
+        (
+          await seeder.post("/v1/completions", {
+            communityId: COMMUNITY_ID,
+            member: m,
+            activity: "study",
+            source: `n-d0:${m}`,
+            at: dayAt(0),
+          })
+        ).status,
+        200,
+      );
+      assert.equal(
+        (
+          await seeder.post("/v1/member/palm", {
+            communityId: COMMUNITY_ID,
+            member: m,
+            wallet: w,
+            subjectHash: s,
+          })
+        ).status,
+        200,
+      );
+    }
+    await seeder.close();
+
+    // Start local JSON-RPC server where M1's tx stays unconfirmed (receipt null,
+    // which would otherwise wait 30 seconds in Chain.deliver).
+    const rpc = await startMockEthRpc(t, {
+      signerAddress: kept.signerAddress,
+      chainTime: now,
+      initialPurseCoins: 50_000,
+    });
+    const [frontPort, innerPort] = [
+      await allocateFreePort(),
+      await allocateFreePort(),
+    ];
+
+    const scriptPath = new URL(
+      "./fixtures/community-coin-shutdown-host.ts",
+      import.meta.url,
+    ).pathname;
+    const child = spawn(
+      process.execPath,
+      [
+        scriptPath,
+        JSON.stringify({
+          root,
+          wizardDirectory: wizard,
+          configDirectory: configDir,
+          readbackKeyFile: readbackKey,
+          communityId: COMMUNITY_ID,
+          owner: OWNER,
+          rpcUrl: rpc.url,
+          frontPort,
+          innerPort,
+          setupCloseDelayMs: 150,
+        }),
+      ],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    let stdout = "";
+    let stderr = "";
+    const exited = new Promise<number | null>((resolve) =>
+      child.once("exit", (code) => resolve(code)),
+    );
+    t.after(async () => {
+      if (child.exitCode === null && child.signalCode === null) {
+        child.kill("SIGKILL");
+        await exited;
+      }
+    });
+
+    const ready = await new Promise<{ socketPath: string }>((resolve, reject) => {
+      const deadline = setTimeout(
+        () => reject(new Error(`shutdown_host_start_timeout\n${stderr}`)),
+        20_000,
+      );
+      child.stderr.on("data", (chunk) => {
+        stderr += String(chunk);
+      });
+      child.stdout.on("data", (chunk) => {
+        stdout += String(chunk);
+        const nl = stdout.indexOf("\n");
+        if (nl >= 0) {
+          clearTimeout(deadline);
+          try {
+            const parsed = JSON.parse(stdout.slice(0, nl)) as {
+              ready?: boolean;
+              socketPath: string;
+            };
+            if (!parsed.ready) reject(new Error(`not_ready\n${stdout}`));
+            else resolve({ socketPath: parsed.socketPath });
+          } catch (error) {
+            reject(error);
+          }
+        }
+      });
+      child.once("exit", (code) => {
+        clearTimeout(deadline);
+        reject(new Error(`shutdown_host_exited_${code}\n${stderr}`));
+      });
+    });
+
+    // Trigger the 3-member sweep and wait until M1 is submitted and polling
+    // for its 30-second transaction receipt.
+    const runRes = await fetchCommunityCoinSocket(
+      ready.socketPath,
+      new Request("https://coin.internal/v1/delivery/run", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ communityId: COMMUNITY_ID }),
+      }),
+    );
+    assert.equal(runRes.status, 200);
+    assert.equal(((await runRes.json()) as { started: boolean }).started, true);
+    await rpc.firstReceiptPoll;
+    assert.equal(rpc.submitted.length, 1);
+    assert.equal(rpc.submitted[0]!.to, w1.toLowerCase());
+
+    // Signal host shutdown (calls launchWeb2LocalInstallation().shutdownService()).
+    // Even if M1 confirms on-chain while setup takes 150ms to close, beginShutdown()
+    // ran first so M2 and M3 are never signed or sent and the 30s receipt wait ends immediately.
+    const stopBegan = performance.now();
+    child.kill("SIGTERM");
+    const exitCode = await exited;
+    const stopElapsedMs = performance.now() - stopBegan;
+    assert.equal(exitCode, 0, stderr);
+    assert.ok(
+      stopElapsedMs < 5_000,
+      `shutdown must cancel 30s receipt wait immediately (took ${Math.round(stopElapsedMs)}ms)`,
+    );
+
+    const stopLine = stderr
+      .trim()
+      .split("\n")
+      .map((line) => {
+        try {
+          return JSON.parse(line) as {
+            event?: string;
+            ms?: Record<string, number>;
+          };
+        } catch {
+          return null;
+        }
+      })
+      .find((entry) => entry?.event === "web2-service-stop");
+    assert.ok(stopLine?.ms, `missing web2-service-stop line in stderr:\n${stderr}`);
+    assert.ok(
+      (stopLine.ms.setup ?? 0) >= 100,
+      `expected setup close delay in stop log: ${JSON.stringify(stopLine.ms)}`,
+    );
+    assert.ok(
+      (stopLine.ms.coin ?? 30_000) < 2_000,
+      `coin.close waited too long: ${JSON.stringify(stopLine.ms)}`,
+    );
+
+    // Only M1 was signed/submitted; nothing new signed after shutdown; M1 stays open.
+    assert.equal(rpc.submitted.length, 1);
+    const dbAfterStop = new DatabaseSync(coinDbPath(wizard, "test"), {
+      readOnly: true,
+    });
+    const sendsAfterStop = (
+      dbAfterStop
+        .prepare("select member, state, coins from sends order by rowid")
+        .all() as unknown as Array<{
+        member: string;
+        state: string;
+        coins: number;
+      }>
+    ).map((row) => ({ ...row }));
+    const metaAfterStop = dbAfterStop
+      .prepare("select last_delivery_result from meta where one = 1")
+      .get() as unknown as { last_delivery_result: string | null };
+    dbAfterStop.close();
+    assert.deepEqual(sendsAfterStop, [
+      { member: MEMBER_1, state: "open", coins: 1000 },
+    ]);
+    assert.equal(metaAfterStop.last_delivery_result, null);
+
+    // Also verify directly with a counted real serverWallet that signTypedData is
+    // never invoked after beginShutdown() even if an earlier member is in flight.
+    {
+      const directRoot = await realpath(
+        await mkdtemp(join(tmpdir(), "coin-n-sign-")),
+      );
+      await chmod(directRoot, 0o700);
+      t.after(() => rm(directRoot, { recursive: true, force: true }));
+      const directWizard = join(directRoot, "w");
+      const directSecrets = join(directRoot, "s");
+      await mkdir(directWizard, { mode: 0o700 });
+      await mkdir(directSecrets, { mode: 0o700 });
+      const directKey = join(directSecrets, "r.key");
+      await writeFile(directKey, "0".repeat(64), { mode: 0o600 });
+
+      const seed2 = new PretendChain();
+      seed2.clock = now;
+      const seedHost2 = await startRealCoinHost({
+        wizard: directWizard,
+        readbackKeyFile: directKey,
+        chain: seed2,
+        clock: () => now,
+      });
+      const { kept: kept2 } = await launchCoinViaOwner(seedHost2, seed2, 50_000);
+      for (const [m, w, s] of [
+        [MEMBER_1, w1, s1],
+        [MEMBER_2, w2, s2],
+      ] as const) {
+        await seedHost2.post("/v1/completions", {
+          communityId: COMMUNITY_ID,
+          member: m,
+          activity: "study",
+          source: `sign-d0:${m}`,
+          at: dayAt(0),
+        });
+        await seedHost2.post("/v1/member/palm", {
+          communityId: COMMUNITY_ID,
+          member: m,
+          wallet: w,
+          subjectHash: s,
+        });
+      }
+      await seedHost2.close();
+
+      const rpc2 = await startMockEthRpc(t, {
+        signerAddress: kept2.signerAddress,
+        chainTime: now,
+        initialPurseCoins: 50_000,
+      });
+      const net2 = { ...networks.test, rpc: rpc2.url };
+      let signCount = 0;
+      const svc2 = createCommunityCoinService({
+        network: "test",
+        chainId: TEST_CHAIN_ID,
+        communityId: COMMUNITY_ID,
+        clock: () => now,
+        resolveOwner: () => OWNER,
+        getExistingStorage: () =>
+          openExistingCoinStorage({
+            wizardDirectory: directWizard,
+            network: "test",
+            chainId: TEST_CHAIN_ID,
+            communityId: COMMUNITY_ID,
+          }),
+        ensureStorage: () =>
+          ensureCoinStorage({
+            wizardDirectory: directWizard,
+            network: "test",
+            chainId: TEST_CHAIN_ID,
+            communityId: COMMUNITY_ID,
+          }),
+        openProgram: (storage, hooks) => {
+          const baseWallet = serverWallet(net2, storage.account);
+          const countedWallet = new Proxy(baseWallet, {
+            get(target, prop) {
+              if (prop === "signTypedData") {
+                return (...args: unknown[]) => {
+                  signCount += 1;
+                  return (
+                    target.signTypedData as (...a: unknown[]) => Promise<Hex>
+                  )(...args);
+                };
+              }
+              const value = Reflect.get(target, prop, target);
+              return typeof value === "function" ? value.bind(target) : value;
+            },
+          });
+          return createCoinProgramAdapter(storage, {
+            net: net2,
+            chain: new Chain(net2),
+            server: countedWallet,
+            beforeSend: hooks.beforeSend,
+            ...(hooks.shutdownSignal
+              ? { shutdownSignal: hooks.shutdownSignal }
+              : {}),
+          });
+        },
+      });
+      await svc2.warmup();
+      const res2 = await svc2.dispatch(
+        new Request("https://coin.internal/v1/delivery/run", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ communityId: COMMUNITY_ID }),
+        }),
+      );
+      assert.equal(res2.status, 200);
+      await rpc2.firstReceiptPoll;
+      assert.equal(signCount, 1);
+      svc2.beginShutdown();
+      await svc2.close();
+      assert.equal(signCount, 1);
+      assert.equal(rpc2.submitted.length, 1);
+    }
+
+    // M1's in-flight tx now lands on-chain and reaches finality. Reopen on the
+    // same wizard directory: M1 settles without a second payment, and M2 & M3 are paid.
+    rpc.confirmAllSubmitted();
+    rpc.advanceBlocks(20n);
+    rpc.setAutoConfirm(true);
+
+    const { privateKey: pKey, publicKey: pubKey } = generateKeyPairSync("ed25519");
+    const trust2: TrustAnchor = {
+      keyId: "coin-n-restart",
+      spki: pubKey.export({ type: "spki", format: "der" }).toString("base64"),
+    };
+    const policyBody2: Web2RuntimeBindingPolicy = {
+      schema: "pirate.web2-runtime-binding-policy/1",
+      bootstrapArtifactDigest: "0x" + "1".repeat(64),
+      bootstrapSourceDigest: "0x" + "2".repeat(64),
+      installationId: "inst-n-restart",
+      generation: 1,
+      issuedAt: 1_800_000_000_000,
+      expiresAt: 1_900_000_000_000,
+      origin: "https://community.example",
+      hostFingerprint: "fp-n",
+      graph: {
+        installationId: "inst-n-restart",
+        durableScope: SCOPE,
+        releaseRoot: "/opt/pirate/release",
+        schemaPath: "/opt/pirate/release/workerd.capnp",
+        stateRoots: {
+          configuration: configDir,
+          database: "/var/lib/pirate/db",
+          objects: "/var/lib/pirate/objects",
+          jobs: "/var/lib/pirate/jobs",
+          scheduler: "/var/lib/pirate/scheduler",
+          readiness: "/var/lib/pirate/readiness",
+        },
+        socket: "/run/pirate/startup.sock",
+        applicationBindings: [],
+        actors: [],
+        requiredRoles: [],
+        queueConfiguration: { scope: SCOPE },
+        maintenanceConfiguration: { scope: SCOPE },
+        allowedOrigins: [],
+        secretBindings: [],
+        listenAddress: "127.0.0.1:8443",
+        tls: { keyFile: "/run/tls.key", certificateFile: "/run/tls.crt" },
+        migrationPlanFile: "/opt/pirate/release/migration-plan.json",
+        probePlanFile: "/opt/pirate/release/probe.json",
+        readbackKeyFile: readbackKey,
+      },
+      target: {
+        schema: "pirate.linux-installed-target/1",
+        installationId: "inst-n-restart",
+        stateRoot: root,
+        containers: [],
+      } as unknown as Web2RuntimeBindingPolicy["target"],
+      ingress: {} as Web2RuntimeBindingPolicy["ingress"],
+      currentAdmissionFile: join(root, "admission.json"),
+      bindingDirectory: root,
+      privatePractice: { dance: {} as never } as never,
+      nativeRuntimeDirectory: root,
+    };
+    const policy2 = signRecord(
+      policyBody2,
+      trust2,
+      pKey.export({ format: "der", type: "pkcs8" }),
+    );
+
+    const reopened = await openInstalledCommunityCoin(
+      wizard,
+      {
+        policy: policy2,
+        trust: trust2,
+        lease: {
+          installationId: "inst-n-restart",
+          assertHeld: async () => {},
+        } as never,
+      },
+      {
+        communityId: COMMUNITY_ID,
+        resolveOwner: () => OWNER,
+        createChain: () => new Chain({ ...networks.test, rpc: rpc.url }),
+      },
+    );
+    t.after(() => reopened.close());
+    assert.ok(reopened.socketPath);
+
+    const rerunRes = await fetchCommunityCoinSocket(
+      reopened.socketPath,
+      new Request("https://coin.internal/v1/delivery/run", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ communityId: COMMUNITY_ID }),
+      }),
+    );
+    assert.equal(rerunRes.status, 200);
+    for (let i = 0; i < 80; i++) {
+      if ((await reopened.owner.read()).lastDelivery !== null) break;
+      await delay(25);
+    }
+    assert.equal((await reopened.owner.read()).lastDelivery?.at, now);
+    assert.equal(rpc.submitted.length, 3);
+    assert.equal(rpc.held.get(w1.toLowerCase()), 1000);
+    assert.equal(rpc.held.get(w2.toLowerCase()), 1000);
+    assert.equal(rpc.held.get(w3.toLowerCase()), 1000);
+
+    const dbFinal = new DatabaseSync(coinDbPath(wizard, "test"), {
+      readOnly: true,
+    });
+    const m1Row = dbFinal
+      .prepare("select state, coins from sends where member = ?")
+      .get(MEMBER_1) as unknown as { state: string; coins: number };
+    dbFinal.close();
+    assert.deepEqual({ ...m1Row }, { state: "done", coins: 1000 });
+  },
+);
+
+test("future lastDelivery counts as due now and rewrites delivery time from chain time with a clock a month ahead", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-o-clock-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  const secrets = join(root, "secrets");
+  await mkdir(wizard, { mode: 0o700 });
+  await mkdir(secrets, { mode: 0o700 });
+  const readbackKey = join(secrets, "readback.key");
+  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+  const MONTH = 30 * DAY;
+  const WEEK = 7 * DAY;
+  const chain = new PretendChain();
+  let chainNow = dayAt(2);
+  let serverNow = chainNow + MONTH; // Server wall clock is a month fast!
+  chain.clock = chainNow;
+
+  const host = await startRealCoinHost({
+    wizard,
+    readbackKeyFile: readbackKey,
+    chain,
+    clock: () => serverNow,
+  });
+  t.after(() => host.close());
+  await launchCoinViaOwner(host, chain);
+
+  await host.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    activity: "study",
+    source: "o-d0",
+    at: dayAt(0),
+  });
+  await host.post("/v1/member/palm", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+    subjectHash: SUBJECT_A,
+  });
+
+  // 1. Sweep runs while the server clock is a month fast: lastDelivery is written
+  // from chain time (NOT serverNow), and a follow-up tick is NOT due early.
+  const firstRun = await host.post("/v1/delivery/run", {
+    communityId: COMMUNITY_ID,
+  });
+  assert.equal(firstRun.status, 200);
+  assert.equal(firstRun.body.started, true);
+  for (let i = 0; i < 40; i++) {
+    if ((await host.service.owner.read()).lastDelivery !== null) break;
+    await delay(25);
+  }
+  assert.equal((await host.service.owner.read()).lastDelivery?.at, chainNow);
+  assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 1000);
+
+  chainNow += 60;
+  serverNow += 60;
+  chain.clock = chainNow;
+  const tooSoon = await host.post("/v1/delivery/run", {
+    communityId: COMMUNITY_ID,
+  });
+  assert.equal(tooSoon.status, 200);
+  assert.equal(tooSoon.body.started, false);
+  assert.equal(tooSoon.body.nextDueAt, dayAt(2) + WEEK);
+
+  // 2. Simulate a pre-existing DB whose last_delivery was recorded a month in
+  // the future, then correct the server clock back to real/chain time.
+  const futureAt = chainNow + MONTH;
+  const dbWrite = new DatabaseSync(coinDbPath(wizard, "test"));
+  dbWrite
+    .prepare(
+      "update meta set last_delivery_at = ?, last_delivery_result = ? where one = 1",
+    )
+    .run(
+      futureAt,
+      JSON.stringify({ at: futureAt, waitingCount: 0, failedCount: 0 }),
+    );
+  dbWrite.close();
+  serverNow = chainNow;
+
+  // Earn day 1 so the recovery sweep actually delivers new coins.
+  await host.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    activity: "study",
+    source: "o-d1",
+    at: dayAt(1),
+  });
+
+  // A last run lying in the future counts as "due now" (nextDueAt: 0) and
+  // rewrites lastDelivery from chain time.
+  const recovered = await host.post("/v1/delivery/run", {
+    communityId: COMMUNITY_ID,
+  });
+  assert.equal(recovered.status, 200);
+  assert.equal(recovered.body.started, true);
+  assert.equal(recovered.body.nextDueAt, 0);
+  for (let i = 0; i < 40; i++) {
+    if ((await host.service.owner.read()).lastDelivery?.at === chainNow) break;
+    await delay(25);
+  }
+  assert.equal((await host.service.owner.read()).lastDelivery?.at, chainNow);
+  assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 2100);
+
+  // Immediately after recovery, the next weekly run is one week from chainNow.
+  const afterRecovery = await host.post("/v1/delivery/run", {
+    communityId: COMMUNITY_ID,
+  });
+  assert.equal(afterRecovery.status, 200);
+  assert.equal(afterRecovery.body.started, false);
+  assert.equal(afterRecovery.body.nextDueAt, chainNow + WEEK);
+
+  // One week later, automatic delivery runs normally again.
+  chainNow += WEEK;
+  serverNow = chainNow;
+  chain.clock = chainNow;
+  const nextWeek = await host.post("/v1/delivery/run", {
+    communityId: COMMUNITY_ID,
+  });
+  assert.equal(nextWeek.status, 200);
+  assert.equal(nextWeek.body.started, true);
+  for (let i = 0; i < 40; i++) {
+    if ((await host.service.owner.read()).lastDelivery?.at === chainNow) break;
+    await delay(25);
+  }
+  assert.equal((await host.service.owner.read()).lastDelivery?.at, chainNow);
+});
+
+test("unscanned member holding coins on-chain may send them without a scan; scan is required only when delivery is needed", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-p-send-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  const configDir = join(root, "plans");
+  const secrets = join(root, "secrets");
+  for (const d of [wizard, configDir, secrets]) await mkdir(d, { mode: 0o700 });
+  const readbackKey = join(secrets, "readback.key");
+  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+  const chain = new PretendChain();
+  const now = dayAt(2);
+  chain.clock = now;
+  const host = await startRealCoinHost({
+    wizard,
+    readbackKeyFile: readbackKey,
+    configurationRoot: configDir,
+    chain,
+    clock: () => now,
+  });
+  t.after(() => host.close());
+  await launchCoinViaOwner(host, chain);
+
+  // MEMBER_NEW is NOT scanned, holds 500 coins on-chain (e.g. received from a
+  // peer or prior return), and also has 1000 undelivered coins on the server.
+  chain.held_.set(MEMBER_NEW.toLowerCase(), 500);
+  await host.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_NEW,
+    activity: "study",
+    source: "p-d0",
+    at: dayAt(0),
+  });
+
+  // Even while delivery is paused and upgrade-held, sending <= 500 on-chain
+  // coins succeeds without a palm scan and triggers zero deliveries.
+  await host.service.owner.setDeliveryPaused({ paused: true });
+  await writeFile(
+    join(configDir, UPGRADE_JOURNAL),
+    JSON.stringify({ phase: "promoting" }),
+  );
+  const sendHeld = await host.post("/v1/send/prepare", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_NEW,
+    wallet: MEMBER_NEW,
+    token: "coin",
+    to: RECIPIENT,
+    amount: 500,
+  });
+  assert.equal(sendHeld.status, 200);
+  assert.equal(Array.isArray(sendHeld.body.calls), true);
+  assert.equal((sendHeld.body.calls as unknown[]).length, 1);
+  assert.equal(chain.deliverCount, 0);
+
+  // Sending 501 needs server delivery -> asks for palm scan.
+  await host.service.owner.setDeliveryPaused({ paused: false });
+  await unlink(join(configDir, UPGRADE_JOURNAL));
+  const sendNeedsDelivery = await host.post("/v1/send/prepare", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_NEW,
+    wallet: MEMBER_NEW,
+    token: "coin",
+    to: RECIPIENT,
+    amount: 501,
+  });
+  assert.equal(sendNeedsDelivery.status, 409);
+  assert.equal(sendNeedsDelivery.body.error, "palm_scan_needed");
+  assert.equal(chain.deliverCount, 0);
+
+  // After scanning palm, sending 501 delivers the missing server coins and succeeds.
+  assert.equal(
+    (
+      await host.post("/v1/member/palm", {
+        communityId: COMMUNITY_ID,
+        member: MEMBER_NEW,
+        wallet: MEMBER_NEW,
+        subjectHash: SUBJECT_C,
+      })
+    ).status,
+    200,
+  );
+  const sendAfterScan = await host.post("/v1/send/prepare", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_NEW,
+    wallet: MEMBER_NEW,
+    token: "coin",
+    to: RECIPIENT,
+    amount: 501,
+  });
+  assert.equal(sendAfterScan.status, 200);
+  assert.equal(chain.deliverCount, 1);
+  assert.equal(chain.held_.get(MEMBER_NEW.toLowerCase()), 1500);
+});
+
+test("while payments are paused or held, ready shows only what the wallet really holds on-chain", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-q-ready-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  const configDir = join(root, "plans");
+  const secrets = join(root, "secrets");
+  for (const d of [wizard, configDir, secrets]) await mkdir(d, { mode: 0o700 });
+  const readbackKey = join(secrets, "readback.key");
+  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+  const chain = new PretendChain();
+  const now = dayAt(2);
+  chain.clock = now;
+  const host = await startRealCoinHost({
+    wizard,
+    readbackKeyFile: readbackKey,
+    configurationRoot: configDir,
+    chain,
+    clock: () => now,
+  });
+  t.after(() => host.close());
+  await launchCoinViaOwner(host, chain);
+
+  // Scanned member holds 400 coins on-chain and 1000 undelivered on server (total 1400).
+  chain.held_.set(MEMBER_WALLET.toLowerCase(), 400);
+  await host.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    activity: "study",
+    source: "q-d0",
+    at: dayAt(0),
+  });
+  await host.post("/v1/member/palm", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+    subjectHash: SUBJECT_A,
+  });
+
+  // Unpaused: full 1400 is ready ("ok").
+  const normal = await host.post("/v1/member/view", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+  });
+  assert.equal(normal.status, 200);
+  assert.equal(normal.body.coins, 1400);
+  assert.deepEqual(normal.body.ready, {
+    coins: 1400,
+    moreTomorrow: false,
+    reason: "ok",
+  });
+
+  // Local delivery pause (on-chain paused = false): ready shows ONLY wallet's 400.
+  await host.service.owner.setDeliveryPaused({ paused: true });
+  const locallyPaused = await host.post("/v1/member/view", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+  });
+  assert.equal(locallyPaused.status, 200);
+  assert.equal(locallyPaused.body.coins, 1400);
+  assert.deepEqual(locallyPaused.body.ready, {
+    coins: 400,
+    moreTomorrow: false,
+    reason: "paused",
+  });
+
+  // Upgrade hold (local unpaused, on-chain unpaused): ready shows ONLY wallet's 400.
+  await host.service.owner.setDeliveryPaused({ paused: false });
+  await writeFile(
+    join(configDir, UPGRADE_JOURNAL),
+    JSON.stringify({ phase: "promoting" }),
+  );
+  const upgradeHeld = await host.post("/v1/member/view", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+  });
+  assert.equal(upgradeHeld.status, 200);
+  assert.equal(upgradeHeld.body.coins, 1400);
+  assert.deepEqual(upgradeHeld.body.ready, {
+    coins: 400,
+    moreTomorrow: false,
+    reason: "paused",
+  });
+
+  // On-chain paused: ready also shows ONLY wallet's 400.
+  await unlink(join(configDir, UPGRADE_JOURNAL));
+  chain.onChainPaused = true;
+  const onChainPausedView = await host.post("/v1/member/view", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+  });
+  assert.equal(onChainPausedView.status, 200);
+  assert.equal(onChainPausedView.body.coins, 1400);
+  assert.deepEqual(onChainPausedView.body.ready, {
+    coins: 400,
+    moreTomorrow: false,
+    reason: "paused",
+  });
+
+  // Deliver the 1000 server coins so the wallet holds all 1400 on-chain.
+  chain.onChainPaused = false;
+  assert.equal(
+    (
+      await host.post("/v1/member/deliver", {
+        communityId: COMMUNITY_ID,
+        member: MEMBER_1,
+        wallet: MEMBER_WALLET,
+      })
+    ).status,
+    200,
+  );
+  assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 1400);
+
+  // Now while locally paused OR upgrade-held, wallet already holds the full
+  // balance: ready shows 1400 with reason "ok" (not "paused").
+  await host.service.owner.setDeliveryPaused({ paused: true });
+  const pausedAllHeld = await host.post("/v1/member/view", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+  });
+  assert.equal(pausedAllHeld.status, 200);
+  assert.equal(pausedAllHeld.body.coins, 1400);
+  assert.deepEqual(pausedAllHeld.body.ready, {
+    coins: 1400,
+    moreTomorrow: false,
+    reason: "ok",
+  });
+
+  await host.service.owner.setDeliveryPaused({ paused: false });
+  await writeFile(
+    join(configDir, UPGRADE_JOURNAL),
+    JSON.stringify({ phase: "promoting" }),
+  );
+  const heldAllHeld = await host.post("/v1/member/view", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+  });
+  assert.equal(heldAllHeld.status, 200);
+  assert.equal(heldAllHeld.body.coins, 1400);
+  assert.deepEqual(heldAllHeld.body.ready, {
+    coins: 1400,
+    moreTomorrow: false,
+    reason: "ok",
+  });
 });

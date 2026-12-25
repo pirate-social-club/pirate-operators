@@ -56,6 +56,8 @@ export {
 export interface CoinProgramOpenHooks {
   /** Checked before every signature and transaction submission. */
   beforeSend: () => Promise<void>;
+  /** Aborted as soon as shutdown starts so in-flight waits end promptly. */
+  shutdownSignal?: AbortSignal;
 }
 
 export interface CommunityCoinServiceInputs {
@@ -114,6 +116,16 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   let openedProgram: CoinProgramPort | null = null;
   let startedCatchUp = false;
   let closed = false;
+  const shutdownController = new AbortController();
+
+  const beginShutdown = () => {
+    closed = true;
+    if (!shutdownController.signal.aborted) {
+      shutdownController.abort(
+        new CoinDeliveryAbortError("coin_stopping", 503),
+      );
+    }
+  };
 
   const delivery = createCoinDeliveryController({
     ...(input.configurationRoot
@@ -121,6 +133,7 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
       : {}),
     clock,
     isClosed: () => closed,
+    shutdownSignal: shutdownController.signal,
     ...(input.assertHeld ? { assertHeld: input.assertHeld } : {}),
   });
 
@@ -150,6 +163,7 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     openedStorage = storage;
     openedProgram = input.openProgram(storage, {
       beforeSend: () => delivery.assertDeliveryAllowed(storage),
+      shutdownSignal: shutdownController.signal,
     });
     maybeStartCatchUp(openedProgram);
     if (input.onStorageReady) await input.onStorageReady();
@@ -207,11 +221,9 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   return {
     dispatch,
     owner,
-    /** Marks shutdown immediately so any running sweep stops after its current
-     * in-flight payment while listeners close. */
-    beginShutdown() {
-      closed = true;
-    },
+    /** Marks shutdown immediately and aborts outstanding waits so any running
+     * sweep ends promptly, leaving an in-flight payment open for next start. */
+    beginShutdown,
     /** Opens existing storage (if any) and starts catchUp() once quietly
      * without creating any files, socket, or chain client when absent. */
     async warmup(): Promise<void> {
@@ -219,9 +231,9 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
       await existingSession().catch(() => null);
     },
     async close() {
-      closed = true;
-      // Stops any running sweep right after the single payment currently in
-      // flight; that send remains open and is settled on next start.
+      beginShutdown();
+      // Ends any running sweep right away; a payment already on its way
+      // stays open and is settled on next start.
       await delivery.waitForIdle();
       await queue.catch(() => {});
       openedProgram?.close();
