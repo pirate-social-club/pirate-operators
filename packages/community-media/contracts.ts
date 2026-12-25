@@ -176,6 +176,8 @@ export interface MediaRecord extends MediaBinding {
   filesDropped?: boolean;
   rendition?: RenditionFacts;
   sealedAt?: number;
+  savingStartedAt?: number;
+  publishingStartedAt?: number;
   readyAt?: number;
   /** Its place among those that wait, on a day with too many new videos. One
    * that was refused at its turn gets a later time, before which it rests. */
@@ -261,6 +263,8 @@ export interface MediaQuota {
   owner?: string;
 }
 export interface MediaStatus {
+  steps?: import("../../apps/web/src/api-contract.ts").PostingStep[];
+  observedAt?: number;
   id: string;
   state: MediaState;
   purpose: MediaPurpose;

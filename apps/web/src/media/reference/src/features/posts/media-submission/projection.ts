@@ -1,3 +1,5 @@
+import type { PostingStep } from "../../../../../../api-contract.ts";
+
 /** Finished server steps, as the server counts them. */
 export interface SongPublishProgress {
   readonly completed: number;
@@ -14,6 +16,8 @@ export type SongSubmissionView =
       /** Server-reported reason code when reconciling/paused, if any. */
       readonly reasonCode?: string | null;
       readonly progress?: SongPublishProgress;
+      readonly steps?: readonly PostingStep[];
+      readonly observedAt?: number;
     }
   | {
       readonly status: "uploading";
@@ -23,6 +27,8 @@ export type SongSubmissionView =
     }
   | {
       readonly status: "processing";
+      /** Already listed and proved while catalogue confirmation or timing continues. */
+      readonly postHref?: string;
       readonly submissionId: string;
       readonly phase:
         | "reserve"
@@ -40,6 +46,8 @@ export type SongSubmissionView =
         | "publication_outdated_posted"
         | "publication_posted";
       readonly progress?: SongPublishProgress;
+      readonly steps?: readonly PostingStep[];
+      readonly observedAt?: number;
     }
   | {
       readonly status: "action_required";
@@ -57,6 +65,7 @@ export type SongSubmissionView =
       readonly status: "published";
       readonly submissionId: string;
       readonly postHref: string;
+      readonly karaokePending?: true;
       readonly postId: string;
     }
   | {

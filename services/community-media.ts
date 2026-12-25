@@ -1,3 +1,4 @@
+import { videoPostingSteps } from "./posting-steps.ts";
 import {
   readyForMediaReview,
   readyForMediaSubmission,
@@ -588,6 +589,7 @@ export class CommunityMedia {
         this.ports.now() >= record.uploadExpiresAt);
     return {
       id: record.id,
+      ...(!expired && videoPostingSteps(record, this.ports.now())),
       state: expired
         ? "expired"
         : record.state === "publishing"

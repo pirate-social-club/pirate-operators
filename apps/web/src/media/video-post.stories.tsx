@@ -3,6 +3,7 @@ import { expect, fn, userEvent, waitFor, within } from "storybook/test";
 import { canvasStream, captureDouble, storyGuide } from "../../test/media-reference/story-doubles.ts";
 import { toneWavUrl } from "../../test/media-reference/story-fixtures-media.ts";
 import { VIDEO_CONSENT, type MediaIntent, type MediaStatus } from "../../../../packages/community-media/contracts.ts";
+import type { PostingStep } from "../api-contract.ts";
 import { mediaClient, type MediaClient } from "./client.ts";
 import { CommunityPostComposer } from "./community-post-composer.tsx";
 import { digestBytes, MEDIA_ATTEMPT_VERSION, type MediaAttempt } from "./media-attempt.ts";
@@ -674,5 +675,62 @@ export const FailedWithReason: Story = {
     await expect(
       within(canvasElement).getByText("The picture is shorter than your part of the song."),
     ).toBeInTheDocument();
+  },
+};
+
+const videoSteps = (states: readonly PostingStep["state"][]): PostingStep[] =>
+  (["converting", "saving", "publishing"] as const).map((key, index) => ({
+    key,
+    state: states[index]!,
+    startedAt: states[index] === "todo" ? null : 1_000 + index * 7_000,
+  }));
+
+export const PostingVideo: Story = {
+  name: "Posting your video",
+  ...phone,
+  render: () => {
+    const status: MediaStatus = {
+      ...PAUSED,
+      error: undefined,
+      steps: videoSteps(["done", "current", "todo"]),
+      observedAt: 12_000,
+    };
+    return <SavedPost saved={{ status }} answers={[{ body: status }]} />;
+  },
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(await page.findByRole("heading", { name: "Posting your video" }, { timeout: 5_000 })).toBeVisible();
+    await expect(page.getByText("Saving to Filebase (IPFS)")).toBeVisible();
+    await button(canvasElement, "Post another video");
+  },
+};
+
+export const PostedVideo: Story = {
+  name: "Video posted",
+  ...phone,
+  render: () => {
+    const saving: MediaStatus = {
+      ...PAUSED,
+      error: undefined,
+      steps: videoSteps(["done", "current", "todo"]),
+      observedAt: 12_000,
+    };
+    const ready: MediaStatus = {
+      ...PAUSED,
+      state: "ready",
+      error: undefined,
+      steps: videoSteps(["done", "done", "done"]),
+      observedAt: 42_000,
+    };
+    return <SavedPost saved={{ status: saving }} answers={[{ body: ready }]} />;
+  },
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(await page.findByRole("heading", { name: "Posted" }, { timeout: 5_000 })).toBeVisible();
+    await expect(page.getByText("Midnight Waves")).toBeVisible();
+    await expect(page.getByRole("link", { name: "View video" })).toHaveAttribute(
+      "href",
+      `/#video-${PAUSED.id}`,
+    );
   },
 };

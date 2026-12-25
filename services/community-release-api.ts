@@ -1,3 +1,5 @@
+import { postingColumns, songPosting, type PostingColumns } from "./posting-steps.ts";
+import { ALIGNMENT_RETRY_MS } from "./karaoke-auto-alignment.ts";
 import { saveUploadArtist } from "./song-changes.ts";
 import { CATALOG_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
@@ -76,6 +78,7 @@ export async function communityReleaseApi(
   awaitsSafe: () => Promise<boolean> = async () => false,
   /** Whether the chain has lost a post that was confirmed. */
   postLost: (preparedPost: string) => Promise<boolean> = async () => false,
+  karaoke = false,
 ) {
   const room = () => mediaRoom(env.COMMUNITY_PIN_SERVICE, context.origin);
   const url = new URL(request.url),
@@ -171,13 +174,15 @@ export async function communityReleaseApi(
   if (job) {
     const id = text(decodeURIComponent(job[1]!), 128);
     insist(/^[A-Za-z0-9:_-]+$/.test(id), "invalid_job_identity", 400);
+    const detailed = read && request.headers.get("x-pirate-posting-steps") === "1";
     const owned = await env.DB.prepare(
       `SELECT j.job_id,j.submission_id,s.post_id,s.metadata_json,j.phase,j.error_code,j.attempts,j.authority_json,j.progress_json,
+        ${detailed ? postingColumns(karaoke) : ""}
         (SELECT p.prepared_json FROM external_operations p WHERE p.job_id=j.job_id AND p.step='publication') AS post_json,
         ${confirmedPost("j")} AS on_chain FROM publication_jobs j JOIN media_submissions s ON s.submission_id=j.submission_id WHERE j.job_id=? AND s.account_id=?`,
     )
-      .bind(id, session.account_id)
-      .first<{
+      .bind(...(detailed && karaoke ? [Date.now() - ALIGNMENT_RETRY_MS] : []), id, session.account_id)
+      .first<PostingColumns & {
         job_id: string;
         submission_id: string;
         post_id: string;
@@ -218,7 +223,11 @@ export async function communityReleaseApi(
     // Preserve the obligation for audit without advertising another wake for a terminal refusal.
     const refused=owned.phase==="failed" && owned.error_code!==null && [CONFIGURATION_OUTDATED,PERMISSION_RENEWED,...originalRefusals].includes(owned.error_code);
     const obligation=!refused && JSON.parse(owned.metadata_json).acceptedPolicy===CATALOG_OWNER_POLICY_VERSION ? await catalogObligation(env.DB,id) : null;
-    const progress = jobProgress(owned);
+    const report = (job: typeof owned) => {
+      if (detailed) return songPosting(job);
+      const progress = jobProgress(job);
+      return progress ? { progress } : {};
+    };
     // Posted under an earlier configuration, with its catalogue entry still
     // open: saved, not shown yet, and never to be posted again.
     const posted = (!obligation || obligation.state!=="complete") && await isOutdatedPosted(env.DB,id);
@@ -228,7 +237,7 @@ export async function communityReleaseApi(
     // for its author the song is being posted, and nothing is asked of them.
     if (owned.post_json && !["failed", "held"].includes(owned.phase) &&
         owned.on_chain && await postLost(owned.post_json)) {
-      const reposting = { ...owned, phase: "publication" }, progress = jobProgress(reposting);
+      const reposting = { ...owned, phase: "publication", error_code: null, on_chain: 0 };
       return reply({
         schema: "pirate.publication-job-view/1",
         jobId: owned.job_id,
@@ -236,7 +245,7 @@ export async function communityReleaseApi(
         postId: owned.post_id,
         phase: reposting.phase,
         errorCode: null,
-        ...(progress ? { progress } : {}),
+        ...report(reposting),
         resumable: false,
       } satisfies CommunityJobView);
     }
@@ -248,7 +257,7 @@ export async function communityReleaseApi(
       phase: owned.phase,
       errorCode: waitsForBlock ? "community_registration_confirming" : posted ? OUTDATED_POSTED : owned.error_code ?? (obligation && obligation.state!=="complete" ? "catalog_pending" : null),
       ...(obligation ? {catalog:{state:obligation.state==="complete" ? "complete" as const : "pending" as const,stage:obligation.state}} : {}),
-      ...(progress ? { progress } : {}),
+      ...report(owned),
       ...(owned.on_chain ? { posted: true as const } : {}),
       resumable: owned.phase === "uncertain" && !posted && !permissionWaits.has(owned.error_code ?? ""),
     };
