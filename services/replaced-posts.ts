@@ -429,7 +429,7 @@ export async function restoreReplacedPosts(
     // A node that lags behind may not have it a moment later.
     return !renewed || closeSong(post, tx, ports, result, clock(), [...await history(), ports.config]);
   };
-  const deadline = Date.now() + 8_000;
+  const deadline = Date.now() + 40_000;
   let done = settled, unbroken = true;
   for (let nonce = settled; nonce < Math.min(open, settled + POSTS_PER_RUN); nonce++) {
     const final = nonce < safe, over = await record(nonce, final).catch((error: unknown) => {
@@ -459,7 +459,7 @@ export async function restoreReplacedPosts(
       // One of an earlier configuration is refused, so it never reaches the index.
       let ready = true;
       if (decision.kind === "send" && "song" in found && tx.revision === present && !(await marked(found.song))) {
-        ready = await manifestReadable(db, found.post.id, transport, deadline);
+        ready = await manifestReadable(db, found.post.id, transport);
         const given = !ready && await filesLost(found.post.id);
         if ((ready || given) && await gone(found.song, ready)) {
           await loseFiles(found.post, ports, hash, open, clock());

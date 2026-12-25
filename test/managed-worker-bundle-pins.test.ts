@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { hashText } from "../packages/community/common.ts";
 import { preparedDeliveryModule } from "../harness/managed-configuration-delivery.ts";
 import {
   buildManagedWeb2DeliveryModules,
@@ -19,6 +20,10 @@ test("managed Web2 Worker bundles match reviewed delivery digest pins using iden
   // and pass its output through preparedDeliveryModule.
   const work = await mkdtemp(join(tmpdir(), "pirate-worker-pins-"));
   try {
+    for (const { kind, entry } of MANAGED_WEB2_WORKER_ENTRIES) {
+      const original = (await buildManagedWeb2WorkerBundle(entry)).outputFiles![0]!.text;
+      console.info("Worker identity", kind, hashText(original), original.match(/([\w$]+) as default/)?.[1]);
+    }
     for (const { kind, entry } of MANAGED_WEB2_WORKER_ENTRIES) {
       const built = await buildManagedWeb2WorkerBundle(entry);
       assert.equal(built.outputFiles?.length, 1);

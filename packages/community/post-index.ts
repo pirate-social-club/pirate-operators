@@ -208,16 +208,12 @@ export const revealSongs = (db: D1Database, communityId: string) =>
     WHERE p.community_id=?2 AND p.post_id=r.post_id AND p.revision>r.revision AND p.manifest_json=?3)`)
     .bind(communityId, unresolvedKey(communityId), UNRESOLVED);
 
-/** One deadline for a whole scan, or one retry. Never use a shortened
- * retry as evidence of permanent loss. Protocol and policy errors propagate. */
+/** Only scans shorten gateway waits. A retry gets the entire sequence. */
 export async function readSongManifest(event: PublicationEvent, config: CommunityConfig,
-  transport?: IpfsTransport, scanDeadline?: number) {
-  const deadline = Math.min(scanDeadline ?? Infinity, Date.now() + (scanDeadline ? 5_000 : 8_000));
-  if (deadline <= Date.now()) return undefined;
+  transport?: IpfsTransport, deadline?: number) {
   const document = await fetchPublicIpfs(event.manifestURI, event.manifestSha256, 1024 * 1024, transport, undefined, deadline)
     .catch((error: unknown) => {
-      if (!(error instanceof CommunityError && error.code === "public_ipfs_unavailable") ||
-        (!scanDeadline && Date.now() >= deadline)) throw error;
+      if (!(error instanceof CommunityError && error.code === "public_ipfs_unavailable")) throw error;
     });
   if (!document) return undefined;
   const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(document.bytes));
@@ -257,8 +253,9 @@ export async function syncPublicPosts(
     if (!cursor) return restarted;
   }
   let from = cursor ? BigInt(cursor.next_block) : profile.deploymentBlock;
-  let deadline: number | undefined;
-  for (let page = 0; page < 8 && from <= head; page++) {
+  let deadline = Infinity;
+  scan: for (let page = 0; page < 8 && from <= head; page++) {
+    if (Date.now() >= deadline) break;
     newest ??= await client.getBlock({ blockNumber: head });
     let to = from + 9999n < head ? from + 9999n : head;
     let [logs, checkpoint] = await together([
@@ -283,16 +280,17 @@ export async function syncPublicPosts(
       checkpoint = await client.getBlock({ blockNumber: to });
     }
     const writes: D1PreparedStatement[] = [];
-    // What an earlier read found in these blocks before they were replaced.
-    writes.push(
-      db
-        .prepare(
-          "DELETE FROM public_post_revisions WHERE community_id IN (?,?) AND CAST(block_number AS INTEGER) BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)",
-        )
-        .bind(current.communityId, unresolvedKey(current.communityId), from.toString(), to.toString()),
-    );
     const lost = songs.length ? await postsWithoutFiles(db, current.communityId) : undefined;
+    let lastBlock: bigint | undefined;
     for (const log of songs) {
+      // Finish a block once started. Leave untried blocks for the next scan.
+      if (log.blockNumber !== lastBlock && Date.now() >= deadline) {
+        if (log.blockNumber === from) break scan;
+        to = log.blockNumber - 1n;
+        checkpoint = await client.getBlock({ blockNumber: to });
+        break;
+      }
+      lastBlock = log.blockNumber;
       const publication = publicationEvent(log.args, profile),
         config = history.find(
           (c) => c.configurationRevision === publication.configurationRevision,
@@ -306,9 +304,12 @@ export async function syncPublicPosts(
         history,
         current,
       );
+      if (deadline === Infinity) deadline = Date.now() + 12_000;
       const manifest = publication.revision === 1 && lost?.has(publication.postId) ? UNRESOLVED
-        : revoked ? "null" : await readSongManifest(publication, config, transport, deadline ??= Date.now() + 12_000) ?? UNRESOLVED;
-      writes.push(
+        : revoked ? "null" : await readSongManifest(publication, config, transport, Date.now() + 5_000) ?? UNRESOLVED;
+      // The old fork may have this revision on a later page under the other key.
+      writes.push(db.prepare("DELETE FROM public_post_revisions WHERE community_id=? AND post_id=? AND revision=?")
+        .bind(unresolvedKey(current.communityId), publication.postId, publication.revision),
         db
           .prepare(
             `INSERT INTO public_post_revisions(community_id,post_id,revision,author_id,configuration_revision,manifest_uri,manifest_sha256,manifest_json,block_number,block_hash,transaction_hash,log_index,quarantined)
@@ -334,6 +335,9 @@ export async function syncPublicPosts(
         "UPDATE public_post_revisions SET community_id=? WHERE community_id=? AND post_id=? AND revision<=?",
       ).bind(unresolvedKey(current.communityId), current.communityId, publication.postId, publication.revision));
     }
+    writes.unshift(db.prepare(`DELETE FROM public_post_revisions WHERE community_id IN (?,?)
+      AND CAST(block_number AS INTEGER) BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)`)
+      .bind(current.communityId, unresolvedKey(current.communityId), from.toString(), to.toString()));
     writes.push(revealSongs(db, current.communityId));
     insist(
       checkpoint.hash && newest.hash,

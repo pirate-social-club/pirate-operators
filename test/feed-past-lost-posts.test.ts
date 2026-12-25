@@ -31,7 +31,7 @@ import { loadJob } from "../packages/community/publication-store.ts";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { Miniflare } from "miniflare";
-import { indexedPublicPosts } from "../packages/community/post-index.ts";
+import { indexedPublicPosts, syncPublicPosts } from "../packages/community/post-index.ts";
 import { publicPostsProfile } from "../services/first-song-runtime.ts";
 import { communityFetch, communityQueue, communityScheduled } from "../services/community-application.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
@@ -141,7 +141,7 @@ async function revise({ chain: { client, contents, rpc } }: Site, post: PostMani
   const receipt = await client.waitForTransactionReceipt({ hash });
   assert.equal(receipt.status, "success");
   await rpc("evm_mine");
-  return { restore: () => contents.set(pin.uri.slice(7), bytes), block: Number(receipt.blockNumber) };
+  return { cid: pin.uri.slice(7), restore: () => contents.set(pin.uri.slice(7), bytes), block: Number(receipt.blockNumber) };
 }
 
 test("an unreadable revision hides only its song across restart, recovery and chain rewind", { timeout: 300_000 }, async (t) => {
@@ -169,6 +169,15 @@ test("an unreadable revision hides only its song across restart, recovery and ch
     .bind(changed.postId).first<string>("manifest_json"))!);
   const missing = await revise(s, post, 2);
   await postNewer(s.f, post, 1, s.db);
+  // A gateway consumes the scan budget. The next block must wait, unmarked.
+  let now = Date.now();
+  const clock = t.mock.method(Date, "now", () => now);
+  const scan = await syncPublicPosts(s.db, client, publicPostsProfile(deployment), [config], config, async () => {
+    now += 13_000;
+    return new Response(null, { status: 404 });
+  }).finally(() => clock.mock.restore());
+  assert.equal(scan.caughtUp, false);
+  assert.equal(await s.db.prepare("SELECT MAX(CAST(block_number AS INTEGER)) AS b FROM public_post_revisions").first("b"), missing.block);
   const [later, ...rest] = await list();
   assert.ok(later && later !== changed.postId);
   assert.deepEqual(rest, [older.postId]);
@@ -181,7 +190,16 @@ test("an unreadable revision hides only its song across restart, recovery and ch
   missing.restore();
   assert.deepEqual(await rollback(), [later, older.postId]);
   await reopen();
-  await communityScheduled(env);
+  // The third gateway takes longer than the old retry budget. Sign-in cleanup
+  // must finish while that read is still in progress.
+  s.chain.slowDocuments.set(missing.cid, 9_000);
+  assert.ok((await env.DB.prepare("UPDATE community_sessions SET expires_at=0").run()).meta.changes);
+  const tick = communityScheduled(env);
+  await new Promise(resolve => setTimeout(resolve, 5_000));
+  const expired = await env.DB.prepare("SELECT 1 FROM community_sessions WHERE expires_at=0").first();
+  await tick;
+  assert.equal(expired, null);
+  s.chain.slowDocuments.clear();
   assert.deepEqual(await rollback(), [later, changed.postId, older.postId]);
   assert.deepEqual(await list(), [later, changed.postId, older.postId]);
   const replaced = await revise(s, post, 3);

@@ -32,8 +32,8 @@ test("the feed recovers by itself when the chain replaces the index's saved bloc
     (await db.prepare("SELECT next_block,checkpoint_hash FROM chain_scan_state WHERE contract_address=?").bind(key)
       .first<{ next_block: string; checkpoint_hash: string }>())!;
   const row = async (postId: string) =>
-    (await db.prepare("SELECT block_number,block_hash,transaction_hash FROM public_post_revisions WHERE post_id=?").bind(postId)
-      .first<{ block_number: string; block_hash: string; transaction_hash: Hex }>());
+    (await db.prepare("SELECT block_number,block_hash,transaction_hash,manifest_uri FROM public_post_revisions WHERE post_id=?").bind(postId)
+      .first<{ block_number: string; block_hash: string; transaction_hash: Hex; manifest_uri: string }>());
   /** Replaces every block from this one on with a block without transactions. */
   const replaceFrom = async (block: number) => {
     const saved = await place(),
@@ -55,7 +55,7 @@ test("the feed recovers by itself when the chain replaces the index's saved bloc
   assert.deepEqual(await feed(), [200, [newer, older]]);
   await withdraw(older);
   assert.deepEqual(await feed(), [200, [newer]]);
-  const { transaction_hash } = (await row(newer))!,
+  const { transaction_hash, manifest_uri } = (await row(newer))!,
     signed = f.chain.broadcastTransactions.find((raw) => keccak256(raw) === transaction_hash)!;
   /** The song's own transaction again, in the next block. */
   const publishAgain = async () => {
@@ -134,6 +134,24 @@ test("the feed recovers by itself when the chain replaces the index's saved bloc
     assert.ok(replaced);
     assert.equal(Number((await row(newer))!.block_number), last, "it is in the replaced block, not after it");
     await replaceFrom(last);
+    assert.deepEqual(await feed(), [200, []]);
+  });
+
+  await t.test("a hidden song can move to an earlier page of the same scan", async () => {
+    const cid = manifest_uri.slice(7), bytes = f.chain.contents.get(cid)!;
+    f.chain.contents.delete(cid);
+    const snapshot = await rpc("evm_snapshot");
+    await rpc("anvil_mine", ["0x271a", "0x0"]);
+    await publishAgain();
+    assert.deepEqual(await feed(), [200, []]);
+    const original = Number((await row(newer))!.block_number);
+    await rpc("evm_revert", [snapshot]);
+    await publishAgain();
+    await rpc("anvil_mine", ["0x271a", "0x0"]);
+    assert.deepEqual(await feed(), [200, []]);
+    assert.equal(Number((await row(newer))!.block_number), original - 10_010);
+    f.chain.contents.set(cid, bytes);
+    await replaceFrom(original - 10_010);
     assert.deepEqual(await feed(), [200, []]);
   });
 

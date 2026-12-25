@@ -4059,18 +4059,24 @@ async function maintainWeb2Community(
   // public random value has no deadline: its sources are asked less and less.
   const drawing = run("drawing", () => maintainWeb2Drawing(env, config, deployment, ports),
     (code) => code === "reward_relay_unavailable" ? usual : urgent);
+  const owned = env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON;
+  const songs = run("song_manifests", async () => {
+    if (!ports.publicReads) return;
+    if (!owned) return passLostPosts({ db: env.DB, config }, ports.publicReads);
+    const { posting, release } = firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment),
+      manifestLost = async (manifestUri: string, postedAt: number) => !!release.communityStorage && !!release.ownerGrant &&
+        (await managedRequest({ ...release.client, timeoutMs: 3000 }, FILES_LOST_PATH, "release_files_lost", { manifestUri, postedAt })).body.lost === true;
+    await passLostPosts(posting, ports.publicReads, { posting, manifestLost }, env.CLOCK_NOW ?? ports.now);
+  });
   // A lost post of an earlier configuration keeps its nonce, and with it every
   // later post and removal. Free it first. A failure is reported below and
   // holds up nothing else.
-  const nonces =
-    env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON
+  const nonces = owned
       ? run("lost_posts", async () => {
           const { posting, release } = firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment),
             // Without an answer nothing is decided, and the next tick asks again.
             filesLost = async (jobId: string) => !!release.communityStorage && !!release.ownerGrant &&
               (await managedRequest({ ...release.client, timeoutMs: 3000 }, FILES_LOST_PATH, "release_files_lost", { jobId })).body.lost === true,
-            manifestLost = async (manifestUri: string, postedAt: number) => !!release.communityStorage && !!release.ownerGrant &&
-              (await managedRequest({ ...release.client, timeoutMs: 3000 }, FILES_LOST_PATH, "release_files_lost", { manifestUri, postedAt })).body.lost === true,
             clock = env.CLOCK_NOW ?? ports.now,
             history = ports.publicReads?.configurationHistory,
             danceVerifier = env.DANCE_PRIVATE_V2_SOURCE_JSON
@@ -4081,13 +4087,12 @@ async function maintainWeb2Community(
             () => restoreReplacedPosts(posting, { clock, history, danceVerifier, filesLost, transport: ports.publicReads?.transport }),
             () => endUnsentPosts(posting, clock, filesLost, ports.publicReads?.transport),
             () => freeOutdatedNonce(posting, { clock, history, danceVerifier }),
-            async () => ports.publicReads && passLostPosts(posting, ports.publicReads, { posting, manifestLost }, clock),
           ])
             await work().catch((error: unknown) => errors.push(error));
           if (errors.length > 1) throw new AggregateError(errors, "lost_posts_failed");
           if (errors.length) throw errors[0];
         })
-      : run("lost_posts", async () => ports.publicReads && passLostPosts({ db: env.DB, config }, ports.publicReads));
+      : [];
   // Start media only after checking fresh community authority. Await every
   // part before reporting failures to the persistent scheduler.
   const parts = await Promise.all([
@@ -4133,6 +4138,7 @@ async function maintainWeb2Community(
     // Study retention, or Study/Karaoke maintenance. Failures remain isolated
     // and visible to the scheduler. It never submits or retries a payment.
     ...await run("rewards", () => maintainWeb2Rewards(env, config, deployment, ports)),
+    ...await songs,
     ...await drawing,
   ]);
 }
@@ -4223,17 +4229,6 @@ export async function communityScheduled(
     failures.push(error);
   }
   let ports: CommunityDependencies | undefined;
-  try {
-    const { communityId } = deployment.directoryProfile;
-    if (await pendingSongs(env.DB, communityId).first()) {
-      ports = provided ?? dependencies(env);
-      const config = await ports.configuration();
-      insist(config.communityId === communityId && config.app.origin === deployment.origin, "community_configuration_changed", 503);
-      if (ports.publicReads) await passLostPosts({ db: env.DB, config }, ports.publicReads);
-    }
-  } catch (error) {
-    failures.push(error);
-  }
   if (env.STUDY_RESULTS_V4_CONTRACT) {
     try {
       ports ??= provided ?? dependencies(env);
@@ -4321,6 +4316,17 @@ export async function communityScheduled(
     } catch (error) {
       failures.push(error);
     }
+  }
+  try {
+    const { communityId } = deployment.directoryProfile;
+    if (await pendingSongs(env.DB, communityId).first()) {
+      ports ??= provided ?? dependencies(env);
+      const config = await ports.configuration();
+      insist(config.communityId === communityId && config.app.origin === deployment.origin, "community_configuration_changed", 503);
+      if (ports.publicReads) await passLostPosts({ db: env.DB, config }, ports.publicReads);
+    }
+  } catch (error) {
+    failures.push(error);
   }
   if (failures.length)
     throw new AggregateError(failures, "community_scheduled_failed");

@@ -22,7 +22,6 @@ export function sourceAuthenticator(input: { client: PublicClient; posts: PostsP
       manifest.song.posts.toLowerCase() !== input.posts.address.toLowerCase() || await input.client.getChainId() !== 6343) return false;
     const code = await input.client.getCode({ address: input.posts.address, blockNumber: input.head });
     if (!code || keccak256(code) !== input.posts.runtimeCodeHash) return false;
-    let unavailable: unknown;
     for (const { from, to } of await songLogRanges(input.db, input.posts, manifest.song, input.head)) {
       const logs = await input.client.getLogs({ address: input.posts.address, event: postsAbi[3],
         args: { communityId: manifest.song.communityId, postId: manifest.song.postId },
@@ -32,8 +31,7 @@ export function sourceAuthenticator(input: { client: PublicClient; posts: PostsP
         const event = publicationEvent(log.args, input.posts);
         const configuration = input.history.find((x) => x.communityId === event.communityId && x.configurationRevision === event.configurationRevision);
         if (!configuration) continue;
-        const document = await fetchPublicIpfs(event.manifestURI, event.manifestSha256, 1024 * 1024, input.transport).catch((error: unknown) => { unavailable = error; });
-        if (!document) continue; // A later revision may prove these exact lyrics.
+        const document = await fetchPublicIpfs(event.manifestURI, event.manifestSha256, 1024 * 1024, input.transport);
         const post = validatePostForEvent(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(document.bytes)), event, configuration);
         const lyric = post.media.find((media) => media.role === "lyrics" && media.sha256 === manifest.source!.lyricsSha256);
         if (!lyric) continue;
@@ -48,7 +46,6 @@ export function sourceAuthenticator(input: { client: PublicClient; posts: PostsP
         return enoughLines(expected.length, sung.length) && linesOfPublished(expected, manifest.lines);
       }
     }
-    if (unavailable) throw unavailable;
     return false;
   };
 }

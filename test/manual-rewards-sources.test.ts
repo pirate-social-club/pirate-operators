@@ -254,7 +254,7 @@ test("live qualifiers read every pinned source to one cutoff and keep each walle
       hash: rewardHash(Number(n)) as Hex,
     });
     let policy: Record<number, string> = {};
-    let flip = false, unavailable = false;
+    let flip = false;
     const live = (learningRecords: string, profile = liveProfile) =>
       liveRewardSources({
         db: f.db,
@@ -302,8 +302,7 @@ test("live qualifiers read every pinned source to one cutoff and keep each walle
           return source.contract === original.contract
             ? [
                 karaoke(original, learnerA, 60, rewardHash(301)),
-                { ...karaoke(original, learnerB, 70, rewardHash(302)),
-                  ...(unavailable ? { verified: false, problems: ["invalid_outcomes_or_source"] } : {}) },
+                karaoke(original, learnerB, 70, rewardHash(302)),
               ]
             : [
                 karaoke(v4, learnerA, 55, rewardHash(401)),
@@ -396,13 +395,6 @@ test("live qualifiers read every pinned source to one cutoff and keep each walle
       },
     });
     assert.deepEqual(rehearsal.resultSources, both.resultSources);
-    await f.db.prepare(`INSERT INTO public_post_revisions VALUES(?,?,1,?,1,'uri',?,?,'51',?,?,0,1)`)
-      .bind("unresolved:" + song.communityId, song.postId, grader, rewardHash(4), '{"unresolved":true}', rewardHash(5), rewardHash(6)).run();
-    // A different unreadable revision cannot invalidate proved entries.
-    assert.equal((await both.qualifiers(offer)).length, 2);
-    unavailable = true;
-    await assert.rejects(both.qualifiers(offer), /reward_song_unresolved/);
-    assert.deepEqual(await both.qualifiers({ ...offer, songKey: rewardHash(9) }), []);
   } finally {
     await f.dispose();
   }
