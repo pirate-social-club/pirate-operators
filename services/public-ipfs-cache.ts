@@ -115,7 +115,9 @@ export async function shareBucketDownload<T>(input: {
   readonly key: string;
   readonly budgetMs?: number;
   readonly waitUntil?: (promise: Promise<unknown>) => void;
-  readonly read: (budgetMs: number, signal: AbortSignal) => Promise<T>;
+  /** When true, `waitUntil` runs only once `read` invokes `keepAlive()`. */
+  readonly deferWaitUntil?: boolean;
+  readonly read: (budgetMs: number, signal: AbortSignal, keepAlive: () => void) => Promise<T>;
   /** Runs once after `read` succeeds, outside the download's time limit, while
    * keeping waiting viewers attached and propagating any refusal once. */
   readonly after?: (value: T) => Promise<void>;
@@ -177,6 +179,13 @@ export async function shareBucketDownload<T>(input: {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
+  let keptAlive = false;
+  let running!: Promise<T>;
+  const keepAlive = () => {
+    if (keptAlive) return;
+    keptAlive = true;
+    input.waitUntil?.(running.catch(() => undefined));
+  };
   const fetched = new Promise<T>((resolve, reject) => {
     let settled = false;
     const onTimeout = () => {
@@ -206,7 +215,7 @@ export async function shareBucketDownload<T>(input: {
     };
     scheduleCheck();
     Promise.resolve()
-      .then(() => input.read(remaining, controller.signal))
+      .then(() => input.read(remaining, controller.signal, keepAlive))
       .then(
         (value) => {
           if (settled) return;
@@ -222,7 +231,7 @@ export async function shareBucketDownload<T>(input: {
         },
       );
   });
-  const running = fetched
+  running = fetched
     .then(async (value) => {
       if (input.after) {
         own.finishing = true;
@@ -244,7 +253,7 @@ export async function shareBucketDownload<T>(input: {
       if (slots.get(key) === own) slots.delete(key);
       throw error;
     });
-  input.waitUntil?.(running.catch(() => undefined));
+  if (!input.deferWaitUntil) keepAlive();
   return running;
 }
 
