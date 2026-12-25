@@ -304,6 +304,13 @@ export const Done: Story = {
       />
     </CoinDetailScreen>
   ),
+  play: async ({ canvasElement }) => {
+    const dialog = await within(canvasElement.ownerDocument.body).findByRole(
+      "dialog",
+      { name: "Swap" },
+    );
+    await expect(within(dialog).getByRole("heading", { name: "0.05 USDm added" })).toBeVisible();
+  },
 };
 
 export const SwapArabic: Story = {
@@ -334,4 +341,11 @@ export const SwapArabic: Story = {
       />
     </CoinDetailScreen>
   ),
+  play: async ({ canvasElement }) => {
+    const dialog = await within(canvasElement.ownerDocument.body).findByRole(
+      "dialog",
+      { name: "مبادلة" },
+    );
+    await expect(within(dialog).getByText("0.05 USDm")).toBeVisible();
+  },
 };

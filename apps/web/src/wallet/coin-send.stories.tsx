@@ -105,7 +105,7 @@ export const ChooseToken: Story = {
       { name: "Send" },
     );
     const sheet = within(dialog);
-    await expect(sheet.getByRole("button", { name: "Choose token" })).toHaveTextContent("HARBOR");
+    await expect(sheet.getByRole("button", { name: /HARBOR/ })).toBeVisible();
     await expect(sheet.getByText("48,000 available")).toBeVisible();
     await expect(sheet.getByRole("button", { name: "Next" })).toBeEnabled();
   },
@@ -203,4 +203,11 @@ export const Sent: Story = {
       />
     </CoinDetailScreen>
   ),
+  play: async ({ canvasElement }) => {
+    const dialog = await within(canvasElement.ownerDocument.body).findByRole(
+      "dialog",
+      { name: "Send" },
+    );
+    await expect(within(dialog).getByRole("heading", { name: "Sent" })).toBeVisible();
+  },
 };

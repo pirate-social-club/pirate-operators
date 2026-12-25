@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { fn } from "storybook/test";
+import { expect, fn, within } from "storybook/test";
 import { VerifySheet } from "../verification/verify-sheet.tsx";
 import {
   CoinDetailScreen,
@@ -96,6 +96,12 @@ export const OnlyTheCoin: Story = {
       totalUsd="$0.05"
     />
   ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByRole("heading", { name: "Wallet" })).toBeVisible();
+    await expect(canvas.getByText("HARBOR")).toBeVisible();
+    await expect(canvas.getByText("48,000")).toBeVisible();
+  },
 };
 
 export const TokensPhone: Story = {
@@ -112,6 +118,12 @@ export const TokensPhone: Story = {
       totalUsd="$15.50"
     />
   ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByText("$15.50")).toBeVisible();
+    await expect(canvas.getByText("MegaUSD")).toBeVisible();
+    await expect(canvas.getByText("HARBOR")).toBeVisible();
+  },
 };
 
 export const TokensComputer: Story = {
@@ -127,6 +139,11 @@ export const TokensComputer: Story = {
       totalUsd="$15.50"
     />
   ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByText("$15.50")).toBeVisible();
+    await expect(canvas.getByText("MegaUSD")).toBeVisible();
+  },
 };
 
 export const CoinAtZeroInWallet: Story = {
@@ -162,6 +179,12 @@ export const CoinPage: Story = {
       usdValue="$0.05"
     />
   ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByRole("heading", { name: "HARBOR" })).toBeVisible();
+    await expect(canvas.getByText("48,000")).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "Swap" })).toBeEnabled();
+  },
 };
 
 export const CoinPageAtZero: Story = {
@@ -190,6 +213,11 @@ export const StreakDay4: Story = {
   render: () => (
     <CoinStreakScreen onBack={noop} streakDays={4} symbol="HARBOR" />
   ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByRole("heading", { name: "Streak" })).toBeVisible();
+    await expect(canvas.getByText("5k $HARBOR")).toBeVisible();
+  },
 };
 
 export const StreakDay100: Story = {
@@ -198,6 +226,11 @@ export const StreakDay100: Story = {
   render: () => (
     <CoinStreakScreen onBack={noop} streakDays={100} symbol="HARBOR" />
   ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByText("100")).toBeVisible();
+    await expect(canvas.getByText("Day 120")).toBeVisible();
+  },
 };
 
 export const PalmScanOverCoin: Story = {
@@ -229,6 +262,10 @@ export const PalmScanOverCoin: Story = {
       />
     </CoinDetailScreen>
   ),
+  play: async ({ canvasElement }) => {
+    const body = within(canvasElement.ownerDocument.body);
+    await expect(await body.findByRole("heading", { name: "Scan your palm" })).toBeVisible();
+  },
 };
 
 export const TokensArabic: Story = {
@@ -246,6 +283,10 @@ export const TokensArabic: Story = {
       totalUsd="$15.50"
     />
   ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByRole("heading", { name: "المحفظة" })).toBeVisible();
+  },
 };
 
 export const CoinPageArabic: Story = {
@@ -266,4 +307,9 @@ export const CoinPageArabic: Story = {
       usdValue="$0.05"
     />
   ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByRole("heading", { name: "HARBOR" })).toBeVisible();
+    await expect(canvas.getByText("السلسلة")).toBeVisible();
+  },
 };

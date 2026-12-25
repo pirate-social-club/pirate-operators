@@ -13,7 +13,7 @@ import { ReserveName, UsernameChoice, VerifyUsernames } from "./usernames.tsx";
 import { isDomain, type Screen } from "./screens.ts";
 
 const steps: RailStep[] = ["name", "storage", "addresses", "usernames", "speech", "telegram", "approve"];
-const destination: Record<RailStep, Screen> = {
+const destination: Partial<Record<RailStep, Screen>> = {
   name: "name",
   storage: "storage",
   addresses: "domains",
@@ -366,7 +366,16 @@ export function CommunityPreview(props: { start: Screen }) {
     }
   }
   return (
-    <SetupNav value={{ steps, labels: { addresses: "Domains" }, revisit: (step) => go(destination[step]) }}>
+    <SetupNav
+      value={{
+        steps,
+        labels: { addresses: "Domains" },
+        revisit: (step) => {
+          const target = destination[step];
+          if (target) go(target);
+        },
+      }}
+    >
       <div class="community-preview">
         <Show when={screen()} keyed>
           {render}

@@ -96,4 +96,9 @@ export const AlreadyEarnedToday: Story = {
       }
     />
   ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByRole("heading", { name: "Passed" })).toBeVisible();
+    await expect(canvas.getByText("You already earned today’s $HARBOR.")).toBeVisible();
+  },
 };

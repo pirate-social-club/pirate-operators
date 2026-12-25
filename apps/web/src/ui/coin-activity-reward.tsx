@@ -77,6 +77,7 @@ export function ActivityStreakScreen(props: ActivityStreakScreenProps) {
         <div
           aria-label={`${filledCount()} of 7 days this week`}
           class="flex w-full max-w-[320px] justify-between"
+          role="group"
         >
           <For each={WEEK_DAYS}>
             {(label, index) => (

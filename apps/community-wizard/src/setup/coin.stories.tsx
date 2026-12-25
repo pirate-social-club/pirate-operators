@@ -24,7 +24,7 @@ type Story = StoryObj<typeof meta>;
 const noop = () => {};
 const sampleAddress = "0xfa170000000000000000000000000000000014b1";
 const withCoinRail = (render: () => ReturnType<typeof YourCoinPage>) => () => (
-  <SetupNav.Provider value={{ steps: COIN_SETUP_STEPS }}>{render()}</SetupNav.Provider>
+  <SetupNav value={{ steps: COIN_SETUP_STEPS }}>{render()}</SetupNav>
 );
 
 export const YourCoin: Story = {

@@ -108,6 +108,11 @@ export const StreakDay4: Story = {
       symbol="HARBOR"
     />
   ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByRole("heading", { name: "4 day streak" })).toBeVisible();
+    await expect(canvas.getByText("Day 7: 5k $HARBOR")).toBeVisible();
+  },
 };
 
 export const StreakDay7: Story = {
@@ -164,6 +169,11 @@ export const CoinsDay4: Story = {
       tomorrowCoins={1400}
     />
   ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByRole("heading", { name: "1,300 $HARBOR earned" })).toBeVisible();
+    await expect(canvas.getByText("Tomorrow: 1,400")).toBeVisible();
+  },
 };
 
 export const CoinsDay7: Story = {
@@ -210,4 +220,9 @@ export const AlreadyEarnedToday: Story = {
       />
     </main>
   ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByText("81%")).toBeVisible();
+    await expect(canvas.getByText("You already earned today’s $HARBOR.")).toBeVisible();
+  },
 };

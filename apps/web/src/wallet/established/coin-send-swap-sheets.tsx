@@ -145,12 +145,12 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
               <div class="flex flex-col gap-4">
                 <DropdownMenu>
                   <DropdownMenuTrigger
-                    aria-label={t("chooseToken")}
                     class="flex h-[52px] w-full items-center gap-3 rounded-lg border border-input bg-background px-4 text-start transition-colors hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
                   >
                     <CoinTokenIcon kind={selectedToken().kind} size="sm" />
                     <span class="min-w-0 flex-1 font-semibold text-foreground">
                       {selectedToken().symbol}
+                      <span class="sr-only">, {t("chooseToken")}</span>
                     </span>
                     <IconCaretDown
                       aria-hidden="true"

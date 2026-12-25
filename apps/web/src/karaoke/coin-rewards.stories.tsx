@@ -118,4 +118,9 @@ export const AlreadyEarnedToday: Story = {
       title="Harbor Lights"
     />
   ),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByText("84%")).toBeVisible();
+    await expect(canvas.getByText("You already earned today’s $HARBOR.")).toBeVisible();
+  },
 };
