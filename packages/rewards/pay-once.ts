@@ -5,8 +5,8 @@ export interface PayOncePin {
 }
 
 // ---------------------------------------------------------------------------
-// FILL BEFORE RELEASE. Both values come from the one deployment on MegaETH
-// testnet 6343, in lower case:
+// Both values come from the same deployment on MegaETH testnet 6343.
+// Keep them in lower case.
 //   address      the deployed contract
 //   runtimeHash  Keccak-256 of eth_getCode at that address. It must equal the
 //                hash of compile().PayOnce.runtime in harness/compile.ts.
