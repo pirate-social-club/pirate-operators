@@ -489,6 +489,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       }
       const stopped = stoppedFailureFromError(e);
       if (new URLSearchParams(location.search).get("lang") === "ar") {
+        if (stopped.code === "web2_activation_approval_mismatch")
+          stopped.detail = "لم تطابق الموافقة السجلّ المحفوظ. توقّف واسأل المسؤول.";
         if (stopped.code === "web2_activation_readback_pending")
           stopped.detail = "حُفظت موافقتك. لم يردّ المجتمع بعد. حاول مرة أخرى.";
         if (stopped.code === "web2_activation_readback_refused")
@@ -777,6 +779,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           keepSent(null);
           return fresh;
         }
+        if (readback) throw Object.assign(
+          Error("We couldn’t match this approval. Stop and ask the administrator."),
+          { status: 409, code: "web2_activation_approval_mismatch" },
+        );
       }
       // It failed for good, or the server follows another tab's transaction.
       if (code === "web2_activation_approval_failed") keepSent(null);

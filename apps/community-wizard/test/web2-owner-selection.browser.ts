@@ -967,9 +967,10 @@ test("Approval 4 in two tabs is asked once: a lost confirmation is sent again, a
     for (const [saved, status, outcome] of [
       [sentHash, 503, next], [otherHash, 503, "Setup stopped"], [sentHash, 409, "Setup stopped"],
     ] as const) {
-      recorded = null; live = false; restarted = false;
+      recorded = null; live = false; restarted = false; settles = false;
       await page.reload();
       await expect(headingIn(page, approvalName)).toBeVisible({ timeout: 15_000 });
+      if (status === 409) await page.evaluate(() => history.replaceState(null, "", location.href + "&lang=ar"));
       const count = walletAsked;
       await page.route("**/api/web2/activation-confirm", async route => {
         recorded = saved;
@@ -978,7 +979,17 @@ test("Approval 4 in two tabs is asked once: a lost confirmation is sent again, a
         await route.fulfill({ status, json: { code, error: "" } });
       }, { times: 1 });
       await initiateWindow("Approve");
+      if (outcome === next) {
+        await expect(headingIn(page, "Turning on Study, Karaoke and Dance")).toBeVisible();
+        await page.screenshot({ path: info.outputPath("setup-resuming.png") });
+        settles = true;
+      }
       await expect(headingIn(page, outcome)).toBeVisible({ timeout: 20_000 });
+      if (outcome === "Setup stopped") {
+        await expect(page.getByRole("alert")).toContainText(status === 409
+          ? "تعذّر التحقّق من المجتمع" : "We couldn’t match this approval");
+        await page.screenshot({ path: info.outputPath(status === 409 ? "setup-refused-ar.png" : "setup-mismatch.png") });
+      }
       expect(walletAsked).toBe(count + 1);
       expect(live).toBe(outcome === next);
     }
