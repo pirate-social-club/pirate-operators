@@ -1370,6 +1370,7 @@ test("start-stopped-predecessor journals and starts only the verified existing c
   assert.equal(back.exitCode, 0, back.stderr);
   await assert.rejects(() => lstat(journalPath));
   assert.deepEqual((await f.docker.readState()).containers.map((c) => [c.Id, c.State.Running]), [[f.gen1ContainerId, true]]);
+  await waitForUpstreamReady(f.upstreamPort, f.upstreamCa, f.upstreamServerName, f.originHost, 60_000);
 
   // Stop again (simulating another reboot), fail at starting_predecessor, then complete forward retry cleanly.
   await execFileAsync(f.docker.docker, ["container", "stop", f.gen1ContainerId]);

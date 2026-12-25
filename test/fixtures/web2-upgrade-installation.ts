@@ -1192,6 +1192,8 @@ export const KNOWN_SAFE_CLI_ERROR_IDS: ReadonlySet<string> = new Set([
   "web2_upgrade_cli_args_invalid",
   "web2_upgrade_cli_configuration_invalid",
   "web2_upgrade_cli_installation_mismatch",
+  "container_identity_or_config_conflict",
+  "original_resource_binding_changed",
   "successor_daemon_config_digest_mismatch",
   "invalid_community_mirrors",
   "key_channel_timeout",
