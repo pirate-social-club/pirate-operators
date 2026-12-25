@@ -317,9 +317,11 @@ export class KaraokeAudioState extends ServiceState {
     if (accepted.length > 0) {
       const stored = this.store.get<KaraokeRecognizedWord[]>(key) ?? [];
       this.store.set(key, [...stored, ...accepted].slice(0, MAX_WORDS));
-      // Words that return after a disconnect were heard before it.
-      if (!attempt.ended)
-        attempt.lastAudioAt = attempt.disconnectedAt ?? this.store.now();
+      // Words that return after a disconnect or end were heard before it.
+      const at = attempt.disconnectedAt ?? this.store.now();
+      attempt.lastAudioAt = attempt.ended
+        ? Math.min(attempt.ended.performanceEndedAt, at)
+        : at;
     }
     attempt.failedLineIds = [
       ...new Set([...attempt.failedLineIds, ...failedLineIds]),

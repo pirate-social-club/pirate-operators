@@ -130,6 +130,11 @@ test("pending or unknown eligibility never reads as guaranteed winnings", () => 
   assert.equal(drawingStatus({ ...drawing, sung: true }), "checking");
   // Someone who never sang is told nothing.
   assert.equal(drawingStatus({ ...drawing, sung: false }), null);
+  // A take that did not count says Not entered instead of Checking.
+  assert.equal(
+    drawingStatus({ ...drawing, sung: false, takeDidNotCount: true }),
+    "notEntered",
+  );
   assert.equal(drawingStatus({ ...drawing, qualified: true }), "entered");
   assert.equal(
     drawingStatus({ ...drawing, qualified: false }),

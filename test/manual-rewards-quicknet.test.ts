@@ -88,11 +88,26 @@ test("6343 the wallet knows who sang before the entries close, and the offer say
         "INSERT INTO reward_offers(program_id,offer_id,drawing_id,song_key,cutoff_at,opens_at,purchase_hash,ticket_ids_json,input_hash,purchase_evidence,state,entries_json) VALUES(?,?,?,?,?,?,?,'[]',?,'{}',?,?)",
       ).bind(f.store.program, id, String(song), rewardHash(song), cutoffAt, opensAt, rewardHash(300),
         rewardHash(song + 1000), entries ? "closed" : "open", entries).run();
-    const take = (wallet: string, song: number, ended: number, n: number) => f.db.prepare(
+    const take = (
+      wallet: string,
+      song: number,
+      ended: number,
+      n: number,
+      extra: { status?: string; lastAudioAt?: number | null; lines?: { status: string; scoreBps: number | null }[] } = {},
+    ) => f.db.prepare(
       "INSERT INTO karaoke_state(key,value) VALUES(?,?)",
     ).bind(`publicKaraokeResult:${wallet}:${rewardHash(1)}:${rewardHash(n)}`, JSON.stringify({
       postId: rewardHash(1),
-      result: { body: { songHash: rewardHash(song), endedAt: ended / 1000, mode: "performance" } },
+      result: {
+        body: {
+          songHash: rewardHash(song),
+          endedAt: ended / 1000,
+          mode: "performance",
+          status: extra.status ?? "completed",
+          lastAudioAt: extra.lastAudioAt === undefined ? ended / 1000 : extra.lastAudioAt,
+          lines: extra.lines ?? [{ status: "assessed", scoreBps: 9000 }],
+        },
+      },
     })).run();
     const read = async (i: number, path: string) => {
       const response = await rewardsCommunityApi(new Request(context.origin + path, {
@@ -106,16 +121,32 @@ test("6343 the wallet knows who sang before the entries close, and the offer say
     };
     const drawings = async (i: number) => Object.fromEntries(
       ((await read(i, "/api/rewards/wallet")).drawings as
-        { offerId: string; qualified: boolean | null; sung?: boolean }[])
-        .map((d) => [d.offerId, [d.qualified, d.sung]]));
-    const nobody = { offer_open_1: [null, false], offer_open_2: [null, false], offer_shut_1: [false, undefined] };
+        { offerId: string; qualified: boolean | null; sung?: boolean; takeDidNotCount?: boolean }[])
+        .map((d) => [d.offerId, [d.qualified, d.sung, d.takeDidNotCount]]));
+    const nobody = {
+      offer_open_1: [null, false, undefined],
+      offer_open_2: [null, false, undefined],
+      offer_shut_1: [false, undefined, undefined],
+    };
     assert.deepEqual(await drawings(1), nobody);
-    // Too early, too late, and in time for one song.
+    // Too early and too late never mark a drawing.
     await take(singer.wallet, 501, opensAt - 1000, 1);
     await take(singer.wallet, 501, cutoffAt, 2);
-    await take(singer.wallet, 500, opensAt + 1000, 3);
-    assert.deepEqual(await drawings(0),
-      { offer_open_1: [null, true], offer_open_2: [null, false], offer_shut_1: [true, undefined] });
+    // An abandoned take or an unscored take in window does not count as Checking.
+    await take(singer.wallet, 501, opensAt + 500, 3, { status: "abandoned" });
+    await take(singer.wallet, 500, opensAt + 500, 4, { lines: [{ status: "silent", scoreBps: null }] });
+    assert.deepEqual(await drawings(0), {
+      offer_open_1: [null, false, true],
+      offer_open_2: [null, false, true],
+      offer_shut_1: [true, undefined, undefined],
+    });
+    // A later completed take with an assessed line counts for that drawing.
+    await take(singer.wallet, 500, opensAt + 1000, 5);
+    assert.deepEqual(await drawings(0), {
+      offer_open_1: [null, true, undefined],
+      offer_open_2: [null, false, true],
+      offer_shut_1: [true, undefined, undefined],
+    });
     assert.deepEqual(await drawings(1), nobody);
     const { offers } = await read(1, "/api/rewards/offers") as { offers: { chance: unknown }[] };
     assert.equal(offers.length, 2);

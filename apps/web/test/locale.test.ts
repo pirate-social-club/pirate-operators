@@ -15,6 +15,7 @@ import {
   liveWatchStatusMessage,
 } from "../src/media/live-watch-locale.ts";
 import { liveRoomCatalog } from "../src/media/live-room-locale.ts";
+import { karaokeResultsCatalog } from "../src/karaoke/results-locale.ts";
 import { songPageCatalog } from "../src/shell/song-page-locale.ts";
 import {
   walletStatusCatalog,
@@ -72,6 +73,7 @@ test("live status locale switches to Arabic only for explicit ?lang=ar", () => {
     [liveWatchStatusCatalog("en"), liveWatchStatusCatalog("ar")],
     [walletStatusCatalog("en"), walletStatusCatalog("ar")],
     [liveRoomCatalog("en"), liveRoomCatalog("ar")],
+    [karaokeResultsCatalog("en"), karaokeResultsCatalog("ar")],
     [songPageCatalog("en"), songPageCatalog("ar")],
   ] as const) {
     for (const key of Object.keys(en)) {
