@@ -407,6 +407,7 @@ const UNKNOWN_FAULT = "This step didn’t finish. Try again. If this message ret
 const web2Corrections: Record<string,string> = {
   web2_signed_home_required: "This server doesn’t match its signed installation. Ask the administrator.",
   web2_storage_check_required: "Check the saved Filebase key, or replace it.",
+  community_storage_access_unconfirmed: "Couldn’t check Filebase storage. Try again, or change the storage key.",
   public_ipfs_unavailable: "Couldn’t read the file back from storage. Try again, or change the storage key.",
   web2_configuration_pin_uncertain: "Couldn’t confirm the file in storage. Try again, or change the storage key.",
   web2_speech_check_required: "Check the saved ElevenLabs key, or replace it.",

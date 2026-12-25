@@ -82,15 +82,15 @@ const wire = (value: unknown): unknown =>
   JSON.parse(JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? String(v) : v)));
 
 function makeFilebase() {
-  const buckets = new Map<string, { pins: Set<string>; full: boolean; gatewayRefused: boolean }>();
-  const allBuckets: Array<{ pins: Set<string>; full: boolean; gatewayRefused: boolean }> = [];
+  const buckets = new Map<string, { pins: Set<string>; full: boolean; gatewayRefused: boolean; maxAdds?: number; adds: number }>();
+  const allBuckets: Array<{ pins: Set<string>; full: boolean; gatewayRefused: boolean; maxAdds?: number; adds: number }> = [];
   const published = new Map<string, Uint8Array>();
   let adds = 0;
   let nextAddFault: AddFault | undefined;
   return {
     get adds() { return adds; },
     key(token: string, sibling?: string) {
-      const bucket = sibling ? buckets.get(sibling)! : { pins: new Set<string>(), full: false, gatewayRefused: false };
+      const bucket = sibling ? buckets.get(sibling)! : { pins: new Set<string>(), full: false, gatewayRefused: false, adds: 0 };
       assert.ok(bucket);
       if (!sibling) allBuckets.push(bucket);
       buckets.set(token, bucket);
@@ -101,6 +101,11 @@ function makeFilebase() {
       const bucket = buckets.get(token);
       assert.ok(bucket);
       bucket.full = full;
+    },
+    setMaxAdds(token: string, maxAdds: number | undefined) {
+      const bucket = buckets.get(token);
+      assert.ok(bucket);
+      bucket.maxAdds = maxAdds;
     },
     setGatewayRefused(token: string, refused: boolean) {
       const bucket = buckets.get(token);
@@ -122,7 +127,7 @@ function makeFilebase() {
       if (!bucket) return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
       if (url.pathname === "/api/v0/add") {
         adds++;
-        if (bucket.full)
+        if (bucket.full || (bucket.maxAdds !== undefined && bucket.adds >= bucket.maxAdds))
           return new Response(JSON.stringify({ error: "storage_quota_exceeded" }), { status: 402 });
         const fault = nextAddFault;
         nextAddFault = undefined;
@@ -130,6 +135,7 @@ function makeFilebase() {
           return new Response(JSON.stringify({ error: "rate_limited" }), { status: 429 });
         if (fault === "lost-before")
           throw new Error("simulated lost add reply before storage");
+        bucket.adds++;
         const bytes = new Uint8Array(await ((await request.formData()).get("file") as File).arrayBuffer());
         const cid = (await preparePin(bytes, "application/json")).uri.slice(7);
         bucket.pins.add(cid);
@@ -242,7 +248,7 @@ async function setupFixture() {
   });
   const filebase = makeFilebase();
   filebase.key("token-1");
-  const vault = await openCommunityMediaVault({
+  let vault = await openCommunityMediaVault({
     stateRoot: join(root, "pins"),
     lease,
     channel: key,
@@ -251,7 +257,7 @@ async function setupFixture() {
     installationId,
     send: filebase.send,
   });
-  const pins = await openWeb2ConfigurationPins({
+  let pins = await openWeb2ConfigurationPins({
     stateRoot: join(root, "pins"),
     vault,
     lease,
@@ -613,6 +619,7 @@ async function setupFixture() {
       if (pauseFirstPin) throw new Error("paused before first configuration upload");
       await pins.pin(pin);
     },
+    configurationPins: pins,
     installation: {
       stateWriterConflicts: async () => [],
       async prepare(value) {
@@ -671,13 +678,45 @@ async function setupFixture() {
   return {
     get setup() { return setup; },
     filebase,
-    pins,
+    get vault() { return vault; },
+    get pins() { return pins; },
     send,
     selection,
     lastPin: () => lastPin!,
     rev1Pin: () => rev1Pin!,
     rev2Pin: () => rev2Pin!,
     failRegistrarPrepare: (fail: boolean) => { failRegistrarPrepare = fail; },
+    /** Simulates a returned live community whose vault has no saved key yet and
+     * returned-tokens.json expects the old bucket's root. */
+    async stageReturnedLiveWithoutKey(oldRoots: string[]) {
+      await setup.settled();
+      await pins.close();
+      vault.dispose();
+      await rm(join(root, "pins", "community-media-vault"), { recursive: true, force: true });
+      await mkdir(join(root, "pins", "community-media-vault"), { mode: 0o700 });
+      await writeFile(
+        join(root, "pins", "community-media-vault", "returned-tokens.json"),
+        JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0, roots: oldRoots }),
+        { mode: 0o600 },
+      );
+      vault = await openCommunityMediaVault({
+        stateRoot: join(root, "pins"),
+        lease,
+        channel: key,
+        keyRef: "community-media",
+        keyGeneration: 1,
+        installationId,
+        send: filebase.send,
+      });
+      pins = await openWeb2ConfigurationPins({
+        stateRoot: join(root, "pins"),
+        vault,
+        lease,
+        installationId,
+        send: filebase.send,
+      });
+      setup = await createSetup();
+    },
     /** Stages a live community with both rev 1 and rev 2 confirmed in bucket 1. */
     async stageLive() {
       await send("prepare", selection);
@@ -1017,6 +1056,144 @@ test("replacing the storage key from Settings on a live site puts both configura
   await button(page, "Save").click();
   await shown(heading(page, "Storage"));
   expect(f.filebase.adds).toBe(addsBefore + 2);
+});
+
+test("replacing with a bucket that fills up after rev 1 keeps the old key active, does not auto-reconcile, and retries without duplicating rev 1", async ({ page }) => {
+  const f = await setupFixture();
+  await f.stageLive();
+  const rev1Cid = f.rev1Pin().uri.slice(7);
+  const rev2Cid = f.rev2Pin().uri.slice(7);
+  const addsBefore = f.filebase.adds;
+
+  const posts = await openWizard(page, f.setup);
+  await shown(heading(page, "Your community is live"));
+  await button(page, "Settings").click();
+  await shown(heading(page, "Settings"));
+  await page.getByRole("button", { name: /Storage/ }).click();
+  await shown(heading(page, "Storage"));
+  await button(page, "Replace key").click();
+  await shown(heading(page, "Connect storage"));
+
+  // Bucket 2 accepts rev 1 and fills up (HTTP 402) on rev 2.
+  f.filebase.key("token-2");
+  f.filebase.setMaxAdds("token-2", 1);
+  await page.getByLabel("Filebase key").fill("token-2");
+  await button(page, "Save").click();
+
+  await shown(heading(page, "Setup stopped"));
+  await expect(page.locator('[data-error-code="pin_provider_unavailable"]')).toBeVisible();
+  await shown(button(page, "Try again"));
+  await shown(button(page, "Change storage key"));
+  // A coded refusal must NEVER fire an automatic storage-reconcile!
+  expect(posts.filter((p) => p === "storage-save")).toHaveLength(1);
+  expect(posts.filter((p) => p === "storage-reconcile")).toHaveLength(0);
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(1);
+  expect(f.setup.snapshot().mediaStorage?.configurationMissing).toBeUndefined();
+
+  // Back, empty field, and reload all rightly keep showing the old active storage (gen 1, Connected).
+  await button(page, "Change storage key").click();
+  await shown(heading(page, "Connect storage"));
+  await page.getByRole("button", { name: "Back", exact: true }).click();
+  await shown(heading(page, "Storage"));
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(1);
+
+  await button(page, "Replace key").click();
+  await shown(heading(page, "Connect storage"));
+  await button(page, "Save").click();
+  await shown(heading(page, "Storage"));
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(1);
+
+  await page.reload();
+  await shown(heading(page, "Your community is live"));
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(1);
+
+  // Try token-2 again (still full on rev 2 -> rev 1 is NOT uploaded twice), then free space and click Try again.
+  await button(page, "Settings").click();
+  await page.getByRole("button", { name: /Storage/ }).click();
+  await button(page, "Replace key").click();
+  await page.getByLabel("Filebase key").fill("token-2");
+  await button(page, "Save").click();
+  await shown(heading(page, "Setup stopped"));
+  expect(posts.filter((p) => p === "storage-reconcile")).toHaveLength(0);
+  // First try: +2 (rev1 ok, rev2 402); second try: +1 (rev1 held so skipped, rev2 402).
+  expect(f.filebase.adds).toBe(addsBefore + 3);
+
+  f.filebase.setMaxAdds("token-2", undefined);
+  await button(page, "Try again").click();
+  await shown(heading(page, "Storage"));
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(2);
+  expect(f.filebase.has("token-2", rev1Cid)).toBe(true);
+  expect(f.filebase.has("token-2", rev2Cid)).toBe(true);
+  expect(f.filebase.adds).toBe(addsBefore + 4);
+});
+
+test("returned site with oldStorageGone on a full bucket shows Needs attention in Settings until Check again confirms both files", async ({ page }) => {
+  const f = await setupFixture();
+  await f.stageLive();
+  const rev1Cid = f.rev1Pin().uri.slice(7);
+  const rev2Cid = f.rev2Pin().uri.slice(7);
+  await f.stageReturnedLiveWithoutKey([rev1Cid]);
+
+  await openWizard(page, f.setup);
+  await shown(heading(page, "Your community is live"));
+  await button(page, "Settings").click();
+  await page.getByRole("button", { name: /Storage/ }).click();
+  await button(page, "Replace key").click();
+  await shown(heading(page, "Connect storage"));
+
+  f.filebase.key("token-2");
+  f.filebase.setFull("token-2", true);
+  await page.getByLabel("Filebase key").fill("token-2");
+  await button(page, "Save").click();
+  await button(page, "Old storage is gone, use this one").click();
+  await shown(heading(page, "Use this storage instead?"));
+  await button(page, "Use this storage").click();
+
+  await shown(heading(page, "Setup stopped"));
+  await expect(page.locator('[data-error-code="pin_provider_unavailable"]')).toBeVisible();
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(2);
+  expect(f.setup.snapshot().mediaStorage?.configurationMissing).toBe(true);
+
+  // Reloading opens Settings automatically with Storage marked Needs attention.
+  await page.reload();
+  await shown(heading(page, "Settings"));
+  await expect(page.getByRole("button", { name: /Storage/ })).toContainText("Needs attention");
+  await page.getByRole("button", { name: /Storage/ }).click();
+  await shown(heading(page, "Storage"));
+  await expect(page.getByText("Community files aren’t confirmed in this storage yet.", { exact: true })).toBeVisible();
+
+  // Freeing the bucket and clicking Check again confirms both files and switches Storage to Connected.
+  f.filebase.setFull("token-2", false);
+  await button(page, "Check again").click();
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  expect(f.setup.snapshot().mediaStorage?.configurationMissing).toBeUndefined();
+  expect(f.filebase.has("token-2", rev1Cid)).toBe(true);
+  expect(f.filebase.has("token-2", rev2Cid)).toBe(true);
+});
+
+test("a storage save and reconcile timeout still offers Change storage key on Setup stopped", async ({ page }) => {
+  const f = await setupFixture();
+  await f.stageLive();
+
+  await openWizard(page, f.setup);
+  await shown(heading(page, "Your community is live"));
+  await button(page, "Settings").click();
+  await page.getByRole("button", { name: /Storage/ }).click();
+  await button(page, "Replace key").click();
+  await shown(heading(page, "Connect storage"));
+
+  await page.route("**/api/web2/storage-save", (route) => route.abort("timedout"), { times: 1 });
+  await page.route("**/api/web2/storage-reconcile", (route) => route.abort("timedout"), { times: 1 });
+  await page.getByLabel("Filebase key").fill("token-timeout");
+  await button(page, "Save").click();
+
+  await shown(heading(page, "Setup stopped"));
+  await shown(button(page, "Try again"));
+  await shown(button(page, "Change storage key"));
+  await button(page, "Change storage key").click();
+  await shown(heading(page, "Connect storage"));
 });
 
 test("Setup stopped for a non-storage reason does not show Change storage key", async ({ page }) => {

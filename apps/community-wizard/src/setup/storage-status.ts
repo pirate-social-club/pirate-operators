@@ -34,6 +34,14 @@ export function storageRowStatus(media: Web2MediaStorageView): StorageRowStatus 
       canCheck: true,
     };
   }
+  if (media.configurationMissing) {
+    return {
+      connected: false,
+      warning: true,
+      detail: "Community files aren’t confirmed in this storage yet.",
+      canCheck: true,
+    };
+  }
   return {
     connected: true,
     warning: false,

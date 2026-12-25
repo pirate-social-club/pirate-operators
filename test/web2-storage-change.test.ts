@@ -17,12 +17,13 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import {
@@ -42,9 +43,11 @@ import { createWeb2DnsSetup } from "../apps/community-wizard/server/web2-dns-set
 import { createWeb2Setup, type Web2ActionView } from "../apps/community-wizard/server/web2-setup.ts";
 import { acquireOperation, privateDirectory, processIdentity } from "../deploy/linux/backend-state.ts";
 import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
+import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
 import type { CommunitySpeechCredential } from "../deploy/linux/community-speech-credential.ts";
 import { signRecord, type TrustAnchor } from "../deploy/linux/installed-records.ts";
 import { createManagedKeyClient, startManagedKeyAgent } from "../deploy/linux/managed-key-channel.ts";
+import { repairWeb2ConfigurationPins } from "../deploy/linux/web2-configuration-pin-repair.ts";
 import { openWeb2ConfigurationPins } from "../deploy/linux/web2-configuration-pins.ts";
 import type {
   ConfiguredGrantSelection,
@@ -104,6 +107,9 @@ const wire = (value: unknown): unknown =>
 interface Bucket {
   pins: Map<string, Uint8Array>;
   gatewayRefused: boolean;
+  full: boolean;
+  maxAdds?: number;
+  adds: number;
 }
 
 function makeFilebase() {
@@ -117,7 +123,9 @@ function makeFilebase() {
     get removals() { return removals; },
     setNetworkErrorOnPinLs(value: boolean) { networkErrorOnPinLs = value; },
     key(token: string, sibling?: string) {
-      const bucket = sibling ? buckets.get(sibling)! : { pins: new Map<string, Uint8Array>(), gatewayRefused: false };
+      const bucket = sibling
+        ? buckets.get(sibling)!
+        : { pins: new Map<string, Uint8Array>(), gatewayRefused: false, full: false, adds: 0 };
       assert.ok(bucket);
       if (!sibling) allBuckets.push(bucket);
       buckets.set(token, bucket);
@@ -135,6 +143,16 @@ function makeFilebase() {
       const bucket = buckets.get(token);
       assert.ok(bucket);
       bucket.gatewayRefused = refused;
+    },
+    setFull(token: string, full: boolean) {
+      const bucket = buckets.get(token);
+      assert.ok(bucket);
+      bucket.full = full;
+    },
+    setMaxAdds(token: string, maxAdds: number | undefined) {
+      const bucket = buckets.get(token);
+      assert.ok(bucket);
+      bucket.maxAdds = maxAdds;
     },
     has(token: string, cid: string) { return buckets.get(token)?.pins.has(cid) ?? false; },
     bucketHas(bucket: Bucket, cid: string) { return bucket.pins.has(cid); },
@@ -165,6 +183,10 @@ function makeFilebase() {
       }
       if (url.pathname === "/api/v0/add") {
         adds++;
+        if (bucket.full || (bucket.maxAdds !== undefined && bucket.adds >= bucket.maxAdds)) {
+          return new Response(JSON.stringify({ error: "storage_quota_exceeded" }), { status: 402 });
+        }
+        bucket.adds++;
         const bytes = new Uint8Array(await ((await request.formData()).get("file") as File).arrayBuffer());
         const cid = (await preparePin(bytes, "application/json")).uri.slice(7);
         bucket.pins.set(cid, bytes);
@@ -654,6 +676,7 @@ async function createSetupHarness(t: TestContext) {
       }
       await pins.pin(pin);
     },
+    configurationPins: pins,
     installation: {
       stateWriterConflicts: async () => [],
       async prepare(value) {
@@ -1554,4 +1577,408 @@ test("Point 4 (upgrade CLI): upgrading a launch-version site moved to another bu
   }
   assert.equal(buckets.get("token-new")!.has(rev1Cid), true, "upgrade must put rev 1 in bucket 2");
   assert.equal(adds, 2, "exactly one repair upload into bucket 2");
+});
+
+test("Review 1: replacement key becomes active only after both configuration files confirm; returned oldStorageGone sets configurationMissing until storage-check confirms", { timeout: 60_000 }, async (t) => {
+  const f = await createSetupHarness(t);
+  await f.reachRev2Prepared();
+  const rev1Cid = f.rev1.uri.slice(7);
+  const rev2Cid = f.rev2.uri.slice(7);
+  const addsBefore = f.filebase.adds;
+
+  // Bucket 2 accepts rev 1 and fills up (HTTP 402) on rev 2.
+  f.filebase.key("token-2");
+  f.filebase.setMaxAdds("token-2", 1);
+  await assert.rejects(
+    f.send("storage-save", { token: "token-2", requestId: "a1".repeat(16), baseGeneration: 1 }),
+    (err: unknown) => (err as { code?: string }).code === "pin_provider_unavailable",
+  );
+  // Old key (gen 1) MUST remain active and both setup_pins rows stay confirmed at gen 1!
+  assert.equal(await f.vault.activeGeneration(), 1, "old key must stay active while new bucket is missing rev 2");
+  assert.equal(f.setup.snapshot().mediaStorage?.generation, 1);
+  assert.equal(f.setup.snapshot().mediaStorage?.configurationMissing, undefined);
+  assert.equal((await f.pins.journal(f.rev1.operationId))?.generation, 1);
+  assert.equal((await f.pins.journal(f.rev2.operationId))?.generation, 1);
+  assert.equal(f.filebase.has("token-2", rev1Cid), true);
+  assert.equal(f.filebase.has("token-2", rev2Cid), false);
+
+  // Free bucket 2 and retry: rev 1 is already held (NOT sent twice!), only rev 2 uploads, and gen 2 becomes active.
+  f.filebase.setMaxAdds("token-2", undefined);
+  const retrySave: Web2ActionView = await f.send("storage-save", { token: "token-2", requestId: "a2".repeat(16), baseGeneration: 1 });
+  assert.equal(retrySave.outcome?.state, "saved");
+  assert.equal(await f.vault.activeGeneration(), 2);
+  assert.equal(f.setup.snapshot().mediaStorage?.generation, 2);
+  assert.equal(f.setup.snapshot().mediaStorage?.configurationMissing, undefined);
+  assert.equal((await f.pins.journal(f.rev1.operationId))?.generation, 2);
+  assert.equal((await f.pins.journal(f.rev2.operationId))?.generation, 2);
+  assert.equal(f.filebase.has("token-2", rev2Cid), true);
+  // 1 (rev 1) + 1 (failed rev 2 attempt) + 1 (successful rev 2) = addsBefore + 3 (rev 1 never sent twice!).
+  assert.equal(f.filebase.adds, addsBefore + 3);
+
+  // When NO old key is active (returned site with oldStorageGone: true) and the new bucket is full,
+  // gen 2 saves with configurationMissing: true, and storage-check repairs it once space opens.
+  const ret = await createSetupHarness(t);
+  await ret.reachRev2Prepared();
+  const r1Cid = ret.rev1.uri.slice(7);
+  const r2Cid = ret.rev2.uri.slice(7);
+  await rm(join(ret.root, "wizard", "community-media-vault"), { recursive: true, force: true });
+  await mkdir(join(ret.root, "wizard", "community-media-vault"), { mode: 0o700 });
+  await writeFile(
+    join(ret.root, "wizard", "community-media-vault", "returned-tokens.json"),
+    JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0, roots: [r1Cid] }),
+    { mode: 0o600 },
+  );
+  await ret.reopenStorageAndSetup();
+  ret.filebase.key("token-ret-full");
+  ret.filebase.setFull("token-ret-full", true);
+  await assert.rejects(
+    ret.send("storage-save", { token: "token-ret-full", requestId: "a3".repeat(16), baseGeneration: null, oldStorageGone: true }),
+    (err: unknown) => (err as { code?: string }).code === "pin_provider_unavailable",
+  );
+  assert.equal(await ret.vault.activeGeneration(), 2);
+  assert.equal(ret.setup.snapshot().mediaStorage?.generation, 2);
+  assert.equal(ret.setup.snapshot().mediaStorage?.configurationMissing, true, "missing configs must mark Needs attention");
+
+  // Reopening setup preserves configurationMissing across restarts until storage-check confirms both files.
+  await ret.reopenStorageAndSetup();
+  assert.equal(ret.setup.snapshot().mediaStorage?.configurationMissing, true);
+
+  ret.filebase.setFull("token-ret-full", false);
+  const checked: Web2ActionView = await ret.send("storage-check", {});
+  assert.equal(checked.outcome?.state, "ok");
+  assert.equal(checked.mediaStorage?.configurationMissing, undefined, "storage-check must clear configurationMissing after pinning both files");
+  assert.equal(ret.filebase.has("token-ret-full", r1Cid), true);
+  assert.equal(ret.filebase.has("token-ret-full", r2Cid), true);
+  assert.equal((await ret.pins.journal(ret.rev1.operationId))?.generation, 2);
+  assert.equal((await ret.pins.journal(ret.rev2.operationId))?.generation, 2);
+});
+
+test("Review 2: normal return without a saved storage key proceeds through installation-prepare without stopping", { timeout: 60_000 }, async (t) => {
+  const f = await createSetupHarness(t);
+  await f.reachRev2Prepared();
+  const rev1Cid = f.rev1.uri.slice(7);
+
+  // Simulate a returned copy placed before step 5: confirmed rows in configuration-pins.sqlite,
+  // no saved storage key yet (activeGeneration() === null), and returned journal reset to phase=registered with installPlan=null.
+  const journalPath = join(f.root, "wizard", "web2-wizard-original.json");
+  const journal = JSON.parse(await readFile(journalPath, "utf8")) as Record<string, unknown>;
+  await writeFile(
+    journalPath,
+    JSON.stringify({
+      ...journal,
+      revision: Number(journal.revision) + 1,
+      phase: "registered",
+      pending: null,
+      installDraft: null,
+      installPlan: null,
+      installationCommitment: null,
+      observation: null,
+      installationReselection: null,
+    }),
+    { mode: 0o600 },
+  );
+  await rm(join(f.root, "wizard", "community-media-vault"), { recursive: true, force: true });
+  await mkdir(join(f.root, "wizard", "community-media-vault"), { mode: 0o700 });
+  await writeFile(
+    join(f.root, "wizard", "community-media-vault", "returned-tokens.json"),
+    JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0, roots: [rev1Cid] }),
+    { mode: 0o600 },
+  );
+  await f.reopenStorageAndSetup();
+  assert.equal(await f.vault.activeGeneration(), null);
+
+  // Following the documented guide order: installation-prepare MUST succeed without throwing community_storage_access_unconfirmed.
+  const planned = await f.send("installation-prepare", {});
+  assert.ok(planned.installPlan?.planId, "installation-prepare must succeed on a returned site before storage is connected");
+});
+
+test("Review 3: returned bucket verification requires media files when the site has media and uses config files alone only when it has none", { timeout: 60_000 }, async (t) => {
+  const makeReturnVault = async (withMedia: boolean) => {
+    const dir = await mkdtemp(join(tmpdir(), "pirate-return-roots-"));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    await privateDirectory(dir);
+    for (const sub of [
+      "opened/state/wizard/web2-configuration-pins",
+      "opened/state/wizard/community-pin-journal",
+      "opened/keys",
+      "opened/setup/public",
+      "state/data",
+      "state/plans",
+      "state/wizard",
+      "state/service",
+      "keys",
+      "setup/public",
+      "lease",
+      "agent",
+      "handoff",
+    ]) {
+      await mkdir(join(dir, sub), { recursive: true, mode: 0o700 });
+    }
+    const rev1 = await preparePin(new TextEncoder().encode('{"rev":1}'), "application/json");
+    const rev2 = await preparePin(new TextEncoder().encode('{"rev":2}'), "application/json");
+    const song = await preparePin(new TextEncoder().encode("song-audio-bytes"), "application/json");
+
+    const setupDb = new DatabaseSync(join(dir, "opened/state/wizard/web2-configuration-pins/configuration-pins.sqlite"));
+    setupDb.exec("CREATE TABLE setup_pins(operation_id TEXT, uri TEXT, generation INTEGER, state TEXT, created_at INTEGER)");
+    setupDb.prepare("INSERT INTO setup_pins VALUES(?,?,?,?,?)").run("rev1", rev1.uri, 2, "confirmed", 10);
+    setupDb.prepare("INSERT INTO setup_pins VALUES(?,?,?,?,?)").run("rev2", rev2.uri, 2, "confirmed", 20);
+    setupDb.close();
+
+    if (withMedia) {
+      const pinDb = new DatabaseSync(join(dir, "opened/state/wizard/community-pin-journal/pin-journal.sqlite"));
+      pinDb.exec(
+        "CREATE TABLE funded_pins(operation_id TEXT PRIMARY KEY, intent_json TEXT, state TEXT, created_at INTEGER);" +
+          "CREATE TABLE pin_credentials(operation_id TEXT PRIMARY KEY, generation INTEGER);" +
+          "CREATE TABLE video_pin_removals(operation_id TEXT PRIMARY KEY, completed INTEGER);",
+      );
+      pinDb.prepare("INSERT INTO funded_pins VALUES(?,?,?,?)").run("song1", JSON.stringify(song), "confirmed", 5);
+      pinDb.prepare("INSERT INTO pin_credentials VALUES(?,?)").run("song1", 1);
+      pinDb.close();
+    }
+    await writeFile(
+      join(dir, "opened/state/wizard/web2-wizard-original.json"),
+      JSON.stringify({
+        schema: "pirate.web2-wizard-original/1",
+        revision: 1,
+        phase: "running",
+        enrollment: { operations: [{ kind: "registration", state: "consumed" }] },
+      }),
+      { mode: 0o600 },
+    );
+    await writeFile(join(dir, "opened/setup/public/identities.json"), "{}", { mode: 0o600 });
+
+    await placeCommunityReturn({
+      opened: join(dir, "opened"),
+      copySha256: "a".repeat(64),
+      state: join(dir, "state"),
+      keys: join(dir, "keys"),
+      setup: join(dir, "setup"),
+    });
+
+    const returnedTokens = JSON.parse(
+      await readFile(join(dir, "state/wizard/community-media-vault/returned-tokens.json"), "utf8"),
+    ) as { roots?: string[] };
+
+    const identity = await processIdentity(process.pid);
+    assert(identity);
+    const installationId = "return-roots-" + randomBytes(8).toString("hex");
+    const lease = await acquireOperation(join(dir, "lease"), "return-roots", installationId, { disposable: true }, identity.pidNamespace);
+    const pair = generateKeyPairSync("ed25519");
+    await writeFile(join(dir, "agent/host-issuer"), pair.privateKey.export({ format: "der", type: "pkcs8" }), { mode: 0o600 });
+    const master = randomBytes(32);
+    await writeFile(join(dir, "agent/community-media"), master, { mode: 0o600 });
+    master.fill(0);
+    const authKey = randomBytes(32);
+    const agent = await startManagedKeyAgent({
+      socket: join(dir, "agent/agent.sock"),
+      directory: join(dir, "agent"),
+      installationId,
+      authenticationKey: authKey,
+      lease,
+      keys: [{ ref: "community-media", generation: 1, path: join(dir, "agent/community-media"), bytes: 32 }],
+      signingKeyFile: join(dir, "agent/host-issuer"),
+      trust: { keyId: "issuer", spki: pair.publicKey.export({ format: "der", type: "spki" }).toString("base64") },
+      permittedProfileDigests: new Set(),
+      capturedRoots: [join(dir, "state/wizard")],
+    });
+    const channel = await createManagedKeyClient({
+      socket: join(dir, "agent/agent.sock"),
+      installationId,
+      authenticationKey: authKey,
+      lease,
+      web2SigningDirectory: join(dir, "handoff"),
+    });
+    const filebase = makeFilebase();
+    const vault = await openCommunityMediaVault({
+      stateRoot: join(dir, "state/wizard"),
+      lease,
+      channel,
+      keyRef: "community-media",
+      keyGeneration: 1,
+      installationId,
+      send: filebase.send,
+    });
+    t.after(async () => {
+      vault.dispose();
+      channel.dispose();
+      await agent.close();
+    });
+    return { vault, filebase, returnedTokens, rev1Cid: rev1.uri.slice(7), rev2Cid: rev2.uri.slice(7), songCid: song.uri.slice(7) };
+  };
+
+  // Site with media: songs in Bucket A, configuration files moved to Bucket B.
+  // Bucket B MUST be refused as other-bucket even though it holds both config files; Bucket A MUST pass.
+  const withMedia = await makeReturnVault(true);
+  assert.deepEqual(withMedia.returnedTokens.roots, [withMedia.songCid], "media roots alone must prove old bucket when media exists");
+  withMedia.filebase.key("bucket-A");
+  withMedia.filebase.seed("bucket-A", withMedia.songCid, new TextEncoder().encode("song-audio-bytes"));
+  withMedia.filebase.seed("bucket-A", withMedia.rev1Cid, new TextEncoder().encode('{"rev":1}'));
+  withMedia.filebase.seed("bucket-A", withMedia.rev2Cid, new TextEncoder().encode('{"rev":2}'));
+  withMedia.filebase.key("bucket-B");
+  withMedia.filebase.seed("bucket-B", withMedia.rev1Cid, new TextEncoder().encode('{"rev":1}'));
+  withMedia.filebase.seed("bucket-B", withMedia.rev2Cid, new TextEncoder().encode('{"rev":2}'));
+
+  assert.deepEqual(
+    await withMedia.vault.checkAndSave({ requestId: "b1".repeat(16), token: "bucket-B", baseGeneration: null }),
+    { state: "other-bucket" },
+    "bucket B with only config files must not pass as bucket A when the site has media",
+  );
+  const okA = await withMedia.vault.checkAndSave({ requestId: "b2".repeat(16), token: "bucket-A", baseGeneration: null });
+  assert.equal(okA.state, "saved");
+
+  // Site without media: config files alone prove the bucket.
+  const noMedia = await makeReturnVault(false);
+  assert.deepEqual(new Set(noMedia.returnedTokens.roots), new Set([noMedia.rev1Cid, noMedia.rev2Cid]));
+  noMedia.filebase.key("bucket-empty");
+  noMedia.filebase.key("bucket-configs");
+  noMedia.filebase.seed("bucket-configs", noMedia.rev1Cid, new TextEncoder().encode('{"rev":1}'));
+  assert.deepEqual(
+    await noMedia.vault.checkAndSave({ requestId: "b3".repeat(16), token: "bucket-empty", baseGeneration: null }),
+    { state: "other-bucket" },
+  );
+  const okConfigs = await noMedia.vault.checkAndSave({ requestId: "b4".repeat(16), token: "bucket-configs", baseGeneration: null });
+  assert.equal(okConfigs.state, "saved");
+});
+
+test("Review 5 & 6: repair prefers signed installation plan over stale wizard plan, validates fallback with parsePlan, and probes prepared rows before adding", { timeout: 60_000 }, async (t) => {
+  const f = await createSetupHarness(t);
+  await f.reachRev2Prepared();
+  const signedRev1Cid = f.rev1.uri.slice(7);
+  const rev2Cid = f.rev2.uri.slice(7);
+
+  // Write the genuine signed installation plan (plans/web2-original.json).
+  await mkdir(join(f.root, "plans"), { mode: 0o700 });
+  const originalPlan: Web2InstallPlan = {
+    schema: "pirate.web2-install-plan/1",
+    planId: "plan-1",
+    generation: 1,
+    durableScope: "1".repeat(64),
+    installationId: f.installationId,
+    hostFingerprint: "e".repeat(64),
+    releaseArtifactDigest: h("b"),
+    releaseSourceDigest: h("c"),
+    targetDigest: "d".repeat(64),
+    registrationAuthority: { registrar: f.base.policy.registrar, registrarRevision: f.base.policy.registrarRevision },
+    draft: f.savedDraft,
+    createdAt: NOW,
+  };
+  await writeFile(
+    join(f.root, "plans", "web2-original.json"),
+    JSON.stringify(signRecord(originalPlan, f.trust, f.issuer)),
+    { mode: 0o600 },
+  );
+
+  // Overwrite web2-wizard-original.json with a stale/different internally-consistent plan!
+  const wizardPath = join(f.root, "wizard", "web2-wizard-original.json");
+  const realJournal = JSON.parse(await readFile(wizardPath, "utf8")) as {
+    plan: {
+      profile: unknown;
+      config: Record<string, unknown> & { app: { label: string; origin: string } };
+      uri: string;
+      registrar: Address;
+      registrarRevision: string;
+      commitment: Hex;
+    };
+  };
+  const staleConfig = {
+    ...realJournal.plan.config,
+    app: { ...realJournal.plan.config.app, label: "Stale Wizard Plan" },
+  };
+  const stalePin = await preparePin(new TextEncoder().encode(canonical(staleConfig)), "application/json");
+  const staleProfile = parseWeb2ProfileDocument(realJournal.plan.profile);
+  const stalePlan = prepareWeb2Registration(
+    staleProfile,
+    staleConfig,
+    stalePin.uri,
+    realJournal.plan.registrar,
+    BigInt(realJournal.plan.registrarRevision),
+  );
+  await writeFile(
+    wizardPath,
+    JSON.stringify(wire({ ...realJournal, plan: stalePlan })),
+    { mode: 0o600 },
+  );
+
+  // Move to fresh bucket 2 via vault directly (launch-version state).
+  f.filebase.key("token-2");
+  await f.vault.checkAndSave({ requestId: "c1".repeat(16), token: "token-2", baseGeneration: 1 });
+  const addsBeforeSigned = f.filebase.adds;
+  await repairWeb2ConfigurationPins({
+    wizardDirectory: join(f.root, "wizard"),
+    planDirectory: join(f.root, "plans"),
+    trust: f.trust,
+    vault: f.vault,
+    lease: f.lease,
+    installationId: f.installationId,
+    send: f.filebase.send,
+  });
+  assert.equal(f.filebase.has("token-2", signedRev1Cid), true, "signed installation plan must win over stale wizard plan");
+  assert.equal(f.filebase.has("token-2", stalePin.uri.slice(7)), false, "stale wizard plan must not be uploaded");
+  assert.equal(f.filebase.has("token-2", rev2Cid), true);
+  assert.equal(f.filebase.adds, addsBeforeSigned + 2);
+
+  // Now remove signed plan and tamper wizard plan commitment: parsePlan must reject it and upload nothing.
+  await rm(join(f.root, "plans", "web2-original.json"), { force: true });
+  await writeFile(
+    wizardPath,
+    JSON.stringify({
+      ...realJournal,
+      plan: { ...realJournal.plan, commitment: "0x" + "ff".repeat(32) },
+    }),
+    { mode: 0o600 },
+  );
+  f.filebase.key("token-3");
+  await f.vault.checkAndSave({ requestId: "c2".repeat(16), token: "token-3", baseGeneration: 2 });
+  const addsBeforeTampered = f.filebase.adds;
+  const tamperedRes = await repairWeb2ConfigurationPins({
+    wizardDirectory: join(f.root, "wizard"),
+    planDirectory: join(f.root, "plans"),
+    trust: f.trust,
+    vault: f.vault,
+    lease: f.lease,
+    installationId: f.installationId,
+    send: f.filebase.send,
+  });
+  assert.deepEqual(tamperedRes, { checked: 0, repaired: 0 });
+  assert.equal(f.filebase.adds, addsBeforeTampered, "tampered wizard commitment must be rejected by parsePlan");
+
+  // Review 6a: a prepared row left by an interrupted look is probed before adding (zero uploads when already held!).
+  await writeFile(wizardPath, JSON.stringify(realJournal), { mode: 0o600 });
+  // Restore genuine signed plan and seed a fresh bucket 4 that ALREADY holds rev 1 & rev 2,
+  // while leaving a 'prepared' row (generation=NULL) in configuration-pins.sqlite!
+  await writeFile(
+    join(f.root, "plans", "web2-original.json"),
+    JSON.stringify(signRecord(originalPlan, f.trust, f.issuer)),
+    { mode: 0o600 },
+  );
+  const rev1Bytes = new TextEncoder().encode(canonical(realJournal.plan.config));
+  const rev2Row = await f.pins.journal(f.rev2.operationId);
+  assert.ok(rev2Row);
+  f.filebase.key("token-4");
+  f.filebase.seed("token-4", signedRev1Cid, rev1Bytes);
+  // Copy rev 2 bytes from bucket 1 into bucket 4.
+  const rev2Bytes = f.bucket1.pins.get(rev2Cid);
+  assert.ok(rev2Bytes);
+  f.filebase.seed("token-4", rev2Cid, rev2Bytes);
+  await f.vault.checkAndSave({ requestId: "c3".repeat(16), token: "token-4", baseGeneration: 3 });
+
+  // Reset rev 1 row to state='prepared', generation=NULL, result_json=NULL (simulating an interrupted first check).
+  const pinDbPath = join(f.root, "wizard", "web2-configuration-pins", "configuration-pins.sqlite");
+  const pinDb = new DatabaseSync(pinDbPath);
+  pinDb.prepare("UPDATE setup_pins SET state='prepared',generation=NULL,provider_receipt_json=NULL,result_json=NULL WHERE operation_id=?").run(f.rev1.operationId);
+  pinDb.close();
+
+  const addsBeforePrepared = f.filebase.adds;
+  await repairWeb2ConfigurationPins({
+    wizardDirectory: join(f.root, "wizard"),
+    planDirectory: join(f.root, "plans"),
+    trust: f.trust,
+    vault: f.vault,
+    lease: f.lease,
+    installationId: f.installationId,
+    send: f.filebase.send,
+  });
+  assert.equal(f.filebase.adds, addsBeforePrepared, "prepared row already held in active bucket must confirm with zero uploads");
+  assert.equal((await f.pins.journal(f.rev1.operationId))?.state, "confirmed");
+  assert.equal((await f.pins.journal(f.rev1.operationId))?.generation, 4);
 });

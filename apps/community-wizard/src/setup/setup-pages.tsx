@@ -281,6 +281,7 @@ const STORAGE_ERRORS = {
   "other-bucket": "That key can’t see your community’s files. Use a key of the same bucket as before. If the old storage is gone, use this one: songs that aren’t posted yet then have to start again.",
   unreachable: "Couldn’t reach Filebase. Try again.",
   "saved-unchecked": "Key saved. Couldn’t reach Filebase.",
+  "missing-config": "Key saved. Community files aren’t confirmed in this storage yet.",
 } as const;
 
 export function StoragePage(
@@ -293,12 +294,20 @@ export function StoragePage(
   },
 ) {
   const [confirmingGone, setConfirmingGone] = createSignal(false);
+  let restoreTriggerFocus = false;
   createEffect(
     () => !props.busy && (props.error !== "other-bucket" || !props.onOldStorageGone),
     (clear) => {
-      if (clear) setConfirmingGone(false);
+      if (clear) {
+        restoreTriggerFocus = false;
+        setConfirmingGone(false);
+      }
     },
   );
+  const cancelConfirm = () => {
+    restoreTriggerFocus = true;
+    setConfirmingGone(false);
+  };
   const inField = () => ["empty", "not-saved", "rejected", "other-bucket"].includes(props.error ?? "");
   return (
     <SetupShell step="storage">
@@ -306,7 +315,11 @@ export function StoragePage(
         when={confirmingGone()}
         fallback={
           <SetupKeyForm
-            action={props.error === "saved-unchecked" ? "Check again" : "Save"}
+            action={
+              props.error === "saved-unchecked" || (props.error === "missing-config" && !props.value.trim())
+                ? "Check again"
+                : "Save"
+            }
             busy={props.busy}
             error={inField() ? STORAGE_ERRORS[props.error!] : undefined}
             label="Filebase key"
@@ -319,12 +332,23 @@ export function StoragePage(
             onAction={props.onContinue}
             onBack={props.onBack}
             onInput={(value) => {
+              restoreTriggerFocus = false;
               setConfirmingGone(false);
               props.onInput?.(value);
             }}
             secondaryAction={
               props.error === "other-bucket" && props.onOldStorageGone
-                ? { label: "Old storage is gone, use this one", onClick: () => setConfirmingGone(true) }
+                ? {
+                    label: "Old storage is gone, use this one",
+                    onClick: () => setConfirmingGone(true),
+                    ref: (el) => {
+                      if (!restoreTriggerFocus) return;
+                      restoreTriggerFocus = false;
+                      queueMicrotask(() => {
+                        if (el.isConnected) el.focus();
+                      });
+                    },
+                  }
                 : undefined
             }
             title="Connect storage"
@@ -333,15 +357,16 @@ export function StoragePage(
         }
       >
         <SetupHeading
+          focusTitle
           line="This can’t be undone. This server stops looking in the old bucket, and songs that aren’t posted yet have to start again."
-          onBack={props.busy ? undefined : () => setConfirmingGone(false)}
+          onBack={props.busy ? undefined : cancelConfirm}
           title="Use this storage instead?"
         />
         <div class="flex flex-wrap justify-end gap-3 pt-2">
           <Button
             class="px-6"
             disabled={props.busy}
-            onClick={() => setConfirmingGone(false)}
+            onClick={cancelConfirm}
             size="lg"
             type="button"
             variant="outline"

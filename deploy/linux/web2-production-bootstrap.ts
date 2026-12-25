@@ -1045,6 +1045,15 @@ export async function createProductionWeb2BootstrapInputs(
           : undefined;
         const redirect = bindingPolicy.ingress?.hnsRedirect;
         let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
+        const getPins = async () => {
+          if (!pins) {
+            pins = await openWeb2ConfigurationPins({ stateRoot: input.directory, vault: mediaStorage, lease,
+              installationId: cfg.installationId, ...(proofSeam.pinTransport ? { send: proofSeam.pinTransport } : {}) });
+            const owned = pins;
+            closeCallbacks.push(() => owned.close());
+          }
+          return pins;
+        };
         const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
           // Only this start's guard can supply the comparison. Missing evidence fails closed.
           serviceHomeMatched: input.serviceHomeMatched === true,
@@ -1077,13 +1086,12 @@ export async function createProductionWeb2BootstrapInputs(
             : {}),
           ...(proofSeam.hostedTransport ? { transport: proofSeam.hostedTransport } : {}),
           pinConfiguration: async (pin) => {
-            if (!pins) {
-              pins = await openWeb2ConfigurationPins({ stateRoot: input.directory, vault: mediaStorage, lease,
-                installationId: cfg.installationId, ...(proofSeam.pinTransport ? { send: proofSeam.pinTransport } : {}) });
-              const owned = pins;
-              closeCallbacks.push(() => owned.close());
-            }
-            await pins.pin(pin);
+            await (await getPins()).pin(pin);
+          },
+          configurationPins: {
+            stageWithToken: async (pin, token) => (await getPins()).stageWithToken(pin, token),
+            commitGeneration: async (entries, generation) => (await getPins()).commitGeneration(entries, generation),
+            isConfirmedAt: async (operationId, generation) => (await getPins()).isConfirmedAt(operationId, generation),
           } });
         const closeRuntime = runtime.close.bind(runtime);
         runtime.close = async () => {

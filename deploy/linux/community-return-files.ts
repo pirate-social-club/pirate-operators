@@ -81,21 +81,40 @@ export function returnedHost(raw: string): OldHost {
 const PINS = { "wizard/community-pin-journal/pin-journal.sqlite": "pin_credentials",
   "wizard/web2-configuration-pins/configuration-pins.sqlite": "setup_pins" };
 /** Files that the lost site had stored, for the first token of this server to
- * find: the newest three of each journal, without those that were removed. */
+ * find. When the site has confirmed media that was not removed or left in a
+ * given-up bucket, only those media files prove the old bucket; configuration
+ * files alone prove it only when no live media exists. */
 function storedRoots(state: string, names: string[]) {
-  const roots = new Set<string>();
-  for (const [path, table, uri] of [["wizard/web2-configuration-pins/configuration-pins.sqlite", "setup_pins", "uri"],
-    ["wizard/community-pin-journal/pin-journal.sqlite", "funded_pins", "json_extract(intent_json,'$.uri')"]] as const) if (names.includes(path)) {
+  const read = (path: string, table: string, uri: string, excludeGone: boolean) => {
+    if (!names.includes(path)) return [];
     const db = new DatabaseSync(join(state, path), { readOnly: true });
     try {
       const has = (name: string) => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
-      if (!has(table)) continue;
+      if (!has(table)) return [];
       const kept = has("video_pin_removals") ? " AND operation_id NOT IN (SELECT operation_id FROM video_pin_removals)" : "";
-      for (const row of db.prepare(`SELECT ${uri} AS uri FROM ${table} WHERE state='confirmed'${kept} ORDER BY created_at DESC LIMIT 3`).all())
+      const liveBucket =
+        excludeGone && has("pin_credentials") && has("pin_buckets_gone")
+          ? " AND operation_id NOT IN (SELECT operation_id FROM pin_credentials WHERE generation <= COALESCE((SELECT max(through) FROM pin_buckets_gone), 0))"
+          : "";
+      const roots = new Set<string>();
+      for (const row of db.prepare(`SELECT ${uri} AS uri FROM ${table} WHERE state='confirmed'${kept}${liveBucket} ORDER BY created_at DESC LIMIT 3`).all())
         roots.add(String(row.uri).slice("ipfs://".length));
+      return [...roots];
     } finally { db.close(); }
-  }
-  return [...roots];
+  };
+  const media = read(
+    "wizard/community-pin-journal/pin-journal.sqlite",
+    "funded_pins",
+    "json_extract(intent_json,'$.uri')",
+    true,
+  );
+  if (media.length) return media;
+  return read(
+    "wizard/web2-configuration-pins/configuration-pins.sqlite",
+    "setup_pins",
+    "uri",
+    false,
+  );
 }
 /** The highest token number in the copy. The tokens are not in it, and a new
  * server counts from 1 again, so an old number would name nothing or another token. */

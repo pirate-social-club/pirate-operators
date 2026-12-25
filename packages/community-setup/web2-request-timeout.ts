@@ -20,6 +20,9 @@ export function web2RequestTimeoutMs(method: string, path: string) {
     case "/api/web2/publishing-authorize":
     case "/api/web2/activation-prepare":
     case "/api/web2/ens-check":
+    case "/api/web2/storage-save":
+    case "/api/web2/storage-reconcile":
+    case "/api/web2/storage-check":
       return 180_000;
     // Up to three reads of the ENS name, each with 30 seconds.
     case "/api/names/save":

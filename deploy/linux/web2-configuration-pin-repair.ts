@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import type { Address, Hex } from "viem";
 import { bytes32, canonical, hashJson, insist } from "../../packages/community/common.ts";
+import { parsePlan } from "../../packages/community/hosted-enrollment.ts";
 import { preparePin, type IpfsTransport } from "../../packages/community/ipfs.ts";
 import { address, ipfsUri } from "../../packages/community/manifest-core.ts";
 import {
@@ -83,65 +84,60 @@ async function buildRev1(
   wizardDirectory: string,
   originalPlan: Web2InstallPlan | null,
 ): Promise<Rev1Document | null> {
+  if (originalPlan) {
+    try {
+      const profile = parseWeb2ProfileDocument(originalPlan.draft.deployment.directoryProfile);
+      const plan = prepareWeb2Registration(
+        profile,
+        originalPlan.draft.configuration,
+        originalPlan.draft.enrollment.configurationUri,
+        originalPlan.registrationAuthority.registrar,
+        BigInt(originalPlan.registrationAuthority.registrarRevision),
+      );
+      const bytes = new TextEncoder().encode(canonical(plan.config));
+      const sha256 = hashJson(plan.config);
+      const prepared = await preparePin(bytes, "application/json");
+      if (prepared.uri === plan.uri && prepared.sha256 === sha256) {
+        return {
+          doc: { operationId: plan.commitment, uri: plan.uri, bytes, sha256 },
+          config: plan.config,
+          profile: plan.profile,
+          registered: true,
+        };
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
   const wizardJournal = await readOptionalPrivateJson<{
     schema?: unknown;
     enrollment?: unknown;
-    plan?: {
-      commitment?: unknown;
-      uri?: unknown;
-      config?: unknown;
-      profile?: unknown;
-    } | null;
+    plan?: unknown;
   }>(join(wizardDirectory, "web2-wizard-original.json"));
-  const registered = Boolean(originalPlan || wizardJournal?.enrollment);
   if (
     wizardJournal?.schema === "pirate.web2-wizard-original/1" &&
     wizardJournal.plan &&
     typeof wizardJournal.plan === "object"
   ) {
     try {
-      const profile = parseWeb2ProfileDocument(wizardJournal.plan.profile);
-      const config = validateWeb2Configuration(wizardJournal.plan.config, profile);
-      const bytes = new TextEncoder().encode(canonical(config));
-      const sha256 = hashJson(config);
+      const plan = parsePlan(wizardJournal.plan);
+      const bytes = new TextEncoder().encode(canonical(plan.config));
+      const sha256 = hashJson(plan.config);
       const prepared = await preparePin(bytes, "application/json");
-      const operationId = bytes32(wizardJournal.plan.commitment);
-      const uri = ipfsUri(wizardJournal.plan.uri);
-      if (prepared.uri === uri && prepared.sha256 === sha256) {
+      if (prepared.uri === plan.uri && prepared.sha256 === sha256) {
         return {
-          doc: { operationId, uri, bytes, sha256 },
-          config,
-          profile,
-          registered,
+          doc: { operationId: plan.commitment, uri: plan.uri, bytes, sha256 },
+          config: plan.config,
+          profile: plan.profile,
+          registered: Boolean(wizardJournal.enrollment),
         };
       }
     } catch {
-      // Fall through to signed host original plan when the wizard journal cannot make rev 1.
+      return null;
     }
   }
-  if (!originalPlan) return null;
-  try {
-    const profile = parseWeb2ProfileDocument(originalPlan.draft.deployment.directoryProfile);
-    const plan = prepareWeb2Registration(
-      profile,
-      originalPlan.draft.configuration,
-      originalPlan.draft.enrollment.configurationUri,
-      originalPlan.registrationAuthority.registrar,
-      BigInt(originalPlan.registrationAuthority.registrarRevision),
-    );
-    const bytes = new TextEncoder().encode(canonical(plan.config));
-    const sha256 = hashJson(plan.config);
-    const prepared = await preparePin(bytes, "application/json");
-    if (prepared.uri !== plan.uri || prepared.sha256 !== sha256) return null;
-    return {
-      doc: { operationId: plan.commitment, uri: plan.uri, bytes, sha256 },
-      config: plan.config,
-      profile: plan.profile,
-      registered: true,
-    };
-  } catch {
-    return null;
-  }
+  return null;
 }
 
 async function resolveRev2Source(
@@ -297,12 +293,12 @@ export async function repairWeb2ConfigurationPins(input: {
     ...(input.send ? { send: input.send } : {}),
   });
   try {
-    const needed: Array<{ doc: ConfigurationDocument; missingRow: boolean }> = [];
+    const needed: Array<{ doc: ConfigurationDocument; checkBeforeAdd: boolean }> = [];
     for (const doc of docs) {
       const row = await pins.journal(doc.operationId);
       if (row === null && !rev1.registered) continue;
       if (row?.state === "confirmed" && row.result && row.generation === active) continue;
-      needed.push({ doc, missingRow: row === null });
+      needed.push({ doc, checkBeforeAdd: row === null || row.state === "prepared" });
     }
     if (!needed.length) return { checked: docs.length, repaired: 0 };
 
@@ -314,8 +310,8 @@ export async function repairWeb2ConfigurationPins(input: {
     }
 
     let repaired = 0;
-    for (const { doc, missingRow } of needed) {
-      await pins.pin({ ...doc, ...(missingRow ? { checkBeforeAdd: true } : {}) });
+    for (const { doc, checkBeforeAdd } of needed) {
+      await pins.pin({ ...doc, ...(checkBeforeAdd ? { checkBeforeAdd: true } : {}) });
       repaired++;
     }
     return { checked: docs.length, repaired };

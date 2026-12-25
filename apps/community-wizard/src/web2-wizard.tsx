@@ -76,6 +76,7 @@ import {
   isStaleSafeObserveError,
   isTemporaryReadFailure,
   isWeb2SessionEnded,
+  isWeb2TransportError,
   shouldPollWeb2State,
   stoppedFailureFromError,
   stopsBeforeWallet,
@@ -136,13 +137,18 @@ const STORAGE_STOPPED_CODES = new Set([
   "web2_configuration_pin_uncertain",
 ]);
 const installRecovery = { action: "install" } as const;
-type Recovery = typeof installRecovery | { action: "storage-reconcile"; requestId: string };
+type Recovery =
+  | typeof installRecovery
+  | { action: "storage-reconcile"; requestId: string }
+  | { action: "storage-save"; retry: () => void };
 type ApprovalStep = "register" | "install" | "publish" | "activate";
 type Failure =
   | (StoppedFailureBase & {
       recovery?: Recovery;
       /** The explicit step Try again runs, where re-reading state is not enough. */
       retry?: () => Promise<Web2Snapshot>;
+      /** Failure came from saving, reconciling, or checking storage: Change storage key stays available even on a timeout. */
+      storageAction?: boolean;
     })
   /** Shown on the page of this approval, and nowhere else. */
   | { kind: "approval"; error: ApprovalError; step?: ApprovalStep }
@@ -312,7 +318,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       ? (outcome as Web2StorageOutcome)
       : undefined;
   };
-  const storageReady = () => media()?.state === "saved" && media()?.observation?.outcome !== "declined";
+  const storageReady = () =>
+    media()?.state === "saved" &&
+    media()?.observation?.outcome !== "declined" &&
+    !media()?.configurationMissing;
   const speech = () => view()?.speechCredential;
   const speechBusy = () => busy() || Boolean(view()?.busy);
   const speechKey = createSpeechKey({
@@ -468,9 +477,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       /** A failure this accepts is temporary: setup keeps going on fresh state. */
       transient?: (e: unknown) => boolean;
       recovery?: Recovery;
+      storageAction?: boolean;
     } = {},
   ) {
-    const { readOnly, transient, recovery } = options;
+    const { readOnly, transient, recovery, storageAction } = options;
     if (busy() || (!readOnly && view()?.busy)) return false;
     if (sessionOver()) {
       setToken("");
@@ -497,6 +507,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         return false;
       }
       const stopped = stoppedFailureFromError(e);
+      if (storageAction && !stopped.detail && isWeb2TransportError(e)) {
+        stopped.detail = "Storage didn’t answer in time. Try again, or change the storage key.";
+      }
       if (new URLSearchParams(location.search).get("lang") === "ar") {
         if (stopped.code === "web2_activation_approval_mismatch")
           stopped.detail = "لم تطابق الموافقة السجلّ المحفوظ. توقّف واسأل المسؤول.";
@@ -517,7 +530,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         ? { kind: "approval", error: e.kind, step: asked?.page === "approve" ? asked.kind : undefined }
         // The chain is sure that it failed, so the same approval is asked again.
         : stopped.code === "web2_activation_approval_failed" ? { kind: "approval", error: "failed", step: "activate" }
-        : speechBlocked || storageBlocked ? null : { ...stopped, recovery };
+        : speechBlocked || storageBlocked ? null : { ...stopped, recovery, ...(storageAction ? { storageAction: true } : {}) };
       try {
         setSnapshot(await api.state());
         if (storageBlocked) setStorageDetour(true);
@@ -1056,6 +1069,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         return;
       }
       const stopped = stoppedFailureFromError(e);
+      if (storageAction && !stopped.detail && isWeb2TransportError(e)) {
+        stopped.detail = "Storage didn’t answer in time. Try again, or change the storage key.";
+      }
       setStorageCheckError({ message: stopped.message, code: stopped.code });
       try {
         setSnapshot(await api.state());
@@ -1067,40 +1083,74 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       setBusy(false);
     }
   }
-  async function saveStorage(oldStorageGone = false) {
+  async function saveStorage(
+    oldStorageGone = false,
+    retrySave?: { token: string; requestId: string; baseGeneration: number | null },
+  ) {
     if (busy() || view()?.busy) return;
     setStorageError(undefined);
-    const entered = token().trim();
+    const entered = retrySave ? retrySave.token : token().trim();
     if (!entered) {
       if (storageReady() && media()?.observation?.outcome !== "unavailable") return storageDone();
-      if (media()?.state === "saved" && media()?.observation?.outcome === "unavailable") {
-        if (await perform(() => send("storage-check"))) {
+      if (media()?.state === "saved" && (media()?.observation?.outcome === "unavailable" || media()?.configurationMissing)) {
+        if (await perform(() => send("storage-check"), { storageAction: true })) {
           const outcome = storageOutcome();
-          if (outcome?.state === "ok") storageDone();
-          else setStorageError(outcome?.state === "declined" ? "rejected" : "unreachable");
+          if (outcome?.state === "ok" && !media()?.configurationMissing) storageDone();
+          else if (outcome?.state === "declined") setStorageError("rejected");
+          else if (outcome?.state === "unavailable") setStorageError("unreachable");
         }
         return;
       }
       setStorageError("empty");
       return;
     }
-    const bytes = crypto.getRandomValues(new Uint8Array(16));
-    const requestId = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    let requestId: string;
+    if (retrySave) {
+      requestId = retrySave.requestId;
+    } else {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      requestId = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    }
     retainPendingRequest(requestId);
     setPending(requestId);
     setToken("");
-    const baseGeneration = media()?.state === "saved" ? (media()?.generation ?? null) : null;
-    // A lost save reply is still in progress until we have checked its id.
+    const baseGeneration = retrySave
+      ? retrySave.baseGeneration
+      : media()?.state === "saved"
+        ? (media()?.generation ?? null)
+        : null;
+    // Only a lost answer (transport failure or uncoded reply) is reconciled;
+    // a coded server refusal is final and never triggers a second try on its own.
     let needsReconcile = false;
-    const saved = await perform(() => send("storage-save", { token: entered, requestId, baseGeneration, ...(oldStorageGone ? { oldStorageGone } : {}) }), {
-      transient: (error) => {
-        if (stoppedFailureFromError(error).code === "web2_speech_credential_required") return false;
-        needsReconcile = true;
-        return true;
+    const retryRecovery: Recovery = {
+      action: "storage-save",
+      retry: () => void saveStorage(oldStorageGone, { token: entered, requestId, baseGeneration }),
+    };
+    const saved = await perform(
+      () =>
+        send("storage-save", {
+          token: entered,
+          requestId,
+          baseGeneration,
+          ...(oldStorageGone ? { oldStorageGone } : {}),
+        }),
+      {
+        storageAction: true,
+        recovery: retryRecovery,
+        transient: (error) => {
+          if (!isWeb2TransportError(error) && stoppedFailureFromError(error).code !== undefined) return false;
+          needsReconcile = true;
+          return true;
+        },
       },
-    });
+    );
     if (!saved) {
-      if (needsReconcile && !failure()) await reconcileStorage(requestId);
+      if (needsReconcile) {
+        if (!failure()) await reconcileStorage(requestId);
+      } else {
+        clearPendingRequest();
+        setPending(null);
+      }
       return;
     }
     const outcome = storageOutcome();
@@ -1117,10 +1167,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   async function reconcileStorage(requestId: string) {
     const recovery: Recovery = { action: "storage-reconcile", requestId };
     if (view()?.busy) {
-      setFailure({ kind: "stopped", message: "Setup is continuing in another tab.", recovery });
+      setFailure({ kind: "stopped", message: "Setup is continuing in another tab.", recovery, storageAction: true });
       return;
     }
-    if (!(await perform(() => send("storage-reconcile", { requestId }), { recovery }))) return;
+    if (!(await perform(() => send("storage-reconcile", { requestId }), { recovery, storageAction: true }))) return;
     if (pending() === requestId) {
       clearPendingRequest();
       setPending(null);
@@ -1512,7 +1562,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       ? "rejected"
       : media()?.state === "saved" && media()?.observation?.outcome === "unavailable"
         ? "saved-unchecked"
-        : undefined);
+        : media()?.state === "saved" && media()?.configurationMissing
+          ? "missing-config"
+          : undefined);
 
   // Wallet and enrollment ------------------------------------------------
   /** `another` signs out of MOSS first, so that the owner can choose. */
@@ -2310,6 +2362,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       void perform(retrySavedInstall, { recovery: installRecovery });
       return;
     }
+    if (stopped?.recovery?.action === "storage-save") {
+      stopped.recovery.retry();
+      return;
+    }
     if (stopped?.retry) {
       void perform(stopped.retry);
       return;
@@ -2367,14 +2423,23 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             {(() => {
               const f = () => failure() as Extract<Failure, { kind: "stopped" }>;
               const changeStorage = () => {
-                const code = f().code;
-                if (!continuation() || media() === null || !code || !STORAGE_STOPPED_CODES.has(code)) return undefined;
+                const current = f();
+                const code = current.code;
+                if (media() === null) return undefined;
+                if (!current.storageAction && (!continuation() || !code || !STORAGE_STOPPED_CODES.has(code))) return undefined;
                 return {
                   label: "Change storage key",
                   onClick: () => {
                     if (busy() || view()?.busy) return;
+                    clearPendingRequest();
+                    setPending(null);
                     resetAttempts();
-                    openStorageDetour();
+                    if (continuation()) openStorageDetour();
+                    else {
+                      setToken("");
+                      setStorageError(undefined);
+                      go("storage");
+                    }
                     setFailure(null);
                   },
                 };

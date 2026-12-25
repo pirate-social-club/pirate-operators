@@ -1606,19 +1606,36 @@ export async function createWeb2ActivationSetup(
     return resendActivationTransaction(directory, chain.client, saved.transactionHash);
   }
 
-  /** Pins the configuration of a prepared activation again, from the saved terms. */
-  async function pinAgain(draft: LinuxWeb2Draft) {
+  /** Reconstructs the rev 2 configuration document from the saved terms, or null if none is prepared. */
+  async function configurationDocument(draft: LinuxWeb2Draft) {
     const saved = journal.value;
-    if (!host || !saved) return;
+    if (!host || !saved) return null;
     const targets = resolveTargets(draft);
     await assertSavedMatchesProposal(saved, draft, targets);
     const { sidecar, rev2Bytes } = await web2ActivationProposal(draft, targets, saved.validFromSeconds);
-    await pinRevision2(sidecar, rev2Bytes);
+    return {
+      operationId: hashJson({
+        schema: "pirate.web2-activation-rev2-pin/1",
+        communityId: sidecar.communityId,
+        sha256: sidecar.configurationSha256,
+      }),
+      uri: sidecar.configurationUri,
+      bytes: rev2Bytes,
+      sha256: sidecar.configurationSha256,
+    };
+  }
+
+  /** Pins the configuration of a prepared activation again, from the saved terms. */
+  async function pinAgain(draft: LinuxWeb2Draft) {
+    const doc = await configurationDocument(draft);
+    if (!doc) return;
+    await input.pinConfiguration(doc);
   }
 
   return {
     snapshot,
     act,
+    configurationDocument,
     pinAgain,
     confirmation,
     reopen,

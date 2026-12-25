@@ -244,6 +244,7 @@ export async function createCommunityMediaStorage(
       token,
       baseGeneration,
       oldStorageGone,
+      beforeCommit,
     }: {
       requestId: string;
       token: string;
@@ -254,6 +255,9 @@ export async function createCommunityMediaStorage(
       /** The owner's word, after a refusal, that the bucket of the lost site is
        * gone. It counts only if this token really sees none of its files. */
       oldStorageGone?: boolean;
+      /** Runs with the candidate token before replacing an already-active key.
+       * If it throws, the previous generation stays active and nothing is written. */
+      beforeCommit?: (candidate: { token: string; generation: number }) => Promise<void>;
     }): Promise<
       | { state: "saved"; generation: number; recovered: boolean; notRemoved?: string[] }
       | { state: "declined" }
@@ -300,6 +304,9 @@ export async function createCommunityMediaStorage(
       }
       // Then no number of the lost site may name this token, also not number 1.
       const generation = (list[list.length - 1] ?? (oldBucketGone ? Math.max(lost, 1) : lost)) + 1;
+      if (beforeCommit && activeGeneration !== null) {
+        await beforeCommit({ token, generation });
+      }
       const value = Buffer.from(token, "utf8");
       const iv = randomBytes(12);
       try {

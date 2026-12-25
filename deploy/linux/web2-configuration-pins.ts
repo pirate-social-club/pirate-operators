@@ -238,6 +238,84 @@ export async function openWeb2ConfigurationPins(input: {
         if (claimed) inFlight.delete(value.operationId);
       }
     },
+    /** Checks and if missing uploads a configuration document using a candidate
+     * token without mutating setup_pins. Call commitGeneration once the new
+     * storage generation has been committed in the vault. */
+    async stageWithToken(
+      value: { operationId: Hex; uri: string; bytes: Uint8Array; sha256: Hex },
+      token: string,
+    ): Promise<Awaited<ReturnType<typeof reconcilePin>>> {
+      await input.lease.assertHeld();
+      assert(!closed, "web2_configuration_pin_closed");
+      bytes32(value.operationId);
+      const computed = await preparePin(value.bytes, "application/json"),
+        intent: PinIntent = {
+          uri: computed.uri,
+          sha256: value.sha256,
+          byteLength: value.bytes.length,
+          mediaType: "application/json",
+        };
+      insist(computed.uri === value.uri && computed.sha256 === value.sha256, "web2_configuration_pin_input_changed", 409);
+      const existing = await load(value.operationId);
+      if (existing) {
+        insist(
+          existing.uri === intent.uri && existing.sha256 === intent.sha256 && existing.byte_length === intent.byteLength,
+          "web2_configuration_pin_original_changed",
+          409,
+        );
+      }
+      const found = await holdsPin(intent.uri.slice(7), token, send);
+      insist(found !== "unavailable", "community_storage_access_unconfirmed", 503);
+      try {
+        if (found === "held") return await reconcilePin(intent, token, send);
+        return await addPin(intent, value.bytes, token, async () => {}, send);
+      } catch (error) {
+        if (error instanceof CommunityError) throw error;
+        throw new CommunityError("web2_configuration_pin_uncertain", 503);
+      }
+    },
+    /** Records staged and confirmed configuration files under the newly committed
+     * storage generation without repeating any provider call. */
+    async commitGeneration(
+      entries: ReadonlyArray<{
+        operationId: Hex;
+        uri: string;
+        bytes: Uint8Array;
+        sha256: Hex;
+        result: Awaited<ReturnType<typeof reconcilePin>>;
+      }>,
+      generation: number,
+    ) {
+      await input.lease.assertHeld();
+      assert(!closed, "web2_configuration_pin_closed");
+      insist(Number.isSafeInteger(generation) && generation > 0, "web2_configuration_pin_generation_missing", 503);
+      for (const entry of entries) {
+        bytes32(entry.operationId);
+        const existing = await load(entry.operationId);
+        if (!existing) {
+          await db.prepare(
+            "INSERT INTO setup_pins(operation_id,uri,sha256,byte_length,generation,state,provider_receipt_json,result_json,created_at) VALUES(?,?,?,?,?,'confirmed',NULL,?,?)",
+          ).bind(entry.operationId, entry.uri, entry.sha256, entry.bytes.length, generation, canonical(entry.result), Date.now()).run();
+        } else {
+          insist(
+            existing.uri === entry.uri && existing.sha256 === entry.sha256 && existing.byte_length === entry.bytes.length,
+            "web2_configuration_pin_original_changed",
+            409,
+          );
+          await db.prepare(
+            "UPDATE setup_pins SET state='confirmed',generation=?,provider_receipt_json=NULL,result_json=? WHERE operation_id=?",
+          ).bind(generation, canonical(entry.result), entry.operationId).run();
+        }
+      }
+    },
+    /** Local SQLite check: true only when this operation is confirmed under the
+     * named storage generation. Makes no network call. */
+    async isConfirmedAt(operationId: Hex, generation: number): Promise<boolean> {
+      await input.lease.assertHeld();
+      assert(!closed, "web2_configuration_pin_closed");
+      const row = await load(bytes32(operationId));
+      return Boolean(row && row.state === "confirmed" && row.result_json && row.generation === generation);
+    },
     async journal(operationId: Hex) {
       await input.lease.assertHeld();
       const row = await load(bytes32(operationId));

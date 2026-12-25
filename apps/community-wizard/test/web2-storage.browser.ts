@@ -187,17 +187,20 @@ for (const gone of [false, true]) test(`after a return a key of another bucket i
     expect((await f.state()).mediaStorage?.state).toBe("empty");
     if (gone) {
       await page.getByRole("button", { name: "Old storage is gone, use this one", exact: true }).click();
-      // Asks once more before acting: nothing saved yet.
-      await expect(page.getByRole("heading", { level: 1, name: "Use this storage instead?", exact: true })).toBeVisible();
+      // Asks once more before acting: nothing saved yet, and the question takes focus.
+      const confirmHeading = page.getByRole("heading", { level: 1, name: "Use this storage instead?", exact: true });
+      await expect(confirmHeading).toBeVisible();
+      await expect(confirmHeading).toBeFocused();
       expect((await f.state()).mediaStorage?.state).toBe("empty");
       await page.evaluate(() => document.fonts.ready);
       expect(await page.evaluate(setupLayoutProblems, { rail: true })).toEqual([]);
       await page.setViewportSize({ width: 390, height: 844 });
       await page.evaluate(() => document.fonts.ready);
       expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
-      // Canceling returns to Connect storage with the entered key intact and nothing saved.
+      // Canceling returns to Connect storage with the entered key intact, restores focus, and saves nothing.
       await page.getByRole("button", { name: "Cancel", exact: true }).click();
       await expect(page.getByRole("heading", { level: 1, name: "Connect storage", exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Old storage is gone, use this one", exact: true })).toBeFocused();
       await expect(field).toHaveValue("token-other");
       expect((await f.state()).mediaStorage?.state).toBe("empty");
       // Confirming on the second click saves and lists files left behind.
