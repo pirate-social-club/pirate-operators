@@ -358,8 +358,18 @@ export async function initialRegistrationFor(
   client: PublicClient,
   draft: LinuxWeb2Draft,
 ): Promise<{ transactionHash: Hex; blockNumber: bigint; blockHash: Hex } | undefined> {
-  const hash = recoverableWeb2Registration(draft)?.transactionHash;
-  if (!hash) return undefined;
+  const original = draft.enrollment.operations.find(
+    (op) => op.kind === "registration",
+  );
+  if (
+    !original ||
+    original.state !== "consumed" ||
+    !original.transactionHash ||
+    original.receipt === null
+  ) {
+    return undefined;
+  }
+  const hash = original.transactionHash;
   const receipt = await client
     .getTransactionReceipt({ hash })
     .catch(() => null);

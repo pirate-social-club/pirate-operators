@@ -218,7 +218,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     [dancing, setDancing] = createSignal(initialDance),
     [routeNotice, setRouteNotice] = createSignal(""),
     [boot, setBoot] = createSignal<CommunityClientConfig | null>(null),
-    [earlyVideoHome, setEarlyVideoHome] = createSignal<{ communityId: string } | null>(null),
     [session, setSession] = createSignal<CommunitySessionView | null>(null),
     [sessionStatus, setSessionStatus] = createSignal<"pending" | "ready" | "unavailable">("pending"),
     [capabilities, setCapabilities] =
@@ -1244,7 +1243,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (options.clearPublic) {
       committedGen = 0;
       setBoot(null);
-      setEarlyVideoHome(null);
       setFeed(null);
       olderSongs.clear();
       setName("");
@@ -1447,8 +1445,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // The answers already on their way serve the first load only.
     const early = gen === 1 ? earlyPublic : undefined;
     earlyPublic = undefined;
-    const [configRead, communityRead] = early ?? readPublic();
-    const config = await configRead;
+    const [config, community] = await Promise.all(early ?? readPublic());
     if (
       !config ||
       typeof config !== "object" ||
@@ -1457,19 +1454,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       config.fixture === true ||
       typeof config.communityId !== "string" ||
       !config.communityId
-    ) {
-      communityRead.catch(() => undefined);
+    )
       throw new IdentityValidationError(
         "This is not the live community. Open its canonical address.",
       );
-    }
-    // Mount video Home as soon as client config confirms publicVideo instead
-    // of blocking on /api/public/community; community validation still gates
-    // errors and identity mismatches below.
-    if (gen === bootGeneration && config.publicVideo === true && !boot()) {
-      setEarlyVideoHome({ communityId: config.communityId });
-    }
-    const community = await communityRead;
     if (
       !community ||
       typeof community !== "object" ||
@@ -1519,7 +1507,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       });
     }
     committedGen = gen;
-    setEarlyVideoHome(null);
     setBoot(config);
     setName(community.name);
     setReportUrl(typeof community.reportUrl === "string" ? community.reportUrl : undefined);
@@ -1570,7 +1557,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         forgetNotOpen();
       }
     } catch (failure) {
-      if (gen === bootGeneration) setEarlyVideoHome(null);
       if (gen === bootGeneration && !boot() && failure instanceof CommunityRequestError && failure.code === NOT_OPEN) {
         // Not a fault: one calm page, and the watch below asks again. The
         // opening deadline will have passed by the time it answers.
@@ -2583,8 +2569,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     return undefined;
   };
-  const earlyHomeId = () => (!boot() && !error() ? earlyVideoHome()?.communityId : undefined);
-  const videoHome = () => boot()?.publicVideo === true || earlyHomeId() !== undefined;
+  const videoHome = () => boot()?.publicVideo === true;
   // Only the first answer is waited for here: a community that could not be
   // read shows its own page, which says so and can try again. The page is built
   // before the first read starts, so no read yet counts as waiting for it.
@@ -2692,7 +2677,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   };
   const homePage = (authors?: ShellIntegrations["postAuthors"]) => (
     <Show
-      when={videoHome() ? (boot()?.communityId ?? earlyHomeId()) : undefined}
+      when={videoHome() ? boot()?.communityId : undefined}
       keyed
       fallback={<HomeWaiting />}
     >

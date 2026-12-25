@@ -803,17 +803,25 @@ export async function createWeb2ActivationSetup(
     insist(chain, "web2_activation_unavailable", 503);
     const authority = chain;
     const readAt = async (tag: "safe" | "latest", diagnostic = false) =>
-      readWeb2InstallationDirectory(
-        {
-          ...authority,
-          initialSetup: tag === "latest",
-          ...(diagnostic ? { cache: undefined } : {}),
-        },
-        targets.profile,
-        tag === "latest"
-          ? await initialRegistrationFor(authority.client, draft)
-          : undefined,
-      );
+      tag === "latest"
+        ? readWeb2InstallationDirectory(
+            {
+              ...authority,
+              initialSetup: true,
+              ...(diagnostic ? { cache: undefined } : {}),
+            },
+            targets.profile,
+            await initialRegistrationFor(authority.client, draft),
+          )
+        : readWeb2Community(
+            authority.client,
+            targets.profile,
+            { now: authority.now, maxSafeBlockAgeSeconds: authority.maxSafeBlockAgeSeconds },
+            authority.send,
+            diagnostic ? undefined : authority.cache,
+            undefined,
+            "safe",
+          );
     if (await head(options.hash) === "latest") {
       // A provider can show a receipt before the same node, or another one, has
       // the block or its events. Until then this read says nothing about the
@@ -1589,9 +1597,12 @@ export async function createWeb2ActivationSetup(
     // A provider can forget an old receipt. Safe history still has the revision.
     const targets = resolveTargets(draft);
     try {
-      const read = await readWeb2InstallationDirectory(
-        { ...chain, initialSetup: false },
+      const read = await readWeb2Community(
+        chain.client,
         targets.profile,
+        { now: chain.now, maxSafeBlockAgeSeconds: chain.maxSafeBlockAgeSeconds },
+        chain.send,
+        chain.cache,
       );
       return read.config.configurationRevision >= 2 ? "settled" : "lost";
     } catch (error) {

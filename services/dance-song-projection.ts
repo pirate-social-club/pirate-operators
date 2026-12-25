@@ -89,6 +89,7 @@ import { bucketOfPublicIpfsCache, publicIpfsCacheKey } from "./public-ipfs-cache
 
 interface VerifiedSongAudioProbe {
   readonly etag: string;
+  readonly version?: string;
   readonly uri: string;
   readonly sha256: string;
   readonly byteLength: number;
@@ -186,7 +187,12 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
         known.byteLength === reference.byteLength
       ) {
         const head = await r2.head(cacheKey).catch(() => null);
-        if (head && head.etag === known.etag && head.size === reference.byteLength) {
+        if (
+          head &&
+          head.etag === known.etag &&
+          head.version === known.version &&
+          head.size === reference.byteLength
+        ) {
           measured = known.measured;
         } else {
           bucketSongProbes(r2).delete(cacheKey);
@@ -195,6 +201,7 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
     }
     if (!measured) {
       let readEtag: string | undefined;
+      let readVersion: string | undefined;
       let readMatched = false;
       const localDanceAudioLabel = "r2:verified-dance-song-audio";
       const observedCache: PublicIpfsCache | undefined =
@@ -212,6 +219,7 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
                   insist(false, "ipfs_content_too_large", 503);
                 }
                 readEtag = stored.etag;
+                readVersion = stored.version;
                 readMatched = stored.size === reference.byteLength;
                 return readBoundedStream(stored.body, maximum);
               },
@@ -237,6 +245,7 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
       ) {
         rememberSongProbe(r2, cacheKey, {
           etag: readEtag,
+          version: readVersion,
           uri: reference.uri,
           sha256: reference.sha256,
           byteLength: reference.byteLength,

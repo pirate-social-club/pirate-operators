@@ -358,7 +358,7 @@ test("golden digest: Dance-free signed graphs and rendered configs stay byte-for
   );
   assert.equal(
     sha256Text(baseCapnp),
-    "2689b73d7c6bf2e6852492cdc7192adb6d281f7c3af6cff08831c1349785f6df",
+    "3b5d47eb7d76274ef552dbf8d838be17749ddb01ec15fd73cd9d9e1f55e42386",
   );
   assert.equal(baseCapnp.includes("community-dance-renderer"), false);
 
@@ -415,7 +415,7 @@ test("golden digest: Dance-free signed graphs and rendered configs stay byte-for
   );
   assert.equal(
     sha256Text(learningCapnp),
-    "39d5aaabed2c2342e2bd03d16a308d327ef1b89bce369ec69f13ff50a878cf38",
+    "654bd52503cf2e5cceb5b5f427a61738a3bcfb45771b010afa931ae8e0edac9e",
   );
 
   const { graph: telegramGraph } = applyWeb2TelegramToGraph(learningGraph, {
@@ -441,7 +441,7 @@ test("golden digest: Dance-free signed graphs and rendered configs stay byte-for
   );
   assert.equal(
     sha256Text(telegramCapnp),
-    "92851d8fd68d037dc64193a365d63d89448e2ecf84e4597f0329b559813ac252",
+    "1496b5bcfd22708c6835a638113bdfeca2ad9f813587b9c63d423bc72b84f558",
   );
   assert.equal(telegramCapnp.includes("community-dance-renderer"), false);
 });

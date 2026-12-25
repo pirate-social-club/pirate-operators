@@ -718,6 +718,7 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord, files: { 
 
 interface VerifiedLocalVideo {
   readonly etag: string;
+  readonly version?: string;
   readonly uri: string;
   readonly sha256: string;
   readonly byteLength: number;
@@ -752,13 +753,16 @@ function rememberVerifiedLocalVideo(
 
 export type PublicVideoRangeResult =
   | { readonly kind: "head" }
-  | { readonly kind: "stream"; readonly body: R2ObjectBody["body"] }
+  | {
+      readonly kind: "stream";
+      readonly body: NonNullable<Awaited<ReturnType<R2Bucket["get"]>>>["body"];
+    }
   | { readonly kind: "bytes"; readonly bytes: Uint8Array };
 
 /** Stream a verified published video range directly from local R2 once its
- * exact (key, etag, uri, sha256, byteLength) has been cryptographically proved
- * in this process, avoiding full-MP4 RAM reads and 3x pure-JS SHA-256 on every
- * HTTP Range request and HEAD probe. */
+ * exact (key, etag, version, uri, sha256, byteLength) has been cryptographically
+ * proved in this process, avoiding full-MP4 RAM reads and 3x pure-JS SHA-256 on
+ * every HTTP Range request and HEAD probe. */
 export async function publicVideoRange(
   service: CommunityMedia,
   record: MediaRecord,
@@ -778,26 +782,39 @@ export async function publicVideoRange(
     known.sha256 === intent.sha256 &&
     known.byteLength === intent.byteLength
   ) {
-    if (method === "HEAD") {
-      const head = await bucket.head(key);
-      if (head && head.etag === known.etag && head.size === intent.byteLength) {
-        return { kind: "head" };
-      }
-      bucketVerifiedVideos(bucket).delete(key);
-    } else {
-      const object = await bucket.get(key, {
-        range: { offset: range.start, length: range.end - range.start + 1 },
-      });
-      if (object) {
-        if (object.etag === known.etag && object.size === intent.byteLength) {
-          return { kind: "stream", body: object.body };
+    try {
+      if (method === "HEAD") {
+        const head = await bucket.head(key);
+        if (
+          head &&
+          head.etag === known.etag &&
+          head.version === known.version &&
+          head.size === intent.byteLength
+        ) {
+          return { kind: "head" };
         }
-        await object.body.cancel().catch(() => {});
+      } else {
+        const object = await bucket.get(key, {
+          range: { offset: range.start, length: range.end - range.start + 1 },
+        });
+        if (object) {
+          if (
+            object.etag === known.etag &&
+            object.version === known.version &&
+            object.size === intent.byteLength
+          ) {
+            return { kind: "stream", body: object.body };
+          }
+          await object.body.cancel().catch(() => {});
+        }
       }
-      bucketVerifiedVideos(bucket).delete(key);
+    } catch {
+      // Fall through to verified IPFS fetch when local storage errors on a warm lookup.
     }
+    bucketVerifiedVideos(bucket).delete(key);
   }
   let localEtag: string | undefined;
+  let localVersion: string | undefined;
   let localMatched = false;
   const localCacheLabel = "r2:verified-local-video";
   const { bytes, gateway } = await fetchPublicIpfs(
@@ -813,6 +830,7 @@ export async function publicVideoRange(
         const object = await bucket.get(key);
         if (!object) return;
         localEtag = object.etag;
+        localVersion = object.version;
         localMatched = object.size === intent.byteLength;
         return readBoundedStream(object.body, maximum);
       },
@@ -827,6 +845,7 @@ export async function publicVideoRange(
   if (gateway === localCacheLabel && localMatched && localEtag) {
     rememberVerifiedLocalVideo(bucket, key, {
       etag: localEtag,
+      version: localVersion,
       uri: intent.uri,
       sha256: intent.sha256,
       byteLength: intent.byteLength,

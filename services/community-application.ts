@@ -110,6 +110,7 @@ import {
   CommunityError,
   cookie,
   hashJson,
+  hashText,
   insist,
   jsonBody,
   requestOrigin,

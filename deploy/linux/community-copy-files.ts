@@ -16,7 +16,7 @@ export const copyWork = () => `copy-work-${process.pid}`;
 
 /** On a disk with `discard`, deleting a large file at once can stall the site's
  * writes. So each file gets shorter in steps before it goes. */
-async function removeSlowly(path: string) {
+export async function removeSlowly(path: string) {
   try {
     const file = await open(path, fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW);
     try {

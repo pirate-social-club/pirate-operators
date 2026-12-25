@@ -33,6 +33,7 @@ import { bucketOfPublicIpfsCache, publicIpfsCacheKey } from "./public-ipfs-cache
 
 interface VerifiedR2Audio {
   readonly etag: string;
+  readonly version?: string;
   readonly uri: string;
   readonly sha256: string;
   readonly byteLength: number;
@@ -715,30 +716,43 @@ export async function publicSongResource(
       known.sha256 === audio.sha256 &&
       known.byteLength === audio.byteLength
     ) {
-      if (request.method === "HEAD") {
-        const head = await r2.head(cacheKey);
-        if (head && head.etag === known.etag && head.size === audio.byteLength) {
-          return new Response(null, { status: partial ? 206 : 200, headers });
-        }
-        bucketVerifiedAudio(r2).delete(cacheKey);
-      } else {
-        const object = await r2.get(cacheKey, {
-          range: { offset: start, length: end - start + 1 },
-        });
-        if (object) {
-          if (object.etag === known.etag && object.size === audio.byteLength) {
-            return new Response(object.body as unknown as BodyInit, {
-              status: partial ? 206 : 200,
-              headers,
-            });
+      try {
+        if (request.method === "HEAD") {
+          const head = await r2.head(cacheKey);
+          if (
+            head &&
+            head.etag === known.etag &&
+            head.version === known.version &&
+            head.size === audio.byteLength
+          ) {
+            return new Response(null, { status: partial ? 206 : 200, headers });
           }
-          await object.body.cancel().catch(() => {});
+        } else {
+          const object = await r2.get(cacheKey, {
+            range: { offset: start, length: end - start + 1 },
+          });
+          if (object) {
+            if (
+              object.etag === known.etag &&
+              object.version === known.version &&
+              object.size === audio.byteLength
+            ) {
+              return new Response(object.body as unknown as BodyInit, {
+                status: partial ? 206 : 200,
+                headers,
+              });
+            }
+            await object.body.cancel().catch(() => {});
+          }
         }
-        bucketVerifiedAudio(r2).delete(cacheKey);
+      } catch {
+        // Fall through to verified IPFS fetch when local storage errors on a warm lookup.
       }
+      bucketVerifiedAudio(r2).delete(cacheKey);
     }
   }
   let readEtag: string | undefined;
+  let readVersion: string | undefined;
   let readMatched = false;
   const localAudioLabel = "r2:verified-public-audio";
   const observedCache: PublicIpfsCache | undefined =
@@ -756,6 +770,7 @@ export async function publicSongResource(
               insist(false, "ipfs_content_too_large", 503);
             }
             readEtag = stored.etag;
+            readVersion = stored.version;
             readMatched = stored.size === audio.byteLength;
             return readBoundedStream(stored.body, maximum);
           },
@@ -773,6 +788,7 @@ export async function publicSongResource(
   if (r2 && cacheKey && gateway === localAudioLabel && readMatched && readEtag) {
     rememberVerifiedR2Audio(r2, cacheKey, {
       etag: readEtag,
+      version: readVersion,
       uri: audio.uri,
       sha256: audio.sha256,
       byteLength: audio.byteLength,

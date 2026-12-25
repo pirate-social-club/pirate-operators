@@ -100,22 +100,31 @@ export function HomeFeed(props: {
       return found;
     }));
   };
-  createEffect(() => {
-    // Only fall back to /.well-known/pirate-community.json when songs arrived
-    // without inline practice metadata (older server responses).
-    if (props.songs.length > 0 && !derivedIdentity() && !fetchedIdentity()) {
-      void identify();
-    }
-    // Load the protocol keccak/viem song-key mapper lazily once songs and
-    // identity are ready so viem stays off the first-video-frame bundle.
-    if (props.songs.length > 0 && identity() && !songKeyMapper()) {
-      void loadPostsBySongKey()
-        .then((fn) => {
-          if (live) setSongKeyMapper(() => fn);
-        })
-        .catch(() => undefined);
-    }
-  });
+  createEffect(
+    () =>
+      [
+        props.songs.length > 0,
+        derivedIdentity(),
+        fetchedIdentity(),
+        songKeyMapper() !== null,
+      ] as const,
+    ([hasSongs, derived, fetched, hasMapper]) => {
+      // Only fall back to /.well-known/pirate-community.json when songs arrived
+      // without inline practice metadata (older server responses).
+      if (hasSongs && !derived && !fetched) {
+        void identify();
+      }
+      // Load the protocol keccak/viem song-key mapper lazily once songs and
+      // identity are ready so viem stays off the first-video-frame bundle.
+      if (hasSongs && (derived || fetched) && !hasMapper) {
+        void loadPostsBySongKey()
+          .then((fn) => {
+            if (live) setSongKeyMapper(() => fn);
+          })
+          .catch(() => undefined);
+      }
+    },
+  );
 
   async function openSong(item: MediaFeedItem) {
     const tap = ++taps;
@@ -123,8 +132,13 @@ export function HomeFeed(props: {
     const [resolvedIdentity, mapSongs] =
       known !== undefined
         ? [null, null]
-        : await Promise.all([identify(), loadPostsBySongKey()]);
-    const postId = known ?? mapSongs!(resolvedIdentity, props.songs).get(item.songKey);
+        : await Promise.all([
+            identify(),
+            loadPostsBySongKey().catch(() => null),
+          ]);
+    const postId =
+      known ??
+      (mapSongs ? mapSongs(resolvedIdentity, props.songs).get(item.songKey) : undefined);
     // Whoever has left, or tapped something else since, is not sent anywhere.
     if (!live || tap !== taps) return;
     props.navigate(postId ? `/#song-${postId}` : "/#/community");
