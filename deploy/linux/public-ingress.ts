@@ -402,6 +402,8 @@ async function launchPublicIngress(
         XDG_DATA_HOME: p.dataDirectory,
         XDG_CONFIG_HOME: p.dataDirectory,
         TZ: "UTC",
+        GOMEMLIMIT: "32MiB",
+        GOGC: "50",
       },
       stdio: ["ignore", "inherit", "inherit", ...files.map(file => file.fd)],
     },

@@ -167,8 +167,8 @@ export function createHostVerifiedAudioCache(options: {
   maxMemoryEntries?: number;
   maxMemoryBytes?: number;
 }): HostVerifiedAudioCache {
-  const maxEntries = options.maxMemoryEntries ?? 16;
-  const maxBytes = options.maxMemoryBytes ?? 128 * 1024 * 1024;
+  const maxEntries = options.maxMemoryEntries ?? 4;
+  const maxBytes = options.maxMemoryBytes ?? 16 * 1024 * 1024;
   const memory = new Map<string, Uint8Array>();
   let memoryBytes = 0;
 
