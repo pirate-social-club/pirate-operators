@@ -13,10 +13,12 @@
 //    chain proof and anchor read) and post-proof block_hash mutation refuse and
 //    never cache an unanchored or cursorless proof.
 // 5. On-chain withdrawal by the owner (publisherRevocations in a new Directory
-//    revision, without any operator write) stops after 15 s background refresh,
-//    never serves past 90 s (matching video playback today with zero TTL
-//    compounding), and concurrent stale cold proofs, warm R2 reads, delayed feed
-//    prewarms, and 91 s retries never restore or re-stamp the revoked authority.
+//    revision, without any operator write) stops after 15 s background refresh
+//    once visible on the safe head, never serves a kept proof past the 90 s
+//    store age limit (matching video playback today with zero TTL compounding),
+//    and concurrent stale cold proofs, warm R2 reads, delayed feed prewarms,
+//    overflow rollovers, and 91 s retries never restore or re-stamp revoked or
+//    invalidated authority.
 // 6. Scope separation: early-listed `posted` v4 songs awaiting catalogue ack reuse
 //    only `songaudio:` (never leaking into `published`-only `song:` callers) and
 //    stop immediately when their job fails.
@@ -27,6 +29,15 @@ import { loadJob } from "../packages/community/publication-store.ts";
 import { publicSongs } from "../services/community-public.ts";
 import { keptSongProofs } from "../services/kept-song-proof.ts";
 import { chainUnreachable } from "../services/public-chain-watch.ts";
+import {
+  clearSongAudioRefusal,
+  retireSongAudio,
+  snapshotSongGenerations,
+  songAudioCurrent,
+  songAudioGeneration,
+  songAudioTrackingCounts,
+  songGenerationFromSnapshot,
+} from "../services/public-result-local.ts";
 import { publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
 import {
   PUBLIC_RESULT_FRESH_MS,
@@ -65,8 +76,7 @@ function interceptPrimaryBatches(
   const realDb = env.DB;
   const sqlOf = new WeakMap<object, string>();
   const wrapStmt = <T extends object>(stmt: T, sql: string): T => {
-    sqlOf.set(stmt, sql);
-    return new Proxy(stmt, {
+    const proxy = new Proxy(stmt, {
       get(target, prop) {
         if (prop === "bind") {
           const fn = Reflect.get(target, prop) as (...args: unknown[]) => object;
@@ -76,6 +86,8 @@ function interceptPrimaryBatches(
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
+    sqlOf.set(proxy, sql);
+    return proxy;
   };
   const wrapSession = (session: D1DatabaseSession): D1DatabaseSession =>
     new Proxy(session, {
@@ -124,6 +136,16 @@ const isFeedKeepAudioBatch = (sqls: readonly string[]) =>
   sqls.length === 2 &&
   sqls[0]!.includes("SELECT r.post_id,r.revision,r.quarantined,r.transaction_hash,r.block_number,r.block_hash,r.manifest_sha256") &&
   sqls[1]!.includes("FROM chain_scan_state");
+
+const awaitReached = (gate: Promise<void>, op: Promise<unknown>, label: string) =>
+  Promise.race([
+    gate,
+    op.then(
+      () => assert.fail(`${label}: operation finished before pause gate fired`),
+      (error: unknown) =>
+        assert.fail(`${label}: operation rejected before pause gate fired: ${String(error)}`),
+    ),
+  ]);
 
 test(
   "public song audio reuses proofs for GET/HEAD/304, keeps /proof live, guards D1/clock/cursor/anchor invariants, and stops owner revocation within 90 s max",
@@ -317,12 +339,20 @@ test(
       assert.ok(setupBypass.chainReads > 0);
     });
 
-    await t.test("Trap 4: /proof stays on live chain reads even while /audio is warm", async () => {
+    await t.test("Trap 4: /proof stays on live chain reads even while /audio is warm, and missing /proof IDs retain zero generation state", async () => {
       const warmAudio = await ask(audioPath, { headers: { range: "bytes=0-63" } });
       assert.deepEqual([warmAudio.status, warmAudio.chainReads], [206, 0]);
       const liveProof = await ask(proofPath);
       assert.equal(liveProof.status, 200);
       assert.ok(liveProof.chainReads > 0, "/proof must always run live chain verification");
+
+      const beforeCounts = songAudioTrackingCounts(store, config.communityId);
+      for (let i = 1; i <= 5; i++) {
+        const missingId = `0x${i.toString(16).padStart(64, "0")}`;
+        const miss = await ask(`/api/public/posts/${missingId}/proof`);
+        assert.equal(miss.status, 404);
+      }
+      assert.deepEqual(songAudioTrackingCounts(store, config.communityId), beforeCounts);
     });
 
     await t.test("Trap 3: mid-request withdrawal, block-hash change, 90 s expiry during open or final D1 await, and clock rollback refuse and cancel warm R2 stream", async () => {
@@ -424,6 +454,9 @@ test(
         { label: "304 crossing 90 s", req: { headers: { "if-none-match": audioEtag } }, jumpTo: t0 + PUBLIC_RESULT_MAX_MS + 1_000 },
         { label: "416 crossing 90 s", req: { headers: { range: `bytes=${fullAudio.byteLength}-${fullAudio.byteLength + 100}` } }, jumpTo: t0 + PUBLIC_RESULT_MAX_MS + 1_000 },
         { label: "GET 206 clock rollback", req: { headers: { range: "bytes=0-63" } }, jumpTo: t0 - 1_000 },
+        { label: "HEAD clock rollback", req: { method: "HEAD" }, jumpTo: t0 - 1_000 },
+        { label: "304 clock rollback", req: { headers: { "if-none-match": audioEtag } }, jumpTo: t0 - 1_000 },
+        { label: "416 clock rollback", req: { headers: { range: `bytes=${fullAudio.byteLength}-${fullAudio.byteLength + 100}` } }, jumpTo: t0 - 1_000 },
       ];
       f.chain.unavailable(true);
       try {
@@ -554,6 +587,79 @@ test(
           .bind(savedCursor.next_block, config.chainId, config.postsContract)
           .run();
         f.chain.unavailable(false);
+        await refreshed();
+      }
+    });
+
+    await t.test("generation overflow rollover while a cold proof and feed seed are paused blocks both from restoring old entries", async () => {
+      const overflowStore = new RecordingStore({
+        now: () => now,
+        unreachable: (error) =>
+          chainUnreachable(error) ||
+          (error instanceof CommunityError && error.code === "public_index_catching_up"),
+        places: { playback: 8, clips: 2, song: 8, songaudio: 8 },
+      });
+      const prevStore = env.PUBLIC_RESULTS;
+      env.PUBLIC_RESULTS = overflowStore;
+
+      let pauseCold = true;
+      const coldReached = Promise.withResolvers<void>();
+      const coldRelease = Promise.withResolvers<void>();
+      let pauseFeed = true;
+      const feedReached = Promise.withResolvers<void>();
+      const feedRelease = Promise.withResolvers<void>();
+
+      const restoreDb = interceptPrimaryBatches(env, async (sqls, run) => {
+        if (pauseCold && isSingleSongAudioBatch(sqls)) {
+          pauseCold = false;
+          coldReached.resolve();
+          await coldRelease.promise;
+        } else if (pauseFeed && isFeedKeepAudioBatch(sqls)) {
+          pauseFeed = false;
+          feedReached.resolve();
+          await feedRelease.promise;
+        }
+        return run();
+      });
+      try {
+        // Pause both a real cold audio proof and a real feed prewarm before anchor/seed.
+        const coldReq = ask(audioPath, { headers: { range: "bytes=0-63" } });
+        await awaitReached(coldReached.promise, coldReq, "overflow cold proof");
+        const feedReq = ask("/api/public/community");
+        await awaitReached(feedReached.promise, feedReq, "overflow feed seed");
+
+        // Retire target song first, then overflow the community map (> 1,024 distinct retirements)
+        // so targetId is evicted and songFloor rolls forward above all prior generations.
+        retireSongAudio(overflowStore, config.communityId, postId, now);
+        for (let i = 0; i < 1_100; i++) {
+          const otherId = `0x${(50_000 + i).toString(16).padStart(64, "0")}`;
+          clearSongAudioRefusal(overflowStore, config.communityId, otherId);
+          retireSongAudio(overflowStore, config.communityId, otherId, now);
+        }
+        const counts = songAudioTrackingCounts(overflowStore, config.communityId);
+        assert.ok(counts.songs <= 1_024);
+        assert.ok(counts.refusedSongs <= 1_024);
+        assert.ok(counts.songFloor > 0);
+
+        // Take chain offline so any retry cannot re-prove from scratch, proving the paused
+        // pre-overflow answers themselves cannot be stored or served.
+        f.chain.unavailable(true);
+        feedRelease.resolve();
+        const feedRes = await feedReq;
+        assert.equal(feedRes.status, 200);
+        assert.equal(overflowStore.peek(audioStoreKey), undefined, "paused feed seed must not restore songaudio: after rollover");
+
+        coldRelease.resolve();
+        const coldRes = await coldReq;
+        assert.notEqual(coldRes.status, 206, "paused cold proof must not serve pre-overflow answer");
+        assert.notEqual(coldRes.status, 200);
+        assert.equal(overflowStore.peek(audioStoreKey), undefined, "paused cold proof must not populate songaudio: after rollover");
+      } finally {
+        coldRelease.resolve();
+        feedRelease.resolve();
+        restoreDb();
+        f.chain.unavailable(false);
+        env.PUBLIC_RESULTS = prevStore;
         await refreshed();
       }
     });
@@ -814,27 +920,27 @@ test(
       // 1. Start warm R2 request under rev 1 and hold it open before revalidateAudioSong.
       suspendNextWarmR2 = true;
       const warmReq = ask(audioPath, { headers: { range: "bytes=0-63" } });
-      await warmR2Reached.promise;
+      await awaitReached(warmR2Reached.promise, warmReq, "warm R2 open");
 
       // 2. Drop songaudio: so no entry exists in storeA, then start cold proof A under rev 1
       //    and hold it right after chain reads and before its anchor D1 read.
       storeA.drop(audioStoreKey);
       pauseColdA = true;
       const coldAReq = ask(audioPath, { headers: { range: "bytes=0-63" } });
-      await coldAReached.promise;
+      await awaitReached(coldAReached.promise, coldAReq, "cold proof A anchor");
 
       // 3. Drop songs: and start a feed read under rev 1; hold its keepAudioSongs batch.
       storeA.drop(`songs:${config.communityId}`);
       pauseFeedPrewarm = true;
       const feedReq = ask("/api/public/community");
-      await feedReached.promise;
+      await awaitReached(feedReached.promise, feedReq, "feed keepAudioSongs");
 
       // 4. Start cold proof B on storeB under rev 1 and hold it before its anchor D1 read
       //    (to test the 91-second memoized history retry bug independently).
       env.PUBLIC_RESULTS = storeB;
       pauseColdB = true;
       const coldBReq = ask(audioPath, { headers: { range: "bytes=0-63" } });
-      await coldBReached.promise;
+      await awaitReached(coldBReached.promise, coldBReq, "cold proof B anchor");
 
       // Switch back to storeA, advance only 10 ms, rotate publisher + revoke original
       // publisher from block 0, and run live /proof on storeA -> 404!
@@ -990,3 +1096,59 @@ test(
     await Promise.all(refreshes);
   },
 );
+
+test("missing-ID retireSongAudio probes retain zero heap entries and overflow rollover fences paused proofs and feed seeds", async () => {
+  let now = 1_000;
+  const store = new PublicResultStore({ now: () => now, unreachable: () => false });
+  const communityId = `0x${"11".repeat(32)}`;
+  const idOf = (n: number) => `0x${n.toString(16).padStart(64, "0")}`;
+
+  // 2,000 distinct unknown missing IDs must not grow songs, refusedSongs, or knownSongs.
+  for (let i = 0; i < 2_000; i++) {
+    retireSongAudio(store, communityId, idOf(i), now);
+  }
+  assert.deepEqual(songAudioTrackingCounts(store, communityId), {
+    songs: 0,
+    refusedSongs: 0,
+    knownSongs: 0,
+    activeSongs: 0,
+    activeFeeds: 0,
+    songFloor: 0,
+  });
+
+  // Even 1,200 validly proved then retired songs trigger overflow rollover:
+  // maps stay bounded <= 1,024, songFloor advances strictly above every prior
+  // generation, and paused direct proofs + feed seeds captured before overflow
+  // can never validate again.
+  const targetId = idOf(99_999);
+  const pausedDirectGen = songAudioGeneration(store, communityId, targetId);
+  const pausedFeedSnap = snapshotSongGenerations(store, communityId);
+  const pausedFeedTargetGen = songGenerationFromSnapshot(pausedFeedSnap, targetId);
+  assert.equal(pausedDirectGen, 0);
+  assert.equal(pausedFeedTargetGen, 0);
+
+  // Target is retired first, then 1,200 other tracked songs retire and overflow the map.
+  clearSongAudioRefusal(store, communityId, targetId);
+  retireSongAudio(store, communityId, targetId, now);
+  for (let i = 0; i < 1_200; i++) {
+    const id = idOf(10_000 + i);
+    clearSongAudioRefusal(store, communityId, id);
+    retireSongAudio(store, communityId, id, now);
+  }
+  const counts = songAudioTrackingCounts(store, communityId);
+  assert.ok(counts.songs <= 1_024, `expected songs <= 1024, got ${counts.songs}`);
+  assert.ok(counts.refusedSongs <= 1_024, `expected refusedSongs <= 1024, got ${counts.refusedSongs}`);
+  assert.ok(counts.knownSongs <= 1_024, `expected knownSongs <= 1024, got ${counts.knownSongs}`);
+  assert.ok(counts.songFloor > 0, "overflow must raise community songFloor");
+  assert.equal(
+    songAudioCurrent(store, communityId, targetId, pausedDirectGen),
+    false,
+    "evicted song must NEVER revert to matching a pre-overflow direct proof",
+  );
+  assert.equal(
+    songAudioCurrent(store, communityId, targetId, pausedFeedTargetGen),
+    false,
+    "evicted song must NEVER revert to matching a pre-overflow feed seed",
+  );
+  assert.ok(songAudioGeneration(store, communityId, targetId) >= counts.songFloor);
+});

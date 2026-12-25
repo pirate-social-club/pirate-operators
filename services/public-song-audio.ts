@@ -6,12 +6,15 @@ import { reported, watched } from "./public-chain-watch.ts";
 import {
   authorityCurrent,
   authorityGeneration,
+  beginSongAudioProof,
   clearSongAudioRefusal,
   observeConfiguration,
   retireSongAudio,
   songAudioCurrent,
   songAudioGeneration,
   songAudioRefused,
+  songGenerationFromSnapshot,
+  type SongGenerationSnapshot,
 } from "./public-result-local.ts";
 import {
   PUBLIC_RESULT_MAX_MS,
@@ -280,7 +283,7 @@ export async function keepAudioSongs(
   verifiedAt: number,
   authorityGen: number,
   receipts: ReadonlyMap<string, ReceiptEvidence>,
-  beforeSongGens: ReadonlyMap<string, number>,
+  beforeSongGens: SongGenerationSnapshot,
 ) {
   if (!records.length || !authorityCurrent(store, config, authorityGen)) return;
   const session = db.withSession("first-primary");
@@ -322,7 +325,7 @@ export async function keepAudioSongs(
   for (const record of records) {
     if (!authorityCurrent(store, config, authorityGen)) return;
     const postId = record.post.postId;
-    const beforeSongGen = beforeSongGens.get(postId) ?? 0;
+    const beforeSongGen = songGenerationFromSnapshot(beforeSongGens, postId);
     if (!songAudioCurrent(store, config.communityId, postId, beforeSongGen)) continue;
     const evidence = receipts.get(record.transactionHash.toLowerCase());
     if (!evidence || evidence.blockNumber !== record.blockNumber) continue;
@@ -433,79 +436,84 @@ export async function publicSongAudio(
   }
 
   const prove = async (check: PublicCheck): Promise<KeptAudioSong> => {
-    const attemptStartedAt = input.attempt
-      ? check.startedAt
-      : Math.min(oldestStartedAt, check.startedAt);
-    const beforeAuthGen = authorityGeneration(store, communityId);
-    const beforeSongGen = songAudioGeneration(store, communityId, postId);
-    const attempt = input.attempt
-      ? input.attempt()
-      : { configuration: input.configuration, reads: input.reads };
-    const config = await attempt.configuration();
-    const observed = observeConfiguration(store, config, attemptStartedAt, beforeAuthGen);
-    if (!observed.accepted) {
-      check.incomplete();
-      throw new AuthoritySupersededError();
-    }
-    const authGen = observed.generation;
-    const stillValid = () => {
-      const age = store.now() - attemptStartedAt;
-      return (
-        age >= 0 &&
-        age <= PUBLIC_RESULT_MAX_MS &&
-        authorityCurrent(store, config, authGen) &&
-        songAudioCurrent(store, communityId, postId, beforeSongGen)
-      );
-    };
-    check.guard?.(stillValid);
-    const { reads: observedReads, receipts } = observeProvedReceipts(attempt.reads);
-    let records: Awaited<ReturnType<typeof publicSongs>>;
+    const endActive = beginSongAudioProof(store, communityId, postId);
     try {
-      records = await watched(() =>
-        publicSongs(db, config, observedReads, postId, undefined, "posted"),
-      );
-    } catch (error) {
-      if (!store.unreachable(error)) {
+      const attemptStartedAt = input.attempt
+        ? check.startedAt
+        : Math.min(oldestStartedAt, check.startedAt);
+      const beforeAuthGen = authorityGeneration(store, communityId);
+      const beforeSongGen = songAudioGeneration(store, communityId, postId);
+      const attempt = input.attempt
+        ? input.attempt()
+        : { configuration: input.configuration, reads: input.reads };
+      const config = await attempt.configuration();
+      const observed = observeConfiguration(store, config, attemptStartedAt, beforeAuthGen);
+      if (!observed.accepted) {
+        check.incomplete();
+        throw new AuthoritySupersededError();
+      }
+      const authGen = observed.generation;
+      const stillValid = () => {
+        const age = store.now() - attemptStartedAt;
+        return (
+          age >= 0 &&
+          age <= PUBLIC_RESULT_MAX_MS &&
+          authorityCurrent(store, config, authGen) &&
+          songAudioCurrent(store, communityId, postId, beforeSongGen)
+        );
+      };
+      check.guard?.(stillValid);
+      const { reads: observedReads, receipts } = observeProvedReceipts(attempt.reads);
+      let records: Awaited<ReturnType<typeof publicSongs>>;
+      try {
+        records = await watched(() =>
+          publicSongs(db, config, observedReads, postId, undefined, "posted"),
+        );
+      } catch (error) {
+        if (!store.unreachable(error)) {
+          if (stillValid()) {
+            retireSongAudio(store, communityId, postId, attemptStartedAt, true);
+          } else {
+            check.incomplete();
+          }
+        }
+        throw error;
+      }
+      if (records.length !== 1) {
         if (stillValid()) {
-          retireSongAudio(store, communityId, postId, attemptStartedAt);
+          retireSongAudio(store, communityId, postId, attemptStartedAt, true);
         } else {
           check.incomplete();
         }
+        throw new CommunityError("public_song_not_found", 404);
       }
-      throw error;
-    }
-    if (records.length !== 1) {
-      if (stillValid()) {
-        retireSongAudio(store, communityId, postId, attemptStartedAt);
-      } else {
+      const record = records[0]!;
+      const anchor = await readBoundSongAnchor(db, config, record, receipts);
+      if (anchor.status === "rewound") {
         check.incomplete();
+        throw new CommunityError("public_index_catching_up", 503);
       }
-      throw new CommunityError("public_song_not_found", 404);
+      if (anchor.status !== "ok") {
+        check.incomplete();
+        throw new CommunityError("public_song_not_found", 404);
+      }
+      if (!stillValid()) {
+        check.incomplete();
+        throw new AuthoritySupersededError();
+      }
+      clearSongAudioRefusal(store, communityId, postId);
+      return {
+        config,
+        authorityGeneration: authGen,
+        songGeneration: beforeSongGen,
+        verifiedAt: attemptStartedAt,
+        blockHash: anchor.blockHash,
+        manifestSha256: anchor.manifestSha256,
+        record,
+      };
+    } finally {
+      endActive();
     }
-    const record = records[0]!;
-    const anchor = await readBoundSongAnchor(db, config, record, receipts);
-    if (anchor.status === "rewound") {
-      check.incomplete();
-      throw new CommunityError("public_index_catching_up", 503);
-    }
-    if (anchor.status !== "ok") {
-      check.incomplete();
-      throw new CommunityError("public_song_not_found", 404);
-    }
-    if (!stillValid()) {
-      check.incomplete();
-      throw new AuthoritySupersededError();
-    }
-    clearSongAudioRefusal(store, communityId, postId);
-    return {
-      config,
-      authorityGeneration: authGen,
-      songGeneration: beforeSongGen,
-      verifiedAt: attemptStartedAt,
-      blockHash: anchor.blockHash,
-      manifestSha256: anchor.manifestSha256,
-      record,
-    };
   };
 
   const ask = () =>
@@ -565,40 +573,46 @@ export async function publicSongAudio(
   }
 
   // Concurrent changes or supersessions twice: prove once unshared with a fresh attempt.
-  const attemptStartedAt = input.attempt
-    ? store.now()
-    : Math.min(oldestStartedAt, store.now());
-  const beforeAuthGen = authorityGeneration(store, communityId);
-  const beforeSongGen = songAudioGeneration(store, communityId, postId);
-  const attempt = input.attempt
-    ? input.attempt()
-    : { configuration: input.configuration, reads: input.reads };
-  const config = await attempt.configuration();
-  const observed = observeConfiguration(store, config, attemptStartedAt, beforeAuthGen);
-  insist(observed.accepted, "public_audio_proof_expired", 503);
-  const authGen = observed.generation;
-  const { reads: observedReads, receipts } = observeProvedReceipts(attempt.reads);
-  const records = await publicSongs(db, config, observedReads, postId, undefined, "posted");
-  insist(records.length === 1, "public_song_not_found", 404);
-  const record = records[0]!;
-  const anchor = await readBoundSongAnchor(db, config, record, receipts);
-  if (anchor.status === "rewound") {
-    throw new CommunityError("public_index_catching_up", 503);
+  const endUnsharedActive = beginSongAudioProof(store, communityId, postId);
+  try {
+    const attemptStartedAt = input.attempt
+      ? store.now()
+      : Math.min(oldestStartedAt, store.now());
+    const beforeAuthGen = authorityGeneration(store, communityId);
+    const beforeSongGen = songAudioGeneration(store, communityId, postId);
+    const attempt = input.attempt
+      ? input.attempt()
+      : { configuration: input.configuration, reads: input.reads };
+    const config = await attempt.configuration();
+    const observed = observeConfiguration(store, config, attemptStartedAt, beforeAuthGen);
+    insist(observed.accepted, "public_audio_proof_expired", 503);
+    const authGen = observed.generation;
+    const { reads: observedReads, receipts } = observeProvedReceipts(attempt.reads);
+    const records = await publicSongs(db, config, observedReads, postId, undefined, "posted");
+    insist(records.length === 1, "public_song_not_found", 404);
+    const record = records[0]!;
+    const anchor = await readBoundSongAnchor(db, config, record, receipts);
+    if (anchor.status === "rewound") {
+      throw new CommunityError("public_index_catching_up", 503);
+    }
+    insist(anchor.status === "ok", "public_song_not_found", 404);
+    const own: KeptAudioSong = {
+      config,
+      authorityGeneration: authGen,
+      songGeneration: beforeSongGen,
+      verifiedAt: attemptStartedAt,
+      blockHash: anchor.blockHash,
+      manifestSha256: anchor.manifestSha256,
+      record,
+    };
+    insist(isProofFreshAndCurrent(store, own), "public_audio_proof_expired", 503);
+    clearSongAudioRefusal(store, communityId, postId);
+    return {
+      config: own.config,
+      record: own.record,
+      revalidate: () => revalidateAudioSong(store, db, own),
+    };
+  } finally {
+    endUnsharedActive();
   }
-  insist(anchor.status === "ok", "public_song_not_found", 404);
-  const own: KeptAudioSong = {
-    config,
-    authorityGeneration: authGen,
-    songGeneration: beforeSongGen,
-    verifiedAt: attemptStartedAt,
-    blockHash: anchor.blockHash,
-    manifestSha256: anchor.manifestSha256,
-    record,
-  };
-  insist(isProofFreshAndCurrent(store, own), "public_audio_proof_expired", 503);
-  return {
-    config: own.config,
-    record: own.record,
-    revalidate: () => revalidateAudioSong(store, db, own),
-  };
 }

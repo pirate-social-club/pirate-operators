@@ -480,11 +480,6 @@ export function communityPrivateDanceDefaults(
     currentConfiguration?: () => Promise<CommunityConfig>;
     /** Ordinary dependency-owned public post/proof reader for canonical song projection. */
     publicReads?: PublicReadPorts;
-  /** Fresh unmemoized configuration+reads pair for one public proof attempt. */
-  freshPublicAttempt?(): {
-    readonly configuration: () => Promise<CommunityConfig>;
-    readonly reads: PublicReadPorts;
-  };
   /** Optional same-origin `.pirate` handle claim proxy config (unset disables proxy -> 404). */
   pirateNamesProxy?: PirateNamesProxyConfig;
   },
@@ -2969,6 +2964,15 @@ async function communityFetchBusiness(
     let config: CommunityConfig;
     let songs: Awaited<ReturnType<typeof publicSongFeed>> | undefined;
     let keptAudio: ProvedSongAudio | undefined;
+    const freshAttempt = ports.freshPublicAttempt
+      ? () => {
+          const next = ports.freshPublicAttempt!();
+          return {
+            configuration: async () => checkedConfiguration(await next.configuration()),
+            reads: next.reads,
+          };
+        }
+      : undefined;
     const kept =
       web2 && env.PUBLIC_RESULTS && request.method === "GET"
         ? {
@@ -2976,7 +2980,7 @@ async function communityFetchBusiness(
             communityId: context.communityId,
             configuration,
             reads: publicReads,
-            attempt: ports.freshPublicAttempt,
+            attempt: freshAttempt,
             renew: env.PUBLIC_RESULTS_RENEW === true,
             background: env.LIVE_WAIT_UNTIL ?? (() => {}),
           }
@@ -2997,7 +3001,7 @@ async function communityFetchBusiness(
           communityId: context.communityId,
           configuration,
           reads: publicReads,
-          attempt: ports.freshPublicAttempt,
+          attempt: freshAttempt,
           background: env.LIVE_WAIT_UNTIL ?? (() => {}),
         },
         audioPostId,

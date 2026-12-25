@@ -59,6 +59,10 @@ export async function settledSongs<T>(
   }
 }
 
+/** Maximum distinct songs retained per community in invalidation tracking so
+ * unbounded probes cannot grow process heap memory. */
+const MAX_SONG_TRACKING = 1_024;
+
 interface CommunityAuthorityState {
   /** Monotonic invalidation counter: increments whenever the community's
    * authority changes to a newer/different configuration or is retired/refused. */
@@ -72,32 +76,33 @@ interface CommunityAuthorityState {
   /** Generation and revision at the most recent retireCommunity refusal. */
   lastRefusalGen: number;
   lastRefusalRevision: number;
-}
-
-interface StoreInvalidationState {
-  readonly communities: Map<string, CommunityAuthorityState>;
-  /** Monotonic per-song invalidation counter keyed by `${communityId}:${postId}`. */
+  /** Per-community monotonic song invalidation generations (bounded <= MAX_SONG_TRACKING). */
   readonly songs: Map<string, number>;
-  /** Songs whose most recent live chain verdict was a refusal. */
+  /** Monotonic rollover floor: raised strictly above maxSongGen on overflow before
+   * clearing `songs` and `refusedSongs`, so eviction can never revive stale checks. */
+  songFloor: number;
+  maxSongGen: number;
+  /** Songs in this community whose most recent live chain verdict was a refusal. */
   readonly refusedSongs: Set<string>;
+  /** Songs in this community that have been validly proved or seeded (bounded LRU). */
+  readonly knownSongs: Set<string>;
+  /** Active in-flight audio proofs per `postId` in this community. */
+  readonly activeSongs: Map<string, number>;
+  /** Active in-flight song feed proofs in this community. */
+  activeFeeds: number;
 }
 
-const storeInvalidations = new WeakMap<PublicResultStore, StoreInvalidationState>();
-
-function invalidationState(store: PublicResultStore): StoreInvalidationState {
-  let state = storeInvalidations.get(store);
-  if (!state) {
-    state = { communities: new Map(), songs: new Map(), refusedSongs: new Set() };
-    storeInvalidations.set(store, state);
-  }
-  return state;
-}
+const storeInvalidations = new WeakMap<PublicResultStore, Map<string, CommunityAuthorityState>>();
 
 function communityAuthorityState(
   store: PublicResultStore,
   communityId: string,
 ): CommunityAuthorityState {
-  const { communities } = invalidationState(store);
+  let communities = storeInvalidations.get(store);
+  if (!communities) {
+    communities = new Map();
+    storeInvalidations.set(store, communities);
+  }
   let state = communities.get(communityId);
   if (!state) {
     state = {
@@ -107,14 +112,18 @@ function communityAuthorityState(
       observedAt: -Infinity,
       lastRefusalGen: 0,
       lastRefusalRevision: -1,
+      songs: new Map(),
+      songFloor: 0,
+      maxSongGen: 0,
+      refusedSongs: new Set(),
+      knownSongs: new Set(),
+      activeSongs: new Map(),
+      activeFeeds: 0,
     };
     communities.set(communityId, state);
   }
   return state;
 }
-
-const songInvalidationKey = (communityId: string, postId: string) =>
-  `${communityId}:${postId}`;
 
 /** Current authority generation for this community in the shared store. */
 export function authorityGeneration(store: PublicResultStore, communityId: string): number {
@@ -222,31 +231,87 @@ export function retireOtherConfigurations(
   return observeConfiguration(store, config, since, expectedGeneration).accepted;
 }
 
+/** Snapshot of per-song generations captured before a multi-song feed proof. */
+export interface SongGenerationSnapshot {
+  readonly floor: number;
+  readonly songs: ReadonlyMap<string, number>;
+}
+
+function lruAdd(set: Set<string>, key: string) {
+  set.delete(key);
+  set.add(key);
+  while (set.size > MAX_SONG_TRACKING) {
+    const oldest = set.values().next().value;
+    if (oldest === undefined) break;
+    set.delete(oldest);
+  }
+}
+
+/** Tracks an in-flight audio proof for one song so concurrent refusals fence it
+ * without retaining entries for missing IDs after the check finishes. */
+export function beginSongAudioProof(
+  store: PublicResultStore,
+  communityId: string,
+  postId: string,
+): () => void {
+  const state = communityAuthorityState(store, communityId);
+  state.activeSongs.set(postId, (state.activeSongs.get(postId) ?? 0) + 1);
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    const count = (state.activeSongs.get(postId) ?? 0) - 1;
+    if (count > 0) state.activeSongs.set(postId, count);
+    else state.activeSongs.delete(postId);
+  };
+}
+
+/** Tracks an in-flight song feed proof so concurrent refusals fence delayed prewarms. */
+export function beginSongFeedProof(
+  store: PublicResultStore,
+  communityId: string,
+): () => void {
+  const state = communityAuthorityState(store, communityId);
+  state.activeFeeds++;
+  let ended = false;
+  return () => {
+    if (ended) return;
+    ended = true;
+    state.activeFeeds = Math.max(0, state.activeFeeds - 1);
+  };
+}
+
 /** Current per-song audio invalidation generation in this store. */
 export function songAudioGeneration(
   store: PublicResultStore,
   communityId: string,
   postId: string,
 ): number {
-  return invalidationState(store).songs.get(songInvalidationKey(communityId, postId)) ?? 0;
+  const state = communityAuthorityState(store, communityId);
+  const entry = state.songs.get(postId);
+  return entry !== undefined && entry > state.songFloor ? entry : state.songFloor;
 }
 
 /** Snapshots per-song generations for a community before a multi-song feed proof. */
 export function snapshotSongGenerations(
   store: PublicResultStore,
   communityId: string,
-): Map<string, number> {
-  const prefix = `${communityId}:`;
-  const snapshot = new Map<string, number>();
-  for (const [key, gen] of invalidationState(store).songs) {
-    if (key.startsWith(prefix)) {
-      snapshot.set(key.slice(prefix.length), gen);
-    }
-  }
-  return snapshot;
+): SongGenerationSnapshot {
+  const state = communityAuthorityState(store, communityId);
+  return { floor: state.songFloor, songs: new Map(state.songs) };
 }
 
-/** Whether no refusal or retirement has happened for this song since `generation`. */
+/** Reads one song's generation from a pre-feed snapshot. */
+export function songGenerationFromSnapshot(
+  snapshot: SongGenerationSnapshot,
+  postId: string,
+): number {
+  const entry = snapshot.songs.get(postId);
+  return entry !== undefined && entry > snapshot.floor ? entry : snapshot.floor;
+}
+
+/** Whether no refusal, retirement, or overflow rollover has happened for this
+ * song since `generation`. */
 export function songAudioCurrent(
   store: PublicResultStore,
   communityId: string,
@@ -256,35 +321,95 @@ export function songAudioCurrent(
   return songAudioGeneration(store, communityId, postId) === generation;
 }
 
-/** Whether this song's last live chain verdict was a refusal. */
+/** Whether this song's last live chain verdict was a refusal (before any rollover). */
 export function songAudioRefused(
   store: PublicResultStore,
   communityId: string,
   postId: string,
 ): boolean {
-  return invalidationState(store).refusedSongs.has(songInvalidationKey(communityId, postId));
+  return communityAuthorityState(store, communityId).refusedSongs.has(postId);
 }
 
-/** Invalidates both kept and in-flight audio proofs for one song, even when no
- * entry is currently stored in `PublicResultStore`. */
+/** Invalidates kept and in-flight audio proofs for one song without retaining
+ * state for unknown missing IDs that have no kept entry, prior valid proof, or
+ * other active reader. On capacity overflow, advances the community rollover
+ * floor above all prior generations before clearing the map so eviction can
+ * never revive stale work. */
 export function retireSongAudio(
   store: PublicResultStore,
   communityId: string,
   postId: string,
   since: number,
+  selfActive = false,
 ) {
-  const state = invalidationState(store);
-  const k = songInvalidationKey(communityId, postId);
-  state.songs.set(k, (state.songs.get(k) ?? 0) + 1);
-  state.refusedSongs.add(k);
-  store.refuse(`songaudio:${communityId}:${postId}`, since);
+  const state = communityAuthorityState(store, communityId);
+  const audioKey = `songaudio:${communityId}:${postId}`;
+  const activeOthers = (state.activeSongs.get(postId) ?? 0) > (selfActive ? 1 : 0);
+  const tracked =
+    state.knownSongs.has(postId) ||
+    state.songs.has(postId) ||
+    store.peek(audioKey) !== undefined ||
+    activeOthers ||
+    state.activeFeeds > 0;
+  if (!tracked) return;
+  if (!state.songs.has(postId) && state.songs.size >= MAX_SONG_TRACKING) {
+    state.songFloor = state.maxSongGen + 1;
+    state.maxSongGen = state.songFloor;
+    state.songs.clear();
+    state.refusedSongs.clear();
+  }
+  const next = state.maxSongGen + 1;
+  state.maxSongGen = next;
+  state.songs.delete(postId);
+  state.songs.set(postId, next);
+  lruAdd(state.refusedSongs, postId);
+  store.refuse(audioKey, since);
 }
 
-/** Clears a prior refusal marker once a newer valid audio proof is accepted. */
+/** Marks a song as validly proved and clears any prior refusal marker. */
 export function clearSongAudioRefusal(
   store: PublicResultStore,
   communityId: string,
   postId: string,
 ) {
-  invalidationState(store).refusedSongs.delete(songInvalidationKey(communityId, postId));
+  const state = communityAuthorityState(store, communityId);
+  state.refusedSongs.delete(postId);
+  lruAdd(state.knownSongs, postId);
+}
+
+/** Bounded internal size counters for testing that missing-ID probes do not leak
+ * memory and overflow rollover keeps collections bounded. */
+export function songAudioTrackingCounts(store: PublicResultStore, communityId?: string) {
+  const communities = storeInvalidations.get(store);
+  if (!communities) {
+    return { songs: 0, refusedSongs: 0, knownSongs: 0, activeSongs: 0, activeFeeds: 0, songFloor: 0 };
+  }
+  if (communityId !== undefined) {
+    const state = communities.get(communityId);
+    return state
+      ? {
+          songs: state.songs.size,
+          refusedSongs: state.refusedSongs.size,
+          knownSongs: state.knownSongs.size,
+          activeSongs: state.activeSongs.size,
+          activeFeeds: state.activeFeeds,
+          songFloor: state.songFloor,
+        }
+      : { songs: 0, refusedSongs: 0, knownSongs: 0, activeSongs: 0, activeFeeds: 0, songFloor: 0 };
+  }
+  let songs = 0,
+    refusedSongs = 0,
+    knownSongs = 0,
+    activeSongs = 0,
+    activeFeeds = 0,
+    songFloor = 0;
+  for (const state of communities.values()) {
+    songs += state.songs.size;
+    refusedSongs += state.refusedSongs.size;
+    knownSongs += state.knownSongs.size;
+    activeSongs += state.activeSongs.size;
+    activeFeeds += state.activeFeeds;
+    songFloor = Math.max(songFloor, state.songFloor);
+  }
+  return { songs, refusedSongs, knownSongs, activeSongs, activeFeeds, songFloor };
 }

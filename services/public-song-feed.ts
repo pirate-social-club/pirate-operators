@@ -10,6 +10,7 @@ import { OPENED_AGE_MS, PublicResultStore, type PublicCheck } from "./public-res
 import {
   authorityCurrent,
   authorityGeneration,
+  beginSongFeedProof,
   localSongs,
   observeConfiguration,
   retireCommunity,
@@ -159,36 +160,41 @@ export async function publicSongFeed(
   const current = held !== undefined && held.songs === (await localSongs(db, communityId));
   if (held && !current) store.drop(key);
   const prove = async (check: PublicCheck): Promise<SongFeed> => {
-    const attempt = input.attempt
-      ? input.attempt()
-      : { configuration: input.configuration, reads: input.reads };
-    const { config, authorityGeneration: authGen, accepted } = await openingConfiguration(
-      { ...input, configuration: attempt.configuration, reads: attempt.reads },
-      check,
-    );
-    const beforeSongGens = snapshotSongGenerations(store, communityId);
-    const { reads: observedReads, receipts } = observeProvedReceipts(attempt.reads);
-    const { value, songs, settled } = await settledSongs(db, communityId, async () => ({
-      // Covers are the community's own data and are added on every call.
-      ...(await watched(() => publicSongViewsAt(db, config, { ...observedReads, artwork: undefined }, true, "posted"))),
-      older: await newestSongsEnd(db, communityId),
-    }));
-    const currentAuthority = () => accepted && authorityCurrent(store, config, authGen);
-    check.guard?.(currentAuthority);
-    if (settled && currentAuthority()) {
-      keepSongs(store, config, songs, value.published, check.startedAt);
-      await keepAudioSongs(
-        store,
-        db,
-        config,
-        value.published,
-        check.startedAt,
-        authGen,
-        receipts,
-        beforeSongGens,
+    const endFeed = beginSongFeedProof(store, communityId);
+    try {
+      const attempt = input.attempt
+        ? input.attempt()
+        : { configuration: input.configuration, reads: input.reads };
+      const { config, authorityGeneration: authGen, accepted } = await openingConfiguration(
+        { ...input, configuration: attempt.configuration, reads: attempt.reads },
+        check,
       );
-    } else check.incomplete();
-    return { config, posts: value.views, older: value.older, songs, block: value.block };
+      const beforeSongGens = snapshotSongGenerations(store, communityId);
+      const { reads: observedReads, receipts } = observeProvedReceipts(attempt.reads);
+      const { value, songs, settled } = await settledSongs(db, communityId, async () => ({
+        // Covers are the community's own data and are added on every call.
+        ...(await watched(() => publicSongViewsAt(db, config, { ...observedReads, artwork: undefined }, true, "posted"))),
+        older: await newestSongsEnd(db, communityId),
+      }));
+      const currentAuthority = () => accepted && authorityCurrent(store, config, authGen);
+      check.guard?.(currentAuthority);
+      if (settled && currentAuthority()) {
+        keepSongs(store, config, songs, value.published, check.startedAt);
+        await keepAudioSongs(
+          store,
+          db,
+          config,
+          value.published,
+          check.startedAt,
+          authGen,
+          receipts,
+          beforeSongGens,
+        );
+      } else check.incomplete();
+      return { config, posts: value.views, older: value.older, songs, block: value.block };
+    } finally {
+      endFeed();
+    }
   };
   const ask = () =>
     (input.renew ? store.renew(key, prove, async (feed) => feed.songs === (await localSongs(db, communityId))) : store.read(key, prove, input.background)).catch(
