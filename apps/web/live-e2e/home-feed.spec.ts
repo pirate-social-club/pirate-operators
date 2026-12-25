@@ -66,6 +66,12 @@ interface Home {
   reportUrl?: string;
   /** The person may broadcast here. */
   liveHost?: boolean;
+  /** Optional livePosts returned by /api/public/community. */
+  livePosts?: unknown[];
+  /** Override community name (e.g. blank for identity failure testing). */
+  communityName?: string;
+  /** Omit posts from /api/public/community so entry.tsx falls back to /api/feed. */
+  legacyNoPosts?: boolean;
   revoke?: (
     id: string,
     req: http.IncomingMessage,
@@ -125,26 +131,35 @@ async function home(options: Home = {}) {
         app: { origin },
         ...(options.controller ? { controller: options.controller } : {}),
       });
+    const songRows = SONGS.map((song, index) => ({
+      manifest: {
+        schema: "pirate.community-post/4",
+        ...song,
+        ...(options.songTimes ? { publishedAt: options.songTimes[index] } : {}),
+        authorId: `0x${"c".repeat(64)}`,
+        language: "en",
+        rating: "general",
+      },
+      audioUrl: `/api/public/posts/${song.postId}/audio`,
+      ...(options.artist && index === 0 ? { artist: options.artist } : {}),
+      postUrl: `/#song-${song.postId}`,
+      transactionHash: `0x${"e".repeat(64)}`,
+    }));
     if (path === "/api/public/community")
       return json(res, {
         communityId: COMMUNITY,
-        name: "Harbor Sound",
+        name: options.communityName ?? "Harbor Sound",
         description: "",
         ...(options.reportUrl ? { reportUrl: options.reportUrl } : {}),
-        posts: SONGS.map((song, index) => ({
-          manifest: {
-            schema: "pirate.community-post/4",
-            ...song,
-            ...(options.songTimes ? { publishedAt: options.songTimes[index] } : {}),
-            authorId: `0x${"c".repeat(64)}`,
-            language: "en",
-            rating: "general",
-          },
-          audioUrl: `/api/public/posts/${song.postId}/audio`,
-          ...(options.artist && index === 0 ? { artist: options.artist } : {}),
-          postUrl: `/#song-${song.postId}`,
-          transactionHash: `0x${"e".repeat(64)}`,
-        })),
+        ...(options.livePosts ? { livePosts: options.livePosts } : {}),
+        ...(options.legacyNoPosts ? {} : { posts: songRows }),
+      });
+    if (path === "/api/feed")
+      return json(res, {
+        schema: "pirate.community-feed/1",
+        communityId: COMMUNITY,
+        ...(options.livePosts ? { livePosts: options.livePosts } : {}),
+        posts: songRows,
       });
     if (path === "/api/capabilities")
       return json(res, {
@@ -473,6 +488,244 @@ for (const [screen, viewport] of Object.entries(screens)) {
       answer();
       await plays(page, 1).toBe(true);
       expect(lists()).toBe(1);
+    });
+    test("the first Home video starts loading before the main bundle finishes on 4g, requests once, unlocks next videos, and tap-to-retry recovers adopted error", async ({
+      page,
+    }) => {
+      const path = (n: number) => `/api/media/${VIDEOS[n - 1]!.id}/playback`;
+      for (const failFirst of [false, true]) {
+        const down = failFirst ? new Set([path(1)]) : undefined;
+        await using site = await home({
+          pages: [VIDEOS],
+          ...(down ? { down } : {}),
+        });
+        let releaseIndex!: () => void;
+        const indexHeld = new Promise<void>((done) => {
+          releaseIndex = done;
+        });
+        await page.route(/\/app\/assets\/index-[^/]*\.js$/, async (route) => {
+          await indexHeld;
+          return route.fallback();
+        });
+        const askedFirst = () =>
+          site.requests.filter((p) => p === path(1)).length;
+        const askedAll = () =>
+          [...new Set(site.requests.filter((p) => p.endsWith("/playback")))].sort();
+        await page.goto(site.origin, { waitUntil: "commit" });
+        await expect.poll(askedFirst).toBe(1);
+        // Wait until the early video finishes loading (readyState >= 2 or error) BEFORE index.js runs.
+        await page.waitForFunction(
+          (expectErr) => {
+            const v = (globalThis as { pirateEarlyVideo?: { video?: HTMLVideoElement } })
+              .pirateEarlyVideo?.video;
+            return Boolean(v && (expectErr ? v.error : v.readyState >= 2));
+          },
+          failFirst,
+          { timeout: 10_000 },
+        );
+        releaseIndex();
+        if (failFirst) {
+          await expect(post(page, 1).getByRole("alert")).toContainText("Tap to try again");
+          await expect.poll(askedAll).toEqual([path(1), path(2), path(3)]);
+          // Initial mount and ordinary non-persisted pageshow must not auto-retry an adopted error.
+          await page.evaluate(() =>
+            window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false })),
+          );
+          await page.waitForTimeout(100);
+          expect(askedFirst()).toBe(1);
+          // Tapping recovers playback cleanly in one explicit request.
+          down!.delete(path(1));
+          await post(page, 1).getByRole("button", { name: "Tap to try again" }).click();
+          await plays(page, 1).toBe(true);
+          expect(askedFirst()).toBe(2);
+        } else {
+          await plays(page, 1).toBe(true);
+          await expect.poll(askedAll).toEqual([path(1), path(2), path(3)]);
+          expect(askedFirst()).toBe(1);
+        }
+        expect(
+          site.requests.filter((p) => p === "/api/media/feed"),
+        ).toHaveLength(1);
+        await page.unroute(/\/app\/assets\/index-[^/]*\.js$/);
+      }
+    });
+    test("leaving Home via pushState before adoption disposes an unclaimed early video", async ({
+      page,
+    }) => {
+      const path = `/api/media/${VIDEOS[0]!.id}/playback`;
+      let releasePlayback!: () => void;
+      await using site = await home({
+        pages: [VIDEOS],
+        hold: {
+          path,
+          until: new Promise<void>((done) => {
+            releasePlayback = done;
+          }),
+        },
+      });
+      await page.route(/\/app\/assets\/home-feed-[^/]*\.js$/, (route) => route.abort());
+      try {
+        await page.goto(site.origin);
+        await expect.poll(() => site.requests.includes(path)).toBe(true);
+        await page.waitForFunction(
+          () => Boolean((globalThis as { pirateEarlyVideo?: unknown }).pirateEarlyVideo),
+          undefined,
+          { timeout: 10_000 },
+        );
+        await page.getByRole("button", { name: "Browse songs" }).click();
+        await expect(page).toHaveURL(`${site.origin}/#/community`);
+        const disposed = await page.evaluate(() => {
+          const g = globalThis as {
+            pirateEarlyVideo?: unknown;
+            pirateEarlyCancelled?: boolean;
+          };
+          return g.pirateEarlyVideo === undefined && g.pirateEarlyCancelled === true;
+        });
+        expect(disposed).toBe(true);
+      } finally {
+        releasePlayback();
+        await page.unroute(/\/app\/assets\/home-feed-[^/]*\.js$/);
+      }
+    });
+    test("early video prewarm stays off when navigator.connection is missing, saveData is true, or effectiveType is not 4g", async ({
+      browser,
+    }) => {
+      for (const profile of ["missing", "saveData", "3g", "degraded"] as const) {
+        const context = await browser.newContext({ viewport });
+        const page = await context.newPage();
+        try {
+          await page.addInitScript((kind) => {
+            const value =
+              kind === "missing"
+                ? undefined
+                : kind === "saveData"
+                  ? { saveData: true, effectiveType: "4g" }
+                  : kind === "3g"
+                    ? { saveData: false, effectiveType: "3g" }
+                    : { saveData: false, effectiveType: "4g" };
+            (window as unknown as { __testConn?: typeof value }).__testConn = value;
+            Object.defineProperty(navigator, "connection", {
+              configurable: true,
+              get: () => (window as unknown as { __testConn?: typeof value }).__testConn,
+            });
+          }, profile);
+          let releaseCommunity!: () => void;
+          const communityHeld =
+            profile === "degraded"
+              ? new Promise<void>((done) => {
+                  releaseCommunity = done;
+                })
+              : undefined;
+          await using site = await home({
+            pages: [VIDEOS],
+            ...(communityHeld
+              ? { hold: { path: "/api/public/community", until: communityHeld } }
+              : {}),
+          });
+          let releaseIndex!: () => void;
+          const indexHeld = new Promise<void>((done) => {
+            releaseIndex = done;
+          });
+          await page.route(/\/app\/assets\/index-[^/]*\.js$/, async (route) => {
+            await indexHeld;
+            return route.fallback();
+          });
+          await page.goto(site.origin, { waitUntil: "commit" });
+          await expect
+            .poll(() => site.requests.includes("/api/public/community"))
+            .toBe(true);
+          if (profile === "degraded") {
+            await page.evaluate(() => {
+              const conn = (window as unknown as { __testConn?: { effectiveType: string } }).__testConn;
+              if (conn) conn.effectiveType = "3g";
+            });
+            releaseCommunity();
+          }
+          await expect
+            .poll(() =>
+              site.requests.includes("/.well-known/pirate-client.json") &&
+              site.requests.includes("/api/media/feed"),
+            )
+            .toBe(true);
+          await page.waitForTimeout(250);
+          expect(
+            site.requests.filter((path) => path.endsWith("/playback")),
+          ).toEqual([]);
+          releaseIndex();
+          await plays(page, 1).toBe(true);
+          await page.unroute(/\/app\/assets\/index-[^/]*\.js$/);
+        } finally {
+          await context.close();
+        }
+      }
+    });
+    test("early video prewarm stays off when publicVideo is false, a live broadcast leads, community identity or posts are invalid, or on a shared video link", async ({
+      page,
+    }) => {
+      for (const mode of ["disabled", "live", "blank", "legacy", "linked"] as const) {
+        await using site = await home({
+          publicVideo: mode !== "disabled",
+          ...(mode === "blank" ? { communityName: "   " } : {}),
+          ...(mode === "legacy" ? { legacyNoPosts: true } : {}),
+          ...(mode === "live"
+            ? {
+                livePosts: [
+                  {
+                    postId: `0x${"9".repeat(64)}`,
+                    state: "live",
+                    title: "Live now",
+                    authorId: `0x${"c".repeat(64)}`,
+                    startedAt: 1_796_582_400_000,
+                    hlsUrl: "/api/live/test/index.m3u8",
+                  },
+                ],
+              }
+            : {}),
+        });
+        let releaseIndex!: () => void;
+        const indexHeld = new Promise<void>((done) => {
+          releaseIndex = done;
+        });
+        await page.route(/\/app\/assets\/index-[^/]*\.js$/, async (route) => {
+          await indexHeld;
+          return route.fallback();
+        });
+        const target =
+          mode === "linked"
+            ? `${site.origin}/#video-${VIDEOS[1]!.id}`
+            : site.origin;
+        await page.goto(target, { waitUntil: "commit" });
+        await expect
+          .poll(() =>
+            site.requests.includes("/.well-known/pirate-client.json") &&
+            site.requests.includes("/api/public/community") &&
+            site.requests.includes("/api/media/feed"),
+          )
+          .toBe(true);
+        await page.waitForTimeout(250);
+        expect(
+          site.requests.filter((path) => path.endsWith("/playback")),
+        ).toEqual([]);
+        releaseIndex();
+        if (mode === "linked") {
+          await plays(page, 2).toBe(true);
+        } else if (mode === "disabled") {
+          await expect(
+            page.getByRole("heading", { name: "Harbor Sound" }).first(),
+          ).toBeVisible();
+          expect(
+            site.requests.filter((path) => path.endsWith("/playback")),
+          ).toEqual([]);
+        } else if (mode === "blank") {
+          await expect(page.getByRole("alert").first()).toBeVisible();
+          expect(
+            site.requests.filter((path) => path.endsWith("/playback")),
+          ).toEqual([]);
+        } else if (mode === "legacy") {
+          await plays(page, 1).toBe(true);
+        }
+        await page.unroute(/\/app\/assets\/index-[^/]*\.js$/);
+      }
     });
     for (const who of ["a visitor", "a member"]) {
       test(`${who} gets the posting code ${who === "a member" ? "once the first video shows" : "only by opening it"}`, async ({

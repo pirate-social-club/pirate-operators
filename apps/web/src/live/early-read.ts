@@ -9,11 +9,54 @@ export type EarlyReads = Map<
     waits?: boolean;
   }
 >;
-const page = globalThis as { pirateEarlyReads?: EarlyReads };
+/** One Home video started by early-reads once settings and feed agree, ready to
+ * be adopted by FeedVideoPlayer without firing a second range request. */
+export interface EarlyVideo {
+  readonly url: string;
+  readonly video: HTMLVideoElement;
+  /** Timestamp of the opening early JSON reads (shared 30 s deadline). */
+  readonly at: number;
+  /** Stops and discards an unclaimed early video. */
+  readonly cancel: () => void;
+  /** Disarms the unclaimed auto-cleanup timer/listeners upon adoption. */
+  readonly disarm: () => void;
+}
+interface EarlyGlobals {
+  pirateEarlyReads?: EarlyReads;
+  pirateEarlyVideo?: EarlyVideo;
+  pirateEarlyCancelled?: boolean;
+  pirateEarlyVideoClaimed?: boolean;
+}
+const page = globalThis as EarlyGlobals;
 const OWNER = "/api/profile/owner";
 type Named = { csrf?: unknown; authorId?: unknown; mossAddress?: unknown } | null;
 /** The session that the early answer about it names, once the page has taken it. */
 let named: Promise<Named> | undefined;
+
+/** Stops and discards any unclaimed early Home video element and prevents a
+ * later early-reads continuation from starting one. */
+export function disposeEarlyVideo() {
+  page.pirateEarlyCancelled = true;
+  const early = page.pirateEarlyVideo;
+  page.pirateEarlyVideo = undefined;
+  early?.cancel();
+}
+
+/** Claims a pre-warmed early Home video element for `url`, at most once and
+ * only while fresh. Always marks the early video slot claimed so a later
+ * early-reads continuation cannot start a duplicate playback request. */
+export function claimEarlyVideo(url: string): HTMLVideoElement | undefined {
+  page.pirateEarlyVideoClaimed = true;
+  const early = page.pirateEarlyVideo;
+  page.pirateEarlyVideo = undefined;
+  if (!early) return undefined;
+  if (performance.now() - early.at >= 30_000 || early.url !== url) {
+    early.cancel();
+    return undefined;
+  }
+  early.disarm();
+  return early.video;
+}
 
 /** Ends every early answer that nobody has taken: somebody is about to sign in,
  * or nobody is signed in any more, and the answers were given to who was. */
