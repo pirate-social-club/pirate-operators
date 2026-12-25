@@ -161,6 +161,72 @@ test("resolved coverage and words survive an actual Worker restart", async () =>
   }
 });
 
+// Ways a take that was cut off can still count as finished: the server restarts and
+// the singer never returns, before or after the song's end; a phone loses its network
+// and its connection stays open. A pause until the end is no lost connection.
+const statusOf = async (c: C, a: A) => (await terminal(c, a)).status;
+const sungFrom = async (c: C, at = 3) => {
+  const a = await c.attempt();
+  await c.at(a.start.body.startedAt + at);
+  await c.sing(a.socket, a, 0, 2000);
+  await resolved(c, a, 2000);
+  return a;
+};
+const prefix = () => [{ words: sungAudioWords(AUDIO_MANIFEST, ["line-01"]) }];
+
+test("a take that a restart cut off is broken off when its singer does not return", async () => {
+  const c = await internal("restart-no-return", prefix());
+  try {
+    const a = await sungFrom(c);
+    await c.restart();
+    const r = await terminal(c, a);
+    assert.equal(r.status, "abandoned");
+    assert.equal(r.performanceEndedAt, a.start.body.startedAt + 3);
+    assert.equal(r.lines[0].status, "assessed");
+  } finally {
+    await c.dispose();
+  }
+});
+
+test("a take is broken off too when the server is back only after the song's end", async () => {
+  const c = await internal("restart-after-end", prefix());
+  try {
+    const a = await sungFrom(c);
+    const nominal = a.start.body.startedAt + Math.ceil(songEndMs(a.manifest) / 1000);
+    await c.at(nominal + 1);
+    await c.restart();
+    assert.equal(await statusOf(c, a), "abandoned");
+  } finally {
+    await c.dispose();
+  }
+});
+
+test("a phone that goes silent without closing its connection breaks the take off", async () => {
+  const c = await internal("silent-phone", prefix());
+  try {
+    assert.equal(await statusOf(c, await sungFrom(c)), "abandoned");
+  } finally {
+    await c.dispose();
+  }
+});
+
+test("a singer who paused is still there at the song's end", async () => {
+  const c = await internal("paused-to-end", prefix());
+  try {
+    const a = await sungFrom(c);
+    a.socket.send({ type: "audio_pause" });
+    for (let i = 0; i < 100; i++) {
+      const row = (await c.state(`attempt:${a.ticket.body.ticketId}`))[0].value as StoredAttempt;
+      if (row.sendingAt === null) break;
+      await new Promise((r) => setTimeout(r, 20));
+      if (i === 99) assert.fail("pause_not_processed");
+    }
+    assert.equal(await statusOf(c, a), "completed");
+  } finally {
+    await c.dispose();
+  }
+});
+
 test("abandonment preserves a covered line and separates missing measurement from unreached lines", async () => {
   const c = await internal("abandoned-prefix", [
     { words: sungAudioWords(AUDIO_MANIFEST, ["line-01"]) },
