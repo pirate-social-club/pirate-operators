@@ -7,7 +7,13 @@ import { pinOperationId, type ReleaseRole } from "../../packages/release/artifac
 import type { OwnerBudgetGrant } from "../../packages/release/owner-grant.ts";
 import { ownerReleaseKey, ownerReleaseRoles } from "../../packages/release/owner-release.ts";
 import type { CommunityPinExecutorInputs } from "./community-publication-pins.ts";
-import { bucketsGone, LATE_ADD_MS, removalImpossible, removeRoot } from "./community-video-pins.ts";
+import {
+  bucketsGone,
+  LATE_ADD_MS,
+  removalImpossible,
+  removeRoot,
+} from "./community-video-pins.ts";
+import { pinRefusalStatus } from "./pin-refusal.ts";
 
 export interface EarlyPinAuthority {
   origin: string;
@@ -41,12 +47,17 @@ async function manifestLost(db: D1Database, input: CommunityPinExecutorInputs, u
   const { through, notedAt, here } = await bucketsGone(db, input);
   if (!through) return false;
   // Only a record of the first lost site can lack its token number.
-  const row = await db.prepare(
-    `SELECT count(*) AS sent,max(COALESCE(c.generation,0)) AS latest
+  const { results } = await db.prepare(
+    `SELECT f.provider_receipt_json,f.result_json,COALESCE(c.generation,0) AS generation
      FROM funded_pins f LEFT JOIN pin_credentials c ON c.operation_id=f.operation_id
      WHERE f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?`,
-  ).bind(uri).first<{ sent: number; latest: number | null }>();
-  return row!.sent ? row!.latest! <= through : here || postedAt * 1000 < notedAt - CLOCKS_MS;
+  ).bind(uri).all<{ provider_receipt_json: string | null; result_json: string | null; generation: number }>();
+  const sent = results.filter(
+    (r) => r.result_json !== null || pinRefusalStatus(r.provider_receipt_json) === null,
+  );
+  return sent.length
+    ? Math.max(...sent.map((r) => r.generation)) <= through
+    : here || postedAt * 1000 < notedAt - CLOCKS_MS;
 }
 
 /** Whether a file of this song was in a bucket that is gone. Such a song can
@@ -68,10 +79,15 @@ export async function songFilesLost(
   exact(body, ["jobId"]);
   const { through: gone } = await bucketsGone(db, input);
   const jobId = text(body.jobId, 128);
-  const lost = gone > 0 && await db.prepare(
-    `SELECT 1 FROM funded_pins f JOIN pin_credentials c ON c.operation_id=f.operation_id
-     WHERE f.grant_hash=? AND f.state<>'prepared' AND c.generation<=?`,
-  ).bind(await releaseKeyOf(db, authority.ownerGrant, jobId), gone).first() !== null;
+  const { results: inGone } = gone > 0
+    ? await db.prepare(
+        `SELECT f.provider_receipt_json,f.result_json FROM funded_pins f JOIN pin_credentials c ON c.operation_id=f.operation_id
+         WHERE f.grant_hash=? AND f.state<>'prepared' AND c.generation<=?`,
+      ).bind(await releaseKeyOf(db, authority.ownerGrant, jobId), gone).all<{ provider_receipt_json: string | null; result_json: string | null }>()
+    : { results: [] };
+  const lost = inGone.some(
+    (r) => r.result_json !== null || pinRefusalStatus(r.provider_receipt_json) === null,
+  );
   return Response.json({ lost }, { headers: { "cache-control": "no-store" } });
 }
 
@@ -96,16 +112,25 @@ export async function removeSongPin(
   const done = await db.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").bind(id)
     .first<number>("completed");
   const row = await db.prepare(
-    `SELECT f.state,json_extract(f.intent_json,'$.uri') AS uri,c.generation FROM funded_pins f
+    `SELECT f.state,f.provider_receipt_json,f.result_json,json_extract(f.intent_json,'$.uri') AS uri,c.generation FROM funded_pins f
      LEFT JOIN pin_credentials c ON c.operation_id=f.operation_id WHERE f.operation_id=?`,
-  ).bind(id).first<{ state: string; uri: string; generation: number | null }>();
-  if (!done && row && row.state !== "prepared") {
+  ).bind(id).first<{ state: string; provider_receipt_json: string | null; result_json: string | null; uri: string; generation: number | null }>();
+  const definitelyUnstored =
+    row !== null &&
+    row.result_json === null &&
+    pinRefusalStatus(row.provider_receipt_json) !== null;
+  if (!done && row && row.state !== "prepared" && !definitelyUnstored) {
     const uri = ipfsUri(row.uri);
     // The same recording may belong to another song or video that stays.
-    const shared = await db.prepare(
-      `SELECT 1 FROM funded_pins f WHERE f.operation_id<>? AND f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?
+    const { results: others } = await db.prepare(
+      `SELECT f.provider_receipt_json,f.result_json FROM funded_pins f WHERE f.operation_id<>? AND f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?
        AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)`,
-    ).bind(id, uri).first();
+    ).bind(id, uri).all<{ provider_receipt_json: string | null; result_json: string | null }>();
+    const shared = others.some(
+      (other) =>
+        other.result_json !== null ||
+        pinRefusalStatus(other.provider_receipt_json) === null,
+    );
     if (!shared) {
       insist(row.generation, "community_pin_generation_unknown", 409);
       let settled = row.state === "confirmed";

@@ -103,3 +103,24 @@ export function settleOperator(file: string, chainNonce: number) {
       .run({ next: String(chainNonce), nonce: chainNonce })) > 0;
   });
 }
+
+/** After a return from a copy, mark every unfinished pin operation without a
+ * result so nothing claims it for a new send or resets it. Its state, receipt,
+ * credential binding and sending time stay untouched. */
+export function settlePinJournal(file: string) {
+  return change(file, (db) => {
+    if (!has(db, "funded_pins")) return 0;
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS pin_returned_doubt (operation_id TEXT PRIMARY KEY)",
+    );
+    return count(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO pin_returned_doubt(operation_id)
+           SELECT operation_id FROM funded_pins
+           WHERE state IN ('prepared','running','uncertain') AND result_json IS NULL`,
+        )
+        .run(),
+    );
+  });
+}
