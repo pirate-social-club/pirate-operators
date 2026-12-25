@@ -17,7 +17,10 @@ import {
 } from "viem";
 import { createWeb2ActivationSetup } from "../apps/community-wizard/server/web2-activation-setup.ts";
 import { createWeb2PublishingSetup } from "../apps/community-wizard/server/web2-publishing-setup.ts";
-import { OPERATOR_STEP_POLL_MS } from "../apps/community-wizard/src/setup/setup-failure.ts";
+import {
+  OPERATOR_STEP_POLL_MS,
+  PUBLISHING_GAP_POLL_MS,
+} from "../apps/community-wizard/src/setup/setup-failure.ts";
 import type { ConfiguredGrantSelection } from "../deploy/linux/web2-operator-inputs.ts";
 import { readConfirmedPendingPrivatePracticeActivation } from "../deploy/linux/web2-pending-private-practice.ts";
 import type { Web2PrivatePracticePolicySelection } from "../deploy/linux/web2-private-practice-release.ts";
@@ -38,8 +41,9 @@ const UNCLOSED_BLOCK_HASH = `0x${"f".repeat(64)}` as Hex;
 const formatRanges = (ranges: readonly [bigint, bigint][]) =>
   ranges.map(([from, to]) => `[${from}..${to}]`).join(", ");
 
-test("OPERATOR_STEP_POLL_MS is lowered to 1 s", () => {
-  assert.equal(OPERATOR_STEP_POLL_MS, 1_000);
+test("registration readiness stays at 3 s while local publishing-gap polling is 1 s", () => {
+  assert.equal(OPERATOR_STEP_POLL_MS, 3_000);
+  assert.equal(PUBLISHING_GAP_POLL_MS, 1_000);
 });
 
 test("liveWeb2RegistrationAnchor binds live closed receipt, ignores disk block fields, and rejects contradictory evidence", async () => {
@@ -141,11 +145,12 @@ test("liveWeb2RegistrationAnchor binds live closed receipt, ignores disk block f
     );
   }
 
-  // Transport errors propagate unchanged.
+  // Transient transport errors in the optional lookup count as "no hint"
+  // so the full scan follows and never stops an approval.
   receiptFn = async () => {
     throw new Error("rpc_timeout");
   };
-  await assert.rejects(() => liveWeb2RegistrationAnchor(client, staleDiskDraft), /rpc_timeout/);
+  assert.equal(await liveWeb2RegistrationAnchor(client, staleDiskDraft), undefined);
 });
 
 test("web2-publishing-setup narrows provisional latest reads to the live registration block and refuses contradictory receipts", async (t) => {

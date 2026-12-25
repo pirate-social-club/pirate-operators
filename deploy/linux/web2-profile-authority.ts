@@ -357,8 +357,9 @@ export async function pendingWeb2Activation(client: PublicClient, hash: Hex) {
 /** Reads the live, closed, successful receipt for a draft's consumed
  * registration transaction so provisional `"latest"` directory reads can narrow
  * their log scan without trusting disk block fields. Returns undefined when no
- * live closed receipt is available yet; throws on contradictory closed receipt
- * evidence rather than discarding it. */
+ * live closed receipt can be read (including transient lookup failures so the
+ * optional hint never stops an approval); throws on contradictory closed
+ * receipt evidence rather than discarding it. */
 export async function liveWeb2RegistrationAnchor(
   client: PublicClient,
   draft: LinuxWeb2Draft,
@@ -380,9 +381,8 @@ export async function liveWeb2RegistrationAnchor(
   let receipt: Awaited<ReturnType<PublicClient["getTransactionReceipt"]>>;
   try {
     receipt = await client.getTransactionReceipt({ hash: expectedHash });
-  } catch (error) {
-    if (error instanceof TransactionReceiptNotFoundError) return undefined;
-    throw error;
+  } catch {
+    return undefined;
   }
   if (!receipt) return undefined;
   const logs = Array.isArray(receipt.logs) ? receipt.logs : [];
