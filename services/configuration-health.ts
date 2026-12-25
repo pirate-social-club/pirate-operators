@@ -77,9 +77,9 @@ export function createConfigurationHealth(
 ) {
   const now = options.now ?? Date.now,
     wait = options.wait ?? ((ms) => new Promise((done) => setTimeout(done, ms))),
-    send =
+    send: typeof fetch =
       options.transport ??
-      ((input: RequestInfo | URL, init?: RequestInit) => fetch(input, init));
+      ((...args: Parameters<typeof fetch>) => fetch(...args));
   let kept: { value: GatewayDiagnostic[]; at: number } | undefined;
   let running: { startedAt: number } | undefined;
 

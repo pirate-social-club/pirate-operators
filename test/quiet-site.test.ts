@@ -606,7 +606,7 @@ test("capabilities reuses the kept configuration for quicknet rewards and uncach
     publicReads: {
       profile: publicPostsProfile(deployment),
       client,
-    },
+    } as CommunityDependencies["publicReads"],
     rewards: { chain: rewardChainPort },
     privateDance: async () =>
       ({
@@ -1376,7 +1376,7 @@ test(
       send: async (job: unknown) => {
         enqueued.push(job);
       },
-    } as unknown as Queue;
+    } as unknown as CommunityEnv["JOBS"];
     const dueSubId = "sub-due-quiet-1";
     const realAt = Date.now();
     await db
