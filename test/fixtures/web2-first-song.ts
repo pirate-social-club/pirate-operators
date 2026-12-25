@@ -123,7 +123,7 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
     const results = await Promise.allSettled([
       http?.close(),
       chain?.close(),
-      community.dispose(),
+      options.runtime ? undefined : community.dispose(),
       mf.dispose(),
     ]);
     const failures = results.filter((r) => r.status === "rejected");

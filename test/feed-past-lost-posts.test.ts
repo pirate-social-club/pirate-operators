@@ -146,19 +146,18 @@ async function revise({ chain: { client, contents, rpc } }: Site, post: PostMani
 
 test("an unreadable revision hides only its song across restart, recovery and chain rewind", { timeout: 300_000 }, async (t) => {
   const dir = await mkdtemp(tmpdir() + "/song-index-");
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const open = () => new Miniflare({ modules: true, script: "export default {}", compatibilityDate: "2026-08-06",
+  const open = () => new Miniflare({ modules: true, script: "export default {fetch(){return new Response()}}", compatibilityDate: "2026-08-06",
     d1Databases: ["DB"], r2Buckets: ["MEDIA"], d1Persist: dir + "/db", r2Persist: dir + "/media" });
   let runtime = open();
+  t.after(async () => { await runtime.dispose(); await rm(dir, { recursive: true, force: true }); });
   const s = await site(t, runtime), { client, rpc } = s.chain, older = await s.publish(), changed = await s.publish();
   const { deployment, configuration } = s.f.application, config = configuration();
-  let env = s.f.application.env;
+  const env = s.f.application.env;
   const reopen = async () => {
     await runtime.dispose();
     runtime = open();
-    env = { ...env, DB: await runtime.getD1Database("DB"), MEDIA: await runtime.getR2Bucket("MEDIA") as unknown as R2Bucket };
+    Object.assign(env, { DB: await runtime.getD1Database("DB"), MEDIA: await runtime.getR2Bucket("MEDIA") });
   };
-  t.after(() => runtime.dispose());
   const list = async () => {
     const response = await communityFetch(new Request(deployment.origin + "/api/feed"), env);
     const text = await response.text();
