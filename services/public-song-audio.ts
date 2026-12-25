@@ -2,7 +2,12 @@ import { CommunityError, hashJson, insist } from "../packages/community/common.t
 import { awaitingCatalog } from "../packages/community/confirmed-post.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { publicSongs, type PublicReadPorts } from "./community-public.ts";
-import { authorityRefused, reported, watched } from "./public-chain-watch.ts";
+import {
+  authorityRefused,
+  ChainUnreachable,
+  reported,
+  watched,
+} from "./public-chain-watch.ts";
 import {
   authorityCurrent,
   authorityGeneration,
@@ -89,20 +94,37 @@ const audioKey = (communityId: string, postId: string) =>
 /** Matches packages/community/post-index.ts scanKey ([6343, profile.address]). */
 const POSTS_SCAN_CHAIN_ID = 6343;
 
+const isChainNotFoundError = (error: unknown): boolean => {
+  if (!(error instanceof Error)) return false;
+  if (
+    error.name === "TransactionReceiptNotFoundError" ||
+    error.name === "BlockNotFoundError"
+  ) {
+    return true;
+  }
+  return (
+    "cause" in error &&
+    error.cause !== error &&
+    isChainNotFoundError((error as { cause?: unknown }).cause)
+  );
+};
+
 /** Observes transaction receipts read during a live song proof so the anchor
  * step binds to the exact proved blockHash instead of trusting a later D1 read. */
 export function observeProvedReceipts(reads: PublicReadPorts): {
   readonly reads: PublicReadPorts;
   readonly receipts: Map<string, ReceiptEvidence>;
+  readonly receiptTransportFailed: () => boolean;
 } {
   const receipts = new Map<string, ReceiptEvidence>();
+  let transportFailed = false;
   const client = new Proxy(reads.client, {
     get(target, name, receiver) {
       if (name === "getTransactionReceipt") {
         const read = Reflect.get(target, name, receiver);
         if (typeof read !== "function") return read;
         return async (...args: unknown[]) => {
-          const receipt = (await Reflect.apply(read, target, args)) as
+          let receipt:
             | {
                 status?: string;
                 transactionHash?: string;
@@ -111,6 +133,22 @@ export function observeProvedReceipts(reads: PublicReadPorts): {
               }
             | null
             | undefined;
+          try {
+            receipt = (await Reflect.apply(read, target, args)) as
+              | {
+                  status?: string;
+                  transactionHash?: string;
+                  blockHash?: string;
+                  blockNumber?: bigint;
+                }
+              | null
+              | undefined;
+          } catch (error) {
+            if (!authorityRefused(error) && !isChainNotFoundError(error)) {
+              transportFailed = true;
+            }
+            throw error;
+          }
           if (
             receipt &&
             receipt.status === "success" &&
@@ -130,7 +168,11 @@ export function observeProvedReceipts(reads: PublicReadPorts): {
       return typeof value === "function" ? value.bind(target) : value;
     },
   });
-  return { reads: { ...reads, client }, receipts };
+  return {
+    reads: { ...reads, client },
+    receipts,
+    receiptTransportFailed: () => transportFailed,
+  };
 }
 
 /** Indexed production proofs always require a covering chain_scan_state cursor.
@@ -482,8 +524,17 @@ export async function publicSongAudio(
       const attempt = input.attempt
         ? input.attempt()
         : { configuration: input.configuration, reads: input.reads };
-      const config = await attempt.configuration();
-      const provisional = (await attempt.reads.configurationProvisional?.()) === true;
+      let config: CommunityConfig;
+      let provisional: boolean;
+      try {
+        config = await attempt.configuration();
+        provisional = (await attempt.reads.configurationProvisional?.()) === true;
+      } catch (error) {
+        if (!authorityRefused(error) && !isChainNotFoundError(error)) {
+          throw new ChainUnreachable("chain_unreachable", { cause: error });
+        }
+        throw error;
+      }
       let authGen = beforeAuthGen;
       if (provisional) {
         check.incomplete();
@@ -509,19 +560,30 @@ export async function publicSongAudio(
         );
       };
       check.guard?.(stillValid);
-      const { reads: observedReads, receipts } = observeProvedReceipts(attempt.reads);
+      const { reads: observedReads, receipts, receiptTransportFailed } = observeProvedReceipts(attempt.reads);
       let records: Awaited<ReturnType<typeof publicSongs>>;
       try {
         records = await watched(() =>
           publicSongs(db, config, observedReads, postId, undefined, "posted"),
         );
       } catch (error) {
+        const outageError =
+          error instanceof ChainUnreachable ||
+          (!authorityRefused(error) && !isChainNotFoundError(error)) ||
+          (error instanceof CommunityError &&
+            (error.code === "posts_not_confirmed" ||
+              error.code === "public_index_catching_up" ||
+              (error.code === "public_post_provenance_unavailable" &&
+                receiptTransportFailed())));
+        if (outageError) {
+          throw error instanceof ChainUnreachable
+            ? error
+            : new ChainUnreachable("chain_unreachable", { cause: error });
+        }
         const transientSongError =
           error instanceof CommunityError &&
           (error.code === "public_post_provenance_unavailable" ||
-            error.code === "catalog_pending" ||
-            error.code === "posts_not_confirmed" ||
-            error.code === "public_index_catching_up");
+            error.code === "catalog_pending");
         if (!provisional && !store.unreachable(error) && authorityRefused(error) && !transientSongError) {
           if (stillValid()) {
             if (error instanceof CommunityError && error.status === 404) {

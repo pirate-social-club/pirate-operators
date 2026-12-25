@@ -1509,3 +1509,120 @@ test("generation-only invalidation on revision change or transient 503 returns 5
     (err: unknown) => err instanceof CommunityError && err.status === 404 && err.code === "public_song_not_found",
   );
 });
+
+test("chain outage refresh past 15 s retains kept song proof up to 90 s across authority_unavailable and unmatched workerd disconnects, while missing receipts still evict", async (t) => {
+  const { db, configuration, reads, intent } = await postedV4Fixture(t);
+  let now = 200_000;
+  const refreshes: Promise<unknown>[] = [];
+  const flushRefreshes = async () => {
+    const batch = refreshes.splice(0);
+    await Promise.allSettled(batch);
+  };
+  const store = new PublicResultStore({ now: () => now, unreachable: chainUnreachable });
+  const key = `songaudio:${configuration.communityId}:${intent.postId}`;
+
+  let configError: Error | undefined;
+  let receiptError: Error | undefined;
+  let configCalls = 0;
+  let receiptCalls = 0;
+  const controlledReads = {
+    ...reads,
+    client: new Proxy(reads.client, {
+      get(target, prop, receiver) {
+        if (prop === "getTransactionReceipt") {
+          const orig = Reflect.get(target, prop, receiver) as (...args: unknown[]) => Promise<unknown>;
+          return async (...args: unknown[]) => {
+            receiptCalls++;
+            if (receiptError) throw receiptError;
+            return orig.apply(target, args);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }),
+  };
+  const input = {
+    store,
+    db,
+    communityId: configuration.communityId,
+    configuration: async () => {
+      configCalls++;
+      if (configError) throw configError;
+      return configuration;
+    },
+    reads: controlledReads,
+    background: (work: Promise<unknown>) => {
+      refreshes.push(work);
+    },
+  };
+
+  // t = 0: prove and cache song proof.
+  const initial = await publicSongAudio(input, intent.postId);
+  await initial.revalidate();
+  assert.ok(store.peek(key));
+
+  // t = 16 s: background refresh fails with community_authority_unavailable (stale safe block).
+  configError = new CommunityError("community_authority_unavailable", 503);
+  now += PUBLIC_RESULT_FRESH_MS + 1_000;
+  const callsBefore16 = configCalls;
+  const hitAt16 = await publicSongAudio(input, intent.postId);
+  await hitAt16.revalidate();
+  assert.ok(refreshes.length > 0, "refresh must start once age >= 15 s");
+  await flushRefreshes();
+  assert.ok(configCalls > callsBefore16, "16 s refresh must invoke configuration()");
+  assert.ok(store.peek(key), "community_authority_unavailable at 16 s must NOT evict kept proof");
+
+  // t = 35 s: second request after failed refresh STILL serves kept proof; next refresh fails
+  // with an unmatched workerd disconnect ("Network connection lost.") from configuration().
+  configError = new Error("Network connection lost.");
+  now += 19_000;
+  const callsBefore35 = configCalls;
+  const hitAt35 = await publicSongAudio(input, intent.postId);
+  await hitAt35.revalidate();
+  await flushRefreshes();
+  assert.ok(configCalls > callsBefore35, "35 s refresh must invoke configuration()");
+  assert.ok(store.peek(key), "unmatched workerd disconnect from configuration() must NOT evict kept proof");
+
+  // t = 55 s: configuration succeeds, but getTransactionReceipt throws workerd "Network connection lost."
+  // (masked by post-index as public_post_provenance_unavailable). Proof must stay retained until 90 s.
+  configError = undefined;
+  receiptError = new Error("Network connection lost.");
+  now += 20_000;
+  const receiptsBefore55 = receiptCalls;
+  const hitAt55 = await publicSongAudio(input, intent.postId);
+  await hitAt55.revalidate();
+  await flushRefreshes();
+  assert.ok(receiptCalls > receiptsBefore55, "55 s refresh must reach getTransactionReceipt");
+  assert.ok(store.peek(key), "masked workerd receipt disconnect must NOT evict kept proof");
+
+  // t = 89 s (<= 90 s): still served cleanly!
+  now = 200_000 + PUBLIC_RESULT_MAX_MS - 1_000;
+  const hitAt89 = await publicSongAudio(input, intent.postId);
+  await hitAt89.revalidate();
+  await flushRefreshes();
+
+  // t = 91 s (> 90 s): hard-stops and cold caller sees unwrapped original error.
+  configError = new CommunityError("community_authority_unavailable", 503);
+  receiptError = undefined;
+  now = 200_000 + PUBLIC_RESULT_MAX_MS + 1_000;
+  await assert.rejects(
+    () => publicSongAudio(input, intent.postId),
+    (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "community_authority_unavailable",
+  );
+
+  // Contrast: a real missing receipt (TransactionReceiptNotFoundError) from a healthy chain
+  // during a 16 s refresh MUST still evict the kept proof.
+  configError = undefined;
+  receiptError = undefined;
+  const fresh = await publicSongAudio(input, intent.postId);
+  await fresh.revalidate();
+  assert.ok(store.peek(key));
+  receiptError = Object.assign(new Error("Transaction receipt could not be found."), {
+    name: "TransactionReceiptNotFoundError",
+  });
+  now += PUBLIC_RESULT_FRESH_MS + 1_000;
+  await publicSongAudio(input, intent.postId);
+  await flushRefreshes();
+  assert.equal(store.peek(key), undefined, "TransactionReceiptNotFoundError must still evict kept proof");
+});
