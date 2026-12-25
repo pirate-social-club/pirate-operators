@@ -14,8 +14,8 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           cache: npm
@@ -23,14 +23,14 @@ jobs:
             package-lock.json
             apps/web/package-lock.json
             apps/community-wizard/package-lock.json
-      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         id: foundry
         continue-on-error: true
         with:
           version: v1.9.0
       - name: Retry pinned Foundry installation
         if: steps.foundry.outcome == 'failure'
-        uses: foundry-rs/foundry-toolchain@v1
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
           version: v1.9.0
       - name: Bootstrap dependencies and Solidity compiler
@@ -47,7 +47,7 @@ jobs:
         run: harness/ci/install-ci-deps.sh resolve-keys --profile ffmpeg
       - name: Restore media test tool apt cache
         id: ffmpeg-apt-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         timeout-minutes: 3
         with:
           path: ${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}
@@ -59,7 +59,7 @@ jobs:
         run: harness/ci/install-ci-deps.sh apt --profile ffmpeg --cache-dir "${{ steps.ffmpeg-cache-key.outputs.apt_cache_dir }}"
       - name: Save media test tool apt cache
         if: steps.ffmpeg-apt-cache.outputs.cache-hit != 'true' && steps.ffmpeg-install.outputs.cache_ready == 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         continue-on-error: true
         timeout-minutes: 3
         with:
@@ -83,7 +83,7 @@ jobs:
             node harness/ci/run-root-tests.mjs
             test -s ".local/root-tests-${TEST_SHARD%/*}.xml"
           '
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: root-tests-${{ matrix.shard }}
@@ -98,8 +98,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           cache: npm
@@ -107,19 +107,19 @@ jobs:
             package-lock.json
             apps/web/package-lock.json
             apps/community-wizard/package-lock.json
-      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         id: foundry
         continue-on-error: true
         with:
           version: v1.9.0
       - name: Retry pinned Foundry installation
         if: steps.foundry.outcome == 'failure'
-        uses: foundry-rs/foundry-toolchain@v1
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
           version: v1.9.0
       - name: Restore Solidity build cache
         id: forge-cache-offline
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: |
             out
@@ -145,7 +145,7 @@ jobs:
             node harness/acceptance.ts > .local/trace-second.jsonl
             cmp .local/trace-first.jsonl .local/trace-second.jsonl
           '
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
           name: acceptance-traces
@@ -161,8 +161,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           cache: npm
@@ -196,22 +196,22 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "24"
           cache: npm
           cache-dependency-path: |
             package-lock.json
             apps/community-wizard/package-lock.json
-      - uses: foundry-rs/foundry-toolchain@v1
+      - uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         id: foundry
         continue-on-error: true
         with:
           version: v1.9.0
       - name: Retry pinned Foundry installation
         if: steps.foundry.outcome == 'failure'
-        uses: foundry-rs/foundry-toolchain@v1
+        uses: foundry-rs/foundry-toolchain@dba66c27052e63476d886f22216e119ba7e615bf # v1.9.2
         with:
           version: v1.9.0
       - name: Bootstrap dependencies and Solidity compiler
