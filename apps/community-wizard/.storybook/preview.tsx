@@ -1,6 +1,6 @@
 import type { Preview } from "storybook-solidjs-vite";
 import { createDecorator } from "storybook-solidjs-vite";
-import "./catalog.css";
+import "../src/setup/setup.css";
 
 // Adapted from apps/web/.storybook/preview.tsx at 86d9a0bd.
 // Screens and flows own document structure: a flow is a journey through a
@@ -38,7 +38,7 @@ const withDocumentA11yScope = createDecorator((Story, context) => {
 const preview: Preview = {
   decorators: [withDocumentA11yScope],
   parameters: {
-    options: { storySort: { order: ["Wizard", ["Screens", ["Community preview (prototype)", ["Setup", "Identity", "Options", "Recovery"]], "Flows", "Parts"]] } },
+    options: { storySort: { order: ["Wizard", ["Screens", ["Setup", "Setup problems", "Setup code"], "Flows", "Parts"]] } },
     layout: "fullscreen",
     a11y: { test: "error" },
   },
