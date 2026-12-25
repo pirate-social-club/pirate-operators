@@ -118,6 +118,8 @@ test("starts the backing track once the scored microphone session becomes active
     });
   const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   const { host, setStatus } = mount();
+  flush();
+  pause.mockClear();
   button(host, "Start")!.click();
   await vi.waitFor(() =>
     expect(button(host, "Start")?.disabled).toBe(true),
