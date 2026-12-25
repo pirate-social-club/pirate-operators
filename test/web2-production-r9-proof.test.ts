@@ -388,6 +388,104 @@ test("a setup file of a bucket that is gone is stored in the new one, also after
   assert.equal(filebase.adds, 8);
 });
 
+// Ways to fail: an empty-body 403 or 500 sends again while storage is unreachable and
+// may already hold the file; a 500 refusal or a power-cut running row stays stuck once
+// storage confirms the file is missing; a power-cut running row whose file arrived is
+// sent a second time.
+test("a setup file in doubt waits while storage is unreachable and recovers once storage answers", { timeout: 30000 }, async (t) => {
+  const fixture = await custodyFixture();
+  t.after(() => fixture.close());
+  const stored = new Map<string, Uint8Array>();
+  let adds = 0;
+  let pinLsUnavailable = false;
+  let nextAddResponse: (() => Response) | undefined;
+  const send = async (request: Request) => {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/ipfs/")) {
+      const bytes = stored.get(url.pathname.slice(6));
+      return bytes ? new Response(bytes.slice()) : new Response("missing", { status: 404 });
+    }
+    if (url.pathname === "/api/v0/pin/ls") {
+      if (pinLsUnavailable) return new Response("unavailable", { status: 503 });
+      return filebasePinLs(url, stored.keys());
+    }
+    assert.equal(url.pathname, "/api/v0/add");
+    adds++;
+    if (nextAddResponse) {
+      const reply = nextAddResponse;
+      nextAddResponse = undefined;
+      return reply();
+    }
+    const bytes = new Uint8Array(await ((await request.formData()).get("file") as File).arrayBuffer());
+    const cid = (await preparePin(bytes, "application/json")).uri.slice(7);
+    stored.set(cid, bytes);
+    return Response.json({ Hash: cid });
+  };
+  const directory = join(fixture.root, "wizard");
+  const vault = await openCommunityMediaVault({
+    stateRoot: directory,
+    lease: fixture.lease,
+    channel: fixture.key,
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId: fixture.installationId,
+    send,
+  });
+  t.after(() => vault.dispose());
+  await vault.checkAndSave({ requestId: "aa".repeat(16), token: "token-1", baseGeneration: null });
+  const pins = await openWeb2ConfigurationPins({
+    stateRoot: directory,
+    vault,
+    lease: fixture.lease,
+    installationId: fixture.installationId,
+    send,
+  });
+  t.after(() => pins.close());
+  const file = async (name: string) => {
+    const bytes = new TextEncoder().encode(canonical({ schema: "disposable-configuration", name }));
+    const prepared = await preparePin(bytes, "application/json");
+    return { operationId: hashText(name) as `0x${string}`, uri: prepared.uri, bytes, sha256: prepared.sha256 };
+  };
+
+  // Empty-body 403 proves nothing: stays uncertain while pin/ls is unreachable, then resends when missing.
+  const empty403 = await file("empty-403");
+  nextAddResponse = () => new Response("", { status: 403 });
+  await assert.rejects(pins.pin(empty403), /pin_provider_unavailable/);
+  assert.equal(adds, 1);
+  pinLsUnavailable = true;
+  await assert.rejects(pins.pin(empty403), /community_storage_access_unconfirmed/);
+  assert.equal(adds, 1, "an unreachable storage must not trigger a blind second add");
+  pinLsUnavailable = false;
+  await pins.pin(empty403);
+  assert.equal(adds, 2);
+  assert.equal((await pins.journal(empty403.operationId))?.state, "confirmed");
+
+  // 500 refusal without storing: resends once storage reports missing.
+  const server500 = await file("server-500");
+  nextAddResponse = () => new Response("server error", { status: 500 });
+  await assert.rejects(pins.pin(server500), /pin_provider_unavailable/);
+  assert.equal(adds, 3);
+  await pins.pin(server500);
+  assert.equal(adds, 4);
+  assert.equal((await pins.journal(server500.operationId))?.state, "confirmed");
+
+  // Power-cut running rows (normal install, goneThrough === 0): missing resends, held reconciles.
+  const cutMissing = await file("cut-missing");
+  const cutHeld = await file("cut-held");
+  stored.set(cutHeld.uri.slice(7), cutHeld.bytes);
+  const db = new DatabaseSync(join(directory, "web2-configuration-pins/configuration-pins.sqlite"));
+  const insert = db.prepare("INSERT INTO setup_pins(operation_id,uri,sha256,byte_length,generation,state,created_at) VALUES(?,?,?,?,1,'running',1)");
+  insert.run(cutMissing.operationId, cutMissing.uri, cutMissing.sha256, cutMissing.bytes.length);
+  insert.run(cutHeld.operationId, cutHeld.uri, cutHeld.sha256, cutHeld.bytes.length);
+  db.close();
+  await pins.pin(cutMissing);
+  assert.equal(adds, 5);
+  assert.equal((await pins.journal(cutMissing.operationId))?.state, "confirmed");
+  await pins.pin(cutHeld);
+  assert.equal(adds, 5, "a power-cut row whose file is already held must not be sent again");
+  assert.equal((await pins.journal(cutHeld.operationId))?.state, "confirmed");
+});
+
 test("managed key channel signs the two install authorities and authenticates rediscovery", { timeout: 120000 }, async t => {
   const { installationAuthorityFixture } = await import("./fixtures/linux-web2-installation.ts");
   const { web2Controller } = await import("./fixtures/web2-first-song-chain.ts");

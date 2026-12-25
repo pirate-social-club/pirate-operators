@@ -15,6 +15,7 @@ import { openSqliteD1 } from "./d1-sqlite.ts";
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
 import type { CommunityMediaStorage } from "./community-media-storage.ts";
 import { waitForKeyService } from "./managed-key-channel.ts";
+import { pinRefusalStatus } from "./pin-refusal.ts";
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS setup_pin_installation (
@@ -47,9 +48,10 @@ interface SetupPinRow {
 /** Durable host-owned setup configuration pin state. The operation id is the
  * enrollment plan commitment supplied by the paired Wizard. Generation is fixed
  * only when the first dispatch is claimed, which needs the token in hand: until
- * then nothing was sent and a repeat may send; after rotation, an already-dispatched
- * operation reconciles through its recorded generation and never receives a
- * second non-idempotent add. */
+ * then nothing was sent and a repeat may send. A definite provider refusal, or
+ * an in-doubt upload that storage confirms is missing, resets to prepared so a
+ * repeat sends again with the active key; an already-held file reconciles
+ * without a second add. */
 export async function openWeb2ConfigurationPins(input: {
   stateRoot: string;
   vault: CommunityMediaStorage;
@@ -76,6 +78,7 @@ export async function openWeb2ConfigurationPins(input: {
     throw error;
   }
   const send = input.send ?? ((request: Request) => fetch(request));
+  const inFlight = new Set<Hex>();
   let closed = false;
   const load = async (operationId: Hex) =>
     db.prepare("SELECT * FROM setup_pins WHERE operation_id=?").bind(operationId).first<SetupPinRow>();
@@ -121,6 +124,40 @@ export async function openWeb2ConfigurationPins(input: {
           "UPDATE setup_pins SET state='prepared',generation=NULL,provider_receipt_json=NULL,result_json=NULL WHERE operation_id=? AND generation=?",
         ).bind(value.operationId, row.generation).run();
         row = (await load(value.operationId))!;
+      } else if (
+        row.generation !== null &&
+        !row.result_json &&
+        (row.state === "uncertain" || (row.state === "running" && !inFlight.has(value.operationId)))
+      ) {
+        const reset = async () => {
+          await db.prepare(
+            "UPDATE setup_pins SET state='prepared',generation=NULL,provider_receipt_json=NULL,result_json=NULL WHERE operation_id=? AND state=? AND generation=? AND result_json IS NULL",
+          ).bind(value.operationId, row!.state, row!.generation).run();
+          row = (await load(value.operationId))!;
+        };
+        if (pinRefusalStatus(row.provider_receipt_json) !== null) {
+          await reset();
+        } else {
+          const probe = (gen: number) => waitForKeyService(
+            () => input.vault.useToken((token) => holdsPin(intent.uri.slice(7), token, send), gen),
+            () => false,
+          );
+          const found = await probe(row.generation);
+          if (found !== "held") {
+            const active = await input.vault.activeGeneration();
+            insist(active !== null, "community_storage_access_unconfirmed", 503);
+            const current = active === row.generation ? found : await probe(active);
+            insist(current !== "unavailable", "community_storage_access_unconfirmed", 503);
+            if (current === "held") {
+              await db.prepare(
+                "UPDATE setup_pins SET generation=? WHERE operation_id=? AND state=? AND generation=? AND result_json IS NULL",
+              ).bind(active, value.operationId, row.state, row.generation).run();
+              row = (await load(value.operationId))!;
+            } else {
+              await reset();
+            }
+          }
+        }
       }
       if (row.state === "confirmed" && row.result_json) {
         try {
@@ -142,11 +179,12 @@ export async function openWeb2ConfigurationPins(input: {
       const claim = async () => {
         const rows = await db.batch([
           db.prepare(
-            "UPDATE setup_pins SET state='running',generation=? WHERE operation_id=? AND state='prepared' RETURNING operation_id",
+            "UPDATE setup_pins SET state='running',generation=?,provider_receipt_json=NULL WHERE operation_id=? AND state='prepared' RETURNING operation_id",
           ).bind(generation, value.operationId),
         ]);
         insist(rows[0]!.results.length === 1, "web2_configuration_pin_dispatch_changed", 409);
         claimed = true;
+        inFlight.add(value.operationId);
       };
       insist(generation !== null, "web2_configuration_pin_generation_missing", 503);
       const used = generation;
@@ -176,10 +214,12 @@ export async function openWeb2ConfigurationPins(input: {
         insist(saved?.state === "confirmed" && saved.result_json, "web2_configuration_pin_result_uncommitted", 503);
       } catch (error) {
         // Another call may own the dispatch that this one lost.
-        if (claimed || !firstDispatch) await db.prepare(
+        if (claimed || (!firstDispatch && !inFlight.has(value.operationId))) await db.prepare(
           "UPDATE setup_pins SET state='uncertain' WHERE operation_id=? AND state='running'",
         ).bind(value.operationId).run();
         throw error;
+      } finally {
+        if (claimed) inFlight.delete(value.operationId);
       }
     },
     async journal(operationId: Hex) {

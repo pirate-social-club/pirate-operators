@@ -124,6 +124,15 @@ function finishSnapshot(name: string, target: string) {
 const STORED: [tables: string[], query: string][] = [
   [["media_submissions"], "SELECT object_key AS key, object_key AS object FROM media_submissions WHERE upload_state='sealed'"],
   [["media_stems"], "SELECT object_key AS key, object_key AS object FROM media_stems WHERE state='sealed'"],
+  [["publication_jobs", "media_submissions"], `SELECT key, key AS object FROM (
+    SELECT 'song-artwork/'||json_extract(j.authority_json,'$.communityId')||'/'||s.post_id||'/'||json_extract(j.authority_json,'$.artwork.version') AS key
+    FROM publication_jobs j JOIN media_submissions s ON s.submission_id=j.submission_id
+    WHERE s.upload_state='sealed' AND json_extract(j.authority_json,'$.artwork.version') IS NOT NULL)
+    WHERE key IS NOT NULL`],
+  [["community_profiles"], `SELECT 'profile-media/'||community_id||ref AS key, 'profile-media/'||community_id||ref AS object FROM (
+    SELECT community_id, avatar_ref AS ref FROM community_profiles WHERE avatar_ref LIKE '/api/public/authors/%'
+    UNION ALL
+    SELECT community_id, cover_ref AS ref FROM community_profiles WHERE cover_ref LIKE '/api/public/authors/%')`],
   [["community_media"], `SELECT key, key AS object FROM (
     SELECT json_extract(body,CASE WHEN state IN ('queued','processing') THEN '$.sourceKey' ELSE '$.renditionKey' END) AS key
     FROM community_media WHERE state IN ('queued','processing','publishing') OR state='ready' AND expires_at>:now AND
