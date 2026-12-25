@@ -12,12 +12,19 @@ const reference = {
   uri: "ipfs://bafkreiabsnyic5vcde6vn37d3ljdpwqyxbyaqgjrkwqmbw4o545i6hpqfy",
   sha256: "0x0193708176a2193d56efe3dad237da18b87008193155a0c0db8eef3a8f1df02e",
 };
-export async function configurationHealth() {
+
+/** One gateway check is kept for a minute so repeated probes reuse the result. */
+export const CONFIGURATION_HEALTH_TTL_MS = 60_000;
+const POLL_MS = 25;
+/** Slightly longer than the 15 s fetch timeout so a lost probe cannot hold up callers. */
+const WAIT_LIMIT_MS = 16_000;
+
+async function probeGateways(send: typeof fetch) {
   return Promise.all(
     publicGateways.map(async (gateway) => {
       let stage = "request";
       try {
-        const response = await fetch(
+        const response = await send(
           gateway + "/ipfs/" + reference.uri.slice(7),
           {
             redirect: "manual",
@@ -56,3 +63,65 @@ export async function configurationHealth() {
     }),
   );
 }
+
+export type GatewayDiagnostic = Awaited<ReturnType<typeof probeGateways>>[number];
+
+/** One answer kept for a minute, one gateway check at a time. Waiting callers
+ * watch memory instead of sharing another request's promise. */
+export function createConfigurationHealth(
+  options: {
+    now?: () => number;
+    wait?: (ms: number) => Promise<void>;
+    transport?: typeof fetch;
+  } = {},
+) {
+  const now = options.now ?? Date.now,
+    wait = options.wait ?? ((ms) => new Promise((done) => setTimeout(done, ms))),
+    send: typeof fetch =
+      options.transport ??
+      ((...args: Parameters<typeof fetch>) => fetch(...args));
+  let kept: { value: GatewayDiagnostic[]; at: number } | undefined;
+  let running: { startedAt: number } | undefined;
+
+  const fresh = () => {
+    if (!kept) return undefined;
+    const age = now() - kept.at;
+    return age >= 0 && age < CONFIGURATION_HEALTH_TTL_MS ? kept.value : undefined;
+  };
+
+  return async (
+    background?: (work: Promise<unknown>) => void,
+  ): Promise<GatewayDiagnostic[]> => {
+    const held = fresh();
+    if (held) return structuredClone(held);
+    const since = now();
+    for (;;) {
+      const waited = now() - since;
+      if (waited < 0 || waited > WAIT_LIMIT_MS)
+        throw new CommunityError("configuration_diagnostics_busy", 503);
+      if (running) {
+        const runAge = now() - running.startedAt;
+        if (runAge < 0 || runAge > WAIT_LIMIT_MS) running = undefined;
+      }
+      if (!running) break;
+      await wait(POLL_MS);
+      const found = fresh();
+      if (found) return structuredClone(found);
+    }
+    const run = { startedAt: now() };
+    running = run;
+    const probe = probeGateways(send)
+      .then((value) => {
+        if (running === run) kept = { value, at: run.startedAt };
+        return value;
+      })
+      .finally(() => {
+        if (running === run) running = undefined;
+      });
+    // Finish the check for waiting callers even if this request disconnects.
+    background?.(probe.catch(() => {}));
+    return structuredClone(await probe);
+  };
+}
+
+export const configurationHealth = createConfigurationHealth();

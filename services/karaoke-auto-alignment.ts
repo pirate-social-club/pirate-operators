@@ -8,6 +8,7 @@ import type { Hex } from "viem";
 import { hasSungWords } from "../packages/alignment/elevenlabs-response.ts";
 import { hashJson, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import { filesLostGuard, unresolvedKey } from "../packages/community/lost-files.ts";
 import { syncPublicSongs, type PublicReadPorts } from "./community-public.ts";
 import {
   alignPublishedSong,
@@ -216,6 +217,48 @@ const codeOf = (error: unknown) =>
     ? error.message
     : "karaoke_alignment_unavailable";
 
+/** Whether this community has any non-withdrawn published song with sealed vocals. */
+async function hasPublishedVocalSong(db: D1Database, communityId: string) {
+  return !!(await db
+    .prepare(
+      `SELECT 1 FROM media_submissions s
+       JOIN publication_jobs j ON j.submission_id=s.submission_id
+       JOIN media_stems m ON m.submission_id=s.submission_id
+       WHERE s.upload_state='sealed' AND j.phase='published'
+         AND json_extract(j.authority_json,'$.communityId')=?1
+         AND m.slot='vocals' AND m.state='sealed'
+         AND NOT EXISTS(SELECT 1 FROM karaoke_state c
+           WHERE c.key=${songChangeKey("?1", "s.post_id")}
+           AND json_extract(c.value,'$.withdrawnAt') IS NOT NULL)
+       LIMIT 1`,
+    )
+    .bind(communityId)
+    .first());
+}
+
+/** Whether a published vocal song of this community is not yet in public_post_revisions. */
+async function hasUnindexedVocalSong(db: D1Database, communityId: string) {
+  return !!(await db
+    .prepare(
+      `SELECT 1 FROM media_submissions s
+       JOIN publication_jobs j ON j.submission_id=s.submission_id
+       JOIN media_stems m ON m.submission_id=s.submission_id
+       WHERE s.upload_state='sealed' AND j.phase='published'
+         AND json_extract(j.authority_json,'$.communityId')=?1
+         AND m.slot='vocals' AND m.state='sealed'
+         AND NOT EXISTS(SELECT 1 FROM public_post_revisions p
+           WHERE p.community_id IN (?1,?2) AND p.post_id=s.post_id)
+         AND NOT EXISTS(SELECT 1 FROM transaction_guards g
+           WHERE g.guard_id=?3||s.post_id)
+         AND NOT EXISTS(SELECT 1 FROM karaoke_state c
+           WHERE c.key=${songChangeKey("?1", "s.post_id")}
+           AND json_extract(c.value,'$.withdrawnAt') IS NOT NULL)
+       LIMIT 1`,
+    )
+    .bind(communityId, unresolvedKey(communityId), filesLostGuard(communityId, ""))
+    .first());
+}
+
 /**
  * Aligns published songs that still need it, sending at most one per call so a
  * tick stays short. A song that cannot be aligned yet waits for the next call;
@@ -228,14 +271,22 @@ export async function alignUntimedSongs(input: {
   config: CommunityConfig;
   reads: PublicReadPorts;
   now?: () => number;
+  /** When false, skip syncing the chain if every published vocal song in D1 is already indexed and aligned. */
+  syncIdle?: boolean;
 }) {
-  const { env, db, media, config, reads } = input,
+  const { env, db, media, config, reads, syncIdle = true } = input,
     now = input.now ?? Date.now,
     service = env.COMMUNITY_SPEECH_SERVICE,
     outcomes: Array<{ postId: Hex; state: string }> = [];
   if (!service) return outcomes;
+  let songs = await unalignedSongs(db, config.communityId, now());
+  const needsSync =
+    songs.length > 0 ||
+    (await hasUnindexedVocalSong(db, config.communityId)) ||
+    (syncIdle && (await hasPublishedVocalSong(db, config.communityId)));
+  if (!needsSync) return outcomes;
   await syncPublicSongs(db, config, reads);
-  const songs = await unalignedSongs(db, config.communityId, now());
+  songs = await unalignedSongs(db, config.communityId, now());
   if (!songs.length) return outcomes;
   const ready =
     songs.some((song) => !answered(song.state)) &&

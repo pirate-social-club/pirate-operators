@@ -96,6 +96,8 @@ export interface PublicReadPorts {
   configurationHistory?: () => Promise<readonly CommunityConfig[]>;
   /** The Directory block this request's configuration was read at. */
   configurationBlock?: () => Promise<VideoHead | undefined>;
+  /** True when the configuration came from a provisional `latest` read before `safe`. */
+  configurationProvisional?: () => Promise<boolean>;
   manifestAvailable?: (hash: import("viem").Hex) => Promise<boolean>;
   /** The covers this community keeps for its songs. */
   artwork?: {

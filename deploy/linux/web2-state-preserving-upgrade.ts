@@ -350,6 +350,16 @@ export interface Web2StatePreservingUpgradeInputs {
    * generation 1) verifying the managed key agent holds the planned speech
    * master-key reference and that its key material is 32 bytes. */
   verifyServiceSpeechKey?: (ref: Web2ServiceSpeechKeyReference) => Promise<void>;
+  /** Optional pre-authentication repair ensuring reconstructed rev-1/rev-2
+   * configuration files are pinned in the active storage bucket before
+   * authenticateWeb2InstallEnrollment reads them from public IPFS. */
+  repairConfigurationPins?: (input: {
+    wizardDirectory: string;
+    media?: Web2ServiceSpeechKeyReference;
+    originalPlan: Web2InstallPlan;
+    activePrivatePractice?: Web2PrivatePracticeActivation;
+    privatePracticePolicy?: Web2PrivatePracticePolicySelection;
+  }) => Promise<void>;
   /** Explicit opt-in ONLY for legitimate headless deployments that do not
    * install web2-local-installation.json. On the web2-first-song/1 profile,
    * omitting serviceConfigurationFile without this flag fails closed pre-stop
@@ -1447,6 +1457,7 @@ interface ServiceBootPromotionPlan {
   runtimeProfileFile: string;
   backendConfigurationFile: string;
   wizardDirectory?: string;
+  media?: Web2ServiceSpeechKeyReference;
   effectiveServiceSpeech?: Web2ServiceSpeechKeyReference;
   promote(lease: OperationLease): Promise<void>;
 }
@@ -1942,6 +1953,16 @@ async function validateAndPlanServiceBootPromotion(input: {
     release: structuredClone(input.successorBootstrap),
   };
 
+  const mediaConfig = backendConfig.media as
+    | { keyRef?: unknown; keyGeneration?: unknown }
+    | undefined;
+  const mediaRef =
+    mediaConfig &&
+    typeof mediaConfig.keyRef === "string" &&
+    typeof mediaConfig.keyGeneration === "number"
+      ? { keyRef: mediaConfig.keyRef, keyGeneration: mediaConfig.keyGeneration }
+      : undefined;
+
   return {
     serviceConfigurationFile,
     runtimeProfileFile,
@@ -1949,6 +1970,7 @@ async function validateAndPlanServiceBootPromotion(input: {
     ...(typeof backendConfig.wizardDirectory === "string"
       ? { wizardDirectory: backendConfig.wizardDirectory }
       : {}),
+    ...(mediaRef ? { media: mediaRef } : {}),
     effectiveServiceSpeech: structuredClone(plannedSpeech),
     async promote(lease: OperationLease) {
       await lease.assertHeld();
@@ -3571,6 +3593,28 @@ async function runWeb2StatePreservingUpgrade(
 
   // Not already completed: require live policy window and fresh remote chain authority.
   await checkLive();
+
+  const repairWizardDirectory =
+    captured.wizardDirectory ?? serviceBootPromotion?.wizardDirectory;
+  if (inputs.repairConfigurationPins && repairWizardDirectory) {
+    try {
+      await inputs.repairConfigurationPins({
+        wizardDirectory: repairWizardDirectory,
+        media: serviceBootPromotion?.media,
+        originalPlan,
+        activePrivatePractice: activePrivatePractice?.body,
+        privatePracticePolicy: successorPolicy.privatePractice,
+      });
+    } catch (error) {
+      const code =
+        error instanceof CommunityError
+          ? error.code
+          : "web2_configuration_pin_repair_failed";
+      console.error(
+        JSON.stringify({ event: "web2_configuration_pin_repair_failed", code }),
+      );
+    }
+  }
 
   // Re-authenticate on-chain registration at fresh safe block (supporting both
   // pre-registered drafts and chain-first pre-registration installs like the
