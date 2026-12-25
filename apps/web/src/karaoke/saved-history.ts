@@ -187,7 +187,9 @@ export function createSavedKaraokeHistory(
       }).catch((error: unknown) => {
         if (active && saved() === selected && isLearningAuthorityLoss(error))
           clear();
-        if ((error as { status?: number } | null)?.status === 401) void recheckSessionOn401();
+        const failed = error as { status?: number; code?: string } | null;
+        if (failed?.status === 401 && failed.code !== "study_account_changed")
+          void recheckSessionOn401();
         throw error;
       });
       if (!current())

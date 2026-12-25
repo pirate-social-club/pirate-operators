@@ -4237,10 +4237,10 @@ async function maintainWeb2Community(
           if (errors.length) throw errors[0];
         })
       : [];
-  // Start media only after checking fresh community authority. Await every
-  // part before reporting failures to the persistent scheduler.
+  // Start media only after checking fresh community authority and reconciling
+  // publisher nonces. Await every part before reporting failures to the
+  // persistent scheduler.
   const parts = await Promise.all([
-    run("media", () => maintainWeb2Media(env, deployment, ports, config, provided)),
     // Not work of its own: it fails while uploads are refused for want of space,
     // so the operator hears of it as of any other fault.
     run("media_space", async () => {
@@ -4263,25 +4263,30 @@ async function maintainWeb2Community(
       () => ({ quick: 0, longestMs: 60_000 })),
     (async () => [
       ...await nonces, // Later sends and removals must wait for nonce reconciliation.
-      ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
-        env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),
-      ...await run("live_posts", () => recoverLivePublications(env)),
-      ...await cleanOwnRecords(env, deployment, ports, run, { posting: async () => {
-        const runtime = () => ports.releaseRuntime?.(config) ??
-          firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment);
-        const [files, cancels] = await Promise.allSettled([
-          removeEarlyPins(env.DB, () => firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).release, ports.now?.()),
-          cancelEndedSongs(env.DB, runtime, config, ports.now?.()),
-        ]);
-        if (cancels.status === "rejected") throw cancels.reason;
-        if (files.status === "rejected") throw files.reason;
-      }, then: async () => (await Promise.all([
-        run("study", () => maintainWeb2Study(env, deployment, ports, config)),
-        run("karaoke", async () => {
-          await alignWeb2Karaoke(env, deployment, ports, config, karaokeSyncIdle);
-          if (karaokeSyncIdle) onKaraokeIdleSynced?.();
-        }),
-      ])).flat() }),
+      ...(await Promise.all([
+        run("media", () => maintainWeb2Media(env, deployment, ports, config, provided)),
+        (async () => [
+          ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
+            env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),
+          ...await run("live_posts", () => recoverLivePublications(env)),
+          ...await cleanOwnRecords(env, deployment, ports, run, { posting: async () => {
+            const runtime = () => ports.releaseRuntime?.(config) ??
+              firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment);
+            const [files, cancels] = await Promise.allSettled([
+              removeEarlyPins(env.DB, () => firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment).release, ports.now?.()),
+              cancelEndedSongs(env.DB, runtime, config, ports.now?.()),
+            ]);
+            if (cancels.status === "rejected") throw cancels.reason;
+            if (files.status === "rejected") throw files.reason;
+          }, then: async () => (await Promise.all([
+            run("study", () => maintainWeb2Study(env, deployment, ports, config)),
+            run("karaoke", async () => {
+              await alignWeb2Karaoke(env, deployment, ports, config, karaokeSyncIdle);
+              if (karaokeSyncIdle) onKaraokeIdleSynced?.();
+            }),
+          ])).flat() }),
+        ])(),
+      ])).flat(),
     ])(),
   ]);
   report([
