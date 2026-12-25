@@ -70,8 +70,9 @@ export interface ProvedSongAudio {
   readonly revalidate: () => Promise<void>;
   /** Ends reuse of this song's kept proof in the shared store. */
   readonly drop?: () => void;
-  /** Drops the kept proof and performs one fresh unshared chain check before
-   * fetching or writing back a dropped or replaced local audio file. */
+  /** Replaces a pre-existing kept proof with one fresh shared chain check and
+   * keeps that proof before fetching or writing back a dropped or replaced local
+   * audio file. */
   readonly verifyFresh?: () => Promise<ProvedSongAudio>;
 }
 
@@ -555,14 +556,12 @@ export async function publicSongAudio(
     store.drop(key);
   };
 
-  const proveFreshUnshared = async (dropFirst = false): Promise<ProvedSongAudio> => {
-    if (dropFirst) store.drop(key);
+  const proveFreshUnshared = async (): Promise<ProvedSongAudio> => {
     const endUnsharedActive = beginSongAudioProof(store, communityId, postId);
     try {
-      const attemptStartedAt =
-        dropFirst || input.attempt
-          ? store.now()
-          : Math.min(oldestStartedAt, store.now());
+      const attemptStartedAt = input.attempt
+        ? store.now()
+        : Math.min(oldestStartedAt, store.now());
       const beforeAuthGen = authorityGeneration(store, communityId);
       const beforeSongGen = songAudioGeneration(store, communityId, postId);
       const attempt = input.attempt
@@ -620,8 +619,55 @@ export async function publicSongAudio(
     }
   };
 
+  /** Replaces a pre-existing kept proof with one fresh shared chain check whose
+   * verified proof is kept in `store` so concurrent listeners share it and the
+   * next seek needs zero chain reads. */
+  const verifyFresh = async (expected: KeptAudioSong): Promise<ProvedSongAudio> => {
+    const current = store.peek<KeptAudioSong>(key);
+    if (current && (current === expected || current.verifiedAt < oldestStartedAt)) {
+      store.drop(key);
+    }
+    for (let pass = 1; pass <= 2; pass++) {
+      let found: KeptAudioSong;
+      try {
+        found = await ask();
+      } catch (error) {
+        if (error instanceof AuthoritySupersededError) {
+          dropIfStale();
+          continue;
+        }
+        throw error;
+      }
+      if (!isProofFreshAndCurrent(store, found)) {
+        dropIfStale();
+        continue;
+      }
+      const local = await verifyLocalAudioSong(db, found);
+      if (local === "withdrawn") {
+        retireSongAudio(store, communityId, postId, store.now());
+        throw new CommunityError("public_song_not_found", 404);
+      }
+      if (local === "ok" && isProofFreshAndCurrent(store, found)) {
+        const cloned = structuredClone(found);
+        return {
+          config: cloned.config,
+          record: cloned.record,
+          revalidate: () => revalidateAudioSong(store, db, cloned),
+          drop,
+        };
+      }
+      if (store.peek<KeptAudioSong>(key) === found) {
+        store.drop(key);
+      } else {
+        dropIfStale();
+      }
+    }
+    return proveFreshUnshared();
+  };
+
   for (let pass = 1; pass <= 2; pass++) {
     provedInThisRequest = false;
+    const preExisting = store.peek<KeptAudioSong>(key);
     let found: KeptAudioSong;
     try {
       found = await ask();
@@ -640,7 +686,7 @@ export async function publicSongAudio(
         record: cloned.record,
         revalidate: () => revalidateAudioSong(store, db, cloned),
         drop,
-        verifyFresh: () => proveFreshUnshared(true),
+        verifyFresh: () => verifyFresh(found),
       };
     }
     if (!isProofFreshAndCurrent(store, found)) {
@@ -659,8 +705,8 @@ export async function publicSongAudio(
         record: cloned.record,
         revalidate: () => revalidateAudioSong(store, db, cloned),
         drop,
-        ...(!provedInThisRequest
-          ? { verifyFresh: () => proveFreshUnshared(true) }
+        ...(!provedInThisRequest && found === preExisting
+          ? { verifyFresh: () => verifyFresh(found) }
           : {}),
       };
     }
@@ -672,5 +718,5 @@ export async function publicSongAudio(
   }
 
   // Concurrent changes or supersessions twice: prove once unshared with a fresh attempt.
-  return proveFreshUnshared(false);
+  return proveFreshUnshared();
 }
