@@ -3,7 +3,7 @@
 import { isAbsolute, normalize } from "node:path";
 import { exact, object } from "../../packages/community/common.ts";
 import { readPrivateText } from "./installed-records.ts";
-import { Web2HostInspectError } from "./web2-host-inspect.ts";
+import { Web2HostInspectError } from "./web2-host-inspect-error.ts";
 import type {
   ContinuityDifference,
   Web2HostContinuityDiff,
