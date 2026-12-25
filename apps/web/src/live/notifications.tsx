@@ -50,7 +50,7 @@ const videoAdvice = (reason?: string) => {
   }
 };
 
-/** Operator notices for posting, speech, .eth renewal and live disk stops. */
+/** Operator notices for posting, speech, .eth renewal, backup copies and live disk stops. */
 const ownerNotices = {
   en: {
     posting_funds_low:
@@ -59,6 +59,8 @@ const ownerNotices = {
       "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.",
     ens_page:
       "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.",
+    backup_copy:
+      "No backup for two days. Ask your server operator.",
     live_disk_full:
       "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.",
   },
@@ -69,6 +71,8 @@ const ownerNotices = {
       "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر.",
     ens_page:
       "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها.",
+    backup_copy:
+      "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم.",
     live_disk_full:
       "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.",
   },
@@ -102,6 +106,8 @@ export function LiveNotifications(props: {
       return { ...shared, tone: "problem", text: "The server’s disk is nearly full or can’t be read, so new videos and songs have to wait. The space that is left is kept for the next upgrade. Free some disk space or use a larger disk." };
     if (item.kind === "site_job_failing" && item.job === "ens_page")
       return { ...shared, tone: "problem", text: notices.ens_page };
+    if (item.kind === "site_job_failing" && item.job === "backup_copy")
+      return { ...shared, tone: "problem", text: notices.backup_copy };
     if (item.kind === "site_job_failing" && item.job === "live_storage" && item.reason === "live_disk_full")
       return { ...shared, tone: "problem", text: notices.live_disk_full };
     if (item.kind === "site_job_failing" && item.job === "live_storage")
