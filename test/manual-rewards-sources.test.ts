@@ -395,6 +395,10 @@ test("live qualifiers read every pinned source to one cutoff and keep each walle
       },
     });
     assert.deepEqual(rehearsal.resultSources, both.resultSources);
+    await f.db.prepare(`INSERT INTO public_post_revisions VALUES(?,?,1,?,1,'uri',?,?,'51',?,?,0,1)`)
+      .bind(song.communityId, song.postId, grader, rewardHash(4), '{"unresolved":true}', rewardHash(5), rewardHash(6)).run();
+    await assert.rejects(both.qualifiers(offer), /reward_song_unresolved/);
+    assert.deepEqual(await both.qualifiers({ ...offer, songKey: rewardHash(9) }), []);
   } finally {
     await f.dispose();
   }

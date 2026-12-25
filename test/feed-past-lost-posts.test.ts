@@ -19,7 +19,13 @@
 // - nobody can post after it, or its author cannot post it again.
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
-import type { Hex } from "viem";
+import { createWalletClient, http, type Hex } from "viem";
+import { canonical } from "../packages/community/common.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
+import { postsAbi } from "../packages/community/post-chain.ts";
+import type { PostManifest } from "../packages/community/post-manifest.ts";
+import { postNewer } from "./fixtures/newer-songs.ts";
+import { web2Publisher } from "./fixtures/web2-first-song-chain.ts";
 import { FILES_LOST_PATH } from "../packages/community/lost-files.ts";
 import { loadJob } from "../packages/community/publication-store.ts";
 import { communityQueue, communityScheduled } from "../services/community-application.ts";
@@ -98,9 +104,9 @@ async function site(t: TestContext) {
   };
   const passed = async () => (await db.prepare("SELECT guard_id FROM transaction_guards WHERE guard_id LIKE 'files-lost:%'").all<{ guard_id: string }>())
     .results.map(({ guard_id }) => guard_id.split(":").at(-1));
-  /** What the index has read. The feed lists only songs that the site itself knows
+  /** Which manifests the index has read. The feed lists only songs that the site itself knows
    * as published, so none that was posted after the copy. */
-  const indexed = async () => (await db.prepare("SELECT post_id FROM public_post_revisions").all<{ post_id: string }>()).results.map(({ post_id }) => post_id);
+  const indexed = async () => (await db.prepare("SELECT post_id FROM public_post_revisions WHERE quarantined=0").all<{ post_id: string }>()).results.map(({ post_id }) => post_id);
   /** A new song of the same recording goes out, and the feed shows it and not the lost one. */
   const goesOn = async (lost: string) => {
     const next = await publish(), { status, text } = await feed();
@@ -112,18 +118,61 @@ async function site(t: TestContext) {
 }
 type Site = Awaited<ReturnType<typeof site>>;
 
-const STOPS = { status: 503, code: "public_ipfs_unavailable" };
-const stops = async (s: Site) => {
+const hidden = async (s: Site) => {
   const { status, text } = await s.feed();
-  assert.deepEqual({ status, code: text.match(/public_ipfs_unavailable/)?.[0] }, STOPS, text);
+  assert.equal(status, 200, text);
+  assert.deepEqual(JSON.parse(text).posts, []);
+  assert.ok(await s.db.prepare("SELECT 1 FROM public_post_revisions WHERE quarantined=1").first());
 };
+
+test("an unreadable revision hides only its song across restart, recovery and chain rewind", { timeout: 300_000 }, async (t) => {
+  const s = await site(t), { client, contents, rpc } = s.chain, older = await s.publish(), changed = await s.publish();
+  const list = async () => {
+    const { status, text } = await s.feed();
+    assert.equal(status, 200, text);
+    return (JSON.parse(text).posts as { manifest: { postId: string } }[]).map(p => p.manifest.postId);
+  };
+  assert.deepEqual(await list(), [changed.postId, older.postId]);
+  const post: PostManifest = JSON.parse((await s.db.prepare("SELECT manifest_json FROM public_post_revisions WHERE post_id=?")
+    .bind(changed.postId).first<string>("manifest_json"))!);
+  const wallet = createWalletClient({ account: web2Publisher, chain: client.chain, transport: http(client.chain!.rpcUrls.default.http[0]) });
+  const revise = async (revision: number) => {
+    const bytes = new TextEncoder().encode(canonical({ ...post, revision })), pin = await preparePin(bytes, "application/json");
+    const hash = await wallet.writeContract({
+      address: post.postsContract as Hex, abi: postsAbi, functionName: "publishRevision",
+      args: [post.communityId as Hex, post.postId as Hex, BigInt(revision - 1), BigInt(post.configurationRevision),
+        post.authorId as Hex, 0, pin.sha256, pin.uri], gas: 1_000_000n, gasPrice: 1_000_000n,
+    });
+    const receipt = await client.waitForTransactionReceipt({ hash });
+    assert.equal(receipt.status, "success");
+    await rpc("evm_mine");
+    return { restore: () => contents.set(pin.uri.slice(7), bytes), block: Number(receipt.blockNumber) };
+  };
+  const missing = await revise(2);
+  await postNewer(s.f, post, 1, s.db);
+  const [later, ...rest] = await list();
+  assert.ok(later && later !== changed.postId);
+  assert.deepEqual(rest, [older.postId]);
+  const restart = await s.copy();
+  await restart();
+  missing.restore();
+  await s.tick(false, 0);
+  assert.deepEqual(await list(), [later, changed.postId, older.postId]);
+  const replaced = await revise(3);
+  assert.deepEqual(await list(), [later, older.postId]);
+  await rpc("anvil_reorg", [Number(await rpc("eth_blockNumber")) - replaced.block + 1, []]);
+  replaced.restore();
+  await s.tick(false, 0);
+  assert.deepEqual(await list(), [later, changed.postId, older.postId]);
+  assert.equal(await s.db.prepare("SELECT MAX(revision) AS r FROM public_post_revisions WHERE post_id=?").bind(changed.postId).first("r"), 2);
+});
 
 test("the feed goes on past a song that was posted after the copy", { timeout: 300_000 }, async (t) => {
   const s = await site(t), back = await s.copy(), { postId } = await s.publish();
   await back();
   await s.f.replaceStorage();
-  await stops(s);
-  await s.settle("the feed", async () => (await s.feed()).status === 200);
+  await hidden(s);
+  await s.settle("the lost post", async () => (await s.passed()).includes(postId));
   assert.deepEqual(await s.passed(), [postId]);
   await s.goesOn(postId);
 });
@@ -140,16 +189,17 @@ test("one failed look at a lost bucket's files decides nothing, and an answer st
   assert.ok(files.length > 0);
   await back();
   await s.f.replaceStorage();
-  await stops(s);
+  await hidden(s);
   assert.deepEqual(await at(0), [], "the first look decides nothing");
   assert.deepEqual(await at(4), [], "nor does another one too soon");
-  await stops(s);
+  await hidden(s);
   for (const [cid, bytes] of files) contents.set(cid, bytes);
   assert.deepEqual(await at(5.1), [gone.postId], "the second look decides, and the other song has an answer");
   for (const [cid] of files) contents.delete(cid);
   assert.deepEqual(await at(5.2), [gone.postId]);
   assert.deepEqual(await at(9), [gone.postId], "its first failed look before the answer does not count");
   for (const [cid, bytes] of files) contents.set(cid, bytes);
+  await s.tick();
   const { status, text } = await s.feed();
   assert.equal(status, 200, text);
   assert.deepEqual(await s.indexed(), [slow.postId]);
@@ -160,7 +210,7 @@ test("a song whose file is stored again during the second look is waited for", {
     back = await s.copy(), { postId } = await s.publish(), files = [...contents].filter(([cid]) => !before.has(cid));
   await back();
   await s.f.replaceStorage();
-  await stops(s);
+  await hidden(s);
   await s.tick();
   assert.deepEqual(await s.passed(), []);
   // The pin service has answered, and the gateways are asked now.
@@ -184,6 +234,7 @@ test("a song whose file is stored again during the second look is waited for", {
   for (let run = 0; run < 2; run++) await s.tick();
   assert.deepEqual(await s.passed(), []);
   for (const [cid, bytes] of files) contents.set(cid, bytes);
+  await s.tick();
   const { status, text } = await s.feed();
   assert.equal(status, 200, text);
   assert.deepEqual(await s.indexed(), [postId]);
@@ -201,7 +252,7 @@ for (const [known, at] of [["as not signed", "publication"], ["as only begun", u
     await back!();
     assert.notEqual((await loadJob(s.db, jobId)).phase, "published");
     await s.f.replaceStorage();
-    await stops(s);
+    await hidden(s);
     await s.settle("the song", async () => (await loadJob(s.db, jobId)).phase === "failed", true);
     await s.settle("the feed", async () => (await s.feed()).status === 200, true);
     assert.equal(await s.db.prepare("SELECT error_code FROM publication_jobs WHERE job_id=?").bind(jobId).first("error_code"), "publication_storage_replaced");
@@ -225,8 +276,8 @@ for (const [known, later] of [["as signed and not as sent", false], ["as signed 
     else await s.db.prepare("DELETE FROM transaction_guards WHERE guard_id LIKE 'publisher:%' AND substr(guard_id,-66)=?").bind(transactionHash).run();
     await s.chain.mine({ method: "anvil_mine", params: ["0x40", "0x0"] });
     await s.f.replaceStorage();
-    await stops(s);
-    await s.settle("the feed", async () => (await s.feed()).status === 200);
+    await hidden(s);
+    await s.settle("the lost post", async () => (await s.passed()).includes(postId));
     const { phase } = await loadJob(s.db, jobId), { status, actual } = await operation();
     assert.deepEqual([phase, status, actual], ["failed", "settled", (receipt.gasUsed * receipt.effectiveGasPrice).toString()]);
     assert.equal((await s.db.prepare("SELECT error_code FROM publication_jobs WHERE job_id=?").bind(jobId).first("error_code")), "publication_storage_replaced");
@@ -241,14 +292,15 @@ test("a song of the new bucket is waited for, and one beside it that is gone is 
     files = [...contents].filter(([cid]) => !old.has(cid));
   assert.ok(files.length > 0);
   for (const [cid] of files) contents.delete(cid);
-  await stops(s);
+  await hidden(s);
   await s.settle("the lost song", async () => (await s.passed()).length > 0);
   for (let run = 0; run < 3; run++) {
-    await stops(s);
+    await hidden(s);
     await s.tick();
   }
   assert.deepEqual(await s.passed(), [gone.postId], "only the lost one is passed");
   for (const [cid, bytes] of files) contents.set(cid, bytes);
+  await s.tick();
   const { status, text } = await s.feed();
   assert.equal(status, 200, text);
   assert.deepEqual([text.includes(slow.postId), text.includes(gone.postId)], [true, false]);
@@ -261,10 +313,10 @@ for (const [why, given] of [["while the old bucket is not given up", false], ["w
     await back();
     if (given) await s.f.replaceStorage();
     else for (const [cid] of files) contents.delete(cid);
-    await stops(s);
+    await hidden(s);
     if (!given) for (let run = 0; run < 3; run++) {
       await s.tick();
-      await stops(s);
+      await hidden(s);
     }
     for (const [cid, bytes] of files) contents.set(cid, bytes);
     await s.tick();
@@ -284,7 +336,7 @@ test("after a second return the first bucket stays given up, and the second one 
   await second();
   await s.f.replaceStorage({ last: 2 });
   for (const [cid] of files) contents.delete(cid);
-  await stops(s);
+  await hidden(s);
   for (let run = 0; run < 2; run++) await s.tick();
   assert.deepEqual(await s.passed(), [], "both were posted within ten minutes of the choice, so nothing tells them apart");
 
@@ -300,6 +352,7 @@ test("after a second return the first bucket stays given up, and the second one 
   for (let run = 0; run < 2; run++) await s.tick();
   assert.deepEqual(await s.passed(), [gone.postId]);
   for (const [cid, bytes] of files) contents.set(cid, bytes);
+  await s.tick();
   const { status, text } = await s.feed();
   assert.equal(status, 200, text);
   assert.deepEqual(await s.indexed(), [slow.postId]);
