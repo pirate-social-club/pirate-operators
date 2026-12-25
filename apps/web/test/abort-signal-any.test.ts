@@ -73,7 +73,7 @@ test("AbortSignal.any stand-in installs only when missing and preserves abort se
     const aTrack = trackListeners(a.signal);
     const bTrack = trackListeners(b.signal);
     const cTrack = trackListeners(c.signal);
-    const combined = AbortSignal.any(new Set([a.signal, b.signal, c.signal]));
+    const combined = AbortSignal.any(new Set([a.signal, b.signal, c.signal]) as unknown as AbortSignal[]);
     assert.equal(combined.aborted, false);
     assert.equal(aTrack.added, 1);
     assert.equal(bTrack.added, 1);
