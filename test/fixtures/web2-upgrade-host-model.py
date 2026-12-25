@@ -537,11 +537,22 @@ class Upgrade(unittest.TestCase):
 
         # Down site: open drawing does not block (and upgrade tool receives --allow-drawing-interruption),
         # while an old IN_FLIGHT reward payment still refuses.
+        class DownOwner(Owner):
+            def all(self, ask=False, speech_units=None):
+                self.h.check_rewards()
+        def run_down(server):
+            out = io.StringIO()
+            with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", DownOwner),
+                  mock.patch.object(cli.signal, "signal"), mock.patch.object(clean, "clean", lambda *_: True),
+                  mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+                code = cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site")
+            server.said = out.getvalue()
+            return code
         s_down = Server()
         s_down.running.pop(WEB, None)
         s_down.lock = None
         s_down.payment, s_down.until = "web2_upgrade_reward_drawing_closing_soon", "2026-12-26T02:30:00.000Z"
-        self.assertEqual(command(s_down), 0)
+        self.assertEqual(run_down(s_down), 0)
         self.assertIs(s_down.last_check_drawings, False)
         self.assertIn("--allow-drawing-interruption", s_down.last_upgrade_flags)
         self.ends(s_down, 2)
@@ -550,7 +561,7 @@ class Upgrade(unittest.TestCase):
         s_down_pay.running.pop(WEB, None)
         s_down_pay.lock = None
         s_down_pay.payment = "web2_upgrade_old_reward_payment_in_flight"
-        self.assertEqual(command(s_down_pay), 1)
+        self.assertEqual(run_down(s_down_pay), 1)
         self.assertIs(s_down_pay.last_check_drawings, False)
         self.assertIn("web2_upgrade_old_reward_payment_in_flight", s_down_pay.said)
 
