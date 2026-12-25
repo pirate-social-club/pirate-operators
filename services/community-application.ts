@@ -394,6 +394,9 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold
   /** Private host Unix-socket proxy for Wizard-managed Telegram webhook
    * verification and Bot API delivery without exposing tokens in Worker env. */
   COMMUNITY_TELEGRAM_SERVICE?: Pick<Fetcher, "fetch">;
+  /** Private host Unix-socket service for the opt-in community coin (never
+   * exposes signer key, database, or owner actions into workerd). */
+  COMMUNITY_COIN_SERVICE?: Pick<Fetcher, "fetch">;
   TELEGRAM_WIZARD_MANAGED?: string;
   TELEGRAM_BOT_TOKEN?: string;
   TELEGRAM_WEBHOOK_SECRET?: string;

@@ -43,6 +43,7 @@ import { createWeb2PublisherProofSigner } from "./web2-publisher-proof.ts";
 import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
 import { openCommunitySpeechVault } from "./community-speech-bootstrap.ts";
 import { openCommunityTelegramSetup } from "./community-telegram-bootstrap.ts";
+import { web2PolicyHasCoinActivities } from "./community-coin-eligibility.ts";
 import { openWeb2EnsMirrorOrDisable } from "./web2-ens-mirror.ts";
 import type { EnsListenerProvider } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import type { SpeechProbeTransport } from "./community-speech-credential.ts";
@@ -938,6 +939,9 @@ export async function createProductionWeb2BootstrapInputs(
                 : {}),
             },
           }
+        : {}),
+      ...(web2PolicyHasCoinActivities(bindingPolicy)
+        ? { communityCoin: {} }
         : {}),
       ...(danceRendererEnabled
         ? {

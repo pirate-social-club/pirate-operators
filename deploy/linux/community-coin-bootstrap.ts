@@ -1,0 +1,266 @@
+import { join } from "node:path";
+import { isAddress, zeroAddress, type Address, type Hex } from "viem";
+import {
+  bytes32,
+  CommunityError,
+  insist,
+} from "../../packages/community/common.ts";
+import { directoryInstanceId } from "../../packages/community/shared-identity.ts";
+import { Chain } from "../../packages/community-coin/chain.ts";
+import {
+  networks,
+  resolveCoinNetwork,
+  type CoinNetworkName,
+} from "../../packages/community-coin/network.ts";
+import {
+  readPrivateJSON,
+  verifyRecord,
+  type SignedRecord,
+} from "./installed-records.ts";
+import type { Web2RuntimeBindingInputs } from "./web2-runtime-binding.ts";
+import type { Web2InstallPlan } from "./web2-profile-authority.ts";
+import { web2PolicyHasCoinActivities } from "./community-coin-eligibility.ts";
+import {
+  checkStandaloneOutcome,
+  createCoinEstimator,
+  createCoinProgramAdapter,
+  prepareStandaloneSend,
+} from "./community-coin-program-adapter.ts";
+import {
+  createCommunityCoinService,
+  degradedCoinOwnerPort,
+  type CoinProgramPort,
+  type CommunityCoinOwnerPort,
+} from "./community-coin-service.ts";
+import { listenCommunityCoin } from "./community-coin-socket.ts";
+import {
+  ensureCoinStorage,
+  openExistingCoinStorage,
+  readCoinNetworkChoice,
+  type CoinStorageHandle,
+} from "./community-coin-storage.ts";
+
+export interface CommunityPackageCoin {
+  network?: CoinNetworkName;
+  communityId?: Hex;
+  clock?: () => number;
+  resolveOwner?: () => Promise<Address | null> | Address | null;
+  openProgram?: (storage: CoinStorageHandle) => CoinProgramPort;
+  estimateWithoutStorage?: (
+    dollars: number,
+    perDay: number,
+    streak: boolean,
+  ) => Promise<{ coins: number; days: number }>;
+}
+
+export interface OpenedCommunityCoin {
+  degraded: boolean;
+  error?: string;
+  owner: CommunityCoinOwnerPort;
+  socketPath: string | null;
+  close(): Promise<void>;
+}
+
+async function readOptionalControllerFromWizard(
+  wizardDirectory: string,
+): Promise<Address | null> {
+  try {
+    const journal = await readPrivateJSON<{
+      request?: { controller?: unknown };
+    }>(join(wizardDirectory, "web2-wizard-original.json"), 1_048_576);
+    const controller = journal?.request?.controller;
+    if (
+      typeof controller === "string" &&
+      isAddress(controller) &&
+      controller.toLowerCase() !== zeroAddress
+    ) {
+      return controller.toLowerCase() as Address;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+async function resolveInstalledCommunityId(
+  stateRoot: string,
+  binding: Pick<Web2RuntimeBindingInputs, "policy" | "trust">,
+  override?: Hex,
+): Promise<Hex> {
+  if (override) return bytes32(override).toLowerCase() as Hex;
+  const policy = verifyRecord(binding.policy, binding.trust);
+  if (policy.preassignedCommunityKey) {
+    return directoryInstanceId(
+      6343,
+      bytes32(policy.preassignedCommunityKey),
+    ).toLowerCase() as Hex;
+  }
+  try {
+    const plan = verifyRecord(
+      await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
+        join(policy.bindingDirectory, "web2-original.json"),
+        1_048_576,
+      ),
+      binding.trust,
+    );
+    const cid = plan?.draft?.enrollment?.communityId;
+    if (typeof cid === "string") return bytes32(cid).toLowerCase() as Hex;
+  } catch {
+    // Fall through to wizard original journal.
+  }
+  try {
+    const journal = await readPrivateJSON<{
+      plan?: { config?: { communityId?: unknown } };
+    }>(join(stateRoot, "web2-wizard-original.json"), 1_048_576);
+    const cid = journal?.plan?.config?.communityId;
+    if (typeof cid === "string") return bytes32(cid).toLowerCase() as Hex;
+  } catch {
+    // No enrolled community yet.
+  }
+  throw new CommunityError("coin_community_required", 409);
+}
+
+/** Opens the single-writer community coin service under the installation's
+ * foreground control lease and binds the private Unix socket
+ * `community-coin.sock`. Refuses mainnet in code, enforces strict key/database
+ * custody, and writes zero files on disk until coin state is created. */
+export async function openInstalledCommunityCoin(
+  stateRoot: string,
+  binding: Pick<Web2RuntimeBindingInputs, "policy" | "trust" | "lease">,
+  coin: CommunityPackageCoin = {},
+): Promise<OpenedCommunityCoin> {
+  const policy = verifyRecord(binding.policy, binding.trust);
+  const { installationId } = policy;
+  insist(
+    binding.lease.installationId === installationId,
+    "community_coin_installation_changed",
+    403,
+  );
+  insist(
+    web2PolicyHasCoinActivities(policy),
+    "community_coin_activities_required",
+    409,
+  );
+
+  const networkName = coin.network ?? (await readCoinNetworkChoice(stateRoot));
+  const net = resolveCoinNetwork(networkName);
+  const communityId = await resolveInstalledCommunityId(
+    stateRoot,
+    binding,
+    coin.communityId,
+  );
+
+  const standaloneChain = new Chain(net);
+  const openProgram =
+    coin.openProgram ??
+    ((storage: CoinStorageHandle) => createCoinProgramAdapter(storage, { net }));
+
+  // Verify existing storage/key custody eagerly on start (returns null without
+  // writing anything when the community has never configured a coin).
+  const initialStorage = await openExistingCoinStorage({
+    wizardDirectory: stateRoot,
+    network: networkName,
+    chainId: net.chainId,
+    communityId,
+  });
+
+  let storagePromise: CoinStorageHandle | null = initialStorage;
+  const service = createCommunityCoinService({
+    network: networkName,
+    chainId: net.chainId,
+    communityId,
+    configurationRoot: policy.graph.stateRoots.configuration,
+    ...(coin.clock ? { clock: coin.clock } : {}),
+    resolveOwner:
+      coin.resolveOwner ?? (() => readOptionalControllerFromWizard(stateRoot)),
+    assertHeld: () => binding.lease.assertHeld(),
+    async getExistingStorage() {
+      if (storagePromise) return storagePromise;
+      storagePromise = await openExistingCoinStorage({
+        wizardDirectory: stateRoot,
+        network: networkName,
+        chainId: net.chainId,
+        communityId,
+      });
+      return storagePromise;
+    },
+    async ensureStorage() {
+      if (storagePromise) return storagePromise;
+      storagePromise = await ensureCoinStorage({
+        wizardDirectory: stateRoot,
+        network: networkName,
+        chainId: net.chainId,
+        communityId,
+      });
+      return storagePromise;
+    },
+    openProgram,
+    estimateWithoutStorage:
+      coin.estimateWithoutStorage ?? createCoinEstimator(net, standaloneChain),
+    prepareStandaloneSend: (token, to, amount) =>
+      prepareStandaloneSend(standaloneChain, token, to, amount),
+    checkStandaloneOutcome: (query) =>
+      checkStandaloneOutcome(standaloneChain, query),
+  });
+
+  if (initialStorage) {
+    // Starts catchUp() once quietly when a live coin already exists on disk.
+    await service.warmup();
+  }
+
+  let listener: Awaited<ReturnType<typeof listenCommunityCoin>>;
+  try {
+    listener = await listenCommunityCoin(
+      policy.graph.readbackKeyFile,
+      service.dispatch,
+    );
+  } catch (error) {
+    await service.close();
+    throw error;
+  }
+
+  return {
+    degraded: false,
+    owner: service.owner,
+    socketPath: listener.socketPath,
+    async close() {
+      try {
+        await listener.close();
+      } finally {
+        await service.close();
+      }
+    },
+  };
+}
+
+/** Opens the installed coin service or degrades cleanly without ever failing
+ * host startup, setup, the site, or activities. Never logs keys or paths. */
+export async function openInstalledCommunityCoinOrDegrade(
+  stateRoot: string,
+  binding: Pick<Web2RuntimeBindingInputs, "policy" | "trust" | "lease">,
+  coin: CommunityPackageCoin = {},
+): Promise<OpenedCommunityCoin> {
+  try {
+    return await openInstalledCommunityCoin(stateRoot, binding, coin);
+  } catch (error) {
+    const code =
+      error instanceof CommunityError ? error.code : "coin_unavailable";
+    let networkName: CoinNetworkName = "test";
+    try {
+      networkName = coin.network ?? (await readCoinNetworkChoice(stateRoot));
+    } catch {
+      networkName = "test";
+    }
+    const chainId = networks[networkName].chainId;
+    process.stderr.write(
+      JSON.stringify({ event: "community-coin-degraded", error: code }) + "\n",
+    );
+    return {
+      degraded: true,
+      error: code,
+      owner: degradedCoinOwnerPort(code, networkName, chainId),
+      socketPath: null,
+      async close() {},
+    };
+  }
+}

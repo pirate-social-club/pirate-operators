@@ -81,6 +81,8 @@ import {
 import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./community-release-bootstrap.ts";
 import { openInstalledCommunitySpeech, type CommunityPackageSpeech } from "./community-speech-bootstrap.ts";
 import { openInstalledCommunityTelegram, type CommunityPackageTelegram } from "./community-telegram-bootstrap.ts";
+import { openInstalledCommunityCoinOrDegrade, type CommunityPackageCoin, type OpenedCommunityCoin } from "./community-coin-bootstrap.ts";
+import type { CommunityCoinOwnerPort } from "./community-coin-service.ts";
 import {
   ONE_SHOT_DANCE_RENDERER_START_ATTEMPTS,
   openInstalledCommunityDanceRenderer,
@@ -122,6 +124,7 @@ export interface Web2BootstrapInputs {
   communityStorage?: CommunityPackageStorage;
   communitySpeech?: CommunityPackageSpeech;
   communityTelegram?: CommunityPackageTelegram;
+  communityCoin?: CommunityPackageCoin;
   communityDanceRenderer?: CommunityPackageDanceRenderer;
   communityEnsMirror?: CommunityPackageEnsMirror;
   /** Release only the foreground control lock after its listeners have stopped.
@@ -135,6 +138,7 @@ export interface Web2BootstrapInputs {
     mediaStorage?: CommunityMediaStorage;
     speechCredential?: CommunitySpeechCredential;
     telegram?: Web2TelegramSetup;
+    coin?: CommunityCoinOwnerPort;
     /** Null when the service found no usable mirror, so it is not opened again. */
     ensMirror?: Web2EnsMirrorSetup | null;
     authorization: Parameters<PairedOperatorInputs["createRuntime"]>[0];
@@ -806,6 +810,7 @@ export async function launchWeb2LocalInstallation(
   let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>> | undefined;
   let speech: Awaited<ReturnType<typeof openInstalledCommunitySpeech>> | undefined;
   let telegram: Awaited<ReturnType<typeof openInstalledCommunityTelegram>> | undefined;
+  let coin: OpenedCommunityCoin | undefined;
   let ensMirror:
     | Awaited<ReturnType<typeof openInstalledCommunityEnsMirror>>
     | undefined;
@@ -823,6 +828,13 @@ export async function launchWeb2LocalInstallation(
         runtime.wizardDirectory,
         inputs.binding,
         inputs.communityTelegram,
+      );
+    }
+    if (inputs.communityCoin) {
+      coin = await openInstalledCommunityCoinOrDegrade(
+        runtime.wizardDirectory,
+        inputs.binding,
+        inputs.communityCoin,
       );
     }
     // No container starts before the renderer it uses is ready.
@@ -860,6 +872,7 @@ export async function launchWeb2LocalInstallation(
           ...(storage ? {mediaStorage:storage.vault} : {}),
           ...(speech ? {speechCredential:speech.vault} : {}),
           ...(telegram ? {telegram:telegram.setup} : {}),
+          ...(coin ? {coin:coin.owner} : {}),
           ...(inputs.communityEnsMirror ? {ensMirror:ensMirror?.setup ?? null} : {}),
         }),
     });
@@ -902,6 +915,7 @@ export async function launchWeb2LocalInstallation(
             await step("setup", closeSetup);
             await step("renderer", closeRenderer);
             await step("telegram", () => telegram?.close());
+            await step("coin", () => coin?.close());
             await step("speech", () => speech?.close());
             await step("storage", () => storage?.close());
             await step("control", () => inputs.closeControl());
@@ -921,6 +935,7 @@ export async function launchWeb2LocalInstallation(
       if (error instanceof PairedOperatorStartupFailure) await error.close();
       await closeRenderer();
       await telegram?.close();
+      await coin?.close();
       await speech?.close();
       await storage?.close();
       await inputs.closeControl();

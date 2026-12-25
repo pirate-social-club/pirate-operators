@@ -1,9 +1,9 @@
 // Failures guarded: lazy non-creation without a coin, missing key silently
 // replaced, missing database silently recreated empty, loose permissions or
 // mismatched signer key, mainnet allowed or downgraded while live, unsafe coin
-// pictures, duplicate palm or wallet bindings, upgrade hold misread, socket
-// custody or reconnect failure after service restart, and native binding
-// derived from socket presence instead of installed activities (Dance alone).
+// pictures, upgrade hold misread, socket custody or reconnect failure after
+// service restart, and native binding derived from socket presence instead of
+// installed activities (Dance alone).
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import {
@@ -21,7 +21,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
-import type { Address, Hex } from "viem";
+import type { Hex } from "viem";
 import { generatePrivateKey } from "viem/accounts";
 import {
   web2GraphHasCoinActivities,
@@ -54,10 +54,6 @@ import { jpeg } from "./fixtures/community-image.ts";
 
 const COMMUNITY_ID = ("0x" + "ab".repeat(32)) as Hex;
 const OTHER_COMMUNITY_ID = ("0x" + "cd".repeat(32)) as Hex;
-const WALLET_A = ("0x" + "11".repeat(20)) as Address;
-const WALLET_B = ("0x" + "22".repeat(20)) as Address;
-const SUBJECT_A = ("0x" + "aa".repeat(32)) as Hex;
-const SUBJECT_B = ("0x" + "bb".repeat(32)) as Hex;
 
 async function privateSandbox(t: TestContext, prefix: string) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), prefix)));
@@ -96,7 +92,7 @@ test("coin storage stays absent without a coin and initializes key and database 
   assert.equal(dbInfo.mode & 0o777, 0o600);
   assert.equal(created.readMeta().signerAddress, firstSigner);
   assert.equal(created.readMeta().communityId, COMMUNITY_ID);
-  assert.equal(created.readMeta().launchedAt, null);
+  assert.equal(created.readMeta().stepSkipped, false);
   created.close();
 
   const reopened = await openExistingCoinStorage({
@@ -220,7 +216,7 @@ test("mainnet stays refused in code and a live mainnet coin blocks switching to 
   );
 });
 
-test("pictures validate with communityJpeg and palm bindings enforce one-to-one uniqueness", async (t) => {
+test("pictures validate with communityJpeg and skipped setup input saves separately", async (t) => {
   const wizard = await privateSandbox(t, "coin-data-");
   const handle = await ensureCoinStorage({
     wizardDirectory: wizard,
@@ -250,31 +246,6 @@ test("pictures validate with communityJpeg and palm bindings enforce one-to-one 
   assert.deepEqual(handle.readSkippedInput(), { name: "Harbor" });
   handle.clearSkippedInput();
   assert.equal(handle.readSkippedInput(), null);
-
-  assert.deepEqual(
-    handle.bindPalm("member-1", WALLET_A, SUBJECT_A, 1_800_000_000),
-    { wallet: WALLET_A },
-  );
-  assert.deepEqual(
-    handle.bindPalm("member-1", WALLET_A, SUBJECT_A, 1_800_000_010),
-    { wallet: WALLET_A },
-  );
-  assert.throws(
-    () => handle.bindPalm("member-1", WALLET_B, SUBJECT_A, 1_800_000_010),
-    /wallet_changed/,
-  );
-  assert.throws(
-    () => handle.bindPalm("member-1", WALLET_A, SUBJECT_B, 1_800_000_010),
-    /palm_conflict/,
-  );
-  assert.throws(
-    () => handle.bindPalm("member-2", WALLET_A, SUBJECT_B, 1_800_000_010),
-    /wallet_taken/,
-  );
-  assert.throws(
-    () => handle.bindPalm("member-2", WALLET_B, SUBJECT_A, 1_800_000_010),
-    /palm_taken/,
-  );
 });
 
 test("upgrade hold reader matches upgrade-hold phases and fails closed on corrupt journal", async (t) => {

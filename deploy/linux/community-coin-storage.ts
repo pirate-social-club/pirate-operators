@@ -12,7 +12,7 @@ import {
 } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { isAddress, zeroAddress, type Address, type Hex } from "viem";
+import type { Address, Hex } from "viem";
 import {
   generatePrivateKey,
   privateKeyToAccount,
@@ -55,7 +55,6 @@ const OLD_VERSION_UPGRADE_PHASES = new Set([
 ]);
 
 const PICTURE_HASH_RE = /^[0-9a-f]{64}$/;
-const SUBJECT_HASH_RE = /^0x[0-9a-f]{64}$/i;
 const COMMUNITY_ID_RE = /^0x[0-9a-f]{64}$/i;
 const KEY_HEX_RE = /^0x[0-9a-f]{64}$/;
 
@@ -71,7 +70,6 @@ export interface CoinMeta {
   chainId: number;
   communityId: Hex;
   signerAddress: Address;
-  launchedAt: number | null;
   stepSkipped: boolean;
   deliveryPaused: boolean;
   lastDeliveryAt: number | null;
@@ -105,7 +103,6 @@ export interface CoinStorageHandle {
   readonly chainId: number;
   readonly communityId: Hex;
   readMeta(): CoinMeta;
-  setLaunchedAt(launchedAt: number): void;
   setStepSkipped(skipped: boolean): void;
   setDeliveryPaused(paused: boolean): void;
   recordDelivery(summary: CoinDeliverySummary): void;
@@ -114,13 +111,6 @@ export interface CoinStorageHandle {
   clearSkippedInput(): void;
   storePicture(value: string): string;
   readPicture(hash: string): Uint8Array | null;
-  bindPalm(
-    member: string,
-    wallet: Address,
-    subjectHash: string,
-    verifiedAt: number,
-  ): { wallet: Address };
-  readPalm(member: string): { wallet: Address; subjectHash: Hex; verifiedAt: number } | null;
   close(): void;
 }
 
@@ -361,6 +351,9 @@ async function assertPrivateDbFile(dbPath: string): Promise<void> {
   }
 }
 
+/** Host-service tables inside `coin.sqlite`. Domain tables (`attempts`, `draft`,
+ * `asked`, `adding`, `rules`, `days`, `checked`, `sends`) are owned by
+ * `packages/community-coin/{coin,ledger}.ts`. */
 const EXTENSION_SCHEMA_SQL = `
 pragma journal_mode = wal;
 pragma synchronous = full;
@@ -372,7 +365,6 @@ create table if not exists meta (
   chain_id integer not null,
   community_id text not null,
   signer_address text not null,
-  launched_at integer,
   step_skipped integer not null default 0,
   delivery_paused integer not null default 0,
   last_delivery_at integer,
@@ -386,16 +378,6 @@ create table if not exists pictures (
   hash text primary key,
   bytes blob not null
 ) strict;
-create table if not exists checked (
-  member text primary key,
-  wallet text not null unique
-) strict;
-create table if not exists palm_subjects (
-  member text primary key,
-  wallet text not null unique,
-  subject_hash text not null unique,
-  verified_at integer not null
-) strict;
 `;
 
 interface MetaRow {
@@ -404,7 +386,6 @@ interface MetaRow {
   chain_id: number;
   community_id: string;
   signer_address: string;
-  launched_at: number | null;
   step_skipped: number;
   delivery_paused: number;
   last_delivery_at: number | null;
@@ -422,18 +403,6 @@ function createHandle(
   chainId: number,
   communityId: Hex,
 ): CoinStorageHandle {
-  const atomic = <T>(fn: () => T): T => {
-    db.exec("begin immediate");
-    try {
-      const result = fn();
-      db.exec("commit");
-      return result;
-    } catch (error) {
-      if (db.isTransaction) db.exec("rollback");
-      throw error;
-    }
-  };
-
   const readMeta = (): CoinMeta => {
     const row = db
       .prepare("select * from meta where one = 1")
@@ -460,7 +429,6 @@ function createHandle(
       chainId: row.chain_id,
       communityId: normalizeCommunityId(row.community_id),
       signerAddress: row.signer_address.toLowerCase() as Address,
-      launchedAt: row.launched_at,
       stepSkipped: row.step_skipped === 1,
       deliveryPaused: row.delivery_paused === 1,
       lastDeliveryAt: row.last_delivery_at,
@@ -479,16 +447,6 @@ function createHandle(
     chainId,
     communityId,
     readMeta,
-    setLaunchedAt(launchedAt: number) {
-      insist(
-        Number.isSafeInteger(launchedAt) && launchedAt > 0,
-        "timestamp_invalid",
-        400,
-      );
-      db.prepare(
-        "update meta set launched_at = coalesce(launched_at, ?) where one = 1",
-      ).run(launchedAt);
-    },
     setStepSkipped(skipped: boolean) {
       db.prepare("update meta set step_skipped = ? where one = 1").run(
         skipped ? 1 : 0,
@@ -564,102 +522,6 @@ function createHandle(
         .prepare("select bytes from pictures where hash = ?")
         .get(hash) as unknown as { bytes: Uint8Array } | undefined;
       return row ? new Uint8Array(row.bytes) : null;
-    },
-    bindPalm(
-      member: string,
-      wallet: Address,
-      subjectHash: string,
-      verifiedAt: number,
-    ): { wallet: Address } {
-      insist(
-        typeof member === "string" && member.length > 0 && member.length <= 128,
-        "invalid_json",
-        400,
-      );
-      if (typeof wallet !== "string" || !isAddress(wallet)) {
-        throw new CommunityError("address_invalid", 400);
-      }
-      const to = wallet.toLowerCase() as Address;
-      if (to === zeroAddress) {
-        throw new CommunityError("address_invalid", 400);
-      }
-      if (typeof subjectHash !== "string" || !SUBJECT_HASH_RE.test(subjectHash)) {
-        throw new CommunityError("subject_hash_invalid", 400);
-      }
-      const normalizedSubject = subjectHash.toLowerCase() as Hex;
-      insist(
-        Number.isSafeInteger(verifiedAt) && verifiedAt > 0,
-        "timestamp_invalid",
-        400,
-      );
-      return atomic(() => {
-        const byMember = db
-          .prepare(
-            "select member, wallet, subject_hash from palm_subjects where member = ?",
-          )
-          .get(member) as unknown as
-          | { member: string; wallet: string; subject_hash: string }
-          | undefined;
-        const checkedByMember = db
-          .prepare("select wallet from checked where member = ?")
-          .get(member) as unknown as { wallet: string } | undefined;
-        if (checkedByMember && checkedByMember.wallet.toLowerCase() !== to) {
-          throw new CommunityError("wallet_changed", 409);
-        }
-        if (byMember) {
-          if (byMember.wallet.toLowerCase() !== to) {
-            throw new CommunityError("wallet_changed", 409);
-          }
-          if (byMember.subject_hash.toLowerCase() !== normalizedSubject) {
-            throw new CommunityError("palm_conflict", 409);
-          }
-          db.prepare(
-            "insert or ignore into checked(member, wallet) values (?, ?)",
-          ).run(member, to);
-          return { wallet: to };
-        }
-        const byWallet = db
-          .prepare("select member from checked where wallet = ?")
-          .get(to) as unknown as { member: string } | undefined;
-        if (byWallet && byWallet.member !== member) {
-          throw new CommunityError("wallet_taken", 409);
-        }
-        const palmByWallet = db
-          .prepare("select member from palm_subjects where wallet = ?")
-          .get(to) as unknown as { member: string } | undefined;
-        if (palmByWallet && palmByWallet.member !== member) {
-          throw new CommunityError("wallet_taken", 409);
-        }
-        const bySubject = db
-          .prepare("select member from palm_subjects where subject_hash = ?")
-          .get(normalizedSubject) as unknown as { member: string } | undefined;
-        if (bySubject && bySubject.member !== member) {
-          throw new CommunityError("palm_taken", 409);
-        }
-        db.prepare(
-          "insert or ignore into checked(member, wallet) values (?, ?)",
-        ).run(member, to);
-        db.prepare(
-          "insert into palm_subjects(member, wallet, subject_hash, verified_at) values (?, ?, ?, ?)",
-        ).run(member, to, normalizedSubject, verifiedAt);
-        return { wallet: to };
-      });
-    },
-    readPalm(member: string) {
-      const row = db
-        .prepare(
-          "select wallet, subject_hash, verified_at from palm_subjects where member = ?",
-        )
-        .get(member) as unknown as
-        | { wallet: string; subject_hash: string; verified_at: number }
-        | undefined;
-      return row
-        ? {
-            wallet: row.wallet.toLowerCase() as Address,
-            subjectHash: row.subject_hash.toLowerCase() as Hex,
-            verifiedAt: row.verified_at,
-          }
-        : null;
     },
     close() {
       db.close();
@@ -816,8 +678,8 @@ export async function ensureCoinStorage(
         .prepare(
           `insert into meta(
             one, schema_version, network, chain_id, community_id, signer_address,
-            launched_at, step_skipped, delivery_paused, last_delivery_at, last_delivery_result
-          ) values (1, ?, ?, ?, ?, ?, null, 0, 0, null, null)`,
+            step_skipped, delivery_paused, last_delivery_at, last_delivery_result
+          ) values (1, ?, ?, ?, ?, ?, 0, 0, null, null)`,
         )
         .run(
           COIN_DB_SCHEMA_VERSION,
