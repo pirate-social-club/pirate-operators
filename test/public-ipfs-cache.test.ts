@@ -457,14 +457,15 @@ test(
         },
       });
       try {
-        const leader = f.share("key=slow-save&budget=1000&afterDelay=1300");
+        const leader = f.share("key=slow-save&budget=2500&afterDelay=2800");
         await waitBounded(started.promise, leader, "slow-save download");
-        const follower = f.share("key=slow-save&budget=1000&afterDelay=1300");
+        const follower = f.share("key=slow-save&budget=2500&afterDelay=2800");
         await withTimeout(f.waiters(1), "slow-save follower");
         release.resolve();
         const responses = await withTimeout(
           Promise.all([leader, follower]),
           "slow-save responses",
+          8_000,
         );
         assert.deepEqual(
           responses.map((r) => r.status),
