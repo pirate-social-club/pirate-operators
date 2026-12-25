@@ -180,6 +180,7 @@ export function createCommunityVideoPorts(options: {
         const capability = await options.media.capability(
           song.songKey,
           song.songRevision,
+          signal,
         );
         if (!capability.publicPosting.allowed) {
           const code = postingRefusal(capability.publicPosting.reason);

@@ -221,6 +221,15 @@ export class MediaAttemptController {
     this.pauseRevision++;
     this.abort?.abort();
   }
+  private async wire<T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> {
+    const abort = new AbortController();
+    this.abort = abort;
+    try {
+      return await run(abort.signal);
+    } finally {
+      if (this.abort === abort) this.abort = undefined;
+    }
+  }
   dispose() {
     this.disposed = true;
     this.pause();
@@ -484,26 +493,20 @@ export class MediaAttemptController {
     try {
       let status: MediaStatus;
       if (command === "reserve")
-        status = await this.ports.client.reserve(record.intent, record.accountId);
+        status = await this.wire((signal) =>
+          this.ports.client.reserve(record.intent, record.accountId, signal));
       else {
         if (!record.status)
           throw new Error("Reservation acknowledgement is missing");
-        if (command === "upload") {
-          this.abort = new AbortController();
-          try {
-            status = await this.ports.client.upload(
-              record.status.id,
-              record.file,
-              this.abort.signal,
-              record.accountId,
-            );
-          } finally {
-            this.abort = undefined;
-          }
-        } else if (command === "retry")
-          status = await this.ports.client.retry(record.status.id, record.accountId);
+        if (command === "upload")
+          status = await this.wire((signal) =>
+            this.ports.client.upload(record.status!.id, record.file, signal, record.accountId));
+        else if (command === "retry")
+          status = await this.wire((signal) =>
+            this.ports.client.retry(record.status!.id, record.accountId, signal));
         else
-          status = await this.ports.client.abandon(record.status.id, record.accountId);
+          status = await this.wire((signal) =>
+            this.ports.client.abandon(record.status!.id, record.accountId, signal));
       }
       await this.accept(status, active); // Persist late replies even if paused meanwhile.
       active.assert();
@@ -534,7 +537,8 @@ export class MediaAttemptController {
       active.assert();
       try {
         await this.accept(
-          await this.ports.client.reserve(this.require().intent, this.ports.accountId),
+          await this.wire((signal) =>
+            this.ports.client.reserve(this.require().intent, this.ports.accountId, signal)),
           active,
         );
       } catch (error) {
@@ -597,7 +601,8 @@ export class MediaAttemptController {
     // receiving/queued/processing response never triggers another upload.
     let status: MediaStatus;
     try {
-      status = await this.ports.client.status(record.status.id, record.accountId);
+      status = await this.wire((signal) =>
+        this.ports.client.status(record.status!.id, record.accountId, signal));
     } catch (error) {
       if (unknownToHost(error)) return this.over(active);
       if (notSignedIn(error)) {
@@ -666,7 +671,7 @@ export class MediaAttemptController {
     if (!stored) return;
     const id = mediaHeldByHost(stored) ? stored.status!.id : undefined;
     const answer = id
-      ? await this.ports.client.status(id, stored.accountId).catch(() => undefined)
+      ? await this.wire((signal) => this.ports.client.status(id, stored.accountId, signal)).catch(() => undefined)
       : undefined;
     active.assert();
     if (answer?.id !== id || !held(answer))
@@ -707,10 +712,8 @@ export class MediaAttemptController {
       // capability. No public consent or permission is inferred here.
       if (input.publicConsent !== true)
         throw new MediaHttpError(403, "media_public_posting_not_permitted");
-      const capability = await this.ports.client.capability(
-        input.song.songKey,
-        input.song.songRevision,
-      );
+      const capability = await this.wire((signal) =>
+        this.ports.client.capability(input.song.songKey, input.song.songRevision, signal));
       if (!capability.publicPosting.allowed)
         throw new MediaHttpError(403, postingRefusal(capability.publicPosting.reason));
       const minSamples =

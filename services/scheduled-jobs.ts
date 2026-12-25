@@ -120,7 +120,7 @@ export class ScheduledJobs {
     return [...this.states].flatMap(([job, { failures, since, code }]) =>
       failures && now - since >= NOTICE_MS
         // Only here does the notice say why: the words that stay are a member's,
-        // or the live writer's disk is full rather than unreachable.
-        ? [{ job, since, ...((job === "practice_cleanup" || (job === "live_storage" && code === "live_disk_full")) && { code }) }] : []);
+        // the live writer's disk is full, or upload room is low before posting stops.
+        ? [{ job, since, ...((job === "practice_cleanup" || (job === "live_storage" && code === "live_disk_full") || (job === "media_space" && code === "post_room_low")) && { code }) }] : []);
   }
 }

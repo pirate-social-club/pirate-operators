@@ -3,6 +3,7 @@
 // captures the microphone and streams to the operator socket the acceptance
 // host exposes. Not the live router; see docs/archive/handoffs/karaoke-learner-handoff.md and
 // docs/archive/handoffs/karaoke-capture-handoff.md.
+import "../abort-signal-any.ts";
 import { render } from "@solidjs/web";
 import { createSignal, Show } from "solid-js";
 import {

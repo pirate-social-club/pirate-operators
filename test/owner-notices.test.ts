@@ -22,6 +22,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { keccak256, stringToHex, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { POST_ROOM_LOW } from "../packages/community-media/room.ts";
 import type { CommunityNotifications } from "../apps/web/src/api-contract.ts";
 import {
   createCommunitySpeechCredential,
@@ -749,6 +750,61 @@ test("Karaoke timing failures reach ScheduledJobs without stopping other jobs an
   copyOverdue = false;
   clock += MINUTE;
   await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(jobs.failing(), []);
+
+  // Less than POST_ROOM_LOW (5 GiB) left for posts rings the owner's bell before posting stops.
+  let uploads = POST_ROOM_LOW - 1;
+  const roomEnv = {
+    ...env(null),
+    COMMUNITY_PIN_SERVICE: {
+      fetch: async () => Response.json({ bytes: 100 * 1024 ** 3, uploads, below: 0 }),
+    },
+  } as unknown as CommunityEnv;
+  clock += MINUTE;
+  await communityScheduled(roomEnv, ports, jobs);
+  clock += MINUTE;
+  await communityScheduled(roomEnv, ports, jobs);
+  assert.deepEqual(jobs.failing().map(({ job, code }) => ({ job, code })), [{ job: "media_space", code: "post_room_low" }]);
+  const ownerLowReply = await communityNotificationsApi(
+    new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: owner.cookie } }),
+    { db, context, rewards: null, dance: true, failing: () => jobs.failing(), controller: async () => owner.wallet, now: () => clock },
+  );
+  const memberLowReply = await communityNotificationsApi(
+    new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: member.cookie } }),
+    { db, context, rewards: null, dance: true, failing: () => jobs.failing(), controller: async () => owner.wallet, now: () => clock },
+  );
+  const ownerLowItems = ((await ownerLowReply.json()) as CommunityNotifications).items;
+  assert.deepEqual(
+    ownerLowItems.map((item) =>
+      item.kind === "site_job_failing" ? { job: item.job, reason: item.reason } : item.kind,
+    ),
+    [{ job: "media_space", reason: "post_room_low" }],
+  );
+  const lowId = ownerLowItems[0]!.id;
+  assert.match(lowId, /^media_space:\d+:post_room_low$/);
+  assert.deepEqual(((await memberLowReply.json()) as CommunityNotifications).items, []);
+
+  // Escalating from low room to a full disk keeps since but changes the notice id so the bell lights again.
+  uploads = 0;
+  clock += MINUTE;
+  await communityScheduled(roomEnv, ports, jobs);
+  const ownerFullReply = await communityNotificationsApi(
+    new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: owner.cookie } }),
+    { db, context, rewards: null, dance: true, failing: () => jobs.failing(), controller: async () => owner.wallet, now: () => clock },
+  );
+  const ownerFullItems = ((await ownerFullReply.json()) as CommunityNotifications).items;
+  assert.deepEqual(
+    ownerFullItems.map((item) =>
+      item.kind === "site_job_failing" ? { job: item.job, reason: item.reason } : item.kind,
+    ),
+    [{ job: "media_space", reason: undefined }],
+  );
+  assert.notEqual(ownerFullItems[0]!.id, lowId);
+  assert.equal(ownerFullItems[0]!.at, ownerLowItems[0]!.at);
+
+  uploads = POST_ROOM_LOW;
+  clock += MINUTE;
+  await communityScheduled(roomEnv, ports, jobs);
   assert.deepEqual(jobs.failing(), []);
 
   // On an empty database alignUntimedSongs skips chain reads; with a published
