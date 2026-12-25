@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, waitFor, within } from "storybook/test";
+import { inArabic } from "../../test/story-language.ts";
 import { WalletSponsoredSendSheet } from "./established/wallet-sponsored-send-sheet.tsx";
 import {
   createWalletSendStoryDependencies,
@@ -81,7 +82,7 @@ export const DetailsAndReview: Story = {
     await expect(
       await sheet.findByRole("button", { name: "Send 5 test USDm" }),
     ).toBeEnabled();
-    await expect(sheet.getByText("0.02 test USDm reserved")).toBeVisible();
+    await expect(sheet.getByText("Up to 0.02 USDm")).toBeVisible();
     await userEvent.click(
       sheet.getByRole("button", { name: "Change" }),
     );
@@ -181,6 +182,15 @@ const recorded = (
   },
 });
 
+/** The rest of Review is English only. */
+export const ReviewArabic: Story = {
+  ...Review,
+  beforeEach: inArabic,
+  play: async (context) => {
+    await Review.play!(context);
+    await expect(within(document.body).getByText("حتى \u20680.02 USDm\u2069")).toBeVisible();
+  },
+};
 export const Sending = recorded("sending", "Sending", "5 test USDm to 0x9f2c…3a1c", []);
 export const Declined = recorded("declined", "Couldn’t confirm the send", "Check your wallet before you send again.", ["Try again", "Cancel"]);
 const failed = recorded("failed", "Send failed", "Your 5 test USDm didn’t move.", ["Try again"]);
@@ -235,7 +245,17 @@ export const InWallet: Story = {
   },
 };
 export const InWalletSent = answered("hosted-sent", "Sent", ["Done"]);
-export const InWalletFailed = answered("hosted-failed", "Send failed", ["Try again", "Cancel"]);
+const failedInWallet = answered("hosted-failed", "Send failed", ["Try again", "Cancel"]);
+export const InWalletFailed: Story = {
+  ...failedInWallet,
+  play: async (context) => {
+    await failedInWallet.play!(context);
+    const sheet = within(document.body);
+    await expect(sheet.getByText(/Your test USDm didn’t move/)).toBeVisible();
+    await expect(sheet.getByRole("link", { name: "View transaction" })).toBeVisible();
+    await expect(sheet.queryByText("View transaction")).toBeNull();
+  },
+};
 export const InWalletUnknown = answered("hosted-unknown", "Couldn’t confirm the send", ["Open wallet history"]);
 
 export const AuthorizationExpired: Story = {

@@ -9,14 +9,6 @@ import type { EIP1193Provider, WalletOrder, WalletResult } from "./live-storage-
 
 export const transactionHref = (hash: string) => "https://gnosisscan.io/tx/" + hash;
 
-export function TransactionLink(props: {label: "Approval" | "Purchase"; hash: string}) {
-  return <a class="grid min-w-0 gap-1 text-sm underline" target="_blank" rel="noopener noreferrer"
-    href={transactionHref(props.hash)}>
-    {props.label} transaction
-    <code class="break-all text-xs sm:text-sm">{props.hash}</code>
-  </a>;
-}
-
 /** Never less than what is paid. Small fees keep their first digit. */
 export function roundedUp(units: bigint, decimals: number) {
   const digits = units.toString().padStart(decimals + 1, "0").slice(-decimals);

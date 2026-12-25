@@ -396,8 +396,11 @@ export const UploadStopped: Story = {
     await userEvent.click(await button(canvasElement, "Stop"));
     await button(canvasElement, "Try again");
     await waitFor(() =>
-      expect(within(canvasElement).getByText("Stopped. Your video is saved here.")).toBeInTheDocument(),
+      expect(within(canvasElement).getByRole("heading", { name: "Upload stopped" })).toBeVisible(),
     );
+    await expect(within(canvasElement).getByText("Your video is saved here.")).toBeVisible();
+    await button(canvasElement, "Close");
+    await expect(within(canvasElement).queryByRole("button", { name: "Back" })).toBeNull();
     await button(canvasElement, "Start over");
   },
 };
@@ -479,10 +482,13 @@ export const NoRoomTriedAgain: Story = {
 function SavedPost(props: {
   saved: Partial<MediaAttempt>;
   answers: readonly { status?: number; body: unknown }[];
+  /** The host has the whole video by the time the author starts over. */
+  held?: boolean;
   onOpenChange?: (open: boolean) => void;
 }) {
   let saved: MediaAttempt | null | undefined;
   let at = 0;
+  let refused = false;
   return (
     <VideoPost
       onOpenChange={props.onOpenChange}
@@ -501,7 +507,12 @@ function SavedPost(props: {
       }}
       client={mediaClient(
         () => "story",
-        async () => {
+        async (_input, init) => {
+          if (props.held && init?.method === "DELETE") {
+            refused = true;
+            return Response.json({ error: "media_already_held" }, { status: 409 });
+          }
+          if (refused) return Response.json({ ...UPLOADING, state: "queued" });
           const answer = props.answers[Math.min(at++, props.answers.length - 1)]!;
           return Response.json(answer.body, { status: answer.status ?? 200 });
         },
@@ -526,6 +537,22 @@ export const UploadedThenLeaves: Story = {
     leave.mockClear();
     await userEvent.click(await button(canvasElement, "Try again"));
     await waitFor(() => expect(leave).toHaveBeenCalledWith(false));
+  },
+};
+
+/** Start over, when another tab has already finished the upload. */
+export const Uploaded: Story = {
+  ...phone,
+  render: () => (
+    <SavedPost saved={{ status: UPLOADING, stopped: true }} answers={[{ body: UPLOADING }]} held onOpenChange={leave} />
+  ),
+  play: async ({ canvasElement }) => {
+    await userEvent.click(await button(canvasElement, "Start over"));
+    await expect(
+      await within(canvasElement).findByRole("heading", { name: "Video uploaded" }, { timeout: 5_000 }),
+    ).toBeVisible();
+    await button(canvasElement, "Close");
+    await button(canvasElement, "Home");
   },
 };
 

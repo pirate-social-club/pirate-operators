@@ -188,6 +188,8 @@ export const CheckFailed = {
     await button(root, "Check again");
     if (!root.textContent?.includes("Couldn’t check your dance"))
       throw new globalThis.Error("Expected the failed check: " + root.textContent);
+    if ([...root.querySelectorAll("button")].some(b => b.textContent?.trim() === "Back to dance"))
+      throw new globalThis.Error("The cross goes back; Check again is the only button");
   },
 };
 export const AlreadyWaiting = { render: render("pending") };
