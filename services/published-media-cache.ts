@@ -484,6 +484,16 @@ async function pinnedRangeReads(
   const expectedSlice = localBytes
     ? localBytes.subarray(start, endByte + 1)
     : undefined;
+  const verifySlice = async (slice: Uint8Array): Promise<boolean> => {
+    if (expectedSlice) return bytesEqual(slice, expectedSlice);
+    if (byteLength <= TRIM_PROBE_MAX_BYTES) {
+      if (slice.length !== byteLength) return false;
+      if (viemSha256(slice) !== verifiedIntent.sha256) return false;
+      const computed = await preparePin(slice, verifiedIntent.mediaType);
+      return computed.uri === verifiedIntent.uri;
+    }
+    return true;
+  };
   const looks = [
     [publicGateways[1], PRIMARY_GATEWAY_TIMEOUT_MS],
     [publicGateways[0], PRIMARY_GATEWAY_TIMEOUT_MS],
@@ -538,13 +548,13 @@ async function pinnedRangeReads(
             }
             const slice = await readBoundedStream(response.body, probeLength);
             if (slice.length !== probeLength) return false;
-            return expectedSlice ? bytesEqual(slice, expectedSlice) : true;
+            return verifySlice(slice);
           }
           if (response.status === 200 && byteLength <= TRIM_PROBE_MAX_BYTES) {
             if (!response.body) return false;
             const slice = await readBoundedStream(response.body, byteLength);
             if (slice.length !== byteLength) return false;
-            return expectedSlice ? bytesEqual(slice, expectedSlice) : true;
+            return verifySlice(slice);
           }
           // Reject 200 OK on larger files immediately without reading the body.
           await response.body?.cancel().catch(() => {});

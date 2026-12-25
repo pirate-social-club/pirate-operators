@@ -665,11 +665,11 @@ export async function consumeDailyMediaCacheBudget(
     const updated = await db
       .prepare(
         `UPDATE karaoke_state
-         SET value = CAST(CAST(value AS INTEGER) + ? AS TEXT)
+         SET value = CAST(CAST(value AS INTEGER) + CAST(? AS INTEGER) AS TEXT)
          WHERE key = ?
            AND value GLOB '[0-9]*'
            AND value NOT GLOB '*[^0-9]*'
-           AND CAST(value AS INTEGER) + ? <= ?`,
+           AND CAST(value AS INTEGER) + CAST(? AS INTEGER) <= CAST(? AS INTEGER)`,
       )
       .bind(bytes, key, bytes, limit)
       .run();

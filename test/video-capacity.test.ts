@@ -1431,10 +1431,10 @@ test("the local copy stays when storage loses the file during the local look", a
     get(real, name) {
       const value: unknown = Reflect.get(real, name);
       if (typeof value !== "function") return value;
-      if (name !== "head") return value.bind(real);
+      if (name !== "head" && name !== "get") return value.bind(real);
       return async (key: string) => {
         if (key === post.renditionKey) storage = "missing";
-        return real.head(key);
+        return name === "head" ? real.head(key) : real.get(key);
       };
     },
   });
