@@ -293,10 +293,12 @@ export function StoragePage(
   },
 ) {
   const [confirmingGone, setConfirmingGone] = createSignal(false);
-  createEffect(() => {
-    if (!props.busy && (props.error !== "other-bucket" || !props.onOldStorageGone))
-      setConfirmingGone(false);
-  });
+  createEffect(
+    () => !props.busy && (props.error !== "other-bucket" || !props.onOldStorageGone),
+    (clear) => {
+      if (clear) setConfirmingGone(false);
+    },
+  );
   const inField = () => ["empty", "not-saved", "rejected", "other-bucket"].includes(props.error ?? "");
   return (
     <SetupShell step="storage">

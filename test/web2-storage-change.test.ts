@@ -1218,6 +1218,7 @@ export async function openInstalledCommunityStorage(wizardDirectory, binding, st
 
   // Fallback to host records (web2-original.json + web2-private-practice-activation.json) when wizard journal/sidecar are gone!
   await rm(join(f.root, "wizard", "web2-wizard-original.json"), { force: true });
+  await rm(join(f.root, "wizard", "web2-wizard-initialized.json"), { force: true });
   await rm(join(f.root, "wizard", "web2-activation-sidecar.json"), { force: true });
   f.filebase.key("token-3");
   const vaultForBucket3 = await openCommunityMediaVault({
@@ -1412,7 +1413,6 @@ test("Point 4 (upgrade CLI): upgrading a launch-version site moved to another bu
   });
   t.after(async () => {
     await agent.close();
-    await agentLease.release();
   });
 
   // Seed launch-version moved-bucket state: rev 1 confirmed at generation 1, then generation 2 saved

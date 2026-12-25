@@ -1642,7 +1642,7 @@ export async function createWeb2Setup(
           journal.revision++;
           journal.pending = "installation-prepare";
           await save();
-          await pinConfigurationsAgain();
+          if (input.mediaStorage) await pinConfigurationsAgain();
           const proposed = await input.installation.prepare(
             structuredClone(journal.installDraft),
             structuredClone(journal.installationReselection) ?? undefined,
