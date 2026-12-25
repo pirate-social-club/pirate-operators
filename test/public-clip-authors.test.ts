@@ -110,8 +110,15 @@ test("a warm page asks once about its authors and hides a blocked one at once", 
         assert.deepEqual([answer.status, await answer.json()], [200, { blocked }]);
       },
       play = () => f.application.fetch(`/api/media/${theirs[0]}/playback`);
+    // A hundred newer videos of that account, as many as Home reads in one go.
+    await db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100)
+      INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body)
+      SELECT 'many-'||i,community_id,account_id,'many_'||i,revision,state,purpose,expires_at,ready_at+60000+i,
+        json_set(body,'$.id','many-'||i,'$.requestId','many_'||i,'$.readyAt',ready_at+60000+i)
+      FROM n,community_media WHERE id=?`).bind(theirs[0]).run();
     await block(true);
     assert.deepEqual(await feed(), { ids: ours, chainReads: 0 });
+    await db.prepare("DELETE FROM community_media WHERE id LIKE 'many-%'").run();
     const clip = await play();
     assert.deepEqual([clip.status, await clip.json()], [410, { error: "media_unavailable" }]);
     await block(false);

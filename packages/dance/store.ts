@@ -1,3 +1,4 @@
+import { isBlocked } from "../community/blocks.ts";
 import { canonical, hashJson, insist, token } from "../community/common.ts";
 import {
   DANCE_VERSION,
@@ -408,9 +409,12 @@ export class DanceStore implements DanceCaptureRepositoryV2 {
       canonical,
     };
   }
+  /** The owner's queue. A blocked member's recording cannot be played, so the
+   * dance waits outside it until the block ends. */
   async scan(c: string, after: string | null, limit: number) {
     const r = await this.stmt(
-      "SELECT review_id FROM dance_reviews WHERE community_id=? AND state='awaiting_review' AND (? IS NULL OR review_id>?) ORDER BY review_id LIMIT ?",
+      `SELECT review_id FROM dance_reviews WHERE community_id=? AND state='awaiting_review' AND NOT ${isBlocked("account_id")}
+        AND (? IS NULL OR review_id>?) ORDER BY review_id LIMIT ?`,
       c,
       after,
       after,
@@ -684,7 +688,8 @@ export class DanceStore implements DanceCaptureRepositoryV2 {
     return hashJson({ version: DANCE_VERSION, operation, body });
   }
 }
-/** The dances that wait for this reviewer, who may not judge an own one. The last
+/** The dances that wait for this reviewer, who may not judge an own one, without
+ * those of blocked members, as in the queue. The last
  * one sent is `newestAt`, and the first to expire ends at `firstEndsAt`. `toldAt` is when
  * one of them last gave a reason to tell: it was sent, or had only `soonMs` left. */
 export async function dancesToReview(
@@ -700,6 +705,7 @@ export async function dancesToReview(
         max(CASE WHEN ends-?<=? THEN ends-? ELSE sent END) AS toldAt FROM (
         SELECT json_extract(receipt_json,'$.reviewDeadlineMs') AS ends,json_extract(receipt_json,'$.trustedSubmittedAtMs') AS sent
         FROM dance_reviews WHERE community_id=? AND account_id<>? AND state='awaiting_review' AND local_denied=0
+          AND NOT ${isBlocked("account_id")}
       ) WHERE ends>?`,
     )
     .bind(soonMs, now, soonMs, communityId, reviewerAccountId, now)
