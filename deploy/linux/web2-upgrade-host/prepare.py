@@ -10,7 +10,7 @@ import time
 from base import (
     IMAGE, HEX, KEYS, SETUP, SRV, Stop, canonical_digest, digest, give, plain_path, require, require_space, same, say, utc,
 )
-from host import PAGE
+from host import PAGE, WRITER_FILES
 
 WEEK = 7 * 24 * 3600 * 1000  # An approval is for this week, not for any later time.
 
@@ -32,11 +32,14 @@ class Copy:
         manifest = pinned("release-build-manifest.json", files["release-build-manifest.json"]["sha256"])
         body = pinned("bootstrap-body.json", files["bootstrap-body.json"]["sha256"])
         oci = manifest["oci"]
+        writer = {name: body["files"]["source/deploy/bee-writer/" + name] for name in WRITER_FILES
+                  if "source/deploy/bee-writer/" + name in body["files"]}
         found = {"files": {**files, "shipment.json": {"sha256": self.h.release, "size": 0}}, "root": oci["installedReleasePath"],
                  "imageId": oci["imageId"], "planDirectory": oci["planDirectory"], "sourceHead": manifest["sourceHead"],
-                 "installedFiles": len(body["files"])}
+                 "installedFiles": len(body["files"]), "writerFiles": writer}
         require(plain_path(found["root"]) and plain_path(found["planDirectory"]) and IMAGE.fullmatch(found["imageId"])
-                and all(HEX.fullmatch(row["sha256"]) and type(row["size"]) is int for row in found["files"].values()), "release_unexpected")
+                and all(HEX.fullmatch(row["sha256"]) and type(row["size"]) is int for row in found["files"].values())
+                and all(HEX.fullmatch(pin) for pin in writer.values()), "release_unexpected")
         require("source/deploy/linux/" + PAGE in body["files"], "release_has_no_approval_page")
         return found
 
@@ -184,6 +187,7 @@ class Copy:
         require(release["planDirectory"] == now["bindingDirectory"], "release_plan_directory_changed",
                 installed=now["bindingDirectory"], release=release["planDirectory"])
         h.check_docker()  # Before anyone is asked to sign. Switch checks again.
+        h.check_writer(self.folder)  # Before anyone is asked to sign. Switch checks again.
         self.room(h.check_space)  # The next two copy the database.
         h.check_live()
         h.check_rewards()

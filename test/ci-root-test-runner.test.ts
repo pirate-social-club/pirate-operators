@@ -254,6 +254,51 @@ test(
 );
 
 test(
+  "community-live-slow-chain runs without a neighbour file while the rest of its shard stays parallel",
+  { timeout: 30_000 },
+  async (t) => {
+    const root = await fixture(t);
+    const parallel = ["a.test.ts", "b.test.ts", "c.test.ts"];
+    for (const name of parallel) await writeCase(root, name, false, parallel);
+    const solo = "community-live-slow-chain.test.ts";
+    await writeCase(root, solo);
+    const result = await invoke(root, "1/1", { concurrency: "3" });
+    assert.equal(result.code, 0, result.stderr + result.stdout);
+    const xml = await readFile(join(root, ".local", "root-tests-1.xml"), "utf8");
+    assert.match(xml, /<\/testsuites>/);
+    for (const name of [...parallel, solo]) {
+      assert.ok(result.stdout.includes(name), `spec missing ${name}`);
+      assert.ok(xml.includes(`name="${name}"`), `JUnit missing ${name}`);
+    }
+    const events = (await readFile(join(root, "events.jsonl"), "utf8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as { name: string; kind: string; pid: number });
+    let active = 0,
+      peak = 0,
+      soloActive = false;
+    for (const event of events) {
+      if (event.kind === "start") {
+        active++;
+        if (event.name === solo) {
+          assert.equal(active, 1, `${solo} started alongside another test file`);
+          soloActive = true;
+        } else {
+          assert.equal(soloActive, false, `${event.name} started alongside ${solo}`);
+        }
+        peak = Math.max(peak, active);
+      } else {
+        if (event.name === solo) soloActive = false;
+        active--;
+      }
+    }
+    assert.equal(active, 0);
+    assert.equal(peak, 3);
+    assert.equal(new Set(events.map((e) => e.pid)).size, 4);
+  },
+);
+
+test(
   "assertion and load errors fail the process while both reporters retain results",
   { timeout: 30_000 },
   async (t) => {

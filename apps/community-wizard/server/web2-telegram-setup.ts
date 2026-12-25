@@ -45,9 +45,12 @@ export interface Web2TelegramBotView {
   cleanupCustodyMissing?: boolean;
   connectedAt?: number;
   disconnectedAt?: number;
+  /** The owner skipped the step that asks for a first bot. */
+  stepSkipped?: true;
 }
 
 export type Web2TelegramOutcome =
+  | { action: "telegram-skip"; state: "skipped" }
   | {
       action: "telegram-connect";
       state: "connected";
@@ -145,6 +148,8 @@ interface PersistedTelegramState {
   pendingCleanups?: PendingCleanup[];
   connectedAt?: number;
   disconnectedAt?: number;
+  /** Asked once for each community, also after a new setup link or another browser. */
+  stepSkipped?: true;
   updatedAt: number;
 }
 
@@ -175,6 +180,15 @@ export interface Web2TelegramSetupInputs {
 const BOT_TOKEN_PATTERN = /^([0-9]{5,20}):([A-Za-z0-9_-]{21,128})$/;
 const USERNAME_PATTERN = /^[A-Za-z0-9_]{3,64}$/;
 const REQUEST_ID_PATTERN = /^[a-f0-9]{16,128}$/;
+const GUEST_PRIVATE_COMMANDS = [
+  { command: "songs", description: "Choose a song to practice" },
+  { command: "resume", description: "Continue your current lesson" },
+  { command: "stop", description: "End your current lesson" },
+  { command: "download", description: "Download the current song" },
+  { command: "history", description: "Download your private lesson history" },
+  { command: "website", description: "Open the current song on the website" },
+  { command: "help", description: "Show available commands" },
+] as const;
 
 function generationTokenName(generation: number): string {
   return `bot-token-g${generation}.secret`;
@@ -501,6 +515,13 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     return "unavailable";
   }
 
+  async function registerPrivateCommands(botToken: string): Promise<void> {
+    await callBotApi<boolean>(botToken, "setMyCommands", {
+      scope: { type: "all_private_chats" },
+      commands: GUEST_PRIVATE_COMMANDS,
+    }).catch(() => undefined);
+  }
+
   async function deleteWebhook(
     botToken: string,
   ): Promise<"ok" | "declined" | "unavailable"> {
@@ -630,90 +651,94 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     }
     const webhookUrl = candidate.webhookUrl || fallbackWebhookUrl;
     insist(webhookUrl, "web2_telegram_origin_required", 409);
-    let hooked: "ok" | "declined" | "unavailable";
     try {
-      hooked = await registerWebhook(
-        tokenBuf.toString("utf8"),
+      let hooked: "ok" | "declined" | "unavailable";
+      try {
+        hooked = await registerWebhook(
+          tokenBuf.toString("utf8"),
+          webhookUrl,
+          secretBuf.toString("utf8"),
+        );
+      } finally {
+        secretBuf.fill(0);
+      }
+      if (hooked === "unavailable") {
+        return { state: "unconfirmed", candidate };
+      }
+      if (hooked === "declined") {
+        const cleared: PersistedTelegramState = {
+          ...current,
+          pendingCandidate: undefined,
+          updatedAt: clock(),
+        };
+        delete cleared.pendingCandidate;
+        await saveState(cleared);
+        await removeGenerationFiles(candidate.generation);
+        return { state: "declined" };
+      }
+
+      // Webhook is confirmed on the candidate generation. Switch active
+      // generation and record any distinct prior bot's cleanup (including any
+      // same-bot backup generations held for that prior bot) in a single atomic
+      // state.json commit before updating active delivery files.
+      const nextCleanups: PendingCleanup[] = [];
+      const unlinkImmediately: number[] = [];
+      for (const existing of current.pendingCleanups ?? []) {
+        if (existing.botId === candidate.botId) {
+          // Re-connecting a bot that had a pending retired entry: its freshly
+          // confirmed setWebhook supersedes that cleanup without deleting it.
+          if (existing.generation !== candidate.generation) {
+            unlinkImmediately.push(existing.generation);
+          }
+        } else {
+          nextCleanups.push(existing);
+        }
+      }
+
+      if (current.state === "connected" && current.generation > 0 && current.botId) {
+        const priorGens = [
+          ...(current.sameBotBackupGenerations ?? []),
+          current.generation,
+        ].filter((g) => g !== candidate.generation);
+        if (current.botId !== candidate.botId) {
+          for (const gen of priorGens) {
+            nextCleanups.push({ generation: gen, botId: current.botId });
+          }
+        } else {
+          unlinkImmediately.push(...priorGens);
+        }
+      }
+
+      const connectedAt = clock();
+      let promoted: PersistedTelegramState = {
+        schema: "pirate.web2-telegram-setup/1",
+        state: "connected",
+        generation: candidate.generation,
+        lastAllocatedGeneration: Math.max(
+          highestGeneration(current),
+          candidate.generation,
+        ),
+        botId: candidate.botId,
+        username: candidate.username,
+        requestId: candidate.requestId,
         webhookUrl,
-        secretBuf.toString("utf8"),
-      );
+        ...(nextCleanups.length > 0
+          ? { pendingCleanups: dedupeCleanups(nextCleanups) }
+          : {}),
+        connectedAt,
+        updatedAt: connectedAt,
+      };
+      await saveState(promoted);
+      await syncActiveDeliveryFiles(promoted);
+      for (const gen of new Set(unlinkImmediately)) {
+        await removeGenerationFiles(gen);
+      }
+      await registerPrivateCommands(tokenBuf.toString("utf8"));
+      promoted = await drainPendingCleanups(promoted, new Set([candidate.botId]));
+      return { state: "connected", persisted: promoted };
     } finally {
       tokenBuf.fill(0);
-      secretBuf.fill(0);
     }
-    if (hooked === "unavailable") {
-      return { state: "unconfirmed", candidate };
-    }
-    if (hooked === "declined") {
-      const cleared: PersistedTelegramState = {
-        ...current,
-        pendingCandidate: undefined,
-        updatedAt: clock(),
-      };
-      delete cleared.pendingCandidate;
-      await saveState(cleared);
-      await removeGenerationFiles(candidate.generation);
-      return { state: "declined" };
-    }
-
-    // Webhook is confirmed on the candidate generation. Switch active
-    // generation and record any distinct prior bot's cleanup (including any
-    // same-bot backup generations held for that prior bot) in a single atomic
-    // state.json commit before updating active delivery files.
-    const nextCleanups: PendingCleanup[] = [];
-    const unlinkImmediately: number[] = [];
-    for (const existing of current.pendingCleanups ?? []) {
-      if (existing.botId === candidate.botId) {
-        // Re-connecting a bot that had a pending retired entry: its freshly
-        // confirmed setWebhook supersedes that cleanup without deleting it.
-        if (existing.generation !== candidate.generation) {
-          unlinkImmediately.push(existing.generation);
-        }
-      } else {
-        nextCleanups.push(existing);
-      }
-    }
-
-    if (current.state === "connected" && current.generation > 0 && current.botId) {
-      const priorGens = [
-        ...(current.sameBotBackupGenerations ?? []),
-        current.generation,
-      ].filter((g) => g !== candidate.generation);
-      if (current.botId !== candidate.botId) {
-        for (const gen of priorGens) {
-          nextCleanups.push({ generation: gen, botId: current.botId });
-        }
-      } else {
-        unlinkImmediately.push(...priorGens);
-      }
-    }
-
-    const connectedAt = clock();
-    let promoted: PersistedTelegramState = {
-      schema: "pirate.web2-telegram-setup/1",
-      state: "connected",
-      generation: candidate.generation,
-      lastAllocatedGeneration: Math.max(
-        highestGeneration(current),
-        candidate.generation,
-      ),
-      botId: candidate.botId,
-      username: candidate.username,
-      requestId: candidate.requestId,
-      webhookUrl,
-      ...(nextCleanups.length > 0
-        ? { pendingCleanups: dedupeCleanups(nextCleanups) }
-        : {}),
-      connectedAt,
-      updatedAt: connectedAt,
-    };
-    await saveState(promoted);
-    await syncActiveDeliveryFiles(promoted);
-    for (const gen of new Set(unlinkImmediately)) {
-      await removeGenerationFiles(gen);
-    }
-    promoted = await drainPendingCleanups(promoted, new Set([candidate.botId]));
-    return { state: "connected", persisted: promoted };
   }
 
   function hasCleanupPending(state: PersistedTelegramState): boolean {
@@ -731,6 +756,8 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
   }
 
   function toView(state: PersistedTelegramState): Web2TelegramBotView {
+    // Only the first bot is asked for.
+    const skipped = state.stepSkipped === true && state.generation === 0 ? { stepSkipped: true as const } : {};
     if (state.state === "disconnected" && state.pendingCandidate) {
       return {
         state: "pending",
@@ -739,6 +766,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         username: state.pendingCandidate.username,
         ...(hasCleanupPending(state) ? { cleanupPending: true } : {}),
         ...(hasCleanupCustodyMissing(state) ? { cleanupCustodyMissing: true } : {}),
+        ...skipped,
       };
     }
     return {
@@ -762,6 +790,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
       ...(state.disconnectedAt !== undefined
         ? { disconnectedAt: state.disconnectedAt }
         : {}),
+      ...skipped,
     };
   }
 
@@ -775,6 +804,12 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     context: { origin?: string | null },
   ): Promise<Web2TelegramOutcome> {
     let current = await loadState();
+
+    if (action === "telegram-skip") {
+      exact(body, []);
+      if (!current.stepSkipped) await saveState({ ...current, stepSkipped: true, updatedAt: clock() });
+      return { action, state: "skipped" };
+    }
 
     if (action === "telegram-connect") {
       exact(body, ["botToken", "requestId", "baseGeneration"]);

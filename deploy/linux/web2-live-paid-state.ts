@@ -78,7 +78,7 @@ function inspect(db: DatabaseSync, live: Web2PaidLive, feedOwner: string, now: n
     if (until > now) return refuse(`${UNSETTLED}: replay pending until ${new Date(until).toISOString()} (replayUntilMs ${until})`);
   }
   const unused = `FROM live_paid_orders o WHERE lower(o.owner)=? AND lower(o.host_wallet)=?
-    AND NOT EXISTS (SELECT 1 FROM live_broadcasts b WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id)`;
+    AND NOT EXISTS (SELECT 1 FROM live_broadcasts b WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state<>'unpublished')`;
   const purchases = db.prepare(`SELECT o.community_id AS communityId, o.setup_id AS setupId, o.nonce AS "order", o.tx
     ${unused} AND o.tx IS NOT NULL`).all(...identity).map(row => ({ ...row }) as unknown as PaidOrder);
   return { refusal: undefined, purchases, quoteOpen: any(`SELECT 1 ${unused} AND o.tx IS NULL AND o.expires_ms>?`, ...identity, now) };

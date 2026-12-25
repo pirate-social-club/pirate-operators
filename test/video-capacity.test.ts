@@ -9,6 +9,7 @@ import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstr
 import { openCommunityPinExecutor } from "../deploy/linux/community-publication-pins.ts";
 import { communityPinSocket } from "../deploy/linux/community-release-path.ts";
 import { listenCommunityRelease } from "../deploy/linux/community-release-socket.ts";
+import { ensRenewalOverdue } from "../deploy/linux/community-ens-overdue.ts";
 import { postRoomAfterUpgrade, readPostRoom } from "../deploy/linux/community-post-room.ts";
 import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
 import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, postRoom, readMediaDisk, uploadsLeave } from "../packages/community-media/room.ts";
@@ -267,6 +268,38 @@ test("the host answers with the free disk less a reserve for the site", async (t
   assert.deepEqual(mediaDisk(DISK_RESERVE + 7, 0), { bytes: 7, uploads: 0, below: 0 });
 });
 
+// Ways to fail: the owner is told of a .eth page that was renewed yesterday or never published, or not of one that is
+// overdue or whose record is damaged; a site without a .eth name asks for one.
+test("the host says that the .eth page was not renewed for two days", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "ens-"));
+  t.after(() => rm(folder, { recursive: true }));
+  const origin = "https://fixture.test", file = join(folder, "web2-ens-mirror-original.json");
+  const overdue = async (named: boolean) => {
+    const key = join(folder, "readback");
+    const listener = await listenCommunityRelease(key, origin, async () => new Response(null, { status: 503 }), undefined, folder,
+      false, undefined, undefined, named ? () => ensRenewalOverdue(folder) : undefined);
+    try {
+      return (await readMediaDisk({ fetch: (request: Request) => socketFetch(communityPinSocket(key), request) } as Fetcher, origin))!.ensOverdue === true;
+    } finally { await listener.close(); }
+  };
+  const record = (hoursAgo: number | null) => writeFile(file, JSON.stringify({ schema: "pirate.web2-ens-mirror-original/1", revision: 1,
+    communityId: null, canonicalOrigin: null, ens: null, check: null, published: hoursAgo === null ? null : {
+      ipns: "k51qzi5uqu5dlvj2baxnqndepeb86cbk3ng7n3i46uzyxzyqj2xjonzllnv0v8",
+      rootCid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+      carSha256: "c".repeat(64), sourceCommit: "d".repeat(40), publishedAt: Math.floor(Date.now() / 1000) - hoursAgo * 3600,
+    } }), { mode: 0o600 });
+  assert.equal(await overdue(true), false, "nothing published yet");
+  await record(null);
+  assert.equal(await overdue(true), false);
+  await record(30);
+  assert.equal(await overdue(true), false);
+  await record(49);
+  assert.equal(await overdue(true), true);
+  assert.equal(await overdue(false), false);
+  await writeFile(file, "{");
+  assert.equal(await overdue(true), true);
+});
+
 // Ways to fail: uploads fill the disk and the next copy is refused, at once or when the
 // databases have grown; a new, small server refuses uploads; a Live that is paid or on air
 // loses room; a log is not counted, or media is counted as a database.
@@ -356,6 +389,41 @@ test("twenty videos a day for one member, removed ones included and failed ones 
   await f.service.reserve({ accountId: "another-learner" }, { ...f.intent, ...next });
   f.setNow(f.now() + 86_400_000);
   assert.equal((await f.reserve(next)).state, "uploading");
+});
+
+// Ways the limit for dances can go wrong:
+// 1. A member who throws takes away before sending one uses the day up.
+// 2. Taking a sent dance back gives its place back, and the owner's list still fills.
+// 3. Dances use up the day's videos, or one member's dances another's.
+test("forty dances to be judged a day for one member, discarded takes not included", async (t) => {
+  const f = await videos(t);
+  const sent = await f.ready({ requestId: "sent_dance_1" });
+  await f.repository.save(sent, { submissionId: "submission_1", expiresAt: f.now() + 7 * 86_400_000 });
+  await f.db
+    .prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<38)
+      INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body)
+      SELECT 'copy_'||i,community_id,account_id,'sent_dance_'||i,revision,state,purpose,expires_at,ready_at,
+        json_set(body,'$.id','copy_'||i,'$.requestId','sent_dance_'||i,'$.submissionId','submission_'||i)
+      FROM community_media,n WHERE id=?`,
+    )
+    .bind(sent.id)
+    .run();
+  const discarded = await f.ready({ requestId: "discarded_take" });
+  await f.service.withdraw(discarded.id, actor, "unsent");
+  const back = await f.ready({ requestId: "sent_dance_39" });
+  await f.repository.save(back, { submissionId: "submission_39" });
+  await f.service.withdraw(back.id, actor);
+  const last = await f.ready({ requestId: "sent_dance_40" });
+  await f.repository.save(last, { submissionId: "submission_40" });
+  await assert.rejects(
+    f.reserve({ requestId: "sent_dance_41" }),
+    (error: MediaError) => error.message === "media_capacity_full_dances_today" && error.status === 429,
+  );
+  await f.reserve({ ...upload, requestId: "posted_video" });
+  await f.service.reserve({ accountId: "another-learner" }, { ...f.intent, requestId: "their_dance" });
+  f.setNow(f.now() + 86_400_000);
+  assert.equal((await f.reserve({ requestId: "sent_dance_41" })).state, "uploading");
 });
 
 // Ways a day's number of videos can go wrong:
@@ -742,6 +810,115 @@ test("the local copy of a video stays until the bucket in use has the file", asy
   assert.equal((await reserveNext()).state, "uploading");
   assert.equal((await f.play(post.id))?.status, 206);
   assert.deepEqual(new Set(asked), new Set(["bucket-in-use"]));
+});
+
+test("a video that the index has lost is asked for, and named every day until the storage has it and it reads back", async (t) => {
+  const f = await videos(t);
+  const post = await f.publish("ordinary_video"), video = f.service.ports.video!;
+  const cid = post.videoPost!.video.uri.slice(7), file = f.objects.get(cid)!;
+  await f.media.delete(post.renditionKey!);
+  let storage = "missing";
+  video.pin = async () => Response.json({ storage });
+  const notices: string[] = [];
+  t.mock.method(console, "warn", (line: string) => { notices.push(JSON.parse(line).event); });
+  const trimmed = async () => (await f.repository.get(post.id)).renditionTrimmed === true;
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  for (let day = 1; day <= 2; day++) {
+    for (let i = 0; i < 3; i++) await f.service.recover();
+    assert.deepEqual([notices.length, await trimmed()], [day, false]);
+    f.setNow(f.now() + 86_400_000);
+  }
+  assert.deepEqual(new Set(notices), new Set(["video_missing_in_storage"]));
+  // Listed in storage, but missing or corrupt on readback: keep the warning until it reads back.
+  storage = "held";
+  f.objects.delete(cid);
+  await f.service.recover();
+  assert.deepEqual([notices.at(-1), await trimmed()], ["video_pinned_copy_unreadable", false]);
+  f.setNow(f.now() + 86_400_000);
+  f.objects.set(cid, new Uint8Array(file.length));
+  await f.service.recover();
+  assert.deepEqual([notices.at(-1), await trimmed()], ["video_pinned_copy_unreadable", false]);
+  f.setNow(f.now() + 86_400_000);
+  // Storage drops the pin during readback: keep the warning.
+  f.objects.set(cid, file);
+  const { transport } = video.reads;
+  video.reads.transport = (request) => {
+    storage = "missing";
+    return transport!(request);
+  };
+  await f.service.recover();
+  assert.deepEqual([notices.at(-1), await trimmed()], ["video_missing_in_storage", false]);
+  video.reads.transport = transport;
+  storage = "held";
+  f.setNow(f.now() + 86_400_000);
+  await f.service.recover();
+  assert.deepEqual([notices.length, await trimmed()], [5, true]);
+});
+
+test("the local copy stays when storage loses the file during the local look", async (t) => {
+  const f = await videos(t);
+  const post = await f.publish("ordinary_video"), video = f.service.ports.video!;
+  let storage = "held", reads = 0;
+  video.pin = async () => Response.json({ storage });
+  const { transport } = video.reads;
+  video.reads.transport = (request) => (reads++, transport!(request));
+  const { bucket } = f.ports;
+  f.ports.bucket = new Proxy(bucket, {
+    get(real, name) {
+      const value: unknown = Reflect.get(real, name);
+      if (typeof value !== "function") return value;
+      if (name !== "head") return value.bind(real);
+      return async (key: string) => {
+        if (key === post.renditionKey) storage = "missing";
+        return real.head(key);
+      };
+    },
+  });
+  const notices: string[] = [];
+  t.mock.method(console, "warn", (line: string) => { notices.push(JSON.parse(line).event); });
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.service.recover();
+  assert.deepEqual(notices, ["video_missing_in_storage"]);
+  assert.equal(reads, 0);
+  assert.ok(await f.media.head(post.renditionKey!), "local copy stays when pin vanishes during head");
+  assert.equal((await f.repository.get(post.id)).renditionTrimmed, undefined);
+});
+
+test("a video withdrawn before readback is left alone without fetching it back", async (t) => {
+  for (const missingLocal of [true, false]) {
+    const f = await videos(t);
+    const post = await f.publish("withdrawn_" + missingLocal), video = f.service.ports.video!;
+    if (missingLocal) await f.media.delete(post.renditionKey!);
+    const pending: Promise<unknown>[] = [];
+    f.service.ports.background = (work) => { pending.push(work); };
+    let releaseErase!: () => void;
+    const eraseGate = new Promise<void>((resolve) => { releaseErase = resolve; });
+    let reads = 0, withdrew = false;
+    const { transport } = video.reads;
+    video.reads.transport = (request) => (reads++, transport!(request));
+    const { pin } = video;
+    video.pin = async (request) => {
+      if (!withdrew) {
+        withdrew = true;
+        await f.service.withdraw(post.id, actor);
+        return Response.json({ storage: "held" });
+      }
+      await eraseGate;
+      return pin(request);
+    };
+    try {
+      f.setNow(f.now() + PUBLIC_RETENTION_MS);
+      await f.service.recover();
+      assert.equal(withdrew, true);
+      assert.equal(reads, 0, `missingLocal=${missingLocal}: withdrawn video must not be read back`);
+      const current = await f.repository.get(post.id);
+      assert.equal(current.state, "withdrawn");
+      assert.equal(current.renditionTrimmed, undefined);
+    } finally {
+      releaseErase();
+      await Promise.allSettled(pending);
+    }
+  }
 });
 
 test("videos that stay for good keep no other from its turn, however long a round of all pages takes", async (t) => {

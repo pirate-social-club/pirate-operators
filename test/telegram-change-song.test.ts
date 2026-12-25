@@ -124,7 +124,7 @@ test("another song starts at once, and the first one starts over", async (t) => 
   );
   assert.deepEqual(read(from), [
     SWITCHED,
-    `Say it back:\n${second.prompt!.line.text}`,
+    `Say it back with a voice message:\n${second.prompt!.line.text}`,
   ]);
   assert.equal(f.trial.get(actor, first.id).status, "abandoned");
   await answer();
@@ -155,7 +155,7 @@ test("an answer that was not sent yet is dropped with its lesson and costs nothi
   await f.bot.tick();
   assert.deepEqual(read(from), [
     SWITCHED_WAITING,
-    `Say it back:\n${lesson().prompt!.line.text}`,
+    `Say it back with a voice message:\n${lesson().prompt!.line.text}`,
   ]);
   assert.deepEqual([job().state, job().voice], ["cancelled", null]);
   assert.deepEqual([f.speechCalls(), units()], [0, 0]);
@@ -177,7 +177,7 @@ test("an answer already sent is not graded into the new song", async (t) => {
   assert.deepEqual([job().state, job().grade], ["cancelled", null]);
   assert.deepEqual(read(from), [
     SWITCHED_WAITING,
-    `Say it back:\n${lesson().prompt!.line.text}`,
+    `Say it back with a voice message:\n${lesson().prompt!.line.text}`,
   ]);
   assert.equal(lesson().progress.resolved, 0);
   assert.equal(f.speechCalls(), 1);
@@ -227,7 +227,7 @@ test("/stop ends the lesson, and the bot says how to go on", async (t) => {
   await pick("Midnight Waves");
   assert.notEqual(lesson().id, id);
   assert.deepEqual(read(from), [
-    `Say it back:\n${lesson().prompt!.line.text}`,
+    `Say it back with a voice message:\n${lesson().prompt!.line.text}`,
   ]);
 });
 

@@ -52,6 +52,7 @@ export type TakeFailureMode =
   | "take_left"
   | "take_unusable"
   | "take_refused"
+  | "take_daily_limit"
   | "storage_full";
 // The capture layer's own errors, with its messages (platform/capture.ts), and
 // the browser's error when an IndexedDB write runs out of space.
@@ -75,7 +76,9 @@ const takeFailure = (mode: TakeFailureMode): Error =>
             )
           : mode === "take_refused"
             ? new MediaHttpError(429, "media_capacity_full_unfinished")
-            : new DOMException("browser text", "QuotaExceededError");
+            : mode === "take_daily_limit"
+              ? new MediaHttpError(429, "media_capacity_full_dances_today")
+              : new DOMException("browser text", "QuotaExceededError");
 const takeFails = (mode: DanceStoryMode): mode is TakeFailureMode =>
   mode.startsWith("take_") || mode === "storage_full";
 const fixtureUrl = new URL(

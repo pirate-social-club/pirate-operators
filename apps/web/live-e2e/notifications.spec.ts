@@ -8,6 +8,8 @@
 //  6. A failed read says there is nothing, or cannot be tried again.
 //  7. The bell has no dot while something is new, keeps it once the page was
 //     opened, or shows one to a visitor or when nothing is new.
+//  8. A page that stays open never hears of anything new.
+//  9. Dances already shown count as new because a newer one was judged.
 import { expect, test } from "@playwright/test";
 import { communityId, origin, serveCommunity as serve } from "./community-fixture.ts";
 
@@ -19,7 +21,12 @@ const items = () => [
   { kind: "dance_reviewed", id: "0x" + "b".repeat(64), at: Date.now() - 26 * hour, verdict: "not_passed" },
   { kind: "site_job_failing", id: "drawing:1", at: Date.now() - 50 * hour, job: "drawing" },
   { kind: "site_job_failing", id: "practice_cleanup:1", at: Date.now() - 52 * hour, job: "practice_cleanup", reason: "practice_cleanup_unfinished_take_incomplete" },
+  { kind: "dances_waiting", id: "2", at: Date.now() - 53 * hour, count: 2, firstEndsAt: Date.now() + 118 * hour },
+  { kind: "site_job_failing", id: "ens_page:1", at: Date.now() - 54 * hour, job: "ens_page" },
   { kind: "site_job_failing", id: "live_storage:1", at: Date.now() - 55 * hour, job: "live_storage" },
+  { kind: "posting_funds_low", id: "1", at: Date.now() - 56 * hour },
+  { kind: "speech_refused", id: "3", at: Date.now() - 58 * hour },
+  { kind: "site_job_failing", id: "live_storage:2", at: Date.now() - 59 * hour, job: "live_storage", reason: "live_disk_full" },
   { kind: "removal_unfinished", id: "video-0", at: Date.now() - 60 * hour },
   { kind: "video_failed", id: "video-1", at: Date.now() - 74 * hour, reason: "media_video_too_short" },
   { kind: "video_failed", id: "video-2", at: Date.now() - 98 * hour, reason: "media_processing_failed" },
@@ -59,7 +66,12 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Your dance didn't pass1dNew",
       "The prize drawing isn’t working. The site keeps trying.2dNew",
       "Removing old practice history isn’t working. The site keeps trying. Reason: practice_cleanup_unfinished_take_incomplete.2dNew",
+      "2 dances to review. The first expires in 4 days.2dNew",
+      "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.2dNew",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2dNew",
+      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.2dNew",
+      "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.2dNew",
+      "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.2dNew",
       "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.2dNew",
       "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3dNew",
       "Your video couldn’t be posted. Post it again.4dNew",
@@ -81,7 +93,12 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Your dance didn't pass1d",
       "The prize drawing isn’t working. The site keeps trying.2d",
       "Removing old practice history isn’t working. The site keeps trying. Reason: practice_cleanup_unfinished_take_incomplete.2d",
+      "2 dances to review. The first expires in 4 days.2d",
+      "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.2d",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2d",
+      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.2d",
+      "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.2d",
+      "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.2d",
       "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.2d",
       "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3d",
       "Your video couldn’t be posted. Post it again.4d",
@@ -148,10 +165,91 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
     await expect(dot).toHaveCount(0);
   });
 
+test("the bell of a page that stays open gets its dot by itself", async ({ page }) => {
+  await page.clock.install();
+  await serve(page, true, false, true, "strict-origin", { ...options(), notifications: [] });
+  const read = page.waitForResponse(`${origin}/api/notifications`);
+  await page.goto(origin + "/#/songs");
+  await read;
+  const dot = page.getByRole("link", { name: "Notifications" }).locator(".bg-primary");
+  await expect(dot).toHaveCount(0);
+  await page.route(`${origin}/api/notifications`, (route) => route.fulfill({
+    json: { schema: "pirate.community-notifications/1", communityId, items: items() },
+  }));
+  await page.clock.fastForward(5 * 60_000);
+  await expect(dot).toBeVisible();
+});
+
+test("dances that were already shown give no dot once the newest is judged", async ({ page }) => {
+  await page.clock.install();
+  let told = 5, count = 2;
+  await serve(page, true, false, true, "strict-origin", options());
+  await page.route(`${origin}/api/notifications`, (route) => route.fulfill({
+    json: { schema: "pirate.community-notifications/1", communityId, items: [
+      { kind: "dances_waiting", id: String(told), at: Date.now() - hour, count, firstEndsAt: Date.now() + 118 * hour },
+    ] },
+  }));
+  await page.goto(origin + "/#/notifications");
+  await expect(page.getByText("2 dances to review.")).toBeVisible();
+  await page.goto(origin + "/#/songs");
+  const dot = page.getByRole("link", { name: "Notifications" }).locator(".bg-primary");
+  const readAgain = async () => {
+    const read = page.waitForResponse(`${origin}/api/notifications`);
+    await page.clock.fastForward(5 * 60_000);
+    await (await read).finished();
+  };
+  [told, count] = [4, 1];
+  // The second read starts only after the page has taken the first.
+  await readAgain();
+  await readAgain();
+  await expect(dot).toHaveCount(0);
+  told = 6;
+  await readAgain();
+  await expect(dot).toBeVisible();
+});
+
 test("a visitor's bell has no dot and asks for nothing", async ({ page }) => {
   const state = await serve(page, false, false, true, "strict-origin", options());
   await page.goto(origin + "/#/songs");
   await expect(page.getByRole("link", { name: "Notifications" })).toBeVisible();
   await expect(page.getByRole("link", { name: "Notifications" }).locator(".bg-primary")).toHaveCount(0);
   expect(state.events.filter((event) => event.path === "/api/notifications")).toEqual([]);
+});
+
+test("owner posting, speech, .eth renewal and live disk notices also appear in Arabic with rtl attributes", async ({ page }) => {
+  await serve(page, true, false, true, "strict-origin", {
+    ...options(),
+    notifications: [
+      { kind: "posting_funds_low", id: "1", at: Date.now() - hour },
+      { kind: "speech_refused", id: "3", at: Date.now() - 2 * hour },
+      { kind: "site_job_failing", id: "ens_page:1", at: Date.now() - 3 * hour, job: "ens_page" },
+      { kind: "site_job_failing", id: "live_storage:2", at: Date.now() - 4 * hour, job: "live_storage", reason: "live_disk_full" },
+    ],
+  });
+  await page.goto(origin + "/?lang=ar#/notifications");
+  const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
+  await expect(rows).toHaveText([
+    "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد.1hNew",
+    "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر.2hNew",
+    "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها.3hNew",
+    "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.4hNew",
+  ]);
+  for (let i = 0; i < 4; i++) {
+    const label = rows.nth(i).locator('[lang="ar"][dir="rtl"]');
+    await expect(label).toHaveCount(1);
+  }
+});
+
+test("an unknown kind of notice shows nothing instead of Your dance didn't pass", async ({ page }) => {
+  await serve(page, true, false, true, "strict-origin", { ...options(), notifications: [] });
+  await page.route(`${origin}/api/notifications`, (route) => route.fulfill({
+    json: {
+      schema: "pirate.community-notifications/1",
+      communityId,
+      items: [{ kind: "unknown_future_notice", id: "future-1", at: Date.now() - hour }],
+    },
+  }));
+  await page.goto(origin + "/#/notifications");
+  await expect(page.getByText("Nothing yet", { exact: true })).toBeVisible();
+  await expect(page.getByText("Your dance didn't pass")).toHaveCount(0);
 });

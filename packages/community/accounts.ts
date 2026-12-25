@@ -11,6 +11,7 @@ import {
   requestOrigin,
   token,
 } from "./common.ts";
+import { isBlocked } from "./blocks.ts";
 import { equalTokens } from "./token-comparison.ts";
 import {
   readSignInMessageV4,
@@ -26,6 +27,7 @@ export interface AccountSession {
   wallet: Address;
   csrf_token: string;
   expires_at: number;
+  blocked?: true;
 }
 export interface AuthContext {
   communityId: Hex;
@@ -371,11 +373,16 @@ export async function loginVerify(
   };
 }
 
+/** Only what a blocked account needs to claim a prize it has won, and to sign out. */
+export interface BlockedAccess {
+  evenBlocked?: boolean;
+}
 export async function accountSession(
   request: Request,
   db: D1Database,
   context: AuthContext,
   time = Date.now(),
+  { evenBlocked = false }: BlockedAccess = {},
 ): Promise<AccountSession> {
   insist(new URL(request.url).origin === context.origin, "wrong_host", 403);
   const value = request.headers
@@ -388,23 +395,27 @@ export async function accountSession(
   const s = await db
     .prepare(
       `SELECT s.session_hash,s.account_id,s.binding_id,s.csrf_token,s.expires_at,
-      a.author_id,c.subject AS wallet FROM community_sessions s
+      a.author_id,c.subject AS wallet,${isBlocked("s.account_id")} AS blocked
+      FROM community_sessions s
       JOIN community_accounts a ON a.account_id=s.account_id
       JOIN credential_bindings c ON c.binding_id=s.binding_id AND c.account_id=s.account_id
       WHERE s.session_hash=? AND s.expires_at>? AND s.community_id=? AND s.community_origin=?`,
     )
     .bind(hashText(value), time, context.communityId, context.origin)
-    .first<AccountSession>();
+    .first<Omit<AccountSession, "blocked"> & { blocked: number }>();
   insist(s, "session_required", 401);
-  return s;
+  const { blocked, ...session } = s;
+  insist(evenBlocked || !blocked, "account_blocked", 403);
+  return blocked ? { ...session, blocked: true } : session;
 }
 export async function authenticatedWrite(
   request: Request,
   db: D1Database,
   context: AuthContext,
+  access?: BlockedAccess,
 ) {
   requestOrigin(request, context.origin);
-  const s = await accountSession(request, db, context);
+  const s = await accountSession(request, db, context, undefined, access);
   insist(
     equalTokens(request.headers.get("x-csrf-token") ?? "", s.csrf_token),
     "csrf_required",

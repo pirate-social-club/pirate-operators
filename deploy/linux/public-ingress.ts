@@ -569,6 +569,7 @@ export interface CommunityIngressAttemptObservation {
   tlsEstablished: boolean;
   httpStatus: number | null;
   socketTimeoutObserved: boolean;
+  emptyBootResponse?: boolean;
 }
 
 export function isTransientStaleSafeIngressError(error: unknown): boolean {
@@ -620,7 +621,7 @@ export interface CommunityIngressWaitDiagnostic {
   };
 }
 
-function ingressAttemptClass(error: unknown, attempt: CommunityIngressAttemptObservation) {
+export function ingressAttemptClass(error: unknown, attempt: CommunityIngressAttemptObservation) {
   const code = error instanceof Error && "code" in error ? String(error.code) : undefined;
   if (code === "ECONNREFUSED") return "connection_refused" as const;
   if (code === "ECONNRESET") return "connection_reset" as const;
@@ -989,6 +990,7 @@ export async function inspectCommunityIngress(
     attemptObservation.tlsEstablished = false;
     attemptObservation.httpStatus = null;
     attemptObservation.socketTimeoutObserved = false;
+    attemptObservation.emptyBootResponse = false;
   }
   const bytes = throughIngress
     ? ingress.tls.kind === "local-fixture-ca"
@@ -1061,6 +1063,9 @@ export async function inspectCommunityIngress(
               } catch { /* Treat any other 503 as still booting. */ }
             }
             if (res.statusCode === 503 && !confirming) {
+              // The startup gateway sends an empty 503. An application refusal
+              // or an invalid confirming proof must never earn a final retry.
+              if (attemptObservation) attemptObservation.emptyBootResponse = body === "";
               if (!installation) {
                 try {
                   const parsed = JSON.parse(body) as unknown;

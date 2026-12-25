@@ -15,7 +15,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer, type IncomingHttpHeaders, type Server } from "node:http";
 import { request } from "node:https";
 import { tmpdir } from "node:os";
@@ -73,9 +73,9 @@ test("only the site's own container network is the site, and only on the writer'
   const edge = await startPublicIngress({ ...f.ingress, writer }, f.lease, () => f.lease.assertHeld());
   try {
     await f.ready();
-    const ask = (host: string, localAddress: string, headers: Record<string, string> = {}) =>
+    const ask = (host: string, localAddress: string, headers: Record<string, string> = {}, method = "GET", path = "/health") =>
       new Promise<number>((resolve, reject) => {
-        const req = request({ host: "127.0.0.1", port: f.ingress.httpsPort, servername: host, localAddress, path: "/health",
+        const req = request({ host: "127.0.0.1", port: f.ingress.httpsPort, servername: host, localAddress, method, path,
           rejectUnauthorized: false, agent: false, headers: { host, ...headers } }, res => { res.resume(); resolve(res.statusCode!); });
         req.on("error", reject).end();
       });
@@ -89,6 +89,11 @@ test("only the site's own container network is the site, and only on the writer'
     const authorization = "Bearer " + token;
     assert.equal(await patient(writer.writerHost, inside, { authorization }), 200);
     assert.deepEqual(bee.splice(0), ["/health"]);
+    // Authenticated binding-file write check succeeds through Caddy and never contacts Bee.
+    assert.equal(await ask(writer.writerHost, inside, { authorization, "content-length": "0" }, "POST", "/pirate-writer/bindings-check"), 200);
+    assert.equal(await ask(writer.writerHost, "127.0.0.2", { authorization, "content-length": "0" }, "POST", "/pirate-writer/bindings-check"), 403);
+    assert.equal(await patient(writer.gatewayHost, inside, { authorization, "content-length": "0" }, "POST", "/pirate-writer/bindings-check"), 403);
+    assert.deepEqual(bee, []);
 
     // Even with the right token, no header makes a stranger the site.
     for (const claimed of [siteIpv4, inside])
@@ -217,11 +222,14 @@ test("the writer beside the site must say that it can take a Live, and one that 
         clock += 60_000;
         await jobs.run("live_storage", () => requireLiveWriter({ COMMUNITY_PIN_SERVICE: host }, origin), () => ({ quick: 0, longestMs: 60_000 }));
       }
-      return jobs.failing().length > 0;
+      return jobs.failing();
     };
     return async () => {
       const disk = await readMediaDisk(host, origin);
-      assert.equal(await heard(), disk?.writerUnknown === true);
+      const failing = await heard();
+      assert.equal(failing.length > 0, disk?.writerUnknown === true || disk?.writerFull === true);
+      if (disk?.writerFull) assert.equal(failing[0]?.code, "live_disk_full");
+      else if (disk?.writerUnknown) assert.equal(failing[0]?.code, undefined);
       // The room of the site's own disk is told whatever the writer says. The start of a paid Live needs it.
       assert.equal(typeof disk?.bytes, "number");
       return disk?.writerFull ? "full" : disk?.writerUnknown ? "unknown" : "room";
@@ -235,11 +243,209 @@ test("the writer beside the site must say that it can take a Live, and one that 
   assert.deepEqual([await beside(), await alone()], ["unknown", "room"]);
   assert.deepEqual(await says({}), ["room", "room"]);
   assert.deepEqual(await says({ full: true }), ["full", "full"]);
-  // A watch installed before the check of the records does not name them.
+  // A watch installed before the check of the records or proxy does not name them.
   assert.deepEqual(await says({ records: undefined }), ["room", "room"]);
-  for (const change of [{ records: false }, { records: "yes" }, { full: "no" }, { site: "b.example" }, { schema: "other" },
+  assert.deepEqual(await says({ proxy: true }), ["room", "room"]);
+  for (const change of [{ records: false }, { records: "yes" }, { proxy: false }, { proxy: "yes" }, { full: "no" }, { site: "b.example" }, { schema: "other" },
     { at: Date.now() - 3_600_000 }, { at: Date.now() + 3_600_000 }, { at: null }, { full: true, at: Date.now() - 3_600_000 }])
     assert.deepEqual(await says(change), ["unknown", "room"], JSON.stringify(change));
   await writeFile(file, "{");
   assert.deepEqual([await beside(), await alone()], ["unknown", "room"]);
+});
+
+const WRITER_STATUS_DRIVER = `
+import contextlib, hashlib, importlib.util, io, json, os, subprocess, sys
+from pathlib import Path
+writer_dir, root, run_dir = Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3])
+sys.path.insert(0, str(writer_dir))
+import one_server as osv, writer_binding as wb
+spec = importlib.util.spec_from_file_location("install_writer", writer_dir / "install-writer.py")
+iw = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(iw)
+
+real_pins = dict(iw.PROGRAMS)
+small = root / "small"
+small.mkdir()
+for name in real_pins:
+    if name != "caddy":
+        (small / name).write_bytes(name.encode())
+iw.PROGRAMS = {name: hashlib.sha256(name.encode()).hexdigest() for name in real_pins}
+
+for folder in ("var/lib", "etc/systemd/system", "opt"):
+    (root / folder).mkdir(parents=True)
+
+class FakeBeside(iw.Host):
+    def __init__(self, r):
+        super().__init__(r)
+        self.active, self.up, self.rules, self.port_up = set(), False, True, True
+        self.stall_systemd, self.timeouts = False, []
+        self.answers = {"/readiness": {"status": "ready"}, "/chainstate": {"block": 1000, "chainTip": 1005}, "/peers": {"peers": [{}]}}
+    def check(self): pass
+    def account(self, name): return os.geteuid(), os.getegid()
+    def room(self, path): return 100 * osv.GIB
+    def memory(self): return 8 * osv.GIB
+    def mounted(self): return self.up
+    def make_disk(self, path): Path(path).write_bytes(b"disk")
+    def limited(self): return self.rules
+    def limit(self): self.rules = True
+    def ask(self, path): return self.answers.get(path)
+    def initialize_node(self, argv, password):
+        keys = self.data / "keys"
+        keys.mkdir(mode=0o700, exist_ok=True)
+        for name in iw.KEYS:
+            p = keys / name
+            if not p.exists():
+                p.write_text(json.dumps({"address": "ab" * 20}, separators=(",", ":")))
+                p.chmod(0o600)
+    def check_settings(self, argv, ids): pass
+    def systemctl(self, *args, allow=(0,), seconds=120):
+        unit = args[-1].removesuffix(".service")
+        if args[0] == "is-active":
+            self.timeouts.append(seconds)
+            if self.stall_systemd:
+                raise subprocess.TimeoutExpired(["systemctl", *args], seconds)
+            return "active" if unit in self.active else "inactive"
+        if args[0] == "start" and args[1].endswith(".mount"):
+            self.up = True
+        if args[0] == "restart":
+            self.active.add(unit)
+        return ""
+    def listening(self, port):
+        if port == osv.PROXY_PORT:
+            return self.port_up and iw.PROXY in self.active
+        return {1633: iw.BEE, 443: iw.TLS}.get(port) in self.active
+
+real_exists = os.path.exists
+os.path.exists = lambda p: True if str(p) in ("/usr/sbin/nft", "/usr/sbin/mkfs.ext4", "/usr/bin/fallocate") else real_exists(p)
+
+host = FakeBeside(root)
+choices = {"writerHost": "writer.example.test", "gatewayHost": "gateway.example.test",
+           "gnosisRpcUrl": "https://rpc.example.test/k", "site": "a.example", "lineMbit": 500}
+try:
+    iw.Setup(host, choices, small).main()
+except wb.Stop as stop:
+    assert stop.status == 3 and stop.report["status"] == "awaiting_site"
+
+real_watch = osv.watch
+
+def probe(label):
+    seen = osv.watch(host, run_dir)
+    room = json.loads((run_dir / "room.json").read_bytes())
+    codes = None
+    if os.geteuid() == 0:
+        osv.watch = lambda h: real_watch(h, run_dir)
+        try:
+            with contextlib.redirect_stdout(io.StringIO()):
+                codes = [osv.command(["--status"], host, iw.Setup, iw.load_choices),
+                         osv.command(["--watch"], host, iw.Setup, iw.load_choices)]
+        finally:
+            osv.watch = real_watch
+    return {"label": label, "status": seen["status"], "say": seen["say"], "room": room, "codes": codes}
+
+out = [probe("before_admit")]
+entry = root / "entry.json"
+entry.write_text(json.dumps({"site": "a.example", "origin": "https://a.example", "serviceIP": "203.0.113.10",
+                             "serviceHash": "5" * 64, "feedOwner": "0x" + "a" * 40}))
+# Interrupted first admission: sites.json written before proxy starts; repeating setup can still finish it.
+interrupted = iw.Setup(host, iw.load_choices(host.etc / osv.CHOICES), host.library)
+interrupted.root = (os.geteuid(), os.getegid())
+interrupted.admit(str(entry))
+out.append(probe("interrupted_first_admit"))
+
+with contextlib.redirect_stdout(io.StringIO()):
+    assert osv.command(["--site", str(entry)], host, iw.Setup, iw.load_choices) == 0
+out.append(probe("after_admit"))
+
+# Lost sites.json after admission must not report ready, whether the proxy runs or not.
+saved_sites = (host.etc / osv.SITES).read_bytes()
+(host.etc / osv.SITES).unlink()
+out.append(probe("sites_missing"))
+host.active.discard(iw.PROXY)
+out.append(probe("sites_missing_and_inactive"))
+host.active.add(iw.PROXY)
+(host.etc / osv.SITES).write_bytes(saved_sites)
+
+host.active.discard(iw.PROXY)
+out.append(probe("inactive"))
+host.active.add(iw.PROXY)
+host.port_up = False
+out.append(probe("port_closed"))
+host.port_up = True
+
+host.stall_systemd = True
+out.append(probe("systemd_timeout"))
+host.stall_systemd = False
+
+(host.library / "bee-proxy.mjs").write_bytes(b"new-proxy")
+out.append(probe("outdated_file"))
+(small / "bee-proxy.mjs").write_bytes(b"new-proxy")
+iw.PROGRAMS["bee-proxy.mjs"] = hashlib.sha256(b"new-proxy").hexdigest()
+iw.Setup(host, choices, small).main()
+out.append(probe("restarted"))
+
+print(json.dumps({"pins": real_pins, "timeouts": host.timeouts, "steps": out}))
+`;
+
+test("writer --status and --watch check the running proxy after admission and reflect it in room.json", async t => {
+  const base = await folder(t), runDir = join(base, "run"), writerDir = join(import.meta.dirname, "../deploy/bee-writer");
+  const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", WRITER_STATUS_DRIVER, writerDir, base, runDir]);
+  const { pins, timeouts, steps } = JSON.parse(stdout) as {
+    pins: Record<string, string>;
+    timeouts: number[];
+    steps: { label: string; status: string; say: string; room: Record<string, unknown>; codes: [number, number] | null }[];
+  };
+  // Verify install-writer.py pins match the shipped JS files and status/watch use the 5s systemd timeout.
+  for (const name of ["bee-proxy.mjs", "viewer-pieces.mjs"]) {
+    const actual = createHash("sha256").update(await readFile(join(writerDir, name))).digest("hex");
+    assert.equal(pins[name], actual, `PROGRAMS[${name}] matches shipped file`);
+  }
+  assert(timeouts.length > 0 && timeouts.every(t => t === 5 || t === 120));
+  assert(timeouts.includes(5));
+  const byLabel = Object.fromEntries(steps.map(step => [step.label, step]));
+  assert.deepEqual([byLabel.before_admit!.status, byLabel.before_admit!.room.proxy], ["ready", true]);
+  assert.deepEqual([byLabel.interrupted_first_admit!.status, byLabel.interrupted_first_admit!.room.proxy], ["ready", true]);
+  assert.deepEqual([byLabel.after_admit!.status, byLabel.after_admit!.room.proxy], ["ready", true]);
+  assert.deepEqual([byLabel.sites_missing!.status, byLabel.sites_missing!.room.proxy], ["proxy_outdated", false]);
+  assert(byLabel.sites_missing!.say.includes("--site /var/lib/pirate-web2-setup/a-example/requests/writer-site.json"));
+  assert(byLabel.sites_missing!.say.includes("no Live is running and no replay is still being prepared"));
+  assert.deepEqual([byLabel.sites_missing_and_inactive!.status, byLabel.sites_missing_and_inactive!.room.proxy], ["proxy_not_running", false]);
+  assert(byLabel.sites_missing_and_inactive!.say.includes("--site /var/lib/pirate-web2-setup/a-example/requests/writer-site.json"));
+  assert(byLabel.sites_missing_and_inactive!.say.includes("no Live is running and no replay is still being prepared"));
+  assert.deepEqual([byLabel.inactive!.status, byLabel.inactive!.room.proxy], ["proxy_not_running", false]);
+  assert(byLabel.inactive!.say.includes("no Live is running and no replay is still being prepared"));
+  assert.deepEqual([byLabel.port_closed!.status, byLabel.port_closed!.room.proxy], ["proxy_not_running", false]);
+  assert.deepEqual([byLabel.systemd_timeout!.status, byLabel.systemd_timeout!.room.proxy], ["proxy_not_running", false]);
+  assert.deepEqual([byLabel.outdated_file!.status, byLabel.outdated_file!.room.proxy], ["proxy_outdated", false]);
+  assert(byLabel.outdated_file!.say.includes("no Live is running and no replay is still being prepared"));
+  assert.deepEqual([byLabel.restarted!.status, byLabel.restarted!.room.proxy], ["ready", true]);
+  if (process.getuid!() === 0) {
+    assert.deepEqual(byLabel.before_admit!.codes, [0, 0]);
+    assert.deepEqual(byLabel.interrupted_first_admit!.codes, [0, 0]);
+    assert.deepEqual(byLabel.after_admit!.codes, [0, 0]);
+    assert.deepEqual(byLabel.sites_missing!.codes, [3, 3]);
+    assert.deepEqual(byLabel.sites_missing_and_inactive!.codes, [3, 3]);
+    assert.deepEqual(byLabel.inactive!.codes, [3, 3]);
+    assert.deepEqual(byLabel.port_closed!.codes, [3, 3]);
+    assert.deepEqual(byLabel.systemd_timeout!.codes, [3, 3]);
+    assert.deepEqual(byLabel.outdated_file!.codes, [3, 3]);
+    assert.deepEqual(byLabel.restarted!.codes, [0, 0]);
+  }
+  // Feed an outdated watch report through the real host socket and ScheduledJobs:
+  // new offers and live_storage see writerUnknown, while disk.bytes stays readable so running/paid Lives proceed.
+  const roomFile = join(base, "room.json"), origin = "https://a.example";
+  const key = join(await folder(t), "readback");
+  const listener = await listenCommunityRelease(key, origin, async () => new Response(null, { status: 503 }), undefined, base, true, roomFile);
+  t.after(() => listener.close());
+  const host = { fetch: (request: Request) => socketFetch(communityPinSocket(key), request) };
+  await writeFile(roomFile, JSON.stringify(byLabel.outdated_file!.room));
+  const outdatedDisk = await readMediaDisk(host, origin);
+  assert.equal(outdatedDisk?.writerUnknown, true);
+  assert.equal(outdatedDisk?.writerFull, undefined);
+  assert.equal(typeof outdatedDisk?.bytes, "number");
+  await assert.rejects(requireLiveWriter({ COMMUNITY_PIN_SERVICE: host }, origin), /live_storage_not_ready/);
+
+  await writeFile(roomFile, JSON.stringify(byLabel.restarted!.room));
+  const readyDisk = await readMediaDisk(host, origin);
+  assert.equal(readyDisk?.writerUnknown, undefined);
+  await requireLiveWriter({ COMMUNITY_PIN_SERVICE: host }, origin);
 });

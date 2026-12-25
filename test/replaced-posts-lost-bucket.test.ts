@@ -23,6 +23,7 @@ for (const state of ["lost", "lost, with the site stopped before its last send",
     if (state === "on the chain already") assert.equal((await s.include(raw)).status, "success");
     await s.f.replaceStorage();
     s.restart();
+    if (state === "lost") chain.slowDocuments.set((await publicationOf(s, id)).manifestURI.slice(7), 9_000);
     if (state === "lost, with the site stopped before its last send") {
       chain.dropNextBroadcast();
       await s.settle("the song", async () => await s.phase(id) === "failed");

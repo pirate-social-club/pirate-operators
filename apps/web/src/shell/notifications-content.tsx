@@ -3,6 +3,7 @@
 import type { JSX } from "@solidjs/web";
 import { For, Match, Show, Switch } from "solid-js";
 import { IconBell, IconCaretRight, IconCheck, IconShield, cn } from "../design-system.ts";
+import { wordsAttrs } from "../live-status-locale.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import { ListSkeleton } from "../ui/list-skeleton.tsx";
 import { IconPlusSquare } from "./install-sheets.tsx";
@@ -168,7 +169,10 @@ export function NotificationsContent(props: { view: NotificationsView }) {
                         <a href={result.href} onClick={(event) => openInPlace(event, result.onOpen)}
                           class={cn(row, "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring")}>
                           <ResultIcon tone={result.tone} />
-                          <span class={cn("min-w-0 flex-1", result.unread ? "font-semibold" : "font-medium")}>
+                          <span
+                            class={cn("min-w-0 flex-1", result.unread ? "font-semibold" : "font-medium")}
+                            {...wordsAttrs(result.text)}
+                          >
                             {result.text}
                           </span>
                           <span class="flex w-9 shrink-0 flex-col items-end gap-1.5">

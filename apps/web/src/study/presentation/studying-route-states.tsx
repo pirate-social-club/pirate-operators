@@ -132,11 +132,11 @@ export function StudyAuthRequiredState(props: StudyAuthRequiredStateProps) {
             {(src) => <img alt="" src={src()} class="mb-4 size-50 rounded-xl object-cover" />}
           </Show>
         </Show>
-        <Type as="h1" variant="h4">
+        <Type as="h1" variant="h4" {...wordsAttrs(props.title)}>
           {props.title}
         </Type>
         {props.description ? (
-          <Type as="p" class="mt-2 max-w-[350px] text-muted-foreground" variant="body">
+          <Type as="p" class="mt-2 max-w-[350px] text-muted-foreground" variant="body" {...wordsAttrs(props.description)}>
             {props.description}
           </Type>
         ) : null}

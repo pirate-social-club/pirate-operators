@@ -55,9 +55,10 @@ import { canonicalPath, communityPinSourcePath } from "../packages/recognition/c
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityInstallFile } from "./community-install-files.ts";
 import { communityNotificationsApi } from "./community-notifications.ts";
+import { lastPrizeWallets, prizeWallets, rememberPrizeWallets } from "./community-account-block.ts";
 import { removeEarlyPins } from "./early-pin-removal.ts";
 import { cancelEndedSongs } from "./ended-song-cancel.ts";
-import { ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
+import { failureCode, ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
 import { call } from "./service-call.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
 import { songChangeApi } from "./song-changes.ts";
@@ -92,6 +93,7 @@ import {
 } from "../packages/community/web2-installation-readback.ts";
 import { includedWeb2Configuration, notYetSafe } from "./community-included-configuration.ts";
 import { postGone, restoreReplacedPosts } from "./replaced-posts.ts";
+import { pendingSongs } from "../packages/community/post-index.ts";
 import { passLostPosts } from "./feed-past-lost-posts.ts";
 import { endUnsentPosts } from "./unsent-posts.ts";
 import { recoverableWeb2Registration } from "../packages/community-setup/linux-web2-profile.ts";
@@ -275,7 +277,7 @@ import {
   rewardsCommunityApi,
   type RewardsApiPorts,
 } from "./rewards-community-api.ts";
-import { rewardProfile } from "../packages/rewards/validation.ts";
+import { rewardProfile, web2RewardProfile } from "../packages/rewards/validation.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { quicknetRewards, settledQuicknetRewards } from "./quicknet-rewards.ts";
 import { quicknetKaraokeReads } from "./quicknet-karaoke.ts";
@@ -299,7 +301,8 @@ import {
   type CommunityQueueJob,
 } from "./community-private-dance.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
-import { mediaRoom } from "../packages/community-media/room.ts";
+import { mediaRoom, readMediaDisk, settledMediaRoom } from "../packages/community-media/room.ts";
+import { isBlocked } from "../packages/community/blocks.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
@@ -1653,6 +1656,7 @@ async function communityFetchBusiness(
         config.chainId === deployment.directoryProfile.chainId && config.directory === deployment.directoryProfile.directory &&
         config.communityKey === deployment.directoryProfile.communityKey && config.installationId === deployment.directoryProfile.installationId &&
         config.postsContract === deployment.posts.address, "community_configuration_changed", 503);
+      lastController.set(context.communityId, config.controller);
       return config;
     };
     const configuration = async (fresh = false) =>
@@ -2404,6 +2408,12 @@ async function communityFetchBusiness(
       context,
       freshController: async () =>
         checkedConfiguration(await freshAuthority(ports, deployment)()).controller,
+      unblockable: async () => [
+        ...(env.REWARDS_PROFILE_JSON
+          ? prizeWallets(web2RewardProfile(env.REWARDS_PROFILE_JSON))
+          : await lastPrizeWallets(env.DB)),
+        liveHostWallet(env) ?? "",
+      ].filter(Boolean),
       publicPosts: async (authorId, page) => {
         const current = await configuration();
         return {
@@ -2413,6 +2423,7 @@ async function communityFetchBusiness(
       },
       now: ports.now,
       media: env.MEDIA,
+      room: () => mediaRoom(env.COMMUNITY_PIN_SERVICE, context.origin),
     });
     if (profileResponse) {
       for (const [name, value] of security)
@@ -2438,7 +2449,25 @@ async function communityFetchBusiness(
         rewards: rewards(),
         dance: web2 ? !!ports.privateDance : !!env.DANCE_PRODUCTION_INPUTS,
         failing: () => scheduledJobs.failing(),
-        controller: async () => (await configuration()).controller,
+        speechRefused: env.COMMUNITY_SPEECH_SERVICE
+          ? async () => {
+              const response = await env.COMMUNITY_SPEECH_SERVICE!.fetch(
+                new Request("https://api.elevenlabs.io/status", {
+                  method: "POST",
+                  signal: AbortSignal.timeout(2_000),
+                }),
+              );
+              if (response.status !== 200) return null;
+              const { refusedAt } = (await response.json()) as { refusedAt?: unknown };
+              return typeof refusedAt === "number" && Number.isSafeInteger(refusedAt) ? refusedAt : null;
+            }
+          : undefined,
+        // While the chain cannot be read, its last known owner is still told so.
+        controller: async () => (await configuration().catch((error: unknown) => {
+          const controller = lastController.get(context.communityId);
+          if (controller) return { controller };
+          throw error;
+        })).controller,
         now: ports.now,
       });
       for (const [name, value] of security) listed.headers.set(name, value);
@@ -2473,7 +2502,8 @@ async function communityFetchBusiness(
       insist(false, "not_found", 404);
     }
     if (request.method === "GET" && url.pathname === "/api/session") {
-      const session = await timing.measure("account", () => accountSession(request, env.DB, context)),
+      const session = await timing.measure("account", () =>
+          accountSession(request, env.DB, context, undefined, { evenBlocked: true })),
         // None of these needs another one.
         [[creator, pendingConnection], sessionConfig] = await Promise.all([
           timing.measure("member_rows", () => Promise.all([
@@ -2541,13 +2571,14 @@ async function communityFetchBusiness(
         ...(rewards()?.operatorWallet === session.wallet.toLowerCase()
           ? { rewardsOperator: true }
           : {}),
+        ...(session.blocked ? { blocked: true as const } : {}),
         danceBootstrap,
       };
       return reply(view);
     }
     if (url.pathname === "/api/logout") {
       insist(request.method === "POST", "method_not_allowed", 405);
-      const session = await authenticatedWrite(request, env.DB, context);
+      const session = await authenticatedWrite(request, env.DB, context, { evenBlocked: true });
       await env.DB.prepare(
         "DELETE FROM community_sessions WHERE session_hash=?",
       )
@@ -3124,6 +3155,14 @@ async function communityFetchBusiness(
         400,
       );
       insist(env.KARAOKE_OPERATOR, "karaoke_unavailable", 503);
+      // The socket has its ticket's key and no session, so its owner is asked here.
+      const owner = await env.DB.prepare(
+        `SELECT ${isBlocked("json_extract(owner.value,'$.accountId')")} AS blocked FROM karaoke_state owner WHERE owner.key=?`,
+      )
+        .bind("karaokeTicketOwner:" + url.searchParams.get("ticketId"))
+        .first<{ blocked: number }>();
+      // Ticket ids are public, so this is the operator's answer for an old ticket.
+      insist(!owner?.blocked, "expired_ticket", 400);
       return env.KARAOKE_OPERATOR.fetch(
         new Request(`http://operator/attempt${url.search}`, request),
       );
@@ -3759,35 +3798,25 @@ async function enableWeb2Dance(
     );
   }
 }
-/** The automatic forced alignments of a Web2 community that chose Karaoke. Its
- * failures are reported here and never reach the caller. */
+/** The automatic forced alignments of a Web2 community that chose Karaoke. */
 async function alignWeb2Karaoke(
   env: CommunityEnv,
   deployment: CommunityDeploymentProfile,
   ports: CommunityDependencies,
   config: CommunityConfig,
 ) {
-  try {
-    const practice = communityPrivatePractice(env, deployment);
-    if (!practice?.activities.karaoke || !ports.publicReads) return;
-    requirePrivateKaraoke(env, config, practice);
-    await alignUntimedSongs({
-      env,
-      db: env.DB,
-      media: env.MEDIA,
-      config,
-      reads: ports.publicReads,
-      now: ports.now,
-    });
-    await judgeTimedSongs(env.DB, config, ports.publicReads);
-  } catch (error) {
-    console.warn(
-      JSON.stringify({
-        event: "karaoke_alignment_unavailable",
-        code: error instanceof Error ? error.message : "unknown",
-      }),
-    );
-  }
+  const practice = communityPrivatePractice(env, deployment);
+  if (!practice?.activities.karaoke || !ports.publicReads) return;
+  requirePrivateKaraoke(env, config, practice);
+  await alignUntimedSongs({
+    env,
+    db: env.DB,
+    media: env.MEDIA,
+    config,
+    reads: ports.publicReads,
+    now: ports.now,
+  });
+  await judgeTimedSongs(env.DB, config, ports.publicReads);
 }
 // Use the same private Web2 reader for capability, HTTP and scheduled
 // readiness. A partial dependency set must not silently acquire a default RPC.
@@ -3957,6 +3986,7 @@ async function maintainWeb2Rewards(
   if (!privatePractice?.activities.rewards) return;
   const profile = requirePrivateRewards(env, privatePractice);
   validateWeb2RewardsPolicy(env, profile);
+  await rememberPrizeWallets(env.DB, profile);
   if (profile.mode === "quicknet-6343") {
     if (!await quicknetProgramStarted(env, profile)) return;
     try {
@@ -4033,18 +4063,24 @@ async function maintainWeb2Community(
   // public random value has no deadline: its sources are asked less and less.
   const drawing = run("drawing", () => maintainWeb2Drawing(env, config, deployment, ports),
     (code) => code === "reward_relay_unavailable" ? usual : urgent);
+  const owned = env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON;
+  const songs = run("song_manifests", async () => {
+    if (!ports.publicReads) return;
+    if (!owned) return passLostPosts({ db: env.DB, config }, ports.publicReads);
+    const { posting, release } = firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment),
+      manifestLost = async (manifestUri: string, postedAt: number) => !!release.communityStorage && !!release.ownerGrant &&
+        (await managedRequest({ ...release.client, timeoutMs: 3000 }, FILES_LOST_PATH, "release_files_lost", { manifestUri, postedAt })).body.lost === true;
+    await passLostPosts(posting, ports.publicReads, { posting, manifestLost }, env.CLOCK_NOW ?? ports.now);
+  });
   // A lost post of an earlier configuration keeps its nonce, and with it every
   // later post and removal. Free it first. A failure is reported below and
   // holds up nothing else.
-  const nonces =
-    env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON
-      ? await run("lost_posts", async () => {
+  const nonces = owned
+      ? run("lost_posts", async () => {
           const { posting, release } = firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment),
             // Without an answer nothing is decided, and the next tick asks again.
             filesLost = async (jobId: string) => !!release.communityStorage && !!release.ownerGrant &&
-              (await managedRequest(release.client, FILES_LOST_PATH, "release_files_lost", { jobId })).body.lost === true,
-            manifestLost = async (manifestUri: string, postedAt: number) => !!release.communityStorage && !!release.ownerGrant &&
-              (await managedRequest(release.client, FILES_LOST_PATH, "release_files_lost", { manifestUri, postedAt })).body.lost === true,
+              (await managedRequest({ ...release.client, timeoutMs: 3000 }, FILES_LOST_PATH, "release_files_lost", { jobId })).body.lost === true,
             clock = env.CLOCK_NOW ?? ports.now,
             history = ports.publicReads?.configurationHistory,
             danceVerifier = env.DANCE_PRIVATE_V2_SOURCE_JSON
@@ -4055,7 +4091,6 @@ async function maintainWeb2Community(
             () => restoreReplacedPosts(posting, { clock, history, danceVerifier, filesLost, transport: ports.publicReads?.transport }),
             () => endUnsentPosts(posting, clock, filesLost, ports.publicReads?.transport),
             () => freeOutdatedNonce(posting, { clock, history, danceVerifier }),
-            async () => ports.publicReads && passLostPosts(posting, ports.publicReads, manifestLost, clock),
           ])
             await work().catch((error: unknown) => errors.push(error));
           if (errors.length > 1) throw new AggregateError(errors, "lost_posts_failed");
@@ -4070,13 +4105,18 @@ async function maintainWeb2Community(
     // so the operator hears of it as of any other fault.
     run("media_space", async () => {
       // Songs need room on every site, also on one without Dance.
-      await requireSongRoom(() => mediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin));
+      await requireSongRoom(() => settledMediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin));
       // Why there is no runtime is told by the job above, not as a full disk.
       const runtime = await web2DanceRuntime(env, deployment, ports, config, provided).catch(() => null);
       await runtime?.requireSpace();
     }, () => ({ quick: 0, longestMs: 60_000 })),
     run("live_storage", () => requireLiveWriter(env, deployment.origin), () => ({ quick: 0, longestMs: 60_000 })),
+    // The host renews the page at the .eth name and says when that has failed for two days.
+    run("ens_page", async () =>
+      insist(!(await readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin))?.ensOverdue, "ens_page_not_renewed", 503),
+      () => ({ quick: 0, longestMs: 60_000 })),
     (async () => [
+      ...await nonces, // Later sends and removals must wait for nonce reconciliation.
       ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
         env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),
       ...await run("live_posts", () => recoverLivePublications(env)),
@@ -4097,12 +4137,12 @@ async function maintainWeb2Community(
   ]);
   report([
     ...parts.flat(),
-    ...nonces,
     // Read-only payment reconciliation, claim expiry, and treasury audit run
     // last so a slow or failing reward RPC cannot hold media, job recovery,
     // Study retention, or Study/Karaoke maintenance. Failures remain isolated
     // and visible to the scheduler. It never submits or retries a payment.
     ...await run("rewards", () => maintainWeb2Rewards(env, config, deployment, ports)),
+    ...await songs,
     ...await drawing,
   ]);
 }
@@ -4281,6 +4321,17 @@ export async function communityScheduled(
       failures.push(error);
     }
   }
+  try {
+    const { communityId } = deployment.directoryProfile;
+    if (await pendingSongs(env.DB, communityId).first()) {
+      ports ??= provided ?? dependencies(env);
+      const config = await ports.configuration();
+      insist(config.communityId === communityId && config.app.origin === deployment.origin, "community_configuration_changed", 503);
+      if (ports.publicReads) await passLostPosts({ db: env.DB, config }, ports.publicReads);
+    }
+  } catch (error) {
+    failures.push(error);
+  }
   if (failures.length)
     throw new AggregateError(failures, "community_scheduled_failed");
 }
@@ -4416,7 +4467,14 @@ export async function communityQueue(
   if (publishedJobs.length && config)
     await Promise.all([
       enableWeb2Dance(env, deployment, ports, config, provided, publishedJobs),
-      alignWeb2Karaoke(env, deployment, ports, config),
+      alignWeb2Karaoke(env, deployment, ports, config).catch((error: unknown) => {
+        console.warn(
+          JSON.stringify({
+            event: "karaoke_alignment_unavailable",
+            code: failureCode(error),
+          }),
+        );
+      }),
     ]);
 }
 
@@ -4442,6 +4500,9 @@ export async function openPublicPage(env: CommunityEnv, now?: () => number) {
   });
 }
 const scheduledJobs = new ScheduledJobs(() => Date.now());
+/** The owner as the chain last named one to this process. Only the owner's bell
+ * uses it, to say that the chain cannot be read. It gives no right to do anything. */
+const lastController = new Map<string, string>();
 /** Less than the minute between two ticks, or two rounds in a long one. */
 const WARM_NOT_BEFORE_MS = 45_000;
 let warmedAt = -Infinity;
@@ -4527,7 +4588,8 @@ export class TelegramSignupFreeStateImplementation {
     trustProxyErrorHeader?: boolean;
   }) {
     const env = this.env,
-      ports = dependencies(env),
+      // A lesson is private practice, so it goes on while the chain is only slow to confirm.
+      ports = dependencies(env, undefined, "settled", async () => true),
       config = await ports.configuration(),
       deployment = ports.deployment ?? deploymentProfile(env),
       origin = deployment.origin,

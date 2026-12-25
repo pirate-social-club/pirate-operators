@@ -3,6 +3,7 @@
 import { For, Show } from "solid-js";
 
 import { Type, cn } from "../design-system.ts";
+import { wordsAttrs } from "../live-status-locale.ts";
 
 export type ActivityResultTone = "success" | "primary" | "warning";
 
@@ -55,7 +56,7 @@ export function ActivityResults(props: ActivityResultsProps) {
   return (
     <div class="mx-auto flex w-full max-w-md flex-1 flex-col items-center justify-center gap-8 px-4 py-10 sm:px-6" data-activity-results>
       <div class="flex flex-col items-center gap-4 text-center">
-        <Type as="h2" variant="h2">{props.heading}</Type>
+        <Type as="h2" variant="h2" {...wordsAttrs(props.heading)}>{props.heading}</Type>
         <Show when={props.scorePercent !== null}>
           <p aria-label={`${props.scoreLabel} ${props.scorePercent}%`} class="text-7xl font-bold leading-none tabular-nums sm:text-8xl">
             {props.scorePercent}%
@@ -78,7 +79,9 @@ export function ActivityResults(props: ActivityResultsProps) {
         </dl>
       </Show>
       <Show when={props.note}>
-        <Type as="p" class="text-center text-muted-foreground" variant="body">{props.note}</Type>
+        {(note) => (
+          <Type as="p" class="text-center text-muted-foreground" variant="body" {...wordsAttrs(note())}>{note()}</Type>
+        )}
       </Show>
     </div>
   );

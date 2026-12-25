@@ -330,13 +330,14 @@ export class CommunityMedia {
     requireMedia(record.accountId === actor.accountId, "media_not_found", 404);
     return record;
   }
-  async usable(record: MediaRecord, head?: VideoHead) {
+  /** `evenInactive`: its author may have been blocked since. */
+  async usable(record: MediaRecord, head?: VideoHead, evenInactive = false) {
     requireMedia(
       !terminal(record) && !outOfTime(record, this.ports.now()),
       "media_unavailable",
       410,
     );
-    await this.actor({ accountId: record.accountId });
+    if (!evenInactive) await this.actor({ accountId: record.accountId });
     const song = await this.song(record, head);
     if (record.publicSong) {
       requireMedia(
@@ -530,6 +531,8 @@ export class CommunityMedia {
       canRetry:
         record.state === "failed" &&
         mayRetry(record) &&
+        // A dance that a review released has no upload of its own.
+        !!record.sourceKey &&
         this.ports.now() < record.expiresAt,
       expiresAt: record.expiresAt,
       ...((expired || record.state === "expired") &&
@@ -574,9 +577,14 @@ export class CommunityMedia {
       "media_unavailable",
       410,
     );
-    if (activeAuthors)
-      requireMedia(activeAuthors.has(record.accountId), "media_account_inactive", 403);
-    else await this.actor({ accountId: record.accountId });
+    // Nobody else learns that its author is blocked.
+    requireMedia(
+      activeAuthors
+        ? activeAuthors.has(record.accountId)
+        : await this.ports.active({ accountId: record.accountId }),
+      "media_unavailable",
+      410,
+    );
     requireMedia(
       record.state === "ready" && record.renditionKey && record.rendition,
       "media_not_ready",

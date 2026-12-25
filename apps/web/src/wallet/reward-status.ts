@@ -56,7 +56,10 @@ export function drawingStatus(
 ): "entered" | "notEntered" | "noPrize" | "checking" | null {
   if (drawing.qualified === false) return "notEntered";
   if (drawing.state === "no_prize") return "noPrize";
-  if (drawing.qualified === null)
-    return drawing.sung === false ? null : "checking";
+  if (drawing.qualified === null) {
+    if (drawing.sung === false)
+      return drawing.takeDidNotCount ? "notEntered" : null;
+    return "checking";
+  }
   return "entered";
 }

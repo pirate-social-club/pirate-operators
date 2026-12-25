@@ -1,5 +1,6 @@
 """What the switch does to the server."""
 import errno
+import hashlib
 import http.client
 import json
 import os
@@ -8,6 +9,7 @@ import re
 import shlex
 import socket
 import ssl
+import stat
 import time
 from urllib.parse import urlsplit
 
@@ -21,6 +23,9 @@ GIB = 1024 ** 3
 UPDATE_WAIT = {False: 1800, True: 300}  # Seconds for an update of the server, less if the site is down.
 SITE_WAIT = 300  # Seconds until a started site must answer.
 PAGE = "web2-upgrade-approval-cli.ts"  # The release's own page, and the only way in for the owner.
+WRITER_FILES = ("bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py")
+WRITER_LIB, WRITER_ETC, WRITER_STATE = Path("/opt/pirate-writer"), Path("/etc/pirate-writer"), Path("/var/lib/pirate-writer-setup")
+WRITER_UNIT, WRITER_PORT = "pirate-writer-proxy.service", 17633
 # In order. All of them rest on the installed site, and from `candidate` on they rest on one attempt.
 AFTER_COPY = ("facts", "bind", "measure", "window", "candidate", "first", "owner", "issue", "second", "operation", "agent", "web", "plan")
 
@@ -104,9 +109,54 @@ def healthy(origin, address=None):
         asked.close()
 
 
+def writer_digest(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with open(fd, "rb") as f:
+            return hashlib.file_digest(f, "sha256").hexdigest() if stat.S_ISREG(os.fstat(fd).st_mode) else None
+    except OSError:
+        return None
+
+
+def local_listening(port):
+    try:
+        with socket.socket() as s:
+            s.settimeout(1)
+            return s.connect_ex(("127.0.0.1", port)) == 0
+    except OSError:
+        return False
+
+
+def writer_stamp_matches(system=None, library=None, etc=None, state=None):
+    system, library, etc, state = system or SYSTEM, library or WRITER_LIB, etc or WRITER_ETC, state or WRITER_STATE
+    parts = [writer_digest(p) for p in (
+        system / WRITER_UNIT, library / "bee-proxy.mjs", library / "viewer-pieces.mjs", etc / "public.json", library / "node")]
+    if None in parts:
+        return False
+    wanted = json.dumps(hashlib.sha256("".join(parts).encode()).hexdigest(), separators=(",", ":")).encode()
+    try:
+        at = os.open(state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return False
+    try:
+        folder = os.fstat(at)
+        if (folder.st_uid, folder.st_gid) != (os.geteuid(), os.getegid()) or stat.S_IMODE(folder.st_mode) != 0o700:
+            return False
+        fd = os.open("started-pirate-writer-proxy.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=at)
+        with open(fd, "rb") as f:
+            info = os.fstat(fd)
+            return (stat.S_ISREG(info.st_mode) and (info.st_uid, info.st_gid) == (os.geteuid(), os.getegid())
+                    and stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1 and f.read(128) == wanted)
+    except OSError:
+        return False
+    finally:
+        os.close(at)
+
+
 class Host(Machine):
     low_ports_restricted = staticmethod(low_ports_restricted)
     warned = False
+    writer_noted = False
 
     def hold_updates(self, down=False):
         """To the end, except while the owner is awaited. An update can restart the key agent."""
@@ -236,7 +286,8 @@ class Host(Machine):
                     and number(f["generation"], 1, 2 ** 31) and f["nextGeneration"] == f["generation"] + 1
                     and number(f["priorExpiresAt"], 1, 2 ** 53) and number(f["priorAdmissionExpiresAt"], 1, 2 ** 53)
                     and re.fullmatch("0x[0-9a-fA-F]{64}", f["communityId"]) and f["names"].keys() == {"hns", "ens"}
-                    and all(type(v) is bool for v in f["names"].values()) and socket.inet_pton(socket.AF_INET, f["serverIpv4"])
+                    and all(type(v) is bool for v in f["names"].values()) and f["writer"] in (None, "here", "elsewhere")
+                    and socket.inet_pton(socket.AF_INET, f["serverIpv4"])
                     and len(f["ports"]) == 2 and all(number(p, 1, 65535) for p in f["ports"])
                     and re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]+)?", f["origin"]) and f["containers"] and all(map(container, f["containers"])))
         except (KeyError, TypeError, AttributeError, OSError):
@@ -258,8 +309,8 @@ class Host(Machine):
     def systemctl(self, *args):
         self.run(["/usr/bin/systemctl", *args])
 
-    def show(self, unit, name):
-        return self.run(["/usr/bin/systemctl", "show", "--value", "--property=" + name, unit]).stdout.decode().strip()
+    def show(self, unit, name, seconds=None):
+        return self.run(["/usr/bin/systemctl", "show", "--value", "--property=" + name, unit], seconds=seconds).stdout.decode().strip()
 
     def active(self, unit):
         return self.show(unit, "ActiveState") in ("active", "activating", "reloading", "deactivating")
@@ -341,6 +392,49 @@ class Host(Machine):
         require(self.facts["docker"] == DOCKER and installed == signed, "docker_client_differs", installed=installed, signed=signed,
                 next="Install the Docker packages with the signed digest again. A change of the Docker client needs its own signed "
                      "maintenance operation and is never part of a release upgrade.")
+
+    def writer_running(self):
+        try:
+            return self.show(WRITER_UNIT, "ActiveState", seconds=5) == "active" and local_listening(WRITER_PORT)
+        except (Stop, OSError):
+            return False
+
+    def check_writer(self, folder=None):
+        """A site with paid Live needs the release's storage writer first. A writer
+        on another server cannot be seen here, so only remind the operator."""
+        where = (self.facts or {}).get("writer")
+        if not where:
+            return
+        if where == "elsewhere":
+            if not self.writer_noted:
+                self.writer_noted = True
+                say(warning="live_writer_on_another_server",
+                    next="Paid Live uses a storage writer on another server, which this command cannot check. "
+                         "Make sure that server already runs this release's writer (when no Live is running and no replay is still being prepared, "
+                         "in a separate empty folder, not the release folder, run "
+                         "`sudo tar -xf /path/to/release-primary.tar --strip-components=4 release/source/deploy/bee-writer && "
+                         "sudo /usr/bin/python3 -I -B install-writer.py /path/to/choices.json .`, "
+                         "using the full paths to the verified release archive and that server's choices file). The upgrade goes on.")
+            return
+        command = getattr(self, "command", ())
+        source = folder or (Path(command[4]) if len(command) > 4 else None)
+        archive = shlex.quote(str(Path(source).resolve() / "release-primary.tar")) if source else "/path/to/release-primary.tar"
+        update = (f"sudo tar -xf {archive} --strip-components=4 release/source/deploy/bee-writer && "
+                  "sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json .")
+        expected = self.done.get("release", {}).get("writerFiles") or {}
+        if set(expected) != set(WRITER_FILES) or any(writer_digest(WRITER_LIB / name) != expected[name] for name in WRITER_FILES):
+            raise Stop("live_writer_outdated", cause="files_differ", command=update,
+                       next="Update the storage writer on this server first, when no Live is running and no replay is still being prepared: "
+                            f'in a separate empty folder (not the release folder) run `{update}`, wait for exit 0 with "status": "installed", then repeat this command. The site was not stopped.')
+        if not self.writer_running():
+            raise Stop("live_writer_not_running", cause="proxy_not_running", command=update,
+                       next="The storage writer proxy on this server is not running, did not answer, or is not listening on port 17633. "
+                            f"When no Live is running and no replay is still being prepared, run `{update}` in a separate empty folder (not the release folder, or check journalctl -u {WRITER_UNIT}), "
+                            "then repeat this command. The site was not stopped.")
+        if not writer_stamp_matches():
+            raise Stop("live_writer_outdated", cause="proxy_outdated", command=update,
+                       next="The storage writer on this server still runs an older program. When no Live is running and no replay is still being prepared, "
+                            f'in a separate empty folder (not the release folder) run `{update}`, wait for exit 0 with "status": "installed", then repeat this command. The site was not stopped.')
 
     def approval_expired(self):
         return time.time() * 1000 >= self.done["candidate"]["restartDeadlineAt"]

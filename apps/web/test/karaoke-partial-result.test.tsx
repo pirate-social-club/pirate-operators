@@ -20,6 +20,7 @@ afterEach(() => {
   cleanup.splice(0).forEach((dispose) => dispose());
   vi.restoreAllMocks();
   document.body.replaceChildren();
+  history.replaceState(null, "", "/");
 });
 
 const songLines = Array.from({ length: 23 }, (_, i) => ({
@@ -34,6 +35,8 @@ const opened: KaraokeAttemptView = {
 function finishedView(opts: {
   assessed: number; silent?: number; unmeasured?: number; unattempted?: number; unpaid?: number;
   linesTotal?: number; emptyLines?: boolean; scoredLineCount?: number; timingScore?: number | null;
+  status?: "completed" | "abandoned" | "expired" | "payment_missing";
+  withoutPresentation?: boolean;
 }): KaraokeAttemptView {
   const lines = opts.emptyLines ? [] : [
     ...Array.from({ length: opts.assessed }, () => ({ status: "assessed", scoreBps: 10000 })),
@@ -47,15 +50,19 @@ function finishedView(opts: {
     state: "finished",
     result: {
       body: {
-        ticketId: "partial-ticket", status: "completed", summary: { scoreBps: score * 10000 }, lines,
+        ticketId: "partial-ticket", status: opts.status ?? "completed", summary: { scoreBps: score * 10000 }, lines,
         ...(opts.linesTotal === undefined ? {} : { linesTotal: opts.linesTotal }),
         unmeasuredCount: opts.unmeasured ?? 0,
-        presentation: {
-          finalScore: score, lyricsScore: score,
-          timingScore: opts.timingScore === undefined ? (opts.assessed > 0 ? 1 : null) : opts.timingScore,
-          timingTrend: "on_time", scoredLineCount: opts.scoredLineCount ?? opts.assessed,
-          uncertainLineCount: opts.unmeasured ?? 0, bestCombo: opts.assessed,
-        },
+        ...(opts.withoutPresentation
+          ? {}
+          : {
+              presentation: {
+                finalScore: score, lyricsScore: score,
+                timingScore: opts.timingScore === undefined ? (opts.assessed > 0 ? 1 : null) : opts.timingScore,
+                timingTrend: "on_time", scoredLineCount: opts.scoredLineCount ?? opts.assessed,
+                uncertainLineCount: opts.unmeasured ?? 0, bestCombo: opts.assessed,
+              },
+            }),
       },
     },
     record: { consented: true, consent: null, publication: null },
@@ -189,4 +196,47 @@ test("a partial response missing its line array still displays the supplied scor
   const results = await mountFinished(view);
   expect(results.querySelector('p[aria-label$="%"]')?.getAttribute("aria-label")).toBe("Score 100%");
   expect(results.textContent).not.toContain("lines assessed");
+});
+
+test("an abandoned take with scored lines says it did not count instead of congratulating", async () => {
+  const results = await mountFinished(finishedView({
+    assessed: 12, unattempted: 11, linesTotal: 23, status: "abandoned",
+  }));
+  expect(results.querySelector("h2")?.textContent).toBe("Take didn’t count");
+  expect(results.textContent).toContain("This take ended before the song finished, so it doesn’t count. Sing again.");
+  expect(results.textContent).toContain("12 of 23 lines assessed");
+  expect(results.textContent).not.toMatch(/Outstanding|Great work|Performance complete/);
+});
+
+test("an abandoned take with no scored lines says it did not count without blaming the microphone", async () => {
+  const results = await mountFinished(finishedView({
+    assessed: 0, unattempted: 23, linesTotal: 23, status: "abandoned",
+  }));
+  expect(results.querySelector("h2")?.textContent).toBe("Take didn’t count");
+  expect(results.textContent).toContain("This take ended before the song finished, so it doesn’t count. Sing again.");
+  expect(results.textContent).not.toContain("microphone");
+  expect(results.textContent).not.toContain("No lines scored");
+});
+
+test("an expired take without a presentation still says it did not count", async () => {
+  const results = await mountFinished(finishedView({
+    assessed: 0, status: "expired", withoutPresentation: true,
+  }));
+  expect(results.querySelector("h2")?.textContent).toBe("Take didn’t count");
+  expect(results.textContent).toContain("This take ended before the song finished, so it doesn’t count. Sing again.");
+});
+
+test("an uncounted take reads in Arabic from right to left when ?lang=ar is set", async () => {
+  history.replaceState(null, "", "/?lang=ar");
+  const results = await mountFinished(finishedView({
+    assessed: 12, unattempted: 11, linesTotal: 23, status: "abandoned",
+  }));
+  const heading = results.querySelector("h2");
+  expect(heading?.textContent).toBe("لم تُحتسب هذه المحاولة");
+  expect(heading?.getAttribute("lang")).toBe("ar");
+  expect(heading?.getAttribute("dir")).toBe("rtl");
+  const note = [...results.querySelectorAll('p[lang="ar"]')].find((node) =>
+    node.textContent?.includes("انتهت هذه المحاولة"));
+  expect(note?.getAttribute("dir")).toBe("rtl");
+  expect(note?.textContent).toBe("انتهت هذه المحاولة قبل نهاية الأغنية، لذلك لا تُحتسب. غنِّ مرة أخرى.");
 });

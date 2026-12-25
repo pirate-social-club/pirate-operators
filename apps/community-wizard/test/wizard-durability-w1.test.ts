@@ -510,6 +510,8 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
   const snap = await client.state();
 
   // 1. Known coded AssertionError -> 409 with exact web2Corrections message + code.
+  const diagnostics: unknown[][] = [];
+  t.mock.method(console, "warn", (...args: unknown[]) => diagnostics.push(args));
   mode = "known-assertion";
   const err1 = await client
     .send("activation-reconcile", {}, snap)
@@ -574,6 +576,20 @@ test("HTTP server maps coded AssertionError to 409/503 JSON, withholds raw asser
   const body4 = (await res4.json()) as { code?: string; error: string };
   assert.equal(body4.code, undefined);
   assert.ok(!JSON.stringify(body4).includes("fixture-token-999"));
+  assert.deepEqual(diagnostics[0], [{
+    action: "activation-reconcile", step: "request", httpStatus: 409,
+    code: "web2_private_practice_activation_plan_missing", elapsedMs: assertElapsed(diagnostics[0]),
+  }]);
+  assert.deepEqual(diagnostics.at(-1), [{
+    action: "activation-reconcile", step: "request", httpStatus: 502,
+    code: "unknown", elapsedMs: assertElapsed(diagnostics.at(-1)),
+  }]);
+  assert.doesNotMatch(JSON.stringify(diagnostics), /fixture-token|web2_custom/);
+  function assertElapsed(entry?: unknown[]) {
+    const { elapsedMs } = entry?.[0] as { elapsedMs: number };
+    assert.ok(elapsedMs >= 0);
+    return elapsedMs;
+  }
 
   // 5. Generated AssertionError (assert.equal(1, 2)) -> uncoded 502 with details withheld.
   mode = "generated-assertion";

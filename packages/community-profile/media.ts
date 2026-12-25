@@ -6,6 +6,7 @@ import {
   insist,
   token,
 } from "../community/common.ts";
+import { hasMediaRoom, type MediaRoom } from "../community-media/room.ts";
 import type { ProfileMutationReceipt } from "./contracts.ts";
 import { encodeProfilePng } from "./png.ts";
 import type { CommunityProfileStore } from "./store.ts";
@@ -69,6 +70,7 @@ export async function saveProfile(
   { fields, images }: ReturnType<typeof profileMutation>,
   bucket: R2Bucket | undefined,
   now: () => number,
+  room?: MediaRoom,
 ) {
   const community = store.context.communityId;
   // Preserve the metadata-only command hash. The journal never contains pixels,
@@ -116,15 +118,27 @@ export async function saveProfile(
     }
   }
 
+  const pngs = slots.flatMap((slot) => {
+    const image = images[slot];
+    return image ? [{ slot, png: encodeProfilePng(image) }] : [];
+  });
+  // Pictures lie on the same disk as videos and never use up its reserve.
+  if (pngs.length)
+    insist(
+      await hasMediaRoom(
+        room,
+        pngs.reduce((bytes, { png }) => bytes + png.byteLength, 0),
+      ),
+      "media_capacity_full",
+      429,
+    );
   const resolved = { ...fields };
   const staged: string[] = [];
   let result: ProfileMutationReceipt | null = null;
   let uncertain = false;
   try {
-    for (const slot of slots) {
-      const image = images[slot];
-      if (!image || !bucket) continue;
-      const png = encodeProfilePng(image);
+    for (const { slot, png } of pngs) {
+      if (!bucket) continue;
       const nonce = token();
       const path = `/api/public/authors/${session.author_id}/media/${slot}/${version(nonce, png)}.png`;
       staged.push(path);

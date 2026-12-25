@@ -1,5 +1,6 @@
 import { practiceReadSignal } from "../live/practice-read.ts";
 import { chainWaitCode, chainWaitWords } from "../live/chain-wait.ts";
+import { accountRestrictedSentence, isAccountRestricted, setAccountRestricted } from "../live/account-restricted.ts";
 import { ShownError } from "../ui/readable-error.ts";
 /** Owned same-origin operator transport. No central API, auth or persona port. */
 export interface LearningRequestEvidence {
@@ -61,6 +62,8 @@ export function isLearningAuthorityLoss(error: unknown): boolean {
   );
 }
 export function learningAuthorityMessage(error: unknown): string {
+  if ((error as { code?: string } | null)?.code === "account_blocked" || isAccountRestricted())
+    return accountRestrictedSentence();
   return (error as { code?: string } | null)?.code === "study_account_changed"
     ? "This changed. Reload to continue."
     : "You were signed out. Sign in again.";
@@ -115,7 +118,11 @@ export async function learningRequest<T>(
           ? "You were signed out. Sign in again."
           : "That didn’t work. Try again.",
       );
-    const session = (await response.json()) as { mossAddress?: string } | null;
+    const session = (await response.json()) as { mossAddress?: string; blocked?: boolean } | null;
+    if (session?.blocked === true) {
+      setAccountRestricted(true);
+      throw new LearningServiceError(403, "account_blocked", accountRestrictedSentence());
+    }
     if (session?.mossAddress?.toLowerCase() !== options.account.toLowerCase())
       throw new LearningServiceError(
         401,

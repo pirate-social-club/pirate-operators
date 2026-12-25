@@ -203,7 +203,7 @@ test("one missing lyrics file stops nothing, and the bot still knows a song behi
     first = await songs();
   assert.equal(first.buttons.length, 2);
   // The newest song is listed first.
-  assert.match((await bot.press(first.list, first.buttons[1]!)).text, /^Say it back:\n/);
+  assert.match((await bot.press(first.list, first.buttons[1]!)).text, /^Say it back with a voice message:\n/);
   // This bot links no accounts, so it knows no rewards and names no song for them.
   const help = "Use /songs to practise, /stop to end a lesson, or /download to save the current song.",
     noRewards = async () => {
@@ -286,7 +286,7 @@ test("one missing lyrics file stops nothing, and the bot still knows a song behi
   await t.test("the bot finds it behind a hundred newer songs", async () => {
     await postNewer(f, proof.post, 100);
     assert.equal((await feed())[older], undefined, "the feed lists the newest hundred only");
-    assert.match((await bot.press(listed.list, listed.buttons[1]!)).text, /^Say it back:\n/);
+    assert.match((await bot.press(listed.list, listed.buttons[1]!)).text, /^Say it back with a voice message:\n/);
     await chosen();
   });
 
@@ -301,6 +301,33 @@ test("one missing lyrics file stops nothing, and the bot still knows a song behi
         ["sendMessage", "Learning is unavailable right now. Your progress is saved.", []]);
     await noRewards();
   });
+});
+
+// Way to fail: a bot that slept says nothing until the chain confirms quickly again.
+test("a bot that starts anew answers while the chain is only slow to confirm", { timeout: 240_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2,
+      lyrics: Array.from({ length: 12 }, (_, line) => `We sail past island number ${line + 1}`).join("\n") }),
+    realNow = Date.now;
+  let late = 0;
+  t.after(async () => {
+    Date.now = realNow;
+    await f.close();
+  });
+  Date.now = () => realNow() + late;
+  await f.publish(await f.login());
+  const pass = async (seconds: number) => {
+    late += seconds * 1_000;
+    await f.chain.rpc("evm_setNextBlockTimestamp", [Math.floor(Date.now() / 1_000)]);
+    await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
+  };
+  await f.chain.holdSafe();
+  await pass(Number(f.application.deployment.freshness.maxSafeBlockAgeSeconds) + 100);
+  const bot = mountedBot(f);
+  t.after(bot.close);
+  const list = await bot.say("/start"),
+    [song] = list.buttons.filter((button) => button.callback_data);
+  assert.ok(song, list.text);
+  assert.match((await bot.press(list, song)).text, /^Say it back with a voice message:\n/);
 });
 
 // Only the clock, the timers and the gateways are simulated.

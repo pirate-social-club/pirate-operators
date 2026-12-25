@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -10,7 +11,7 @@ import { RETURN_HOLD, type ReturnHold } from "../../services/return-hold-file.ts
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { closedPaidOrders } from "./web2-live-paid-release.ts";
-import { settleCommunity, settleOperator, settleTelegram } from "./community-return-settle.ts";
+import { settleCommunity, settleOperator, settlePinJournal, settleTelegram } from "./community-return-settle.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
 import { readPrivateJSON, readPrivateText, type SignedRecord } from "./installed-records.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
@@ -130,6 +131,8 @@ export async function finishCommunityReturn(input: {
     const community = settleCommunity(own, now, input.live && { ...input.live, copySha256: guard.copySha256, closed });
     const telegram = (input.stores.telegram ? await databases(input.stores.telegram) : []).map((file) => settleTelegram(file, now));
     for (const file of input.stores.operator ? await databases(input.stores.operator) : []) settleOperator(file, site.accounts.operator.transactions);
+    const pinJournal = join(state, "wizard/community-pin-journal/pin-journal.sqlite");
+    if (existsSync(pinJournal)) settlePinJournal(pinJournal);
     const botDisconnected = await disconnectBot(state, now);
     const { replaced } = await replaceReturnedPlan({ db: d1, permit, plan: input.plan, migrationPlan,
       hostFingerprint: input.hostFingerprint, kept, assertStopped: input.assertStopped,

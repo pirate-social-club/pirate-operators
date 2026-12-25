@@ -265,6 +265,40 @@ test("private owner is masked before an authentication-failed reload settles", a
   controller.dispose();
 });
 
+test("a save refused for want of room is over, says so and can be made again", async () => {
+  let full = true;
+  const ids: string[] = [];
+  const client = clientStub();
+  client.save = async (body) => {
+    ids.push(body.mutationId);
+    if (full) throw new ProfileRequestError(429, "media_capacity_full");
+    return {
+      schema: "pirate.community-profile-mutation/1",
+      mutationId: body.mutationId,
+      profile: { ...owner.profile, revision: 1 },
+    };
+  };
+  const controller = createProfileController({
+    client,
+    identity: () => ({ authorId, csrf: "fixture", scopeKey: "fixture" }),
+    changed: () => {},
+  });
+  const picture = {
+    displayName: null,
+    bio: null,
+    avatarRef: null,
+    coverRef: null,
+  };
+  await controller.load();
+  await assert.rejects(controller.save(picture), /profile_save_unavailable/);
+  assert.equal(controller.hasPending, false);
+  assert.equal(controller.state.mutation, "idle");
+  full = false;
+  await controller.save(picture);
+  assert.equal(new Set(ids).size, 2);
+  controller.dispose();
+});
+
 const failedReads = [
   { status: 0, body: "fixture receipt transport lost" },
   { status: 429, body: '{"error":"rate_limited"}' },

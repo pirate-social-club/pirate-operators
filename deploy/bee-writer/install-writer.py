@@ -30,7 +30,7 @@ PROGRAMS = {
     "bee": "a2a5ab6245100e08fdfaa56d2f75a38b07cb286e5ff3d7fd5143775c48e3bedd",  # 2.8.5, linux-amd64
     "caddy": "a563843e11cbce39c557bd429ebb787d56f49d51d9bbb3292cd9b36b37a60cdf",  # 2.11.9
     "node": "f3432a45b03b2da0d270095fdd8813dc34cbea73f5fc8b18c7a384b7cf9b333a",  # 24.18.1
-    "bee-proxy.mjs": "e15dc31ba509baa2f27dddf996e0637358bba5fd33c1a70c8085ea34870ad7db",
+    "bee-proxy.mjs": "57f00ee51799ace7190a7db7e3707f08e32e8afecf71ccc964466e8f8680632e",
     "viewer-pieces.mjs": "1ae604e9c962d7a78094fac5b9b54400a3b5fb71db242af02bd2cfbfda8011c7",
 }
 BEE, TLS, PROXY = "pirate-writer-bee", "pirate-writer-tls", "pirate-writer-proxy"
@@ -111,8 +111,8 @@ class Host(OneServerHost):
     def check_settings(self, argv, ids):
         self.run(argv, "proxy_settings_refused", user=ids[0], group=ids[1], extra_groups=[], seconds=30)
 
-    def systemctl(self, *args, allow=(0,)):
-        return self.run(["/usr/bin/systemctl", *args], "systemctl_failed", allow)
+    def systemctl(self, *args, allow=(0,), seconds=120):
+        return self.run(["/usr/bin/systemctl", *args], "systemctl_failed", allow, seconds=seconds)
 
     def listening(self, port):
         with socket.socket() as s:

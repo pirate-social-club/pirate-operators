@@ -28,13 +28,19 @@ export interface PinGrant {
 export type RetainedPin = Awaited<ReturnType<typeof reconcilePin>>;
 export type PinStatus =
   | { state: "confirmed"; pin: RetainedPin }
+  | { state: "prepared" }
   | { state: "uncertain" }
   | { state: "absent" }
   /** A file of the song was in a bucket that is gone for good. */
   | { state: "lost" };
-/** One add attempt for an immutable pin operation. Unknown responses keep their
- * quota reservation. Every later wakeup is retention/retrieval reconciliation;
- * absence from pin/ls never authorizes another non-idempotent add. */
+/** Bounded pin operation backed by one quota reservation. Unknown responses
+ * keep their quota reservation and reconcile by the expected root. On the
+ * Linux pin executor, a complete 4xx refusal with a non-empty body (other than
+ * 408) returns the operation to prepared after ten minutes (clearing its
+ * receipt, sending time and credential) for a later wake, and an in-doubt
+ * operation only returns to prepared after LATE_ADD_MS plus ten minutes when
+ * the provider explicitly reports that root missing and no removal, bucket
+ * loss or key rotation intervened. */
 export async function fundedPin(
   db: D1Database,
   id: string,

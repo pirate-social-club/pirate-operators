@@ -40,8 +40,6 @@ import {
   retainConfirmedTelegramRequest,
   retainLeftTelegramRequest,
   retainPendingTelegramRequest,
-  retainSkippedTelegramStep,
-  skippedTelegramStep,
 } from "./web2-telegram.tsx";
 import type { Web2StorageOutcome } from "../server/web2-storage-setup.ts";
 import type { Web2TelegramOutcome } from "../server/web2-telegram-setup.ts";
@@ -128,6 +126,12 @@ type Screen = "name" | "addresses" | "add-domain" | NameKind | "records" | "stor
 type ApprovalError = "failed" | "not-finished" | "popup-blocked" | "signing-unavailable" | "wrong-wallet" | "expired";
 /** A connected account that the services file does not name. */
 const DIFFERENT_WALLET = "web2_controller_not_selected";
+const STORAGE_STOPPED_CODES = new Set([
+  "pin_provider_unavailable",
+  "community_storage_access_unconfirmed",
+  "ipfs_unavailable",
+  "pin_not_retained",
+]);
 const installRecovery = { action: "install" } as const;
 type Recovery = typeof installRecovery | { action: "storage-reconcile"; requestId: string };
 type ApprovalStep = "register" | "install" | "publish" | "activate";
@@ -242,7 +246,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [pendingTelegram, setPendingTelegram] = createSignal(pendingTelegramRequest());
   const [confirmedTelegram, setConfirmedTelegram] = createSignal(confirmedTelegramRequest());
   const [leftTelegram, setLeftTelegram] = createSignal(leftTelegramRequest());
-  const [telegramSkipped, setTelegramSkipped] = createSignal(skippedTelegramStep());
+  /** Pressed on this page. The setup server remembers it from then on. */
+  const [telegramSkipped, setTelegramSkipped] = createSignal(false);
   const [connectError, setConnectError] = createSignal<"not-finished" | "popup-blocked" | "signing-unavailable">();
   /** The connected account, when this server is set up for another one. */
   const [refusedWallet, setRefusedWallet] = createSignal<string>();
@@ -489,6 +494,16 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         return false;
       }
       const stopped = stoppedFailureFromError(e);
+      if (new URLSearchParams(location.search).get("lang") === "ar") {
+        if (stopped.code === "web2_activation_approval_mismatch")
+          stopped.detail = "لم تطابق الموافقة السجلّ المحفوظ. توقّف واسأل المسؤول.";
+        if (stopped.code === "web2_activation_readback_pending")
+          stopped.detail = "حُفظت موافقتك. لم يردّ المجتمع بعد. حاول مرة أخرى.";
+        if (stopped.code === "web2_activation_readback_refused")
+          stopped.detail = "تعذّر التحقّق من المجتمع. توقّف واسأل المسؤول.";
+        if (stopped.code === "web2_private_practice_capabilities_inactive")
+          stopped.detail = "حُفظت موافقتك. الأنشطة غير جاهزة بعد. حاول مرة أخرى.";
+      }
       const correction = addressCorrection(stopped.code);
       if (correction) stopped.detail = correction;
       const speechBlocked = stopped.code === "web2_speech_credential_required" || stopped.code === "web2_speech_check_required";
@@ -761,12 +776,19 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       return next;
     } catch (error) {
       const code = (error as { code?: string } | null)?.code;
-      if (isActivationPendingError(error)) {
+      const readback = isTemporaryReadFailure(error) && code === "web2_activation_readback_pending";
+      if (readback || isActivationPendingError(error)) {
         const fresh = await api.state();
-        if (fresh.view.activation?.transactionHash === activation.transactionHash) {
+        const saved = fresh.view.activation;
+        if (saved?.transactionHash === activation.transactionHash && (!readback ||
+            (saved.requestDigest === activation.requestDigest && saved.confirmedOnChain && (saved.pending || saved.live)))) {
           keepSent(null);
           return fresh;
         }
+        if (readback) throw Object.assign(
+          Error("We couldn’t match this approval. Stop and ask the administrator."),
+          { status: 409, code: "web2_activation_approval_mismatch" },
+        );
       }
       // It failed for good, or the server follows another tab's transaction.
       if (code === "web2_activation_approval_failed") keepSent(null);
@@ -1141,7 +1163,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
 
   // Community Telegram bot (once live) -----------------------------------
   const telegramBusy = () => busy() || Boolean(view()?.busy);
-  const skippedTelegram = () => telegramSkipped() === view()?.selection?.communityId;
+  const skippedTelegram = () => telegramSkipped() || Boolean(telegram()?.stepSkipped);
   /** One ENS action. Null means that it was not sent or the session ended. */
   async function ensMirrorAct(
     action: Web2EnsMirrorOutcome["action"],
@@ -1269,7 +1291,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   /** The optional step before the finish page. */
   const telegramStep = () => offersTelegramStep({ telegram: telegram(), skipped: skippedTelegram() });
   async function telegramAct(
-    action: "telegram-connect" | "telegram-check" | "telegram-disconnect",
+    action: "telegram-connect" | "telegram-check" | "telegram-disconnect" | "telegram-skip",
     input: Record<string, unknown>,
     onRefused?: (refusal: TelegramRefusal) => void,
   ): Promise<Web2TelegramOutcome | null> {
@@ -1326,11 +1348,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setTelegramError(undefined);
     setTelegramScreen("live");
   }
-  function skipTelegram() {
-    const communityId = view()!.selection!.communityId;
-    retainSkippedTelegramStep(communityId);
-    setTelegramSkipped(communityId);
+  async function skipTelegram() {
+    setTelegramSkipped(true);
     leaveTelegram();
+    // If it could not be saved, the next visit asks again. That is no fault of a bot.
+    if (!(await telegramAct("telegram-skip", {}))) setTelegramError(undefined);
   }
   async function retryTelegramCleanup() {
     setSettingsOpen(true);
@@ -2341,9 +2363,22 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           <Match when={failure()?.kind === "stopped"}>
             {(() => {
               const f = () => failure() as Extract<Failure, { kind: "stopped" }>;
+              const changeStorage = () => {
+                const code = f().code;
+                if (!continuation() || media() === null || !code || !STORAGE_STOPPED_CODES.has(code)) return undefined;
+                return {
+                  label: "Change storage key",
+                  onClick: () => {
+                    if (busy() || view()?.busy) return;
+                    resetAttempts();
+                    openStorageDetour();
+                    setFailure(null);
+                  },
+                };
+              };
               return (
                 <div data-reason={f().message}>
-                  <StatusPage code={f().code} detail={f().detail} kind="stopped" onAction={tryAgain} />
+                  <StatusPage code={f().code} detail={f().detail} kind="stopped" onAction={tryAgain} secondaryAction={changeStorage()} />
                 </div>
               );
             })()}
@@ -2424,6 +2459,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                   notice={addressError()}
                   removeDomain={() => void removeDomain()}
                   add={chooseDomain}
+                  back={() => nav.open("storage")}
                   next={() => void leaveAddresses()}
                 />
               </Match>
@@ -2450,6 +2486,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                   handshakeName={handshake()?.hostname}
                   onAdd={() => go(dns()?.selection ? "records" : "add-domain")}
                   onEdit={() => go(pointsAway() ? "records" : "add-domain")}
+                  onBack={() => nav.open("storage")}
                   onContinue={() => void leaveAddresses()}
                 />
               </Match>
@@ -2802,7 +2839,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       setTelegramToken(value);
                       setTelegramError(undefined);
                     }}
-                    onSkip={telegramStep() ? skipTelegram : undefined}
+                    onSkip={telegramStep() ? () => void skipTelegram() : undefined}
                     value={telegramToken()}
                   />
                 </Match>

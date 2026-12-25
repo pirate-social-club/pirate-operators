@@ -1,5 +1,6 @@
 import { practiceReadSignal } from "../live/practice-read.ts";
 import { chainWaitCode, chainWaitWords } from "../live/chain-wait.ts";
+import { accountRestrictedSentence, setAccountRestricted } from "../live/account-restricted.ts";
 import { lessonIsClosed } from "./closed-lesson.ts";
 import type { StudyAttempt } from "../../../../packages/study/contracts.ts";
 import {
@@ -236,6 +237,10 @@ export function createStudyClient(
     });
     if (active?.() === false) throw new Error("Study was closed.");
     assertOwner();
+    if (session?.blocked === true) {
+      setAccountRestricted(true);
+      throw Object.assign(new Error(accountRestrictedSentence()), { status: 403, code: "account_blocked" });
+    }
     if (
       session?.authenticated !== true ||
       typeof session.mossAddress !== "string" ||

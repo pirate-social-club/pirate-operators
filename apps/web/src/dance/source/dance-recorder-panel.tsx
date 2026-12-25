@@ -31,6 +31,8 @@ import { VideoCaptureError } from "./platform/capture-failure.ts";
 import { DanceStatusHeader } from "./dance-media-header.tsx";
 import { DanceReviewPage } from "./dance-review-page.tsx";
 import { ErrorState } from "../../ui/error-state.tsx";
+import { accountRestrictedSentence, isAccountRestricted } from "../../live/account-restricted.ts";
+import { wordsAttrs } from "../../live-status-locale.ts";
 
 type DanceFailure = {
   tone: "recoverable" | "calm";
@@ -318,7 +320,14 @@ export function DanceRecorderPanel(props: {
     if (missingOriginal()) return;
     if (offline(error)) return CONNECTION_LOST;
     if (error instanceof MediaHttpError && error.code.startsWith("media_capacity_full"))
-      return { tone: "recoverable", title: "Couldn’t save your dance", line: mediaErrorText(error.code), action: "Try again" };
+      return {
+        tone: "recoverable",
+        title: "Couldn’t save your dance",
+        line: mediaErrorText(
+          error.code === "media_capacity_full_today" ? "media_capacity_full_dances_today" : error.code,
+        ),
+        action: "Try again",
+      };
     if (finished()) return;
     const kind = view()?.kind;
     if (kind === "recovery" || kind === "upload_recovery") return;
@@ -385,7 +394,11 @@ export function DanceRecorderPanel(props: {
   return (
     <Show
       when={!denied()}
-      fallback={<p role="alert">This isn’t here.</p>}
+      fallback={
+        <p role="alert" {...(isAccountRestricted() ? wordsAttrs(accountRestrictedSentence()) : {})}>
+          {isAccountRestricted() ? accountRestrictedSentence() : "This isn’t here."}
+        </p>
+      }
     >
       <section
         role={review() ? undefined : "main"}

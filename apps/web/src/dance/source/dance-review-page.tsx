@@ -28,6 +28,8 @@ import type { AnyDanceReview } from "../capture.ts";
 import { DanceMediaHeader, DanceStatusHeader } from "./dance-media-header.tsx";
 import { createDancePostingViewport, dancePostingAllowed } from "./dance-viewport.ts";
 import { isDefiniteCaptureRefusal, privateAccessLost } from "../client.ts";
+import { accountRestrictedSentence, isAccountRestricted } from "../../live/account-restricted.ts";
+import { wordsAttrs } from "../../live-status-locale.ts";
 import { assertRequestedReview, originalHoldCopy } from "./command-ordering.ts";
 import {
   createDanceJourneyActor,
@@ -648,9 +650,10 @@ export function DanceReviewPage(props: {
             <div class="flex flex-1 flex-col items-center justify-center px-4 py-12">
               <ErrorState
                 centered
-                title="Sign in to view your recording."
+                title={isAccountRestricted() ? accountRestrictedSentence() : "Sign in to view your recording."}
+                {...(isAccountRestricted() ? wordsAttrs(accountRestrictedSentence()) : {})}
                 primaryAction={
-                  props.onSignIn
+                  !isAccountRestricted() && props.onSignIn
                     ? { label: "Sign in", onClick: () => props.onSignIn?.() }
                     : undefined
                 }

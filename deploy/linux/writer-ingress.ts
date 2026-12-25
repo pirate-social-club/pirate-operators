@@ -73,8 +73,8 @@ const FRESH_MS = 20 * 60_000;
 
 /** What the writer beside this site last said of itself: room for a Live, a disk
  * that is nearly full, or "unknown" without a sound and fresh report about this
- * site, or when the proxy's record of paid storage fails the installer's check.
- * A watch from before that check does not name the records, and still counts. */
+ * site, or when the proxy or its record of paid storage fails the installer's check.
+ * A watch from before those checks does not name them, and still counts. */
 export async function writerRoom(hostname: string, file = WRITER_ROOM_FILE, now = Date.now()): Promise<"room" | "full" | "unknown"> {
   try {
     const handle = await open(file, "r");
@@ -84,7 +84,8 @@ export async function writerRoom(hostname: string, file = WRITER_ROOM_FILE, now 
       if (row.schema !== "pirate.writer-room/1" || row.site !== hostname || typeof row.full !== "boolean" ||
         typeof row.at !== "number" || !(Math.abs(now - row.at) < FRESH_MS)) return "unknown";
       if (row.full) return "full";
-      return row.records === undefined || row.records === true ? "room" : "unknown";
+      return (row.records === undefined || row.records === true) &&
+        (row.proxy === undefined || row.proxy === true) ? "room" : "unknown";
     } finally {
       await handle.close();
     }

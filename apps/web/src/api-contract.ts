@@ -16,7 +16,7 @@ export interface CommunityClientConfig {
 /** One thing a member can open. `at` is when it happened, in Unix milliseconds. */
 /** The parts of the site's work in the background. */
 export type MaintenanceJob =
-  | "authority" | "drawing" | "lost_posts" | "media" | "media_space" | "posts" | "live_posts" | "live_storage" | "replay_cleanup"
+  | "authority" | "drawing" | "lost_posts" | "song_manifests" | "media" | "media_space" | "ens_page" | "posts" | "live_posts" | "live_storage" | "replay_cleanup"
   | "upload_cleanup" | "sign_in_cleanup" | "practice_cleanup" | "study_history" | "study" | "karaoke" | "rewards";
 export type CommunityNotification = Readonly<{ id: string; at: number }> &
   (
@@ -27,6 +27,13 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
     | Readonly<{ kind: "site_job_failing"; job: MaintenanceJob; reason?: string }>
     /** Only for the operator: gone here, not yet from storage or the chain. */
     | Readonly<{ kind: "removal_unfinished" }>
+    /** Only for the operator. A dance that nobody judges by `firstEndsAt` expires.
+     * `id` is a time in ms: only a later one than was shown is new. */
+    | Readonly<{ kind: "dances_waiting"; count: number; firstEndsAt: number }>
+    /** Only for the operator: songs or videos wait because the posting account needs ETH. */
+    | Readonly<{ kind: "posting_funds_low" }>
+    /** Only for the operator: the speech service was refused lately. */
+    | Readonly<{ kind: "speech_refused" }>
   );
 /** GET /api/notifications: the signed-in member's own list, newest first. */
 export interface CommunityNotifications {
@@ -65,6 +72,8 @@ export interface CommunitySessionView {
   /** Whether this account pays the prizes, which need not be the controller.
    * Display only: every /api/operator/rewards route checks the wallet again. */
   rewardsOperator?: true;
+  /** Whether the owner has restricted this account. Display only. */
+  blocked?: true;
   /** Whether this account is the community controller on a community with
    * private-v2 Dance configured. Display only: POST /api/dance/songs/:postId/switch
    * enforces controller authority and runtime policy on every write. */

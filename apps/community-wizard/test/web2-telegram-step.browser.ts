@@ -14,8 +14,8 @@ import { enroll, goLive, openSettings, settingsRow } from "./web2-live.ts";
 //    without another signature or install.
 //    A save the runner has not answered is not called saved until a check of
 //    that same request says so.
-// 3. Skipping finishes at once and stays skipped, also after an unfinished
-//    save; Telegram is still added or finished from the finish page.
+// 3. Skipping finishes at once and stays skipped in every tab, also after an
+//    unfinished save; Telegram is still added or finished from the finish page.
 
 const signingOrigin = "https://signing.fixture.example";
 const bot = { id: "9121969577", username: "harborlightsbot", token: "9121969577:FixtureStepBotOne_0123456789abcdef" };
@@ -204,7 +204,7 @@ test.describe("Telegram step", () => {
       await expect(heading("Your community is live")).toBeVisible();
       await openSettings(page);
       await expect(settingsRow(page, "Telegram")).toContainText("harborlightsbot");
-      expect(f.telegram.calls.map((call) => call.method)).toEqual(["getMe", "setWebhook"]);
+      expect(f.telegram.calls.map((call) => call.method)).toEqual(["getMe", "setWebhook", "setMyCommands"]);
       expect(f.telegram.webhooks.get(bot.id)).toBe(`https://${f.communityHostname}/api/telegram/webhook`);
       expect((await lstat(f.telegramDirectory + "/bot-token.secret")).mode & 0o777).toBe(0o600);
       await w.expectNoTokenShown();
@@ -360,8 +360,8 @@ test.describe("Telegram step", () => {
       await expectUnknown();
       await button("Check again").click();
       await w.expectStillConnecting("Not saved. Enter the token again.");
-      expect(w.sent.map(({ action }) => action)).toEqual(["telegram-connect", "telegram-connect", "telegram-check"]);
-      expect(w.sent[2]!.requestId).toBe(w.sent[1]!.requestId);
+      expect(w.sent.map(({ action }) => action)).toEqual(["telegram-connect", "telegram-connect", "telegram-skip", "telegram-check"]);
+      expect(w.sent[3]!.requestId).toBe(w.sent[1]!.requestId);
 
       // This time the runner keeps the second bot, but its reply is lost. Only
       // checking that same request reports the token saved.
@@ -380,8 +380,8 @@ test.describe("Telegram step", () => {
       await expectUnknown();
       await button("Check again").click();
       await w.expectStillConnecting(tokenSaved);
-      expect(w.sent.slice(3).map(({ action }) => action)).toEqual(["telegram-connect", "telegram-check"]);
-      expect(w.sent[4]!.requestId).toBe(w.sent[3]!.requestId);
+      expect(w.sent.slice(4).map(({ action }) => action)).toEqual(["telegram-connect", "telegram-check"]);
+      expect(w.sent[5]!.requestId).toBe(w.sent[4]!.requestId);
       await page.reload();
       await w.expectStillConnecting(tokenSaved);
 
@@ -451,7 +451,7 @@ test.describe("Telegram step", () => {
       await openSettings(page);
       await expect(heading("Connect Telegram")).toHaveCount(0);
       expect((await f.state()).telegram?.state).toBe("pending");
-      expect(w.actions).toEqual(["telegram-connect"]);
+      expect(w.actions).toEqual(["telegram-connect", "telegram-skip"]);
 
       // The finish page does not call it connected, and opens it again.
       await expect(settingsRow(page, "Telegram")).not.toContainText("harborlightsbot");
@@ -475,8 +475,8 @@ test.describe("Telegram step", () => {
       await button("Check again").click();
       await expect(heading("Settings")).toBeVisible();
       await expect(settingsRow(page, "Telegram")).toContainText("harborlightsbot");
-      expect(w.actions).toEqual(["telegram-connect", "telegram-check"]);
-      expect(w.sent[1]!.requestId).toBe(w.sent[0]!.requestId);
+      expect(w.actions).toEqual(["telegram-connect", "telegram-skip", "telegram-check"]);
+      expect(w.sent[2]!.requestId).toBe(w.sent[0]!.requestId);
       expect(w.signed).toEqual([]);
     } finally {
       await f.close();
@@ -525,10 +525,12 @@ test.describe("Telegram step", () => {
       );
       await openSettings(page);
       await expect(settingsRow(page, "Telegram")).toContainText("Not connected");
-      expect(w.actions).toEqual([]);
+      expect(w.actions).toEqual(["telegram-skip"]);
       expect(f.telegram.calls).toEqual([]);
-      expect((await f.state()).telegram).toEqual({ state: "disconnected", generation: 0 });
+      expect((await f.state()).telegram).toEqual({ state: "disconnected", generation: 0, stepSkipped: true });
 
+      // The setup server remembers it, so a tab that knows nothing is not asked again.
+      await page.evaluate(() => sessionStorage.clear());
       await page.reload();
       await expect(heading("Your community is live")).toBeVisible();
       await openSettings(page);

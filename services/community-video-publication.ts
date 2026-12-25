@@ -11,6 +11,7 @@ import {
   preparePin,
   type PinIntent,
 } from "../packages/community/ipfs.ts";
+import { VERIFIED_R2_TTL_MS, watchVerifiedR2Stream } from "./public-ipfs-cache.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
 import {
   closeUnsentVideoCreate,
@@ -62,17 +63,20 @@ function maybeSent({ videoPost }: MediaRecord) {
 }
 
 async function current(service: CommunityMedia, record: MediaRecord) {
-  const song = await service.usable(record);
   // A post that may be out is finished. Then the video is as any other that was
-  // public when its song was withdrawn: kept, and shown to nobody here.
-  requireMedia(!song.withdrawn || maybeSent(record), "song_withdrawn", 410);
+  // public when its song was withdrawn or its author blocked: kept, and shown to
+  // nobody here. Its nonce would otherwise hold up every post of the community.
+  const actor = { accountId: record.accountId },
+    sent = maybeSent(record),
+    song = await service.usable(record, undefined, sent),
+    active = !sent || (await service.ports.active(actor));
+  requireMedia(!song.withdrawn || sent, "song_withdrawn", 410);
   requireMedia(
     record.purpose === "public-feed" &&
       record.publicConsent &&
       record.publicationConsent === VIDEO_CONSENT &&
       song.allowsDerivatives !== false &&
-      (song.withdrawn ||
-        (await service.capability({ accountId: record.accountId }, song)).allowed),
+      (song.withdrawn || !active || (await service.capability(actor, song)).allowed),
     "media_public_posting_not_permitted",
     403,
   );
@@ -82,7 +86,9 @@ async function current(service: CommunityMedia, record: MediaRecord) {
     "media_state_changed",
     409,
   );
-  return song;
+  /** Why nothing new is signed for it. */
+  const ended = song.withdrawn ? "song_withdrawn" : active ? undefined : "media_account_inactive";
+  return { withdrawn: song.withdrawn, ended };
 }
 
 async function changePin(
@@ -106,6 +112,13 @@ async function changePin(
   const response = await port.pin(request);
   // 202: the storage has the request and has not confirmed it yet.
   if (response.status === 200 || response.status === 202) onSent?.();
+  if (response.status === 503) {
+    const refused = (await response.json().catch(() => null)) as {
+      state?: unknown;
+    } | null;
+    if (refused?.state === "refused")
+      throw new CommunityError("video_pin_refused", 503);
+  }
   insist(response.status === 200, "video_pin_pending", 503);
   const body = (await response.json()) as {
     retained?: PinIntent;
@@ -386,7 +399,7 @@ async function publishInTurn(
       });
     return;
   }
-  const { withdrawn } = await current(service, record);
+  const { ended } = await current(service, record);
   if (!journal?.operation) {
     const object = await bucket.get(record.renditionKey);
     requireMedia(
@@ -469,11 +482,11 @@ async function publishInTurn(
     const sent = await send(record).catch(async (error: unknown) => {
       // Once a send was noted, only a later run may judge it.
       if (!mayReplace) throw error;
-      // Nothing new is signed for a withdrawn song. What was sent may have failed
-      // or lost its nonce, and endUnpostable finds out which.
-      if (withdrawn) {
+      // Nothing new is signed for a withdrawn song or a blocked author. What was
+      // sent may have failed or lost its nonce, and endUnpostable finds out which.
+      if (ended) {
         if (error instanceof CommunityError && error.code === "publication_reverted") throw error;
-        throw new CommunityError("song_withdrawn", 410);
+        throw new CommunityError(ended, 410);
       }
       record = await replaceUnsentCreate(service, record, posting, error);
       await finishCreateReplacement(record, posting);
@@ -502,9 +515,9 @@ async function publishInTurn(
   if (journal.routinePending) await projectVideoRoutine(service, ready);
 }
 
-/** Ends a video that can never be posted, with its reason: its song was withdrawn
- * before anything was sent, or the chain refused its post. The fee is settled
- * before the state is saved, so after a stop the next run does both again.
+/** Ends a video that cannot be posted, with its reason: its song was withdrawn or
+ * its author blocked before anything was sent, or the chain refused its post. The
+ * fee is settled before the state is saved, so after a stop the next run does both.
  * False while its post may still be public. */
 export async function endUnpostable(
   service: CommunityMedia,
@@ -512,7 +525,7 @@ export async function endUnpostable(
   reason: string,
 ): Promise<boolean> {
   const reverted = reason === "publication_reverted";
-  if (!reverted && reason !== "song_withdrawn") return false;
+  if (!reverted && reason !== "song_withdrawn" && reason !== "media_account_inactive") return false;
   const { repository } = service.ports;
   let journal = record.videoPost;
   if (journal?.transactionHash) return false;
@@ -714,6 +727,158 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord, files: { 
   }
   insist(files.removed, "video_unpin_pending", 503);
   return repository.save(record, { videoPost: { ...journal, removed: true } });
+}
+
+interface VerifiedLocalVideo {
+  readonly etag: string;
+  readonly version?: string;
+  readonly uri: string;
+  readonly sha256: string;
+  readonly byteLength: number;
+  readonly verifiedAt: number;
+}
+// Keyed per R2Bucket instance so distinct test fixtures never share verification state.
+const verifiedLocalVideos = new WeakMap<R2Bucket, Map<string, VerifiedLocalVideo>>();
+const VERIFIED_LOCAL_VIDEO_LIMIT = 512;
+
+function bucketVerifiedVideos(bucket: R2Bucket) {
+  let map = verifiedLocalVideos.get(bucket);
+  if (!map) {
+    map = new Map();
+    verifiedLocalVideos.set(bucket, map);
+  }
+  return map;
+}
+
+function rememberVerifiedLocalVideo(
+  bucket: R2Bucket,
+  key: string,
+  entry: VerifiedLocalVideo,
+) {
+  const map = bucketVerifiedVideos(bucket);
+  map.delete(key);
+  map.set(key, entry);
+  while (map.size > VERIFIED_LOCAL_VIDEO_LIMIT) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+export type PublicVideoRangeResult =
+  | { readonly kind: "head" }
+  | {
+      readonly kind: "stream";
+      readonly body: NonNullable<Awaited<ReturnType<R2Bucket["get"]>>>["body"];
+    }
+  | { readonly kind: "bytes"; readonly bytes: Uint8Array };
+
+/** Stream a verified published video range directly from local R2 once its
+ * exact (key, etag, version, uri, sha256, byteLength) has been cryptographically
+ * proved in this process, avoiding full-MP4 RAM reads and 3x pure-JS SHA-256 on
+ * every HTTP Range request and HEAD probe. */
+export async function publicVideoRange(
+  service: CommunityMedia,
+  record: MediaRecord,
+  intent: Awaited<ReturnType<typeof verifiedVideo>>,
+  range: { readonly start: number; readonly end: number },
+  method: "GET" | "HEAD",
+): Promise<PublicVideoRangeResult> {
+  const video = service.ports.video;
+  requireMedia(video, "media_publication_unavailable", 503);
+  const key = record.renditionKey;
+  requireMedia(key, "media_not_ready", 409);
+  const bucket = service.ports.bucket;
+  const nowMs = service.ports.now();
+  const known = bucketVerifiedVideos(bucket).get(key);
+  if (
+    known &&
+    known.uri === intent.uri &&
+    known.sha256 === intent.sha256 &&
+    known.byteLength === intent.byteLength &&
+    nowMs >= known.verifiedAt &&
+    nowMs - known.verifiedAt < VERIFIED_R2_TTL_MS
+  ) {
+    try {
+      if (method === "HEAD") {
+        const head = await bucket.head(key);
+        if (
+          head &&
+          head.etag === known.etag &&
+          head.version === known.version &&
+          head.size === intent.byteLength
+        ) {
+          return { kind: "head" };
+        }
+      } else {
+        const expectedBytes = range.end - range.start + 1;
+        const object = await bucket.get(key, {
+          range: { offset: range.start, length: expectedBytes },
+        });
+        if (object) {
+          if (
+            object.etag === known.etag &&
+            object.version === known.version &&
+            object.size === intent.byteLength
+          ) {
+            return {
+              kind: "stream",
+              body: watchVerifiedR2Stream(object.body, expectedBytes, () => {
+                const currentEntry = bucketVerifiedVideos(bucket).get(key);
+                if (currentEntry === known) bucketVerifiedVideos(bucket).delete(key);
+              }) as unknown as NonNullable<Awaited<ReturnType<R2Bucket["get"]>>>["body"],
+            };
+          }
+          await object.body.cancel().catch(() => {});
+        }
+      }
+    } catch {
+      // Fall through to verified IPFS fetch when local storage errors on a warm lookup.
+    }
+    bucketVerifiedVideos(bucket).delete(key);
+  } else if (known) {
+    bucketVerifiedVideos(bucket).delete(key);
+  }
+  let localEtag: string | undefined;
+  let localVersion: string | undefined;
+  let localMatched = false;
+  const localCacheLabel = "r2:verified-local-video";
+  const { bytes, gateway } = await fetchPublicIpfs(
+    intent.uri,
+    intent.sha256,
+    intent.byteLength,
+    video.reads.transport,
+    // The rendition is a read-only cache for this MP4 only. Manifest reads
+    // keep their own cache. A late playback cannot recreate withdrawn bytes.
+    {
+      label: localCacheLabel,
+      async read(_uri, _digest, maximum) {
+        const object = await bucket.get(key);
+        if (!object) return;
+        localEtag = object.etag;
+        localVersion = object.version;
+        localMatched = object.size === intent.byteLength;
+        return readBoundedStream(object.body, maximum);
+      },
+      async write() {},
+    },
+  );
+  requireMedia(
+    bytes.length === intent.byteLength,
+    "media_rendition_mismatch",
+    503,
+  );
+  if (gateway === localCacheLabel && localMatched && localEtag) {
+    rememberVerifiedLocalVideo(bucket, key, {
+      etag: localEtag,
+      version: localVersion,
+      uri: intent.uri,
+      sha256: intent.sha256,
+      byteLength: intent.byteLength,
+      verifiedAt: service.ports.now(),
+    });
+  }
+  return method === "HEAD" ? { kind: "head" } : { kind: "bytes", bytes };
 }
 
 export async function publicVideoBytes(

@@ -4,6 +4,7 @@
 // cookie/service replies are explicit protocol simulations, never providers.
 import { render } from "@solidjs/web";
 import { createSignal, Show } from "solid-js";
+import { setRestrictedSessionCheck } from "../src/live/account-restricted.ts";
 import { createCommunityProfileIntegration } from "../src/shell/profiles/integration.ts";
 import { createProfileClient } from "../src/shell/profiles/client.ts";
 import {
@@ -80,7 +81,10 @@ export async function runCommunityShellProfileBrowserCase(root: HTMLElement) {
       capabilities: { metadata: true, handles: false, publicMedia: false },
     });
   };
-  const dispose = render(() => {
+  setRestrictedSessionCheck(async () => false);
+  let dispose: (() => void) | undefined;
+  try {
+    dispose = render(() => {
     integration = createCommunityProfileIntegration({
       communityId: () => f.context.community.id,
       identity: () => ({
@@ -147,7 +151,6 @@ export async function runCommunityShellProfileBrowserCase(root: HTMLElement) {
       </>
     );
   }, root);
-  try {
     await until(() => scope.count() === 1);
     check(
       profileCalls > 0 &&
@@ -204,7 +207,8 @@ export async function runCommunityShellProfileBrowserCase(root: HTMLElement) {
       execution: "simulation with actual native browser required",
     };
   } finally {
-    dispose();
+    dispose?.();
+    setRestrictedSessionCheck(null);
     const owner = captureCommunityOwner(() => f.context),
       cleanup = createBrowserSongStorage(owner);
     await cleanup.exclusive(async () => {

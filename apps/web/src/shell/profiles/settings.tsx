@@ -11,8 +11,11 @@ import {
 } from "../../design-system.ts";
 import type { CommunityAccountProps } from "./pages.tsx";
 import { CommunityProfileEditor } from "./editor.tsx";
+import { ErrorState } from "../../ui/error-state.tsx";
 import { CouldNotLoad, SignedOut } from "../../ui/page-states.tsx";
 import { ListSkeleton } from "../../ui/list-skeleton.tsx";
+import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted } from "../../live/account-restricted.ts";
+import { wordsAttrs } from "../../live-status-locale.ts";
 const publicHref = (id: string) => "/#profile-" + id;
 
 const settingsRowClass =
@@ -50,7 +53,9 @@ export function CommunityAccountSettings(
     active = false;
     generation++;
   });
+  const restricted = () => props.session?.blocked === true || isAccountRestricted();
   const owner = () => {
+    if (restricted()) return undefined;
     const view = props.integration.state().view;
     return view.kind === "ready" ? view.owner : undefined;
   };
@@ -122,7 +127,7 @@ export function CommunityAccountSettings(
           when={owner()}
           fallback={
             <div class="flex flex-col gap-4 py-4">
-              <Show when={props.integration.state().view.kind === "anonymous"}>
+              <Show when={!restricted() && props.integration.state().view.kind === "anonymous"}>
                 {/* The app asks first; here the account stopped being signed in. */}
                 <SignedOut
                   page="settings"
@@ -135,10 +140,21 @@ export function CommunityAccountSettings(
                   }
                 />
               </Show>
-              <Show when={props.integration.state().view.kind === "loading"}>
+              <Show when={!restricted() && (props.integration.state().view.kind === "loading" || (props.integration.state().view.kind === "unavailable" && isCheckingAccountRestricted()))}>
                 <ListSkeleton label="Checking your account" rows={4} />
               </Show>
-              <Show when={props.integration.state().view.kind === "unavailable"}>
+              <Show when={restricted()}>
+                <ErrorState
+                  page="whole" tone="calm" headingLevel="h2"
+                  title={accountRestrictedSentence()} {...wordsAttrs(accountRestrictedSentence())}
+                  primaryAction={{ label: "Wallet", onClick: () => props.navigate("/wallet"), disabled: pending() }}
+                  secondaryAction={props.canSignOut ? {
+                    label: pending() && pendingAction() === "sign-out" ? "Signing out…" : "Sign out",
+                    onClick: () => void run(props.logout, "That didn’t work. Try again.", "sign-out"), disabled: pending(),
+                  } : undefined}
+                />
+              </Show>
+              <Show when={!restricted() && props.integration.state().view.kind === "unavailable" && !isCheckingAccountRestricted()}>
                 <CouldNotLoad
                   thing="your account"
                   underTitle
@@ -152,12 +168,7 @@ export function CommunityAccountSettings(
                 />
               </Show>
               <div class="flex flex-wrap items-center gap-3">
-                <Show
-                  when={
-                    props.canSignOut &&
-                    props.integration.state().view.kind === "loading"
-                  }
-                >
+                <Show when={props.canSignOut && !restricted() && props.integration.state().view.kind === "loading"}>
                   <Button
                     variant="ghost"
                     disabled={pending()}
@@ -254,6 +265,9 @@ export function CommunityAccountSettings(
                 </button>
                 <Show when={props.services?.returnRelease}>
                   {props.services?.returnRelease?.()}
+                </Show>
+                <Show when={props.services?.blockedAccounts}>
+                  {props.services?.blockedAccounts?.()}
                 </Show>
                 <Show when={props.services?.telegram}>
                   <div class="py-3">{props.services?.telegram?.()}</div>

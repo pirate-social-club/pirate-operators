@@ -56,6 +56,7 @@ export interface PostingBounds {
   expiresAt: number;
 }
 export interface PostingPorts {
+  transport?: import("./ipfs.ts").IpfsTransport;
   /** Only the video queue selects this. Song requests cannot select a kind. */
   videoRevision?: 1 | 2;
   hideSource?: { configurationRevision: number; manifest: { uri: string; sha256: string } };
@@ -237,6 +238,7 @@ export async function preparePosting(
       ports.profile,
       [ports.config],
       ports.config,
+      ports.transport,
     );
     insist(scan.caughtUp, "public_index_catching_up", 503);
     const rows = await indexedPublicPosts(

@@ -26,6 +26,7 @@ import {
   type StudyingRecorder,
 } from "./studying-route-model";
 import { closedLessonWords, lessonIsClosed } from "./closed-lesson.ts";
+import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, recheckIfForbidden } from "../live/account-restricted.ts";
 import { StudyingSurface } from "./presentation/studying-surface.tsx";
 import { ActivityStatusShell } from "../ui/activity-status-shell.tsx";
 import {
@@ -713,6 +714,7 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
     setLoadError(null);
     void props.recorder?.cancel?.();
     props.onAuthRequired?.();
+    recheckIfForbidden(rejection);
     const refine = rejection.afterAuthMask,
       revision = generation;
     if (refine) {
@@ -783,15 +785,15 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
       <h1 class="sr-only">Study session</h1>
       <Show
         when={!authRequired()}
-        fallback={
+        fallback={isCheckingAccountRestricted() ? (props.loadingSlot ?? <StudyRouteLoadingState label="Loading study" onExit={props.onExit} />) : (
           <StudyAuthRequiredState
             ctaLabel="Sign in"
-            description={authDescription()}
-            onConnect={props.onConnect}
+            description={isAccountRestricted() ? undefined : authDescription()}
+            onConnect={isAccountRestricted() ? undefined : props.onConnect}
             onExit={props.onExit}
-            title="Sign in to study"
+            title={isAccountRestricted() ? accountRestrictedSentence() : "Sign in to study"}
           />
-        }
+        )}
       >
       <Show
         when={payload()}

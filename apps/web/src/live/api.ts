@@ -13,6 +13,7 @@ import type {
   CommunityJobView,
 } from "../api-contract.ts";
 import { earlyRead } from "./early-read.ts";
+import { liveStatusLocale } from "../live-status-locale.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import { chainWaitCode, chainWaitWords } from "./chain-wait.ts";
 import {
@@ -173,8 +174,9 @@ const messages: Record<string, string> = {
   reward_program_busy: "Still working. Try again in a moment.",
   reward_unmatched_outgoing:
     "Check the unmatched payment first.",
-  reward_audit_catching_up:
-    "Still checking payments. Refresh, then continue.",
+  get reward_audit_catching_up() {
+    return liveStatusLocale() === "ar" ? "كرّر تدقيق التحويلات الصادرة." : "Run Audit outgoing transfers again.";
+  },
   reward_payout_account_busy:
     "The payout account has an unresolved payment. Check that payment first.",
   reward_payment_old_wallet_check: OLD_PAYMENT_MESSAGE,

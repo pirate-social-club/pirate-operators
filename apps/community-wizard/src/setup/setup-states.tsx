@@ -203,6 +203,8 @@ export interface StatusPageProps {
   detail?: string;
   /** Omit it for Reload, which then loads this page again. */
   onAction?: () => void;
+  /** Optional secondary action shown beside the primary action. */
+  secondaryAction?: { label: string; onClick: () => void };
   /** Live only: opens the community's settings. */
   onSettings?: () => void;
 }
@@ -268,7 +270,14 @@ export function StatusPage(props: StatusPageProps) {
               <StateText line={stopped()?.detail ?? status().line} title={status().title} />
               <Show when={status().action}>
                 {(action) => (
-                  <div class="flex justify-center pt-2">
+                  <div class="flex flex-wrap justify-center gap-3 pt-2">
+                    <Show when={props.secondaryAction}>
+                      {(secondary) => (
+                        <Button class="px-7" onClick={secondary().onClick} size="lg" type="button" variant="outline">
+                          {secondary().label}
+                        </Button>
+                      )}
+                    </Show>
                     <Button
                       class="px-7"
                       onClick={props.onAction ?? (action() === "Reload" ? () => window.location.reload() : undefined)}
@@ -294,7 +303,7 @@ export function StateText(props: { title: string; line?: string }) {
         {props.title}
       </Type>
       <Show when={props.line}>
-        <Type as="p" class="text-muted-foreground" variant="body">
+        <Type as="p" dir="auto" class="text-muted-foreground" variant="body">
           {props.line}
         </Type>
       </Show>

@@ -802,13 +802,14 @@ test("Approval 4 in two tabs is asked once: a lost confirmation is sent again, a
     const batch = batchFor({ controller: selection!.controller.toLowerCase() as `0x${string}`, from: 1_800_000_000n });
     const sentHash = "0x" + "b".repeat(64), otherHash = "0x" + "c".repeat(64);
     let recorded: string | null = null, live = false, settles = false, walletAsked = 0, walletHash = sentHash;
+    let restarted = false;
     let confirm: "lost" | "conflict" | "ok" = "lost";
     const asked: { action: string; hash?: string; tab: Page }[] = [];
     const answer = async () => {
       const body = await (await context.request.get(f.origin + "/api/web2/state")).json();
       body.view.activation = { required: true, prepared: true, requestDigest: hashJson(batch), batch,
-        transactionHash: recorded, confirmedOnChain: live, pending: recorded !== null && !live,
-        waitingForSafeBlock: recorded !== null && !live, live, expiresAtSeconds: null, restartElapsedMs: null };
+        transactionHash: recorded, confirmedOnChain: live || restarted, pending: recorded !== null && !live,
+        waitingForSafeBlock: recorded !== null && !live && !restarted, live, expiresAtSeconds: null, restartElapsedMs: null };
       return body;
     };
     const refuse = (code: string) => ({ status: 409, json: { code, error: "" } });
@@ -960,6 +961,38 @@ test("Approval 4 in two tabs is asked once: a lost confirmation is sent again, a
     await expect(headingIn(page, next)).toBeVisible({ timeout: 30_000 });
     expect(confirms().slice(earlier).map((entry) => entry.hash)).toEqual([sentHash, sentHash, otherHash, otherHash]);
     expect(walletAsked).toBe(5);
+
+    // Only the matching saved approval may continue after the last read failed.
+    walletHash = sentHash;
+    for (const [saved, status, outcome] of [
+      [sentHash, 503, next], [otherHash, 503, "Setup stopped"], [sentHash, 409, "Setup stopped"],
+    ] as const) {
+      recorded = null; live = false; restarted = false; settles = false;
+      await page.reload();
+      await expect(headingIn(page, approvalName)).toBeVisible({ timeout: 15_000 });
+      if (status === 409) await page.evaluate(() => history.replaceState(null, "", location.href + "&lang=ar"));
+      const count = walletAsked;
+      await page.route("**/api/web2/activation-confirm", async route => {
+        recorded = saved;
+        restarted = true;
+        const code = status === 503 ? "web2_activation_readback_pending" : "web2_activation_readback_refused";
+        await route.fulfill({ status, json: { code, error: "" } });
+      }, { times: 1 });
+      await initiateWindow("Approve");
+      if (outcome === next) {
+        await expect(headingIn(page, "Turning on Study, Karaoke and Dance")).toBeVisible();
+        await page.screenshot({ path: info.outputPath("setup-resuming.png") });
+        settles = true;
+      }
+      await expect(headingIn(page, outcome)).toBeVisible({ timeout: 20_000 });
+      if (outcome === "Setup stopped") {
+        await expect(page.getByRole("alert")).toContainText(status === 409
+          ? "تعذّر التحقّق من المجتمع" : "We couldn’t match this approval");
+        await page.screenshot({ path: info.outputPath(status === 409 ? "setup-refused-ar.png" : "setup-mismatch.png") });
+      }
+      expect(walletAsked).toBe(count + 1);
+      expect(live).toBe(outcome === next);
+    }
   } finally {
     await context.unrouteAll({ behavior: "ignoreErrors" });
     await page.unrouteAll({ behavior: "ignoreErrors" });
@@ -1117,7 +1150,8 @@ for (const scenario of ["slow", "denied", "changed", "driver denied", "driver dr
       expect(signed).toHaveLength(reached ? 1 : 0);
       expect(events.filter(event => event.event === "waiting").map(event => event.gate))
         .toEqual(reached ? ["enable_publishing"] : []);
-      expect(posts).toEqual(scenario === "slow" ? ["publishing-authorize", "publishing-attach"] : []);
+      // Once the community is live, the driver presses Skip on the Telegram step.
+      expect(posts).toEqual(scenario === "slow" ? ["publishing-authorize", "publishing-attach", "telegram-skip"] : []);
       expect(f.attachmentEffects()).toBe(scenario === "slow" ? 1 : 0);
       expect((await f.state()).publishing).toMatchObject({
         typedData: original.publishing!.typedData, selection: original.publishing!.selection,

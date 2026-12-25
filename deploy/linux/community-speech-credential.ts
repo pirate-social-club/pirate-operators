@@ -98,6 +98,11 @@ export async function createCommunitySpeechCredential(
   const send = input.send ?? ((request: Request) => fetch(request));
   const verifyUrl = input.verifyUrl ?? DEFAULT_ELEVENLABS_VERIFY_URL;
   const now = input.now ?? (() => Math.floor(Date.now() / 1000));
+  const nowMs = () => (input.now ? input.now() * 1000 : Date.now());
+  let verifiedAtMs = 0;
+  const noteVerified = () => {
+    verifiedAtMs = Math.max(nowMs(), verifiedAtMs + 1);
+  };
   let disposed = false;
   assert(
     input.keyRef.length > 0 &&
@@ -297,6 +302,7 @@ export async function createCommunitySpeechCredential(
       } finally {
         value.fill(0);
       }
+      noteVerified();
       return { state: "saved", generation, recovered: false };
     },
 
@@ -392,7 +398,13 @@ export async function createCommunitySpeechCredential(
         } satisfies ObservationRecord,
         input.lease,
       );
+      if (outcome.state === "ok") noteVerified();
       return outcome.state === "ok" ? { state: "ok" } : outcome;
+    },
+
+    /** Unix ms of the last passing checkAndSave or recheckActive in this process, or 0. */
+    lastVerifiedAt(): number {
+      return verifiedAtMs;
     },
 
     async activeGeneration(): Promise<number | null> {

@@ -21,6 +21,7 @@ import {
   communityFetch, communityScheduled, type CommunityDependencies, type CommunityEnv,
 } from "../services/community-application.ts";
 import { RewardStore } from "../packages/rewards/store.ts";
+import { lastPrizeWallets } from "../services/community-account-block.ts";
 import { heldAfterReturn, returnReleaseApi } from "../services/return-hold.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import type { CommunityPrivateDance } from "../services/community-private-dance.ts";
@@ -253,6 +254,9 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
   await f.schedule();
   assert.equal(await f.one("SELECT COUNT(*) AS v FROM reward_programs"), 0);
   assert.equal(f.counts().rpc, 0);
+  // The accounts of the prizes are known from here on, also once Rewards is off.
+  assert.deepEqual(await lastPrizeWallets(f.env.DB),
+    [f.profile.operatorWallet, f.profile.payoutWallet, f.profile.drawingWallet]);
 
   await f.fund();
   await f.schedule();
@@ -642,4 +646,19 @@ test("a site without Dance tells its owner that the disk has no room for a song"
   assert.equal(await look(), true);
   uploads++;
   assert.equal(await look(), false);
+});
+
+// Way to fail: every start tells the owner of a full disk, because the site runs before its host listens.
+test("a host that listens a moment after the site started is no alarm", { timeout: 120000 }, async (t) => {
+  const f = await installation();
+  t.after(f.dispose);
+  f.ports.privateDance = async () => null as unknown as CommunityPrivateDance;
+  const log: string[] = [], jobs = new ScheduledJobs(() => 0, (line) => log.push(line));
+  let started: number | undefined;
+  await f.schedule({ COMMUNITY_PIN_SERVICE: { fetch: async () => {
+    if (Date.now() - (started ??= Date.now()) < 1_000) throw new Error("ENOENT");
+    return Response.json({ bytes: 2 ** 40, uploads: 2 ** 40, below: 0 });
+  } } } as unknown as Partial<CommunityEnv>, jobs).catch(() => {});
+  assert.ok(started);
+  assert.deepEqual(log.filter((line) => line.includes("media_space")), []);
 });

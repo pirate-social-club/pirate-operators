@@ -581,6 +581,8 @@ export async function hostedWizardFixture(
       setWebhookApplyThenLoseOnce: false,
       deleteWebhookUnavailable: false,
       deleteWebhookFailOnce: false,
+      setMyCommandsUnavailable: false,
+      setMyCommandsFailOnce: false,
       calls: [] as Array<{
         method: string;
         botId: string;
@@ -630,6 +632,20 @@ export async function hostedWizardFixture(
         if (typeof body.url === "string") {
           telegram.webhooks.set(bot.id, body.url);
         }
+        return new Response(JSON.stringify({ ok: true, result: true }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      if (method === "setMyCommands") {
+        if (telegram.setMyCommandsFailOnce) {
+          telegram.setMyCommandsFailOnce = false;
+          return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
+        }
+        if (telegram.setMyCommandsUnavailable)
+          return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
+        if (!bot)
+          return new Response(JSON.stringify({ ok: false, error_code: 401 }), { status: 401 });
         return new Response(JSON.stringify({ ok: true, result: true }), {
           status: 200,
           headers: { "content-type": "application/json" },

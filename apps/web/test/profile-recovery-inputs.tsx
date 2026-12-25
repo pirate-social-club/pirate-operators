@@ -1,6 +1,7 @@
 // Offline test-only transport. Mounts actual client/integration/source profile.
 // Buttons below are harness controls, never a product metadata editor.
-import { createSignal } from "solid-js";
+import { createSignal, onCleanup } from "solid-js";
+import { setRestrictedSessionCheck } from "../src/live/account-restricted.ts";
 import { createProfileClient } from "../src/shell/profiles/client.ts";
 import { createCommunityProfileIntegration } from "../src/shell/profiles/integration.ts";
 import { CommunityProfilePage } from "../src/shell/profiles/pages.tsx";
@@ -16,6 +17,8 @@ export function ProfileRecoveryInput(props: {
   status: number;
   body: string;
 }) {
+  setRestrictedSessionCheck(async () => false);
+  onCleanup(() => setRestrictedSessionCheck(null));
   const communityId = "0x" + "1".repeat(64),
     authorId = "0x" + "2".repeat(64);
   const owner: OwnerProfile = {

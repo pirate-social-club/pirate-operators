@@ -111,6 +111,9 @@ export interface RewardWalletView {
     /** While `qualified` is null: whether this member sang the song in time,
      * as far as is known. Absent where something else than singing counts. */
     sung?: boolean;
+    /** While `qualified` is null and `sung` is false: whether this member has
+     * an in-window take that cannot enter (cut off or without scored lines). */
+    takeDidNotCount?: boolean;
   }[];
 }
 export interface RewardPayment {

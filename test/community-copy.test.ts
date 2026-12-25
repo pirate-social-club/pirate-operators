@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { createHash, generateKeyPairSync } from "node:crypto";
+import { createHash, generateKeyPairSync, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { createWriteStream, existsSync, rmSync } from "node:fs";
 import { chmod, chown, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, truncate, utimes, writeFile } from "node:fs/promises";
@@ -15,6 +15,7 @@ import { copyWriter, readPublicKey } from "../deploy/linux/community-copy-format
 import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-copy.ts";
 import { damagedTogether, type CopiedSite } from "../deploy/linux/community-copy-checks.ts";
 import { policyFiles } from "../deploy/linux/community-copy-files.ts";
+import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { renderFullNativeConfig } from "../deploy/linux/full-native-config.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
 import { hostEnsName } from "../deploy/linux/web2-host-ens-name.ts";
@@ -22,8 +23,15 @@ import { prepareHostEns } from "../deploy/linux/web2-host-ens-setup.ts";
 import { createHostIdentities, createRedirectLeaf } from "../deploy/linux/web2-host-keys.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { createKey, openCopy, pull, runCopyCommand } from "../harness/community-copy.ts";
-import { hashJson } from "../packages/community/common.ts";
+import { canonical, hashJson, hashText } from "../packages/community/common.ts";
+import { UNREGISTERED_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
+import { removeSongArtwork, saveSongArtwork } from "../packages/community/song-artwork.ts";
+import { artworkKey } from "../packages/community/song-artwork-version.ts";
+import { saveProfile } from "../packages/community-profile/media.ts";
+import { CommunityProfileStore } from "../packages/community-profile/store.ts";
+import { profileMutation } from "../packages/community-profile/validation.ts";
+import { removeProfileMedia } from "../services/community-profile-removal.ts";
 import { privateKeyToAccount } from "viem/accounts";
 import { siteAddresses, siteIssuer, siteKeys } from "./fixtures/site-keys.ts";
 import * as ensSite from "./fixtures/web2-host-ens.ts";
@@ -565,7 +573,7 @@ test("no copy without the community's own database, a key that setup made or a r
     INSERT INTO live_swarm_publication_events VALUES('c','${id}',1,'init.m4s'),('c','${id}',2,'live.m3u8');`;
   // Nothing of these has to be there.
   await database(main, `INSERT INTO media_submissions VALUES('staging/open','uploading'); INSERT INTO media_stems VALUES(NULL,'reserved');
-    ${video("expired", old, {}, "public-feed", old)} ${video("ready", old, { renditionKey: "video/old" })}
+    ${video("expired", old, {}, "public-feed", old)} ${video("ready", old, { renditionKey: "video/old", renditionTrimmed: true })}
     ${video("ready", Date.now(), { renditionKey: "video/review-over" }, "private-review", old)}
     ${video("publishing", 0, { sourceKey: "video/just-removed" })}
     ${live("over", "ended", { replayUntilMs: old })} ${live("lost", "ended", { replayUntilMs: later, replayLostAtMs: 1 })}
@@ -578,9 +586,9 @@ test("no copy without the community's own database, a key that setup made or a r
   await database(main, `INSERT INTO media_submissions VALUES('song/a','sealed'),('song/b','sealed'); INSERT INTO media_stems VALUES('stem/a','sealed');
     ${video("queued", 0, { sourceKey: "video/queued" })} ${video("publishing", 0, { sourceKey: "video/source", renditionKey: "video/publishing" })}
     ${video("ready", Date.now(), { renditionKey: "video/new" })} ${video("ready", old, { renditionKey: "video/dance", danceIntent: "new_choreography" })}
-    ${video("ready", old, { renditionKey: "video/review" }, "private-review")}
+    ${video("ready", old, { renditionKey: "video/review" }, "private-review")} ${video("ready", old, { renditionKey: "video/unconfirmed" })}
     ${live("replay", "ended", { replayUntilMs: later })} ${live("now", "live", { replayUntilMs: later })}`);
-  const keys = ["song/a", "song/b", "stem/a", "video/queued", "video/publishing", "video/new", "video/dance", "video/review"];
+  const keys = ["song/a", "song/b", "stem/a", "video/queued", "video/publishing", "video/new", "video/dance", "video/review", "video/unconfirmed"];
   const lives = ["live/c/broadcast/replay", "live/c/broadcast/now"], all = [...keys, ...lives].sort();
   const missing = async () => {
     const { notComplete } = await attempt();
@@ -881,6 +889,208 @@ test("a paid Live that has not begun needs its setup in the copy", async t => {
   assert.deepEqual((await notComplete()).map(row => row.object).sort(), keys);
   await database(index, keys.map(key => `INSERT INTO _mf_objects(blob_id,key,size) VALUES(NULL,'${key}',0);`).join(""));
   assert.deepEqual(await notComplete(), []);
+});
+
+// Ways to fail: a missing song cover, profile avatar or profile cover is not named in
+// notComplete; an index that vanished on a site with only profile pictures is not
+// noticed; a replaced or removed cover or profile picture raises a false warning.
+test("a copy names a missing song cover or profile picture, and ignores replaced or removed ones", { timeout: 120_000 }, async t => {
+  const { folder, database, notComplete } = await smallSite(t);
+  const one = "state/data/db/one.sqlite";
+  const index = "state/data/objects/miniflare-R2BucketObject/index.sqlite";
+  const migration = (name: string) => readFile(join(root, "apps/community-wizard/infra/migrations", name), "utf8");
+  const communityId = `0x${"11".repeat(32)}` as const;
+  const origin = "https://community.example";
+  const ownerWallet = `0x${"22".repeat(20)}` as const;
+  const memberWallet = `0x${"33".repeat(20)}` as const;
+  const ownerAuthor = `0x${"44".repeat(32)}` as const;
+  const memberAuthor = `0x${"55".repeat(32)}` as const;
+  const sessionToken = "aa".repeat(32);
+  const csrf = "bb".repeat(32);
+
+  await database(one, [
+    "DROP TABLE application_identity;",
+    ...await Promise.all(["0001_setup.sql", "0002_first_song.sql", "0008_karaoke.sql", "0019_community_profiles.sql"].map(migration)),
+    `INSERT INTO application_identity(id,community_id,community_origin) VALUES(1,'${communityId}','${origin}');`,
+    `INSERT INTO community_accounts(account_id,author_id,created_at) VALUES('acct-owner','${ownerAuthor}',1),('acct-member','${memberAuthor}',1);`,
+    `INSERT INTO credential_bindings(binding_id,account_id,namespace,network,subject,created_at) VALUES('bind-owner','acct-owner','moss',6343,'${ownerWallet}',1),('bind-member','acct-member','moss',6343,'${memberWallet}',1);`,
+    `INSERT INTO community_sessions(session_hash,community_id,community_origin,account_id,binding_id,csrf_token,expires_at) VALUES('${hashText(sessionToken)}','${communityId}','${origin}','acct-owner','bind-owner','${csrf}',9999999999999),('${hashText("cc".repeat(32))}','${communityId}','${origin}','acct-member','bind-member','${"dd".repeat(32)}',9999999999999);`,
+  ].join("\n"));
+  await database(index, "CREATE TABLE _mf_objects(blob_id TEXT,key TEXT PRIMARY KEY,size INTEGER,etag TEXT)");
+
+  const sqliteD1 = openSqliteD1(join(folder, one));
+  const d1 = sqliteD1 as unknown as D1Database;
+  const indexDb = new DatabaseSync(join(folder, index));
+  t.after(() => { sqliteD1.close(); indexDb.close(); });
+  const objects = new Map<string, { bytes: Uint8Array; customMetadata?: Record<string, string> }>();
+  const media = {
+    async put(key: string, value: Uint8Array | ArrayBuffer, options?: { customMetadata?: Record<string, string> }) {
+      const bytes = value instanceof Uint8Array ? new Uint8Array(value) : new Uint8Array(value);
+      objects.set(key, { bytes, customMetadata: options?.customMetadata });
+      indexDb.prepare("INSERT OR REPLACE INTO _mf_objects(blob_id,key,size,etag) VALUES(NULL,?,?,NULL)").run(key, bytes.byteLength);
+      return { key, size: bytes.byteLength };
+    },
+    async get(key: string) {
+      const entry = objects.get(key);
+      if (!entry) return null;
+      return {
+        key,
+        size: entry.bytes.byteLength,
+        customMetadata: entry.customMetadata,
+        arrayBuffer: async () => entry.bytes.slice().buffer,
+      };
+    },
+    async delete(key: string) {
+      objects.delete(key);
+      indexDb.prepare("DELETE FROM _mf_objects WHERE key=?").run(key);
+    },
+  } as unknown as R2Bucket;
+
+  // Song covers: replaced before seal, removed before seal, and an unsealed draft cover.
+  const picture = (sig: number[], fill: number) => {
+    const bytes = new Uint8Array(512).fill(fill);
+    bytes.set(sig);
+    return new Request(`${origin}/artwork`, { method: "PUT", body: bytes });
+  };
+  const insertSubmission = (id: string, postId: string, objectKey: string) =>
+    d1.prepare(
+      `INSERT INTO media_submissions(submission_id,account_id,author_id,post_id,idempotency_key,request_hash,metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,object_key,upload_state,created_at)
+       VALUES(?,'acct-owner',?,?,?,?,'${JSON.stringify({ acceptedPolicy: UNREGISTERED_OWNER_POLICY_VERSION })}','${ownerWallet}','null','0x${"00".repeat(32)}',128,?,'uploaded',1)`,
+    ).bind(id, ownerAuthor, postId, id, hashText(id), objectKey).run();
+  const sealWithCurrentDraft = async (id: string, jobId: string, objectKey: string) => {
+    const row = await d1.prepare("SELECT metadata_json FROM media_submissions WHERE submission_id=?").bind(id).first<{ metadata_json: string }>();
+    const { draftArtwork, ...rest } = JSON.parse(row!.metadata_json) as { draftArtwork?: { sha256: `0x${string}`; version: string }; [k: string]: unknown };
+    await d1.prepare("UPDATE media_submissions SET upload_state='sealed',metadata_json=?,sealed_at=1 WHERE submission_id=?").bind(canonical(rest), id).run();
+    const authority = { communityId, ...(draftArtwork ? { artwork: draftArtwork } : {}) };
+    await d1.prepare("INSERT INTO publication_jobs(job_id,submission_id,input_hash,authority_json,phase,due_at,created_at,updated_at) VALUES(?,?,?,?,'published',1,1,1)")
+      .bind(jobId, id, hashText(jobId), canonical(authority)).run();
+    await media.put(objectKey, new Uint8Array([1, 2, 3]));
+    return draftArtwork;
+  };
+
+  const keptPost = `0x${"66".repeat(32)}` as const;
+  const removedPost = `0x${"77".repeat(32)}` as const;
+  const draftPost = `0x${"88".repeat(32)}` as const;
+  await insertSubmission("sub-kept", keptPost, "staging/sub-kept/audio");
+  await saveSongArtwork(d1, media, communityId, "acct-owner", "sub-kept", picture([0xff, 0xd8, 0xff, 0xe0], 1));
+  await saveSongArtwork(d1, media, communityId, "acct-owner", "sub-kept", picture([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a], 2));
+  const sealedArtwork = await sealWithCurrentDraft("sub-kept", "job-kept", "staging/sub-kept/audio");
+  assert(sealedArtwork);
+  const sealedCoverKey = artworkKey(communityId, keptPost, sealedArtwork);
+
+  await insertSubmission("sub-removed", removedPost, "staging/sub-removed/audio");
+  await saveSongArtwork(d1, media, communityId, "acct-owner", "sub-removed", picture([0xff, 0xd8, 0xff, 0xe0], 3));
+  await removeSongArtwork(d1, media, communityId, "acct-owner", "sub-removed");
+  assert.equal(await sealWithCurrentDraft("sub-removed", "job-removed", "staging/sub-removed/audio"), undefined);
+
+  await insertSubmission("sub-draft", draftPost, "staging/sub-draft/audio");
+  await saveSongArtwork(d1, media, communityId, "acct-owner", "sub-draft", picture([0xff, 0xd8, 0xff, 0xe0], 4));
+
+  // Profile pictures: uploaded, replaced, member-removed, and operator-removed.
+  const store = new CommunityProfileStore(d1, { communityId, origin });
+  const ownerSession = {
+    session_hash: hashText(sessionToken),
+    account_id: "acct-owner",
+    binding_id: "bind-owner",
+    csrf_token: csrf,
+    expires_at: 9999999999999,
+    author_id: ownerAuthor,
+    wallet: ownerWallet,
+  };
+  const memberSession = {
+    session_hash: hashText("cc".repeat(32)),
+    account_id: "acct-member",
+    binding_id: "bind-member",
+    csrf_token: "dd".repeat(32),
+    expires_at: 9999999999999,
+    author_id: memberAuthor,
+    wallet: memberWallet,
+  };
+  const pixel = (r: number) => ({
+    publicConsent: true as const,
+    width: 1,
+    height: 1,
+    rgbaBase64: Buffer.from([r, 20, 30, 255]).toString("base64"),
+  });
+
+  const first = await saveProfile(
+    store,
+    ownerSession,
+    profileMutation({ mutationId: randomUUID(), expectedRevision: 0, displayName: "Owner", bio: null, avatarRef: null, coverRef: null, uploads: { avatar: pixel(10), cover: pixel(20) } }, origin),
+    media,
+    () => 1,
+  );
+  // Replace avatar (old ref stays in community_profile_mutations) and remove cover.
+  const second = await saveProfile(
+    store,
+    ownerSession,
+    profileMutation({ mutationId: randomUUID(), expectedRevision: first.profile.revision, displayName: "Owner", bio: null, avatarRef: null, coverRef: null, uploads: { avatar: pixel(30) } }, origin),
+    media,
+    () => 2,
+  );
+  assert(second.profile.avatarRef);
+  assert.equal(second.profile.coverRef, null);
+  const ownerAvatarKey = `profile-media/${communityId}${second.profile.avatarRef}`;
+
+  // Second member uploads both, then the operator removes the avatar while leaving the cover.
+  const memberSaved = await saveProfile(
+    store,
+    memberSession,
+    profileMutation({ mutationId: randomUUID(), expectedRevision: 0, displayName: "Member", bio: null, avatarRef: null, coverRef: null, uploads: { avatar: pixel(40), cover: pixel(50) } }, origin),
+    media,
+    () => 3,
+  );
+  assert(memberSaved.profile.avatarRef && memberSaved.profile.coverRef);
+  await removeProfileMedia(
+    new Request(`${origin}/api/profile/operator/remove-media`, {
+      method: "POST",
+      headers: {
+        origin,
+        cookie: `__Host-community_session=${sessionToken}`,
+        "x-csrf-token": csrf,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({ mediaRef: memberSaved.profile.avatarRef, expectedRevision: memberSaved.profile.revision }),
+    }),
+    {
+      db: d1,
+      context: { communityId, origin },
+      publicPosts: async () => ({ communityId, posts: [] }),
+      media,
+      freshController: async () => ownerWallet,
+      now: () => 4,
+    },
+  );
+  const memberCoverKey = `profile-media/${communityId}${memberSaved.profile.coverRef}`;
+
+  // Healthy site after all replacements and removals: zero false warnings.
+  assert.deepEqual(await notComplete(), []);
+
+  // Missing song cover.
+  indexDb.prepare("DELETE FROM _mf_objects WHERE key=?").run(sealedCoverKey);
+  assert.deepEqual(await notComplete(), [{ object: sealedCoverKey, reason: "the site's index of media does not name it" }]);
+  indexDb.prepare("INSERT INTO _mf_objects(blob_id,key,size,etag) VALUES(NULL,?,0,NULL)").run(sealedCoverKey);
+  assert.deepEqual(await notComplete(), []);
+
+  // Missing profile avatar and missing profile cover.
+  indexDb.prepare("DELETE FROM _mf_objects WHERE key IN (?,?)").run(ownerAvatarKey, memberCoverKey);
+  assert.deepEqual((await notComplete()).map(row => row.object).sort(), [ownerAvatarKey, memberCoverKey].sort());
+  for (const key of [ownerAvatarKey, memberCoverKey])
+    indexDb.prepare("INSERT INTO _mf_objects(blob_id,key,size,etag) VALUES(NULL,?,0,NULL)").run(key);
+  assert.deepEqual(await notComplete(), []);
+
+  // Site with only a profile picture (no songs yet) and the entire media index missing.
+  const onlyProfile = await smallSite(t);
+  await onlyProfile.database(one, [
+    "DROP TABLE application_identity;",
+    ...await Promise.all(["0001_setup.sql", "0002_first_song.sql", "0019_community_profiles.sql"].map(migration)),
+    `INSERT INTO community_accounts(account_id,author_id,created_at) VALUES('acct-owner','${ownerAuthor}',1);`,
+    `INSERT INTO community_profiles(community_id,account_id,revision,avatar_ref,cover_ref) VALUES('${communityId}','acct-owner',1,'${second.profile.avatarRef}',NULL);`,
+  ].join("\n"));
+  assert.deepEqual(
+    (await onlyProfile.notComplete()).map(row => row.object).sort(),
+    [ownerAvatarKey, "state/data/objects"].sort(),
+  );
 });
 
 // Ways to fail: the owner learns only at the return that no copy since the renewal can

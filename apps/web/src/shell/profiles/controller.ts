@@ -22,6 +22,7 @@ export function createProfileController(options: {
   client: ProfileClient;
   identity: () => ProfileIdentity | null;
   changed: (state: ProfileControllerState) => void;
+  onForbidden?: () => void;
 }) {
   let state: ProfileControllerState = {
     view: { kind: "loading" },
@@ -102,7 +103,7 @@ export function createProfileController(options: {
         throw new ProfileRequestError(503, "profile_authority_changed");
       emit({ ...state, view: { kind: "ready", owner } });
     } catch (error) {
-      if (task.current())
+      if (task.current()) {
         emit({
           ...state,
           view: {
@@ -112,9 +113,13 @@ export function createProfileController(options: {
                 : "unavailable",
           },
         });
+        if (error instanceof ProfileRequestError && error.status === 403)
+          options.onForbidden?.();
+      }
     }
   };
-  const send = async () => {
+  /** True when the server had no room for the pictures, so nothing was saved. */
+  const send = async (): Promise<boolean | undefined> => {
     sync();
     if (!pending || state.mutation === "saving" || state.view.kind !== "ready")
       return;
@@ -143,6 +148,8 @@ export function createProfileController(options: {
         ...(authorityLost ? { view: { kind: "unavailable" as const } } : {}),
         mutation: definite ? "conflict" : "unknown",
       });
+      if (error instanceof ProfileRequestError && error.status === 403)
+        options.onForbidden?.();
     };
     try {
       // A failed lookup says nothing about the original write. Keep its exact
@@ -161,6 +168,15 @@ export function createProfileController(options: {
     try {
       result = await options.client.save(body, identity.csrf, task.signal);
     } catch (error) {
+      if (
+        task.current() &&
+        error instanceof ProfileRequestError &&
+        error.code === "media_capacity_full"
+      ) {
+        pending = null;
+        emit({ ...state, mutation: "idle" });
+        return true;
+      }
       recover(error, true);
       return;
     }
@@ -193,9 +209,11 @@ export function createProfileController(options: {
         mutationId: crypto.randomUUID(),
         expectedRevision: state.view.owner.profile.revision,
       });
+      if (await send()) throw new Error("profile_save_unavailable");
+    },
+    async retry() {
       await send();
     },
-    retry: send,
     clear() {
       reset();
     },

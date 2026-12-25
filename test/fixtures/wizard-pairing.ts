@@ -267,6 +267,9 @@ export async function createPairedWizardHarness(
     async useApiKey() {
       assert.fail("unexpected speech useApiKey");
     },
+    lastVerifiedAt() {
+      return 0;
+    },
     async activeGeneration() {
       return 1;
     },

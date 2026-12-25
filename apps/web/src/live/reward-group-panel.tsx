@@ -1,8 +1,9 @@
 // Operator controls for the shared drawing that the service holds and sends.
 // The server decides every step. This page shows one state and one next step,
 // and offers that step only while its last answer is still current.
-import { createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import { Button, Card, CardContent, CardHeader, Type } from "../design-system.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs, wordsAttrs } from "../live-status-locale.ts";
 import { CommunityRequestError } from "./api.ts";
 import type {
   DrawingAction,
@@ -34,6 +35,7 @@ const refusals: Record<string, string> = {
   drawing_balance_low: "Add money for fees to the drawing account, then try again.",
   drawing_fee_ceiling: "Fees are high. Try again later.",
   reward_drawing_lead: "Choose an opening time at least 30 minutes from now.",
+  reward_drawing_too_far: "Entries must close within 14 days. Check the closing date.",
   reward_anchor_busy: "Another drawing is still in progress. Finish it first.",
   reward_window_invalid:
     "Entries must open at least 30 minutes from now and close after they open.",
@@ -340,7 +342,7 @@ export function RewardGroupPanel(props: {
             )}
           </Show>
           <Show when={error()}>
-            <Type as="p" role="alert">
+            <Type as="p" role="alert" {...wordsAttrs(error())}>
               {error()}
             </Type>
           </Show>
@@ -377,38 +379,51 @@ export function RewardGroupPanel(props: {
   );
 }
 
+function drawingTime(ms: number) {
+  const offset = -new Date(ms).getTimezoneOffset();
+  const zone = offset ? (offset > 0 ? "+" : "−") + new Date(Math.abs(offset) * 60000).toISOString().slice(11, 16) : "";
+  return localTime(ms).replace("T", " ") + " UTC" + zone;
+}
+
 function OpenForm(props: {
   songs: RewardOperatorView["songs"];
   ready: boolean;
   onOpen: (terms: Omit<Terms, "offerId">) => void;
 }) {
-  const [song, setSong] = createSignal(""),
+  const locale = liveStatusLocale(), ar = locale === "ar";
+  const [song, setSong] = createSignal(untrack(() => props.songs[0]?.songKey ?? "")),
     [opens, setOpens] = createSignal(localTime(Date.now() + 3600000)),
     [cutoff, setCutoff] = createSignal(localTime(Date.now() + 7200000));
-  const selected = () =>
-    props.songs.some((s) => s.songKey === song())
-      ? song()
-      : (props.songs[0]?.songKey ?? "");
+  const selected = () => props.songs.find((s) => s.songKey === song());
+  // Keep the displayed offsets and instants together until a time is edited.
+  const times = createMemo(() => {
+    const opensAt = new Date(opens()).getTime(), cutoffAt = new Date(cutoff()).getTime();
+    if (!Number.isFinite(opensAt) || !Number.isFinite(cutoffAt) ||
+        localTime(opensAt) !== opens() || localTime(cutoffAt) !== cutoff()) return null;
+    return { opensAt, cutoffAt, from: drawingTime(opensAt), to: drawingTime(cutoffAt) };
+  });
   return (
     <form
       class="flex flex-col gap-3"
+      {...liveStatusLocaleAttrs(locale)}
       onSubmit={(event) => {
         event.preventDefault();
-        if (props.ready && selected())
-          props.onOpen({
-            songKey: selected(),
-            opensAt: new Date(opens()).getTime(),
-            cutoffAt: new Date(cutoff()).getTime(),
-          });
+        const fields = new FormData(event.currentTarget), shown = times();
+        if (props.ready && selected() && shown && fields.get("song") === song() &&
+            fields.get("opens") === opens() && fields.get("cutoff") === cutoff())
+          props.onOpen({ songKey: song(), opensAt: shown.opensAt, cutoffAt: shown.cutoffAt });
       }}
     >
       <label class="flex flex-col gap-2">
-        Song
-        <select class={field} onChange={(e) => setSong(e.currentTarget.value)}>
+        {ar ? "الأغنية" : "Song"}
+        <select name="song" required class={field} onChange={(e) => setSong(e.currentTarget.value)}>
+          <Show when={!selected()}>
+            <option value="" disabled selected>{ar ? "اختر أغنية" : "Choose a song"}</option>
+          </Show>
           <For each={props.songs}>
             {(s) => (
               // Each refresh rebuilds the options, so each one restates the choice.
-              <option value={s.songKey} selected={s.songKey === selected()}>
+              <option value={s.songKey} selected={s.songKey === song()}>
                 {s.title}
               </option>
             )}
@@ -416,28 +431,42 @@ function OpenForm(props: {
         </select>
       </label>
       <label class="flex flex-col gap-2">
-        Entries open
+        {ar ? "بدء المشاركة" : "Entries open"}
         <input
+          name="opens"
+          max="9999-12-31T23:59"
           required
           class={field}
           type="datetime-local"
           value={opens()}
           onInput={(e) => setOpens(e.currentTarget.value)}
+          onChange={(e) => setOpens(e.currentTarget.value)}
         />
       </label>
       <label class="flex flex-col gap-2">
-        Entries close
+        {ar ? "نهاية المشاركة" : "Entries close"}
         <input
+          name="cutoff"
+          max="9999-12-31T23:59"
           required
           class={field}
           type="datetime-local"
           value={cutoff()}
           onInput={(e) => setCutoff(e.currentTarget.value)}
+          onChange={(e) => setCutoff(e.currentTarget.value)}
         />
       </label>
-      <Button disabled={!props.ready || !selected()} type="submit">
-        Open drawing
-      </Button>
+      <div class="flex flex-wrap items-center gap-3">
+        <output class="min-w-0 break-words text-sm">
+          <Show when={selected() && times()}>
+            <bdi>{selected()?.title}</bdi> · {ar ? "من" : "From"} <bdi dir="ltr">{times()?.from}</bdi>
+            {" "}{ar ? "إلى" : "to"} <bdi dir="ltr">{times()?.to}</bdi>
+          </Show>
+        </output>
+        <Button disabled={!props.ready || !selected() || !times()} type="submit">
+          {ar ? "افتح السحب" : "Open drawing"}
+        </Button>
+      </div>
     </form>
   );
 }

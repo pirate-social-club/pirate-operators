@@ -183,7 +183,7 @@ export class TelegramBotViews {
       .referenceAudio(view.prompt.line)
       .catch(() => null);
     if (audio && this.combineVoicePrompt) {
-      const caption = `Say it back:\n${view.prompt.line.text}`;
+      const caption = `Say it back with a voice message:\n${view.prompt.line.text}`;
       if (caption.length <= 1024)
         return [
           {

@@ -2,6 +2,12 @@
 
 One command brings a server to a downloaded release. The owner approves once. The site is offline for some minutes, and then the new version is there, or the old version is back with all its data.
 
+If the site has paid Live, first fetch and verify the new release ([Download a release](#download-a-release), or copy and verify a private release folder as in [the server guide](../BARE-SERVER-GUIDE.md#step-3-prepare-the-server) and give it to root below), then update its storage writer while no Live is running and no replay is still being prepared (see [What it does not do](#what-it-does-not-do)), and only then run the upgrade below.
+
+On a site's first upgrade, follow [The first time](#the-first-time), because `community-upgrade` is installed by that first upgrade.
+
+If a missing song file has already stopped the feed, the upgrade will refuse to start, so restore the file first or ask for help.
+
 You need the commit of the release and its release digest. Get both from the person who approved the release, never from the page of the download, because somebody who can edit that page could change both. Then run:
 
 ```sh
@@ -76,15 +82,15 @@ If the command answers `usage` to `--member-speech-units` or `--guest-speech-uni
 
 ## The first time
 
-A server has the command after its first upgrade. For that one, [download the release](#download-a-release) and take the command from it. The two checks are for a folder that came another way:
+A server has the command after its first upgrade. For that one, [download the release](#download-a-release) (or copy a private release folder and give it to root as above), and if the site has paid Live update its storage writer first as in [What it does not do](#what-it-does-not-do). The two checks are for a folder that came another way, and `sudo` lets them read a private root-owned folder:
 
 ```sh
-cd /srv/pirate-downloads/COMMIT
-echo "RELEASE_DIGEST  shipment.json" | sha256sum --check - &&
-python3 -I -c 'import json; print(json.load(open("shipment.json"))["files"]["release-primary.tar"]["sha256"], "", "release-primary.tar")' |
-  sha256sum --check - &&
-tar -xOf release-primary.tar release/source/deploy/linux/web2-upgrade-host-cli.py | sudo tee /root/community-upgrade.py >/dev/null
-sudo /usr/bin/python3 -I -B /root/community-upgrade.py "$PWD" RELEASE_DIGEST
+RELEASE=/srv/pirate-downloads/COMMIT  # or /srv/release-folder
+echo "RELEASE_DIGEST  $RELEASE/shipment.json" | sudo sha256sum --check - &&
+sudo python3 -I -c 'import json, sys; d = sys.argv[1]; print(json.load(open(d + "/shipment.json"))["files"]["release-primary.tar"]["sha256"], "", d + "/release-primary.tar")' "$RELEASE" |
+  sudo sha256sum --check - &&
+sudo tar -xOf "$RELEASE/release-primary.tar" release/source/deploy/linux/web2-upgrade-host-cli.py | sudo tee /root/community-upgrade.py >/dev/null
+sudo /usr/bin/python3 -I -B /root/community-upgrade.py "$RELEASE" RELEASE_DIGEST
 ```
 
 Whatever copy starts, it takes the program for this upgrade from the release with that digest.
@@ -179,7 +185,7 @@ Ctrl-C ends the command until the switch begins. It then says `interrupted`, or 
 | 1 | Refused. This run stopped nothing. Read `error` and `next`. With `upgrade_already_running`, another run is at work, and the site may be down until it ends. Ctrl-C before the switch ends with 1 too |
 | 3 | The command was stopped while it waited for the owner, for example with Ctrl-C. Repeat it to open the page again |
 | 4 | The old version is back. A repeat asks the owner again |
-| 5 | The site may be down, also after Ctrl-C on a repeat of an upgrade that had begun. Read the message and repeat the command |
+| 5 | The site may be down, also after Ctrl-C on a repeat of an upgrade that had begun. Read the message and repeat the command. With `"status":"done"` a repeat does not help, see [below](#if-the-site-does-not-answer-after-the-upgrade) |
 
 If the new key agent does not start in two tries, the old version comes back, also after a power cut.
 
@@ -210,6 +216,16 @@ umask 077 && cd / && sudo setpriv --reuid 1000 --regid 1000 --groups "$(stat -c 
 
 If every repeat ends with `upgrade_cleanup_unfinished`, the new version may have lost its container after the last check. Nobody has reached it yet, so you may go back: run the command above with `--action restore-backup --successor-never-opened`, also if it refuses, then repeat `community-upgrade`. It finishes the way back, or upgrades again.
 
+## If the site does not answer after the upgrade
+
+The command ends with 5 and `"status":"done","siteOk":false`. The upgrade is finished and the data is there, but the site cannot open. A repeat only looks again, and the old version does not come back by itself.
+
+Read the reason with `sudo journalctl --no-pager -n 100 -u pirate-web2-SITE.service`. The service tries again every five seconds. "Waiting for network confirmation" ends by itself. Otherwise check the clock with `timedatectl`, the disks with `df -h`, and that nothing else uses ports 80 and 443.
+
+Do not restore the backup. It is meant for an upgrade that never finished. With paid Live it is always refused. Without it, it is refused once the new version has worked for a minute or two, and otherwise everything since the upgrade would be lost.
+
+If the reason is in the release, ask the people who gave it to you for a repaired one and install it with `community-upgrade` as usual. All data stays. This needs the new version's container to run: `sudo docker ps --filter name=pirate-web2-SITE-gen-` must show it as `Up`, twice, a minute apart. If it does not, start no other upgrade and ask for help.
+
 ## What it does not do
 
-It does not touch the Workers at Cloudflare, see [above](#bring-the-workers-at-cloudflare-up-to-date). It changes only the version, and adds the names that the owner chose with `--names`, and raises the speech units that the command names. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.
+It does not touch the Workers at Cloudflare, see [above](#bring-the-workers-at-cloudflare-up-to-date), and it does not touch the storage writer for paid Live. On a site with paid Live, first fetch and verify the new release ([Download a release](#download-a-release), or copy and verify a private release folder and give it to root as above). Next, when no Live is running and no replay is still being prepared, in a separate empty folder (not the private release folder) run `sudo tar -xf /srv/pirate-downloads/COMMIT/release-primary.tar --strip-components=4 release/source/deploy/bee-writer` (using the full path to `release-primary.tar` in your verified release folder) and then `sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json .` beside the site (or `sudo /usr/bin/python3 -I -B install-writer.py /path/to/choices.json .` on a writer's own server, using the full path where its choices file lies). Only then upgrade the site: follow [The first time](#the-first-time) on a site's first upgrade, or run `sudo community-upgrade COMMIT RELEASE_DIGEST` (or name the verified release folder in place of `COMMIT`) afterwards. That replaces only `bee-proxy.mjs` (and the writer's own scripts beside the site) and restarts only `pirate-writer-proxy.service`, leaving Bee running and synced; the older site keeps working with it until the site upgrade finishes. Beside the site, `community-upgrade` refuses before stopping anything until the writer matches the new release and is running; on a writer's own server it cannot check the writer and prints a reminder instead, and upgrading the site first leaves already-paid Lives and replays working while new paid Live offers refuse with “Storage isn’t ready” until the writer is updated. It changes only the version, and adds the names that the owner chose with `--names`, and raises the speech units that the command names. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.

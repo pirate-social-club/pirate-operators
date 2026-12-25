@@ -19,7 +19,7 @@ test("start shows songs immediately; one tap starts a native prompt/audio with n
     .filter((item) => item.message.kind === "text")
     .map((item) => (item.message as { text: string }).text);
   assert.ok(text[0].startsWith("Songs"));
-  assert.ok(text[1].startsWith("Say it back:"));
+  assert.ok(text[1].startsWith("Say it back with a voice message:"));
   assert.equal(
     text.some((value) =>
       /Choose a song to study|voice-access|consent|trial screen|English/.test(
@@ -71,7 +71,7 @@ test("duplicate and racing delivery grades once; verdict is delivered before the
     .filter((item) => item.message.kind === "text")
     .map((item) => (item.message as { text: string }).text);
   const verdict = text.indexOf("Correct");
-  assert.ok(verdict > 0 && text[verdict + 1].startsWith("Say it back:"));
+  assert.ok(verdict > 0 && text[verdict + 1].startsWith("Say it back with a voice message:"));
   assert.equal(text.filter((value) => value === "Correct").length, 1);
 });
 test("wrong webhook secret is 403 and group/user mismatch or forwarded voice are ignored with 200 before speech", async (t) => {

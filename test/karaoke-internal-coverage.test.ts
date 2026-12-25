@@ -151,6 +151,7 @@ test("resolved coverage and words survive an actual Worker restart", async () =>
     assert.equal(socket.ready.resumed, true);
     assert.equal(socket.ready.audioSequence, 20);
     const r = await terminal(c, a);
+    assert.equal(r.status, "completed");
     assert.deepEqual(
       r.lines.map((l) => l.status),
       ["assessed", "unmeasured", "unmeasured", "unmeasured"],
@@ -160,6 +161,184 @@ test("resolved coverage and words survive an actual Worker restart", async () =>
     await c.dispose();
   }
 });
+
+// A lost connection before the end breaks the take off unless the singer returns
+// in time or the song was already heard to near its end. A singer who stays
+// connected completes as in batch 30 even when sound arrives late.
+const statusOf = async (c: C, a: A) => (await terminal(c, a)).status;
+const nominalOf = (a: A) => a.start.body.startedAt + Math.ceil(songEndMs(a.manifest) / 1000);
+const sungFrom = async (c: C, at = 3) => {
+  const a = await c.attempt();
+  await c.at(a.start.body.startedAt + at);
+  await c.sing(a.socket, a, 0, 2000);
+  await resolved(c, a, 2000);
+  return a;
+};
+const prefix = () => [{ words: sungAudioWords(AUDIO_MANIFEST, ["line-01"]) }];
+
+test("a take that a restart cut off is broken off when its singer does not return", async () => {
+  const c = await internal("restart-no-return", prefix());
+  try {
+    const a = await sungFrom(c);
+    await c.restart();
+    const r = await terminal(c, a);
+    assert.equal(r.status, "abandoned");
+    assert.equal(r.performanceEndedAt, a.start.body.startedAt + 3);
+    assert.equal(r.lines[0].status, "assessed");
+  } finally {
+    await c.dispose();
+  }
+});
+
+test("a take is broken off too when the server is back only after the song's end", async () => {
+  const c = await internal("restart-after-end", prefix());
+  try {
+    const a = await sungFrom(c);
+    const nominal = a.start.body.startedAt + Math.ceil(songEndMs(a.manifest) / 1000);
+    await c.at(nominal + 1);
+    await c.restart();
+    assert.equal(await statusOf(c, a), "abandoned");
+  } finally {
+    await c.dispose();
+  }
+});
+
+test("a full take with late sound over a connection that stays completes", async () => {
+  const c = await internal("late-sound-connected", prefix());
+  try {
+    const a = await sungFrom(c);
+    const nominal = nominalOf(a);
+    const r = await terminal(c, a);
+    assert.equal(r.status, "completed");
+    assert.equal(r.performanceEndedAt, nominal);
+    assert.equal(r.endedAt, nominal + INTERNAL_COMPLETION_GRACE_S);
+    assert.equal(r.lines[0].status, "assessed");
+    assert.notEqual(r.lastAudioAt, null);
+  } finally {
+    await c.dispose();
+  }
+});
+
+test("first words that settle after the song-end deadline still record lastAudioAt bounded by performanceEndedAt", async () => {
+  const c = await internal("late-first-commit", [
+    {
+      words: sungAudioWords(AUDIO_MANIFEST, ["line-01"]),
+      holdCommits: true,
+    },
+  ]);
+  try {
+    const a = await c.attempt();
+    const nominal = nominalOf(a);
+    await c.at(nominal + INTERNAL_COMPLETION_GRACE_S - 1);
+    await c.sing(a.socket, a, 0, 2000);
+    for (let i = 0; i < 100; i++) {
+      const stream = (await c.simulator()).streams[0];
+      if ((stream?.heldCommits ?? 0) >= 1) break;
+      await new Promise((r) => setTimeout(r, 20));
+      if (i === 99) assert.fail(await c.deliveryDiagnostics(a));
+    }
+    assert.deepEqual(await storedAudioWords(c, a), []);
+    await c.at(nominal + INTERNAL_COMPLETION_GRACE_S);
+    const before = (await c.state(`attempt:${a.ticket.body.ticketId}`))[0]
+      .value as StoredAttempt;
+    assert.equal(before.ended?.status, "completed");
+    assert.equal(before.ended?.performanceEndedAt, nominal);
+    assert.equal(before.lastAudioAt, null);
+    assert.equal((await c.releaseProviderCommits()).released, 1);
+    await resolved(c, a, 2000);
+    for (let i = 0; i < 100; i++) {
+      if ((await storedAudioWords(c, a)).length > 0) break;
+      await new Promise((r) => setTimeout(r, 20));
+      if (i === 99) assert.fail("late_words_not_stored");
+    }
+    const r = await terminal(c, a);
+    assert.equal(r.status, "completed");
+    assert.equal(r.performanceEndedAt, nominal);
+    assert.equal(r.lines[0].status, "assessed");
+    assert.equal(r.lastAudioAt, nominal);
+  } finally {
+    await c.dispose();
+  }
+});
+
+test("a connection lost before the end that comes back in time completes with late sound", async () => {
+  const c = await internal("lost-connection-returns", prefix());
+  try {
+    const a = await sungFrom(c);
+    a.socket.ws.close();
+    for (let i = 0; i < 100; i++) {
+      const row = (await c.state(`attempt:${a.ticket.body.ticketId}`))[0]
+        .value as { disconnectedAt: number | null };
+      if (row.disconnectedAt !== null) break;
+      await new Promise((r) => setTimeout(r, 25));
+      if (i === 99) assert.fail("socket_close_not_processed");
+    }
+    await c.at(nominalOf(a) - 5);
+    assert.equal((await c.reconnect(a)).ready.resumed, true);
+    const r = await terminal(c, a);
+    assert.equal(r.status, "completed");
+    assert.equal(r.performanceEndedAt, nominalOf(a));
+    assert.equal(r.lines[0].status, "assessed");
+  } finally {
+    await c.dispose();
+  }
+});
+
+// The provider's answer for 900 ms comes only with the pause, so it was handled.
+const pausedAt3 = async (c: C) => {
+  const a = await c.attempt();
+  await c.at(a.start.body.startedAt + 3);
+  await c.sing(a.socket, a, 0, 900);
+  await c.waitForProviderChunks(9);
+  a.socket.send({ type: "audio_pause" });
+  await resolved(c, a, 900);
+  return a;
+};
+const firstWord = { words: [{ text: "sing", start: 0.2, end: 0.8 }] };
+
+// After a pause the page goes on where it stopped, so the song's end is reached late.
+const resumedTo = async (c: C, endMs: number) => {
+  const a = await pausedAt3(c);
+  await c.at(nominalOf(a) - 1);
+  await c.sing(a.socket, a, 900, endMs);
+  for (let i = 0; i < 100; i++) {
+    const relay = (await c.state(`audioRelay:${a.ticket.body.ticketId}`))[0]
+      ?.value as KaraokeRelaySnapshot | undefined;
+    if (relay?.lastAudioEndMs === endMs) return a;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw Error("frames_after_pause_not_processed");
+};
+
+test("a singer who goes on after a short pause completes the take", async () => {
+  const c = await internal("paused-and-resumed", [firstWord, { words: [] }]);
+  try {
+    assert.equal(await statusOf(c, await resumedTo(c, 13_000)), "completed");
+  } finally {
+    await c.dispose();
+  }
+});
+
+for (const [when, back] of [["right after", 1], ["just before", -1]] as const)
+  test(`a take sung to its end stays completed when the server restarts ${when}`, async () => {
+    const c = await internal(`restart-after-singing${back}`, [
+      { words: sungAudioWords(AUDIO_MANIFEST, AUDIO_MANIFEST.lines.map((l) => l.lineId)) },
+    ]);
+    try {
+      const a = await c.attempt();
+      const duration = songEndMs(a.manifest), nominal = nominalOf(a);
+      await c.at(nominal - 1);
+      await c.sing(a.socket, a, 0, duration);
+      await resolved(c, a, duration);
+      await c.at(nominal + back);
+      await c.restart();
+      const r = await terminal(c, a);
+      assert.equal(r.status, "completed");
+      assert.equal(r.performanceEndedAt, Math.min(nominal, nominal + back));
+    } finally {
+      await c.dispose();
+    }
+  });
 
 test("abandonment preserves a covered line and separates missing measurement from unreached lines", async () => {
   const c = await internal("abandoned-prefix", [

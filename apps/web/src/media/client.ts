@@ -87,6 +87,8 @@ const messages = {
     "Too many videos are being posted here. Try later.",
   media_capacity_full_today:
     "You’ve posted the most videos for one day. Try tomorrow.",
+  media_capacity_full_dances_today:
+    "You’ve sent the most dances for one day. Try tomorrow.",
 } as const;
 const unknownMessage = "That didn’t work. Try again.";
 type MediaMessageKey = keyof typeof messages;

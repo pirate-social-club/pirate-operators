@@ -253,24 +253,41 @@ async function trimOne(service: CommunityMedia, due: MediaRecord[]) {
   if (!record) return;
   nextTrim.set(record.id, service.ports.now() + PINNED_RETRY_MS);
   const end = performance.now() + TRIM_MS;
+  const local = !!(await service.ports.bucket.head(record.renditionKey!));
+  // Also when the index lost the local file, confirm storage and read it back
+  // before clearing the backup warning.
+  if (!(await inStorage(service, record, end))) return;
+  // A member may have withdrawn or changed the video while other rows or storage ran.
+  const current = await service.ports.repository.get(record.id).catch(() => null);
   if (
-    !(await inStorage(service, record, end)) ||
+    !current ||
+    current.revision !== record.revision ||
+    current.state !== "ready" ||
+    current.renditionTrimmed ||
+    current.renditionKey !== record.renditionKey
+  ) {
+    nextTrim.delete(record.id);
+    return;
+  }
+  if (
     !(await pinnedCopyReads(service, record, end)) ||
     !(await inStorage(service, record, end))
   )
     return;
-  try {
-    await service.ports.bucket.delete(record.renditionKey!);
-  } catch {
-    // Like any other failed try: again in a day, behind the others.
-    console.warn(
-      JSON.stringify({
-        event: "video_local_copy_not_deleted",
-        mediaId: record.id,
-        uri: record.videoPost!.video.uri,
-      }),
-    );
-    return;
+  if (local) {
+    try {
+      await service.ports.bucket.delete(record.renditionKey!);
+    } catch {
+      // Like any other failed try: again in a day, behind the others.
+      console.warn(
+        JSON.stringify({
+          event: "video_local_copy_not_deleted",
+          mediaId: record.id,
+          uri: record.videoPost!.video.uri,
+        }),
+      );
+      return;
+    }
   }
   nextTrim.delete(record.id);
   // Until then its bytes count as stored.
@@ -331,10 +348,8 @@ export async function recoverCommunityMedia(
         !record.renditionTrimmed &&
         record.renditionKey?.startsWith(service.prefix(record.id)) &&
         triedAt(record) <= service.ports.now()
-      ) {
-        if (await service.ports.bucket.head(record.renditionKey)) due.push(record);
-        else await service.ports.repository.noteTrimmed(record);
-      }
+      )
+        due.push(record);
     }
     if (
       ["receiving", "processing"].includes(record.state) &&

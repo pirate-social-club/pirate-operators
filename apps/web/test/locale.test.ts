@@ -15,11 +15,19 @@ import {
   liveWatchStatusMessage,
 } from "../src/media/live-watch-locale.ts";
 import { liveRoomCatalog } from "../src/media/live-room-locale.ts";
+import { karaokeResultsCatalog } from "../src/karaoke/results-locale.ts";
 import { songPageCatalog } from "../src/shell/song-page-locale.ts";
 import {
   walletStatusCatalog,
   walletStatusMessage,
 } from "../src/wallet/wallet-status-locale.ts";
+import {
+  accountRestrictedSentence,
+  blockedAccountsFailedText,
+  blockedAccountsHeading,
+  restrictedVideoFailedText,
+} from "../src/live/account-restricted.ts";
+import { mediaErrorsAr } from "../src/media/media-error-locale.ts";
 
 function boot(search: string, languages: string[], saved: string | null, storageThrows = false) {
   const stored = new Map<string, string>(saved === null ? [] : [["pirate.ui-language", saved]]);
@@ -72,6 +80,7 @@ test("live status locale switches to Arabic only for explicit ?lang=ar", () => {
     [liveWatchStatusCatalog("en"), liveWatchStatusCatalog("ar")],
     [walletStatusCatalog("en"), walletStatusCatalog("ar")],
     [liveRoomCatalog("en"), liveRoomCatalog("ar")],
+    [karaokeResultsCatalog("en"), karaokeResultsCatalog("ar")],
     [songPageCatalog("en"), songPageCatalog("ar")],
   ] as const) {
     for (const key of Object.keys(en)) {
@@ -82,4 +91,13 @@ test("live status locale switches to Arabic only for explicit ?lang=ar", () => {
   assert.equal(playbackStatusMessage("ar", "accessShort"), "تعذّر التشغيل");
   assert.equal(liveWatchStatusMessage("en", "tryAgain"), "Try again");
   assert.equal(walletStatusMessage("ar", "tryAgain"), "حاول مرة أخرى");
+  assert.ok(accountRestrictedSentence("ar").trim().length > 0);
+  assert.ok(restrictedVideoFailedText("ar").trim().length > 0);
+  assert.ok(blockedAccountsHeading("ar").trim().length > 0);
+  assert.ok(blockedAccountsFailedText("ar").trim().length > 0);
+  assert.ok(mediaErrorsAr.media_capacity_full_dances_today[1].trim().length > 0);
+  assert.notEqual(
+    mediaErrorsAr.media_capacity_full_dances_today[1],
+    mediaErrorsAr.media_capacity_full_today[1],
+  );
 });

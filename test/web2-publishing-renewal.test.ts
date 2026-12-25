@@ -279,6 +279,7 @@ for (const mode of [
             reconcile: unexpected,
             useApiKey: unexpected,
             recheckActive: unexpected,
+            lastVerifiedAt: () => 0,
             dispose() {},
           },
           publishing: {

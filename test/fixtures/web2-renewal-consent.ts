@@ -61,6 +61,7 @@ export async function exerciseRenewalConsent(
         reconcile: unexpected,
         useApiKey: unexpected,
         recheckActive: unexpected,
+        lastVerifiedAt: () => 0,
         dispose() {},
       },
       publishing: {

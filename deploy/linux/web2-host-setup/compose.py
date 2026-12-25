@@ -30,6 +30,9 @@ class ComposeSteps(WriterSteps):
         info = opened.lstat() if os.path.lexists(opened) else None
         require(info and stat.S_ISDIR(info.st_mode) and opened.resolve() == opened and not info.st_mode & 0o077, "return_folder_unsafe")
         require(self.h.interactive(), "return_needs_a_terminal")  # A script must not be able to confirm this.
+        # It can take half an hour, so it is looked at before anybody answers and before the copy is in place.
+        if "services" in self.c and self.writer_here(self.services()):
+            self.writer_ready()
         typed = self.h.ask(CONFIRM)
         self.h.own(opened)
         size = 0

@@ -87,6 +87,7 @@ test.each([
   ["take_left", "Recording stopped", "You left the page. Record again.", "Record again"],
   ["take_unusable", "Couldn’t use the recording", "Record again.", "Record again"],
   ["take_refused", "Couldn’t save your dance", "Too many unfinished videos or dances. Withdraw a video in Settings, Your videos. Unfinished dances clear after 2 days.", "Try again"],
+  ["take_daily_limit", "Couldn’t save your dance", "You’ve sent the most dances for one day. Try tomorrow.", "Try again"],
   ["storage_full", "Phone is out of space", "Free some space, then save again.", "Save again"],
 ] as [TakeFailureMode, string, string, string][])(
   "a take that fails in %s mode says what happened and what to do",

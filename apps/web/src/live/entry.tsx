@@ -7,7 +7,9 @@ import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
 import { createCommunityProfileIntegration } from "../shell/profiles/integration.ts";
 import { MountedCommunityProfiles } from "../shell/profiles/mounted-routes.tsx";
+import { BlockedAccounts } from "../shell/profiles/blocked-accounts.tsx";
 import { publicProfileAuthor } from "../shell/profiles/pages.tsx";
+import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, setAccountRestricted, setRestrictedSessionCheck } from "./account-restricted.ts";
 import { render } from "@solidjs/web";
 import {
   createEffect,
@@ -181,7 +183,7 @@ function karaokeAvailable(caps: CommunityCapabilities | null, postId?: string) {
 }
 
 export function App(props: { integrations?: ShellIntegrations } = {}) {
-  const slug = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/$/.exec(location.pathname)?.[1];
+  const slug = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/?$/.exec(location.pathname)?.[1];
   if (slug) {
     return (
       <DeferredFeatureBoundary
@@ -392,12 +394,19 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   createEffect(
     () => ({ current: session(), config: boot(), pending: settling() }),
     ({ current, config, pending }) => {
+      setAccountRestricted(!pending && current?.blocked === true);
       if (danceAuthority.update(!pending && current && config ? {
         communityId: config.communityId, authorId: current.authorId, csrf: current.csrf,
       } : null)) setDanceRevision(value => value + 1);
     },
   );
-  onCleanup(() => { sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
+  setRestrictedSessionCheck(async () => {
+    await refreshSession({ keep: true });
+    const blocked = !settling() && session()?.blocked === true;
+    setAccountRestricted(blocked);
+    return blocked;
+  });
+  onCleanup(() => { setRestrictedSessionCheck(null); setAccountRestricted(false); sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
   createEffect(
     () => ({ postId: liveWatchPostId(), currentFeed: feed() }),
     ({ postId, currentFeed }) => {
@@ -676,6 +685,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   function danceAccessLost() {
     // The mount filters planned teardown/stale callbacks before this boundary.
+    if (!session() || session()?.blocked === true || isAccountRestricted()) return;
     sessionRead++;
     invalidateDance();
     composerRuntime.invalidate();
@@ -2088,7 +2098,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         caps?.upload === true &&
         caps?.publication === true) ||
       videoPublishing();
-    if (!config || !current || !accountId || !caps || !songs || !allowed) {
+    if (!config || !current || current.blocked === true || isAccountRestricted() || !accountId || !caps || !songs || !allowed) {
       composerScope = "";
       return null;
     }
@@ -2139,6 +2149,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     if (chainWaiting() && boot() && session() && !canOpenComposer())
       return { tone: "calm", title: chainWaitWords().title, description: chainWaitWords().posting };
+    if (!bootPending() && sessionReady() && capabilitiesReady() && boot() && session() && (session()?.blocked === true || isAccountRestricted()))
+      return { tone: "calm", title: accountRestrictedSentence(), description: "" };
     if (
       !bootPending() &&
       sessionReady() &&
@@ -2228,7 +2240,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               (!error() &&
                 session() !== null &&
                 Boolean(boot()) &&
-                profileIntegration.state().view.kind === "loading"),
+                !(session()?.blocked === true || isAccountRestricted()) &&
+                (profileIntegration.state().view.kind === "loading" || (profileIntegration.state().view.kind === "unavailable" && isCheckingAccountRestricted()))),
             refreshFeed: async () => {
               const owner = scope.runtime();
               if (!owner) return;
@@ -2628,6 +2641,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               <LazyReturnRelease csrf={current.csrf} />
             </DeferredFeatureBoundary>
           )
+        : undefined;
+    },
+    get blockedAccounts() {
+      const current = boot() && !settling() ? session() : null;
+      return current?.operator === true
+        ? () => <BlockedAccounts authorityKey={`${boot()?.communityId}:${current.authorId}:${current.csrf}`} />
         : undefined;
     },
     get privateHistory() {
@@ -3238,6 +3257,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                                 tone={failure().tone}
                                 title={failure().title}
                                 description={failure().description || undefined}
+                                {...wordsAttrs(failure().title)}
                                 primaryAction={
                                   failure().actionLabel && failure().onAction
                                     ? {

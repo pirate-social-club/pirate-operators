@@ -296,7 +296,9 @@ def upgrade(folder, digest, flags, site, units=None):
     from switch import Switch
     site = site or only_site(SYSTEM)
     command = [PYTHON, "-I", "-B", str(Path(__file__).resolve()), str(folder), digest, "--site", site]
-    h, switching = Host(site, digest, command), False
+    asked = [*command, *sorted(flags - {"--continue"}),
+             *(part for word, key in SPEECH.items() if units and key in units for part in (word, str(units[key])))]
+    h, switching = Host(site, digest, command, asked), False
 
     def finish(stage):
         # The switch is over, so from here on Ctrl-C ends the command again.
@@ -313,8 +315,11 @@ def upgrade(folder, digest, flags, site, units=None):
                 "Some routers never allow that. Open the site from another network.")
         why = h.done.get("refused") if stage == "rolled_back" else None
         back = "The old version is back with its data. A repeat asks the owner for a new approval."
+        silent = ("The new version is installed, but the site does not answer. No data is lost. A repeat only looks again. "
+                  f"Read: journalctl -n 100 -u pirate-web2-{site}.service. Do not restore the backup. The upgrade guide says what to do "
+                  'under "If the site does not answer after the upgrade".')
         say(status=stage, siteOk=ok, receipts=str(h.state / "receipts.jsonl"), **({"reason": why} if why else {}),
-            **({"next": " ".join(filter(None, [back, UNFINISHED.get(why)]))} if stage == "rolled_back" else {}),
+            **({"next": " ".join(filter(None, [back, UNFINISHED.get(why)]))} if stage == "rolled_back" else {"next": silent} if not ok else {}),
             **(workers(h.facts.get("priorRoot", ""), h.done["release"]) if ok and stage == "done" and h.facts and "release" in h.done else {}))
         if ok and stage == "done":
             # The upgrade is over. From here on Ctrl-C ends only the clean-up.
@@ -344,7 +349,7 @@ def upgrade(folder, digest, flags, site, units=None):
             h.disarm()
             return 0
         if (flags & {"--check", "--names"} or units) and begun:
-            raise Stop("upgrade_has_begun", 5, stage=stage, next=f"Repeat it plainly: {shlex.join(command)}")
+            raise Stop("upgrade_has_begun", 5, stage=stage, next=f"Repeat it plainly: {shlex.join(['sudo', *command])}")
         h.hold_updates(begun)
         if not begun and "--continue" not in flags:
             if stage == "rolled_back":
@@ -364,7 +369,13 @@ def upgrade(folder, digest, flags, site, units=None):
     except Stop as stop:
         if stop.reason == "upgrade_already_running":
             stop.facts.setdefault("next", f"It goes on by itself. After a reboot, watch it with: journalctl -fu {h.boot_unit()}")
-        print(json.dumps({"status" if stop.status == 3 else "error": stop.reason, **stop.facts, "repeat": h.repeat()}), file=sys.stderr, flush=True)
+        if stop.reason == "upgrade_has_begun" or stop.status == 5:
+            repeat = shlex.join(["sudo", *command])
+        elif stop.reason == "names_already_installed" or "names" in h.done:
+            repeat = shlex.join(["sudo", *(part for part in asked if part != "--names")])
+        else:
+            repeat = h.repeat()
+        print(json.dumps({"status" if stop.status == 3 else "error": stop.reason, **stop.facts, "repeat": repeat}), file=sys.stderr, flush=True)
         # A 1 ends the boot unit for good. Only the switch knows that the old site
         # runs. Anything before it, such as a lock that is taken, can pass.
         return 5 if stop.status == 1 and not switching and "--continue" in flags else stop.status
