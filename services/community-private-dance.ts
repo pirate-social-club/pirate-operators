@@ -112,6 +112,7 @@ export class CommunityPrivateDance {
      * no per-member grant. Other runtimes stay undecided without an override. */
     video?: CommunityMediaPorts["video"];
     room?: CommunityMediaPorts["room"];
+    diskRoom?: CommunityMediaPorts["diskRoom"];
     owner?: CommunityMediaPorts["owner"];
     publicPosting?: CommunityMediaPorts["publicPosting"];
     onRoutineReady?: CommunityMediaPorts["onRoutineReady"];
@@ -171,6 +172,7 @@ export class CommunityPrivateDance {
       },
       video: input.video,
       room: input.room,
+      diskRoom: input.diskRoom,
       owner: input.owner,
       publicPosting:
         input.publicPosting ??
@@ -519,13 +521,14 @@ export function createPublicDanceRuntime(input: {
   config: CommunityConfig;
   song: CommunityMediaPorts["song"];
   video: NonNullable<CommunityMediaPorts["video"]>;
+  room?: CommunityMediaPorts["room"];
   /** Read from the chain for this very request, never a kept answer. */
   freshConfiguration: () => Promise<CommunityConfig>;
   current: () => Promise<void>;
   background?: CommunityMediaPorts["background"];
   now?: () => number;
 }) {
-  const { db, bucket, song, video, freshConfiguration, current, background, now } = input,
+  const { db, bucket, song, video, room, freshConfiguration, current, background, now } = input,
     config = structuredClone(input.config);
   const refuse = async (): Promise<never> => {
     throw new CommunityError("dance_runtime_unavailable", 503);
@@ -540,7 +543,8 @@ export function createPublicDanceRuntime(input: {
     active: (actor) => activeCommunityAccount(db, actor),
     song,
     // Showing and removing need the video port. Publishing is refused here too.
-    video: { ...video, publishingAvailable: () => false },
+    video: { ...video, freshConfiguration, publishingAvailable: () => false },
+    room,
     publicPosting: async () => SIGNED_IN_ACCOUNT_PUBLIC_POSTING,
     current,
     background,
@@ -557,12 +561,13 @@ export function createPublicDanceRuntime(input: {
 export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;config:CommunityConfig;reads:PublicReadPorts;
   policy:DancePrivatePolicyV2;referenceAccess?:DanceReferenceAccess;keptSongs?:KeptSongProofs;renderer:Pick<Fetcher,"fetch">;
   song?:CommunityMediaPorts["song"];songByPostId?:CommunityMediaPorts["songByPostId"];
-  video?:CommunityMediaPorts["video"];room?:CommunityMediaPorts["room"];
+  video?:CommunityMediaPorts["video"];room?:CommunityMediaPorts["room"];diskRoom?:CommunityMediaPorts["diskRoom"];
   publicPosting?:CommunityMediaPorts["publicPosting"];currentConfiguration?:()=>Promise<CommunityConfig>;
   operator?:(actor:DancePrivateActor)=>Promise<{allowed:boolean;fences:readonly import("../packages/dance/contracts.ts").DanceFence[]}>;
   verdictPublisher?:DancePrivateVerdictPublisher;
   /** Local-verification-only opt-in for simulated verdict publication; never set in production wiring. */
   allowLocalSimulatedVerdictPublisher?:boolean;
+  background?:CommunityMediaPorts["background"];
   current?:()=>Promise<void>;enqueue(job:PrivateMediaJob,options?:{delaySeconds:number}):Promise<void>;now?:()=>number}) {
   const capturedConfig=structuredClone(input.config);
   const ensureReference = input.verdictPublisher?.ensureReference
@@ -575,7 +580,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
     privateV2:catalogue,source3,current:input.current,active:actor=>catalogue.active(actor),
     song:input.song ?? ((key,revision)=>catalogue.publishedSong(key,revision)),songByPostId:input.songByPostId,
     reservation:(actor,intent,song)=>source3.reservation(actor,intent,song),preview:(actor,media)=>source3.preview(actor,media),
-    video:input.video,room:input.room,
+    video:input.video,room:input.room,diskRoom:input.diskRoom,
     owner:async()=>(await input.db.prepare("SELECT account_id FROM credential_bindings WHERE namespace='moss' AND network=6343 AND subject=?")
       .bind(capturedConfig.controller.toLowerCase()).first<{account_id:string}>())?.account_id,
     publicPosting:input.publicPosting,verdictPublisher:input.verdictPublisher,
@@ -597,5 +602,5 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
         });
       }
     },
-    enqueue:input.enqueue,now:input.now});
+    enqueue:input.enqueue,background:input.background,now:input.now});
 }

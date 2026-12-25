@@ -22,6 +22,10 @@ export interface CommunityMediaPorts {
     currentConfiguration(): Promise<
       import("../packages/community/config-manifest.ts").CommunityConfig
     >;
+    /** Fresh chain read of the Directory view, never a kept configuration. */
+    freshConfiguration?(): Promise<
+      import("../packages/community/config-manifest.ts").CommunityConfig
+    >;
     posting(): import("../packages/community/publication-posting.ts").PostingPorts;
     reads: import("./community-public.ts").PublicReadPorts;
     pin(request: Request): Promise<Response>;
@@ -60,6 +64,9 @@ export interface CommunityMediaPorts {
   quota?: MediaQuota;
   /** Bytes the disk can still take; nothing where that is not known. */
   room?(): Promise<number | undefined>;
+  /** Free upload room read from the host, or undefined if the host did not
+   * answer. Used for trimming so an unread disk never deletes a file. */
+  diskRoom?(): Promise<number | undefined>;
   /** The account of the community's owner, once there is one. */
   owner?(): Promise<string | undefined>;
   /** Frozen by community/Dance admission, never selected by the browser. */
