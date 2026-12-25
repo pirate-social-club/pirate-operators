@@ -88,6 +88,20 @@ import {
 import { wizardInputs } from "./fixtures/web2-wizard-inputs.ts";
 
 const NOW = 1_800_000_000;
+const fbKey = (id: string, bucket = "community-a") =>
+  Buffer.from(`${id}:secret-${id}:${bucket}`).toString("base64");
+const TOKEN_1 = fbKey("k1");
+const TOKEN_1B = fbKey("k1b");
+const TOKEN_2 = fbKey("k2");
+const TOKEN_2B = fbKey("k2b");
+const TOKEN_3 = fbKey("k3");
+const TOKEN_4 = fbKey("k4");
+const TOKEN_RET_2 = fbKey("r2", "returned-b");
+const TOKEN_RET_3 = fbKey("r3", "returned-b");
+const TOKEN_RET_BUCKET2 = fbKey("retb2", "returned-b2");
+const TOKEN_RET_FULL = fbKey("retfull", "returned-full");
+const TOKEN_OLD = fbKey("old");
+const TOKEN_NEW = fbKey("new");
 const KEY = h("d");
 const COMMUNITY_ID = directoryInstanceId(6343, KEY);
 const PUBLISHER = a("5");
@@ -299,7 +313,7 @@ async function createSetupHarness(t: TestContext) {
     web2SigningDirectory: join(root, "handoff"),
   });
   const filebase = makeFilebase();
-  const bucket1 = filebase.key("token-1");
+  const bucket1 = filebase.key(TOKEN_1);
   let vault = await openCommunityMediaVault({
     stateRoot: join(root, "wizard"),
     lease,
@@ -324,7 +338,7 @@ async function createSetupHarness(t: TestContext) {
     await rm(root, { recursive: true, force: true });
   });
 
-  const saved = await vault.checkAndSave({ requestId: "11".repeat(16), token: "token-1", baseGeneration: null });
+  const saved = await vault.checkAndSave({ requestId: "11".repeat(16), token: TOKEN_1, baseGeneration: null });
   assert.equal(saved.state, "saved");
 
   let txt = "";
@@ -828,20 +842,20 @@ test("Point 1: saving a new storage key during setup, on a running site, and on 
   // Mid-setup (after rev 1 prepare, before enrollment): switching to bucket 2 copies rev 1 into bucket 2.
   await f.send("prepare", f.selection);
   const rev1Cid = f.rev1.uri.slice(7);
-  assert.equal(f.filebase.has("token-1", rev1Cid), true);
+  assert.equal(f.filebase.has(TOKEN_1, rev1Cid), true);
   assert.equal(f.filebase.adds, 1);
 
-  const bucket2 = f.filebase.key("token-2");
-  const midSave: Web2ActionView = await f.send("storage-save", { token: "token-2", requestId: "22".repeat(16), baseGeneration: 1 });
+  const bucket2 = f.filebase.key(TOKEN_2);
+  const midSave: Web2ActionView = await f.send("storage-save", { token: TOKEN_2, requestId: "22".repeat(16), baseGeneration: 1 });
   assert.equal(midSave.outcome?.state, "saved");
-  assert.equal(f.filebase.has("token-2", rev1Cid), true, "mid-setup key change must put rev 1 in bucket 2");
+  assert.equal(f.filebase.has(TOKEN_2, rev1Cid), true, "mid-setup key change must put rev 1 in bucket 2");
   assert.equal(f.filebase.bucketHas(f.bucket1, rev1Cid), true, "nothing deleted from bucket 1");
   assert.equal(f.filebase.adds, 2);
   assert.equal((await f.pins.journal(f.rev1.operationId))?.generation, 2);
 
   // Rotating key on the same bucket 2 sends nothing twice.
-  f.filebase.key("token-2b", "token-2");
-  await f.send("storage-save", { token: "token-2b", requestId: "23".repeat(16), baseGeneration: 2 });
+  f.filebase.key(TOKEN_2B, TOKEN_2);
+  await f.send("storage-save", { token: TOKEN_2B, requestId: "23".repeat(16), baseGeneration: 2 });
   assert.equal(f.filebase.adds, 2, "same-bucket rotation must not upload rev 1 twice");
   assert.equal((await f.pins.journal(f.rev1.operationId))?.generation, 3);
 
@@ -849,16 +863,16 @@ test("Point 1: saving a new storage key during setup, on a running site, and on 
   await running.reachRev2Prepared();
   const r1Cid = running.rev1.uri.slice(7);
   const r2Cid = running.rev2.uri.slice(7);
-  assert.equal(running.filebase.has("token-1", r1Cid), true);
-  assert.equal(running.filebase.has("token-1", r2Cid), true);
+  assert.equal(running.filebase.has(TOKEN_1, r1Cid), true);
+  assert.equal(running.filebase.has(TOKEN_1, r2Cid), true);
   assert.equal(running.filebase.adds, 2);
 
   // Running site: switching to a fresh bucket 2 puts BOTH rev 1 and rev 2 into bucket 2.
-  running.filebase.key("token-2");
-  const liveSave: Web2ActionView = await running.send("storage-save", { token: "token-2", requestId: "33".repeat(16), baseGeneration: 1 });
+  running.filebase.key(TOKEN_2);
+  const liveSave: Web2ActionView = await running.send("storage-save", { token: TOKEN_2, requestId: "33".repeat(16), baseGeneration: 1 });
   assert.equal(liveSave.outcome?.state, "saved");
-  assert.equal(running.filebase.has("token-2", r1Cid), true, "running-site key change must put rev 1 in active bucket");
-  assert.equal(running.filebase.has("token-2", r2Cid), true, "running-site key change must put rev 2 in active bucket");
+  assert.equal(running.filebase.has(TOKEN_2, r1Cid), true, "running-site key change must put rev 1 in active bucket");
+  assert.equal(running.filebase.has(TOKEN_2, r2Cid), true, "running-site key change must put rev 2 in active bucket");
   assert.equal(running.filebase.bucketHas(running.bucket1, r1Cid), true, "nothing deleted from bucket 1");
   assert.equal(running.filebase.bucketHas(running.bucket1, r2Cid), true, "nothing deleted from bucket 1");
   assert.equal(running.filebase.adds, 4);
@@ -866,8 +880,8 @@ test("Point 1: saving a new storage key during setup, on a running site, and on 
   assert.equal((await running.pins.journal(running.rev2.operationId))?.generation, 2);
 
   // Rotating key on the same bucket 2 sends neither file twice.
-  running.filebase.key("token-2b", "token-2");
-  await running.send("storage-save", { token: "token-2b", requestId: "34".repeat(16), baseGeneration: 2 });
+  running.filebase.key(TOKEN_2B, TOKEN_2);
+  await running.send("storage-save", { token: TOKEN_2B, requestId: "34".repeat(16), baseGeneration: 2 });
   assert.equal(running.filebase.adds, 4, "same-bucket rotation must not re-upload rev 1 or rev 2");
   assert.equal((await running.pins.journal(running.rev1.operationId))?.generation, 3);
   assert.equal((await running.pins.journal(running.rev2.operationId))?.generation, 3);
@@ -888,14 +902,14 @@ test("Point 1: saving a new storage key during setup, on a running site, and on 
     { mode: 0o600 },
   );
   await returned.reopenStorageAndSetup();
-  returned.filebase.key("token-returned-bucket2");
-  returned.filebase.seed("token-returned-bucket2", postCid, new TextEncoder().encode("post-in-bucket-2"));
+  returned.filebase.key(TOKEN_RET_BUCKET2);
+  returned.filebase.seed(TOKEN_RET_BUCKET2, postCid, new TextEncoder().encode("post-in-bucket-2"));
   const addsBeforeReturn = returned.filebase.adds;
-  const retSave: Web2ActionView = await returned.send("storage-save", { token: "token-returned-bucket2", requestId: "44".repeat(16), baseGeneration: null });
+  const retSave: Web2ActionView = await returned.send("storage-save", { token: TOKEN_RET_BUCKET2, requestId: "44".repeat(16), baseGeneration: null });
   assert.equal(retSave.outcome?.state, "saved");
   assert.equal(await returned.vault.goneThrough(), 0, "seen post keeps goneThrough at 0");
-  assert.equal(returned.filebase.has("token-returned-bucket2", retRev1Cid), true, "returned site must put rev 1 in active bucket even when goneThrough is 0");
-  assert.equal(returned.filebase.has("token-returned-bucket2", retRev2Cid), true, "returned site must put rev 2 in active bucket even when goneThrough is 0");
+  assert.equal(returned.filebase.has(TOKEN_RET_BUCKET2, retRev1Cid), true, "returned site must put rev 1 in active bucket even when goneThrough is 0");
+  assert.equal(returned.filebase.has(TOKEN_RET_BUCKET2, retRev2Cid), true, "returned site must put rev 2 in active bucket even when goneThrough is 0");
   assert.equal(returned.filebase.adds, addsBeforeReturn + 2);
 
   // Returned site with oldStorageGone: true that later switches to a third bucket also puts both configs in bucket 3.
@@ -911,14 +925,14 @@ test("Point 1: saving a new storage key during setup, on a running site, and on 
     { mode: 0o600 },
   );
   await returnedGone.reopenStorageAndSetup();
-  returnedGone.filebase.key("token-ret-2");
-  await returnedGone.send("storage-save", { token: "token-ret-2", requestId: "55".repeat(16), baseGeneration: null, oldStorageGone: true });
-  assert.equal(returnedGone.filebase.has("token-ret-2", g1Cid), true);
-  assert.equal(returnedGone.filebase.has("token-ret-2", g2Cid), true);
-  returnedGone.filebase.key("token-ret-3");
-  await returnedGone.send("storage-save", { token: "token-ret-3", requestId: "56".repeat(16), baseGeneration: 2 });
-  assert.equal(returnedGone.filebase.has("token-ret-3", g1Cid), true, "switching from returned bucket 2 to bucket 3 must put rev 1 in bucket 3");
-  assert.equal(returnedGone.filebase.has("token-ret-3", g2Cid), true, "switching from returned bucket 2 to bucket 3 must put rev 2 in bucket 3");
+  returnedGone.filebase.key(TOKEN_RET_2);
+  await returnedGone.send("storage-save", { token: TOKEN_RET_2, requestId: "55".repeat(16), baseGeneration: null, oldStorageGone: true });
+  assert.equal(returnedGone.filebase.has(TOKEN_RET_2, g1Cid), true);
+  assert.equal(returnedGone.filebase.has(TOKEN_RET_2, g2Cid), true);
+  returnedGone.filebase.key(TOKEN_RET_3);
+  await returnedGone.send("storage-save", { token: TOKEN_RET_3, requestId: "56".repeat(16), baseGeneration: 2 });
+  assert.equal(returnedGone.filebase.has(TOKEN_RET_3, g1Cid), true, "switching from returned bucket 2 to bucket 3 must put rev 1 in bucket 3");
+  assert.equal(returnedGone.filebase.has(TOKEN_RET_3, g2Cid), true, "switching from returned bucket 2 to bucket 3 must put rev 2 in bucket 3");
 
   assert.equal(f.filebase.removals, 0);
   assert.equal(running.filebase.removals, 0);
@@ -977,8 +991,8 @@ test("Point 2: confirmed upload whose old key no longer works is checked with th
   f.filebase.setNetworkErrorOnPinLs(false);
 
   // Revoke generation 1 before any replacement key is saved: MUST return HTTP 503 with a code, never uncoded 502.
-  f.filebase.key("token-1b", "token-1");
-  f.filebase.revoke("token-1");
+  f.filebase.key(TOKEN_1B, TOKEN_1);
+  f.filebase.revoke(TOKEN_1);
   const revokedFailure = await postResume();
   assert.equal(revokedFailure.status, 503, `expected 503, got ${revokedFailure.status}: ${JSON.stringify(revokedFailure.body)}`);
   assert.ok(
@@ -989,7 +1003,7 @@ test("Point 2: confirmed upload whose old key no longer works is checked with th
   // Save generation 2 (rotated key for the same bucket) directly in vault, then resume-prepare:
   // confirmed row must be checked with the active key (gen 2) and succeed with 0 extra uploads!
   const addsBeforeRotate = f.filebase.adds;
-  const savedRotate = await f.vault.checkAndSave({ requestId: "66".repeat(16), token: "token-1b", baseGeneration: 1 });
+  const savedRotate = await f.vault.checkAndSave({ requestId: "66".repeat(16), token: TOKEN_1B, baseGeneration: 1 });
   assert.equal(savedRotate.state, "saved");
   const resumedSame = await postResume();
   assert.equal(resumedSame.status, 200, JSON.stringify(resumedSame.body));
@@ -1000,14 +1014,14 @@ test("Point 2: confirmed upload whose old key no longer works is checked with th
   // but its gateway refuses readback (public_ipfs_unavailable). Saving a fresh bucket key (gen 2)
   // must upload to bucket 2 instead of sticking on generation 1.
   const gw = await createSetupHarness(t);
-  gw.filebase.setGatewayRefused("token-1", true);
+  gw.filebase.setGatewayRefused(TOKEN_1, true);
   await assert.rejects(gw.send("prepare", gw.selection), /public_ipfs_unavailable/);
   assert.equal((await gw.pins.journal(gw.rev1.operationId))?.state, "uncertain");
-  assert.equal(gw.filebase.has("token-1", gw.rev1.uri.slice(7)), true);
+  assert.equal(gw.filebase.has(TOKEN_1, gw.rev1.uri.slice(7)), true);
 
-  gw.filebase.key("token-2");
-  await gw.send("storage-save", { token: "token-2", requestId: "77".repeat(16), baseGeneration: 1 });
-  assert.equal(gw.filebase.has("token-2", gw.rev1.uri.slice(7)), true, "fresh bucket must receive the file after gateway refusal");
+  gw.filebase.key(TOKEN_2);
+  await gw.send("storage-save", { token: TOKEN_2, requestId: "77".repeat(16), baseGeneration: 1 });
+  assert.equal(gw.filebase.has(TOKEN_2, gw.rev1.uri.slice(7)), true, "fresh bucket must receive the file after gateway refusal");
   const gwJournal = await gw.pins.journal(gw.rev1.operationId);
   assert.equal(gwJournal?.state, "confirmed");
   assert.equal(gwJournal?.generation, 2);
@@ -1071,13 +1085,13 @@ test("Point 4 (service startup): a site moved to another bucket with the launch 
 
   // Simulate launch-version bucket switch: generation 2 saved directly in vault for empty bucket 2,
   // leaving configuration-pins.sqlite rows at generation 1, then bucket 1 is CLOSED.
-  f.filebase.key("token-2");
-  const moved = await f.vault.checkAndSave({ requestId: "88".repeat(16), token: "token-2", baseGeneration: 1 });
+  f.filebase.key(TOKEN_2);
+  const moved = await f.vault.checkAndSave({ requestId: "88".repeat(16), token: TOKEN_2, baseGeneration: 1 });
   assert.equal(moved.state, "saved");
   assert.equal(moved.generation, 2);
   assert.equal((await f.pins.journal(f.rev1.operationId))?.generation, 1);
   assert.equal((await f.pins.journal(f.rev2.operationId))?.generation, 1);
-  f.filebase.closeBucket("token-1");
+  f.filebase.closeBucket(TOKEN_1);
   assert.equal(f.filebase.publicHas(rev1Cid), false, "closed bucket 1 no longer serves rev 1");
   assert.equal(f.filebase.publicHas(rev2Cid), false, "closed bucket 1 no longer serves rev 2");
 
@@ -1240,8 +1254,8 @@ export async function openInstalledCommunityStorage(wizardDirectory, binding, st
     assert.equal(resumeSawBoth, true, "both configuration files must be available in bucket 2 before resumeOriginal runs");
   });
   assert.equal(resumeSawBoth, true);
-  assert.equal(f.filebase.has("token-2", rev1Cid), true);
-  assert.equal(f.filebase.has("token-2", rev2Cid), true);
+  assert.equal(f.filebase.has(TOKEN_2, rev1Cid), true);
+  assert.equal(f.filebase.has(TOKEN_2, rev2Cid), true);
   assert.equal(f.filebase.bucketHas(f.bucket1, rev1Cid), true, "nothing deleted from bucket 1");
   assert.equal(f.filebase.bucketHas(f.bucket1, rev2Cid), true, "nothing deleted from bucket 1");
   assert.equal(f.filebase.adds, addsBeforeStart + 2);
@@ -1251,7 +1265,7 @@ export async function openInstalledCommunityStorage(wizardDirectory, binding, st
   assert.equal(f.filebase.adds, addsBeforeStart + 2, "second startup must not upload twice");
 
   // Same-bucket rotated key (token-2b shares bucket 2): startup updates generation with ZERO uploads!
-  f.filebase.key("token-2b", "token-2");
+  f.filebase.key(TOKEN_2B, TOKEN_2);
   const vaultForRotate = await openCommunityMediaVault({
     stateRoot: join(f.root, "wizard"),
     lease: f.lease,
@@ -1261,7 +1275,7 @@ export async function openInstalledCommunityStorage(wizardDirectory, binding, st
     installationId: f.installationId,
     send: f.filebase.send,
   });
-  await vaultForRotate.checkAndSave({ requestId: "89".repeat(16), token: "token-2b", baseGeneration: 2 });
+  await vaultForRotate.checkAndSave({ requestId: "89".repeat(16), token: TOKEN_2B, baseGeneration: 2 });
   vaultForRotate.dispose();
   await launchService(join(f.root, "wizard"), async () => {});
   assert.equal(f.filebase.adds, addsBeforeStart + 2, "same-bucket rotated key must not upload twice on startup");
@@ -1270,7 +1284,7 @@ export async function openInstalledCommunityStorage(wizardDirectory, binding, st
   await rm(join(f.root, "wizard", "web2-wizard-original.json"), { force: true });
   await rm(join(f.root, "wizard", "web2-wizard-initialized.json"), { force: true });
   await rm(join(f.root, "wizard", "web2-activation-sidecar.json"), { force: true });
-  f.filebase.key("token-3");
+  f.filebase.key(TOKEN_3);
   const vaultForBucket3 = await openCommunityMediaVault({
     stateRoot: join(f.root, "wizard"),
     lease: f.lease,
@@ -1280,17 +1294,17 @@ export async function openInstalledCommunityStorage(wizardDirectory, binding, st
     installationId: f.installationId,
     send: f.filebase.send,
   });
-  await vaultForBucket3.checkAndSave({ requestId: "90".repeat(16), token: "token-3", baseGeneration: 3 });
+  await vaultForBucket3.checkAndSave({ requestId: "90".repeat(16), token: TOKEN_3, baseGeneration: 3 });
   vaultForBucket3.dispose();
   await launchService(join(f.root, "wizard"), async () => {});
-  assert.equal(f.filebase.has("token-3", rev1Cid), true, "host-record fallback must repair rev 1");
-  assert.equal(f.filebase.has("token-3", rev2Cid), true, "host-record fallback must repair rev 2");
+  assert.equal(f.filebase.has(TOKEN_3, rev1Cid), true, "host-record fallback must repair rev 1");
+  assert.equal(f.filebase.has(TOKEN_3, rev2Cid), true, "host-record fallback must repair rev 2");
   assert.equal(f.filebase.adds, addsBeforeStart + 4);
 
   // When records cannot make the files (all record files absent), startup still succeeds without uploading or deleting.
   await rm(join(f.root, "plans", "web2-original.json"), { force: true });
   await rm(practiceFile, { force: true });
-  f.filebase.key("token-4");
+  f.filebase.key(TOKEN_4);
   const vaultForBucket4 = await openCommunityMediaVault({
     stateRoot: join(f.root, "wizard"),
     lease: f.lease,
@@ -1300,7 +1314,7 @@ export async function openInstalledCommunityStorage(wizardDirectory, binding, st
     installationId: f.installationId,
     send: f.filebase.send,
   });
-  await vaultForBucket4.checkAndSave({ requestId: "91".repeat(16), token: "token-4", baseGeneration: 4 });
+  await vaultForBucket4.checkAndSave({ requestId: "91".repeat(16), token: TOKEN_4, baseGeneration: 4 });
   vaultForBucket4.dispose();
   await launchService(join(f.root, "wizard"), async () => {});
   assert.equal(f.filebase.adds, addsBeforeStart + 4, "missing records must skip cleanly without throwing or uploading");
@@ -1309,8 +1323,8 @@ export async function openInstalledCommunityStorage(wizardDirectory, binding, st
 
 test("Point 4 (upgrade CLI): upgrading a launch-version site moved to another bucket repairs missing configuration into the active bucket before authentication even when bucket 1 is closed", { timeout: 180_000 }, async (t) => {
   const buckets = new Map<string, Map<string, Uint8Array>>();
-  buckets.set("token-old", new Map());
-  buckets.set("token-new", new Map());
+  buckets.set(TOKEN_OLD, new Map());
+  buckets.set(TOKEN_NEW, new Map());
   let adds = 0;
   let onAdd: ((cid: string, bytes: Uint8Array) => void) | undefined;
 
@@ -1506,9 +1520,9 @@ test("Point 4 (upgrade CLI): upgrading a launch-version site moved to another bu
   );
   const rev1Bytes = new TextEncoder().encode(canonical(rev1Plan.config));
   const rev1Cid = rev1Plan.uri.slice(7);
-  await vault.checkAndSave({ requestId: "a1".repeat(16), token: "token-old", baseGeneration: null });
+  await vault.checkAndSave({ requestId: "a1".repeat(16), token: TOKEN_OLD, baseGeneration: null });
   await pins.pin({ operationId: rev1Plan.commitment, uri: rev1Plan.uri, bytes: rev1Bytes, sha256: hashJson(rev1Plan.config) });
-  await vault.checkAndSave({ requestId: "a2".repeat(16), token: "token-new", baseGeneration: 1 });
+  await vault.checkAndSave({ requestId: "a2".repeat(16), token: TOKEN_NEW, baseGeneration: 1 });
   assert.equal((await pins.journal(rev1Plan.commitment))?.generation, 1);
   assert.equal(adds, 1);
   await pins.close();
@@ -1516,9 +1530,9 @@ test("Point 4 (upgrade CLI): upgrading a launch-version site moved to another bu
   seedClient.dispose();
 
   // Close bucket 1: revoke token-old AND remove rev 1 from public IPFS.
-  buckets.delete("token-old");
+  buckets.delete(TOKEN_OLD);
   assert.equal(f.hosted.pins.delete(rev1Plan.uri), true);
-  assert.equal(buckets.get("token-new")!.has(rev1Cid), false);
+  assert.equal(buckets.get(TOKEN_NEW)!.has(rev1Cid), false);
 
   const [frontPort, innerPort] = await reserveDistinctLoopbackPorts(2);
   const serviceConfigPath = join(serviceDir, "web2-local-installation.json");
@@ -1602,7 +1616,7 @@ test("Point 4 (upgrade CLI): upgrading a launch-version site moved to another bu
   } finally {
     globalThis.fetch = originalFetch;
   }
-  assert.equal(buckets.get("token-new")!.has(rev1Cid), true, "upgrade must put rev 1 in bucket 2");
+  assert.equal(buckets.get(TOKEN_NEW)!.has(rev1Cid), true, "upgrade must put rev 1 in bucket 2");
   assert.equal(adds, 2, "exactly one repair upload into bucket 2");
 });
 
@@ -1614,10 +1628,10 @@ test("Review 1: replacement key becomes active only after both configuration fil
   const addsBefore = f.filebase.adds;
 
   // Bucket 2 accepts rev 1 and fills up (HTTP 402) on rev 2.
-  f.filebase.key("token-2");
-  f.filebase.setMaxAdds("token-2", 1);
+  f.filebase.key(TOKEN_2);
+  f.filebase.setMaxAdds(TOKEN_2, 1);
   await assert.rejects(
-    f.send("storage-save", { token: "token-2", requestId: "a1".repeat(16), baseGeneration: 1 }),
+    f.send("storage-save", { token: TOKEN_2, requestId: "a1".repeat(16), baseGeneration: 1 }),
     (err: unknown) => (err as { code?: string }).code === "pin_provider_unavailable",
   );
   // Old key (gen 1) MUST remain active and both setup_pins rows stay confirmed at gen 1!
@@ -1626,19 +1640,19 @@ test("Review 1: replacement key becomes active only after both configuration fil
   assert.equal(f.setup.snapshot().mediaStorage?.configurationMissing, undefined);
   assert.equal((await f.pins.journal(f.rev1.operationId))?.generation, 1);
   assert.equal((await f.pins.journal(f.rev2.operationId))?.generation, 1);
-  assert.equal(f.filebase.has("token-2", rev1Cid), true);
-  assert.equal(f.filebase.has("token-2", rev2Cid), false);
+  assert.equal(f.filebase.has(TOKEN_2, rev1Cid), true);
+  assert.equal(f.filebase.has(TOKEN_2, rev2Cid), false);
 
   // Free bucket 2 and retry: rev 1 is already held (NOT sent twice!), only rev 2 uploads, and gen 2 becomes active.
-  f.filebase.setMaxAdds("token-2", undefined);
-  const retrySave: Web2ActionView = await f.send("storage-save", { token: "token-2", requestId: "a2".repeat(16), baseGeneration: 1 });
+  f.filebase.setMaxAdds(TOKEN_2, undefined);
+  const retrySave: Web2ActionView = await f.send("storage-save", { token: TOKEN_2, requestId: "a2".repeat(16), baseGeneration: 1 });
   assert.equal(retrySave.outcome?.state, "saved");
   assert.equal(await f.vault.activeGeneration(), 2);
   assert.equal(f.setup.snapshot().mediaStorage?.generation, 2);
   assert.equal(f.setup.snapshot().mediaStorage?.configurationMissing, undefined);
   assert.equal((await f.pins.journal(f.rev1.operationId))?.generation, 2);
   assert.equal((await f.pins.journal(f.rev2.operationId))?.generation, 2);
-  assert.equal(f.filebase.has("token-2", rev2Cid), true);
+  assert.equal(f.filebase.has(TOKEN_2, rev2Cid), true);
   // 1 (rev 1) + 1 (failed rev 2 attempt) + 1 (successful rev 2) = addsBefore + 3 (rev 1 never sent twice!).
   assert.equal(f.filebase.adds, addsBefore + 3);
 
@@ -1656,10 +1670,10 @@ test("Review 1: replacement key becomes active only after both configuration fil
     { mode: 0o600 },
   );
   await ret.reopenStorageAndSetup();
-  ret.filebase.key("token-ret-full");
-  ret.filebase.setFull("token-ret-full", true);
+  ret.filebase.key(TOKEN_RET_FULL);
+  ret.filebase.setFull(TOKEN_RET_FULL, true);
   await assert.rejects(
-    ret.send("storage-save", { token: "token-ret-full", requestId: "a3".repeat(16), baseGeneration: null, oldStorageGone: true }),
+    ret.send("storage-save", { token: TOKEN_RET_FULL, requestId: "a3".repeat(16), baseGeneration: null, oldStorageGone: true }),
     (err: unknown) => (err as { code?: string }).code === "pin_provider_unavailable",
   );
   assert.equal(await ret.vault.activeGeneration(), 2);
@@ -1670,12 +1684,12 @@ test("Review 1: replacement key becomes active only after both configuration fil
   await ret.reopenStorageAndSetup();
   assert.equal(ret.setup.snapshot().mediaStorage?.configurationMissing, true);
 
-  ret.filebase.setFull("token-ret-full", false);
+  ret.filebase.setFull(TOKEN_RET_FULL, false);
   const checked: Web2ActionView = await ret.send("storage-check", {});
   assert.equal(checked.outcome?.state, "ok");
   assert.equal(checked.mediaStorage?.configurationMissing, undefined, "storage-check must clear configurationMissing after pinning both files");
-  assert.equal(ret.filebase.has("token-ret-full", r1Cid), true);
-  assert.equal(ret.filebase.has("token-ret-full", r2Cid), true);
+  assert.equal(ret.filebase.has(TOKEN_RET_FULL, r1Cid), true);
+  assert.equal(ret.filebase.has(TOKEN_RET_FULL, r2Cid), true);
   assert.equal((await ret.pins.journal(ret.rev1.operationId))?.generation, 2);
   assert.equal((await ret.pins.journal(ret.rev2.operationId))?.generation, 2);
 });
@@ -1948,8 +1962,8 @@ test("Review 5 & 6: repair prefers signed installation plan over stale wizard pl
   );
 
   // Move to fresh bucket 2 via vault directly (launch-version state).
-  f.filebase.key("token-2");
-  await f.vault.checkAndSave({ requestId: "c1".repeat(16), token: "token-2", baseGeneration: 1 });
+  f.filebase.key(TOKEN_2);
+  await f.vault.checkAndSave({ requestId: "c1".repeat(16), token: TOKEN_2, baseGeneration: 1 });
   const addsBeforeSigned = f.filebase.adds;
   await repairWeb2ConfigurationPins({
     wizardDirectory: join(f.root, "wizard"),
@@ -1960,9 +1974,9 @@ test("Review 5 & 6: repair prefers signed installation plan over stale wizard pl
     installationId: f.installationId,
     send: f.filebase.send,
   });
-  assert.equal(f.filebase.has("token-2", signedRev1Cid), true, "signed installation plan must win over stale wizard plan");
-  assert.equal(f.filebase.has("token-2", stalePin.uri.slice(7)), false, "stale wizard plan must not be uploaded");
-  assert.equal(f.filebase.has("token-2", rev2Cid), true);
+  assert.equal(f.filebase.has(TOKEN_2, signedRev1Cid), true, "signed installation plan must win over stale wizard plan");
+  assert.equal(f.filebase.has(TOKEN_2, stalePin.uri.slice(7)), false, "stale wizard plan must not be uploaded");
+  assert.equal(f.filebase.has(TOKEN_2, rev2Cid), true);
   assert.equal(f.filebase.adds, addsBeforeSigned + 2);
 
   // Now remove signed plan and tamper wizard plan commitment: parsePlan must reject it and upload nothing.
@@ -1975,8 +1989,8 @@ test("Review 5 & 6: repair prefers signed installation plan over stale wizard pl
     }),
     { mode: 0o600 },
   );
-  f.filebase.key("token-3");
-  await f.vault.checkAndSave({ requestId: "c2".repeat(16), token: "token-3", baseGeneration: 2 });
+  f.filebase.key(TOKEN_3);
+  await f.vault.checkAndSave({ requestId: "c2".repeat(16), token: TOKEN_3, baseGeneration: 2 });
   const addsBeforeTampered = f.filebase.adds;
   const tamperedRes = await repairWeb2ConfigurationPins({
     wizardDirectory: join(f.root, "wizard"),
@@ -2002,13 +2016,13 @@ test("Review 5 & 6: repair prefers signed installation plan over stale wizard pl
   const rev1Bytes = new TextEncoder().encode(canonical(realJournal.plan.config));
   const rev2Row = await f.pins.journal(f.rev2.operationId);
   assert.ok(rev2Row);
-  f.filebase.key("token-4");
-  f.filebase.seed("token-4", signedRev1Cid, rev1Bytes);
+  f.filebase.key(TOKEN_4);
+  f.filebase.seed(TOKEN_4, signedRev1Cid, rev1Bytes);
   // Copy rev 2 bytes from bucket 1 into bucket 4.
   const rev2Bytes = f.bucket1.pins.get(rev2Cid);
   assert.ok(rev2Bytes);
-  f.filebase.seed("token-4", rev2Cid, rev2Bytes);
-  await f.vault.checkAndSave({ requestId: "c3".repeat(16), token: "token-4", baseGeneration: 3 });
+  f.filebase.seed(TOKEN_4, rev2Cid, rev2Bytes);
+  await f.vault.checkAndSave({ requestId: "c3".repeat(16), token: TOKEN_4, baseGeneration: 3 });
 
   // Reset rev 1 row to state='prepared', generation=NULL, result_json=NULL (simulating an interrupted first check).
   const pinDbPath = join(f.root, "wizard", "web2-configuration-pins", "configuration-pins.sqlite");
@@ -2058,7 +2072,7 @@ test("Round 2 Point 1: during setup a pending rev 2 upload refused by the old st
   };
 
   // Bucket 1 is full when activation-prepare tries rev 2 (no sidecar saved yet!).
-  f.filebase.setFull("token-1", true);
+  f.filebase.setFull(TOKEN_1, true);
   const firstFail = await postAction("activation-prepare");
   assert.equal(firstFail.status, 503);
   assert.equal(firstFail.body.code, "pin_provider_unavailable");
@@ -2070,9 +2084,9 @@ test("Round 2 Point 1: during setup a pending rev 2 upload refused by the old st
   assert.equal(f.setup.snapshot().activation?.prepared, false, "sidecar is not saved yet");
 
   // Bucket 2 has room for rev 1 ONLY: storage-save MUST also require pending rev 2 and keep bucket 1 active!
-  f.filebase.key("token-2");
-  f.filebase.setMaxAdds("token-2", 1);
-  const partialSwitch = await postAction("storage-save", { token: "token-2", requestId: "d1".repeat(16), baseGeneration: 1 });
+  f.filebase.key(TOKEN_2);
+  f.filebase.setMaxAdds(TOKEN_2, 1);
+  const partialSwitch = await postAction("storage-save", { token: TOKEN_2, requestId: "d1".repeat(16), baseGeneration: 1 });
   assert.equal(partialSwitch.status, 503);
   assert.equal(partialSwitch.body.code, "pin_provider_unavailable");
   assert.equal(
@@ -2080,18 +2094,18 @@ test("Round 2 Point 1: during setup a pending rev 2 upload refused by the old st
     "This storage bucket is full. Use another storage key, or free space and try again.",
   );
   assert.equal(await f.vault.activeGeneration(), 1, "bucket 2 must NOT become active before pending rev 2 confirms");
-  assert.equal(f.filebase.has("token-2", rev1Cid), true);
+  assert.equal(f.filebase.has(TOKEN_2, rev1Cid), true);
 
   // Stale baseGeneration (409) also returns plain words, never generic admin copy.
-  const stale409 = await postAction("storage-save", { token: "token-2", requestId: "d2".repeat(16), baseGeneration: 99 });
+  const stale409 = await postAction("storage-save", { token: TOKEN_2, requestId: "d2".repeat(16), baseGeneration: 99 });
   assert.equal(stale409.status, 409);
   assert.equal(stale409.body.code, "media_storage_generation_changed");
   assert.equal(stale409.body.error, "Storage was changed in another tab. Try again with the current storage.");
 
   // Free bucket 2 and retry storage-save: rev 1 is already held (not sent twice), pending rev 2 uploads, gen 2 commits!
   const addsBeforeRetry = f.filebase.adds;
-  f.filebase.setMaxAdds("token-2", undefined);
-  const okSwitch = await postAction("storage-save", { token: "token-2", requestId: "d3".repeat(16), baseGeneration: 1 });
+  f.filebase.setMaxAdds(TOKEN_2, undefined);
+  const okSwitch = await postAction("storage-save", { token: TOKEN_2, requestId: "d3".repeat(16), baseGeneration: 1 });
   assert.equal(okSwitch.status, 200);
   assert.equal(await f.vault.activeGeneration(), 2);
   assert.equal(f.filebase.adds, addsBeforeRetry + 1, "only pending rev 2 uploads; rev 1 is not sent twice");
@@ -2134,8 +2148,8 @@ test("Round 2 Point 4: unreadable signed plan never falls back to wizard plan, a
   // Write a corrupted (unreadable/invalid) signed plans/web2-original.json while valid web2-wizard-original.json exists.
   await mkdir(join(f.root, "plans"), { recursive: true, mode: 0o700 });
   await writeFile(join(f.root, "plans", "web2-original.json"), "{corrupt json", { mode: 0o600 });
-  f.filebase.key("token-2");
-  await f.vault.checkAndSave({ requestId: "e1".repeat(16), token: "token-2", baseGeneration: 1 });
+  f.filebase.key(TOKEN_2);
+  await f.vault.checkAndSave({ requestId: "e1".repeat(16), token: TOKEN_2, baseGeneration: 1 });
   const addsBeforeCorrupt = f.filebase.adds;
   const corruptRes = await repairWeb2ConfigurationPins({
     wizardDirectory: join(f.root, "wizard"),
@@ -2154,8 +2168,8 @@ test("Round 2 Point 4: unreadable signed plan never falls back to wizard plan, a
   const rev2Bytes = f.bucket1.pins.get(rev2Cid);
   assert.ok(rev1Bytes && rev2Bytes);
   // Seed bucket 2 with BOTH files already held, and leave rev 1 as 'prepared' (interrupted look) in configuration-pins.sqlite.
-  f.filebase.seed("token-2", rev1Cid, rev1Bytes);
-  f.filebase.seed("token-2", rev2Cid, rev2Bytes);
+  f.filebase.seed(TOKEN_2, rev1Cid, rev1Bytes);
+  f.filebase.seed(TOKEN_2, rev2Cid, rev2Bytes);
   const pinDb = new DatabaseSync(join(f.root, "wizard", "web2-configuration-pins", "configuration-pins.sqlite"));
   pinDb.prepare("UPDATE setup_pins SET state='prepared',generation=NULL,provider_receipt_json=NULL,result_json=NULL WHERE operation_id=?").run(f.rev1.operationId);
   pinDb.close();

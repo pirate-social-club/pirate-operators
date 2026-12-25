@@ -38,6 +38,8 @@ export interface CommunityMediaStorageInputs {
   send?: IpfsTransport;
   /** Files that were to be removed and are not known to be gone. */
   openRemovals?: () => string[];
+  /** Whether this site has already stored files in its current bucket. */
+  hasStoredFiles?: () => boolean;
   now?: () => number;
 }
 export interface CommunityMediaGeneration {
@@ -261,8 +263,8 @@ export async function createCommunityMediaStorage(
     }): Promise<
       | { state: "saved"; generation: number; recovered: boolean; notRemoved?: string[] }
       | { state: "declined" }
-      | { state: "unavailable" }
-      | { state: "other-bucket" }
+      | { state: "unavailable"; unreadable?: true }
+      | { state: "other-bucket"; bucket?: string }
     > {
       assert(!disposed);
       await input.lease.assertHeld();
@@ -286,9 +288,28 @@ export async function createCommunityMediaStorage(
         "media_storage_generation_changed",
         409,
       );
+      insist(!oldStorageGone || activeGeneration === null, "media_storage_input_invalid");
       const outcome = await checkPinListAccess(token, send);
       if (outcome.state === "declined") return { state: "declined" };
       if (outcome.state === "unavailable") return { state: "unavailable" };
+      // A running site that has stored files stays in one bucket: same-bucket key
+      // rotation works, another bucket is refused before anything is written.
+      if (activeGeneration !== null) {
+        let stored = false;
+        let currentBucket: string | undefined;
+        try {
+          stored = Boolean(input.hasStoredFiles?.());
+          if (stored) {
+            currentBucket = await api.useToken(async (current) => bucketOf(current), activeGeneration);
+          }
+        } catch {
+          return { state: "unavailable", unreadable: true };
+        }
+        if (stored) {
+          if (currentBucket === undefined) return { state: "unavailable", unreadable: true };
+          if (bucketOf(token) !== currentBucket) return { state: "other-bucket", bucket: currentBucket };
+        }
+      }
       // The first token after a return stands in for the lost ones for good. One
       // of another bucket would never find their files, and could not be corrected.
       let oldBucketGone: CipherRecord["oldBucketGone"];
@@ -378,12 +399,10 @@ export async function createCommunityMediaStorage(
       if (first === undefined) return 0;
       return (gone = (await load(first)).oldBucketGone ? first - 1 : 0);
     },
-    /** True when `generation` came from a lost server that used more than one
-     * storage key, so the single token entered after return cannot prove a file
-     * from another old bucket is absent. */
-    returnedMultiGeneration(generation: number): boolean {
+    /** True when this server came back from a daily copy (`returned-tokens.json`). */
+    isReturning(): boolean {
       assert(!disposed);
-      return lost > 0 && generation <= lost;
+      return returned !== undefined;
     },
     /** The token that removes a file stored with an older one. Filebase can end that
      * one when it is replaced, so it is the newest that names the same bucket. The

@@ -704,7 +704,9 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
       insist(options.http && options.authorizationVersion === 2, "installed_catalog_fixture_required");
       storage = await communityStorageHost(scope.hostInstallationId);
       const host = storage;
-      let token: string = crypto.randomUUID();
+      const storageKey = (bucket = "community-bucket") =>
+        Buffer.from(`${crypto.randomUUID()}:secret:${bucket}`).toString("base64");
+      let token: string = storageKey();
       const tokens = new Set<string>([token]);
       const send = async (request: Request) => {
         if (new URL(request.url).origin === "https://rpc.filebase.io") {
@@ -719,7 +721,7 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
       assert.equal((await vault.checkAndSave({requestId:crypto.randomUUID().replaceAll("-",""), token, baseGeneration:null})).state, "saved");
       rotateStorage = async () => {
         const baseGeneration = await vault.activeGeneration();
-        token = crypto.randomUUID();
+        token = storageKey();
         tokens.add(token);
         const saved = await vault.checkAndSave({
           requestId: crypto.randomUUID().replaceAll("-", ""),
@@ -740,7 +742,7 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
         await mkdir(directory, { mode: 0o700 });
         await writeFile(directory + "/returned-tokens.json", JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: again?.last ?? 0, roots: [again ? [...c.contents.keys()][0] : "bafyold"] }), { mode: 0o600 });
         vault = await openVault();
-        token = crypto.randomUUID();
+        token = storageKey();
         tokens.add(token);
         const asked = { requestId: crypto.randomUUID().replaceAll("-", ""), token, baseGeneration: null };
         if (!again) assert.deepEqual(await vault.checkAndSave(asked), { state: "other-bucket" });
