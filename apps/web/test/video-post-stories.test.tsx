@@ -173,7 +173,7 @@ test("the song is read and decoded once, however often its start changes", async
 
 /** Two tabs of one browser: they share the saved copy and its lock, and a host
  * that tells their videos apart by request. */
-function twoTabs(detailed = false) {
+function twoTabs(detailed = false, videoId?: string) {
   const community = { id: "0x" + "2".repeat(64), name: "Harbor Collective" };
   const song = { postId: "0x" + "3".repeat(64), title: "Midnight Waves" };
   const timing = { sample_rate_hz: 48_000, policy_revision: 1, min_clip_duration_samples: 3 * 48_000, max_clip_duration_samples: 15 * 48_000 } as const;
@@ -200,7 +200,7 @@ function twoTabs(detailed = false) {
     if (path.endsWith("/retry")) states.set(id, "queued");
     else if (init?.method === "POST") {
       const { requestId } = JSON.parse(String(init.body)) as { requestId: string };
-      id = `media-${requestId}`;
+      id = videoId ?? `media-${requestId}`;
       if (!states.has(id)) host.reserved.push(id);
       states.set(id, states.get(id) ?? "uploading");
     } else if (!host.online) throw new TypeError("offline");
@@ -501,14 +501,23 @@ test("while the host cannot be asked, the last video's copy stays, also when New
   expect(host.received).toEqual(["first.mp4", "next.mp4"]);
 }, 40_000);
 
-test("a video with steps stays open through the first status read and reaches Posted once", async () => {
-  const { host, open } = twoTabs(true);
-  const { root, left, post, press } = await open("steps.mp4");
-  await post();
-  await vi.waitFor(() => expect(root.querySelector('li[aria-current="step"]')?.textContent).toBe("Converting"), { timeout: 5_000 });
-  expect(left).not.toHaveBeenCalled();
-  await vi.waitFor(() => expect(root.querySelector("h2")?.textContent).toBe("Posted"), { timeout: 8_000 });
-  await press("Home");
-  expect(left).toHaveBeenCalledWith(false);
-  expect(host.received).toEqual(["steps.mp4"]);
-}, 20_000);
+test.each([undefined, "33333333-3333-4333-8333-333333333333"])(
+  "a video with steps stays open until Posted and links a routable video (%s)",
+  async (videoId) => {
+    const { host, open } = twoTabs(true, videoId);
+    const { root, left, post, press } = await open("steps.mp4");
+    await post();
+    await vi.waitFor(() => expect(root.querySelector('li[aria-current="step"]')?.textContent).toBe("Converting"), { timeout: 5_000 });
+    expect(left).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(root.querySelector("h2")?.textContent).toBe("Posted"), { timeout: 8_000 });
+    expect(root.querySelector("h2 + *")?.textContent).toBe("Midnight Waves");
+    if (videoId) {
+      const link = root.querySelector("a");
+      expect(link?.textContent).toBe("View video");
+      expect(link?.getAttribute("href")).toBe(`/#video-${videoId}`);
+    } else {
+      await press("Home");
+      expect(left).toHaveBeenCalledWith(false);
+    }
+    expect(host.received).toEqual(["steps.mp4"]);
+  }, 20_000);

@@ -22,6 +22,7 @@ import { songLengthForClip } from "./clip-duration.ts";
 import { SongReviewPreview } from "./song-review-preview.tsx";
 import { UnreadableVideo } from "../../../../../unreadable-video.tsx";
 import { videoPostText } from "../../../../../video-post-locale.ts";
+import { linkedVideo } from "../../../../../../shell/routing.ts";
 import { wordsAttrs } from "../../../../../../live-status-locale.ts";
 import type { VideoComposerSurfaceProps } from "../../../../../video-flow.ts";
 import { VideoPostPage } from "../../../../../post-page.tsx";
@@ -96,6 +97,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
   const words = postingWords();
   const following = () => !uploading() && completedUpload() && !!record()?.status?.steps?.length;
   const ready = () => record()?.status?.state === "ready";
+  const videoLink = () => linkedVideo(`#video-${record()?.status?.id}`);
   let picker: HTMLInputElement | undefined;
   let viewfinder: HTMLVideoElement | undefined;
   // Counts the chosen part of the song down. The take itself runs a moment
@@ -477,12 +479,20 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
       <Show when={following()}>
         <SongStateFrame video closeLabel={words.closeVideo} onClose={props.onExit}
           reserveAction={!ready()}
-          action={ready() && <Button class="w-full" size="lg" onClick={posted}>{words.home}</Button>}>
+          action={ready() && (
+            <Show when={videoLink()} fallback={<Button class="w-full" size="lg" onClick={posted}>{words.home}</Button>}>
+              {(id) => (
+                <a class={cn(buttonVariants({ size: "lg" }), "w-full")} href={`/#video-${id()}`}>
+                  {words.viewVideo}
+                </a>
+              )}
+            </Show>
+          )}>
           <Show when={ready()} fallback={
             <PostingSteps video steps={record()!.status!.steps!} observedAt={record()!.status!.observedAt}
               reason={record()!.status!.error} />
           }>
-            <SongState mark="done" title={words.posted} detail={words.video} />
+            <SongState mark="done" title={words.posted} detail={record()!.song.title} />
           </Show>
         </SongStateFrame>
       </Show>

@@ -6,6 +6,7 @@ import {
   Button,
   CommunityAvatar,
   IconMusicNote,
+  Spinner,
   Type,
   cn,
 } from "../../../../../../design-system.ts";
@@ -173,6 +174,11 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
         };
         const publishing = () =>
           songPublishing(item().view) && !songSaved(item().view) && !songPaused(item().view);
+        const running = () => {
+          const view = item().view;
+          return publishing() && !item().slow && !songWaitText(view) &&
+            "steps" in view && view.steps?.some(step => step.state === "current");
+        };
         const note = () => attention(item().view);
         const author = () => item().authorHandle ?? "You";
         // The card is named by its title and described by its status, and the
@@ -186,7 +192,7 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
         };
         return (
           <article
-            aria-busy={publishing() ? "true" : "false"}
+            aria-busy={running() ? "true" : "false"}
             aria-describedby={statusText() === null ? undefined : statusId}
             aria-labelledby={titleId}
             class="relative flex flex-col gap-3 border-b border-border-soft px-0 py-5 first:pt-0"
@@ -243,6 +249,9 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
                   </Type>
                 </Show>
               </div>
+              <Show when={running()}>
+                <Spinner class="shrink-0 text-primary" size="sm" decorative />
+              </Show>
             </div>
             <Show when={item().slow}>
               <div class="flex flex-wrap items-center gap-2" role="status">

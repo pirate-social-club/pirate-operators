@@ -127,9 +127,11 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
   ] as const;
   const report = (observedAt: number) => setItem({ ...normalProcessingItem,
     view: { status: "processing", submissionId, phase: "publish", observedAt, steps } });
+  const card = root.querySelector("[data-pending-song]")!;
   report(50_000);
   await shows("Saving to Filebase (IPFS)", "You can leave this page.");
   expect(root.querySelectorAll('li[aria-current="step"]')).toHaveLength(2);
+  expect(card.getAttribute("aria-busy")).toBe("true");
   report(83_000);
   await shows("Saving to Filebase (IPFS)", "This is taking longer than usual.");
   setItem({ ...feeWaitItem, view: { status: "processing", submissionId, phase: "publish",
@@ -137,6 +139,7 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
     steps: [{ key: "publishing", state: "waiting", startedAt: 60_000 }] } });
   await shows("Waiting for lower fees.", "Waiting for lower fees.");
   expect(root.querySelector('li[data-step-state="waiting"]')).toBeTruthy();
+  expect(card.getAttribute("aria-busy")).toBe("false");
 
   // Both audio refusals name their reason on both surfaces and offer no retry.
   for (const [reasonCode, reason] of [
