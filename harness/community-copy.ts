@@ -64,9 +64,27 @@ as_service nice -n 10 "$release/toolchain/node" --import "$release/toolchain/nod
 `;
 
 export async function createKey(file: string) {
+  for (const path of [file, file + ".pub"]) {
+    const exists = await lstat(path).then(() => true, (error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return false;
+      throw error;
+    });
+    check(!exists, "copy_key_exists", { path });
+  }
   const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 3072 });
-  await writeFile(file, privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600, flag: "wx" });
-  await writeFile(file + ".pub", publicKey.export({ format: "pem", type: "spki" }), { mode: 0o644, flag: "wx" });
+  try {
+    await writeFile(file, privateKey.export({ format: "pem", type: "pkcs8" }), { mode: 0o600, flag: "wx" });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Refused("copy_key_exists", { path: file });
+    throw error;
+  }
+  try {
+    await writeFile(file + ".pub", publicKey.export({ format: "pem", type: "spki" }), { mode: 0o644, flag: "wx" });
+  } catch (error) {
+    await rm(file, { force: true }).catch(() => {});
+    if ((error as NodeJS.ErrnoException).code === "EEXIST") throw new Refused("copy_key_exists", { path: file + ".pub" });
+    throw error;
+  }
   return { status: "key_created", privateKey: file, publicKey: file + ".pub",
     next: "Move the private key away from this machine and keep it twice. Without it every copy is worthless." };
 }

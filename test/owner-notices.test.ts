@@ -718,6 +718,39 @@ test("Karaoke timing failures reach ScheduledJobs without stopping other jobs an
   await communityScheduled(env(null), ports, jobs);
   assert.deepEqual(jobs.failing(), []);
 
+  // An overdue backup copy from the host socket surfaces in the owner's bell only and clears once copied.
+  let copyOverdue = true;
+  const copyEnv = {
+    ...env(null),
+    COMMUNITY_PIN_SERVICE: {
+      fetch: async () => Response.json({ bytes: 100 * 1024 ** 3, uploads: 50 * 1024 ** 3, below: 0, ...(copyOverdue ? { copyOverdue: true } : {}) }),
+    },
+  } as unknown as CommunityEnv;
+  clock += MINUTE;
+  await communityScheduled(copyEnv, ports, jobs);
+  clock += MINUTE;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(jobs.failing().map(({ job }) => job), ["backup_copy"]);
+  const ownerCopyReply = await communityNotificationsApi(
+    new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: owner.cookie } }),
+    { db, context, rewards: null, dance: true, failing: () => jobs.failing(), controller: async () => owner.wallet, now: () => clock },
+  );
+  const memberCopyReply = await communityNotificationsApi(
+    new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: member.cookie } }),
+    { db, context, rewards: null, dance: true, failing: () => jobs.failing(), controller: async () => owner.wallet, now: () => clock },
+  );
+  assert.deepEqual(
+    ((await ownerCopyReply.json()) as CommunityNotifications).items.map((item) =>
+      item.kind === "site_job_failing" ? item.job : item.kind,
+    ),
+    ["backup_copy"],
+  );
+  assert.deepEqual(((await memberCopyReply.json()) as CommunityNotifications).items, []);
+  copyOverdue = false;
+  clock += MINUTE;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(jobs.failing(), []);
+
   // Sweep-level failures in alignUntimedSongs surface instead of being swallowed.
   const leakedText = "https://secret.rpc.example/key=secret provider-body-leak";
   const brokenClient = new Proxy(
