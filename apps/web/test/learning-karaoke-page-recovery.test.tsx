@@ -160,7 +160,12 @@ function captureDouble(initialStatus: "idle" | "error" = "error") {
   };
 }
 function mount(service: OperatorKaraokePort, initialStatus: "idle" | "error" = "error") {
-  vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+  const audiblePlay = vi.fn();
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async function (
+    this: HTMLMediaElement,
+  ) {
+    if (!this.muted) audiblePlay();
+  });
   vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
   const capture = captureDouble(initialStatus),
     host = document.createElement("div");
@@ -183,7 +188,7 @@ function mount(service: OperatorKaraokePort, initialStatus: "idle" | "error" = "
       host,
     ),
   );
-  return { host, capture };
+  return { host, capture, audiblePlay };
 }
 async function start(host: HTMLElement, name = "Start") {
   const button = await vi.waitFor(() => {
@@ -221,12 +226,12 @@ test("a Resume accepted on a later try sings on, with the song playing", async (
   const service = port();
   service.playbackUrl = () => "/fixture.mp3";
   vi.mocked(service.attempt).mockResolvedValue(left);
-  const { host, capture } = mount(service, "idle");
+  const { host, capture, audiblePlay } = mount(service, "idle");
   capture.refuse(1);
   await start(host, "Resume");
   await vi.waitFor(() => expect(host.textContent).toContain("Checking your last take…"));
-  expect(HTMLMediaElement.prototype.play).not.toHaveBeenCalled();
-  await vi.waitFor(() => expect(HTMLMediaElement.prototype.play).toHaveBeenCalled(), { timeout: 12_000 });
+  expect(audiblePlay).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(audiblePlay).toHaveBeenCalled(), { timeout: 12_000 });
   expect(host.textContent).not.toContain("Checking your last take…");
   expect(capture.started).toHaveBeenCalledTimes(2);
   expect(service.ticket).not.toHaveBeenCalled();
@@ -394,11 +399,10 @@ test("a refused microphone keeps the words on screen, and Start asks again on th
 
 test("a scoring-failure retry re-arms playback on the same take and element", async () => {
   const service = port();
-  const { host, capture } = mount(service, "idle");
+  const { host, capture, audiblePlay } = mount(service, "idle");
   await start(host);
   await vi.waitFor(() => expect(capture.started).toHaveBeenCalledOnce());
-  const play = vi.mocked(HTMLMediaElement.prototype.play);
-  await vi.waitFor(() => expect(play).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(audiblePlay).toHaveBeenCalledTimes(1));
   const audio = host.querySelector("audio");
   expect(audio).not.toBeNull();
   capture.fail();
@@ -414,7 +418,7 @@ test("a scoring-failure retry re-arms playback on the same take and element", as
   expect(retry).toBeDefined();
   retry!.click();
   await vi.waitFor(() => expect(capture.started).toHaveBeenCalledTimes(2));
-  await vi.waitFor(() => expect(play).toHaveBeenCalledTimes(2));
+  await vi.waitFor(() => expect(audiblePlay).toHaveBeenCalledTimes(2));
   expect(host.querySelector("audio")).toBe(audio);
   expect(service.ticket).not.toHaveBeenCalled();
 });

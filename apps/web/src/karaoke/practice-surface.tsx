@@ -103,6 +103,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
     untrack(() => Boolean(props.instrumentalAudioUrl)),
   );
   let pendingPlay = false;
+  let priming = false;
   let disposed = false;
   let playRequest = 0;
   const [playbackIssue, setPlaybackIssue] = createSignal(false);
@@ -124,7 +125,34 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
   }) : undefined;
   const [resuming, setResuming] = createSignal(false);
   let recoveryRequest = 0;
+  // Safari lifts the element's autoplay gate only while a tap is active.
+  // Play muted and pause synchronously so nothing is heard and time stays put.
+  const primePlayback = () => {
+    const audio = audioRef.current;
+    if (!audio || !audio.paused) return;
+    const prevMuted = audio.muted;
+    const heldTime = audio.currentTime;
+    const reloaded = !playbackRenewal && Boolean(audio.error);
+    priming = true;
+    if (reloaded) {
+      audio.load();
+      if (heldTime > 0) positionPlaybackWhenReady(audio, () => heldTime * 1000);
+    }
+    audio.muted = true;
+    let attempt: Promise<void> | undefined;
+    try {
+      attempt = audio.play();
+      audio.pause();
+    } catch {
+      // Real playback reports any persistent refusal when singing starts.
+    } finally {
+      audio.muted = prevMuted;
+      if (!reloaded && audio.currentTime !== heldTime) audio.currentTime = heldTime;
+    }
+    void Promise.resolve(attempt).catch(() => {});
+  };
   const resumeInterruptedPlayback = () => {
+    primePlayback();
     const request = ++recoveryRequest;
     setResuming(true);
     // Invoke synchronously from the click; awaiting first loses user activation.
@@ -138,6 +166,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
     });
   };
   const playBackingTrack = () => {
+    priming = false;
     if (playbackRenewal) { playbackRenewal.play(); return; }
     const audio = audioRef.current;
     if (!audio) return;
@@ -237,10 +266,15 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
           : undefined);
   const startAction = () => {
     pendingPlay = true;
-    if (!ended()) { props.onStartSinging?.(currentTimeMs()); return; }
+    if (!ended()) {
+      primePlayback();
+      props.onStartSinging?.(currentTimeMs());
+      return;
+    }
     // A finished take leaves the track at its end; another take starts from the top.
     if (audioRef.current) audioRef.current.currentTime = 0;
     setCurrentTimeMs(0);
+    primePlayback();
     props.onStartSinging?.(0);
   };
   const startLabel = () => ended() ? "Sing again" : props.startError && !busy() ? "Try again" : props.openTake ? "Resume" : "Start";
@@ -265,7 +299,11 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
       return action?.onClick?.();
     }
     if (kind === "interrupted") return props.playbackInterrupted ? resumeInterruptedPlayback() : playBackingTrack();
-    if (kind === "issue") return playBackingTrack();
+    if (kind === "issue") {
+      // Resume the sound engine synchronously inside the tap before retrying audio.
+      void Promise.resolve(props.onResumePlayback?.()).catch(() => {});
+      return playBackingTrack();
+    }
     if (resultsFooter()) return props.onExit?.();
     startAction();
   };
@@ -418,24 +456,31 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
           props.onPause?.(currentTimeMs());
         }}
         onPause={(event) => {
+          if (priming) { priming = false; return; }
+          if (!event.currentTarget.paused && !event.currentTarget.ended && !event.currentTarget.error) return;
           setIsPlaying(false);
           // The track's end and a failed file also fire pause, and access renewal
           // owns its pauses.
-          setMediaPaused(!playbackRenewal && !event.currentTarget.ended && !event.currentTarget.error);
+          setMediaPaused(!playbackRenewal && !playbackIssue() && !event.currentTarget.ended && !event.currentTarget.error);
           props.onPause?.(syncTime());
         }}
-        onPlay={() => { setIsPlaying(true); setMediaPaused(false); }}
+        onPlay={(event) => {
+          if (priming || event.currentTarget.paused) return;
+          setIsPlaying(true); setMediaPaused(false);
+        }}
         onPlaying={() => {
+          if (priming) return;
           if (playbackRenewal && !playbackRenewal.playing()) return;
           setIsPlaying(true); props.onPlay?.(syncTime());
         }}
-        onWaiting={() => { props.onPause?.(syncTime()); }}
+        onWaiting={() => { if (!priming) props.onPause?.(syncTime()); }}
         onStalled={(event) => {
+          if (priming) return;
           const songMs = syncTime();
           // A stalled download can leave enough buffered audio to keep playing.
           if (event.currentTarget.readyState < HTMLMediaElement.HAVE_FUTURE_DATA) props.onPause?.(songMs);
         }}
-        onTimeUpdate={syncTime}
+        onTimeUpdate={() => { if (!priming) syncTime(); }}
       />
       {/* The song plays on behind the question, and its end answers it. */}
       <Modal open={askingToStop() && singing()} onOpenChange={setAskingToStop}>
