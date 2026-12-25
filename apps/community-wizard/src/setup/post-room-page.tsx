@@ -37,7 +37,7 @@ export function PostRoomPage(props: { room: PostRoom; onBack?: () => void }) {
         <Show when={props.room.left !== undefined}>
           <SettingsFact label="Left" value={leftText(props.room.left ?? 0)} />
         </Show>
-        <SettingsFact label="Videos" value="Most are deleted after 30 days" />
+        <SettingsFact label="Videos" value="Older ones go when space runs low" />
       </SettingsFacts>
     </SetupShell>
   );

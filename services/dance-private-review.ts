@@ -2694,6 +2694,8 @@ export class DancePrivateReviewService {
     verdictPublisher: DancePrivateVerdictPublisher;
     now?: () => number;
     current?: () => Promise<void>;
+    /** Live authority check before mutating or publishing an individual review. */
+    actionCurrent?: () => Promise<void>;
     limit?: number;
     afterReviewId?: string;
   }): Promise<{
@@ -2773,8 +2775,9 @@ export class DancePrivateReviewService {
       stage: "verdict" | "release";
       code: string;
     }> = [];
+    const liveCurrent = input.actionCurrent ?? input.current;
     for (const row of rows.results) {
-      await input.current?.();
+      await liveCurrent?.();
       let verdictOk = false;
       try {
         await reconciler.reconcileVerdictPublication(row.review_id);
@@ -2790,7 +2793,7 @@ export class DancePrivateReviewService {
         });
       }
       if (!verdictOk) continue;
-      await input.current?.();
+      await liveCurrent?.();
       try {
         await reconciler.reconcileVideoRelease(row.review_id);
         reconciled++;

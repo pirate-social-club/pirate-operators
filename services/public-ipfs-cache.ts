@@ -27,9 +27,11 @@ const DOWNLOAD_LOOK_MS = 25;
 interface DownloadSlot<T = unknown> {
   readonly startedAtMs: number;
   deadlineMs: number;
+  finishing: boolean;
   waiters: number;
   done: boolean;
   result?: { readonly value: T };
+  error?: { readonly value: unknown };
 }
 
 const downloadsByBucket = new WeakMap<R2Bucket, Map<string, DownloadSlot>>();
@@ -114,6 +116,9 @@ export async function shareBucketDownload<T>(input: {
   readonly budgetMs?: number;
   readonly waitUntil?: (promise: Promise<unknown>) => void;
   readonly read: (budgetMs: number, signal: AbortSignal) => Promise<T>;
+  /** Runs once after `read` succeeds, outside the download's time limit, while
+   * keeping waiting viewers attached and propagating any refusal once. */
+  readonly after?: (value: T) => Promise<void>;
 }): Promise<T> {
   const { bucket, key } = input;
   const budgetMs = Math.max(1, input.budgetMs ?? DOWNLOAD_SHARE_BUDGET_MS);
@@ -134,14 +139,15 @@ export async function shareBucketDownload<T>(input: {
     try {
       for (;;) {
         if (slot.result) return slot.result.value;
+        if (slot.error) throw slot.error.value;
         if (slot.done || !within(now, slot.startedAtMs, slot.deadlineMs)) break;
-        if (now >= viewerDeadlineMs) {
+        if (!slot.finishing && now >= viewerDeadlineMs) {
           throw new CommunityError("public_ipfs_unavailable", 503);
         }
-        const pauseMs = Math.min(
-          DOWNLOAD_LOOK_MS,
-          Math.max(1, Math.min(slot.deadlineMs, viewerDeadlineMs) - now),
-        );
+        const limitMs = slot.finishing
+          ? slot.deadlineMs
+          : Math.min(slot.deadlineMs, viewerDeadlineMs);
+        const pauseMs = Math.min(DOWNLOAD_LOOK_MS, Math.max(1, limitMs - now));
         await new Promise((resolve) => setTimeout(resolve, pauseMs));
         now = Date.now();
       }
@@ -163,17 +169,20 @@ export async function shareBucketDownload<T>(input: {
   const own: DownloadSlot<T> = {
     startedAtMs: now,
     deadlineMs: now + remaining,
+    finishing: false,
     waiters: 0,
     done: false,
   };
   slots.set(key, own);
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const running = new Promise<T>((resolve, reject) => {
+  let timedOut = false;
+  const fetched = new Promise<T>((resolve, reject) => {
     let settled = false;
     const onTimeout = () => {
       if (settled) return;
       settled = true;
+      timedOut = true;
       clearTimeout(timer);
       own.done = true;
       if (slots.get(key) === own) slots.delete(key);
@@ -202,29 +211,39 @@ export async function shareBucketDownload<T>(input: {
         (value) => {
           if (settled) return;
           settled = true;
+          clearTimeout(timer);
           resolve(value);
         },
         (error) => {
           if (settled) return;
           settled = true;
+          clearTimeout(timer);
           reject(error);
         },
       );
-  }).then(
-    (value) => {
-      clearTimeout(timer);
+  });
+  const running = fetched
+    .then(async (value) => {
+      if (input.after) {
+        own.finishing = true;
+        own.deadlineMs = Math.max(
+          own.deadlineMs,
+          Date.now() + DOWNLOAD_SHARE_BUDGET_MS,
+        );
+        await input.after(value);
+      }
       own.result = { value };
       own.done = true;
       if (slots.get(key) === own) slots.delete(key);
       return value;
-    },
-    (error) => {
+    })
+    .catch((error) => {
       clearTimeout(timer);
+      if (!timedOut) own.error = { value: error };
       own.done = true;
       if (slots.get(key) === own) slots.delete(key);
       throw error;
-    },
-  );
+    });
   input.waitUntil?.(running.catch(() => undefined));
   return running;
 }
