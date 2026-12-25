@@ -31,15 +31,17 @@ export function watchVerifiedR2Stream(
   const reader = body.getReader();
   let received = 0;
   let failed = false;
+  let cancelled = false;
   const fail = () => {
     if (failed) return;
     failed = true;
     onFailure();
   };
-  return new ReadableStream<Uint8Array>({
+  const watched = new ReadableStream<Uint8Array>({
     async pull(controller) {
       try {
         const { done, value } = await reader.read();
+        if (cancelled) return;
         if (done) {
           if (received !== expectedBytes) {
             fail();
@@ -58,14 +60,26 @@ export function watchVerifiedR2Stream(
         }
         controller.enqueue(value);
       } catch (error) {
+        if (cancelled) return;
         fail();
         controller.error(error);
       }
     },
     cancel(reason) {
+      cancelled = true;
       return reader.cancel(reason);
     },
   });
+  // Preserve explicit Content-Length framing on workerd 206/200 responses
+  // instead of falling back to chunked encoding (needed by Safari/AVPlayer).
+  if (typeof FixedLengthStream === "undefined") return watched;
+  const fixed = new FixedLengthStream(expectedBytes);
+  void watched
+    .pipeTo(fixed.writable as unknown as WritableStream<Uint8Array>)
+    .catch(() => {
+      // Stream errors propagate to the response; a cancelled client stops upstream on the next chunk.
+    });
+  return fixed.readable as unknown as ReadableStream<Uint8Array>;
 }
 
 export function publicIpfsCacheKey(uri: string, digest: Hex) {

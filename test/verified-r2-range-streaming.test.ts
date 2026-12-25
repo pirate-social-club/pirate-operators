@@ -10,6 +10,7 @@ import {
   publicIpfsCache,
   publicIpfsCacheKey,
   VERIFIED_R2_TTL_MS,
+  watchVerifiedR2Stream,
 } from "../services/public-ipfs-cache.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { mediaPlayback } from "../packages/community-media/playback.ts";
@@ -65,10 +66,8 @@ function wrapBucket(real: R2Bucket, targetKey: () => string) {
         else counts.fullReads++;
         if (mode === "missing") return null;
       }
-      const obj = await real.get(key, options as never);
-      if (!obj || !isTarget || !("body" in obj) || !("arrayBuffer" in obj)) {
-        return obj;
-      }
+      const obj = await real.get(key, options);
+      if (!obj || !isTarget) return obj;
       if (mode === "normal") return obj;
 
       if (mode === "changed-etag") {
@@ -518,11 +517,13 @@ test(
     const updated: MediaRecord = await f.repository.save(record, {
       renditionKey,
       rendition: renditionFacts,
+      publicationConsent: "pirate.public-video/1",
       expiresAt: f.now() + 7 * 86_400_000,
     });
     const updated2: MediaRecord = await f.repository.save(record2, {
       renditionKey,
       rendition: renditionFacts,
+      publicationConsent: "pirate.public-video/1",
       expiresAt: f.now() + 7 * 86_400_000,
     });
 
@@ -673,8 +674,20 @@ test(
     wrapped.setMode("normal");
     await (await play({ range: "bytes=0-63" })).arrayBuffer();
     hidden = true;
+    wrapped.resetCounts();
     await assert.rejects(() => play({ range: "bytes=0-63" }), /media_unavailable/);
+    await assert.rejects(() => play({}, "HEAD"), /media_unavailable/);
+    await assert.rejects(() => play({ "if-none-match": first.headers.get("etag")! }), /media_unavailable/);
+    assert.deepEqual(wrapped.counts, { fullReads: 0, rangeReads: 0, headReads: 0 });
     hidden = false;
+
+    // Membership changes during a warm read must fail the final playback check.
+    const active = f.ports.active;
+    let checks = 0;
+    f.ports.active = async () => ++checks === 1;
+    await assert.rejects(() => play({ range: "bytes=0-63" }), /media_unavailable/);
+    assert.equal(checks, 2);
+    f.ports.active = active;
 
     // Withdrawn clip AFTER warm read -> refused while author is still active!
     await (await play({ range: "bytes=0-63" })).arrayBuffer();
@@ -694,3 +707,27 @@ test(
     assert.equal(actor.accountId, "learner-a");
   },
 );
+
+test("client seek during a pending R2 read cancels without evicting", async () => {
+  let evictions = 0, cancels = 0;
+  const source = new ReadableStream<Uint8Array>({
+    cancel() { cancels++; },
+  });
+  const reader = watchVerifiedR2Stream(source, 4, () => evictions++).getReader();
+  const pending = reader.read();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await reader.cancel("seek");
+  await pending;
+  assert.equal(cancels, 1);
+  assert.equal(evictions, 0);
+});
+
+test("oversize R2 read fails and evicts once", async () => {
+  let evictions = 0;
+  const source = new ReadableStream<Uint8Array>({
+    start(c) { c.enqueue(new Uint8Array(5)); c.close(); },
+  });
+  const reader = watchVerifiedR2Stream(source, 4, () => evictions++).getReader();
+  await assert.rejects(reader.read(), /verified_r2_oversized_stream/);
+  assert.equal(evictions, 1);
+});
