@@ -143,7 +143,7 @@ import {
 import { privateStudyV5Profile } from "./study-v5-profile.ts";
 import { digest } from "../packages/protocol/index.ts";
 import { alignmentSpeech, alignUntimedSongs } from "./karaoke-auto-alignment.ts";
-import { judgeTimedSongs, songsWithoutKaraoke } from "./songs-without-karaoke.ts";
+import { checkKaraokeReadiness, judgeTimedSongs, songsWithoutKaraoke } from "./songs-without-karaoke.ts";
 import { privatePracticeAllows } from "./community-private-practice-profile.ts";
 import { studyV5PrivateHttp } from "./study-v5-http.ts";
 import { directoryV3Abi, parseWeb2ProfileDocument } from "../packages/community/web2-directory.ts";
@@ -3381,19 +3381,19 @@ async function communityFetchBusiness(
       reads: publicReads,
       now: ports.now,
     };
+    const keptSongs = songProofs(env);
     const timed = /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/karaoke$/.exec(
       url.pathname,
     );
     if (timed) {
-      insist(
-        request.method === "GET" && !url.search,
-        "method_not_allowed",
-        405,
-      );
-      if (web2) requirePrivateKaraoke(env, config, privatePractice);
-      return reply(
-        await publishedKaraoke(env.DB, config, publicReads, timed[1] as Hex),
-      );
+      insist(request.method === "GET" && !url.search, "method_not_allowed", 405);
+      if (web2) {
+        requirePrivateKaraoke(env, config, privatePractice);
+        await checkKaraokeReadiness(env.DB, env, config, timed[1] as Hex, (ports.now ?? Date.now)());
+      }
+      const proved = keptSongs && memberReading(request)
+        ? provedSong(keptSongs, env.DB, config, publicReads) : undefined;
+      return reply(await publishedKaraoke(env.DB, config, publicReads, timed[1] as Hex, false, proved));
     }
     const instrumental =
       /^\/api\/karaoke\/posts\/(0x[0-9a-f]{64})\/instrumental$/.exec(
@@ -3456,7 +3456,6 @@ async function communityFetchBusiness(
         return reply(view);
       });
     }
-    const keptSongs = songProofs(env);
     const privateStudyRoute=web2 && url.pathname.startsWith("/api/study/");
     const privateHistory=privateStudyRoute && request.method==="POST" &&
       /^\/api\/study\/lessons\/[a-zA-Z0-9_-]{16,128}\/history$/.test(url.pathname);

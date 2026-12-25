@@ -1,24 +1,17 @@
 // First-day song readiness behaviors:
-// 1. Karaoke and Study wait calmly while a just-posted song is still preparing,
-//    and go on by themselves with no error page (English and Arabic).
-// 2. A song with fewer than four Study lyric lines does not offer Study.
+// 1. Karaoke waits ONLY on preparing/catalog_pending with 5/10/20/30 s backoff
+//    up to 5 minutes, pausing while hidden and checking immediately when seen
+//    again; shows calm pages with no polling for karaoke_coming_tomorrow and
+//    karaoke_timing_unavailable; defers /attempt on waiting retries; announces
+//    once to screen readers and moves focus to <main> when opened.
+// 2. Study uses the same backoff, visibility pause, 5-minute timeout, and ready
+//    announcement/focus, and hides on songs with fewer than four lyric lines.
 // 3. The song picker speaks of no links; with no songs yet it says so in one
 //    short sentence (English and Arabic).
-// 4. "Use this song" on a song just posted waits calmly while catalog_confirm
-//    finishes instead of failing (English and Arabic).
-//
-// Ways these can fail:
-// - Karaoke or Study renders an error heading, alert role, or Try again button
-//   on catalog_pending or karaoke_timing_unavailable, or fails to recheck and
-//   open automatically, or keeps polling after unmount.
-// - Study treats insufficient_study_lines as preparing and spins forever.
-// - Song detail or Your songs still shows Study when practice.study is false,
-//   or hides Study on a freshly posted song with >= 4 lines.
-// - Song picker placeholder, empty state, or pasted URL mentions links or calls
-//   onLink, or stays in English under ?lang=ar.
-// - createCommunityVideoPorts lets catalog_pending escape as an unknown failure
-//   or capability_unavailable instead of measuring, or SongExcerptComposer shows
-//   an alert instead of calm waiting text and automatic continuation.
+// 4. "Use this song" runs one waiting loop (5/10/20/30 s up to 5 minutes),
+//    skips /proof while catalog_pending, announces when ready, and on timeout
+//    ends with "This takes longer than usual" + "Try again" while clearing
+//    confirmRequested so "Next" never stays turning.
 import { render } from "@solidjs/web";
 import { createSignal, flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
@@ -38,12 +31,16 @@ import type {
   UseKaraokeCaptureResult,
 } from "../src/karaoke/use-karaoke-capture.ts";
 import { StudyPage } from "../src/study/page.tsx";
-import { SONG_PREPARE_WAIT_MS } from "../src/live/song-prepare-wait.ts";
+import {
+  SONG_PREPARE_DELAYS_MS,
+  SONG_PREPARE_MAX_MS,
+} from "../src/live/song-prepare-wait.ts";
 import { CommunityPages } from "../src/shell/community-pages.tsx";
 import { songLibrary } from "../src/shell/decentralized-adapter.ts";
 import { SongPicker } from "../src/media/reference/src/features/posts/post-composer/song-picker.tsx";
 import { SongExcerptComposer } from "../src/media/reference/src/features/posts/post-composer/song-excerpt-composer.tsx";
 import { createMemoryExcerptDraftStore } from "../src/media/reference/src/features/posts/post-composer/song-excerpt-draft.ts";
+import type { SongPlanState } from "../src/media/reference/src/features/posts/video-submission/song-reference.ts";
 import { createCommunityVideoPorts } from "../src/media/community-video-ports.ts";
 import {
   captureCommunityOwner,
@@ -63,8 +60,24 @@ const AUDIO_SHA = `0x${"a".repeat(64)}`;
 const CSRF = "fixture-csrf";
 
 const disposers: Array<() => void> = [];
+let visibilityOverride: "visible" | "hidden" | null = null;
+
+function setDocumentVisibility(state: "visible" | "hidden") {
+  visibilityOverride = state;
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => visibilityOverride ?? "visible",
+  });
+  document.dispatchEvent(new Event("visibilitychange"));
+}
+
 afterEach(() => {
   disposers.splice(0).reverse().forEach((stop) => stop());
+  visibilityOverride = null;
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => "visible",
+  });
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
@@ -157,33 +170,38 @@ function activeLessonFixture(): StudyLesson {
   };
 }
 
-test("Karaoke waits calmly through catalog_pending and karaoke_timing_unavailable, then opens by itself", async () => {
+function readyKaraokeSong() {
+  return {
+    lines: [
+      {
+        lineId: "line-1",
+        ordinal: 0,
+        text: "Meet me by the old harbor",
+        startMs: 1000,
+        endMs: 4000,
+        words: [],
+      },
+    ],
+    segments: [],
+  };
+}
+
+test("Karaoke backs off 5/10/20/30 s, skips /attempt on retries, announces once and focuses main when ready", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   let reads = 0;
   const song = vi.fn(async () => {
     reads++;
     if (reads === 1)
-      throw new LearningServiceError(503, "catalog_pending", "That didn’t work. Try again.");
-    if (reads === 2)
-      throw new LearningServiceError(404, "karaoke_timing_unavailable", "That didn’t work. Try again.");
-    return {
-      lines: [
-        {
-          lineId: "line-1",
-          ordinal: 0,
-          text: "Meet me by the old harbor",
-          startMs: 1000,
-          endMs: 4000,
-          words: [],
-        },
-      ],
-      segments: [],
-    };
+      throw new LearningServiceError(503, "catalog_pending", "pending");
+    if (reads <= 4)
+      throw new LearningServiceError(404, "karaoke_preparing", "preparing");
+    return readyKaraokeSong();
   });
+  const attempt = vi.fn(async () => ({ state: "none" as const }));
   const port: OperatorKaraokePort = {
     playbackUrl: () => undefined,
     song,
-    attempt: vi.fn(async () => ({ state: "none" as const })),
+    attempt,
     ticket: vi.fn(async () => {
       throw new Error("unused");
     }),
@@ -216,33 +234,46 @@ test("Karaoke waits calmly through catalog_pending and karaoke_timing_unavailabl
   await vi.waitFor(() => {
     expect(host.querySelector("h1")?.textContent?.trim()).toBe("Getting Karaoke ready");
   });
-  expect(host.textContent).toContain("This page goes on by itself.");
+  expect(host.textContent).toContain("It opens by itself.");
   expect(host.querySelector('[data-status-glyph="waiting"]')).not.toBeNull();
   expect(host.querySelector('[role="status"]')).not.toBeNull();
   expect(host.querySelector('[role="alert"]')).toBeNull();
-  expect(host.textContent).not.toContain("Couldn’t load Karaoke");
   expect([...host.querySelectorAll("button")].map((b) => b.textContent?.trim())).not.toContain("Try again");
   expect(song).toHaveBeenCalledTimes(1);
+  expect(attempt).toHaveBeenCalledTimes(1);
 
-  await vi.advanceTimersByTimeAsync(SONG_PREPARE_WAIT_MS);
-  await flushMicrotasks();
-  expect(song).toHaveBeenCalledTimes(2);
-  expect(host.querySelector("h1")?.textContent?.trim()).toBe("Getting Karaoke ready");
-  expect(host.querySelector('[role="alert"]')).toBeNull();
+  for (const [index, delay] of SONG_PREPARE_DELAYS_MS.entries()) {
+    await vi.advanceTimersByTimeAsync(delay - 1);
+    await flushMicrotasks();
+    expect(song).toHaveBeenCalledTimes(index + 1);
+    await vi.advanceTimersByTimeAsync(1);
+    await flushMicrotasks();
+    expect(song).toHaveBeenCalledTimes(index + 2);
+    if (index < SONG_PREPARE_DELAYS_MS.length - 1) {
+      // Waiting retries never call /api/karaoke/attempt.
+      expect(attempt).toHaveBeenCalledTimes(1);
+    }
+  }
 
-  await vi.advanceTimersByTimeAsync(SONG_PREPARE_WAIT_MS);
-  await flushMicrotasks();
   await vi.waitFor(() => {
     expect(host.textContent).toContain("Meet me by the old harbor");
   });
+  expect(attempt).toHaveBeenCalledTimes(2);
   expect(host.textContent).not.toContain("Getting Karaoke ready");
+  const live = [...host.querySelectorAll<HTMLElement>('[role="status"]')].find(
+    (node) => node.textContent?.trim() === "Karaoke is ready",
+  );
+  expect(live).toBeDefined();
+  expect(document.activeElement).toBe(host.querySelector("main"));
 });
 
-test("Karaoke preparing state renders Arabic RTL and stops polling on exit", async () => {
+test("Karaoke pauses while hidden, checks at once when visible, stops at 5 minutes with Try again, and renders Arabic RTL", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   history.replaceState(null, "", "/?lang=ar");
+  let ready = false;
   const song = vi.fn(async () => {
-    throw new LearningServiceError(404, "karaoke_timing_unavailable", "That didn’t work. Try again.");
+    if (ready) return readyKaraokeSong();
+    throw new LearningServiceError(404, "karaoke_preparing", "preparing");
   });
   const port: OperatorKaraokePort = {
     playbackUrl: () => undefined,
@@ -281,17 +312,117 @@ test("Karaoke preparing state renders Arabic RTL and stops polling on exit", asy
   });
   const status = host.querySelector<HTMLElement>('[role="status"]');
   expect([status?.lang, status?.dir]).toEqual(["ar", "rtl"]);
-  expect(host.textContent).toContain("ستتابع هذه الصفحة من تلقاء نفسها.");
+  expect(host.textContent).toContain("تُفتح من تلقاء نفسها.");
+  expect(song).toHaveBeenCalledTimes(1);
+
+  // Hiding the page stops polling until visible again.
+  setDocumentVisibility("hidden");
+  await vi.advanceTimersByTimeAsync(120_000);
+  await flushMicrotasks();
+  expect(song).toHaveBeenCalledTimes(1);
+
+  // Seeing the page again checks at once.
+  setDocumentVisibility("visible");
+  await flushMicrotasks();
+  expect(song).toHaveBeenCalledTimes(2);
+
+  // Reaching 5 minutes stops polling and shows "This takes longer than usual" + "Try again".
+  await vi.advanceTimersByTimeAsync(SONG_PREPARE_MAX_MS);
+  await flushMicrotasks();
+  await vi.waitFor(() => {
+    expect(host.querySelector("h1")?.textContent?.trim()).toBe("يستغرق هذا وقتًا أطول من المعتاد");
+  });
+  const tryAgain = [...host.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "حاول مرة أخرى",
+  );
+  expect(tryAgain).toBeDefined();
   expect(host.querySelector('[role="alert"]')).toBeNull();
+  const callsAtTimeout = song.mock.calls.length;
+  await vi.advanceTimersByTimeAsync(60_000);
+  await flushMicrotasks();
+  expect(song).toHaveBeenCalledTimes(callsAtTimeout);
+
+  // Pressing Try again starts fresh and opens Karaoke with Arabic announcement.
+  ready = true;
+  tryAgain!.click();
+  await flushMicrotasks();
+  await vi.waitFor(() => {
+    expect(host.textContent).toContain("Meet me by the old harbor");
+  });
+  const live = [...host.querySelectorAll<HTMLElement>('[role="status"]')].find(
+    (node) => node.textContent?.trim() === "الكاريوكي جاهز",
+  );
+  expect([live?.lang, live?.dir]).toEqual(["ar", "rtl"]);
+  expect(document.activeElement).toBe(host.querySelector("main"));
 
   stop();
   disposers.pop();
-  await vi.advanceTimersByTimeAsync(SONG_PREPARE_WAIT_MS * 2);
-  await flushMicrotasks();
-  expect(song).toHaveBeenCalledTimes(1);
 });
 
-test("Study waits calmly on catalog_pending and opens automatically once ready", async () => {
+test("Karaoke shows calm non-polling pages for coming tomorrow and unavailable, English and Arabic", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  for (const [query, code, expectedTitle, dir] of [
+    ["/", "karaoke_coming_tomorrow", "Karaoke comes later", null],
+    ["/?lang=ar", "karaoke_coming_tomorrow", "يتوفر الكاريوكي لاحقًا", "rtl"],
+    ["/", "karaoke_timing_unavailable", "Karaoke isn’t available for this song", null],
+    ["/?lang=ar", "karaoke_timing_unavailable", "الكاريوكي غير متاح لهذه الأغنية", "rtl"],
+  ] as const) {
+    history.replaceState(null, "", query);
+    const song = vi.fn(async () => {
+      throw new LearningServiceError(404, code, "unavailable");
+    });
+    const port: OperatorKaraokePort = {
+      playbackUrl: () => undefined,
+      song,
+      attempt: vi.fn(async () => ({ state: "none" as const })),
+      ticket: vi.fn(async () => {
+        throw new Error("unused");
+      }),
+      request: async () => {
+        throw new Error("unused");
+      },
+      dispose: vi.fn(),
+    };
+    const host = document.body.appendChild(document.createElement("div"));
+    const stop = render(
+      () => (
+        <KaraokePage
+          postId={POST_ID}
+          title="Harbor Lights"
+          account={ACCOUNT}
+          csrf={CSRF}
+          serviceMode="internal"
+          signInPermission
+          port={port}
+          createCapture={idleCapture}
+          onExit={() => {}}
+        />
+      ),
+      host,
+    );
+    disposers.push(stop);
+
+    await vi.waitFor(() => {
+      expect(host.querySelector("h1")?.textContent?.trim()).toBe(expectedTitle);
+    });
+    expect(host.querySelector('[data-status-glyph="calm"]')).not.toBeNull();
+    expect(host.querySelector('[role="alert"]')).toBeNull();
+    expect([...host.querySelectorAll("button")].map((b) => b.textContent?.trim())).not.toContain("Try again");
+    if (dir === "rtl") {
+      const live = host.querySelector<HTMLElement>('[role="status"]');
+      expect([live?.lang, live?.dir]).toEqual(["ar", "rtl"]);
+    }
+    await vi.advanceTimersByTimeAsync(120_000);
+    await flushMicrotasks();
+    expect(song).toHaveBeenCalledTimes(1);
+
+    stop();
+    disposers.pop();
+    host.remove();
+  }
+});
+
+test("Study backs off 5/10 s, pauses while hidden, times out at 5 minutes, and announces/focuses on ready", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   let songCalls = 0;
   let pending = true;
@@ -335,26 +466,56 @@ test("Study waits calmly on catalog_pending and opens automatically once ready",
   await vi.waitFor(() => {
     expect(host.querySelector("h1")?.textContent?.trim()).toBe("Getting Study ready");
   });
-  expect(host.textContent).toContain("This page goes on by itself.");
+  expect(host.textContent).toContain("It opens by itself.");
   expect(host.querySelector('[data-status-glyph="waiting"]')).not.toBeNull();
-  expect(host.querySelector('[role="status"]')).not.toBeNull();
   expect(host.querySelector('[role="alert"]')).toBeNull();
-  expect(host.textContent).not.toContain("Couldn’t load this lesson");
-  const buttons = [...host.querySelectorAll("button")].map((b) => b.textContent?.trim());
-  expect(buttons).not.toContain("Try again");
-  expect(buttons).not.toContain("Go Home");
   expect(songCalls).toBe(1);
 
+  await vi.advanceTimersByTimeAsync(4_999);
+  await flushMicrotasks();
+  expect(songCalls).toBe(1);
+  await vi.advanceTimersByTimeAsync(1);
+  await flushMicrotasks();
+  expect(songCalls).toBe(2);
+
+  // Hidden tab pauses Study polling; visible checks immediately.
+  setDocumentVisibility("hidden");
+  await vi.advanceTimersByTimeAsync(60_000);
+  await flushMicrotasks();
+  expect(songCalls).toBe(2);
+  setDocumentVisibility("visible");
+  await flushMicrotasks();
+  expect(songCalls).toBe(3);
+
+  // 5-minute timeout shows "This takes longer than usual" + "Try again".
+  await vi.advanceTimersByTimeAsync(SONG_PREPARE_MAX_MS);
+  await flushMicrotasks();
+  await vi.waitFor(() => {
+    expect(host.querySelector("h1")?.textContent?.trim()).toBe("This takes longer than usual");
+  });
+  const tryAgain = [...host.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "Try again",
+  );
+  expect(tryAgain).toBeDefined();
+  const atTimeout = songCalls;
+  await vi.advanceTimersByTimeAsync(60_000);
+  await flushMicrotasks();
+  expect(songCalls).toBe(atTimeout);
+
   pending = false;
-  await vi.advanceTimersByTimeAsync(SONG_PREPARE_WAIT_MS);
+  tryAgain!.click();
   await flushMicrotasks();
   await vi.waitFor(() => {
     expect(host.textContent).toContain("Hold me close by the pier");
   });
-  expect(host.textContent).not.toContain("Getting Study ready");
+  const live = [...host.querySelectorAll<HTMLElement>('[role="status"]')].find(
+    (node) => node.textContent?.trim() === "Study is ready",
+  );
+  expect(live).toBeDefined();
+  expect(document.activeElement).toBe(host.querySelector("main"));
 });
 
-test("Study preparing state renders Arabic RTL, and insufficient_study_lines does not wait", async () => {
+test("Study preparing state renders short Arabic RTL, and insufficient_study_lines does not wait", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   history.replaceState(null, "", "/?lang=ar");
   let code = "catalog_pending";
@@ -391,17 +552,17 @@ test("Study preparing state renders Arabic RTL, and insufficient_study_lines doe
   });
   const live = host.querySelector<HTMLElement>('[role="status"]');
   expect([live?.lang, live?.dir]).toEqual(["ar", "rtl"]);
-  expect(host.textContent).toContain("ستتابع هذه الصفحة من تلقاء نفسها.");
+  expect(host.textContent).toContain("تُفتح من تلقاء نفسها.");
 
   code = "insufficient_study_lines";
   status = 409;
-  await vi.advanceTimersByTimeAsync(SONG_PREPARE_WAIT_MS);
+  await vi.advanceTimersByTimeAsync(SONG_PREPARE_DELAYS_MS[0]);
   await flushMicrotasks();
   await vi.waitFor(() => {
     expect(host.textContent).toContain("Couldn’t load this lesson");
   });
   expect(calls).toBe(2);
-  await vi.advanceTimersByTimeAsync(SONG_PREPARE_WAIT_MS * 2);
+  await vi.advanceTimersByTimeAsync(60_000);
   await flushMicrotasks();
   expect(calls).toBe(2);
 });
@@ -575,10 +736,12 @@ test("song picker never speaks of links and states empty songs in one short sent
   expect(host.textContent?.toLowerCase()).not.toContain("link");
 });
 
-test("Use this song on a song still in catalog_confirm waits calmly and becomes ready automatically", async () => {
+test("Use this song runs one loop, skips /proof while catalog_pending, times out to Try again, and announces when ready", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   let pending = true;
   let preflightPending = false;
+  let proofCalls = 0;
+  let mediaSongCalls = 0;
   const samples = 20 * 48_000;
   const feed: CommunityFeed = {
     schema: "pirate.community-feed/1",
@@ -623,6 +786,7 @@ test("Use this song on a song still in catalog_confirm waits calmly and becomes 
   const transport: typeof fetch = async (input) => {
     const path = new URL(String(input), location.href).pathname;
     if (path === `/api/public/posts/${POST_ID}/proof`) {
+      proofCalls++;
       return Response.json({
         schema: "pirate.community-publication-proof/1",
         transactionHash: TX_HASH,
@@ -636,6 +800,7 @@ test("Use this song on a song still in catalog_confirm waits calmly and becomes 
       });
     }
     if (path === `/api/media/songs/${POST_ID}`) {
+      mediaSongCalls++;
       if (pending)
         return Response.json({ error: "catalog_pending" }, { status: 503 });
       return Response.json({
@@ -691,6 +856,7 @@ test("Use this song on a song still in catalog_confirm waits calmly and becomes 
     transport,
   });
 
+  const plans: SongPlanState[] = [];
   const host = document.body.appendChild(document.createElement("div"));
   disposers.push(
     render(
@@ -703,6 +869,7 @@ test("Use this song on a song still in catalog_confirm waits calmly and becomes 
           songs={ports.songPicker}
           preflight={ports.songPreflight}
           store={createMemoryExcerptDraftStore()}
+          onPlan={(plan) => plans.push(plan)}
         />
       ),
       host,
@@ -720,20 +887,118 @@ test("Use this song on a song still in catalog_confirm waits calmly and becomes 
   await vi.waitFor(() => {
     expect(host.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("measuring");
   });
+  // Exactly one request so far (single loop), and only the initial songReader proof.
+  expect(mediaSongCalls).toBe(1);
+  expect(proofCalls).toBe(1);
   expect(host.querySelector('[role="status"]')?.textContent?.trim()).toBe("Getting this song ready");
   expect(host.querySelector('[role="alert"]')).toBeNull();
-  expect(host.textContent).not.toContain("Couldn’t use this part of the song.");
   expect([...host.querySelectorAll("button")].map((b) => b.textContent?.trim())).not.toContain("Try again");
 
-  pending = false;
-  await vi.advanceTimersByTimeAsync(3_100);
+  // Single 5 s backoff retry; zero extra /proof calls while catalog_pending.
+  await vi.advanceTimersByTimeAsync(4_599);
   await flushMicrotasks();
+  expect(mediaSongCalls).toBe(1);
+  await vi.advanceTimersByTimeAsync(1);
+  await flushMicrotasks();
+  expect(mediaSongCalls).toBe(2);
+  expect(proofCalls).toBe(1);
 
+  // Hidden tab pauses; visible checks immediately.
+  setDocumentVisibility("hidden");
+  await vi.advanceTimersByTimeAsync(60_000);
+  await flushMicrotasks();
+  expect(mediaSongCalls).toBe(2);
+  setDocumentVisibility("visible");
+  await flushMicrotasks();
+  expect(mediaSongCalls).toBe(3);
+  expect(proofCalls).toBe(1);
+
+  // Reaching 5 minutes ends with failed (clearing Next spinner) + "This takes longer than usual" + "Try again".
+  await vi.advanceTimersByTimeAsync(SONG_PREPARE_MAX_MS);
+  await flushMicrotasks();
+  await vi.waitFor(() => {
+    expect(host.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("failed");
+  });
+  expect(plans.at(-1)).toEqual({ kind: "failed", retryable: true, timedOut: true });
+  expect(host.textContent).toContain("This takes longer than usual");
+  const tryAgain = [...host.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "Try again",
+  );
+  expect(tryAgain).toBeDefined();
+  const callsAtTimeout = mediaSongCalls;
+  await vi.advanceTimersByTimeAsync(60_000);
+  await flushMicrotasks();
+  expect(mediaSongCalls).toBe(callsAtTimeout);
+
+  // Clicking Try again after catalog finishes transitions to ready, checks proof once, and announces once.
+  pending = false;
+  tryAgain!.click();
+  await flushMicrotasks();
   await vi.waitFor(() => {
     expect(host.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("ready");
   });
+  expect(proofCalls).toBe(2);
   expect(host.querySelector('[role="alert"]')).toBeNull();
   expect(host.textContent).not.toContain("Getting this song ready");
+
+  // Direct measuring -> ready transition announces "Song is ready" once.
+  const host2 = document.body.appendChild(document.createElement("div"));
+  let measuring = true;
+  disposers.push(
+    render(
+      () => (
+        <SongExcerptComposer
+          communityId={COMMUNITY}
+          personaId="member"
+          initialSong={{ postId: POST_ID, communityId: COMMUNITY }}
+          read={async () => ({
+            postId: POST_ID,
+            title: "Harbor Lights",
+            audioUrl: "blob:song",
+          })}
+          songs={async () => ({ songs: [], nextCursor: null })}
+          preflight={async () =>
+            measuring
+              ? { state: "measuring", song_post_id: POST_ID, retry_after_ms: 5_000 }
+              : {
+                  state: "ready",
+                  song_post_id: POST_ID,
+                  audio_revision: 1,
+                  canonical_duration_samples: samples,
+                  interval_policy: {
+                    min_clip_duration_samples: 3 * 48_000,
+                    max_clip_duration_samples: 15 * 48_000,
+                    policy_revision: 1,
+                    sample_rate_hz: 48_000,
+                  },
+                  interval: { accepted: true },
+                }
+          }
+          store={createMemoryExcerptDraftStore()}
+        />
+      ),
+      host2,
+    ),
+  );
+  await vi.waitFor(() => expect(host2.querySelector("audio")).not.toBeNull());
+  const audio2 = host2.querySelector("audio")!;
+  Object.defineProperty(audio2, "duration", { configurable: true, value: 20 });
+  audio2.dispatchEvent(new Event("loadedmetadata"));
+  await vi.advanceTimersByTimeAsync(400);
+  await flushMicrotasks();
+  await vi.waitFor(() => {
+    expect(host2.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("measuring");
+  });
+  measuring = false;
+  await vi.advanceTimersByTimeAsync(4_600);
+  await flushMicrotasks();
+  await vi.waitFor(() => {
+    expect(host2.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("ready");
+  });
+  const readyLive = [...host2.querySelectorAll<HTMLElement>('[role="status"]')].find(
+    (node) => node.textContent?.trim() === "Song is ready",
+  );
+  expect(readyLive).toBeDefined();
 
   // Also verify catalog_pending on /preflight itself yields measuring rather than capability_unavailable.
   preflightPending = true;
@@ -744,11 +1009,11 @@ test("Use this song on a song still in catalog_confirm waits calmly and becomes 
   expect(answer).toEqual({
     state: "measuring",
     song_post_id: POST_ID,
-    retry_after_ms: 3_000,
+    retry_after_ms: 5_000,
   });
 });
 
-test("Use this song preparing message renders Arabic RTL under ?lang=ar", async () => {
+test("Use this song preparing and timeout messages render Arabic RTL under ?lang=ar", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   history.replaceState(null, "", "/?lang=ar");
   const host = document.body.appendChild(document.createElement("div"));
@@ -768,7 +1033,7 @@ test("Use this song preparing message renders Arabic RTL under ?lang=ar", async 
           preflight={async () => ({
             state: "measuring",
             song_post_id: POST_ID,
-            retry_after_ms: 3_000,
+            retry_after_ms: 5_000,
           })}
           store={createMemoryExcerptDraftStore()}
         />
@@ -790,4 +1055,16 @@ test("Use this song preparing message renders Arabic RTL under ?lang=ar", async 
     expect(status?.textContent?.trim()).toBe("جارٍ تجهيز هذه الأغنية");
     expect([status?.lang, status?.dir]).toEqual(["ar", "rtl"]);
   });
+
+  await vi.advanceTimersByTimeAsync(SONG_PREPARE_MAX_MS);
+  await flushMicrotasks();
+  await vi.waitFor(() => {
+    const status = host.querySelector<HTMLElement>('[role="status"]');
+    expect(status?.textContent?.trim()).toBe("يستغرق هذا وقتًا أطول من المعتاد");
+    expect([status?.lang, status?.dir]).toEqual(["ar", "rtl"]);
+  });
+  const retry = [...host.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "حاول مرة أخرى",
+  );
+  expect([retry?.lang, retry?.dir]).toEqual(["ar", "rtl"]);
 });

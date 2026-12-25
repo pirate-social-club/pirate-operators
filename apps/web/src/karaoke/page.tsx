@@ -49,10 +49,13 @@ import { enrollmentDisclosure } from "../live/learning-consent.ts";
 import { readableError, ShownError } from "../ui/readable-error.ts";
 import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../live/chain-wait.ts";
 import {
-  SONG_PREPARE_WAIT_MS,
+  createPreparePoller,
+  isKaraokeComingTomorrow,
+  isKaraokeUnavailable,
   songPrepareWords,
   waitsForKaraokeSong,
 } from "../live/song-prepare-wait.ts";
+import { wordsAttrs } from "../live-status-locale.ts";
 import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, recheckIfForbidden } from "../live/account-restricted.ts";
 export type {
   KaraokeConsentRequest,
@@ -213,7 +216,25 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
   let finishing: Promise<void> | undefined;
   let cancelPlaybackPosition: (() => void) | undefined;
   let reloadTimer: ReturnType<typeof setTimeout> | undefined;
+  let container: HTMLDivElement | undefined;
+  let wasWaiting = false;
+  let focusOnReady = false;
   let portRetired = false;
+  const [chainWaits, setChainWaits] = createSignal(false);
+  const [waitState, setWaitState] = createSignal<
+    "preparing" | "slow" | "tomorrow" | "unavailable" | null
+  >(null);
+  const [readyAnnouncement, setReadyAnnouncement] = createSignal("");
+  const preparePoller = createPreparePoller({
+    onRetry: () => {
+      if (isCurrentOwner()) void loadSong(true);
+    },
+    onTimeout: () => {
+      if (!isCurrentOwner()) return;
+      setWaitState("slow");
+      setLoaded(true);
+    },
+  });
   function retirePort() {
     if (portRetired) return;
     portRetired = true;
@@ -222,6 +243,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
   onCleanup(() => {
     disposed = true;
     clearTimeout(reloadTimer);
+    preparePoller.dispose();
     retirePort();
     cancelPlaybackPosition?.();
     learningActions?.(null);
@@ -237,6 +259,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     // unknown-start evidence; it does not prove that any earlier POST refused.
     disposed = true;
     clearTimeout(reloadTimer);
+    preparePoller.dispose();
     retirePort();
     setAuthMessage(learningAuthorityMessage(error));
     setAuthRequired(true);
@@ -366,8 +389,17 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       retainHistoryDownload(view.result.body);
     }
   }
-  const [chainWaits, setChainWaits] = createSignal(false);
-  const [preparing, setPreparing] = createSignal(false);
+  createEffect(
+    () => Boolean(song()),
+    (ready) => {
+      if (!ready || !focusOnReady) return;
+      focusOnReady = false;
+      queueMicrotask(() => {
+        if (!isCurrentOwner() || !song()) return;
+        container?.querySelector<HTMLElement>("main")?.focus();
+      });
+    },
+  );
   let loads = 0;
   async function loadSong(quiet = false) {
     if (!isCurrentOwner()) return;
@@ -376,8 +408,11 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     const mine = ++loads;
     setChainWaits(false);
     if (!quiet) {
-      setPreparing(false);
+      preparePoller.reset();
+      setWaitState(null);
       setLoaded(false);
+    } else {
+      preparePoller.cancel();
     }
     setNotice(null);
     setStartError(null);
@@ -385,17 +420,27 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     setResultPhase(null);
     setStartPhase("idle");
     try {
-      // Asked beside the song. The time counts from its own answer.
-      const asked = attemptView(true).then((view) => ({ view, at: performance.now() }));
-      asked.catch(() => {}); // A song that failed is reported first.
+      // Asked beside the song on open; waiting retries defer attempt until the
+      // song is ready so polling avoids uncached chain reads.
+      const asked = quiet
+        ? undefined
+        : attemptView(true).then((view) => ({ view, at: performance.now() }));
+      asked?.catch(() => {}); // A song that failed is reported first.
       const loaded = await port.song();
       if (!isCurrentOwner() || mine !== loads) return;
       if (!loaded.lines.length)
         throw new ShownError("This song does not have scorable lyrics yet.");
-      setPreparing(false);
-      setSong(loaded);
-      const { view: previous, at } = await asked;
+      const { view: previous, at } = await (asked ??
+        attemptView(true).then((view) => ({ view, at: performance.now() })));
       if (!isCurrentOwner() || mine !== loads) return;
+      preparePoller.reset();
+      setWaitState(null);
+      if (wasWaiting) {
+        wasWaiting = false;
+        focusOnReady = true;
+        setReadyAnnouncement(songPrepareWords().karaokeReady);
+      }
+      setSong(loaded);
       // A new visit offers a new take. Keep the retained history downloadable;
       // only an open take resumes here. Current-run completion still uses apply.
       if (previous.state === "finished")
@@ -404,18 +449,30 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     } catch (error) {
       if (!isCurrentOwner() || mine !== loads) return;
       if (isLearningAuthorityLoss(error)) {
-        setPreparing(false);
+        preparePoller.cancel();
+        setWaitState(null);
         loseAuthority(error);
         return;
       }
       if (waitsForKaraokeSong(error)) {
-        setPreparing(true);
+        wasWaiting = true;
+        setWaitState("preparing");
         setSong(null);
-        reloadTimer = setTimeout(() => {
-          if (isCurrentOwner() && mine === loads) void loadSong(true);
-        }, SONG_PREPARE_WAIT_MS);
+        preparePoller.schedule();
+      } else if (isKaraokeComingTomorrow(error)) {
+        preparePoller.reset();
+        wasWaiting = false;
+        setWaitState("tomorrow");
+        setSong(null);
+      } else if (isKaraokeUnavailable(error)) {
+        preparePoller.reset();
+        wasWaiting = false;
+        setWaitState("unavailable");
+        setSong(null);
       } else {
-        setPreparing(false);
+        preparePoller.reset();
+        wasWaiting = false;
+        setWaitState(null);
         setNotice(readableError(error, "Couldn’t load Karaoke."));
         setSong(null);
         if (waitsForChain(error)) {
@@ -975,7 +1032,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         />
       )}
     >
-      <div class="live-karaoke">
+      <div class="live-karaoke" ref={container}>
         <Show
           when={loaded()}
           fallback={
@@ -994,32 +1051,60 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
             when={song()}
             fallback={
               <Show
-                when={!preparing()}
+                when={waitState()}
                 fallback={
                   <ActivityStatusShell
-                    title={songPrepareWords().karaoke}
-                    description={songPrepareWords().page}
-                    tone="waiting"
+                    title={chainWaits() ? chainWaitWords().title : "Couldn’t load Karaoke"}
+                    description={chainWaits() ? chainWaitWords().page : undefined}
+                    tone="retryable"
+                    error
                     exitIcon="close"
                     exitLabel="Back"
                     onExit={props.onExit}
                     asMain
                     mainLabel={`Karaoke: ${props.title}`}
+                    primaryAction={{ label: "Try again", onClick: () => void loadSong() }}
                   />
                 }
               >
-                <ActivityStatusShell
-                  title={chainWaits() ? chainWaitWords().title : "Couldn’t load Karaoke"}
-                  description={chainWaits() ? chainWaitWords().page : undefined}
-                  tone="retryable"
-                  error
-                  exitIcon="close"
-                  exitLabel="Back"
-                  onExit={props.onExit}
-                  asMain
-                  mainLabel={`Karaoke: ${props.title}`}
-                  primaryAction={{ label: "Try again", onClick: () => void loadSong() }}
-                />
+                {(state) => (
+                  <ActivityStatusShell
+                    title={
+                      state() === "preparing"
+                        ? songPrepareWords().karaoke
+                        : state() === "slow"
+                          ? songPrepareWords().takesLonger
+                          : state() === "tomorrow"
+                            ? songPrepareWords().karaokeLater
+                            : songPrepareWords().karaokeUnavailable
+                    }
+                    description={
+                      state() === "preparing"
+                        ? songPrepareWords().page
+                        : undefined
+                    }
+                    tone={
+                      state() === "preparing"
+                        ? "waiting"
+                        : state() === "slow"
+                          ? "retryable"
+                          : "calm"
+                    }
+                    exitIcon="close"
+                    exitLabel="Back"
+                    onExit={props.onExit}
+                    asMain
+                    mainLabel={`Karaoke: ${props.title}`}
+                    primaryAction={
+                      state() === "slow"
+                        ? {
+                            label: songPrepareWords().tryAgain,
+                            onClick: () => void loadSong(),
+                          }
+                        : undefined
+                    }
+                  />
+                )}
               </Show>
             }
           >
@@ -1151,6 +1236,15 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
             )}
           </Show>
         </Show>
+        <p
+          class="sr-only"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          {...wordsAttrs(readyAnnouncement())}
+        >
+          {readyAnnouncement()}
+        </p>
       </div>
     </Show>
   );

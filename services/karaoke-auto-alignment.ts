@@ -5,6 +5,7 @@
 // it has one or its tries are used up. Songs published before this existed are
 // found the same way.
 import type { Hex } from "viem";
+import { hasSungWords } from "../packages/alignment/elevenlabs-response.ts";
 import { hashJson, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { syncPublicSongs, type PublicReadPorts } from "./community-public.ts";
@@ -15,6 +16,10 @@ import {
   type AlignmentSendPorts,
 } from "./karaoke-song.ts";
 import type { KaraokeEnv } from "./karaoke-community.ts";
+import {
+  speechAdmissionObjectName,
+  type SpeechAdmissionPolicy,
+} from "./study-speech-admission.ts";
 import {
   reserveCommunitySpeech,
   type SpeechAdmissionEnv,
@@ -166,7 +171,7 @@ async function unalignedSongs(
 /** Whether the host's speech proxy is up and holds a usable key. Asked before
  * a song claims its one call, so neither a host that is still starting nor a
  * missing key can spend it. */
-async function speechReady(
+export async function speechReady(
   service: NonNullable<AlignmentSendPorts["speechService"]>,
 ) {
   try {
@@ -178,6 +183,15 @@ async function speechReady(
   } catch {
     return false;
   }
+}
+
+/** Whether the day's voice budget still has room for a Karaoke alignment. */
+export async function karaokeSpeechCapacity(env: AlignmentSpeechEnv) {
+  if (env.KARAOKE_SERVICE_MODE !== "internal") return true;
+  const budget = env.SPEECH_ADMISSION_CONFIG && env.SPEECH_BUDGET
+    ? env.SPEECH_BUDGET.getByName(speechAdmissionObjectName(JSON.parse(env.SPEECH_ADMISSION_CONFIG) as SpeechAdmissionPolicy))
+    : env.KARAOKE_SPEECH_BUDGET?.getByName("elevenlabs-service");
+  return budget ? (typeof budget.hasCapacity === "function" ? budget.hasCapacity("website-karaoke", 1) : true) : false;
 }
 
 function warn(event: string, detail: Record<string, unknown> = {}) {
@@ -236,6 +250,7 @@ export async function alignUntimedSongs(input: {
       )
         continue;
       const { state } = await alignOne(input, service, song.post_id, now());
+      if (state === "no_sung_words") continue;
       outcomes.push({ postId: song.post_id, state });
       if (state !== "complete")
         warn("karaoke_alignment_incomplete", { postId: song.post_id, state });
@@ -257,8 +272,9 @@ async function alignOne(
   startedMs: number,
 ) {
   const { env, db, media, config, reads, now } = input,
-    lyrics = await publishedLyrics(db, config, reads, postId),
-    stem = await publishedStem(db, config.communityId, postId, "vocals"),
+    lyrics = await publishedLyrics(db, config, reads, postId);
+  if (!hasSungWords(lyrics)) return { state: "no_sung_words" };
+  const stem = await publishedStem(db, config.communityId, postId, "vocals"),
     authority = hashJson({
       schema: "pirate.song-alignment-host-authority/1",
       communityId: config.communityId,

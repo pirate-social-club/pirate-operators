@@ -128,7 +128,7 @@ test("a posted song shows and plays while its catalogue entry is open, and nothi
   assert.equal(settledShort?.practice?.lyricRevision, undefined);
 });
 
-test("a song with four distinct lyric lines offers Study while catalog_confirm is open and gains lyricRevision once published", { timeout: 240_000 }, async (t) => {
+test("a song with four distinct lyric lines offers Study while catalog_confirm is open, costs zero chain calls while waiting, and gains lyricRevision once published", { timeout: 240_000 }, async (t) => {
   const f = await reservationFixture();
   t.after(() => f.dispose());
   const { app, jobId, intent } = await submit(
@@ -140,6 +140,20 @@ test("a song with four distinct lyric lines offers Study while catalog_confirm i
     ),
     { community: { db }, posts, configuration } = app.f,
     reads = app.ports.publicReads!;
+  let chainCalls = 0;
+  const countedReads = {
+    ...reads,
+    client: new Proxy(reads.client, {
+      get(target, property, receiver) {
+        const value = Reflect.get(target, property, receiver);
+        if (typeof value !== "function") return value;
+        return (...args: unknown[]) => {
+          chainCalls++;
+          return value.apply(target, args);
+        };
+      },
+    }),
+  };
   const feedSong = async () => {
     const response = await app.call("/api/feed");
     assert.equal(response.status, 200, await response.clone().text());
@@ -162,8 +176,17 @@ test("a song with four distinct lyric lines offers Study while catalog_confirm i
   const pendingFour = await feedSong();
   assert.equal(pendingFour?.practice?.study, undefined);
   assert.equal(pendingFour?.practice?.lyricRevision, undefined);
-  await assert.rejects(publicSongs(db, configuration, reads, intent.postId), /catalog_pending/);
+  chainCalls = 0;
+  await assert.rejects(
+    publicSongs(db, configuration, countedReads, intent.postId),
+    /catalog_pending/,
+  );
+  assert.equal(chainCalls, 0, "waiting on catalog_confirm must cost no chain call");
   assert.equal((await drive(f, jobId)).phase, "published");
+  assert.equal(
+    (await publicSongs(db, configuration, countedReads, intent.postId)).length,
+    1,
+  );
   const readyFour = await feedSong();
   assert.equal(readyFour?.practice?.study, undefined);
   assert.equal(readyFour?.practice?.lyricRevision, 1);

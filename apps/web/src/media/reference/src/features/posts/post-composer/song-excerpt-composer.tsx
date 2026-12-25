@@ -36,6 +36,7 @@ import {
 import { canDrawSong, readSongHeights } from "./song-waveform.ts";
 import { SongPicker, type SongPickerSource } from "./song-picker.tsx";
 import { wordsAttrs } from "../../../../../../live-status-locale.ts";
+import { createPreparePoller } from "../../../../../../live/song-prepare-wait.ts";
 import { videoPostText } from "../../../../../video-post-locale.ts";
 import {
   loadSongSource,
@@ -139,7 +140,31 @@ export function SongExcerptComposer(props: {
   // server measured the canonical samples the video is rendered from.
   const [timing, setTiming] = createSignal<CanonicalSongTiming>();
   const [plan, setPlanState] = createSignal<SongPlanState>({ kind: "none" });
+  const [readyAnnouncement, setReadyAnnouncement] = createSignal("");
+  let section: HTMLElement | undefined;
+  let wasMeasuring = false;
   const setPlan = (next: SongPlanState) => {
+    if (next.kind === "measuring") {
+      wasMeasuring = true;
+    } else if (next.kind === "ready" && wasMeasuring) {
+      wasMeasuring = false;
+      setReadyAnnouncement(videoPostText("songReady"));
+      queueMicrotask(() => {
+        if (
+          section &&
+          (!document.activeElement ||
+            document.activeElement === document.body ||
+            !section.contains(document.activeElement))
+        ) {
+          section.focus();
+        }
+      });
+    } else if (
+      next.kind !== "checking" &&
+      !(next.kind === "failed" && next.timedOut)
+    ) {
+      wasMeasuring = false;
+    }
     setPlanState(next);
     reportPlan?.(next);
   };
@@ -160,17 +185,27 @@ export function SongExcerptComposer(props: {
   // Each check supersedes the one before it, so a late answer about an older
   // excerpt can never become the plan for the current one.
   let check: AbortController | undefined;
-  let recheck: ReturnType<typeof setTimeout> | undefined;
-  let timingRetry: ReturnType<typeof setTimeout> | undefined;
+  let pendingRetry: (() => void) | undefined;
   let retainTimer: ReturnType<typeof setTimeout> | undefined;
   let planTimer: ReturnType<typeof setTimeout> | undefined;
+  const preparePoller = createPreparePoller({
+    onRetry: () => {
+      const retry = pendingRetry;
+      pendingRetry = undefined;
+      retry?.();
+    },
+    onTimeout: () => {
+      pendingRetry = undefined;
+      setPlan({ kind: "failed", retryable: true, timedOut: true });
+    },
+  });
   const stopPlanCheck = () => {
     if (planTimer !== undefined) clearTimeout(planTimer);
     planTimer = undefined;
     check?.abort();
     check = undefined;
-    if (recheck !== undefined) clearTimeout(recheck);
-    recheck = undefined;
+    pendingRetry = undefined;
+    preparePoller.cancel();
   };
   let durationRetry: ReturnType<typeof setTimeout> | undefined;
   const stopDurationRetry = () => {
@@ -180,8 +215,6 @@ export function SongExcerptComposer(props: {
   const stopChecking = () => {
     stopDurationRetry();
     stopPlanCheck();
-    if (timingRetry !== undefined) clearTimeout(timingRetry);
-    timingRetry = undefined;
   };
 
   // The playhead is watched on animation frames rather than on `timeupdate`,
@@ -267,6 +300,7 @@ export function SongExcerptComposer(props: {
   onCleanup(() => {
     stopWatching();
     stopChecking();
+    preparePoller.dispose();
     if (retainTimer !== undefined) clearTimeout(retainTimer);
     audio?.pause();
     pending?.abort();
@@ -279,44 +313,69 @@ export function SongExcerptComposer(props: {
   const requestTiming = async (
     songPostId: string,
     mine: number,
-    attempt = 0,
+    fromPoller = false,
   ) => {
     if (!preflight || communityId === undefined) return;
+    stopPlanCheck();
+    if (!fromPoller) preparePoller.reset();
+    const controller = new AbortController();
+    check = controller;
+    const onLoadAbort = () => controller.abort();
+    pending?.signal.addEventListener("abort", onLoadAbort, { once: true });
     try {
       const response = await preflight(
         { path: { communityId }, body: { song_post_id: songPostId } },
-        pending?.signal,
+        controller.signal,
       );
-      if (mine !== generation) return;
+      if (mine !== generation || check !== controller) return;
+      check = undefined;
       const known = canonicalTiming(response);
       if (known) {
+        preparePoller.reset();
         setTiming(known);
-        setBounds((current) =>
-          current.endMs > 0 ? clampExcerpt(current, known.durationMs) : current,
-        );
+        const currentBounds = bounds();
+        if (currentBounds.endMs > 0) {
+          const clamped = clampExcerpt(currentBounds, known.durationMs);
+          setBounds(clamped);
+          if (fromPoller || plan().kind === "measuring") {
+            void checkPlan(songPostId, clamped, true);
+          }
+        } else if (plan().kind === "measuring") {
+          setPlanState({ kind: "none" });
+          reportPlan?.({ kind: "none" });
+        }
         return;
       }
-      if (response.state === "unavailable")
+      if (response.state === "unavailable") {
+        preparePoller.reset();
         setPlan({ kind: "timing_unavailable" });
-      else if (response.state === "measuring" && attempt < 30) {
-        if (plan().kind === "none") {
+      } else if (response.state === "measuring") {
+        if (plan().kind === "none" || plan().kind === "checking" || !fromPoller) {
           setPlan({ kind: "measuring", retryAfterMs: response.retry_after_ms });
         }
-        timingRetry = setTimeout(
-          () => void requestTiming(songPostId, mine, attempt + 1),
-          response.retry_after_ms,
-        );
+        pendingRetry = () => {
+          if (mine !== generation) return;
+          const chosen = bounds();
+          if (chosen.endMs > 0) void checkPlan(songPostId, chosen, true);
+          else void requestTiming(songPostId, mine, true);
+        };
+        preparePoller.schedule();
       }
     } catch (failure) {
-      if (mine !== generation || !(failure instanceof ApiClientError)) return;
+      if (mine !== generation || check !== controller) return;
+      check = undefined;
+      if (controller.signal.aborted || !(failure instanceof ApiClientError)) return;
       const state = songPlanFromError(failure);
       if (
         state.kind === "not_available" ||
         state.kind === "ineligible" ||
         state.kind === "timing_unavailable"
       ) {
+        preparePoller.reset();
         setPlan(state);
       }
+    } finally {
+      pending?.signal.removeEventListener("abort", onLoadAbort);
     }
   };
 
@@ -326,13 +385,14 @@ export function SongExcerptComposer(props: {
   const checkPlan = async (
     songPostId: string,
     chosen: ExcerptBounds,
-    attempt = 0,
+    fromPoller = false,
   ) => {
     if (!preflight || communityId === undefined) return;
     stopPlanCheck();
+    if (!fromPoller) preparePoller.reset();
     const controller = new AbortController();
     check = controller;
-    if (attempt === 0 && plan().kind !== "measuring")
+    if (!fromPoller && plan().kind !== "measuring")
       setPlan({ kind: "checking" });
     let next: SongPlanState;
     try {
@@ -358,21 +418,47 @@ export function SongExcerptComposer(props: {
     }
     if (check !== controller) return;
     check = undefined;
-    setPlan(next);
-    // A song still being measured is asked again, for about a minute at the
-    // server's suggested pace, and then left for the author to retry.
-    if (next.kind === "measuring" && attempt < 30) {
-      recheck = setTimeout(
-        () => void checkPlan(songPostId, chosen, attempt + 1),
-        next.retryAfterMs,
-      );
+    const latest = bounds();
+    const moved =
+      latest.endMs > 0 &&
+      (latest.startMs !== chosen.startMs || latest.endMs !== chosen.endMs);
+    if (next.kind === "measuring") {
+      setPlan(next);
+      pendingRetry = () => {
+        if (currentPostId() !== songPostId) return;
+        const current = bounds();
+        void checkPlan(songPostId, current.endMs > 0 ? current : chosen, true);
+      };
+      preparePoller.schedule();
+    } else if (moved) {
+      void checkPlan(songPostId, latest, fromPoller);
+    } else {
+      preparePoller.reset();
+      setPlan(next);
     }
   };
 
   const scheduleCheck = (songPostId: string, chosen: ExcerptBounds) => {
+    if (plan().kind === "measuring") {
+      // Keep the single active waiting loop; check the latest excerpt next.
+      pendingRetry = () => {
+        if (currentPostId() !== songPostId) return;
+        const latest = bounds();
+        void checkPlan(songPostId, latest.endMs > 0 ? latest : chosen, true);
+      };
+      return;
+    }
     if (planTimer !== undefined) clearTimeout(planTimer);
     planTimer = setTimeout(() => {
       planTimer = undefined;
+      if (plan().kind === "measuring") {
+        pendingRetry = () => {
+          if (currentPostId() !== songPostId) return;
+          const latest = bounds();
+          void checkPlan(songPostId, latest.endMs > 0 ? latest : chosen, true);
+        };
+        return;
+      }
       void checkPlan(songPostId, chosen);
     }, 350);
   };
@@ -394,9 +480,9 @@ export function SongExcerptComposer(props: {
     // now, not when the debounce fires: publishing in between must not submit
     // an interval the author has already moved away from, and an answer still
     // in flight for the old window must not become the plan.
-    if (preflight && communityId !== undefined) {
+    if (preflight && communityId !== undefined && plan().kind !== "measuring") {
       stopPlanCheck();
-      if (plan().kind !== "measuring") setPlan({ kind: "checking" });
+      setPlan({ kind: "checking" });
     }
     const title = currentTitle();
     const audioUrl = currentAudioUrl();
@@ -452,6 +538,9 @@ export function SongExcerptComposer(props: {
     pendingRestore = undefined;
     stopPlayback();
     stopChecking();
+    preparePoller.reset();
+    wasMeasuring = false;
+    setReadyAnnouncement("");
     if (retainTimer !== undefined) clearTimeout(retainTimer);
     setNote(undefined);
     setAudioProblem(undefined);
@@ -468,6 +557,9 @@ export function SongExcerptComposer(props: {
     lastRequest = request;
     stopPlayback();
     stopChecking();
+    preparePoller.reset();
+    wasMeasuring = false;
+    setReadyAnnouncement("");
     if (retainTimer !== undefined) clearTimeout(retainTimer);
     setNote(undefined);
     setAudioProblem(undefined);
@@ -637,7 +729,9 @@ export function SongExcerptComposer(props: {
       case "ineligible":
         return songReservationRefusalText(current.reasonCode);
       case "failed":
-        return "Couldn’t use this part of the song.";
+        return current.timedOut
+          ? videoPostText("takesLonger")
+          : "Couldn’t use this part of the song.";
       case "ready":
         return undefined;
     }
@@ -682,7 +776,12 @@ export function SongExcerptComposer(props: {
   };
 
   return (
-    <section class="grid min-w-0 grid-cols-1 gap-3" aria-label="Song excerpt">
+    <section
+      class="grid min-w-0 grid-cols-1 gap-3 focus:outline-none"
+      aria-label="Song excerpt"
+      ref={section}
+      tabindex={-1}
+    >
       <Show when={source().kind === "idle"}>
         <SongPicker
           communityId={communityId}
@@ -871,11 +970,30 @@ export function SongExcerptComposer(props: {
                     <Show
                       when={plan().kind === "checking"}
                       fallback={
-                        <Type as="p" variant="caption" role="alert">
-                          {preflight
-                            ? planText()
-                            : "Video posts aren’t available right now."}
-                        </Type>
+                        <Show
+                          when={
+                            plan().kind === "failed" &&
+                            Boolean(
+                              (plan() as { timedOut?: true }).timedOut,
+                            )
+                          }
+                          fallback={
+                            <Type as="p" variant="caption" role="alert">
+                              {preflight
+                                ? planText()
+                                : "Video posts aren’t available right now."}
+                            </Type>
+                          }
+                        >
+                          <Type
+                            as="p"
+                            variant="caption"
+                            role="status"
+                            {...wordsAttrs(planText() ?? "")}
+                          >
+                            {planText()}
+                          </Type>
+                        </Show>
                       }
                     >
                       <Spinner label="Checking song" />
@@ -896,13 +1014,17 @@ export function SongExcerptComposer(props: {
                   <Button
                     onClick={() => {
                       const id = currentPostId();
-                      if (id) void checkPlan(id, bounds());
+                      if (!id) return;
+                      const chosen = bounds();
+                      if (chosen.endMs > 0) void checkPlan(id, chosen);
+                      else void requestTiming(id, generation);
                     }}
                     size="sm"
                     type="button"
                     variant="secondary"
+                    {...wordsAttrs(videoPostText("tryAgainLabel"))}
                   >
-                    Try again
+                    {videoPostText("tryAgainLabel")}
                   </Button>
                 </Show>
               </Show>
@@ -926,6 +1048,15 @@ export function SongExcerptComposer(props: {
           </>
         )}
       </Show>
+      <p
+        class="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        {...wordsAttrs(readyAnnouncement())}
+      >
+        {readyAnnouncement()}
+      </p>
     </section>
   );
 }

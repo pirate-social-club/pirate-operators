@@ -179,7 +179,7 @@ export type SongPlanState =
   | { readonly kind: "timing_unavailable" }
   | { readonly kind: "refused"; readonly reason: SongIntervalRefusal }
   | { readonly kind: "ineligible"; readonly reasonCode: SongVideoIneligibility }
-  | { readonly kind: "failed"; readonly retryable: boolean }
+  | { readonly kind: "failed"; readonly retryable: boolean; readonly timedOut?: true }
   | { readonly kind: "ready"; readonly selection: SongVideoSelection };
 
 /** The author's soundtrack choice, tracked apart from the server's verdict on

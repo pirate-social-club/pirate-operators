@@ -1,5 +1,5 @@
 import type { JSX } from "@solidjs/web";
-import { createSignal, onCleanup, Show, untrack } from "solid-js";
+import { createEffect, createSignal, onCleanup, Show, untrack } from "solid-js";
 import type {
   StudyLesson,
   StudySong,
@@ -26,10 +26,11 @@ import { readableError } from "../ui/readable-error.ts";
 import { ActivityStatusShell } from "../ui/activity-status-shell.tsx";
 import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../live/chain-wait.ts";
 import {
-  SONG_PREPARE_WAIT_MS,
+  createPreparePoller,
   songPrepareWords,
   waitsForStudySong,
 } from "../live/song-prepare-wait.ts";
+import { wordsAttrs } from "../live-status-locale.ts";
 import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, recheckIfForbidden } from "../live/account-restricted.ts";
 
 export interface StudyPageProps {
@@ -99,7 +100,10 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
   const [client, setClient] = createSignal<StudyClient>();
   const [error, setError] = createSignal("");
   const [chainWaits, setChainWaits] = createSignal(false);
-  const [preparing, setPreparing] = createSignal(false);
+  const [waitState, setWaitState] = createSignal<"preparing" | "slow" | null>(
+    null,
+  );
+  const [readyAnnouncement, setReadyAnnouncement] = createSignal("");
   const [auth, setAuth] = createSignal(false);
   const [authMessage, setAuthMessage] = createSignal(
     "You were signed out. Sign in again.",
@@ -110,7 +114,10 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
   let terminalId: string | undefined,
     polls = 0,
     timer: ReturnType<typeof setTimeout> | undefined,
-    loadTimer: ReturnType<typeof setTimeout> | undefined;
+    loadTimer: ReturnType<typeof setTimeout> | undefined,
+    container: HTMLDivElement | undefined,
+    wasWaiting = false,
+    focusOnReady = false;
   let active = true,
     generation = 0;
   const owned = () =>
@@ -123,11 +130,32 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
     props.startHandoff === owner.startHandoff;
   const current = () => owned() && !auth();
   const clearActions = () => actions?.(null);
+  const preparePoller = createPreparePoller({
+    onRetry: () => {
+      if (current()) void load(true);
+    },
+    onTimeout: () => {
+      if (!current()) return;
+      setWaitState("slow");
+    },
+  });
+  createEffect(
+    () => Boolean(client()),
+    (ready) => {
+      if (!ready || !focusOnReady) return;
+      focusOnReady = false;
+      queueMicrotask(() => {
+        if (!current() || !client()) return;
+        container?.querySelector<HTMLElement>("main")?.focus();
+      });
+    },
+  );
   onCleanup(() => {
     active = false;
     generation += 1;
     clearTimeout(timer);
     clearTimeout(loadTimer);
+    preparePoller.dispose();
     clearActions();
   });
   const request = async <T,>(path: string, body?: unknown, opening?: boolean) => {
@@ -152,7 +180,8 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
     terminalId = undefined;
     clearTimeout(timer);
     clearTimeout(loadTimer);
-    setPreparing(false);
+    preparePoller.cancel();
+    setWaitState(null);
     setAuthMessage(learningAuthorityMessage(error));
     setAuth(true);
     // Unmount the actual Screen so its owned adapter and recorder clean up.
@@ -190,9 +219,12 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
     const revision = ++generation;
     clearActions();
     if (!quiet) {
-      setPreparing(false);
+      preparePoller.reset();
+      setWaitState(null);
       setError("");
       setChainWaits(false);
+    } else {
+      preparePoller.cancel();
     }
     setClient(undefined);
     try {
@@ -203,9 +235,15 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
         true,
       );
       if (!current() || generation !== revision) return;
-      setPreparing(false);
+      preparePoller.reset();
+      setWaitState(null);
       setError("");
       setChainWaits(false);
+      if (wasWaiting) {
+        wasWaiting = false;
+        focusOnReady = true;
+        setReadyAnnouncement(songPrepareWords().studyReady);
+      }
       setClient(
         createStudyClient(
           song,
@@ -225,15 +263,16 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
     } catch (error) {
       if (!current() || generation !== revision) return;
       if (waitsForStudySong(error)) {
-        setPreparing(true);
+        wasWaiting = true;
+        setWaitState("preparing");
         setError("");
         setChainWaits(false);
-        loadTimer = setTimeout(() => {
-          if (current() && generation === revision) void load(true);
-        }, SONG_PREPARE_WAIT_MS);
+        preparePoller.schedule();
         return;
       }
-      setPreparing(false);
+      preparePoller.reset();
+      wasWaiting = false;
+      setWaitState(null);
       if (waitsForChain(error)) {
         setChainWaits(true);
         setError(chainWaitWords().page);
@@ -330,64 +369,93 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
       if (!!active) void load();
     });
   return (
-    <Show
-      when={!auth()}
-      fallback={isCheckingAccountRestricted() ? <StudyLoading onExit={props.onExit} /> : (
-        <StudyAuthRequiredState
-          title={isAccountRestricted() ? accountRestrictedSentence() : "Sign in to study"}
-          description={isAccountRestricted() ? undefined : authMessage()}
-          onConnect={isAccountRestricted() ? undefined : props.onConnect}
-          onExit={props.onExit}
-        />
-      )}
-    >
+    <div class="contents" ref={container}>
       <Show
-        when={client()}
-        fallback={
-          <Show
-            when={!preparing()}
-            fallback={
-              <ActivityStatusShell
-                title={songPrepareWords().study}
-                description={songPrepareWords().page}
-                tone="waiting"
-                exitIcon="close"
-                exitLabel="Exit study"
-                onExit={props.onExit}
-                asMain
-                mainLabel={`Study: ${props.title}`}
-              />
-            }
-          >
-            <Show
-              when={error()}
-              fallback={<StudyLoading onExit={props.onExit} />}
-            >
-              <StudyRouteLoadFailureState
-                title={chainWaits() ? chainWaitWords().title : "Couldn’t load this lesson"}
-                description={error()}
-                onRetry={() => void load()}
-                onGoHome={props.onExit}
-              />
-            </Show>
-          </Show>
-        }
-      >
-        {(value) => (
-          <StudyScreen
-            client={value()}
-            account={props.account}
-            postId={owner.postId}
-            lessonId={owner.lessonId}
-            completionCapability={props.completionCapability}
-            onLesson={observe}
-            onLessonCleared={clearActions}
+        when={!auth()}
+        fallback={isCheckingAccountRestricted() ? <StudyLoading onExit={props.onExit} /> : (
+          <StudyAuthRequiredState
+            title={isAccountRestricted() ? accountRestrictedSentence() : "Sign in to study"}
+            description={isAccountRestricted() ? undefined : authMessage()}
+            onConnect={isAccountRestricted() ? undefined : props.onConnect}
             onExit={props.onExit}
-            onConnect={props.onConnect}
-            rewardSlot={props.rewardSlot}
           />
         )}
+      >
+        <Show
+          when={client()}
+          fallback={
+            <Show
+              when={waitState()}
+              fallback={
+                <Show
+                  when={error()}
+                  fallback={<StudyLoading onExit={props.onExit} />}
+                >
+                  <StudyRouteLoadFailureState
+                    title={chainWaits() ? chainWaitWords().title : "Couldn’t load this lesson"}
+                    description={error()}
+                    onRetry={() => void load()}
+                    onGoHome={props.onExit}
+                  />
+                </Show>
+              }
+            >
+              {(state) => (
+                <ActivityStatusShell
+                  title={
+                    state() === "preparing"
+                      ? songPrepareWords().study
+                      : songPrepareWords().takesLonger
+                  }
+                  description={
+                    state() === "preparing"
+                      ? songPrepareWords().page
+                      : undefined
+                  }
+                  tone={state() === "preparing" ? "waiting" : "retryable"}
+                  exitIcon="close"
+                  exitLabel="Exit study"
+                  onExit={props.onExit}
+                  asMain
+                  mainLabel={`Study: ${props.title}`}
+                  primaryAction={
+                    state() === "slow"
+                      ? {
+                          label: songPrepareWords().tryAgain,
+                          onClick: () => void load(),
+                        }
+                      : undefined
+                  }
+                />
+              )}
+            </Show>
+          }
+        >
+          {(value) => (
+            <StudyScreen
+              client={value()}
+              account={props.account}
+              postId={owner.postId}
+              lessonId={owner.lessonId}
+              completionCapability={props.completionCapability}
+              onLesson={observe}
+              onLessonCleared={clearActions}
+              onExit={props.onExit}
+              onConnect={props.onConnect}
+              rewardSlot={props.rewardSlot}
+            />
+          )}
+        </Show>
       </Show>
-    </Show>
+      <p
+        class="sr-only"
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        {...wordsAttrs(readyAnnouncement())}
+      >
+        {readyAnnouncement()}
+      </p>
+    </div>
   );
 }

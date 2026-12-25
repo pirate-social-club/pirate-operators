@@ -120,10 +120,17 @@ const lesson = () => ({
   qualification: "not_evaluated",
 });
 
+type KaraokePhase =
+  | "catalog_pending"
+  | "karaoke_preparing"
+  | "karaoke_coming_tomorrow"
+  | "karaoke_timing_unavailable"
+  | "ready";
+
 interface FixtureState {
   posts: readonly Record<string, unknown>[];
   videos?: readonly Record<string, unknown>[];
-  karaokePhase: "catalog_pending" | "karaoke_timing_unavailable" | "ready";
+  karaokePhase: KaraokePhase;
   studyPending: boolean;
   mediaPending: boolean;
 }
@@ -160,8 +167,44 @@ const shortFeedPost = {
   practice: { chainId: 6343, postsContract, study: false },
 };
 
+const FIVE_MIN_STEPS = [
+  5_000, 10_000, 20_000,
+  30_000, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000, 30_000,
+  25_000,
+];
+
+async function drainPageTasks(page: Page) {
+  await page.evaluate(
+    () =>
+      new Promise<void>((resolve) => {
+        const turn = (next: () => void) => {
+          const ch = new MessageChannel();
+          ch.port1.onmessage = () => next();
+          ch.port2.postMessage(0);
+        };
+        turn(() => turn(resolve));
+      }),
+  );
+}
+
+async function advanceForResponse(page: Page, pathSuffix: string, ms: number) {
+  const response = page.waitForResponse((res) =>
+    new URL(res.url()).pathname.endsWith(pathSuffix),
+  );
+  await page.clock.runFor(ms);
+  await (await response).finished();
+  await drainPageTasks(page);
+}
+
 async function serve(page: Page, state: FixtureState) {
   const samples = 20 * 48_000;
+  const counts = {
+    karaoke: 0,
+    attempt: 0,
+    studySong: 0,
+    proof: 0,
+    mediaSong: 0,
+  };
   await page.route(`${origin}/**`, async (route) => {
     const request = route.request();
     const url = new URL(request.url());
@@ -252,10 +295,11 @@ async function serve(page: Page, state: FixtureState) {
     }
     if (path.endsWith("/playback")) return;
     if (path === `/api/public/posts/${freshPostId}/karaoke`) {
+      counts.karaoke++;
       if (state.karaokePhase === "catalog_pending")
         return route.fulfill({ status: 503, json: { error: "catalog_pending" } });
-      if (state.karaokePhase === "karaoke_timing_unavailable")
-        return route.fulfill({ status: 404, json: { error: "karaoke_timing_unavailable" } });
+      if (state.karaokePhase !== "ready")
+        return route.fulfill({ status: 404, json: { error: state.karaokePhase } });
       return route.fulfill({
         json: {
           lines: [
@@ -276,9 +320,11 @@ async function serve(page: Page, state: FixtureState) {
       return route.fulfill({ contentType: "audio/wav", body: audioWav });
     }
     if (path === "/api/karaoke/attempt") {
+      counts.attempt++;
       return route.fulfill({ json: { state: "none" } });
     }
     if (path === "/api/study/song") {
+      counts.studySong++;
       if (state.studyPending)
         return route.fulfill({ status: 503, json: { error: "catalog_pending" } });
       return route.fulfill({ json: studySong });
@@ -287,6 +333,7 @@ async function serve(page: Page, state: FixtureState) {
       return route.fulfill({ json: lesson() });
     }
     if (path === `/api/public/posts/${freshPostId}/proof`) {
+      counts.proof++;
       return route.fulfill({
         json: {
           schema: "pirate.community-publication-proof/1",
@@ -302,6 +349,7 @@ async function serve(page: Page, state: FixtureState) {
       });
     }
     if (path === `/api/media/songs/${freshPostId}`) {
+      counts.mediaSong++;
       if (state.mediaPending)
         return route.fulfill({ status: 503, json: { error: "catalog_pending" } });
       return route.fulfill({
@@ -355,29 +403,109 @@ async function serve(page: Page, state: FixtureState) {
       body: await readFile(file),
     }).catch(() => undefined);
   });
+  return counts;
 }
 
-test("Karaoke tapped while preparing waits calmly and opens by itself", async ({ page }) => {
-  test.setTimeout(60_000);
+test("Karaoke backs off on a set clock, skips /attempt on retries, announces and focuses main when ready", async ({ page }) => {
+  await page.clock.install();
   const state: FixtureState = {
     posts: [freshFeedPost],
     karaokePhase: "catalog_pending",
     studyPending: false,
     mediaPending: false,
   };
-  await serve(page, state);
+  const counts = await serve(page, state);
   await page.goto(`${origin}/#song-${freshPostId}`);
-  await page.getByRole("link", { name: "Karaoke", exact: true }).click();
+  const karaokeLink = page.getByRole("link", { name: "Karaoke", exact: true });
+  await expect(karaokeLink).toBeVisible();
+  await page.clock.pauseAt(await page.evaluate(() => Date.now()));
+  await karaokeLink.click();
+
   await expect(page.getByRole("heading", { name: "Getting Karaoke ready", level: 1 })).toBeVisible();
-  await expect(page.getByText("This page goes on by itself.")).toBeVisible();
+  await drainPageTasks(page);
+  await expect(page.getByText("It opens by itself.", { exact: true })).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
+  expect(counts.karaoke).toBe(1);
+  expect(counts.attempt).toBe(1);
+
+  // 5 s backoff: no poll at 4.9 s, poll #2 at 5 s without calling /attempt.
+  state.karaokePhase = "karaoke_preparing";
+  await page.clock.runFor(4_900);
+  expect(counts.karaoke).toBe(1);
+  await advanceForResponse(page, "/karaoke", 200);
+  expect(counts.karaoke).toBe(2);
+  expect(counts.attempt).toBe(1);
+
+  // 10 s backoff opens Karaoke, announces once to screen readers, and focuses main.
   state.karaokePhase = "ready";
-  await expect(page.getByText("First harbor line").first()).toBeVisible({ timeout: 20_000 });
+  await page.clock.runFor(9_900);
+  expect(counts.karaoke).toBe(2);
+  await advanceForResponse(page, "/karaoke", 200);
+  await expect(page.getByText("First harbor line").first()).toBeVisible();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Karaoke is ready" }),
+  ).toHaveCount(1);
+  await expect(page.locator(".live-karaoke main")).toBeFocused();
 });
 
-test("Study hides on short-lyric songs everywhere and waits calmly on a song just posted", async ({ page }) => {
-  test.setTimeout(60_000);
+test("Karaoke shows calm non-polling pages for coming later and unavailable, and stops at 5 minutes with Try again", async ({ page }) => {
+  await page.clock.install();
+  const state: FixtureState = {
+    posts: [freshFeedPost],
+    karaokePhase: "karaoke_coming_tomorrow",
+    studyPending: false,
+    mediaPending: false,
+  };
+  const counts = await serve(page, state);
+
+  await page.goto(`${origin}/?sing=${freshPostId}`);
+  await expect(page.getByRole("heading", { name: "Karaoke comes later", level: 1 })).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
+  const laterCalls = counts.karaoke;
+  await page.clock.runFor(60_000);
+  expect(counts.karaoke).toBe(laterCalls);
+
+  state.karaokePhase = "karaoke_timing_unavailable";
+  await page.goto(`${origin}/?sing=${freshPostId}`);
+  await expect(page.getByRole("heading", { name: "Karaoke isn’t available for this song", level: 1 })).toBeVisible();
+  await expect(page.getByRole("alert")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
+  const unavailCalls = counts.karaoke;
+  await page.clock.runFor(60_000);
+  expect(counts.karaoke).toBe(unavailCalls);
+
+  // Preparing caps at 5 minutes and switches to "This takes longer than usual" + "Try again".
+  state.karaokePhase = "karaoke_preparing";
+  await page.goto(`${origin}/#song-${freshPostId}`);
+  const link = page.getByRole("link", { name: "Karaoke", exact: true });
+  await expect(link).toBeVisible();
+  await page.clock.pauseAt(await page.evaluate(() => Date.now()));
+  const startCalls = counts.karaoke;
+  await link.click();
+  await expect(page.getByRole("heading", { name: "Getting Karaoke ready", level: 1 })).toBeVisible();
+  await drainPageTasks(page);
+  expect(counts.karaoke).toBe(startCalls + 1);
+  for (const step of FIVE_MIN_STEPS) {
+    const before = counts.karaoke;
+    await advanceForResponse(page, "/karaoke", step);
+    expect(counts.karaoke).toBe(before + 1);
+  }
+  await expect(page.getByRole("heading", { name: "This takes longer than usual", level: 1 })).toBeVisible();
+  const retry = page.getByRole("button", { name: "Try again", exact: true });
+  await expect(retry).toBeVisible();
+  const atTimeout = counts.karaoke;
+  await page.clock.runFor(60_000);
+  expect(counts.karaoke).toBe(atTimeout);
+
+  state.karaokePhase = "ready";
+  await retry.click();
+  await expect(page.getByText("First harbor line").first()).toBeVisible();
+});
+
+test("Study hides on short-lyric songs everywhere and waits calmly on a set clock", async ({ page }) => {
+  await page.clock.install();
   const state: FixtureState = {
     posts: [shortFeedPost, freshFeedPost],
     videos: [
@@ -395,7 +523,7 @@ test("Study hides on short-lyric songs everywhere and waits calmly on a song jus
     studyPending: true,
     mediaPending: false,
   };
-  await serve(page, state);
+  const counts = await serve(page, state);
 
   // Video home rail omits Study on the short-lyric song.
   await page.goto(`${origin}/#/`);
@@ -418,16 +546,27 @@ test("Study hides on short-lyric songs everywhere and waits calmly on a song jus
   await page.goto(`${origin}/?study=${shortPostId}`);
   await expect(page.getByRole("heading", { name: "Not available here" })).toBeVisible();
 
-  // Tapping Study on a newly posted 4-line song waits calmly and opens by itself.
+  // Tapping Study on a newly posted 4-line song waits calmly and opens on the 5 s check.
   await page.goto(`${origin}/#song-${freshPostId}`);
-  await page.getByRole("link", { name: "Study", exact: true }).click();
+  const studyLink = page.getByRole("link", { name: "Study", exact: true });
+  await expect(studyLink).toBeVisible();
+  await page.clock.pauseAt(await page.evaluate(() => Date.now()));
+  await studyLink.click();
   await expect(page.getByRole("heading", { name: "Getting Study ready", level: 1 })).toBeVisible();
-  await expect(page.getByText("This page goes on by itself.")).toBeVisible();
+  await drainPageTasks(page);
+  await expect(page.getByText("It opens by itself.", { exact: true })).toBeVisible();
   await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Go Home" })).toHaveCount(0);
+  expect(counts.studySong).toBe(1);
+
   state.studyPending = false;
-  await expect(page.getByText("First harbor line").first()).toBeVisible({ timeout: 20_000 });
+  await advanceForResponse(page, "/api/study/song", 5_100);
+  await expect(page.getByText("First harbor line").first()).toBeVisible();
+  await expect(
+    page.getByRole("status").filter({ hasText: "Study is ready" }),
+  ).toHaveCount(1);
+  await expect(page.locator(".live-study-overlay main")).toBeFocused();
 });
 
 test("song picker with no songs says so in one short sentence without speaking of links, English and Arabic", async ({ page }) => {
@@ -460,27 +599,60 @@ test("song picker with no songs says so in one short sentence without speaking o
   await expect(emptyAr).toHaveAttribute("dir", "rtl");
 });
 
-test("Use this song on a song just posted waits calmly and goes on once catalog_confirm finishes", async ({ page }) => {
-  test.setTimeout(45_000);
+test("Use this song runs one loop without polling /proof, stops turning Next on timeout, and reaches ready", async ({ page }) => {
+  await page.clock.install();
   const state: FixtureState = {
     posts: [freshFeedPost],
     karaokePhase: "ready",
     studyPending: false,
     mediaPending: true,
   };
-  await serve(page, state);
+  const counts = await serve(page, state);
   await page.goto(`${origin}/#song-${freshPostId}`);
-  await page.getByRole("button", { name: "Post options" }).click();
+  const optionsButton = page.getByRole("button", { name: "Post options" });
+  await expect(optionsButton).toBeVisible();
+  await page.clock.pauseAt(await page.evaluate(() => Date.now()));
+  await optionsButton.click();
   await page.getByRole("menuitem", { name: "Use this song" }).click();
   await expect.poll(() => new URL(page.url()).hash).toBe("#/publish");
 
   const start = page.getByRole("group", { name: "Start", exact: true });
   await expect(start.getByText("Harbor Lights", { exact: true })).toBeVisible();
   await expect(start.getByText("Getting this song ready", { exact: true })).toBeVisible();
+  await drainPageTasks(page);
+  await expect(start.locator('[data-song-plan="measuring"]')).toHaveCount(1);
   await expect(start.getByRole("alert")).toHaveCount(0);
   await expect(start.getByRole("button", { name: "Try again" })).toHaveCount(0);
+  const initialProofs = counts.proof;
+  const initialMedia = counts.mediaSong;
 
+  // Click Next once audio duration is known while measuring; it waits, then
+  // stops turning once the 5-minute cap hits.
+  const next = start.getByRole("button", { name: "Next", exact: true });
+  await expect(next).toBeEnabled();
+  await next.click();
+  await expect(next).toHaveAttribute("aria-busy", "true");
+
+  // Single 5 s backoff loop with zero extra /proof calls while catalog_pending.
+  for (const step of FIVE_MIN_STEPS) {
+    const before = counts.mediaSong;
+    await advanceForResponse(page, `/api/media/songs/${freshPostId}`, step);
+    expect(counts.mediaSong).toBe(before + 1);
+    expect(counts.proof).toBe(initialProofs);
+  }
+  expect(counts.mediaSong).toBe(initialMedia + FIVE_MIN_STEPS.length);
+  await expect(start.getByText("This takes longer than usual", { exact: true })).toBeVisible();
+  const retry = start.getByRole("button", { name: "Try again", exact: true });
+  await expect(retry).toBeVisible();
+  await expect(next).not.toHaveAttribute("aria-busy", "true");
+
+  // Once catalog_confirm finishes, Try again brings the plan cleanly to ready.
   state.mediaPending = false;
-  await expect(start.getByText("Getting this song ready", { exact: true })).toHaveCount(0, { timeout: 10_000 });
-  await expect(start.getByRole("button", { name: "Next", exact: true })).toBeEnabled();
+  await retry.click();
+  await expect(start.locator('[data-song-plan="ready"]')).toHaveCount(1);
+  await expect(start.getByText("Getting this song ready", { exact: true })).toHaveCount(0);
+  await expect(
+    start.getByRole("status").filter({ hasText: "Song is ready" }),
+  ).toHaveCount(1);
+  expect(counts.proof).toBe(initialProofs + 1);
 });
