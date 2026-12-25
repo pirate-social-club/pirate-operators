@@ -1001,11 +1001,9 @@ class Upgrade(unittest.TestCase):
 
         # 3. A specific stage-forward refusal keeps its own next message.
         s3 = Server()
-        s3.refuse.add("release-control")
-        s3.lock = "tool"
+        s3.boot, s3.lock, s3.on, s3.running = 2, "tool", set(), {}
         s3.done.update(owner=True, plan=PLAN, stage="forward")
-        s3.on = set()
-        s3.running = {}
+        s3.tool = lambda action, *flags: False
         self.assertEqual(command(s3), 5)
         last3 = json.loads(s3.said.splitlines()[-1])
         self.assertEqual(last3["error"], "upgrade_lock_not_released")
