@@ -1281,6 +1281,115 @@ test("S4 a lost create reply and externally started successor preserve data on r
   );
 });
 
+test("start-stopped-predecessor journals and starts only the verified existing container", async (t) => {
+  const f = await createDisposableInstallationFixture(t);
+  const journalPath = join(f.dirs.plan, "web2-upgrade-journal.json");
+  const fastConfig = await f.writeCliConfig(
+    { readback: { expectedPostId: f.postId, timeoutMs: 3_000 } },
+    join(f.root, "fast-readback.json"),
+  );
+  await execFileAsync(f.docker.docker, ["container", "stop", f.gen1ContainerId]);
+  const stoppedState = await f.docker.readState();
+  assert.deepEqual(stoppedState.containers.map((c) => [c.Id, c.State.Running]), [[f.gen1ContainerId, false]]);
+
+  // Without the opt-in flag, an ordinary upgrade still refuses a stopped predecessor.
+  const unavailable = /^(ECONNREFUSED|web2_upgrade_baseline_capture_failed)$/;
+  await assertCliRefusal({
+    label: "stopped without flag",
+    result: await runOperatorCli(fastConfig, "upgrade"),
+    expectedErrorId: unavailable,
+    journalPath,
+    expectedJournalPhase: null,
+  });
+
+  // With the flag: refuses if container is missing (never creates one).
+  await f.docker.writeState({ ...stoppedState, containers: [] });
+  await assertCliRefusal({
+    label: "missing container with flag",
+    result: await runOperatorCli(fastConfig, "upgrade", ["--start-stopped-predecessor"]),
+    expectedErrorId: unavailable,
+    journalPath,
+    expectedJournalPhase: null,
+  });
+  assert.deepEqual((await f.docker.readState()).containers, []);
+
+  // Refuses if the container's image or recorded id does not match the signed predecessor record.
+  await f.docker.writeState({
+    ...stoppedState,
+    containers: stoppedState.containers.map((c) => ({ ...c, Image: "sha256:" + "0".repeat(64) })),
+  });
+  await assertCliRefusal({
+    label: "mismatched image with flag",
+    result: await runOperatorCli(fastConfig, "upgrade", ["--start-stopped-predecessor"]),
+    expectedErrorId: "container_identity_or_config_conflict",
+    journalPath,
+    expectedJournalPhase: null,
+  });
+  await f.docker.writeState({
+    ...stoppedState,
+    containers: stoppedState.containers.map((c) => ({ ...c, Id: "f".repeat(64) })),
+  });
+  await assertCliRefusal({
+    label: "mismatched id with flag",
+    result: await runOperatorCli(fastConfig, "upgrade", ["--start-stopped-predecessor"]),
+    expectedErrorId: "original_resource_binding_changed",
+    journalPath,
+    expectedJournalPhase: null,
+  });
+
+  // Refuses if an unrelated maintenance guard is present, leaving guard and journal untouched.
+  await f.docker.writeState(stoppedState);
+  const guardPath = join(f.dirs.maintenance, "maintenance-guard.json");
+  const guard = JSON.stringify({
+    schema: "pirate.maintenance-guard/1",
+    installationId: f.installationId,
+    operationId: "unrelated-operation",
+  }) + "\n";
+  await writeFile(guardPath, guard, { mode: 0o600, flag: "wx" });
+  await assertCliRefusal({
+    label: "unrelated guard with flag",
+    result: await runOperatorCli(fastConfig, "upgrade", ["--start-stopped-predecessor"]),
+    expectedErrorId: "deployment_in_maintenance_reconcile_original_operation",
+    journalPath,
+    expectedJournalPhase: null,
+  });
+  assert.equal(await readFile(guardPath, "utf8"), guard);
+  await rm(guardPath);
+
+  // Writes starting_predecessor to the journal before starting the container; rollback restores gen 1 cleanly.
+  await f.docker.writeState({ ...stoppedState, injectStartFailure: true });
+  await assertInjectedDockerFailureReached({
+    label: "journaled start failure with flag",
+    result: await runOperatorCli(f.cliConfigPath, "upgrade", ["--start-stopped-predecessor"]),
+    docker: f.docker,
+    injectedField: "injectStartFailure",
+    journalPath,
+    expectedJournalPhase: "starting_predecessor",
+  });
+  const back = await runOperatorCli(f.cliConfigPath, "rollback");
+  assert.equal(back.exitCode, 0, back.stderr);
+  await assert.rejects(() => lstat(journalPath));
+  assert.deepEqual((await f.docker.readState()).containers.map((c) => [c.Id, c.State.Running]), [[f.gen1ContainerId, true]]);
+
+  // Stop again (simulating another reboot), fail at starting_predecessor, then complete forward retry cleanly.
+  await execFileAsync(f.docker.docker, ["container", "stop", f.gen1ContainerId]);
+  await f.docker.writeState({ ...(await f.docker.readState()), injectStartFailure: true });
+  await assertInjectedDockerFailureReached({
+    label: "second journaled start failure with flag",
+    result: await runOperatorCli(f.cliConfigPath, "upgrade", ["--start-stopped-predecessor"]),
+    docker: f.docker,
+    injectedField: "injectStartFailure",
+    journalPath,
+    expectedJournalPhase: "starting_predecessor",
+  });
+  const ok = await runOperatorCli(f.cliConfigPath, "upgrade", ["--start-stopped-predecessor"]);
+  assert.equal(ok.exitCode, 0, ok.stderr);
+  const outcome = JSON.parse(ok.stdout.trim()) as Web2StatePreservingUpgradeOutcome;
+  assert.equal(outcome.generation, 2);
+  await assert.rejects(() => lstat(journalPath));
+  assert(await lstat(join(f.dirs.plan, "web2-upgrade-completed.json")));
+});
+
 async function setupRaceFixture(t: TestContext) {
   const f = await createDisposableInstallationFixture(t);
   const st = await f.docker.readState();

@@ -328,6 +328,10 @@ export interface Web2StatePreservingUpgradeInputs {
   now: () => number;
   /** Until when a safe block that is too old is waited for. Absent: not at all. */
   waitForChainUntil?: number;
+  /** Explicit opt-in from community-upgrade: start the verified existing
+   * predecessor container if a reboot left it stopped (--restart=no) before
+   * capturing the predecessor baseline. Never creates a container. */
+  startStoppedPredecessor?: boolean;
   priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
   successorBootstrap: SignedRecord<Web2BootstrapRelease>;
   successorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
@@ -3883,12 +3887,12 @@ async function runWeb2StatePreservingUpgrade(
         planDirectory,
         resolvedWizardDirectory,
       );
-      if (dockerBinaryTransition && host.resources.every((r) => r.actual !== null) &&
+      if ((dockerBinaryTransition || inputs.startStoppedPredecessor) && host.resources.every((r) => r.actual !== null) &&
           host.resources.some((r) => r.actual.State.Running !== true)) {
-        // Updating Docker can restart its daemon, which ends the predecessor.
-        // Its own service refuses the new client, so only this can start it.
-        // Another operation's guard forbids that. Refuse before the journal,
-        // whose rollback would remove the guard.
+        // Updating Docker can restart its daemon, or a reboot during recovery of
+        // a broken prior upgrade leaves the predecessor stopped (--restart=no).
+        // Another operation's guard forbids starting it. Refuse before the
+        // journal, whose rollback would remove the guard.
         await assertStartAllowed(priorPolicy.target.maintenanceDirectory);
         await danceRenderer.require(captured.priorPolicy, captured.trust);
         // The journal comes first. From here only this operation's retry or
