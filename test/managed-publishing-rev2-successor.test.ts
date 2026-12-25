@@ -36,8 +36,15 @@ test("only a safe head known to be behind the registration lets managed setup re
     const { chain, registration } = f;
     const read = () => readPinnedManagedCommunity(registration, { initialSetup: true });
     const registered = (await chain.client.getTransactionReceipt({ hash: chain.original.transactionHash })).blockNumber;
+    assert.ok(registered > chain.profile.deploymentBlock, "fixture registration must be after deploymentBlock");
     await chain.holdSafe(registered - 1n);
+    const beforeLogs = chain.logSearches.length;
     assert.equal((await read()).configurationRevision, 1);
+    const provisionalLogs = chain.logSearches.slice(beforeLogs);
+    assert.ok(
+      provisionalLogs.length > 0 && provisionalLogs.every((from) => from === registered),
+      `provisional managed read must anchor eth_getLogs at registration block ${registered}, got ${provisionalLogs}`,
+    );
 
     chain.safeUnavailable(true);
     await assert.rejects(read(), /safe block not found/);
