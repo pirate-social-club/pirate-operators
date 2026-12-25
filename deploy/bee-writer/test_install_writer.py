@@ -1028,6 +1028,54 @@ class BesideSite(Case):
         host.up = False
         self.assertEqual((osv.watch(host, run)["status"], room()["full"]), ("disk_missing", True))
 
+    def test_status_and_watch_check_the_running_proxy_after_a_site_is_admitted(self):
+        host, run = Beside(fresh()), Path("/tmp/work/run")
+        self.waits(host)
+        host.answers = {"/readiness": {"status": "ready"}, "/chainstate": {"block": 1000, "chainTip": 1005}, "/peers": {"peers": [{}]}}
+        room = lambda: json.loads((run / "room.json").read_bytes())
+        real_watch = osv.watch
+
+        def run_cmd(flag):
+            osv.watch = lambda h: real_watch(h, run)
+            try:
+                return osv.command([flag], host, iw.Setup, iw.load_choices)
+            finally:
+                osv.watch = real_watch
+        # Before the first site is admitted, the proxy does not exist yet and status stays ready.
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run_cmd("--status"), 0)
+        self.assertEqual((osv.watch(host, run)["status"], room()["proxy"]), ("ready", True))
+
+        self.joined(host)
+        self.assertEqual((osv.watch(host, run)["status"], room()["proxy"]), ("ready", True))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run_cmd("--status"), 0)
+
+        # Inactive proxy unit or port not listening reports proxy_not_running.
+        host.active.discard(iw.PROXY)
+        self.assertEqual((osv.watch(host, run)["status"], room()["proxy"]), ("proxy_not_running", False))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual((run_cmd("--status"), run_cmd("--watch")), (3, 3))
+        host.active.add(iw.PROXY)
+        real_listening = host.listening
+        host.listening = lambda port: False if port == osv.PROXY_PORT else real_listening(port)
+        self.assertEqual((osv.watch(host, run)["status"], room()["proxy"]), ("proxy_not_running", False))
+        host.listening = real_listening
+
+        # Interrupted update: new bee-proxy.mjs on disk while started stamp is still old.
+        (host.library / "bee-proxy.mjs").write_bytes(b"updated-proxy")
+        self.assertEqual((osv.watch(host, run)["status"], room()["proxy"]), ("proxy_outdated", False))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual((run_cmd("--status"), run_cmd("--watch")), (3, 3))
+
+        # Completing the update restarts the proxy and clears proxy_outdated.
+        (self.small / "bee-proxy.mjs").write_bytes(b"updated-proxy")
+        iw.PROGRAMS["bee-proxy.mjs"] = hashlib.sha256(b"updated-proxy").hexdigest()
+        self.install(host)
+        self.assertEqual((osv.watch(host, run)["status"], room()["proxy"]), ("ready", True))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run_cmd("--status"), 0)
+
     def test_the_report_names_a_lost_record_and_comes_before_the_firewall(self):
         host, run = Beside(fresh()), Path("/tmp/work/run")
         self.waits(host)

@@ -812,9 +812,10 @@ test("the local copy of a video stays until the bucket in use has the file", asy
   assert.deepEqual(new Set(asked), new Set(["bucket-in-use"]));
 });
 
-test("a video that the index has lost is asked for, and named every day until the storage has it", async (t) => {
+test("a video that the index has lost is asked for, and named every day until the storage has it and it reads back", async (t) => {
   const f = await videos(t);
   const post = await f.publish("ordinary_video"), video = f.service.ports.video!;
+  const cid = post.videoPost!.video.uri.slice(7), file = f.objects.get(cid)!;
   await f.media.delete(post.renditionKey!);
   let storage = "missing";
   video.pin = async () => Response.json({ storage });
@@ -828,9 +829,30 @@ test("a video that the index has lost is asked for, and named every day until th
     f.setNow(f.now() + 86_400_000);
   }
   assert.deepEqual(new Set(notices), new Set(["video_missing_in_storage"]));
+  // Listed in storage, but missing or corrupt on readback: keep the warning until it reads back.
   storage = "held";
+  f.objects.delete(cid);
   await f.service.recover();
-  assert.deepEqual([notices.length, await trimmed()], [2, true]);
+  assert.deepEqual([notices.at(-1), await trimmed()], ["video_pinned_copy_unreadable", false]);
+  f.setNow(f.now() + 86_400_000);
+  f.objects.set(cid, new Uint8Array(file.length));
+  await f.service.recover();
+  assert.deepEqual([notices.at(-1), await trimmed()], ["video_pinned_copy_unreadable", false]);
+  f.setNow(f.now() + 86_400_000);
+  // Storage drops the pin during readback: keep the warning.
+  f.objects.set(cid, file);
+  const { transport } = video.reads;
+  video.reads.transport = (request) => {
+    storage = "missing";
+    return transport!(request);
+  };
+  await f.service.recover();
+  assert.deepEqual([notices.at(-1), await trimmed()], ["video_missing_in_storage", false]);
+  video.reads.transport = transport;
+  storage = "held";
+  f.setNow(f.now() + 86_400_000);
+  await f.service.recover();
+  assert.deepEqual([notices.length, await trimmed()], [5, true]);
 });
 
 test("videos that stay for good keep no other from its turn, however long a round of all pages takes", async (t) => {

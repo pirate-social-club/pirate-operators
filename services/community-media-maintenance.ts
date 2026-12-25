@@ -253,32 +253,28 @@ async function trimOne(service: CommunityMedia, due: MediaRecord[]) {
   if (!record) return;
   nextTrim.set(record.id, service.ports.now() + PINNED_RETRY_MS);
   const end = performance.now() + TRIM_MS;
-  // The index may have lost a file that was never deleted here. Then only the
-  // storage can say that the video is not gone, and it is named until it does.
-  if (!(await service.ports.bucket.head(record.renditionKey!))) {
-    if (!(await inStorage(service, record, end))) return;
-    nextTrim.delete(record.id);
-    await service.ports.repository.noteTrimmed(record);
-    return;
-  }
+  // Also when the index lost the local file, confirm storage and read it back
+  // before clearing the backup warning.
   if (
     !(await inStorage(service, record, end)) ||
     !(await pinnedCopyReads(service, record, end)) ||
     !(await inStorage(service, record, end))
   )
     return;
-  try {
-    await service.ports.bucket.delete(record.renditionKey!);
-  } catch {
-    // Like any other failed try: again in a day, behind the others.
-    console.warn(
-      JSON.stringify({
-        event: "video_local_copy_not_deleted",
-        mediaId: record.id,
-        uri: record.videoPost!.video.uri,
-      }),
-    );
-    return;
+  if (await service.ports.bucket.head(record.renditionKey!)) {
+    try {
+      await service.ports.bucket.delete(record.renditionKey!);
+    } catch {
+      // Like any other failed try: again in a day, behind the others.
+      console.warn(
+        JSON.stringify({
+          event: "video_local_copy_not_deleted",
+          mediaId: record.id,
+          uri: record.videoPost!.video.uri,
+        }),
+      );
+      return;
+    }
   }
   nextTrim.delete(record.id);
   // Until then its bytes count as stored.

@@ -30,16 +30,17 @@
 //     piece at once; or turns a finished upgrade into a failure.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import { chmod, chown, copyFile, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
-import type { AddressInfo } from "node:net";
+import { createServer as createTcpServer, type AddressInfo } from "node:net";
 import { tmpdir, uptime } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { signRecord } from "../deploy/linux/installed-records.ts";
 import { sshForwardingHint } from "../deploy/linux/operator-forwarding.ts";
 import { uploadsLeave } from "../packages/community-media/room.ts";
 import { checkoutAccount } from "./fixtures/web2-shipment-root.ts";
@@ -314,4 +315,115 @@ test("the service account's helper replaces whole files and follows no link", as
   assert.deepEqual((await readdir(home)).filter(name => name.startsWith("pirate-")).sort(),
     [`${process.pid}-abc123`, `${dead}-link00`, "def456"].map(name => "pirate-web2-inspect-" + name).sort());
   assert.equal(await readFile(outside, "utf8"), "kept");
+});
+
+test("facts reports paid Live writer placement and Copy.release captures writer digests", async t => {
+  const base = await folder(t);
+  await chmod(base, 0o700);
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const trust = { keyId: "site", spki: publicKey.export({ format: "der", type: "spki" }).toString("base64") };
+  const signed = (body: object) => signRecord(body, trust, privateKey.export({ format: "der", type: "pkcs8" }));
+  const service = join(base, "service.json"), profile = join(base, "profile.json");
+  const admission = join(base, "admission.json"), original = join(base, "web2-original.json");
+  await mkdir(join(base, "service-secrets"), { mode: 0o700 });
+  await writeFile(profile, JSON.stringify({ frontPort: 4100, innerPort: 4101 }), { mode: 0o600 });
+  await writeFile(service, JSON.stringify({ trust, release: signed({ root: "/srv/old" }), runtimeProfileFile: profile }), { mode: 0o600 });
+  await writeFile(admission, JSON.stringify(signed({ expiresAt: 1_900_000_000_000 })), { mode: 0o600 });
+  await writeFile(original, JSON.stringify(signed({ draft: { enrollment: { communityId: "0x" + "aa".repeat(32) } } })), { mode: 0o600 });
+
+  const paid = {
+    schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: "0x" + "11".repeat(20),
+    swarmNodeUrl: "https://writer.example", swarmGatewayUrl: "https://gateway.example",
+    feedKeyFile: "/run/live/feed", paidOwner: "0x" + "22".repeat(20), gnosisRpcUrls: ["https://a.example", "https://b.example"],
+  };
+  const fixed = {
+    schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: "0x" + "11".repeat(20),
+    swarmNodeUrl: "https://writer.example", swarmGatewayUrl: "https://gateway.example",
+    feedKeyFile: "/run/live/feed", postageBatchId: "55".repeat(32),
+  };
+  const askFacts = async (live?: object, writerBeside = false) => {
+    await writeFile(join(base, "service-secrets/backend.json"), JSON.stringify({
+      wizardDirectory: join(base, "wizard"),
+      controlDirectory: join(base, "control"),
+      dns: { serverIpv4: "203.0.113.10" },
+      bindingPolicy: signed({
+        installationId: "site-1", origin: "https://community.example", generation: 1, expiresAt: 1_900_000_000_000,
+        bindingDirectory: base, currentAdmissionFile: admission,
+        graph: { releaseRoot: "/srv/old", readbackKeyFile: join(base, "sockets/readback"), stateRoots: { database: join(base, "db") } },
+        target: {
+          resourceDirectory: join(base, "res"), stateRoot: join(base, "state"), maintenanceDirectory: join(base, "maint"),
+          docker: "/usr/bin/docker", dockerSha256: "d".repeat(64),
+          containers: [{ key: "app", name: "app", user: "1000:1000", argv: ["/bin/app"], network: "net", ports: [{ ip: "127.0.0.1", host: 8080, container: 8080 }] }],
+        },
+        ingress: writerBeside ? { writer: { writerHost: "writer.example", gatewayHost: "gateway.example", siteNetwork: "172.18.0.0/16", siteIpv4: "203.0.113.10" } } : {},
+        ...(live ? { live } : {}),
+      }),
+    }), { mode: 0o600 });
+    const going = run(process.execPath, [join(linux, "web2-upgrade-host-facts.ts"), "facts"]);
+    going.child.stdin!.end(JSON.stringify({ current: service }));
+    return JSON.parse((await going).stdout) as Record<string, unknown>;
+  };
+
+  const cases: [string, object | undefined, boolean, string | null][] = [
+    ["no live", undefined, false, null],
+    ["fixed live", fixed, false, null],
+    ["paid writer here", paid, true, "here"],
+    ["paid writer elsewhere", paid, false, "elsewhere"],
+  ];
+  for (const [label, live, beside, expected] of cases) {
+    const facts = await askFacts(live, beside);
+    assert.equal(facts.writer, expected, label);
+    // Host.installed_facts validates the exact facts payload.
+    const { stdout } = await run(python, ["-I", "-B", "-c", `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import host
+h = host.Host("site-1", "0" * 64)
+raw = json.loads(sys.argv[2])
+h.helper = lambda action, **_: raw
+print(json.dumps(h.installed_facts("/service.json")["writer"]))`, parts, JSON.stringify(facts)]);
+    assert.equal(JSON.parse(stdout), expected, label);
+  }
+
+  // Copy.release records the five writer source digests from bootstrap-body.json, and local_listening checks loopback TCP.
+  const rel = join(base, "shipment");
+  await mkdir(rel);
+  const writerDigests = Object.fromEntries(
+    ["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py"]
+      .map(name => ["source/deploy/bee-writer/" + name, sha256(name)]),
+  );
+  const body = JSON.stringify({ files: { "source/deploy/linux/web2-upgrade-approval-cli.ts": sha256("page"), ...writerDigests } });
+  const manifest = JSON.stringify({ oci: { installedReleasePath: "/srv/new", imageId: "sha256:" + "1".repeat(64), planDirectory: "/plans" }, sourceHead: "a".repeat(40) });
+  await writeFile(join(rel, "bootstrap-body.json"), body);
+  await writeFile(join(rel, "release-build-manifest.json"), manifest);
+  const shipment = JSON.stringify({
+    files: {
+      "bootstrap-body.json": { sha256: sha256(body), size: Buffer.byteLength(body) },
+      "release-build-manifest.json": { sha256: sha256(manifest), size: Buffer.byteLength(manifest) },
+    },
+  });
+  await writeFile(join(rel, "shipment.json"), shipment);
+  const tcp = createTcpServer().listen(0, "127.0.0.1");
+  await once(tcp, "listening");
+  const { port } = tcp.address() as AddressInfo;
+  try {
+    const { stdout } = await run(python, ["-I", "-B", "-c", `
+import json, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+import host, prepare
+h = SimpleNamespace(work=None, release=sys.argv[3])
+rel = prepare.Copy(h, Path(sys.argv[2])).release()
+print(json.dumps({"writerFiles": rel["writerFiles"], "listening": host.local_listening(int(sys.argv[4]))}))`, parts, rel, sha256(shipment), String(port)]);
+    const seen = JSON.parse(stdout);
+    assert.deepEqual(seen.writerFiles, Object.fromEntries(
+      ["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py"].map(name => [name, sha256(name)])));
+    assert.equal(seen.listening, true);
+  } finally {
+    await new Promise<void>(resolve => tcp.close(() => resolve()));
+  }
+  const { stdout: afterClose } = await run(python, ["-I", "-B", "-c", `
+import json, sys; sys.path.insert(0, sys.argv[1]); import host; print(json.dumps(host.local_listening(int(sys.argv[2]))))`, parts, String(port)]);
+  assert.equal(JSON.parse(afterClose), false);
 });

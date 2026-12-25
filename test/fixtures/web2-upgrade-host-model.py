@@ -134,6 +134,10 @@ class Server:
         self.copies += 1  # Each of these questions copies the database to /tmp.
         return {"code": {"reward-payments": self.payment, "live-work": self.live}[action], **({"why": self.why} if self.why else {})}
     def check_docker(self): pass
+    check_writer = host.Host.check_writer
+    writer_noted = False
+    writer_ok = True
+    def writer_running(self): return self.writer_ok
     def check_space(self): pass
     real_check_space = host.Host.check_space
     tell_post_room = host.Host.tell_post_room
@@ -1078,6 +1082,130 @@ class Upgrade(unittest.TestCase):
     def test_check_never_stops_the_site(self):
         s = Server()
         self.assertEqual((command(s, "--check"), s.trace), (0, []))
+
+    def test_paid_live_writer_is_checked_before_stopping_the_site(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            system, lib, etc, state = (root / name for name in ("system", "lib", "etc", "state"))
+            for p in (system, lib, etc, state):
+                p.mkdir(mode=0o700)
+            files = {name: f"new-{name}".encode() for name in host.WRITER_FILES}
+            expected = {name: base.digest(data) for name, data in files.items()}
+            extra = {system / host.WRITER_UNIT: b"[Service]\n", etc / "public.json": b"{}", lib / "node": b"node-bin"}
+            for path, data in extra.items():
+                path.write_bytes(data)
+
+            def write_writer(content):
+                for name, data in content.items():
+                    (lib / name).write_bytes(data)
+
+            def write_stamp():
+                parts = [host.writer_digest(p) for p in (
+                    system / host.WRITER_UNIT, lib / "bee-proxy.mjs", lib / "viewer-pieces.mjs", etc / "public.json", lib / "node")]
+                stamp = state / "started-pirate-writer-proxy.json"
+                stamp.write_bytes(json.dumps(base.digest("".join(parts)), separators=(",", ":")).encode())
+                stamp.chmod(0o600)
+
+            class CheckingOwner(Owner):
+                def all(self, ask=False, speech_units=None):
+                    super().all(ask, speech_units)
+                    self.h.check_writer(Path("/srv/release"))
+
+            def run_with(server, *flags):
+                out = io.StringIO()
+                with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", CheckingOwner),
+                      mock.patch.object(cli.signal, "signal"), mock.patch.object(clean, "clean", lambda *_: True),
+                      mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+                    code = cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site")
+                server.said = out.getvalue()
+                return code
+
+            with (mock.patch.object(host, "SYSTEM", system), mock.patch.object(host, "WRITER_LIB", lib),
+                  mock.patch.object(host, "WRITER_ETC", etc), mock.patch.object(host, "WRITER_STATE", state)):
+                # 1. Site without paid Live notices nothing even when no writer is present.
+                s = Server()
+                s.facts["writer"] = None
+                s.writer_ok = False
+                self.assertEqual((run_with(s, "--check"), s.trace), (0, []))
+                self.assertNotIn("writer", s.said)
+                self.assertEqual(run_with(s), 0)
+                self.ends(s, 2)
+
+                # 2. Writer on another server warns once and does not refuse (--check or full).
+                for flags in (("--check",), ()):
+                    s = Server()
+                    s.facts["writer"] = "elsewhere"
+                    s.writer_ok = False
+                    self.assertEqual(run_with(s, *flags), 0)
+                    warnings = [json.loads(line) for line in s.said.splitlines() if "live_writer_on_another_server" in line]
+                    self.assertEqual(len(warnings), 1)
+                    self.assertIn("--strip-components=4", warnings[0]["next"])
+                    self.assertIn("install-writer.py choices.json", warnings[0]["next"])
+                    self.ends(s, 1 if flags else 2)
+
+                # 3. Writer on this server: old files on disk refuse before stop (also with --check).
+                old = {**files, "bee-proxy.mjs": b"old-proxy"}
+                write_writer(old)
+                write_stamp()
+                for flags in (("--check",), ()):
+                    s = Server()
+                    s.facts["writer"] = "here"
+                    s.done["release"] = {"writerFiles": expected}
+                    self.assertEqual(run_with(s, *flags), 1)
+                    self.assertNotIn("terminate " + WEB, s.trace)
+                    err = json.loads(s.said.splitlines()[-1])
+                    self.assertEqual((err["error"], err["cause"]), ("live_writer_outdated", "files_differ"))
+                    self.assertIn("tar -xf /srv/release/release-primary.tar --strip-components=4 release/source/deploy/bee-writer", err["command"])
+                    self.assertIn("install-writer.py /etc/pirate-writer/choices.json", err["command"])
+                    self.ends(s, 1)
+
+                # 4. New files on disk, but running proxy stamp is still old (interrupted update).
+                write_writer(files)
+                for flags in (("--check",), ()):
+                    s = Server()
+                    s.facts["writer"] = "here"
+                    s.done["release"] = {"writerFiles": expected}
+                    self.assertEqual(run_with(s, *flags), 1)
+                    self.assertNotIn("terminate " + WEB, s.trace)
+                    err = json.loads(s.said.splitlines()[-1])
+                    self.assertEqual((err["error"], err["cause"]), ("live_writer_outdated", "proxy_outdated"))
+                    self.assertIn("--strip-components=4", err["command"])
+                    self.ends(s, 1)
+
+                # 5. New files on disk, proxy not active or not listening.
+                write_stamp()
+                for flags in (("--check",), ()):
+                    s = Server()
+                    s.facts["writer"] = "here"
+                    s.done["release"] = {"writerFiles": expected}
+                    s.writer_ok = False
+                    self.assertEqual(run_with(s, *flags), 1)
+                    self.assertNotIn("terminate " + WEB, s.trace)
+                    err = json.loads(s.said.splitlines()[-1])
+                    self.assertEqual(err["error"], "live_writer_not_running")
+                    self.ends(s, 1)
+
+                # 6. Updated on disk, active + listening, stamp matches: passes --check and full upgrade.
+                s = Server()
+                s.facts["writer"] = "here"
+                s.done["release"] = {"writerFiles": expected}
+                self.assertEqual((run_with(s, "--check"), s.trace), (0, []))
+                self.assertEqual(run_with(s), 0)
+                self.ends(s, 2)
+
+                # 7. Also caught by Copy.look() directly during prepare.
+                h = host.Host("site", "b" * 64)
+                h.save = lambda name, value: h.done.__setitem__(name, value)
+                h.installed_facts = lambda _: {"stateRoot": "/state", "priorRoot": "/srv/old", "bindingDirectory": "/binding",
+                                               "maintenanceDirectory": folder, "writer": "here"}
+                h.clear_copies = h.check_docker = h.check_space = h.check_live = h.check_rewards = lambda: None
+                h.done["release"] = {"root": "/srv/new", "planDirectory": "/binding", "writerFiles": expected}
+                copy = prepare.Copy(h, Path("/srv/release"))
+                copy.service_file = lambda: "/service.json"
+                (lib / "bee-proxy.mjs").write_bytes(b"old-proxy")
+                with self.assertRaises(base.Stop) as caught:
+                    copy.look()
+                self.assertEqual(caught.exception.reason, "live_writer_outdated")
 
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""
