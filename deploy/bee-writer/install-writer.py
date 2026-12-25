@@ -111,8 +111,8 @@ class Host(OneServerHost):
     def check_settings(self, argv, ids):
         self.run(argv, "proxy_settings_refused", user=ids[0], group=ids[1], extra_groups=[], seconds=30)
 
-    def systemctl(self, *args, allow=(0,)):
-        return self.run(["/usr/bin/systemctl", *args], "systemctl_failed", allow)
+    def systemctl(self, *args, allow=(0,), seconds=120):
+        return self.run(["/usr/bin/systemctl", *args], "systemctl_failed", allow, seconds=seconds)
 
     def listening(self, port):
         with socket.socket() as s:

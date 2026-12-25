@@ -296,7 +296,9 @@ def upgrade(folder, digest, flags, site, units=None):
     from switch import Switch
     site = site or only_site(SYSTEM)
     command = [PYTHON, "-I", "-B", str(Path(__file__).resolve()), str(folder), digest, "--site", site]
-    h, switching = Host(site, digest, command), False
+    asked = [*command, *sorted(flags - {"--continue"}),
+             *(part for word, key in SPEECH.items() if units and key in units for part in (word, str(units[key])))]
+    h, switching = Host(site, digest, command, asked), False
 
     def finish(stage):
         # The switch is over, so from here on Ctrl-C ends the command again.
@@ -367,7 +369,8 @@ def upgrade(folder, digest, flags, site, units=None):
     except Stop as stop:
         if stop.reason == "upgrade_already_running":
             stop.facts.setdefault("next", f"It goes on by itself. After a reboot, watch it with: journalctl -fu {h.boot_unit()}")
-        print(json.dumps({"status" if stop.status == 3 else "error": stop.reason, **stop.facts, "repeat": h.repeat()}), file=sys.stderr, flush=True)
+        repeat = shlex.join(command) if stop.reason == "upgrade_has_begun" else h.repeat()
+        print(json.dumps({"status" if stop.status == 3 else "error": stop.reason, **stop.facts, "repeat": repeat}), file=sys.stderr, flush=True)
         # A 1 ends the boot unit for good. Only the switch knows that the old site
         # runs. Anything before it, such as a lock that is taken, can pass.
         return 5 if stop.status == 1 and not switching and "--continue" in flags else stop.status

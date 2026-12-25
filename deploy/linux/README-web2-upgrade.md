@@ -44,13 +44,15 @@ upgrade, and it cannot be combined with the staged Bee client.
 
 An upgrade does not touch the storage writer on the same server. Update the
 storage writer first, before running `community-upgrade`, when no Live is
-running: in an empty folder run
-`tar -xf release-primary.tar --strip-components=4 release/source/deploy/bee-writer`
-from the new release's `release-primary.tar` and then
+running and no replay is still being prepared: in an empty folder run
+`tar -xf /path/to/release-primary.tar --strip-components=4 release/source/deploy/bee-writer`
+(using the full path to the new release's `release-primary.tar`, such as
+`/srv/pirate-downloads/COMMIT/release-primary.tar`) and then
 `sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json "$PWD"`
-(or pass the original `writer.json`, as in
+(or pass the full path to the original `writer.json`, as in
 [the guide](../../docs/BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer);
-on a writer's own server, pass its `choices.json`). Because `bee`, `node` and
+on a writer's own server, pass the full path `/path/to/choices.json` where its
+choices file lies). Because `bee`, `node` and
 `viewer-pieces.mjs` keep the same digests, the installer replaces only
 `bee-proxy.mjs` (and its own scripts beside the site) and restarts only
 `pirate-writer-proxy.service`. The older site keeps working against the updated

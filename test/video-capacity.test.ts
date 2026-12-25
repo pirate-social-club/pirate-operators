@@ -855,6 +855,72 @@ test("a video that the index has lost is asked for, and named every day until th
   assert.deepEqual([notices.length, await trimmed()], [5, true]);
 });
 
+test("the local copy stays when storage loses the file during the local look", async (t) => {
+  const f = await videos(t);
+  const post = await f.publish("ordinary_video"), video = f.service.ports.video!;
+  let storage = "held", reads = 0;
+  video.pin = async () => Response.json({ storage });
+  const { transport } = video.reads;
+  video.reads.transport = (request) => (reads++, transport!(request));
+  const { bucket } = f.ports;
+  f.ports.bucket = new Proxy(bucket, {
+    get(real, name) {
+      const value: unknown = Reflect.get(real, name);
+      if (typeof value !== "function") return value;
+      if (name !== "head") return value.bind(real);
+      return async (key: string) => {
+        if (key === post.renditionKey) storage = "missing";
+        return real.head(key);
+      };
+    },
+  });
+  const notices: string[] = [];
+  t.mock.method(console, "warn", (line: string) => { notices.push(JSON.parse(line).event); });
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.service.recover();
+  assert.deepEqual(notices, ["video_missing_in_storage"]);
+  assert.equal(reads, 0);
+  assert.ok(await f.media.head(post.renditionKey!), "local copy stays when pin vanishes during head");
+  assert.equal((await f.repository.get(post.id)).renditionTrimmed, undefined);
+});
+
+test("a video withdrawn before readback is left alone without fetching it back", async (t) => {
+  for (const missingLocal of [true, false]) {
+    const f = await videos(t);
+    const post = await f.publish("withdrawn_" + missingLocal), video = f.service.ports.video!;
+    if (missingLocal) await f.media.delete(post.renditionKey!);
+    const pending: Promise<unknown>[] = [];
+    f.service.ports.background = (work) => { pending.push(work); };
+    let releaseErase!: () => void;
+    const eraseGate = new Promise<void>((resolve) => { releaseErase = resolve; });
+    let reads = 0, withdrew = false;
+    const { transport } = video.reads;
+    video.reads.transport = (request) => (reads++, transport!(request));
+    const { pin } = video;
+    video.pin = async (request) => {
+      if (!withdrew) {
+        withdrew = true;
+        await f.service.withdraw(post.id, actor);
+        return Response.json({ storage: "held" });
+      }
+      await eraseGate;
+      return pin(request);
+    };
+    try {
+      f.setNow(f.now() + PUBLIC_RETENTION_MS);
+      await f.service.recover();
+      assert.equal(withdrew, true);
+      assert.equal(reads, 0, `missingLocal=${missingLocal}: withdrawn video must not be read back`);
+      const current = await f.repository.get(post.id);
+      assert.equal(current.state, "withdrawn");
+      assert.equal(current.renditionTrimmed, undefined);
+    } finally {
+      releaseErase();
+      await Promise.allSettled(pending);
+    }
+  }
+});
+
 test("videos that stay for good keep no other from its turn, however long a round of all pages takes", async (t) => {
   const f = await videos(t);
   const posts = [await f.publish("video_one"), await f.publish("video_two"), await f.publish("video_three")]

@@ -238,7 +238,7 @@ class StandIn(iw.Host):
         if self.real:
             self.run(argv, "proxy_settings_refused", seconds=30)  # The namespace has no second user to become.
 
-    def systemctl(self, *args, allow=(0,)):
+    def systemctl(self, *args, allow=(0,), seconds=120):
         unit = args[-1].removesuffix(".service")
         if args[0] == "is-active":
             return "active" if unit in self.active else "inactive"
@@ -875,10 +875,10 @@ class Beside(StandIn):
     def ask(self, path):
         return self.answers.get(path)
 
-    def systemctl(self, *args, allow=(0,)):
+    def systemctl(self, *args, allow=(0,), seconds=120):
         if args[0] == "start" and args[1].endswith(".mount"):
             self.up = True
-        return super().systemctl(*args, allow=allow)
+        return super().systemctl(*args, allow=allow, seconds=seconds)
 
 
 class BesideSite(Case):
@@ -1046,12 +1046,29 @@ class BesideSite(Case):
             self.assertEqual(run_cmd("--status"), 0)
         self.assertEqual((osv.watch(host, run)["status"], room()["proxy"]), ("ready", True))
 
+        # An interrupted first admission (sites.json written before started-pirate-writer-proxy.json)
+        # still lets repeating setup reach --site and finish admission.
+        interrupted = iw.Setup(host, iw.load_choices(host.etc / osv.CHOICES), host.library)
+        interrupted.root = (0, 0)
+        interrupted.admit(str(self.entry(host)))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(run_cmd("--status"), 0)
+        self.assertEqual(osv.status(host)["status"], "ready")
+
         self.joined(host)
         self.assertEqual((osv.watch(host, run)["status"], room()["proxy"]), ("ready", True))
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(run_cmd("--status"), 0)
 
-        # Inactive proxy unit or port not listening reports proxy_not_running.
+        # Losing sites.json after admission must not look ready.
+        saved_sites = (host.etc / osv.SITES).read_bytes()
+        (host.etc / osv.SITES).unlink()
+        self.assertEqual((osv.watch(host, run)["status"], room()["proxy"]), ("proxy_outdated", False))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual((run_cmd("--status"), run_cmd("--watch")), (3, 3))
+        (host.etc / osv.SITES).write_bytes(saved_sites)
+
+        # Inactive proxy unit, port not listening, or systemd timeout reports proxy_not_running.
         host.active.discard(iw.PROXY)
         self.assertEqual((osv.watch(host, run)["status"], room()["proxy"]), ("proxy_not_running", False))
         with contextlib.redirect_stdout(io.StringIO()):
@@ -1061,6 +1078,16 @@ class BesideSite(Case):
         host.listening = lambda port: False if port == osv.PROXY_PORT else real_listening(port)
         self.assertEqual((osv.watch(host, run)["status"], room()["proxy"]), ("proxy_not_running", False))
         host.listening = real_listening
+        real_systemctl, seen_timeouts = host.systemctl, []
+        def stalled(*args, allow=(0,), seconds=120):
+            if args[0] == "is-active":
+                seen_timeouts.append(seconds)
+                raise subprocess.TimeoutExpired(["systemctl", *args], seconds)
+            return real_systemctl(*args, allow=allow, seconds=seconds)
+        host.systemctl = stalled
+        self.assertEqual((osv.watch(host, run)["status"], room()["proxy"]), ("proxy_not_running", False))
+        self.assertEqual(seen_timeouts, [5])
+        host.systemctl = real_systemctl
 
         # Interrupted update: new bee-proxy.mjs on disk while started stamp is still old.
         (host.library / "bee-proxy.mjs").write_bytes(b"updated-proxy")

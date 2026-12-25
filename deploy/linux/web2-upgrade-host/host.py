@@ -309,8 +309,8 @@ class Host(Machine):
     def systemctl(self, *args):
         self.run(["/usr/bin/systemctl", *args])
 
-    def show(self, unit, name):
-        return self.run(["/usr/bin/systemctl", "show", "--value", "--property=" + name, unit]).stdout.decode().strip()
+    def show(self, unit, name, seconds=None):
+        return self.run(["/usr/bin/systemctl", "show", "--value", "--property=" + name, unit], seconds=seconds).stdout.decode().strip()
 
     def active(self, unit):
         return self.show(unit, "ActiveState") in ("active", "activating", "reloading", "deactivating")
@@ -395,7 +395,7 @@ class Host(Machine):
 
     def writer_running(self):
         try:
-            return self.show(WRITER_UNIT, "ActiveState") == "active" and local_listening(WRITER_PORT)
+            return self.show(WRITER_UNIT, "ActiveState", seconds=5) == "active" and local_listening(WRITER_PORT)
         except (Stop, OSError):
             return False
 
@@ -410,29 +410,30 @@ class Host(Machine):
                 self.writer_noted = True
                 say(warning="live_writer_on_another_server",
                     next="Paid Live uses a storage writer on another server, which this command cannot check. "
-                         "Make sure that server already runs this release's writer (when no Live is running, in an empty folder run "
-                         '`tar -xf release-primary.tar --strip-components=4 release/source/deploy/bee-writer && '
-                         'sudo /usr/bin/python3 -I -B install-writer.py choices.json "$PWD"`). The upgrade goes on.')
+                         "Make sure that server already runs this release's writer (when no Live is running and no replay is still being prepared, "
+                         "in an empty folder run `tar -xf /path/to/release-primary.tar --strip-components=4 release/source/deploy/bee-writer && "
+                         'sudo /usr/bin/python3 -I -B install-writer.py /path/to/choices.json "$PWD"`, '
+                         "using the full paths to the release archive and that server's choices file). The upgrade goes on.")
             return
         command = getattr(self, "command", ())
         source = folder or (Path(command[4]) if len(command) > 4 else None)
-        archive = shlex.quote(str(Path(source) / "release-primary.tar")) if source else "release-primary.tar"
+        archive = shlex.quote(str(Path(source).resolve() / "release-primary.tar")) if source else "/path/to/release-primary.tar"
         update = (f"tar -xf {archive} --strip-components=4 release/source/deploy/bee-writer && "
                   'sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json "$PWD"')
         expected = self.done.get("release", {}).get("writerFiles") or {}
         if set(expected) != set(WRITER_FILES) or any(writer_digest(WRITER_LIB / name) != expected[name] for name in WRITER_FILES):
             raise Stop("live_writer_outdated", cause="files_differ", command=update,
-                       next="Update the storage writer on this server first, when no Live is running: in an empty folder run "
-                            f'`{update}`, wait for exit 0 with "status":"installed", then repeat this command. The site was not stopped.')
+                       next="Update the storage writer on this server first, when no Live is running and no replay is still being prepared: "
+                            f'in an empty folder run `{update}`, wait for exit 0 with "status":"installed", then repeat this command. The site was not stopped.')
         if not self.writer_running():
             raise Stop("live_writer_not_running", cause="proxy_not_running", command=update,
-                       next="The storage writer proxy on this server is not running or not listening on port 17633. "
-                            f"When no Live is running, run `{update}` in an empty folder (or check journalctl -u {WRITER_UNIT}), "
+                       next="The storage writer proxy on this server is not running, did not answer, or is not listening on port 17633. "
+                            f"When no Live is running and no replay is still being prepared, run `{update}` in an empty folder (or check journalctl -u {WRITER_UNIT}), "
                             "then repeat this command. The site was not stopped.")
         if not writer_stamp_matches():
             raise Stop("live_writer_outdated", cause="proxy_outdated", command=update,
-                       next="The storage writer on this server still runs an older program. When no Live is running, in an empty folder run "
-                            f'`{update}`, wait for exit 0 with "status":"installed", then repeat this command. The site was not stopped.')
+                       next="The storage writer on this server still runs an older program. When no Live is running and no replay is still being prepared, "
+                            f'in an empty folder run `{update}`, wait for exit 0 with "status":"installed", then repeat this command. The site was not stopped.')
 
     def approval_expired(self):
         return time.time() * 1000 >= self.done["candidate"]["restartDeadlineAt"]

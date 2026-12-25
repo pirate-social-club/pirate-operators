@@ -1139,8 +1139,9 @@ class Upgrade(unittest.TestCase):
                     self.assertEqual(run_with(s, *flags), 0)
                     warnings = [json.loads(line) for line in s.said.splitlines() if "live_writer_on_another_server" in line]
                     self.assertEqual(len(warnings), 1)
-                    self.assertIn("--strip-components=4", warnings[0]["next"])
-                    self.assertIn("install-writer.py choices.json", warnings[0]["next"])
+                    self.assertIn("/path/to/release-primary.tar --strip-components=4", warnings[0]["next"])
+                    self.assertIn("install-writer.py /path/to/choices.json", warnings[0]["next"])
+                    self.assertIn("no replay is still being prepared", warnings[0]["next"])
                     self.ends(s, 1 if flags else 2)
 
                 # 3. Writer on this server: old files on disk refuse before stop (also with --check).
@@ -1158,6 +1159,7 @@ class Upgrade(unittest.TestCase):
                     self.assertEqual((err["error"], err["cause"]), ("live_writer_outdated", "files_differ"))
                     self.assertIn("tar -xf /srv/release/release-primary.tar --strip-components=4 release/source/deploy/bee-writer", err["command"])
                     self.assertIn("install-writer.py /etc/pirate-writer/choices.json", err["command"])
+                    self.assertIn("no replay is still being prepared", err["next"])
                     self.ends(s, 1)
 
                 # 4. New files on disk, but running proxy stamp is still old (interrupted update).
@@ -1171,6 +1173,7 @@ class Upgrade(unittest.TestCase):
                     err = json.loads(s.said.splitlines()[-1])
                     self.assertEqual((err["error"], err["cause"]), ("live_writer_outdated", "proxy_outdated"))
                     self.assertIn("--strip-components=4", err["command"])
+                    self.assertIn("no replay is still being prepared", err["next"])
                     self.ends(s, 1)
 
                 # 5. New files on disk, proxy not active or not listening (also caught in Switch.check_approval).
@@ -1184,6 +1187,7 @@ class Upgrade(unittest.TestCase):
                     self.assertNotIn("terminate " + WEB, s.trace)
                     err = json.loads(s.said.splitlines()[-1])
                     self.assertEqual(err["error"], "live_writer_not_running")
+                    self.assertIn("no replay is still being prepared", err["next"])
                     self.ends(s, 1)
                 s = Server()
                 s.facts["writer"] = "here"
@@ -1193,6 +1197,18 @@ class Upgrade(unittest.TestCase):
                 self.assertNotIn("terminate " + WEB, s.trace)
                 self.assertTrue(s.owner_approved())
                 self.ends(s, 1)
+
+                # 5b. A stalled systemd query times out at 5 seconds and refuses clearly instead of waiting.
+                stalled, seen_seconds = host.Host("site", "b" * 64), []
+                stalled.facts = {"writer": "here"}
+                stalled.done["release"] = release
+                def slow_show(unit, name, seconds=None):
+                    seen_seconds.append(seconds)
+                    raise base.Stop("command_timed_out", command="systemctl", seconds=seconds)
+                stalled.show = slow_show
+                with self.assertRaises(base.Stop) as caught:
+                    stalled.check_writer(Path("/srv/release"))
+                self.assertEqual((seen_seconds, caught.exception.reason), ([5], "live_writer_not_running"))
 
                 # 6. Updated on disk, active + listening, stamp matches: passes --check and full upgrade.
                 s = Server()
@@ -1215,6 +1231,44 @@ class Upgrade(unittest.TestCase):
                 with self.assertRaises(base.Stop) as caught:
                     copy.look()
                 self.assertEqual(caught.exception.reason, "live_writer_outdated")
+
+    def test_repeat_keeps_check_and_options_while_boot_unit_stays_plain(self):
+        captured, out = [], io.StringIO()
+        class RefusingHost(Server):
+            def __init__(self, site, digest, cmd=(), rep=None):
+                super().__init__()
+                self.command, self.repeat_command = cmd, cmd if rep is None else rep
+                captured.append((list(cmd), list(self.repeat_command)))
+            repeat = host.Host.repeat
+        class RefusingOwner(Owner):
+            def all(self, ask=False, speech_units=None):
+                raise base.Stop("live_writer_outdated")
+        with (mock.patch.object(host, "Host", RefusingHost), mock.patch.object(owner, "Approved", RefusingOwner),
+              mock.patch.object(cli.signal, "signal"), mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+            code = cli.upgrade(Path("/srv/release"), "0" * 64, {"--check", "--names"}, "site", {"speechDailyUnits": 900})
+        self.assertEqual(code, 1)
+        err = json.loads(out.getvalue().splitlines()[-1])
+        self.assertIn("--check", err["repeat"])
+        self.assertIn("--names", err["repeat"])
+        self.assertIn("--speech-units 900", err["repeat"])
+        # The boot recovery command omits interactive and check-only flags.
+        self.assertNotIn("--check", captured[0][0])
+        self.assertNotIn("--names", captured[0][0])
+        self.assertNotIn("--speech-units", captured[0][0])
+
+        # Once the switch has begun, upgrade_has_begun tells the operator to repeat plainly.
+        out2 = io.StringIO()
+        class BegunHost(RefusingHost):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.done.update(plan=PLAN, stage="held")
+        with (mock.patch.object(host, "Host", BegunHost), mock.patch.object(cli.signal, "signal"),
+              mock.patch("sys.stdout", out2), mock.patch("sys.stderr", out2)):
+            code2 = cli.upgrade(Path("/srv/release"), "0" * 64, {"--check"}, "site")
+        self.assertEqual(code2, 5)
+        err2 = json.loads(out2.getvalue().splitlines()[-1])
+        self.assertEqual(err2["error"], "upgrade_has_begun")
+        self.assertNotIn("--check", err2["repeat"])
 
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""
