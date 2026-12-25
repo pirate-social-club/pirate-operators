@@ -380,7 +380,8 @@ test("upgrade timeout aborts at 20s and a late 101 never accepts", bounded, asyn
     (error) => error,
   );
   // Let the immediate token mint settle so the upgrade fetch starts.
-  for (let i = 0; i < 200 && !upgradeSignal; i++) await Promise.resolve();
+  for (let i = 0; i < 200 && !upgradeSignal; i++)
+    await new Promise<void>((resolve) => setImmediate(resolve));
   assert.ok(upgradeSignal);
   t.mock.timers.tick(19999);
   assert.equal(upgradeSignal.aborted, false);
@@ -401,7 +402,7 @@ test("upgrade timeout aborts at 20s and a late 101 never accepts", bounded, asyn
       },
     },
   } as unknown as Response);
-  await Promise.resolve();
+  await new Promise<void>((resolve) => setImmediate(resolve));
   assert.equal(accepts, 0);
   assert.equal(closes, 1);
 });

@@ -408,6 +408,7 @@ test("a stream that the host never asked for costs no unit, and its sound is unm
     assert.equal(state(2), "unknown");
   } finally {
     await relay.close();
+    releaseRetry?.();
     f.close();
   }
 });
@@ -461,6 +462,7 @@ test("first connection backs off, caps at reconnect attempts, and ends at once o
       sessionId: "ticket-429",
       attemptId: "attempt-429",
       lines: [{ lineId: "l1", startMs: 0, endMs: 900 }],
+      maxAudioMs: 60_000,
       delay: async (ms) => {
         delays.push(ms);
       },
@@ -698,7 +700,8 @@ test("refused upgrade costs no unit while timed-out upgrade stays unknown and ch
       () => null,
       (error) => error,
     );
-    for (let i = 0; i < 200 && !startedUpgrade; i++) await Promise.resolve();
+    for (let i = 0; i < 200 && !startedUpgrade; i++)
+      await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(startedUpgrade, true);
     t.mock.timers.tick(20_000);
     const error = await run;

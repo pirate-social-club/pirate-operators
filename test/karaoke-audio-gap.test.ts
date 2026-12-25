@@ -192,7 +192,7 @@ test("uncommitted audio before a provider drop is marked unmeasured before recon
     lines: [
       { lineId: "first", startMs: 0, endMs: 2000 },
       { lineId: "gap", startMs: 2500, endMs: 4500 },
-      { lineId: "last", startMs: 50000, endMs: 52000 },
+      { lineId: "last", startMs: 5000, endMs: 7000 },
     ],
     delay: () =>
       new Promise<void>((resolve) => {
