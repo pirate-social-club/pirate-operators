@@ -43,6 +43,11 @@ import {
 } from "./web2-telegram.tsx";
 import type { Web2StorageOutcome } from "../server/web2-storage-setup.ts";
 import type { Web2TelegramOutcome } from "../server/web2-telegram-setup.ts";
+import type { Web2CoinAction } from "../server/web2-coin-setup.ts";
+import { Web2CoinFlow } from "./web2-coin.tsx";
+import { UNREADY_COIN_LAUNCH_WALLET, type CoinLaunchWallet } from "./web2-coin-wallet.ts";
+import { coinMessage } from "./setup/coin-locale.ts";
+import { loadPendingCoinAttempt, opensCoinFirst } from "./setup/coin-step.ts";
 import type { EnsCheckOutcome, Web2EnsMirrorOutcome } from "../server/web2-ens-mirror.ts";
 import { ENS_BLOCKED, ensMirrorIsConnected, ensPageState, ensRefusal, type EnsBlocked } from "./setup/ens-mirror-model.ts";
 import { EnsPage, type EnsPublishState } from "./setup/ens-pages.tsx";
@@ -63,7 +68,7 @@ import { CommunityNameStep } from "./web2-identity.tsx";
 import { SpeechPage } from "./setup/speech-pages.tsx";
 import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
 import { askedActivationUntil, keepAskedActivation, keepSentActivation, sentActivation, type SentActivation } from "./setup/sent-activation.ts";
-import { SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setup-shell.tsx";
+import { SetupHeading, SetupNav, SetupShell, isArabic, type SetupStep } from "./setup/setup-shell.tsx";
 import {
   ACTIVATION_OBSERVE_MS,
   ACTIVATION_SAFE_BLOCK_BUDGET_MS,
@@ -93,7 +98,7 @@ import {
 } from "./setup/session-status.ts";
 import { ownerNeeds, type OwnerNeed } from "./setup/owner-needs.ts";
 import { SettingsGroup, SettingsPage, SettingsRow } from "./setup/settings-page.tsx";
-import { backupCopyValue, ensValue, handshakeValue, roomValue, speechValue, storageValue, telegramValue, walletValue } from "./setup/settings-values.ts";
+import { backupCopyValue, coinValue, ensValue, handshakeValue, roomValue, speechValue, storageValue, telegramValue, walletValue } from "./setup/settings-values.ts";
 import { PublishingWaitPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
 import { HandshakePage } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
@@ -187,7 +192,7 @@ const walletError = (code: string) =>
     code,
   );
 
-export function Web2Wizard(props: { opening: Web2Snapshot }) {
+export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaunchWallet }) {
   const api = createWeb2WizardClient();
   const [snapshot, setRawSnapshot] = createSignal<Web2Snapshot>();
   const [sessionAnchor, setSessionAnchor] = createSignal<SessionCountdownAnchor | null>(null);
@@ -269,6 +274,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [leftTelegram, setLeftTelegram] = createSignal(leftTelegramRequest());
   /** Pressed on this page. The setup server remembers it from then on. */
   const [telegramSkipped, setTelegramSkipped] = createSignal(false);
+  const [coinSkipped, setCoinSkipped] = createSignal(false);
+  const [coinScreen, setCoinScreen] = createSignal<"auto" | "closed" | "open">("auto");
+  const [coinEntry, setCoinEntry] = createSignal<"setup" | "settings">("setup");
+  const [coinSettingsChecked, setCoinSettingsChecked] = createSignal(false);
   const [connectError, setConnectError] = createSignal<"not-finished" | "popup-blocked" | "signing-unavailable">();
   /** The connected account, when this server is set up for another one. */
   const [refusedWallet, setRefusedWallet] = createSignal<string>();
@@ -1354,6 +1363,60 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   };
   /** The optional step before the finish page. */
   const telegramStep = () => offersTelegramStep({ telegram: telegram(), skipped: skippedTelegram(), returned: returning() });
+  const coin = () => view()?.coin ?? null;
+  const skippedCoin = () => coinSkipped() || Boolean(coin()?.stepSkipped);
+  const coinOpen = () => {
+    const c = coin();
+    if (!c) return false;
+    if (coinScreen() === "open") return true;
+    if (coinScreen() === "closed") return false;
+    return opensCoinFirst({
+      coin: c,
+      skipped: skippedCoin(),
+      hasPendingAttempt: Boolean(loadPendingCoinAttempt()),
+      returned: returning(),
+    });
+  };
+  async function coinAct(
+    action: Web2CoinAction,
+    input: Record<string, unknown>,
+  ): Promise<Web2Snapshot | null> {
+    const current = snapshot();
+    if (!current) return null;
+    try {
+      const snap = await api.send(action, input, current);
+      setSnapshot(snap);
+      return snap;
+    } catch (e) {
+      if (isWeb2SessionEnded(e)) {
+        setFailure({ kind: "session-ended" });
+        return null;
+      }
+      throw e;
+    }
+  }
+  // When opening Settings on an unfinished coin with a saved draft, reconcile
+  // once quietly so a launch that confirmed on chain flips the row to Live.
+  createEffect(
+    () =>
+      Boolean(
+        snapshot() &&
+          continuation() &&
+          stage().page === "live" &&
+          settingsShown() &&
+          !coinOpen() &&
+          coin()?.available &&
+          coin()?.status === "not-finished" &&
+          coin()?.draft !== null &&
+          !coinSettingsChecked() &&
+          !failure(),
+      ),
+    (shouldCheck) => {
+      if (!shouldCheck) return;
+      setCoinSettingsChecked(true);
+      void coinAct("coin-confirm-launch", {}).catch(() => {});
+    },
+  );
   async function telegramAct(
     action: "telegram-connect" | "telegram-check" | "telegram-disconnect" | "telegram-skip",
     input: Record<string, unknown>,
@@ -2804,6 +2867,23 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                           </Show>
                         </SettingsGroup>
                       </Show>
+                      <Show when={coin()}>
+                        {(c) => {
+                          const loc = () => (isArabic() ? "ar" : "en") as const;
+                          return (
+                            <SettingsGroup label={coinMessage(loc(), "settingsGroupRewards")}>
+                              <SettingsRow
+                                name={coinMessage(loc(), "settingsRowCoin")}
+                                onOpen={() => {
+                                  setCoinEntry("settings");
+                                  setCoinScreen("open");
+                                }}
+                                value={coinValue(c(), loc())}
+                              />
+                            </SettingsGroup>
+                          );
+                        }}
+                      </Show>
                       <Show when={view()?.postingWallet || view()?.postRoom || view()?.backupCopy}>
                         <SettingsGroup label="Server">
                           <Show when={view()?.postingWallet}>
@@ -2962,6 +3042,27 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       username={username()}
                     />
                   )}
+                </Match>
+                <Match when={coinOpen() && Boolean(coin())}>
+                  <Web2CoinFlow
+                    entry={coinScreen() === "open" ? coinEntry() : "setup"}
+                    onBackToSettings={() => {
+                      setCoinScreen("closed");
+                      setSettingsOpen(true);
+                    }}
+                    onDone={() => {
+                      setCoinScreen("closed");
+                      if (coinEntry() === "settings") setSettingsOpen(true);
+                    }}
+                    onSkipped={() => {
+                      setCoinSkipped(true);
+                      setCoinScreen("closed");
+                      if (coinEntry() === "settings") setSettingsOpen(true);
+                    }}
+                    sendCoinAction={coinAct}
+                    view={view()!}
+                    wallet={props.coinWallet ?? UNREADY_COIN_LAUNCH_WALLET}
+                  />
                 </Match>
               </Switch>
             )}

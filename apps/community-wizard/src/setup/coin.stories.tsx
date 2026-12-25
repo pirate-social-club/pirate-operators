@@ -1,18 +1,22 @@
 import { createSignal } from "solid-js";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
+import coinAddressQrUrl from "./coin-address-qr.svg";
+import harborCoinUrl from "./coin-harbor.svg";
 import {
   AddMoneyPage,
   COIN_SETUP_STEPS,
   CoinLivePage,
+  CoinSettingsPage,
+  CoinUnavailablePage,
   CreateCoinApprovalPage,
   DailyRewardsPage,
   YourCoinPage,
 } from "./coin-pages.tsx";
 import { SetupNav } from "./setup-shell.tsx";
 
-// Community coin setup screens (Paper board a2E8K, Flows/Rewards/Coin).
-// Display-only stories with sample Harbor Lights / HARBOR data; nothing in
-// setup imports these components yet.
+// Community coin setup and Settings screens (Paper board a2E8K, Flows/Rewards/Coin).
+// Sample Harbor Lights / HARBOR assets stay in Storybook only; production pages
+// never fall back to example pictures or QR codes.
 const meta = {
   title: "Wizard/Screens/Coin (planned)",
   tags: ["screen"],
@@ -23,12 +27,13 @@ type Story = StoryObj<typeof meta>;
 
 const noop = () => {};
 const sampleAddress = "0xfa170000000000000000000000000000000014b1";
+const sampleSigner = "0x1212000000000000000000000000000000003434";
 const withCoinRail = (render: () => ReturnType<typeof YourCoinPage>) => () => (
   <SetupNav value={{ steps: COIN_SETUP_STEPS }}>{render()}</SetupNav>
 );
 
 export const YourCoin: Story = {
-  name: "Your coin (planned)",
+  name: "Your coin",
   render: withCoinRail(() => {
     const [name, setName] = createSignal("Harbor Lights");
     const [symbol, setSymbol] = createSignal("HARBOR");
@@ -40,6 +45,7 @@ export const YourCoin: Story = {
         onNameInput={setName}
         onSkip={noop}
         onSymbolInput={setSymbol}
+        pictureSrc={harborCoinUrl}
         symbol={symbol()}
       />
     );
@@ -47,11 +53,41 @@ export const YourCoin: Story = {
 };
 
 export const YourCoinNameMissing: Story = {
-  name: "Your coin, name missing (planned)",
+  name: "Your coin, name missing",
   render: withCoinRail(() => (
     <YourCoinPage
       name=""
       nameError="empty"
+      onBack={noop}
+      onContinue={noop}
+      onSkip={noop}
+      pictureSrc={harborCoinUrl}
+      symbol="HARBOR"
+    />
+  )),
+};
+
+export const YourCoinSymbolWrong: Story = {
+  name: "Your coin, symbol wrong",
+  render: withCoinRail(() => (
+    <YourCoinPage
+      name="Harbor Lights"
+      onBack={noop}
+      onContinue={noop}
+      onSkip={noop}
+      pictureSrc={harborCoinUrl}
+      symbol="H"
+      symbolError="invalid"
+    />
+  )),
+};
+
+export const YourCoinArabic: Story = {
+  name: "Your coin, Arabic",
+  render: withCoinRail(() => (
+    <YourCoinPage
+      locale="ar"
+      name="أضواء الميناء"
       onBack={noop}
       onContinue={noop}
       onSkip={noop}
@@ -60,22 +96,8 @@ export const YourCoinNameMissing: Story = {
   )),
 };
 
-export const YourCoinSymbolWrong: Story = {
-  name: "Your coin, symbol wrong (planned)",
-  render: withCoinRail(() => (
-    <YourCoinPage
-      name="Harbor Lights"
-      onBack={noop}
-      onContinue={noop}
-      onSkip={noop}
-      symbol="H"
-      symbolError="invalid"
-    />
-  )),
-};
-
 export const DailyRewards: Story = {
-  name: "Daily rewards (planned)",
+  name: "Daily rewards",
   render: withCoinRail(() => {
     const [dollars, setDollars] = createSignal("$50");
     const [perDay, setPerDay] = createSignal("1,000");
@@ -96,6 +118,7 @@ export const DailyRewards: Story = {
         onSkip={noop}
         onStreakBonusChange={setStreakBonus}
         perDay={perDay()}
+        pictureSrc={harborCoinUrl}
         streakBonus={streakBonus()}
         symbol="HARBOR"
       />
@@ -104,7 +127,7 @@ export const DailyRewards: Story = {
 };
 
 export const DailyRewardsBonusOff: Story = {
-  name: "Daily rewards, bonus off (planned)",
+  name: "Daily rewards, bonus off",
   render: withCoinRail(() => (
     <DailyRewardsPage
       dollars="$50"
@@ -114,6 +137,7 @@ export const DailyRewardsBonusOff: Story = {
       onContinue={noop}
       onSkip={noop}
       perDay="1,000"
+      pictureSrc={harborCoinUrl}
       streakBonus={false}
       symbol="HARBOR"
     />
@@ -121,7 +145,7 @@ export const DailyRewardsBonusOff: Story = {
 };
 
 export const DailyRewardsAmountWrong: Story = {
-  name: "Daily rewards, amount wrong (planned)",
+  name: "Daily rewards, amount wrong",
   render: withCoinRail(() => (
     <DailyRewardsPage
       dollars="$0"
@@ -130,6 +154,7 @@ export const DailyRewardsAmountWrong: Story = {
       onContinue={noop}
       onSkip={noop}
       perDay="1,000"
+      pictureSrc={harborCoinUrl}
       streakBonus
       symbol="HARBOR"
     />
@@ -137,7 +162,7 @@ export const DailyRewardsAmountWrong: Story = {
 };
 
 export const DailyRewardsLoading: Story = {
-  name: "Daily rewards, result loading (planned)",
+  name: "Daily rewards, result loading",
   render: withCoinRail(() => (
     <DailyRewardsPage
       dollars="$50"
@@ -146,6 +171,7 @@ export const DailyRewardsLoading: Story = {
       onContinue={noop}
       onSkip={noop}
       perDay="1,000"
+      pictureSrc={harborCoinUrl}
       streakBonus
       symbol="HARBOR"
     />
@@ -153,7 +179,7 @@ export const DailyRewardsLoading: Story = {
 };
 
 export const AddMoneyEmpty: Story = {
-  name: "Add money, empty wallet (planned)",
+  name: "Add money, empty wallet",
   render: withCoinRail(() => (
     <AddMoneyPage
       address={sampleAddress}
@@ -162,12 +188,13 @@ export const AddMoneyEmpty: Story = {
       onAddMoney={noop}
       onBack={noop}
       onSkip={noop}
+      qrSrc={coinAddressQrUrl}
     />
   )),
 };
 
 export const AddMoneyPartial: Story = {
-  name: "Add money, part arrived (planned)",
+  name: "Add money, part arrived",
   render: withCoinRail(() => (
     <AddMoneyPage
       address={sampleAddress}
@@ -176,18 +203,20 @@ export const AddMoneyPartial: Story = {
       onAddMoney={noop}
       onBack={noop}
       onSkip={noop}
+      qrSrc={coinAddressQrUrl}
     />
   )),
 };
 
 export const AddMoneyCopyAddress: Story = {
-  name: "Add money, copy address (planned)",
+  name: "Add money, copy address",
   render: withCoinRail(() => (
     <AddMoneyPage
       address={sampleAddress}
       canAddMoney={false}
       inWallet="$0.00"
       missingDollars={51}
+      networkLabel="MegaETH testnet"
       onBack={noop}
       onSkip={noop}
     />
@@ -195,7 +224,7 @@ export const AddMoneyCopyAddress: Story = {
 };
 
 export const CreateCoinReady: Story = {
-  name: "Create your coin, ready (planned)",
+  name: "Create your coin, ready",
   render: withCoinRail(() => (
     <CreateCoinApprovalPage
       feeLabel="About $0.60"
@@ -210,7 +239,7 @@ export const CreateCoinReady: Story = {
 };
 
 export const CreateCoinOneMoment: Story = {
-  name: "Create your coin, one moment (planned)",
+  name: "Create your coin, one moment",
   render: withCoinRail(() => (
     <CreateCoinApprovalPage
       approving
@@ -226,7 +255,7 @@ export const CreateCoinOneMoment: Story = {
 };
 
 export const CreateCoinNotApproved: Story = {
-  name: "Create your coin, not approved (planned)",
+  name: "Create your coin, not approved",
   render: withCoinRail(() => (
     <CreateCoinApprovalPage
       error="not-approved"
@@ -242,7 +271,7 @@ export const CreateCoinNotApproved: Story = {
 };
 
 export const CreateCoinPriceChanged: Story = {
-  name: "Create your coin, price changed (planned)",
+  name: "Create your coin, price changed",
   render: withCoinRail(() => (
     <CreateCoinApprovalPage
       error="price-changed"
@@ -257,8 +286,24 @@ export const CreateCoinPriceChanged: Story = {
   )),
 };
 
+export const CreateCoinNotReady: Story = {
+  name: "Create your coin, not ready yet",
+  render: withCoinRail(() => (
+    <CreateCoinApprovalPage
+      error="not-ready"
+      feeLabel="About $0.60"
+      name="Harbor Lights"
+      onApprove={noop}
+      onBack={noop}
+      putInLabel="$50.00"
+      rewardsLabel="50 million $HARBOR"
+      symbol="HARBOR"
+    />
+  )),
+};
+
 export const CreateCoinFailed: Story = {
-  name: "Create your coin, failed (planned)",
+  name: "Create your coin, failed",
   render: withCoinRail(() => (
     <CreateCoinApprovalPage
       error="failed"
@@ -274,6 +319,60 @@ export const CreateCoinFailed: Story = {
 };
 
 export const CoinIsLive: Story = {
-  name: "Coin is live (planned)",
-  render: () => <CoinLivePage coinsLabel="50 million" onDone={noop} symbol="HARBOR" />,
+  name: "Coin is live",
+  render: () => (
+    <CoinLivePage
+      coinsLabel="50 million"
+      onDone={noop}
+      pictureSrc={harborCoinUrl}
+      symbol="HARBOR"
+    />
+  ),
+};
+
+export const CoinSettingsLive: Story = {
+  name: "Coin settings, live",
+  render: () => (
+    <CoinSettingsPage
+      name="Harbor Lights"
+      networkLabel="MegaETH testnet"
+      onBack={noop}
+      onSaveRules={noop}
+      ownerAddress={sampleAddress}
+      perDay="1,000"
+      pictureSrc={harborCoinUrl}
+      signerAddress={sampleSigner}
+      stockDuration="Lasts 100 daily members about 6 months"
+      stockHeadline="50 million $HARBOR"
+      streakBonus
+      symbol="HARBOR"
+    />
+  ),
+};
+
+export const CoinSettingsFeeEmpty: Story = {
+  name: "Coin settings, fee account empty",
+  render: () => (
+    <CoinSettingsPage
+      feeAccountEmpty
+      name="Harbor Lights"
+      networkLabel="MegaETH testnet"
+      onBack={noop}
+      onSaveRules={noop}
+      ownerAddress={sampleAddress}
+      perDay="1,000"
+      signerAddress={sampleSigner}
+      stockDuration="Lasts 100 daily members about 6 months"
+      stockHeadline="50 million $HARBOR"
+      streakBonus
+      symbol="HARBOR"
+    />
+  ),
+};
+
+export const CoinSettingsUnavailable: Story = {
+  name: "Coin settings, unavailable",
+  render: () => (
+    <CoinUnavailablePage code="coin_key_missing" onBack={noop} />
+  ),
 };

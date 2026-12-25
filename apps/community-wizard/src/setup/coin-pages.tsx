@@ -1,24 +1,33 @@
-// Community coin setup pages. Reference: Paper board a2E8K (Flows/Rewards/Coin).
-// Planned display components: nothing in setup imports them yet.
-import { Show, createUniqueId } from "solid-js";
+// Community coin setup and Settings pages. Reference: Paper board a2E8K
+// (Flows/Rewards/Coin). Pure display components taking plain props with English
+// and Arabic copy. Never renders an example QR code or sample picture unless
+// explicitly passed by Storybook.
+import { Show, createEffect, createSignal, createUniqueId } from "solid-js";
 import {
   Button,
   IconCamera,
+  IconWarningCircle,
   Input,
   Skeleton,
+  Spinner,
   Switch,
   cn,
 } from "../design-system.ts";
-import coinAddressQrUrl from "./coin-address-qr.svg";
-import harborCoinUrl from "./coin-harbor.svg";
+import {
+  coinMessage,
+  type CoinLocale,
+} from "./coin-locale.ts";
+import { AddressFact, SettingsFact, SettingsFacts } from "./settings-facts.tsx";
 import { ApprovalSummary } from "./setup-pages.tsx";
 import {
   CopyButton,
   SetupAction,
+  SetupErrorCode,
   SetupField,
   SetupHeading,
   SetupShell,
   createClipboardCopy,
+  isArabic,
   type RailStep,
 } from "./setup-shell.tsx";
 import { StateText } from "./setup-states.tsx";
@@ -34,6 +43,10 @@ export const COIN_SETUP_STEPS: readonly RailStep[] = [
   "approve",
 ];
 
+function resolveLocale(locale?: CoinLocale): CoinLocale {
+  return locale ?? (isArabic() ? "ar" : "en");
+}
+
 function shortAddress(address: string): string {
   return address.length <= 16
     ? address
@@ -45,8 +58,15 @@ function CoinPicture(props: {
   symbol: string;
   size: "md" | "lg";
 }) {
-  const sizeClass = () => (props.size === "lg" ? "size-20 text-2xl" : "size-11 text-sm");
+  const [broken, setBroken] = createSignal(false);
+  createEffect(
+    () => props.src,
+    () => setBroken(false),
+  );
+  const sizeClass = () =>
+    props.size === "lg" ? "size-20 text-2xl" : "size-11 text-sm";
   const initials = () => (props.symbol.trim() || "C").slice(0, 2).toUpperCase();
+  const visibleSrc = () => (props.src && !broken() ? props.src : undefined);
   return (
     <span
       class={cn(
@@ -54,8 +74,18 @@ function CoinPicture(props: {
         sizeClass(),
       )}
     >
-      <Show when={props.src} fallback={<span aria-hidden="true">{initials()}</span>}>
-        {(src) => <img alt="" class="size-full object-cover" src={src()} />}
+      <Show
+        when={visibleSrc()}
+        fallback={<span aria-hidden="true">{initials()}</span>}
+      >
+        {(src) => (
+          <img
+            alt=""
+            class="size-full object-cover"
+            onError={() => setBroken(true)}
+            src={src()}
+          />
+        )}
       </Show>
     </span>
   );
@@ -63,6 +93,7 @@ function CoinPicture(props: {
 
 export const YOUR_COIN_ERRORS = {
   nameEmpty: "Enter a name.",
+  nameLong: "Use up to 40 characters.",
   symbolInvalid: "2 to 10 letters or numbers.",
 } as const;
 
@@ -70,11 +101,18 @@ export interface YourCoinPageProps {
   name: string;
   symbol: string;
   pictureSrc?: string;
-  nameError?: "empty";
+  pictureError?: string;
+  nameError?: "empty" | "long";
   symbolError?: "invalid";
+  busy?: boolean;
+  disabled?: boolean;
+  /** Rail step when shown during initial setup; pass false for centered Settings layout. */
+  step?: RailStep | false;
+  locale?: CoinLocale;
   onNameInput?: (value: string) => void;
   onSymbolInput?: (value: string) => void;
   onChoosePicture?: (file: File) => void;
+  onRemovePicture?: () => void;
   onBack?: () => void;
   onSkip?: () => void;
   onContinue?: () => void;
@@ -82,63 +120,127 @@ export interface YourCoinPageProps {
 
 export function YourCoinPage(props: YourCoinPageProps) {
   let fileInput: HTMLInputElement | undefined;
+  const loc = () => resolveLocale(props.locale);
+  const ar = () => loc() === "ar";
+  const shellStep = () => (props.step === false ? undefined : props.step ?? "coin");
   return (
-    <SetupShell step="coin">
-      <SetupHeading
-        line="Name and symbol can’t be changed later."
-        onBack={props.onBack}
-        title="Your coin"
-      />
-      <div class="self-start">
-        <button
-          aria-label="Choose a picture"
-          class="relative block cursor-pointer rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
-          onClick={() => fileInput?.click()}
-          type="button"
-        >
-          <CoinPicture size="lg" src={props.pictureSrc ?? harborCoinUrl} symbol={props.symbol} />
-          <span
-            aria-hidden="true"
-            class="absolute -bottom-0.5 -end-0.5 grid size-7 place-items-center rounded-full border-2 border-background bg-secondary text-foreground"
-          >
-            <IconCamera class="size-4" />
-          </span>
-        </button>
-        <input
-          accept="image/jpeg,image/png,image/webp"
-          aria-label="Upload coin picture"
-          class="sr-only"
-          onChange={(event) => {
-            const file = event.currentTarget.files?.[0];
-            event.currentTarget.value = "";
-            if (file) props.onChoosePicture?.(file);
-          }}
-          ref={(el) => {
-            fileInput = el;
-          }}
-          tabindex={-1}
-          type="file"
+    <SetupShell step={shellStep()}>
+      <div
+        class="flex flex-col gap-5 lg:gap-7"
+        dir={ar() ? "rtl" : undefined}
+        lang={ar() ? "ar" : undefined}
+      >
+        <SetupHeading
+          line={coinMessage(loc(), "yourCoinLine")}
+          onBack={props.busy ? undefined : props.onBack}
+          title={coinMessage(loc(), "yourCoinTitle")}
         />
-      </div>
-      <SetupField
-        error={props.nameError === "empty" ? YOUR_COIN_ERRORS.nameEmpty : undefined}
-        label="Name"
-        onInput={props.onNameInput}
-        value={props.name}
-      />
-      <SetupField
-        error={props.symbolError === "invalid" ? YOUR_COIN_ERRORS.symbolInvalid : undefined}
-        label="Symbol"
-        onInput={(value) => props.onSymbolInput?.(value.toUpperCase())}
-        value={props.symbol}
-      />
-      <div class="flex justify-end gap-3 pt-2">
-        <Button onClick={props.onSkip} size="lg" type="button" variant="outline">
-          Skip
-        </Button>
-        <Button class="px-7" onClick={props.onContinue} size="lg" type="button">
-          Continue
-        </Button>
+        <div class="flex flex-col items-start gap-2">
+          <div class="flex items-center gap-4">
+            <button
+              aria-label={coinMessage(loc(), "choosePicture")}
+              class="relative block cursor-pointer rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background"
+              disabled={props.busy}
+              onClick={() => fileInput?.click()}
+              type="button"
+            >
+              <CoinPicture
+                size="lg"
+                src={props.pictureSrc}
+                symbol={props.symbol}
+              />
+              <span
+                aria-hidden="true"
+                class="absolute -bottom-0.5 -end-0.5 grid size-7 place-items-center rounded-full border-2 border-background bg-secondary text-foreground"
+              >
+                <IconCamera class="size-4" />
+              </span>
+            </button>
+            <Show when={props.pictureSrc && props.onRemovePicture}>
+              {(remove) => (
+                <button
+                  class="cursor-pointer text-sm font-medium text-primary-text hover:underline"
+                  disabled={props.busy}
+                  onClick={() => remove()()}
+                  type="button"
+                >
+                  {coinMessage(loc(), "removePicture")}
+                </button>
+              )}
+            </Show>
+          </div>
+          <input
+            accept="image/jpeg,image/png,image/webp"
+            aria-label={coinMessage(loc(), "uploadPicture")}
+            class="sr-only"
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0];
+              event.currentTarget.value = "";
+              if (file) props.onChoosePicture?.(file);
+            }}
+            ref={(el) => {
+              fileInput = el;
+            }}
+            tabindex={-1}
+            type="file"
+          />
+          <Show when={props.pictureError}>
+            {(err) => (
+              <p class="text-sm leading-5 text-destructive-text" role="alert">
+                {err()}
+              </p>
+            )}
+          </Show>
+        </div>
+        <SetupField
+          disabled={props.busy}
+          error={
+            props.nameError === "empty"
+              ? coinMessage(loc(), "nameEmpty")
+              : props.nameError === "long"
+                ? coinMessage(loc(), "nameLong")
+                : undefined
+          }
+          label={coinMessage(loc(), "nameLabel")}
+          onInput={props.onNameInput}
+          value={props.name}
+        />
+        <SetupField
+          disabled={props.busy}
+          error={
+            props.symbolError === "invalid"
+              ? coinMessage(loc(), "symbolInvalid")
+              : undefined
+          }
+          label={coinMessage(loc(), "symbolLabel")}
+          onInput={(value) => props.onSymbolInput?.(value.toUpperCase())}
+          value={props.symbol}
+        />
+        <div class="flex justify-end gap-3 pt-2">
+          <Show when={props.onSkip}>
+            {(skip) => (
+              <Button
+                disabled={props.busy}
+                onClick={skip()}
+                size="lg"
+                type="button"
+                variant="outline"
+              >
+                {coinMessage(loc(), "skip")}
+              </Button>
+            )}
+          </Show>
+          <Button
+            class="px-7"
+            disabled={props.disabled}
+            loading={props.busy}
+            onClick={props.onContinue}
+            size="lg"
+            type="button"
+          >
+            {coinMessage(loc(), "continue")}
+          </Button>
+        </div>
       </div>
     </SetupShell>
   );
@@ -160,7 +262,11 @@ export interface DailyRewardsPageProps {
   /** Subline in the estimate card, e.g. "Lasts 100 daily members about 6 months". */
   estimateDuration?: string;
   estimateLoading?: boolean;
+  estimateError?: string;
   error?: keyof typeof DAILY_REWARDS_ERRORS;
+  busy?: boolean;
+  step?: RailStep | false;
+  locale?: CoinLocale;
   onDollarsInput?: (value: string) => void;
   onPerDayInput?: (value: string) => void;
   onStreakBonusChange?: (checked: boolean) => void;
@@ -173,112 +279,178 @@ export function DailyRewardsPage(props: DailyRewardsPageProps) {
   const id = createUniqueId();
   const dollarsId = `${id}-dollars`;
   const perDayId = `${id}-per-day`;
+  const loc = () => resolveLocale(props.locale);
+  const ar = () => loc() === "ar";
+  const shellStep = () => (props.step === false ? undefined : props.step ?? "coin");
   return (
-    <SetupShell step="coin">
-      <SetupHeading
-        line="Earned with Study, Karaoke or Dance."
-        onBack={props.onBack}
-        title="Daily rewards"
-      />
-      <div class="flex flex-col divide-y divide-border-soft rounded-2xl border border-border">
-        <div class="flex min-h-16 items-center gap-3 px-4 py-3">
-          <label class="min-w-0 flex-1 font-medium text-foreground" for={dollarsId}>
-            You put in
-          </label>
-          <Input
-            aria-invalid={props.error === "amount" ? "true" : undefined}
-            autocomplete="off"
-            class={cn(
-              "h-10 w-28 px-3 py-0 text-end tabular-nums",
-              props.error === "amount" && "border-destructive",
-            )}
-            id={dollarsId}
-            inputmode="decimal"
-            onInput={(event) => props.onDollarsInput?.(event.currentTarget.value)}
-            type="text"
-            value={props.dollars}
-          />
-        </div>
-        <div class="flex min-h-16 items-center gap-3 px-4 py-3">
-          <div class="flex min-w-0 flex-1 flex-col">
-            <label class="font-medium text-foreground" for={perDayId}>
-              Coins a day
-            </label>
-            <span class="text-sm leading-5 text-muted-foreground">For each member</span>
-          </div>
-          <Input
-            aria-invalid={props.error === "perDay" ? "true" : undefined}
-            autocomplete="off"
-            class={cn(
-              "h-10 w-28 px-3 py-0 text-end tabular-nums",
-              props.error === "perDay" && "border-destructive",
-            )}
-            id={perDayId}
-            inputmode="numeric"
-            onInput={(event) => props.onPerDayInput?.(event.currentTarget.value)}
-            type="text"
-            value={props.perDay}
-          />
-        </div>
-        <div class="flex min-h-16 items-center gap-3 px-4 py-3">
-          <div class="flex min-w-0 flex-1 flex-col">
-            <span class="font-medium text-foreground">Streak bonus</span>
-            <span class="text-sm leading-5 text-muted-foreground">Up to double, plus bonuses</span>
-          </div>
-          <Switch
-            aria-label="Streak bonus"
-            checked={props.streakBonus}
-            onChange={(checked) => props.onStreakBonusChange?.(checked)}
-          />
-        </div>
-      </div>
-
-      <Show when={props.error}>
-        {(error) => (
-          <p class="text-sm leading-5 text-destructive-text" role="alert">
-            {DAILY_REWARDS_ERRORS[error()]}
-          </p>
-        )}
-      </Show>
-
-      <Show when={props.estimateLoading || props.estimateCoins}>
-        <div
-          aria-busy={props.estimateLoading ? "true" : undefined}
-          class="flex items-center gap-4 rounded-xl bg-card p-4"
-          role="status"
-        >
-          <CoinPicture size="md" src={props.pictureSrc ?? harborCoinUrl} symbol={props.symbol} />
-          <div class="flex min-w-0 flex-1 flex-col">
-            <Show
-              when={!props.estimateLoading}
-              fallback={
-                <>
-                  <span class="sr-only">Estimating rewards…</span>
-                  <Skeleton class="h-6 w-40 rounded-md" />
-                  <Skeleton class="mt-1.5 h-4 w-56 max-w-full rounded-md" />
-                </>
-              }
+    <SetupShell step={shellStep()}>
+      <div
+        class="flex flex-col gap-5 lg:gap-7"
+        dir={ar() ? "rtl" : undefined}
+        lang={ar() ? "ar" : undefined}
+      >
+        <SetupHeading
+          line={coinMessage(loc(), "dailyRewardsLine")}
+          onBack={props.busy ? undefined : props.onBack}
+          title={coinMessage(loc(), "dailyRewardsTitle")}
+        />
+        <div class="flex flex-col divide-y divide-border-soft rounded-2xl border border-border">
+          <div class="flex min-h-16 items-center gap-3 px-4 py-3">
+            <label
+              class="min-w-0 flex-1 font-medium text-foreground"
+              for={dollarsId}
             >
-              <span class="text-lg font-semibold leading-[26px] text-foreground">
-                {props.estimateCoins}
+              {coinMessage(loc(), "youPutIn")}
+            </label>
+            <Input
+              aria-invalid={props.error === "amount" ? "true" : undefined}
+              autocomplete="off"
+              class={cn(
+                "h-10 w-28 px-3 py-0 text-end tabular-nums",
+                props.error === "amount" && "border-destructive",
+              )}
+              dir="ltr"
+              disabled={props.busy}
+              id={dollarsId}
+              inputmode="decimal"
+              onInput={(event) =>
+                props.onDollarsInput?.(event.currentTarget.value)
+              }
+              type="text"
+              value={props.dollars}
+            />
+          </div>
+          <div class="flex min-h-16 items-center gap-3 px-4 py-3">
+            <div class="flex min-w-0 flex-1 flex-col">
+              <label class="font-medium text-foreground" for={perDayId}>
+                {coinMessage(loc(), "coinsADay")}
+              </label>
+              <span class="text-sm leading-5 text-muted-foreground">
+                {coinMessage(loc(), "forEachMember")}
               </span>
-              <Show when={props.estimateDuration}>
-                {(duration) => (
-                  <span class="text-sm leading-5 text-muted-foreground">{duration()}</span>
-                )}
-              </Show>
-            </Show>
+            </div>
+            <Input
+              aria-invalid={props.error === "perDay" ? "true" : undefined}
+              autocomplete="off"
+              class={cn(
+                "h-10 w-28 px-3 py-0 text-end tabular-nums",
+                props.error === "perDay" && "border-destructive",
+              )}
+              dir="ltr"
+              disabled={props.busy}
+              id={perDayId}
+              inputmode="numeric"
+              onInput={(event) =>
+                props.onPerDayInput?.(event.currentTarget.value)
+              }
+              type="text"
+              value={props.perDay}
+            />
+          </div>
+          <div class="flex min-h-16 items-center gap-3 px-4 py-3">
+            <div class="flex min-w-0 flex-1 flex-col">
+              <span class="font-medium text-foreground">
+                {coinMessage(loc(), "streakBonus")}
+              </span>
+              <span class="text-sm leading-5 text-muted-foreground">
+                {coinMessage(loc(), "upToDouble")}
+              </span>
+            </div>
+            <Switch
+              aria-label={coinMessage(loc(), "streakBonus")}
+              checked={props.streakBonus}
+              disabled={props.busy}
+              onChange={(checked) => props.onStreakBonusChange?.(checked)}
+            />
           </div>
         </div>
-      </Show>
 
-      <div class="flex justify-end gap-3 pt-2">
-        <Button onClick={props.onSkip} size="lg" type="button" variant="outline">
-          Skip
-        </Button>
-        <Button class="px-7" onClick={props.onContinue} size="lg" type="button">
-          Continue
-        </Button>
+        <Show when={props.error}>
+          {(error) => (
+            <p class="text-sm leading-5 text-destructive-text" role="alert">
+              {error() === "amount"
+                ? coinMessage(loc(), "amountError")
+                : coinMessage(loc(), "perDayError")}
+            </p>
+          )}
+        </Show>
+
+        <Show
+          when={props.estimateLoading || props.estimateCoins || props.estimateError}
+        >
+          <div
+            aria-busy={props.estimateLoading ? "true" : undefined}
+            class="flex items-center gap-4 rounded-xl bg-card p-4"
+            role="status"
+          >
+            <CoinPicture
+              size="md"
+              src={props.pictureSrc}
+              symbol={props.symbol}
+            />
+            <div class="flex min-w-0 flex-1 flex-col">
+              <Show
+                when={!props.estimateLoading}
+                fallback={
+                  <>
+                    <span class="sr-only">{coinMessage(loc(), "estimating")}</span>
+                    <Skeleton class="h-6 w-40 rounded-md" />
+                    <Skeleton class="mt-1.5 h-4 w-56 max-w-full rounded-md" />
+                  </>
+                }
+              >
+                <Show
+                  when={props.estimateCoins}
+                  fallback={
+                    <span class="text-sm leading-5 text-muted-foreground">
+                      {props.estimateError}
+                    </span>
+                  }
+                >
+                  {(coins) => (
+                    <>
+                      <span class="text-lg font-semibold leading-[26px] text-foreground">
+                        {coins()}
+                      </span>
+                      <Show when={props.estimateDuration}>
+                        {(duration) => (
+                          <span class="text-sm leading-5 text-muted-foreground">
+                            {duration()}
+                          </span>
+                        )}
+                      </Show>
+                    </>
+                  )}
+                </Show>
+              </Show>
+            </div>
+          </div>
+        </Show>
+
+        <div class="flex justify-end gap-3 pt-2">
+          <Show when={props.onSkip}>
+            {(skip) => (
+              <Button
+                disabled={props.busy}
+                onClick={skip()}
+                size="lg"
+                type="button"
+                variant="outline"
+              >
+                {coinMessage(loc(), "skip")}
+              </Button>
+            )}
+          </Show>
+          <Button
+            class="px-7"
+            loading={props.busy}
+            onClick={props.onContinue}
+            size="lg"
+            type="button"
+          >
+            {coinMessage(loc(), "continue")}
+          </Button>
+        </div>
       </div>
     </SetupShell>
   );
@@ -291,64 +463,145 @@ export interface AddMoneyPageProps {
   address: string;
   /** Formatted current wallet balance, e.g. "$0.00" or "$20.00". */
   inWallet: string;
+  /** Network name shown in the subtitle (defaults to "MegaETH" for stories; live
+   * testnet passes "MegaETH testnet"). */
+  networkLabel?: string;
   /** True when the wallet opens its own deposit page; false shows "Copy address". */
   canAddMoney?: boolean;
+  addingMoney?: boolean;
   /** Step progress count, e.g. "5 of 5". */
   count?: string;
+  step?: RailStep | false;
+  /** Generated QR code data URL for `address`. Omit when unavailable; never
+   * falls back to an example QR code. */
   qrSrc?: string;
+  error?: string;
+  locale?: CoinLocale;
   onBack?: () => void;
   onSkip?: () => void;
   onAddMoney?: () => void;
 }
 
 export function AddMoneyPage(props: AddMoneyPageProps) {
-  const { status, copy } = createClipboardCopy(() => props.address);
+  const [showWholeAddress, setShowWholeAddress] = createSignal(false);
+  createEffect(
+    () => props.address,
+    () => setShowWholeAddress(false),
+  );
+  const { status, copy } = createClipboardCopy(
+    () => props.address,
+    () => setShowWholeAddress(true),
+  );
+  const loc = () => resolveLocale(props.locale);
+  const ar = () => loc() === "ar";
+  const shellStep = () =>
+    props.step === false ? undefined : props.step ?? "approve";
+  const count = () =>
+    props.count ?? (props.step === false ? undefined : "5 of 5");
+  const network = () => props.networkLabel ?? "MegaETH";
   return (
-    <SetupShell step="approve">
-      <SetupHeading
-        count={props.count ?? "5 of 5"}
-        line="USDm or ETH on MegaETH, fees included."
-        onBack={props.onBack}
-        title={`Add $${props.missingDollars.toLocaleString("en")}`}
-      />
-      <div class="self-center overflow-hidden rounded-xl bg-white">
-        <img
-          alt="Your address as a QR code"
-          class="block size-44"
-          src={props.qrSrc ?? coinAddressQrUrl}
+    <SetupShell step={shellStep()}>
+      <div
+        class="flex flex-col gap-5 lg:gap-7"
+        dir={ar() ? "rtl" : undefined}
+        lang={ar() ? "ar" : undefined}
+      >
+        <SetupHeading
+          count={count()}
+          error={props.error}
+          line={coinMessage(loc(), "addLine", { network: network() })}
+          onBack={props.onBack}
+          title={coinMessage(loc(), "addTitle", {
+            dollars: props.missingDollars.toLocaleString("en-US"),
+          })}
         />
-      </div>
-      <div class="flex flex-col divide-y divide-border-soft rounded-2xl border border-border">
-        <div class="flex min-h-16 items-center gap-3 px-4 py-3">
-          <span class="min-w-0 flex-1 font-medium text-foreground">Your address</span>
-          <div class="flex items-center gap-1">
-            <span class="text-base tabular-nums text-muted-foreground" title={props.address}>
-              {shortAddress(props.address)}
+        <Show when={props.qrSrc}>
+          {(src) => (
+            <div class="self-center overflow-hidden rounded-xl bg-white">
+              <img
+                alt={coinMessage(loc(), "qrAlt")}
+                class="block size-44"
+                src={src()}
+              />
+            </div>
+          )}
+        </Show>
+        <div class="flex flex-col divide-y divide-border-soft rounded-2xl border border-border">
+          <div class="flex min-h-16 items-center gap-3 px-4 py-3">
+            <span class="min-w-0 flex-1 font-medium text-foreground">
+              {coinMessage(loc(), "yourAddress")}
             </span>
-            <CopyButton label="address" value={props.address} />
+            <div class="flex min-w-0 items-center gap-1">
+              <Show
+                when={showWholeAddress()}
+                fallback={
+                  <span
+                    class="text-base tabular-nums text-muted-foreground"
+                    dir="ltr"
+                    title={props.address}
+                  >
+                    <span aria-hidden="true">{shortAddress(props.address)}</span>
+                    <span class="sr-only">{props.address}</span>
+                  </span>
+                }
+              >
+                <span
+                  class="select-all font-mono text-sm text-muted-foreground wrap-anywhere"
+                  dir="ltr"
+                >
+                  {props.address}
+                </span>
+              </Show>
+              <CopyButton
+                label="address"
+                onFailed={() => setShowWholeAddress(true)}
+                value={props.address}
+              />
+            </div>
+          </div>
+          <div class="flex min-h-16 items-center gap-3 px-4 py-3">
+            <span class="min-w-0 flex-1 font-medium text-foreground">
+              {coinMessage(loc(), "inYourWallet")}
+            </span>
+            <span class="text-base tabular-nums text-muted-foreground" dir="ltr">
+              {props.inWallet}
+            </span>
           </div>
         </div>
-        <div class="flex min-h-16 items-center gap-3 px-4 py-3">
-          <span class="min-w-0 flex-1 font-medium text-foreground">In your wallet</span>
-          <span class="text-base tabular-nums text-muted-foreground">{props.inWallet}</span>
-        </div>
-      </div>
-      <div class="flex justify-end gap-3 pt-2">
-        <Button onClick={props.onSkip} size="lg" type="button" variant="outline">
-          Skip
-        </Button>
-        <Show
-          when={props.canAddMoney !== false}
-          fallback={
-            <Button class="px-7" onClick={() => void copy()} size="lg" type="button">
-              {status() === "copied" ? "Copied" : "Copy address"}
+        <div class="flex justify-end gap-3 pt-2">
+          <Show when={props.onSkip}>
+            {(skip) => (
+              <Button onClick={skip()} size="lg" type="button" variant="outline">
+                {coinMessage(loc(), "skip")}
+              </Button>
+            )}
+          </Show>
+          <Show
+            when={props.canAddMoney !== false}
+            fallback={
+              <Button
+                class="px-7"
+                onClick={() => void copy()}
+                size="lg"
+                type="button"
+              >
+                {status() === "copied"
+                  ? coinMessage(loc(), "copied")
+                  : coinMessage(loc(), "copyAddress")}
+              </Button>
+            }
+          >
+            <Button
+              class="px-7"
+              loading={props.addingMoney}
+              onClick={props.onAddMoney}
+              size="lg"
+              type="button"
+            >
+              {coinMessage(loc(), "addMoney")}
             </Button>
-          }
-        >
-          <Button class="px-7" onClick={props.onAddMoney} size="lg" type="button">
-            Add money
-          </Button>
-        </Show>
+          </Show>
+        </div>
       </div>
     </SetupShell>
   );
@@ -357,8 +610,27 @@ export function AddMoneyPage(props: AddMoneyPageProps) {
 export const CREATE_COIN_ERRORS = {
   "not-approved": "Not approved.",
   "price-changed": "The price changed.",
+  "not-ready": "This step isn’t ready yet. Nothing can be paid.",
+  unavailable: "Couldn’t reach the coin service. Try again.",
   failed: "That didn’t work. Try again.",
 } as const;
+
+export type CreateCoinError = keyof typeof CREATE_COIN_ERRORS;
+
+function createCoinErrorText(error: CreateCoinError, locale: CoinLocale): string {
+  switch (error) {
+    case "not-approved":
+      return coinMessage(locale, "errorNotApproved");
+    case "price-changed":
+      return coinMessage(locale, "errorPriceChanged");
+    case "not-ready":
+      return coinMessage(locale, "errorNotReady");
+    case "unavailable":
+      return coinMessage(locale, "errorUnavailable");
+    case "failed":
+      return coinMessage(locale, "errorFailed");
+  }
+}
 
 export interface CreateCoinApprovalPageProps {
   name: string;
@@ -367,35 +639,60 @@ export interface CreateCoinApprovalPageProps {
   putInLabel: string;
   feeLabel: string;
   count?: string;
+  step?: RailStep | false;
   approving?: boolean;
-  error?: keyof typeof CREATE_COIN_ERRORS;
+  approveDisabled?: boolean;
+  error?: CreateCoinError;
+  locale?: CoinLocale;
   onBack?: () => void;
   onApprove?: () => void;
 }
 
 export function CreateCoinApprovalPage(props: CreateCoinApprovalPageProps) {
+  const loc = () => resolveLocale(props.locale);
+  const ar = () => loc() === "ar";
+  const shellStep = () =>
+    props.step === false ? undefined : props.step ?? "approve";
+  const count = () =>
+    props.count ?? (props.step === false ? undefined : "5 of 5");
   return (
-    <SetupShell step="approve">
-      <SetupHeading
-        count={props.count ?? "5 of 5"}
-        error={props.error ? CREATE_COIN_ERRORS[props.error] : undefined}
-        line="Creates the coin and buys the rewards."
-        onBack={props.onBack}
-        title="Create your coin"
-      />
-      <ApprovalSummary
-        rows={[
-          { label: "Coin", value: `${props.name} · $${props.symbol}` },
-          { label: "Rewards", value: props.rewardsLabel },
-          { label: "You put in", value: props.putInLabel },
-          { label: "Fee", value: props.feeLabel },
-        ]}
-      />
-      <SetupAction
-        label={props.approving ? "One moment" : "Approve"}
-        loading={props.approving}
-        onClick={props.onApprove}
-      />
+    <SetupShell step={shellStep()}>
+      <div
+        class="flex flex-col gap-5 lg:gap-7"
+        dir={ar() ? "rtl" : undefined}
+        lang={ar() ? "ar" : undefined}
+      >
+        <SetupHeading
+          count={count()}
+          error={
+            props.error ? createCoinErrorText(props.error, loc()) : undefined
+          }
+          line={coinMessage(loc(), "createCoinLine")}
+          onBack={props.approving ? undefined : props.onBack}
+          title={coinMessage(loc(), "createCoinTitle")}
+        />
+        <ApprovalSummary
+          rows={[
+            {
+              label: coinMessage(loc(), "rowCoin"),
+              value: `${props.name} · $${props.symbol}`,
+            },
+            { label: coinMessage(loc(), "rowRewards"), value: props.rewardsLabel },
+            { label: coinMessage(loc(), "rowYouPutIn"), value: props.putInLabel },
+            { label: coinMessage(loc(), "rowFee"), value: props.feeLabel },
+          ]}
+        />
+        <SetupAction
+          disabled={props.approveDisabled}
+          label={
+            props.approving
+              ? coinMessage(loc(), "oneMoment")
+              : coinMessage(loc(), "approve")
+          }
+          loading={props.approving}
+          onClick={props.onApprove}
+        />
+      </div>
     </SetupShell>
   );
 }
@@ -404,25 +701,351 @@ export interface CoinLivePageProps {
   symbol: string;
   coinsLabel: string;
   pictureSrc?: string;
+  locale?: CoinLocale;
   onDone?: () => void;
 }
 
 /** Not drawn in Paper; follows the finished page of setup (`StatusPage kind="live"`). */
 export function CoinLivePage(props: CoinLivePageProps) {
+  const loc = () => resolveLocale(props.locale);
+  const ar = () => loc() === "ar";
   return (
     <SetupShell>
-      <section class="flex flex-col items-center gap-5" role="status">
-        <CoinPicture size="lg" src={props.pictureSrc ?? harborCoinUrl} symbol={props.symbol} />
+      <section
+        class="flex flex-col items-center gap-5"
+        dir={ar() ? "rtl" : undefined}
+        lang={ar() ? "ar" : undefined}
+        role="status"
+      >
+        <CoinPicture size="lg" src={props.pictureSrc} symbol={props.symbol} />
         <StateText
-          line={`${props.coinsLabel} coins for your members`}
-          title={`${props.symbol} is live`}
+          line={coinMessage(loc(), "coinLiveLine", { coins: props.coinsLabel })}
+          title={coinMessage(loc(), "coinLiveTitle", { symbol: props.symbol })}
         />
         <div class="flex justify-center pt-2">
           <Button class="px-7" onClick={props.onDone} size="lg" type="button">
-            Done
+            {coinMessage(loc(), "done")}
           </Button>
         </div>
       </section>
+    </SetupShell>
+  );
+}
+
+export interface CoinCheckingPageProps {
+  mode: "checking" | "confirming";
+  error?: string;
+  locale?: CoinLocale;
+  onRetry?: () => void;
+  onBack?: () => void;
+  onSkip?: () => void;
+}
+
+/** Centered wait or recoverable failure while checking the chain before asking
+ * for money or approval. Never holds up setup when the coin service fails. */
+export function CoinCheckingPage(props: CoinCheckingPageProps) {
+  const loc = () => resolveLocale(props.locale);
+  const ar = () => loc() === "ar";
+  return (
+    <SetupShell>
+      <div
+        class="flex flex-col gap-5"
+        dir={ar() ? "rtl" : undefined}
+        lang={ar() ? "ar" : undefined}
+      >
+        <Show
+          when={props.error}
+          fallback={
+            <section
+              aria-busy="true"
+              aria-live="polite"
+              class="flex flex-col items-center gap-5 py-4"
+            >
+              <Spinner class="size-14 text-primary" />
+              <StateText
+                title={
+                  props.mode === "confirming"
+                    ? coinMessage(loc(), "confirmingCoin")
+                    : coinMessage(loc(), "checkingCoin")
+                }
+              />
+            </section>
+          }
+        >
+          {(err) => (
+            <>
+              <SetupHeading
+                error={err()}
+                onBack={props.onBack}
+                title={coinMessage(loc(), "yourCoinTitle")}
+              />
+              <div class="flex flex-wrap justify-end gap-3 pt-2">
+                <Show when={props.onSkip}>
+                  {(skip) => (
+                    <Button
+                      onClick={skip()}
+                      size="lg"
+                      type="button"
+                      variant="outline"
+                    >
+                      {coinMessage(loc(), "skip")}
+                    </Button>
+                  )}
+                </Show>
+                <Show when={props.onRetry}>
+                  {(retry) => (
+                    <Button
+                      class="px-7"
+                      onClick={retry()}
+                      size="lg"
+                      type="button"
+                    >
+                      {coinMessage(loc(), "tryAgain")}
+                    </Button>
+                  )}
+                </Show>
+              </div>
+            </>
+          )}
+        </Show>
+      </div>
+    </SetupShell>
+  );
+}
+
+export interface CoinSettingsPageProps {
+  name: string;
+  symbol: string;
+  pictureSrc?: string;
+  networkLabel: string;
+  ownerAddress: string;
+  signerAddress?: string | null;
+  stockHeadline?: string | null;
+  stockDuration?: string | null;
+  stockLoading?: boolean;
+  deliveryPaused?: boolean;
+  onChainPaused?: boolean | null;
+  feeAccountEmpty?: boolean | null;
+  signerMatchesOnChain?: boolean | null;
+  perDay: string;
+  streakBonus: boolean;
+  rulesError?: string;
+  rulesSaved?: boolean;
+  savingRules?: boolean;
+  locale?: CoinLocale;
+  onPerDayInput?: (value: string) => void;
+  onStreakBonusChange?: (checked: boolean) => void;
+  onSaveRules?: () => void;
+  onBack?: () => void;
+}
+
+/** Settings detail page for a live coin: status, fee account notice, and daily
+ * rewards rule updates (effective tomorrow). No refill or payment controls. */
+export function CoinSettingsPage(props: CoinSettingsPageProps) {
+  const id = createUniqueId();
+  const perDayId = `${id}-per-day`;
+  const loc = () => resolveLocale(props.locale);
+  const ar = () => loc() === "ar";
+  const deliveryStatus = () => {
+    if (props.signerMatchesOnChain === false) {
+      return coinMessage(loc(), "settingsSignerMismatch");
+    }
+    if (props.feeAccountEmpty) {
+      return coinMessage(loc(), "settingsFeeAccountEmpty");
+    }
+    if (props.deliveryPaused || props.onChainPaused) {
+      return coinMessage(loc(), "settingsDeliveryPaused");
+    }
+    return coinMessage(loc(), "settingsDeliveryActive");
+  };
+  const stockText = () => {
+    if (props.stockLoading) return "…";
+    if (!props.stockHeadline) return coinMessage(loc(), "settingsStockUnavailable");
+    return props.stockDuration
+      ? `${props.stockHeadline} · ${props.stockDuration}`
+      : props.stockHeadline;
+  };
+  return (
+    <SetupShell>
+      <div
+        class="flex flex-col gap-5"
+        dir={ar() ? "rtl" : undefined}
+        lang={ar() ? "ar" : undefined}
+      >
+        <SetupHeading
+          line={`${props.name} · $${props.symbol}`}
+          onBack={props.onBack}
+          title={coinMessage(loc(), "settingsLiveTitle")}
+        />
+        <div class="setup-rows flex flex-col gap-5">
+          <div class="flex items-center gap-4">
+            <CoinPicture
+              size="md"
+              src={props.pictureSrc}
+              symbol={props.symbol}
+            />
+            <div class="flex min-w-0 flex-1 flex-col">
+              <span class="truncate font-semibold text-foreground">
+                {props.name}
+              </span>
+              <span class="text-sm text-muted-foreground" dir="ltr">
+                ${props.symbol}
+              </span>
+            </div>
+          </div>
+
+          <SettingsFacts label={coinMessage(loc(), "settingsLiveTitle")}>
+            <SettingsFact
+              label={coinMessage(loc(), "settingsNetwork")}
+              value={props.networkLabel}
+            />
+            <SettingsFact
+              label={coinMessage(loc(), "settingsStock")}
+              value={stockText()}
+            />
+            <SettingsFact
+              label={coinMessage(loc(), "settingsDelivery")}
+              value={deliveryStatus()}
+            />
+            <AddressFact address={props.ownerAddress} />
+          </SettingsFacts>
+
+          <Show when={props.feeAccountEmpty && props.signerAddress}>
+            {(signer) => (
+              <div class="flex flex-col gap-2 rounded-xl border border-warning/40 bg-card p-4">
+                <p class="text-sm text-warning" role="status">
+                  {coinMessage(loc(), "settingsFeeAccountNote")}
+                </p>
+                <SettingsFacts
+                  label={coinMessage(loc(), "settingsFeeAccountAddress")}
+                >
+                  <AddressFact address={signer()} />
+                </SettingsFacts>
+              </div>
+            )}
+          </Show>
+
+          <section
+            aria-label={coinMessage(loc(), "settingsRulesTitle")}
+            class="flex flex-col gap-3"
+          >
+            <h2 class="text-sm font-medium text-muted-foreground">
+              {coinMessage(loc(), "settingsRulesTitle")}
+            </h2>
+            <div class="flex flex-col divide-y divide-border-soft rounded-2xl border border-border">
+              <div class="flex min-h-16 items-center gap-3 px-4 py-3">
+                <div class="flex min-w-0 flex-1 flex-col">
+                  <label class="font-medium text-foreground" for={perDayId}>
+                    {coinMessage(loc(), "coinsADay")}
+                  </label>
+                  <span class="text-sm leading-5 text-muted-foreground">
+                    {coinMessage(loc(), "forEachMember")}
+                  </span>
+                </div>
+                <Input
+                  aria-invalid={props.rulesError ? "true" : undefined}
+                  autocomplete="off"
+                  class={cn(
+                    "h-10 w-28 px-3 py-0 text-end tabular-nums",
+                    props.rulesError && "border-destructive",
+                  )}
+                  dir="ltr"
+                  disabled={props.savingRules}
+                  id={perDayId}
+                  inputmode="numeric"
+                  onInput={(event) =>
+                    props.onPerDayInput?.(event.currentTarget.value)
+                  }
+                  type="text"
+                  value={props.perDay}
+                />
+              </div>
+              <div class="flex min-h-16 items-center gap-3 px-4 py-3">
+                <div class="flex min-w-0 flex-1 flex-col">
+                  <span class="font-medium text-foreground">
+                    {coinMessage(loc(), "streakBonus")}
+                  </span>
+                  <span class="text-sm leading-5 text-muted-foreground">
+                    {coinMessage(loc(), "upToDouble")}
+                  </span>
+                </div>
+                <Switch
+                  aria-label={coinMessage(loc(), "streakBonus")}
+                  checked={props.streakBonus}
+                  disabled={props.savingRules}
+                  onChange={(checked) => props.onStreakBonusChange?.(checked)}
+                />
+              </div>
+            </div>
+            <Show when={props.rulesError}>
+              {(err) => (
+                <p class="text-sm leading-5 text-destructive-text" role="alert">
+                  {err()}
+                </p>
+              )}
+            </Show>
+            <Show when={props.rulesSaved && !props.rulesError}>
+              <p class="text-sm leading-5 text-muted-foreground" role="status">
+                {coinMessage(loc(), "settingsRulesSaved")}
+              </p>
+            </Show>
+            <div class="flex justify-end">
+              <Button
+                class="px-7"
+                loading={props.savingRules}
+                onClick={props.onSaveRules}
+                size="lg"
+                type="button"
+              >
+                {coinMessage(loc(), "settingsRulesSave")}
+              </Button>
+            </div>
+          </section>
+        </div>
+      </div>
+    </SetupShell>
+  );
+}
+
+export interface CoinUnavailablePageProps {
+  code?: string;
+  locale?: CoinLocale;
+  onBack?: () => void;
+}
+
+/** Settings detail page when the host coin service failed to open on startup. */
+export function CoinUnavailablePage(props: CoinUnavailablePageProps) {
+  const loc = () => resolveLocale(props.locale);
+  const ar = () => loc() === "ar";
+  return (
+    <SetupShell>
+      <div
+        class="flex flex-col gap-5"
+        dir={ar() ? "rtl" : undefined}
+        lang={ar() ? "ar" : undefined}
+      >
+        <SetupHeading
+          line={coinMessage(loc(), "settingsUnavailableLine")}
+          onBack={props.onBack}
+          title={coinMessage(loc(), "settingsUnavailableTitle")}
+        />
+        <div class="flex items-center gap-3 rounded-xl border border-border bg-card p-4">
+          <IconWarningCircle
+            aria-hidden="true"
+            class="size-6 shrink-0 text-warning"
+          />
+          <Show
+            when={props.code}
+            fallback={
+              <span class="text-sm text-muted-foreground">
+                {coinMessage(loc(), "settingsUnavailableLine")}
+              </span>
+            }
+          >
+            {(code) => <SetupErrorCode code={code()} />}
+          </Show>
+        </div>
+      </div>
     </SetupShell>
   );
 }
