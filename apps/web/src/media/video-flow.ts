@@ -630,14 +630,6 @@ export interface VideoComposerSurfaceProps {
   readonly flow: ReturnType<typeof useCommunityVideoFlow>;
   readonly communityId: string;
   readonly songReader: SongSourceReader;
-  /** Single-proof mobile soundtrack read: proves the selected post once,
-   * verifies and buffers the guide audio for HTTPS origins, and ties Blob URL
-   * release to the pick signal (or owner disposal). The caller must abort
-   * `signal` when the pick ends so the Blob URL is revoked. */
-  readonly readMobileSong?: (
-    request: SongSourceRequest,
-    signal: AbortSignal,
-  ) => Promise<SongSourceRead>;
   readonly songPicker: SongPickerSource;
   readonly onExit: () => void;
   readonly personaOptions?: readonly { id: string }[];

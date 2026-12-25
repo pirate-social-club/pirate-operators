@@ -650,13 +650,19 @@ test("mobile composer preview and Use each issue one proof via readMobileSong an
   }, { timeout: 5_000 });
   await userEvent.click(rowButton);
   const useButton = await vi.waitFor(() => {
-    const btn = host.querySelector<HTMLButtonElement>('button[aria-label="Use Midnight Waves"]');
+    const playToggle = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Pause Midnight Waves"][aria-pressed="true"]',
+    );
+    const btn = host.querySelector<HTMLButtonElement>(
+      'button[aria-label="Use Midnight Waves"]',
+    );
+    expect(playToggle).toBeTruthy();
     expect(btn).toBeTruthy();
+    expect(createdUrls).toHaveLength(1);
     return btn!;
   }, { timeout: 5_000 });
-  await vi.waitFor(() => expect(audios).toBe(1), { timeout: 5_000 });
   expect(proofs).toBe(1);
-  expect(createdUrls).toHaveLength(1);
+  expect(audios).toBe(1);
   expect(revokedUrls).toHaveLength(0);
 
   // Tap Use: preview URL is revoked once, Use reads once more (2 proofs total, not 4).

@@ -204,6 +204,7 @@ export function createCommunityVideoPorts(options: {
       request.communityId !== owner.communityId
     )
       throw new Error("Song source scope changed.");
+    signal.throwIfAborted();
     const postId = request.postId;
     const expected = feedSnapshot(postId);
     const published = await proof(postId, signal);
@@ -211,6 +212,7 @@ export function createCommunityVideoPorts(options: {
       `/api/public/posts/${postId}/audio`,
       owner.current.community.origin,
     ).href;
+    signal.throwIfAborted();
     if (!audioUrl.startsWith("https:")) {
       assertSameFeedSong(postId, expected);
       return {
@@ -219,7 +221,6 @@ export function createCommunityVideoPorts(options: {
         audioUrl,
       };
     }
-    signal.throwIfAborted();
     assertSameFeedSong(postId, expected);
     const blob = await bufferVerifiedGuideBytes(postId, published.audio, signal);
     assertSameFeedSong(postId, expected);

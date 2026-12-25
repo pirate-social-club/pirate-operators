@@ -1059,24 +1059,37 @@ test(
     const goodHash = await fileHash(new Blob([bytes]));
     const origCreate = URL.createObjectURL;
     const origRevoke = URL.revokeObjectURL;
+    const hadOwnDigest = Object.prototype.hasOwnProperty.call(
+      crypto.subtle,
+      "digest",
+    );
+    const origDigest = crypto.subtle.digest;
     const created: string[] = [];
     const revoked: string[] = [];
     let urlSeq = 0;
+    let onCreateUrl: (() => void) | undefined;
+    let onDigest: (() => Promise<void> | void) | undefined;
     URL.createObjectURL = () => {
       const next = `blob:mobile-test-${++urlSeq}`;
       created.push(next);
+      onCreateUrl?.();
       return next;
     };
     URL.revokeObjectURL = (url: string) => {
       revoked.push(url);
+    };
+    crypto.subtle.digest = async (...args) => {
+      await onDigest?.();
+      return origDigest.apply(crypto.subtle, args);
     };
 
     try {
       const makeFixture = (options?: {
         origin?: string;
         onProof?: () => Promise<void> | void;
+        ignoreProofAbort?: boolean;
         onAudio?: () => Promise<void> | void;
-        audioBytes?: () => Uint8Array;
+        audioBytes?: () => Uint8Array<ArrayBuffer>;
         streamAudio?: (signal?: AbortSignal | null) => Response;
       }) => {
         const current = context();
@@ -1109,7 +1122,7 @@ test(
           if (target.endsWith("/proof")) {
             proofs.push(target);
             await options?.onProof?.();
-            init?.signal?.throwIfAborted();
+            if (!options?.ignoreProofAbort) init?.signal?.throwIfAborted();
             return Response.json({
               schema: "pirate.community-publication-proof/1",
               transactionHash: tx,
@@ -1143,7 +1156,8 @@ test(
       };
 
       // 1. Mobile HTTPS preview followed by Use: 1 proof + 1 audio per pick, waveform abort
-      //    leaves playback URL usable, pick abort revokes once, and prepareGuideSource stays fresh.
+      //    leaves playback URL usable, pick abort revokes once, and prepareGuideSource on the
+      //    same owner still requests a fresh live proof.
       {
         const f = makeFixture();
         const previewAbort = new AbortController();
@@ -1179,22 +1193,23 @@ test(
         assert.equal(f.audios.length, 2);
         assert.notEqual(chosen.audioUrl, preview.audioUrl);
 
+        // prepareGuideSource on the same live owner still requests a fresh proof and audio.
+        const guide = await f.ports.prepareGuideSource(postId, new AbortController().signal);
+        assert.equal(f.proofs.length, 3);
+        assert.equal(f.audios.length, 3);
+        assert.notEqual(guide.url, chosen.audioUrl);
+        guide.release();
+        assert.deepEqual(revoked, [preview.audioUrl, guide.url]);
+
         // Owner disposal revokes the active URL once even if pick signal is not aborted.
         f.owner.dispose();
-        assert.deepEqual(revoked, [preview.audioUrl, chosen.audioUrl]);
+        assert.deepEqual(revoked, [preview.audioUrl, guide.url, chosen.audioUrl]);
         useAbort.abort();
-        assert.deepEqual(revoked, [preview.audioUrl, chosen.audioUrl]);
-
-        // Separate fresh owner confirms prepareGuideSource still requests a fresh live proof.
-        const fresh = makeFixture();
-        const guide = await fresh.ports.prepareGuideSource(postId, new AbortController().signal);
-        assert.equal(fresh.proofs.length, 1);
-        assert.equal(fresh.audios.length, 1);
-        guide.release();
-        fresh.owner.dispose();
+        assert.deepEqual(revoked, [preview.audioUrl, guide.url, chosen.audioUrl]);
       }
 
-      // 2. Non-HTTPS origin returns direct URL with 1 proof, 0 audio fetches, 0 Blob URLs.
+      // 2. Non-HTTPS origin returns direct URL with 1 proof, 0 audio fetches, 0 Blob URLs,
+      //    and still rejects if aborted during proof even when transport ignores cancellation.
       {
         const beforeCreated = created.length;
         const f = makeFixture({ origin: "http://fixture.invalid" });
@@ -1208,9 +1223,25 @@ test(
         assert.equal(result.readBytes, undefined);
         assert.equal(created.length, beforeCreated);
         f.owner.dispose();
+
+        const abortHttp = new AbortController();
+        const fAbort = makeFixture({
+          origin: "http://fixture.invalid",
+          ignoreProofAbort: true,
+          onProof: () => {
+            abortHttp.abort(new DOMException("left http proof", "AbortError"));
+          },
+        });
+        await assert.rejects(
+          fAbort.ports.readMobileSong!({ kind: "post", postId }, abortHttp.signal),
+          /left http proof/,
+        );
+        assert.equal(fAbort.audios.length, 0);
+        assert.equal(created.length, beforeCreated);
+        fAbort.owner.dispose();
       }
 
-      // 3. Invalid request kind or mismatched communityId rejects before network.
+      // 3. Invalid request kind, mismatched communityId, or pre-aborted signal rejects before network.
       {
         const f = makeFixture();
         await assert.rejects(
@@ -1223,6 +1254,12 @@ test(
             new AbortController().signal,
           ),
           /scope changed/,
+        );
+        const alreadyAborted = new AbortController();
+        alreadyAborted.abort(new DOMException("already cancelled", "AbortError"));
+        await assert.rejects(
+          f.ports.readMobileSong!({ kind: "post", postId }, alreadyAborted.signal),
+          /already cancelled/,
         );
         assert.equal(f.proofs.length, 0);
         assert.equal(f.audios.length, 0);
@@ -1241,7 +1278,8 @@ test(
         f.owner.dispose();
       }
 
-      // 5. Abort during proof, during audio stream, and during post-stream hash allocates 0 Blob URLs.
+      // 5. Abort during proof, during audio stream pull, and while SHA-256 digest is pending
+      //    all reject with 0 Blob URLs allocated.
       {
         const beforeCreated = created.length;
         const abortProof = new AbortController();
@@ -1268,10 +1306,56 @@ test(
         });
         await assert.rejects(fStream.ports.readMobileSong!({ kind: "post", postId }, abortStream.signal));
         fStream.owner.dispose();
+
+        const abortDigest = new AbortController();
+        let digestEntered!: () => void;
+        const waitDigestEntered = new Promise<void>((resolve) => {
+          digestEntered = resolve;
+        });
+        let releaseDigest!: () => void;
+        const waitReleaseDigest = new Promise<void>((resolve) => {
+          releaseDigest = resolve;
+        });
+        onDigest = async () => {
+          digestEntered();
+          await waitReleaseDigest;
+        };
+        const fDigest = makeFixture();
+        try {
+          const pending = fDigest.ports.readMobileSong!({ kind: "post", postId }, abortDigest.signal);
+          await waitDigestEntered;
+          abortDigest.abort(new DOMException("left digest", "AbortError"));
+          releaseDigest();
+          await assert.rejects(pending, /left digest/);
+        } finally {
+          onDigest = undefined;
+          fDigest.owner.dispose();
+        }
         assert.equal(created.length, beforeCreated);
       }
 
-      // 6. Feed disappearance, duplication, in-place title mutation, and owner disposal mid-flight fail closed with 0 Blob URLs.
+      // 6. Feed identity change while proof is pending fails closed with 0 audio starts and 0 Blob URLs.
+      for (const mutation of ["remove", "rename"] as const) {
+        const beforeCreated = created.length;
+        let target!: ReturnType<typeof makeFixture>;
+        target = makeFixture({
+          onProof: () => {
+            if (mutation === "remove") {
+              target.current.feed = { ...target.current.feed, posts: [] };
+            } else {
+              (target.current.feed.posts[0]!.manifest as { title: string }).title = "Renamed During Proof";
+            }
+          },
+        });
+        await assert.rejects(
+          target.ports.readMobileSong!({ kind: "post", postId }, new AbortController().signal),
+        );
+        assert.equal(target.audios.length, 0, mutation);
+        assert.equal(created.length, beforeCreated, mutation);
+        target.owner.dispose();
+      }
+
+      // 7. Feed disappearance, duplication, in-place title mutation, and owner disposal mid-audio fail closed with 0 Blob URLs.
       for (const mutation of ["remove", "duplicate", "rename", "dispose"] as const) {
         const beforeCreated = created.length;
         let target!: ReturnType<typeof makeFixture>;
@@ -1297,9 +1381,40 @@ test(
         assert.equal(created.length, beforeCreated, mutation);
         target.owner.dispose();
       }
+
+      // 8. Post-createObjectURL handoff failure (owner disposal, feed removal, or abort) revokes the allocated Blob URL immediately.
+      for (const fault of ["dispose", "remove", "abort"] as const) {
+        const beforeCreated = created.length;
+        const beforeRevoked = revoked.length;
+        const f = makeFixture();
+        const pickAbort = new AbortController();
+        onCreateUrl = () => {
+          if (fault === "dispose") {
+            f.owner.dispose();
+          } else if (fault === "remove") {
+            f.current.feed = { ...f.current.feed, posts: [] };
+          } else {
+            pickAbort.abort(new DOMException("aborted at handoff", "AbortError"));
+          }
+        };
+        try {
+          await assert.rejects(
+            f.ports.readMobileSong!({ kind: "post", postId }, pickAbort.signal),
+          );
+        } finally {
+          onCreateUrl = undefined;
+          f.owner.dispose();
+        }
+        assert.equal(created.length, beforeCreated + 1, fault);
+        assert.deepEqual(revoked.slice(beforeRevoked), [created[beforeCreated]], fault);
+      }
     } finally {
+      onCreateUrl = undefined;
+      onDigest = undefined;
       URL.createObjectURL = origCreate;
       URL.revokeObjectURL = origRevoke;
+      if (hadOwnDigest) crypto.subtle.digest = origDigest;
+      else delete (crypto.subtle as { digest?: unknown }).digest;
     }
   },
 );
