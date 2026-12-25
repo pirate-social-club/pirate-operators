@@ -299,7 +299,7 @@ import {
   type CommunityQueueJob,
 } from "./community-private-dance.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
-import { mediaRoom } from "../packages/community-media/room.ts";
+import { mediaRoom, settledMediaRoom } from "../packages/community-media/room.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
@@ -4070,7 +4070,7 @@ async function maintainWeb2Community(
     // so the operator hears of it as of any other fault.
     run("media_space", async () => {
       // Songs need room on every site, also on one without Dance.
-      await requireSongRoom(() => mediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin));
+      await requireSongRoom(() => settledMediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin));
       // Why there is no runtime is told by the job above, not as a full disk.
       const runtime = await web2DanceRuntime(env, deployment, ports, config, provided).catch(() => null);
       await runtime?.requireSpace();

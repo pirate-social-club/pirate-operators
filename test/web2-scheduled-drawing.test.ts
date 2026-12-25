@@ -643,3 +643,18 @@ test("a site without Dance tells its owner that the disk has no room for a song"
   uploads++;
   assert.equal(await look(), false);
 });
+
+// Way to fail: every start tells the owner of a full disk, because the site runs before its host listens.
+test("a host that listens a moment after the site started is no alarm", { timeout: 120000 }, async (t) => {
+  const f = await installation();
+  t.after(f.dispose);
+  f.ports.privateDance = async () => null as unknown as CommunityPrivateDance;
+  const log: string[] = [], jobs = new ScheduledJobs(() => 0, (line) => log.push(line));
+  let started: number | undefined;
+  await f.schedule({ COMMUNITY_PIN_SERVICE: { fetch: async () => {
+    if (Date.now() - (started ??= Date.now()) < 1_000) throw new Error("ENOENT");
+    return Response.json({ bytes: 2 ** 40, uploads: 2 ** 40, below: 0 });
+  } } } as unknown as Partial<CommunityEnv>, jobs).catch(() => {});
+  assert.ok(started);
+  assert.deepEqual(log.filter((line) => line.includes("media_space")), []);
+});

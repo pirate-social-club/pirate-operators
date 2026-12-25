@@ -75,3 +75,12 @@ export async function readMediaDisk(host: MediaHost, origin: string, waitMs = 2_
 export async function mediaRoom(host: MediaHost, origin: string): Promise<number | undefined> {
   return host && ((await readMediaDisk(host, origin, 10_000))?.uploads ?? 0);
 }
+
+/** The same for the check in the background. The site starts a moment before its host listens,
+ * so no answer is no fault until it stays away for some seconds. */
+export async function settledMediaRoom(host: MediaHost, origin: string, againAfterMs = 3_000): Promise<number | undefined> {
+  const disk = await readMediaDisk(host, origin, 10_000);
+  if (!host || disk) return disk?.uploads;
+  await new Promise((resolve) => setTimeout(resolve, againAfterMs));
+  return mediaRoom(host, origin);
+}
