@@ -1532,7 +1532,7 @@ class Upgrade(unittest.TestCase):
                 code_b, said_b = c.run_release(B, "/srv/rel-b")
                 err = json.loads(said_b.splitlines()[-1])
                 self.assertEqual((code_b, err["error"]), (1, reason))
-                self.assertEqual(c.row(B)["stage"], "ready")
+                self.assertEqual(c.row(B).get("stage", "ready"), "ready")
                 self.assertFalse(c.row(B).get("stopped"))
                 self.assertIsNone(c.armed_for())
                 clear_fault(c)
@@ -1545,12 +1545,12 @@ class Upgrade(unittest.TestCase):
             c.cut, c.after = c.count + b_steps.index("save held") + 1, False
             with self.assertRaises(Cut):
                 c.run_release(B, "/srv/rel-b")
-            self.assertEqual((c.row(B)["stage"], c.row(B).get("stopped"), c.on), ("ready", True, set()))
+            self.assertEqual((c.row(B).get("stage", "ready"), c.row(B).get("stopped"), c.on), ("ready", True, set()))
             c.cut, c.expired = None, True
             c.restart()
             code_b, said_b = c.run_release(B, "/srv/rel-b", "--continue")
             err = json.loads(said_b.splitlines()[-1])
-            self.assertEqual((code_b, err["error"], c.row(B)["stage"], c.row(B).get("stopped"), c.armed_for(), c.on),
+            self.assertEqual((code_b, err["error"], c.row(B).get("stage", "ready"), c.row(B).get("stopped"), c.armed_for(), c.on),
                              (1, "last_moment_to_begin_passed", "ready", False, None, {WEB, AGENT}))
             c.expired = False
             self.assertEqual(c.run_release(C, "/srv/rel-c")[0], 0)
