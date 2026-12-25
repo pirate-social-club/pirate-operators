@@ -33,7 +33,7 @@ import {
   type TelegramGrade,
   type TelegramTrialGradingPort,
 } from "../packages/telegram/grading.ts";
-import { trialDebitKey, trialQuotaKey } from "./telegram-trial-quota.ts";
+import { trialDebitKey, trialExhaustedKey, trialQuotaKey } from "./telegram-trial-quota.ts";
 
 /** What an installed site allows one guest. */
 export const TELEGRAM_GUEST_LIMITS = {
@@ -316,7 +316,8 @@ export class TelegramTrialLessons {
         quotaKey = trialQuotaKey(actor, day);
       const used = this.grants.store.get<number>(quotaKey) ?? 0;
       telegramCheck(
-        used < this.limits.perUserDailySpeech,
+        used < this.limits.perUserDailySpeech &&
+          !this.grants.store.get<boolean>(trialExhaustedKey(actor, day)),
         "telegram_trial_budget_exhausted",
         429,
       );

@@ -8,10 +8,13 @@ import { logUnnamedError } from "../community/unnamed-error-log.ts";
 
 export const STUDY_SPEECH_ENDPOINT =
   "https://api.elevenlabs.io/v1/speech-to-text?enable_logging=true";
+export const STUDY_SPEECH_OVERLONG_MS = 90_000;
+export const MAX_STUDY_SPEECH_RESPONSE_BYTES = 524_288;
 export interface StudyTranscript {
   text: string;
   language: string | null;
   languageConfidence?: number | null;
+  observedDurationMs?: number;
 }
 export interface StudySpeechContext {
   lessonId: string;
@@ -145,7 +148,7 @@ export function makeStudyTranscriber(
         form.append("model_id", "scribe_v2");
         form.append("tag_audio_events", "false");
         form.append("diarize", "false");
-        form.append("timestamps_granularity", "none");
+        form.append("timestamps_granularity", "word");
         if (language !== "und")
           form.append("language_code", language.split("-")[0]);
         const response = await transport(targetEndpoint, {
@@ -171,7 +174,7 @@ export function makeStudyTranscriber(
             provider,
           );
         }
-        if (Number(response.headers.get("content-length")) > 65536) {
+        if (Number(response.headers.get("content-length")) > MAX_STUDY_SPEECH_RESPONSE_BYTES) {
           await response.body?.cancel().catch(() => {});
           throw new StudySpeechError("speech_invalid_response");
         }
@@ -185,7 +188,7 @@ export function makeStudyTranscriber(
             throw new StudySpeechError("speech_timeout");
           if (next.done) break;
           size += next.value.byteLength;
-          if (size > 65536)
+          if (size > MAX_STUDY_SPEECH_RESPONSE_BYTES)
             throw new StudySpeechError("speech_invalid_response");
           chunks.push(next.value);
         }
@@ -211,12 +214,33 @@ export function makeStudyTranscriber(
               body.language_probability > 1))
         )
           throw new StudySpeechError("speech_invalid_response");
+        let durationSec =
+          typeof body.audio_duration_secs === "number" &&
+          Number.isFinite(body.audio_duration_secs) &&
+          body.audio_duration_secs >= 0 &&
+          Number.isFinite(body.audio_duration_secs * 1000)
+            ? body.audio_duration_secs
+            : -1;
+        if (durationSec < 0 && Array.isArray(body.words))
+          for (const item of body.words) {
+            const end = item && typeof item === "object" ? item.end : undefined;
+            if (
+              typeof end === "number" &&
+              Number.isFinite(end) &&
+              end >= 0 &&
+              Number.isFinite(end * 1000)
+            )
+              durationSec = Math.max(durationSec, end);
+          }
+        const observedDurationMs =
+          durationSec >= 0 ? Math.round(durationSec * 1000) : undefined;
         return {
           text: body.text,
           language: body.language_code ?? null,
           ...(body.language_probability != null
             ? { languageConfidence: body.language_probability }
             : {}),
+          ...(observedDurationMs !== undefined ? { observedDurationMs } : {}),
         };
       } catch (error) {
         if (controller.signal.aborted)

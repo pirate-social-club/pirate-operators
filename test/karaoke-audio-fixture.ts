@@ -160,7 +160,14 @@ export async function audioCommunity(
     toMs: number,
     options: { drop?: boolean } = {},
   ) => {
+    const nominalEnd =
+      a.start.body.startedAt + Math.ceil(songEndMs(a.manifest) / 1000);
     for (let ms = fromMs; ms < toMs; ms += 100) {
+      const target = Math.min(
+        nominalEnd - 1,
+        a.start.body.startedAt + Math.floor(ms / 1000),
+      );
+      if (!options.drop && target - now >= 5) await at(target);
       sequence += 1;
       if (!options.drop)
         socket.ws.send(

@@ -30,10 +30,12 @@ export async function reserveCommunitySpeech(
       async resolve(
         _state: "succeeded" | "refused" | "unknown",
         _evidence: unknown,
+        _exhaustMemberDay = false,
       ) {},
       async resolveDigest(
         _state: "succeeded" | "refused" | "unknown",
         _digest: string,
+        _exhaustMemberDay = false,
       ) {},
     };
   }
@@ -63,15 +65,21 @@ export async function reserveCommunitySpeech(
     async resolve(
       state: "succeeded" | "refused" | "unknown",
       evidence: unknown,
+      exhaustMemberDay = false,
     ) {
-      await budget.resolve(requestId, state, digest(evidence));
+      await (exhaustMemberDay
+        ? budget.resolve(requestId, state, digest(evidence), true)
+        : budget.resolve(requestId, state, digest(evidence)));
     },
     async resolveDigest(
       state: "succeeded" | "refused" | "unknown",
       evidenceDigest: string,
+      exhaustMemberDay = false,
     ) {
       check(/^0x[0-9a-f]{64}$/.test(evidenceDigest), "speech_evidence_invalid");
-      await budget.resolve(requestId, state, evidenceDigest);
+      await (exhaustMemberDay
+        ? budget.resolve(requestId, state, evidenceDigest, true)
+        : budget.resolve(requestId, state, evidenceDigest));
     },
   };
 }
