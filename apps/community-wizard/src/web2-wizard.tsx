@@ -126,6 +126,12 @@ type Screen = "name" | "addresses" | "add-domain" | NameKind | "records" | "stor
 type ApprovalError = "failed" | "not-finished" | "popup-blocked" | "signing-unavailable" | "wrong-wallet" | "expired";
 /** A connected account that the services file does not name. */
 const DIFFERENT_WALLET = "web2_controller_not_selected";
+const STORAGE_STOPPED_CODES = new Set([
+  "pin_provider_unavailable",
+  "community_storage_access_unconfirmed",
+  "ipfs_unavailable",
+  "pin_not_retained",
+]);
 const installRecovery = { action: "install" } as const;
 type Recovery = typeof installRecovery | { action: "storage-reconcile"; requestId: string };
 type ApprovalStep = "register" | "install" | "publish" | "activate";
@@ -2340,9 +2346,22 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           <Match when={failure()?.kind === "stopped"}>
             {(() => {
               const f = () => failure() as Extract<Failure, { kind: "stopped" }>;
+              const changeStorage = () => {
+                const code = f().code;
+                if (!continuation() || media() === null || !code || !STORAGE_STOPPED_CODES.has(code)) return undefined;
+                return {
+                  label: "Change storage key",
+                  onClick: () => {
+                    if (busy() || view()?.busy) return;
+                    resetAttempts();
+                    openStorageDetour();
+                    setFailure(null);
+                  },
+                };
+              };
               return (
                 <div data-reason={f().message}>
-                  <StatusPage code={f().code} detail={f().detail} kind="stopped" onAction={tryAgain} />
+                  <StatusPage code={f().code} detail={f().detail} kind="stopped" onAction={tryAgain} secondaryAction={changeStorage()} />
                 </div>
               );
             })()}

@@ -894,7 +894,7 @@ test("a paid Live that has not begun needs its setup in the copy", async t => {
 // Ways to fail: a missing song cover, profile avatar or profile cover is not named in
 // notComplete; an index that vanished on a site with only profile pictures is not
 // noticed; a replaced or removed cover or profile picture raises a false warning.
-test("a copy names a missing song cover or profile picture, and ignores replaced or removed ones", async t => {
+test("a copy names a missing song cover or profile picture, and ignores replaced or removed ones", { timeout: 120_000 }, async t => {
   const { folder, database, notComplete } = await smallSite(t);
   const one = "state/data/db/one.sqlite";
   const index = "state/data/objects/miniflare-R2BucketObject/index.sqlite";

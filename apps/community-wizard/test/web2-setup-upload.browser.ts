@@ -21,6 +21,7 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { createWizardServer } from "../server/http.ts";
 import { createWeb2DnsSetup } from "../server/web2-dns-setup.ts";
 import { createWeb2Setup, type Web2Setup } from "../server/web2-setup.ts";
+import { setupLayoutProblems } from "./setup-layout.ts";
 import { acquireOperation, privateDirectory, processIdentity } from "../../../deploy/linux/backend-state.ts";
 import { openCommunityMediaVault } from "../../../deploy/linux/community-media-bootstrap.ts";
 import type { CommunitySpeechCredential } from "../../../deploy/linux/community-speech-credential.ts";
@@ -354,6 +355,7 @@ async function setupFixture() {
   let identityPayload: Record<string, unknown> = {};
   let planSummary: LinuxWeb2PlanSummary | undefined;
   let pauseFirstPin = false;
+  let failRegistrarPrepare = false;
   let lastPin: { operationId: Hex; uri: string } | undefined;
 
   const makeConfigLog = () => {
@@ -489,6 +491,8 @@ async function setupFixture() {
     const path = new URL(String(url)).pathname;
     const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
     if (path === "/prepare") {
+      if (failRegistrarPrepare)
+        return Response.json({ error: "registrar_unavailable" }, { status: 503 });
       const parsed = parseWeb2ProfileDocument(body.profile);
       const plan = prepareWeb2Registration(
         parsed,
@@ -653,6 +657,7 @@ async function setupFixture() {
     pins,
     send,
     lastPin: () => lastPin!,
+    failRegistrarPrepare: (fail: boolean) => { failRegistrarPrepare = fail; },
     /** Saves the rev 1 enrollment request without having touched setup_pins yet,
      * so loading the Wizard page triggers the first configuration upload. */
     async stageRev1() {
@@ -796,12 +801,26 @@ for (const cfg of configurations) {
     await openWizard(page, rotated.setup);
     await shown(heading(page, "Setup stopped"));
     expect(rotated.filebase.adds).toBe(rotatedAdds + 1);
+    await expect(button(page, "Change storage key")).toHaveCount(0);
 
     rotated.filebase.key("token-1b", "token-1");
-    await rotated.send("storage-save", { requestId: "22".repeat(16), token: "token-1b", baseGeneration: 1 });
     rotated.filebase.revoke("token-1");
 
     await button(page, "Try again").click();
+    await shown(button(page, "Change storage key"));
+    await shown(heading(page, "Setup stopped"));
+    await expect(page.locator('[data-error-code="community_storage_access_unconfirmed"]')).toBeVisible();
+
+    await page.reload();
+    await shown(heading(page, "Setup stopped"));
+    await shown(button(page, "Change storage key"));
+    await expect(page.locator('[data-error-code="community_storage_access_unconfirmed"]')).toBeVisible();
+
+    await button(page, "Change storage key").click();
+    await shown(heading(page, "Connect storage"));
+    await page.getByLabel("Filebase key").fill("token-1b");
+    await button(page, "Save").click();
+
     await shown(heading(page, cfg.nextHeading));
     expect(rotated.filebase.adds).toBe(rotatedAdds + 1);
     const journal = await rotated.pins.journal(rotated.lastPin().operationId);
@@ -809,7 +828,7 @@ for (const cfg of configurations) {
     expect(journal?.generation).toBe(2);
   });
 
-  test(`${cfg.name}: Try again sends with a new storage key after a full storage refused the upload`, async ({ page }) => {
+  test(`${cfg.name}: Change storage key sends with a new storage key after a full storage refused the upload`, async ({ page }) => {
     const f = await setupFixture();
     await cfg.stage(f);
     const addsBefore = f.filebase.adds;
@@ -817,17 +836,44 @@ for (const cfg of configurations) {
 
     const posts = await openWizard(page, f.setup);
     await shown(heading(page, "Setup stopped"));
+    await shown(button(page, "Try again"));
+    await shown(button(page, "Change storage key"));
+    await expect(page.locator('[data-error-code="pin_provider_unavailable"]')).toBeVisible();
     expect(f.filebase.adds).toBe(addsBefore + 1);
     expect((await f.pins.journal(f.lastPin().operationId))?.providerReceipt?.status).toBe(402);
 
-    // Bucket 1 stays full; the owner enters a new key for a fresh bucket and clicks Try again.
-    f.filebase.key("token-2");
-    await f.send("storage-save", { requestId: "33".repeat(16), token: "token-2", baseGeneration: 1 });
+    // Phone width: both buttons fit inside the viewport without overlap.
+    await page.setViewportSize({ width: 390, height: 844 });
+    await page.evaluate(() => document.fonts.ready);
+    expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+    const changeBox = await button(page, "Change storage key").boundingBox();
+    const retryBox = await button(page, "Try again").boundingBox();
+    assert(changeBox && retryBox);
+    expect(
+      changeBox.x + changeBox.width <= retryBox.x ||
+      retryBox.x + retryBox.width <= changeBox.x ||
+      changeBox.y + changeBox.height <= retryBox.y ||
+      retryBox.y + retryBox.height <= changeBox.y,
+    ).toBe(true);
 
-    await button(page, "Try again").click();
-    await shown(heading(page, cfg.nextHeading));
+    // Reload returns to the same stopped page with the same button.
+    await page.reload();
+    await shown(heading(page, "Setup stopped"));
+    await shown(button(page, "Try again"));
+    await shown(button(page, "Change storage key"));
+    await expect(page.locator('[data-error-code="pin_provider_unavailable"]')).toBeVisible();
     expect(f.filebase.adds).toBe(addsBefore + 2);
-    expect(posts.filter((p) => p === cfg.retryAction)).toHaveLength(2);
+
+    // Bucket 1 stays full; the owner enters a new key for a fresh bucket through the button and setup continues.
+    f.filebase.key("token-2");
+    await button(page, "Change storage key").click();
+    await shown(heading(page, "Connect storage"));
+    await page.getByLabel("Filebase key").fill("token-2");
+    await button(page, "Save").click();
+
+    await shown(heading(page, cfg.nextHeading));
+    expect(f.filebase.adds).toBe(addsBefore + 3);
+    expect(posts.filter((p) => p === cfg.retryAction)).toHaveLength(3);
     const pin = f.lastPin();
     const journal = await f.pins.journal(pin.operationId);
     expect(journal?.state).toBe("confirmed");
@@ -835,3 +881,15 @@ for (const cfg of configurations) {
     expect(f.filebase.has("token-2", pin.uri.slice(7))).toBe(true);
   });
 }
+
+test("Setup stopped for a non-storage reason does not show Change storage key", async ({ page }) => {
+  const f = await setupFixture();
+  await f.stageRev1();
+  f.failRegistrarPrepare(true);
+
+  await openWizard(page, f.setup);
+  await shown(heading(page, "Setup stopped"));
+  await expect(page.locator('[data-error-code="hosted_request_refused"]')).toBeVisible();
+  await shown(button(page, "Try again"));
+  await expect(button(page, "Change storage key")).toHaveCount(0);
+});
