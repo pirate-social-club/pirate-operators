@@ -956,6 +956,17 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(command(s, "--continue"), 4)
         self.ends(s, 1)
 
+    def assert_after_switch_guidance(self, text):
+        self.assertIn("pirate-web2-site.service", text)
+        self.assertIn("clock, disk space, or ports 80 and 443", text)
+        self.assertIn("docker ps --filter name=pirate-web2-site-gen-", text)
+        self.assertIn("repaired release", text)
+        self.assertIn("Do not restore", text)
+        self.assertIn("paid Live", text)
+        self.assertIn("cannot be put back", text)
+        self.assertIn("fresh server", text)
+        self.assertIn('"If the site does not answer after the upgrade"', text)
+
     def test_a_finished_upgrade_without_an_answer_says_what_to_do_each_time(self):
         s = Server()
         with mock.patch.object(Server, "site_answers", lambda _: False):
@@ -963,10 +974,206 @@ class Upgrade(unittest.TestCase):
                 self.assertEqual(command(s), 5)
                 last = json.loads(s.said.splitlines()[-1])
                 self.assertEqual((last["status"], last["siteOk"]), ("done", False))
-                self.assertIn("pirate-web2-site.service", last["next"])
-                self.assertIn("Do not restore", last["next"])
+                self.assert_after_switch_guidance(last["next"])
         self.assertEqual(command(s), 0)
         self.assertNotIn("next", json.loads(s.said.splitlines()[-1]))
+
+    def test_a_forward_stage_failure_without_an_answer_names_next_steps_and_paid_live_limit(self):
+        # 1. Service start fails in stage "forward".
+        s = Server()
+        s.broken.add("web-2")
+        self.assertEqual(command(s), 5)
+        self.assertEqual(s.stage(), "forward")
+        last = json.loads(s.said.splitlines()[-1])
+        self.assertEqual(last["stage"], "forward")
+        self.assertIn("did not finish starting", last["next"])
+        self.assert_after_switch_guidance(last["next"])
+
+        # 2. Agent verification fails in stage "forward".
+        s2 = Server()
+        s2.verify_agent = mock.Mock(side_effect=base.Stop("agent_unit_not_enabled"))
+        self.assertEqual(command(s2), 5)
+        self.assertEqual(s2.stage(), "forward")
+        last2 = json.loads(s2.said.splitlines()[-1])
+        self.assertEqual((last2["error"], last2["stage"]), ("agent_unit_not_enabled", "forward"))
+        self.assertIn("did not finish starting", last2["next"])
+        self.assert_after_switch_guidance(last2["next"])
+
+        # 3. A specific stage-forward refusal keeps its own next message.
+        s3 = Server()
+        s3.refuse.add("release-control")
+        s3.lock = "tool"
+        s3.done.update(owner=True, plan=PLAN, stage="forward")
+        s3.on = set()
+        s3.running = {}
+        self.assertEqual(command(s3), 5)
+        last3 = json.loads(s3.said.splitlines()[-1])
+        self.assertEqual(last3["error"], "upgrade_lock_not_released")
+        self.assertIn("upgrade tool may still be running", last3["next"])
+
+        # 4. A rolled_back repeat whose site no longer answers says so honestly.
+        s4 = Server()
+        s4.done["stage"] = "rolled_back"
+        with mock.patch.object(Server, "site_answers", lambda _: False):
+            self.assertEqual(command(s4, "--continue"), 5)
+        last4 = json.loads(s4.said.splitlines()[-1])
+        self.assertEqual((last4["status"], last4["siteOk"]), ("rolled_back", False))
+        self.assertIn("does not answer", last4["next"])
+
+    def test_a_repaired_release_can_install_over_a_stopped_or_unfinished_forward_upgrade(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder).resolve()
+            records, setup, system, plans = (root / name for name in ("records", "setup", "system", "plans"))
+            for path, mode in ((records, 0o700), (records / "site", 0o700), (setup, 0o755), (setup / "site", 0o755),
+                               (system, 0o755), (plans, 0o700)):
+                path.mkdir(parents=True, mode=mode)
+                path.chmod(mode)
+            unit_path = system / WEB
+            unit_text = (
+                "ExecStart={}/toolchain/node --import {}/toolchain/node_modules/tsx/dist/loader.mjs "
+                "{}/source/deploy/linux/web2-service-boot.ts /srv/service.json\n"
+            )
+            unit_path.write_text(unit_text.format("/srv/gen-2", "/srv/gen-2", "/srv/gen-2"))
+            prior_state = records / "site" / ("a" * 16)
+            prior_state.mkdir(mode=0o700)
+            prior_state.chmod(0o700)
+            prior_steps = prior_state / "steps.json"
+            completed = plans / "web2-upgrade-completed.json"
+            upgrade_journal = plans / "web2-upgrade-journal.json"
+            restore_journal = plans / "web2-restore-journal.json"
+            uid = os.geteuid()
+
+            def write_prior(stage, place_root="/srv/gen-2"):
+                prior_steps.write_text(json.dumps({
+                    "stage": stage, "place": {"root": place_root},
+                    "facts": {"bindingDirectory": str(plans)},
+                }))
+
+            def make_host(active_state):
+                h = host.Host("site", "b" * 64)
+                h.as_service = lambda args, *_, **__: account.files([str(a) for a in args])
+                h.show = lambda unit, name, seconds=None: active_state
+                return h
+
+            with (mock.patch.object(machine, "RECORDS", records), mock.patch.object(machine, "SETUP", setup),
+                  mock.patch.object(host, "SYSTEM", system), mock.patch.object(base, "UID", uid),
+                  mock.patch.object(account, "UID", uid)):
+                # 1. Fresh site with no prior upgrade: active succeeds; failed or inactive refuses.
+                for active_state, allowed in (("active", True), ("failed", False), ("inactive", False)):
+                    h = make_host(active_state)
+                    try:
+                        h.open()
+                        if allowed:
+                            self.assertEqual(prepare.Copy(h, None).service_file(), "/srv/service.json")
+                        else:
+                            with self.assertRaises(base.Stop) as caught:
+                                prepare.Copy(h, None).service_file()
+                            self.assertEqual(caught.exception.reason, "web_service_not_running")
+                    finally:
+                        h.unlock()
+
+                # 2. Prior upgrade in rolled_back or ready still refuses a stopped unit.
+                completed.write_text("{}")
+                for stage in ("ready", "rolled_back"):
+                    write_prior(stage)
+                    h = make_host("failed")
+                    try:
+                        h.open()
+                        with self.assertRaises(base.Stop) as caught:
+                            prepare.Copy(h, None).service_file()
+                        self.assertEqual(caught.exception.reason, "web_service_not_running")
+                    finally:
+                        h.unlock()
+
+                # 3. Prior upgrade in held, undo, or back still refuses at open().
+                for stage in ("held", "undo", "back"):
+                    write_prior(stage)
+                    h = make_host("inactive")
+                    try:
+                        with self.assertRaises(base.Stop) as caught:
+                            h.open()
+                        self.assertEqual(caught.exception.reason, "another_upgrade_is_unfinished")
+                    finally:
+                        h.unlock()
+
+                # 4. Prior upgrade in forward still refuses while a journal exists or completed receipt is absent.
+                write_prior("forward")
+                for marker in (upgrade_journal, restore_journal):
+                    marker.write_text("{}")
+                    h = make_host("inactive")
+                    try:
+                        with self.assertRaises(base.Stop) as caught:
+                            h.open()
+                        self.assertEqual(caught.exception.reason, "another_upgrade_is_unfinished")
+                    finally:
+                        h.unlock()
+                        marker.unlink()
+                completed.unlink()
+                h = make_host("inactive")
+                try:
+                    with self.assertRaises(base.Stop) as caught:
+                        h.open()
+                    self.assertEqual(caught.exception.reason, "another_upgrade_is_unfinished")
+                finally:
+                    h.unlock()
+                completed.write_text("{}")
+
+                # 5. Prior upgrade in done or forward past its journal allows failed and inactive units,
+                #    while every other prepare.Copy.look() check still runs.
+                for stage in ("done", "forward"):
+                    write_prior(stage)
+                    for active_state in ("failed", "inactive"):
+                        with self.subTest(stage=stage, active_state=active_state):
+                            h = make_host(active_state)
+                            try:
+                                h.open()
+                                copy = prepare.Copy(h, None)
+                                self.assertEqual(copy.service_file(), "/srv/service.json")
+                                ran = []
+                                h.installed_facts = lambda svc: {
+                                    "service": svc, "stateRoot": str(root), "priorRoot": "/srv/gen-2",
+                                    "bindingDirectory": str(plans), "maintenanceDirectory": str(root),
+                                }
+                                h.clear_copies = lambda: None
+                                h.check_docker = lambda: ran.append("docker")
+                                h.check_writer = lambda _: ran.append("writer")
+                                h.check_space = lambda: ran.append("space")
+                                h.check_live = lambda: ran.append("live")
+                                h.check_rewards = lambda: ran.append("rewards")
+                                h.done["release"] = {"root": "/srv/gen-3", "planDirectory": str(plans)}
+                                copy.look()
+                                self.assertEqual(ran, ["docker", "writer", "space", "live", "rewards"])
+                                h.done["release"] = {"root": "/srv/gen-2", "planDirectory": str(plans)}
+                                with self.assertRaises(base.Stop) as same_rel:
+                                    copy.look()
+                                self.assertEqual(same_rel.exception.reason, "release_already_installed")
+                                h.done["release"] = {"root": "/srv/gen-3", "planDirectory": "/other/plans"}
+                                with self.assertRaises(base.Stop) as bad_plans:
+                                    copy.look()
+                                self.assertEqual(bad_plans.exception.reason, "release_plan_directory_changed")
+                            finally:
+                                h.unlock()
+
+                # 6. Prior done upgrade with a manual restore journal, missing completed receipt,
+                #    or unit reverted to another root still refuses an inactive unit.
+                write_prior("done")
+                for label, mutate, undo in (
+                    ("restore_journal", lambda: restore_journal.write_text("{}"), lambda: restore_journal.unlink()),
+                    ("missing_completed", lambda: completed.unlink(), lambda: completed.write_text("{}")),
+                    ("unit_reverted", lambda: unit_path.write_text(unit_text.format("/srv/gen-1", "/srv/gen-1", "/srv/gen-1")),
+                     lambda: unit_path.write_text(unit_text.format("/srv/gen-2", "/srv/gen-2", "/srv/gen-2"))),
+                ):
+                    with self.subTest(case=label):
+                        mutate()
+                        h = make_host("inactive")
+                        try:
+                            h.open()
+                            with self.assertRaises(base.Stop) as caught:
+                                prepare.Copy(h, None).service_file()
+                            self.assertEqual(caught.exception.reason, "web_service_not_running")
+                        finally:
+                            h.unlock()
+                            undo()
 
     def boots(self, s, until):
         """The server restarts and systemd obeys the real unit. `until(clock)` is

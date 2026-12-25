@@ -53,9 +53,32 @@ class Machine:
         file = self.state / "steps.json"
         self.done = json.loads(file.read_bytes()) if file.exists() else {}
         for other in self.state.parent.glob("*/steps.json"):
-            stage = json.loads(other.read_bytes()).get("stage", "ready")
-            require(other == file or stage in ("ready", "done", "rolled_back"), "another_upgrade_is_unfinished", release=other.parent.name,
-                    next="Finish it first: repeat its command.")
+            if other == file:
+                continue
+            row = json.loads(other.read_bytes())
+            stage = row.get("stage", "ready")
+            require(stage in ("ready", "done", "rolled_back") or (stage == "forward" and self.past_journal(row)),
+                    "another_upgrade_is_unfinished", release=other.parent.name, next="Finish it first: repeat its command.")
+
+    def past_journal(self, row):
+        """A prior upgrade that crossed the switch and removed its journal."""
+        binding = (row.get("facts") or {}).get("bindingDirectory")
+        if row.get("stage") not in ("forward", "done") or not plain_path(binding):
+            return False
+        plans = Path(binding)
+        done = plans / "web2-upgrade-completed.json"
+        return self.present(done, plans / "web2-upgrade-journal.json", plans / "web2-restore-journal.json") == [done]
+
+    def after_upgrade(self, root):
+        """Whether a prior upgrade installed `root` and finished past its journal."""
+        file = self.state / "steps.json"
+        for other in self.state.parent.glob("*/steps.json"):
+            if other == file:
+                continue
+            row = json.loads(other.read_bytes())
+            if (row.get("place") or {}).get("root") == root and self.past_journal(row):
+                return True
+        return False
 
     def own(self, *folders):
         """Root's own records. The service account cannot enter them."""

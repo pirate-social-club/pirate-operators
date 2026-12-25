@@ -166,8 +166,10 @@ class Copy:
 
     def service_file(self):
         unit = f"pirate-web2-{self.h.id}.service"
-        require(self.h.active(unit), "web_service_not_running", next="Start the site first. An upgrade needs a site that works.")
-        return installed(self.h, unit, "web2-service-boot.ts")[2]
+        _, root, config = installed(self.h, unit, "web2-service-boot.ts")
+        require(self.h.active(unit) or self.h.after_upgrade(root), "web_service_not_running",
+                next="Start the site first. An upgrade needs a site that works.")
+        return config
 
     def look(self):
         """Prepare again if the site or the time has moved on since the last run."""

@@ -61,6 +61,8 @@ const ownerNotices = {
       "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.",
     backup_copy:
       "No backup for two days. Ask your server operator.",
+    backup_copy_unreadable:
+      "Couldn’t check the last backup. Ask your server operator.",
     live_disk_full:
       "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.",
   },
@@ -73,6 +75,8 @@ const ownerNotices = {
       "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها.",
     backup_copy:
       "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم.",
+    backup_copy_unreadable:
+      "تعذّر التحقّق من آخر نسخة احتياطية. اسأل مشغّل الخادم.",
     live_disk_full:
       "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.",
   },
@@ -106,6 +110,8 @@ export function LiveNotifications(props: {
       return { ...shared, tone: "problem", text: "The server’s disk is nearly full or can’t be read, so new videos and songs have to wait. The space that is left is kept for the next upgrade. Free some disk space or use a larger disk." };
     if (item.kind === "site_job_failing" && item.job === "ens_page")
       return { ...shared, tone: "problem", text: notices.ens_page };
+    if (item.kind === "site_job_failing" && item.job === "backup_copy" && item.reason === "backup_copy_unreadable")
+      return { ...shared, tone: "problem", text: notices.backup_copy_unreadable };
     if (item.kind === "site_job_failing" && item.job === "backup_copy")
       return { ...shared, tone: "problem", text: notices.backup_copy };
     if (item.kind === "site_job_failing" && item.job === "live_storage" && item.reason === "live_disk_full")

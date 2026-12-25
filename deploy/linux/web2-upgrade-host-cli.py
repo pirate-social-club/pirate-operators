@@ -287,6 +287,18 @@ def workers(prior, release):
                 "sourceHead and run the command there. FOLDER is the folder of the first installation."}}
 
 
+def after_switch_silent(site, finished=True):
+    """Plain-words guidance once the switch crossed the point of no automatic return."""
+    lead = ("The new version is installed, but the site does not answer." if finished else
+            "The new version is installed, but its service did not finish starting.")
+    return (f"{lead} No data is lost. Read: journalctl -n 100 -u pirate-web2-{site}.service. "
+            f"If the cause is on this server (clock, disk space, or ports 80 and 443), fix it, start pirate-web2-{site}.service if it is stopped, and repeat this command. "
+            f"If the cause is in the new release, check that its container stays Up (docker ps --filter name=pirate-web2-{site}-gen-) and install a repaired release with community-upgrade. "
+            "Do not restore the pre-upgrade backup: a site with paid Live cannot be put back to that copy once the upgrade has finished; "
+            "if neither works, return the site on a fresh server from an encrypted backup pulled before the upgrade. "
+            'See the upgrade guide under "If the site does not answer after the upgrade".')
+
+
 def upgrade(folder, digest, flags, site, units=None):
     sys.path.insert(0, str(Path(__file__).resolve().parent / "web2-upgrade-host"))
     from base import PYTHON, Stop, say
@@ -315,11 +327,16 @@ def upgrade(folder, digest, flags, site, units=None):
                 "Some routers never allow that. Open the site from another network.")
         why = h.done.get("refused") if stage == "rolled_back" else None
         back = "The old version is back with its data. A repeat asks the owner for a new approval."
-        silent = ("The new version is installed, but the site does not answer. No data is lost. A repeat only looks again. "
-                  f"Read: journalctl -n 100 -u pirate-web2-{site}.service. Do not restore the backup. The upgrade guide says what to do "
-                  'under "If the site does not answer after the upgrade".')
+        back_silent = (f"The old version is back, but the site does not answer. No data is lost. "
+                       f"Read: journalctl -n 100 -u pirate-web2-{site}.service. Check the clock, disk space, and ports 80 and 443, then repeat this command.")
+        if stage == "rolled_back":
+            guidance = {"next": " ".join(filter(None, [back, UNFINISHED.get(why)])) if ok else back_silent}
+        elif not ok:
+            guidance = {"next": after_switch_silent(site, finished=True)}
+        else:
+            guidance = {}
         say(status=stage, siteOk=ok, receipts=str(h.state / "receipts.jsonl"), **({"reason": why} if why else {}),
-            **({"next": " ".join(filter(None, [back, UNFINISHED.get(why)]))} if stage == "rolled_back" else {"next": silent} if not ok else {}),
+            **guidance,
             **(workers(h.facts.get("priorRoot", ""), h.done["release"]) if ok and stage == "done" and h.facts and "release" in h.done else {}))
         if ok and stage == "done":
             # The upgrade is over. From here on Ctrl-C ends only the clean-up.
@@ -369,6 +386,8 @@ def upgrade(folder, digest, flags, site, units=None):
     except Stop as stop:
         if stop.reason == "upgrade_already_running":
             stop.facts.setdefault("next", f"It goes on by itself. After a reboot, watch it with: journalctl -fu {h.boot_unit()}")
+        elif stop.facts.get("stage") == "forward":
+            stop.facts.setdefault("next", after_switch_silent(site, finished=False))
         if stop.reason == "upgrade_has_begun" or stop.status == 5:
             repeat = shlex.join(["sudo", *command])
         elif stop.reason == "names_already_installed" or "names" in h.done:
