@@ -65,6 +65,7 @@ async function fixture() {
     for (const name of [
       "0001_setup.sql",
       "0002_first_song.sql",
+      "0008_karaoke.sql",
     ]) {
       const sql = await readFile(
         new URL(

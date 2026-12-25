@@ -9,7 +9,9 @@ import {
   insist,
   jsonBody,
 } from "../packages/community/common.ts";
+import { accountBlock } from "./community-account-block.ts";
 import { removeProfileMedia } from "./community-profile-removal.ts";
+import type { MediaRoom } from "../packages/community-media/room.ts";
 import type { PublicSongView } from "../packages/community/application-api.ts";
 import {
   readProfileImage,
@@ -38,7 +40,11 @@ export interface CommunityProfilePorts {
     posts: readonly PublicSongView[];
   }>;
   freshController?: () => Promise<string>;
+  /** The wallets that run the community's prizes and its Lives. */
+  unblockable?: () => Promise<readonly string[]>;
   media?: R2Bucket;
+  /** What uploads may still take of this server's disk. */
+  room?: MediaRoom;
   now?: () => number;
 }
 /** Exact-base HTTP mount is coordinator-owned. Public DTOs are allowlisted. */
@@ -96,6 +102,11 @@ export async function communityProfilesApi(
         insist(request.method === "POST", "method_not_allowed", 405);
         return reply(await removeProfileMedia(request, ports));
       }
+      const blockPath = /^\/api\/profile\/operator\/block\/(0x[0-9a-f]{64})$/.exec(
+        url.pathname,
+      );
+      if (blockPath)
+        return reply(await accountBlock(request, ports, bytes32(blockPath[1])));
       const ownerPath = url.pathname === "/api/profile/owner";
       const receiptPath = /^\/api\/profile\/owner\/mutations\/([^/]+)$/.exec(
         url.pathname,
@@ -118,6 +129,7 @@ export async function communityProfilesApi(
             body,
             ports.media,
             ports.now ?? Date.now,
+            ports.room,
           ),
         );
       }

@@ -19,9 +19,10 @@
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/engagement/community-avatar";
 @source "../../node_modules/@pirate/web-solid-ui/src/patterns/identity/pirate-brand-mark";
 
-/* The legacy sheet sizes the root at 15px; Community setup uses the kit's rem. */
+/* The legacy sheet sizes the root at 15px with taller lines; Community setup uses the kit's. */
 :root:has(.web2-setup) {
   font-size: 16px;
+  line-height: 1.5;
   color: var(--color-foreground);
   background: var(--color-background);
 }

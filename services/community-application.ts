@@ -55,6 +55,7 @@ import { canonicalPath, communityPinSourcePath } from "../packages/recognition/c
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityInstallFile } from "./community-install-files.ts";
 import { communityNotificationsApi } from "./community-notifications.ts";
+import { lastPrizeWallets, prizeWallets, rememberPrizeWallets } from "./community-account-block.ts";
 import { removeEarlyPins } from "./early-pin-removal.ts";
 import { cancelEndedSongs } from "./ended-song-cancel.ts";
 import { ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
@@ -276,7 +277,7 @@ import {
   rewardsCommunityApi,
   type RewardsApiPorts,
 } from "./rewards-community-api.ts";
-import { rewardProfile } from "../packages/rewards/validation.ts";
+import { rewardProfile, web2RewardProfile } from "../packages/rewards/validation.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { quicknetRewards, settledQuicknetRewards } from "./quicknet-rewards.ts";
 import { quicknetKaraokeReads } from "./quicknet-karaoke.ts";
@@ -300,7 +301,8 @@ import {
   type CommunityQueueJob,
 } from "./community-private-dance.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
-import { mediaRoom } from "../packages/community-media/room.ts";
+import { mediaRoom, readMediaDisk, settledMediaRoom } from "../packages/community-media/room.ts";
+import { isBlocked } from "../packages/community/blocks.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
@@ -1687,6 +1689,7 @@ async function communityFetchBusiness(
         config.chainId === deployment.directoryProfile.chainId && config.directory === deployment.directoryProfile.directory &&
         config.communityKey === deployment.directoryProfile.communityKey && config.installationId === deployment.directoryProfile.installationId &&
         config.postsContract === deployment.posts.address, "community_configuration_changed", 503);
+      lastController.set(context.communityId, config.controller);
       return config;
     };
     const configuration = async (fresh = false) =>
@@ -2438,6 +2441,12 @@ async function communityFetchBusiness(
       context,
       freshController: async () =>
         checkedConfiguration(await freshAuthority(ports, deployment)()).controller,
+      unblockable: async () => [
+        ...(env.REWARDS_PROFILE_JSON
+          ? prizeWallets(web2RewardProfile(env.REWARDS_PROFILE_JSON))
+          : await lastPrizeWallets(env.DB)),
+        liveHostWallet(env) ?? "",
+      ].filter(Boolean),
       publicPosts: async (authorId, page) => {
         const current = await configuration();
         return {
@@ -2447,6 +2456,7 @@ async function communityFetchBusiness(
       },
       now: ports.now,
       media: env.MEDIA,
+      room: () => mediaRoom(env.COMMUNITY_PIN_SERVICE, context.origin),
     });
     if (profileResponse) {
       for (const [name, value] of security)
@@ -2472,7 +2482,12 @@ async function communityFetchBusiness(
         rewards: rewards(),
         dance: web2 ? !!ports.privateDance : !!env.DANCE_PRODUCTION_INPUTS,
         failing: () => scheduledJobs.failing(),
-        controller: async () => (await configuration()).controller,
+        // While the chain cannot be read, its last known owner is still told so.
+        controller: async () => (await configuration().catch((error: unknown) => {
+          const controller = lastController.get(context.communityId);
+          if (controller) return { controller };
+          throw error;
+        })).controller,
         now: ports.now,
       });
       for (const [name, value] of security) listed.headers.set(name, value);
@@ -2507,7 +2522,8 @@ async function communityFetchBusiness(
       insist(false, "not_found", 404);
     }
     if (request.method === "GET" && url.pathname === "/api/session") {
-      const session = await timing.measure("account", () => accountSession(request, env.DB, context)),
+      const session = await timing.measure("account", () =>
+          accountSession(request, env.DB, context, undefined, { evenBlocked: true })),
         // None of these needs another one.
         [[creator, pendingConnection], sessionConfig] = await Promise.all([
           timing.measure("member_rows", () => Promise.all([
@@ -2581,7 +2597,7 @@ async function communityFetchBusiness(
     }
     if (url.pathname === "/api/logout") {
       insist(request.method === "POST", "method_not_allowed", 405);
-      const session = await authenticatedWrite(request, env.DB, context);
+      const session = await authenticatedWrite(request, env.DB, context, { evenBlocked: true });
       await env.DB.prepare(
         "DELETE FROM community_sessions WHERE session_hash=?",
       )
@@ -3158,6 +3174,14 @@ async function communityFetchBusiness(
         400,
       );
       insist(env.KARAOKE_OPERATOR, "karaoke_unavailable", 503);
+      // The socket has its ticket's key and no session, so its owner is asked here.
+      const owner = await env.DB.prepare(
+        `SELECT ${isBlocked("json_extract(owner.value,'$.accountId')")} AS blocked FROM karaoke_state owner WHERE owner.key=?`,
+      )
+        .bind("karaokeTicketOwner:" + url.searchParams.get("ticketId"))
+        .first<{ blocked: number }>();
+      // Ticket ids are public, so this is the operator's answer for an old ticket.
+      insist(!owner?.blocked, "expired_ticket", 400);
       return env.KARAOKE_OPERATOR.fetch(
         new Request(`http://operator/attempt${url.search}`, request),
       );
@@ -3991,6 +4015,7 @@ async function maintainWeb2Rewards(
   if (!privatePractice?.activities.rewards) return;
   const profile = requirePrivateRewards(env, privatePractice);
   validateWeb2RewardsPolicy(env, profile);
+  await rememberPrizeWallets(env.DB, profile);
   if (profile.mode === "quicknet-6343") {
     if (!await quicknetProgramStarted(env, profile)) return;
     try {
@@ -4104,12 +4129,16 @@ async function maintainWeb2Community(
     // so the operator hears of it as of any other fault.
     run("media_space", async () => {
       // Songs need room on every site, also on one without Dance.
-      await requireSongRoom(() => mediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin));
+      await requireSongRoom(() => settledMediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin));
       // Why there is no runtime is told by the job above, not as a full disk.
       const runtime = await web2DanceRuntime(env, deployment, ports, config, provided).catch(() => null);
       await runtime?.requireSpace();
     }, () => ({ quick: 0, longestMs: 60_000 })),
     run("live_storage", () => requireLiveWriter(env, deployment.origin), () => ({ quick: 0, longestMs: 60_000 })),
+    // The host renews the page at the .eth name and says when that has failed for two days.
+    run("ens_page", async () =>
+      insist(!(await readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin))?.ensOverdue, "ens_page_not_renewed", 503),
+      () => ({ quick: 0, longestMs: 60_000 })),
     (async () => [
       ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
         env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),
@@ -4476,6 +4505,9 @@ export async function openPublicPage(env: CommunityEnv, now?: () => number) {
   });
 }
 const scheduledJobs = new ScheduledJobs(() => Date.now());
+/** The owner as the chain last named one to this process. Only the owner's bell
+ * uses it, to say that the chain cannot be read. It gives no right to do anything. */
+const lastController = new Map<string, string>();
 /** Less than the minute between two ticks, or two rounds in a long one. */
 const WARM_NOT_BEFORE_MS = 45_000;
 let warmedAt = -Infinity;
@@ -4561,7 +4593,8 @@ export class TelegramSignupFreeStateImplementation {
     trustProxyErrorHeader?: boolean;
   }) {
     const env = this.env,
-      ports = dependencies(env),
+      // A lesson is private practice, so it goes on while the chain is only slow to confirm.
+      ports = dependencies(env, undefined, "settled", async () => true),
       config = await ports.configuration(),
       deployment = ports.deployment ?? deploymentProfile(env),
       origin = deployment.origin,

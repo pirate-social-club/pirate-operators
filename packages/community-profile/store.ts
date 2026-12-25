@@ -1,4 +1,5 @@
 import type { AccountSession, AuthContext } from "../community/accounts.ts";
+import { isBlocked } from "../community/blocks.ts";
 import { bytes32, hashJson, insist, token } from "../community/common.ts";
 import type {
   ProfileMutation,
@@ -26,8 +27,7 @@ const projection = (communityId: string, row: Row): PublicProfile => ({
 });
 const columns =
   "a.author_id,p.revision,p.display_name,p.bio,p.avatar_ref,p.cover_ref";
-const publicFrom =
-  "FROM community_accounts a LEFT JOIN community_profiles p ON p.account_id=a.account_id AND p.community_id=?";
+const publicFrom = `FROM community_accounts a LEFT JOIN community_profiles p ON p.account_id=a.account_id AND p.community_id=? AND NOT ${isBlocked("a.account_id")}`;
 
 /** D1 owns authority and CAS. No metadata row is synthesized by a read. */
 export class CommunityProfileStore {
@@ -61,6 +61,7 @@ export class CommunityProfileStore {
     insist(row, "profile_account_unavailable", 503);
     return projection(this.context.communityId, row);
   }
+  /** A blocked account's name, text and pictures are hidden, not deleted. */
   async public(author: string) {
     bytes32(author);
     const row = await this.db

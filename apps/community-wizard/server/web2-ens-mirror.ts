@@ -296,6 +296,10 @@ export function savedEnsMirror(raw: unknown): PersistedEnsMirrorJournal {
   };
 }
 
+/** Not renewed for two days, whatever the reason. It is renewed once a day. */
+export const ensMirrorOverdue = (published: { publishedAt: number } | null, nowSeconds: number) =>
+  published !== null && nowSeconds - published.publishedAt >= 2 * IPNS_REFRESH_INTERVAL_SECONDS;
+
 /** Throws a fixed code when its own directory or saved state is unusable. The
  * host then runs without the mirror, so nothing is published. The damaged file
  * stays as it is for the operator. */
@@ -431,7 +435,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
       publishedStale: Boolean(
         published && age >= (published.ttlSeconds ?? LEGACY_IPNS_PUBLISH_TTL_SECONDS),
       ),
-      renewalOverdue: age >= 2 * IPNS_REFRESH_INTERVAL_SECONDS,
+      renewalOverdue: ensMirrorOverdue(published, clock()),
     };
   }
 

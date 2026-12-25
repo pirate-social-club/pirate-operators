@@ -6,7 +6,7 @@ import { MediaRepository } from "../packages/community-media/repository.ts";
 import { MediaError, terminal } from "../packages/community-media/validation.ts";
 import type { CommunityMedia, ProvedClip, PublicClipReuse } from "./community-media.ts";
 import { atMost, CLIPS_AT_A_TIME } from "./at-most.ts";
-import { activeCommunityAccounts } from "./dance-private-catalogue.ts";
+import { activeCommunityAccount, activeCommunityAccounts } from "./dance-private-catalogue.ts";
 import type { PublicReadPorts } from "./community-public.ts";
 import { reported, watched } from "./public-chain-watch.ts";
 import { localSongs, retireOtherConfigurations, settledSongs } from "./public-result-local.ts";
@@ -246,7 +246,7 @@ export async function publicClip(
     key = keys(communityId).clip(id),
     record = await new MediaRepository(db, communityId).get(id);
   if (record.publicationConsent !== VIDEO_CONSENT || record.purpose !== "public-feed") return;
-  refuseLocally(record, await activeAccount(db, record.accountId), now);
+  refuseLocally(record, await activeCommunityAccount(db, record), now);
   const held = store.peek<Proof>(key);
   if (held && !same(held, record, await localSongs(db, communityId))) store.drop(key);
   const proof = await store
@@ -302,18 +302,10 @@ async function proveUnder<T>(
   return keep();
 }
 
-/** The same query the installed Dance catalogue asks for an active account. */
-async function activeAccount(db: D1Database, accountId: string) {
-  return !!(await db
-    .prepare(
-      "SELECT 1 AS active FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id WHERE a.account_id=? AND b.namespace='moss' AND b.network=6343",
-    )
-    .bind(accountId)
-    .first());
-}
 function refuseLocally(record: MediaRecord, active: boolean, now: number) {
   if (terminal(record) || now >= record.expiresAt) throw new MediaError("media_unavailable", 410);
-  if (!active) throw new MediaError("media_account_inactive", 403);
+  // Says no more than for a video that was taken away.
+  if (!active) throw new MediaError("media_unavailable", 410);
   if (record.state !== "ready" || !record.renditionKey || !record.rendition)
     throw new MediaError("media_not_ready", 409);
 }

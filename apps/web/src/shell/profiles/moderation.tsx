@@ -58,6 +58,8 @@ export function ProfileModeration(props: {
   const [allowed, setAllowed] = createSignal(false);
   const [pending, setPending] = createSignal(false);
   const [selection, setSelection] = createSignal<Slot>();
+  // Unknown until the server has said it, and for an account it never blocks.
+  const [blocked, setBlocked] = createSignal<boolean>();
   const abort = new AbortController();
   const { signal } = abort;
   const checkRole = () =>
@@ -75,13 +77,54 @@ export function ProfileModeration(props: {
     setPending(value);
   }
 
+  async function block(value?: boolean) {
+    const response = await fetch(
+      `/api/profile/operator/block/${props.member.authorId}`,
+      {
+        method: value === undefined ? "GET" : "POST",
+        cache: "no-store",
+        credentials: "same-origin",
+        redirect: "error",
+        signal,
+        ...(value === undefined
+          ? {}
+          : {
+              headers: {
+                "content-type": "application/json",
+                "x-csrf-token": props.session.csrf,
+              },
+              body: JSON.stringify({ blocked: value }),
+            }),
+      },
+    );
+    const state = response.ok ? (await response.json()).blocked : undefined;
+    if (typeof state !== "boolean" || (value !== undefined && state !== value))
+      throw Error("account_block_unconfirmed");
+    return state;
+  }
+
   onSettled(() => {
-    if (!target(props.member, "avatar") && !target(props.member, "cover"))
-      return;
-    void checkRole().then((ok) => {
-      if (!signal.aborted) setAllowed(ok);
+    void checkRole().then(async (ok) => {
+      if (signal.aborted) return;
+      setAllowed(ok);
+      if (!ok) return;
+      const state = await block().catch(() => undefined);
+      if (!signal.aborted) setBlocked(state);
     });
   });
+
+  async function toggleBlock() {
+    const state = blocked();
+    if (signal.aborted || !allowed() || busy || state === undefined) return;
+    setBusy(true);
+    try {
+      await block(!state);
+    } catch {
+      if (signal.aborted) return;
+      toast.error("Couldn’t confirm it");
+    }
+    if (!signal.aborted) props.refresh();
+  }
 
   function changed() {
     toast.info("The images changed");
@@ -159,7 +202,14 @@ export function ProfileModeration(props: {
   }
 
   return (
-    <Show when={allowed()}>
+    <Show
+      when={
+        allowed() &&
+        (blocked() !== undefined ||
+          target(props.member, "avatar") ||
+          target(props.member, "cover"))
+      }
+    >
       <section
         aria-label="Profile moderation"
         class="flex w-full flex-col gap-3"
@@ -187,6 +237,15 @@ export function ProfileModeration(props: {
                   onClick={() => void review("cover")}
                 >
                   Remove cover
+                </Button>
+              </Show>
+              <Show when={blocked() !== undefined}>
+                <Button
+                  variant="outline"
+                  disabled={pending()}
+                  onClick={() => void toggleBlock()}
+                >
+                  {blocked() ? "Unblock" : "Block"}
                 </Button>
               </Show>
             </div>

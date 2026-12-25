@@ -40,8 +40,6 @@ import {
   retainConfirmedTelegramRequest,
   retainLeftTelegramRequest,
   retainPendingTelegramRequest,
-  retainSkippedTelegramStep,
-  skippedTelegramStep,
 } from "./web2-telegram.tsx";
 import type { Web2StorageOutcome } from "../server/web2-storage-setup.ts";
 import type { Web2TelegramOutcome } from "../server/web2-telegram-setup.ts";
@@ -242,7 +240,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [pendingTelegram, setPendingTelegram] = createSignal(pendingTelegramRequest());
   const [confirmedTelegram, setConfirmedTelegram] = createSignal(confirmedTelegramRequest());
   const [leftTelegram, setLeftTelegram] = createSignal(leftTelegramRequest());
-  const [telegramSkipped, setTelegramSkipped] = createSignal(skippedTelegramStep());
+  /** Pressed on this page. The setup server remembers it from then on. */
+  const [telegramSkipped, setTelegramSkipped] = createSignal(false);
   const [connectError, setConnectError] = createSignal<"not-finished" | "popup-blocked" | "signing-unavailable">();
   /** The connected account, when this server is set up for another one. */
   const [refusedWallet, setRefusedWallet] = createSignal<string>();
@@ -1141,7 +1140,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
 
   // Community Telegram bot (once live) -----------------------------------
   const telegramBusy = () => busy() || Boolean(view()?.busy);
-  const skippedTelegram = () => telegramSkipped() === view()?.selection?.communityId;
+  const skippedTelegram = () => telegramSkipped() || Boolean(telegram()?.stepSkipped);
   /** One ENS action. Null means that it was not sent or the session ended. */
   async function ensMirrorAct(
     action: Web2EnsMirrorOutcome["action"],
@@ -1269,7 +1268,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   /** The optional step before the finish page. */
   const telegramStep = () => offersTelegramStep({ telegram: telegram(), skipped: skippedTelegram() });
   async function telegramAct(
-    action: "telegram-connect" | "telegram-check" | "telegram-disconnect",
+    action: "telegram-connect" | "telegram-check" | "telegram-disconnect" | "telegram-skip",
     input: Record<string, unknown>,
     onRefused?: (refusal: TelegramRefusal) => void,
   ): Promise<Web2TelegramOutcome | null> {
@@ -1326,11 +1325,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setTelegramError(undefined);
     setTelegramScreen("live");
   }
-  function skipTelegram() {
-    const communityId = view()!.selection!.communityId;
-    retainSkippedTelegramStep(communityId);
-    setTelegramSkipped(communityId);
+  async function skipTelegram() {
+    setTelegramSkipped(true);
     leaveTelegram();
+    // If it could not be saved, the next visit asks again. That is no fault of a bot.
+    if (!(await telegramAct("telegram-skip", {}))) setTelegramError(undefined);
   }
   async function retryTelegramCleanup() {
     setSettingsOpen(true);
@@ -2424,6 +2423,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                   notice={addressError()}
                   removeDomain={() => void removeDomain()}
                   add={chooseDomain}
+                  back={() => nav.open("storage")}
                   next={() => void leaveAddresses()}
                 />
               </Match>
@@ -2450,6 +2450,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                   handshakeName={handshake()?.hostname}
                   onAdd={() => go(dns()?.selection ? "records" : "add-domain")}
                   onEdit={() => go(pointsAway() ? "records" : "add-domain")}
+                  onBack={() => nav.open("storage")}
                   onContinue={() => void leaveAddresses()}
                 />
               </Match>
@@ -2802,7 +2803,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       setTelegramToken(value);
                       setTelegramError(undefined);
                     }}
-                    onSkip={telegramStep() ? skipTelegram : undefined}
+                    onSkip={telegramStep() ? () => void skipTelegram() : undefined}
                     value={telegramToken()}
                   />
                 </Match>

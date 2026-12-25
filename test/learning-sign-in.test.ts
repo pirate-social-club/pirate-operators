@@ -54,6 +54,7 @@ async function database(
   migrations = [
     "0001_setup.sql",
     "0002_first_song.sql",
+    "0008_karaoke.sql",
     "0013_learning_authorization.sql",
   ],
   installed = false,
@@ -604,7 +605,7 @@ test("after a withdrawal and turn-on, only a sign-in issued after the last withd
 });
 
 test("SIWE challenges and signatures never produce an authorization", async () => {
-  const f = await database(["0001_setup.sql", "0002_first_song.sql"]);
+  const f = await database(["0001_setup.sql", "0002_first_song.sql", "0008_karaoke.sql"]);
   try {
     // A challenge issued before migration 0011 is SIWE once migrated.
     const old = await loginChallenge(f.db, context, learner.address);

@@ -95,9 +95,35 @@ test("a warm page asks once about its authors and hides a blocked one at once", 
     await giveTo(third);
     assert.deepEqual(await feed(), { ids: ours, chainReads: 0 });
     const clip = await f.application.fetch(`/api/media/${theirs[0]}/playback`, { headers: { cookie: owner.cookie } });
-    assert.deepEqual([clip.status, await clip.json()], [403, { error: "media_account_inactive" }]);
+    assert.deepEqual([clip.status, await clip.json()], [410, { error: "media_unavailable" }]);
     await giveTo(other);
     assert.deepEqual(await feed(), { ids, chainReads: 0 });
+  });
+
+  await t.test("the owner's block hides all videos of the account, and its end brings them back", async () => {
+    const controller = await f.login("controller"),
+      author = (await db.prepare("SELECT author_id FROM community_accounts WHERE account_id=?")
+        .bind(other).first<string>("author_id"))!,
+      block = async (blocked: boolean) => {
+        const answer = await controller.write("/api/profile/operator/block/" + author, "POST",
+          JSON.stringify({ blocked }), { "content-type": "application/json" });
+        assert.deepEqual([answer.status, await answer.json()], [200, { blocked }]);
+      },
+      play = () => f.application.fetch(`/api/media/${theirs[0]}/playback`);
+    // A hundred newer videos of that account, as many as Home reads in one go.
+    await db.prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<100)
+      INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body)
+      SELECT 'many-'||i,community_id,account_id,'many_'||i,revision,state,purpose,expires_at,ready_at+60000+i,
+        json_set(body,'$.id','many-'||i,'$.requestId','many_'||i,'$.readyAt',ready_at+60000+i)
+      FROM n,community_media WHERE id=?`).bind(theirs[0]).run();
+    await block(true);
+    assert.deepEqual(await feed(), { ids: ours, chainReads: 0 });
+    await db.prepare("DELETE FROM community_media WHERE id LIKE 'many-%'").run();
+    const clip = await play();
+    assert.deepEqual([clip.status, await clip.json()], [410, { error: "media_unavailable" }]);
+    await block(false);
+    assert.deepEqual(await feed(), { ids, chainReads: 0 });
+    assert.equal((await play()).status, 200);
   });
 
   await t.test("the answer for many accounts is the one each of them gets alone", async () => {

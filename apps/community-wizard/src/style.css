@@ -167,7 +167,8 @@ a {
   color: #6e785f;
   margin: 8px 0;
 }
-main {
+/* The old pages only: these element rules stay out of Community setup, which has the kit. */
+main:where(:not(.web2-setup *)) {
   min-width: 0;
 }
 .section-heading {
@@ -184,7 +185,7 @@ main {
   font-size: 10px;
   color: #6c795e;
 }
-h2 {
+h2:where(:not(.web2-setup *)) {
   font-family: Georgia, serif;
   letter-spacing: -0.025em;
   font-weight: 400;
@@ -192,7 +193,7 @@ h2 {
   line-height: 1.25;
   margin: 0 0 14px;
 }
-h3 {
+h3:where(:not(.web2-setup *)) {
   font-size: 14px;
   margin: 0 0 13px;
   font-weight: 650;
@@ -412,16 +413,16 @@ h3 {
 .approval {
   margin: 30px 0 15px;
 }
-dl {
+dl:where(:not(.web2-setup *)) {
   display: grid;
   grid-template-columns: 120px 1fr;
   font-size: 12px;
   gap: 14px;
 }
-dt {
+dt:where(:not(.web2-setup *)) {
   font-weight: 600;
 }
-dd {
+dd:where(:not(.web2-setup *)) {
   margin: 0;
   color: #65725b;
 }
@@ -466,7 +467,7 @@ dd {
   display: inline-block;
   text-decoration: none;
 }
-footer {
+footer:where(:not(.web2-setup *)) {
   max-width: 1220px;
   margin: 0 auto;
   padding: 30px 5vw;
@@ -477,7 +478,7 @@ footer {
   font-size: 9px;
   letter-spacing: 0.12em;
 }
-footer span {
+footer:where(:not(.web2-setup *)) span {
   letter-spacing: 0;
 }
 @media (max-width: 900px) {
@@ -545,7 +546,7 @@ footer span {
   .section-heading {
     margin-top: 20px;
   }
-  h2 {
+  h2:where(:not(.web2-setup *)) {
     font-size: 28px;
   }
   .card {

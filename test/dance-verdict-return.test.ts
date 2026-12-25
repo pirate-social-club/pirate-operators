@@ -5,6 +5,7 @@
 // isolation), no song-card verdicts, blind operator wire JSON, non-self/current
 // authority, seal-based 7-day deadline, idempotent retry, and equal
 // rewardDanceV2Reader qualification parity under one shared reward_offers offer.
+import { blockKey } from "../packages/community/blocks.ts";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
@@ -1311,6 +1312,22 @@ test("verdict comparison under one shared offer: public-off pass, eligible publi
     assert.deepEqual(items, told ? [{ kind: "site_job_failing", id: "drawing:5", at: 5, job: "drawing" }] : []);
   }
 
+  // Dances that wait are told to the controller alone, and once more when the first is about to expire.
+  const waiting = async (user: typeof f.dancerA, now: number) => {
+    const response = await communityNotificationsApi(
+      new Request(`${f.context.origin}/api/notifications`, { headers: { cookie: user.cookieHeader } }),
+      { db: f.db, context: f.context, rewards: null, dance: true, now: () => now, controller: async () => f.operator.wallet },
+    );
+    return ((await response.json()) as CommunityNotifications).items.flatMap((item) => (item.kind === "dances_waiting" ? [item] : []));
+  };
+  const ends = queue.items.map((item) => item.reviewDeadlineMs), firstEndsAt = Math.min(...ends);
+  assert.deepEqual(await waiting(f.dancerA, f.nowMs()), []);
+  const [told] = await waiting(f.operator, f.nowMs());
+  assert.deepEqual([told?.count, told?.firstEndsAt], [4, firstEndsAt]);
+  const [again] = await waiting(f.operator, firstEndsAt - 60_000);
+  assert.ok(Number(again?.id) > Number(told?.id));
+  assert.deepEqual(await waiting(f.operator, Math.max(...ends)), []);
+
   // Operator commits Pass; verify blind receipt + idempotent retry + conflict guards.
   const passARes = await f.apiCall(`/api/dance/reviews/${takeA.capture.captureId}/verdict`, {
     method: "POST",
@@ -2440,6 +2457,61 @@ test("deterministic release race (1): superseded/orphaned latest observation bef
   assert.equal(relRow2?.reason, "dance_observation_superseded");
   const prefix2 = capturedStagedKeys[0]!.slice(0, capturedStagedKeys[0]!.indexOf("rendition/"));
   assert.deepEqual((await f.bucket.list({ prefix: prefix2 })).objects, []);
+});
+
+test("the dances of a blocked member leave the owner's queue and bell until the block ends", async (t) => {
+  const f = await setupFixture(t, { withPublisher: true, withOffer: true });
+  const blocked = await f.recordAndSubmit(f.dancerA, { showPubliclyIfPassed: true }),
+    other = await f.recordAndSubmit(f.dancerB, { showPubliclyIfPassed: true }),
+    key = blockKey(f.dancerA.accountId);
+  const seen = async () => {
+    const queue = await f.apiCall("/api/dance/queue", { user: f.operator });
+    assert.equal(queue.status, 200, await queue.clone().text());
+    const bell = await communityNotificationsApi(
+      new Request(`${f.context.origin}/api/notifications`, { headers: { cookie: f.operator.cookieHeader } }),
+      { db: f.db, context: f.context, rewards: null, dance: true, now: f.nowMs, controller: async () => f.operator.wallet },
+    );
+    const { items } = (await bell.json()) as CommunityNotifications;
+    return {
+      queue: ((await queue.json()) as DanceOperatorQueue).items.map((item) => item.reviewId).sort(),
+      bell: items.flatMap((item) => (item.kind === "dances_waiting" ? [item.count] : [])),
+    };
+  };
+  const both = { queue: [blocked.capture.captureId, other.capture.captureId].sort(), bell: [2] };
+  assert.deepEqual(await seen(), both);
+  await f.db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'1')").bind(key).run();
+  assert.deepEqual(await seen(), { queue: [other.capture.captureId], bell: [1] });
+  await f.db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(key).run();
+  assert.deepEqual(await seen(), both);
+});
+
+test("a dance that passes while its author is blocked appears after the block", async (t) => {
+  const f = await setupFixture(t, { withPublisher: true, withOffer: true });
+  const take = await f.recordAndSubmit(f.dancerA, { showPubliclyIfPassed: true });
+  const { captureId } = take.capture, key = blockKey(f.dancerA.accountId);
+  await f.db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'1')").bind(key).run();
+  const verdict = await f.apiCall(`/api/dance/reviews/${captureId}/verdict`, {
+    method: "POST",
+    user: f.operator,
+    contentType: "application/json",
+    body: JSON.stringify({
+      commandId: "cmd-blocked",
+      revision: 1,
+      verdict: "pass",
+      consentVersion: f.reviewerConsentVersion,
+    }),
+  });
+  assert.deepEqual([verdict.status, await verdict.json()], [503, { error: "media_account_inactive" }]);
+  const release = () => f.db
+    .prepare("SELECT release_state FROM dance_private_video_releases WHERE review_id=?")
+    .bind(captureId).first("release_state");
+  assert.equal(await release(), "pending");
+  await assert.rejects(f.reconcilePendingRelease(captureId), /media_account_inactive/);
+  assert.equal((await f.getDance().media.feed()).items.length, 0);
+  await f.db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(key).run();
+  await f.reconcilePendingRelease(captureId);
+  assert.equal(await release(), "released");
+  assert.equal((await f.getDance().media.feed()).items.length, 1);
 });
 
 test("deterministic release race (2): overlapping stage acquisition CAS and interrupted worker retain durable cleanup for every in-flight key on retry", async (t) => {

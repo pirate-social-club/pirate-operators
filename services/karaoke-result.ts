@@ -26,6 +26,10 @@ import type { KaraokeRelaySnapshot } from "../packages/karaoke/audio-relay.ts";
 // Ingress allowance only; the signed performance cutoff stays at the song end.
 export const INTERNAL_COMPLETION_GRACE_S = 2;
 
+/** How much of the song's end may stay unheard in a finished take: a slow start, a
+ * short pause, or a connection or server lost in the last seconds. */
+export const UNHEARD_END_MS = 10_000;
+
 export interface Attempt {
   ticketId: Hex;
   attemptId: Hex;

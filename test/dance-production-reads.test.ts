@@ -115,6 +115,7 @@ test("real accountSession route rejects absent session/account mismatch; no cata
   try {
     f.db.sqlite.exec(`CREATE TABLE community_accounts(account_id TEXT PRIMARY KEY,author_id TEXT);
       CREATE TABLE credential_bindings(binding_id TEXT PRIMARY KEY,account_id TEXT,subject TEXT);
+      CREATE TABLE karaoke_state(key TEXT PRIMARY KEY,value TEXT NOT NULL);
       CREATE TABLE community_sessions(session_hash TEXT,community_id TEXT,community_origin TEXT,
         account_id TEXT,binding_id TEXT,csrf_token TEXT,expires_at INTEGER);`);
     const token = "a".repeat(64), origin = "https://community.invalid";

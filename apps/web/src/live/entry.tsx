@@ -187,7 +187,7 @@ function karaokeAvailable(caps: CommunityCapabilities | null, postId?: string) {
 }
 
 export function App(props: { integrations?: ShellIntegrations } = {}) {
-  const slug = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/$/.exec(location.pathname)?.[1];
+  const slug = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/?$/.exec(location.pathname)?.[1];
   if (slug) {
     return (
       <DeferredFeatureBoundary

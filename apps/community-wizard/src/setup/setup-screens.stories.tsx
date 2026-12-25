@@ -24,7 +24,7 @@ type Story = StoryObj<typeof meta>;
 const back = () => {};
 
 export const Name: Story = { name: "name", render: () => <NamePage value="Harbor Lights" /> };
-export const Addresses: Story = { name: "addresses", render: () => <AddressesPage /> };
+export const Addresses: Story = { name: "addresses", render: () => <AddressesPage onBack={back} /> };
 export const AddDomain: Story = {
   name: "add-domain",
   render: () => <AddDomainPage onBack={back} value={domain} />,
@@ -35,15 +35,15 @@ export const ConnectDomain: Story = {
 };
 export const AddressesDomainAdded: Story = {
   name: "addresses-domain-added",
-  render: () => <AddressesPage domain={domain} />,
+  render: () => <AddressesPage onBack={back} domain={domain} />,
 };
 export const AddressesDomainElsewhere: Story = {
   name: "addresses-domain-elsewhere",
-  render: () => <AddressesPage domain={domain} domainStatus="points-elsewhere" />,
+  render: () => <AddressesPage onBack={back} domain={domain} domainStatus="points-elsewhere" />,
 };
 export const AddressesHandshakeName: Story = {
   name: "addresses-handshake-name",
-  render: () => <AddressesPage domain={domain} handshakeName="club.example-name" />,
+  render: () => <AddressesPage onBack={back} domain={domain} handshakeName="club.example-name" />,
 };
 export const Storage: Story = {
   name: "storage",

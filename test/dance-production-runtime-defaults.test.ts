@@ -156,7 +156,8 @@ function media2Pause() {
 async function projectionSimulation(t: { after(fn: () => void): void }) {
   const db = new MemorySqliteD1(); t.after(() => db.close());
   db.sqlite.exec("CREATE TABLE setup_schema(version INTEGER)");
-  db.sqlite.exec(readFileSync(new URL("../apps/community-wizard/infra/migrations/0002_first_song.sql", import.meta.url), "utf8"));
+  for (const name of ["0002_first_song.sql", "0008_karaoke.sql"])
+    db.sqlite.exec(readFileSync(new URL("../apps/community-wizard/infra/migrations/" + name, import.meta.url), "utf8"));
   db.sqlite.exec(readFileSync(new URL("../packages/dance/schema.sql", import.meta.url), "utf8"));
   db.sqlite.exec(DANCE_HOST_INPUTS_SCHEMA_PROPOSAL);
   db.sqlite.exec("CREATE TABLE media2_producer_generation(revision INTEGER); INSERT INTO media2_producer_generation VALUES(1)");

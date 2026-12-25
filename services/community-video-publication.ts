@@ -62,17 +62,20 @@ function maybeSent({ videoPost }: MediaRecord) {
 }
 
 async function current(service: CommunityMedia, record: MediaRecord) {
-  const song = await service.usable(record);
   // A post that may be out is finished. Then the video is as any other that was
-  // public when its song was withdrawn: kept, and shown to nobody here.
-  requireMedia(!song.withdrawn || maybeSent(record), "song_withdrawn", 410);
+  // public when its song was withdrawn or its author blocked: kept, and shown to
+  // nobody here. Its nonce would otherwise hold up every post of the community.
+  const actor = { accountId: record.accountId },
+    sent = maybeSent(record),
+    song = await service.usable(record, undefined, sent),
+    active = !sent || (await service.ports.active(actor));
+  requireMedia(!song.withdrawn || sent, "song_withdrawn", 410);
   requireMedia(
     record.purpose === "public-feed" &&
       record.publicConsent &&
       record.publicationConsent === VIDEO_CONSENT &&
       song.allowsDerivatives !== false &&
-      (song.withdrawn ||
-        (await service.capability({ accountId: record.accountId }, song)).allowed),
+      (song.withdrawn || !active || (await service.capability(actor, song)).allowed),
     "media_public_posting_not_permitted",
     403,
   );
@@ -82,7 +85,9 @@ async function current(service: CommunityMedia, record: MediaRecord) {
     "media_state_changed",
     409,
   );
-  return song;
+  /** Why nothing new is signed for it. */
+  const ended = song.withdrawn ? "song_withdrawn" : active ? undefined : "media_account_inactive";
+  return { withdrawn: song.withdrawn, ended };
 }
 
 async function changePin(
@@ -386,7 +391,7 @@ async function publishInTurn(
       });
     return;
   }
-  const { withdrawn } = await current(service, record);
+  const { ended } = await current(service, record);
   if (!journal?.operation) {
     const object = await bucket.get(record.renditionKey);
     requireMedia(
@@ -469,11 +474,11 @@ async function publishInTurn(
     const sent = await send(record).catch(async (error: unknown) => {
       // Once a send was noted, only a later run may judge it.
       if (!mayReplace) throw error;
-      // Nothing new is signed for a withdrawn song. What was sent may have failed
-      // or lost its nonce, and endUnpostable finds out which.
-      if (withdrawn) {
+      // Nothing new is signed for a withdrawn song or a blocked author. What was
+      // sent may have failed or lost its nonce, and endUnpostable finds out which.
+      if (ended) {
         if (error instanceof CommunityError && error.code === "publication_reverted") throw error;
-        throw new CommunityError("song_withdrawn", 410);
+        throw new CommunityError(ended, 410);
       }
       record = await replaceUnsentCreate(service, record, posting, error);
       await finishCreateReplacement(record, posting);
@@ -502,9 +507,9 @@ async function publishInTurn(
   if (journal.routinePending) await projectVideoRoutine(service, ready);
 }
 
-/** Ends a video that can never be posted, with its reason: its song was withdrawn
- * before anything was sent, or the chain refused its post. The fee is settled
- * before the state is saved, so after a stop the next run does both again.
+/** Ends a video that cannot be posted, with its reason: its song was withdrawn or
+ * its author blocked before anything was sent, or the chain refused its post. The
+ * fee is settled before the state is saved, so after a stop the next run does both.
  * False while its post may still be public. */
 export async function endUnpostable(
   service: CommunityMedia,
@@ -512,7 +517,7 @@ export async function endUnpostable(
   reason: string,
 ): Promise<boolean> {
   const reverted = reason === "publication_reverted";
-  if (!reverted && reason !== "song_withdrawn") return false;
+  if (!reverted && reason !== "song_withdrawn" && reason !== "media_account_inactive") return false;
   const { repository } = service.ports;
   let journal = record.videoPost;
   if (journal?.transactionHash) return false;

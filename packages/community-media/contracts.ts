@@ -250,6 +250,8 @@ export interface MediaQuota {
   perCommunity: number;
   /** Videos one member may post in 24 hours. */
   perAccountDaily?: number;
+  /** Dances one member may send to be judged in 24 hours. */
+  perAccountDailyDances?: number;
   /** Videos this community sends to its owner's storage in 24 hours. */
   perCommunityDaily?: number;
   bytesPerCommunity: number;
