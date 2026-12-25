@@ -58,12 +58,13 @@ export function parseCoinNetworkName(value: unknown): CoinNetworkName {
   throw new CommunityError("coin_network_invalid", 503);
 }
 
-/** Refuses MegaETH mainnet (chain 4326) unconditionally in code until part 6. */
+/** Refuses every network other than MegaETH testnet (chain 6343) unconditionally
+ * in code until explicit part 6 approval. */
 export function assertCoinNetworkAllowed(
   name: CoinNetworkName,
   net: Pick<Network, "chainId">,
 ): void {
-  if (name === "main" || net.chainId === MAIN_CHAIN_ID || !Number.isSafeInteger(net.chainId) || net.chainId <= 0) {
+  if (name !== "test" || net.chainId !== TEST_CHAIN_ID) {
     throw new CommunityError("coin_mainnet_refused", 503);
   }
 }

@@ -1,0 +1,375 @@
+import { isAddress, zeroAddress, type Address } from "viem";
+import { CommunityError } from "../../packages/community/common.ts";
+import type { Setup } from "../../packages/community-coin/coin.ts";
+import { dayOf as coinDayOf } from "../../packages/community-coin/days.ts";
+import type { CoinNetworkName } from "../../packages/community-coin/network.ts";
+import type { createCoinDeliveryController } from "./community-coin-delivery.ts";
+import {
+  classifyCoinError,
+  isCoinNetworkUnavailable,
+  liveCoinSummaryOf,
+  type CoinFundsResult,
+  type CoinOwnerChainView,
+  type CommunityCoinOwnerPort,
+  type Web2CoinView,
+} from "./community-coin-port.ts";
+import { COIN_MAX_FUTURE_SKEW_SECONDS } from "./community-coin-site-handlers.ts";
+import type { CoinSiteSession } from "./community-coin-site-handlers.ts";
+import type { CoinSkippedInput } from "./community-coin-storage.ts";
+
+export interface CoinOwnerHandlersInputs {
+  network: CoinNetworkName;
+  chainId: number;
+  clock: () => number;
+  resolveOwner?: () => Promise<Address | null> | Address | null;
+  enqueue: <T>(fn: () => Promise<T>) => Promise<T>;
+  existingSession: () => Promise<CoinSiteSession | null>;
+  ensureSession: () => Promise<CoinSiteSession>;
+  delivery: ReturnType<typeof createCoinDeliveryController>;
+  estimateWithoutStorage?: (
+    dollars: number,
+    perDay: number,
+    streak: boolean,
+  ) => Promise<{ coins: number; days: number }>;
+}
+
+/** In-process owner port passed from web2-service.ts to the paired Wizard. */
+export function createCommunityCoinOwnerPort(
+  input: CoinOwnerHandlersInputs,
+): CommunityCoinOwnerPort {
+  async function resolveOwnerRequired(): Promise<Address> {
+    const resolved = input.resolveOwner ? await input.resolveOwner() : null;
+    if (
+      !resolved ||
+      !isAddress(resolved) ||
+      resolved.toLowerCase() === zeroAddress
+    ) {
+      throw new CommunityError("coin_owner_required", 409);
+    }
+    return resolved.toLowerCase() as Address;
+  }
+
+  async function readViewInternal(): Promise<Web2CoinView> {
+    const session = await input.existingSession();
+    if (!session) {
+      return {
+        available: true,
+        network: input.network,
+        chainId: input.chainId,
+        status: "not-set-up",
+        stepSkipped: false,
+        signerAddress: null,
+        ownerAddress: null,
+        draft: null,
+        skippedInput: null,
+        coin: null,
+        deliveryPaused: false,
+        lastDelivery: null,
+      };
+    }
+    const { storage, program } = session;
+    const meta = storage.readMeta();
+    const coin = program.coin();
+    const draft = program.draft();
+    const skippedInput = storage.readSkippedInput();
+    const status: Web2CoinView["status"] =
+      coin?.state === "live"
+        ? "live"
+        : draft !== null || skippedInput !== null || coin !== null
+          ? "not-finished"
+          : "not-set-up";
+    return {
+      available: true,
+      network: input.network,
+      chainId: input.chainId,
+      status,
+      stepSkipped: meta.stepSkipped,
+      signerAddress: storage.signerAddress,
+      ownerAddress: coin ? (coin.owner.toLowerCase() as Address) : null,
+      draft,
+      skippedInput,
+      coin:
+        coin?.state === "live" ? liveCoinSummaryOf(coin, program.rules()) : null,
+      deliveryPaused: meta.deliveryPaused,
+      lastDelivery: meta.lastDeliveryResult,
+    };
+  }
+
+  return {
+    read: () => readViewInternal(),
+
+    refresh: () =>
+      input.enqueue(async () => {
+        const session = await input.existingSession();
+        if (!session) {
+          const base = await readViewInternal();
+          return {
+            ...base,
+            stock: null,
+            came: 0,
+            note: null,
+            onChainPaused: null,
+            onChainSigner: null,
+            signerMatchesOnChain: null,
+            signerEth: null,
+            feeAccountEmpty: null,
+            ownerFunds: null,
+          };
+        }
+        const { storage, program } = session;
+        const resolvedOwner = input.resolveOwner
+          ? await input.resolveOwner()
+          : null;
+        const ownerAddr =
+          resolvedOwner && isAddress(resolvedOwner)
+            ? (resolvedOwner.toLowerCase() as Address)
+            : null;
+        try {
+          await program.confirmLaunch();
+        } catch (error) {
+          const { body } = classifyCoinError(error);
+          if (
+            !isCoinNetworkUnavailable(error) &&
+            body.error !== "launch_time_missing"
+          ) {
+            throw error;
+          }
+        }
+        const base = await readViewInternal();
+        let stock: { left: number; days: number; of: number } | null = null;
+        let came = 0;
+        let note: string | null = null;
+        let chainInfo: CoinOwnerChainView | null = null;
+        try {
+          if (base.status === "live") {
+            const [s, c] = await Promise.all([program.stock(), program.came()]);
+            stock = s;
+            came = c.came;
+            note = c.note;
+          }
+          if (ownerAddr) {
+            chainInfo = await program.ownerChainView(ownerAddr);
+          }
+        } catch (error) {
+          if (!isCoinNetworkUnavailable(error)) throw error;
+        }
+        const onChainSigner = chainInfo?.onChainSigner
+          ? (chainInfo.onChainSigner.toLowerCase() as Address)
+          : null;
+        return {
+          ...base,
+          stock,
+          came,
+          note,
+          onChainPaused: chainInfo?.onChainPaused ?? null,
+          onChainSigner,
+          signerMatchesOnChain:
+            onChainSigner === null
+              ? null
+              : onChainSigner === storage.signerAddress,
+          signerEth: chainInfo?.signerEth ?? null,
+          feeAccountEmpty: chainInfo?.feeAccountEmpty ?? null,
+          ownerFunds: chainInfo?.ownerFunds ?? null,
+        };
+      }),
+
+    estimate: async ({ dollars, perDay, streak }) => {
+      const session = await input.existingSession();
+      if (session) return session.program.estimate(dollars, perDay, streak);
+      if (input.estimateWithoutStorage) {
+        return input.estimateWithoutStorage(dollars, perDay, streak);
+      }
+      throw new CommunityError("coin_unavailable", 503);
+    },
+
+    keep: ({ draft }) =>
+      input.enqueue(async () => {
+        const ownerAddress = await resolveOwnerRequired();
+        const { storage, program } = await input.ensureSession();
+        const pictureHash = storage.storePicture(draft.picture ?? "");
+        const saved = program.keep({ ...draft, picture: pictureHash });
+        storage.setStepSkipped(false);
+        storage.clearSkippedInput();
+        let funds: CoinFundsResult | null = null;
+        try {
+          funds = await program.funds(ownerAddress, saved.dollars, "launch");
+        } catch (error) {
+          if (!isCoinNetworkUnavailable(error)) throw error;
+          funds = null;
+        }
+        return {
+          draft: saved,
+          owner: ownerAddress,
+          signerAddress: storage.signerAddress,
+          network: input.network,
+          chainId: input.chainId,
+          funds,
+        };
+      }),
+
+    skip: (args) =>
+      input.enqueue(async () => {
+        const { storage } = await input.ensureSession();
+        if (args?.input) {
+          const next: CoinSkippedInput = { ...args.input };
+          if (typeof next.pictureHash === "string" && next.pictureHash !== "") {
+            next.pictureHash = storage.storePicture(next.pictureHash);
+          }
+          storage.saveSkippedInput(next);
+        }
+        storage.setStepSkipped(true);
+        const view = await readViewInternal();
+        return { status: view.status, stepSkipped: true };
+      }),
+
+    funds: ({ dollars, what }) =>
+      input.enqueue(async () => {
+        const ownerAddress = await resolveOwnerRequired();
+        const { program } = await input.ensureSession();
+        const result = await program.funds(ownerAddress, dollars, what);
+        return {
+          ...result,
+          address: ownerAddress,
+          network: input.network,
+          chainId: input.chainId,
+        };
+      }),
+
+    forget: ({ what }) =>
+      input.enqueue(async () => {
+        const session = await input.existingSession();
+        session?.program.forget(what);
+        return { ok: true as const };
+      }),
+
+    prepareLaunch: ({ wish }) =>
+      input.enqueue(async () => {
+        const ownerAddress = await resolveOwnerRequired();
+        const { storage, program } = await input.ensureSession();
+        const pictureHash = storage.storePicture(wish.picture ?? "");
+        const cleanWish: Setup = { ...wish, picture: pictureHash };
+        const prepared = await program.prepareLaunch(ownerAddress, cleanWish);
+        return {
+          network: input.network,
+          chainId: input.chainId,
+          starter: prepared.starter,
+          attempt: prepared.attempt,
+          coins: prepared.coins,
+          days: prepared.days,
+          dollars: cleanWish.dollars,
+          fee: prepared.fee,
+          calls: prepared.calls,
+        };
+      }),
+
+    confirmLaunch: () =>
+      input.enqueue(async () => {
+        await resolveOwnerRequired();
+        const session = await input.existingSession();
+        if (!session) return { live: false, coin: null };
+        const { program } = session;
+        const confirmed = await program.confirmLaunch();
+        return {
+          live: confirmed.live,
+          coin:
+            confirmed.live && confirmed.coin
+              ? liveCoinSummaryOf(confirmed.coin, program.rules())
+              : null,
+        };
+      }),
+
+    setRules: ({ perDay, streak }) =>
+      input.enqueue(async () => {
+        const session = await input.existingSession();
+        if (!session || session.program.coin()?.state !== "live") {
+          throw new CommunityError("coin_not_live", 409);
+        }
+        const now = input.clock();
+        const chainTime = await session.program.chainTime().catch(() => null);
+        const effectiveNow =
+          chainTime !== null &&
+          (Math.abs(now - chainTime) > COIN_MAX_FUTURE_SKEW_SECONDS ||
+            coinDayOf(now) > coinDayOf(chainTime))
+            ? chainTime
+            : now;
+        return session.program.setRules(perDay, streak, effectiveNow);
+      }),
+
+    prepareAddMore: ({ dollars }) =>
+      input.enqueue(async () => {
+        const ownerAddress = await resolveOwnerRequired();
+        const session = await input.existingSession();
+        if (!session || session.program.coin()?.state !== "live") {
+          throw new CommunityError("coin_not_live", 409);
+        }
+        const prepared = await session.program.prepareAddMore(
+          ownerAddress,
+          dollars,
+        );
+        return {
+          came: prepared.calls.length === 0,
+          network: input.network,
+          chainId: input.chainId,
+          coins: prepared.coins,
+          calls: prepared.calls,
+          note: prepared.note,
+        };
+      }),
+
+    acknowledgeAdded: ({ note }) =>
+      input.enqueue(async () => {
+        const session = await input.existingSession();
+        session?.program.acknowledgeAdded(note);
+        return { ok: true as const };
+      }),
+
+    setDeliveryPaused: ({ paused }) =>
+      input.enqueue(async () => {
+        const { storage } = await input.ensureSession();
+        storage.setDeliveryPaused(Boolean(paused));
+        return { deliveryPaused: storage.readMeta().deliveryPaused };
+      }),
+
+    deliverNow: () =>
+      input.enqueue(async () => {
+        const session = await input.existingSession();
+        if (!session) {
+          return { started: false, running: false, lastDelivery: null };
+        }
+        const { storage, program } = session;
+        await input.delivery.assertDeliveryAllowed(storage);
+        const { started, running, lastDelivery } =
+          input.delivery.startSweepIfEligible(storage, program, true);
+        return { started, running, lastDelivery };
+      }),
+
+    reconcile: () =>
+      input.enqueue(async () => {
+        const session = await input.existingSession();
+        if (!session) {
+          return {
+            signerAddress: null,
+            onChainSigner: null,
+            signerMatchesOnChain: null,
+            openSends: 0,
+            settledCount: 0,
+          };
+        }
+        const { storage, program } = session;
+        const settled = await program.settle();
+        const onChainSigner = settled.onChainSigner
+          ? (settled.onChainSigner.toLowerCase() as Address)
+          : null;
+        return {
+          signerAddress: storage.signerAddress,
+          onChainSigner,
+          signerMatchesOnChain:
+            onChainSigner === null
+              ? null
+              : onChainSigner === storage.signerAddress,
+          openSends: settled.openSends,
+          settledCount: settled.settledCount,
+        };
+      }),
+  };
+}

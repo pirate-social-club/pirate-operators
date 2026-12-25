@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
+import { privateKeyToAccount } from "viem/accounts";
 import { object } from "../../packages/community/common.ts";
+import { Chain, serverWallet } from "../../packages/community-coin/chain.ts";
 import {
   MAIN_CHAIN_ID,
   MAIN_NETWORK_ALLOWED,
@@ -39,6 +41,16 @@ test("mainnet stays refused in code while testnet resolves pinned addresses", ()
   assert.throws(() => resolveCoinNetwork("main"), /coin_mainnet_refused/);
   assert.throws(
     () => assertCoinNetworkAllowed("test", { chainId: MAIN_CHAIN_ID }),
+    /coin_mainnet_refused/,
+  );
+  assert.throws(
+    () => assertCoinNetworkAllowed("test", { chainId: 1 }),
+    /coin_mainnet_refused/,
+  );
+  const testAccount = privateKeyToAccount(`0x${"11".repeat(32)}`);
+  assert.throws(() => new Chain(networks.main), /coin_mainnet_refused/);
+  assert.throws(
+    () => serverWallet(networks.main, testAccount),
     /coin_mainnet_refused/,
   );
   const testNet = resolveCoinNetwork("test");

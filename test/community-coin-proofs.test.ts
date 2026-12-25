@@ -31,6 +31,7 @@ import {
   unlink,
   writeFile,
 } from "node:fs/promises";
+import { createServer as createHttpServer } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { createRequire } from "node:module";
 import { createServer } from "node:net";
@@ -43,12 +44,14 @@ import { promisify } from "node:util";
 import { build } from "esbuild";
 import type { Address, Hex } from "viem";
 import {
+  openInstalledCommunityCoin,
   openInstalledCommunityCoinOrDegrade,
 } from "../deploy/linux/community-coin-bootstrap.ts";
 import {
   web2GraphHasCoinActivities,
 } from "../deploy/linux/community-coin-eligibility.ts";
 import {
+  createCoinEstimator,
   createCoinProgramAdapter,
 } from "../deploy/linux/community-coin-program-adapter.ts";
 import {
@@ -58,6 +61,7 @@ import {
   fetchCommunityCoinSocket,
   listenCommunityCoin,
 } from "../deploy/linux/community-coin-socket.ts";
+import { communityCoinSocket } from "../deploy/linux/community-release-path.ts";
 import {
   coinDbPath,
   coinKeyPath,
@@ -77,7 +81,7 @@ import {
   type TrustAnchor,
 } from "../deploy/linux/installed-records.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
-import type { Chain, Launched, Paid } from "../packages/community-coin/chain.ts";
+import type { Chain, Launched, MayPay, Paid } from "../packages/community-coin/chain.ts";
 import { DAY, EPOCH } from "../packages/community-coin/days.ts";
 import type { Send } from "../packages/community-coin/ledger.ts";
 import {
@@ -86,6 +90,11 @@ import {
   type Network,
 } from "../packages/community-coin/network.ts";
 import { UPGRADE_JOURNAL } from "../services/upgrade-hold.ts";
+import {
+  decodeRpcJson,
+  encodeRpcJson,
+  type CoinChildConfig,
+} from "./fixtures/community-coin-service-child.ts";
 import { jpeg } from "./fixtures/community-image.ts";
 
 const require = createRequire(import.meta.url);
@@ -93,6 +102,13 @@ const E18 = 10n ** 18n;
 const SCOPE = "b".repeat(64);
 const COMMUNITY_ID = ("0x" + "ab".repeat(32)) as Hex;
 const OWNER = ("0x" + "50".repeat(20)) as Address;
+const MEMBER_1 = ("0x" + "10".repeat(20)) as Address;
+const MEMBER_2 = ("0x" + "20".repeat(20)) as Address;
+const MEMBER_3 = ("0x" + "30".repeat(20)) as Address;
+const MEMBER_NEW = ("0x" + "40".repeat(20)) as Address;
+const MEMBER_CLOCK_A = ("0x" + "61".repeat(20)) as Address;
+const MEMBER_CLOCK_B = ("0x" + "62".repeat(20)) as Address;
+const MEMBER_CLOCK_C = ("0x" + "63".repeat(20)) as Address;
 const MEMBER_WALLET = ("0x" + "11".repeat(20)) as Address;
 const RECIPIENT = ("0x" + "22".repeat(20)) as Address;
 const COIN_ADDR = ("0x" + "c1".repeat(20)) as Address;
@@ -100,6 +116,7 @@ const REWARDS_ADDR = ("0x" + "c2".repeat(20)) as Address;
 const STARTER_ADDR = networks.test.starters[0]!;
 const SUBJECT_A = ("0x" + "aa".repeat(32)) as Hex;
 const SUBJECT_B = ("0x" + "bb".repeat(32)) as Hex;
+const SUBJECT_C = ("0x" + "cc".repeat(32)) as Hex;
 const dayAt = (day: number, offset = 100) => EPOCH + day * DAY + offset;
 
 const sha256File = async (path: string) =>
@@ -132,6 +149,8 @@ class PretendChain {
   }> = [];
   deliverHook: ((s: Send) => Promise<void>) | null = null;
   deliverCount = 0;
+  waited = 0;
+  nextBlockHook: (() => Promise<void> | void) | null = null;
 
   readonly read = {
     getBalance: async ({ address }: { address: Address }) => {
@@ -181,6 +200,13 @@ class PretendChain {
   async block() {
     this.#checkRpc();
     return this.now;
+  }
+
+  async nextBlock() {
+    this.#checkRpc();
+    this.waited++;
+    this.now++;
+    if (this.nextBlockHook) await this.nextBlockHook();
   }
 
   async time() {
@@ -263,13 +289,14 @@ class PretendChain {
     return Math.max(0, this.ceiling - this.used);
   }
 
-  async look(_rewards: Address, of: Address, ids: Hex[]) {
+  async look(_rewards: Address, of: Address, ids: Hex[], blockNumber?: bigint) {
     this.#checkRpc();
+    const atBlock = blockNumber ?? this.now;
     return {
       there: this.held_.get(of.toLowerCase()) ?? 0,
       was: ids.map((id) => {
         const p = this.paid_.get(id);
-        return p ? { to: p.to, coins: p.coins } : null;
+        return p && p.block <= atBlock ? { to: p.to, coins: p.coins } : null;
       }),
     };
   }
@@ -293,18 +320,31 @@ class PretendChain {
     this.paid_.set(id, { to: tk as Address, coins, block: ++this.now });
   }
 
-  async deliver(_server: unknown, _rewards: Address, s: Send) {
+  async deliver(
+    _server: unknown,
+    _rewards: Address,
+    s: Send,
+    mayPay: MayPay = () => {},
+  ) {
     this.#checkRpc();
+    if (this.paid_.has(s.id)) return;
+    await mayPay();
     this.deliverCount++;
     if (this.deliverHook) {
       await this.deliverHook(s);
       return;
     }
-    if (!this.paid_.has(s.id)) this.pay(s.id, s.to, s.coins);
+    await mayPay();
+    this.pay(s.id, s.to, s.coins);
   }
 
-  async collect() {
+  async collect(
+    _server?: unknown,
+    _launched?: unknown,
+    mayPay: MayPay = () => {},
+  ) {
     this.#checkRpc();
+    await mayPay();
     return false;
   }
 }
@@ -618,7 +658,17 @@ async function startRealCoinHost(options: {
   configurationRoot?: string;
   chain: PretendChain;
   clock?: () => number;
+  assertHeld?: () => Promise<void> | void;
+  lazySocket?: boolean;
 }) {
+  let listener: Awaited<ReturnType<typeof listenCommunityCoin>> | null = null;
+  const ensureSocket = async () => {
+    if (listener) return;
+    listener = await listenCommunityCoin(
+      options.readbackKeyFile,
+      service.dispatch,
+    );
+  };
   const service = createCommunityCoinService({
     network: "test",
     chainId: TEST_CHAIN_ID,
@@ -627,6 +677,7 @@ async function startRealCoinHost(options: {
       ? { configurationRoot: options.configurationRoot }
       : {}),
     ...(options.clock ? { clock: options.clock } : {}),
+    ...(options.assertHeld ? { assertHeld: options.assertHeld } : {}),
     resolveOwner: () => OWNER,
     getExistingStorage: () =>
       openExistingCoinStorage({
@@ -642,17 +693,19 @@ async function startRealCoinHost(options: {
         chainId: TEST_CHAIN_ID,
         communityId: COMMUNITY_ID,
       }),
-    openProgram: (storage) =>
+    openProgram: (storage, hooks) =>
       createCoinProgramAdapter(storage, {
         chain: options.chain as unknown as Chain,
+        beforeSend: hooks.beforeSend,
       }),
+    ...(options.lazySocket ? { onStorageReady: ensureSocket } : {}),
   });
   await service.warmup();
-  const listener = await listenCommunityCoin(
-    options.readbackKeyFile,
-    service.dispatch,
-  );
+  if (!options.lazySocket) {
+    await ensureSocket();
+  }
   const post = async (path: string, body: unknown) => {
+    assert.ok(listener, "coin socket not bound");
     const res = await fetchCommunityCoinSocket(
       listener.socketPath,
       new Request(`https://coin.internal${path}`, {
@@ -668,11 +721,14 @@ async function startRealCoinHost(options: {
   };
   return {
     service,
-    socketPath: listener.socketPath,
+    get socketPath() {
+      return listener?.socketPath ?? null;
+    },
     post,
     async close() {
+      service.beginShutdown();
       try {
-        await listener.close();
+        await listener?.close();
       } finally {
         await service.close();
       }
@@ -712,6 +768,261 @@ async function launchCoinViaOwner(
   assert.equal(confirmed.live, true);
   assert.equal(confirmed.coin?.launchedAt, EPOCH);
   return { kept, prepared, confirmed };
+}
+
+async function startPretendChainRpc(t: TestContext, chain: PretendChain) {
+  const server = createHttpServer(async (req, res) => {
+    try {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const { method, args } = decodeRpcJson<{
+        method: string;
+        args: unknown[];
+      }>(Buffer.concat(chunks).toString("utf8"));
+      let result: unknown;
+      switch (method) {
+        case "__setLaunched": {
+          const info = args[0] as {
+            signer: Address;
+            coins: number;
+            launched: Launched;
+          };
+          chain.onChainSigner = info.signer;
+          chain.held_.set(info.launched.rewards.toLowerCase(), info.coins);
+          chain.launchedResult = info.launched;
+          result = true;
+          break;
+        }
+        case "read.getBalance":
+          result = await chain.read.getBalance(args[0] as { address: Address });
+          break;
+        case "read.getGasPrice":
+          result = await chain.read.getGasPrice();
+          break;
+        case "read.readContract":
+          result = await chain.read.readContract(
+            args[0] as { address: Address; functionName: string },
+          );
+          break;
+        case "read.getContractEvents":
+          result = await chain.read.getContractEvents(
+            args[0] as {
+              address: Address;
+              args?: { from?: Address; to?: Address };
+              fromBlock?: bigint;
+            },
+          );
+          break;
+        case "block":
+          result = await chain.block();
+          break;
+        case "nextBlock":
+          await chain.nextBlock();
+          result = null;
+          break;
+        case "time":
+          result = await chain.time();
+          break;
+        case "held":
+          result = await chain.held(args[0] as Address, args[1] as Address);
+          break;
+        case "worth":
+          result = await chain.worth(args[0] as Address, args[1] as number);
+          break;
+        case "ethWorth":
+          result = await chain.ethWorth(args[0] as bigint);
+          break;
+        case "funds":
+          result = await chain.funds(args[0] as Address, args[1] as number);
+          break;
+        case "estimate":
+          result = await chain.estimate(args[0] as number);
+          break;
+        case "launch":
+          result = await chain.launch(
+            args[0] as { attempt: Hex; starters?: Address[]; dollars: number },
+          );
+          break;
+        case "launched":
+          result = await chain.launched(args[0] as Address, args[1] as Hex);
+          break;
+        case "addMore":
+          result = await chain.addMore(
+            args[0] as Address,
+            args[1] as Launched,
+            args[2] as number,
+          );
+          break;
+        case "dailyCeiling":
+          result = await chain.dailyCeiling();
+          break;
+        case "leftToday":
+          result = await chain.leftToday();
+          break;
+        case "look":
+          result = await chain.look(
+            args[0] as Address,
+            args[1] as Address,
+            args[2] as Hex[],
+            args[3] as bigint | undefined,
+          );
+          break;
+        case "paid":
+          result = await chain.paid(
+            args[0] as Address,
+            args[1] as Hex,
+            args[2] as bigint | undefined,
+          );
+          break;
+        case "deliver":
+          await chain.deliver(null, args[0] as Address, args[1] as Send);
+          result = null;
+          break;
+        case "collect":
+          result = await chain.collect();
+          break;
+        default:
+          throw new Error(`unknown_rpc_${method}`);
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(encodeRpcJson({ ok: true, result }));
+    } catch (error) {
+      res.writeHead(500, { "content-type": "application/json" });
+      res.end(
+        encodeRpcJson({
+          ok: false,
+          error: error instanceof Error ? error.message : String(error),
+        }),
+      );
+    }
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject).listen(0, "127.0.0.1", () => resolve());
+  });
+  t.after(
+    () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections();
+        server.close(() => resolve());
+      }),
+  );
+  const addr = server.address();
+  assert.ok(addr && typeof addr === "object");
+  return `http://127.0.0.1:${addr.port}/rpc`;
+}
+
+async function spawnCoinServiceChild(
+  t: TestContext,
+  config: CoinChildConfig,
+) {
+  const scriptPath = new URL(
+    "./fixtures/community-coin-service-child.ts",
+    import.meta.url,
+  ).pathname;
+  const child = spawn(
+    process.execPath,
+    [scriptPath, JSON.stringify(config)],
+    { stdio: ["ignore", "pipe", "pipe"] },
+  );
+  let stdout = "";
+  let stderr = "";
+  const exited = new Promise<number | null>((resolve) =>
+    child.once("exit", (code) => resolve(code)),
+  );
+  const stop = async () => {
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGTERM");
+      const timer = setTimeout(() => {
+        if (child.exitCode === null && child.signalCode === null) {
+          child.kill("SIGKILL");
+        }
+      }, 5000);
+      await exited;
+      clearTimeout(timer);
+    }
+  };
+  t.after(stop);
+
+  const ready = await new Promise<{ pid: number; socketPath: string }>(
+    (resolve, reject) => {
+      const deadline = setTimeout(
+        () => reject(new Error(`child_start_timeout\n${stderr}`)),
+        20_000,
+      );
+      child.stderr.on("data", (chunk) => {
+        stderr += String(chunk);
+      });
+      child.stdout.on("data", (chunk) => {
+        stdout += String(chunk);
+        const nl = stdout.indexOf("\n");
+        if (nl >= 0) {
+          clearTimeout(deadline);
+          try {
+            const parsed = JSON.parse(stdout.slice(0, nl)) as {
+              ready?: boolean;
+              pid: number;
+              socketPath: string;
+            };
+            if (!parsed.ready) reject(new Error(`child_not_ready\n${stdout}`));
+            else resolve({ pid: parsed.pid, socketPath: parsed.socketPath });
+          } catch (error) {
+            reject(error);
+          }
+        }
+      });
+      child.once("exit", (code) => {
+        clearTimeout(deadline);
+        reject(new Error(`child_exited_${code}\n${stderr}`));
+      });
+    },
+  );
+
+  const post = async (path: string, body: unknown) => {
+    const res = await fetchCommunityCoinSocket(
+      ready.socketPath,
+      new Request(`https://coin.internal${path}`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+      }),
+    );
+    return {
+      status: res.status,
+      body: (await res.json()) as Record<string, unknown>,
+    };
+  };
+
+  return { pid: ready.pid, socketPath: ready.socketPath, post, stop };
+}
+
+/** Takes a consistent live backup copy of network.json, signer.hex, and
+ * coin.sqlite via VACUUM INTO while the primary process stays open and active. */
+async function snapshotLiveCoinBackup(
+  sourceWizard: string,
+  targetWizard: string,
+) {
+  await mkdir(coinNetworkDir(targetWizard, "test"), {
+    recursive: true,
+    mode: 0o700,
+  });
+  await chmod(coinRootPath(targetWizard), 0o700);
+  await chmod(coinNetworkDir(targetWizard, "test"), 0o700);
+  await copyFile(coinNetworkPath(sourceWizard), coinNetworkPath(targetWizard));
+  await chmod(coinNetworkPath(targetWizard), 0o600);
+  await copyFile(
+    coinKeyPath(sourceWizard, "test"),
+    coinKeyPath(targetWizard, "test"),
+  );
+  await chmod(coinKeyPath(targetWizard, "test"), 0o600);
+  const targetDb = coinDbPath(targetWizard, "test");
+  const reader = new DatabaseSync(coinDbPath(sourceWizard, "test"));
+  try {
+    reader.exec("pragma busy_timeout = 5000;");
+    reader.exec(`VACUUM INTO '${targetDb.replace(/'/g, "''")}'`);
+  } finally {
+    reader.close();
+  }
+  await chmod(targetDb, 0o600);
 }
 
 test(
@@ -771,25 +1082,21 @@ test(
         readbackKeyFile: rig.readbackKeyFile,
         configurationRoot: rig.configurationRoot,
         chain,
+        lazySocket: true,
       });
     t.after(async () => {
       if (host) await host.close();
     });
 
-    const connected = await rig.ask("/coin-status");
-    assert.equal(connected.status, 200);
-    assert.deepEqual(JSON.parse(connected.body.toString()), {
-      bound: true,
-      status: 200,
-      body: { live: false, network: "test", chainId: TEST_CHAIN_ID },
-    });
-    // Still zero coin files on disk before owner saves anything.
+    // Without a coin on disk, no socket and no coin files are created yet.
+    assert.equal(host.socketPath, null);
+    assert.equal((await rig.ask("/coin-status")).status, 503);
     await assert.rejects(() => lstat(coinRootPath(rig.wizard)), {
       code: "ENOENT",
     });
 
-    // Save draft and validated JPEG picture via owner port so we can verify
-    // rollback preservation and reconnect readback.
+    // Save draft and validated JPEG picture via owner port: storage and socket
+    // materialize lazily and workerd connects on the next request without restart.
     const kept = await host.service.owner.keep({
       draft: {
         name: "Harbor Lights",
@@ -803,6 +1110,14 @@ test(
     const pictureHash = kept.draft.picture;
     assert.match(pictureHash, /^[0-9a-f]{64}$/);
     const originalSigner = kept.signerAddress;
+    assert.ok(host.socketPath);
+    const connected = await rig.ask("/coin-status");
+    assert.equal(connected.status, 200);
+    assert.deepEqual(JSON.parse(connected.body.toString()), {
+      bound: true,
+      status: 200,
+      body: { live: false, network: "test", chainId: TEST_CHAIN_ID },
+    });
 
     // Proof 4: stop coin service while workerd keeps running (same PID), then
     // restart coin service and verify workerd reconnects on the next request.
@@ -819,6 +1134,7 @@ test(
       readbackKeyFile: rig.readbackKeyFile,
       configurationRoot: rig.configurationRoot,
       chain,
+      lazySocket: true,
     });
     const reconnected = await rig.ask("/coin-status");
     assert.equal(reconnected.status, 200);
@@ -853,6 +1169,7 @@ test(
       readbackKeyFile: rig.readbackKeyFile,
       configurationRoot: rig.configurationRoot,
       chain,
+      lazySocket: true,
     });
     const afterUpdate = await host.service.owner.read();
     assert.equal(afterUpdate.signerAddress, originalSigner);
@@ -918,9 +1235,43 @@ test("service invariants: timestamp bounds, pause and upgrade-hold scope, member
   chain.rpcFails = false;
 
   await launchCoinViaOwner(host, chain);
+
+  // Member identity must be the lowercase sign-in address (never account_id or uppercase).
+  for (const badMember of [
+    "00000000-0000-4000-8000-000000000001",
+    "0x" + "AB".repeat(20),
+    "0x" + "00".repeat(20),
+    "",
+  ]) {
+    const rComp = await host.post("/v1/completions", {
+      communityId: COMMUNITY_ID,
+      member: badMember,
+      activity: "study",
+      source: `bad:${badMember}`,
+      at: dayAt(0),
+    });
+    assert.equal(rComp.status, 400);
+    assert.equal(rComp.body.error, "member_invalid");
+    const rPalm = await host.post("/v1/member/palm", {
+      communityId: COMMUNITY_ID,
+      member: badMember,
+      wallet: MEMBER_WALLET,
+      subjectHash: SUBJECT_A,
+    });
+    assert.equal(rPalm.status, 400);
+    assert.equal(rPalm.body.error, "member_invalid");
+    const rView = await host.post("/v1/member/view", {
+      communityId: COMMUNITY_ID,
+      member: badMember,
+      wallet: MEMBER_WALLET,
+    });
+    assert.equal(rView.status, 400);
+    assert.equal(rView.body.error, "member_invalid");
+  }
+
   const palm = await host.post("/v1/member/palm", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
     subjectHash: SUBJECT_A,
   });
@@ -928,7 +1279,7 @@ test("service invariants: timestamp bounds, pause and upgrade-hold scope, member
   // Repeat scan by same member with same wallet is a no-op (even different palm hash).
   const palmRepeat = await host.post("/v1/member/palm", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
     subjectHash: SUBJECT_B,
   });
@@ -937,7 +1288,7 @@ test("service invariants: timestamp bounds, pause and upgrade-hold scope, member
   // Earn 1000 coins on day 0.
   const earned = await host.post("/v1/completions", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     activity: "study",
     source: "study:day0",
     at: dayAt(0),
@@ -954,11 +1305,41 @@ test("service invariants: timestamp bounds, pause and upgrade-hold scope, member
     false,
   ]);
 
+  // A second activity on an already-earned day remembers its source too so
+  // reusing it for another member or day fails with 409 source_reused.
+  const secondSameDay = await host.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    activity: "karaoke",
+    source: "karaoke:day0-second",
+    at: dayAt(0, 200),
+  });
+  assert.equal(secondSameDay.status, 200);
+  assert.equal(secondSameDay.body.first, false);
+  const reusedOtherMember = await host.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_2,
+    activity: "karaoke",
+    source: "karaoke:day0-second",
+    at: dayAt(0, 200),
+  });
+  assert.equal(reusedOtherMember.status, 409);
+  assert.equal(reusedOtherMember.body.error, "source_reused");
+  const reusedOtherDay = await host.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    activity: "karaoke",
+    source: "karaoke:day0-second",
+    at: dayAt(1),
+  });
+  assert.equal(reusedOtherDay.status, 409);
+  assert.equal(reusedOtherDay.body.error, "source_reused");
+
   // 1. Millisecond timestamp and >10m future timestamp refused with timestamp_invalid.
   for (const badAt of [now * 1000, now + 601, 0, -5, 1.5]) {
     const r = await host.post("/v1/completions", {
       communityId: COMMUNITY_ID,
-      member: "member-1",
+      member: MEMBER_1,
       activity: "study",
       source: `study:${badAt}`,
       at: badAt,
@@ -978,7 +1359,7 @@ test("service invariants: timestamp bounds, pause and upgrade-hold scope, member
   for (const token of ["usdm", "eth"] as const) {
     const r = await host.post("/v1/send/prepare", {
       communityId: COMMUNITY_ID,
-      member: "member-1",
+      member: MEMBER_1,
       wallet: MEMBER_WALLET,
       token,
       to: RECIPIENT,
@@ -990,7 +1371,7 @@ test("service invariants: timestamp bounds, pause and upgrade-hold scope, member
 
   const blockedSend = await host.post("/v1/send/prepare", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
     token: "coin",
     to: RECIPIENT,
@@ -1003,7 +1384,7 @@ test("service invariants: timestamp bounds, pause and upgrade-hold scope, member
   await host.service.owner.setDeliveryPaused({ paused: false });
   const heldByUpgrade = await host.post("/v1/member/deliver", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
     minCoins: 1000,
   });
@@ -1015,7 +1396,7 @@ test("service invariants: timestamp bounds, pause and upgrade-hold scope, member
   chain.held_.set(MEMBER_WALLET.toLowerCase(), 20_000);
   const walletSend = await host.post("/v1/send/prepare", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
     token: "coin",
     to: RECIPIENT,
@@ -1024,7 +1405,7 @@ test("service invariants: timestamp bounds, pause and upgrade-hold scope, member
   assert.equal(walletSend.status, 200);
   const walletSwap = await host.post("/v1/swap/prepare", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
     coins: 15_000,
     shownDollars: 0.15,
@@ -1069,7 +1450,7 @@ test("service invariants: timestamp bounds, pause and upgrade-hold scope, member
   chain.rpcFails = true;
   const localView = await host.post("/v1/member/view", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
   });
   assert.equal(localView.status, 200);
@@ -1141,14 +1522,14 @@ test("service restart settles an in-flight open payment before paying again (arr
   await launchCoinViaOwner(host1, chain);
   await host1.post("/v1/completions", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     activity: "study",
     source: "s-day0",
     at: dayAt(0),
   });
   await host1.post("/v1/member/palm", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
     subjectHash: SUBJECT_A,
   });
@@ -1160,7 +1541,7 @@ test("service restart settles an in-flight open payment before paying again (arr
   };
   const dropped = await host1.post("/v1/member/deliver", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
   });
   assert.equal(dropped.status, 503);
@@ -1192,14 +1573,14 @@ test("service restart settles an in-flight open payment before paying again (arr
   // ONLY day 1 under n=1, never paying id0 twice.
   await host2.post("/v1/completions", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     activity: "study",
     source: "s-day1",
     at: dayAt(1),
   });
   const delivered2 = await host2.post("/v1/member/deliver", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
   });
   assert.equal(delivered2.status, 200);
@@ -1212,7 +1593,7 @@ test("service restart settles an in-flight open payment before paying again (arr
   chain.now += 20n;
   await host2.post("/v1/completions", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     activity: "study",
     source: "s-day2",
     at: dayAt(2),
@@ -1222,7 +1603,7 @@ test("service restart settles an in-flight open payment before paying again (arr
   };
   const failedBeforeChain = await host2.post("/v1/member/deliver", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
   });
   assert.equal(failedBeforeChain.status, 503);
@@ -1254,7 +1635,7 @@ test("service restart settles an in-flight open payment before paying again (arr
   t.after(() => host3.close());
   const delivered3 = await host3.post("/v1/member/deliver", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
   });
   assert.equal(delivered3.status, 200);
@@ -1297,14 +1678,14 @@ test("service return from an old backup holds payments and balances while offlin
   await launchCoinViaOwner(primary1, chain);
   await primary1.post("/v1/completions", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     activity: "study",
     source: "r-day0",
     at: dayAt(0),
   });
   await primary1.post("/v1/member/palm", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
     subjectHash: SUBJECT_A,
   });
@@ -1333,31 +1714,32 @@ test("service return from an old backup holds payments and balances while offlin
   );
   await chmod(coinDbPath(restoredWizard, "test"), 0o600);
 
-  // Old server keeps running and pays member 2100 coins (day 0 + day 1).
+  // Old server keeps running and stays open while the returned server starts.
   const primary2 = await startRealCoinHost({
     wizard: primaryWizard,
     readbackKeyFile: primaryKey,
     chain,
     clock: () => dayAt(2),
   });
+  t.after(() => primary2.close());
   await primary2.post("/v1/completions", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     activity: "study",
     source: "r-day1",
     at: dayAt(1),
   });
   const paidByOld = await primary2.post("/v1/member/deliver", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
   });
   assert.equal(paidByOld.status, 200);
   assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 2100);
-  await primary2.close();
 
   // Now start the returned server from the old backup while the chain does NOT
-  // answer: it must pay nothing, tell no balance, and not count delivery/run done.
+  // answer and primary2 stays running: it must pay nothing, tell no balance,
+  // and not count delivery/run done.
   chain.rpcFails = true;
   const returned = await startRealCoinHost({
     wizard: restoredWizard,
@@ -1369,7 +1751,7 @@ test("service return from an old backup holds payments and balances while offlin
 
   const offlineView = await returned.post("/v1/member/view", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
   });
   assert.equal(offlineView.status, 200);
@@ -1379,7 +1761,7 @@ test("service return from an old backup holds payments and balances while offlin
 
   const offlineDeliver = await returned.post("/v1/member/deliver", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
   });
   assert.equal(offlineDeliver.status, 503);
@@ -1392,12 +1774,12 @@ test("service return from an old backup holds payments and balances while offlin
   await delay(50);
   assert.equal((await returned.service.owner.read()).lastDelivery, null);
 
-  // Once the chain answers, catchUp() takes over the 2100-coin send automatically
+  // Once the chain answers, comparison takes over the 2100-coin send automatically
   // (no owner release action) and never pays twice.
   chain.rpcFails = false;
   const onlineView = await returned.post("/v1/member/view", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
   });
   assert.equal(onlineView.status, 200);
@@ -1405,7 +1787,7 @@ test("service return from an old backup holds payments and balances while offlin
 
   const onlineDeliver = await returned.post("/v1/member/deliver", {
     communityId: COMMUNITY_ID,
-    member: "member-1",
+    member: MEMBER_1,
     wallet: MEMBER_WALLET,
   });
   assert.equal(onlineDeliver.status, 200);
@@ -1528,4 +1910,969 @@ test("bootstrap failure isolation: missing key degrades cleanly without blocking
     /coin_key_missing/,
   );
   await opened.close();
+});
+
+test("a site without a coin makes no socket and no chain client until owner initializes setup", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-lazy-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  const secrets = join(root, "secrets");
+  await mkdir(wizard, { mode: 0o700 });
+  await mkdir(secrets, { mode: 0o700 });
+  const readbackKey = join(secrets, "readback.key");
+  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const trust: TrustAnchor = {
+    keyId: "lazy-key",
+    spki: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
+  };
+  const policyBody: Web2RuntimeBindingPolicy = {
+    schema: "pirate.web2-runtime-binding-policy/1",
+    bootstrapArtifactDigest: "0x" + "1".repeat(64),
+    bootstrapSourceDigest: "0x" + "2".repeat(64),
+    installationId: "inst-lazy",
+    generation: 1,
+    issuedAt: 1_800_000_000_000,
+    expiresAt: 1_900_000_000_000,
+    origin: "https://community.example",
+    hostFingerprint: "fp-lazy",
+    graph: {
+      installationId: "inst-lazy",
+      durableScope: SCOPE,
+      releaseRoot: "/opt/pirate/release",
+      schemaPath: "/opt/pirate/release/workerd.capnp",
+      stateRoots: {
+        database: "/var/lib/pirate/db",
+        objects: "/var/lib/pirate/objects",
+        jobs: "/var/lib/pirate/jobs",
+        scheduler: "/var/lib/pirate/scheduler",
+        readiness: "/var/lib/pirate/readiness",
+      },
+      socket: "/run/pirate/startup.sock",
+      applicationBindings: [],
+      actors: [],
+      requiredRoles: [],
+      queueConfiguration: { scope: SCOPE },
+      maintenanceConfiguration: { scope: SCOPE },
+      allowedOrigins: [],
+      secretBindings: [],
+      listenAddress: "127.0.0.1:8443",
+      tls: { keyFile: "/run/tls.key", certificateFile: "/run/tls.crt" },
+      migrationPlanFile: "/opt/pirate/release/migration-plan.json",
+      probePlanFile: "/opt/pirate/release/probe.json",
+      readbackKeyFile: readbackKey,
+    },
+    target: {
+      schema: "pirate.linux-installed-target/1",
+      installationId: "inst-lazy",
+      stateRoot: root,
+      containers: [],
+    } as unknown as Web2RuntimeBindingPolicy["target"],
+    ingress: {} as Web2RuntimeBindingPolicy["ingress"],
+    currentAdmissionFile: join(root, "admission.json"),
+    bindingDirectory: root,
+    privatePractice: { dance: {} as never } as never,
+    nativeRuntimeDirectory: root,
+  };
+  const signedPolicy = signRecord(
+    policyBody,
+    trust,
+    privateKey.export({ format: "der", type: "pkcs8" }),
+  );
+
+  let chainConstructed = 0;
+  const pretend = new PretendChain();
+  const opened = await openInstalledCommunityCoin(
+    wizard,
+    {
+      policy: signedPolicy,
+      trust,
+      lease: {
+        installationId: "inst-lazy",
+        assertHeld: async () => {},
+      } as never,
+    },
+    {
+      communityId: COMMUNITY_ID,
+      resolveOwner: () => OWNER,
+      createChain: () => {
+        chainConstructed++;
+        return pretend as unknown as Chain;
+      },
+    },
+  );
+  t.after(() => opened.close());
+
+  // Eligible site with no coin on disk: zero files, zero socket, zero chain client.
+  assert.equal(chainConstructed, 0);
+  assert.equal(opened.socketPath, null);
+  await assert.rejects(() => lstat(communityCoinSocket(readbackKey)), {
+    code: "ENOENT",
+  });
+  await assert.rejects(() => lstat(coinRootPath(wizard)), { code: "ENOENT" });
+  const initialRead = await opened.owner.read();
+  assert.equal(initialRead.status, "not-set-up");
+  assert.equal(chainConstructed, 0);
+  assert.equal(opened.socketPath, null);
+
+  // Initializing coin state lazily constructs the chain client and binds the socket.
+  const kept = await opened.owner.keep({
+    draft: {
+      name: "Harbor Lights",
+      symbol: "HARBOR",
+      picture: "",
+      dollars: 50,
+      perDay: 1000,
+      streak: true,
+    },
+  });
+  assert.equal(kept.draft.symbol, "HARBOR");
+  assert.equal(chainConstructed, 1);
+  assert.equal(opened.socketPath, communityCoinSocket(readbackKey));
+  const statusRes = await fetchCommunityCoinSocket(
+    opened.socketPath!,
+    new Request("https://coin.internal/v1/status", { method: "GET" }),
+  );
+  assert.equal(statusRes.status, 200);
+});
+
+test("stop, pause, upgrade hold, and lease loss mid-sweep end right after the in-flight payment", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-sweep-stop-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  const configDir = join(root, "plans");
+  const secrets = join(root, "secrets");
+  for (const d of [wizard, configDir, secrets]) await mkdir(d, { mode: 0o700 });
+  const readbackKey = join(secrets, "readback.key");
+  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+  const w1 = ("0x" + "31".repeat(20)) as Address;
+  const w2 = ("0x" + "32".repeat(20)) as Address;
+  const w3 = ("0x" + "33".repeat(20)) as Address;
+  const s1 = ("0x" + "d1".repeat(32)) as Hex;
+  const s2 = ("0x" + "d2".repeat(32)) as Hex;
+  const s3 = ("0x" + "d3".repeat(32)) as Hex;
+
+  const chain = new PretendChain();
+  let now = dayAt(2);
+  chain.clock = now;
+  let leaseHeld = true;
+  let leaseRejectCount = 0;
+  const assertHeld = () => {
+    if (!leaseHeld) {
+      leaseRejectCount++;
+      throw new Error("operation_lease_lost");
+    }
+  };
+
+  // Sub-case A: shutdown mid-sweep finishes only m1's in-flight payment,
+  // leaves m1 open on disk without paying m2/m3, and settles m1 on restart.
+  const host1 = await startRealCoinHost({
+    wizard,
+    readbackKeyFile: readbackKey,
+    configurationRoot: configDir,
+    chain,
+    clock: () => now,
+    assertHeld,
+  });
+  await launchCoinViaOwner(host1, chain);
+  for (const [m, w, s] of [
+    [MEMBER_1, w1, s1],
+    [MEMBER_2, w2, s2],
+    [MEMBER_3, w3, s3],
+  ] as const) {
+    await host1.post("/v1/completions", {
+      communityId: COMMUNITY_ID,
+      member: m,
+      activity: "study",
+      source: `d0:${m}`,
+      at: dayAt(0),
+    });
+    await host1.post("/v1/member/palm", {
+      communityId: COMMUNITY_ID,
+      member: m,
+      wallet: w,
+      subjectHash: s,
+    });
+  }
+
+  let notifyInFlight: (() => void) | undefined;
+  const inFlight = new Promise<void>((r) => {
+    notifyInFlight = r;
+  });
+  let releaseInFlight: (() => void) | undefined;
+  chain.deliverHook = async (send) => {
+    notifyInFlight?.();
+    await new Promise<void>((r) => {
+      releaseInFlight = r;
+    });
+    chain.pay(send.id, send.to, send.coins);
+  };
+
+  const started = await host1.post("/v1/delivery/run", {
+    communityId: COMMUNITY_ID,
+  });
+  assert.equal(started.status, 200);
+  assert.equal(started.body.started, true);
+  await inFlight;
+
+  const closing = host1.close();
+  releaseInFlight!();
+  await closing;
+
+  assert.equal(chain.deliverCount, 1);
+  assert.equal(chain.held_.get(w1.toLowerCase()), 1000);
+  assert.equal(chain.held_.get(w2.toLowerCase()) ?? 0, 0);
+  assert.equal(chain.held_.get(w3.toLowerCase()) ?? 0, 0);
+
+  const dbCheck = new DatabaseSync(coinDbPath(wizard, "test"), {
+    readOnly: true,
+  });
+  const sendsAfterStop = (
+    dbCheck
+      .prepare("select member, state, coins from sends")
+      .all() as unknown as Array<{ member: string; state: string; coins: number }>
+  ).map((row) => ({ ...row }));
+  const metaAfterStop = dbCheck
+    .prepare("select last_delivery_result from meta where one = 1")
+    .get() as unknown as { last_delivery_result: string | null };
+  dbCheck.close();
+  assert.deepEqual(sendsAfterStop, [{ member: MEMBER_1, state: "open", coins: 1000 }]);
+  assert.equal(metaAfterStop.last_delivery_result, null);
+
+  // Restart settles MEMBER_1 without paying twice, then completes MEMBER_2 and MEMBER_3.
+  chain.now += 20n;
+  chain.deliverHook = null;
+  const host2 = await startRealCoinHost({
+    wizard,
+    readbackKeyFile: readbackKey,
+    configurationRoot: configDir,
+    chain,
+    clock: () => now,
+    assertHeld,
+  });
+  t.after(() => host2.close());
+  const rerun = await host2.post("/v1/delivery/run", {
+    communityId: COMMUNITY_ID,
+  });
+  assert.equal(rerun.status, 200);
+  for (let i = 0; i < 40; i++) {
+    if ((await host2.service.owner.read()).lastDelivery !== null) break;
+    await delay(25);
+  }
+  assert.equal(chain.held_.get(w1.toLowerCase()), 1000);
+  assert.equal(chain.held_.get(w2.toLowerCase()), 1000);
+  assert.equal(chain.held_.get(w3.toLowerCase()), 1000);
+
+  // Sub-case B: /v1/delivery/run checks lease; pause, upgrade hold, and lease
+  // loss mid-sweep stop promptly after the in-flight payment (and even on the
+  // last member never record lastDelivery as done).
+  const prevDeliveryAt = (await host2.service.owner.read()).lastDelivery!.at;
+  now += 8 * DAY;
+  chain.clock = now;
+  chain.now += 20n;
+  for (const m of [MEMBER_1, MEMBER_2, MEMBER_3]) {
+    await host2.post("/v1/completions", {
+      communityId: COMMUNITY_ID,
+      member: m,
+      activity: "study",
+      source: `d1:${m}`,
+      at: dayAt(1),
+    });
+  }
+
+  leaseHeld = false;
+  const noLease = await host2.post("/v1/delivery/run", {
+    communityId: COMMUNITY_ID,
+  });
+  assert.equal(noLease.status, 503);
+  leaseHeld = true;
+
+  const pauseMidSweep = async (trigger: () => Promise<void>) => {
+    let hit: (() => void) | undefined;
+    const entered = new Promise<void>((r) => {
+      hit = r;
+    });
+    let release: (() => void) | undefined;
+    chain.deliverHook = async (send) => {
+      hit?.();
+      await new Promise<void>((r) => {
+        release = r;
+      });
+      chain.pay(send.id, send.to, send.coins);
+    };
+    const r = await host2.post("/v1/delivery/run", {
+      communityId: COMMUNITY_ID,
+    });
+    assert.equal(r.status, 200);
+    assert.equal(r.body.started, true);
+    await entered;
+    await trigger();
+    release!();
+    for (let i = 0; i < 40; i++) {
+      const probe = await host2.post("/v1/delivery/run", {
+        communityId: COMMUNITY_ID,
+      });
+      if (probe.status !== 200 || probe.body.running === false) break;
+      await delay(25);
+    }
+    chain.deliverHook = null;
+  };
+
+  // Pause mid-sweep after first remaining member (MEMBER_1).
+  const beforePauseCount = chain.deliverCount;
+  await pauseMidSweep(async () => {
+    await host2.service.owner.setDeliveryPaused({ paused: true });
+  });
+  assert.equal(chain.deliverCount, beforePauseCount + 1);
+  assert.equal(chain.held_.get(w1.toLowerCase()), 2100);
+  assert.equal(chain.held_.get(w2.toLowerCase()), 1000);
+  assert.equal(chain.held_.get(w3.toLowerCase()), 1000);
+  assert.equal((await host2.service.owner.read()).lastDelivery!.at, prevDeliveryAt);
+
+  // Unpause, then write upgrade hold mid-sweep after MEMBER_2.
+  await host2.service.owner.setDeliveryPaused({ paused: false });
+  const beforeUpgradeCount = chain.deliverCount;
+  await pauseMidSweep(async () => {
+    await writeFile(
+      join(configDir, UPGRADE_JOURNAL),
+      JSON.stringify({ phase: "promoting" }),
+    );
+  });
+  assert.equal(chain.deliverCount, beforeUpgradeCount + 1);
+  assert.equal(chain.held_.get(w2.toLowerCase()), 2100);
+  assert.equal(chain.held_.get(w3.toLowerCase()), 1000);
+  assert.equal((await host2.service.owner.read()).lastDelivery!.at, prevDeliveryAt);
+  await unlink(join(configDir, UPGRADE_JOURNAL));
+
+  // Lose lease during the LAST remaining member (MEMBER_3): sweep must NOT
+  // record lastDelivery as done even though no member remains after MEMBER_3.
+  const rejectsBeforeLast = leaseRejectCount;
+  let lastHit: (() => void) | undefined;
+  const lastEntered = new Promise<void>((r) => {
+    lastHit = r;
+  });
+  let lastRelease: (() => void) | undefined;
+  chain.deliverHook = async (send) => {
+    lastHit?.();
+    await new Promise<void>((r) => {
+      lastRelease = r;
+    });
+    chain.pay(send.id, send.to, send.coins);
+  };
+  const lastRun = await host2.post("/v1/delivery/run", {
+    communityId: COMMUNITY_ID,
+  });
+  assert.equal(lastRun.status, 200);
+  assert.equal(lastRun.body.started, true);
+  await lastEntered;
+  leaseHeld = false;
+  lastRelease!();
+  for (let i = 0; i < 40; i++) {
+    if (
+      chain.held_.get(w3.toLowerCase()) === 2100 &&
+      leaseRejectCount > rejectsBeforeLast
+    ) {
+      break;
+    }
+    await delay(25);
+  }
+  await delay(50);
+  chain.deliverHook = null;
+  assert.equal(chain.held_.get(w3.toLowerCase()), 2100);
+  assert.ok(leaseRejectCount > rejectsBeforeLast);
+  leaseHeld = true;
+  assert.equal((await host2.service.owner.read()).lastDelivery!.at, prevDeliveryAt);
+});
+
+test("learning day follows chain time when server clock crosses 17:00 UTC or exceeds skew allowance", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-clock-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  const secrets = join(root, "secrets");
+  await mkdir(wizard, { mode: 0o700 });
+  await mkdir(secrets, { mode: 0o700 });
+  const readbackKey = join(secrets, "readback.key");
+  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+  const chain = new PretendChain();
+  let serverNow = dayAt(0, 100);
+  chain.clock = serverNow;
+  const host = await startRealCoinHost({
+    wizard,
+    readbackKeyFile: readbackKey,
+    chain,
+    clock: () => serverNow,
+  });
+  t.after(() => host.close());
+  await launchCoinViaOwner(host, chain);
+
+  // Shared clock 5 minutes fast across 17:00 UTC boundary: never grants day 1 early.
+  chain.clock = EPOCH + DAY - 120;
+  serverNow = EPOCH + DAY + 180;
+  const earlyCross = await host.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_CLOCK_A,
+    activity: "study",
+    source: "clock-a-1",
+    at: serverNow,
+  });
+  assert.equal(earlyCross.status, 200);
+  assert.equal(earlyCross.body.day, 0);
+
+  // Server clock 30 minutes fast (>10m allowance): day taken from chain time (day 0).
+  chain.clock = EPOCH + DAY - 600;
+  serverNow = EPOCH + DAY + 1200;
+  const fastClock = await host.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_CLOCK_B,
+    activity: "study",
+    source: "clock-b-1",
+    at: serverNow,
+  });
+  assert.equal(fastClock.status, 200);
+  assert.equal(fastClock.body.day, 0);
+
+  // Server clock 30 minutes slow (>10m allowance): day taken from chain time (day 1).
+  chain.clock = EPOCH + DAY + 1200;
+  serverNow = EPOCH + DAY - 600;
+  const slowClock = await host.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_CLOCK_C,
+    activity: "study",
+    source: "clock-c-1",
+    at: serverNow,
+  });
+  assert.equal(slowClock.status, 200);
+  assert.equal(slowClock.body.day, 1);
+
+  // Historical late-judged dance keeps its own earlier learning day.
+  chain.clock = dayAt(2);
+  serverNow = dayAt(2);
+  const lateDance = await host.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_CLOCK_C,
+    activity: "dance",
+    source: "clock-c-late",
+    at: dayAt(0),
+  });
+  assert.equal(lateDance.status, 200);
+  assert.equal(lateDance.body.day, 0);
+});
+
+test("program adapter and estimator refuse injected mainnet clients", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-main-guard-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  await mkdir(wizard, { mode: 0o700 });
+  const storage = await ensureCoinStorage({
+    wizardDirectory: wizard,
+    network: "test",
+    chainId: TEST_CHAIN_ID,
+    communityId: COMMUNITY_ID,
+  });
+  t.after(() => storage.close());
+
+  assert.throws(
+    () => createCoinEstimator(networks.main),
+    /coin_mainnet_refused/,
+  );
+  assert.throws(
+    () =>
+      createCoinProgramAdapter(storage, {
+        chain: { net: networks.main } as unknown as Chain,
+      }),
+    /coin_mainnet_refused/,
+  );
+  assert.throws(
+    () =>
+      createCoinProgramAdapter(storage, {
+        chain: new PretendChain() as unknown as Chain,
+        server: { chain: { id: 4326 }, account: storage.account } as never,
+      }),
+    /coin_mainnet_refused/,
+  );
+});
+
+test("two-process post-copy signup: member joining after backup copy is paid once after return", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-2p-signup-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const primaryWizard = join(root, "primary");
+  const restoredWizard = join(root, "restored");
+  const primarySecrets = join(root, "primary-secrets");
+  const restoredSecrets = join(root, "restored-secrets");
+  for (const d of [
+    primaryWizard,
+    restoredWizard,
+    primarySecrets,
+    restoredSecrets,
+  ]) {
+    await mkdir(d, { mode: 0o700 });
+  }
+  const primaryKey = join(primarySecrets, "readback.key");
+  const restoredKey = join(restoredSecrets, "readback.key");
+  await writeFile(primaryKey, "0".repeat(64), { mode: 0o600 });
+  await writeFile(restoredKey, "0".repeat(64), { mode: 0o600 });
+
+  const chain = new PretendChain();
+  chain.clock = dayAt(2);
+  const rpcUrl = await startPretendChainRpc(t, chain);
+
+  // Process 1 starts and launches the coin.
+  const primary = await spawnCoinServiceChild(t, {
+    wizard: primaryWizard,
+    readbackKeyFile: primaryKey,
+    communityId: COMMUNITY_ID,
+    owner: OWNER,
+    coinAddress: COIN_ADDR,
+    rewardsAddress: REWARDS_ADDR,
+    chainRpcUrl: rpcUrl,
+    clockSeconds: dayAt(2),
+    launchCoins: 50_000_000,
+  });
+
+  // Live backup snapshot taken BEFORE MEMBER_NEW ever signs in; Process 1 stays running.
+  await snapshotLiveCoinBackup(primaryWizard, restoredWizard);
+
+  // MEMBER_NEW joins after the copy on Process 1, earns day 0, scans palm, gets paid 1000.
+  assert.equal(
+    (
+      await primary.post("/v1/completions", {
+        communityId: COMMUNITY_ID,
+        member: MEMBER_NEW,
+        activity: "study",
+        source: "post-copy-d0-primary",
+        at: dayAt(0),
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await primary.post("/v1/member/palm", {
+        communityId: COMMUNITY_ID,
+        member: MEMBER_NEW,
+        wallet: MEMBER_NEW,
+        subjectHash: SUBJECT_C,
+      })
+    ).status,
+    200,
+  );
+  const primaryDeliver = await primary.post("/v1/member/deliver", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_NEW,
+    wallet: MEMBER_NEW,
+  });
+  assert.equal(primaryDeliver.status, 200);
+  assert.equal(chain.held_.get(MEMBER_NEW.toLowerCase()), 1000);
+  assert.equal(chain.paid_.size, 1);
+
+  // Process 2 starts from the pre-signup backup while Process 1 stays alive!
+  const returned = await spawnCoinServiceChild(t, {
+    wizard: restoredWizard,
+    readbackKeyFile: restoredKey,
+    communityId: COMMUNITY_ID,
+    owner: OWNER,
+    coinAddress: COIN_ADDR,
+    rewardsAddress: REWARDS_ADDR,
+    chainRpcUrl: rpcUrl,
+    clockSeconds: dayAt(2),
+  });
+  assert.notEqual(returned.pid, primary.pid);
+
+  // Returned process has no record of MEMBER_NEW yet.
+  const beforeSignup = await returned.post("/v1/member/view", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_NEW,
+    wallet: MEMBER_NEW,
+  });
+  assert.equal(beforeSignup.status, 200);
+  assert.equal(beforeSignup.body.scanned, false);
+  assert.equal(beforeSignup.body.hasEarned, false);
+  assert.equal(beforeSignup.body.coins, 1000);
+
+  // Same person signs in on the returned site (same sign-in address MEMBER_NEW),
+  // completes day 0 again: even before scanning their palm again, balance is
+  // 1000 (not 2000), and after palm scan + deliver day 0 is paid ONCE.
+  assert.equal(
+    (
+      await returned.post("/v1/completions", {
+        communityId: COMMUNITY_ID,
+        member: MEMBER_NEW,
+        activity: "study",
+        source: "post-copy-d0-returned",
+        at: dayAt(0, 300),
+      })
+    ).status,
+    200,
+  );
+  const beforeScanAfterEarn = await returned.post("/v1/member/view", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_NEW,
+    wallet: MEMBER_NEW,
+  });
+  assert.equal(beforeScanAfterEarn.status, 200);
+  assert.equal(beforeScanAfterEarn.body.scanned, false);
+  assert.equal(beforeScanAfterEarn.body.coins, 1000);
+
+  assert.equal(
+    (
+      await returned.post("/v1/member/palm", {
+        communityId: COMMUNITY_ID,
+        member: MEMBER_NEW,
+        wallet: MEMBER_NEW,
+        subjectHash: SUBJECT_C,
+      })
+    ).status,
+    200,
+  );
+  const afterReturnView = await returned.post("/v1/member/view", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_NEW,
+    wallet: MEMBER_NEW,
+  });
+  assert.equal(afterReturnView.status, 200);
+  assert.equal(afterReturnView.body.coins, 1000);
+
+  const returnedDeliver0 = await returned.post("/v1/member/deliver", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_NEW,
+    wallet: MEMBER_NEW,
+  });
+  assert.equal(returnedDeliver0.status, 200);
+  assert.equal(returnedDeliver0.body.onChainCoins, 1000);
+  assert.equal(chain.held_.get(MEMBER_NEW.toLowerCase()), 1000);
+  assert.equal(chain.paid_.size, 1);
+
+  // Day 1 pays normally (1100 more -> 2100 total).
+  assert.equal(
+    (
+      await returned.post("/v1/completions", {
+        communityId: COMMUNITY_ID,
+        member: MEMBER_NEW,
+        activity: "study",
+        source: "post-copy-d1-returned",
+        at: dayAt(1),
+      })
+    ).status,
+    200,
+  );
+  const returnedDeliver1 = await returned.post("/v1/member/deliver", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_NEW,
+    wallet: MEMBER_NEW,
+  });
+  assert.equal(returnedDeliver1.status, 200);
+  assert.equal(returnedDeliver1.body.onChainCoins, 2100);
+  assert.equal(chain.held_.get(MEMBER_NEW.toLowerCase()), 2100);
+  assert.equal(chain.paid_.size, 2);
+});
+
+test("two-process simultaneous servers on one purse: balance counts once and no earned day is marked empty", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-2p-purse-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const primaryWizard = join(root, "primary");
+  const restoredWizard = join(root, "restored");
+  const primarySecrets = join(root, "primary-secrets");
+  const restoredSecrets = join(root, "restored-secrets");
+  for (const d of [
+    primaryWizard,
+    restoredWizard,
+    primarySecrets,
+    restoredSecrets,
+  ]) {
+    await mkdir(d, { mode: 0o700 });
+  }
+  const primaryKey = join(primarySecrets, "readback.key");
+  const restoredKey = join(restoredSecrets, "readback.key");
+  await writeFile(primaryKey, "0".repeat(64), { mode: 0o600 });
+  await writeFile(restoredKey, "0".repeat(64), { mode: 0o600 });
+
+  const chain = new PretendChain();
+  chain.clock = dayAt(2);
+  const rpcUrl = await startPretendChainRpc(t, chain);
+
+  // Purse funded with exactly 2000 coins; MEMBER_1 earns day 0 (1000) and scans palm.
+  const primary = await spawnCoinServiceChild(t, {
+    wizard: primaryWizard,
+    readbackKeyFile: primaryKey,
+    communityId: COMMUNITY_ID,
+    owner: OWNER,
+    coinAddress: COIN_ADDR,
+    rewardsAddress: REWARDS_ADDR,
+    chainRpcUrl: rpcUrl,
+    clockSeconds: dayAt(2),
+    launchCoins: 2000,
+  });
+  assert.equal(
+    (
+      await primary.post("/v1/completions", {
+        communityId: COMMUNITY_ID,
+        member: MEMBER_1,
+        activity: "study",
+        source: "purse-m1-d0",
+        at: dayAt(0),
+      })
+    ).status,
+    200,
+  );
+  assert.equal(
+    (
+      await primary.post("/v1/member/palm", {
+        communityId: COMMUNITY_ID,
+        member: MEMBER_1,
+        wallet: MEMBER_WALLET,
+        subjectHash: SUBJECT_A,
+      })
+    ).status,
+    200,
+  );
+
+  // Live backup snapshot while Process 1 stays running; start Process 2 simultaneously.
+  await snapshotLiveCoinBackup(primaryWizard, restoredWizard);
+  const returned = await spawnCoinServiceChild(t, {
+    wizard: restoredWizard,
+    readbackKeyFile: restoredKey,
+    communityId: COMMUNITY_ID,
+    owner: OWNER,
+    coinAddress: COIN_ADDR,
+    rewardsAddress: REWARDS_ADDR,
+    chainRpcUrl: rpcUrl,
+    clockSeconds: dayAt(2),
+  });
+  assert.notEqual(returned.pid, primary.pid);
+
+  // Process 2 has already compared its books with the chain before Process 1 pays.
+  const initialView = await returned.post("/v1/member/view", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+  });
+  assert.equal(initialView.status, 200);
+  assert.equal(initialView.body.coins, 1000);
+
+  // Process 1 pays MEMBER_1 (1000 leaves purse; 1000 stays free in purse).
+  const paidByPrimary = await primary.post("/v1/member/deliver", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+  });
+  assert.equal(paidByPrimary.status, 200);
+  assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 1000);
+  assert.equal(chain.held_.get(REWARDS_ADDR.toLowerCase()), 1000);
+
+  // Without restarting Process 2, it re-compares in one chain snapshot:
+  // MEMBER_1's balance is 1000 (never 2000), and MEMBER_2's day 0 is funded (empty: false).
+  const afterPayView = await returned.post("/v1/member/view", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+  });
+  assert.equal(afterPayView.status, 200);
+  assert.equal(afterPayView.body.coins, 1000);
+  assert.deepEqual(
+    (afterPayView.body.ready as { coins: number; moreTomorrow: boolean })?.coins,
+    1000,
+  );
+
+  const m2Day0 = await returned.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_2,
+    activity: "study",
+    source: "purse-m2-d0",
+    at: dayAt(0),
+  });
+  assert.equal(m2Day0.status, 200);
+  assert.equal(m2Day0.body.coins, 1000);
+  assert.equal(m2Day0.body.empty, false);
+
+  // A second day for MEMBER_2 (1100 > 1000 free) truly exceeds the purse.
+  const m2Day1 = await returned.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_2,
+    activity: "study",
+    source: "purse-m2-d1",
+    at: dayAt(1),
+  });
+  assert.equal(m2Day1.status, 200);
+  assert.equal(m2Day1.body.coins, 0);
+  assert.equal(m2Day1.body.empty, true);
+});
+
+test("chain reversal: conflicting payment amount waits ten blocks and never pays extra on top", async (t) => {
+  // Sub-case A: transient 400-coin conflict is reversed back to 1000 before 10 blocks.
+  {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "coin-reorg-a-")));
+    await chmod(root, 0o700);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const wizard = join(root, "wizard");
+    const secrets = join(root, "secrets");
+    await mkdir(wizard, { mode: 0o700 });
+    await mkdir(secrets, { mode: 0o700 });
+    const readbackKey = join(secrets, "readback.key");
+    await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+    const chain = new PretendChain();
+    chain.clock = dayAt(2);
+    const host = await startRealCoinHost({
+      wizard,
+      readbackKeyFile: readbackKey,
+      chain,
+      clock: () => dayAt(2),
+    });
+    t.after(() => host.close());
+    await launchCoinViaOwner(host, chain, 50_000);
+
+    await host.post("/v1/completions", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      activity: "study",
+      source: "reorg-a-d0",
+      at: dayAt(0),
+    });
+    await host.post("/v1/member/palm", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      wallet: MEMBER_WALLET,
+      subjectHash: SUBJECT_A,
+    });
+
+    let conflictId: Hex | null = null;
+    chain.deliverHook = async (s) => {
+      if (!conflictId) {
+        conflictId = s.id;
+        // Simulate another attempt paying 400 under the same id on a transient fork.
+        chain.pay(s.id, s.to, 400);
+        return;
+      }
+      chain.pay(s.id, s.to, s.coins);
+    };
+
+    let sawProvisionalOpen = false;
+    chain.nextBlockHook = () => {
+      if (chain.waited === 2 && conflictId) {
+        // Conflicting amount must stay open as 1000, never finalized as 400 or topped up.
+        const db = new DatabaseSync(coinDbPath(wizard, "test"), {
+          readOnly: true,
+        });
+        const rows = (
+          db
+            .prepare("select id, n, coins, state from sends order by n")
+            .all() as unknown as Array<{
+            id: Hex;
+            n: number;
+            coins: number;
+            state: string;
+          }>
+        ).map((row) => ({ ...row }));
+        db.close();
+        assert.deepEqual(rows, [
+          { id: conflictId, n: 0, coins: 1000, state: "open" },
+        ]);
+        assert.equal(chain.paid_.size, 1);
+        sawProvisionalOpen = true;
+      }
+      if (chain.waited === 4 && conflictId) {
+        // Chain reverses the 400-coin tx and confirms the 1000-coin tx in its place.
+        chain.paid_.delete(conflictId);
+        chain.held_.set(MEMBER_WALLET.toLowerCase(), 0);
+        chain.held_.set(REWARDS_ADDR.toLowerCase(), 50_000);
+        chain.used -= 400;
+        chain.pay(conflictId, MEMBER_WALLET, 1000);
+      }
+    };
+
+    const delivered = await host.post("/v1/member/deliver", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      wallet: MEMBER_WALLET,
+    });
+    assert.equal(delivered.status, 200);
+    assert.equal(delivered.body.allDelivered, true);
+    assert.equal(delivered.body.onChainCoins, 1000);
+    assert.equal(sawProvisionalOpen, true);
+    assert.ok(chain.waited >= 4);
+    assert.equal(chain.paid_.size, 1);
+    assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 1000);
+  }
+
+  // Sub-case B: permanent 400-coin payment settles after 10 blocks, then 600 follows under n=1.
+  {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "coin-reorg-b-")));
+    await chmod(root, 0o700);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const wizard = join(root, "wizard");
+    const secrets = join(root, "secrets");
+    await mkdir(wizard, { mode: 0o700 });
+    await mkdir(secrets, { mode: 0o700 });
+    const readbackKey = join(secrets, "readback.key");
+    await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+    const chain = new PretendChain();
+    chain.clock = dayAt(2);
+    const host = await startRealCoinHost({
+      wizard,
+      readbackKeyFile: readbackKey,
+      chain,
+      clock: () => dayAt(2),
+    });
+    t.after(() => host.close());
+    await launchCoinViaOwner(host, chain, 50_000);
+
+    await host.post("/v1/completions", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_2,
+      activity: "study",
+      source: "reorg-b-d0",
+      at: dayAt(0),
+    });
+    await host.post("/v1/member/palm", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_2,
+      wallet: RECIPIENT,
+      subjectHash: SUBJECT_B,
+    });
+
+    let firstDeliver = true;
+    chain.deliverHook = async (s) => {
+      if (firstDeliver) {
+        firstDeliver = false;
+        chain.pay(s.id, s.to, 400);
+        return;
+      }
+      chain.pay(s.id, s.to, s.coins);
+    };
+
+    const delivered = await host.post("/v1/member/deliver", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_2,
+      wallet: RECIPIENT,
+    });
+    assert.equal(delivered.status, 200);
+    assert.equal(delivered.body.allDelivered, true);
+    assert.equal(delivered.body.onChainCoins, 1000);
+    assert.ok(chain.waited >= 9 && chain.waited < 13, `waited ${chain.waited}`);
+    assert.equal(chain.paid_.size, 2);
+
+    const db = new DatabaseSync(coinDbPath(wizard, "test"), {
+      readOnly: true,
+    });
+    const rows = (
+      db
+        .prepare("select n, coins, state from sends order by n")
+        .all() as unknown as Array<{ n: number; coins: number; state: string }>
+    ).map((row) => ({ ...row }));
+    db.close();
+    assert.deepEqual(rows, [
+      { n: 0, coins: 400, state: "done" },
+      { n: 1, coins: 600, state: "open" },
+    ]);
+  }
 });

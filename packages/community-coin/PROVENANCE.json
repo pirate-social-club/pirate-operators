@@ -1,7 +1,7 @@
 {
   "repository": "pirate-community-coin",
-  "commit": "9f566d61e80daa9bd3a80a2daa2c39a0b5a5a2c6",
-  "changes": "days.ts, ledger.ts, and chain.ts copied verbatim; coin.ts adds one comment line noting the community id text hash; program/network.ts replaced by pinned packages/community-coin/network.ts + abi.ts without setDefaultAutoSelectFamilyAttemptTimeout or out/*.json reads and with mainnet refused in code; test/program/ files and program-mutants.sh adapted for repository paths and TMPDIR.",
+  "commit": "d0b338ba27a2a9c5e2e02d50d553f1f99e6f30ed",
+  "changes": "days.ts, ledger.ts, chain.ts, and coin.ts copied verbatim; program/network.ts replaced by pinned packages/community-coin/network.ts + abi.ts without setDefaultAutoSelectFamilyAttemptTimeout or out/*.json reads and with every network other than 6343 refused in code; test/program/ files and program-mutants.sh adapted for repository paths and TMPDIR.",
   "files": [
     {
       "source": "program/days.ts",
@@ -11,69 +11,69 @@
     },
     {
       "source": "program/ledger.ts",
-      "sourceSha256": "31e92f2b5c59e0df28af42638532314962acf8176ed64977e7c7c8bf8082b02d",
+      "sourceSha256": "d5309e0e17e08406bf3b4ae15caec551815021f28dddcb6e5e883249db77598e",
       "destination": "packages/community-coin/ledger.ts",
-      "sha256": "31e92f2b5c59e0df28af42638532314962acf8176ed64977e7c7c8bf8082b02d"
+      "sha256": "d5309e0e17e08406bf3b4ae15caec551815021f28dddcb6e5e883249db77598e"
     },
     {
       "source": "program/chain.ts",
-      "sourceSha256": "a47a8595919c4d1c293982056c933b603638c0d4a35866ea562999edb5908a12",
+      "sourceSha256": "ca5535c52df9c90ec75f996ff1835dc1a6afe7e54d652e7c163b5597661f8ac3",
       "destination": "packages/community-coin/chain.ts",
-      "sha256": "a47a8595919c4d1c293982056c933b603638c0d4a35866ea562999edb5908a12"
+      "sha256": "ca5535c52df9c90ec75f996ff1835dc1a6afe7e54d652e7c163b5597661f8ac3"
     },
     {
       "source": "program/coin.ts",
-      "sourceSha256": "31609cc599d9ba5a2112f4512400fc72cd6eb78b09c81be0fdcb11b6333fca88",
+      "sourceSha256": "6d64a087e8e2615784c15e52f07c80d888e6c38f3997e9b0bf28e982965887dd",
       "destination": "packages/community-coin/coin.ts",
-      "sha256": "277991197c5e956ae915a64485e5d49cdcfaeea4ba81076724cf7d082164122b"
+      "sha256": "6d64a087e8e2615784c15e52f07c80d888e6c38f3997e9b0bf28e982965887dd"
     },
     {
       "source": "test/program/ledger.test.ts",
-      "sourceSha256": "75a45737e8d24e30f7baefb9a38a1a73fe4321b42312be64e02dd93c7b1445c8",
+      "sourceSha256": "3d39372892cde074f38c501f356555d3cfef87be582362ad24b6d1d3a4dbbc20",
       "destination": "test/community-coin-ledger.test.ts",
-      "sha256": "f746378be06ef100ff504d6e1a082380c3640ffe2119dd9128aab046ca6d4cf7"
+      "sha256": "a3476ef2be3d29df538e21be023bd30f388106dcc75e68e3f311a8779e2db24a"
     },
     {
       "source": "test/program/coin.test.ts",
-      "sourceSha256": "7ffe6ec30e1b0118c7950baef93c13c41678196c6580a6c343e29caa3f259a2a",
+      "sourceSha256": "106c6a5463885cd11d3f57bce4a4d0c068de2f96be638969cbac91995a0d3cd0",
       "destination": "test/community-coin-coin.test.ts",
-      "sha256": "2a266b95b0ec7bf8ddfb2ec60751ee72a2608fc2c8d96fc18bb8ac0c1485e546"
+      "sha256": "1a0c8cd16a6c8b186d8c41071854cd8e1702f5f3163c2ce9d58cb59d9c5f6afc"
     },
     {
       "source": "test/program/calls.test.ts",
-      "sourceSha256": "621c7d23db66b45b22c1448da048c1bf2b4bd16b992ee67e17e5343cd0c7b0fe",
+      "sourceSha256": "d9ced2cee25d9663bfaef44651e04e901870d5034785cc5a43b390e702b21234",
       "destination": "test/community-coin-calls.test.ts",
-      "sha256": "4144e11f509a37574e677ff8720eefc32f7eff989265a1f092b9ca5498d3ea82"
+      "sha256": "b851ea9b6b81815419ea87931b70658f25fd78e40b67829844432ab7c0e54a56"
     },
     {
       "source": "test/program/deliver.test.ts",
-      "sourceSha256": "fd50c26e5a5232dd093dd983eff66df32c4ffd499980727b9608bc0086aecb99",
+      "sourceSha256": "b7d2bd5e83f13b7f27b1d3e95fae3dd18fbdf371672c3f9443660da41922c58b",
       "destination": "test/community-coin-deliver.test.ts",
-      "sha256": "75bb03dd7261f842802a09dfa3415b30fa625e2b71fafda3f0255b94b6b0c55c"
+      "sha256": "a9c03b8281212ea4677c51f550900f9ff4edcc2a2194522d0ba2b7be4a33ad5f"
     },
     {
       "source": "test/program/funds.test.ts",
-      "sourceSha256": "b8fbfd9b78a79bf6b0b6ebf9a54956036372b04c04dc05b2743a417ce90e0d53",
+      "sourceSha256": "dc0758d19fcd3ff372b4a38f400890f1dcef1e20ab8d9d770fef2f1a758d3ff9",
       "destination": "test/community-coin-funds.test.ts",
-      "sha256": "472c5428e8c896e61efdb02b918224c9ee98c44d8fe76b522e20de407e406073"
+      "sha256": "ad70262eff146132a8c9fc28d40ff65ade74539661c9a63b5443ab65a792e4dd"
     },
     {
       "source": "test/program/page-model.ts",
-      "sourceSha256": "7c5182b69a0dd1db20402c41c4b0c2c3b71a2e2fc0ab2abad8e65d352fb7b45e",
+      "sourceSha256": "30979dbcadc1aa4137e8a0b2b3e668e388ca9db64f652d71818e5b91958310d2",
       "destination": "test/community-coin-page-model.ts",
-      "sha256": "ab64424fe489407da62f80ebbe865cbcb3a4b485b01d773ad1ba3342f0c64630"
+      "sha256": "942d3e22398990af45fbd4d31f23884c1e9701abc8034b190ea5cd72024482d9"
     },
     {
       "source": "test/program/page.test.ts",
-      "sourceSha256": "db46b2c21e1df71bbc60d74c63629eabe1024565a537a331861fd0fd0782c620",
+      "sourceSha256": "8e1be38494b6fa32a7342c7e0ac78a1c31f48d758e9c427b3dd195377f3898a8",
       "destination": "test/community-coin-page.test.ts",
-      "sha256": "83b00c9ee9ed5918269bde3a45a18dccc739941ee7a7ccf686a5a2cb415c2343"
+      "sha256": "4c687cace6ae15d2cca095767a242b5f6cfe07432ab01bdc5630cf9724374f0c"
     },
     {
       "source": "test/program-mutants.sh",
-      "sourceSha256": "39c763babe5cd50796c88888f546a12487e83231495d26956b4d1182dbc95920",
+      "sourceSha256": "398c094681706004eb708ba0ee40e920cfec14c4d57cb5bc199caba6961cdc63",
       "destination": "test/coin-program-mutants.sh",
-      "sha256": "f1faf5d4823723442274cc764ed336bab259a9a48182f68e10a0f0f863f2137a"
+      "sha256": "adc39215532f10cd27f6b5ab14ccb01fce97667e5228705d699e54f967117f2d"
     }
   ]
 }

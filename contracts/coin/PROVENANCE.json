@@ -1,6 +1,6 @@
 {
   "repository": "pirate-community-coin",
-  "commit": "9f566d61e80daa9bd3a80a2daa2c39a0b5a5a2c6",
+  "commit": "d0b338ba27a2a9c5e2e02d50d553f1f99e6f30ed",
   "changes": "Contracts and Solidity tests copied from pirate-community-coin with only import paths rewritten to relative repository/node_modules paths so global Foundry remappings stay empty and pinned bytecode hashes of existing contracts (CommunityDirectoryV3, DanceCapturePolicyV2) remain unchanged.",
   "files": [
     {
@@ -74,6 +74,12 @@
       "sourceSha256": "24e165136dd973969aa84cf9cd60eea8d31701bc155f711ea1e590a3a49773e8",
       "destination": "test/fork/CoinMain.t.sol",
       "sha256": "8d0897762b172eb40632b73c8645117a77e6cfa6c845d49cf9992365c3f82d16"
+    },
+    {
+      "source": "test/mutants.sh",
+      "sourceSha256": "7e7a94149337aeeab9a5f90cc1cd0b6440b63f5ae40540472dfaf9f2d34ebe6a",
+      "destination": "test/coin-mutants.sh",
+      "sha256": "2d3d3b4ed92d93e5c409ce4528f8de408b12be3a073adda95b31c98ff7fd1f22"
     }
   ]
 }

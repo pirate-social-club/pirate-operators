@@ -8,10 +8,10 @@ import { networks } from "../packages/community-coin/network.ts";
 /** A pool where an ETH costs $1,500 and every exchange loses 0.3%. */
 const PRICE = 1500, FEE_DOLLARS = Number(GAS.launch) * 1e6 / 1e18 * PRICE, me = "0x00000000000000000000000000000000000000aa" as Address;
 function wallet(dollars: number, ethWorth: number) {
-  const chain = new Chain(networks.main), eth = parseEther(String(ethWorth / PRICE));
+  const chain = new Chain(networks.test), eth = parseEther(String(ethWorth / PRICE));
   (chain as any).read = {
     readContract: async () => parseEther(String(dollars)), getBalance: async () => eth, getGasPrice: async () => 1_000_000n,
-    simulateContract: async ({ args: [path, amount] }: any) => ({ result: [(path.toLowerCase().startsWith(networks.main.weth.toLowerCase()) ? amount * BigInt(PRICE) : amount / BigInt(PRICE)) * 997n / 1000n] }),
+    simulateContract: async ({ args: [path, amount] }: any) => ({ result: [(path.toLowerCase().startsWith(networks.test.weth.toLowerCase()) ? amount * BigInt(PRICE) : amount / BigInt(PRICE)) * 997n / 1000n] }),
   };
   return { eth, ask: (want: number) => chain.funds(me, want, GAS.launch) };
 }
@@ -62,7 +62,7 @@ test("whatever is in the wallet, it is only enough if the fee can be paid as wel
 
 test("a coin is found at the launch contract it went through, also behind a newer one", async (t) => {
   const at = (n: number) => `0x${n.toString(16).padStart(40, "0")}` as Address, none = at(0);
-  const chain = new Chain({ ...networks.main, starters: [at(1), at(2)] });
+  const chain = new Chain({ ...networks.test, starters: [at(1), at(2)] });
   let missing = 0; const asked: any[] = [], event = { blockNumber: 70n };
   t.mock.timers.enable({ apis: ["setTimeout"] }); let isOver = false; const passing = (async () => { while (!isOver) { await new Promise((r) => setImmediate(r)); t.mock.timers.tick(500); } })();
   (chain as any).read = { getContractEvents: async (q: any) => { asked.push(q); return missing-- > 0 ? [] : [event]; }, getBlock: async ({ blockNumber }: any) => ({ timestamp: blockNumber + 1000n }), readContract: async ({ address, functionName }: any) => (functionName === "coin" ? at(9) : functionName === "started" ? (address === at(2) ? [at(5), "0xabc"] : [none, "0x0"]) : `${functionName} of ${address}`) };
@@ -71,5 +71,5 @@ test("a coin is found at the launch contract it went through, also behind a newe
   // The network finds an event only seconds after its block, or not at all.
   missing = 8; assert.equal((await chain.launched(me, "0x1"))!.at, 1070); assert.equal(asked.length, 10);
   missing = Infinity; await assert.rejects(chain.launched(me, "0x1"), /launch_time_missing/); isOver = true; await passing;
-  assert.equal(await new Chain(networks.main).launched(me, "0x1"), null, "no launch contract yet");
+  assert.equal(await new Chain({ ...networks.test, starters: [] }).launched(me, "0x1"), null, "no launch contract yet");
 });

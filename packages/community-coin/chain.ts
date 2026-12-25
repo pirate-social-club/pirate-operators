@@ -28,6 +28,11 @@ export const CEILING_PART = 20n;
 export const GAS = { launch: 320_000_000n, add: 4_000_000n };
 /** The same for one delivery, which the server's account pays. */
 const DELIVERY_GAS = 300_000n;
+/** Sends looked up in one request. On 25 December the test network answered for
+ * 6,000 in a second and for 300 as fast as for one. */
+const AT_ONCE = 2000;
+/** Throws when nothing more may go out: paused, held for an update, stopped. */
+export type MayPay = () => unknown;
 export const wei = (coins: number) => BigInt(coins) * 10n ** 18n;
 export const whole = (amount: bigint) => Number(amount / 10n ** 18n);
 
@@ -35,13 +40,20 @@ const pause = (ms: number) => new Promise((r) => setTimeout(r, ms));
 /** An answer that gets lost costs a member this long, then it is asked again.
  * The slowest request takes well under a second. */
 const line = (net: Network) => http(net.rpc, { timeout: 5_000, retryCount: 3 });
+/** The test network is the only one this works on until the owner has said yes
+ * to real money, whoever made the client. */
+export function onlyTest(chainId: number | undefined) { if (chainId !== 6343) throw new Error("coin_mainnet_refused"); }
+const accountOf = (server: WalletClient) => { onlyTest(server.chain?.id); return server.account!; };
 /** The server's own account. It signs what members get and pays the fee. */
-export const serverWallet = (net: Network, account: PrivateKeyAccount) => createWalletClient({ account, chain: { id: net.chainId, name: "MegaETH", nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 }, rpcUrls: { default: { http: [net.rpc] } } }, transport: line(net) });
+export function serverWallet(net: Network, account: PrivateKeyAccount) {
+  onlyTest(net.chainId);
+  return createWalletClient({ account, chain: { id: net.chainId, name: "MegaETH", nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 }, rpcUrls: { default: { http: [net.rpc] } } }, transport: line(net) });
+}
 
 export class Chain {
   readonly net: Network;
   readonly read;
-  constructor(net: Network) { this.net = net; this.read = createPublicClient({ transport: line(net), pollingInterval: 300 }); }
+  constructor(net: Network) { onlyTest(net.chainId); this.net = net; this.read = createPublicClient({ transport: line(net), pollingInterval: 300 }); }
 
   held(token: Address, of: Address, blockNumber?: bigint) { return this.read.readContract({ address: token, abi: erc20Abi, functionName: "balanceOf", args: [of], blockNumber }); }
   async #quote(path: Hex, amount: bigint) { return (await this.read.simulateContract({ address: this.net.quoter, abi: quoterAbi, functionName: "quoteExactInput", args: [path, amount] })).result[0]; }
@@ -151,14 +163,15 @@ export class Chain {
     ];
   }
 
-  /** Pays one send from the rewards. Safe to repeat: the contract knows its id. */
-  async deliver(server: WalletClient, rewards: Address, s: Send): Promise<void> {
+  /** Pays one send from the rewards. Safe to repeat: the contract knows its id.
+   * `mayPay` is asked before the signature and before the sending. */
+  async deliver(server: WalletClient, rewards: Address, s: Send, mayPay: MayPay = () => {}): Promise<void> {
+    const amount = wei(s.coins), account = accountOf(server);
     if (await this.paid(rewards, s.id)) return;
-    const amount = wei(s.coins), account = server.account!;
-    const signature = await server.signTypedData({ account, domain: { name: "DailyRewards", version: "1", chainId: this.net.chainId, verifyingContract: rewards }, types: { Send: [{ name: "id", type: "bytes32" }, { name: "to", type: "address" }, { name: "amount", type: "uint256" }] }, primaryType: "Send", message: { id: s.id, to: s.to, amount } });
+    await mayPay(); const signature = await server.signTypedData({ account, domain: { name: "DailyRewards", version: "1", chainId: this.net.chainId, verifyingContract: rewards }, types: { Send: [{ name: "id", type: "bytes32" }, { name: "to", type: "address" }, { name: "amount", type: "uint256" }] }, primaryType: "Send", message: { id: s.id, to: s.to, amount } });
     const call = { address: rewards, abi: rewardsAbi, functionName: "send", args: [s.id, s.to, amount, signature], account } as const;
     try {
-      await this.read.simulateContract(call as any);
+      await this.read.simulateContract(call as any); await mayPay();
       const receipt = await this.read.waitForTransactionReceipt({ hash: await server.writeContract({ ...call, chain: server.chain } as any), timeout: 30_000 });
       if (receipt.status !== "success") throw new Error("send_reverted");
     } catch (e) {
@@ -166,7 +179,11 @@ export class Chain {
       // server before a restart. Or only the answer got lost: then the second
       // try is refused, while the first one is still on its way.
       const isFinal = refused(e) || (e as Error).message === "send_reverted";
-      for (let i = 0; i < (isFinal ? 1 : 10); i++) { if (i) await pause(300); if (await this.paid(rewards, s.id)) return; }
+      for (let i = 0; i < (isFinal ? 1 : 10); i++) {
+        // Whoever stops does not wait for it. The next start looks again.
+        await mayPay(); if (i) await pause(300);
+        if (await this.paid(rewards, s.id)) return;
+      }
       // Without money the network only says that the gas is too low.
       const [has, price] = isFinal ? [1n, 0n] : await Promise.all([this.read.getBalance({ address: account.address }), this.read.getGasPrice()]);
       throw has < DELIVERY_GAS * price ? new Error("fee_account_empty") : e;
@@ -175,29 +192,35 @@ export class Chain {
   /** Brings the market's trading fees into the rewards: the coins can be given
    * out, the ETH waits there for the owner. Skipped while it is not worth the
    * trip. */
-  async collect(server: WalletClient, { starter, rewards }: Pick<Launched, "starter" | "rewards">): Promise<boolean> {
-    const account = server.account!, call = { address: starter, abi: starterAbi, functionName: "collect", args: [rewards], account } as const;
+  async collect(server: WalletClient, { starter, rewards }: Pick<Launched, "starter" | "rewards">, mayPay: MayPay = () => {}): Promise<boolean> {
+    const account = accountOf(server), call = { address: starter, abi: starterAbi, functionName: "collect", args: [rewards], account } as const;
     const [coins, eth] = (await this.read.simulateContract(call as any)).result as unknown as [bigint, bigint];
-    if (coins < wei(1000) && eth < FEES_WORTH_IT) return false;
+    if (coins < wei(1000) && eth < FEES_WORTH_IT) return false; await mayPay();
     const receipt = await this.read.waitForTransactionReceipt({ hash: await server.writeContract({ ...call, chain: server.chain } as any), timeout: 30_000 });
     if (receipt.status !== "success") throw new Error("collect_reverted");
     return true;
   }
   /** Whom the contract paid for this id, and how much. */
   async paid(rewards: Address, id: Hex, blockNumber?: bigint): Promise<Paid | null> {
-    // Shortly after a launch an older block is from before the contract.
-    const [to, amount] = await this.read.readContract({ address: rewards, abi: rewardsAbi, functionName: "paid", args: [id], blockNumber }).catch((e) => { if (e instanceof BaseError && e.walk((x) => x instanceof ContractFunctionZeroDataError)) return [zeroAddress, 0n]; throw e; }) as [Address, bigint];
-    return to === zeroAddress ? null : { to, coins: whole(amount) };
+    return (await this.look(rewards, rewards, [id], blockNumber)).was[0]!;
   }
   /** What `of` holds and whom these sends were paid to, from one moment. */
-  async look(rewards: Address, of: Address, ids: readonly Hex[]): Promise<{ there: number; was: (Paid | null)[] }> {
-    const [there, was] = await this.read.readContract({ address: rewards, abi: rewardsAbi, functionName: "look", args: [of, ids] }) as [bigint, { to: Address; amount: bigint }[]];
+  async look(rewards: Address, of: Address, ids: readonly Hex[], blockNumber?: bigint): Promise<{ there: number; was: (Paid | null)[] }> {
+    if (ids.length > AT_ONCE) {
+      const at = blockNumber ?? await this.block(), parts = await Promise.all(Array.from({ length: Math.ceil(ids.length / AT_ONCE) }, (_, i) => this.look(rewards, of, ids.slice(i * AT_ONCE, (i + 1) * AT_ONCE), at)));
+      return { there: parts[0]!.there, was: parts.flatMap((p) => p.was) };
+    }
+    // Shortly after a launch an older block is from before the contract. Without
+    // a block it is only a computer that lags behind, and no empty purse.
+    const [there, was] = await this.read.readContract({ address: rewards, abi: rewardsAbi, functionName: "look", args: [of, ids], blockNumber }).catch((e) => { if (blockNumber !== undefined && e instanceof BaseError && e.walk((x) => x instanceof ContractFunctionZeroDataError)) return [0n, ids.map(() => ({ to: zeroAddress, amount: 0n }))]; throw e; }) as [bigint, { to: Address; amount: bigint }[]];
     return { there: whole(there), was: was.map((p) => (p.to === zeroAddress ? null : { to: p.to, coins: whole(p.amount) })) };
   }
   async dailyCeiling(rewards: Address) { return await this.read.readContract({ address: rewards, abi: rewardsAbi, functionName: "dailyCeiling" }) as bigint; }
   /** Coins the contract still lets out today. */
   async leftToday(rewards: Address) { return whole(await this.read.readContract({ address: rewards, abi: rewardsAbi, functionName: "leftToday" }) as bigint); }
   block() { return this.read.getBlockNumber({ cacheTime: 0 }); }
+  /** Until there is another block, about a second. */
+  nextBlock() { return pause(1000); }
   /** The time of the latest block, in seconds. */
   async time() { return Number((await this.read.getBlock()).timestamp); }
 }

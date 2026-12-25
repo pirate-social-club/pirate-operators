@@ -74,7 +74,7 @@ test("an approval left open cannot launch again through another contract", async
 });
 test("books from before the launch: the coin is found before any money is asked for", async () => {
   const w = new World(); w.chain.money(50.01); w.chain.approve((await w.c.prepare(address(50), wish)).calls as any[]);
-  w.c = new Community(":memory:", "harbor", w.chain as unknown as Chain, { account: { address: address(1) } } as any); const { b, at } = open(w); b.step = 2; b.load(); assert.ok(await at(/is live, 50000000/)); assert.ok(!b.log.some((x) => /^Add \$/.test(x.text)));
+  w.c = new Community(":memory:", "harbor", w.chain as unknown as Chain, { account: { address: address(1) }, chain: { id: 6343 } } as any); const { b, at } = open(w); b.step = 2; b.load(); assert.ok(await at(/is live, 50000000/)); assert.ok(!b.log.some((x) => /^Add \$/.test(x.text)));
 });
 
 interface Odds { loss: number; late: number; lag: number; close: number; double: number; /** Closes the sheet or goes back while the wallet has not been asked yet. */ leaves: number; /** Leaves by the tabs instead of "Done", and goes back from "Add $…". */ roams: number }

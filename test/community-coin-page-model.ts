@@ -28,7 +28,7 @@ interface State { ceiling: number; dollars: number; started: Record<string, Laun
 /** Keeps the contracts' rules: one launch per owner and launch contract, a
  * ceiling that rises with every purchase of the owner's. */
 export class Fake {
-  clock: Clock; starters = [address(0x51)]; spent = 0; purchases: { at: number; dollars: number }[] = []; launches = 0;
+  net = { chainId: 6343 }; clock: Clock; starters = [address(0x51)]; spent = 0; purchases: { at: number; dollars: number }[] = []; launches = 0;
   #log: { at: number; s: State }[] = [{ at: -1, s: { ceiling: 0, dollars: 0, started: {} } }]; #n = 0x100;
   /** How far behind the computer is that answers the next read. */ behind: () => number = () => 0;
   constructor(clock: Clock) { this.clock = clock; }
@@ -57,7 +57,7 @@ export interface Fate { there?: number; back?: number; lost?: "there" | "back" }
 export class World {
   clock = new Clock(); chain = new Fake(this.clock); c: Community; asked: { at: number; path: string; body: any; there?: number; back?: number; lost?: string; from?: Browser }[] = [];
   fate: (path: string, nth: number, from: Browser) => Fate = () => ({}); #nth = new Map<string, number>();
-  constructor(make: (chain: Chain, w: World) => Community = (chain) => new Community(":memory:", "harbor", chain, { account: { address: address(1) } } as any)) { this.c = make(this.chain as unknown as Chain, this); }
+  constructor(make: (chain: Chain, w: World) => Community = (chain) => new Community(":memory:", "harbor", chain, { account: { address: address(1) }, chain: { id: 6343 } } as any)) { this.c = make(this.chain as unknown as Chain, this); }
   /** As in site/server.ts. */
   routes: Record<string, (b: any) => Promise<any>> = {
     "view": async () => { const c = this.c, live = await c.confirm(), coin = c.coin(), dollars = this.chain.true_.dollars; return coin?.state === "live" ? { live, setup: coin, dollars, ...(await c.came()) } : { live, setup: coin, draft: c.draft(), dollars }; },

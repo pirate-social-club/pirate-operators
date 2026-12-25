@@ -8,7 +8,7 @@ import { networks, rewardsAbi, starterAbi } from "../packages/community-coin/net
 const router = parseAbi(["struct Out { address tokenIn; address tokenOut; uint24 fee; address recipient; uint256 amountOut; uint256 amountInMaximum; uint160 sqrtPriceLimitX96; }", "function exactOutputSingle(Out) payable returns (uint256)", "function unwrapWETH9(uint256,address) payable", "function multicall(bytes[]) payable returns (bytes[])"]);
 const me = "0x00000000000000000000000000000000000000AA" as Address, S = "0x0000000000000000000000000000000000000051" as Address, R = "0x0000000000000000000000000000000000000052" as Address, PRICE = 1500n;
 function chain(dollars: string, ether: string, owner = me) {
-  const net = { ...networks.main, starters: [S] }, c = new Chain(net), asked: any[] = [];
+  const net = { ...networks.test, starters: [S] }, c = new Chain(net), asked: any[] = [];
   (c as any).read = {
     getBalance: async () => parseEther(ether), getGasPrice: async () => 1_000_000n,
     readContract: async ({ functionName }: any) => (functionName === "owner" ? owner : parseEther(dollars)),

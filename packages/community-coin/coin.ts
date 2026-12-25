@@ -1,9 +1,9 @@
 // One community's coin: from setup to a member's wallet.
 import { DatabaseSync } from "node:sqlite";
 import { keccak256, toHex, type Address, type Hex, type WalletClient } from "viem";
-import { CEILING_PART, GAS, whole, type Call, type Chain, type Launched, type Paid } from "./chain.ts";
+import { CEILING_PART, GAS, onlyTest, whole, type Call, type Chain, type Launched, type MayPay, type Paid } from "./chain.ts";
 import { lasts } from "./days.ts";
-import { Ledger, type Completion, type Send, type Shown } from "./ledger.ts";
+import { Ledger, type Arrived, type Completion, type Send, type Shown } from "./ledger.ts";
 
 export interface Setup { name: string; symbol: string; picture: string; dollars: number; perDay: number; streak: boolean }
 /** What one approval asks for. */
@@ -26,7 +26,6 @@ const clean = (s: Setup): Setup => {
   return { ...s, name, symbol };
 };
 const isSame = (a: Address, b: Address) => a.toLowerCase() === b.toLowerCase();
-const isExact = (s: Send, p: Paid) => isSame(p.to, s.to) && p.coins === s.coins;
 
 export class Community {
   readonly chain: Chain;
@@ -34,8 +33,11 @@ export class Community {
   #id: Hex;
   #db: DatabaseSync;
   #server: WalletClient;
+  /** Asked before anything is signed or sent for members. If it throws, nothing
+   * more goes out, and what was under way stays open until the next start. */
+  mayPay: MayPay = () => {};
   constructor(file: string, id: string, chain: Chain, server: WalletClient) {
-    // On-chain community id hashes the lowercase 0x+64-hex text itself (not the 32 bytes) and must never change after launch.
+    onlyTest(chain.net.chainId); onlyTest(server.chain?.id);
     this.chain = chain; this.#server = server; this.#id = keccak256(toHex(id));
     this.ledger = new Ledger(file, id, server.account!.address);
     this.#db = new DatabaseSync(file);
@@ -154,56 +156,45 @@ export class Community {
    * purchase does nothing. */
   added(note: string) { this.#db.prepare("delete from adding where ceiling = ?").run(note); }
 
-  /** Reads what an address holds together with which open sends had been paid,
-   * and hands both on before anything else can happen. If a send started or
-   * ended meanwhile, it reads again: counted twice or not at all, coins would
-   * cost a member their day or show a wrong balance. */
-  async #steady<T>(of: Address, member: string | undefined, use: (there: number, arrived: Send[]) => T): Promise<T> {
-    const c = this.live(); await this.catchUp();
+  /** Hands on what an address holds and which open sends have arrived, both
+   * from one moment of the chain, with books that fit it. These books may come
+   * from an old copy, and the server they were copied from may even still pay.
+   * So the next number of everybody who still gets something is looked up as
+   * well, what was paid under it is taken over, and it reads again. The same if
+   * a send started or ended meanwhile: counted twice or not at all, coins would
+   * cost a member their day or show a wrong balance.
+   * About the rewards it asks for everybody, about a wallet for its member. */
+  async #now<T>(of: Address, use: (there: number, arrived: Arrived[]) => T, member?: string): Promise<T> {
+    const { rewards } = this.live(), isPurse = of === rewards;
     for (let i = 0; i < 12; i++) {
-      const stamp = this.ledger.stamp(), open = this.ledger.sends("open", member);
-      const { there, was } = await this.chain.look(c.rewards, of, open.map((s) => s.id));
+      const stamp = this.ledger.stamp(), open = this.ledger.sends("open", isPurse ? undefined : member);
+      const who = new Set(isPurse ? this.ledger.inTurn() : []); if (member) who.add(member);
+      const next = [...who].map((m) => this.ledger.next(m)), { there, was } = await this.chain.look(rewards, of, [...open, ...next].map((s) => s.id));
       if (this.ledger.stamp() !== stamp) continue;
-      const other = open.filter((s, k) => was[k] && !isExact(s, was[k]) && this.#book(s, was[k]));
-      if (!other.length) return use(there, open.filter((s, k) => was[k] && isExact(s, was[k])));
+      const found = next.filter((s, k) => { const p = was[open.length + k]; return p && isSame(p.to, s.to); });
+      if (!found.length) return use(there, this.#arrived(open, was));
+      this.ledger.takeOver(found); i = 0;
     }
     throw new Error("try_again");
   }
-  /** Takes over what the contract really paid for an id. False if a payment
-   * under today's key went to another wallet: then the key was stolen, or an
-   * old backup is missing this member's scan. A person has to look at it, and
-   * until then this member is not paid again. */
-  #book(s: Send, p: Paid): boolean {
-    if (!isSame(p.to, s.to) && this.ledger.isCurrent(s)) return false;
-    this.ledger.markDone(s.id, isSame(p.to, s.to) ? p.coins : 0);
-    return true;
+  /** What these sends really brought. Nothing, if an earlier server key paid
+   * somebody else. A payment to somebody else under today's key is left out:
+   * then the key was stolen, or an old backup is missing this member's scan. A
+   * person has to look at it, and until then this member is not paid again. */
+  #arrived(sends: Send[], was: (Paid | null)[]): Arrived[] {
+    return sends.flatMap((s, i) => { const p = was[i]; return !p || (!isSame(p.to, s.to) && this.ledger.isCurrent(s)) ? [] : [{ id: s.id, coins: isSame(p.to, s.to) ? p.coins : 0 }]; });
   }
-  /** These books may come from an old copy, and the server they were copied
-   * from may even still pay. Then the chain knows payments that are missing
-   * here. So nothing is paid and no balance is told after a start before every
-   * member's next number was looked up and what was paid is taken over. If the
-   * chain does not answer, this fails, and with it whatever needed it. */
-  catchUp(): Promise<void> { return (this.#caughtUp ??= this.#compare().catch((e) => { this.#caughtUp = null; throw e; })); }
-  #caughtUp: Promise<void> | null = null;
-  async #compare() {
-    const c = this.live(), left = this.ledger.inTurn();
-    while (left.length) {
-      const next = left.splice(0, 300).map((m) => this.ledger.next(m)), { was } = await this.chain.look(c.rewards, c.rewards, next.map((s) => s.id));
-      // Whoever got one may have got another. A payment to another wallet is
-      // left for a person to look at, as in #book.
-      next.forEach((s, i) => { const p = was[i]; if (p && isSame(p.to, s.to)) { this.ledger.takeOver(s, p.coins); left.push(s.member); } });
-    }
-    await this.settle();
-  }
-  /** After the palm scan. The books may be older than an earlier scan of the
-   * same member, so they are compared again. */
-  scanned(member: string, wallet: Address, palm: string, at: number) { this.ledger.setChecked(member, wallet, palm, at); this.#caughtUp = null; }
+  /** Compares the books with the chain, for everybody. Everything that counts
+   * or pays does that for itself, at that moment; this one is for the start and
+   * for the week. */
+  async catchUp() { await this.#now(this.live().rewards, () => {}); await this.settle(); }
+  /** After the palm scan. */
+  scanned(member: string, wallet: Address, palm: string, at: number) { this.ledger.setChecked(member, wallet, palm, at); }
   held() { const c = this.live(); return this.chain.held(c.coin, c.rewards).then(whole); }
   /** What the owner sees: coins no scanned member has a claim to, and how long
    * they last. */
   async stock(members = 100) {
-    const c = this.live(); await this.settle();
-    const left = await this.#steady(c.rewards, undefined, (there, arrived) => Math.max(0, there - this.ledger.owed(arrived.map((s) => s.id))));
+    const c = this.live(), left = await this.#now(c.rewards, (there, arrived) => Math.max(0, there - this.ledger.owed(arrived)));
     return { left, days: lasts(left, members, this.ledger.rules().at(-1)!), of: c.coins };
   }
   /** Counts what was done since the launch. Two refusals are for good:
@@ -211,11 +202,11 @@ export class Community {
    * when there is no coin that it could count for. After any other the same
    * activity can be sent again. */
   async complete(done: Completion): Promise<Shown> {
-    const c = await this.#liveSince(done.at); await this.settle();
-    return this.#steady(c.rewards, undefined, (there, arrived) => this.ledger.complete(done, there, arrived.map((s) => s.id)));
+    await this.#liveSince(done.at);
+    return this.#now(this.live().rewards, (there, arrived) => this.ledger.complete(done, there, arrived), done.member);
   }
 
-  async #liveSince(at: number): Promise<Coin> {
+  async #liveSince(at: number) {
     const known = this.coin();
     if (known && known.state !== "live") {
       // The owner may have approved, and nobody has looked yet. The time comes
@@ -223,30 +214,24 @@ export class Community {
       const time = await this.chain.time();
       if (!(await this.confirm()) && at > time - SURE) throw new Error("try_again");
     }
-    const c = this.live();
-    if (at < c.at) throw new Error("coin_not_started");
-    return c;
+    if (at < this.live().at) throw new Error("coin_not_started");
   }
 
-  /** One number for the member: in the wallet, on the way, and still counted here. */
-  balance(member: string, wallet: Address) {
-    return this.#steady(wallet, member, (there, arrived) => {
-      const waiting = this.ledger.sends("open", member).filter((s) => !arrived.some((a) => a.id === s.id));
-      return there + this.ledger.balance(member) + waiting.reduce((sum, s) => sum + s.coins, 0);
-    });
-  }
+  /** One number for the member: what is in the wallet and what is still due. */
+  balance(member: string, wallet: Address) { return this.#now(wallet, (there, arrived) => there + this.ledger.due(member, arrived), member); }
 
   /** How much of the balance a scanned member can send or swap now, and whether
    * more follows tomorrow. It does not when the community's coins ran out. */
   async ready(member: string, wallet: Address): Promise<{ coins: number; moreTomorrow: boolean }> {
-    const c = this.live();
-    const { today, there } = await this.#most(c, member);
-    return this.#steady(wallet, member, (has, arrived) => {
-      const waiting = this.ledger.sends("open", member).filter((s) => !arrived.some((a) => a.id === s.id)).reduce((sum, s) => sum + s.coins, 0);
-      const rest = waiting + this.ledger.balance(member), now = Math.min(rest, today, there);
-      return { coins: has + now, moreTomorrow: now < rest && today < there };
-    });
+    const { rewards } = this.live(), [today, there] = await Promise.all([this.chain.leftToday(rewards), this.#now(rewards, (has, arrived) => this.#for(member, has, arrived), member)]);
+    return this.#now(wallet, (has, arrived) => {
+      const due = this.ledger.due(member, arrived), now = Math.min(due, today, there);
+      return { coins: has + now, moreTomorrow: now < due && today < there };
+    }, member);
   }
+  /** What is there for this member. Whoever was scanned first is served first
+   * if there is not enough for all. */
+  #for(member: string, there: number, arrived: Arrived[]) { return Math.max(0, there - this.ledger.owed(arrived, member)); }
 
   /** Brings a scanned member's coins into their wallet and waits until they are
    * there. Called before a send or swap, and once a week for everybody. What
@@ -262,47 +247,41 @@ export class Community {
   /** The server's account pays one after another, so its numbers stay in order
    * and every step sees what the one before left over. */
   #inLine<T>(f: () => Promise<T>): Promise<T> { const p = this.#line.catch(() => {}).then(f); this.#line = p; return p; }
-  /** What this member can get now. Whoever was scanned first is served first
-   * if there is not enough for all. */
-  async #most(c: Coin, member: string) {
-    const [today, there] = await Promise.all([this.chain.leftToday(c.rewards), this.#steady(c.rewards, undefined, (h, arrived) => Math.max(0, h - this.ledger.owed(arrived.map((s) => s.id), member)))]);
-    return { today, there, most: Math.min(today, there) };
-  }
   /** Null while there is more to do now, and then whether that was all. */
   async #step(c: Coin, member: string): Promise<boolean | null> {
-    await this.catchUp(); await this.settle();
-    for (const s of this.ledger.sends("open", member)) {
-      if (!(await this.chain.paid(c.rewards, s.id))) {
-        const { most } = await this.#most(c, member);
-        if (most < 1) return false;
-        if (s.coins > most) { this.ledger.shrink(s.id, most); s.coins = most; }
-      }
-      if (!(await this.#pay(c, s))) return null;
-    }
-    if (!this.ledger.balance(member)) return true;
-    const s = this.ledger.deliver(member, (await this.#most(c, member)).most);
-    if (!s) return false;
-    return (await this.#pay(c, s)) ? !this.ledger.balance(member) : null;
+    await this.mayPay();
+    const [today] = await Promise.all([this.chain.leftToday(c.rewards), this.settle()]);
+    const { due, most, isUnsure, send } = await this.#now(c.rewards, (there, arrived) => {
+      const due = this.ledger.due(member, arrived), most = Math.min(today, this.#for(member, there, arrived));
+      // The chain has another amount than was signed here. It may still change
+      // until it is final, and before that nothing more goes to this member.
+      const isUnsure = due > 0 && this.ledger.sends("open", member).some((s) => arrived.some((a) => a.id === s.id && a.coins !== s.coins));
+      return { due, most, isUnsure, send: due && !isUnsure ? this.ledger.deliver(member, arrived, most) : null };
+    }, member);
+    if (isUnsure) { await this.chain.nextBlock(); return null; }
+    if (!send) return !due;
+    if (!(await this.#pay(c, send))) return null;
+    // One that goes out again may be smaller than what is due by now.
+    return send.coins === due || (send.coins === most ? false : null);
   }
-  /** True when the contract paid exactly this; false when it had paid something
-   * else for this id, before a backup was restored for example. The books then
-   * say what really happened, and the rest goes out anew. */
+  /** True when the contract paid exactly this, false when it had paid something
+   * else for this id, before a backup was restored for example. */
   async #pay(c: Coin, s: Send): Promise<boolean> {
-    await this.chain.deliver(this.#server, c.rewards, s);
+    await this.chain.deliver(this.#server, c.rewards, s, () => this.mayPay());
     let p = await this.chain.paid(c.rewards, s.id);
     // Another of the network's computers may answer, a moment behind.
     for (let i = 0; !p && i < 10; i++) { await new Promise((r) => setTimeout(r, 300)); p = await this.chain.paid(c.rewards, s.id); }
     if (!p) throw new Error("send_missing");
-    if (isExact(s, p)) return true;
-    if (!this.#book(s, p)) throw new Error("send_taken");
-    return false;
+    const [a] = this.#arrived([s], [p]);
+    if (!a) throw new Error("send_taken");
+    return a.coins === s.coins;
   }
-  /** Ticks off what the chain has kept for a while. */
+  /** Writes down what the chain has kept for a while. */
   async settle() {
     const c = this.live(), open = this.ledger.sends("open");
     if (!open.length) return;
-    const sure = (await this.chain.block()) - DEPTH;
-    await Promise.all(open.map(async (s) => { const p = await this.chain.paid(c.rewards, s.id, sure); if (p) this.#book(s, p); }));
+    const { was } = await this.chain.look(c.rewards, c.rewards, open.map((s) => s.id), (await this.chain.block()) - DEPTH);
+    for (const a of this.#arrived(open, was)) this.ledger.markDone(a.id, a.coins);
   }
   /** Weekly, and after a restart for whatever was under way. `waiting` are the
    * members for whom something had to stay, mostly because of today's ceiling.
@@ -311,8 +290,9 @@ export class Community {
   async deliverAll() {
     const failed: string[] = [], waiting: string[] = [], coin = this.live(); await this.catchUp();
     // First the trading fees, so their coins can already go out.
-    await this.#inLine(() => this.chain.collect(this.#server, coin)).catch((e) => failed.push(`fees ${String(e?.shortMessage ?? e)}`));
+    await this.#inLine(() => this.chain.collect(this.#server, coin, () => this.mayPay())).catch((e) => failed.push(`fees ${String(e?.shortMessage ?? e)}`));
     for (const m of this.ledger.inTurn()) {
+      await this.mayPay();
       const e = await this.deliver(m).then((isAll) => { if (!isAll) waiting.push(m); }, (e) => { failed.push(`${m} ${String(e?.shortMessage ?? e)}`); return e; });
       // Nobody else can get anything either.
       if (e?.message === "fee_account_empty") break;

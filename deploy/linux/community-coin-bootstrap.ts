@@ -11,6 +11,7 @@ import {
   networks,
   resolveCoinNetwork,
   type CoinNetworkName,
+  type Network,
 } from "../../packages/community-coin/network.ts";
 import {
   readPrivateJSON,
@@ -29,6 +30,7 @@ import {
 import {
   createCommunityCoinService,
   degradedCoinOwnerPort,
+  type CoinProgramOpenHooks,
   type CoinProgramPort,
   type CommunityCoinOwnerPort,
 } from "./community-coin-service.ts";
@@ -45,7 +47,11 @@ export interface CommunityPackageCoin {
   communityId?: Hex;
   clock?: () => number;
   resolveOwner?: () => Promise<Address | null> | Address | null;
-  openProgram?: (storage: CoinStorageHandle) => CoinProgramPort;
+  createChain?: (net: Network) => Chain;
+  openProgram?: (
+    storage: CoinStorageHandle,
+    hooks: CoinProgramOpenHooks,
+  ) => CoinProgramPort;
   estimateWithoutStorage?: (
     dollars: number,
     perDay: number,
@@ -57,7 +63,7 @@ export interface OpenedCommunityCoin {
   degraded: boolean;
   error?: string;
   owner: CommunityCoinOwnerPort;
-  socketPath: string | null;
+  readonly socketPath: string | null;
   close(): Promise<void>;
 }
 
@@ -121,9 +127,9 @@ async function resolveInstalledCommunityId(
 }
 
 /** Opens the single-writer community coin service under the installation's
- * foreground control lease and binds the private Unix socket
- * `community-coin.sock`. Refuses mainnet in code, enforces strict key/database
- * custody, and writes zero files on disk until coin state is created. */
+ * foreground control lease. Refuses mainnet in code, enforces strict key and
+ * database custody, and creates NO files, NO Unix socket, and NO chain client
+ * until coin storage exists on disk or the owner initiates setup. */
 export async function openInstalledCommunityCoin(
   stateRoot: string,
   binding: Pick<Web2RuntimeBindingInputs, "policy" | "trust" | "lease">,
@@ -150,10 +156,22 @@ export async function openInstalledCommunityCoin(
     coin.communityId,
   );
 
-  const standaloneChain = new Chain(net);
+  // Lazy chain client: never instantiated at host startup when no coin exists.
+  const makeChain = coin.createChain ?? ((n: Network) => new Chain(n));
+  let lazyChain: Chain | null = null;
+  const getChain = () => {
+    if (!lazyChain) lazyChain = makeChain(net);
+    return lazyChain;
+  };
+
   const openProgram =
     coin.openProgram ??
-    ((storage: CoinStorageHandle) => createCoinProgramAdapter(storage, { net }));
+    ((storage: CoinStorageHandle, hooks: CoinProgramOpenHooks) =>
+      createCoinProgramAdapter(storage, {
+        net,
+        chain: getChain(),
+        beforeSend: hooks.beforeSend,
+      }));
 
   // Verify existing storage/key custody eagerly on start (returns null without
   // writing anything when the community has never configured a coin).
@@ -164,7 +182,37 @@ export async function openInstalledCommunityCoin(
     communityId,
   });
 
+  let closed = false;
+  let listener: Awaited<ReturnType<typeof listenCommunityCoin>> | null = null;
+  let bindingSocket: Promise<void> | null = null;
   let storagePromise: CoinStorageHandle | null = initialStorage;
+
+  const ensureSocketBound = async () => {
+    if (listener || closed) return;
+    if (!bindingSocket) {
+      bindingSocket = (async () => {
+        const bound = await listenCommunityCoin(
+          policy.graph.readbackKeyFile,
+          service.dispatch,
+        );
+        if (closed) {
+          await bound.close();
+          return;
+        }
+        listener = bound;
+      })().catch((error) => {
+        bindingSocket = null;
+        throw error;
+      });
+    }
+    await bindingSocket;
+  };
+
+  const closeBoundListener = async () => {
+    await bindingSocket?.catch(() => {});
+    await listener?.close();
+  };
+
   const service = createCommunityCoinService({
     network: networkName,
     chainId: net.chainId,
@@ -195,37 +243,41 @@ export async function openInstalledCommunityCoin(
       return storagePromise;
     },
     openProgram,
+    onStorageReady: ensureSocketBound,
     estimateWithoutStorage:
-      coin.estimateWithoutStorage ?? createCoinEstimator(net, standaloneChain),
+      coin.estimateWithoutStorage ??
+      ((dollars, perDay, streak) =>
+        createCoinEstimator(net, getChain())(dollars, perDay, streak)),
     prepareStandaloneSend: (token, to, amount) =>
-      prepareStandaloneSend(standaloneChain, token, to, amount),
+      prepareStandaloneSend(getChain(), token, to, amount),
     checkStandaloneOutcome: (query) =>
-      checkStandaloneOutcome(standaloneChain, query),
+      checkStandaloneOutcome(getChain(), query),
   });
 
   if (initialStorage) {
-    // Starts catchUp() once quietly when a live coin already exists on disk.
-    await service.warmup();
-  }
-
-  let listener: Awaited<ReturnType<typeof listenCommunityCoin>>;
-  try {
-    listener = await listenCommunityCoin(
-      policy.graph.readbackKeyFile,
-      service.dispatch,
-    );
-  } catch (error) {
-    await service.close();
-    throw error;
+    // Existing coin on disk: start catchUp() quietly and bind the Unix socket.
+    try {
+      await service.warmup();
+      await ensureSocketBound();
+    } catch (error) {
+      closed = true;
+      await closeBoundListener().catch(() => {});
+      await service.close();
+      throw error;
+    }
   }
 
   return {
     degraded: false,
     owner: service.owner,
-    socketPath: listener.socketPath,
+    get socketPath() {
+      return listener?.socketPath ?? null;
+    },
     async close() {
+      closed = true;
+      service.beginShutdown();
       try {
-        await listener.close();
+        await closeBoundListener();
       } finally {
         await service.close();
       }

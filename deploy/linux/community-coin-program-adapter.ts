@@ -15,6 +15,7 @@ import {
   serverWallet,
   wei,
   whole,
+  type Call,
 } from "../../packages/community-coin/chain.ts";
 import {
   Community,
@@ -26,19 +27,25 @@ import {
   assertCoinNetworkAllowed,
   resolveCoinNetwork,
   rewardsAbi,
+  TEST_CHAIN_ID,
   type Network,
 } from "../../packages/community-coin/network.ts";
 import {
   CoinCodedError,
-  type CoinCall,
   type CoinProgramPort,
   type CoinToken,
   type CoinTransferItem,
-} from "./community-coin-service.ts";
+} from "./community-coin-port.ts";
 import type { CoinStorageHandle } from "./community-coin-storage.ts";
 
 /** Gas reserved for one server-signed delivery (matches packages/community-coin/chain.ts). */
 const DELIVERY_GAS = 300_000n;
+
+function assertTestChainId(chainId: number | undefined): void {
+  if (chainId !== TEST_CHAIN_ID) {
+    throw new CommunityError("coin_mainnet_refused", 503);
+  }
+}
 
 function parseDecimalWei(amount: number): bigint {
   if (!Number.isFinite(amount) || amount <= 0) {
@@ -60,7 +67,9 @@ function parseDecimalWei(amount: number): bigint {
 
 /** Read-only estimator that works before storage or signer key is created. */
 export function createCoinEstimator(net: Network, chain = new Chain(net)) {
-  assertCoinNetworkAllowed(net.chainId === 4326 ? "main" : "test", net);
+  assertCoinNetworkAllowed(net.chainId === TEST_CHAIN_ID ? "test" : "main", net);
+  assertTestChainId(net.chainId);
+  assertTestChainId(chain.net?.chainId);
   return async (
     dollars: number,
     perDay: number,
@@ -82,7 +91,8 @@ export async function prepareStandaloneSend(
   token: "usdm" | "eth",
   to: Address,
   amount: number,
-): Promise<{ since: string; calls: CoinCall[] }> {
+): Promise<{ since: string; calls: Call[] }> {
+  assertTestChainId(chain.net?.chainId);
   const valueWei = parseDecimalWei(amount);
   const block = await chain.block();
   if (token === "eth") {
@@ -119,6 +129,7 @@ export async function checkStandaloneOutcome(
     priorEthWei?: bigint;
   },
 ): Promise<{ status: "confirmed" | "not_found"; txHash?: Hex }> {
+  assertTestChainId(chain.net?.chainId);
   const targetWei = parseDecimalWei(input.amount);
   if (input.token === "eth") {
     if (input.priorEthWei === undefined) {
@@ -152,10 +163,75 @@ export async function checkStandaloneOutcome(
     : { status: "not_found" };
 }
 
+function wrapChainWithGuard(
+  raw: Chain,
+  beforeSend?: () => Promise<void>,
+): Chain {
+  if (!beforeSend) return raw;
+  return new Proxy(raw, {
+    get(target, prop) {
+      if (prop === "deliver") {
+        return async (
+          server: WalletClient,
+          rewards: Address,
+          send: Parameters<Chain["deliver"]>[2],
+          mayPay?: Parameters<Chain["deliver"]>[3],
+        ) => {
+          await beforeSend();
+          return target.deliver(server, rewards, send, mayPay);
+        };
+      }
+      if (prop === "collect") {
+        return async (
+          server: WalletClient,
+          launched: Parameters<Chain["collect"]>[1],
+          mayPay?: Parameters<Chain["collect"]>[2],
+        ) => {
+          await beforeSend();
+          return target.collect(server, launched, mayPay);
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
+function wrapServerWithGuard(
+  raw: WalletClient,
+  beforeSend?: () => Promise<void>,
+): WalletClient {
+  return new Proxy(raw, {
+    get(target, prop) {
+      if (prop === "signTypedData") {
+        return async (...args: unknown[]) => {
+          assertTestChainId(target.chain?.id);
+          if (beforeSend) await beforeSend();
+          return (target.signTypedData as (...a: unknown[]) => Promise<Hex>)(
+            ...args,
+          );
+        };
+      }
+      if (prop === "writeContract") {
+        return async (...args: unknown[]) => {
+          assertTestChainId(target.chain?.id);
+          if (beforeSend) await beforeSend();
+          return (target.writeContract as (...a: unknown[]) => Promise<Hex>)(
+            ...args,
+          );
+        };
+      }
+      const value = Reflect.get(target, prop, target);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+}
+
 export interface CoinProgramAdapterOptions {
   net?: Network;
   chain?: Chain;
   server?: WalletClient;
+  beforeSend?: () => Promise<void>;
 }
 
 /** Real CoinProgramPort backed by packages/community-coin/{coin,chain,ledger,days}.ts. */
@@ -165,15 +241,24 @@ export function createCoinProgramAdapter(
 ): CoinProgramPort {
   const net = options.net ?? resolveCoinNetwork(storage.network);
   assertCoinNetworkAllowed(storage.network, net);
-  const chain = options.chain ?? new Chain(net);
-  const server = options.server ?? serverWallet(net, storage.account);
+  assertTestChainId(net.chainId);
+  const rawChain = options.chain ?? new Chain(net);
+  assertTestChainId(rawChain.net?.chainId);
+  const rawServer = options.server ?? serverWallet(net, storage.account);
+  assertTestChainId(rawServer.chain?.id);
+
+  const chain = wrapChainWithGuard(rawChain, options.beforeSend);
+  const server = wrapServerWithGuard(rawServer, options.beforeSend);
   const community = new Community(
     storage.dbPath,
     storage.communityId,
     chain,
     server,
   );
-  const estimateFn = createCoinEstimator(net, chain);
+  if (options.beforeSend) {
+    community.mayPay = () => options.beforeSend!();
+  }
+  const estimateFn = createCoinEstimator(net, rawChain);
 
   return {
     coin: () => community.coin(),
@@ -186,6 +271,7 @@ export function createCoinProgramAdapter(
     week: (member, now) => community.ledger.week(member, now),
     history: (member) => community.ledger.history(member),
     catchUp: () => community.catchUp(),
+    chainTime: () => rawChain.time(),
     estimate: estimateFn,
     keep: (wish) => community.keep(wish),
     funds: (owner, dollars, what) => community.funds(owner, dollars, what),
@@ -195,7 +281,7 @@ export function createCoinProgramAdapter(
       const prepared = await community.prepare(owner, wish);
       const latest = community.coin();
       if (!latest) throw new CommunityError("failed", 503);
-      const feeInfo = await chain
+      const feeInfo = await rawChain
         .funds(owner, wish.dollars, GAS.launch)
         .catch(() => null);
       return {
@@ -242,26 +328,26 @@ export function createCoinProgramAdapter(
         ownerUsdmWei,
         ownerEthWei,
       ] = await Promise.all([
-        chain.read.getBalance({ address: storage.signerAddress }),
-        chain.read.getGasPrice(),
+        rawChain.read.getBalance({ address: storage.signerAddress }),
+        rawChain.read.getGasPrice(),
         live
-          ? (chain.read.readContract({
+          ? (rawChain.read.readContract({
               address: live.rewards,
               abi: rewardsAbi,
               functionName: "paused",
             }) as Promise<boolean>)
           : Promise.resolve(null),
         live
-          ? (chain.read.readContract({
+          ? (rawChain.read.readContract({
               address: live.rewards,
               abi: rewardsAbi,
               functionName: "signer",
             }) as Promise<Address>)
           : Promise.resolve(null),
-        chain.held(chain.net.usdm, owner),
-        chain.read.getBalance({ address: owner }),
+        rawChain.held(rawChain.net.usdm, owner),
+        rawChain.read.getBalance({ address: owner }),
       ]);
-      const ethWorth = await chain.ethWorth(ownerEthWei);
+      const ethWorth = await rawChain.ethWorth(ownerEthWei);
       const usdmFormatted = formatUnits(ownerUsdmWei, 18);
       const has =
         Math.floor((Number(usdmFormatted) + ethWorth) * 100 + 1e-6) / 100;
@@ -289,20 +375,24 @@ export function createCoinProgramAdapter(
       const checked = community.ledger.wallet(member);
       const isWalletChecked =
         checked !== null && checked.toLowerCase() === wallet.toLowerCase();
-      const [coins, usdmWei, ethWei, onChainPaused, ready] = await Promise.all([
-        community.balance(member, wallet),
-        chain.held(chain.net.usdm, wallet),
-        chain.read.getBalance({ address: wallet }),
-        chain.read.readContract({
-          address: c.rewards,
-          abi: rewardsAbi,
-          functionName: "paused",
-        }) as Promise<boolean>,
-        isWalletChecked ? community.ready(member, wallet) : Promise.resolve(null),
-      ]);
+      const [coins, usdmWei, ethWei, onChainPaused, ready, chainTime] =
+        await Promise.all([
+          community.balance(member, wallet),
+          rawChain.held(rawChain.net.usdm, wallet),
+          rawChain.read.getBalance({ address: wallet }),
+          rawChain.read.readContract({
+            address: c.rewards,
+            abi: rewardsAbi,
+            functionName: "paused",
+          }) as Promise<boolean>,
+          isWalletChecked
+            ? community.ready(member, wallet)
+            : Promise.resolve(null),
+          rawChain.time(),
+        ]);
       const [coinWorthUsd, ethWorthUsd] = await Promise.all([
-        chain.worth(c.coin, coins),
-        chain.ethWorth(ethWei),
+        rawChain.worth(c.coin, coins),
+        rawChain.ethWorth(ethWei),
       ]);
       return {
         coins,
@@ -312,16 +402,22 @@ export function createCoinProgramAdapter(
         ethWorthUsd,
         ready,
         onChainPaused,
+        chainTime,
       };
     },
 
     async onChainCoinBalance(wallet) {
       const c = community.live();
-      return whole(await chain.held(c.coin, wallet));
+      return whole(await rawChain.held(c.coin, wallet));
     },
 
     deliver: (member) => community.deliver(member),
-    deliverAll: () => community.deliverAll(),
+
+    async deliverAll() {
+      const result = await community.deliverAll();
+      if (options.beforeSend) await options.beforeSend();
+      return result;
+    },
 
     async settle() {
       const c = community.coin();
@@ -333,7 +429,7 @@ export function createCoinProgramAdapter(
       await community.settle();
       const after = community.ledger.sends("open").length;
       const onChainSigner = (
-        (await chain.read.readContract({
+        (await rawChain.read.readContract({
           address: c.rewards,
           abi: rewardsAbi,
           functionName: "signer",
@@ -348,7 +444,7 @@ export function createCoinProgramAdapter(
 
     async quoteSwap(coins) {
       const c = community.live();
-      const dollars = await chain.worth(c.coin, coins);
+      const dollars = await rawChain.worth(c.coin, coins);
       return { dollars, leastSwap: LEAST_SWAP };
     },
 
@@ -361,8 +457,8 @@ export function createCoinProgramAdapter(
         throw new CommunityError("amount_invalid", 400);
       }
       const [quotedDollars, block] = await Promise.all([
-        chain.worth(c.coin, coins),
-        chain.block(),
+        rawChain.worth(c.coin, coins),
+        rawChain.block(),
       ]);
       if (quotedDollars < shownDollars * 0.995) {
         throw new CoinCodedError("price_changed", 409, {
@@ -379,7 +475,7 @@ export function createCoinProgramAdapter(
         };
       } catch (error) {
         if (error instanceof Error && error.message === "price_changed") {
-          const currentDollars = await chain
+          const currentDollars = await rawChain
             .worth(c.coin, coins)
             .catch(() => quotedDollars);
           throw new CoinCodedError("price_changed", 409, { currentDollars });
@@ -390,13 +486,13 @@ export function createCoinProgramAdapter(
 
     async prepareSend(_wallet, token: CoinToken, to, amount) {
       if (token === "usdm" || token === "eth") {
-        return prepareStandaloneSend(chain, token, to, amount);
+        return prepareStandaloneSend(rawChain, token, to, amount);
       }
       const c = community.live();
       if (!Number.isSafeInteger(amount) || amount < 1) {
         throw new CommunityError("amount_invalid", 400);
       }
-      const block = await chain.block();
+      const block = await rawChain.block();
       return {
         since: String(block),
         calls: [
@@ -415,7 +511,7 @@ export function createCoinProgramAdapter(
 
     async transfers(wallet, fromBlock) {
       const c = community.live();
-      const logs = await chain.read.getContractEvents({
+      const logs = await rawChain.read.getContractEvents({
         address: c.coin,
         abi: erc20Abi,
         eventName: "Transfer",
@@ -444,7 +540,7 @@ export function createCoinProgramAdapter(
 
     async outcome(input) {
       if (input.token === "usdm" || input.token === "eth") {
-        return checkStandaloneOutcome(chain, {
+        return checkStandaloneOutcome(rawChain, {
           wallet: input.wallet,
           token: input.token,
           ...(input.to ? { to: input.to } : {}),
@@ -460,7 +556,7 @@ export function createCoinProgramAdapter(
         throw new CommunityError("amount_invalid", 400);
       }
       const targetWei = wei(input.amount);
-      const logs = await chain.read.getContractEvents({
+      const logs = await rawChain.read.getContractEvents({
         address: c.coin,
         abi: erc20Abi,
         eventName: "Transfer",
