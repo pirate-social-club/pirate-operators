@@ -214,9 +214,13 @@ function rpc(token: string, path: string, body?: BodyInit) {
     signal: AbortSignal.timeout(60000),
   });
 }
-/** A non-idempotent add is sent once by the outer publication journal. A lost
- * response is reconciled by the expected root; an absent lookup never permits
- * another add. Public availability and retained pin status are both required. */
+/** An add is sent by the outer publication journal. On the Linux pin executor,
+ * a complete 4xx refusal with a non-empty body (other than 408) proves nothing
+ * was stored and returns the operation to prepared after ten minutes for a
+ * later wake; any other failure is reconciled by the expected root, and only
+ * returns to prepared after LATE_ADD_MS plus ten minutes with an explicit
+ * missing-pin reply for that root. Public availability and retained pin status
+ * are both required. */
 export async function addPin(
   intent: PinIntent,
   bytes: Uint8Array,

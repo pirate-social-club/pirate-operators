@@ -265,7 +265,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       jobs: Array<{ jobId: string }> = [],
       files = new Map<string, Record<string, unknown>>(),
       sentPins: Array<{ uri: string; type: string; text: string }> = [];
-    const pinTransport = async (request: Request) => {
+    const basePinTransport = async (request: Request) => {
       const url = new URL(request.url);
       if (url.pathname === "/api/v0/add") {
         const form = await request.formData(),
@@ -300,6 +300,8 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         ? new Response(new Uint8Array(bytes))
         : new Response(null, { status: 404 });
     };
+    const pinTransport = (request: Request) =>
+      pinner.transport ? pinner.transport(request, basePinTransport) : basePinTransport(request);
     const provider = {
       async request(request: Request) {
         const url = new URL(request.url);
@@ -393,6 +395,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
     const pinner: {
       grantCheck?: () => void | Promise<void>;
       view?: (live: Awaited<ReturnType<typeof current>>) => Awaited<ReturnType<typeof current>>;
+      transport?: (request: Request, forward: (request: Request) => Promise<Response>) => Promise<Response>;
     } = {};
     const pinnerConfiguration = async () => {
       const live = await current();
@@ -696,21 +699,36 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
           }
         : {}),
     } as unknown as ManagedEnv;
+    let rotateStorage: (() => Promise<number>) | undefined;
     if (options.localStorage) {
       insist(options.http && options.authorizationVersion === 2, "installed_catalog_fixture_required");
       storage = await communityStorageHost(scope.hostInstallationId);
       const host = storage;
       let token: string = crypto.randomUUID();
+      const tokens = new Set<string>([token]);
       const send = async (request: Request) => {
-        if (new URL(request.url).origin === "https://rpc.filebase.io")
-          assert.equal(request.headers.get("authorization"), "Bearer " + token);
-        else assert.equal(request.headers.has("authorization"), false);
+        if (new URL(request.url).origin === "https://rpc.filebase.io") {
+          const auth = request.headers.get("authorization") ?? "";
+          assert(auth.startsWith("Bearer ") && tokens.has(auth.slice(7)));
+        } else assert.equal(request.headers.has("authorization"), false);
         return pinTransport(request);
       };
       const openVault = () => openCommunityMediaVault({ ...host, stateRoot: host.root, keyRef: "community-media", keyGeneration: 1,
         installationId: scope.hostInstallationId, send });
       let vault = await openVault();
       assert.equal((await vault.checkAndSave({requestId:crypto.randomUUID().replaceAll("-",""), token, baseGeneration:null})).state, "saved");
+      rotateStorage = async () => {
+        const baseGeneration = await vault.activeGeneration();
+        token = crypto.randomUUID();
+        tokens.add(token);
+        const saved = await vault.checkAndSave({
+          requestId: crypto.randomUUID().replaceAll("-", ""),
+          token,
+          baseGeneration,
+        });
+        assert.equal(saved.state, "saved");
+        return saved.generation;
+      };
       // The site came back without its token, and the bucket is gone with the songs' files.
       // Setup stores the community's own configuration again, so that one stays.
       // `again`: it came back once more, from a copy with that many tokens, and
@@ -723,6 +741,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         await writeFile(directory + "/returned-tokens.json", JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: again?.last ?? 0, roots: [again ? [...c.contents.keys()][0] : "bafyold"] }), { mode: 0o600 });
         vault = await openVault();
         token = crypto.randomUUID();
+        tokens.add(token);
         const asked = { requestId: crypto.randomUUID().replaceAll("-", ""), token, baseGeneration: null };
         if (!again) assert.deepEqual(await vault.checkAndSave(asked), { state: "other-bucket" });
         assert.equal((await vault.checkAndSave({ ...asked, ...(again ? {} : { oldStorageGone: true }) })).state, "saved");
@@ -1060,6 +1079,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
       reserve,
       restartLocalPinner: startLocal,
       replaceStorage: async (again?: { last: number }) => { assert(replaceStorage); await replaceStorage(again); },
+      rotateStorage: async () => { assert(rotateStorage); return rotateStorage(); },
       /** Installs a permission for another window everywhere the first one was,
        * as a renewal does. The owner signs it for the present configuration. */
       async installOwnerWindow(window: { validFrom: number; expiresAt: number }) {
