@@ -1818,6 +1818,7 @@ async function communityFetchBusiness(
           return refusal;
         }
       }
+      const privateDance = ports.privateDance;
       const runDance = async () => {
         const currentConfig =
           reused?.config ?? (await timing.measure("configuration", () => configuration(privateDanceV2Route && !publicRead)));
@@ -1829,9 +1830,8 @@ async function communityFetchBusiness(
             409,
           );
         }
-        const { privateDance } = ports,
-          runtime = await timing.measure("dance_runtime", async () => privateDance(currentConfig, withoutPolicy,
-            privateDanceV2Route && !publicRead && url.pathname.startsWith("/api/media")));
+        const runtime = await timing.measure("dance_runtime", async () => privateDance(currentConfig, withoutPolicy,
+          privateDanceV2Route && !publicRead && url.pathname.startsWith("/api/media")));
         if (privateDanceV2Route && !withoutPolicy) {
           insist(
             runtime.privateV2 &&
