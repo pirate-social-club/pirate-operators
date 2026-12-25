@@ -111,7 +111,7 @@ export async function communityNotificationsApi(
     })),
     ...(operator ? failing : []).map(({ job, since, code }) => ({
       kind: "site_job_failing" as const,
-      id: `${job}:${since}`,
+      id: code ? `${job}:${since}:${code}` : `${job}:${since}`,
       at: since,
       job,
       ...(code ? { reason: code } : {}),

@@ -52,6 +52,7 @@ import { danceOperation } from "../../../packages/dance-chain/v2/wire-shapes.ts"
 import { learningResultsV5Abi } from "../../../packages/protocol/generated/learning-results-v5.ts";
 import type { Web2ActivationBatchData } from "../../../deploy/linux/web2-operator-inputs.ts";
 import {
+  liveWeb2RegistrationAnchor,
   ownWeb2ChainAuthority,
   registrationBlockReplaced,
   type Web2ChainAuthority,
@@ -800,23 +801,39 @@ export async function createWeb2ActivationSetup(
   ) {
     insist(chain, "web2_activation_unavailable", 503);
     const authority = chain;
-    const readAt = (tag: "safe" | "latest", diagnostic = false) =>
+    const readAt = (
+      tag: "safe" | "latest",
+      diagnostic = false,
+      registration?: { transactionHash: Hex; blockNumber: bigint; blockHash: Hex },
+    ) =>
       readWeb2Community(
         authority.client, targets.profile,
         { now: authority.now, maxSafeBlockAgeSeconds: authority.maxSafeBlockAgeSeconds },
         authority.send, diagnostic ? undefined : authority.cache, undefined, tag,
+        tag === "latest" ? registration : undefined,
       );
     if (await head(options.hash) === "latest") {
       // A provider can show a receipt before the same node, or another one, has
       // the block or its events. Until then this read says nothing about the
       // activation. Ask again here; the owner's request does not have to fail.
       for (const until = Date.now() + INCLUDED_READ_WAIT_MS;;) {
+        const anchor = await liveWeb2RegistrationAnchor(authority.client, draft);
         try {
-          const read = await readAt("latest");
+          const read = await readAt("latest", false, anchor);
           if (options.includedAt === undefined || read.blockNumber >= options.includedAt) return read;
         } catch (error) {
-          if (options.includedAt === undefined || !(error instanceof CommunityError) ||
-              error.code !== "configuration_history_missing") throw error;
+          const retryableHistory =
+            options.includedAt !== undefined &&
+            error instanceof CommunityError &&
+            error.code === "configuration_history_missing";
+          const retryableLag =
+            options.includedAt !== undefined &&
+            anchor !== undefined &&
+            error instanceof CommunityError &&
+            error.code === "directory_registration_event_mismatch" &&
+            (error.cause as { reason?: unknown } | undefined)?.reason ===
+              "registration_ahead_of_head";
+          if (!retryableHistory && !retryableLag) throw error;
         }
         if (Date.now() >= until) throw new CommunityError("web2_activation_safe_block_pending", 503);
         await delay(250);
@@ -829,7 +846,8 @@ export async function createWeb2ActivationSetup(
     } catch (error) {
       if (!missingAtSafe(error)) throw error;
       const safe = await authority.client.getBlock({ blockTag: "safe" });
-      const current = await readAt("latest", true).catch(() => null);
+      const current = await (async () =>
+        readAt("latest", true, await liveWeb2RegistrationAnchor(authority.client, draft)))().catch(() => null);
       if (current?.eligibility.status === "available" && current.history[0] &&
           canonical(current.history[0]) === canonical(draft.configuration) &&
           typeof safe.number === "bigint" && current.configurationEvidence.log.blockNumber > safe.number)
@@ -839,7 +857,8 @@ export async function createWeb2ActivationSetup(
     if (options.discover && stable.eligibility.status === "available" &&
         stable.config.configurationRevision === 1 &&
         canonical(stable.config) === canonical(draft.configuration)) {
-      const current = await readAt("latest", true);
+      const anchor = await liveWeb2RegistrationAnchor(authority.client, draft);
+      const current = await readAt("latest", true, anchor);
       // A block ahead of this server's clock is no answer. It is asked again.
       if (current.eligibility.status !== "available")
         throw unusableRead(current.eligibility, "web2_activation_directory_unavailable");

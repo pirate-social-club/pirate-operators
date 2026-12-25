@@ -26,6 +26,7 @@ import { danceVerdictsAbi } from "../../packages/dance-chain/v2/abi.ts";
 import { learningResultsV5Abi } from "../../packages/protocol/generated/learning-results-v5.ts";
 import { readPrivateText } from "./installed-records.ts";
 import {
+  liveWeb2RegistrationAnchor,
   ownWeb2ChainAuthority,
   pendingWeb2Activation,
   readWeb2InstallationDirectory,
@@ -184,8 +185,16 @@ export async function readConfirmedPendingPrivatePracticeActivation(input: {
       throw error;
     });
     if (receipt?.status !== "success") {
-      const current = await readWeb2InstallationDirectory({ ...chain,
-        initialSetup: !reported && (chain.initialSetup || input.firstActivation === true) }, profile);
+      const discoverInitialSetup =
+        !reported && (chain.initialSetup || input.firstActivation === true);
+      const registration = discoverInitialSetup
+        ? await liveWeb2RegistrationAnchor(chain.client, input.draft)
+        : undefined;
+      const current = await readWeb2InstallationDirectory(
+        { ...chain, initialSetup: discoverInitialSetup },
+        profile,
+        registration,
+      );
       if (current.config.configurationRevision !== 2) return null;
       receipt = await chain.client.getTransactionReceipt({ hash: current.configurationEvidence.log.transactionHash });
       if (receipt.status !== "success") return null;
@@ -227,7 +236,14 @@ export async function readConfirmedPendingPrivatePracticeActivation(input: {
 
     const included = chain.initialSetup || Boolean(input.firstActivation &&
       await pendingWeb2Activation(chain.client, txHash));
-    const read = await readWeb2InstallationDirectory({ ...chain, initialSetup: included }, profile);
+    const registration = included
+      ? await liveWeb2RegistrationAnchor(chain.client, input.draft)
+      : undefined;
+    const read = await readWeb2InstallationDirectory(
+      { ...chain, initialSetup: included },
+      profile,
+      registration,
+    );
     if (
       read.eligibility.status !== "available" ||
       read.blockNumber < receipt.blockNumber ||

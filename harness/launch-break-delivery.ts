@@ -122,7 +122,7 @@ export async function deliver(ctx: Context, records: Records) {
       const receipt = await io.host(p, "receipt", { receiver, packet });
       if (receipt.error === "install_receipt_unavailable") {
         // Unlike the others, this look starts a program on the server.
-        await io.wait(3000);
+        await io.wait(1000);
         continue;
       }
       check(receipt.commitment === commitment && receipt.handbackDigest === handback && receipt.sealDigest === sealDigest &&

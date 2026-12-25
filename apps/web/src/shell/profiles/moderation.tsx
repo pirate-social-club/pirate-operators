@@ -1,6 +1,7 @@
 import { createSignal, onCleanup, onSettled, Show } from "solid-js";
 import type { PublicProfile } from "../../../../../packages/community-profile/contracts.ts";
 import { Button, toast, Type } from "../../design-system.ts";
+import { recheckSessionOn401 } from "../../live/session-recheck.ts";
 import type { ProfileClient } from "./client.ts";
 
 type Slot = "avatar" | "cover";
@@ -107,6 +108,7 @@ export function ProfileModeration(props: {
             }),
       },
     );
+    if (response.status === 401) void recheckSessionOn401();
     const raw: unknown = response.ok ? await response.json() : undefined;
     const body = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : undefined;
     const state = body?.blocked;
@@ -200,6 +202,7 @@ export function ProfileModeration(props: {
       });
       if (signal.aborted) return;
       if (response.status === 401 || response.status === 403) {
+        if (response.status === 401) void recheckSessionOn401();
         setAllowed(false);
         toast.error("You can’t do this.");
         return;
