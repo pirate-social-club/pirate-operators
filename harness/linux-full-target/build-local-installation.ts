@@ -81,6 +81,10 @@ export function installationMigrationSelection(rawSelection:Record<string,unknow
   assert(o.profile==="web2-first-song/1" && rawSelection.studyGraderV5===true,"explicit_study_grader_schema_required");
   keys.push("studyGraderV5");
  }
+ if(Object.hasOwn(rawSelection,"coinReceipts")){
+  assert(o.profile==="web2-first-song/1" && rawSelection.coinReceipts===true,"explicit_coin_receipts_schema_required");
+  keys.push("coinReceipts");
+ }
  assert.deepEqual(Object.keys(rawSelection).sort(),[...keys].sort(),"explicit_migration_selection_required");
  const flag=(name:string)=>{const value=rawSelection[name];assert(typeof value==="boolean","migration_selection_boolean_required: "+name);return value;};
  return {rewards:flag("rewards"),ownerPublishing:flag("ownerPublishing"),v4:flag("v4"),
@@ -89,6 +93,7 @@ export function installationMigrationSelection(rawSelection:Record<string,unknow
   ...(rawSelection.drawingSender===true?{drawingSender:true}:{}),
   ...(rawSelection.privateDance===true?{privateDance:true}:{}),
   ...(rawSelection.livePaid===true?{livePaid:true}:{}),
+  ...(rawSelection.coinReceipts===true?{coinReceipts:true}:{}),
   ...(o.profile==="web2-first-song/1"?{studyGraderV5:true}:{}),
   ...(Object.hasOwn(rawSelection,"liveSwarm")?{liveSwarm:flag("liveSwarm")}:{})};
 }

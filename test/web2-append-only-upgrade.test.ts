@@ -100,6 +100,7 @@ function buildMigrationPlanDoc(options: {
   livePaid?: boolean;
   quicknet?: boolean;
   drawingSender?: boolean;
+  coinReceipts?: boolean;
   frozenSchema: string | null;
   releaseSha256: string;
 }): MigrationPlanDocument {
@@ -124,6 +125,7 @@ function buildMigrationPlanDoc(options: {
     ...(options.livePaid ? { livePaid: true } : {}),
     ...(options.quicknet ? { quicknet: true } : {}),
     ...(options.drawingSender ? { drawingSender: true } : {}),
+    ...(options.coinReceipts ? { coinReceipts: true } : {}),
     ...(options.studyGraderV5 ? { studyGraderV5: true } : {}),
   });
   const migrations = JSON.parse(
@@ -517,7 +519,7 @@ test("the pair requires an unchanged 0028 without legacy Live, and Quicknet cann
 });
 
 /** Everything a public release carries. */
-const EVERYTHING = { privateDance: true, liveSwarm: true, livePaid: true, quicknet: true, drawingSender: true };
+const EVERYTHING = { privateDance: true, liveSwarm: true, livePaid: true, quicknet: true, drawingSender: true, coinReceipts: true };
 
 test("every migration after 0021 is reviewed for an upgrade, with the bytes it has", () => {
   // The earlier Live tables. No release that an upgrade can install appends them.
@@ -541,19 +543,24 @@ test("every ledger a release can have goes to the newest in one step, and to the
   // tables that the site can then never get; the result differs from a fresh site.
   const live = { liveSwarm: true }, paid = { ...live, livePaid: true };
   const quicknet = { quicknet: true }, drawing = { ...quicknet, drawingSender: true };
-  const all = { ...paid, ...drawing };
+  const coin = { coinReceipts: true };
+  const preCoinAll = { ...paid, ...drawing };
+  const all = { ...preCoinAll, ...coin };
   // Installed options, the options of the newest release that still fits after
   // them, and what it appends. Nothing can be added before an installed migration.
   const steps = [
-    [{}, all, ["0029", "0030", "0031", "0032"]],
-    [live, all, ["0030", "0031", "0032"]],
-    [{ ...live, ...quicknet }, all, ["0031", "0032"]],
-    [{ ...paid, ...quicknet }, all, ["0032"]],
-    [quicknet, drawing, ["0032"]],
+    [{}, all, ["0029", "0030", "0031", "0032", "0033"]],
+    [live, all, ["0030", "0031", "0032", "0033"]],
+    [{ ...live, ...quicknet }, all, ["0031", "0032", "0033"]],
+    [{ ...paid, ...quicknet }, all, ["0032", "0033"]],
+    [preCoinAll, all, ["0033"]],
+    [quicknet, { ...drawing, ...coin }, ["0032", "0033"]],
+    [paid, { ...paid, ...coin }, ["0033"]],
+    [drawing, { ...drawing, ...coin }, ["0033"]],
     [all, all, []],
-    [paid, paid, []],
-    [drawing, drawing, []],
-    [{ ...live, ...drawing }, { ...live, ...drawing }, []],
+    [{ ...paid, ...coin }, { ...paid, ...coin }, []],
+    [{ ...drawing, ...coin }, { ...drawing, ...coin }, []],
+    [{ ...live, ...drawing, ...coin }, { ...live, ...drawing, ...coin }, []],
   ] as const;
   for (const privateDance of [true, false]) {
     const plan = (options: object) => buildMigrationPlanDoc({
@@ -607,21 +614,25 @@ test("every ledger a release can have goes to the newest in one step, and to the
   // A row that names no feature is for every site, so no later one may pass it.
   const list = REVIEWED_APPEND_ONLY_MIGRATIONS as ReviewedMigration[];
   const sql = "CREATE TABLE made_up_later (id TEXT PRIMARY KEY);";
-  const later = { name: "0034_made_up.sql", sql, sha256: sha256Text(sql), statements: [sql] };
+  const later = { name: "0035_made_up.sql", sql, sha256: sha256Text(sql), statements: [sql] };
   const row = { name: later.name, sha256: later.sha256, statements: 1 };
   list.push(row);
   t.after(() => void list.splice(list.indexOf(row), 1));
-  const passes = async (installed: MigrationPlanDocument["migrations"], left: MigrationPlanDocument["migrations"][number]) => {
+  const passes = async (installed: MigrationPlanDocument["migrations"], left: MigrationPlanDocument["migrations"]) => {
     await assert.rejects(validateAppendOnlyMigrationTransition(installed, [...installed, later]),
-      /web2_upgrade_unreviewed_migration_append_profile/, left.name);
-    await validateAppendOnlyMigrationTransition(installed, [...installed, left, later]);
+      /web2_upgrade_unreviewed_migration_append_profile/, left.map((m) => m.name).join(","));
+    await validateAppendOnlyMigrationTransition(installed, [...installed, ...left, later]);
   };
-  // 0028 on a site without rewards and Live, where no other row asks for it.
+  // 0028 and 0033 on a site without rewards and Live, where no other row asks for them.
   const study = newest.migrations.find((m) => m.name.startsWith("0028"))!;
-  await passes(newest.migrations.filter((m) => m.name < "0022" && m.name !== "0011_manual_rewards.sql"), study);
+  const coinMigration = newest.migrations.find((m) => m.name.startsWith("0033"))!;
+  const baseNoRewards = newest.migrations.filter((m) => m.name < "0022" && m.name !== "0011_manual_rewards.sql");
+  await assert.rejects(validateAppendOnlyMigrationTransition(baseNoRewards, [...baseNoRewards, study, later]),
+    /web2_upgrade_unreviewed_migration_append_profile/, "skipping 0033");
+  await passes(baseNoRewards, [study, coinMigration]);
   const made = makeUpMigration("live_paid_orders");
   t.after(made.review());
-  await passes(newest.migrations, made.migration);
+  await passes(newest.migrations, [made.migration]);
 });
 
 test("neither member of the pair permits changed SQL or forged statement boundaries", async () => {
@@ -1502,7 +1513,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     const jumped = await jump(jumpDb, everything, upgradeRaw);
     assert.equal(jumped.status, 200, await jumped.clone().text());
     assert.deepEqual(((await jumped.json()) as typeof init2).appendedMigrations.map((m) => m.name.slice(0, 4)),
-      ["0022", "0023", "0024", "0028", "0029", "0030", "0031", "0032"]);
+      ["0022", "0023", "0024", "0028", "0029", "0030", "0031", "0032", "0033"]);
     assert.deepEqual(await rows("study_attempts"), study);
     assert.deepEqual(await rows("reward_inventory"), stock.map((row) => ({ ...row, funding_high: null, audit_high: null })));
     const after = await rows("reward_offers");
@@ -1564,7 +1575,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     const skipping = await jump(pairDb, later, gen3Raw);
     assert.equal(skipping.status, 200, await skipping.clone().text());
     assert.deepEqual(((await skipping.json()) as typeof init2).appendedMigrations.map((m) => m.name.slice(0, 4)),
-      ["0031", "0032", "0033"]);
+      ["0031", "0032", "0033", "0034"]);
     assert.deepEqual((await columns(pairDb, "live_paid_orders")).slice(-2), ["note", "tip"]);
     forget();
 

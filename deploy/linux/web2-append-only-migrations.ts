@@ -117,6 +117,11 @@ export const REVIEWED_APPEND_ONLY_MIGRATIONS: readonly ReviewedMigration[] = [
     needs: [QUICKNET],
     feature: [REWARDS],
   },
+  {
+    name: "0033_community_coin_receipts.sql",
+    sha256: "9daf65844c960a731042bda1d3f92263b3661e61e9f359403cfeecd1559a834f",
+    statements: 2,
+  },
 ];
 
 /** Names that signed approvals and saved receipts already use. Any other tail

@@ -26,6 +26,11 @@ import {
 } from "../packages/study/lesson.ts";
 import { StudyLessonStore } from "../packages/study/lesson-store.ts";
 import {
+  coinCompletionSource,
+  coinReceiptInsertIfChangedStatement,
+  studyCoinReceipt,
+} from "./community-coin.ts";
+import {
   studySourceLines,
   studySourceSelection,
 } from "../packages/study/public-source.ts";
@@ -216,7 +221,23 @@ export function liveStudy(
     communityId: ports.config.communityId,
   };
   const now = ports.now ?? Date.now,
-    store = new StudyLessonStore(ports.db);
+    store = new StudyLessonStore(ports.db, {
+      onCompleteStatement:
+        !linked && ports.coinReceipts?.enabled
+          ? (lessonId, state) => {
+              const receipt = studyCoinReceipt(
+                ports.config.communityId,
+                session.wallet,
+                lessonId,
+                state,
+                now(),
+              );
+              return receipt
+                ? coinReceiptInsertIfChangedStatement(ports.db, receipt)
+                : null;
+            }
+          : undefined,
+    });
   const operatorPorts = (contract: string): StudyOperatorPorts => ({
     binding: ports.env.KARAOKE_OPERATOR!,
     issuerKey: ports.env.KARAOKE_SIGNER_PRIVATE_KEY as Hex,
@@ -704,7 +725,13 @@ export function liveStudy(
       reconcilePublication(await lessons.get(owner, id)),
     async get(id: string) {
       await participant(id);
-      return reconcilePublication(await lessons.get(owner, id));
+      const lesson = await reconcilePublication(await lessons.get(owner, id));
+      if (!linked && lesson.status === "completed") {
+        ports.coinReceipts?.onSaved?.(
+          coinCompletionSource("study", lesson.lessonId),
+        );
+      }
+      return lesson;
     },
     latest: async (song: unknown) => {
       if (linked) await linked.check();
@@ -713,7 +740,15 @@ export function liveStudy(
       });
       if (!row) return null;
       await participant(row.lesson_id);
-      return reconcilePublication(await lessons.get(owner, row.lesson_id));
+      const lesson = await reconcilePublication(
+        await lessons.get(owner, row.lesson_id),
+      );
+      if (!linked && lesson.status === "completed") {
+        ports.coinReceipts?.onSaved?.(
+          coinCompletionSource("study", lesson.lessonId),
+        );
+      }
+      return lesson;
     },
     async abandon(id: string) {
       await participant(id);
@@ -737,6 +772,11 @@ export function liveStudy(
       );
       if (!result.ok) throw result.error;
       await reconcilePublication(result.value.lesson);
+      if (!linked && result.value.lesson.status === "completed") {
+        ports.coinReceipts?.onSaved?.(
+          coinCompletionSource("study", result.value.lesson.lessonId),
+        );
+      }
       return result.value;
     },
   };

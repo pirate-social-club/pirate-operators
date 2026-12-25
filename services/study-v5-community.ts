@@ -13,6 +13,11 @@ import {
   type StudyLesson,
 } from "../packages/study/lesson.ts";
 import { StudyLessonStore } from "../packages/study/lesson-store.ts";
+import {
+  coinCompletionSource,
+  coinReceiptInsertIfChangedStatement,
+  studyCoinReceipt,
+} from "./community-coin.ts";
 import { selectStudyLessonLines } from "../packages/study/line-selection.ts";
 import {
   studyGraderAt,
@@ -62,7 +67,22 @@ export function livePrivateStudyV5(
   const profile = privateStudyV5Profile(ports.env, ports.config.communityId);
   const now = ports.now ?? Date.now,
     db = request.near,
-    store = new StudyLessonStore(db);
+    store = new StudyLessonStore(db, {
+      onCompleteStatement: ports.coinReceipts?.enabled
+        ? (lessonId, state) => {
+            const receipt = studyCoinReceipt(
+              ports.config.communityId,
+              session.wallet,
+              lessonId,
+              state,
+              now(),
+            );
+            return receipt
+              ? coinReceiptInsertIfChangedStatement(db, receipt)
+              : null;
+          }
+        : undefined,
+    });
   const owner: StudyPrincipal = {
     accountId: session.account_id,
     communityId: ports.config.communityId,
@@ -332,6 +352,9 @@ export function livePrivateStudyV5(
     const result = await lessons.get(owner, id);
     if (result.status === "completed") {
       await syncRewardResultBestEffort(result);
+      ports.coinReceipts?.onSaved?.(
+        coinCompletionSource("study", result.lessonId),
+      );
     }
     return result;
   }
@@ -475,6 +498,9 @@ export function livePrivateStudyV5(
       if (!result.ok) throw result.error;
       if (result.value.lesson.status === "completed") {
         await syncRewardResultBestEffort(result.value.lesson);
+        ports.coinReceipts?.onSaved?.(
+          coinCompletionSource("study", result.value.lesson.lessonId),
+        );
       }
       return result.value;
     },
