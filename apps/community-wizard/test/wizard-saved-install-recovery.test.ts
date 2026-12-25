@@ -133,6 +133,23 @@ test("stoppedStatusPresentation stays terse and validates code", () => {
     }).detail,
     "بانتظار تأكيد الشبكة.",
   );
+  const keysInUseEn =
+    "The old server is still running and still sends transactions with the community’s keys. Don’t try again before the administrator has destroyed it. Then wait five minutes.";
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "community_return_keys_in_use",
+      detail: keysInUseEn,
+    }).detail,
+    keysInUseEn,
+  );
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "community_return_keys_in_use",
+      detail: keysInUseEn,
+      lang: "ar",
+    }).detail,
+    "لا يزال الخادم القديم يعمل ويرسل معاملات بمفاتيح المجتمع. لا تحاول قبل أن يتلفه المسؤول، ثم انتظر خمس دقائق.",
+  );
   assert.equal(
     safeErrorCode("web2_installation_start_timeout"),
     "web2_installation_start_timeout",
