@@ -168,6 +168,9 @@ function classifyReleaseError(error: unknown): {
   kind: "not_permitted" | "transient";
   code: string;
 } {
+  // The media service says this only of a blocked author, and a block can end.
+  if (error instanceof MediaError && error.code === "media_account_inactive")
+    return { kind: "transient", code: error.code };
   if (error instanceof CommunityError || error instanceof MediaError) {
     if (DEFINITE_RELEASE_DENIAL_CODES.has(error.code))
       return { kind: "not_permitted", code: error.code };

@@ -5,6 +5,7 @@
 // isolation), no song-card verdicts, blind operator wire JSON, non-self/current
 // authority, seal-based 7-day deadline, idempotent retry, and equal
 // rewardDanceV2Reader qualification parity under one shared reward_offers offer.
+import { blockKey } from "../packages/community/blocks.ts";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
@@ -2440,6 +2441,35 @@ test("deterministic release race (1): superseded/orphaned latest observation bef
   assert.equal(relRow2?.reason, "dance_observation_superseded");
   const prefix2 = capturedStagedKeys[0]!.slice(0, capturedStagedKeys[0]!.indexOf("rendition/"));
   assert.deepEqual((await f.bucket.list({ prefix: prefix2 })).objects, []);
+});
+
+test("a dance that passes while its author is blocked appears after the block", async (t) => {
+  const f = await setupFixture(t, { withPublisher: true, withOffer: true });
+  const take = await f.recordAndSubmit(f.dancerA, { showPubliclyIfPassed: true });
+  const { captureId } = take.capture, key = blockKey(f.dancerA.accountId);
+  await f.db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'1')").bind(key).run();
+  const verdict = await f.apiCall(`/api/dance/reviews/${captureId}/verdict`, {
+    method: "POST",
+    user: f.operator,
+    contentType: "application/json",
+    body: JSON.stringify({
+      commandId: "cmd-blocked",
+      revision: 1,
+      verdict: "pass",
+      consentVersion: f.reviewerConsentVersion,
+    }),
+  });
+  assert.deepEqual([verdict.status, await verdict.json()], [503, { error: "media_account_inactive" }]);
+  const release = () => f.db
+    .prepare("SELECT release_state FROM dance_private_video_releases WHERE review_id=?")
+    .bind(captureId).first("release_state");
+  assert.equal(await release(), "pending");
+  await assert.rejects(f.reconcilePendingRelease(captureId), /media_account_inactive/);
+  assert.equal((await f.getDance().media.feed()).items.length, 0);
+  await f.db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(key).run();
+  await f.reconcilePendingRelease(captureId);
+  assert.equal(await release(), "released");
+  assert.equal((await f.getDance().media.feed()).items.length, 1);
 });
 
 test("deterministic release race (2): overlapping stage acquisition CAS and interrupted worker retain durable cleanup for every in-flight key on retry", async (t) => {

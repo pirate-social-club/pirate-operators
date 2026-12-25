@@ -330,13 +330,14 @@ export class CommunityMedia {
     requireMedia(record.accountId === actor.accountId, "media_not_found", 404);
     return record;
   }
-  async usable(record: MediaRecord, head?: VideoHead) {
+  /** `evenInactive`: its author may have been blocked since. */
+  async usable(record: MediaRecord, head?: VideoHead, evenInactive = false) {
     requireMedia(
       !terminal(record) && !outOfTime(record, this.ports.now()),
       "media_unavailable",
       410,
     );
-    await this.actor({ accountId: record.accountId });
+    if (!evenInactive) await this.actor({ accountId: record.accountId });
     const song = await this.song(record, head);
     if (record.publicSong) {
       requireMedia(

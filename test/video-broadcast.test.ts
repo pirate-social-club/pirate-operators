@@ -2536,6 +2536,105 @@ for (const stop of ["after the send", "just before the send"] as const)
     assert.equal((await f.http(`/api/media/${id}/playback`, null))?.status, 410);
   });
 
+// The owner blocks an account while the post of its video is under way.
+// Ways to fail: a send that was lost is never repeated, and its nonce holds up
+// every post of the community; a second post is signed; the video is shown during
+// the block or not after it; an unsent one keeps its place or its fee; a routine
+// whose registration has a nonce is left in the middle.
+test("a lost send is repeated although its author was blocked, and the next post goes out", async (t) => {
+  const f = await setup(t), id = await f.queue("blocked_after_send");
+  const send = f.posts.client.sendRawTransaction;
+  f.posts.client.sendRawTransaction = async (input) => {
+    f.sent.push(input.serializedTransaction);
+    if (f.sent.length === 1) throw Error("offline transport unavailable");
+    return send(input);
+  };
+  await f.service.process(id);
+  assert.deepEqual([f.sent.length, f.posts.broadcasts()], [1, 0]);
+  f.deactivate();
+  const restarted = new CommunityMedia(f.service.ports);
+  await restarted.process(id);
+  assert.equal((await f.repository.get(id)).state, "publishing");
+  // Its nonce is taken, so nobody else can post until it is through.
+  await assert.rejects(prepareSong(f), /publication_nonce_conflict/);
+  f.setNow(f.now() + 120_001);
+  await restarted.process(id);
+  f.posts.mine();
+  await restarted.process(id);
+  assert.equal((await f.repository.get(id)).state, "ready");
+  assert.deepEqual([f.sent.length, f.sent[0] === f.sent[1], (await f.logs()).length], [2, true, 1]);
+  assert.deepEqual((await f.service.feed()).items, []);
+  assert.equal((await f.http(`/api/media/${id}/playback`, null))?.status, 403);
+  await assert.rejects(executePosting(await prepareSong(f), f.posting), /publication_pending/);
+  assert.equal(f.posts.broadcasts(), 2);
+  f.service.ports.active = async () => true;
+  assert.deepEqual((await f.service.feed()).items.map((item) => item.id), [id]);
+});
+
+test("an unsent video of a blocked author gives its place back and can be sent again after the block", async (t) => {
+  const f = await setup(t), getBalance = f.posts.client.getBalance;
+  f.posts.client.getBalance = async () => 0n;
+  const id = await f.queue("blocked_before_send");
+  await f.service.process(id);
+  assert.equal((await f.repository.get(id)).state, "publishing");
+  f.deactivate();
+  await f.service.process(id);
+  assert.deepEqual(await failures(f), [[id, "media_account_inactive"]]);
+  f.service.ports.active = async () => true;
+  f.posts.client.getBalance = getBalance;
+  f.ports.quota.perCommunity = 1;
+  const other = await f.queue("takes_the_place");
+  const post = async (video: string) => {
+    await f.service.process(video);
+    f.posts.mine();
+    await f.service.process(video);
+    assert.equal((await f.repository.get(video)).state, "ready");
+  };
+  await post(other);
+  assert.equal((await f.service.status(id, actor)).canRetry, true);
+  await f.service.retry(id, actor);
+  await post(id);
+  assert.equal((await f.logs()).length, 2);
+});
+
+test("a signed video whose author is blocked before the send fails and frees its fee and nonce", async (t) => {
+  const f = await setup(t), id = await f.queue("blocked_when_signed");
+  let held = 0;
+  f.posting.beforeBroadcast = async () => {
+    held = (await heldFees(f.posting)).length;
+    f.deactivate();
+    delete f.posting.beforeBroadcast;
+  };
+  await f.service.process(id);
+  assert.deepEqual(await failures(f), [[id, "media_account_inactive"]]);
+  assert.deepEqual([held, f.posts.broadcasts(), await heldFees(f.posting)], [1, 0, []]);
+  await assert.rejects(executePosting(await prepareSong(f), f.posting), /publication_pending/);
+  assert.equal(f.posts.broadcasts(), 1);
+});
+
+test("a posted routine is registered to the end although its author was blocked", async (t) => {
+  const f = await setup(t);
+  let asked = 0;
+  f.service.ports.onRoutineReady = async () => {
+    if (++asked === 1) throw Error("the registration was sent and its reply lost");
+  };
+  const { id } = await f.reserve({
+    requestId: "blocked_routine",
+    purpose: "public-feed",
+    publicConsent: true,
+    publicationConsent: "pirate.public-video/1",
+    danceIntent: "new_choreography",
+  });
+  await f.service.upload(id, actor, f.source);
+  await f.service.process(id);
+  f.posts.mine();
+  await f.service.process(id);
+  assert.deepEqual([asked, (await f.repository.get(id)).videoPost?.routinePending], [1, true]);
+  f.deactivate();
+  await f.service.process(id);
+  assert.deepEqual([asked, (await f.repository.get(id)).videoPost?.routinePending], [2, false]);
+});
+
 for (const gone of [false, true])
   test(`a video whose post the chain refused fails and pays only its fee${gone ? ", also when its song is withdrawn" : ""}`, async (t) => {
     const f = await withdrawnCreate(t, false);
