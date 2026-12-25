@@ -1,15 +1,45 @@
-/** The Handshake name of the signed policy and the two records that its owner
- * publishes. Nothing here reads DNS, so the page can show these values but can
- * never call the name verified. */
+/** The Handshake name of the signed policy and the records that its owner
+ * publishes. Public-zone verification runs only when the server has a
+ * configured Handshake DNS resolver; without one no tick is ever claimed. */
 import { entranceTlsaOwner } from "../../../packages/community-names/hns-entrance-records.ts";
 
 export interface Web2HandshakeRecords {
   hostname: string;
   records: { type: "A" | "TLSA"; at: string; value: string }[];
 }
+
+export type Web2HandshakeRecordStatus = "matched" | "mismatch" | "remove";
+
+export interface Web2HandshakeCheckedRecord {
+  type: "A" | "TLSA" | "AAAA" | "CNAME";
+  at: string;
+  value: string;
+  status: Web2HandshakeRecordStatus;
+}
+
+export type Web2HandshakeCheckResult =
+  | {
+      state: "matched" | "wrong";
+      checkedAt: number;
+      records: Web2HandshakeCheckedRecord[];
+    }
+  | {
+      state: "unavailable";
+      checkedAt: number;
+    };
+
+export interface Web2HandshakeOutcome {
+  action: "handshake-check";
+  result: Web2HandshakeCheckResult;
+}
+
 export interface Web2HandshakeView extends Web2HandshakeRecords {
   /** This server reads its own redirect. Absent until the site runs. */
   redirectRunning?: boolean;
+  /** True only when this server has a configured Handshake DNS resolver. */
+  checkAvailable?: boolean;
+  /** Last public-zone read from this session. Absent until Check runs. */
+  check?: Web2HandshakeCheckResult;
 }
 
 export const handshakeRecords = (
