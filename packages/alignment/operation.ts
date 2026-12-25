@@ -1,6 +1,7 @@
 import {
   bytes32,
   canonical,
+  CommunityError,
   exact,
   hashJson,
   hashText,
@@ -87,6 +88,15 @@ export interface AlignmentPorts {
  * never reached it or it refused the work. The one call is still unspent, so
  * the operation goes back to planned. Anything less certain stays uncertain. */
 export class AlignmentUnspent extends Error {}
+/** The provider answered, but with more than can be stored. Another call would
+ * be paid for and bring the same, so this ends the operation. */
+const TOO_LARGE = new Set([
+  "provider_response_too_large",
+  "alignment_receipt_too_large",
+  "alignment_row_too_large",
+]);
+const tooLarge = (error: unknown) =>
+  error instanceof CommunityError && TOO_LARGE.has(error.code);
 
 async function load(db: D1Database, id: string) {
   const row = await db
@@ -184,17 +194,27 @@ export async function alignmentOperation(
           );
         });
       } catch (error) {
-        await db
-          .prepare(
-            error instanceof AlignmentUnspent
-              ? `UPDATE song_alignments SET state='planned',execution_token=NULL
+        if (tooLarge(error))
+          await db
+            .prepare(
+              `UPDATE song_alignments SET state='unavailable',completed_at=?
+          WHERE operation_id=? AND execution_token=? AND state IN ('running','uncertain')
+          AND response_json IS NULL`,
+            )
+            .bind(Date.now(), id, execution)
+            .run();
+        else
+          await db
+            .prepare(
+              error instanceof AlignmentUnspent
+                ? `UPDATE song_alignments SET state='planned',execution_token=NULL
           WHERE operation_id=? AND execution_token=? AND state IN ('running','uncertain')
           AND response_json IS NULL`
-              : `UPDATE song_alignments SET state='uncertain'
+                : `UPDATE song_alignments SET state='uncertain'
           WHERE operation_id=? AND execution_token=? AND state='running'`,
-          )
-          .bind(id, execution)
-          .run();
+            )
+            .bind(id, execution)
+            .run();
       }
     }
     row = await load(db, id);
