@@ -4,7 +4,12 @@ import { logUnnamedError } from "../packages/community/unnamed-error-log.ts";
 import { VIDEO_CONSENT, type MediaRecord } from "../packages/community-media/contracts.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { MediaError, terminal } from "../packages/community-media/validation.ts";
-import type { CommunityMedia, ProvedClip, PublicClipReuse } from "./community-media.ts";
+import {
+  createPublicPageLook,
+  type CommunityMedia,
+  type ProvedClip,
+  type PublicClipReuse,
+} from "./community-media.ts";
 import { atMost, CLIPS_AT_A_TIME } from "./at-most.ts";
 import { activeCommunityAccount, activeCommunityAccounts } from "./dance-private-catalogue.ts";
 import type { PublicReadPorts } from "./community-public.ts";
@@ -189,14 +194,20 @@ async function provePage(
       settled,
     } = await settledSongs(db, communityId, async () => {
       const records = await firstRows(media.ports.repository, limit, author),
-        songs = await localSongs(db, communityId);
+        songs = await localSongs(db, communityId),
+        page = createPublicPageLook(
+          records.filter((record) => {
+            const known = store.peek<Proof>(key.clip(record.id), young);
+            return !(known && same(known, record, songs) && canonical(known.config) === canonical(config));
+          }),
+        );
       return atMost(CLIPS_AT_A_TIME, records, async (record): Promise<Answer> => {
         // It keeps its own age: this page does not make it any younger.
         const known = store.peek<Proof>(key.clip(record.id), young);
         if (known && same(known, record, songs) && canonical(known.config) === canonical(config))
           return { record, young: true };
         try {
-          return await watched(() => media.provePublicClip(record.id));
+          return await watched(() => media.provePublicClip(record.id, page));
         } catch (error) {
           return { record, refused: !store.unreachable(error) };
         }

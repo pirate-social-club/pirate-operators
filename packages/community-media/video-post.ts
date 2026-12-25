@@ -309,6 +309,29 @@ async function blockHash({ client }: PublicReadPorts, blockNumber: bigint) {
   return bytes32(block.hash);
 }
 
+/** Pins one confirmed block so videos of the same song on one page read it at the same head. */
+export async function pinVideoHead(
+  reads: PublicReadPorts,
+  config: CommunityConfig,
+): Promise<VideoHead> {
+  const { client, profile } = reads;
+  const tip = await client.getBlockNumber({ cacheTime: 0 });
+  insist(typeof tip === "bigint", "video_block_unavailable", 503);
+  const blockNumber = tip - 1n;
+  insist(
+    config.chainId === 6343 && profile.address === config.postsContract,
+    "wrong_posts_profile",
+    503,
+  );
+  insist(
+    blockNumber >= profile.deploymentBlock && blockNumber < tip,
+    "posts_not_confirmed",
+    503,
+  );
+  const hash = await blockHash(reads, blockNumber);
+  return Object.freeze({ blockNumber, blockHash: hash });
+}
+
 // Pin the hash before reading deployment state so the final check also
 // covers runtime and Directory verification at this height.
 async function pinHead<T>(
@@ -665,6 +688,7 @@ export async function verifiedVideoAt(
   config: CommunityConfig,
   reads: PublicReadPorts,
   resolveSong: CommunityMediaPorts["song"],
+  pin?: VideoHead,
 ) {
   const journal = record.videoPost;
   insist(
@@ -681,7 +705,7 @@ export async function verifiedVideoAt(
     config,
     reads,
     resolveSong,
-    undefined,
+    pin,
     expected,
   );
   const result = results[0]!;
