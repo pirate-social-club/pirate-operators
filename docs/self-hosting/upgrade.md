@@ -218,13 +218,13 @@ If every repeat ends with `upgrade_cleanup_unfinished`, the new version may have
 
 ## If the site does not answer after the upgrade
 
-The command ends with 5 and `"status":"done","siteOk":false`. The upgrade is finished and the data is there, but the site cannot open. A repeat only looks again, and the old version does not come back by itself.
+The command ends with 5 and either `"status":"done","siteOk":false` or an error at `"stage":"forward"`. The upgrade is finished and the data is there, but the site cannot open or its service did not finish starting. The old version does not come back by itself.
 
-Read the reason with `sudo journalctl --no-pager -n 100 -u pirate-web2-SITE.service`. The service tries again every five seconds. "Waiting for network confirmation" ends by itself. Otherwise check the clock with `timedatectl`, the disks with `df -h`, and that nothing else uses ports 80 and 443.
+Read the reason with `sudo journalctl --no-pager -n 100 -u pirate-web2-SITE.service`. The service tries again every five seconds. "Waiting for network confirmation" ends by itself. Otherwise check the clock with `timedatectl`, the disks with `df -h`, and that nothing else uses ports 80 and 443; start `pirate-web2-SITE.service` if it is stopped, then repeat the same `community-upgrade` command.
 
-Do not restore the backup. It is meant for an upgrade that never finished. With paid Live it is always refused. Without it, it is refused once the new version has worked for a minute or two, and otherwise everything since the upgrade would be lost.
+Do not restore the pre-upgrade backup. It is meant for an upgrade that never finished. A site with paid Live cannot be put back to that copy once the upgrade has finished; if neither a server fix nor a repaired release works, return the site on a fresh server from an encrypted backup pulled before the upgrade (everything since that backup is lost). Without paid Live, restore is refused once the new version has worked for a minute or two, and otherwise everything since the upgrade would be lost.
 
-If the reason is in the release, ask the people who gave it to you for a repaired one and install it with `community-upgrade` as usual. All data stays. This needs the new version's container to run: `sudo docker ps --filter name=pirate-web2-SITE-gen-` must show it as `Up`, twice, a minute apart. If it does not, start no other upgrade and ask for help.
+If the reason is in the release, ask the people who gave it to you for a repaired one and install it with `community-upgrade` as usual, even if `pirate-web2-SITE.service` is failed or inactive or the earlier command stopped at `"stage":"forward"`. All data stays. Check the new version's container with `sudo docker ps -a --filter name=pirate-web2-SITE-gen-`: if it stays `Up` twice a minute apart, or is stopped cleanly (for example after a reboot, because containers use `--restart=no`), install the repaired release with `community-upgrade`—the update checks the stopped container's identity and image against the installed record and starts it itself before taking the pre-upgrade baseline. If the container is missing or keeps crashing, start no other upgrade and ask for help. If the repaired release refuses with `old_service_did_not_release` because a killed service left its control lock or sockets behind, verify no `web2-service` or `caddy` process still runs (`pgrep -af 'web2-service|caddy'`), remove only the listed stale file from `state/control` or `state/inputs`, and repeat `community-upgrade`.
 
 ## What it does not do
 
