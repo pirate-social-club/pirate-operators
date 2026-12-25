@@ -1242,7 +1242,8 @@ async function capturePredecessorBaseline(input: {
         // Both routes read the same index. Allow time for all three gateway
         // attempts, and accept only the predecessor's exact missing-file error.
         const read = (path: string) => fetchUpstreamHttps(input.ingress, ca, path, { origin: externalOrigin },
-          Math.max(1, Math.min(45_000, deadline - Date.now())));
+          // Keep the usual request timeout even on the final attempt.
+          Math.max(5_000, Math.min(45_000, deadline - Date.now())));
         const [communityRes, feedRes] = await Promise.all([read("/api/public/community"), read("/api/feed")]);
         const missing = (response: UpstreamHttpResponse) => response.status === 503 &&
           response.body.toString("utf8") === '{"error":"public_ipfs_unavailable"}';
