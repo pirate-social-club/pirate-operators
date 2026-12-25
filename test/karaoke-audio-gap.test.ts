@@ -32,7 +32,7 @@ function fixture(
     lines: [
       { lineId: "first", startMs: 0, endMs: 2000 },
       { lineId: "gap", startMs: 2500, endMs: 4500 },
-      { lineId: "last", startMs: 50000, endMs: 52000 },
+      { lineId: "last", startMs: 5000, endMs: 7000 },
     ],
     // No recognition in these boundary checks. The integration test exercises
     // real Worker sockets, provider commits, word mapping and final grading.
@@ -278,7 +278,8 @@ test("uncommitted audio before a provider drop is marked unmeasured before recon
     await relay.audio(frame(3, 3500, 4500));
     releaseReconnect();
     for (let i = 0; i < 200 && (adapters.length < 2 || !adapters[1]!.hasCommit()); i++)
-      await Promise.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    await new Promise<void>((resolve) => setImmediate(resolve));
     assert.equal(adapters.length, 2);
     await adapters[1]!.ackLastCommit([]);
     assert.equal(relay.measuredThroughMs, 4500);
