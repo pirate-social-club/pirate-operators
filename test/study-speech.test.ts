@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import {
   makeStudyTranscriber,
+  MAX_STUDY_SPEECH_RESPONSE_BYTES,
   StudySpeechError,
   STUDY_SPEECH_ENDPOINT,
 } from "../packages/study/speech-transcriber.ts";
@@ -32,7 +33,7 @@ test("Scribe transport pins model, retention, server credential and language wit
       const form = init?.body as FormData;
       assert.equal(form.get("model_id"), "scribe_v2");
       assert.equal(form.get("language_code"), "en");
-      assert.equal(form.get("timestamps_granularity"), "none");
+      assert.equal(form.get("timestamps_granularity"), "word");
       assert.equal(form.get("reference"), null);
       return Response.json({
         text: "Hold me close",
@@ -104,7 +105,7 @@ test("body deadline cancels stalled streams and byte limits stop oversized provi
         new Response(
           new ReadableStream({
             start(c) {
-              c.enqueue(new Uint8Array(65537));
+              c.enqueue(new Uint8Array(MAX_STUDY_SPEECH_RESPONSE_BYTES + 1));
             },
             cancel() {
               cancelled = true;
