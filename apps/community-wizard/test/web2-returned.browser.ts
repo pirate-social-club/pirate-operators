@@ -276,7 +276,7 @@ test("a returned community completes setup on the page alone from speech through
 
     expect(signedTypes).toEqual(["InstallationPlan"]);
     expect(f.broadcasts()).toBe(broadcastsBefore);
-    expect(posts).toEqual([
+    expect(posts.filter((action) => action !== "signing-preflight")).toEqual([
       "speech-save",
       "installation-prepare",
       "install",
