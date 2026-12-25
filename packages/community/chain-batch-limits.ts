@@ -28,8 +28,10 @@ export async function readBoundedRpcText(response: Response): Promise<string> {
 
 /** Statuses that can refuse a batch request as a whole (matches chain.ts). */
 const BATCH_REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 413, 415, 422]);
-const BATCH_WORD_RE = /\bbatch(?:es|ing)?\b/i;
-const EXPLICIT_RATE_RE = /\brate\b|throttl|quota|compute units|\bcu\/s\b|\brps\b|\bqps\b/i;
+const BATCH_REFUSAL_RE =
+  /\bbatch(?:es|ing)?\b.*(?:limit|size|large|max|exceed|too many|disabl|support|allow|enable|invalid|not permitted)|\b(?:too many|max(?:imum)?|exceed(?:s|ed)?|invalid|unsupported|disabled)\b.*\bbatch(?:es|ing)?\b/i;
+const EXPLICIT_RATE_RE =
+  /\brate\b|throttl|quota|compute units|\bcu\/s\b|\brps\b|\bqps\b|\bper\s+(?:sec(?:ond)?|min(?:ute)?|hour|day)\b|\b(?:second|minute|hour|day)\s+limit\b|\bdaily\s+limit\b/i;
 const GENERIC_LIMIT_RE = /limit exceeded|too many requests/i;
 
 function batchCallCount(body: unknown): number {
@@ -42,21 +44,37 @@ function batchCallCount(body: unknown): number {
   }
 }
 
-/** Extracts a single JSON-RPC error returned in place of a multi-call batch:
- * either a bare object `{ error }` or a 1-element list `[{ error }]`. */
+/** Extracts an unambiguous whole-batch JSON-RPC error returned in place of a
+ * multi-call batch: a bare object `{ error }` or a 1-element list `[{ error }]`
+ * that either has no/null call ID or carries explicit batch-refusal/throttle
+ * wording. Malformed result+error objects and ordinary addressed item errors
+ * return undefined so strict pairing rejects them without disabling batching. */
 function wholeBatchError(
   text: string,
   batchSize = 2,
 ): { code?: unknown; message?: unknown } | undefined {
   try {
     const parsed: unknown = JSON.parse(text);
-    const item = Array.isArray(parsed)
+    const wrapped = Array.isArray(parsed);
+    const item = wrapped
       ? (batchSize > 1 && parsed.length === 1 ? parsed[0] : undefined)
       : parsed;
     if (!item || typeof item !== "object" || Array.isArray(item)) return undefined;
-    const error = (item as { error?: unknown }).error;
-    if (error && typeof error === "object")
-      return error as { code?: unknown; message?: unknown };
+    const record = item as { id?: unknown; result?: unknown; error?: unknown };
+    if ("result" in record) return undefined;
+    const error = record.error;
+    if (!error || typeof error !== "object") return undefined;
+    const err = error as { code?: unknown; message?: unknown };
+    if (wrapped && record.id !== undefined && record.id !== null) {
+      const message = String(err.message ?? "");
+      const explicitGroup =
+        BATCH_REFUSAL_RE.test(message) ||
+        EXPLICIT_RATE_RE.test(message) ||
+        err.code === -32005 ||
+        err.code === 429;
+      if (!explicitGroup) return undefined;
+    }
+    return err;
   } catch {
     /* Not JSON, so no JSON-RPC error either. */
   }
@@ -66,13 +84,15 @@ function wholeBatchError(
 function isBatchRefusalObject(error: { code?: unknown; message?: unknown }): boolean {
   if (error.code === 429) return false;
   const message = String(error.message ?? "");
-  if (BATCH_WORD_RE.test(message) && !EXPLICIT_RATE_RE.test(message)) return true;
-  if (error.code === -32600 && !EXPLICIT_RATE_RE.test(message)) return true;
+  if (EXPLICIT_RATE_RE.test(message)) return false;
+  if (BATCH_REFUSAL_RE.test(message)) return true;
+  if (error.code === -32600) return true;
   return error.code === -32601;
 }
 
 /** True only when the whole batch received a single rate-limit JSON-RPC error
- * (bare object or 1-element list) rather than a batch-size/form refusal. */
+ * (bare object or unambiguous 1-element list) rather than a batch-size/form
+ * refusal. */
 export function isWholeBatchRateLimitError(text: string, batchSize = 2): boolean {
   const error = wholeBatchError(text, batchSize);
   if (!error || isBatchRefusalObject(error)) return false;
@@ -86,16 +106,17 @@ export function isWholeBatchRateLimitError(text: string, batchSize = 2): boolean
 }
 
 /** True when a whole-batch response refuses batching or the batch's size
- * (bare object or 1-element list for a multi-call batch). */
+ * (bare object or unambiguous 1-element list for a multi-call batch). */
 export function isWholeBatchRefusalError(text: string, batchSize = 2): boolean {
   const error = wholeBatchError(text, batchSize);
   return Boolean(error && isBatchRefusalObject(error));
 }
 
 /** Enforces the 10 MiB cap on batch replies and normalizes whole-batch HTTP 200
- * throttling to 429 (for retry) and batch-size/form refusals (including
- * 1-element list refusals) to a plain refusal status for immediate single-read
- * fallback in readBatchingFetch. */
+ * throttling to 429 (for retry), non-200 whole-batch throttling to a bare
+ * rate-limit error (so chain.ts fails the batch without splitting or disabling
+ * batching), and batch-size/form refusals (including 1-element list refusals)
+ * to a plain refusal status for immediate single-read fallback. */
 export async function normalizeBatchRpcResponse(
   response: Response,
   init?: RequestInit,
@@ -105,8 +126,17 @@ export async function normalizeBatchRpcResponse(
   if (response.status !== 200 && !BATCH_REFUSAL_STATUSES.has(response.status))
     return response;
   const text = await readBoundedRpcText(response);
-  if (response.status === 200 && isWholeBatchRateLimitError(text, batchSize)) {
-    return new Response(text, { status: 429 });
+  if (isWholeBatchRateLimitError(text, batchSize)) {
+    if (response.status === 200) return new Response(text, { status: 429 });
+    const error = wholeBatchError(text, batchSize);
+    return new Response(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: null,
+        error: { code: -32005, message: String(error?.message ?? "rate limited") },
+      }),
+      { status: response.status, headers: { "content-type": "application/json" } },
+    );
   }
   if (isWholeBatchRefusalError(text, batchSize)) {
     return new Response("batch refused", {

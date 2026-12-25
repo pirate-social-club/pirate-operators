@@ -388,10 +388,12 @@ test("startup falls back immediately on batch-size refusals (bare object or 1-el
     assert.equal(fallback.requests.length, 16, item.name);
   }
 
-  // Same bare-object and 1-element-list batch-size refusals through batchLimitsAsStatus.
-  for (const body of [
-    { jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } },
-    [{ jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } }],
+  // Same bare-object and 1-element-list batch-size refusals (200 and 400) through batchLimitsAsStatus.
+  for (const { status: refusalStatus, body } of [
+    { status: 200, body: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } } },
+    { status: 400, body: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } } },
+    { status: 200, body: [{ jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } }] },
+    { status: 400, body: [{ jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } }] },
   ]) {
     const requests: boolean[] = [];
     const waits: number[] = [];
@@ -402,7 +404,7 @@ test("startup falls back immediately on batch-size refusals (bare object or 1-el
           requests.push(Array.isArray(parsed));
           if (Array.isArray(parsed) && parsed.length > 10) {
             return new Response(JSON.stringify(body), {
-              status: 200,
+              status: refusalStatus,
               headers: { "content-type": "application/json" },
             });
           }
@@ -426,24 +428,118 @@ test("startup falls back immediately on batch-size refusals (bare object or 1-el
     assert.deepEqual(waits, []);
   }
 
-  // True throttling wrapped in a 1-element list still retries as a batch without splitting.
-  const wrappedRateLimit = JSON.stringify([
+  // Time-based throttling (including wording containing "batch" or code -32600)
+  // and wrapped 1-element list throttling at HTTP 200 retry as batches, never split.
+  for (const body of [
+    { jsonrpc: "2.0", id: null, error: { code: -32005, message: "Too many requests per second for batch calls" } },
+    { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Too many requests per second" } },
+    [{ jsonrpc: "2.0", id: null, error: { code: -32005, message: "Rate limit exceeded" } }],
+  ]) {
+    const throttled = openRpc((parsed, attempt) =>
+      attempt === 1
+        ? new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } })
+        : Response.json((parsed as RpcCall[]).map(rpcAnswer)),
+    );
+    assert.deepEqual(
+      await Promise.all([
+        throttled.client.getBalance({ address: account(1) }),
+        throttled.client.getBalance({ address: account(2) }),
+      ]),
+      [1n, 2n],
+    );
+    assert.deepEqual(throttled.requests.map((r) => r.batch), [true, true]);
+    assert.deepEqual(throttled.waits, [250]);
+  }
+
+  // HTTP 400 wrapped/bare true throttling fails the batch without splitting or disabling batching on the next burst.
+  for (const body of [
     { jsonrpc: "2.0", id: null, error: { code: -32005, message: "Rate limit exceeded" } },
-  ]);
-  const throttled = openRpc((parsed, attempt) =>
-    attempt === 1
-      ? new Response(wrappedRateLimit, { status: 200, headers: { "content-type": "application/json" } })
-      : Response.json((parsed as RpcCall[]).map(rpcAnswer)),
-  );
-  assert.deepEqual(
-    await Promise.all([
-      throttled.client.getBalance({ address: account(1) }),
-      throttled.client.getBalance({ address: account(2) }),
-    ]),
-    [1n, 2n],
-  );
-  assert.deepEqual(throttled.requests.map((r) => r.batch), [true, true]);
-  assert.deepEqual(throttled.waits, [250]);
+    [{ jsonrpc: "2.0", id: null, error: { code: -32005, message: "Rate limit exceeded" } }],
+  ]) {
+    // Via startupReads:
+    let failFirst = true;
+    const startup400 = openRpc((parsed) => {
+      if (failFirst) {
+        failFirst = false;
+        return new Response(JSON.stringify(body), { status: 400, headers: { "content-type": "application/json" } });
+      }
+      return Response.json(Array.isArray(parsed) ? parsed.map(rpcAnswer) : rpcAnswer(parsed));
+    });
+    const r1 = await Promise.allSettled([
+      startup400.client.getBalance({ address: account(1) }),
+      startup400.client.getBalance({ address: account(2) }),
+    ]);
+    assert.deepEqual(r1.map((s) => s.status), ["rejected", "rejected"]);
+    assert.deepEqual(startup400.requests.map((r) => r.batch), [true]);
+    assert.deepEqual(startup400.waits, []);
+    assert.deepEqual(
+      await Promise.all([
+        startup400.client.getBalance({ address: account(3) }),
+        startup400.client.getBalance({ address: account(4) }),
+      ]),
+      [3n, 4n],
+    );
+    assert.deepEqual(startup400.requests.map((r) => r.batch), [true, true]);
+
+    // Via batchLimitsAsStatus:
+    const reqs: boolean[] = [];
+    const waits: number[] = [];
+    let failLimits = true;
+    const send = readBatchingFetch(
+      readRetryingFetch(
+        batchLimitsAsStatus(async (_url, init) => {
+          const parsed = JSON.parse(String(init?.body)) as RpcCall | RpcCall[];
+          reqs.push(Array.isArray(parsed));
+          if (failLimits) {
+            failLimits = false;
+            return new Response(JSON.stringify(body), { status: 400, headers: { "content-type": "application/json" } });
+          }
+          return Response.json(Array.isArray(parsed) ? parsed.map(rpcAnswer) : rpcAnswer(parsed));
+        }),
+        async (ms) => { waits.push(ms); },
+      ),
+    );
+    const ask = (id: number) => send("https://rpc.example", {
+      method: "POST",
+      body: JSON.stringify({ jsonrpc: "2.0", id, method: "eth_getBalance", params: [account(id)] }),
+    });
+    const b1 = await Promise.allSettled([ask(1), ask(2)]);
+    assert.deepEqual(b1.map((s) => s.status), ["rejected", "rejected"]);
+    assert.deepEqual(reqs, [true]);
+    assert.deepEqual(waits, []);
+    const b2 = await Promise.all([ask(3), ask(4)]);
+    assert.deepEqual(await Promise.all(b2.map(async (r) => ((await r.json()) as { result: string }).result)), ["0x3", "0x4"]);
+    assert.deepEqual(reqs, [true, true]);
+  }
+
+  // Addressed 1-element item error or malformed result+error rejects incomplete without disabling batching.
+  for (const malformedBody of [
+    [{ jsonrpc: "2.0", id: 0, error: { code: -32601, message: "Method not found" } }],
+    [{ jsonrpc: "2.0", id: null, result: "0x1", error: { code: -32600, message: "batch size limit exceeded" } }],
+  ]) {
+    let corruptFirst = true;
+    const partial = openRpc((parsed) => {
+      if (corruptFirst) {
+        corruptFirst = false;
+        return new Response(JSON.stringify(malformedBody), { status: 200, headers: { "content-type": "application/json" } });
+      }
+      return Response.json(Array.isArray(parsed) ? parsed.map(rpcAnswer) : rpcAnswer(parsed));
+    });
+    const first = await Promise.allSettled(
+      thirteen.map((n) => partial.client.getBalance({ address: account(n) })),
+    );
+    assert.ok(first.every((s) => s.status === "rejected"));
+    assert.deepEqual(partial.requests.map((r) => r.batch), [true]);
+    assert.deepEqual(partial.waits, []);
+    assert.deepEqual(
+      await Promise.all([
+        partial.client.getBalance({ address: account(1) }),
+        partial.client.getBalance({ address: account(2) }),
+      ]),
+      [1n, 2n],
+    );
+    assert.deepEqual(partial.requests.map((r) => r.batch), [true, true]);
+  }
 });
 
 test("startupRpcFetch retries only RETRYABLE_READ_METHODS and sends eth_sendRawTransaction once", async () => {
