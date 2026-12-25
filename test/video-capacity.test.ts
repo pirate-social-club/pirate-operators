@@ -12,7 +12,7 @@ import { listenCommunityRelease } from "../deploy/linux/community-release-socket
 import { ensRenewalOverdue } from "../deploy/linux/community-ens-overdue.ts";
 import { postRoomAfterUpgrade, readPostRoom } from "../deploy/linux/community-post-room.ts";
 import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
-import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, POST_ROOM_LOW, postRoom, readMediaDisk, uploadsLeave, WRITE_BACK_ROOM_MIN } from "../packages/community-media/room.ts";
+import { copyNeeds, DISK_RESERVE, MEDIA_CACHE_MIN_AGE_MS, mediaDisk, mediaRoom, POST_ROOM_LOW, postRoom, readMediaDisk, uploadsLeave, WRITE_BACK_ROOM_MIN } from "../packages/community-media/room.ts";
 import { canonical, CommunityError, hashJson } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { VIDEO_HELD_PATH, VIDEO_PIN_PATH, videoPinRequest, videoPinScope } from "../packages/community-media/video-pin.ts";
@@ -867,6 +867,7 @@ test("without write-back room a missing video still plays without keeping a loca
   const f = await videos(t);
   const post = await f.publish("no_room_video");
   const intent = post.videoPost!.video;
+  f.setNow(f.now() + MEDIA_CACHE_MIN_AGE_MS);
   f.service.ports.cacheLimitBytes = 0;
   await f.service.recover();
   assert.equal(await f.media.head(post.renditionKey!), null);
@@ -920,7 +921,8 @@ test("published videos stay past 30 days while under the cap and room stays avai
   assert.ok(await f.media.head(post.renditionKey!));
   assert.deepEqual([pinCalls, readCalls], [0, 0]);
 
-  // Below POST_ROOM_LOW: trims under the three checks (even at age 0).
+  // Below POST_ROOM_LOW: trims old videos under the three checks, but never drops
+  // anything posted, fetched back or played within the last seven days.
   const fresh = await f.publish("fresh_low_disk_video");
   pinCalls = 0;
   readCalls = 0;
@@ -930,7 +932,20 @@ test("published videos stay past 30 days while under the cap and room stays avai
   assert.equal((await f.repository.get(post.id)).renditionTrimmed, true);
   assert.equal(pinCalls, 2);
   assert.equal(readCalls, 1);
-  // Next sweep trims the age-0 video too while disk room remains low.
+
+  // Even at 0 upload room and one millisecond short of 7 days, the fresh video stays.
+  pinCalls = 0;
+  readCalls = 0;
+  f.service.ports.diskRoom = async () => 0;
+  await f.service.recover();
+  assert.ok(await f.media.head(fresh.renditionKey!));
+  f.setNow(f.now() + MEDIA_CACHE_MIN_AGE_MS - 1);
+  await f.service.recover();
+  assert.ok(await f.media.head(fresh.renditionKey!));
+  assert.deepEqual([pinCalls, readCalls], [0, 0]);
+
+  // Once 7 full days have passed with no play, low disk room trims it.
+  f.setNow(f.now() + 1);
   await f.service.recover();
   assert.equal(await f.media.head(fresh.renditionKey!), null);
   assert.equal((await f.repository.get(fresh.id)).renditionTrimmed, true);
@@ -981,13 +996,14 @@ test("dropping a published video from disk immediately ends its 1-hour warm veri
     },
   });
 
-  // 1. Advance past retention first, then warm #702's 1-hour entry so the drop
-  // and post-drop check stay strictly inside that 1-hour window.
+  // 1. Advance past retention first, then warm #702's 1-hour entry with HEAD
+  // (which warms verification without counting as a user play) so the drop and
+  // post-drop check stay strictly inside that 1-hour window.
   f.setNow(f.now() + PUBLIC_RETENTION_MS);
-  assert.equal((await f.play(post.id))?.status, 206);
-  assert.deepEqual([counts.fullReads, counts.rangeReads], [1, 0]);
-  assert.equal((await f.play(post.id))?.status, 206);
-  assert.deepEqual([counts.fullReads, counts.rangeReads], [1, 1]);
+  assert.equal((await f.http(`/api/media/${post.id}/playback`, null, { method: "HEAD" }))?.status, 200);
+  assert.deepEqual([counts.fullReads, counts.headReads], [1, 0]);
+  assert.equal((await f.http(`/api/media/${post.id}/playback`, null, { method: "HEAD" }))?.status, 200);
+  assert.deepEqual([counts.fullReads, counts.headReads], [1, 1]);
 
   // 2. Dropping the local copy 1 second later ends the 1-hour warm entry immediately.
   f.setNow(f.now() + 1_000);
@@ -1053,9 +1069,13 @@ test("the local copy of a video stays until its pinned copy was read back", asyn
     "one notice for each video",
   );
 
-  // Back again: the next day every local copy goes, one with each sweep.
+  // Back again: because all three were just played, they stay protected for 7 days.
   f.objects.set(cid(posts[0]!), pinned);
   f.setNow(f.now() + 86_400_000);
+  await sweeps(3);
+  assert.equal(await local(), 3);
+  // Once 7 days pass since those plays, every local copy goes, one with each sweep.
+  f.setNow(f.now() + MEDIA_CACHE_MIN_AGE_MS);
   await sweeps(3);
   assert.equal(await local(), 0);
   assert.equal(notices.length, 3);
@@ -1658,7 +1678,17 @@ test("evicts least-recently-played published videos and finished routines first,
   });
   assert.equal(notModified?.status, 304);
 
-  // Cap at 2 items: newerVideo (least recently used) leaves first; next sweep stops.
+  // Within 7 days of posting or playing, nothing drops even at cacheLimitBytes = 0 or diskRoom = 0.
+  f.service.ports.cacheLimitBytes = 0;
+  f.service.ports.diskRoom = async () => 0;
+  await f.service.recover();
+  assert.ok(await f.media.head(newerVideo.renditionKey!));
+  assert.ok(await f.media.head(finishedRoutine.renditionKey!));
+  assert.ok(await f.media.head(olderVideo.renditionKey!));
+  f.service.ports.diskRoom = undefined;
+
+  // After 7 days, cap at 2 items: newerVideo (least recently used) leaves first; next sweep stops.
+  f.setNow(f.now() + MEDIA_CACHE_MIN_AGE_MS);
   f.service.ports.cacheLimitBytes = 2 * f.source.length;
   await f.service.recover();
   assert.equal(await f.media.head(newerVideo.renditionKey!), null);
@@ -1677,7 +1707,7 @@ test("evicts least-recently-played published videos and finished routines first,
   assert.ok(await f.media.head(olderVideo.renditionKey!));
   assert.ok(await f.media.head(pendingRoutine.renditionKey!));
 
-  // Playing the evicted routine restores it and updates its play time past olderVideo.
+  // Playing the evicted routine restores it and protects it for another 7 days.
   f.setNow(f.now() + 1_000);
   const restored = await f.play(finishedRoutine.id);
   assert.equal(restored?.status, 206);
@@ -1685,17 +1715,56 @@ test("evicts least-recently-played published videos and finished routines first,
   assert.ok(await f.media.head(finishedRoutine.renditionKey!));
   assert.equal((await f.repository.get(finishedRoutine.id)).renditionTrimmed, undefined);
 
-  // Now olderVideo is older than restored finishedRoutine, so olderVideo leaves.
+  // Now olderVideo is > 7 days old while restored finishedRoutine is fresh, so olderVideo leaves.
   await f.service.recover();
   assert.equal(await f.media.head(olderVideo.renditionKey!), null);
   assert.ok(await f.media.head(finishedRoutine.renditionKey!));
 
-  // Cap at 0: finishedRoutine leaves, while routinePending never leaves.
+  // Cap at 0: freshly restored finishedRoutine stays for 7 days, then leaves while routinePending never leaves.
   f.service.ports.cacheLimitBytes = 0;
+  await f.service.recover();
+  assert.ok(await f.media.head(finishedRoutine.renditionKey!));
+  f.setNow(f.now() + MEDIA_CACHE_MIN_AGE_MS);
   await f.service.recover();
   assert.equal(await f.media.head(finishedRoutine.renditionKey!), null);
   await f.service.recover();
   assert.ok(await f.media.head(pendingRoutine.renditionKey!));
+});
+
+test("refused video drops do not count towards the cache limit and never push out newer healthy videos", async (t) => {
+  const f = await videos(t);
+  const oldMissing = await f.publish("refused_old_video");
+  f.setNow(f.now() + 1_000);
+  const healthyNew = await f.publish("healthy_new_video");
+  f.setNow(f.now() + MEDIA_CACHE_MIN_AGE_MS);
+
+  const video = f.service.ports.video!;
+  const { pin } = video;
+  const askedPosts: string[] = [];
+  video.pin = async (request) => {
+    const frame = await request.clone().arrayBuffer();
+    const offset = 4 + new DataView(frame).getUint32(0);
+    const { message } = JSON.parse(new TextDecoder().decode(frame.slice(4, offset)));
+    const postId = String(message.scope.postId);
+    askedPosts.push(postId);
+    if (postId === oldMissing.videoPost!.postId) {
+      return Response.json({ storage: "missing" });
+    }
+    return pin(request);
+  };
+
+  // Limit fits one video. Sweep 1 tries oldMissing, gets "missing", and defers it for 24 h.
+  f.service.ports.cacheLimitBytes = f.source.length;
+  await f.service.recover();
+  assert.ok(await f.media.head(oldMissing.renditionKey!));
+  assert.ok(await f.media.head(healthyNew.renditionKey!));
+  assert.deepEqual(askedPosts, [oldMissing.videoPost!.postId]);
+
+  // Sweep 2 excludes deferred oldMissing from the cap count, so healthyNew is untouched.
+  await f.service.recover();
+  assert.ok(await f.media.head(oldMissing.renditionKey!));
+  assert.ok(await f.media.head(healthyNew.renditionKey!));
+  assert.deepEqual(askedPosts, [oldMissing.videoPost!.postId]);
 });
 
 test("VIDEO_HELD_PATH accepts role audio on the real pin executor while VIDEO_PIN_PATH refuses it", async (t) => {

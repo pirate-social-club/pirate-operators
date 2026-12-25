@@ -24,6 +24,11 @@ import {
   createDancePublishedSongProjection,
   probeDanceSongAudio,
 } from "../services/dance-song-projection.ts";
+import { readMediaPlayed } from "../services/media-cache-state.ts";
+import {
+  publicIpfsCache,
+  publicIpfsCacheKey,
+} from "../services/public-ipfs-cache.ts";
 
 const h = (s: string) => keccak256(new TextEncoder().encode(s));
 
@@ -462,5 +467,84 @@ test("server-owned song projection proves verified post terms and refuses revisi
   } finally {
     await allowed.dispose();
     await blocked.dispose();
+  }
+});
+
+test("song projection reuses measured duration without downloading evicted audio, re-caching it, or counting as played", async () => {
+  const f = await publishedCatalogSongFixture("Cached duration song", true);
+  try {
+    const cid = f.audio.uri.slice(7);
+    const cacheKey = publicIpfsCacheKey(f.audio.uri, f.audio.sha256);
+    const contentCache = publicIpfsCache(f.f.media);
+    let audioDownloads = 0;
+    const baseTransport = f.reads.transport;
+    const key = songKeyOf({
+      chainId: 6343,
+      posts: f.config.postsContract,
+      communityId: f.config.communityId,
+      postId: f.post.postId,
+    });
+    const projection = createDancePublishedSongProjection({
+      db: f.f.db,
+      config: f.config,
+      reads: {
+        ...f.reads,
+        contentCache,
+        transport: async (request) => {
+          if (new URL(request.url).pathname.endsWith(cid)) audioDownloads++;
+          return baseTransport(request);
+        },
+      },
+      currentConfiguration: async () => f.config,
+    });
+
+    // First measurement when audio is evicted from R2: probes once, does NOT
+    // write evicted audio back to R2, and does NOT mark the song as played.
+    assert.equal(await f.f.media.head(cacheKey), null);
+    const first = await projection(key, 1);
+    assert.equal(audioDownloads, 1);
+    assert.equal(first.durationSamples, 250 * 1152);
+    assert.equal(await f.f.media.head(cacheKey), null);
+    assert.equal(
+      (await readMediaPlayed(f.f.db, f.config.communityId)).size,
+      0,
+    );
+
+    // Subsequent feed/projection checks download 0 audio bytes even when audio storage is offline.
+    audioDownloads = 0;
+    const offlineReads = {
+      ...f.reads,
+      contentCache,
+      transport: async (request: Request) => {
+        if (new URL(request.url).pathname.endsWith(cid)) {
+          audioDownloads++;
+          return new Response("offline", { status: 503 });
+        }
+        return baseTransport(request);
+      },
+    };
+    const offlineProjection = createDancePublishedSongProjection({
+      db: f.f.db,
+      config: f.config,
+      reads: offlineReads,
+      currentConfiguration: async () => f.config,
+    });
+    const offlineByPostId = createDancePublishedSongFactsByPostId({
+      db: f.f.db,
+      config: f.config,
+      reads: offlineReads,
+      currentConfiguration: async () => f.config,
+    });
+    const second = await offlineProjection(key, 1);
+    const third = await offlineByPostId(f.post.postId);
+    assert.equal(audioDownloads, 0);
+    assert.equal(second.durationSamples, first.durationSamples);
+    assert.equal(third.durationSamples, first.durationSamples);
+    assert.equal(
+      (await readMediaPlayed(f.f.db, f.config.communityId)).size,
+      0,
+    );
+  } finally {
+    await f.dispose();
   }
 });

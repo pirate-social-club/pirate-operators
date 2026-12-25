@@ -158,8 +158,8 @@ export async function openCopy(input: { copy: string; privateKeyFile: string; fo
   }
   const about = { site: header!.site, createdAt: header!.createdAt, folder, files, databases };
   const report = await readFile(join(folder, REPORT), "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return "{}"; throw error; });
-  const { notComplete, leftOut } = JSON.parse(report) as { notComplete?: unknown; leftOut?: unknown };
-  const result = { ...about, notComplete, leftOut };
+  const { notComplete, leftOut, onlyInStorage } = JSON.parse(report) as { notComplete?: unknown; leftOut?: unknown; onlyInStorage?: unknown };
+  const result = { ...about, notComplete, leftOut, ...(onlyInStorage !== undefined ? { onlyInStorage } : {}) };
   check(!damaged.length, "copy_database_damaged", { ...result, damaged });
   // Without it nobody can tell whether media is missing. The folder stays.
   check(Array.isArray(notComplete) && Array.isArray(leftOut), "copy_report_missing", about);

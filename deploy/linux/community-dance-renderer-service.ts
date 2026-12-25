@@ -88,6 +88,8 @@ export interface CommunityDanceRendererServiceInputs {
   ffmpeg: PinnedFfmpegObservation;
   audioCache?: HostVerifiedAudioCache;
   audioCacheDir?: string;
+  mediaObjectsDir?: string;
+  canPruneAudioFile?: (audioSha256: string, size: number) => Promise<boolean>;
   ipfsGateways?: readonly string[];
   ipfsTransport?: IpfsTransport;
   ipfsTimeoutMs?: number;
@@ -125,7 +127,11 @@ export function communityDanceRendererService(
   const ipfsTimeoutMs = input.ipfsTimeoutMs ?? DEFAULT_AUDIO_IPFS_TIMEOUT_MS;
   const audioCache =
     input.audioCache ??
-    createHostVerifiedAudioCache({ directory: input.audioCacheDir });
+    createHostVerifiedAudioCache({
+      directory: input.audioCacheDir,
+      mediaObjectsDir: input.mediaObjectsDir,
+      canPruneFile: input.canPruneAudioFile,
+    });
   const fallbackTransport = boundedGatewayTransport(
     input.ipfsGateways ?? publicGateways,
     ipfsTimeoutMs,

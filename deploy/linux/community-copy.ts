@@ -135,8 +135,14 @@ const STORED: [tables: string[], query: string][] = [
     SELECT community_id, cover_ref AS ref FROM community_profiles WHERE cover_ref LIKE '/api/public/authors/%')`],
   [["community_media"], `SELECT key, key AS object FROM (
     SELECT json_extract(body,CASE WHEN state IN ('queued','processing') THEN '$.sourceKey' ELSE '$.renditionKey' END) AS key
-    FROM community_media WHERE state IN ('queued','processing','publishing') OR state='ready' AND expires_at>:now AND
-      (purpose='private-review' OR json_extract(body,'$.renditionTrimmed') IS NULL))
+    FROM community_media WHERE state IN ('queued','processing','publishing') OR (
+      state='ready' AND expires_at>:now AND (
+        purpose<>'public-feed'
+        OR COALESCE(json_extract(body,'$.publicationConsent'),'')<>'pirate.public-video/1'
+        OR json_extract(body,'$.videoPost.transactionHash') IS NULL
+        OR COALESCE(json_extract(body,'$.videoPost.routinePending'),0)<>0
+        OR COALESCE(json_extract(body,'$.renditionTrimmed'),0)<>1
+      )))
     WHERE key IS NOT NULL`],
   // One broadcast has thousands of files, so the answer names it once.
   [["live_broadcasts", "live_swarm_publication_events"], `SELECT folder||'/swarm-version/'||printf('%08d',sequence)||'/'||path AS key, folder AS object FROM (
@@ -214,6 +220,129 @@ function notIndexed(application: string, index: Set<string>, now: number) {
     }
   } finally { db.close(); }
   return [...gone];
+}
+
+const IPFS_URI_RE = /^ipfs:\/\/([a-z0-9]{16,128})$/i;
+const BYTES32_RE = /^0x[0-9a-f]{64}$/;
+
+function audioCacheObject(raw: unknown): { key: string; bytes: number } | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const entry = raw as { uri?: unknown; sha256?: unknown; byteLength?: unknown; mediaType?: unknown };
+  const cid = typeof entry.uri === "string" ? IPFS_URI_RE.exec(entry.uri)?.[1] : undefined;
+  const sha = typeof entry.sha256 === "string" ? entry.sha256.toLowerCase() : "";
+  const bytes = typeof entry.byteLength === "number" && Number.isSafeInteger(entry.byteLength) && entry.byteLength > 0 ? entry.byteLength : 0;
+  if (!cid || !BYTES32_RE.test(sha) || entry.mediaType !== "audio/mpeg") return undefined;
+  return { key: `public-ipfs/v1/${cid}/${sha}`, bytes };
+}
+
+interface StorageOnlyObject { object: string; bytes: number }
+interface StorageOnlySummary { files: number; bytes: number; objects: StorageOnlyObject[] }
+
+/** Published media whose local files are no longer on the server and therefore
+ * exist only in the community's storage (not inside this copy). */
+function storageOnly(application: string, index: Set<string>, now: number): StorageOnlySummary {
+  const db = new DatabaseSync(application, { readOnly: true });
+  const objects = new Map<string, number>();
+  const hasTable = (name: string) =>
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name) !== undefined;
+  const hasColumn = (table: string, name: string) =>
+    db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name=?`).get(name) !== undefined;
+  const safeBytes = (value: unknown) =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  const record = (object: string, bytes: number) => {
+    const prev = objects.get(object);
+    if (prev === undefined || bytes > prev) objects.set(object, bytes);
+  };
+  try {
+    if (hasTable("community_media")) {
+      for (const row of db.prepare(
+        `SELECT json_extract(body,'$.renditionKey') AS key,
+                COALESCE(json_extract(body,'$.rendition.bytes'), json_extract(body,'$.videoPost.video.byteLength'), 0) AS bytes
+         FROM community_media
+         WHERE state='ready' AND purpose='public-feed' AND expires_at>:now
+           AND json_extract(body,'$.publicationConsent')='pirate.public-video/1'
+           AND json_extract(body,'$.videoPost.transactionHash') IS NOT NULL
+           AND COALESCE(json_extract(body,'$.videoPost.routinePending'),0)=0
+           AND json_extract(body,'$.renditionTrimmed')=1
+           AND json_extract(body,'$.renditionKey') IS NOT NULL`,
+      ).iterate({ now })) {
+        const key = String(row.key);
+        if (!index.has(key)) record(key, safeBytes(row.bytes));
+      }
+    }
+
+    const audioByPostId = new Map<string, { key: string; bytes: number }>();
+    if (hasTable("public_post_revisions")) {
+      for (const row of db.prepare(
+        `SELECT post_id, manifest_json FROM public_post_revisions
+         WHERE quarantined=0 ORDER BY revision DESC`,
+      ).iterate()) {
+        const postId = String(row.post_id);
+        if (audioByPostId.has(postId)) continue;
+        try {
+          const manifest = JSON.parse(String(row.manifest_json)) as { media?: unknown[] };
+          const audio = Array.isArray(manifest.media)
+            ? manifest.media.find(item => item && typeof item === "object" && (item as { role?: unknown }).role === "audio")
+            : undefined;
+          const found = audioCacheObject(audio);
+          if (found) audioByPostId.set(postId, found);
+        } catch { /* Ignore malformed rows. */ }
+      }
+    }
+
+    const localSubmissionPosts = new Set<string>();
+    if (hasTable("media_submissions") && hasColumn("media_submissions", "submission_id")) {
+      const hasPostId = hasColumn("media_submissions", "post_id");
+      const hasAudioBytes = hasColumn("media_submissions", "audio_bytes");
+      const hasJobs = hasTable("publication_jobs");
+      const hasProgress = hasJobs && hasColumn("publication_jobs", "progress_json");
+      const hasKaraoke = hasTable("karaoke_state");
+      if (hasPostId) {
+        for (const row of db.prepare(
+          "SELECT post_id FROM media_submissions WHERE upload_state='sealed' AND post_id IS NOT NULL",
+        ).iterate()) {
+          localSubmissionPosts.add(String(row.post_id));
+        }
+      }
+      if (hasJobs && hasKaraoke) {
+        const query = `SELECT s.object_key AS object_key,
+            ${hasPostId ? "s.post_id" : "NULL"} AS post_id,
+            ${hasAudioBytes ? "s.audio_bytes" : "0"} AS audio_bytes,
+            ${hasProgress ? "j.progress_json" : "NULL"} AS progress_json
+          FROM media_submissions s
+          JOIN publication_jobs j ON j.submission_id=s.submission_id
+          JOIN karaoke_state k ON k.key='mediaCache:stagingTrimmed:'||s.submission_id
+          WHERE s.upload_state='sealed' AND j.phase='published'`;
+        for (const row of db.prepare(query).iterate()) {
+          const stagingKey = String(row.object_key);
+          const postId = row.post_id ? String(row.post_id) : undefined;
+          let cached: { key: string; bytes: number } | undefined;
+          if (typeof row.progress_json === "string") {
+            try {
+              const progress = JSON.parse(row.progress_json) as { pin_audio?: { pin?: unknown } };
+              cached = audioCacheObject(progress.pin_audio?.pin);
+            } catch { /* Fall back to public_post_revisions. */ }
+          }
+          if (!cached && postId) cached = audioByPostId.get(postId);
+          if (index.has(stagingKey) || (cached && index.has(cached.key))) continue;
+          record(cached?.key ?? stagingKey, cached?.bytes || safeBytes(row.audio_bytes));
+        }
+      }
+    }
+
+    for (const [postId, cached] of audioByPostId) {
+      if (localSubmissionPosts.has(postId) || index.has(cached.key)) continue;
+      record(cached.key, cached.bytes);
+    }
+  } finally { db.close(); }
+  const list = [...objects.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([object, bytes]) => ({ object, bytes }));
+  return {
+    files: list.length,
+    bytes: list.reduce((sum, item) => sum + item.bytes, 0),
+    objects: list,
+  };
 }
 
 /** An upgrade or a restore that is not finished. The database and the records can
@@ -432,7 +561,9 @@ export async function writeCommunityCopy(input: {
       if (application.length !== 1) throw new CopyRefused("copy_community_database_not_one", { found: application.map(([, row]) => row.name) });
       // Without the disk of the media the store makes a new index at the first request, and
       // the site soon fills it again. Only the community's own rows say what was in the old one.
-      const unnamed = notIndexed(join(work, String(application[0]![0])), stored, Date.now());
+      const snapshotAt = Date.now(), applicationDb = join(work, String(application[0]![0]));
+      const unnamed = notIndexed(applicationDb, stored, snapshotAt);
+      const onlyInStorage = storageOnly(applicationDb, stored, snapshotAt);
       const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0);
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
@@ -481,14 +612,19 @@ export async function writeCommunityCopy(input: {
           notComplete.push({ object: named(handshake.key), reason: `the key of the Handshake name ${handshake.name} does not fit its certificate` });
       }
       // Also in the copy itself, because nobody may have read the answer of this run.
-      const report = { notComplete, leftOut: [...leftOut, ...removed] }, text = Buffer.from(JSON.stringify(report));
+      const report = { notComplete, leftOut: [...leftOut, ...removed], onlyInStorage }, text = Buffer.from(JSON.stringify(report));
       await writer.file(REPORT, text.length, [text]); count++;
       // The machine that pulls reads a short answer, in which no list of media hides a file
       // that the site needs. The copy has the whole lists.
       const first = notComplete.length > ANSWERED ? [...notComplete.slice(media), ...notComplete.slice(0, media)] : notComplete;
-      const more = Object.fromEntries(Object.entries(report).filter(([, rows]) => rows.length > ANSWERED).map(([list, rows]) => [list, rows.length]));
+      const more: Record<string, number> = {};
+      if (notComplete.length > ANSWERED) more.notComplete = notComplete.length;
+      if (report.leftOut.length > ANSWERED) more.leftOut = report.leftOut.length;
+      if (onlyInStorage.objects.length > ANSWERED) more.onlyInStorage = onlyInStorage.objects.length;
       return await writer.finish({ files: count, databases: databases.length, objects: copied.size,
-        notComplete: first.slice(0, ANSWERED), leftOut: report.leftOut.slice(0, ANSWERED), ...(Object.keys(more).length ? { all: more } : {}) });
+        notComplete: first.slice(0, ANSWERED), leftOut: report.leftOut.slice(0, ANSWERED),
+        onlyInStorage: { files: onlyInStorage.files, bytes: onlyInStorage.bytes, objects: onlyInStorage.objects.slice(0, ANSWERED) },
+        ...(Object.keys(more).length ? { all: more } : {}) });
     }
   } finally {
     await closeLate();

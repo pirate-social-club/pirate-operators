@@ -50,18 +50,96 @@ export const ipfsPlayedKey = (
 export const stagingTrimmedKey = (submissionId: string) =>
   `mediaCache:stagingTrimmed:${submissionId}`;
 
-/** Records that a published song or video was played at `now`. Never throws:
- * playback must not fail if a minimal test DB lacks karaoke_state or is busy. */
+export const songAudioDurationKey = (
+  uri: string,
+  digest: Hex,
+  byteLength: number,
+) => `songAudioDuration:${publicIpfsCacheKey(uri, digest)}:${byteLength}`;
+
+const durationByDb = new WeakMap<D1Database, Map<string, number>>();
+const DURATION_MEMORY_LIMIT = 4_096;
+
+function rememberDuration(db: D1Database, key: string, samples: number) {
+  let map = durationByDb.get(db);
+  if (!map) {
+    map = new Map();
+    durationByDb.set(db, map);
+  }
+  map.delete(key);
+  map.set(key, samples);
+  while (map.size > DURATION_MEMORY_LIMIT) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+/** Reads a previously verified 48 kHz sample count for immutable song audio so
+ * feed refreshes never re-download evicted audio bytes. */
+export async function readSongAudioDuration(
+  db: D1Database | undefined,
+  uri: string,
+  digest: Hex,
+  byteLength: number,
+): Promise<number | undefined> {
+  if (!db) return undefined;
+  const key = songAudioDurationKey(uri, digest, byteLength);
+  const inMem = durationByDb.get(db)?.get(key);
+  if (inMem !== undefined) return inMem;
+  try {
+    const row = await db
+      .prepare("SELECT value FROM karaoke_state WHERE key=?")
+      .bind(key)
+      .first<{ value: string }>();
+    const samples = row ? Number(row.value) : NaN;
+    if (Number.isSafeInteger(samples) && samples > 0) {
+      rememberDuration(db, key, samples);
+      return samples;
+    }
+  } catch {
+    /* Minimal test fixtures without karaoke_state probe on demand. */
+  }
+  return undefined;
+}
+
+/** Persists a verified 48 kHz sample count for immutable song audio. Never throws. */
+export async function noteSongAudioDuration(
+  db: D1Database | undefined,
+  uri: string,
+  digest: Hex,
+  byteLength: number,
+  samples: number,
+) {
+  if (!db || !Number.isSafeInteger(samples) || samples <= 0) return;
+  const key = songAudioDurationKey(uri, digest, byteLength);
+  rememberDuration(db, key, samples);
+  try {
+    await db
+      .prepare(
+        `INSERT INTO karaoke_state(key,value) VALUES(?,?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+      )
+      .bind(key, String(samples))
+      .run();
+  } catch {
+    /* Minimal test fixtures without karaoke_state still keep the in-memory value. */
+  }
+}
+
+/** Records that a published song or video was played or fetched back at `now`.
+ * Never throws: playback must not fail if a minimal test DB lacks karaoke_state. */
 export async function noteMediaPlayed(
   db: D1Database | undefined,
   key: string,
   now: number,
+  persist = false,
 ) {
   if (!db || !Number.isSafeInteger(now) || now <= 0) return;
   const map = memoryFor(db);
   const existing = map.get(key);
   const playedAt = Math.max(existing?.playedAt ?? 0, now);
   if (
+    !persist &&
     existing &&
     now >= existing.persistedAt &&
     now - existing.persistedAt < PLAY_WRITE_INTERVAL_MS
@@ -173,4 +251,15 @@ export async function noteStagingTrimmed(
     .bind(stagingTrimmedKey(submissionId), String(now), submissionId)
     .run();
   return result.meta.changes >= 1;
+}
+
+/** Rolls back a staging-trimmed marker when removing the local object fails. */
+export async function unnoteStagingTrimmed(
+  db: D1Database,
+  submissionId: string,
+) {
+  await db
+    .prepare("DELETE FROM karaoke_state WHERE key=?")
+    .bind(stagingTrimmedKey(submissionId))
+    .run();
 }

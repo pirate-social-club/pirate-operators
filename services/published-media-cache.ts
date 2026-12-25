@@ -30,6 +30,7 @@ import {
 } from "../packages/community-media/contracts.ts";
 import type { MediaRepository } from "../packages/community-media/repository.ts";
 import {
+  MEDIA_CACHE_MIN_AGE_MS,
   POST_ROOM_LOW,
   PUBLISHED_MEDIA_CACHE_BYTES,
 } from "../packages/community-media/room.ts";
@@ -50,6 +51,7 @@ import {
   ipfsPlayedKey,
   noteStagingTrimmed,
   readMediaPlayed,
+  unnoteStagingTrimmed,
   videoPlayedKey,
 } from "./media-cache-state.ts";
 import { publicIpfsCacheKey } from "./public-ipfs-cache.ts";
@@ -58,7 +60,6 @@ import { publicIpfsCacheKey } from "./public-ipfs-cache.ts";
  * the scheduler's 30-second lease. */
 const TRIM_MS = 15_000;
 const STORAGE_ASK_MS = 5_000;
-const MAX_CACHE_LIST_PAGES = 20;
 
 export interface PublishedMediaCachePorts {
   db: D1Database;
@@ -291,11 +292,10 @@ async function pinnedCopyReads(
 
 async function collectPublishedCandidates(
   ports: PublishedMediaCachePorts,
-): Promise<{ totalBytes: number; candidates: CacheCandidate[] }> {
+): Promise<CacheCandidate[]> {
   const { db, bucket, communityId } = ports;
   const played = await readMediaPlayed(db, communityId);
   const candidates: CacheCandidate[] = [];
-  let totalBytes = 0;
 
   const [hasMedia, hasSubmissions, hasJobs, hasRevisions, hasKaraokeState] =
     await Promise.all([
@@ -316,7 +316,8 @@ async function collectPublishedCandidates(
   if (hasRevisions) {
     const query =
       hasSubmissions && hasJobs
-        ? `SELECT r.post_id, r.manifest_json, COALESCE(s.sealed_at, j.updated_at, 0) AS published_at
+        ? `SELECT r.post_id, r.manifest_json,
+                  MAX(COALESCE(s.sealed_at, 0), COALESCE(j.updated_at, 0), COALESCE(s.created_at, 0)) AS published_at
            FROM public_post_revisions r
            LEFT JOIN media_submissions s ON s.post_id = r.post_id
            LEFT JOIN publication_jobs j ON j.submission_id = s.submission_id
@@ -356,7 +357,7 @@ async function collectPublishedCandidates(
     const { results } = await db
       .prepare(
         `SELECT s.submission_id, s.post_id, s.object_key, s.audio_sha256, s.audio_bytes,
-                COALESCE(s.sealed_at, s.created_at) AS published_at,
+                MAX(COALESCE(s.sealed_at, 0), COALESCE(j.updated_at, 0), COALESCE(s.created_at, 0)) AS published_at,
                 j.authority_json, j.progress_json
          FROM media_submissions s
          JOIN publication_jobs j ON j.submission_id = s.submission_id
@@ -384,7 +385,6 @@ async function collectPublishedCandidates(
         continue;
       }
       if (rowCommunity !== communityId) continue;
-      totalBytes += row.audio_bytes;
       let intent: PinIntent | null = null;
       try {
         const progress = object(JSON.parse(row.progress_json));
@@ -455,11 +455,9 @@ async function collectPublishedCandidates(
         !record.renditionKey?.startsWith(ports.mediaPrefix(record.id))
       )
         continue;
-      totalBytes += record.rendition.bytes;
-      const lastUsedAt =
-        played.get(videoPlayedKey(communityId, record.id)) ??
-        record.readyAt ??
-        record.createdAt;
+      const playedAt = played.get(videoPlayedKey(communityId, record.id)) ?? 0;
+      const postedAt = record.readyAt ?? record.createdAt;
+      const lastUsedAt = Math.max(playedAt, postedAt);
       candidates.push({
         kind: "video",
         priority: 1,
@@ -477,20 +475,20 @@ async function collectPublishedCandidates(
   // 3. Priority 1b: cached published song audio under public-ipfs/v1/.
   if (audioByCacheKey.size > 0) {
     let cursor: string | undefined;
-    for (let pageIndex = 0; pageIndex < MAX_CACHE_LIST_PAGES; pageIndex++) {
+    for (;;) {
       const page = await bucket.list({ prefix: "public-ipfs/v1/", cursor });
       for (const item of page.objects) {
         const matched = audioByCacheKey.get(item.key);
         if (!matched || item.size !== matched.intent.byteLength) continue;
-        totalBytes += item.size;
-        const lastUsedAt =
+        const playedAt =
           played.get(
             ipfsPlayedKey(
               communityId,
               matched.intent.uri,
               matched.intent.sha256,
             ),
-          ) ?? matched.publishedAt;
+          ) ?? 0;
+        const lastUsedAt = Math.max(playedAt, matched.publishedAt);
         candidates.push({
           kind: "song_cache",
           priority: 1,
@@ -502,12 +500,12 @@ async function collectPublishedCandidates(
           lastUsedAt,
         });
       }
-      if (!page.truncated || !page.cursor) break;
+      if (!page.truncated || !page.cursor || page.cursor === cursor) break;
       cursor = page.cursor;
     }
   }
 
-  return { totalBytes, candidates };
+  return candidates;
 }
 
 function compareCandidates(a: CacheCandidate, b: CacheCandidate) {
@@ -567,29 +565,75 @@ async function candidateStillActive(
   return true;
 }
 
+const isProtectedByAge = (lastUsedAt: number, now: number) =>
+  lastUsedAt > now || now - lastUsedAt < MEDIA_CACHE_MIN_AGE_MS;
+
+async function candidateUsedRecently(
+  ports: PublishedMediaCachePorts,
+  candidate: CacheCandidate,
+  now: number,
+): Promise<boolean> {
+  if (isProtectedByAge(candidate.lastUsedAt, now)) return true;
+  if (candidate.kind === "song_staging") return false;
+  const freshPlayed = await readMediaPlayed(ports.db, ports.communityId);
+  const key =
+    candidate.kind === "video"
+      ? videoPlayedKey(ports.communityId, candidate.record.id)
+      : ipfsPlayedKey(
+          ports.communityId,
+          candidate.intent.uri,
+          candidate.intent.sha256,
+        );
+  const lastUsedAt = Math.max(candidate.lastUsedAt, freshPlayed.get(key) ?? 0);
+  return isProtectedByAge(lastUsedAt, now);
+}
+
 async function markTrimmed(
+  ports: PublishedMediaCachePorts,
+  candidate: CacheCandidate,
+  now: number,
+): Promise<boolean> {
+  if (candidate.kind === "video") {
+    return ports.repository!.noteTrimmed(candidate.record);
+  }
+  if (candidate.kind === "song_staging") {
+    return noteStagingTrimmed(ports.db, candidate.submissionId, now);
+  }
+  return true;
+}
+
+async function unmarkTrimmed(
   ports: PublishedMediaCachePorts,
   candidate: CacheCandidate,
   now: number,
 ) {
   if (candidate.kind === "video") {
-    await ports.repository!.noteTrimmed(candidate.record);
+    await ports.repository!.noteRestored(candidate.record, now).catch(() => {});
   } else if (candidate.kind === "song_staging") {
-    await noteStagingTrimmed(ports.db, candidate.submissionId, now);
+    await unnoteStagingTrimmed(ports.db, candidate.submissionId).catch(() => {});
   }
 }
 
-/** Evicts at most one cached published media object when cached published bytes
- * exceed PUBLISHED_MEDIA_CACHE_BYTES (20 GiB) or the host reports fewer than
- * POST_ROOM_LOW (5 GiB) remaining for uploads. Nothing leaves while there is
- * room, and every deletion passes the three storage/readback checks first. */
+/** Evicts at most one cached published media object when non-refused cached
+ * published bytes exceed PUBLISHED_MEDIA_CACHE_BYTES (20 GiB) or the host
+ * reports fewer than POST_ROOM_LOW (5 GiB) remaining for uploads. Files posted,
+ * fetched back or played within MEDIA_CACHE_MIN_AGE_MS (7 days) are never
+ * dropped, even when disk room is low. */
 export async function trimPublishedMediaCache(
   ports: PublishedMediaCachePorts,
 ): Promise<boolean> {
-  const { totalBytes, candidates } = await collectPublishedCandidates(ports);
+  const candidates = await collectPublishedCandidates(ports);
   if (!candidates.length) return false;
+  const now = ports.now();
+  // Refused drops (deferred for 24 h) do not count towards the 20 GiB cap so
+  // they never push out healthy newer files.
+  const countableBytes = candidates.reduce(
+    (sum, candidate) =>
+      videoTrimAt(candidate.retryKey) <= now ? sum + candidate.bytes : sum,
+    0,
+  );
   const limit = ports.cacheLimitBytes ?? PUBLISHED_MEDIA_CACHE_BYTES;
-  const overLimit = totalBytes > limit;
+  const overLimit = countableBytes > limit;
   let lowDiskRoom = false;
   if (!overLimit && ports.diskRoom) {
     try {
@@ -601,9 +645,12 @@ export async function trimPublishedMediaCache(
   }
   if (!overLimit && !lowDiskRoom) return false;
 
-  const now = ports.now();
   const eligible = candidates
-    .filter((candidate) => videoTrimAt(candidate.retryKey) <= now)
+    .filter(
+      (candidate) =>
+        videoTrimAt(candidate.retryKey) <= now &&
+        !isProtectedByAge(candidate.lastUsedAt, now),
+    )
     .sort(compareCandidates);
   const [candidate] = eligible;
   if (!candidate) return false;
@@ -626,11 +673,28 @@ export async function trimPublishedMediaCache(
   )
     return false;
 
+  // Final activity and state recheck before marking trimmed or deleting bytes.
+  const dropNow = ports.now();
+  if (
+    !(await candidateStillActive(ports, candidate)) ||
+    (await candidateUsedRecently(ports, candidate, dropNow))
+  ) {
+    clearVideoTrim(candidate.retryKey);
+    return false;
+  }
+
+  // Mark trimmed in D1 before deleting from R2 so concurrent backups never see
+  // an unexcused missing blob; roll back the marker if deletion throws.
+  if (!(await markTrimmed(ports, candidate, dropNow))) {
+    clearVideoTrim(candidate.retryKey);
+    return false;
+  }
   if (local) {
     forgetCheckedLocalCopy(ports.bucket, candidate);
     try {
       await ports.bucket.delete(candidate.objectKey);
     } catch {
+      await unmarkTrimmed(ports, candidate, dropNow);
       console.warn(candidateNotice(candidate, "local_copy_not_deleted"));
       return false;
     }
@@ -639,6 +703,5 @@ export async function trimPublishedMediaCache(
     forgetCheckedLocalCopy(ports.bucket, candidate);
   }
   clearVideoTrim(candidate.retryKey);
-  await markTrimmed(ports, candidate, now);
   return true;
 }

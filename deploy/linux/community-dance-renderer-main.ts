@@ -21,6 +21,7 @@ export interface CommunityDanceRendererProcessConfig {
   readbackKeyFile: string;
   tempRoot: string;
   audioCacheDir: string;
+  mediaObjectsDir?: string;
   ipfsGateways: string[];
   ffmpegPath?: string;
   ffprobePath?: string;
@@ -47,6 +48,7 @@ export async function readCommunityDanceRendererConfig(configPath: string) {
       cfg.readbackKeyFile.startsWith("/") &&
       cfg.tempRoot.startsWith("/") &&
       cfg.audioCacheDir.startsWith("/") &&
+      (cfg.mediaObjectsDir === undefined || cfg.mediaObjectsDir.startsWith("/")) &&
       Array.isArray(cfg.ipfsGateways),
     "community_dance_renderer_config_invalid",
   );
@@ -72,6 +74,7 @@ export async function runCommunityDanceRendererMain(configPath: string) {
   const service = communityDanceRendererService({
     tempRoot: cfg.tempRoot,
     audioCacheDir: cfg.audioCacheDir,
+    mediaObjectsDir: cfg.mediaObjectsDir,
     ffmpeg,
     ipfsGateways: cfg.ipfsGateways,
     renderTimeoutMs,

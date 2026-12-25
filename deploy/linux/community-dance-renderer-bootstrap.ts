@@ -265,6 +265,7 @@ export async function superviseCommunityDanceRenderer(options: {
     readbackKeyFile: options.readbackKeyFile,
     tempRoot,
     audioCacheDir,
+    mediaObjectsDir: resolve(root, "data/objects"),
     ipfsGateways: [...(options.ipfsGateways ?? publicGateways)],
     ...(options.ffmpegPath ? { ffmpegPath: options.ffmpegPath } : {}),
     ...(options.ffprobePath ? { ffprobePath: options.ffprobePath } : {}),

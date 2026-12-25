@@ -824,11 +824,13 @@ export async function publicSongResource(
       verifiedAt: now(),
     });
   }
-  if (request.method === "GET") {
+  const fetchedBack = gateway !== localAudioLabel;
+  if (request.method === "GET" || fetchedBack) {
     await noteMediaPlayed(
       db,
       ipfsPlayedKey(record.post.communityId, audio.uri, audio.sha256),
       now(),
+      fetchedBack,
     );
   }
   if (!partial) {

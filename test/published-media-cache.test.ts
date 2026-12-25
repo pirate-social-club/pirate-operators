@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { sha256 } from "viem";
-import { createHostVerifiedAudioCache } from "../deploy/linux/community-dance-renderer-ffmpeg.ts";
+import {
+  createHostVerifiedAudioCache,
+  serverHasVerifiedSongAudio,
+} from "../deploy/linux/community-dance-renderer-ffmpeg.ts";
 import { CommunityError, hashText } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { UNREGISTERED_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
@@ -18,7 +22,10 @@ import {
   sealSubmission,
 } from "../packages/community/submissions.ts";
 import { uploadAudio } from "../packages/community/uploads.ts";
-import { POST_ROOM_LOW } from "../packages/community-media/room.ts";
+import {
+  MEDIA_CACHE_MIN_AGE_MS,
+  POST_ROOM_LOW,
+} from "../packages/community-media/room.ts";
 import { sha256 as sha256Hex } from "../packages/community-media/validation.ts";
 import { publicSongResource, publicSongs } from "../services/community-public.ts";
 import { communityReleaseApi } from "../services/community-release-api.ts";
@@ -214,7 +221,7 @@ test("song staging trims before song audio cache in LRU order, keeps GET /api/up
   await f.community.media.put(profileKey, new Uint8Array([4, 5, 6]));
   await f.community.media.put(lyricCacheKey, new Uint8Array(lyricPin.byteLength));
 
-  let clock = 1_800_000_000_000;
+  let clock = Date.now() + 1_000;
   const contentCache = publicIpfsCache(f.community.media);
   const publicPorts = {
     client: f.posts.client,
@@ -275,6 +282,14 @@ test("song staging trims before song audio cache in LRU order, keeps GET /api/up
   assert.equal(askedRoles.length, 0);
   assert.ok(await f.community.media.head(song1.row.object_key));
 
+  // Within 7 days of posting/playing, nothing drops even at cacheLimitBytes = 0 or diskRoom = 0.
+  assert.equal(await trim(0, async () => 0), false);
+  assert.ok(await f.community.media.head(cacheKey1));
+  assert.ok(await f.community.media.head(cacheKey2));
+
+  // Advance 7 days past both songs' posting and play times.
+  clock += MEDIA_CACHE_MIN_AGE_MS;
+
   // Priority 0: published song staging copies evict BEFORE playable song cache.
   assert.equal(await trim(0), true);
   assert.equal(await trim(0), true);
@@ -323,17 +338,22 @@ test("song staging trims before song audio cache in LRU order, keeps GET /api/up
   // Now total cached bytes == audio2.length <= limit, so next sweep stops.
   assert.equal(await trim(audio2.length), false);
 
-  // Playing evicted Song 1 restores its public-ipfs/v1/ copy automatically.
+  // Playing evicted Song 1 restores its public-ipfs/v1/ copy and protects it for 7 days.
   clock += 5_000;
   assert.equal(sha256(await playSong(song1.row.post_id)), sha256(audio1));
   assert.ok(await f.community.media.head(cacheKey1));
 
-  // Now Song 2 is older than Song 1, so under low disk room Song 2 leaves first.
+  // Now Song 2 is > 7 days old while Song 1 was just fetched back, so Song 2 leaves under low disk room.
   assert.equal(await trim(undefined, async () => POST_ROOM_LOW - 1), true);
   assert.equal(await f.community.media.head(cacheKey2), null);
   assert.ok(await f.community.media.head(cacheKey1));
 
-  // Trim the last playable song too, then verify extra sweeps leave server-only files untouched.
+  // Song 1 stays protected for 7 days after fetch-back even at limit 0 and 0 disk room.
+  assert.equal(await trim(0, async () => 0), false);
+  assert.ok(await f.community.media.head(cacheKey1));
+
+  // After 7 days pass, Song 1 trims too, and extra sweeps leave server-only files untouched.
+  clock += MEDIA_CACHE_MIN_AGE_MS;
   assert.equal(await trim(0), true);
   assert.equal(await f.community.media.head(cacheKey1), null);
   assert.equal(await trim(0), false);
@@ -377,7 +397,7 @@ test("song staging and cache stay on disk when storage lacks the pin or gateway 
   const pin = await preparePin(f.managed.audio, "audio/mpeg");
   const cid = pin.uri.slice(7);
 
-  let clock = 1_800_000_000_000;
+  let clock = Date.now() + MEDIA_CACHE_MIN_AGE_MS + 1_000;
   const heldCids = new Set<string>();
   let pinThrows = false;
   let gatewayDown = false;
@@ -482,16 +502,21 @@ test("play tracking throttles D1 writes to once per hour while keeping immediate
   assert.equal((await readMediaPlayed(f.community.db, communityId)).get(key), undefined);
 });
 
-test("host renderer verified audio cache caps disk bytes by LRU and refreshes mtime on reads", async (t) => {
-  const directory = await mkdtemp(join(tmpdir(), "renderer-audio-cache-"));
-  t.after(() => rm(directory, { recursive: true, force: true }));
-  let clock = 1_800_000_000_000;
-  const cache = createHostVerifiedAudioCache({
-    directory,
-    maxMemoryEntries: 1,
-    maxDiskBytes: 200,
-    now: () => clock,
-  });
+test("host renderer verified audio cache prunes only when the server still holds a verified copy of that song", async (t) => {
+  const root = await mkdtemp(join(tmpdir(), "renderer-audio-cache-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const directory = join(root, "audio-cache");
+  const mediaObjectsDir = join(root, "data/objects");
+  const indexDir = join(mediaObjectsDir, "miniflare-R2BucketObject");
+  const blobsDir = join(mediaObjectsDir, "media/blobs");
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  await mkdir(indexDir, { recursive: true });
+  await mkdir(blobsDir, { recursive: true });
+
+  const indexDb = new DatabaseSync(join(indexDir, "index.sqlite"));
+  t.after(() => indexDb.close());
+  indexDb.exec("CREATE TABLE _mf_objects(blob_id TEXT, key TEXT, size INTEGER, etag TEXT)");
+
   const a = new Uint8Array(100).fill(0x11);
   const b = new Uint8Array(100).fill(0x22);
   const c = new Uint8Array(100).fill(0x33);
@@ -503,34 +528,86 @@ test("host renderer verified audio cache caps disk bytes by LRU and refreshes mt
     sha256Hex(huge),
   ]);
 
+  const putServerCopy = async (blobId: string, key: string, bytes: Uint8Array) => {
+    await writeFile(join(blobsDir, blobId), bytes);
+    indexDb
+      .prepare("INSERT OR REPLACE INTO _mf_objects(blob_id,key,size,etag) VALUES(?,?,?,?)")
+      .run(blobId, key, bytes.byteLength, "etag");
+  };
+  const dropServerCopy = async (blobId: string, key: string) => {
+    indexDb.prepare("DELETE FROM _mf_objects WHERE key=?").run(key);
+    await rm(join(blobsDir, blobId), { force: true });
+  };
+
+  // Without mediaObjectsDir/canPruneFile, pruning fails closed and drops nothing.
+  const noVerifyDir = join(root, "no-verify-cache");
+  await mkdir(noVerifyDir, { recursive: true, mode: 0o700 });
+  const failClosed = createHostVerifiedAudioCache({
+    directory: noVerifyDir,
+    maxMemoryEntries: 1,
+    maxDiskBytes: 200,
+  });
+  await failClosed.write(shaA, a);
+  await failClosed.write(shaB, b);
+  await failClosed.write(shaC, c);
+  assert.equal((await readdir(noVerifyDir)).length, 3);
+
+  // Put A (in public-ipfs/v1/) and B (in staging/) into the server's R2 store, and C in public-ipfs/v1/.
+  const keyA = `public-ipfs/v1/bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/0x${shaA}`;
+  const keyB = `staging/sub_b/lease_1`;
+  const keyC = `public-ipfs/v1/bafkreicccccccccccccccccccccccccccccccc/0x${shaC}`;
+  await putServerCopy("0a", keyA, a);
+  await putServerCopy("0b", keyB, b);
+  await putServerCopy("0c", keyC, c);
+  assert.equal(await serverHasVerifiedSongAudio(mediaObjectsDir, shaA, a.byteLength), true);
+  assert.equal(await serverHasVerifiedSongAudio(mediaObjectsDir, shaB, b.byteLength), true);
+
+  let clock = 1_800_000_000_000;
+  const cache = createHostVerifiedAudioCache({
+    directory,
+    mediaObjectsDir,
+    maxMemoryEntries: 1,
+    maxDiskBytes: 200,
+    now: () => clock,
+  });
+
   await cache.write(shaA, a);
   clock += 5_000;
   await cache.write(shaB, b);
   assert.equal((await readdir(directory)).length, 2);
 
-  // Reading A (from disk since maxMemoryEntries is 1) refreshes A's mtime past B.
+  // Reading A refreshes A's mtime past B; writing C evicts B (still held on server).
   clock += 5_000;
   assert.deepEqual(await cache.read(shaA), a);
-
-  // Writing C exceeds 200 bytes -> evicts B (oldest mtime), keeps A and C.
   clock += 5_000;
   await cache.write(shaC, c);
-  const filesAfterC = (await readdir(directory)).sort();
-  assert.deepEqual(filesAfterC, [`${shaA}.audio`, `${shaC}.audio`].sort());
+  assert.deepEqual((await readdir(directory)).sort(), [`${shaA}.audio`, `${shaC}.audio`].sort());
 
-  // Reading C (from memory) refreshes C's mtime past A, then writing B evicts A.
-  clock += 5_000;
-  assert.deepEqual(await cache.read(shaC), c);
+  // Now drop A from the server's R2 store (simulating trimmed server audio) while C remains on the server.
+  await dropServerCopy("0a", keyA);
+  assert.equal(await serverHasVerifiedSongAudio(mediaObjectsDir, shaA, a.byteLength), false);
+
+  // Writing B exceeds 200 bytes: A is oldest, but server no longer holds A so A STAYS and C is pruned instead!
   clock += 5_000;
   await cache.write(shaB, b);
-  const filesAfterB = (await readdir(directory)).sort();
-  assert.deepEqual(filesAfterB, [`${shaB}.audio`, `${shaC}.audio`].sort());
+  assert.deepEqual((await readdir(directory)).sort(), [`${shaA}.audio`, `${shaB}.audio`].sort());
 
-  // A single file larger than maxDiskBytes is not written to disk and leaves B and C intact.
+  // If the server also drops B, writing C keeps BOTH A and B (never drops the last remaining copies).
+  await dropServerCopy("0b", keyB);
+  clock += 5_000;
+  await cache.write(shaC, c);
+  assert.deepEqual(
+    (await readdir(directory)).sort(),
+    [`${shaA}.audio`, `${shaB}.audio`, `${shaC}.audio`].sort(),
+  );
+
+  // A single file larger than maxDiskBytes is not written to disk.
   clock += 5_000;
   await cache.write(shaHuge, huge);
-  const filesAfterHuge = (await readdir(directory)).sort();
-  assert.deepEqual(filesAfterHuge, [`${shaB}.audio`, `${shaC}.audio`].sort());
+  assert.deepEqual(
+    (await readdir(directory)).sort(),
+    [`${shaA}.audio`, `${shaB}.audio`, `${shaC}.audio`].sort(),
+  );
 });
 
 test("evicting cached published song audio immediately ends its 1-hour warm verification entry, and warm or 304 song plays update LRU", async (t) => {
@@ -580,7 +657,7 @@ test("evicting cached published song audio immediately ends its 1-hour warm veri
     },
   });
 
-  let clock = 1_800_000_000_000;
+  let clock = Date.now() + 1_000;
   const publicPorts = {
     client: f.posts.client,
     profile: f.posts.profile,
@@ -649,7 +726,7 @@ test("evicting cached published song audio immediately ends its 1-hour warm veri
     clock,
   );
 
-  // 3. Evict staging (priority 0) then cached song audio (priority 1) through wrappedBucket.
+  // 3. Within 7 days of the play/304, trimming must leave the song untouched.
   savedHead = await realBucket.head(cacheKey);
   assert.ok(savedHead);
   const heldCids = new Set(f.managed.retained.keys());
@@ -667,12 +744,40 @@ test("evicting cached published song audio immediately ends its 1-hour warm veri
       transport: f.managed.service.pinTransport,
       cacheLimitBytes: 0,
     });
+  assert.equal(await trim(), false);
+  assert.ok(await realBucket.head(cacheKey));
+
+  // Advance past 7 days, then warm #702's 1-hour entry with two HEAD requests
+  // (which warm local verification without recording a new play timestamp).
+  clock += MEDIA_CACHE_MIN_AGE_MS;
+  counts.fullReads = 0;
+  counts.headReads = 0;
+  const warmHead1 = await publicSongResource(
+    new Request(audioUrl, { method: "HEAD" }),
+    f.community.db,
+    f.configuration,
+    publicPorts,
+  );
+  assert.equal(warmHead1?.status, 200);
+  const warmHead2 = await publicSongResource(
+    new Request(audioUrl, { method: "HEAD" }),
+    f.community.db,
+    f.configuration,
+    publicPorts,
+  );
+  assert.equal(warmHead2?.status, 200);
+  assert.deepEqual([counts.fullReads, counts.headReads], [1, 1]);
+
+  // Evict staging (priority 0) then cached song audio (priority 1) 1 second later
+  // (strictly inside #702's 1-hour window).
+  clock += 1_000;
   assert.equal(await trim(), true);
   assert.equal(await trim(), true);
   assert.equal(await realBucket.head(cacheKey), null);
 
-  // 4. Immediately (0 ms later) with corrupt bytes reusing the old ETag/version/size,
-  // HEAD and GET must not use the dropped warm entry; full verification rejects them and restores from IPFS.
+  // 4. One second after dropping (2 seconds after warming — strictly inside the 1-hour TTL)
+  // with corrupt bytes reusing the old ETag/version/size, HEAD and GET must not use the dropped warm entry.
+  clock += 1_000;
   counts.fullReads = 0;
   counts.rangeReads = 0;
   counts.headReads = 0;
@@ -700,4 +805,209 @@ test("evicting cached published song audio immediately ends its 1-hour warm veri
     f.managed.audio.slice(0, 16),
   );
   assert.deepEqual([counts.rangeReads, counts.fullReads], [0, 1]);
+});
+
+test("cache listing reads past 20 pages, refuses to drop a song played mid-readback, rolls back D1 on delete error, and excludes refused songs from the cap", async (t) => {
+  const f = await ownerSongFixture({ songs: 4, pinAdds: 20 });
+  t.after(f.dispose);
+  const audio1 = distinctAudio(f.managed.audio, 11);
+  const audio2 = distinctAudio(f.managed.audio, 12);
+  const song1 = await addSongWithAudio(f, "Paged Song One", "paged-song-one-key", audio1);
+  assert.equal((await f.drive(song1.sealed.jobId)).phase, "published");
+  const song2 = await addSongWithAudio(f, "Paged Song Two", "paged-song-two-key", audio2);
+  assert.equal((await f.drive(song2.sealed.jobId)).phase, "published");
+
+  const pin1 = await preparePin(audio1, "audio/mpeg");
+  const pin2 = await preparePin(audio2, "audio/mpeg");
+  const cacheKey1 = publicIpfsCacheKey(pin1.uri, pin1.sha256);
+  const cacheKey2 = publicIpfsCacheKey(pin2.uri, pin2.sha256);
+
+  let clock = Date.now() + 1_000;
+  const contentCache = publicIpfsCache(f.community.media);
+  const publicPorts = {
+    client: f.posts.client,
+    profile: f.posts.profile,
+    transport: f.managed.service.pinTransport,
+    contentCache,
+    now: () => clock,
+  };
+  await publicSongs(f.community.db, f.configuration, publicPorts);
+  await publicSongResource(
+    new Request(`${f.configuration.app.origin}/api/public/posts/${song1.row.post_id}/audio`),
+    f.community.db,
+    f.configuration,
+    publicPorts,
+  );
+  clock += 5_000;
+  await publicSongResource(
+    new Request(`${f.configuration.app.origin}/api/public/posts/${song2.row.post_id}/audio`),
+    f.community.db,
+    f.configuration,
+    publicPorts,
+  );
+  clock += MEDIA_CACHE_MIN_AGE_MS;
+
+  const heldCids = new Set(f.managed.retained.keys());
+  // 1. Delete failure rolls back stagingTrimmed marker in D1.
+  let failDelete = true;
+  const flakyBucket = new Proxy(f.community.media, {
+    get(target, prop) {
+      if (prop === "delete") {
+        return async (...args: Parameters<R2Bucket["delete"]>) => {
+          if (failDelete) throw new Error("disk_busy");
+          return target.delete(...args);
+        };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  t.mock.method(console, "warn", () => {});
+  assert.equal(
+    await trimPublishedMediaCache({
+      db: f.community.db,
+      bucket: flakyBucket,
+      communityId: f.configuration.communityId,
+      now: () => clock,
+      posting: () => ({ config: f.configuration, publisher: f.ports.posting.publisher }),
+      pin: pinHandler(heldCids),
+      transport: f.managed.service.pinTransport,
+      cacheLimitBytes: 0,
+    }),
+    false,
+  );
+  assert.equal(
+    await f.community.db
+      .prepare("SELECT value FROM karaoke_state WHERE key=?")
+      .bind(stagingTrimmedKey(song1.row.submission_id))
+      .first(),
+    null,
+    "failed delete must roll back stagingTrimmed marker",
+  );
+  assert.ok(await f.community.media.head(song1.row.object_key));
+
+  // Clear both staging copies now (advance 24h past the failed retry backoff).
+  failDelete = false;
+  clock += 86_400_000;
+  for (let i = 0; i < 2; i++) {
+    assert.equal(
+      await trimPublishedMediaCache({
+        db: f.community.db,
+        bucket: f.community.media,
+        communityId: f.configuration.communityId,
+        now: () => clock,
+        posting: () => ({ config: f.configuration, publisher: f.ports.posting.publisher }),
+        pin: pinHandler(heldCids),
+        transport: f.managed.service.pinTransport,
+        cacheLimitBytes: 0,
+      }),
+      true,
+    );
+  }
+
+  // 2. Refused song1 drop is excluded from the cap so healthy song2 is not evicted.
+  heldCids.delete(pin1.uri.slice(7));
+  assert.equal(
+    await trimPublishedMediaCache({
+      db: f.community.db,
+      bucket: f.community.media,
+      communityId: f.configuration.communityId,
+      now: () => clock,
+      posting: () => ({ config: f.configuration, publisher: f.ports.posting.publisher }),
+      pin: pinHandler(heldCids),
+      transport: f.managed.service.pinTransport,
+      cacheLimitBytes: audio2.length,
+    }),
+    false,
+  );
+  assert.equal(
+    await trimPublishedMediaCache({
+      db: f.community.db,
+      bucket: f.community.media,
+      communityId: f.configuration.communityId,
+      now: () => clock,
+      posting: () => ({ config: f.configuration, publisher: f.ports.posting.publisher }),
+      pin: pinHandler(heldCids),
+      transport: f.managed.service.pinTransport,
+      cacheLimitBytes: audio2.length,
+    }),
+    false,
+  );
+  assert.ok(await f.community.media.head(cacheKey1));
+  assert.ok(await f.community.media.head(cacheKey2));
+
+  // 3. A play arriving during the gateway readback aborts deletion of song2 (never-failed candidate tried first).
+  heldCids.add(pin1.uri.slice(7));
+  clock += 86_400_000;
+  let playedMidRead = false;
+  assert.equal(
+    await trimPublishedMediaCache({
+      db: f.community.db,
+      bucket: f.community.media,
+      communityId: f.configuration.communityId,
+      now: () => clock,
+      posting: () => ({ config: f.configuration, publisher: f.ports.posting.publisher }),
+      pin: pinHandler(heldCids),
+      transport: async (request) => {
+        if (!playedMidRead) {
+          playedMidRead = true;
+          await noteMediaPlayed(
+            f.community.db,
+            ipfsPlayedKey(f.configuration.communityId, pin2.uri, pin2.sha256),
+            clock,
+            true,
+          );
+        }
+        return f.managed.service.pinTransport(request);
+      },
+      cacheLimitBytes: 0,
+    }),
+    false,
+  );
+  assert.ok(await f.community.media.head(cacheKey2), "song played mid-readback must stay");
+
+  // 4. Paginated R2 listing spanning 25 pages (> 20) still finds and evicts song1 on page 25.
+  let pagesRead = 0;
+  const paginatedBucket = new Proxy(f.community.media, {
+    get(target, prop) {
+      if (prop === "list") {
+        return async (options?: R2ListOptions) => {
+          const pageIndex = options?.cursor ? Number(options.cursor) : 0;
+          pagesRead++;
+          if (pageIndex < 24) {
+            return {
+              objects: [
+                {
+                  key: `public-ipfs/v1/dummy-manifest-page-${pageIndex}/0x${"00".repeat(32)}`,
+                  size: 128,
+                },
+              ],
+              truncated: true,
+              cursor: String(pageIndex + 1),
+              delimitedPrefixes: [],
+            } as unknown as R2Objects;
+          }
+          return target.list({ prefix: options?.prefix });
+        };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  assert.equal(
+    await trimPublishedMediaCache({
+      db: f.community.db,
+      bucket: paginatedBucket,
+      communityId: f.configuration.communityId,
+      now: () => clock,
+      posting: () => ({ config: f.configuration, publisher: f.ports.posting.publisher }),
+      pin: pinHandler(heldCids),
+      transport: f.managed.service.pinTransport,
+      cacheLimitBytes: 0,
+    }),
+    true,
+  );
+  assert.equal(pagesRead, 25);
+  assert.equal(await f.community.media.head(cacheKey1), null);
+  assert.ok(await f.community.media.head(cacheKey2));
 });

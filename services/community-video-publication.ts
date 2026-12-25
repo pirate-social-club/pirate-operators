@@ -897,6 +897,7 @@ async function restoreLocalVideo(
     service.ports.repository.db,
     videoPlayedKey(record.communityId, record.id),
     service.ports.now(),
+    true,
   );
 }
 

@@ -34,6 +34,9 @@ export const WRITE_BACK_HEADROOM = 256 * 1024 ** 2;
 export const WRITE_BACK_ROOM_MIN = POST_ROOM_LOW + WRITE_BACK_HEADROOM;
 /** Upper bound on cached published media kept on a community server (songs and videos). */
 export const PUBLISHED_MEDIA_CACHE_BYTES = 20 * 1024 ** 3;
+/** Minimum time after posting, fetch-back or last play before a cached published
+ * file may be dropped from disk, even when disk room is low. */
+export const MEDIA_CACHE_MIN_AGE_MS = 7 * 24 * 60 * 60_000;
 /** Upper bound on verified song audio kept on disk by the host Dance renderer. */
 export const RENDERER_AUDIO_CACHE_BYTES = 256 * 1024 ** 2;
 /** What Status in the Wizard says about it. Without `left`, the disk could not be read and new posts wait. */

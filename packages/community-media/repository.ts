@@ -335,14 +335,15 @@ export class MediaRepository {
   /** Notes that the converted copy is deleted here. The revision stays, so
    * that a play under way goes on. If another writer
    * was faster, or overwrites it, the next sweep notes it again. */
-  async noteTrimmed(record: MediaRecord) {
-    await this.db
+  async noteTrimmed(record: MediaRecord): Promise<boolean> {
+    const result = await this.db
       .prepare(
         `UPDATE community_media SET body=json_set(body,'$.renditionTrimmed',json('true'))
-         WHERE id=? AND community_id=? AND revision=?`,
+         WHERE id=? AND community_id=? AND revision=? AND state='ready'`,
       )
       .bind(record.id, this.communityId, record.revision)
       .run();
+    return result.meta.changes === 1;
   }
   /** Notes that a missing converted copy is back on this server. Keeps the
    * revision so plays under way go on, and matches only an active ready row at

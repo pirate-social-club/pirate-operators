@@ -122,7 +122,7 @@ export function copyWriter(out: Writable, site: string, publicKey: KeyObject, no
       key.fill(0);
       const digest = hash.digest();
       await send(digest);
-      return { ...summary, createdAt: header.createdAt, bytes, sha256: digest.toString("hex") };
+      return { createdAt: header.createdAt, bytes, sha256: digest.toString("hex"), ...summary };
     },
   };
 }

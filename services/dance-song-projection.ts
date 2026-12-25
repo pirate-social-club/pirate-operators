@@ -13,6 +13,7 @@ import type { CanonicalVideoSongFacts } from "../packages/community-media/contra
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { readMp3Probe } from "../packages/moderation/mp3-windows.ts";
 import { publicSongs, publishedSongs, type PublicReadPorts } from "./community-public.ts";
+import { noteSongAudioDuration, readSongAudioDuration } from "./media-cache-state.ts";
 import { songChange, type SongChange } from "./song-changes.ts";
 import { songPosts } from "./song-posts.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
@@ -142,21 +143,51 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
     const audio = post.media.filter((row) => row.role === "audio");
     insist(audio.length === 1, "dance_song_audio_changed", 409);
     const reference = audio[0]!;
-    const { bytes } = await fetchPublicIpfs(
-      reference.uri,
-      reference.sha256,
-      reference.byteLength,
-      input.reads.transport,
-      input.reads.contentCache,
-    );
-    insist(bytes.byteLength === reference.byteLength, "dance_song_audio_changed", 409);
-    const measured = await probe(bytes.slice());
-    insist(
-      measured.sampleRate === 48_000 && measured.samples > 0 &&
-        typeof measured.receiptBytes === "string" && measured.receiptBytes.length <= 128 * 1024,
-      "dance_song_audio_unsupported",
-      422,
-    );
+    let durationSamples = input.probe
+      ? undefined
+      : await readSongAudioDuration(
+          input.db,
+          reference.uri,
+          reference.sha256,
+          reference.byteLength,
+        );
+    if (durationSamples === undefined) {
+      // Read existing local cache if present, but never re-cache evicted audio
+      // or count feed/projection measurement as a user play.
+      const readOnlyCache = input.reads.contentCache
+        ? {
+            label: input.reads.contentCache.label,
+            read: (uri: string, digest: Hex, maximum: number) =>
+              input.reads.contentCache!.read(uri, digest, maximum),
+            write: async () => {},
+          }
+        : undefined;
+      const { bytes } = await fetchPublicIpfs(
+        reference.uri,
+        reference.sha256,
+        reference.byteLength,
+        input.reads.transport,
+        readOnlyCache,
+      );
+      insist(bytes.byteLength === reference.byteLength, "dance_song_audio_changed", 409);
+      const measured = await probe(bytes.slice());
+      insist(
+        measured.sampleRate === 48_000 && measured.samples > 0 &&
+          typeof measured.receiptBytes === "string" && measured.receiptBytes.length <= 128 * 1024,
+        "dance_song_audio_unsupported",
+        422,
+      );
+      durationSamples = measured.samples;
+      if (!input.probe) {
+        await noteSongAudioDuration(
+          input.db,
+          reference.uri,
+          reference.sha256,
+          reference.byteLength,
+          durationSamples,
+        );
+      }
+    }
     const key = songKeyOf({
       chainId: config.chainId,
       posts: config.postsContract,
@@ -168,7 +199,7 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
       songKey: key,
       songRevision: post.revision,
       audioSha256: reference.sha256.slice(2),
-      durationSamples: measured.samples,
+      durationSamples,
       title: post.title,
       ...(post.terms !== undefined ? { allowsDerivatives: post.terms.allowsDerivatives } : {}),
     };
