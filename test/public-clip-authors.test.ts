@@ -95,7 +95,7 @@ test("a warm page asks once about its authors and hides a blocked one at once", 
     await giveTo(third);
     assert.deepEqual(await feed(), { ids: ours, chainReads: 0 });
     const clip = await f.application.fetch(`/api/media/${theirs[0]}/playback`, { headers: { cookie: owner.cookie } });
-    assert.deepEqual([clip.status, await clip.json()], [403, { error: "media_account_inactive" }]);
+    assert.deepEqual([clip.status, await clip.json()], [410, { error: "media_unavailable" }]);
     await giveTo(other);
     assert.deepEqual(await feed(), { ids, chainReads: 0 });
   });
@@ -113,7 +113,7 @@ test("a warm page asks once about its authors and hides a blocked one at once", 
     await block(true);
     assert.deepEqual(await feed(), { ids: ours, chainReads: 0 });
     const clip = await play();
-    assert.deepEqual([clip.status, await clip.json()], [403, { error: "media_account_inactive" }]);
+    assert.deepEqual([clip.status, await clip.json()], [410, { error: "media_unavailable" }]);
     await block(false);
     assert.deepEqual(await feed(), { ids, chainReads: 0 });
     assert.equal((await play()).status, 200);

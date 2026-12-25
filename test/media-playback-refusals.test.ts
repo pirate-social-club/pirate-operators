@@ -31,7 +31,7 @@ test("public playback keeps the reason a clip is refused", { timeout: 120_000 },
   const { videoPost, rendition, renditionKey, ...rest } = JSON.parse(original);
   const cases: [string, object, [number, string]][] = [
     ["an account that is no longer active, even without a video post",
-      { ...rest, rendition, renditionKey, accountId: crypto.randomUUID() }, [403, "media_account_inactive"]],
+      { ...rest, rendition, renditionKey, accountId: crypto.randomUUID() }, [410, "media_unavailable"]],
     ["a clip without its playable copy", { ...rest, videoPost }, [409, "media_not_ready"]],
     ["a clip still being processed",
       { ...rest, videoPost, rendition, renditionKey, state: "processing" }, [409, "media_not_ready"]],

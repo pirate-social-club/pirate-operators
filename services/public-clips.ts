@@ -291,7 +291,8 @@ async function proveUnder<T>(
 
 function refuseLocally(record: MediaRecord, active: boolean, now: number) {
   if (terminal(record) || now >= record.expiresAt) throw new MediaError("media_unavailable", 410);
-  if (!active) throw new MediaError("media_account_inactive", 403);
+  // Says no more than for a video that was taken away.
+  if (!active) throw new MediaError("media_unavailable", 410);
   if (record.state !== "ready" || !record.renditionKey || !record.rendition)
     throw new MediaError("media_not_ready", 409);
 }

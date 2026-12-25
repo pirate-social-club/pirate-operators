@@ -21,6 +21,8 @@ import { releasePostsFixture } from "./fixtures/release-posts.ts";
 import { web2Controller } from "./fixtures/web2-first-song-chain.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import { rewardTestProfile } from "./manual-rewards-fixture.ts";
+import type { RewardsProfile } from "../packages/rewards/contracts.ts";
+import { rememberPrizeWallets } from "../services/community-account-block.ts";
 import { quicknetRuntimePin } from "../packages/rewards/validation.ts";
 
 const learner = privateKeyToAccount(`0x${"11".repeat(32)}`);
@@ -860,7 +862,7 @@ test("the owner blocks a member, whose profile is hidden and comes back whole", 
   assert.equal((await f.call(before.avatarRef!)).status, 200);
 });
 
-test("the owner's account and the accounts of the prizes are never blocked", async (t) => {
+test("the owner's account, the accounts of the prizes and the host of the Lives are never blocked", async (t) => {
   const f = await removalFixture();
   t.after(f.dispose);
   const { ticketWallet: _, ...base } = rewardTestProfile;
@@ -898,6 +900,15 @@ test("the owner's account and the accounts of the prizes are never blocked", asy
     f.env.REWARDS_PROFILE_JSON = prizes({ [role]: learner.address });
     await refused(f.before.authorId);
   }
+  // Rewards is off, and its last wallets are still known.
+  const last = JSON.parse(prizes({ payoutWallet: learner.address.toLowerCase() })) as RewardsProfile;
+  await rememberPrizeWallets(f.env.DB, last);
+  f.env.REWARDS_PROFILE_JSON = undefined;
+  await refused(f.before.authorId);
+  await rememberPrizeWallets(f.env.DB, JSON.parse(prizes({})) as RewardsProfile);
+  f.env.LIVE_HOST_WALLET = learner.address;
+  await refused(f.before.authorId);
+  f.env.LIVE_HOST_WALLET = undefined;
   // A profile that cannot be read protects nobody by name, so nobody is blocked.
   f.env.REWARDS_PROFILE_JSON = "{}";
   assert.ok(

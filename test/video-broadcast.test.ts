@@ -2592,6 +2592,9 @@ test("an unsent video of a blocked author gives its place back and can be sent a
   };
   await post(other);
   assert.equal((await f.service.status(id, actor)).canRetry, true);
+  // A dance that a review released has no upload, and retry would refuse it.
+  const released = { ...(await f.repository.get(id)), sourceKey: undefined };
+  assert.equal(f.service.statusOf(released).canRetry, false);
   await f.service.retry(id, actor);
   await post(id);
   assert.equal((await f.logs()).length, 2);

@@ -21,6 +21,7 @@ import {
   communityFetch, communityScheduled, type CommunityDependencies, type CommunityEnv,
 } from "../services/community-application.ts";
 import { RewardStore } from "../packages/rewards/store.ts";
+import { lastPrizeWallets } from "../services/community-account-block.ts";
 import { heldAfterReturn, returnReleaseApi } from "../services/return-hold.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import type { CommunityPrivateDance } from "../services/community-private-dance.ts";
@@ -253,6 +254,9 @@ test("scheduled runs attach, close and seal an opened drawing past stalled media
   await f.schedule();
   assert.equal(await f.one("SELECT COUNT(*) AS v FROM reward_programs"), 0);
   assert.equal(f.counts().rpc, 0);
+  // The accounts of the prizes are known from here on, also once Rewards is off.
+  assert.deepEqual(await lastPrizeWallets(f.env.DB),
+    [f.profile.operatorWallet, f.profile.payoutWallet, f.profile.drawingWallet]);
 
   await f.fund();
   await f.schedule();

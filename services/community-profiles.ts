@@ -40,8 +40,8 @@ export interface CommunityProfilePorts {
     posts: readonly PublicSongView[];
   }>;
   freshController?: () => Promise<string>;
-  /** The wallets that run the community's prizes. */
-  prizeWallets?: () => readonly string[];
+  /** The wallets that run the community's prizes and its Lives. */
+  unblockable?: () => Promise<readonly string[]>;
   media?: R2Bucket;
   /** What uploads may still take of this server's disk. */
   room?: MediaRoom;

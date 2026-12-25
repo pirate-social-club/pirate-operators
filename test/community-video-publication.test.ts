@@ -18,6 +18,7 @@ import {
   CommunityError,
   hashText,
 } from "../packages/community/common.ts";
+import { blockKey } from "../packages/community/blocks.ts";
 import { createCommunityMediaReferenceAccess } from "../services/dance-protected-host.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
 import { actor, fixture } from "./community-media-fixture.ts";
@@ -701,6 +702,12 @@ test(
       error.code === "dance_public_reference_unavailable";
     const temporary = (error: unknown) =>
       error instanceof CommunityError && error.status === 503;
+    assert.ok((await lease()).url.endsWith(routine.id + "/playback"));
+    // Nobody can choose the routine of a blocked member, whose video is hidden.
+    const blocked = blockKey((await replica.repository.get(routine.id)).accountId);
+    await replica.db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'1')").bind(blocked).run();
+    await assert.rejects(lease(), unavailable);
+    await replica.db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(blocked).run();
     assert.ok((await lease()).url.endsWith(routine.id + "/playback"));
     const lagging = {
       ...posts.client,

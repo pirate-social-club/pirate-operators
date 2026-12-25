@@ -4,13 +4,35 @@ import {
 } from "../packages/community/accounts.ts";
 import { blockKey, isBlocked } from "../packages/community/blocks.ts";
 import { exact, insist, jsonBody } from "../packages/community/common.ts";
+import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import type { CommunityProfilePorts } from "./community-profiles.ts";
 
+const PRIZE_WALLETS = "prizeWallets";
+export const prizeWallets = (profile: RewardsProfile) =>
+  [profile.operatorWallet, profile.payoutWallet, profile.ticketWallet, profile.drawingWallet ?? ""].filter(Boolean);
+/** Kept for the time when Rewards is off, because the profile is gone then. */
+export const rememberPrizeWallets = (db: D1Database, profile: RewardsProfile) =>
+  db
+    .prepare(
+      `INSERT INTO karaoke_state(key,value) VALUES(?,?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value`,
+    )
+    .bind(PRIZE_WALLETS, JSON.stringify(prizeWallets(profile)))
+    .run();
+export async function lastPrizeWallets(db: D1Database): Promise<string[]> {
+  const value = await db
+    .prepare("SELECT value FROM karaoke_state WHERE key=?")
+    .bind(PRIZE_WALLETS)
+    .first<string>("value");
+  return value ? JSON.parse(value) : [];
+}
+
 /** The owner reads whether a member is blocked, blocks one or lets one back in.
- * The owner's own account and the prizes' accounts can never be blocked. */
+ * The owner's own account, the prizes' accounts and the host of the Lives can
+ * never be blocked. */
 export async function accountBlock(
   request: Request,
-  { db, context, freshController, prizeWallets, now = Date.now }: CommunityProfilePorts,
+  { db, context, freshController, unblockable, now = Date.now }: CommunityProfilePorts,
   author: string,
 ) {
   const write = request.method === "POST";
@@ -36,7 +58,7 @@ export async function accountBlock(
     "profile_operator_required",
     403,
   );
-  const kept = [controller, ...(prizeWallets?.() ?? [])].map((wallet) =>
+  const kept = [controller, ...((await unblockable?.()) ?? [])].map((wallet) =>
     wallet.toLowerCase(),
   );
   const member = await db

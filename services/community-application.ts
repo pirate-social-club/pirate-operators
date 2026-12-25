@@ -55,6 +55,7 @@ import { canonicalPath, communityPinSourcePath } from "../packages/recognition/c
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityInstallFile } from "./community-install-files.ts";
 import { communityNotificationsApi } from "./community-notifications.ts";
+import { lastPrizeWallets, prizeWallets, rememberPrizeWallets } from "./community-account-block.ts";
 import { removeEarlyPins } from "./early-pin-removal.ts";
 import { cancelEndedSongs } from "./ended-song-cancel.ts";
 import { ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
@@ -2405,11 +2406,12 @@ async function communityFetchBusiness(
       context,
       freshController: async () =>
         checkedConfiguration(await freshAuthority(ports, deployment)()).controller,
-      prizeWallets: () => {
-        if (!env.REWARDS_PROFILE_JSON) return [];
-        const prizes = web2RewardProfile(env.REWARDS_PROFILE_JSON);
-        return [prizes.operatorWallet, prizes.payoutWallet, prizes.ticketWallet, prizes.drawingWallet ?? ""];
-      },
+      unblockable: async () => [
+        ...(env.REWARDS_PROFILE_JSON
+          ? prizeWallets(web2RewardProfile(env.REWARDS_PROFILE_JSON))
+          : await lastPrizeWallets(env.DB)),
+        liveHostWallet(env) ?? "",
+      ].filter(Boolean),
       publicPosts: async (authorId, page) => {
         const current = await configuration();
         return {
@@ -3138,7 +3140,8 @@ async function communityFetchBusiness(
       )
         .bind("karaokeTicketOwner:" + url.searchParams.get("ticketId"))
         .first<{ blocked: number }>();
-      insist(!owner?.blocked, "account_blocked", 403);
+      // Ticket ids are public, so this is the operator's answer for an old ticket.
+      insist(!owner?.blocked, "expired_ticket", 400);
       return env.KARAOKE_OPERATOR.fetch(
         new Request(`http://operator/attempt${url.search}`, request),
       );
@@ -3972,6 +3975,7 @@ async function maintainWeb2Rewards(
   if (!privatePractice?.activities.rewards) return;
   const profile = requirePrivateRewards(env, privatePractice);
   validateWeb2RewardsPolicy(env, profile);
+  await rememberPrizeWallets(env.DB, profile);
   if (profile.mode === "quicknet-6343") {
     if (!await quicknetProgramStarted(env, profile)) return;
     try {

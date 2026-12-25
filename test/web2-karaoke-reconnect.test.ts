@@ -168,7 +168,8 @@ async function mounted(t: import("node:test").TestContext, scenario?: keyof type
       const open = await connect();
       assert.equal(open[0], 409);
       await block(true);
-      assert.deepEqual(await connect(), [403, "account_blocked"]);
+      // As for an old ticket: its id is public, and nobody else learns of the block.
+      assert.deepEqual(await connect(), [400, "expired_ticket"]);
       for (const answer of [await second.create(), await second.reload()])
         assert.deepEqual([answer.status, await answer.json()], [403, { error: "account_blocked" }]);
       await block(false);

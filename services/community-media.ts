@@ -531,6 +531,8 @@ export class CommunityMedia {
       canRetry:
         record.state === "failed" &&
         mayRetry(record) &&
+        // A dance that a review released has no upload of its own.
+        !!record.sourceKey &&
         this.ports.now() < record.expiresAt,
       expiresAt: record.expiresAt,
       ...((expired || record.state === "expired") &&
