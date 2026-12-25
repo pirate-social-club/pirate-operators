@@ -9,6 +9,7 @@
 //  7. The bell has no dot while something is new, keeps it once the page was
 //     opened, or shows one to a visitor or when nothing is new.
 //  8. A page that stays open never hears of anything new.
+//  9. Dances already shown count as new because a newer one was judged.
 import { expect, test } from "@playwright/test";
 import { communityId, origin, serveCommunity as serve } from "./community-fixture.ts";
 
@@ -167,6 +168,34 @@ test("the bell of a page that stays open gets its dot by itself", async ({ page 
     json: { schema: "pirate.community-notifications/1", communityId, items: items() },
   }));
   await page.clock.fastForward(5 * 60_000);
+  await expect(dot).toBeVisible();
+});
+
+test("dances that were already shown give no dot once the newest is judged", async ({ page }) => {
+  await page.clock.install();
+  let told = 5, count = 2;
+  await serve(page, true, false, true, "strict-origin", options());
+  await page.route(`${origin}/api/notifications`, (route) => route.fulfill({
+    json: { schema: "pirate.community-notifications/1", communityId, items: [
+      { kind: "dances_waiting", id: String(told), at: Date.now() - hour, count, firstEndsAt: Date.now() + 118 * hour },
+    ] },
+  }));
+  await page.goto(origin + "/#/notifications");
+  await expect(page.getByText("2 dances to review.")).toBeVisible();
+  await page.goto(origin + "/#/songs");
+  const dot = page.getByRole("link", { name: "Notifications" }).locator(".bg-primary");
+  const readAgain = async () => {
+    const read = page.waitForResponse(`${origin}/api/notifications`);
+    await page.clock.fastForward(5 * 60_000);
+    await (await read).finished();
+  };
+  [told, count] = [4, 1];
+  // The second read starts only after the page has taken the first.
+  await readAgain();
+  await readAgain();
+  await expect(dot).toHaveCount(0);
+  told = 6;
+  await readAgain();
   await expect(dot).toBeVisible();
 });
 

@@ -685,22 +685,25 @@ export class DanceStore implements DanceCaptureRepositoryV2 {
   }
 }
 /** The dances that wait for this reviewer, who may not judge an own one. The last
- * one sent is `newestAt`, and the first to expire ends at `firstEndsAt`. */
+ * one sent is `newestAt`, and the first to expire ends at `firstEndsAt`. `toldAt` is when
+ * one of them last gave a reason to tell: it was sent, or had only `soonMs` left. */
 export async function dancesToReview(
   db: D1Database,
   communityId: string,
   reviewerAccountId: string,
   now: number,
+  soonMs: number,
 ) {
   const row = await db
     .prepare(
-      `SELECT count(*) AS count,min(ends) AS firstEndsAt,max(sent) AS newestAt FROM (
+      `SELECT count(*) AS count,min(ends) AS firstEndsAt,max(sent) AS newestAt,
+        max(CASE WHEN ends-?<=? THEN ends-? ELSE sent END) AS toldAt FROM (
         SELECT json_extract(receipt_json,'$.reviewDeadlineMs') AS ends,json_extract(receipt_json,'$.trustedSubmittedAtMs') AS sent
         FROM dance_reviews WHERE community_id=? AND account_id<>? AND state='awaiting_review' AND local_denied=0
       ) WHERE ends>?`,
     )
-    .bind(communityId, reviewerAccountId, now)
-    .first<{ count: number; firstEndsAt: number; newestAt: number }>();
+    .bind(soonMs, now, soonMs, communityId, reviewerAccountId, now)
+    .first<{ count: number; firstEndsAt: number; newestAt: number; toldAt: number }>();
   return row?.count ? row : null;
 }
 /** A dancer's own final verdicts, newest first: only what their result page

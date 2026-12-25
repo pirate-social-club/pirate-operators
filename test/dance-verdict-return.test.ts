@@ -1324,7 +1324,7 @@ test("verdict comparison under one shared offer: public-off pass, eligible publi
   const [told] = await waiting(f.operator, f.nowMs());
   assert.deepEqual([told?.count, told?.firstEndsAt], [4, firstEndsAt]);
   const [again] = await waiting(f.operator, firstEndsAt - 60_000);
-  assert.notEqual(again?.id, told?.id);
+  assert.ok(Number(again?.id) > Number(told?.id));
   assert.deepEqual(await waiting(f.operator, Math.max(...ends)), []);
 
   // Operator commits Pass; verify blind receipt + idempotent retry + conflict guards.

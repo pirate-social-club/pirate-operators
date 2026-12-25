@@ -49,7 +49,7 @@ export async function communityNotificationsApi(
     ports.dance
       ? new MediaRepository(db, context.communityId).lateRemovals(now - REMOVAL_LATE_MS, LIMIT)
       : [],
-    ports.dance ? dancesToReview(db, context.communityId, session.account_id, now) : null,
+    ports.dance ? dancesToReview(db, context.communityId, session.account_id, now, DANCE_ENDS_SOON_MS) : null,
   ]);
   const failing = ports.failing?.() ?? [],
     operator = (failing.length + removals.length > 0 || waiting !== null) &&
@@ -90,7 +90,7 @@ export async function communityNotificationsApi(
     })),
     ...(operator && waiting ? [{
       kind: "dances_waiting" as const,
-      id: `${waiting.newestAt}${waiting.firstEndsAt - now < DANCE_ENDS_SOON_MS ? ":soon" : ""}`,
+      id: String(waiting.toldAt),
       at: waiting.newestAt,
       count: waiting.count,
       firstEndsAt: waiting.firstEndsAt,

@@ -27,7 +27,8 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
     | Readonly<{ kind: "site_job_failing"; job: MaintenanceJob; reason?: string }>
     /** Only for the operator: gone here, not yet from storage or the chain. */
     | Readonly<{ kind: "removal_unfinished" }>
-    /** Only for the operator. A dance that nobody judges by `firstEndsAt` expires. */
+    /** Only for the operator. A dance that nobody judges by `firstEndsAt` expires.
+     * `id` is a time in ms: only a later one than was shown is new. */
     | Readonly<{ kind: "dances_waiting"; count: number; firstEndsAt: number }>
   );
 /** GET /api/notifications: the signed-in member's own list, newest first. */

@@ -5,6 +5,8 @@ import { get } from "./api.ts";
 
 export const notificationMark = (item: CommunityNotification) => `${item.kind}:${item.id}`;
 
+const DANCES = "dances_waiting:";
+
 const keyOf = (communityId: string, authorId: string) =>
   "pirate.notifications-seen/1:" + JSON.stringify([communityId, authorId]);
 
@@ -16,7 +18,10 @@ export function unseenNotifications(
 ): ReadonlySet<string> {
   try {
     const seen = new Set((localStorage.getItem(keyOf(communityId, authorId)) ?? "").split(" "));
-    return new Set(items.map(notificationMark).filter((entry) => !seen.has(entry)));
+    // Once the newest dance is judged, the older ones that still wait are not new.
+    const dances = Math.max(0, ...[...seen].filter((entry) => entry.startsWith(DANCES)).map((entry) => Number(entry.slice(DANCES.length))));
+    return new Set(items.filter((item) => item.kind === "dances_waiting" ? Number(item.id) > dances : !seen.has(notificationMark(item)))
+      .map(notificationMark));
   } catch {
     return new Set(); // Without storage nothing could ever stop being new.
   }
