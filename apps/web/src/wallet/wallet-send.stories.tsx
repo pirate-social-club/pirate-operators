@@ -81,7 +81,7 @@ export const DetailsAndReview: Story = {
     await expect(
       await sheet.findByRole("button", { name: "Send 5 test USDm" }),
     ).toBeEnabled();
-    await expect(sheet.getByText("0.02 test USDm reserved")).toBeVisible();
+    await expect(sheet.getByText("Up to 0.02 USDm")).toBeVisible();
     await userEvent.click(
       sheet.getByRole("button", { name: "Change" }),
     );

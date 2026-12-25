@@ -48,7 +48,7 @@ const walletEn = {
   noPrize: "No prize",
   checking: "Checking",
   receiveToken: "Send {token} to this address.",
-  sendChoose: "Choose who to pay and how much in your wallet.",
+  sendChoose: "Choose who and how much in your wallet.",
   sendContinue: "Continue in wallet",
   sendOpening: "Opening your wallet",
   sendAsked: "Waiting for your wallet",

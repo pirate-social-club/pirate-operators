@@ -1,7 +1,7 @@
 // Paper Flows/Wallet/Send, for a send made in the wallet itself. The page never
 // learns recipient or amount, so the words name neither.
 import { Match, Show, Switch } from "solid-js";
-import { Button } from "../../design-system.ts";
+import { Button, IconArrowSquareOut } from "../../design-system.ts";
 import { liveStatusLocale, liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import { ErrorState, type ErrorStateTone } from "../../ui/error-state.tsx";
 import type { HostedSendOutcome } from "../hosted-send.ts";
@@ -55,12 +55,13 @@ export function HostedSendStatus(props: {
           <Show when={!props.submitting && props.outcome?.hash}>
             {(hash) => (
               <a
-                class="text-base underline underline-offset-4"
+                class="inline-flex items-center gap-1.5 whitespace-nowrap text-base underline underline-offset-4"
                 href={props.transactionUrl(hash())}
                 target="_blank"
                 rel="noopener noreferrer"
               >
                 {t("sendTransaction")}
+                <IconArrowSquareOut aria-hidden="true" class="size-4 shrink-0" />
               </a>
             )}
           </Show>
