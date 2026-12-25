@@ -190,9 +190,11 @@ for (const gone of [false, true]) test(`after a return a key of another bucket i
       // Asks once more before acting: nothing saved yet.
       await expect(page.getByRole("heading", { level: 1, name: "Use this storage instead?", exact: true })).toBeVisible();
       expect((await f.state()).mediaStorage?.state).toBe("empty");
-      await page.setViewportSize({ width: 390, height: 844 });
       await page.evaluate(() => document.fonts.ready);
       expect(await page.evaluate(setupLayoutProblems, { rail: true })).toEqual([]);
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.evaluate(() => document.fonts.ready);
+      expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
       // Canceling returns to Connect storage with the entered key intact and nothing saved.
       await page.getByRole("button", { name: "Cancel", exact: true }).click();
       await expect(page.getByRole("heading", { level: 1, name: "Connect storage", exact: true })).toBeVisible();
