@@ -17,7 +17,6 @@ import { pinEntries } from "../../packages/community/pin-list.ts";
 import { ipfsUri } from "../../packages/community/manifest-core.ts";
 import type { videoPinScope } from "../../packages/community-media/video-pin.ts";
 import { fundedPin } from "../../packages/release/pin-operations.ts";
-import { pinRefusalStatus } from "./pin-refusal.ts";
 import type { OperationLease } from "./backend-state.ts";
 import type { CommunityMediaStorage } from "./community-media-storage.ts";
 
@@ -104,10 +103,7 @@ export async function reconcileVideoPurchase(
   if (!row) return { state: "absent" } as const;
   assert((row.state === "confirmed") === (row.result_json !== null));
   if (row.state === "prepared") {
-    assert(
-      row.provider_receipt_json === null ||
-        pinRefusalStatus(row.provider_receipt_json) !== null,
-    );
+    assert(row.provider_receipt_json === null);
     return { state: "prepared" } as const;
   }
   assert(["running", "uncertain", "confirmed"].includes(row.state));

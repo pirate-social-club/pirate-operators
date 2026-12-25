@@ -6,7 +6,6 @@ import { pathToFileURL } from "node:url";
 import { privateDirectory } from "./backend-state.ts";
 import type { TrustAnchor } from "./installed-records.ts";
 import { readInstalledWeb2Runtime } from "./web2-installed-runtime.ts";
-import { pinRefusalStatus } from "./pin-refusal.ts";
 
 type Reason =
   | "service_configuration_absent"
@@ -100,17 +99,11 @@ function counts(db: DatabaseSync, installationId: string): PinJournalStatus {
       count(*) FILTER (WHERE NOT removed AND state='uncertain') uncertain,
       count(*) FILTER (WHERE NOT removed AND state='confirmed') confirmed,
       count(*) FILTER (WHERE state NOT IN ('prepared','running','uncertain','confirmed')
-        OR (state='confirmed') != (result_json IS NOT NULL)) invalid
+        OR (state='confirmed') != (result_json IS NOT NULL)
+        OR (state='prepared' AND provider_receipt_json IS NOT NULL)) invalid
     FROM pins`,
     )
     .get()!;
-  const badPreparedReceipts = (
-    db
-      .prepare(
-        "SELECT provider_receipt_json FROM funded_pins WHERE state='prepared' AND provider_receipt_json IS NOT NULL",
-      )
-      .all() as Array<{ provider_receipt_json: string }>
-  ).filter((row) => pinRefusalStatus(row.provider_receipt_json) === null).length;
   const holds = db
     .prepare(
       `
@@ -119,12 +112,7 @@ function counts(db: DatabaseSync, installationId: string): PinJournalStatus {
     FROM spending_reservations`,
     )
     .get()!;
-  assert(
-    pins.invalid === 0 &&
-      badPreparedReceipts === 0 &&
-      removals.invalid === 0 &&
-      holds.invalid === 0,
-  );
+  assert(pins.invalid === 0 && removals.invalid === 0 && holds.invalid === 0);
   return {
     available: true,
     providerPresenceChecked: false,

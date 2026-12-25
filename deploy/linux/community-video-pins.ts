@@ -92,9 +92,10 @@ export const removalImpossible = (db: D1Database, id: string) =>
 
 /** Returns an operation whose saved receipt proves a definite 4xx refusal
  * (non-empty body, other than 408) back to prepared once REFUSAL_PAUSE_MS has
- * passed since the exact sent_at time that was observed, keeping the receipt
- * and clearing pin_credentials and pin_adds_sent. Nothing is changed if the
- * stored sent_at changed meanwhile or a removal exists. */
+ * passed since the exact sent_at time that was observed, clearing the receipt,
+ * pin_credentials and pin_adds_sent so the prepared row matches launch-release
+ * readers. Nothing is changed if the stored sent_at changed meanwhile or a
+ * removal exists. */
 export async function freeRefusedPin(
   db: D1Database,
   operationId: string,
@@ -123,14 +124,14 @@ export async function freeRefusedPin(
   if (row.state !== "uncertain" && !(allowRunning && row.state === "running"))
     return false;
   const states = allowRunning ? "('running','uncertain')" : "('uncertain')";
-  const kept =
-    "EXISTS(SELECT 1 FROM funded_pins f WHERE f.operation_id=? AND f.state='prepared' AND f.result_json IS NULL AND f.provider_receipt_json=?)";
+  const cleared =
+    "EXISTS(SELECT 1 FROM funded_pins f WHERE f.operation_id=? AND f.state='prepared' AND f.provider_receipt_json IS NULL AND f.result_json IS NULL)";
   const sameSent =
     "EXISTS(SELECT 1 FROM pin_adds_sent s WHERE s.operation_id=? AND s.sent_at=?)";
   const [updated] = await db.batch([
     db
       .prepare(
-        `UPDATE funded_pins SET state='prepared'
+        `UPDATE funded_pins SET state='prepared',provider_receipt_json=NULL
          WHERE operation_id=? AND request_hash=? AND state IN ${states}
            AND result_json IS NULL AND provider_receipt_json=?
            AND EXISTS(SELECT 1 FROM pin_adds_sent s WHERE s.operation_id=funded_pins.operation_id AND s.sent_at=?)
@@ -144,25 +145,14 @@ export async function freeRefusedPin(
       ),
     db
       .prepare(
-        `DELETE FROM pin_credentials WHERE operation_id=? AND ${kept} AND ${sameSent}`,
+        `DELETE FROM pin_credentials WHERE operation_id=? AND ${cleared} AND ${sameSent}`,
       )
-      .bind(
-        operationId,
-        operationId,
-        row.provider_receipt_json,
-        operationId,
-        expectedSentAt,
-      ),
+      .bind(operationId, operationId, operationId, expectedSentAt),
     db
       .prepare(
-        `DELETE FROM pin_adds_sent WHERE operation_id=? AND sent_at=? AND ${kept}`,
+        `DELETE FROM pin_adds_sent WHERE operation_id=? AND sent_at=? AND ${cleared}`,
       )
-      .bind(
-        operationId,
-        expectedSentAt,
-        operationId,
-        row.provider_receipt_json,
-      ),
+      .bind(operationId, expectedSentAt, operationId),
   ]);
   return updated!.meta.changes === 1;
 }
@@ -533,20 +523,12 @@ export function videoPins(
         "video_pin_budget_changed",
         409,
       );
-      if (
-        row.state === "prepared" &&
-        row.result_json === null &&
-        pinRefusalStatus(row.provider_receipt_json) !== null
-      ) {
-        row.generation = null;
-      }
     }
     const reconcile = row !== null && row.state !== "prepared";
     const unstored =
       row !== null &&
-      row.result_json === null &&
-      (row.provider_receipt_json === null ||
-        pinRefusalStatus(row.provider_receipt_json) !== null);
+      row.provider_receipt_json === null &&
+      row.result_json === null;
     if (row) {
       if (reconcile) pinGrant.period = original!.period;
       else if (original!.period !== owner.period)
@@ -611,19 +593,15 @@ export function videoPins(
         await configureBudget(db, attempt, String(pinGrant.maximumAdds));
         requireOwnerGrantTime(grant);
         await reserveBudget(db, id, hash, [attempt], "1", window);
-        const refusedReceipt =
-          pinRefusalStatus(row.provider_receipt_json) !== null
-            ? row.provider_receipt_json
-            : null;
         const rebound = await db
           .prepare(
             `UPDATE funded_pins SET request_hash=?
            WHERE operation_id=? AND request_hash=? AND state='prepared'
-           AND (provider_receipt_json IS NULL OR provider_receipt_json=?) AND result_json IS NULL
+           AND provider_receipt_json IS NULL AND result_json IS NULL
            AND NOT EXISTS(SELECT 1 FROM pin_credentials WHERE operation_id=?)
            AND ${window.clause} RETURNING operation_id`,
           )
-          .bind(hash, id, row.request_hash, refusedReceipt, id, ...window.binds)
+          .bind(hash, id, row.request_hash, id, ...window.binds)
           .first();
         insist(rebound, "video_pin_period_changed", 409);
       }
@@ -644,6 +622,51 @@ export function videoPins(
       insist(current, window.code, 409);
       requireOwnerGrantTime(grant);
     };
+    // While the post's manifest is in its ten-minute refusal pause, do not
+    // re-fetch an already-confirmed video from a public gateway on wakes.
+    if (role === "video" && row?.state === "confirmed") {
+      const manifestId = hashJson(
+        videoPinScope(config, bytes32(scope.postId), "manifest"),
+      );
+      const manifest = await db
+        .prepare(
+          `SELECT f.state,f.provider_receipt_json,f.result_json,s.sent_at
+           FROM funded_pins f
+           LEFT JOIN pin_adds_sent s ON s.operation_id=f.operation_id
+           WHERE f.operation_id=?
+             AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)`,
+        )
+        .bind(manifestId)
+        .first<{
+          state: string;
+          provider_receipt_json: string | null;
+          result_json: string | null;
+          sent_at: number | null;
+        }>();
+      if (
+        manifest &&
+        (manifest.state === "uncertain" || manifest.state === "running") &&
+        manifest.result_json === null &&
+        pinRefusalStatus(manifest.provider_receipt_json) !== null
+      ) {
+        const now = (input.now ?? Date.now)();
+        let sentAt = manifest.sent_at;
+        if (sentAt === null) {
+          await db
+            .prepare(
+              "INSERT INTO pin_adds_sent(operation_id,sent_at) VALUES(?,?) ON CONFLICT DO NOTHING",
+            )
+            .bind(manifestId, now)
+            .run();
+          sentAt = await db
+            .prepare("SELECT sent_at FROM pin_adds_sent WHERE operation_id=?")
+            .bind(manifestId)
+            .first<number>("sent_at");
+        }
+        if (sentAt !== null && now - sentAt < REFUSAL_PAUSE_MS)
+          return Response.json({ state: "refused" }, { status: 503 });
+      }
+    }
     if (!reconcile) await prepareExecute();
     const nowSec = Math.floor(Date.now() / 1000);
     const liveWindow = nowSec >= grant.validFrom && nowSec < grant.expiresAt;
@@ -679,7 +702,9 @@ export function videoPins(
         latest !== null &&
         latest.result_json === null &&
         pinRefusalStatus(latest.provider_receipt_json) !== null;
-      return Response.json(result, { status: refused ? 503 : 202 });
+      return Response.json(refused ? { state: "refused" } : result, {
+        status: refused ? 503 : 202,
+      });
     }
     for (const charge of charges)
       await settleBudget(

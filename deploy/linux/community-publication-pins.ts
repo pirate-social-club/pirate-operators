@@ -40,14 +40,16 @@ import { canonical, hashJson, insist } from "../../packages/community/common.ts"
  * and executes it through the shared funded-pin journal with the credential
  * resolved from the community media vault. The operation is journaled before
  * any provider submission. A complete 4xx refusal with a non-empty body (other
- * than 408) returns to prepared after REFUSAL_PAUSE_MS (ten minutes) with its
- * receipt kept so a later wake may resend with the active key. A lost reply,
+ * than 408) keeps its receipt while uncertain, then returns to prepared after
+ * REFUSAL_PAUSE_MS (ten minutes) with its receipt, sending time and credential
+ * cleared so a later wake may resend with the active key. A lost reply,
  * empty-body refusal or other uncertain outcome reconciles by its expected
  * root, and only returns to prepared after DOUBT_WAIT_MS (LATE_ADD_MS plus ten
  * minutes) when Filebase explicitly reports that root missing and no removal,
- * bucket loss or key rotation intervened; a later wake sends it into that same
- * active key. Confirmation requires both the retained pin and independent
- * public retrieval of the exact bytes.
+ * bucket loss or key rotation intervened (clearing receipt and sending time
+ * while keeping its credential so a later wake sends into that same active
+ * key). Confirmation requires both the retained pin and independent public
+ * retrieval of the exact bytes.
  *
  * The token plaintext exists only inside the vault's useToken callback scope.
  * Nothing here writes it to the journal, a log or an evidence record, and the
@@ -344,12 +346,10 @@ export async function openCommunityPinExecutor(
       }
       const hadPriorDispatch = prior !== null && prior.state !== "prepared";
       const active = await input.vault.status();
-      // An in-doubt row freed after LATE_ADD_MS keeps its original generation
+      // An in-doubt row freed after DOUBT_WAIT_MS keeps its original generation
       // in pin_credentials and may only retry into that same active key.
       const boundPrepared =
-        prior?.state === "prepared" &&
-        storedGeneration !== null &&
-        pinRefusalStatus(prior.provider_receipt_json) === null;
+        prior?.state === "prepared" && storedGeneration !== null;
       if (boundPrepared) {
         if (role === undefined && goneThrough && storedGeneration <= goneThrough)
           return { state: "lost" };
@@ -430,6 +430,13 @@ export async function openCommunityPinExecutor(
                 send,
               );
               if (held === "missing") {
+                const liveAfter = await input.vault.status();
+                if (
+                  liveAfter?.generation !== generation ||
+                  liveAfter.observation.outcome !== "ok" ||
+                  (await openRemoval(d1, intent.uri, nowMs()))
+                )
+                  return { state: "uncertain" };
                 const states = inFlight.has(operationId)
                   ? "('uncertain')"
                   : "('running','uncertain')";
@@ -438,10 +445,16 @@ export async function openCommunityPinExecutor(
                     .prepare(
                       `UPDATE funded_pins SET state='prepared',provider_receipt_json=NULL
                        WHERE operation_id=? AND request_hash=? AND state IN ${states} AND result_json IS NULL
+                         AND provider_receipt_json IS ?
                          AND EXISTS(SELECT 1 FROM pin_adds_sent s WHERE s.operation_id=funded_pins.operation_id AND s.sent_at=?)
                          AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id)`,
                     )
-                    .bind(operationId, requestHash, sentAt),
+                    .bind(
+                      operationId,
+                      requestHash,
+                      prior.provider_receipt_json,
+                      sentAt,
+                    ),
                   db
                     .prepare(
                       `DELETE FROM pin_adds_sent

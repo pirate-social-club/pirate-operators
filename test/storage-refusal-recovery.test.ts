@@ -24,6 +24,8 @@ import { sha256 } from "viem";
 import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
 import { openCommunityPinExecutor } from "../deploy/linux/community-publication-pins.ts";
 import { LATE_ADD_MS } from "../deploy/linux/community-video-pins.ts";
+import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
+import { reconcileVideoPurchase } from "../deploy/linux/reconcile-video-purchase.ts";
 import { inspectPinJournal } from "../deploy/linux/web2-pin-status.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { videoPinRequest, videoPinScope } from "../packages/community-media/video-pin.ts";
@@ -45,6 +47,7 @@ import {
   type OwnerBudgetGrant,
 } from "../packages/release/owner-grant.ts";
 import { ownerReleaseKey } from "../packages/release/owner-release.ts";
+import { fundedPin } from "../packages/release/pin-operations.ts";
 import { communityQueue } from "../services/community-application.ts";
 import { publishVideo, removeVideo } from "../services/community-video-publication.ts";
 import { actor, fixture } from "./community-media-fixture.ts";
@@ -128,6 +131,7 @@ async function videoPinHost(t: TestContext) {
   let activeToken = "video-token-1";
   const acceptedTokens = new Set<string>([activeToken]);
   let addCount = 0;
+  let gatewayFetches = 0;
   let addOverride: ((req: Request) => Promise<Response> | Response) | undefined;
   let lsOverride: ((url: URL, req: Request) => Promise<Response> | Response) | undefined;
   const send = async (req: Request) => {
@@ -154,6 +158,7 @@ async function videoPinHost(t: TestContext) {
         return Response.json({ Pins: [cid] });
       }
     }
+    gatewayFetches++;
     const bytes = pins.get(url.pathname.slice(6));
     return bytes ? new Response(Uint8Array.from(bytes)) : new Response(null, { status: 404 });
   };
@@ -190,14 +195,19 @@ async function videoPinHost(t: TestContext) {
   return {
     installationId,
     grant,
+    lease: host.lease,
     vault,
     pins,
+    send,
     journalPath,
     get executor() {
       return executor;
     },
     get addCount(): number {
       return addCount;
+    },
+    get gatewayFetches(): number {
+      return gatewayFetches;
     },
     setAdd(fn: typeof addOverride) {
       addOverride = fn;
@@ -354,7 +364,7 @@ test("Linux pin executor pauses refusals 10m, keeps in-doubt and empty 403s unce
     );
     assert.equal(h.addCount, index + 1, "before 10m refusal pause: nothing sent");
 
-    // 10 minutes: Call 1 puts row back to prepared (no send!), dropping old credential and sent_at.
+    // 10 minutes: Call 1 puts row back to prepared (no send!), clearing receipt, credential and sent_at.
     h.advanceMinutes(1);
     assert.deepEqual(
       await h.executor.pin(op1, grant, s1.intent, s1.bytes, "reconcile"),
@@ -363,7 +373,7 @@ test("Linux pin executor pauses refusals 10m, keeps in-doubt and empty 403s unce
     assert.equal(h.addCount, index + 1, "ask call never sends");
     const freedView = await h.executor.journal(op1);
     assert.equal(freedView?.state, "prepared");
-    assert.equal((freedView?.providerReceipt as { status?: number })?.status, expectedStatus);
+    assert.equal(freedView?.providerReceipt, null);
     assert.deepEqual(readMeta(op1), { generation: null, sentAt: null });
     assert.deepEqual(readBudget(`release:pins:${grant.sha256}`), {
       reserved: "1",
@@ -650,6 +660,11 @@ test("video 4xx refusals pause 10m, allow key rotation, recover to public with e
     pin: (req) => host.executor.video(req, cfg, owner.grant, async () => {}),
   };
 
+  const enqueued: Array<{ id: string; delay?: number }> = [];
+  media.ports.enqueue = async (id: string, delay?: number) => {
+    enqueued.push({ id, delay });
+  };
+
   // Three definite 4xx refusals with non-empty bodies (402, 403, 429) on the video upload.
   const refusals = [
     () => new Response("storage plan full", { status: 402 }),
@@ -667,26 +682,40 @@ test("video 4xx refusals pause 10m, allow key rotation, recover to public with e
   assert.equal(rec.state, "publishing");
   assert.equal(rec.storedAt, undefined, "refused video releases daily storage turn");
   assert.equal(host.addCount, 1);
+  assert.deepEqual(
+    enqueued.filter((e) => e.delay !== undefined),
+    [],
+    "refused video must not schedule PIN_WAKE_SECONDS quick wakes",
+  );
+  enqueued.length = 0;
 
-  // Refusal 1 (402): 9m sends nothing; 10m Call 1 puts back to prepared (no send); Call 2 gets 403.
-  host.advanceMinutes(REFUSAL_PAUSE_MIN - 1);
+  // Refusal 1 (402): 1m and 9m wakes send nothing and schedule no quick wakes;
+  // 10m Call 1 puts back to prepared (no send); Call 2 gets 403.
+  host.advanceMinutes(1);
   await media.service.process(rec.id);
-  assert.equal(host.addCount, 1, "9m after 402: nothing sent");
+  host.advanceMinutes(REFUSAL_PAUSE_MIN - 2);
+  await media.service.process(rec.id);
+  assert.equal(host.addCount, 1, "before 10m after 402: nothing sent");
+  assert.deepEqual(enqueued, [], "during 10m pause: no quick wakes scheduled");
   host.advanceMinutes(1);
   await media.service.process(rec.id);
   assert.equal(host.addCount, 1, "10m ask call only frees to prepared");
+  enqueued.length = 0;
   await media.service.process(rec.id);
   assert.equal(host.addCount, 2, "next wake sends attempt 2 (403)");
+  assert.deepEqual(enqueued, [], "403 refusal schedules no quick wakes");
 
   // Refusal 2 (403): owner rotates to a writable key; 10m Call 1 frees; Call 2 gets 429.
   assert.equal(await host.rotateKey(), 2);
   host.advanceMinutes(REFUSAL_PAUSE_MIN);
   await media.service.process(rec.id);
   assert.equal(host.addCount, 2);
+  enqueued.length = 0;
   await media.service.process(rec.id);
   assert.equal(host.addCount, 3, "attempt 3 (429) sent with rotated key");
+  assert.deepEqual(enqueued, [], "429 refusal schedules no quick wakes");
 
-  // Refusal 3 (429): 10m Call 1 puts back to prepared keeping the 429 receipt.
+  // Refusal 3 (429): 10m Call 1 puts back to prepared without a receipt or sending time.
   host.advanceMinutes(REFUSAL_PAUSE_MIN);
   await media.service.process(rec.id);
   assert.equal(host.addCount, 3);
@@ -695,52 +724,13 @@ test("video 4xx refusals pause 10m, allow key rotation, recover to public with e
   const manifestOpId = hashJson(videoPinScope(cfg, videoPostId, "manifest"));
   const journalMid = await host.executor.journal(videoOpId);
   assert.equal(journalMid?.state, "prepared");
-  assert.equal((journalMid?.providerReceipt as { status?: number })?.status, 429);
+  assert.equal(journalMid?.providerReceipt, null);
 
-  // Offline status accepts prepared with a non-empty 4xx receipt,
-  // and rejects prepared with a 5xx receipt or an empty-body 403 receipt.
+  // Offline status (unchanged batch-30 reader) accepts the cleared prepared row.
   await host.executor.close();
   const statusOk = await host.readOfflineStatus();
   assert.equal(statusOk.available, true);
   if (statusOk.available) assert.equal(statusOk.prepared, 1);
-  const savedReceipt = (() => {
-    const db = new DatabaseSync(host.journalPath, { readOnly: true });
-    try {
-      return (
-        db.prepare("SELECT provider_receipt_json FROM funded_pins WHERE operation_id=?").get(videoOpId) as {
-          provider_receipt_json: string;
-        }
-      ).provider_receipt_json;
-    } finally {
-      db.close();
-    }
-  })();
-  for (const badReceipt of [
-    canonical({ status: 503, bodySha256: hashText("down") }),
-    canonical({ status: 403, bodySha256: EMPTY_BODY_SHA256 }),
-  ]) {
-    const badDb = new DatabaseSync(host.journalPath);
-    try {
-      badDb
-        .prepare("UPDATE funded_pins SET provider_receipt_json=? WHERE operation_id=?")
-        .run(badReceipt, videoOpId);
-    } finally {
-      badDb.close();
-    }
-    assert.deepEqual(await host.readOfflineStatus(), {
-      available: false,
-      providerPresenceChecked: false,
-      reason: "journal_unavailable",
-    });
-  }
-  const restoreDb = new DatabaseSync(host.journalPath);
-  try {
-    restoreDb
-      .prepare("UPDATE funded_pins SET provider_receipt_json=? WHERE operation_id=?")
-      .run(savedReceipt, videoOpId);
-  } finally {
-    restoreDb.close();
-  }
   await host.restart();
 
   // Room returns -> video and manifest pin, post mines, video is public.
@@ -784,6 +774,208 @@ test("video 4xx refusals pause 10m, allow key rotation, recover to public with e
       actual: "1",
     })),
   );
+});
+
+test("video manifest refusal pauses 10m without quick wakes, uploads, or gateway re-fetches of the confirmed video", async (t) => {
+  const owner = await ownerSongFixture();
+  t.after(owner.dispose);
+  const { configuration: cfg, posts, ports } = owner;
+  const postId = `0x${"35".repeat(32)}` as const;
+  const media = await fixture(t, {
+    communityId: cfg.communityId,
+    songKey: songKeyOf({
+      communityId: cfg.communityId,
+      chainId: 6343,
+      posts: cfg.postsContract,
+      postId,
+    }),
+    publication: { postId, manifestSha256: "0x" + "67".repeat(32) },
+  });
+  await media.db
+    .prepare("INSERT INTO community_accounts VALUES(?,?,?)")
+    .bind(actor.accountId, owner.session.author_id, Date.now())
+    .run();
+  media.allowPublic();
+
+  const host = await videoPinHost(t);
+  const processed = new TextEncoder().encode("manifest refusal pause video bytes");
+  const baseRender = media.ports.processor!;
+  media.ports.processor = {
+    async render(...args) {
+      const { facts } = await baseRender.render(...args);
+      return {
+        bytes: processed,
+        facts: { ...facts, sha256: sha256(processed).slice(2), bytes: processed.length },
+      };
+    },
+  };
+  const enqueued: Array<{ id: string; delay?: number }> = [];
+  media.ports.enqueue = async (id: string, delay?: number) => {
+    enqueued.push({ id, delay });
+  };
+  media.service.ports.video = {
+    currentConfiguration: ports.posting.currentConfiguration,
+    posting: () => ports.posting,
+    reads: {
+      client: posts.client,
+      profile: posts.profile,
+      transport: async (req) => {
+        const bytes = host.pins.get(new URL(req.url).pathname.slice(6));
+        return bytes ? new Response(Uint8Array.from(bytes)) : new Response(null, { status: 404 });
+      },
+    },
+    pin: (req) => host.executor.video(req, cfg, owner.grant, async () => {}),
+  };
+
+  // Let the video upload confirm (200), then refuse the manifest upload with 402.
+  let refuseManifest = true;
+  host.setAdd(async (req) => {
+    const file = (await req.formData()).get("file") as File;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (file.type === "application/json" && refuseManifest)
+      return new Response("plan full", { status: 402 });
+    const cid = (await preparePin(bytes, file.type as "video/mp4" | "application/json")).uri.slice(7);
+    host.pins.set(cid, bytes);
+    return Response.json({ Hash: cid });
+  });
+
+  const rec = await media.ready({
+    purpose: "public-feed",
+    publicConsent: true,
+    publicationConsent: VIDEO_CONSENT,
+    requestId: "video_manifest_refused",
+  });
+  assert.equal(rec.state, "publishing");
+  assert.equal(host.addCount, 2, "1 confirmed video add + 1 refused manifest add");
+  assert.deepEqual(
+    enqueued.filter((e) => e.delay !== undefined),
+    [],
+    "manifest refusal must not schedule PIN_WAKE_SECONDS quick wakes",
+  );
+  enqueued.length = 0;
+
+  const fetchesBeforePause: number = host.gatewayFetches;
+  for (let minute = 1; minute <= REFUSAL_PAUSE_MIN - 1; minute++) {
+    host.advanceMinutes(1);
+    await media.service.process(rec.id);
+  }
+  assert.equal(host.addCount, 2, "during 10m manifest pause: zero uploads");
+  assert.equal(
+    host.gatewayFetches,
+    fetchesBeforePause,
+    "during 10m manifest pause: confirmed video must not be fetched from a gateway again",
+  );
+  assert.deepEqual(enqueued, [], "during 10m manifest pause: zero quick wakes");
+
+  // At 10m with room restored: Call 1 frees manifest to prepared (no upload), Call 2 pins manifest and publishes.
+  refuseManifest = false;
+  host.advanceMinutes(1);
+  await media.service.process(rec.id);
+  assert.equal(host.addCount, 2, "10m ask call only returns manifest to prepared");
+  await media.service.process(rec.id);
+  assert.equal(host.addCount, 3, "next wake uploads manifest once");
+  posts.mine();
+  await media.service.process(rec.id);
+  const ready = await media.repository.get(rec.id);
+  assert.equal(ready.state, "ready");
+  assert.ok(ready.videoPost?.transactionHash);
+  assert.equal((await media.service.feed()).items.length, 1);
+});
+
+test("rows returned to prepared match batch-30 readers (web2-pin-status, reconcile-video-purchase, fundedPin)", async (t) => {
+  const h = await videoPinHost(t);
+  const bytesA = new TextEncoder().encode("rollback-refusal-video");
+  const bytesB = new TextEncoder().encode("rollback-doubt-video");
+  const intentA = await preparePin(bytesA, "video/mp4");
+  const intentB = await preparePin(bytesB, "video/mp4");
+  const postA = hashText("rollback-refusal-post");
+  const postB = hashText("rollback-doubt-post");
+  const scopeA = videoPinScope(videoConfig, postA, "video");
+  const scopeB = videoPinScope(videoConfig, postB, "video");
+  const opA = hashJson(scopeA);
+  const opB = hashJson(scopeB);
+  const reqA = () => videoPinRequest(videoConfig, publisher, postA, "video", intentA, bytesA);
+  const reqB = () => videoPinRequest(videoConfig, publisher, postB, "video", intentB, bytesB);
+
+  // Row A: definite 402 refusal -> after 10m, returned to prepared (no receipt, no sent_at, no credential).
+  h.setAdd(() => new Response("plan full", { status: 402 }));
+  assert.equal((await h.executor.video(await reqA(), videoConfig, h.grant, async () => {})).status, 503);
+  // Row B: lost connection -> after 70m + pinMissing, returned to prepared (no receipt, no sent_at, credential kept).
+  h.setAdd(() => { throw new Error("lost connection"); });
+  assert.equal((await h.executor.video(await reqB(), videoConfig, h.grant, async () => {})).status, 202);
+
+  h.advanceMinutes(DOUBT_WAIT_MIN + 1);
+  h.setAdd(undefined);
+  assert.equal((await h.executor.video(await reqA(), videoConfig, h.grant, async () => {})).status, 503);
+  assert.equal((await h.executor.video(await reqB(), videoConfig, h.grant, async () => {})).status, 503);
+
+  await h.executor.close();
+  // Verify exact on-disk shape matches batch 30.
+  const inspectDb = new DatabaseSync(h.journalPath, { readOnly: true });
+  try {
+    for (const [op, expectedGen] of [[opA, null], [opB, 1]] as const) {
+      const row = inspectDb
+        .prepare("SELECT state,provider_receipt_json,result_json FROM funded_pins WHERE operation_id=?")
+        .get(op) as { state: string; provider_receipt_json: string | null; result_json: string | null };
+      assert.deepEqual({ ...row }, { state: "prepared", provider_receipt_json: null, result_json: null });
+      const cred = inspectDb
+        .prepare("SELECT generation FROM pin_credentials WHERE operation_id=?")
+        .get(op) as { generation: number } | undefined;
+      assert.equal(cred?.generation ?? null, expectedGen);
+      assert.equal(inspectDb.prepare("SELECT 1 FROM pin_adds_sent WHERE operation_id=?").get(op), undefined);
+    }
+  } finally {
+    inspectDb.close();
+  }
+
+  // 1. Batch-30 offline status reader (web2-pin-status.ts).
+  const offline = await h.readOfflineStatus();
+  assert.equal(offline.available, true);
+  if (offline.available) {
+    assert.equal(offline.prepared, 2);
+    assert.equal(offline.uncertain, 0);
+    assert.equal(offline.running, 0);
+  }
+
+  // 2. Batch-30 offline video reconciler (reconcile-video-purchase.ts) and
+  // 3. Batch-30 fundedPin (packages/release/pin-operations.ts).
+  const ownerScope = ownerBudgetKey(h.grant, "pin_adds").scope;
+  const period = ownerBudgetKey(h.grant, "pin_adds").period;
+  const d1 = openSqliteD1(h.journalPath);
+  try {
+    assert.deepEqual(
+      await reconcileVideoPurchase(d1 as unknown as D1Database, scopeA, ownerScope, h.vault, h.lease, h.send),
+      { state: "prepared" },
+    );
+    assert.deepEqual(
+      await reconcileVideoPurchase(d1 as unknown as D1Database, scopeB, ownerScope, h.vault, h.lease, h.send),
+      { state: "prepared" },
+    );
+    const grantA = { sha256: hashJson({ ...scopeA, role: "video-post" }), period, maximumAdds: 3 };
+    const grantB = { sha256: hashJson({ ...scopeB, role: "video-post" }), period, maximumAdds: 3 };
+    assert.deepEqual(
+      await fundedPin(d1 as unknown as D1Database, opA, grantA, intentA, bytesA, "video-token-1", h.send, "reconcile"),
+      { state: "absent" },
+    );
+    assert.deepEqual(
+      await fundedPin(d1 as unknown as D1Database, opB, grantB, intentB, bytesB, "video-token-1", h.send, "reconcile"),
+      { state: "absent" },
+    );
+    // Batch-30 fundedPin execute on the cleared prepared row succeeds cleanly without receipt conflict.
+    const resA = await fundedPin(
+      d1 as unknown as D1Database,
+      opA,
+      grantA,
+      intentA,
+      bytesA,
+      "video-token-1",
+      h.send,
+      "execute",
+    );
+    assert.equal(resA.state, "confirmed");
+  } finally {
+    d1.close();
+  }
 });
 
 test("launch-release (batch 30) hanging video row without a receipt recovers after DOUBT_WAIT_MS across restart to the public feed", async (t) => {
@@ -954,6 +1146,208 @@ test("launch-release (batch 30) hanging video row without a receipt recovers aft
       actual: "1",
     })),
   );
+});
+
+test("video manifest refusal pauses 10m without quick wakes, uploads, or gateway re-fetches of the confirmed video", async (t) => {
+  const owner = await ownerSongFixture();
+  t.after(owner.dispose);
+  const { configuration: cfg, posts, ports } = owner;
+  const postId = `0x${"35".repeat(32)}` as const;
+  const media = await fixture(t, {
+    communityId: cfg.communityId,
+    songKey: songKeyOf({
+      communityId: cfg.communityId,
+      chainId: 6343,
+      posts: cfg.postsContract,
+      postId,
+    }),
+    publication: { postId, manifestSha256: "0x" + "67".repeat(32) },
+  });
+  await media.db
+    .prepare("INSERT INTO community_accounts VALUES(?,?,?)")
+    .bind(actor.accountId, owner.session.author_id, Date.now())
+    .run();
+  media.allowPublic();
+
+  const host = await videoPinHost(t);
+  const processed = new TextEncoder().encode("manifest refusal pause video bytes");
+  const baseRender = media.ports.processor!;
+  media.ports.processor = {
+    async render(...args) {
+      const { facts } = await baseRender.render(...args);
+      return {
+        bytes: processed,
+        facts: { ...facts, sha256: sha256(processed).slice(2), bytes: processed.length },
+      };
+    },
+  };
+  const enqueued: Array<{ id: string; delay?: number }> = [];
+  media.ports.enqueue = async (id: string, delay?: number) => {
+    enqueued.push({ id, delay });
+  };
+  media.service.ports.video = {
+    currentConfiguration: ports.posting.currentConfiguration,
+    posting: () => ports.posting,
+    reads: {
+      client: posts.client,
+      profile: posts.profile,
+      transport: async (req) => {
+        const bytes = host.pins.get(new URL(req.url).pathname.slice(6));
+        return bytes ? new Response(Uint8Array.from(bytes)) : new Response(null, { status: 404 });
+      },
+    },
+    pin: (req) => host.executor.video(req, cfg, owner.grant, async () => {}),
+  };
+
+  // Let the video upload confirm (200), then refuse the manifest upload with 402.
+  let refuseManifest = true;
+  host.setAdd(async (req) => {
+    const file = (await req.formData()).get("file") as File;
+    const bytes = new Uint8Array(await file.arrayBuffer());
+    if (file.type === "application/json" && refuseManifest)
+      return new Response("plan full", { status: 402 });
+    const cid = (await preparePin(bytes, file.type as "video/mp4" | "application/json")).uri.slice(7);
+    host.pins.set(cid, bytes);
+    return Response.json({ Hash: cid });
+  });
+
+  const rec = await media.ready({
+    purpose: "public-feed",
+    publicConsent: true,
+    publicationConsent: VIDEO_CONSENT,
+    requestId: "video_manifest_refused",
+  });
+  assert.equal(rec.state, "publishing");
+  assert.equal(host.addCount, 2, "1 confirmed video add + 1 refused manifest add");
+  assert.deepEqual(
+    enqueued.filter((e) => e.delay !== undefined),
+    [],
+    "manifest refusal must not schedule PIN_WAKE_SECONDS quick wakes",
+  );
+  enqueued.length = 0;
+
+  const fetchesBeforePause: number = host.gatewayFetches;
+  for (let minute = 1; minute <= REFUSAL_PAUSE_MIN - 1; minute++) {
+    host.advanceMinutes(1);
+    await media.service.process(rec.id);
+  }
+  assert.equal(host.addCount, 2, "during 10m manifest pause: zero uploads");
+  assert.equal(
+    host.gatewayFetches,
+    fetchesBeforePause,
+    "during 10m manifest pause: confirmed video must not be fetched from a gateway again",
+  );
+  assert.deepEqual(enqueued, [], "during 10m manifest pause: zero quick wakes");
+
+  // At 10m with room restored: Call 1 frees manifest to prepared (no upload), Call 2 pins manifest and publishes.
+  refuseManifest = false;
+  host.advanceMinutes(1);
+  await media.service.process(rec.id);
+  assert.equal(host.addCount, 2, "10m ask call only returns manifest to prepared");
+  await media.service.process(rec.id);
+  assert.equal(host.addCount, 3, "next wake uploads manifest once");
+  posts.mine();
+  await media.service.process(rec.id);
+  const ready = await media.repository.get(rec.id);
+  assert.equal(ready.state, "ready");
+  assert.ok(ready.videoPost?.transactionHash);
+  assert.equal((await media.service.feed()).items.length, 1);
+});
+
+test("rows returned to prepared match batch-30 readers (web2-pin-status, reconcile-video-purchase, fundedPin)", async (t) => {
+  const h = await videoPinHost(t);
+  const bytesA = new TextEncoder().encode("rollback-refusal-video");
+  const bytesB = new TextEncoder().encode("rollback-doubt-video");
+  const intentA = await preparePin(bytesA, "video/mp4");
+  const intentB = await preparePin(bytesB, "video/mp4");
+  const postA = hashText("rollback-refusal-post");
+  const postB = hashText("rollback-doubt-post");
+  const scopeA = videoPinScope(videoConfig, postA, "video");
+  const scopeB = videoPinScope(videoConfig, postB, "video");
+  const opA = hashJson(scopeA);
+  const opB = hashJson(scopeB);
+  const reqA = () => videoPinRequest(videoConfig, publisher, postA, "video", intentA, bytesA);
+  const reqB = () => videoPinRequest(videoConfig, publisher, postB, "video", intentB, bytesB);
+
+  // Row A: definite 402 refusal -> after 10m, returned to prepared (no receipt, no sent_at, no credential).
+  h.setAdd(() => new Response("plan full", { status: 402 }));
+  assert.equal((await h.executor.video(await reqA(), videoConfig, h.grant, async () => {})).status, 503);
+  // Row B: lost connection -> after 70m + pinMissing, returned to prepared (no receipt, no sent_at, credential kept).
+  h.setAdd(() => { throw new Error("lost connection"); });
+  assert.equal((await h.executor.video(await reqB(), videoConfig, h.grant, async () => {})).status, 202);
+
+  h.advanceMinutes(DOUBT_WAIT_MIN + 1);
+  h.setAdd(undefined);
+  assert.equal((await h.executor.video(await reqA(), videoConfig, h.grant, async () => {})).status, 503);
+  assert.equal((await h.executor.video(await reqB(), videoConfig, h.grant, async () => {})).status, 503);
+
+  await h.executor.close();
+  // Verify exact on-disk shape matches batch 30.
+  const inspectDb = new DatabaseSync(h.journalPath, { readOnly: true });
+  try {
+    for (const [op, expectedGen] of [[opA, null], [opB, 1]] as const) {
+      const row = inspectDb
+        .prepare("SELECT state,provider_receipt_json,result_json FROM funded_pins WHERE operation_id=?")
+        .get(op) as { state: string; provider_receipt_json: string | null; result_json: string | null };
+      assert.deepEqual({ ...row }, { state: "prepared", provider_receipt_json: null, result_json: null });
+      const cred = inspectDb
+        .prepare("SELECT generation FROM pin_credentials WHERE operation_id=?")
+        .get(op) as { generation: number } | undefined;
+      assert.equal(cred?.generation ?? null, expectedGen);
+      assert.equal(inspectDb.prepare("SELECT 1 FROM pin_adds_sent WHERE operation_id=?").get(op), undefined);
+    }
+  } finally {
+    inspectDb.close();
+  }
+
+  // 1. Batch-30 offline status reader (web2-pin-status.ts).
+  const offline = await h.readOfflineStatus();
+  assert.equal(offline.available, true);
+  if (offline.available) {
+    assert.equal(offline.prepared, 2);
+    assert.equal(offline.uncertain, 0);
+    assert.equal(offline.running, 0);
+  }
+
+  // 2. Batch-30 offline video reconciler (reconcile-video-purchase.ts) and
+  // 3. Batch-30 fundedPin (packages/release/pin-operations.ts).
+  const ownerScope = ownerBudgetKey(h.grant, "pin_adds").scope;
+  const period = ownerBudgetKey(h.grant, "pin_adds").period;
+  const d1 = openSqliteD1(h.journalPath);
+  try {
+    assert.deepEqual(
+      await reconcileVideoPurchase(d1 as unknown as D1Database, scopeA, ownerScope, h.vault, h.lease, h.send),
+      { state: "prepared" },
+    );
+    assert.deepEqual(
+      await reconcileVideoPurchase(d1 as unknown as D1Database, scopeB, ownerScope, h.vault, h.lease, h.send),
+      { state: "prepared" },
+    );
+    const grantA = { sha256: hashJson({ ...scopeA, role: "video-post" }), period, maximumAdds: 3 };
+    const grantB = { sha256: hashJson({ ...scopeB, role: "video-post" }), period, maximumAdds: 3 };
+    assert.deepEqual(
+      await fundedPin(d1 as unknown as D1Database, opA, grantA, intentA, bytesA, "video-token-1", h.send, "reconcile"),
+      { state: "absent" },
+    );
+    assert.deepEqual(
+      await fundedPin(d1 as unknown as D1Database, opB, grantB, intentB, bytesB, "video-token-1", h.send, "reconcile"),
+      { state: "absent" },
+    );
+    // Batch-30 fundedPin execute on the cleared prepared row succeeds cleanly without receipt conflict.
+    const resA = await fundedPin(
+      d1 as unknown as D1Database,
+      opA,
+      grantA,
+      intentA,
+      bytesA,
+      "video-token-1",
+      h.send,
+      "execute",
+    );
+    assert.equal(resA.state, "confirmed");
+  } finally {
+    d1.close();
+  }
 });
 
 test("withdrawing a video while storage is being asked never sends a second upload", async (t) => {

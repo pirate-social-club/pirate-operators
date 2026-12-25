@@ -111,6 +111,13 @@ async function changePin(
   const response = await port.pin(request);
   // 202: the storage has the request and has not confirmed it yet.
   if (response.status === 200 || response.status === 202) onSent?.();
+  if (response.status === 503) {
+    const refused = (await response.json().catch(() => null)) as {
+      state?: unknown;
+    } | null;
+    if (refused?.state === "refused")
+      throw new CommunityError("video_pin_refused", 503);
+  }
   insist(response.status === 200, "video_pin_pending", 503);
   const body = (await response.json()) as {
     retained?: PinIntent;
