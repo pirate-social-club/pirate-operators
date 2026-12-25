@@ -399,6 +399,8 @@ export const UploadStopped: Story = {
       expect(within(canvasElement).getByRole("heading", { name: "Upload stopped" })).toBeVisible(),
     );
     await expect(within(canvasElement).getByText("Your video is saved here.")).toBeVisible();
+    await button(canvasElement, "Close");
+    await expect(within(canvasElement).queryByRole("button", { name: "Back" })).toBeNull();
     await button(canvasElement, "Start over");
   },
 };
@@ -549,6 +551,7 @@ export const Uploaded: Story = {
     await expect(
       await within(canvasElement).findByRole("heading", { name: "Video uploaded" }, { timeout: 5_000 }),
     ).toBeVisible();
+    await button(canvasElement, "Close");
     await button(canvasElement, "Home");
   },
 };

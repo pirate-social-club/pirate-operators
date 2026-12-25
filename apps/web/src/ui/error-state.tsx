@@ -62,6 +62,7 @@ const PAGE_MARKS: Partial<
   Record<StatusGlyphKind, { tone: string; path: string; dot?: number }>
 > = {
   calm: { tone: "text-muted-foreground", path: "M28 26 V40", dot: 18 },
+  held: { tone: "text-muted-foreground", path: "M22 20 V36 M34 20 V36" },
   failed: { tone: "text-destructive-text", path: "M20 20 L36 36 M36 20 L20 36" },
   recoverable: { tone: "text-warning", path: "M28 16 V31", dot: 39 },
   done: { tone: "text-success", path: "M18 29 L25 36 L38 21" },

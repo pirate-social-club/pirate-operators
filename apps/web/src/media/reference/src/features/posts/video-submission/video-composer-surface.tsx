@@ -481,6 +481,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
               class="relative z-10"
               title="Video"
               onBackClick={props.onExit}
+              onCloseClick={statusPage() ? props.onExit : undefined}
             />
           }
           footer={
@@ -515,7 +516,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
                     <Show when={canStartOver()}>
                       <Button
                         class="w-full"
-                        variant="ghost"
+                        variant="outline"
                         onClick={() => send({ type: "START_OVER" })}
                       >
                         Start over
@@ -558,7 +559,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
                     <div class="flex flex-1 flex-col justify-center">
                       <ErrorState
                         page
-                        tone={page() === "stopped" ? "recoverable" : "done"}
+                        tone={page() === "stopped" ? "held" : "done"}
                         title={title()}
                         description={page() === "stopped" ? statusText() : undefined}
                         {...wordsAttrs(title())}
