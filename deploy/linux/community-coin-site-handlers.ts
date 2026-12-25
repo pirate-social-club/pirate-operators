@@ -21,6 +21,7 @@ import {
   type CoinProgramPort,
   type CoinToken,
 } from "./community-coin-port.ts";
+import { parseDecimalWei } from "./community-coin-program-adapter.ts";
 import type { CoinStorageHandle } from "./community-coin-storage.ts";
 
 export const COIN_MAX_FUTURE_SKEW_SECONDS = 600;
@@ -95,6 +96,33 @@ export function resolveLearningTime(
   return { effectiveAt, effectiveNow };
 }
 
+function parseWholeCoinAmount(value: unknown): number {
+  const n =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && /^[1-9]\d*$/.test(value.trim())
+        ? Number(value.trim())
+        : NaN;
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new CommunityError("amount_invalid", 400);
+  }
+  return n;
+}
+
+function parseTokenAmount(
+  token: CoinToken,
+  value: unknown,
+): number | string {
+  if (token === "coin") {
+    return parseWholeCoinAmount(value);
+  }
+  if (typeof value !== "string" && typeof value !== "number") {
+    throw new CommunityError("amount_invalid", 400);
+  }
+  parseDecimalWei(value);
+  return typeof value === "string" ? value.trim() : value;
+}
+
 export interface CoinSiteSession {
   storage: CoinStorageHandle;
   program: CoinProgramPort;
@@ -112,13 +140,13 @@ export interface CoinSiteHandlersInputs {
   prepareStandaloneSend?: (
     token: "usdm" | "eth",
     to: Address,
-    amount: number,
+    amount: number | string,
   ) => Promise<{ since: string; calls: Call[] }>;
   checkStandaloneOutcome?: (input: {
     wallet: Address;
     token: "usdm" | "eth";
     to?: Address;
-    amount: number;
+    amount: number | string;
     since: bigint;
     priorEthWei?: bigint;
   }) => Promise<{ status: "confirmed" | "not_found"; txHash?: Hex }>;
@@ -165,6 +193,13 @@ export function createCommunityCoinSiteDispatcher(
           );
         }
         const summary = liveCoinSummaryOf(coin, program.rules());
+        let onChainPaused: boolean | null = null;
+        try {
+          onChainPaused = await program.onChainPaused();
+        } catch (error) {
+          if (!isCoinNetworkUnavailable(error)) throw error;
+          onChainPaused = null;
+        }
         return Response.json(
           {
             live: true,
@@ -173,7 +208,7 @@ export function createCommunityCoinSiteDispatcher(
             communityId,
             coin: {
               ...summary,
-              paused: false,
+              paused: onChainPaused,
               deliveryPaused: meta.deliveryPaused,
             },
           },
@@ -363,7 +398,7 @@ export function createCommunityCoinSiteDispatcher(
             chainId: input.chainId,
             coin: {
               ...summary,
-              paused: chainData?.onChainPaused ?? false,
+              paused: chainData ? chainData.onChainPaused : null,
               deliveryPaused: meta.deliveryPaused,
             },
             wallet,
@@ -586,10 +621,7 @@ export function createCommunityCoinSiteDispatcher(
           400,
         );
         const token = body.token as CoinToken;
-        const amount = Number(body.amount);
-        if (!Number.isFinite(amount) || amount <= 0) {
-          throw new CommunityError("amount_invalid", 400);
-        }
+        const amount = parseTokenAmount(token, body.amount);
         const result = await input.enqueue(async () => {
           const session = await input.existingSession();
           if (token === "usdm" || token === "eth") {
@@ -610,11 +642,9 @@ export function createCommunityCoinSiteDispatcher(
             throw new CommunityError("coin_not_live", 409);
           }
           const { storage, program } = session;
-          if (!Number.isSafeInteger(amount)) {
-            throw new CommunityError("amount_invalid", 400);
-          }
+          const coinAmount = amount as number;
           const already = await program.onChainCoinBalance(wallet);
-          if (already < amount) {
+          if (already < coinAmount) {
             const checked = program.checkedWallet(member);
             if (!checked) throw new CommunityError("palm_scan_needed", 409);
             if (checked.toLowerCase() !== wallet) {
@@ -625,10 +655,15 @@ export function createCommunityCoinSiteDispatcher(
               program,
               member,
               wallet,
-              amount,
+              coinAmount,
             );
           }
-          const prepared = await program.prepareSend(wallet, token, to, amount);
+          const prepared = await program.prepareSend(
+            wallet,
+            token,
+            to,
+            coinAmount,
+          );
           return {
             chainId: input.chainId,
             since: prepared.since,
@@ -653,8 +688,7 @@ export function createCommunityCoinSiteDispatcher(
         const token = body.token as CoinToken;
         const to =
           body.to === undefined ? undefined : normalizeAddress(body.to);
-        const amount = Number(body.amount);
-        insist(Number.isFinite(amount) && amount > 0, "amount_invalid", 400);
+        const amount = parseTokenAmount(token, body.amount);
         insist(
           typeof body.since === "string" && /^\d+$/.test(body.since),
           "invalid_json",

@@ -47,6 +47,8 @@ import {
   encodeFunctionResult,
   erc20Abi,
   keccak256,
+  parseAbi,
+  parseEther,
   parseTransaction,
   toHex,
   zeroAddress,
@@ -1367,8 +1369,12 @@ test("service invariants: timestamp bounds, pause and upgrade-hold scope, member
     source: "karaoke:day0-second",
     at: dayAt(1),
   });
-  assert.equal(reusedOtherDay.status, 409);
-  assert.equal(reusedOtherDay.body.error, "source_reused");
+  // Program 76df59d: retrying the same source for the same member on another
+  // day (e.g. after a corrected clock around 17:00 UTC) returns 200 and keeps
+  // the original day instead of returning source_reused or earning a second day.
+  assert.equal(reusedOtherDay.status, 200);
+  assert.equal(reusedOtherDay.body.day, 0);
+  assert.equal(reusedOtherDay.body.first, false);
 
   // 1. Millisecond timestamp and >10m future timestamp refused with timestamp_invalid.
   for (const badAt of [now * 1000, now + 601, 0, -5, 1.5]) {
@@ -3240,6 +3246,9 @@ async function startMockEthRpc(
           if (autoConfirm) confirmTx(entry);
           return { jsonrpc: "2.0", id: req.id, result: txHash };
         }
+        case "eth_getTransactionByHash": {
+          return { jsonrpc: "2.0", id: req.id, result: null };
+        }
         case "eth_getTransactionReceipt": {
           const txHash = params[0] as Hex;
           receiptPolls += 1;
@@ -3651,6 +3660,9 @@ test(
       await svc2.close();
       assert.equal(signCount, 1);
       assert.equal(rpc2.submitted.length, 1);
+      // Confirm on mock RPC after shutdown so viem's background receipt poller
+      // clears its 30s timeout timer promptly before test exit.
+      rpc2.confirmAllSubmitted();
     }
 
     // M1's in-flight tx now lands on-chain and reaches finality. Reopen on the
@@ -4142,4 +4154,575 @@ test("while payments are paused or held, ready shows only what the wallet really
     moreTomorrow: false,
     reason: "ok",
   });
+});
+
+test("owner.readPicture reads stored JPEG bytes lazily without creating files and returns null on invalid hashes or degraded port", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-pic-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  const secrets = join(root, "secrets");
+  await mkdir(wizard, { mode: 0o700 });
+  await mkdir(secrets, { mode: 0o700 });
+  const readbackKey = join(secrets, "readback.key");
+  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+  const chain = new PretendChain();
+  const host = await startRealCoinHost({
+    wizard,
+    readbackKeyFile: readbackKey,
+    chain,
+    clock: () => dayAt(2),
+  });
+  t.after(() => host.close());
+
+  const zeroHash = "0".repeat(64);
+  // Before setup: returns null and leaves zero coin files on disk.
+  assert.equal(await host.service.owner.readPicture(zeroHash), null);
+  for (const bad of ["", "not-a-hash", "A".repeat(64), "../secret"]) {
+    assert.equal(await host.service.owner.readPicture(bad), null);
+  }
+  await assert.rejects(() => lstat(coinRootPath(wizard)), { code: "ENOENT" });
+
+  // After skip({ input: { pictureHash: jpeg } }): returns exact JPEG bytes.
+  await host.service.owner.skip({ input: { name: "Draft", pictureHash: jpeg } });
+  const afterSkip = await host.service.owner.read();
+  const skipHash = afterSkip.skippedInput?.pictureHash;
+  assert.ok(skipHash && /^[0-9a-f]{64}$/.test(skipHash));
+  const skipBytes = await host.service.owner.readPicture(skipHash);
+  assert.ok(skipBytes instanceof Uint8Array && skipBytes.length > 0);
+  assert.equal(
+    createHash("sha256").update(skipBytes).digest("hex"),
+    skipHash,
+  );
+  assert.equal(await host.service.owner.readPicture(zeroHash), null);
+  assert.equal(await host.service.owner.readPicture("INVALID"), null);
+
+  // Degraded owner port always returns null without throwing.
+  const { degradedCoinOwnerPort } = await import(
+    "../deploy/linux/community-coin-port.ts"
+  );
+  const degraded = degradedCoinOwnerPort(
+    "coin_key_missing",
+    "test",
+    TEST_CHAIN_ID,
+  );
+  assert.equal(await degraded.readPicture(skipHash), null);
+  assert.equal(await degraded.readPicture("bad"), null);
+});
+
+test("failed first socket bind or onStorageReady retries cleanly on the next request without restart", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-retry-bind-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  await mkdir(wizard, { mode: 0o700 });
+
+  const chain = new PretendChain();
+  let readyAttempts = 0;
+  let shouldFail = true;
+  const service = createCommunityCoinService({
+    network: "test",
+    chainId: TEST_CHAIN_ID,
+    communityId: COMMUNITY_ID,
+    clock: () => dayAt(2),
+    resolveOwner: () => OWNER,
+    getExistingStorage: () =>
+      openExistingCoinStorage({
+        wizardDirectory: wizard,
+        network: "test",
+        chainId: TEST_CHAIN_ID,
+        communityId: COMMUNITY_ID,
+      }),
+    ensureStorage: () =>
+      ensureCoinStorage({
+        wizardDirectory: wizard,
+        network: "test",
+        chainId: TEST_CHAIN_ID,
+        communityId: COMMUNITY_ID,
+      }),
+    openProgram: (storage, hooks) =>
+      createCoinProgramAdapter(storage, {
+        chain: chain as unknown as Chain,
+        beforeSend: hooks.beforeSend,
+        ...(hooks.shutdownSignal
+          ? { shutdownSignal: hooks.shutdownSignal }
+          : {}),
+      }),
+    onStorageReady: async () => {
+      readyAttempts += 1;
+      if (shouldFail) throw new Error("socket_bind_failed_once");
+    },
+  });
+  t.after(() => service.close());
+
+  const draft = {
+    name: "Harbor Lights",
+    symbol: "HARBOR",
+    picture: "",
+    dollars: 50,
+    perDay: 1000,
+    streak: true,
+  };
+  await assert.rejects(
+    () => service.owner.keep({ draft }),
+    /socket_bind_failed_once/,
+  );
+  assert.equal(readyAttempts, 1);
+
+  // Still failing: a second call must retry onStorageReady instead of treating
+  // the cached session as ready.
+  await assert.rejects(() => service.owner.read(), /socket_bind_failed_once/);
+  assert.equal(readyAttempts, 2);
+
+  // Once the transient bind fault clears, recovery succeeds without restart and
+  // subsequent calls do not re-run onStorageReady.
+  shouldFail = false;
+  const kept = await service.owner.keep({ draft });
+  assert.equal(kept.draft.symbol, "HARBOR");
+  assert.equal(readyAttempts, 3);
+  const view = await service.owner.read();
+  assert.equal(view.status, "not-finished");
+  assert.equal(readyAttempts, 3);
+});
+
+test("ETH and USDm send/prepare and member/outcome parse decimal text directly to exact wei without float distortion", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-dec-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  const secrets = join(root, "secrets");
+  await mkdir(wizard, { mode: 0o700 });
+  await mkdir(secrets, { mode: 0o700 });
+  const readbackKey = join(secrets, "readback.key");
+  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+  const chain = new PretendChain();
+  const host = await startRealCoinHost({
+    wizard,
+    readbackKeyFile: readbackKey,
+    chain,
+    clock: () => dayAt(2),
+  });
+  t.after(() => host.close());
+  await launchCoinViaOwner(host, chain);
+
+  // 0.1 ETH as string and as number both map to exact 100000000000000000 wei (never ...006).
+  for (const amount of ["0.1", 0.1]) {
+    const ethRes = await host.post("/v1/send/prepare", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      wallet: MEMBER_WALLET,
+      token: "eth",
+      to: RECIPIENT,
+      amount,
+    });
+    assert.equal(ethRes.status, 200);
+    const calls = ethRes.body.calls as Array<{ value: string }>;
+    assert.equal(calls[0]!.value, "100000000000000000");
+  }
+
+  // Exact 18-decimal Max precision beyond IEEE-754 float accuracy.
+  const ethMax = await host.post("/v1/send/prepare", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+    token: "eth",
+    to: RECIPIENT,
+    amount: "100.000000000000000001",
+  });
+  assert.equal(ethMax.status, 200);
+  assert.equal(
+    (ethMax.body.calls as Array<{ value: string }>)[0]!.value,
+    "100000000000000000001",
+  );
+
+  // Exact 18-decimal USDm transfer calldata and outcome matching.
+  const usdmSend = await host.post("/v1/send/prepare", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+    token: "usdm",
+    to: RECIPIENT,
+    amount: "0.123456789012345678",
+  });
+  assert.equal(usdmSend.status, 200);
+  const usdmCall = (usdmSend.body.calls as Array<{ data: Hex }>)[0]!;
+  const decoded = decodeFunctionData({ abi: erc20Abi, data: usdmCall.data });
+  if (decoded.functionName !== "transfer") {
+    assert.fail(`expected transfer, got ${decoded.functionName}`);
+  }
+  assert.equal(decoded.args[1], 123456789012345678n);
+
+  const txHash = ("0x" + "55".repeat(32)) as Hex;
+  chain.transferLogs.push({
+    address: networks.test.usdm,
+    transactionHash: txHash,
+    blockNumber: chain.now,
+    args: { from: MEMBER_WALLET, to: RECIPIENT, value: 123456789012345678n },
+  });
+  const usdmOutcome = await host.post("/v1/member/outcome", {
+    communityId: COMMUNITY_ID,
+    wallet: MEMBER_WALLET,
+    token: "usdm",
+    to: RECIPIENT,
+    amount: "0.123456789012345678",
+    since: String(chain.now),
+  });
+  assert.equal(usdmOutcome.status, 200);
+  assert.deepEqual(usdmOutcome.body, { status: "confirmed", txHash });
+
+  // Invalid decimal strings are refused with 400 amount_invalid.
+  for (const bad of ["0", "0.0", "-0.1", "0.1234567890123456789", "1e-5", "abc"]) {
+    const res = await host.post("/v1/send/prepare", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      wallet: MEMBER_WALLET,
+      token: "usdm",
+      to: RECIPIENT,
+      amount: bad,
+    });
+    assert.equal(res.status, 400);
+    assert.equal(res.body.error, "amount_invalid");
+  }
+});
+
+test("plain skip without entered input creates no coin folder, key, database, or chain client", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-skip-plain-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  const secrets = join(root, "secrets");
+  await mkdir(wizard, { mode: 0o700 });
+  await mkdir(secrets, { mode: 0o700 });
+  const readbackKey = join(secrets, "readback.key");
+  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const trust: TrustAnchor = {
+    keyId: "skip-key",
+    spki: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
+  };
+  const policyBody: Web2RuntimeBindingPolicy = {
+    schema: "pirate.web2-runtime-binding-policy/1",
+    bootstrapArtifactDigest: "0x" + "1".repeat(64),
+    bootstrapSourceDigest: "0x" + "2".repeat(64),
+    installationId: "inst-skip",
+    generation: 1,
+    issuedAt: 1_800_000_000_000,
+    expiresAt: 1_900_000_000_000,
+    origin: "https://community.example",
+    hostFingerprint: "fp-skip",
+    graph: {
+      installationId: "inst-skip",
+      durableScope: SCOPE,
+      releaseRoot: "/opt/pirate/release",
+      schemaPath: "/opt/pirate/release/workerd.capnp",
+      stateRoots: {
+        database: "/var/lib/pirate/db",
+        objects: "/var/lib/pirate/objects",
+        jobs: "/var/lib/pirate/jobs",
+        scheduler: "/var/lib/pirate/scheduler",
+        readiness: "/var/lib/pirate/readiness",
+      },
+      socket: "/run/pirate/startup.sock",
+      applicationBindings: [],
+      actors: [],
+      requiredRoles: [],
+      queueConfiguration: { scope: SCOPE },
+      maintenanceConfiguration: { scope: SCOPE },
+      allowedOrigins: [],
+      secretBindings: [],
+      listenAddress: "127.0.0.1:8443",
+      tls: { keyFile: "/run/tls.key", certificateFile: "/run/tls.crt" },
+      migrationPlanFile: "/opt/pirate/release/migration-plan.json",
+      probePlanFile: "/opt/pirate/release/probe.json",
+      readbackKeyFile: readbackKey,
+    },
+    target: {
+      schema: "pirate.linux-installed-target/1",
+      installationId: "inst-skip",
+      stateRoot: root,
+      containers: [],
+    } as unknown as Web2RuntimeBindingPolicy["target"],
+    ingress: {} as Web2RuntimeBindingPolicy["ingress"],
+    currentAdmissionFile: join(root, "admission.json"),
+    bindingDirectory: root,
+    privatePractice: { dance: {} as never } as never,
+    nativeRuntimeDirectory: root,
+  };
+  const signedPolicy = signRecord(
+    policyBody,
+    trust,
+    privateKey.export({ format: "der", type: "pkcs8" }),
+  );
+
+  let chainConstructed = 0;
+  const opened = await openInstalledCommunityCoin(
+    wizard,
+    {
+      policy: signedPolicy,
+      trust,
+      lease: {
+        installationId: "inst-skip",
+        assertHeld: async () => {},
+      } as never,
+    },
+    {
+      communityId: COMMUNITY_ID,
+      resolveOwner: () => OWNER,
+      createChain: () => {
+        chainConstructed += 1;
+        return new PretendChain() as unknown as Chain;
+      },
+    },
+  );
+  t.after(() => opened.close());
+
+  for (const args of [
+    undefined,
+    {},
+    { input: {} },
+    { input: { name: "   ", symbol: "", pictureHash: "" } },
+  ]) {
+    const res = await opened.owner.skip(args);
+    assert.deepEqual(res, { status: "not-set-up", stepSkipped: true });
+    assert.equal(chainConstructed, 0);
+    await assert.rejects(() => lstat(coinRootPath(wizard)), { code: "ENOENT" });
+  }
+
+  // Skipping with actual partial entry persists it normally.
+  const partial = await opened.owner.skip({ input: { name: "Half Typed" } });
+  assert.deepEqual(partial, { status: "not-finished", stepSkipped: true });
+  assert.deepEqual((await opened.owner.read()).skippedInput, {
+    name: "Half Typed",
+  });
+});
+
+test("status reports actual on-chain paused state and degrades to null when RPC is unavailable", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-status-pause-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  const secrets = join(root, "secrets");
+  await mkdir(wizard, { mode: 0o700 });
+  await mkdir(secrets, { mode: 0o700 });
+  const readbackKey = join(secrets, "readback.key");
+  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+  const chain = new PretendChain();
+  const host = await startRealCoinHost({
+    wizard,
+    readbackKeyFile: readbackKey,
+    chain,
+    clock: () => dayAt(2),
+  });
+  t.after(() => host.close());
+  await launchCoinViaOwner(host, chain);
+
+  const getStatus = async () => {
+    const res = await fetchCommunityCoinSocket(
+      host.socketPath!,
+      new Request("https://coin.internal/v1/status", { method: "GET" }),
+    );
+    return {
+      status: res.status,
+      body: (await res.json()) as {
+        live: boolean;
+        coin?: { paused: boolean | null; deliveryPaused: boolean };
+      },
+    };
+  };
+
+  assert.equal((await getStatus()).body.coin?.paused, false);
+  chain.onChainPaused = true;
+  assert.equal((await getStatus()).body.coin?.paused, true);
+  chain.rpcFails = true;
+  const offline = await getStatus();
+  assert.equal(offline.status, 200);
+  assert.equal(offline.body.live, true);
+  assert.equal(offline.body.coin?.paused, null);
+  const offlineView = await host.post("/v1/member/view", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+  });
+  assert.equal(offlineView.status, 200);
+  assert.equal(
+    (offlineView.body.coin as { paused: boolean | null }).paused,
+    null,
+  );
+});
+
+test("prepareSwap uses a single price quote so minDollars matches the decoded swap call", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-swap-one-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  const secrets = join(root, "secrets");
+  await mkdir(wizard, { mode: 0o700 });
+  await mkdir(secrets, { mode: 0o700 });
+  const readbackKey = join(secrets, "readback.key");
+  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+  const realChain = new Chain(networks.test);
+  const chain = new PretendChain();
+  chain.swap = (member, coin, coins, leastDollars) =>
+    realChain.swap(member, coin, coins, leastDollars);
+
+  const host = await startRealCoinHost({
+    wizard,
+    readbackKeyFile: readbackKey,
+    chain,
+    clock: () => dayAt(2),
+  });
+  t.after(() => host.close());
+  await launchCoinViaOwner(host, chain);
+  await host.post("/v1/member/palm", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+    subjectHash: SUBJECT_A,
+  });
+  chain.held_.set(MEMBER_WALLET.toLowerCase(), 20_000);
+
+  // Price falls on every worth() call ($11 -> $10): prepareSwap must call worth
+  // only ONCE, and minDollars must match exactInput.amountOutMinimum in calls[1].
+  let worthCalls = 0;
+  const prices = [11, 10, 8];
+  chain.worth = async () => prices[Math.min(worthCalls++, prices.length - 1)]!;
+
+  const swapRes = await host.post("/v1/swap/prepare", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+    coins: 10_000,
+    shownDollars: 10,
+  });
+  assert.equal(swapRes.status, 200);
+  assert.equal(worthCalls, 1);
+  assert.equal(swapRes.body.quotedDollars, 11);
+  assert.equal(swapRes.body.minDollars, 11 * 0.995);
+
+  const routerAbi = parseAbi([
+    "struct Path { bytes path; address recipient; uint256 amountIn; uint256 amountOutMinimum; }",
+    "function exactInput(Path) payable returns (uint256)",
+  ]);
+  const calls = swapRes.body.calls as Array<{ to: Address; data: Hex }>;
+  const decoded = decodeFunctionData({ abi: routerAbi, data: calls[1]!.data });
+  assert.equal(decoded.functionName, "exactInput");
+  assert.equal(
+    decoded.args[0].amountOutMinimum,
+    parseEther((swapRes.body.minDollars as number).toFixed(18)),
+  );
+
+  // Falling below 0.5% tolerance returns 409 price_changed with currentDollars.
+  worthCalls = 2;
+  const changed = await host.post("/v1/swap/prepare", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+    coins: 10_000,
+    shownDollars: 10,
+  });
+  assert.equal(changed.status, 409);
+  assert.equal(changed.body.error, "price_changed");
+  assert.equal(changed.body.currentDollars, 8);
+});
+
+test("restored server after partial payment counts only the unpaid increase against purse stock", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-k-partial-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const primaryWizard = join(root, "primary");
+  const restoredWizard = join(root, "restored");
+  const primarySecrets = join(root, "primary-secrets");
+  const restoredSecrets = join(root, "restored-secrets");
+  for (const d of [
+    primaryWizard,
+    restoredWizard,
+    primarySecrets,
+    restoredSecrets,
+  ]) {
+    await mkdir(d, { mode: 0o700 });
+  }
+  const primaryKey = join(primarySecrets, "readback.key");
+  const restoredKey = join(restoredSecrets, "readback.key");
+  await writeFile(primaryKey, "0".repeat(64), { mode: 0o600 });
+  await writeFile(restoredKey, "0".repeat(64), { mode: 0o600 });
+
+  const chain = new PretendChain();
+  chain.clock = dayAt(2);
+  const primary = await startRealCoinHost({
+    wizard: primaryWizard,
+    readbackKeyFile: primaryKey,
+    chain,
+    clock: () => dayAt(2),
+  });
+  await launchCoinViaOwner(primary, chain, 1000);
+  await primary.post("/v1/member/palm", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+    subjectHash: SUBJECT_A,
+  });
+
+  // Snapshot before MEMBER_1 earns day 0 (1000).
+  await snapshotLiveCoinBackup(primaryWizard, restoredWizard);
+
+  // Primary records day 0 (1000) and pays 400 under daily ceiling, leaving 600 in purse.
+  assert.equal(
+    (
+      await primary.post("/v1/completions", {
+        communityId: COMMUNITY_ID,
+        member: MEMBER_1,
+        activity: "study",
+        source: "k-d0-primary",
+        at: dayAt(0),
+      })
+    ).status,
+    200,
+  );
+  chain.ceiling = 400;
+  const partialDeliver = await primary.post("/v1/member/deliver", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+  });
+  assert.equal(partialDeliver.status, 200);
+  assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 400);
+  assert.equal(chain.held_.get(REWARDS_ADDR.toLowerCase()), 600);
+  await primary.close();
+
+  // Restore copy and replay day 0: 600 left in purse covers the unpaid 600 increase,
+  // member ends with 1000, and the 400 does not count against later days.
+  const restored = await startRealCoinHost({
+    wizard: restoredWizard,
+    readbackKeyFile: restoredKey,
+    chain,
+    clock: () => dayAt(2),
+  });
+  t.after(() => restored.close());
+
+  const replayed = await restored.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    activity: "study",
+    source: "k-d0-replayed",
+    at: dayAt(0),
+  });
+  assert.equal(replayed.status, 200);
+  assert.equal(replayed.body.coins, 1000);
+  assert.equal(replayed.body.empty, false);
+
+  chain.used = 0;
+  chain.ceiling = 1_000_000;
+  const finishDeliver = await restored.post("/v1/member/deliver", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+  });
+  assert.equal(finishDeliver.status, 200);
+  assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 1000);
+  assert.equal(chain.held_.get(REWARDS_ADDR.toLowerCase()), 0);
 });

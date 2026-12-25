@@ -48,17 +48,50 @@ function assertTestChainId(chainId: number | undefined): void {
   }
 }
 
-function parseDecimalWei(amount: number): bigint {
-  if (!Number.isFinite(amount) || amount <= 0) {
-    throw new CommunityError("amount_invalid", 400);
-  }
-  const fixed = amount.toFixed(18).replace(/\.?0+$/, "");
-  if (!fixed || fixed === "0") {
+const DECIMAL_AMOUNT_RE = /^\d+(?:\.\d{1,18})?$/;
+
+/** Converts a positive decimal text (preferred) or finite positive number to
+ * exact 18-decimal wei without IEEE-754 `toFixed(18)` distortion. */
+export function parseDecimalWei(amount: number | string): bigint {
+  let text: string;
+  if (typeof amount === "string") {
+    text = amount.trim();
+    if (!DECIMAL_AMOUNT_RE.test(text)) {
+      throw new CommunityError("amount_invalid", 400);
+    }
+  } else if (typeof amount === "number") {
+    if (!Number.isFinite(amount) || amount <= 0) {
+      throw new CommunityError("amount_invalid", 400);
+    }
+    const raw = String(amount);
+    if (/e/i.test(raw)) {
+      const [mantissa = "", expPart = "0"] = raw.toLowerCase().split("e");
+      const exp = Number(expPart);
+      if (!Number.isSafeInteger(exp)) {
+        throw new CommunityError("amount_invalid", 400);
+      }
+      const [intPart = "", fracPart = ""] = mantissa.split(".");
+      const digits = intPart + fracPart;
+      const point = intPart.length + exp;
+      if (point <= 0) {
+        text = `0.${"0".repeat(-point)}${digits}`;
+      } else if (point >= digits.length) {
+        text = `${digits}${"0".repeat(point - digits.length)}`;
+      } else {
+        text = `${digits.slice(0, point)}.${digits.slice(point)}`;
+      }
+    } else {
+      text = raw;
+    }
+    if (!DECIMAL_AMOUNT_RE.test(text)) {
+      throw new CommunityError("amount_invalid", 400);
+    }
+  } else {
     throw new CommunityError("amount_invalid", 400);
   }
   let parsed: bigint;
   try {
-    parsed = parseUnits(fixed, 18);
+    parsed = parseUnits(text, 18);
   } catch {
     throw new CommunityError("amount_invalid", 400);
   }
@@ -91,7 +124,7 @@ export async function prepareStandaloneSend(
   chain: Chain,
   token: "usdm" | "eth",
   to: Address,
-  amount: number,
+  amount: number | string,
 ): Promise<{ since: string; calls: Call[] }> {
   assertTestChainId(chain.net?.chainId);
   const valueWei = parseDecimalWei(amount);
@@ -125,7 +158,7 @@ export async function checkStandaloneOutcome(
     wallet: Address;
     token: "usdm" | "eth";
     to?: Address;
-    amount: number;
+    amount: number | string;
     since: bigint;
     priorEthWei?: bigint;
   },
@@ -196,145 +229,14 @@ function raceWithShutdown<T>(
   });
 }
 
-function sleepWithShutdown(ms: number, signal?: AbortSignal): Promise<void> {
-  if (signal?.aborted) return Promise.reject(abortError(signal));
-  return new Promise<void>((resolve, reject) => {
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, ms);
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(abortError(signal!));
-    };
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-function isReceiptNotFoundError(error: unknown): boolean {
-  if (!error || typeof error !== "object") return false;
-  const name = (error as { name?: unknown }).name;
-  if (
-    name === "TransactionReceiptNotFoundError" ||
-    name === "TransactionNotFoundError"
-  ) {
-    return true;
-  }
-  if (
-    "walk" in error &&
-    typeof (error as { walk?: unknown }).walk === "function"
-  ) {
-    const walked = (
-      error as { walk: (fn: (e: unknown) => boolean) => unknown }
-    ).walk(
-      (e) =>
-        e !== null &&
-        typeof e === "object" &&
-        ((e as { name?: unknown }).name === "TransactionReceiptNotFoundError" ||
-          (e as { name?: unknown }).name === "TransactionNotFoundError"),
-    );
-    if (walked) return true;
-  }
-  return false;
-}
-
-function wrapReadForShutdown(
-  rawRead: Chain["read"],
-  shutdownSignal?: AbortSignal,
-): Chain["read"] {
-  if (!shutdownSignal) return rawRead;
-  return new Proxy(rawRead, {
-    get(target, prop) {
-      if (prop === "waitForTransactionReceipt") {
-        return async (
-          params: Parameters<Chain["read"]["waitForTransactionReceipt"]>[0],
-        ) => {
-          if (shutdownSignal.aborted) throw abortError(shutdownSignal);
-          if (typeof target.getTransactionReceipt === "function") {
-            const timeoutMs =
-              typeof params?.timeout === "number" && params.timeout > 0
-                ? params.timeout
-                : 30_000;
-            const pollingMs =
-              typeof params?.pollingInterval === "number" &&
-              params.pollingInterval > 0
-                ? params.pollingInterval
-                : typeof target.pollingInterval === "number" &&
-                    target.pollingInterval > 0
-                  ? target.pollingInterval
-                  : 300;
-            const deadline = Date.now() + timeoutMs;
-            while (true) {
-              if (shutdownSignal.aborted) throw abortError(shutdownSignal);
-              try {
-                const receipt = await raceWithShutdown(
-                  target.getTransactionReceipt({ hash: params.hash }),
-                  shutdownSignal,
-                );
-                if (receipt) return receipt;
-              } catch (error) {
-                if (error instanceof CoinDeliveryAbortError) throw error;
-                if (!isReceiptNotFoundError(error)) throw error;
-              }
-              const remaining = deadline - Date.now();
-              if (remaining <= 0) {
-                throw new Error("wait_for_receipt_timeout");
-              }
-              await sleepWithShutdown(
-                Math.min(pollingMs, remaining),
-                shutdownSignal,
-              );
-            }
-          }
-          return raceWithShutdown(
-            target.waitForTransactionReceipt(params),
-            shutdownSignal,
-          );
-        };
-      }
-      const value = Reflect.get(target, prop, target);
-      if (typeof value === "function") {
-        return (...args: unknown[]) => {
-          if (shutdownSignal.aborted) {
-            return Promise.reject(abortError(shutdownSignal));
-          }
-          const result = (value as (...a: unknown[]) => unknown).apply(
-            target,
-            args,
-          );
-          if (
-            result &&
-            typeof (result as PromiseLike<unknown>).then === "function"
-          ) {
-            return raceWithShutdown(
-              result as Promise<unknown>,
-              shutdownSignal,
-            );
-          }
-          return result;
-        };
-      }
-      return value;
-    },
-  });
-}
-
 function wrapChainWithGuard(
   raw: Chain,
   beforeSend?: () => Promise<void>,
   shutdownSignal?: AbortSignal,
 ): Chain {
   if (!beforeSend && !shutdownSignal) return raw;
-  const guardedRead =
-    shutdownSignal && raw.read
-      ? wrapReadForShutdown(raw.read, shutdownSignal)
-      : raw.read;
-  const isRealChain = raw instanceof Chain;
   return new Proxy(raw, {
-    get(target, prop, receiver) {
-      if (prop === "read") {
-        return guardedRead;
-      }
+    get(target, prop) {
       if (prop === "deliver") {
         return async (
           server: WalletClient,
@@ -343,10 +245,10 @@ function wrapChainWithGuard(
           mayPay?: Parameters<Chain["deliver"]>[3],
         ) => {
           if (beforeSend) await beforeSend();
-          const call = isRealChain
-            ? target.deliver.call(receiver, server, rewards, send, mayPay)
-            : target.deliver(server, rewards, send, mayPay);
-          return raceWithShutdown(call, shutdownSignal);
+          return raceWithShutdown(
+            target.deliver(server, rewards, send, mayPay),
+            shutdownSignal,
+          );
         };
       }
       if (prop === "collect") {
@@ -356,24 +258,10 @@ function wrapChainWithGuard(
           mayPay?: Parameters<Chain["collect"]>[2],
         ) => {
           if (beforeSend) await beforeSend();
-          const call = isRealChain
-            ? target.collect.call(receiver, server, launched, mayPay)
-            : target.collect(server, launched, mayPay);
-          return raceWithShutdown(call, shutdownSignal);
-        };
-      }
-      if (
-        isRealChain &&
-        (prop === "paid" ||
-          prop === "look" ||
-          prop === "block" ||
-          prop === "leftToday")
-      ) {
-        return (...args: unknown[]) => {
-          const fn = Reflect.get(target, prop, target) as (
-            ...a: unknown[]
-          ) => Promise<unknown>;
-          return raceWithShutdown(fn.apply(receiver, args), shutdownSignal);
+          return raceWithShutdown(
+            target.collect(server, launched, mayPay),
+            shutdownSignal,
+          );
         };
       }
       if (prop === "nextBlock" && shutdownSignal) {
@@ -622,6 +510,15 @@ export function createCoinProgramAdapter(
       return whole(await rawChain.held(c.coin, wallet));
     },
 
+    async onChainPaused() {
+      const c = community.live();
+      return (await rawChain.read.readContract({
+        address: c.rewards,
+        abi: rewardsAbi,
+        functionName: "paused",
+      })) as boolean;
+    },
+
     deliver: (member) => community.deliver(member),
 
     async deliverAll() {
@@ -667,28 +564,22 @@ export function createCoinProgramAdapter(
       if (!Number.isFinite(shownDollars) || shownDollars <= 0) {
         throw new CommunityError("amount_invalid", 400);
       }
-      const [quotedDollars, block] = await Promise.all([
-        rawChain.worth(c.coin, coins),
-        rawChain.block(),
-      ]);
-      if (quotedDollars < shownDollars * 0.995) {
-        throw new CoinCodedError("price_changed", 409, {
-          currentDollars: quotedDollars,
-        });
-      }
       try {
-        const calls = await community.prepareSwap(wallet, coins, shownDollars);
+        const [prepared, block] = await Promise.all([
+          community.prepareSwap(wallet, coins, shownDollars),
+          rawChain.block(),
+        ]);
         return {
           since: String(block),
-          calls,
-          quotedDollars,
-          minDollars: Math.max(quotedDollars, shownDollars) * 0.995,
+          calls: prepared.calls,
+          quotedDollars: prepared.dollars,
+          minDollars: prepared.least,
         };
       } catch (error) {
         if (error instanceof Error && error.message === "price_changed") {
           const currentDollars = await rawChain
             .worth(c.coin, coins)
-            .catch(() => quotedDollars);
+            .catch(() => 0);
           throw new CoinCodedError("price_changed", 409, { currentDollars });
         }
         throw error;
@@ -700,7 +591,13 @@ export function createCoinProgramAdapter(
         return prepareStandaloneSend(rawChain, token, to, amount);
       }
       const c = community.live();
-      if (!Number.isSafeInteger(amount) || amount < 1) {
+      const wholeCoins =
+        typeof amount === "number"
+          ? amount
+          : typeof amount === "string" && /^[1-9]\d*$/.test(amount.trim())
+            ? Number(amount.trim())
+            : NaN;
+      if (!Number.isSafeInteger(wholeCoins) || wholeCoins < 1) {
         throw new CommunityError("amount_invalid", 400);
       }
       const block = await rawChain.block();
@@ -713,7 +610,7 @@ export function createCoinProgramAdapter(
             data: encodeFunctionData({
               abi: erc20Abi,
               functionName: "transfer",
-              args: [to, wei(amount)],
+              args: [to, wei(wholeCoins)],
             }),
           },
         ],
@@ -763,10 +660,17 @@ export function createCoinProgramAdapter(
         });
       }
       const c = community.live();
-      if (!Number.isSafeInteger(input.amount) || input.amount < 1) {
+      const wholeCoins =
+        typeof input.amount === "number"
+          ? input.amount
+          : typeof input.amount === "string" &&
+              /^[1-9]\d*$/.test(input.amount.trim())
+            ? Number(input.amount.trim())
+            : NaN;
+      if (!Number.isSafeInteger(wholeCoins) || wholeCoins < 1) {
         throw new CommunityError("amount_invalid", 400);
       }
-      const targetWei = wei(input.amount);
+      const targetWei = wei(wholeCoins);
       const logs = await rawChain.read.getContractEvents({
         address: c.coin,
         abi: erc20Abi,

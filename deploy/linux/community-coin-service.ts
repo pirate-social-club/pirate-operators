@@ -89,14 +89,14 @@ export interface CommunityCoinServiceInputs {
   prepareStandaloneSend?: (
     token: "usdm" | "eth",
     to: Address,
-    amount: number,
+    amount: number | string,
   ) => Promise<{ since: string; calls: Call[] }>;
   /** Optional USDm/ETH outcome check when storage has not been created yet. */
   checkStandaloneOutcome?: (input: {
     wallet: Address;
     token: "usdm" | "eth";
     to?: Address;
-    amount: number;
+    amount: number | string;
     since: bigint;
     priorEthWei?: bigint;
   }) => Promise<{ status: "confirmed" | "not_found"; txHash?: Hex }>;
@@ -114,6 +114,7 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
 
   let openedStorage: CoinStorageHandle | null = null;
   let openedProgram: CoinProgramPort | null = null;
+  let storageReady = false;
   let startedCatchUp = false;
   let closed = false;
   const shutdownController = new AbortController();
@@ -159,19 +160,31 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     void program.catchUp().catch(() => {});
   }
 
+  async function ensureReady(): Promise<void> {
+    if (storageReady) return;
+    if (input.onStorageReady) {
+      await input.onStorageReady();
+    }
+    storageReady = true;
+  }
+
   async function bindSession(storage: CoinStorageHandle) {
-    openedStorage = storage;
-    openedProgram = input.openProgram(storage, {
-      beforeSend: () => delivery.assertDeliveryAllowed(storage),
-      shutdownSignal: shutdownController.signal,
-    });
+    if (!openedStorage || !openedProgram) {
+      openedStorage = storage;
+      openedProgram = input.openProgram(storage, {
+        beforeSend: () => delivery.assertDeliveryAllowed(storage),
+        shutdownSignal: shutdownController.signal,
+      });
+    }
+    await ensureReady();
     maybeStartCatchUp(openedProgram);
-    if (input.onStorageReady) await input.onStorageReady();
     return { storage: openedStorage, program: openedProgram };
   }
 
   async function existingSession() {
     if (openedStorage && openedProgram) {
+      await ensureReady();
+      maybeStartCatchUp(openedProgram);
       return { storage: openedStorage, program: openedProgram };
     }
     const storage = await input.getExistingStorage();
@@ -181,6 +194,8 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
 
   async function ensureSession() {
     if (openedStorage && openedProgram) {
+      await ensureReady();
+      maybeStartCatchUp(openedProgram);
       return { storage: openedStorage, program: openedProgram };
     }
     const storage = await input.ensureStorage();

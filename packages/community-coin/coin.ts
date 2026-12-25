@@ -300,14 +300,17 @@ export class Community {
     return { failed, waiting };
   }
 
-  /** Refuses first, so nothing is moved for a swap that cannot happen. */
-  async prepareSwap(wallet: Address, coins: number, shownDollars: number): Promise<Call[]> {
+  /** Refuses first, so nothing is moved for a swap that cannot happen. What the
+   * coins are worth now and the least that will be paid for them come from the
+   * same price as the calls, so nobody is told more than the calls hold. */
+  async prepareSwap(wallet: Address, coins: number, shownDollars: number): Promise<{ calls: Call[]; dollars: number; least: number }> {
     const c = this.live();
     if (!Number.isSafeInteger(coins) || coins < LEAST_SWAP) throw new Error("swap_too_small");
     if (!Number.isFinite(shownDollars) || shownDollars <= 0) throw new Error("amount_invalid");
-    const now = await this.chain.worth(c.coin, coins);
-    if (now < shownDollars * 0.995) throw new Error("price_changed");
+    const dollars = await this.chain.worth(c.coin, coins);
+    if (dollars < shownDollars * 0.995) throw new Error("price_changed");
     // Half a percent of room, and none of a rise is left to others.
-    return this.chain.swap(wallet, c.coin, coins, Math.max(now, shownDollars) * 0.995);
+    const least = Math.max(dollars, shownDollars) * 0.995;
+    return { calls: this.chain.swap(wallet, c.coin, coins, least), dollars, least };
   }
 }
