@@ -49,6 +49,7 @@ interface Sent {
 function mount(
   answer: (sent: Sent, store: () => void) => Response | Promise<Response>,
   more: null | (() => Response) = null,
+  reasons: Record<string, number> = {},
 ) {
   const open = new Map([first, second].map((id) => [id, review(id)]));
   const sent: Sent[] = [];
@@ -81,7 +82,7 @@ function mount(
           version: "pirate.dance-operator-queue/1",
           items: [...open.values()],
           cursor: service.more ? "next" : null,
-          skipped: { count: 0, reasons: {} },
+          skipped: { count: Object.keys(reasons).length, reasons },
         });
       const detail = /^\/api\/dance\/queue\/(.+)$/.exec(decodeURIComponent(path))?.[1];
       if (detail) {
@@ -206,6 +207,21 @@ test("an opposite choice is never sent while the first one may be stored", async
   await vi.waitFor(() => expect(rows(root)).toHaveLength(1));
   expect(root.textContent).not.toContain("Already reviewed");
   expect(sent.map((item) => item.verdict)).toEqual(["pass"]);
+});
+
+test("an own dance that waits is explained, not called nothing", async () => {
+  const { root } = mount((request, store) => {
+    store();
+    return receipt(request);
+  }, null, { dance_self_review_forbidden: 1 });
+  await vi.waitFor(() => expect(rows(root)).toHaveLength(2));
+  expect(root.textContent).toContain("You can’t review your own dance");
+  await judge(root);
+  await vi.waitFor(() => expect(rows(root)).toHaveLength(1));
+  await judge(root);
+  await vi.waitFor(() => expect(root.textContent).toContain("Only your own dance is waiting"));
+  expect(root.textContent).toContain("nobody else can");
+  expect(root.textContent).not.toContain("Nothing to review");
 });
 
 test("someone else's earlier decision is not shown as ours", async () => {

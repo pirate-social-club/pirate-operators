@@ -565,7 +565,7 @@ test("no copy without the community's own database, a key that setup made or a r
     INSERT INTO live_swarm_publication_events VALUES('c','${id}',1,'init.m4s'),('c','${id}',2,'live.m3u8');`;
   // Nothing of these has to be there.
   await database(main, `INSERT INTO media_submissions VALUES('staging/open','uploading'); INSERT INTO media_stems VALUES(NULL,'reserved');
-    ${video("expired", old, {}, "public-feed", old)} ${video("ready", old, { renditionKey: "video/old" })}
+    ${video("expired", old, {}, "public-feed", old)} ${video("ready", old, { renditionKey: "video/old", renditionTrimmed: true })}
     ${video("ready", Date.now(), { renditionKey: "video/review-over" }, "private-review", old)}
     ${video("publishing", 0, { sourceKey: "video/just-removed" })}
     ${live("over", "ended", { replayUntilMs: old })} ${live("lost", "ended", { replayUntilMs: later, replayLostAtMs: 1 })}
@@ -578,9 +578,9 @@ test("no copy without the community's own database, a key that setup made or a r
   await database(main, `INSERT INTO media_submissions VALUES('song/a','sealed'),('song/b','sealed'); INSERT INTO media_stems VALUES('stem/a','sealed');
     ${video("queued", 0, { sourceKey: "video/queued" })} ${video("publishing", 0, { sourceKey: "video/source", renditionKey: "video/publishing" })}
     ${video("ready", Date.now(), { renditionKey: "video/new" })} ${video("ready", old, { renditionKey: "video/dance", danceIntent: "new_choreography" })}
-    ${video("ready", old, { renditionKey: "video/review" }, "private-review")}
+    ${video("ready", old, { renditionKey: "video/review" }, "private-review")} ${video("ready", old, { renditionKey: "video/unconfirmed" })}
     ${live("replay", "ended", { replayUntilMs: later })} ${live("now", "live", { replayUntilMs: later })}`);
-  const keys = ["song/a", "song/b", "stem/a", "video/queued", "video/publishing", "video/new", "video/dance", "video/review"];
+  const keys = ["song/a", "song/b", "stem/a", "video/queued", "video/publishing", "video/new", "video/dance", "video/review", "video/unconfirmed"];
   const lives = ["live/c/broadcast/replay", "live/c/broadcast/now"], all = [...keys, ...lives].sort();
   const missing = async () => {
     const { notComplete } = await attempt();

@@ -115,9 +115,11 @@ export interface CommunityPagesProps {
 const back = () =>
   history.length > 1 ? history.back() : location.assign("/#/");
 
-/** "1 in 2", in lowest terms. */
-function chanceText(chance: { numerator: string; denominator: string }) {
+/** "1 in 2", in lowest terms. Nothing from 99 in 100: "999999 in 1000000" helps nobody. */
+function chanceText(chance?: { numerator: string; denominator: string }) {
+  if (!chance) return;
   let a = BigInt(chance.numerator), b = BigInt(chance.denominator);
+  if (a * 100n >= b * 99n) return;
   while (b) [a, b] = [b, a % b];
   return `${BigInt(chance.numerator) / a} in ${BigInt(chance.denominator) / a}`;
 }
@@ -150,8 +152,8 @@ function KaraokeDraw(props: {
           The first 500 accounts with a qualifying public Karaoke result enter
           automatically. Singing again won’t add another entry.
         </p>
-        <Show when={props.chance}>
-          {(chance) => <p>The song’s chance to win is {chanceText(chance())}.</p>}
+        <Show when={chanceText(props.chance)}>
+          {(chance) => <p>The song’s chance to win is {chance()}.</p>}
         </Show>
         <p class="text-muted-foreground">
           If the song wins, those accounts get equal shares. You need a palm
