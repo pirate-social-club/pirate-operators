@@ -26,6 +26,8 @@ const projection = (communityId: string, row: Row): PublicProfile => ({
 });
 const columns =
   "a.author_id,p.revision,p.display_name,p.bio,p.avatar_ref,p.cover_ref";
+const publicFrom =
+  "FROM community_accounts a LEFT JOIN community_profiles p ON p.account_id=a.account_id AND p.community_id=?";
 
 /** D1 owns authority and CAS. No metadata row is synthesized by a read. */
 export class CommunityProfileStore {
@@ -63,7 +65,7 @@ export class CommunityProfileStore {
     bytes32(author);
     const row = await this.db
       .prepare(
-        `SELECT ${columns} FROM community_accounts a LEFT JOIN community_profiles p ON p.account_id=a.account_id AND p.community_id=? WHERE a.author_id=?`,
+        `SELECT ${columns} ${publicFrom} WHERE a.author_id=?`,
       )
       .bind(this.context.communityId, author)
       .first<Row>();
@@ -76,7 +78,7 @@ export class CommunityProfileStore {
     const placeholders = authors.map(() => "?").join(",");
     const { results } = await this.db
       .prepare(
-        `SELECT ${columns} FROM community_accounts a LEFT JOIN community_profiles p ON p.account_id=a.account_id AND p.community_id=? WHERE a.author_id IN (${placeholders})`,
+        `SELECT ${columns} ${publicFrom} WHERE a.author_id IN (${placeholders})`,
       )
       .bind(this.context.communityId, ...authors)
       .all<Row>();

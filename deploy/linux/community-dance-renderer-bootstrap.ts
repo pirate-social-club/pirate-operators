@@ -282,12 +282,34 @@ export async function superviseCommunityDanceRenderer(options: {
   let restarts = 0;
   let readyPromise: Promise<PinnedFfmpegObservation>;
 
+  const rendererExecArgv = (execArgv: readonly string[]) => {
+    const isTsxLoader = (value: string) =>
+      value === "tsx" || /(?:^|\/)tsx(?:\/|$)/.test(value);
+    const kept: string[] = [];
+    for (let i = 0; i < execArgv.length; i++) {
+      const arg = execArgv[i]!;
+      if ((arg === "--import" || arg === "--loader") && i + 1 < execArgv.length) {
+        if (isTsxLoader(execArgv[i + 1]!)) {
+          i++;
+          continue;
+        }
+        kept.push(arg, execArgv[++i]!);
+        continue;
+      }
+      const eq = /^--(?:import|loader)=(.*)$/.exec(arg);
+      if (eq && isTsxLoader(eq[1]!)) continue;
+      kept.push(arg);
+    }
+    return kept;
+  };
+
   const spawnChild = () => {
     // Node 24 executes TypeScript natively without tsx, avoiding a dedicated
-    // esbuild daemon and tsx loader memory footprint in the renderer child.
+    // esbuild daemon and tsx loader memory footprint while preserving any
+    // explicit non-tsx preloads (such as test hooks).
     const proc = spawn(
       process.execPath,
-      [MAIN_ENTRYPOINT, configPath],
+      [...rendererExecArgv(process.execArgv), MAIN_ENTRYPOINT, configPath],
       {
         env: {
           PATH: process.env.PATH ?? "/usr/bin:/bin",

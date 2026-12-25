@@ -4,13 +4,13 @@
  * all databases as they are at one moment, then the few media files since. */
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, readdir, readFile, rm, type FileHandle } from "node:fs/promises";
+import { lstat, mkdir, open, readdir, readFile, type FileHandle } from "node:fs/promises";
 import { join } from "node:path";
-import { setTimeout as pause } from "node:timers/promises";
 import { createHash, createPrivateKey, createPublicKey, type Hash, type KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
-import { AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { AGENT, APPROVED_INPUTS, asksForApproval, clearCopyWork, copyWork, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, removeCopyWork, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+export { clearCopyWork, copyWork, removeCopyWork } from "./community-copy-files.ts";
 import { damagedTogether, ENS_ADMISSION, READ_ALONE, reads, TOGETHER, type CopiedSite } from "./community-copy-checks.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { returnedJournal } from "./community-return-files.ts";
@@ -20,17 +20,13 @@ import { copyNeeds } from "../../packages/community-media/room.ts";
 import { PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
 import { readFilesystemSpace, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
 
-const WORK = /^copy-work-(\d+)$/;
 const OBJECTS = "data/objects", STEPS = "setup/steps.json";
-/** Holds readable databases while a copy runs. Its name tells whose it is. */
-export const copyWork = () => `copy-work-${process.pid}`;
 const ROUNDS = 20;
 /** So few new media files are opened at the moment itself and sent after it. */
 const FEW = 64;
 /** A file's bytes are there before its row and go after it. So one that is absent in
  * so many rounds, and still named, is lost on the server and not just removed. */
 const LOST = 3;
-const CUT = 64 * 1024 ** 2;
 /** So many rows of each list are in the answer. */
 const ANSWERED = 200;
 
@@ -41,41 +37,6 @@ export class CopyRefused extends Error {
 
 const absent = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 const size = (path: string) => lstat(path).then(row => row.size, error => { if (absent(error)) return 0; throw error; });
-
-/** On a disk with `discard`, deleting a large file at once can stall the site's
- * writes. So each file gets shorter in steps before it goes. */
-async function removeSlowly(path: string) {
-  try {
-    const file = await open(path, constants.O_WRONLY | constants.O_NOFOLLOW);
-    try {
-      for (let left = (await file.stat()).size; left > CUT;) {
-        left -= CUT;
-        await file.truncate(left);
-        await file.sync();
-        await pause(50);
-      }
-    } finally { await file.close(); }
-  } catch (error) { if (!absent(error)) throw error; }
-  await rm(path, { force: true });
-}
-export async function removeCopyWork(folder: string) {
-  const names = await readdir(folder, { withFileTypes: true }).catch(error => { if (absent(error)) return []; throw error; });
-  for (const entry of names) if (entry.isFile()) await removeSlowly(join(folder, entry.name));
-  // SQLite can still be writing here when a signal ends the copy.
-  await rm(folder, { recursive: true, force: true, maxRetries: 5 });
-}
-
-/** Removes readable databases that a killed copy left. The site calls it at each
- * start, also after a power cut. A copy can run at that time, so the folder of a
- * process that is still a copy stays. */
-export async function clearCopyWork(state: string) {
-  for (const name of await readdir(state)) {
-    const pid = WORK.exec(name)?.[1];
-    if (!pid) continue;
-    const command = await readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "");
-    if (!command.includes("community-copy")) await removeCopyWork(join(state, name));
-  }
-}
 
 /** Nobody stays signed in on a new server. Overwrites the rows in this snapshot. */
 function dropSessions(db: DatabaseSync) {

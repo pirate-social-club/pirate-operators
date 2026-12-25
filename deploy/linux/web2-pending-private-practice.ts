@@ -26,6 +26,7 @@ import { danceVerdictsAbi } from "../../packages/dance-chain/v2/abi.ts";
 import { learningResultsV5Abi } from "../../packages/protocol/generated/learning-results-v5.ts";
 import { readPrivateText } from "./installed-records.ts";
 import {
+  initialRegistrationFor,
   ownWeb2ChainAuthority,
   pendingWeb2Activation,
   readWeb2InstallationDirectory,
@@ -183,9 +184,18 @@ export async function readConfirmedPendingPrivatePracticeActivation(input: {
       if (error instanceof TransactionReceiptNotFoundError) return null;
       throw error;
     });
+    let cachedRegistration:
+      | Promise<{ transactionHash: Hex; blockNumber: bigint; blockHash: Hex } | undefined>
+      | undefined;
+    const registrationFor = () =>
+      (cachedRegistration ??= initialRegistrationFor(chain.client, input.draft));
     if (receipt?.status !== "success") {
-      const current = await readWeb2InstallationDirectory({ ...chain,
-        initialSetup: !reported && (chain.initialSetup || input.firstActivation === true) }, profile);
+      const latestFallback = !reported && (chain.initialSetup || input.firstActivation === true);
+      const current = await readWeb2InstallationDirectory(
+        { ...chain, initialSetup: latestFallback },
+        profile,
+        latestFallback ? await registrationFor() : undefined,
+      );
       if (current.config.configurationRevision !== 2) return null;
       receipt = await chain.client.getTransactionReceipt({ hash: current.configurationEvidence.log.transactionHash });
       if (receipt.status !== "success") return null;
@@ -227,7 +237,11 @@ export async function readConfirmedPendingPrivatePracticeActivation(input: {
 
     const included = chain.initialSetup || Boolean(input.firstActivation &&
       await pendingWeb2Activation(chain.client, txHash));
-    const read = await readWeb2InstallationDirectory({ ...chain, initialSetup: included }, profile);
+    const read = await readWeb2InstallationDirectory(
+      { ...chain, initialSetup: included },
+      profile,
+      included ? await registrationFor() : undefined,
+    );
     if (
       read.eligibility.status !== "available" ||
       read.blockNumber < receipt.blockNumber ||

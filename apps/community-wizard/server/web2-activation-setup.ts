@@ -52,7 +52,9 @@ import { danceOperation } from "../../../packages/dance-chain/v2/wire-shapes.ts"
 import { learningResultsV5Abi } from "../../../packages/protocol/generated/learning-results-v5.ts";
 import type { Web2ActivationBatchData } from "../../../deploy/linux/web2-operator-inputs.ts";
 import {
+  initialRegistrationFor,
   ownWeb2ChainAuthority,
+  readWeb2InstallationDirectory,
   registrationBlockReplaced,
   type Web2ChainAuthority,
 } from "../../../deploy/linux/web2-profile-authority.ts";
@@ -800,11 +802,17 @@ export async function createWeb2ActivationSetup(
   ) {
     insist(chain, "web2_activation_unavailable", 503);
     const authority = chain;
-    const readAt = (tag: "safe" | "latest", diagnostic = false) =>
-      readWeb2Community(
-        authority.client, targets.profile,
-        { now: authority.now, maxSafeBlockAgeSeconds: authority.maxSafeBlockAgeSeconds },
-        authority.send, diagnostic ? undefined : authority.cache, undefined, tag,
+    const readAt = async (tag: "safe" | "latest", diagnostic = false) =>
+      readWeb2InstallationDirectory(
+        {
+          ...authority,
+          initialSetup: tag === "latest",
+          ...(diagnostic ? { cache: undefined } : {}),
+        },
+        targets.profile,
+        tag === "latest"
+          ? await initialRegistrationFor(authority.client, draft)
+          : undefined,
       );
     if (await head(options.hash) === "latest") {
       // A provider can show a receipt before the same node, or another one, has
@@ -1581,8 +1589,10 @@ export async function createWeb2ActivationSetup(
     // A provider can forget an old receipt. Safe history still has the revision.
     const targets = resolveTargets(draft);
     try {
-      const read = await readWeb2Community(chain.client, targets.profile,
-        { now: chain.now, maxSafeBlockAgeSeconds: chain.maxSafeBlockAgeSeconds }, chain.send, chain.cache);
+      const read = await readWeb2InstallationDirectory(
+        { ...chain, initialSetup: false },
+        targets.profile,
+      );
       return read.config.configurationRevision >= 2 ? "settled" : "lost";
     } catch (error) {
       if (missingAtSafe(error)) return "lost";

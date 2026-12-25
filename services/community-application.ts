@@ -1493,15 +1493,19 @@ function timed(response: Response, pathname: string, timing: RequestTiming) {
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
 const TELEGRAM_BOT_CACHE_MS = 15_000;
-const telegramBotCache = new WeakMap<Fetcher, { value: ReturnType<typeof publicTelegram>; at: number }>();
+const telegramBotCache = new WeakMap<Pick<Fetcher, "fetch">, { value: ReturnType<typeof publicTelegram>; at: number }>();
 
 const pirateNamesProxyCache = new Map<string, ReturnType<typeof parsePirateNamesProxyEnv>>();
 function cachedPirateNamesProxyEnv(
   configJson: string | undefined,
   signingKeyPem: string | undefined,
-  communityId: string,
+  communityId: Hex,
 ) {
-  const key = `${communityId}\0${configJson ?? ""}\0${signingKeyPem ?? ""}`;
+  const key = hashJson([
+    communityId,
+    configJson ?? null,
+    signingKeyPem ? hashText(signingKeyPem) : null,
+  ]);
   if (pirateNamesProxyCache.has(key)) return pirateNamesProxyCache.get(key)!;
   const parsed = parsePirateNamesProxyEnv(configJson, signingKeyPem, communityId);
   if (pirateNamesProxyCache.size >= 16) {

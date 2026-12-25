@@ -53,6 +53,10 @@ export function cacheNotifications(
   cachedNotifications.set(`${communityId}\0${authorId}`, { items, at: Date.now() });
 }
 
+export function clearCachedNotifications() {
+  cachedNotifications.clear();
+}
+
 /** True while something is new to this member, until the page has been opened.
  * It reads once a member is known and when they come back to the tab, but not
  * while a practice page covers the bell: then once that is closed. A read
@@ -95,7 +99,11 @@ export function createUnreadNotifications(input: {
       const same = before?.[0] === communityId && before[1] === authorId;
       if (same && before[2] === open && before[3] === covered) return;
       // The page reads for itself and remembers what it has shown.
-      if (open || !communityId || !authorId) return forget();
+      if (!communityId || !authorId) {
+        clearCachedNotifications();
+        return forget();
+      }
+      if (open) return forget();
       if (!same) {
         forget();
         due = true;

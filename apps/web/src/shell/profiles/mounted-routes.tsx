@@ -17,6 +17,7 @@ export function MountedCommunityProfiles(
     communityId: string;
     authorityKey: string;
     authorIds: readonly string[];
+    hidden?: boolean;
     privateDance?: () => JSX.Element;
     children: (authors: ShellIntegrations["postAuthors"]) => JSX.Element;
   },
@@ -30,31 +31,33 @@ export function MountedCommunityProfiles(
       authorIds={props.authorIds}
     >
       {(authors) => (
-        <Show
-          when={
-            props.view === "account" ||
-            props.view === "settings" ||
-            publicAuthor()
-          }
-          fallback={props.children(authors)}
-        >
+        <Show when={!props.hidden}>
           <Show
-            when={props.view === "settings"}
-            fallback={
-              <>
-                <CommunityProfilePage {...props} authorId={publicAuthor()} />
-                <Show
-                  when={
-                    props.view === "account" &&
-                    props.integration.state().view.kind === "ready"
-                  }
-                >
-                  {props.privateDance?.()}
-                </Show>
-              </>
+            when={
+              props.view === "account" ||
+              props.view === "settings" ||
+              publicAuthor()
             }
+            fallback={props.children(authors)}
           >
-            <CommunityAccountSettings {...props} />
+            <Show
+              when={props.view === "settings"}
+              fallback={
+                <>
+                  <CommunityProfilePage {...props} authorId={publicAuthor()} />
+                  <Show
+                    when={
+                      props.view === "account" &&
+                      props.integration.state().view.kind === "ready"
+                    }
+                  >
+                    {props.privateDance?.()}
+                  </Show>
+                </>
+              }
+            >
+              <CommunityAccountSettings {...props} />
+            </Show>
           </Show>
         </Show>
       )}

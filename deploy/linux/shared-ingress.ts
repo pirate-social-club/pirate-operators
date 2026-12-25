@@ -9,7 +9,8 @@ import {
   parseEntranceHostname,
   validateEntranceLeafCertificate,
 } from "../../packages/community-names/hns-entrance-records.ts";
-import { hash, privateDirectory, privateFile, streamHandleSha256 } from "./backend-state.ts";
+import { hash, privateDirectory, privateFile } from "./backend-state.ts";
+import { streamHandleSha256 } from "./backend-command.ts";
 import {
   hnsRedirectTlsFrom, openRegularNoSymlinkFile, probeEntranceHttps, validateHnsHostname, type HnsRedirectTls,
 } from "./hns-redirect-entrance.ts";

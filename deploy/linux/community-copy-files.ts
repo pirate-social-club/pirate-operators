@@ -1,9 +1,54 @@
 /** Which files a community copy takes. A file that no line here names is left out
  * and listed in the result, so a new file, or a token under a new name, can never
  * get into a copy unseen. Name each file as exactly as its writer allows. */
-import { access, constants, lstat, readdir } from "node:fs/promises";
+import { constants as fsConstants } from "node:fs";
+import { access, constants, lstat, open, readdir, readFile, rm } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { setTimeout as pause } from "node:timers/promises";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+
+const WORK = /^copy-work-(\d+)$/;
+const CUT = 64 * 1024 ** 2;
+const absentWork = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
+
+/** Holds readable databases while a copy runs. Its name tells whose it is. */
+export const copyWork = () => `copy-work-${process.pid}`;
+
+/** On a disk with `discard`, deleting a large file at once can stall the site's
+ * writes. So each file gets shorter in steps before it goes. */
+async function removeSlowly(path: string) {
+  try {
+    const file = await open(path, fsConstants.O_WRONLY | fsConstants.O_NOFOLLOW);
+    try {
+      for (let left = (await file.stat()).size; left > CUT;) {
+        left -= CUT;
+        await file.truncate(left);
+        await file.sync();
+        await pause(50);
+      }
+    } finally { await file.close(); }
+  } catch (error) { if (!absentWork(error)) throw error; }
+  await rm(path, { force: true });
+}
+
+export async function removeCopyWork(folder: string) {
+  const names = await readdir(folder, { withFileTypes: true }).catch(error => { if (absentWork(error)) return []; throw error; });
+  for (const entry of names) if (entry.isFile()) await removeSlowly(join(folder, entry.name));
+  // SQLite can still be writing here when a signal ends the copy.
+  await rm(folder, { recursive: true, force: true, maxRetries: 5 });
+}
+
+/** Removes readable databases that a killed copy left. The site calls it at each
+ * start, also after a power cut. A copy can run at that time, so the folder of a
+ * process that is still a copy stays. */
+export async function clearCopyWork(state: string) {
+  for (const name of await readdir(state)) {
+    const pid = WORK.exec(name)?.[1];
+    if (!pid) continue;
+    const command = await readFile(`/proc/${pid}/cmdline`, "utf8").catch(() => "");
+    if (!command.includes("community-copy")) await removeCopyWork(join(state, name));
+  }
+}
 
 const HEX = "(0x)?[0-9a-f]+";
 const each = (folder: string, names: string) => new RegExp(`^${folder}(${names})$`);

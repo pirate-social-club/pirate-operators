@@ -7,7 +7,7 @@
 import type { Hex } from "viem";
 import { hashJson, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
-import { syncPublicSongs, type PublicReadPorts } from "./community-public.ts";
+import { publicSongs, syncPublicSongs, type PublicReadPorts } from "./community-public.ts";
 import {
   alignPublishedSong,
   publishedLyrics,
@@ -207,7 +207,7 @@ export async function alignUntimedSongs(input: {
     outcomes: Array<{ postId: Hex; state: string }> = [];
   try {
     if (!service) return outcomes;
-    await syncPublicSongs(db, config, reads);
+    const synced = await syncPublicSongs(db, config, reads);
     const songs = await unalignedSongs(db, config.communityId, now());
     if (!songs.length) return outcomes;
     const ready =
@@ -236,7 +236,7 @@ export async function alignUntimedSongs(input: {
           ))
         )
           continue;
-        const { state } = await alignOne(input, service, song.post_id, now());
+        const { state } = await alignOne(input, service, song.post_id, now(), synced);
         outcomes.push({ postId: song.post_id, state });
         if (state !== "complete")
           warn("karaoke_alignment_incomplete", { postId: song.post_id, state });
@@ -259,9 +259,16 @@ async function alignOne(
   service: NonNullable<AlignmentSendPorts["speechService"]>,
   postId: Hex,
   startedMs: number,
+  synced: Awaited<ReturnType<typeof syncPublicSongs>>,
 ) {
   const { env, db, media, config, reads, now } = input,
-    lyrics = await publishedLyrics(db, config, reads, postId),
+    lyrics = await publishedLyrics(
+      db,
+      config,
+      reads,
+      postId,
+      (d, c, p, id) => publicSongs(d, c, p, id, undefined, "published", synced),
+    ),
     stem = await publishedStem(db, config.communityId, postId, "vocals"),
     authority = hashJson({
       schema: "pirate.song-alignment-host-authority/1",

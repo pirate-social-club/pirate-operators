@@ -29,11 +29,11 @@ import {
   privateDirectory,
   processIdentity,
   sameProcess,
-  streamFileSha256,
   syncDirectory,
   writePrivateFileOnce,
   type OperationLease,
 } from "./backend-state.ts";
+import { streamFileSha256 } from "./backend-command.ts";
 import {
   createStaleSafeWaitingError,
   isStaleSafeError,
@@ -1430,12 +1430,16 @@ export async function waitForPrivatePracticeCapabilities(
       throw new CommunityError("web2_private_practice_capabilities_inactive", 503);
     const signal = AbortSignal.timeout(remainingMs);
     try {
-      const capabilities = await inspectCommunityCapabilities(
-        ingress,
-        signal,
-        Math.min(requestTimeoutMs, remainingMs),
-        expected.activation,
-      );
+      const capTimeout = Math.min(requestTimeoutMs, remainingMs);
+      const [capabilities, health] = await Promise.all([
+        inspectCommunityCapabilities(
+          ingress,
+          signal,
+          capTimeout,
+          expected.activation,
+        ),
+        inspectCommunityHealth(ingress, signal, capTimeout),
+      ]);
       const activitiesReady = capabilities.confirming === true || (
         capabilities.upload === true &&
         capabilities.publication === true &&
@@ -1444,11 +1448,6 @@ export async function waitForPrivatePracticeCapabilities(
             capabilities.studyRuntime === "private-v5")) &&
         (!expected.karaoke || capabilities.learningServiceMode === "internal"));
       if (activitiesReady) {
-        const health = await inspectCommunityHealth(
-          ingress,
-          signal,
-          Math.min(requestTimeoutMs, Math.max(1, wait.remainingMs())),
-        );
         const healthReady =
           (!expected.dance ||
             expected.danceOwnerContextExpiresAtSeconds === undefined ||

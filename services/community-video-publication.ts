@@ -442,6 +442,7 @@ async function publishInTurn(
       "video_intent_changed",
       409,
     );
+    await current(service, record);
     const pinned = journal;
     await times.measure("pin_video", () =>
       changePin(service, posting, pinned, "video", intent, bytes, () => {
@@ -751,7 +752,7 @@ function rememberVerifiedLocalVideo(
 
 export type PublicVideoRangeResult =
   | { readonly kind: "head" }
-  | { readonly kind: "stream"; readonly body: ReadableStream<Uint8Array> }
+  | { readonly kind: "stream"; readonly body: R2ObjectBody["body"] }
   | { readonly kind: "bytes"; readonly bytes: Uint8Array };
 
 /** Stream a verified published video range directly from local R2 once its
@@ -798,7 +799,8 @@ export async function publicVideoRange(
   }
   let localEtag: string | undefined;
   let localMatched = false;
-  const { bytes } = await fetchPublicIpfs(
+  const localCacheLabel = "r2:verified-local-video";
+  const { bytes, gateway } = await fetchPublicIpfs(
     intent.uri,
     intent.sha256,
     intent.byteLength,
@@ -806,6 +808,7 @@ export async function publicVideoRange(
     // The rendition is a read-only cache for this MP4 only. Manifest reads
     // keep their own cache. A late playback cannot recreate withdrawn bytes.
     {
+      label: localCacheLabel,
       async read(_uri, _digest, maximum) {
         const object = await bucket.get(key);
         if (!object) return;
@@ -821,7 +824,7 @@ export async function publicVideoRange(
     "media_rendition_mismatch",
     503,
   );
-  if (localMatched && localEtag) {
+  if (gateway === localCacheLabel && localMatched && localEtag) {
     rememberVerifiedLocalVideo(bucket, key, {
       etag: localEtag,
       uri: intent.uri,

@@ -115,17 +115,25 @@ export function LiveNotifications(props: {
       onOpen: open && (() => open(href)),
     };
   };
-  const present = (items: readonly CommunityNotification[]) => {
-    const fresh = unseenNotifications(props.communityId, props.authorId, items);
-    rememberNotifications(props.communityId, props.authorId, items);
+  // Capture one unseen baseline for this opening so background revalidation
+  // never clears highlights on items that were new when the panel opened.
+  let baseline: Set<string> | undefined;
+  const present = (items: readonly CommunityNotification[], persist: boolean) => {
+    const unseen = unseenNotifications(props.communityId, props.authorId, items);
+    if (!baseline) {
+      baseline = new Set(unseen);
+    } else {
+      for (const entry of unseen) baseline.add(entry);
+    }
+    if (persist) rememberNotifications(props.communityId, props.authorId, items);
     setView({
       status: "ready",
       todos: [],
-      results: items.map((item) => row(item, fresh.has(mark(item)))),
+      results: items.map((item) => row(item, baseline!.has(mark(item)))),
     });
   };
   const cached = peekCachedNotifications(props.communityId, props.authorId);
-  if (cached) present(cached);
+  if (cached) present(cached, false);
   const load = async (silent = false) => {
     if (!silent) setView({ status: "loading" });
     try {
@@ -135,7 +143,7 @@ export function LiveNotifications(props: {
       });
       if (left.signal.aborted) return;
       cacheNotifications(props.communityId, props.authorId, items);
-      present(items);
+      present(items, true);
     } catch {
       if (!left.signal.aborted && !silent) setView({ status: "failed", onRetry: () => void load() });
     }

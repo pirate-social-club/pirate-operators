@@ -1,14 +1,23 @@
-import { createMemo, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import { reportContent, shareCommunityLink } from "../shell/reference/community-more-menu.tsx";
 import type { PublicLivePostView, PublicSongView } from "../api-contract.ts";
 import { mediaClient, type MediaFeedItem } from "./client.ts";
 import {
-  postsBySongKey,
   readSongIdentity,
   songIdentityFromSongs,
   type SongIdentity,
-} from "./feed-song.ts";
+} from "./feed-song-identity.ts";
+
+let songKeyMapperLoad: Promise<typeof import("./feed-song.ts")["postsBySongKey"]> | undefined;
+function loadPostsBySongKey() {
+  return (songKeyMapperLoad ??= import("./feed-song.ts")
+    .then((mod) => mod.postsBySongKey)
+    .catch((error) => {
+      songKeyMapperLoad = undefined;
+      throw error;
+    }));
+}
 import type { AuthorJoin } from "../shell/decentralized-adapter.ts";
 import type { KeptFeed } from "./kept-feed.ts";
 import { MediaFeed, type FeedActivity } from "./MediaFeed.tsx";
@@ -55,8 +64,14 @@ export function HomeFeed(props: {
   );
   const [fetchedIdentity, setFetchedIdentity] = createSignal<SongIdentity | null>(null);
   const identity = () => derivedIdentity() ?? fetchedIdentity();
+  const [songKeyMapper, setSongKeyMapper] = createSignal<
+    typeof import("./feed-song.ts")["postsBySongKey"] | null
+  >(null);
   const [localRefresh, setLocalRefresh] = createSignal(0);
-  const posts = createMemo(() => postsBySongKey(identity(), props.songs));
+  const posts = createMemo<ReadonlyMap<string, string>>(() => {
+    const map = songKeyMapper();
+    return map ? map(identity(), props.songs) : new Map();
+  });
   const moderation = createVideoModeration({
     session: () => props.moderation,
     transport,
@@ -85,13 +100,31 @@ export function HomeFeed(props: {
       return found;
     }));
   };
-  if (!derivedIdentity()) void identify();
+  createEffect(() => {
+    // Only fall back to /.well-known/pirate-community.json when songs arrived
+    // without inline practice metadata (older server responses).
+    if (props.songs.length > 0 && !derivedIdentity() && !fetchedIdentity()) {
+      void identify();
+    }
+    // Load the protocol keccak/viem song-key mapper lazily once songs and
+    // identity are ready so viem stays off the first-video-frame bundle.
+    if (props.songs.length > 0 && identity() && !songKeyMapper()) {
+      void loadPostsBySongKey()
+        .then((fn) => {
+          if (live) setSongKeyMapper(() => fn);
+        })
+        .catch(() => undefined);
+    }
+  });
 
   async function openSong(item: MediaFeedItem) {
     const tap = ++taps;
     const known = posts().get(item.songKey);
-    const postId =
-      known ?? postsBySongKey(await identify(), props.songs).get(item.songKey);
+    const [resolvedIdentity, mapSongs] =
+      known !== undefined
+        ? [null, null]
+        : await Promise.all([identify(), loadPostsBySongKey()]);
+    const postId = known ?? mapSongs!(resolvedIdentity, props.songs).get(item.songKey);
     // Whoever has left, or tapped something else since, is not sent anywhere.
     if (!live || tap !== taps) return;
     props.navigate(postId ? `/#song-${postId}` : "/#/community");

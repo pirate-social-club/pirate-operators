@@ -105,7 +105,10 @@ export async function mediaPlayback(
       return new Response(null, { status: partial ? 206 : 200, headers });
     }
     if (resolved.kind === "stream") {
-      return new Response(resolved.body, { status: partial ? 206 : 200, headers });
+      return new Response(resolved.body as unknown as BodyInit, {
+        status: partial ? 206 : 200,
+        headers,
+      });
     }
     return new Response(
       request.method === "HEAD" ? null : resolved.bytes.slice(start, end + 1),

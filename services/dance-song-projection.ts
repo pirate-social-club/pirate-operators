@@ -7,7 +7,7 @@
 import { sha256, type Hex } from "viem";
 import { canonical, bytes32, hashJson, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
-import { fetchPublicIpfs } from "../packages/community/ipfs.ts";
+import { fetchPublicIpfs, readBoundedStream, type PublicIpfsCache } from "../packages/community/ipfs.ts";
 import type { DanceCanonicalSource } from "../packages/dance-chain/reader.ts";
 import type { CanonicalVideoSongFacts } from "../packages/community-media/contracts.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
@@ -194,26 +194,54 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
       }
     }
     if (!measured) {
-      const { bytes } = await fetchPublicIpfs(
+      let readEtag: string | undefined;
+      let readMatched = false;
+      const localDanceAudioLabel = "r2:verified-dance-song-audio";
+      const observedCache: PublicIpfsCache | undefined =
+        r2 && cacheKey && input.reads.contentCache
+          ? {
+              label: localDanceAudioLabel,
+              async read(uri, digest, maximum) {
+                if (uri !== reference.uri || digest !== reference.sha256) {
+                  return input.reads.contentCache!.read(uri, digest, maximum);
+                }
+                const stored = await r2.get(cacheKey);
+                if (!stored) return undefined;
+                if (stored.size > maximum) {
+                  await stored.body.cancel();
+                  insist(false, "ipfs_content_too_large", 503);
+                }
+                readEtag = stored.etag;
+                readMatched = stored.size === reference.byteLength;
+                return readBoundedStream(stored.body, maximum);
+              },
+              write: (uri, digest, data) =>
+                input.reads.contentCache!.write(uri, digest, data),
+            }
+          : input.reads.contentCache;
+      const { bytes, gateway } = await fetchPublicIpfs(
         reference.uri,
         reference.sha256,
         reference.byteLength,
         input.reads.transport,
-        input.reads.contentCache,
+        observedCache,
       );
       insist(bytes.byteLength === reference.byteLength, "dance_song_audio_changed", 409);
       measured = await probe(bytes.slice());
-      if (r2 && cacheKey) {
-        const head = await r2.head(cacheKey).catch(() => null);
-        if (head && head.etag && head.size === reference.byteLength) {
-          rememberSongProbe(r2, cacheKey, {
-            etag: head.etag,
-            uri: reference.uri,
-            sha256: reference.sha256,
-            byteLength: reference.byteLength,
-            measured,
-          });
-        }
+      if (
+        r2 &&
+        cacheKey &&
+        gateway === localDanceAudioLabel &&
+        readMatched &&
+        readEtag
+      ) {
+        rememberSongProbe(r2, cacheKey, {
+          etag: readEtag,
+          uri: reference.uri,
+          sha256: reference.sha256,
+          byteLength: reference.byteLength,
+          measured,
+        });
       }
     }
     insist(

@@ -19,10 +19,10 @@ import {
   privateFile,
   processIdentity,
   rawDigest,
-  streamFileSha256,
   syncDirectory,
   type OperationLease,
 } from "./backend-state.ts";
+import { streamFileSha256 } from "./backend-command.ts";
 
 export interface HnsRedirectEntrance {
   schema: "pirate.hns-redirect-entrance/1";

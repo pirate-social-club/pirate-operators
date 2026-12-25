@@ -6,6 +6,7 @@ import { awaitingCatalog } from "../packages/community/confirmed-post.ts";
 import { songArtworkUrl } from "../packages/community/song-artwork.ts";
 import {
   fetchPublicIpfs,
+  readBoundedStream,
   type IpfsTransport,
   type PublicIpfsCache,
 } from "../packages/community/ipfs.ts";
@@ -197,8 +198,9 @@ export async function publishedSongs(
   postId?: Parameters<typeof publicSongsAt>[3],
   snapshot?: VideoHead,
   scope: SongScope = "published",
+  synced?: Awaited<ReturnType<typeof syncPublicSongs>>,
 ) {
-  return (await publicSongsAt(db, config, ports, postId, snapshot, false, scope)).records;
+  return (await publicSongsAt(db, config, ports, postId, snapshot, false, scope, synced)).records;
 }
 /** This height with its hash: the one the song index has just saved, or the
  * chain's when another check moved the index on. Missing it fails no answer. */
@@ -229,10 +231,12 @@ async function publicSongsAt(
   snapshot?: VideoHead,
   pin = false,
   scope: SongScope = "published",
+  synced?: Awaited<ReturnType<typeof syncPublicSongs>>,
 ) {
   // The cursor can be ahead of the video snapshot. Never substitute its
   // newer Song revision for the one visible at the requested height.
-  const { history, head: indexedThrough } = await syncPublicSongs(db, config, ports);
+  const { history, head: indexedThrough } =
+    synced ?? (await syncPublicSongs(db, config, ports));
   const head = snapshot?.blockNumber ?? indexedThrough;
   if (snapshot) {
     insist(
@@ -723,7 +727,10 @@ export async function publicSongResource(
         });
         if (object) {
           if (object.etag === known.etag && object.size === audio.byteLength) {
-            return new Response(object.body, { status: partial ? 206 : 200, headers });
+            return new Response(object.body as unknown as BodyInit, {
+              status: partial ? 206 : 200,
+              headers,
+            });
           }
           await object.body.cancel().catch(() => {});
         }
@@ -731,24 +738,45 @@ export async function publicSongResource(
       }
     }
   }
-  const { bytes } = await fetchPublicIpfs(
+  let readEtag: string | undefined;
+  let readMatched = false;
+  const localAudioLabel = "r2:verified-public-audio";
+  const observedCache: PublicIpfsCache | undefined =
+    r2 && cacheKey && ports.contentCache
+      ? {
+          label: localAudioLabel,
+          async read(uri, digest, maximum) {
+            if (uri !== audio.uri || digest !== audio.sha256) {
+              return ports.contentCache!.read(uri, digest, maximum);
+            }
+            const stored = await r2.get(cacheKey);
+            if (!stored) return undefined;
+            if (stored.size > maximum) {
+              await stored.body.cancel();
+              insist(false, "ipfs_content_too_large", 503);
+            }
+            readEtag = stored.etag;
+            readMatched = stored.size === audio.byteLength;
+            return readBoundedStream(stored.body, maximum);
+          },
+          write: (uri, digest, data) => ports.contentCache!.write(uri, digest, data),
+        }
+      : ports.contentCache;
+  const { bytes, gateway } = await fetchPublicIpfs(
     audio.uri,
     audio.sha256,
     audio.byteLength,
     ports.transport,
-    ports.contentCache,
+    observedCache,
   );
   insist(bytes.length === audio.byteLength, "public_audio_length_changed", 503);
-  if (r2 && cacheKey) {
-    const head = await r2.head(cacheKey).catch(() => null);
-    if (head && head.etag && head.size === audio.byteLength) {
-      rememberVerifiedR2Audio(r2, cacheKey, {
-        etag: head.etag,
-        uri: audio.uri,
-        sha256: audio.sha256,
-        byteLength: audio.byteLength,
-      });
-    }
+  if (r2 && cacheKey && gateway === localAudioLabel && readMatched && readEtag) {
+    rememberVerifiedR2Audio(r2, cacheKey, {
+      etag: readEtag,
+      uri: audio.uri,
+      sha256: audio.sha256,
+      byteLength: audio.byteLength,
+    });
   }
   if (!partial) {
     return new Response(request.method === "HEAD" ? null : bytes, { headers });
