@@ -74,15 +74,16 @@ interface Known {
   readonly clip: SavedClip;
   readonly config: string;
 }
-const proved = new WeakMap<PublicResultStore, ReadonlyMap<string, Known>>();
+const proved = new WeakMap<PublicResultStore, Map<string, Known>>();
 /** Lets the first save after a restart carry along what an earlier process has
  * proved, as its own later saves do, so that it does not write fewer clips.
  * Returns how to take one out again. */
 export function carryOver(store: PublicResultStore, state: CheckedState) {
   const config = canonical(state.configuration.value),
     known = new Map(state.clips.map((clip) => [clip.id, { clip, config }]));
+  const target = proved.get(store) ?? known;
   if (!proved.has(store)) proved.set(store, known);
-  return (id: string) => { known.delete(id); };
+  return (id: string) => { target.delete(id); };
 }
 /** The save that is still running, if any. */
 const running = new WeakMap<PublicResultStore, { readonly since: number }>();

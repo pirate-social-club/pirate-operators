@@ -439,6 +439,7 @@ export function videoPins(
               .bind(id).first<number>("since");
             settled = since !== null && since < now - LATE_ADD_MS;
           }
+          const unverifiedBucket = Boolean(input.vault.returnedMultiGeneration?.(row.generation));
           if (row.generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
           else await input.vault.useToken(
             (token) =>
@@ -446,7 +447,7 @@ export function videoPins(
                 db,
                 id,
                 uri.slice(7),
-                settled,
+                settled && !unverifiedBucket,
                 token,
                 send,
                 input.now,

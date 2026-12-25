@@ -49,6 +49,7 @@ import {
   danceSongPublished,
   danceSongSwitchStatement,
   danceSweepFences,
+  hasUnindexedPublishedSong,
   markDanceSongUnsupported,
   songAwaitingDance,
 } from "./dance-song-switch.ts";
@@ -1042,6 +1043,12 @@ export function createDancePrivateCatalogue(input: {
     const quiet = async () =>
       !idle.length || (await danceFencesHold(db, idle));
     if (!(await quiet())) return null;
+    if (
+      !justPublished &&
+      !(await songAwaitingDance(db, community, null)) &&
+      !(await hasUnindexedPublishedSong(db, community))
+    )
+      return null;
     await checkCurrent();
     await syncPublicSongs(db, config, input.reads);
     const song = await songAwaitingDance(db, community, justPublished ?? null);

@@ -126,8 +126,12 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
         if (verdict === "changed") forget(clip.id);
         return { record };
       }
-      const { title, artist, published, block } = clip;
-      return { record, proof: { title, ...(artist ? { artist } : {}), published, block: head(block) } };
+      const { title, artist, published, block, provedAt } = clip;
+      return {
+        record,
+        proof: { title, ...(artist ? { artist } : {}), published, block: head(block) },
+        provedAt,
+      };
     });
   // An empty feed would say that there are no songs. That needs a real check.
   if (!views.length || expired()) return "nothing" as const;
@@ -137,8 +141,9 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
     { config, block: head(state.configuration.block) },
     { posts: views.map(({ view }) => view), songs: local, block: head(state.songs.block) },
     at,
+    state.savedAt,
   );
-  openClips(store, config, local, CLIPS, page, at);
+  openClips(store, config, local, CLIPS, page, at, state.savedAt);
   return "opened" as const;
 }
 
