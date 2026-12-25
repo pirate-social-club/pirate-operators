@@ -149,7 +149,7 @@ export function createProductionDanceApi(input: {
     check();
     // Headers are authoritative. Do not await a proxy's stalled denial body.
     if (response.status === 401 || response.status === 403) {
-      input.owner.deny();
+      input.owner.deny(response.status);
       throw new DanceClientError("dance_request_denied", false, response.status);
     }
     let value: unknown;
@@ -189,7 +189,7 @@ export function createProductionDanceApi(input: {
     });
     check();
     if (response.status === 401 || response.status === 403) {
-      input.owner.deny();
+      input.owner.deny(response.status);
       throw new DanceClientError("dance_request_denied", false, response.status);
     }
     let value: unknown;

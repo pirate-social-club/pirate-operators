@@ -12,6 +12,7 @@ import {
 import { compactRelativeTime } from "../shell/reference/relative-time.ts";
 import { danceUrl } from "../shell/routing.ts";
 import { get } from "./api.ts";
+import { isAccountRestricted, restrictedVideoFailedText } from "./account-restricted.ts";
 import { notificationMark as mark, rememberNotifications, unseenNotifications } from "./notifications-seen.ts";
 
 /** For the operator only. */
@@ -98,8 +99,10 @@ export function LiveNotifications(props: {
       return {
         ...shared,
         tone: "problem",
-        text: `Your video couldn’t be posted. ${videoAdvice(item.reason)}`,
-        href: "/#/publish",
+        text: item.reason === "media_account_inactive"
+          ? restrictedVideoFailedText()
+          : `Your video couldn’t be posted. ${videoAdvice(item.reason)}`,
+        ...(item.reason === "media_account_inactive" && isAccountRestricted() ? {} : { href: "/#/publish" }),
       };
     const passed = item.verdict === "pass",
       href = danceUrl(new URL(location.href), props.communityId, { kind: "result", reviewId: item.id }).href,

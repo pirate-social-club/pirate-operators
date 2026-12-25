@@ -5,6 +5,7 @@ import { ActivityProgressHeader } from "./activity-progress-header.tsx";
 import { ActivityFooter } from "./activity-footer.tsx";
 import { ErrorState, type ErrorStateAction, type ErrorStateTone } from "./error-state.tsx";
 import { LearningActivityFrame } from "./learning-activity-frame.tsx";
+import { wordsAttrs } from "../live-status-locale.ts";
 
 export interface ActivityStatusShellProps {
   title: string;
@@ -77,6 +78,7 @@ export function ActivityStatusShell(props: ActivityStatusShellProps) {
               error={props.error}
               page
               headingLevel={props.asMain ? "h1" : "h2"}
+              {...wordsAttrs(props.title)}
             />
           }
         >

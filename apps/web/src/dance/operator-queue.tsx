@@ -12,6 +12,8 @@ import {
   type QueuedDance,
 } from "../shell/management/dance-queue.tsx";
 import { ErrorState } from "../ui/error-state.tsx";
+import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted } from "../live/account-restricted.ts";
+import { wordsAttrs } from "../live-status-locale.ts";
 import { privateAccessLost } from "./client.ts";
 import { DancePage } from "./dance-page.tsx";
 import { PrivateRecording } from "./private-recording.tsx";
@@ -75,6 +77,7 @@ export function DanceOperatorQueueView(props: {
     shown = id;
     setOpenId(id);
   };
+  let disposed = false;
   const deny = () => {
     if (lifetime.signal.aborted) return;
     lifetime.abort();
@@ -84,10 +87,13 @@ export function DanceOperatorQueueView(props: {
     setSongs({});
     setAlreadyReviewed(false);
     setDenied(true);
-    props.onAccessLost();
+    if (props.producer.deniedStatus?.() === 403 && props.producer.checkRestricted)
+      void props.producer.checkRestricted().then((blocked) => { if (!disposed && !blocked) props.onAccessLost(); });
+    else props.onAccessLost();
   };
   const unsubscribe = props.producer.account.subscribe(deny);
   onCleanup(() => {
+    disposed = true;
     unsubscribe();
     lifetime.abort();
     listing?.abort();
@@ -291,12 +297,15 @@ export function DanceOperatorQueueView(props: {
       fallback={
         <div data-dance-owner="denied">
           <DancePage title="Queue" onBack={props.onBack}>
-            <ErrorState
-              page="whole"
-              tone="calm"
-              title="Sign in to review"
-              primaryAction={{ label: "Sign in", onClick: props.onSignIn }}
-            />
+            {isCheckingAccountRestricted() ? null : (
+              <ErrorState
+                page="whole"
+                tone="calm"
+                title={isAccountRestricted() ? accountRestrictedSentence() : "Sign in to review"}
+                {...(isAccountRestricted() ? wordsAttrs(accountRestrictedSentence()) : {})}
+                primaryAction={isAccountRestricted() ? undefined : { label: "Sign in", onClick: props.onSignIn }}
+              />
+            )}
           </DancePage>
         </div>
       }

@@ -27,6 +27,7 @@ export interface AccountSession {
   wallet: Address;
   csrf_token: string;
   expires_at: number;
+  blocked?: true;
 }
 export interface AuthContext {
   communityId: Hex;
@@ -401,11 +402,11 @@ export async function accountSession(
       WHERE s.session_hash=? AND s.expires_at>? AND s.community_id=? AND s.community_origin=?`,
     )
     .bind(hashText(value), time, context.communityId, context.origin)
-    .first<AccountSession & { blocked: number }>();
+    .first<Omit<AccountSession, "blocked"> & { blocked: number }>();
   insist(s, "session_required", 401);
   const { blocked, ...session } = s;
   insist(evenBlocked || !blocked, "account_blocked", 403);
-  return session;
+  return blocked ? { ...session, blocked: true } : session;
 }
 export async function authenticatedWrite(
   request: Request,
