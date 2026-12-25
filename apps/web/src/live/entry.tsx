@@ -81,7 +81,11 @@ import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
 import { songArtworkSrc } from "../shell/song-artwork.ts";
 import { renewFeed } from "../shell/renew-feed.ts";
 import { createOlderSongs } from "../shell/older-songs.ts";
-import { authorJoinResolver, feedAuthorIds } from "../shell/decentralized-adapter.ts";
+import {
+  authorJoinResolver,
+  feedAuthorIds,
+  songOffersStudy,
+} from "../shell/decentralized-adapter.ts";
 import { createKeptFeed } from "../media/kept-feed.ts";
 import { OwnerVideos } from "../media/owner-videos.tsx";
 import { HomeWaiting } from "../media/home-waiting.tsx";
@@ -180,6 +184,12 @@ const mossWallet: KaraokeWallet = {
 function karaokeAvailable(caps: CommunityCapabilities | null, postId?: string) {
   return Boolean(caps && (caps.membership !== false || caps.learningServiceMode === "internal") &&
     !(postId && caps.songsWithoutKaraoke?.includes(postId)));
+}
+function studyAvailable(
+  caps: CommunityCapabilities | null,
+  song?: CommunityFeed["posts"][number],
+) {
+  return Boolean(caps?.study === true && songOffersStudy(song));
 }
 
 export function App(props: { integrations?: ShellIntegrations } = {}) {
@@ -935,7 +945,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       else setRouteNotice("This isn’t here");
       return;
     }
-    if ((requested.kind === "study" && !caps?.study) || (requested.kind === "sing" && !karaokeAvailable(caps, requested.postId))) {
+    if ((requested.kind === "study" && !studyAvailable(caps, song)) || (requested.kind === "sing" && !karaokeAvailable(caps, requested.postId))) {
       setRouteNotice("Not available here");
       return;
     }
@@ -1019,7 +1029,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const caps = shownCapabilities();
     if (
       !song ||
-      !(requested.kind === "study" ? caps?.study : karaokeAvailable(caps, requested.postId)) ||
+      !(requested.kind === "study" ? studyAvailable(caps, song) : karaokeAvailable(caps, requested.postId)) ||
       settling()
     )
       return;
@@ -2668,8 +2678,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const openDraws = createOpenDraws(() => (session() && capabilities()?.rewards ? rewardOffers() : null));
   const feedActivities = (postId: string): readonly FeedActivity[] => {
     const dance = danceNavigation();
+    const song = feed()?.posts.find((item) => item.manifest.postId === postId);
     return [
-      ...(shownCapabilities()?.study === true
+      ...(studyAvailable(shownCapabilities(), song)
         ? [{ id: "study" as const, label: "Study", open: () => navigateLearning(`/?study=${postId}`) }]
         : []),
       ...(karaokeAvailable(shownCapabilities(), postId)

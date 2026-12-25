@@ -459,7 +459,13 @@ export async function publicSongViewsAt(
   const lyrics = await readableLyrics(records.map(({ post }) => post), ports);
   for (const [index, { post, transactionHash }] of records.entries()) {
     const lyricsText = lyrics[index]?.sourceText,
-      artist = changes?.get(post.postId)?.artist;
+      artist = changes?.get(post.postId)?.artist,
+      hasLyrics = post.media.some((media) => media.role === "lyrics"),
+      canStudy = !hasLyrics
+        ? false
+        : lyrics[index]
+          ? studySourceLines(lyrics[index]).lines.length >= 4
+          : undefined;
     views.push({
       manifest: {
         schema: post.schema,
@@ -488,7 +494,8 @@ export async function publicSongViewsAt(
       practice: {
         chainId: post.chainId,
         postsContract: post.postsContract,
-        ...(!waiting.has(post.postId) && lyrics[index] && studySourceLines(lyrics[index]).lines.length >= 4
+        ...(canStudy === false ? { study: false as const } : {}),
+        ...(!waiting.has(post.postId) && canStudy && lyrics[index]
           ? { lyricRevision: lyrics[index].revision }
           : {}),
       },

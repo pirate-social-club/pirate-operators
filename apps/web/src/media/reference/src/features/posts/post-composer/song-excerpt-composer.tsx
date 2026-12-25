@@ -33,9 +33,10 @@ import {
   retainSongExcerpt,
   type SongExcerptDraftStore,
 } from "./song-excerpt-draft.ts";
-import { parseSongLink } from "./song-excerpt-link.ts";
 import { canDrawSong, readSongHeights } from "./song-waveform.ts";
 import { SongPicker, type SongPickerSource } from "./song-picker.tsx";
+import { wordsAttrs } from "../../../../../../live-status-locale.ts";
+import { videoPostText } from "../../../../../video-post-locale.ts";
 import {
   loadSongSource,
   type SongSourceReader,
@@ -57,13 +58,13 @@ import {
 /** Choosing a real song, hearing the part of it the video will use, and
  * keeping that choice with the video draft.
  *
- * The song is named by an ordinary post link, a `/p/<post id>` link or a bare
- * post id. The audio is the song's full mix through the song playback access
- * operation, which needs nothing from Karaoke: lyrics acceptance, alignment or
- * the Karaoke runtime are not preconditions for posting a video to a song.
- * Whether this audio may be rendered into a published video is the server's
- * decision, asked through the preflight below and decided again at
- * reservation; this surface reports that answer and never infers one.
+ * The song comes from the community's published songs. The audio is the song's
+ * full mix through the song playback access operation, which needs nothing from
+ * Karaoke: lyrics acceptance, alignment or the Karaoke runtime are not
+ * preconditions for posting a video to a song. Whether this audio may be
+ * rendered into a published video is the server's decision, asked through the
+ * preflight below and decided again at reservation; this surface reports that
+ * answer and never infers one.
  *
  * The excerpt is one fixed-length window dragged through the song, and its
  * length is the length of the recording that will carry it. Choosing it is
@@ -114,8 +115,6 @@ export function SongExcerptComposer(props: {
   const reportSelection = props.onSelection;
   const reportSource = props.onSource;
 
-  const [link, setLink] = createSignal("");
-  const [linkProblem, setLinkProblem] = createSignal<string>();
   const [source, setSourceState] = createSignal<SongSourceState>({
     kind: "idle",
   });
@@ -300,6 +299,9 @@ export function SongExcerptComposer(props: {
       if (response.state === "unavailable")
         setPlan({ kind: "timing_unavailable" });
       else if (response.state === "measuring" && attempt < 30) {
+        if (plan().kind === "none") {
+          setPlan({ kind: "measuring", retryAfterMs: response.retry_after_ms });
+        }
         timingRetry = setTimeout(
           () => void requestTiming(songPostId, mine, attempt + 1),
           response.retry_after_ms,
@@ -330,7 +332,8 @@ export function SongExcerptComposer(props: {
     stopPlanCheck();
     const controller = new AbortController();
     check = controller;
-    setPlan({ kind: "checking" });
+    if (attempt === 0 && plan().kind !== "measuring")
+      setPlan({ kind: "checking" });
     let next: SongPlanState;
     try {
       const response = await preflight(
@@ -393,7 +396,7 @@ export function SongExcerptComposer(props: {
     // in flight for the old window must not become the plan.
     if (preflight && communityId !== undefined) {
       stopPlanCheck();
-      setPlan({ kind: "checking" });
+      if (plan().kind !== "measuring") setPlan({ kind: "checking" });
     }
     const title = currentTitle();
     const audioUrl = currentAudioUrl();
@@ -457,8 +460,6 @@ export function SongExcerptComposer(props: {
     setSource({ kind: "idle" });
     setDurationMs(0);
     setBounds({ startMs: 0, endMs: 0 });
-    setLink("");
-    setLinkProblem(undefined);
     reportSelection?.(null);
     reportChoice?.({ kind: "none" });
   };
@@ -498,19 +499,6 @@ export function SongExcerptComposer(props: {
         pendingRestore = { endMs: held.endMs, startMs: held.startMs };
       }
     }
-  };
-
-  // The value is passed in rather than re-read from the signal: a write is
-  // not visible to a same-tick read under the current signals runtime, so
-  // the just-pasted link would parse as empty.
-  const submitLink = (pending?: string) => {
-    const parsed = parseSongLink(pending ?? link());
-    if (parsed.kind === "unsupported") {
-      setLinkProblem(parsed.reason);
-      return;
-    }
-    setLinkProblem(undefined);
-    void loadSong(parsed);
   };
 
   // Entering from a song post loads that song once, without a paste step, and
@@ -641,7 +629,7 @@ export function SongExcerptComposer(props: {
       case "not_available":
         return "Posting a video to a song isn’t available yet.";
       case "measuring":
-        return "Getting this song ready…";
+        return videoPostText("gettingSongReady");
       case "timing_unavailable":
         return "This song’s length couldn’t load.";
       case "refused":
@@ -699,13 +687,7 @@ export function SongExcerptComposer(props: {
         <SongPicker
           communityId={communityId}
           personaId={props.personaId}
-          linkProblem={linkProblem()}
-          onLink={(value) => {
-            setLink(value);
-            submitLink(value);
-          }}
           onPick={(postId) => {
-            setLinkProblem(undefined);
             void loadSong({ kind: "post", postId });
           }}
           onClose={props.onClose}
@@ -884,18 +866,31 @@ export function SongExcerptComposer(props: {
             >
               <Show when={showPlanMessage()}>
                 <Show
-                  when={
-                    plan().kind === "measuring" || plan().kind === "checking"
-                  }
+                  when={plan().kind === "measuring"}
                   fallback={
-                    <Type as="p" variant="caption" role="alert">
-                      {preflight
-                        ? planText()
-                        : "Video posts aren’t available right now."}
-                    </Type>
+                    <Show
+                      when={plan().kind === "checking"}
+                      fallback={
+                        <Type as="p" variant="caption" role="alert">
+                          {preflight
+                            ? planText()
+                            : "Video posts aren’t available right now."}
+                        </Type>
+                      }
+                    >
+                      <Spinner label="Checking song" />
+                    </Show>
                   }
                 >
-                  <Spinner label="Checking song" />
+                  <Spinner decorative />
+                  <Type
+                    as="p"
+                    variant="caption"
+                    role="status"
+                    {...wordsAttrs(planText() ?? "")}
+                  >
+                    {planText()}
+                  </Type>
                 </Show>
                 <Show when={canRetryPlan() && currentPostId()}>
                   <Button

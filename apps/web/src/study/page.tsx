@@ -23,7 +23,13 @@ import {
   type StudyEnrollmentView,
 } from "../live/study-enrollment.ts";
 import { readableError } from "../ui/readable-error.ts";
+import { ActivityStatusShell } from "../ui/activity-status-shell.tsx";
 import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../live/chain-wait.ts";
+import {
+  SONG_PREPARE_WAIT_MS,
+  songPrepareWords,
+  waitsForStudySong,
+} from "../live/song-prepare-wait.ts";
 import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, recheckIfForbidden } from "../live/account-restricted.ts";
 
 export interface StudyPageProps {
@@ -93,6 +99,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
   const [client, setClient] = createSignal<StudyClient>();
   const [error, setError] = createSignal("");
   const [chainWaits, setChainWaits] = createSignal(false);
+  const [preparing, setPreparing] = createSignal(false);
   const [auth, setAuth] = createSignal(false);
   const [authMessage, setAuthMessage] = createSignal(
     "You were signed out. Sign in again.",
@@ -102,7 +109,8 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
   const [checking, setChecking] = createSignal(false);
   let terminalId: string | undefined,
     polls = 0,
-    timer: ReturnType<typeof setTimeout> | undefined;
+    timer: ReturnType<typeof setTimeout> | undefined,
+    loadTimer: ReturnType<typeof setTimeout> | undefined;
   let active = true,
     generation = 0;
   const owned = () =>
@@ -119,6 +127,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
     active = false;
     generation += 1;
     clearTimeout(timer);
+    clearTimeout(loadTimer);
     clearActions();
   });
   const request = async <T,>(path: string, body?: unknown, opening?: boolean) => {
@@ -142,6 +151,8 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
     generation += 1;
     terminalId = undefined;
     clearTimeout(timer);
+    clearTimeout(loadTimer);
+    setPreparing(false);
     setAuthMessage(learningAuthorityMessage(error));
     setAuth(true);
     // Unmount the actual Screen so its owned adapter and recorder clean up.
@@ -172,12 +183,17 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
         }),
     });
   };
-  async function load() {
+  async function load(quiet = false) {
     if (!current()) return;
+    clearTimeout(loadTimer);
+    loadTimer = undefined;
     const revision = ++generation;
     clearActions();
-    setError("");
-    setChainWaits(false);
+    if (!quiet) {
+      setPreparing(false);
+      setError("");
+      setChainWaits(false);
+    }
     setClient(undefined);
     try {
       const known = revision === 1 ? owner.song : undefined;
@@ -187,6 +203,9 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
         true,
       );
       if (!current() || generation !== revision) return;
+      setPreparing(false);
+      setError("");
+      setChainWaits(false);
       setClient(
         createStudyClient(
           song,
@@ -205,12 +224,25 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
       );
     } catch (error) {
       if (!current() || generation !== revision) return;
+      if (waitsForStudySong(error)) {
+        setPreparing(true);
+        setError("");
+        setChainWaits(false);
+        loadTimer = setTimeout(() => {
+          if (current() && generation === revision) void load(true);
+        }, SONG_PREPARE_WAIT_MS);
+        return;
+      }
+      setPreparing(false);
       if (waitsForChain(error)) {
         setChainWaits(true);
         setError(chainWaitWords().page);
-        setTimeout(() => { if (generation === revision) void load(); }, CHAIN_WAIT_MS);
+        loadTimer = setTimeout(() => {
+          if (current() && generation === revision) void load();
+        }, CHAIN_WAIT_MS);
         return;
       }
+      setChainWaits(false);
       // Opening only reads, so there is nothing to confirm.
       setError(
         (error as { code?: string }).code === "learning_response_uncertain"
@@ -313,15 +345,31 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
         when={client()}
         fallback={
           <Show
-            when={error()}
-            fallback={<StudyLoading onExit={props.onExit} />}
+            when={!preparing()}
+            fallback={
+              <ActivityStatusShell
+                title={songPrepareWords().study}
+                description={songPrepareWords().page}
+                tone="waiting"
+                exitIcon="close"
+                exitLabel="Exit study"
+                onExit={props.onExit}
+                asMain
+                mainLabel={`Study: ${props.title}`}
+              />
+            }
           >
-            <StudyRouteLoadFailureState
-              title={chainWaits() ? chainWaitWords().title : "Couldn’t load this lesson"}
-              description={error()}
-              onRetry={() => void load()}
-              onGoHome={props.onExit}
-            />
+            <Show
+              when={error()}
+              fallback={<StudyLoading onExit={props.onExit} />}
+            >
+              <StudyRouteLoadFailureState
+                title={chainWaits() ? chainWaitWords().title : "Couldn’t load this lesson"}
+                description={error()}
+                onRetry={() => void load()}
+                onGoHome={props.onExit}
+              />
+            </Show>
           </Show>
         }
       >

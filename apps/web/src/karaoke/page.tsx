@@ -48,6 +48,11 @@ import type {
 import { enrollmentDisclosure } from "../live/learning-consent.ts";
 import { readableError, ShownError } from "../ui/readable-error.ts";
 import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../live/chain-wait.ts";
+import {
+  SONG_PREPARE_WAIT_MS,
+  songPrepareWords,
+  waitsForKaraokeSong,
+} from "../live/song-prepare-wait.ts";
 import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, recheckIfForbidden } from "../live/account-restricted.ts";
 export type {
   KaraokeConsentRequest,
@@ -207,6 +212,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
   let scoringRecoveryUsed = false;
   let finishing: Promise<void> | undefined;
   let cancelPlaybackPosition: (() => void) | undefined;
+  let reloadTimer: ReturnType<typeof setTimeout> | undefined;
   let portRetired = false;
   function retirePort() {
     if (portRetired) return;
@@ -215,6 +221,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
   }
   onCleanup(() => {
     disposed = true;
+    clearTimeout(reloadTimer);
     retirePort();
     cancelPlaybackPosition?.();
     learningActions?.(null);
@@ -229,6 +236,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     // Abort queued dispatch immediately. Port disposal preserves the original
     // unknown-start evidence; it does not prove that any earlier POST refused.
     disposed = true;
+    clearTimeout(reloadTimer);
     retirePort();
     setAuthMessage(learningAuthorityMessage(error));
     setAuthRequired(true);
@@ -359,12 +367,18 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     }
   }
   const [chainWaits, setChainWaits] = createSignal(false);
+  const [preparing, setPreparing] = createSignal(false);
   let loads = 0;
-  async function loadSong() {
+  async function loadSong(quiet = false) {
     if (!isCurrentOwner()) return;
-    loads++;
+    clearTimeout(reloadTimer);
+    reloadTimer = undefined;
+    const mine = ++loads;
     setChainWaits(false);
-    setLoaded(false);
+    if (!quiet) {
+      setPreparing(false);
+      setLoaded(false);
+    }
     setNotice(null);
     setStartError(null);
     setResultError(null);
@@ -375,32 +389,44 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       const asked = attemptView(true).then((view) => ({ view, at: performance.now() }));
       asked.catch(() => {}); // A song that failed is reported first.
       const loaded = await port.song();
-      if (!isCurrentOwner()) return;
+      if (!isCurrentOwner() || mine !== loads) return;
       if (!loaded.lines.length)
         throw new ShownError("This song does not have scorable lyrics yet.");
+      setPreparing(false);
       setSong(loaded);
       const { view: previous, at } = await asked;
-      if (!isCurrentOwner()) return;
+      if (!isCurrentOwner() || mine !== loads) return;
       // A new visit offers a new take. Keep the retained history downloadable;
       // only an open take resumes here. Current-run completion still uses apply.
       if (previous.state === "finished")
         retainHistoryDownload(previous.result.body);
       else apply(previous, at);
     } catch (error) {
-      if (!isCurrentOwner()) return;
+      if (!isCurrentOwner() || mine !== loads) return;
       if (isLearningAuthorityLoss(error)) {
+        setPreparing(false);
         loseAuthority(error);
         return;
       }
-      setNotice(readableError(error, "Couldn’t load Karaoke."));
-      setSong(null);
-      if (waitsForChain(error)) {
-        setChainWaits(true);
-        const mine = loads;
-        setTimeout(() => { if (mine === loads) void loadSong(); }, CHAIN_WAIT_MS);
+      if (waitsForKaraokeSong(error)) {
+        setPreparing(true);
+        setSong(null);
+        reloadTimer = setTimeout(() => {
+          if (isCurrentOwner() && mine === loads) void loadSong(true);
+        }, SONG_PREPARE_WAIT_MS);
+      } else {
+        setPreparing(false);
+        setNotice(readableError(error, "Couldn’t load Karaoke."));
+        setSong(null);
+        if (waitsForChain(error)) {
+          setChainWaits(true);
+          reloadTimer = setTimeout(() => {
+            if (isCurrentOwner() && mine === loads) void loadSong();
+          }, CHAIN_WAIT_MS);
+        }
       }
     }
-    if (isCurrentOwner()) setLoaded(true);
+    if (isCurrentOwner() && mine === loads) setLoaded(true);
   }
   if (typeof window !== "undefined")
     queueMicrotask(() => {
@@ -967,18 +993,34 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
           <Show
             when={song()}
             fallback={
-              <ActivityStatusShell
-                title={chainWaits() ? chainWaitWords().title : "Couldn’t load Karaoke"}
-                description={chainWaits() ? chainWaitWords().page : undefined}
-                tone="retryable"
-                error
-                exitIcon="close"
-                exitLabel="Back"
-                onExit={props.onExit}
-                asMain
-                mainLabel={`Karaoke: ${props.title}`}
-                primaryAction={{ label: "Try again", onClick: () => void loadSong() }}
-              />
+              <Show
+                when={!preparing()}
+                fallback={
+                  <ActivityStatusShell
+                    title={songPrepareWords().karaoke}
+                    description={songPrepareWords().page}
+                    tone="waiting"
+                    exitIcon="close"
+                    exitLabel="Back"
+                    onExit={props.onExit}
+                    asMain
+                    mainLabel={`Karaoke: ${props.title}`}
+                  />
+                }
+              >
+                <ActivityStatusShell
+                  title={chainWaits() ? chainWaitWords().title : "Couldn’t load Karaoke"}
+                  description={chainWaits() ? chainWaitWords().page : undefined}
+                  tone="retryable"
+                  error
+                  exitIcon="close"
+                  exitLabel="Back"
+                  onExit={props.onExit}
+                  asMain
+                  mainLabel={`Karaoke: ${props.title}`}
+                  primaryAction={{ label: "Try again", onClick: () => void loadSong() }}
+                />
+              </Show>
             }
           >
             {(timed) => (

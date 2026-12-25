@@ -155,11 +155,25 @@ export function createCommunityVideoPorts(options: {
             false,
             { reason_code: "capability_unavailable" },
           );
-        const song = await facts(request.body.song_post_id, signal),
-          capability = await options.media.capability(
-            song.songKey,
-            song.songRevision,
-          );
+        let song: CanonicalVideoSongFacts;
+        try {
+          song = await facts(request.body.song_post_id, signal);
+        } catch (error) {
+          if (
+            error instanceof CommunityPortError &&
+            error.code === "catalog_pending"
+          )
+            return {
+              state: "measuring",
+              song_post_id: request.body.song_post_id,
+              retry_after_ms: 3_000,
+            };
+          throw error;
+        }
+        const capability = await options.media.capability(
+          song.songKey,
+          song.songRevision,
+        );
         if (!capability.publicPosting.allowed) {
           const code = postingRefusal(capability.publicPosting.reason);
           throw new ServiceRefusal(403, code, false, {
@@ -200,6 +214,12 @@ export function createCommunityVideoPorts(options: {
             );
           } catch (error) {
             if (error instanceof CommunityPortError) {
+              if (error.code === "catalog_pending")
+                return {
+                  state: "measuring",
+                  song_post_id: request.body.song_post_id,
+                  retry_after_ms: 3_000,
+                };
               if (error.code === "derivative_video_blocked")
                 throw new ServiceRefusal(403, "derivative_video_blocked", false, {
                   reason_code: "derivative_video_blocked",
