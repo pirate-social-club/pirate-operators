@@ -23,11 +23,12 @@ import { SETUP_STEPS, type SetupStep } from "./setup-order.ts";
 
 export type { SetupStep };
 
-export type RailStep = SetupStep | "usernames" | "telegram";
+export type RailStep = SetupStep | "usernames" | "telegram" | "coin";
 
 const LABELS: Record<RailStep, string> = {
   usernames: "Usernames",
   telegram: "Telegram",
+  coin: "Coin",
   name: "Name",
   addresses: "Domains",
   storage: "Storage",
@@ -90,7 +91,7 @@ export function SetupRail(props: { step: RailStep }) {
   const current = () => steps().indexOf(props.step);
   const reopen = (step: RailStep) => {
     if (nav.revisit) return () => nav.revisit?.(step);
-    if (step === "usernames" || step === "telegram") return;
+    if (step === "usernames" || step === "telegram" || step === "coin") return;
     if (nav.open && nav.canOpen?.(step)) return () => nav.open?.(step);
   };
   return (

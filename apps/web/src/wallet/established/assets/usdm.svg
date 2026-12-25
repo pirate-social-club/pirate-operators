@@ -1,0 +1,6 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 80 80">
+  <circle cx="40" cy="40" r="40" fill="#B8C8BE" />
+  <circle cx="40" cy="40" r="34" fill="#2A4435" />
+  <path d="M23 47V22h7.2L40 37.2 49.8 22H57v25h-6.4V32.4L41.8 46h-3.6l-8.8-13.6V47z" fill="#F2F5F3" />
+  <text x="40" y="62" text-anchor="middle" fill="#F2F5F3" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="700" letter-spacing="2">$$</text>
+</svg>

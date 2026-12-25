@@ -1,5 +1,6 @@
 @import "../src/setup/setup.css";
 @source "../src/catalog";
+@source "../node_modules/@pirate/web-solid-ui/src/components/forms/switch";
 
 /* Keep the seven preview steps on two lines at 390px. */
 @media (width < 40rem) {
