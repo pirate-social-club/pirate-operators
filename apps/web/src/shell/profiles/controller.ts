@@ -10,8 +10,7 @@ export interface ProfileIdentity {
   scopeKey: string;
 }
 export type OwnerProfileState =
-  | { kind: "loading" | "anonymous" }
-  | { kind: "unavailable"; forbidden?: true }
+  | { kind: "loading" | "anonymous" | "unavailable" }
   | { kind: "ready"; owner: OwnerProfile };
 export interface ProfileControllerState {
   view: OwnerProfileState;
@@ -23,6 +22,7 @@ export function createProfileController(options: {
   client: ProfileClient;
   identity: () => ProfileIdentity | null;
   changed: (state: ProfileControllerState) => void;
+  onForbidden?: () => void;
 }) {
   let state: ProfileControllerState = {
     view: { kind: "loading" },
@@ -103,13 +103,19 @@ export function createProfileController(options: {
         throw new ProfileRequestError(503, "profile_authority_changed");
       emit({ ...state, view: { kind: "ready", owner } });
     } catch (error) {
-      if (task.current())
+      if (task.current()) {
         emit({
           ...state,
-          view: error instanceof ProfileRequestError && error.status === 401
-            ? { kind: "anonymous" }
-            : { kind: "unavailable", ...(error instanceof ProfileRequestError && error.status === 403 ? { forbidden: true as const } : {}) },
+          view: {
+            kind:
+              error instanceof ProfileRequestError && error.status === 401
+                ? "anonymous"
+                : "unavailable",
+          },
         });
+        if (error instanceof ProfileRequestError && error.status === 403)
+          options.onForbidden?.();
+      }
     }
   };
   /** True when the server had no room for the pictures, so nothing was saved. */
@@ -139,11 +145,11 @@ export function createProfileController(options: {
         (error.status === 401 || error.status === 403);
       emit({
         ...state,
-        ...(authorityLost
-          ? { view: { kind: "unavailable" as const, ...(error.status === 403 ? { forbidden: true as const } : {}) } }
-          : {}),
+        ...(authorityLost ? { view: { kind: "unavailable" as const } } : {}),
         mutation: definite ? "conflict" : "unknown",
       });
+      if (error instanceof ProfileRequestError && error.status === 403)
+        options.onForbidden?.();
     };
     try {
       // A failed lookup says nothing about the original write. Keep its exact

@@ -30,8 +30,6 @@ export function createCommunityProfileIntegration(options: {
     if (disposed) return;
     setStateKey(key());
     setState(value);
-    if (value.view.kind === "unavailable" && value.view.forbidden)
-      void checkAccountRestricted();
   };
   const safeState = (): ProfileControllerState =>
     !disposed && options.ready() && stateKey() === key()
@@ -69,6 +67,7 @@ export function createCommunityProfileIntegration(options: {
           client: created,
           identity: options.identity,
           changed: publish,
+          onForbidden: () => { if (!disposed) void checkAccountRestricted(); },
         });
       }
       if (isServer) return;
