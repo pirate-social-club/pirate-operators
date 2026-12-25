@@ -34,9 +34,12 @@ export function rememberNotifications(
 
 /** Not on every return to the tab. */
 const READ_AGAIN_AFTER_MS = 60_000;
+/** On a page that stays open. */
+const READ_EVERY_MS = 5 * 60_000;
 
 /** True while something is new to this member, until the page has been opened.
- * It reads once a member is known and when they come back to the tab, but not
+ * It reads once a member is known, when they come back to the tab and every few
+ * minutes on a page that stays open, but not
  * while a practice page covers the bell: then once that is closed. A read
  * that fails leaves the dot as it is. */
 export function createUnreadNotifications(input: {
@@ -92,7 +95,9 @@ export function createUnreadNotifications(input: {
     void read(communityId, authorId);
   };
   document.addEventListener("visibilitychange", back);
+  const timer = setInterval(back, READ_EVERY_MS);
   onCleanup(() => {
+    clearInterval(timer);
     document.removeEventListener("visibilitychange", back);
     left?.abort();
   });
