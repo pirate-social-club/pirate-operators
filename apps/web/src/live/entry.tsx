@@ -1676,7 +1676,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     mega: Awaited<ReturnType<typeof moss>>,
     attempt: number,
     known?: `0x${string}`,
-    options?: { keepSessionOnUnread?: boolean },
   ) {
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     setSignInSheet(null);
@@ -1715,14 +1714,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // Only the session here: the page (and any Study link) opens once, after
     // the permission below is settled.
     const minAppliedRead = sessionRead + 1;
-    await refreshSession({ keep: options?.keepSessionOnUnread === true });
+    await refreshSession({ keep: false });
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     if (!session()) throw new Error("Couldn’t sign in. Try again.");
     rememberSignIn(account.address);
-    return {
-      address: account.address,
-      freshRead: appliedRead >= minAppliedRead && appliedRead === sessionRead,
-    };
+    return { address: account.address, minAppliedRead };
   }
   function openPendingSignInLearning() {
     const target = pendingSignInLearning;
@@ -1818,9 +1814,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (cleared) {
         setSignInSheet(null);
         try {
-          await holdWallet("shared", () =>
-            signInOnce(mega, attempt, known, { keepSessionOnUnread: true }),
-          );
+          await holdWallet("shared", () => signInOnce(mega, attempt, known));
         } catch (error) {
           if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
           declined = error instanceof SignInCancelledByUser;
@@ -1833,7 +1827,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const shownFeed = feed();
     const canSkipRefresh =
       !secondAttempt &&
-      firstAttempt.freshRead &&
+      appliedRead >= firstAttempt.minAppliedRead &&
+      appliedRead === sessionRead &&
       verified !== null &&
       verified.publicResults !== "off" &&
       verified.publicResults !== "pending" &&
@@ -1849,14 +1844,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       !opening() &&
       !notOpen() &&
       !error() &&
+      !chainWaiting() &&
       !accountInDoubt() &&
       sessionStatus() === "ready";
     if (canSkipRefresh) {
       earlyVideos = undefined;
       if (capabilitiesReady() && !capabilities()) {
         setCapabilitiesReady(false);
-        void refreshCapabilities(bootGeneration);
-      } else if (chainWaiting()) {
         void refreshCapabilities(bootGeneration);
       }
     } else {
