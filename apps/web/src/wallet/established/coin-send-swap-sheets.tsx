@@ -1,0 +1,611 @@
+// Community coin Send and Swap sheets.
+// Reference: Paper board a2E8K (Flows/Rewards/Coin) and 2BN-0 (Flows/Wallet/Send).
+// Planned display components; production does not import this module yet.
+import { For, Match, Show, Switch, createMemo, createSignal } from "solid-js";
+import {
+  Button,
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+  IconCaretDown,
+  IconCheckCircle,
+  Modal,
+  ModalContent,
+  ModalHeader,
+  ModalTitle,
+  TextField,
+  TextFieldInput,
+  TextFieldLabel,
+  Type,
+  cn,
+} from "../../design-system.ts";
+import { liveStatusLocaleAttrs } from "../../live-status-locale.ts";
+import type { LocaleCode } from "../../locale.ts";
+import { formatWholeCoins } from "../../ui/coin-activity-reward.tsx";
+import { ErrorState } from "../../ui/error-state.tsx";
+import { coinWalletMessage, type CoinWalletKey } from "./coin-wallet-locale.ts";
+import { CoinTokenIcon, type CoinTokenKind } from "./coin-wallet-view.tsx";
+
+export interface CoinSendTokenOption {
+  readonly id: string;
+  readonly kind: CoinTokenKind;
+  readonly symbol: string;
+  readonly name: string;
+  readonly available: number;
+  readonly availableLabel: string;
+}
+
+export interface CoinSendSheetProps {
+  readonly tokens: readonly CoinSendTokenOption[];
+  readonly initialTokenId?: string;
+  readonly initialTo?: string;
+  readonly initialAmount?: string;
+  readonly initialStep?: "details" | "review" | "sent";
+  /** Daily transfer cap for the community coin; when below available, shown under Amount. */
+  readonly readyToday?: number;
+  readonly senderAddress?: string;
+  readonly forceMobile?: boolean;
+  readonly locale?: LocaleCode;
+  readonly onClose?: () => void;
+}
+
+function parseNumericAmount(raw: string): number {
+  const cleaned = raw.replace(/[,\s]/g, "");
+  if (!cleaned) return 0;
+  const value = Number(cleaned);
+  return Number.isFinite(value) ? value : 0;
+}
+
+function shortAddress(address: string): string {
+  return address.length <= 14
+    ? address
+    : `${address.slice(0, 6)}…${address.slice(-4)}`;
+}
+
+export function CoinSendSheet(props: CoinSendSheetProps) {
+  const locale = () => props.locale ?? "en";
+  const attrs = () => liveStatusLocaleAttrs(locale());
+  const t = (key: CoinWalletKey, values?: Record<string, string>) =>
+    coinWalletMessage(locale(), key, values);
+
+  const [selectedId, setSelectedId] = createSignal(
+    props.initialTokenId ?? props.tokens[0]?.id ?? "coin",
+  );
+  const [to, setTo] = createSignal(props.initialTo ?? "");
+  const [amount, setAmount] = createSignal(props.initialAmount ?? "");
+  const [step, setStep] = createSignal<"details" | "review" | "sent">(
+    props.initialStep ?? "details",
+  );
+
+  const selectedToken = createMemo(
+    () => props.tokens.find((token) => token.id === selectedId()) ?? props.tokens[0]!,
+  );
+  const typedAmount = () => parseNumericAmount(amount());
+  const hasDailyLimit = () =>
+    selectedToken().kind === "coin" &&
+    props.readyToday !== undefined &&
+    props.readyToday < selectedToken().available;
+  const maxMovable = () =>
+    hasDailyLimit()
+      ? Math.min(selectedToken().available, props.readyToday!)
+      : selectedToken().available;
+  const overDailyLimit = () => hasDailyLimit() && typedAmount() > maxMovable();
+  const displayAmount = () =>
+    amount().trim() ||
+    (selectedToken().kind === "coin"
+      ? formatWholeCoins(maxMovable())
+      : selectedToken().availableLabel);
+  const displayRecipient = () =>
+    to().trim() || "0x7a3f00000000000000000000000000000000c21d";
+  const sender = () =>
+    props.senderAddress ?? "0xfa170000000000000000000000000000000014b1";
+
+  const fillMax = () => {
+    const token = selectedToken();
+    setAmount(
+      token.kind === "coin"
+        ? formatWholeCoins(maxMovable())
+        : token.availableLabel,
+    );
+  };
+
+  return (
+    <Modal
+      forceMobile={props.forceMobile}
+      onOpenChange={(open) => {
+        if (!open) props.onClose?.();
+      }}
+      open
+    >
+      <ModalContent
+        class="flex max-h-[88dvh] w-full flex-col gap-4 overflow-y-auto px-5 pb-6 pt-3 focus:outline-none md:max-w-[480px] md:p-6"
+        dir={attrs().dir}
+        hideCloseButtonOnMobile
+        mobileSide="bottom"
+      >
+        <div class="flex flex-col gap-4" lang={attrs().lang}>
+          <div
+            aria-hidden="true"
+            class="mx-auto h-1.5 w-12 shrink-0 rounded-full bg-border md:hidden"
+          />
+          <ModalHeader class="text-start">
+            <ModalTitle class={step() === "details" ? undefined : "sr-only"}>
+              {t("send")}
+            </ModalTitle>
+            <Show when={step() === "review"}>
+              <Type as="h2" variant="h3">
+                {t("review")}
+              </Type>
+            </Show>
+          </ModalHeader>
+
+          <Switch>
+            <Match when={step() === "details"}>
+              <div class="flex flex-col gap-4">
+                <DropdownMenu>
+                  <DropdownMenuTrigger
+                    class="flex h-[52px] w-full items-center gap-3 rounded-lg border border-input bg-background px-4 text-start transition-colors hover:bg-muted/30 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <CoinTokenIcon kind={selectedToken().kind} size="sm" />
+                    <span class="min-w-0 flex-1 font-semibold text-foreground">
+                      {selectedToken().symbol}
+                      <span class="sr-only">, {t("chooseToken")}</span>
+                    </span>
+                    <IconCaretDown
+                      aria-hidden="true"
+                      class="size-[18px] shrink-0 text-muted-foreground"
+                    />
+                  </DropdownMenuTrigger>
+                  <DropdownMenuContent class="w-64">
+                    <div dir={attrs().dir} lang={attrs().lang} role="none">
+                      <For each={props.tokens}>
+                        {(token) => (
+                          <DropdownMenuItem
+                            class="flex items-center gap-3"
+                            onSelect={() => {
+                              setSelectedId(token.id);
+                            }}
+                          >
+                            <CoinTokenIcon kind={token.kind} size="xs" />
+                            <span class="min-w-0 flex-1 font-medium text-foreground">
+                              {token.symbol}
+                            </span>
+                            <span class="text-sm tabular-nums text-muted-foreground" dir="ltr">
+                              {token.availableLabel}
+                            </span>
+                          </DropdownMenuItem>
+                        )}
+                      </For>
+                    </div>
+                  </DropdownMenuContent>
+                </DropdownMenu>
+
+                <TextField onChange={setTo} value={to()}>
+                  <TextFieldLabel>{t("to")}</TextFieldLabel>
+                  <TextFieldInput
+                    autocomplete="off"
+                    placeholder="0x..."
+                    spellcheck={false}
+                  />
+                </TextField>
+
+                <TextField
+                  onChange={setAmount}
+                  validationState={overDailyLimit() ? "invalid" : "valid"}
+                  value={amount()}
+                >
+                  <div class="flex items-baseline justify-between gap-3">
+                    <TextFieldLabel>{t("amount")}</TextFieldLabel>
+                    <span class="text-sm tabular-nums text-muted-foreground">
+                      {t("available", { amount: selectedToken().availableLabel })}
+                    </span>
+                  </div>
+                  <div
+                    class={cn(
+                      "flex h-11 w-full items-center gap-2 rounded-[var(--radius-lg)] border border-input bg-background ps-4 pe-2 shadow-sm transition-[color,box-shadow,border-color] focus-within:border-border focus-within:ring-1 focus-within:ring-border-soft",
+                      overDailyLimit() && "border-destructive focus-within:border-destructive",
+                    )}
+                  >
+                    <TextFieldInput
+                      autocomplete="off"
+                      class={cn(
+                        "h-full min-w-0 flex-1 tabular-nums",
+                        attrs().dir === "rtl" && "text-right",
+                      )}
+                      inputmode="decimal"
+                      variant="flat"
+                    />
+                    <span class="shrink-0 text-sm text-muted-foreground">
+                      {selectedToken().symbol}
+                    </span>
+                    <button
+                      class="shrink-0 rounded-md bg-secondary px-2.5 py-1 text-sm font-medium text-foreground hover:bg-secondary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={fillMax}
+                      type="button"
+                    >
+                      {t("max")}
+                    </button>
+                  </div>
+                </TextField>
+
+                <Show when={hasDailyLimit()}>
+                  <p
+                    aria-live="polite"
+                    class={cn(
+                      "-mt-2 text-sm leading-5",
+                      overDailyLimit()
+                        ? "text-destructive-text"
+                        : "text-muted-foreground",
+                    )}
+                    role={overDailyLimit() ? "alert" : undefined}
+                  >
+                    {t("readyToday", { amount: formatWholeCoins(props.readyToday!) })}
+                  </p>
+                </Show>
+
+                <Button
+                  class="w-full"
+                  disabled={overDailyLimit()}
+                  onClick={() => setStep("review")}
+                  size="lg"
+                >
+                  {t("next")}
+                </Button>
+              </div>
+            </Match>
+
+            <Match when={step() === "review"}>
+              <div class="flex flex-col gap-4">
+                <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
+                  <dt class="text-muted-foreground">{t("amount")}</dt>
+                  <dd class="text-start tabular-nums text-foreground">
+                    <span dir="ltr">
+                      {displayAmount()} {selectedToken().symbol}
+                    </span>
+                  </dd>
+                  <dt class="text-muted-foreground">{t("from")}</dt>
+                  <dd class="text-start tabular-nums text-foreground">
+                    <span dir="ltr">{shortAddress(sender())}</span>
+                  </dd>
+                  <dt class="text-muted-foreground">{t("to")}</dt>
+                  <dd class="break-all text-start tabular-nums text-foreground">
+                    <span dir="ltr">{displayRecipient()}</span>
+                  </dd>
+                  <dt class="text-muted-foreground">{t("network")}</dt>
+                  <dd class="text-start text-foreground">MegaETH</dd>
+                  <dt class="text-muted-foreground">{t("fee")}</dt>
+                  <dd class="text-start text-foreground">{t("feeUnderCent")}</dd>
+                </dl>
+                <Button
+                  class="w-full"
+                  onClick={() => setStep("sent")}
+                  size="lg"
+                >
+                  {t("sendAmount", {
+                    amount: displayAmount(),
+                    symbol: selectedToken().symbol,
+                  })}
+                </Button>
+                <Button
+                  class="w-full"
+                  onClick={() => setStep("details")}
+                  variant="ghost"
+                >
+                  {t("change")}
+                </Button>
+              </div>
+            </Match>
+
+            <Match when={step() === "sent"}>
+              <div class="flex flex-col gap-4 py-2">
+                <ErrorState
+                  centered
+                  description={t("sentLine", {
+                    amount: displayAmount(),
+                    symbol: selectedToken().symbol,
+                    to: shortAddress(displayRecipient()),
+                  })}
+                  headingLevel="h2"
+                  title={t("sent")}
+                  tone="done"
+                />
+                <Button class="w-full" onClick={props.onClose} size="lg">
+                  {t("done")}
+                </Button>
+                <Button
+                  class="w-full"
+                  onClick={() => {
+                    setAmount("");
+                    setTo("");
+                    setStep("details");
+                  }}
+                  variant="outline"
+                >
+                  {t("newSend")}
+                </Button>
+              </div>
+            </Match>
+          </Switch>
+        </div>
+      </ModalContent>
+    </Modal>
+  );
+}
+
+export type CoinSwapStep =
+  | "details"
+  | "waiting"
+  | "declined"
+  | "failed"
+  | "not-confirmed"
+  | "done";
+
+export interface CoinSwapSheetProps {
+  readonly symbol: string;
+  readonly available: number;
+  readonly initialAmount?: string;
+  readonly initialStep?: CoinSwapStep;
+  /** Daily transfer cap for the community coin; when below available, shown under Amount. */
+  readonly readyToday?: number;
+  /** Estimated USDm returned, e.g. "0.05" or "0.04". */
+  readonly quoteUsd?: string;
+  /** True when the price changed just before approval; next press approves. */
+  readonly priceChanged?: boolean;
+  readonly forceMobile?: boolean;
+  readonly locale?: LocaleCode;
+  readonly onClose?: () => void;
+}
+
+const MIN_SWAP_COINS = 10_000;
+
+export function CoinSwapSheet(props: CoinSwapSheetProps) {
+  const locale = () => props.locale ?? "en";
+  const attrs = () => liveStatusLocaleAttrs(locale());
+  const t = (key: CoinWalletKey, values?: Record<string, string>) =>
+    coinWalletMessage(locale(), key, values);
+
+  const [amount, setAmount] = createSignal(
+    props.initialAmount ?? formatWholeCoins(props.available),
+  );
+  const [step, setStep] = createSignal<CoinSwapStep>(
+    props.initialStep ?? "details",
+  );
+
+  const typedAmount = () => parseNumericAmount(amount());
+  const hasDailyLimit = () =>
+    props.readyToday !== undefined && props.readyToday < props.available;
+  const maxMovable = () =>
+    hasDailyLimit()
+      ? Math.min(props.available, props.readyToday!)
+      : props.available;
+  const overDailyLimit = () => hasDailyLimit() && typedAmount() > maxMovable();
+  const tooLittle = () =>
+    props.available < MIN_SWAP_COINS ||
+    (typedAmount() > 0 && typedAmount() < MIN_SWAP_COINS);
+  const quoteLabel = () => {
+    if (props.quoteUsd !== undefined) return props.quoteUsd;
+    const usd = (typedAmount() / 48_000) * 0.05;
+    return usd.toFixed(2);
+  };
+  const formattedTyped = () =>
+    typedAmount() > 0 ? formatWholeCoins(typedAmount()) : formatWholeCoins(props.available);
+
+  const fillMax = () => setAmount(formatWholeCoins(maxMovable()));
+
+  return (
+    <Modal
+      forceMobile={props.forceMobile}
+      onOpenChange={(open) => {
+        if (!open) props.onClose?.();
+      }}
+      open
+    >
+      <ModalContent
+        class="flex max-h-[88dvh] w-full flex-col gap-5 overflow-y-auto px-5 pb-6 pt-3 focus:outline-none md:max-w-[480px] md:p-6"
+        dir={attrs().dir}
+        hideCloseButtonOnMobile
+        mobileSide="bottom"
+      >
+        <div class="flex flex-col gap-5" lang={attrs().lang}>
+          <div
+            aria-hidden="true"
+            class="mx-auto h-1.5 w-12 shrink-0 rounded-full bg-border md:hidden"
+          />
+          <ModalHeader class="text-start">
+            <ModalTitle class={step() === "details" ? undefined : "sr-only"}>
+              {t("swap")}
+            </ModalTitle>
+          </ModalHeader>
+
+          <Switch>
+            <Match when={step() === "details"}>
+              <div class="flex flex-col gap-5">
+                <TextField
+                  onChange={setAmount}
+                  validationState={overDailyLimit() ? "invalid" : "valid"}
+                  value={amount()}
+                >
+                  <div class="flex items-baseline justify-between gap-3">
+                    <TextFieldLabel>{t("amount")}</TextFieldLabel>
+                    <span class="text-sm tabular-nums text-muted-foreground">
+                      {t("available", { amount: formatWholeCoins(props.available) })}
+                    </span>
+                  </div>
+                  <div
+                    class={cn(
+                      "flex h-11 w-full items-center gap-2 rounded-[var(--radius-lg)] border border-input bg-background ps-4 pe-2 shadow-sm transition-[color,box-shadow,border-color] focus-within:border-border focus-within:ring-1 focus-within:ring-border-soft",
+                      overDailyLimit() && "border-destructive focus-within:border-destructive",
+                    )}
+                  >
+                    <TextFieldInput
+                      autocomplete="off"
+                      class={cn(
+                        "h-full min-w-0 flex-1 tabular-nums",
+                        attrs().dir === "rtl" && "text-right",
+                      )}
+                      inputmode="numeric"
+                      variant="flat"
+                    />
+                    <span class="shrink-0 text-sm text-muted-foreground">
+                      {props.symbol}
+                    </span>
+                    <button
+                      class="shrink-0 rounded-md bg-secondary px-2.5 py-1 text-sm font-medium text-foreground hover:bg-secondary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={fillMax}
+                      type="button"
+                    >
+                      {t("max")}
+                    </button>
+                  </div>
+                </TextField>
+
+                <Show when={hasDailyLimit()}>
+                  <p
+                    aria-live="polite"
+                    class={cn(
+                      "-mt-3 text-sm leading-5",
+                      overDailyLimit()
+                        ? "text-destructive-text"
+                        : "text-muted-foreground",
+                    )}
+                    role={overDailyLimit() ? "alert" : undefined}
+                  >
+                    {t("readyToday", { amount: formatWholeCoins(props.readyToday!) })}
+                  </p>
+                </Show>
+
+                <Show
+                  when={!tooLittle()}
+                  fallback={
+                    <p class="text-sm leading-5 text-muted-foreground">
+                      {t("atLeast", {
+                        amount: formatWholeCoins(MIN_SWAP_COINS),
+                        symbol: props.symbol,
+                      })}
+                    </p>
+                  }
+                >
+                  <div class="flex items-center gap-3">
+                    <span class="flex-1 text-base text-muted-foreground">
+                      {t("youGet")}
+                    </span>
+                    <span class="flex items-center gap-2" dir="ltr">
+                      <CoinTokenIcon kind="usdm" size="xs" />
+                      <span class="font-semibold tabular-nums text-foreground">
+                        {quoteLabel()} USDm
+                      </span>
+                    </span>
+                  </div>
+                </Show>
+
+                <Show when={props.priceChanged && !tooLittle()}>
+                  <p class="-mt-2 text-sm leading-5 text-destructive-text" role="alert">
+                    {t("priceChanged")}
+                  </p>
+                </Show>
+
+                <Button
+                  class="w-full"
+                  disabled={tooLittle() || overDailyLimit() || typedAmount() <= 0}
+                  onClick={() => setStep("done")}
+                  size="lg"
+                >
+                  {t("swap")}
+                </Button>
+              </div>
+            </Match>
+
+            <Match when={step() === "waiting"}>
+              <div class="py-4" role="status">
+                <ErrorState
+                  centered
+                  description={t("swapPairLine", {
+                    amount: formattedTyped(),
+                    out: quoteLabel(),
+                    symbol: props.symbol,
+                  })}
+                  headingLevel="h2"
+                  title={t("swapping")}
+                  tone="waiting"
+                />
+              </div>
+            </Match>
+
+            <Match when={step() === "declined"}>
+              <div class="py-2">
+                <ErrorState
+                  centered
+                  description={t("notSwappedLine")}
+                  headingLevel="h2"
+                  primaryAction={{
+                    label: t("tryAgain"),
+                    onClick: () => setStep("details"),
+                  }}
+                  secondaryAction={{
+                    label: t("cancel"),
+                    onClick: props.onClose,
+                  }}
+                  title={t("notSwapped")}
+                  tone="recoverable"
+                />
+              </div>
+            </Match>
+
+            <Match when={step() === "failed"}>
+              <div class="py-2">
+                <ErrorState
+                  centered
+                  description={t("swapFailedLine", {
+                    amount: formattedTyped(),
+                    symbol: props.symbol,
+                  })}
+                  headingLevel="h2"
+                  primaryAction={{
+                    label: t("tryAgain"),
+                    onClick: () => setStep("details"),
+                  }}
+                  title={t("swapFailed")}
+                  tone="failed"
+                />
+              </div>
+            </Match>
+
+            <Match when={step() === "not-confirmed"}>
+              <div class="py-2">
+                <ErrorState
+                  centered
+                  description={t("swapUnconfirmedLine")}
+                  headingLevel="h2"
+                  primaryAction={{
+                    label: t("checkAgain"),
+                    onClick: () => setStep("waiting"),
+                  }}
+                  title={t("swapUnconfirmed")}
+                  tone="uncertain"
+                />
+              </div>
+            </Match>
+
+            <Match when={step() === "done"}>
+              <div class="flex flex-col items-center gap-5 pt-1">
+                <div class="flex flex-col items-center gap-3 text-center">
+                  <IconCheckCircle
+                    aria-hidden="true"
+                    class="size-12 text-success"
+                  />
+                  <h2 class="text-2xl font-semibold leading-8 text-foreground">
+                    {t("swapAdded", { amount: quoteLabel(), symbol: "USDm" })}
+                  </h2>
+                </div>
+                <Button class="w-full" onClick={props.onClose} size="lg">
+                  {t("done")}
+                </Button>
+              </div>
+            </Match>
+          </Switch>
+        </div>
+      </ModalContent>
+    </Modal>
+  );
+}
