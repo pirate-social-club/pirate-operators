@@ -48,25 +48,21 @@ const videoAdvice = (reason?: string) => {
   }
 };
 
-/** Operator notices for posting, storage, speech and live disk stops. */
+/** Operator notices for posting, speech and live disk stops. */
 const ownerNotices = {
   en: {
     posting_funds_low:
       "New posts are waiting because the posting account has too little ETH; add funds in setup’s Settings.",
-    storage_refused:
-      "New posts are waiting because storage refused uploads; check your storage key and plan in setup’s Settings.",
     speech_refused:
-      "Study and Karaoke speech was refused; check your speech key, credits and limit in setup’s Settings.",
+      "Speech was refused; check ElevenLabs in setup’s Settings, and your credits or limit.",
     live_disk_full:
       "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.",
   },
   ar: {
     posting_funds_low:
       "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ أضف رصيدًا في Settings بالإعداد.",
-    storage_refused:
-      "المنشورات الجديدة في الانتظار لأن التخزين رفض الرفع؛ تحقّق من مفتاح التخزين وخطتك في Settings بالإعداد.",
     speech_refused:
-      "رُفضت خدمة الكلام في Study وKaraoke؛ تحقّق من مفتاح الكلام والرصيد والحد في Settings بالإعداد.",
+      "رُفضت خدمة الكلام؛ تحقّق من ElevenLabs في Settings بالإعداد، ومن رصيدك أو الحد المسموح به.",
     live_disk_full:
       "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.",
   },
@@ -82,7 +78,7 @@ export function LiveNotifications(props: {
   const [view, setView] = createSignal<NotificationsView>({ status: "loading" }, { ownedWrite: true });
   const left = new AbortController();
   onCleanup(() => left.abort());
-  const row = (item: CommunityNotification, unread: boolean): NotificationResult => {
+  const row = (item: CommunityNotification, unread: boolean): NotificationResult | null => {
     const shared = {
       id: mark(item),
       age: compactRelativeTime(new Date(item.at).toISOString()) ?? "",
@@ -108,8 +104,6 @@ export function LiveNotifications(props: {
       return { ...shared, tone: "problem", text: `${jobNames[item.job] ?? "Background work"} isn’t working. The site keeps trying.${item.reason ? ` Reason: ${item.reason}.` : ""}` };
     if (item.kind === "posting_funds_low")
       return { ...shared, tone: "problem", text: notices.posting_funds_low };
-    if (item.kind === "storage_refused")
-      return { ...shared, tone: "problem", text: notices.storage_refused };
     if (item.kind === "speech_refused")
       return { ...shared, tone: "problem", text: notices.speech_refused };
     if (item.kind === "removal_unfinished")
@@ -135,16 +129,19 @@ export function LiveNotifications(props: {
         text: `Your video couldn’t be posted. ${videoAdvice(item.reason)}`,
         href: "/#/publish",
       };
-    const passed = item.verdict === "pass",
-      href = danceUrl(new URL(location.href), props.communityId, { kind: "result", reviewId: item.id }).href,
-      open = props.openDance;
-    return {
-      ...shared,
-      tone: passed ? "passed" : "not-passed",
-      text: passed ? "Your dance passed" : "Your dance didn't pass",
-      href,
-      onOpen: open && (() => open(href)),
-    };
+    if (item.kind === "dance_reviewed") {
+      const passed = item.verdict === "pass",
+        href = danceUrl(new URL(location.href), props.communityId, { kind: "result", reviewId: item.id }).href,
+        open = props.openDance;
+      return {
+        ...shared,
+        tone: passed ? "passed" : "not-passed",
+        text: passed ? "Your dance passed" : "Your dance didn't pass",
+        href,
+        onOpen: open && (() => open(href)),
+      };
+    }
+    return null;
   };
   const load = async () => {
     setView({ status: "loading" });
@@ -159,7 +156,10 @@ export function LiveNotifications(props: {
       setView({
         status: "ready",
         todos: [],
-        results: items.map((item) => row(item, fresh.has(mark(item)))),
+        results: items.flatMap((item) => {
+          const built = row(item, fresh.has(mark(item)));
+          return built ? [built] : [];
+        }),
       });
     } catch {
       if (!left.signal.aborted) setView({ status: "failed", onRetry: () => void load() });

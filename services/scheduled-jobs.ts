@@ -34,7 +34,7 @@ interface JobState {
 }
 
 /** Codes only: a provider's own words can quote a request or signed bytes. */
-function failureCode(error: unknown): string {
+export function failureCode(error: unknown): string {
   if (error instanceof AggregateError) {
     const causes = [...new Set(error.errors.map(failureCode))].sort().join(",");
     return `${failureCode({ message: error.message })}:${causes}`.slice(0, 300);

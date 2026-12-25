@@ -32,8 +32,6 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
     | Readonly<{ kind: "dances_waiting"; count: number; firstEndsAt: number }>
     /** Only for the operator: songs or videos wait because the posting account needs ETH. */
     | Readonly<{ kind: "posting_funds_low" }>
-    /** Only for the operator: songs or videos wait because storage refused them. */
-    | Readonly<{ kind: "storage_refused" }>
     /** Only for the operator: the speech service was refused lately. */
     | Readonly<{ kind: "speech_refused" }>
   );

@@ -7,9 +7,9 @@ import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { RewardStore } from "../packages/rewards/store.ts";
 
 const LIMIT = 50;
-/** Taking a video out of storage and off the chain, or waiting on funds or
- * storage for a post, takes a few runs of the schedule at most. After this long
- * the operator is told. */
+/** Taking a video out of storage and off the chain, or waiting on funds for a
+ * post, takes a few runs of the schedule at most. After this long the operator
+ * is told. */
 const WAIT_LATE_MS = 10 * 60_000;
 /** The operator is told a second time when a dance has less than this left. */
 const DANCE_ENDS_SOON_MS = 2 * 86_400_000;
@@ -19,47 +19,22 @@ const earliest = (...values: (number | null)[]) => {
   return times.length ? Math.min(...times) : null;
 };
 
+/** Queries by the phase where `publication_publisher_balance_low` is written so
+ * SQLite uses `due_publication_jobs(phase)` and tests `error_code` before JSON. */
+export const SONGS_WAITING_FOR_FUNDS_SQL = `SELECT MIN(created_at) AS at FROM publication_jobs
+  WHERE phase='publication'
+    AND error_code='publication_publisher_balance_low'
+    AND created_at<=?
+    AND lower(json_extract(authority_json,'$.communityId'))=?`;
+
 async function songsWaitingForFunds(
   db: D1Database,
   communityId: string,
   before: number,
 ): Promise<number | null> {
   const row = await db
-    .prepare(
-      `SELECT MIN(created_at) AS at FROM publication_jobs
-       WHERE lower(json_extract(authority_json,'$.communityId'))=?
-         AND phase NOT IN ('published','failed','held','blocked')
-         AND error_code='publication_publisher_balance_low'
-         AND created_at<=?`,
-    )
-    .bind(communityId.toLowerCase(), before)
-    .first<{ at: number | null }>();
-  return typeof row?.at === "number" ? row.at : null;
-}
-
-async function songsWaitingForStorage(
-  db: D1Database,
-  communityId: string,
-  before: number,
-): Promise<number | null> {
-  const row = await db
-    .prepare(
-      `SELECT MIN(at) AS at FROM (
-         SELECT COALESCE(e.started_at, j.created_at) AS at
-         FROM publication_jobs j
-         LEFT JOIN external_operations e
-           ON e.job_id=j.job_id AND e.step=CASE WHEN j.phase='uncertain'
-             THEN json_extract(j.progress_json,'$.resumePhase') ELSE j.phase END
-         WHERE lower(json_extract(j.authority_json,'$.communityId'))=?
-           AND COALESCE(j.error_code,'') NOT IN ('publication_permission_ended','publication_upload_unclear')
-           AND (
-             (j.phase='uncertain' AND j.error_code='external_result_uncertain'
-               AND json_extract(j.progress_json,'$.resumePhase') IN ('pin_audio','pin_lyrics','pin_manifest'))
-             OR (j.phase IN ('pin_audio','pin_lyrics','pin_manifest') AND e.status IN ('running','uncertain'))
-           )
-       ) WHERE at<=?`,
-    )
-    .bind(communityId.toLowerCase(), before)
+    .prepare(SONGS_WAITING_FOR_FUNDS_SQL)
+    .bind(before, communityId.toLowerCase())
     .first<{ at: number | null }>();
   return typeof row?.at === "number" ? row.at : null;
 }
@@ -92,7 +67,7 @@ export async function communityNotificationsApi(
     now = (ports.now ?? Date.now)(),
     late = now - WAIT_LATE_MS,
     media = ports.dance ? new MediaRepository(db, context.communityId) : null;
-  const [prizes, dances, videos, removals, waiting, songFunds, songStorage, videoFunds, videoStorage, speechAt] =
+  const [prizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt] =
     await Promise.all([
       ports.rewards
         ? new RewardStore(db, ports.rewards).claimable(session.account_id, wallet, now, LIMIT)
@@ -104,16 +79,13 @@ export async function communityNotificationsApi(
       media ? media.lateRemovals(late, LIMIT) : [],
       ports.dance ? dancesToReview(db, context.communityId, session.account_id, now, DANCE_ENDS_SOON_MS) : null,
       songsWaitingForFunds(db, context.communityId, late),
-      songsWaitingForStorage(db, context.communityId, late),
       media ? media.waitingForFunds(late) : null,
-      media ? media.waitingForStorage(late) : null,
       ports.speechRefused ? ports.speechRefused().catch(() => null) : null,
     ]);
   const fundsAt = earliest(songFunds, videoFunds),
-    storageAt = earliest(songStorage, videoStorage),
     failing = ports.failing?.() ?? [],
     operator = (failing.length + removals.length > 0 || waiting !== null ||
-      fundsAt !== null || storageAt !== null || speechAt !== null) &&
+      fundsAt !== null || speechAt !== null) &&
       (await ports.controller?.().catch(() => undefined))?.toLowerCase() === wallet;
   // The first two kinds are the ones Telegram notices already use.
   const items: CommunityNotification[] = [
@@ -160,11 +132,6 @@ export async function communityNotificationsApi(
       kind: "posting_funds_low" as const,
       id: String(fundsAt),
       at: fundsAt,
-    }] : []),
-    ...(operator && storageAt !== null ? [{
-      kind: "storage_refused" as const,
-      id: String(storageAt),
-      at: storageAt,
     }] : []),
     ...(operator && speechAt !== null ? [{
       kind: "speech_refused" as const,

@@ -58,7 +58,7 @@ import { communityNotificationsApi } from "./community-notifications.ts";
 import { lastPrizeWallets, prizeWallets, rememberPrizeWallets } from "./community-account-block.ts";
 import { removeEarlyPins } from "./early-pin-removal.ts";
 import { cancelEndedSongs } from "./ended-song-cancel.ts";
-import { ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
+import { failureCode, ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
 import { call } from "./service-call.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
 import { songChangeApi } from "./song-changes.ts";
@@ -4452,7 +4452,7 @@ export async function communityQueue(
         console.warn(
           JSON.stringify({
             event: "karaoke_alignment_unavailable",
-            code: error instanceof Error ? error.message : "unknown",
+            code: failureCode(error),
           }),
         );
       }),

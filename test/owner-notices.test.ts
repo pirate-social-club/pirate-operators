@@ -1,21 +1,22 @@
-// Owner notices when posting funds run low, storage or speech refuses, the Live
-// writer's disk is full, or Karaoke timing fails.
+// Owner notices when posting funds run low, speech refuses, the Live writer's
+// disk is full, or Karaoke timing fails.
 //
 // Ways this can fail:
-//  1. A song or video waiting on low publisher ETH shows before 10 minutes, never
+//  1. A song or video waiting on low publisher ETH scans publication_jobs
+//     instead of using due_publication_jobs, shows before 10 minutes, never
 //     shows after 10 minutes, leaks to a member, stays after posting, or counts
 //     another community's job.
-//  2. A song or video waiting because storage refuses fails to show after 10
-//     minutes, triggers on owner-permission waits, daily video quota waits, or
-//     post-pin chain waits, leaks to a member, or stays after recovery.
-//  3. A speech refusal (401/402/403/429 or 400 quota_exceeded) over the real
-//     speech socket fails to notify the owner, leaks a key/address/provider body,
-//     triggers on recording errors or 500s, sends a paid probe on /status, fails
-//     to clear on a later 200 (even at the same timestamp), or never expires.
-//  4. alignWeb2Karaoke still swallows errors so "karaoke" never enters
-//     ScheduledJobs.failing(), stops sibling scheduled jobs, or rejects a queue batch.
+//  2. A speech refusal over the real speech socket fails to notify the owner,
+//     leaks a key/address/provider body, triggers on recording errors or 500s,
+//     sends a paid probe on /status, triggers on a single or brief 429, clears a
+//     key/credit refusal on a Karaoke token-mint 200, stays stuck after Settings
+//     checks or saves a working key, or never expires.
+//  3. alignWeb2Karaoke still swallows errors so "karaoke" never enters
+//     ScheduledJobs.failing(), stops sibling scheduled jobs, rejects a queue
+//     batch, or logs raw provider text in communityQueue.
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -23,7 +24,12 @@ import { keccak256, stringToHex, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import type { CommunityNotifications } from "../apps/web/src/api-contract.ts";
 import {
+  createCommunitySpeechCredential,
+  type CommunitySpeechCredentialInputs,
+} from "../deploy/linux/community-speech-credential.ts";
+import {
   communitySpeechService,
+  SPEECH_LIMIT_HOLD_MS,
   SPEECH_REFUSAL_RECENT_MS,
 } from "../deploy/linux/community-speech-service.ts";
 import {
@@ -41,8 +47,8 @@ import {
   CATALOG_OWNER_POLICY_HASH,
   CATALOG_OWNER_POLICY_VERSION,
 } from "../packages/community/owner-policy.ts";
-import { parseWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
+import { parseWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
 import {
   directoryV3Build,
   web2ProfileDocument,
@@ -58,10 +64,13 @@ import {
   isWeb2Deployment,
   validateCommunityDeploymentProfile,
 } from "../services/community-deployment-profile.ts";
-import { communityNotificationsApi } from "../services/community-notifications.ts";
+import {
+  communityNotificationsApi,
+  SONGS_WAITING_FOR_FUNDS_SQL,
+} from "../services/community-notifications.ts";
 import type { CommunityPrivateDance } from "../services/community-private-dance.ts";
-import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import { alignUntimedSongs } from "../services/karaoke-auto-alignment.ts";
+import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import { communityRuntime } from "./community-runtime.ts";
 
 const h = (value: string) => keccak256(stringToHex(value));
@@ -101,7 +110,7 @@ async function signIn(
   return { cookie, accountId: bound.account_id, wallet: account.address.toLowerCase() as Address };
 }
 
-test("songs and videos waiting on ETH or storage notify the owner after 10 minutes and clear by themselves", async (t) => {
+test("songs and videos waiting on ETH use the index, notify the owner after 10 minutes, and clear by themselves", async (t) => {
   const runtime = await communityRuntime({ installed: true });
   t.after(() => runtime.dispose());
   const { db } = runtime;
@@ -109,6 +118,28 @@ test("songs and videos waiting on ETH or storage notify the owner after 10 minut
   const baseNow = Date.now();
   const owner = await signIn(db, context, controllerAccount, baseNow);
   const member = await signIn(db, context, memberAccount, baseNow);
+
+  // The songs-waiting-for-funds query must use due_publication_jobs instead of
+  // scanning publication_jobs, and check error_code before parsing JSON.
+  const plan = (
+    await db
+      .prepare(`EXPLAIN QUERY PLAN ${SONGS_WAITING_FOR_FUNDS_SQL}`)
+      .bind(baseNow, COMMUNITY_ID.toLowerCase())
+      .all<{ detail: string }>()
+  ).results.map((row) => row.detail);
+  assert.ok(
+    plan.some((detail) => /USING INDEX due_publication_jobs/.test(detail)),
+    `expected due_publication_jobs index, got: ${plan.join("; ")}`,
+  );
+  assert.equal(
+    plan.some((detail) => /\bSCAN\b/.test(detail)),
+    false,
+    `expected no table scan, got: ${plan.join("; ")}`,
+  );
+  assert.ok(
+    SONGS_WAITING_FOR_FUNDS_SQL.indexOf("error_code='publication_publisher_balance_low'") <
+      SONGS_WAITING_FOR_FUNDS_SQL.indexOf("json_extract"),
+  );
 
   const read = async (cookie: string, now: number) => {
     const response = await communityNotificationsApi(
@@ -136,17 +167,12 @@ test("songs and videos waiting on ETH or storage notify the owner after 10 minut
     }),
   );
 
-  // Seed a song submission + job helper.
   const addSong = async (input: {
     id: string;
     communityId?: string;
     phase: string;
     errorCode?: string | null;
-    progress?: Record<string, unknown>;
     createdAt: number;
-    opStep?: string;
-    opStatus?: string;
-    opStartedAt?: number | null;
   }) => {
     const subId = `sub-${input.id}`;
     await db
@@ -188,31 +214,13 @@ test("songs and videos waiting on ETH or storage notify the owner after 10 minut
         h(`in-${input.id}`),
         JSON.stringify({ communityId: input.communityId ?? COMMUNITY_ID }),
         input.phase,
-        JSON.stringify(input.progress ?? {}),
+        "{}",
         input.createdAt,
         input.errorCode ?? null,
         input.createdAt,
         input.createdAt,
       )
       .run();
-    if (input.opStep) {
-      await db
-        .prepare(
-          `INSERT INTO external_operations(
-            operation_id,job_id,step,request_hash,request_json,status,started_at
-          ) VALUES(?,?,?,?,?,?,?)`,
-        )
-        .bind(
-          h(`op-${input.id}-${input.opStep}`),
-          input.id,
-          input.opStep,
-          h(`opreq-${input.id}`),
-          "{}",
-          input.opStatus ?? "uncertain",
-          input.opStartedAt ?? null,
-        )
-        .run();
-    }
   };
 
   const addVideo = async (
@@ -249,7 +257,7 @@ test("songs and videos waiting on ETH or storage notify the owner after 10 minut
   };
 
   // Noise that must never notify: other community, published/failed songs,
-  // permission-ended song, daily video quota, pre-pin RPC wait, post-pin chain wait.
+  // or a video waiting on something else.
   await addSong({
     id: "other-eth",
     communityId: OTHER_COMMUNITY,
@@ -263,34 +271,13 @@ test("songs and videos waiting on ETH or storage notify the owner after 10 minut
     errorCode: "publication_publisher_balance_low",
     createdAt: baseNow - 30 * MINUTE,
   });
-  await addSong({
-    id: "permission-pin",
-    phase: "uncertain",
-    errorCode: "publication_permission_ended",
-    progress: { resumePhase: "pin_audio" },
-    createdAt: baseNow - 30 * MINUTE,
-    opStep: "pin_audio",
-    opStatus: "uncertain",
-    opStartedAt: baseNow - 30 * MINUTE,
-  });
-  await addVideo("v-quota", "publishing", {
-    readyAt: baseNow - 30 * MINUTE,
-    waitingSince: baseNow - 30 * MINUTE,
-    error: "media_waiting_for_storage",
-    videoPost: { postId: h("v-quota") },
-  });
-  await addVideo("v-pre-pin", "publishing", {
+  await addVideo("v-other", "publishing", {
     readyAt: baseNow - 30 * MINUTE,
     error: "media_publication_pending",
-  });
-  await addVideo("v-post-pin", "publishing", {
-    readyAt: baseNow - 30 * MINUTE,
-    error: "media_publication_pending",
-    videoPost: { postId: h("v-post-pin"), operation: { operation_id: "op1" } },
   });
   assert.deepEqual(await read(owner.cookie, baseNow), []);
 
-  // 1a. Song waiting on publisher ETH: silent at 9 min, shown at 10 min, clears on publish.
+  // Song waiting on publisher ETH: silent at 9 min, shown at 10 min, clears on publish.
   const songEthAt = baseNow;
   await addSong({
     id: "song-eth",
@@ -308,7 +295,7 @@ test("songs and videos waiting on ETH or storage notify the owner after 10 minut
     .run();
   assert.deepEqual(await read(owner.cookie, songEthAt + 11 * MINUTE), []);
 
-  // 1b. Video waiting on publisher ETH: silent at 9 min, shown at 10 min, clears when ready.
+  // Video waiting on publisher ETH: silent at 9 min, shown at 10 min, clears when ready.
   const videoEthAt = baseNow + 20 * MINUTE;
   await addVideo("v-eth", "publishing", {
     readyAt: videoEthAt,
@@ -321,65 +308,13 @@ test("songs and videos waiting on ETH or storage notify the owner after 10 minut
   assert.deepEqual(await read(member.cookie, videoEthAt + 10 * MINUTE), []);
   await db.prepare("UPDATE community_media SET state='ready' WHERE id='v-eth'").run();
   assert.deepEqual(await read(owner.cookie, videoEthAt + 11 * MINUTE), []);
-
-  // 1c. Song waiting on storage refusal: measured from external_operations.started_at,
-  // stays visible during a brief retry lease, and clears once pinned.
-  const songPinAt = baseNow + 40 * MINUTE;
-  await addSong({
-    id: "song-pin",
-    phase: "uncertain",
-    errorCode: "external_result_uncertain",
-    progress: { resumePhase: "pin_audio" },
-    createdAt: songPinAt - 30 * MINUTE,
-    opStep: "pin_audio",
-    opStatus: "uncertain",
-    opStartedAt: songPinAt,
-  });
-  assert.deepEqual(await read(owner.cookie, songPinAt + 9 * MINUTE), []);
-  assert.deepEqual(await read(owner.cookie, songPinAt + 10 * MINUTE), [
-    { kind: "storage_refused", id: String(songPinAt), at: songPinAt },
-  ]);
-  assert.deepEqual(await read(member.cookie, songPinAt + 10 * MINUTE), []);
-  await db
-    .prepare("UPDATE publication_jobs SET phase='pin_audio',error_code=NULL WHERE job_id='song-pin'")
-    .run();
-  await db
-    .prepare("UPDATE external_operations SET status='running' WHERE job_id='song-pin'")
-    .run();
-  assert.deepEqual(await read(owner.cookie, songPinAt + 10 * MINUTE), [
-    { kind: "storage_refused", id: String(songPinAt), at: songPinAt },
-  ]);
-  await db
-    .prepare("UPDATE external_operations SET status='confirmed' WHERE job_id='song-pin'")
-    .run();
-  await db
-    .prepare("UPDATE publication_jobs SET phase='publication' WHERE job_id='song-pin'")
-    .run();
-  assert.deepEqual(await read(owner.cookie, songPinAt + 11 * MINUTE), []);
-
-  // 1d. Video waiting on storage refusal: silent at 9 min, shown at 10 min, clears once operation prepared.
-  const videoPinAt = baseNow + 60 * MINUTE;
-  await addVideo("v-pin", "publishing", {
-    readyAt: videoPinAt,
-    error: "media_publication_pending",
-    videoPost: { postId: h("v-pin") },
-  });
-  assert.deepEqual(await read(owner.cookie, videoPinAt + 9 * MINUTE), []);
-  assert.deepEqual(await read(owner.cookie, videoPinAt + 10 * MINUTE), [
-    { kind: "storage_refused", id: String(videoPinAt), at: videoPinAt },
-  ]);
-  assert.deepEqual(await read(member.cookie, videoPinAt + 10 * MINUTE), []);
-  await db
-    .prepare(
-      "UPDATE community_media SET body=json_set(body,'$.videoPost.operation',json('{\"operation_id\":\"op2\"}')) WHERE id='v-pin'",
-    )
-    .run();
-  assert.deepEqual(await read(owner.cookie, videoPinAt + 11 * MINUTE), []);
 });
 
-test("speech refusals over the speech socket notify only the owner without paid probes and clear on success or age", async (t) => {
-  const folder = await mkdtemp(join(tmpdir(), "speech-notice-"));
+test("speech refusals require sustained 429s, ignore Karaoke token 200 for key/credit refusals, and clear when Settings verifies a key", async (t) => {
+  const folder = await realpath(await mkdtemp(join(tmpdir(), "speech-notice-")));
   t.after(() => rm(folder, { recursive: true, force: true }));
+  const vaultDir = join(folder, "vault");
+  await mkdir(vaultDir, { mode: 0o700 });
   const runtime = await communityRuntime({ installed: true });
   t.after(() => runtime.dispose());
   const { db } = runtime;
@@ -389,19 +324,41 @@ test("speech refusals over the speech socket notify only the owner without paid 
   const member = await signIn(db, context, memberAccount, clock);
 
   const secretKey = "sk-secret-elevenlabs-fixture-key";
+  const replacementKey = "sk-replacement-elevenlabs-fixture-key";
+  const masterKey = randomBytes(32);
+  let settingsReply: () => Response = () => Response.json({ token: "tok" });
+  let settingsProbes = 0;
+  const vault = await createCommunitySpeechCredential({
+    directory: vaultDir,
+    lease: { assertHeld: async () => {} },
+    channel: {
+      withKey: (_ref: string, _generation: number, use: (key: Buffer) => unknown) =>
+        use(masterKey),
+    },
+    keyRef: "speech-key",
+    keyGeneration: 1,
+    installationId: "installation-fixture",
+    now: () => Math.floor(clock / 1000),
+    send: async () => {
+      settingsProbes++;
+      return settingsReply();
+    },
+  } as unknown as CommunitySpeechCredentialInputs);
+
+  const initialSave = await vault.checkAndSave({
+    requestId: "a".repeat(32),
+    apiKey: secretKey,
+    baseGeneration: null,
+  });
+  assert.equal(initialSave.state, "saved");
+
   let upstreamCalls = 0;
-  let vaultReads = 0;
   let upstreamReply: () => Response = () => Response.json({ token: "tok" });
   const listener = await listenCommunitySpeech(
     join(folder, "readback"),
     communitySpeechService({
+      vault,
       now: () => clock,
-      vault: {
-        async useApiKey(use) {
-          vaultReads++;
-          return use(secretKey);
-        },
-      },
       send: async () => {
         upstreamCalls++;
         return upstreamReply();
@@ -414,11 +371,11 @@ test("speech refusals over the speech socket notify only the owner without paid 
     fetch: (input: RequestInfo | URL, init?: RequestInit) =>
       fetchCommunitySpeechSocket(listener.socketPath, new Request(input, init)),
   };
-  const speechCall = () =>
-    speechBinding.fetch("https://api.elevenlabs.io/v1/single-use-token/realtime_scribe", {
-      method: "POST",
-    });
+  const speechCall = (path = "/v1/speech-to-text?enable_logging=true") =>
+    speechBinding.fetch(`https://api.elevenlabs.io${path}`, { method: "POST" });
   const readNotices = async (cookie: string) => {
+    const callsBefore = upstreamCalls;
+    const probesBefore = settingsProbes;
     const response = await communityNotificationsApi(
       new Request(`${ORIGIN}/api/notifications`, { headers: { cookie } }),
       {
@@ -435,22 +392,24 @@ test("speech refusals over the speech socket notify only the owner without paid 
           if (reply.status !== 200) return null;
           const body = await reply.text();
           assert.equal(body.includes(secretKey), false);
+          assert.equal(body.includes(replacementKey), false);
           assert.equal(body.includes("provider-secret-text"), false);
           const { refusedAt } = JSON.parse(body) as { refusedAt?: unknown };
           return typeof refusedAt === "number" ? refusedAt : null;
         },
       },
     );
+    assert.deepEqual([upstreamCalls, settingsProbes], [callsBefore, probesBefore]);
     const raw = await response.text();
     assert.equal(raw.includes(secretKey), false);
+    assert.equal(raw.includes(replacementKey), false);
     assert.equal(raw.includes(owner.wallet), false);
     assert.equal(raw.includes("provider-secret-text"), false);
     return (JSON.parse(raw) as CommunityNotifications).items;
   };
 
-  // Reading /status performs zero upstream probes and zero vault reads.
   assert.deepEqual(await readNotices(owner.cookie), []);
-  assert.deepEqual([upstreamCalls, vaultReads], [0, 0]);
+  assert.equal(upstreamCalls, 0);
 
   // Recording and server errors do not raise a refusal notice.
   for (const reply of [
@@ -463,27 +422,62 @@ test("speech refusals over the speech socket notify only the owner without paid 
     assert.deepEqual(await readNotices(owner.cookie), []);
   }
 
-  // Every key/credit/limit refusal raises speech_refused for the owner only,
-  // keeps its id stable across repeated refusals, and clears immediately on 200
-  // even at the exact same timestamp.
+  // A single 429 or brief 429s under two minutes do not notify, and a 200
+  // between 429s resets the two-minute window.
+  upstreamReply = () => new Response("provider-secret-text", { status: 429 });
+  clock += 1_000;
+  await speechCall();
+  assert.deepEqual(await readNotices(owner.cookie), []);
+  clock += SPEECH_LIMIT_HOLD_MS + MINUTE;
+  assert.deepEqual(await readNotices(owner.cookie), [], "one lone 429 must never notify even after 2 minutes");
+
+  // Reset cleanly with a success, then test <2m, interrupted by success, and >=2m.
+  upstreamReply = () => Response.json({ text: "ok" });
+  await speechCall();
+  upstreamReply = () => new Response("limit", { status: 429 });
+  clock += 1_000;
+  await speechCall();
+  clock += MINUTE;
+  await speechCall();
+  assert.deepEqual(await readNotices(owner.cookie), [], "429s lasting only 1 minute must not notify");
+  upstreamReply = () => Response.json({ text: "ok" });
+  clock += 10_000;
+  await speechCall();
+  upstreamReply = () => new Response("limit", { status: 429 });
+  clock += MINUTE;
+  await speechCall();
+  assert.deepEqual(await readNotices(owner.cookie), [], "a success between 429s resets the 2-minute window");
+
+  // Sustained 429s across 2+ minutes with no success between them notify only the owner.
+  const limitStart = clock;
+  clock += SPEECH_LIMIT_HOLD_MS;
+  await speechCall();
+  assert.deepEqual(await readNotices(owner.cookie), [
+    { kind: "speech_refused", id: String(limitStart), at: limitStart },
+  ]);
+  assert.deepEqual(await readNotices(member.cookie), []);
+  // A token-mint 200 clears a 429 rate-limit notice.
+  upstreamReply = () => Response.json({ token: "tok" });
+  await speechCall("/v1/single-use-token/realtime_scribe");
+  assert.deepEqual(await readNotices(owner.cookie), []);
+
+  // Key/credit refusals notify immediately, keep a stable id across repeats,
+  // are NOT cleared by a Karaoke single-use token 200, and clear on a real
+  // speech/alignment 200 even at the exact same timestamp.
   for (const reply of [
     () => Response.json({ detail: { status: "invalid_api_key", message: "provider-secret-text" } }, { status: 401 }),
     () => new Response("provider-secret-text", { status: 402 }),
     () => new Response("provider-secret-text", { status: 403 }),
-    () => new Response("provider-secret-text", { status: 429 }),
     () => Response.json({ detail: { status: "quota_exceeded", message: "provider-secret-text" } }, { status: 400 }),
   ]) {
     clock += 1_000;
     const firstAt = clock;
     upstreamReply = reply;
     await speechCall();
-    const callsAfterRefusal = upstreamCalls;
-    const vaultAfterRefusal = vaultReads;
     assert.deepEqual(await readNotices(owner.cookie), [
       { kind: "speech_refused", id: String(firstAt), at: firstAt },
     ]);
     assert.deepEqual(await readNotices(member.cookie), []);
-    assert.deepEqual([upstreamCalls, vaultReads], [callsAfterRefusal, vaultAfterRefusal]);
 
     // A second refusal keeps the original id so the bell does not re-alert.
     clock += 5_000;
@@ -492,16 +486,57 @@ test("speech refusals over the speech socket notify only the owner without paid 
       { kind: "speech_refused", id: String(firstAt), at: firstAt },
     ]);
 
-    // A success at the exact same timestamp clears the notice immediately.
-    upstreamReply = () => Response.json({ token: "ok" });
-    await speechCall();
+    // A Karaoke single-use token 200 must NOT end a refusal for key or credits.
+    upstreamReply = () => Response.json({ token: "tok" });
+    await speechCall("/v1/single-use-token/realtime_scribe");
+    assert.deepEqual(await readNotices(owner.cookie), [
+      { kind: "speech_refused", id: String(firstAt), at: firstAt },
+    ]);
+
+    // A Study speech-to-text 200 at the exact same timestamp clears it immediately.
+    upstreamReply = () => Response.json({ text: "ok" });
+    await speechCall("/v1/speech-to-text?enable_logging=true");
     assert.deepEqual(await readNotices(owner.cookie), []);
   }
 
-  // Without a later success, a refusal expires on its own after the window.
+  // Settings checking ("Check again") or saving a working key clears speech_refused
+  // immediately without sending any extra probe on /status; a declined recheck does not.
+  clock += 1_000;
+  const creditAt = clock;
+  upstreamReply = () => new Response("no credits", { status: 402 });
+  await speechCall();
+  assert.deepEqual(await readNotices(owner.cookie), [
+    { kind: "speech_refused", id: String(creditAt), at: creditAt },
+  ]);
+  settingsReply = () => new Response("no credits", { status: 402 });
+  assert.equal((await vault.recheckActive()).state, "declined");
+  assert.deepEqual(await readNotices(owner.cookie), [
+    { kind: "speech_refused", id: String(creditAt), at: creditAt },
+  ]);
+  settingsReply = () => Response.json({ token: "tok" });
+  assert.equal((await vault.recheckActive()).state, "ok");
+  assert.deepEqual(await readNotices(owner.cookie), []);
+
+  // A new refusal after the Settings check notifies again, and saving a replacement key clears it.
+  clock += 1_000;
+  const keyAt = clock;
+  upstreamReply = () => new Response("invalid key", { status: 401 });
+  await speechCall();
+  assert.deepEqual(await readNotices(owner.cookie), [
+    { kind: "speech_refused", id: String(keyAt), at: keyAt },
+  ]);
+  const saved = await vault.checkAndSave({
+    requestId: "b".repeat(32),
+    apiKey: replacementKey,
+    baseGeneration: 1,
+  });
+  assert.equal(saved.state, "saved");
+  assert.deepEqual(await readNotices(owner.cookie), []);
+
+  // Without a later success or Settings check, a refusal expires on its own.
   clock += 1_000;
   const expiredAt = clock;
-  upstreamReply = () => new Response("limit", { status: 429 });
+  upstreamReply = () => new Response("no credits", { status: 402 });
   await speechCall();
   assert.deepEqual(await readNotices(owner.cookie), [
     { kind: "speech_refused", id: String(expiredAt), at: expiredAt },
@@ -510,7 +545,7 @@ test("speech refusals over the speech socket notify only the owner without paid 
   assert.deepEqual(await readNotices(owner.cookie), []);
 });
 
-test("Karaoke timing failures reach ScheduledJobs and the owner bell without stopping other jobs or rejecting queue batches", async (t) => {
+test("Karaoke timing failures reach ScheduledJobs without stopping other jobs and log only a bounded code in communityQueue", async (t) => {
   const runtime = await communityRuntime({ installed: true });
   t.after(() => runtime.dispose());
   const { db, media } = runtime;
@@ -684,12 +719,13 @@ test("Karaoke timing failures reach ScheduledJobs and the owner bell without sto
   assert.deepEqual(jobs.failing(), []);
 
   // Sweep-level failures in alignUntimedSongs surface instead of being swallowed.
+  const leakedText = "https://secret.rpc.example/key=secret provider-body-leak";
   const brokenClient = new Proxy(
     {},
     {
       get() {
         return async () => {
-          throw new Error("chain_read_broken");
+          throw new Error(leakedText);
         };
       },
     },
@@ -708,7 +744,7 @@ test("Karaoke timing failures reach ScheduledJobs and the owner bell without sto
       },
       now: () => clock,
     }),
-    /chain_read_broken/,
+    /secret\.rpc\.example/,
   );
 
   // A mounted GET /api/notifications wires speechRefused through communityFetch
@@ -757,7 +793,8 @@ test("Karaoke timing failures reach ScheduledJobs and the owner bell without sto
   assert.equal(speechDown.status, 200);
   assert.deepEqual(((await speechDown.json()) as CommunityNotifications).items, []);
 
-  // communityQueue still finishes cleanly when Karaoke alignment fails after a song publishes.
+  // communityQueue still finishes cleanly when Karaoke alignment fails after a
+  // song publishes, and logs a bounded failure code rather than provider text.
   await db
     .prepare(
       `INSERT INTO media_submissions(
@@ -792,38 +829,90 @@ test("Karaoke timing failures reach ScheduledJobs and the owner bell without sto
     )
     .bind(h("in-q1"), JSON.stringify({ communityId: COMMUNITY_ID }), clock, clock, clock)
     .run();
+  const speechPolicy = {
+    communityId: COMMUNITY_ID,
+    keyGeneration: "gen-1",
+    dailyUnits: 10,
+    websiteStudyReservedUnits: 1,
+    telegramTrialUnits: 0,
+  };
+  const studyProfile = {
+    schema: "pirate.study-private-runtime/5",
+    version: 5,
+    chainId: 6343,
+    communityId: COMMUNITY_ID,
+    sourceChainId: 6343,
+    contract: config.learningRecords,
+    releaseHash: h("offline-private-runtime"),
+    speechPolicyHash: hashJson(speechPolicy),
+  };
+  const karaokeQueueEnv = {
+    ...env(hashJson(studyProfile)),
+    STUDY_RUNTIME: "private-v5",
+    STUDY_PRIVATE_V5_PROFILE: JSON.stringify(studyProfile),
+    SPEECH_ADMISSION_CONFIG: JSON.stringify(speechPolicy),
+    SPEECH_BUDGET: {},
+    KARAOKE_SERVICE_MODE: "internal",
+    KARAOKE_OPERATOR: { fetch: async () => new Response("{}") },
+    KARAOKE_OPERATOR_ADDRESS: controllerAccount.address,
+    KARAOKE_OPERATOR_ORIGIN: ORIGIN,
+    KARAOKE_SIGNER_PRIVATE_KEY: h("karaoke-signer"),
+    KARAOKE_COMMUNITY_ADDRESS: controllerAccount.address,
+    KARAOKE_PAYMENT_CHAIN_ID: "6343",
+    KARAOKE_PAYMENT_ASSET: "native",
+    KARAOKE_RPC_URL: deployment.rpcUrl,
+    COMMUNITY_SPEECH_SERVICE: { fetch: async () => Response.json({ ready: true }) },
+  } as unknown as CommunityEnv;
+  const warned: string[] = [];
+  const originalWarn = console.warn;
+  console.warn = (...args: unknown[]) => {
+    warned.push(args.map(String).join(" "));
+  };
   let acked = false;
-  await communityQueue(
-    {
-      messages: [
-        {
-          id: "m1",
-          timestamp: new Date(clock),
-          attempts: 1,
-          body: { jobId: "job-q1", revision: 0 },
-          ack() {
-            acked = true;
+  try {
+    await communityQueue(
+      {
+        messages: [
+          {
+            id: "m1",
+            timestamp: new Date(clock),
+            attempts: 1,
+            body: { jobId: "job-q1", revision: 0 },
+            ack() {
+              acked = true;
+            },
+            retry() {
+              assert.fail("published song must not retry");
+            },
           },
-          retry() {
-            assert.fail("published song must not retry");
-          },
+        ],
+      },
+      karaokeQueueEnv,
+      {
+        ...ports,
+        publicReads: {
+          client: brokenClient,
+          profile: ports.publicReads!.profile,
         },
-      ],
-    },
-    brokenEnv,
-    {
-      ...ports,
-      releaseRuntime: () =>
-        ({
-          db,
-          media,
-          managed: { origin: ORIGIN, publisher: publisherAccount, configuration: config },
-          release: { client: { origin: ORIGIN, publisher: publisherAccount, configuration: config }, grantHash: h("g") },
-          posting: { db, client: {} as never, profile: ports.publicReads!.profile, publisher: publisherAccount, config, bounds: {} as never },
-          acrEndpoint: "",
-          checkServices: async () => {},
-        }) as never,
-    },
-  );
+        releaseRuntime: () =>
+          ({
+            db,
+            media,
+            managed: { origin: ORIGIN, publisher: publisherAccount, configuration: config },
+            release: { client: { origin: ORIGIN, publisher: publisherAccount, configuration: config }, grantHash: h("g") },
+            posting: { db, client: {} as never, profile: ports.publicReads!.profile, publisher: publisherAccount, config, bounds: {} as never },
+            acrEndpoint: "",
+            checkServices: async () => {},
+          }) as never,
+      },
+    );
+  } finally {
+    console.warn = originalWarn;
+  }
   assert.equal(acked, true);
+  const alignmentLogs = warned
+    .filter((line) => line.includes("karaoke_alignment_unavailable"))
+    .map((line) => JSON.parse(line) as { event: string; code: string });
+  assert.deepEqual(alignmentLogs, [{ event: "karaoke_alignment_unavailable", code: "Error" }]);
+  assert.equal(warned.some((line) => line.includes("secret.rpc.example") || line.includes("provider-body-leak")), false);
 });

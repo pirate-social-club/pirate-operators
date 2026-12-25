@@ -13,10 +13,11 @@ import type {
 
 export const DEFAULT_ELEVENLABS_UPSTREAM_ORIGIN = "https://api.elevenlabs.io";
 
+const TOKEN_PATH = "/v1/single-use-token/realtime_scribe";
 const ALLOWED_SPEECH_PATHS = new Set([
   "/v1/speech-to-text",
   "/v1/forced-alignment",
-  "/v1/single-use-token/realtime_scribe",
+  TOKEN_PATH,
 ]);
 
 /** The callers in the site give up after 20 seconds and then no longer know
@@ -40,9 +41,12 @@ const neverSent = (error: unknown) => {
 
 /** How long a speech refusal stays reported without a later success. */
 export const SPEECH_REFUSAL_RECENT_MS = 24 * 60 * 60_000;
+/** How long 429 refusals must continue without a success before notifying. */
+export const SPEECH_LIMIT_HOLD_MS = 2 * 60_000;
 
 export interface CommunitySpeechServiceInputs {
-  vault: Pick<CommunitySpeechCredential, "useApiKey">;
+  vault: Pick<CommunitySpeechCredential, "useApiKey"> &
+    Partial<Pick<CommunitySpeechCredential, "lastVerifiedAt">>;
   upstreamOrigin?: string;
   send?: SpeechProbeTransport;
   now?: () => number;
@@ -62,16 +66,25 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
     input.send ?? ((request) => fetch(request, { redirect: "manual" }));
   const now = input.now ?? (() => Date.now());
   // Last refusal and last success in this process, so the owner hears of a
-  // refused key, credit or limit without sending any paid probe.
-  let seq = 0;
-  let lastRefusal: { since: number; at: number; seq: number } | undefined;
-  let lastSuccess: { at: number; seq: number } | undefined;
-  const refusedSince = (at: number) =>
-    lastRefusal !== undefined &&
-    lastRefusal.seq > (lastSuccess?.seq ?? 0) &&
-    at - lastRefusal.at <= SPEECH_REFUSAL_RECENT_MS
-      ? lastRefusal.since
-      : null;
+  // refused key, credit or sustained limit without sending any paid probe.
+  type Refusal = { since: number; at: number; verifiedAt: number };
+  let keyRefusal: Refusal | undefined;
+  let limitRefusal: Refusal | undefined;
+  const verifiedAt = () => input.vault.lastVerifiedAt?.() ?? 0;
+  const live = (refusal: Refusal | undefined, at: number) =>
+    refusal !== undefined &&
+    at - refusal.at <= SPEECH_REFUSAL_RECENT_MS &&
+    verifiedAt() <= refusal.verifiedAt
+      ? refusal
+      : undefined;
+  const refusedSince = (at: number) => {
+    const key = live(keyRefusal, at);
+    const limit = live(limitRefusal, at);
+    const sustained =
+      limit && limit.at - limit.since >= SPEECH_LIMIT_HOLD_MS ? limit : undefined;
+    if (key && sustained) return Math.min(key.since, sustained.since);
+    return key?.since ?? sustained?.since ?? null;
+  };
   // Callers such as the Telegram bot send one recording after the other. Once
   // one has waited in vain, the next ones do not wait until the key service
   // answers again; this asks it every second.
@@ -128,6 +141,7 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
 
     let sending = false;
     const received = performance.now();
+    const verifiedBefore = verifiedAt();
     try {
       const upstream = await waitForKeyService(() => input.vault.useApiKey(async (apiKey) => {
         insist(
@@ -152,21 +166,28 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
       }), () => sending, () => !away);
       const responseBytes = new Uint8Array(await upstream.arrayBuffer());
       if (upstream.ok) {
-        lastSuccess = { at: now(), seq: ++seq };
+        limitRefusal = undefined;
+        // Minting a single-use Karaoke token does not prove credits for speech.
+        if (url.pathname !== TOKEN_PATH) keyRefusal = undefined;
+      } else if (verifiedAt() === verifiedBefore && upstream.status === 429) {
+        const at = now();
+        const prior = live(limitRefusal, at);
+        limitRefusal = { since: prior?.since ?? at, at, verifiedAt: verifiedBefore };
       } else if (
-        upstream.status === 401 ||
-        upstream.status === 402 ||
-        upstream.status === 403 ||
-        upstream.status === 429 ||
-        (upstream.status === 400 &&
-          elevenLabsKeyProblem(
-            await readElevenLabsRefusal(
-              new Response(responseBytes, { status: upstream.status }),
-            ),
-          ) !== undefined)
+        verifiedAt() === verifiedBefore &&
+        (upstream.status === 401 ||
+          upstream.status === 402 ||
+          upstream.status === 403 ||
+          (upstream.status === 400 &&
+            elevenLabsKeyProblem(
+              await readElevenLabsRefusal(
+                new Response(responseBytes, { status: upstream.status }),
+              ),
+            ) !== undefined))
       ) {
         const at = now();
-        lastRefusal = { since: refusedSince(at) ?? at, at, seq: ++seq };
+        const prior = live(keyRefusal, at);
+        keyRefusal = { since: prior?.since ?? at, at, verifiedAt: verifiedBefore };
       }
       const replyHeaders = new Headers({ "cache-control": "no-store" });
       const replyType = upstream.headers.get("content-type");
