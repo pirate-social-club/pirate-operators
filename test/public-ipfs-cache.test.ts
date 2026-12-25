@@ -2,7 +2,13 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { build } from "esbuild";
 import { Miniflare } from "miniflare";
-import { preparePin } from "../packages/community/ipfs.ts";
+import { CommunityError } from "../packages/community/common.ts";
+import { preparePin, type PublicIpfsCache } from "../packages/community/ipfs.ts";
+import {
+  DOWNLOAD_SHARE_BUDGET_MS,
+  fetchCachedPublicIpfs,
+  sharedDownloadWaiters,
+} from "../services/public-ipfs-cache.ts";
 
 const bytes = Uint8Array.from({ length: 262145 }, (_, i) => i % 251);
 const intent = await preparePin(bytes, "audio/mpeg");
@@ -479,3 +485,89 @@ test(
     })();
   },
 );
+
+test("writing a fetched song to disk does not count into the 36 s download budget", async (t) => {
+  const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"], now: 1_000_000 });
+  try {
+    // 1. Download takes 35 s, disk write takes 5 s (40 s total > 36 s): both leader and follower succeed.
+    const bucket = {} as R2Bucket;
+    const sendStarted = Promise.withResolvers<void>();
+    const sendRelease = Promise.withResolvers<void>();
+    const writeStarted = Promise.withResolvers<void>();
+    const writeRelease = Promise.withResolvers<void>();
+    let transportCalls = 0;
+    let written: Uint8Array | undefined;
+    const cache: PublicIpfsCache = {
+      async read() { return undefined; },
+      async write(_uri, _digest, data) {
+        writeStarted.resolve();
+        await writeRelease.promise;
+        written = new Uint8Array(data);
+      },
+    };
+    const transport = async () => {
+      transportCalls++;
+      sendStarted.resolve();
+      await sendRelease.promise;
+      return new Response(bytes);
+    };
+    const leader = fetchCachedPublicIpfs(intent.uri, intent.sha256, intent.byteLength, transport, cache, Infinity, bucket);
+    await sendStarted.promise;
+    const follower = fetchCachedPublicIpfs(intent.uri, intent.sha256, intent.byteLength, transport, cache, Infinity, bucket);
+    await flush();
+    assert.equal(sharedDownloadWaiters(bucket), 1);
+    t.mock.timers.setTime(1_000_000 + DOWNLOAD_SHARE_BUDGET_MS - 1_000);
+    sendRelease.resolve();
+    await writeStarted.promise;
+    // Crossing 36 s during cache.write must not time out the leader or the waiting viewer.
+    t.mock.timers.setTime(1_000_000 + DOWNLOAD_SHARE_BUDGET_MS + 4_000);
+    t.mock.timers.tick(25);
+    await flush();
+    writeRelease.resolve();
+    await flush();
+    t.mock.timers.tick(25);
+    const [first, second] = await Promise.all([leader, follower]);
+    assert.deepEqual(first.bytes, bytes);
+    assert.deepEqual(second.bytes, bytes);
+    assert.deepEqual(written, bytes);
+    assert.equal(transportCalls, 1);
+
+    // 2. A write error in after still serves the verified bytes.
+    const failingWriteCache: PublicIpfsCache = {
+      async read() { return undefined; },
+      async write() { throw new Error("disk full"); },
+    };
+    const verified = await fetchCachedPublicIpfs(
+      intent.uri, intent.sha256, intent.byteLength, async () => new Response(bytes), failingWriteCache, Infinity, {} as R2Bucket,
+    );
+    assert.deepEqual(verified.bytes, bytes);
+
+    // 3. A download that itself exceeds 36 s still times out and writes nothing.
+    const stalledStart = Promise.withResolvers<void>();
+    let stalledWrote = false;
+    const stalled = fetchCachedPublicIpfs(
+      intent.uri, intent.sha256, intent.byteLength,
+      async (request) => {
+        stalledStart.resolve();
+        await new Promise<void>((_, reject) =>
+          request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true }),
+        );
+        return new Response(bytes);
+      },
+      { async read() { return undefined; }, async write() { stalledWrote = true; } },
+      Infinity,
+      {} as R2Bucket,
+    );
+    await stalledStart.promise;
+    t.mock.timers.setTime(1_000_000 + DOWNLOAD_SHARE_BUDGET_MS * 2 + 10_000);
+    t.mock.timers.tick(25);
+    await assert.rejects(
+      stalled,
+      (error: unknown) => error instanceof CommunityError && error.code === "public_ipfs_unavailable" && error.status === 503,
+    );
+    assert.equal(stalledWrote, false);
+  } finally {
+    t.mock.timers.reset();
+  }
+});

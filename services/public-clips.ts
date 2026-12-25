@@ -109,13 +109,14 @@ export function openClips(
     readonly record: MediaRecord;
     readonly proof?: ProvedClip;
     readonly provedAt?: number;
+    readonly refused?: true;
   }[],
   at: number,
   provedAt?: number,
 ) {
   const key = keys(config.communityId),
     verifiedAt = at - OPENED_AGE_MS;
-  for (const { record, proof, provedAt: clipProvedAt } of clips) {
+  for (const { record, proof, provedAt: clipProvedAt, refused } of clips) {
     const known: Refused = { config, record: canonical(withoutTrimNote(record)), songs, opened: true };
     if (proof)
       store.putOpened(
@@ -124,12 +125,12 @@ export function openClips(
         verifiedAt,
         clipProvedAt ?? provedAt,
       );
-    else if (!store.peek(key.clip(record.id)))
+    else if (refused && !store.peek(key.clip(record.id)))
       store.putOpened(key.refused(record.id), known, verifiedAt, provedAt);
   }
   const page: Page = { config, whole: false };
-  // An empty page would say that there are no videos. That needs a real check.
-  if (clips.some(({ proof }) => proof))
+  // An empty or incomplete page needs a real check.
+  if (clips.some(({ proof }) => proof) && clips.every(({ proof, refused }) => proof || refused))
     store.putOpened(key.page(limit), page, verifiedAt, provedAt);
 }
 

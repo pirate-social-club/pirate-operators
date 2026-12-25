@@ -382,19 +382,23 @@ export async function fetchCachedPublicIpfs(
     return fetchPublicIpfs(uri, expectedSha256, maximum, send, cache, deadline);
   }
   const key = `${publicIpfsCacheKey(uri, expectedSha256)}\n${maximum}`;
+  const cacheLabel = cache?.label ?? "r2:verified-public-content";
+  const readOnly: PublicIpfsCache | undefined = cache && {
+    ...(cache.label !== undefined ? { label: cache.label } : {}),
+    read: (u, d, m) => cache.read(u, d, m),
+    write: async () => {},
+  };
   return shareBucketDownload({
     bucket,
     key,
     budgetMs: options?.budgetMs ?? DOWNLOAD_SHARE_BUDGET_MS,
     waitUntil: options?.waitUntil,
     read: (budgetMs, signal) =>
-      fetchPublicIpfs(
-        uri,
-        expectedSha256,
-        maximum,
-        abortableTransport(send, signal),
-        cache,
-        Date.now() + budgetMs,
-      ),
+      fetchPublicIpfs(uri, expectedSha256, maximum, abortableTransport(send, signal), readOnly, Date.now() + budgetMs),
+    after: cache
+      ? async ({ bytes, gateway }) => {
+          if (gateway !== cacheLabel) try { await cache.write(uri, expectedSha256, bytes); } catch {}
+        }
+      : undefined,
   });
 }

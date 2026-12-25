@@ -8,6 +8,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { encodeFunctionData, getAbiItem, keccak256, toFunctionSelector, type Hex } from "viem";
+import { canonical, hashText } from "../packages/community/common.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
 import { directoryV3Abi } from "../packages/community/web2-directory.ts";
 import { openPublicPage } from "../services/community-application.ts";
@@ -25,7 +27,7 @@ const STATE_READS: string[] = [
 ];
 
 test("a restart opens on the saved page only as far as the chain confirms it", { timeout: 420_000 }, async (t) => {
-  const { f, ids, renewPolicy } = await publishedClips(4);
+  const { f, ids, owner, renewPolicy } = await publishedClips(4);
   t.after(f.close);
   const { env, db } = f.application,
     { communityId, postsContract, configurationRevision } = f.application.configuration(),
@@ -352,6 +354,149 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     await db.prepare("UPDATE community_media SET state='withdrawn',body=json_set(body,'$.state','withdrawn') WHERE id=?").bind(id).run();
     assert.deepEqual((await fromMemory()).clips, ids.slice(0, 3));
     await db.prepare("UPDATE community_media SET state=?,body=? WHERE id=?").bind(row.state, row.body, id).run();
+  });
+
+  await t.test("a saved page that lacks a new song or video is not opened as complete after a restart or quiet night", async () => {
+    await check();
+    now += 10 * MINUTE;
+    await check();
+    assert.equal(await save(), "saved");
+    const baseline = await file();
+    assert.equal(baseline.songs.posts.length, 1);
+    assert.deepEqual(listed(baseline), ids);
+
+    // 1. A new song published before restart or quiet night (first unindexed, then indexed).
+    const published = await f.publish(owner),
+      secondSong = (await db
+        .prepare("SELECT post_id FROM media_submissions WHERE submission_id=?")
+        .bind(published.submissionId)
+        .first<{ post_id: Hex }>())!.post_id;
+    assert.equal(
+      (await db.prepare("SELECT COUNT(*) AS n FROM public_post_revisions WHERE post_id=?").bind(secondSong).first<{ n: number }>())!.n,
+      0,
+    );
+    const feedIds = async () => {
+      const res = await f.application.fetch("/api/feed");
+      assert.equal(res.status, 200);
+      const idsOut = ((await res.json()) as { posts: { manifest: { postId: string } }[] }).posts.map((p) => p.manifest.postId);
+      await settle();
+      return idsOut;
+    };
+    restart();
+    await openPublicPage(env);
+    assert.equal(store.peek(`songs:${communityId}`), undefined, "unindexed new song blocks opening songs");
+    assert.ok((await feedIds()).includes(secondSong), "first visit after restart shows unindexed new song");
+    assert.equal(
+      (await db.prepare("SELECT COUNT(*) AS n FROM public_post_revisions WHERE post_id=?").bind(secondSong).first<{ n: number }>())!.n,
+      1,
+    );
+    // Indexed in D1 while R2 CheckedState still has only the first song.
+    restart();
+    await openPublicPage(env);
+    assert.equal(store.peek(`songs:${communityId}`), undefined, "indexed new song blocks opening songs");
+    assert.ok((await feedIds()).includes(secondSong), "first visit after restart shows indexed new song");
+    // Quiet night (>10 min idle, same store) triggers wakePublicPage on first visit.
+    now += 15 * MINUTE;
+    assert.equal(store.peek(`songs:${communityId}`), undefined);
+    assert.ok((await feedIds()).includes(secondSong), "first visit after quiet night shows new song");
+    // Once withdrawn in D1, the second song no longer blocks opening the 1-song saved page.
+    await db
+      .prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,?)")
+      .bind(`publicSong:${communityId}:${secondSong}`, JSON.stringify({ withdrawnAt: now }))
+      .run();
+    restart();
+    assert.equal(await openPublicPage(env), "opened");
+    assert.ok(store.peek(`songs:${communityId}`), "withdrawn song does not block opening");
+
+    // 2. A new video published before restart or quiet night.
+    const sampleRow = (await db
+        .prepare("SELECT account_id,body FROM community_media WHERE id=?")
+        .bind(ids[0]!)
+        .first<{ account_id: string; body: string }>())!,
+      sample = JSON.parse(sampleRow.body) as {
+        readyAt: number;
+        expiresAt: number;
+        videoPost: { authorId: Hex; manifest: { uri: string } };
+      },
+      sampleManifest = JSON.parse(
+        new TextDecoder().decode(f.chain.contents.get(sample.videoPost.manifest.uri.slice(7))!),
+      ) as Record<string, unknown>,
+      extraId = crypto.randomUUID(),
+      extraBytes = new TextEncoder().encode(`new clip after save ${extraId}`),
+      extraPin = await preparePin(extraBytes, "video/mp4"),
+      extraVideo = { uri: extraPin.uri, sha256: extraPin.sha256, byteLength: extraPin.byteLength, mediaType: "video/mp4" as const },
+      extraPostId = hashText(`new clip post ${extraId}`),
+      extraManifest = new TextEncoder().encode(canonical({ ...sampleManifest, postId: extraPostId, video: extraVideo })),
+      extraManifestPin = await preparePin(extraManifest, "application/json");
+    f.chain.contents.set(extraManifestPin.uri.slice(7), extraManifest);
+    const txHash = await f.chain.client.sendRawTransaction({
+      serializedTransaction: await web2Publisher.signTransaction({
+        chainId: 6343,
+        type: "eip1559",
+        nonce: await f.chain.client.getTransactionCount({ address: web2Publisher.address, blockTag: "pending" }),
+        gas: 1_000_000n,
+        maxFeePerGas: 10_000_000_000n,
+        maxPriorityFeePerGas: 0n,
+        to: postsContract,
+        data: encodeFunctionData({
+          abi: postsAbi,
+          functionName: "publishRevision",
+          args: [communityId, extraPostId, 0n, BigInt(configurationRevision),
+            sample.videoPost.authorId, 1, extraManifestPin.sha256, extraManifestPin.uri],
+        }),
+      }),
+    });
+    assert.equal((await f.chain.client.waitForTransactionReceipt({ hash: txHash })).status, "success");
+    await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
+    const extraKey = `community-media/${encodeURIComponent(communityId)}/${extraId}/rendition`,
+      extraReadyAt = sample.readyAt + 100,
+      extraRecord = {
+        ...sample,
+        id: extraId,
+        requestId: `feed_clip_extra_${extraId}`,
+        recordingSha256: extraPin.sha256.slice(2),
+        sourceBytes: extraPin.byteLength,
+        renditionKey: extraKey,
+        readyAt: extraReadyAt,
+        rendition: { sha256: extraPin.sha256.slice(2), bytes: extraPin.byteLength, durationMs: 6000,
+          width: 320, height: 240, videoCodec: "h264", audioCodec: "aac" },
+        videoPost: {
+          ...sample.videoPost,
+          postId: extraPostId,
+          video: extraVideo,
+          manifest: extraManifestPin,
+          transactionHash: txHash,
+        },
+      };
+    await bucket.put(extraKey, extraBytes);
+    await db
+      .prepare(
+        `INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body)
+         VALUES(?,?,?,?,1,'ready','public-feed',?,?,?)`,
+      )
+      .bind(extraId, communityId, sampleRow.account_id, extraRecord.requestId, sample.expiresAt, extraReadyAt, JSON.stringify(extraRecord))
+      .run();
+    const clipIds = async () => {
+      const res = await f.application.fetch("/api/media/feed");
+      assert.equal(res.status, 200);
+      const out = ((await res.json()) as { items: { id: string }[] }).items.map((item) => item.id);
+      await settle();
+      return out;
+    };
+    try {
+      restart();
+      await openPublicPage(env);
+      assert.equal(store.peek(`clips:${communityId}:20`), undefined, "new video blocks opening clips page as complete");
+      assert.equal(store.peek(`refused:${communityId}:${extraId}`), undefined, "new video is not marked refused");
+      assert.deepEqual(await clipIds(), [extraId, ...ids], "first visit after restart shows new video");
+      // Quiet night (>10 min idle, same store) triggers wakePublicPage on first visit.
+      now += 15 * MINUTE;
+      assert.equal(store.peek(`clips:${communityId}:20`), undefined);
+      assert.deepEqual(await clipIds(), [extraId, ...ids], "first visit after quiet night shows new video");
+    } finally {
+      await db.prepare("DELETE FROM community_media WHERE id=?").bind(extraId).run();
+      await bucket.delete(extraKey);
+    }
   });
 
   // The full check reads the listing and the verification but refuses no public

@@ -497,6 +497,25 @@ test("remembered refusals are bounded, and the latest stay", () => {
   assert.deepEqual(["songs", "a", "b"].map((key) => f.store.refused(key)), [true, false, true]);
 });
 
+test("old floors end by themselves so a saved page can open after a quiet night", async () => {
+  const f = setup();
+  await f.hold("live");
+  f.store.drop("feed");
+  // Within PUBLIC_RESULT_MAX_MS + LOST_MS (150 s), the floor still blocks an older saved state.
+  f.pass(150_000);
+  f.store.putOpened("feed", "saved", 1_150_000 - 45_000, 900_000);
+  assert.equal(f.store.peek("feed"), undefined);
+  // Once past 150 s, the floor expires on its own without any other drop/refuse running.
+  f.pass(1);
+  f.store.putOpened("feed", "saved", 1_150_001 - 45_000, 900_000);
+  assert.equal(f.store.peek("feed"), "saved");
+  // A real refusal still blocks opening even hours later until a real check proves it again.
+  f.store.refuse("other", 1_150_001);
+  f.pass(3_600_000);
+  f.store.putOpened("other", "saved", 4_750_001 - 45_000, 900_000);
+  assert.equal(f.store.peek("other"), undefined);
+});
+
 /** The warm-up as the server starts it, asking for this one answer. */
 const warmUp = (f: ReturnType<typeof setup>) =>
   warmPublicResults(async (_path, waitUntil) => new Response(await f.store.read("feed", f.verify, waitUntil)), ["/api/feed"]);

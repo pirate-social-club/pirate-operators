@@ -1,32 +1,56 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import {
   BaseError,
+  BlockNotFoundError,
   ContractFunctionRevertedError,
   ExecutionRevertedError,
+  TransactionReceiptNotFoundError,
   type PublicClient,
 } from "viem";
 import { CommunityError } from "../packages/community/common.ts";
-import { isRegistrationAnchorFallbackAllowed } from "./community-registration-block.ts";
+import { MediaError } from "../packages/community-media/validation.ts";
+import { Mp3WindowFailure } from "../packages/moderation/mp3-frames.ts";
 
 /** The chain could not be asked. Nothing was refused. `cause` is the error the
  * reader reported, which is what a waiting request still gets. */
 export class ChainUnreachable extends Error {}
-export const chainUnreachable = (error: unknown) =>
-  error instanceof ChainUnreachable || isRegistrationAnchorFallbackAllowed(error);
 
-/** Whether the chain or verified reader explicitly refused authority (as opposed
- * to a transport/runtime outage whose wording no list knows, such as workerd's
- * dropped-connection errors). */
+const NOT_REFUSED = new Set([
+  "community_authority_unavailable", "community_registration_confirming",
+  "public_index_catching_up", "posts_not_confirmed", "catalog_pending",
+  "public_result_busy", "public_audio_proof_expired",
+]);
+const CHAIN_NOT_FOUND = new Set(["TransactionReceiptNotFoundError", "BlockNotFoundError"]);
+const MP3_TRANSIENT = new Set(["aborted", "stream_failed"]);
+
+function chainNotFound(error: unknown): boolean {
+  const seen = new Set<object>();
+  for (let cur: unknown = error; cur && typeof cur === "object" && !seen.has(cur); cur = (cur as { cause?: unknown }).cause) {
+    seen.add(cur);
+    if (cur instanceof TransactionReceiptNotFoundError || cur instanceof BlockNotFoundError ||
+        (cur instanceof Error && CHAIN_NOT_FOUND.has(cur.name)))
+      return true;
+  }
+  return false;
+}
+
+/** Whether the chain or verified reader explicitly refused authority. */
 export const authorityRefused = (error: unknown) =>
   error instanceof CommunityError
-    ? error.code !== "community_authority_unavailable" &&
-      error.code !== "community_registration_confirming"
+    ? !NOT_REFUSED.has(error.code)
     : error instanceof BaseError &&
-      !!error.walk(
-        (part) =>
-          part instanceof ContractFunctionRevertedError ||
-          part instanceof ExecutionRevertedError,
-      );
+      !!error.walk((part) => part instanceof ContractFunctionRevertedError || part instanceof ExecutionRevertedError);
+
+/** Real refusals: coded CommunityError (outside NOT_REFUSED), MediaError,
+ * non-transient Mp3WindowFailure, EVM reverts, and receipt/block not-found. */
+export const answerRefused = (error: unknown) =>
+  !(error instanceof ChainUnreachable) &&
+  (authorityRefused(error) ||
+    error instanceof MediaError ||
+    (error instanceof Mp3WindowFailure && !MP3_TRANSIENT.has(error.reason)) ||
+    chainNotFound(error));
+
+export const chainUnreachable = (error: unknown) => !answerRefused(error);
 
 /** The proof a read belongs to. Several run at a time on one client, and one
  * proof's network failure must not excuse another one's refusal. */

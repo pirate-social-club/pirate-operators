@@ -4,10 +4,22 @@
 // removed clip or song that any of the opening answers still shows.
 import assert from "node:assert/strict";
 import test from "node:test";
+import {
+  BaseError,
+  BlockNotFoundError,
+  ContractFunctionRevertedError,
+  encodeErrorResult,
+  ExecutionRevertedError,
+  HttpRequestError,
+  TransactionReceiptNotFoundError,
+  type Hex,
+} from "viem";
 import { CommunityError } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import { postsAbi } from "../packages/community/post-chain.ts";
 import type { PublicReadPorts } from "../services/community-public.ts";
 import { ChainUnreachable } from "../services/public-chain-watch.ts";
+import { saveCheckedState } from "../services/public-checked-state.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "../services/public-song-feed.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
 
@@ -154,21 +166,66 @@ test("Home opens on kept answers, and none of them shows what was removed", { ti
   });
 });
 
-test("a refused configuration is not kept, one that could not be read is", async () => {
-  const store = createPublicResults(() => 1_000),
-    communityId = "community",
-    config = { communityId } as unknown as CommunityConfig,
+test("dropped connections and a stalled chain keep the answer and saved state; only real refusals drop them", async () => {
+  const communityId = "community",
+    config = { communityId, configurationRevision: 1 } as unknown as CommunityConfig,
+    stateKey = `public-checked-state/v1/${communityId}.json`,
+    hash = ("0x" + "22".repeat(32)) as Hex;
+  let now = 1_000,
+    read: () => Promise<CommunityConfig> = async () => config;
+  const store = createPublicResults(() => now),
+    objects = new Map<string, string>([[stateKey, '{"saved":true}']]),
+    bucket = {
+      delete: async (key: string) => { objects.delete(key); },
+    } as unknown as R2Bucket,
+    input = { store, communityId, configuration: () => read(), background: () => {} },
+    checkSongs = () => publicSongFeed({ ...input, renew: true, db: {} as D1Database, reads: {} as PublicReadPorts }),
     held = () => store.peek(`configuration:${communityId}`);
-  let read = async () => config;
-  const input = { store, communityId, configuration: () => read(), background: () => {} },
-    checkSongs = () => publicSongFeed({ ...input, renew: true, db: {} as D1Database, reads: {} as PublicReadPorts });
+
   assert.equal(await publicConfiguration(input), config);
-  read = async () => { throw new ChainUnreachable("chain_unreachable", { cause: new CommunityError("no_chain", 503) }); };
-  await assert.rejects(checkSongs());
-  assert.ok(held(), "an outage says nothing about it");
-  read = async () => { throw new CommunityError("community_authority_unavailable", 503); };
-  await assert.rejects(checkSongs());
-  assert.equal(held(), undefined, "a refusal found while checking the songs ends it too");
-  await assert.rejects(publicConfiguration(input), { code: "community_authority_unavailable" });
-  assert.equal(held(), undefined);
+  const outages: [string, unknown][] = [
+    ["ChainUnreachable", new ChainUnreachable("chain_unreachable", { cause: new CommunityError("no_chain", 503) })],
+    ["workerd dropped connection", new Error("Network connection lost.")],
+    ["viem HttpRequestError without status", new HttpRequestError({ url: "https://rpc.example", cause: new TypeError("Network connection lost.") })],
+    ["stalled chain", new CommunityError("community_authority_unavailable", 503)],
+  ];
+  for (const [label, failure] of outages) {
+    read = async () => { throw failure; };
+    await assert.rejects(checkSongs());
+    assert.ok(held(), `${label}: kept configuration stays`);
+    assert.equal(store.refused(`configuration:${communityId}`), false, `${label}: way back stays open`);
+    assert.equal(await saveCheckedState({ store, db: {} as D1Database, bucket, communityId, now: () => now }), "unchanged", `${label}: saved state stays`);
+    assert.ok(objects.has(stateKey), `${label}: R2 file stays on disk`);
+  }
+  // Kept answer lives its 90 seconds, not longer.
+  now += 89_000;
+  assert.ok(held(), "still served at 89 s");
+  now += 2_000;
+  assert.equal(held(), undefined, "gone after 90 s");
+  assert.equal(store.refused(`configuration:${communityId}`), false, "expiry is not a refusal");
+
+  // Every real authority refusal kind drops the held configuration, marks refused, and deletes R2.
+  const refusals: [string, unknown][] = [
+    ["CommunityError configuration changed", new CommunityError("community_configuration_changed", 503)],
+    ["ContractFunctionRevertedError", new ContractFunctionRevertedError({
+      abi: postsAbi,
+      functionName: "getPost",
+      data: encodeErrorResult({ abi: postsAbi, errorName: "UnknownPost" }),
+    })],
+    ["ExecutionRevertedError", new BaseError("call failed", { cause: new ExecutionRevertedError({ message: "execution reverted" }) })],
+    ["TransactionReceiptNotFoundError", new TransactionReceiptNotFoundError({ hash })],
+    ["BlockNotFoundError", new BlockNotFoundError({ blockNumber: 1n })],
+  ];
+  for (const [label, failure] of refusals) {
+    now += 1_000;
+    objects.set(stateKey, '{"saved":true}');
+    read = async () => config;
+    assert.equal(await publicConfiguration(input), config);
+    read = async () => { throw failure; };
+    await assert.rejects(checkSongs());
+    assert.equal(held(), undefined, `${label}: drops kept configuration`);
+    assert.equal(store.refused(`configuration:${communityId}`), true, `${label}: marks refused`);
+    assert.equal(await saveCheckedState({ store, db: {} as D1Database, bucket, communityId, now: () => now }), "removed", `${label}: deletes saved state`);
+    assert.equal(objects.has(stateKey), false, `${label}: R2 file deleted`);
+  }
 });

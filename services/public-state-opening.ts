@@ -15,6 +15,7 @@ import {
 } from "../packages/community/post-chain.ts";
 import { directoryV3Abi, type Web2DirectoryProfile } from "../packages/community/web2-directory.ts";
 import { validateWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
+import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
 import {
   carryOver,
@@ -96,35 +97,53 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
   if (newer) return "nothing" as const;
   const forget = carryOver(store, state),
     { rows, local, songs, clips } = await fittingState(db, state),
+    [songRows, jobRows] = JSON.parse(local) as [SongRow[], JobRow[]],
+    latest = new Map<string, SongRow>(),
     expected = new Map<string, Expected>();
   // The rows are the ones the saved proofs were made with.
-  for (const row of (JSON.parse(local) as [SongRow[]])[0])
-    if (row.revision >= (expected.get(row.post_id)?.revision ?? 0))
+  for (const row of songRows)
+    if (row.revision >= (latest.get(row.post_id)?.revision ?? 0)) {
+      latest.set(row.post_id, row);
       expected.set(row.post_id, { revision: row.revision, sha256: row.manifest_sha256 });
+    }
   for (const { videoPost } of rows)
     if (videoPost) expected.set(videoPost.postId, { revision: 1, sha256: videoPost.manifest.sha256 });
+  const acked = new Map<string, boolean>();
+  for (const job of jobRows)
+    acked.set(job.post_id, (acked.get(job.post_id) ?? false) || job.reservation_id !== null || job.open === 1);
   const shown = new Set(clips.map((clip) => clip.id)),
     asked = new Set([
       ...songs.map(({ view }) => view.manifest.postId),
-      ...rows.flatMap(({ id, videoPost, publicSong }) =>
-        shown.has(id) && videoPost && publicSong ? [videoPost.postId, publicSong.postId] : [],
+      ...rows.flatMap(({ id, publicationConsent, videoPost, publicSong }) =>
+        videoPost && publicSong
+          ? shown.has(id) ? [videoPost.postId, publicSong.postId]
+          : publicationConsent === VIDEO_CONSENT ? [videoPost.postId] : []
+          : [],
       ),
     ]),
     judge = await changesSince(input, state, expected, [...asked]),
     unchanged = (block: SavedBlock, ...postIds: string[]) => judge(block, ...postIds) === "unchanged";
   const views = songs.filter(({ view }) => unchanged(state.songs.block, view.manifest.postId)),
+    viewIds = new Set(views.map(({ view }) => view.manifest.postId)),
+    songsComplete =
+      views.length > 0 &&
+      ![...latest.values()].some((row) =>
+        !row.quarantined && !(row.change && (JSON.parse(row.change) as { withdrawnAt?: number }).withdrawnAt) &&
+        (row.schema !== "pirate.community-post/4" || acked.get(row.post_id)) && !viewIds.has(row.post_id)) &&
+      ![...acked.keys()].some((postId) => !latest.has(postId) && !viewIds.has(postId)),
     fitting = new Map(clips.map((clip) => [clip.id, clip])),
     page = rows.map((record) => {
       const clip = fitting.get(record.id),
         video = record.videoPost?.postId,
         song = record.publicSong?.postId;
-      if (!clip || !video || !song) return { record };
+      if (!video || !song || record.publicationConsent !== VIDEO_CONSENT) return { record, refused: true as const };
+      if (!clip) return judge.replaced(video) ? { record, refused: true as const } : { record };
       // By the clip's own block: it may be older than that of the songs.
       const verdict = judge(clip.block, video, song);
       if (verdict !== "unchanged") {
         // A block this node does not have yet says nothing.
         if (verdict === "changed") forget(clip.id);
-        return { record };
+        return { record, refused: true as const };
       }
       const { title, artist, published, block, provedAt } = clip;
       return {
@@ -132,14 +151,15 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
         proof: { title, ...(artist ? { artist } : {}), published, block: head(block) },
         provedAt,
       };
-    });
-  // An empty feed would say that there are no songs. That needs a real check.
-  if (!views.length || expired()) return "nothing" as const;
+    }),
+    clipsComplete = page.some(({ proof }) => proof) && page.every(({ proof, refused }) => proof || refused);
+  // An empty or incomplete feed needs a real check.
+  if (!views.length || (!songsComplete && !clipsComplete) || expired()) return "nothing" as const;
   const config = state.configuration.value;
   openSongs(
     store,
     { config, block: head(state.configuration.block) },
-    { posts: views.map(({ view }) => view), songs: local, block: head(state.songs.block) },
+    songsComplete ? { posts: views.map(({ view }) => view), songs: local, block: head(state.songs.block) } : undefined,
     at,
     state.savedAt,
   );
@@ -150,8 +170,12 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
 interface SongRow {
   readonly post_id: string;
   readonly revision: number;
+  readonly quarantined: number;
   readonly manifest_sha256: string;
+  readonly schema: string | null;
+  readonly change: string | null;
 }
+interface JobRow { readonly post_id: string; readonly reservation_id: string | null; readonly open?: number }
 /** What the chain says of a post now if it is still the one that was proved. */
 interface Expected {
   readonly revision: number;
@@ -268,12 +292,16 @@ async function changesSince(
       );
     }),
   );
-  return (block: SavedBlock, ...ids: string[]) =>
-    !known(block)
-      ? ("unknown" as const)
-      : intact(block) && ids.every((id) => same.has(id))
-        ? ("unchanged" as const)
-        : ("changed" as const);
+  const replaced = new Set(postIds.filter((id, index) => current[index] && !same.has(id)));
+  return Object.assign(
+    (block: SavedBlock, ...ids: string[]) =>
+      !known(block)
+        ? ("unknown" as const)
+        : intact(block) && ids.every((id) => same.has(id))
+          ? ("unchanged" as const)
+          : ("changed" as const),
+    { replaced: (id: string) => replaced.has(id) },
+  );
 }
 
 function unknownPost(error: unknown) {
