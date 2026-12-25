@@ -158,7 +158,7 @@ export function CommunityPostCard(props: {
         <Show when={props.post.kind === "video" ? props.post : undefined}>
           {(video) => (
             <div
-              class="relative z-10 aspect-[9/16] w-[252px] max-w-full overflow-hidden rounded-xl bg-muted"
+              class="relative z-10 flex h-[448px] w-full justify-center overflow-hidden rounded-xl bg-muted"
               data-community-video={video().id}
             >
               {video().video}

@@ -10,6 +10,10 @@ import {
   type ProfileClient,
 } from "../src/shell/profiles/client.ts";
 import type { OwnerProfile } from "../../../packages/community-profile/contracts.ts";
+const fixtureVideoUrl = new URL(
+  "./dance-fixtures/paper-neutral-avc-aac.mp4",
+  import.meta.url,
+).href;
 export function ProfileCompositionInput(props: {
   scenario:
     | "empty"
@@ -115,7 +119,7 @@ export function ProfileCompositionInput(props: {
         id: `video-${hours}`,
         title: "Harbor lights",
         readyAt: hoursAgo(hours),
-        playbackUrl: "/storybook/silence.wav",
+        playbackUrl: fixtureVideoUrl,
       })),
       nextCursor: null,
     }),

@@ -185,7 +185,7 @@ export function DanceResultPage(props: {
           {(value) => (
             <>
               <section
-                class="flex flex-1 flex-col items-center gap-4 pb-8 pt-8 text-center"
+                class="flex flex-1 flex-col items-center justify-center gap-4 pb-8 pt-8 text-center"
                 aria-label="Dance review result"
                 aria-live="polite"
               >
