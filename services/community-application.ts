@@ -2604,6 +2604,7 @@ async function communityFetchBusiness(
       const liveHost = hostAvailable();
       const view: CommunitySessionView = {
         authenticated: true,
+        communityId: context.communityId,
         authorId: session.author_id,
         mossAddress: session.wallet,
         csrf: session.csrf_token,

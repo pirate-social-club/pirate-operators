@@ -1676,6 +1676,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     mega: Awaited<ReturnType<typeof moss>>,
     attempt: number,
     known?: `0x${string}`,
+    options?: { keepSessionOnUnread?: boolean },
   ) {
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     setSignInSheet(null);
@@ -1713,10 +1714,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     // Only the session here: the page (and any Study link) opens once, after
     // the permission below is settled.
-    await refreshSession({ keep: false });
+    const minAppliedRead = sessionRead + 1;
+    await refreshSession({ keep: options?.keepSessionOnUnread === true });
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     if (!session()) throw new Error("Couldn’t sign in. Try again.");
     rememberSignIn(account.address);
+    return {
+      address: account.address,
+      freshRead: appliedRead >= minAppliedRead && appliedRead === sessionRead,
+    };
   }
   function openPendingSignInLearning() {
     const target = pendingSignInLearning;
@@ -1754,6 +1760,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     sessionRead++;
     forgetEarlyReads();
+    earlyVideos = undefined;
     invalidateDance();
     composerRuntime.invalidate();
     toast.clear();
@@ -1787,7 +1794,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setSignInSheet(null);
     const mega = await signInGuard.awaitActive(attempt, moss());
     const known = await accountForSignIn(mega, attempt);
-    await holdWallet("shared", () => signInOnce(mega, attempt, known));
+    const firstAttempt = await holdWallet("shared", () => signInOnce(mega, attempt, known));
     // Results are always public. A session still reads "off" when an old
     // withdrawal is on record, or when a slow check meant this sign-in was not
     // yet recorded as the publication permission. Either way, clear any old
@@ -1795,7 +1802,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // unavailable, stay signed in; signing in again later completes it.
     const current = session();
     let declined = false;
+    let secondAttempt = false;
     if (current?.publicResults === "off") {
+      secondAttempt = true;
       const cleared = await signInGuard.awaitActive(
         attempt,
         post("/api/learning/public-results/on", {}, current.csrf).then(
@@ -1809,7 +1818,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (cleared) {
         setSignInSheet(null);
         try {
-          await holdWallet("shared", () => signInOnce(mega, attempt, known));
+          await holdWallet("shared", () =>
+            signInOnce(mega, attempt, known, { keepSessionOnUnread: true }),
+          );
         } catch (error) {
           if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
           declined = error instanceof SignInCancelledByUser;
@@ -1817,8 +1828,41 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       }
     }
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
-    if (!declined) setSignInSheet("working");
-    await refresh();
+    const verified = session();
+    const shownBoot = boot();
+    const shownFeed = feed();
+    const canSkipRefresh =
+      !secondAttempt &&
+      firstAttempt.freshRead &&
+      verified !== null &&
+      verified.publicResults !== "off" &&
+      verified.publicResults !== "pending" &&
+      verified.mossAddress.toLowerCase() === firstAttempt.address.toLowerCase() &&
+      shownBoot !== null &&
+      verified.communityId === shownBoot.communityId &&
+      shownFeed !== null &&
+      shownFeed.communityId === shownBoot.communityId &&
+      committedGen === bootGeneration &&
+      bootGeneration > 0 &&
+      !bootPending() &&
+      !publicRefreshing() &&
+      !opening() &&
+      !notOpen() &&
+      !error() &&
+      !accountInDoubt() &&
+      sessionStatus() === "ready";
+    if (canSkipRefresh) {
+      earlyVideos = undefined;
+      if (capabilitiesReady() && !capabilities()) {
+        setCapabilitiesReady(false);
+        void refreshCapabilities(bootGeneration);
+      } else if (chainWaiting()) {
+        void refreshCapabilities(bootGeneration);
+      }
+    } else {
+      if (!declined) setSignInSheet("working");
+      await refresh();
+    }
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     if (!session()) {
       throw new Error("Couldn’t sign in. Try again.");

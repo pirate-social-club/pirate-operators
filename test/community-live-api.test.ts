@@ -3371,7 +3371,8 @@ test("packaged Live requires all five settings, hides Go live and refuses direct
       for (const auth of [hostAuth, ownerAuth, otherAuth]) {
         const session = (await (
           await callApp(allAbsentEnv, "/api/session", { headers: { cookie: auth.cookie } })
-        ).json()) as { liveHost?: boolean };
+        ).json()) as { communityId?: string; liveHost?: boolean };
+        assert.equal(session.communityId, configuration.communityId);
         assert.equal(session.liveHost, false);
         const setup = await callApp(allAbsentEnv, "/api/live/setup", {
           method: "POST",

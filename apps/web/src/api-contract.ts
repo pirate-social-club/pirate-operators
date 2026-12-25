@@ -49,6 +49,8 @@ export interface CreatorConnectionView {
 }
 export interface CommunitySessionView {
   authenticated: true;
+  /** Present on current servers so the client can bind the session to the loaded community. */
+  communityId?: string;
   authorId: string;
   mossAddress: string;
   csrf: string;

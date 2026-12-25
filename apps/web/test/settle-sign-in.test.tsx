@@ -1,0 +1,457 @@
+// Settling sign-in through the real app entry with HTTP and the MOSS SDK stubbed.
+// Ways this can fail:
+//  1. A normal sign-in re-reads the community config, feed, capabilities,
+//     session, or reward offers even though the verified session matches the
+//     committed community and account, or reuses a pre-sign-in video read.
+//  2. Skipping the second refresh aborts or duplicates a delayed /api/capabilities
+//     read, or leaves a failed initial /api/capabilities read stuck.
+//  3. A same-origin community switch, missing communityId, or mismatched session
+//     account skips the full refresh.
+//  4. A 401 session check after verify closes silently instead of failing.
+//  5. A V4 public-results second prompt loses the first session on a 5xx
+//     session check, skips refresh on decline/failed verify, or accepts a 401.
+import { afterEach, beforeEach, expect, test, vi } from "vitest";
+import { browser } from "./support/song-post.tsx";
+
+vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 });
+
+const COMMUNITY_A = "0x" + "1".repeat(64);
+const COMMUNITY_B = "0x" + "2".repeat(64);
+const AUTHOR = "0x" + "3".repeat(64);
+const WALLET_A = ("0x" + "4".repeat(40)) as `0x${string}`;
+const WALLET_B = ("0x" + "5".repeat(40)) as `0x${string}`;
+const CONFIG = "/.well-known/pirate-client.json";
+
+type SessionReply =
+  | number
+  | {
+      readonly communityId?: string | null;
+      readonly mossAddress?: string;
+      readonly csrf?: string;
+      readonly publicResults?: "on" | "pending" | "off" | "unavailable";
+    };
+
+let wallet: {
+  connected: `0x${string}` | null;
+  connectAddress: `0x${string}`;
+  signOutcomes: Array<"success" | "cancelled">;
+};
+
+const walletStub = {
+  initialise: async () => {},
+  status: () =>
+    wallet.connected
+      ? { status: "connected" as const, address: wallet.connected, network: "testnet" as const }
+      : { status: "disconnected" as const, network: "testnet" as const },
+  disconnect: async () => {
+    wallet.connected = null;
+    return { status: "disconnected" as const, network: "testnet" as const };
+  },
+  connect: async (request?: { address?: `0x${string}` }) => {
+    const address = request?.address ?? wallet.connected ?? wallet.connectAddress;
+    wallet.connected = address;
+    return { status: "connected" as const, address, network: "testnet" as const };
+  },
+  signMessage: async () => {
+    const outcome = wallet.signOutcomes.shift() ?? "success";
+    if (outcome === "cancelled") return { status: "cancelled" as const };
+    return { status: "success" as const, signature: ("0x" + "a".repeat(130)) as `0x${string}` };
+  },
+};
+
+vi.mock("@megaeth-labs/wallet-sdk", () => ({ mega: walletStub }));
+vi.mock("../src/media/home-feed.tsx", () => ({
+  HomeFeed: (props: { transport?: typeof fetch }) => (
+    <button
+      type="button"
+      data-testid="read-early-videos"
+      onClick={() => void props.transport?.("/api/media/feed")}
+    >
+      Read videos
+    </button>
+  ),
+}));
+
+let server: {
+  communityId: string;
+  communityName: string;
+  publicVideo: boolean;
+  rewards: boolean;
+  capabilitiesGate?: Promise<void>;
+  capabilitiesFailures: number;
+  sessionQueue: SessionReply[];
+  defaultSession: SessionReply;
+  verifyQueue: number[];
+  publicResultsOnCalls: number;
+  challengeCount: number;
+  onVerify?: () => void;
+};
+
+let asked: string[] = [];
+const times = (path: string) => asked.filter((entry) => entry === path).length;
+let host: HTMLElement;
+let dispose: (() => void) | undefined;
+
+async function answer(input: RequestInfo | URL): Promise<Response> {
+  const url = new URL(input instanceof Request ? input.url : String(input), location.href);
+  asked.push(url.pathname);
+  if (url.pathname === CONFIG) {
+    return Response.json({
+      schema: "pirate.community-client-config/1",
+      communityId: server.communityId,
+      canonicalOrigin: location.origin,
+      apiBase: "/api",
+      protocolVersions: [5],
+      defaultLanguage: "en",
+      supportedLanguages: ["en"],
+      mirrors: [],
+      ...(server.publicVideo ? { publicVideo: true } : {}),
+    });
+  }
+  if (url.pathname === "/api/public/community") {
+    return Response.json({
+      communityId: server.communityId,
+      name: server.communityName,
+      posts: [],
+      livePosts: [],
+    });
+  }
+  if (url.pathname === "/api/live/posts") {
+    return Response.json({
+      schema: "pirate.community-live-posts/1",
+      communityId: server.communityId,
+      livePosts: [],
+    });
+  }
+  if (url.pathname === "/api/feed") {
+    return Response.json({
+      schema: "pirate.community-feed/1",
+      communityId: server.communityId,
+      posts: [],
+      livePosts: [],
+    });
+  }
+  if (url.pathname === "/api/media/feed") {
+    return Response.json({ schema: "pirate.community-media-feed/1", items: [] });
+  }
+  if (url.pathname === "/api/capabilities") {
+    if (server.capabilitiesGate) await server.capabilitiesGate;
+    if (server.capabilitiesFailures > 0) {
+      server.capabilitiesFailures--;
+      return Response.json({ error: "capabilities_unavailable" }, { status: 503 });
+    }
+    return Response.json({
+      schema: "pirate.community-capabilities/1",
+      signIn: true,
+      creatorConnection: false,
+      upload: true,
+      publication: true,
+      membership: false,
+      study: false,
+      rewards: server.rewards,
+      policyVersion: "pirate-owner-catalog/2026-11-13/1",
+    });
+  }
+  if (url.pathname === "/api/rewards/offers") {
+    return Response.json({ schema: "pirate.reward-offers/1", offers: [] });
+  }
+  if (url.pathname === "/api/session") {
+    const reply = server.sessionQueue.shift() ?? server.defaultSession;
+    if (typeof reply === "number") {
+      return Response.json({ error: "session_error" }, { status: reply });
+    }
+    return Response.json({
+      authenticated: true,
+      ...(reply.communityId === null
+        ? {}
+        : { communityId: reply.communityId ?? server.communityId }),
+      authorId: AUTHOR,
+      mossAddress: reply.mossAddress ?? WALLET_A,
+      csrf: reply.csrf ?? "csrf-1",
+      creator: null,
+      pendingConnection: null,
+      publicResults: reply.publicResults ?? "unavailable",
+      publisher: false,
+    });
+  }
+  if (url.pathname === "/api/auth/challenge") {
+    const n = ++server.challengeCount;
+    return Response.json({ id: `challenge-${n}`, message: `Sign in #${n}` });
+  }
+  if (url.pathname === "/api/auth/verify") {
+    const status = server.verifyQueue.shift() ?? 200;
+    if (status !== 200) {
+      return Response.json({ error: "verify_failed" }, { status });
+    }
+    server.onVerify?.();
+    return Response.json({ authenticated: true, csrf: "csrf-1" });
+  }
+  if (url.pathname === "/api/learning/public-results/on") {
+    server.publicResultsOnCalls++;
+    return Response.json({ ok: true });
+  }
+  return Response.json({ error: "not_found" }, { status: 404 });
+}
+
+async function open(
+  set: Partial<typeof server> = {},
+  path = "/#/community",
+) {
+  server = {
+    communityId: COMMUNITY_A,
+    communityName: "Harbor Collective",
+    publicVideo: false,
+    rewards: false,
+    capabilitiesFailures: 0,
+    sessionQueue: [401],
+    defaultSession: { communityId: COMMUNITY_A, mossAddress: WALLET_A, publicResults: "unavailable" },
+    verifyQueue: [],
+    publicResultsOnCalls: 0,
+    challengeCount: 0,
+    ...set,
+  };
+  history.replaceState(null, "", path);
+  host = document.body.appendChild(document.createElement("div"));
+  host.id = "app";
+  vi.resetModules();
+  const app = await import("../src/live/entry.tsx");
+  dispose = app.disposeApplication;
+}
+
+const bodyText = () => document.body.textContent ?? "";
+const button = (name: string) =>
+  [...document.querySelectorAll("button")].find(
+    (node) => node.textContent!.trim() === name,
+  );
+const until = <T,>(check: () => T) =>
+  vi.waitFor(
+    () => {
+      const value = check();
+      if (!value) throw new Error(`Still waiting: ${bodyText()}`);
+      return value;
+    },
+    { timeout: 30_000, interval: 25 },
+  );
+
+beforeEach(() => {
+  vi.stubGlobal("fetch", answer);
+  const platform = browser().platform();
+  vi.stubGlobal("indexedDB", platform.indexedDB);
+  Object.defineProperty(navigator, "locks", { configurable: true, value: platform.locks });
+  localStorage.clear();
+  asked = [];
+  wallet = { connected: null, connectAddress: WALLET_A, signOutcomes: [] };
+});
+
+afterEach(() => {
+  dispose?.();
+  dispose = undefined;
+  Reflect.deleteProperty(navigator, "locks");
+  vi.unstubAllGlobals();
+  document.body.replaceChildren();
+});
+
+test("matching Web2 sign-in skips redundant refresh, clears earlyVideos, and reads offers once", async () => {
+  await open({ publicVideo: true, rewards: true }, "/#/");
+  const signIn = await until(() => button("Sign in"));
+  const readVideos = await until(() =>
+    document.querySelector<HTMLButtonElement>('[data-testid="read-early-videos"]'),
+  );
+  // Initial Home load started earlyVideos once before sign-in.
+  expect(times("/api/media/feed")).toBe(1);
+  await until(() => times("/api/capabilities") === 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  signIn.click();
+  await until(() => bodyText().includes("Signed in") && !button("Sign in"));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+  expect(times(CONFIG)).toBe(1);
+  expect(times("/api/public/community")).toBe(1);
+  expect(times("/api/capabilities")).toBe(1);
+  expect(times("/api/session")).toBe(2);
+  expect(times("/api/rewards/offers")).toBe(1);
+
+  // earlyVideos was cleared on sign-in, so videoTransport must issue a fresh fetch.
+  readVideos.click();
+  await until(() => times("/api/media/feed") === 2);
+});
+
+test("delayed /api/capabilities stays in flight across sign-in and commits cleanly once answered", async () => {
+  let releaseCapabilities!: () => void;
+  await open({
+    rewards: true,
+    capabilitiesGate: new Promise<void>((resolve) => {
+      releaseCapabilities = resolve;
+    }),
+  });
+  const signIn = await until(() => button("Sign in"));
+  expect(times("/api/capabilities")).toBe(1);
+
+  signIn.click();
+  await until(() => bodyText().includes("Signed in") && !button("Sign in"));
+  expect(times(CONFIG)).toBe(1);
+  expect(times("/api/public/community")).toBe(1);
+  expect(times("/api/capabilities")).toBe(1);
+  expect(times("/api/session")).toBe(2);
+  expect(times("/api/rewards/offers")).toBe(0);
+
+  releaseCapabilities();
+  await until(() => times("/api/rewards/offers") === 1);
+  expect(times("/api/capabilities")).toBe(1);
+});
+
+test("same-origin community switch falls back to full refresh", async () => {
+  await open({
+    sessionQueue: [401, { communityId: COMMUNITY_B, mossAddress: WALLET_A }],
+    defaultSession: { communityId: COMMUNITY_B, mossAddress: WALLET_A },
+    onVerify: () => {
+      server.communityId = COMMUNITY_B;
+      server.communityName = "North Pier";
+    },
+  });
+  const signIn = await until(() => button("Sign in"));
+  expect(bodyText()).toContain("Harbor Collective");
+
+  signIn.click();
+  await until(() => bodyText().includes("Signed in") && bodyText().includes("North Pier"));
+  expect(times(CONFIG)).toBe(2);
+  expect(times("/api/public/community")).toBe(2);
+  expect(times("/api/capabilities")).toBe(2);
+  expect(times("/api/session")).toBe(3);
+});
+
+test("missing communityId or mismatched session address falls back to full refresh", async () => {
+  await open({
+    sessionQueue: [401, { communityId: null, mossAddress: WALLET_A }],
+    defaultSession: { communityId: null, mossAddress: WALLET_A },
+  });
+  (await until(() => button("Sign in"))).click();
+  await until(() => bodyText().includes("Signed in") && !button("Sign in"));
+  expect(times(CONFIG)).toBe(2);
+  expect(times("/api/public/community")).toBe(2);
+  expect(times("/api/session")).toBe(3);
+
+  dispose?.();
+  dispose = undefined;
+  document.body.replaceChildren();
+  localStorage.clear();
+  asked = [];
+  wallet = { connected: null, connectAddress: WALLET_A, signOutcomes: [] };
+
+  await open({
+    sessionQueue: [401, { communityId: COMMUNITY_A, mossAddress: WALLET_B }],
+    defaultSession: { communityId: COMMUNITY_A, mossAddress: WALLET_B },
+  });
+  (await until(() => button("Sign in"))).click();
+  await until(() => bodyText().includes("Signed in") && !button("Sign in"));
+  expect(times(CONFIG)).toBe(2);
+  expect(times("/api/public/community")).toBe(2);
+  expect(times("/api/session")).toBe(3);
+});
+
+test("401 on /api/session after verify still shows failed sign-in sheet", async () => {
+  await open({ sessionQueue: [401, 401], defaultSession: 401 });
+  (await until(() => button("Sign in"))).click();
+  const sheet = await until(() =>
+    document.querySelector('[data-sign-in-state="failed"]'),
+  );
+  expect(sheet.textContent).toContain("Couldn’t sign in");
+  expect(times(CONFIG)).toBe(1);
+  expect(times("/api/public/community")).toBe(1);
+});
+
+test("V4 publicResults off keeps refresh on Study decline and preserves session 1 without working sheet", async () => {
+  wallet.signOutcomes = ["success", "cancelled"];
+  await open({
+    sessionQueue: [
+      401,
+      { communityId: COMMUNITY_A, mossAddress: WALLET_A, csrf: "csrf-1", publicResults: "off" },
+      { communityId: COMMUNITY_A, mossAddress: WALLET_A, csrf: "csrf-1", publicResults: "off" },
+    ],
+    defaultSession: { communityId: COMMUNITY_A, mossAddress: WALLET_A, csrf: "csrf-1", publicResults: "off" },
+  });
+  (await until(() => button("Sign in"))).click();
+  await until(() => bodyText().includes("Signed in") && !button("Sign in"));
+  expect(server.publicResultsOnCalls).toBe(1);
+  expect(times("/api/auth/verify")).toBe(1);
+  expect(times(CONFIG)).toBe(2);
+  expect(times("/api/public/community")).toBe(2);
+});
+
+test("V4 second attempt preserves session 1 on failed verify or 5xx session check, and still refuses 401", async () => {
+  // Failed second verify (500) -> falls back to refresh() and stays signed in.
+  await open({
+    sessionQueue: [
+      401,
+      { communityId: COMMUNITY_A, mossAddress: WALLET_A, csrf: "csrf-1", publicResults: "off" },
+      { communityId: COMMUNITY_A, mossAddress: WALLET_A, csrf: "csrf-1", publicResults: "off" },
+    ],
+    defaultSession: { communityId: COMMUNITY_A, mossAddress: WALLET_A, csrf: "csrf-1", publicResults: "off" },
+    verifyQueue: [200, 500],
+  });
+  (await until(() => button("Sign in"))).click();
+  await until(() => bodyText().includes("Signed in") && !button("Sign in"));
+  expect(server.publicResultsOnCalls).toBe(1);
+  expect(times("/api/auth/verify")).toBe(2);
+  expect(times(CONFIG)).toBe(2);
+
+  // 5xx on second /api/session and refresh -> keepSessionOnUnread keeps Session 1 alive.
+  dispose?.();
+  dispose = undefined;
+  document.body.replaceChildren();
+  localStorage.clear();
+  asked = [];
+  wallet = { connected: null, connectAddress: WALLET_A, signOutcomes: [] };
+
+  await open({
+    sessionQueue: [
+      401,
+      { communityId: COMMUNITY_A, mossAddress: WALLET_A, csrf: "csrf-1", publicResults: "off" },
+      500,
+      500,
+    ],
+    defaultSession: 500,
+  });
+  (await until(() => button("Sign in"))).click();
+  await until(() => bodyText().includes("Signed in") && !button("Sign in"));
+  expect(times("/api/auth/verify")).toBe(2);
+  expect(times(CONFIG)).toBe(2);
+
+  // 401 on second /api/session -> still clears Session 1 and shows failed sheet.
+  dispose?.();
+  dispose = undefined;
+  document.body.replaceChildren();
+  localStorage.clear();
+  asked = [];
+  wallet = { connected: null, connectAddress: WALLET_A, signOutcomes: [] };
+
+  await open({
+    sessionQueue: [
+      401,
+      { communityId: COMMUNITY_A, mossAddress: WALLET_A, csrf: "csrf-1", publicResults: "off" },
+      401,
+      401,
+    ],
+    defaultSession: 401,
+  });
+  (await until(() => button("Sign in"))).click();
+  await until(() => document.querySelector('[data-sign-in-state="failed"]'));
+  expect(times("/api/auth/verify")).toBe(2);
+  expect(times(CONFIG)).toBe(2);
+});
+
+test("failed initial /api/capabilities retries non-blockingly on fast-path sign-in", async () => {
+  await open({ capabilitiesFailures: 1, rewards: true });
+  const signIn = await until(() => button("Sign in"));
+  await until(() => times("/api/capabilities") === 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  signIn.click();
+  await until(() => bodyText().includes("Signed in") && !button("Sign in"));
+  await until(() => times("/api/capabilities") === 2 && times("/api/rewards/offers") === 1);
+  expect(times(CONFIG)).toBe(1);
+  expect(times("/api/public/community")).toBe(1);
+  expect(times("/api/session")).toBe(2);
+});
