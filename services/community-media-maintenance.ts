@@ -1,5 +1,4 @@
 import {
-  clearVideoTrim,
   forgetVerifiedLocalVideo,
   removeVideo,
   videoRemoved,
@@ -7,7 +6,11 @@ import {
 import { forgetVerifiedR2Audio } from "./community-public.ts";
 import type { CommunityMedia } from "./community-media.ts";
 import { MEDIA_LEASE_MS } from "./community-media-jobs.ts";
-import { forgetMediaPlayed, videoPlayedKey } from "./media-cache-state.ts";
+import {
+  clearMediaCacheRefusal,
+  forgetMediaNotBefore,
+  videoNotBeforeKey,
+} from "./media-cache-state.ts";
 import { publicIpfsCacheKey } from "./public-ipfs-cache.ts";
 import { trimPublishedMediaCache } from "./published-media-cache.ts";
 import {
@@ -62,10 +65,14 @@ async function eraseLocalMedia(service: CommunityMedia, record: MediaRecord) {
     ]);
     forgetVerifiedR2Audio(service.ports.bucket, legacy);
   }
-  clearVideoTrim(record.id);
-  await forgetMediaPlayed(
+  await clearMediaCacheRefusal(
     service.ports.repository.db,
-    videoPlayedKey(record.communityId, record.id),
+    record.communityId,
+    record.id,
+  );
+  await forgetMediaNotBefore(
+    service.ports.repository.db,
+    videoNotBeforeKey(record.communityId, record.id),
   );
 }
 
@@ -308,7 +315,6 @@ export async function recoverCommunityMedia(
       mediaPrefix: (id) => service.prefix(id),
       diskRoom: service.ports.diskRoom,
       cacheLimitBytes: service.ports.cacheLimitBytes,
-      onDropSongAudio: service.ports.onDropSongAudio,
     });
   }
   return records.length === 100 ? records.at(-1)!.id : null;

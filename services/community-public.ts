@@ -4,7 +4,11 @@ import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { PublicSongView } from "../packages/community/application-api.ts";
 import { awaitingCatalog } from "../packages/community/confirmed-post.ts";
 import { songArtworkUrl } from "../packages/community/song-artwork.ts";
-import { ipfsPlayedKey, noteMediaPlayed } from "./media-cache-state.ts";
+import {
+  ipfsNotBeforeKey,
+  noteMediaNotBefore,
+  noteMediaNotBeforeSync,
+} from "./media-cache-state.ts";
 import {
   fetchPublicIpfs,
   readBoundedStream,
@@ -24,16 +28,20 @@ import { proofsAtOnce } from "../packages/community/chain.ts";
 import { together, type PostsProfile } from "../packages/community/post-chain.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
 import { studySourceLines } from "../packages/study/public-source.ts";
-import { songChangeKey, songChanges } from "./song-changes.ts";
+import { songChange, songChangeKey, songChanges } from "./song-changes.ts";
 import { songPosts } from "./song-posts.ts";
 import {
   isRegistrationAnchorFallbackAllowed,
   postsIndexProfile,
 } from "./community-registration-block.ts";
 import {
+  abortableTransport,
   bucketOfPublicIpfsCache,
-  fetchCachedPublicIpfs,
+  DOWNLOAD_SHARE_BUDGET_MS,
+  hasPublicIpfsWriteBackRoom,
   publicIpfsCacheKey,
+  readOnlyPublicIpfsCache,
+  shareBucketDownload,
   VERIFIED_R2_TTL_MS,
   verifyPublicIpfsBytes,
   watchVerifiedR2Stream,
@@ -602,6 +610,23 @@ export async function publicAuthorSongs(
   });
   return views;
 }
+function recordSongPlay(
+  db: D1Database,
+  key: string,
+  at: number,
+  ports: PublicReadPorts,
+  nonBlocking: boolean,
+): Promise<void> | undefined {
+  const persist = noteMediaNotBeforeSync(db, key, at);
+  if (!persist) return undefined;
+  if (nonBlocking) {
+    if (ports.background) ports.background(persist());
+    else void persist();
+    return undefined;
+  }
+  return persist();
+}
+
 export async function publicSongResource(
   request: Request,
   db: D1Database,
@@ -682,17 +707,25 @@ export async function publicSongResource(
   }
   const audio = record.post.media.find((m) => m.role === "audio")!;
   const audioEtag = `"${audio.sha256}"`;
+  const notBeforeKey = ipfsNotBeforeKey(
+    record.post.communityId,
+    audio.uri,
+    audio.sha256,
+  );
   const now = ports.now ?? Date.now;
   headers.set("content-type", "audio/mpeg");
   headers.set("accept-ranges", "bytes");
   headers.set("etag", audioEtag);
   if (etagMatches(request.headers.get("if-none-match"), audioEtag)) {
     await provedAudio?.revalidate();
-    await noteMediaPlayed(
+    const saving = recordSongPlay(
       db,
-      ipfsPlayedKey(record.post.communityId, audio.uri, audio.sha256),
+      notBeforeKey,
       now(),
+      ports,
+      Boolean(provedAudio),
     );
+    if (saving) await saving;
     headers.delete("content-type");
     return new Response(null, { status: 304, headers });
   }
@@ -804,11 +837,14 @@ export async function publicSongResource(
         if (warmResult.kind === "head") {
           return new Response(null, { status: partial ? 206 : 200, headers });
         }
-        await noteMediaPlayed(
+        const saving = recordSongPlay(
           db,
-          ipfsPlayedKey(record.post.communityId, audio.uri, audio.sha256),
+          notBeforeKey,
           nowMs,
+          ports,
+          Boolean(provedAudio),
         );
+        if (saving) await saving;
         return new Response(warmResult.body as unknown as BodyInit, {
           status: partial ? 206 : 200,
           headers,
@@ -819,73 +855,148 @@ export async function publicSongResource(
       bucketVerifiedAudio(r2).delete(cacheKey);
     }
   }
-  let activeRevalidate = provedAudio?.revalidate;
-  if (provedAudio?.verifyFresh && r2 && cacheKey) {
-    let localBytes: Uint8Array<ArrayBuffer> | undefined;
-    let localEtag: string | undefined;
-    let localVersion: string | undefined;
-    let localMatched = false;
-    try {
-      const stored = await r2.get(cacheKey);
-      if (stored) {
-        if (stored.size > audio.byteLength) {
-          await stored.body.cancel();
-        } else {
-          const candidate = await readBoundedStream(stored.body, audio.byteLength);
-          await verifyPublicIpfsBytes(
-            audio.uri,
-            audio.sha256,
-            audio.byteLength,
-            candidate,
-          );
-          if (candidate.length === audio.byteLength) {
-            localBytes = candidate;
-            localEtag = stored.etag;
-            localVersion = stored.version;
-            localMatched = stored.size === audio.byteLength;
+  if (r2 && cacheKey) {
+    type SharedSongResult = {
+      readonly bytes: Uint8Array<ArrayBuffer>;
+      readonly fetchedBack: boolean;
+      readonly revalidate?: () => Promise<void>;
+      readonly changedFresh?: Awaited<
+        ReturnType<NonNullable<NonNullable<typeof provedAudio>["verifyFresh"]>>
+      >;
+    };
+    const resolved = await shareBucketDownload<SharedSongResult>({
+      bucket: r2,
+      key: `${cacheKey}\n${audio.byteLength}`,
+      budgetMs: DOWNLOAD_SHARE_BUDGET_MS,
+      waitUntil: ports.background,
+      read: async (budgetMs, signal) => {
+        let localBytes: Uint8Array<ArrayBuffer> | undefined;
+        let localEtag: string | undefined;
+        let localVersion: string | undefined;
+        let localMatched = false;
+        try {
+          const stored = await r2.get(cacheKey);
+          if (stored) {
+            if (stored.size > audio.byteLength) {
+              await stored.body.cancel();
+            } else {
+              const candidate = await readBoundedStream(
+                stored.body,
+                audio.byteLength,
+              );
+              await verifyPublicIpfsBytes(
+                audio.uri,
+                audio.sha256,
+                audio.byteLength,
+                candidate,
+              );
+              if (candidate.length === audio.byteLength) {
+                localBytes = candidate;
+                localEtag = stored.etag;
+                localVersion = stored.version;
+                localMatched = stored.size === audio.byteLength;
+              }
+            }
+          }
+        } catch {
+          localBytes = undefined;
+        }
+        if (localBytes) {
+          if (localMatched && localEtag) {
+            rememberVerifiedR2Audio(r2, cacheKey, {
+              etag: localEtag,
+              version: localVersion,
+              uri: audio.uri,
+              sha256: audio.sha256,
+              byteLength: audio.byteLength,
+              verifiedAt: now(),
+            });
+          }
+          return { bytes: localBytes, fetchedBack: false };
+        }
+        // Dropped or corrupted local copy: take one fresh look at the chain
+        // before fetching or writing back, never relying on a kept proof.
+        forgetVerifiedR2Audio(r2, cacheKey);
+        let fresh: SharedSongResult["changedFresh"];
+        if (provedAudio?.verifyFresh) {
+          fresh = await provedAudio.verifyFresh();
+          const freshAudio = fresh.record.post.media.find(
+            (m) => m.role === "audio",
+          )!;
+          if (
+            freshAudio.uri !== audio.uri ||
+            freshAudio.sha256 !== audio.sha256 ||
+            freshAudio.byteLength !== audio.byteLength
+          ) {
+            return {
+              bytes: new Uint8Array(0),
+              fetchedBack: false,
+              changedFresh: fresh,
+            };
           }
         }
-      }
-    } catch {
-      localBytes = undefined;
-    }
-    if (localBytes) {
-      if (localMatched && localEtag) {
-        rememberVerifiedR2Audio(r2, cacheKey, {
-          etag: localEtag,
-          version: localVersion,
-          uri: audio.uri,
-          sha256: audio.sha256,
-          byteLength: audio.byteLength,
-          verifiedAt: now(),
-        });
-      }
-      await activeRevalidate?.();
-      if (request.method === "GET") {
-        await noteMediaPlayed(
-          db,
-          ipfsPlayedKey(record.post.communityId, audio.uri, audio.sha256),
-          now(),
+        const { bytes } = await fetchPublicIpfs(
+          audio.uri,
+          audio.sha256,
+          audio.byteLength,
+          abortableTransport(ports.transport, signal),
+          undefined,
+          Date.now() + budgetMs,
         );
-      }
-      if (!partial) {
-        return new Response(request.method === "HEAD" ? null : localBytes, { headers });
-      }
-      return new Response(
-        request.method === "HEAD" ? null : localBytes.slice(start, end + 1),
-        { status: 206, headers },
-      );
-    }
-    // The local file was dropped or replaced/corrupted on disk: end the kept
-    // proof's use and take one fresh look at the chain before fetching or writing back.
-    forgetVerifiedR2Audio(r2, cacheKey);
-    const fresh = await provedAudio.verifyFresh();
-    const freshAudio = fresh.record.post.media.find((m) => m.role === "audio")!;
-    if (
-      freshAudio.uri !== audio.uri ||
-      freshAudio.sha256 !== audio.sha256 ||
-      freshAudio.byteLength !== audio.byteLength
-    ) {
+        insist(
+          bytes.length === audio.byteLength,
+          "public_audio_length_changed",
+          503,
+        );
+        const activeRevalidate = fresh?.revalidate ?? provedAudio?.revalidate;
+        let wroteBack = false;
+        if (
+          ports.contentCache &&
+          (await hasPublicIpfsWriteBackRoom(
+            ports.contentCache,
+            bytes.byteLength,
+          ))
+        ) {
+          try {
+            await ports.contentCache.write(audio.uri, audio.sha256, bytes);
+            wroteBack = true;
+          } catch {
+            wroteBack = false;
+          }
+        }
+        try {
+          if (activeRevalidate) {
+            await activeRevalidate();
+          } else {
+            const change = await songChange(
+              db,
+              record.post.communityId,
+              record.post.postId,
+            );
+            insist(!change.withdrawnAt, "public_song_not_found", 404);
+          }
+        } catch (error) {
+          if (wroteBack) {
+            forgetVerifiedR2Audio(r2, cacheKey);
+            await r2.delete(cacheKey).catch(() => {});
+            forgetVerifiedR2Audio(r2, cacheKey);
+          }
+          throw error;
+        }
+        if (wroteBack) {
+          // Persist "not before" inside the shared flight so an abandoned viewer
+          // never leaves a freshly restored file unprotected.
+          await noteMediaNotBefore(db, notBeforeKey, now(), true);
+        }
+        return {
+          bytes,
+          fetchedBack: wroteBack,
+          revalidate: activeRevalidate,
+        };
+      },
+    });
+    if (resolved.changedFresh) {
+      const fresh = resolved.changedFresh;
       return publicSongResource(request, db, fresh.config, ports, {
         config: fresh.config,
         record: fresh.record,
@@ -893,77 +1004,45 @@ export async function publicSongResource(
         drop: fresh.drop,
       });
     }
-    activeRevalidate = fresh.revalidate;
+    await (resolved.revalidate ?? provedAudio?.revalidate)?.();
+    if (!resolved.fetchedBack && request.method === "GET") {
+      const saving = recordSongPlay(
+        db,
+        notBeforeKey,
+        now(),
+        ports,
+        Boolean(provedAudio),
+      );
+      if (saving) await saving;
+    }
+    if (!partial) {
+      return new Response(request.method === "HEAD" ? null : resolved.bytes, {
+        headers,
+      });
+    }
+    return new Response(
+      request.method === "HEAD" ? null : resolved.bytes.slice(start, end + 1),
+      { status: 206, headers },
+    );
   }
-  let readEtag: string | undefined;
-  let readVersion: string | undefined;
-  let readMatched = false;
-  let wroteBack = false;
-  const localAudioLabel = "r2:verified-public-audio";
-  const observedCache: PublicIpfsCache | undefined =
-    r2 && cacheKey && ports.contentCache
-      ? {
-          label: localAudioLabel,
-          async read(uri, digest, maximum) {
-            if (uri !== audio.uri || digest !== audio.sha256) {
-              return ports.contentCache!.read(uri, digest, maximum);
-            }
-            const stored = await r2.get(cacheKey);
-            if (!stored) return undefined;
-            if (stored.size > maximum) {
-              await stored.body.cancel();
-              insist(false, "ipfs_content_too_large", 503);
-            }
-            readEtag = stored.etag;
-            readVersion = stored.version;
-            readMatched = stored.size === audio.byteLength;
-            return readBoundedStream(stored.body, maximum);
-          },
-          async write(uri, digest, data) {
-            await ports.contentCache!.write(uri, digest, data);
-            wroteBack = true;
-          },
-        }
-      : ports.contentCache;
-  const { bytes, gateway } = await fetchCachedPublicIpfs(
+  const { bytes } = await fetchPublicIpfs(
     audio.uri,
     audio.sha256,
     audio.byteLength,
     ports.transport,
-    observedCache,
-    Infinity,
-    r2,
-    { waitUntil: ports.background },
+    ports.contentCache,
   );
   insist(bytes.length === audio.byteLength, "public_audio_length_changed", 503);
-  if (r2 && cacheKey && gateway === localAudioLabel && readMatched && readEtag) {
-    rememberVerifiedR2Audio(r2, cacheKey, {
-      etag: readEtag,
-      version: readVersion,
-      uri: audio.uri,
-      sha256: audio.sha256,
-      byteLength: audio.byteLength,
-      verifiedAt: now(),
-    });
-  }
-  try {
-    await activeRevalidate?.();
-  } catch (error) {
-    if (wroteBack && r2 && cacheKey) {
-      forgetVerifiedR2Audio(r2, cacheKey);
-      await r2.delete(cacheKey).catch(() => {});
-      forgetVerifiedR2Audio(r2, cacheKey);
-    }
-    throw error;
-  }
-  const fetchedBack = gateway !== localAudioLabel;
-  if (request.method === "GET" || fetchedBack) {
-    await noteMediaPlayed(
+  await provedAudio?.revalidate();
+  if (request.method === "GET") {
+    const saving = recordSongPlay(
       db,
-      ipfsPlayedKey(record.post.communityId, audio.uri, audio.sha256),
+      notBeforeKey,
       now(),
-      fetchedBack,
+      ports,
+      Boolean(provedAudio),
     );
+    if (saving) await saving;
   }
   if (!partial) {
     return new Response(request.method === "HEAD" ? null : bytes, { headers });
@@ -979,20 +1058,34 @@ export async function checkFirstSongPublic(
   db: D1Database,
   config: CommunityConfig,
   ports: PublicReadPorts,
+  options?: { readonly verifyAudio?: boolean },
 ): Promise<FirstSongPublicCheck> {
   try {
+    const verifyAudio = options?.verifyAudio === true;
+    // `/health` never writes files back and never downloads song audio.
+    const readPorts: PublicReadPorts = verifyAudio
+      ? ports
+      : {
+          ...ports,
+          contentCache: readOnlyPublicIpfsCache(ports.contentCache),
+        };
     // A withdrawn song still proves that publishing works.
-    const songs = await publishedSongs(db, config, ports);
-    if (!songs.length) return await pendingSongs(db, config.communityId).first() ? "unavailable" : "empty";
+    const songs = await publishedSongs(db, config, readPorts);
+    if (!songs.length)
+      return (await pendingSongs(db, config.communityId).first())
+        ? "unavailable"
+        : "empty";
     for (const { post } of songs)
-      await publicLyricManifest(post, ports.transport, ports.contentCache);
-    const audio = songs[0]!.post.media.find((m) => m.role === "audio")!;
+      await publicLyricManifest(post, readPorts.transport, readPorts.contentCache);
+    const audio = songs[0]!.post.media.find((m) => m.role === "audio");
+    if (!audio || audio.byteLength <= 0) return "unavailable";
+    if (!verifyAudio) return "ready";
     const { bytes } = await fetchPublicIpfs(
       audio.uri,
       audio.sha256,
       audio.byteLength,
-      ports.transport,
-      ports.contentCache,
+      readPorts.transport,
+      readPorts.contentCache,
     );
     return bytes.length === audio.byteLength ? "ready" : "unavailable";
   } catch {
@@ -1005,5 +1098,5 @@ export async function firstSongPublicReady(
   config: CommunityConfig,
   ports: PublicReadPorts,
 ) {
-  return (await checkFirstSongPublic(db, config, ports)) === "ready";
+  return (await checkFirstSongPublic(db, config, ports, { verifyAudio: true })) === "ready";
 }

@@ -198,22 +198,83 @@ function checkIssuer(key: Buffer | undefined, record: Buffer | undefined) {
 const REGISTRATION = "state/wizard/web2-wizard-original.json";
 /** By the reading of the return itself. */
 const registrationReads = (record: Buffer | undefined) => reads(() => returnedJournal(record!.toString("utf8")));
+function withdrawnSongPosts(db: DatabaseSync) {
+  const byCommunityPost = new Set<string>();
+  const byPostId = new Set<string>();
+  if (
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='karaoke_state'").get() === undefined
+  ) {
+    return { byCommunityPost, byPostId };
+  }
+  for (const row of db.prepare(
+    `SELECT key FROM karaoke_state
+     WHERE key LIKE 'publicSong:%:%'
+       AND json_extract(value,'$.withdrawnAt') IS NOT NULL`,
+  ).iterate()) {
+    const rest = String(row.key).slice("publicSong:".length);
+    const sep = rest.lastIndexOf(":");
+    if (sep <= 0 || sep === rest.length - 1) continue;
+    const communityId = rest.slice(0, sep);
+    const postId = rest.slice(sep + 1);
+    byCommunityPost.add(`${communityId}:${postId}`);
+    byPostId.add(postId);
+  }
+  return { byCommunityPost, byPostId };
+}
+
+const isWithdrawnSong = (
+  withdrawn: ReturnType<typeof withdrawnSongPosts>,
+  communityId: string | undefined,
+  postId: string | undefined,
+) =>
+  Boolean(
+    postId &&
+      (communityId
+        ? withdrawn.byCommunityPost.has(`${communityId}:${postId}`)
+        : withdrawn.byPostId.has(postId)),
+  );
+
 /** The objects that the community's database names and the store's index does not. */
 function notIndexed(application: string, index: Set<string>, now: number) {
-  const db = new DatabaseSync(application, { readOnly: true }), gone = new Set<string>();
+  const db = new DatabaseSync(application, { readOnly: true }),
+    gone = new Set<string>(),
+    withdrawnObjects = new Set<string>();
   const hasTable = (name: string) =>
     db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name) !== undefined;
+  const hasColumn = (table: string, name: string) =>
+    db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name=?`).get(name) !== undefined;
   try {
+    const withdrawn = withdrawnSongPosts(db);
     if (hasTable("media_submissions")) {
-      const hasSubmissionId = db.prepare("SELECT 1 FROM pragma_table_info('media_submissions') WHERE name='submission_id'").get() !== undefined;
-      const query = hasSubmissionId && hasTable("publication_jobs") && hasTable("karaoke_state")
-        ? `SELECT s.object_key AS key, s.object_key AS object FROM media_submissions s
-           WHERE s.upload_state='sealed' AND NOT EXISTS(
-             SELECT 1 FROM publication_jobs j JOIN karaoke_state k ON k.key='mediaCache:stagingTrimmed:'||s.submission_id
-             WHERE j.submission_id=s.submission_id AND j.phase='published')`
-        : "SELECT object_key AS key, object_key AS object FROM media_submissions WHERE upload_state='sealed'";
-      for (const row of db.prepare(query).iterate())
-        if (!index.has(String(row.key))) gone.add(String(row.object));
+      const hasSubmissionId = hasColumn("media_submissions", "submission_id");
+      const hasPostId = hasColumn("media_submissions", "post_id");
+      const hasJobs = hasTable("publication_jobs");
+      const hasAuthority = hasJobs && hasColumn("publication_jobs", "authority_json");
+      const hasKaraoke = hasTable("karaoke_state");
+      const query = hasSubmissionId && hasJobs && hasKaraoke
+        ? `SELECT s.object_key AS key, s.object_key AS object,
+                  ${hasPostId ? "s.post_id" : "NULL"} AS post_id,
+                  ${hasAuthority ? "json_extract(j.authority_json,'$.communityId')" : "NULL"} AS community_id,
+                  CASE WHEN j.phase='published' AND k.key IS NOT NULL THEN 1 ELSE 0 END AS trimmed
+           FROM media_submissions s
+           LEFT JOIN publication_jobs j ON j.submission_id=s.submission_id
+           LEFT JOIN karaoke_state k ON k.key='mediaCache:stagingTrimmed:'||s.submission_id
+           WHERE s.upload_state='sealed'`
+        : `SELECT object_key AS key, object_key AS object,
+                  ${hasPostId ? "post_id" : "NULL"} AS post_id,
+                  NULL AS community_id, 0 AS trimmed
+           FROM media_submissions WHERE upload_state='sealed'`;
+      for (const row of db.prepare(query).iterate()) {
+        const key = String(row.key);
+        if (index.has(key)) continue;
+        const postId = typeof row.post_id === "string" && row.post_id ? row.post_id : undefined;
+        const communityId = typeof row.community_id === "string" && row.community_id ? row.community_id : undefined;
+        if (isWithdrawnSong(withdrawn, communityId, postId)) {
+          withdrawnObjects.add(String(row.object));
+        } else if (Number(row.trimmed) !== 1) {
+          gone.add(String(row.object));
+        }
+      }
     }
     for (const [tables, query] of STORED) {
       if (!tables.every(hasTable)) continue;
@@ -222,7 +283,7 @@ function notIndexed(application: string, index: Set<string>, now: number) {
         if (!index.has(String(row.key))) gone.add(String(row.object));
     }
   } finally { db.close(); }
-  return [...gone];
+  return { unnamed: [...gone], withdrawn: [...withdrawnObjects] };
 }
 
 const IPFS_URI_RE = /^ipfs:\/\/([a-z0-9]{16,128})$/i;
@@ -257,6 +318,7 @@ function storageOnly(application: string, index: Set<string>, now: number): Stor
     if (prev === undefined || bytes > prev) objects.set(object, bytes);
   };
   try {
+    const withdrawn = withdrawnSongPosts(db);
     if (hasTable("community_media")) {
       for (const row of db.prepare(
         `SELECT json_extract(body,'$.renditionKey') AS key,
@@ -274,21 +336,24 @@ function storageOnly(application: string, index: Set<string>, now: number): Stor
       }
     }
 
-    const audioByPostId = new Map<string, { key: string; bytes: number }>();
+    const audioByPostId = new Map<string, { key: string; bytes: number; communityId?: string }>();
     if (hasTable("public_post_revisions")) {
+      const hasRevCommunity = hasColumn("public_post_revisions", "community_id");
       for (const row of db.prepare(
-        `SELECT post_id, manifest_json FROM public_post_revisions
+        `SELECT ${hasRevCommunity ? "community_id" : "NULL"} AS community_id, post_id, manifest_json
+         FROM public_post_revisions
          WHERE quarantined=0 ORDER BY revision DESC`,
       ).iterate()) {
         const postId = String(row.post_id);
-        if (audioByPostId.has(postId)) continue;
+        const communityId = typeof row.community_id === "string" && row.community_id ? row.community_id : undefined;
+        if (audioByPostId.has(postId) || isWithdrawnSong(withdrawn, communityId, postId)) continue;
         try {
           const manifest = JSON.parse(String(row.manifest_json)) as { media?: unknown[] };
           const audio = Array.isArray(manifest.media)
             ? manifest.media.find(item => item && typeof item === "object" && (item as { role?: unknown }).role === "audio")
             : undefined;
           const found = audioCacheObject(audio);
-          if (found) audioByPostId.set(postId, found);
+          if (found) audioByPostId.set(postId, { ...found, communityId });
         } catch { /* Ignore malformed rows. */ }
       }
     }
@@ -298,6 +363,7 @@ function storageOnly(application: string, index: Set<string>, now: number): Stor
       const hasPostId = hasColumn("media_submissions", "post_id");
       const hasAudioBytes = hasColumn("media_submissions", "audio_bytes");
       const hasJobs = hasTable("publication_jobs");
+      const hasAuthority = hasJobs && hasColumn("publication_jobs", "authority_json");
       const hasProgress = hasJobs && hasColumn("publication_jobs", "progress_json");
       const hasKaraoke = hasTable("karaoke_state");
       if (hasPostId) {
@@ -310,6 +376,7 @@ function storageOnly(application: string, index: Set<string>, now: number): Stor
       if (hasJobs && hasKaraoke) {
         const query = `SELECT s.object_key AS object_key,
             ${hasPostId ? "s.post_id" : "NULL"} AS post_id,
+            ${hasAuthority ? "json_extract(j.authority_json,'$.communityId')" : "NULL"} AS community_id,
             ${hasAudioBytes ? "s.audio_bytes" : "0"} AS audio_bytes,
             ${hasProgress ? "j.progress_json" : "NULL"} AS progress_json
           FROM media_submissions s
@@ -319,6 +386,8 @@ function storageOnly(application: string, index: Set<string>, now: number): Stor
         for (const row of db.prepare(query).iterate()) {
           const stagingKey = String(row.object_key);
           const postId = row.post_id ? String(row.post_id) : undefined;
+          const communityId = typeof row.community_id === "string" && row.community_id ? row.community_id : undefined;
+          if (isWithdrawnSong(withdrawn, communityId, postId)) continue;
           let cached: { key: string; bytes: number } | undefined;
           if (typeof row.progress_json === "string") {
             try {
@@ -596,10 +665,10 @@ export async function writeCommunityCopy(input: {
       // Without the disk of the media the store makes a new index at the first request, and
       // the site soon fills it again. Only the community's own rows say what was in the old one.
       const snapshotAt = Date.now();
-      const unnamed = notIndexed(appCopy, stored, snapshotAt);
+      const { unnamed, withdrawn } = notIndexed(appCopy, stored, snapshotAt);
       const onlyInStorage = storageOnly(appCopy, stored, snapshotAt);
       const recordWhole = await installationRecordWhole(appCopy);
-      const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0);
+      const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0 || withdrawn.length > 0);
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
       for (const row of files) await addFile(row.name, row.path);
@@ -619,6 +688,7 @@ export async function writeCommunityCopy(input: {
         .map(([object, reason]) => ({ object, reason }));
       if (indexGone) notComplete.push({ object: `state/${OBJECTS}`, reason: "the index of all media is missing on the server" });
       for (const object of unnamed) notComplete.push({ object, reason: "the site's index of media does not name it" });
+      for (const object of withdrawn) notComplete.push({ object, reason: "withdrawn song: the site's index of media does not name it" });
       const media = notComplete.length;
       const renewed = files.some(row => row.name.startsWith("state/") && RENEWED.test(row.name.slice("state/".length)));
       if (renewed)

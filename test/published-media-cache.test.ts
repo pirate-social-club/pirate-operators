@@ -1,14 +1,20 @@
 import assert from "node:assert/strict";
-import { mkdir, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { generateKeyPairSync } from "node:crypto";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { sha256 } from "viem";
+import type { OperationLease } from "../deploy/linux/backend-state.ts";
+import { openInstalledCommunityDanceRenderer } from "../deploy/linux/community-dance-renderer-bootstrap.ts";
 import {
   createHostVerifiedAudioCache,
   serverHasVerifiedSongAudio,
 } from "../deploy/linux/community-dance-renderer-ffmpeg.ts";
+import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
+import { signRecord } from "../deploy/linux/installed-records.ts";
+import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { CommunityError, hashText } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { UNREGISTERED_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
@@ -30,12 +36,19 @@ import { sha256 as sha256Hex } from "../packages/community-media/validation.ts";
 import { publicSongResource, publicSongs } from "../services/community-public.ts";
 import { communityReleaseApi } from "../services/community-release-api.ts";
 import {
-  forgetMediaPlayed,
-  ipfsPlayedKey,
-  noteMediaPlayed,
-  PLAY_WRITE_INTERVAL_MS,
-  readMediaPlayed,
+  clearMediaCacheMemory,
+  CLOCK_BACKWARD_TOLERANCE_MS,
+  CLOCK_FORWARD_JUMP_MS,
+  forgetMediaNotBefore,
+  ipfsNotBeforeKey,
+  NOT_BEFORE_WRITE_INTERVAL_MS,
+  noteMediaNotBefore,
+  readMediaNotBefore,
+  refusalBackoffMs,
+  resetMediaNotBefore,
+  stagingNotBeforeKey,
   stagingTrimmedKey,
+  writeMediaCacheClock,
 } from "../services/media-cache-state.ts";
 import {
   publicIpfsCache,
@@ -289,6 +302,7 @@ test("song staging trims before song audio cache in LRU order, keeps GET /api/up
 
   // Advance 7 days past both songs' posting and play times.
   clock += MEDIA_CACHE_MIN_AGE_MS;
+  await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
 
   // Priority 0: published song staging copies evict BEFORE playable song cache.
   assert.equal(await trim(0), true);
@@ -354,6 +368,7 @@ test("song staging trims before song audio cache in LRU order, keeps GET /api/up
 
   // After 7 days pass, Song 1 trims too, and extra sweeps leave server-only files untouched.
   clock += MEDIA_CACHE_MIN_AGE_MS;
+  await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
   assert.equal(await trim(0), true);
   assert.equal(await f.community.media.head(cacheKey1), null);
   assert.equal(await trim(0), false);
@@ -385,7 +400,7 @@ test("song staging trims before song audio cache in LRU order, keeps GET /api/up
   );
 });
 
-test("song staging and cache stay on disk when storage lacks the pin or gateway fails, retrying after 24 hours", async (t) => {
+test("song staging and cache stay on disk when storage lacks the pin or gateway fails, retrying with escalating backoff", async (t) => {
   const f = await ownerSongFixture();
   t.after(f.dispose);
   const song = await f.addSong("Protected Song", "protected-song-key");
@@ -398,6 +413,7 @@ test("song staging and cache stay on disk when storage lacks the pin or gateway 
   const cid = pin.uri.slice(7);
 
   let clock = Date.now() + MEDIA_CACHE_MIN_AGE_MS + 1_000;
+  await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
   const heldCids = new Set<string>();
   let pinThrows = false;
   let gatewayDown = false;
@@ -427,14 +443,15 @@ test("song staging and cache stay on disk when storage lacks the pin or gateway 
       cacheLimitBytes: 0,
     });
 
-  // 1. Missing in active storage bucket -> keep + 24h backoff.
+  // 1. Missing in active storage bucket -> keep + 1-day backoff.
   assert.equal(await trim(), false);
   assert.equal(await trim(), false);
   assert.deepEqual(notices, ["song_missing_in_storage"]);
   assert.ok(await f.community.media.head(stagingKey));
 
-  // 2. Pin service unreachable -> keep + 24h backoff.
-  clock += 86_400_000;
+  // 2. Pin service unreachable after 1 day -> keep + 2-day backoff.
+  clock += refusalBackoffMs(1);
+  await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
   heldCids.add(cid);
   pinThrows = true;
   assert.equal(await trim(), false);
@@ -444,8 +461,15 @@ test("song staging and cache stay on disk when storage lacks the pin or gateway 
   ]);
   assert.ok(await f.community.media.head(stagingKey));
 
-  // 3. Held in storage, gateway unreadable -> keep + 24h backoff.
+  // Still backed off after 1 day (attempt 2 requires 2 days).
   clock += 86_400_000;
+  await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
+  assert.equal(await trim(), false);
+  assert.equal(notices.length, 2);
+
+  // 3. Held in storage, gateway unreadable after full 2-day backoff -> keep + 4-day backoff.
+  clock += refusalBackoffMs(2) - 86_400_000;
+  await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
   pinThrows = false;
   gatewayDown = true;
   assert.equal(await trim(), false);
@@ -456,18 +480,19 @@ test("song staging and cache stay on disk when storage lacks the pin or gateway 
   ]);
   assert.ok(await f.community.media.head(stagingKey));
 
-  // 4. Storage held and gateway reads back -> evicted cleanly.
-  clock += 86_400_000;
+  // 4. Storage held and gateway reads back after 4-day backoff -> evicted cleanly.
+  clock += refusalBackoffMs(3);
+  await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
   gatewayDown = false;
   assert.equal(await trim(), true);
   assert.equal(await f.community.media.head(stagingKey), null);
 });
 
-test("play tracking throttles D1 writes to once per hour while keeping immediate in-memory LRU timestamps", async (t) => {
+test("not-before tracking persists immediately when moving by a day while keeping immediate in-memory deadlines", async (t) => {
   const f = await ownerSongFixture();
   t.after(f.dispose);
   const communityId = f.configuration.communityId;
-  const key = ipfsPlayedKey(
+  const key = ipfsNotBeforeKey(
     communityId,
     "ipfs://bafkreihdwdcefgh4dqkjv67uzcmw7ojee6xedzdetojuzjevtenxquvyku",
     `0x${"12".repeat(32)}`,
@@ -481,25 +506,38 @@ test("play tracking throttles D1 writes to once per hour while keeping immediate
     )?.value ?? null;
 
   const t0 = 1_800_000_000_000;
-  await noteMediaPlayed(f.community.db, key, t0);
-  assert.equal(await readDb(), String(t0));
-  assert.equal((await readMediaPlayed(f.community.db, communityId)).get(key), t0);
+  await noteMediaNotBefore(f.community.db, key, t0);
+  assert.equal(await readDb(), String(t0 + MEDIA_CACHE_MIN_AGE_MS));
+  assert.equal(
+    (await readMediaNotBefore(f.community.db, communityId)).dates.get(key),
+    t0 + MEDIA_CACHE_MIN_AGE_MS,
+  );
 
-  // Within the hour: RAM updates immediately, D1 is not rewritten.
-  const t1 = t0 + 120_000;
-  await noteMediaPlayed(f.community.db, key, t1);
-  assert.equal(await readDb(), String(t0));
-  assert.equal((await readMediaPlayed(f.community.db, communityId)).get(key), t1);
+  // Within a day: RAM updates immediately, D1 is not rewritten.
+  const t1 = t0 + 12 * 60 * 60_000;
+  await noteMediaNotBefore(f.community.db, key, t1);
+  assert.equal(await readDb(), String(t0 + MEDIA_CACHE_MIN_AGE_MS));
+  assert.equal(
+    (await readMediaNotBefore(f.community.db, communityId)).dates.get(key),
+    t1 + MEDIA_CACHE_MIN_AGE_MS,
+  );
 
-  // After PLAY_WRITE_INTERVAL_MS: D1 persists the newer timestamp.
-  const t2 = t0 + PLAY_WRITE_INTERVAL_MS;
-  await noteMediaPlayed(f.community.db, key, t2);
-  assert.equal(await readDb(), String(t2));
-  assert.equal((await readMediaPlayed(f.community.db, communityId)).get(key), t2);
+  // Moving by at least NOT_BEFORE_WRITE_INTERVAL_MS (1 day): D1 persists immediately and survives restart.
+  const t2 = t0 + NOT_BEFORE_WRITE_INTERVAL_MS;
+  await noteMediaNotBefore(f.community.db, key, t2);
+  assert.equal(await readDb(), String(t2 + MEDIA_CACHE_MIN_AGE_MS));
+  clearMediaCacheMemory(f.community.db);
+  assert.equal(
+    (await readMediaNotBefore(f.community.db, communityId)).dates.get(key),
+    t2 + MEDIA_CACHE_MIN_AGE_MS,
+  );
 
-  await forgetMediaPlayed(f.community.db, key);
+  await forgetMediaNotBefore(f.community.db, key);
   assert.equal(await readDb(), null);
-  assert.equal((await readMediaPlayed(f.community.db, communityId)).get(key), undefined);
+  assert.equal(
+    (await readMediaNotBefore(f.community.db, communityId)).dates.get(key),
+    undefined,
+  );
 });
 
 test("host renderer verified audio cache prunes only when the server still holds a verified copy of that song", async (t) => {
@@ -608,6 +646,27 @@ test("host renderer verified audio cache prunes only when the server still holds
     (await readdir(directory)).sort(),
     [`${shaA}.audio`, `${shaB}.audio`, `${shaC}.audio`].sort(),
   );
+
+  // A read error (non-ENOENT) must never delete a cached renderer audio file.
+  const readErrDir = join(root, "read-err-cache");
+  await mkdir(readErrDir, { recursive: true, mode: 0o700 });
+  const readErrCache = createHostVerifiedAudioCache({
+    directory: readErrDir,
+    maxMemoryEntries: 0,
+    maxDiskBytes: 200,
+  });
+  await readErrCache.write(shaA, a);
+  const filePath = join(readErrDir, `${shaA}.audio`);
+  if (typeof process.getuid === "function" && process.getuid() !== 0) {
+    await chmod(filePath, 0o000);
+    try {
+      assert.equal(await readErrCache.read(shaA), null);
+      assert.deepEqual(await readdir(readErrDir), [`${shaA}.audio`]);
+    } finally {
+      await chmod(filePath, 0o600);
+    }
+    assert.deepEqual(await readErrCache.read(shaA), a);
+  }
 });
 
 test("evicting cached published song audio immediately ends its 1-hour warm verification entry, and warm or 304 song plays update LRU", async (t) => {
@@ -667,7 +726,7 @@ test("evicting cached published song audio immediately ends its 1-hour warm veri
   };
   await publicSongs(f.community.db, f.configuration, publicPorts);
   const audioUrl = `${f.configuration.app.origin}/api/public/posts/${song.row.post_id}/audio`;
-  const playedKey = ipfsPlayedKey(
+  const notBeforeKey = ipfsNotBeforeKey(
     f.configuration.communityId,
     pin.uri,
     pin.sha256,
@@ -692,7 +751,7 @@ test("evicting cached published song audio immediately ends its 1-hour warm veri
   assert.equal(second?.status, 206);
   await second!.arrayBuffer();
 
-  // 2. Warm range read hits #702's 1-hour entry AND updates play timestamp; 304 updates it too.
+  // 2. Warm range read hits #702's 1-hour entry AND updates notBefore; 304 updates it too.
   counts.fullReads = 0;
   counts.rangeReads = 0;
   clock += 5_000;
@@ -709,8 +768,8 @@ test("evicting cached published song audio immediately ends its 1-hour warm veri
   );
   assert.deepEqual([counts.fullReads, counts.rangeReads], [0, 1]);
   assert.equal(
-    (await readMediaPlayed(f.community.db, f.configuration.communityId)).get(playedKey),
-    clock,
+    (await readMediaNotBefore(f.community.db, f.configuration.communityId)).dates.get(notBeforeKey),
+    clock + MEDIA_CACHE_MIN_AGE_MS,
   );
 
   clock += 5_000;
@@ -722,8 +781,8 @@ test("evicting cached published song audio immediately ends its 1-hour warm veri
   );
   assert.equal(notModified?.status, 304);
   assert.equal(
-    (await readMediaPlayed(f.community.db, f.configuration.communityId)).get(playedKey),
-    clock,
+    (await readMediaNotBefore(f.community.db, f.configuration.communityId)).dates.get(notBeforeKey),
+    clock + MEDIA_CACHE_MIN_AGE_MS,
   );
 
   // 3. Within 7 days of the play/304, trimming must leave the song untouched.
@@ -750,6 +809,7 @@ test("evicting cached published song audio immediately ends its 1-hour warm veri
   // Advance past 7 days, then warm #702's 1-hour entry with two HEAD requests
   // (which warm local verification without recording a new play timestamp).
   clock += MEDIA_CACHE_MIN_AGE_MS;
+  await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
   counts.fullReads = 0;
   counts.headReads = 0;
   const warmHead1 = await publicSongResource(
@@ -846,6 +906,7 @@ test("cache listing reads past 20 pages, refuses to drop a song played mid-readb
     publicPorts,
   );
   clock += MEDIA_CACHE_MIN_AGE_MS;
+  await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
 
   const heldCids = new Set(f.managed.retained.keys());
   // 1. Delete failure rolls back stagingTrimmed marker in D1.
@@ -886,9 +947,10 @@ test("cache listing reads past 20 pages, refuses to drop a song played mid-readb
   );
   assert.ok(await f.community.media.head(song1.row.object_key));
 
-  // Clear both staging copies now (advance 24h past the failed retry backoff).
+  // Clear both staging copies now (advance 1 day past the failed retry backoff).
   failDelete = false;
-  clock += 86_400_000;
+  clock += refusalBackoffMs(1);
+  await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
   for (let i = 0; i < 2; i++) {
     assert.equal(
       await trimPublishedMediaCache({
@@ -905,10 +967,10 @@ test("cache listing reads past 20 pages, refuses to drop a song played mid-readb
     );
   }
 
-  // 2. Refused song1 drop is excluded from the cap so healthy song2 is not evicted.
+  // 2. Refused song1 drop stays excluded across 24 hours and restarts so healthy song2 is never evicted.
   heldCids.delete(pin1.uri.slice(7));
-  assert.equal(
-    await trimPublishedMediaCache({
+  const runCapLimit = () =>
+    trimPublishedMediaCache({
       db: f.community.db,
       bucket: f.community.media,
       communityId: f.configuration.communityId,
@@ -917,28 +979,26 @@ test("cache listing reads past 20 pages, refuses to drop a song played mid-readb
       pin: pinHandler(heldCids),
       transport: f.managed.service.pinTransport,
       cacheLimitBytes: audio2.length,
-    }),
-    false,
-  );
-  assert.equal(
-    await trimPublishedMediaCache({
-      db: f.community.db,
-      bucket: f.community.media,
-      communityId: f.configuration.communityId,
-      now: () => clock,
-      posting: () => ({ config: f.configuration, publisher: f.ports.posting.publisher }),
-      pin: pinHandler(heldCids),
-      transport: f.managed.service.pinTransport,
-      cacheLimitBytes: audio2.length,
-    }),
-    false,
-  );
+    });
+  assert.equal(await runCapLimit(), false);
+  assert.equal(await runCapLimit(), false);
+  assert.ok(await f.community.media.head(cacheKey1));
+  assert.ok(await f.community.media.head(cacheKey2));
+
+  // Simulate process restart + 24 hours: refused song1 is re-probed (backs off to 2 days),
+  // and healthy song2 still stays untouched.
+  clearMediaCacheMemory(f.community.db);
+  clock += refusalBackoffMs(1);
+  await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
+  assert.equal(await runCapLimit(), false);
+  assert.equal(await runCapLimit(), false);
   assert.ok(await f.community.media.head(cacheKey1));
   assert.ok(await f.community.media.head(cacheKey2));
 
   // 3. A play arriving during the gateway readback aborts deletion of song2 (never-failed candidate tried first).
   heldCids.add(pin1.uri.slice(7));
-  clock += 86_400_000;
+  clock += refusalBackoffMs(2);
+  await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
   let playedMidRead = false;
   assert.equal(
     await trimPublishedMediaCache({
@@ -951,9 +1011,9 @@ test("cache listing reads past 20 pages, refuses to drop a song played mid-readb
       transport: async (request) => {
         if (!playedMidRead) {
           playedMidRead = true;
-          await noteMediaPlayed(
+          await noteMediaNotBefore(
             f.community.db,
-            ipfsPlayedKey(f.configuration.communityId, pin2.uri, pin2.sha256),
+            ipfsNotBeforeKey(f.configuration.communityId, pin2.uri, pin2.sha256),
             clock,
             true,
           );
@@ -1010,4 +1070,324 @@ test("cache listing reads past 20 pages, refuses to drop a song played mid-readb
   assert.equal(pagesRead, 25);
   assert.equal(await f.community.media.head(cacheKey1), null);
   assert.ok(await f.community.media.head(cacheKey2));
+});
+
+test("inherited files after update or return, unreadable or corrupt dates, clock jumps, and song_cache item.uploaded never drop early", async (t) => {
+  const f = await ownerSongFixture();
+  t.after(f.dispose);
+  const song = await f.addSong("Inherited Song", "inherited-song-key");
+  assert.equal((await f.drive(song.sealed.jobId)).phase, "published");
+  const stagingKey = await sealedObjectKey(f.community.db, song.row.submission_id);
+  const pin = await preparePin(f.managed.audio, "audio/mpeg");
+  const cacheKey = publicIpfsCacheKey(pin.uri, pin.sha256);
+
+  let clock = Date.now() + 1_000;
+  const publicPorts = {
+    client: f.posts.client,
+    profile: f.posts.profile,
+    transport: f.managed.service.pinTransport,
+    contentCache: publicIpfsCache(f.community.media),
+    now: () => clock,
+  };
+  await publicSongs(f.community.db, f.configuration, publicPorts);
+  const warmRes = await publicSongResource(
+    new Request(`${f.configuration.app.origin}/api/public/posts/${song.row.post_id}/audio`),
+    f.community.db,
+    f.configuration,
+    publicPorts,
+  );
+  assert.equal(warmRes?.status, 200);
+  await warmRes!.arrayBuffer();
+
+  const heldCids = new Set(f.managed.retained.keys());
+  const communityId = f.configuration.communityId;
+  const stageKey = stagingNotBeforeKey(communityId, song.row.submission_id);
+  const audioKey = ipfsNotBeforeKey(communityId, pin.uri, pin.sha256);
+  const trim = (db: D1Database = f.community.db, bucket: R2Bucket = f.community.media) =>
+    trimPublishedMediaCache({
+      db,
+      bucket,
+      communityId,
+      now: () => clock,
+      posting: () => ({ config: f.configuration, publisher: f.ports.posting.publisher }),
+      pin: pinHandler(heldCids),
+      transport: f.managed.service.pinTransport,
+      cacheLimitBytes: 0,
+      diskRoom: async () => 0,
+    });
+
+  // 1. Simulated launch upgrade: no mediaNotBefore or clock rows exist on a site
+  // whose files are already > 7 days old -> first sweep drops NOTHING and sets
+  // every file's "not before" date to now + 7 days.
+  await f.community.db
+    .prepare("DELETE FROM karaoke_state WHERE key LIKE 'mediaNotBefore:%' OR key LIKE 'mediaCache:clock:%'")
+    .run();
+  clearMediaCacheMemory(f.community.db);
+  clock += 30 * 86_400_000;
+  assert.equal(await trim(), false);
+  assert.ok(await f.community.media.head(stagingKey));
+  assert.ok(await f.community.media.head(cacheKey));
+  const afterUpgrade = await readMediaNotBefore(f.community.db, communityId);
+  assert.equal(afterUpgrade.dates.get(stageKey), clock + MEDIA_CACHE_MIN_AGE_MS);
+  assert.equal(afterUpgrade.dates.get(audioKey), clock + MEDIA_CACHE_MIN_AGE_MS);
+
+  // One millisecond short of 7 days after upgrade: still protected.
+  clock += MEDIA_CACHE_MIN_AGE_MS - 1;
+  await writeMediaCacheClock(f.community.db, communityId, clock, true);
+  assert.equal(await trim(), false);
+  assert.ok(await f.community.media.head(stagingKey));
+
+  // 2. Corrupt notBefore value in karaoke_state -> drops nothing and resets to now + 7 days.
+  clock += 10_000;
+  await writeMediaCacheClock(f.community.db, communityId, clock, true);
+  await f.community.db
+    .prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,?)")
+    .bind(stageKey, "not-a-timestamp")
+    .run();
+  clearMediaCacheMemory(f.community.db);
+  assert.equal(await trim(), false);
+  assert.ok(await f.community.media.head(stagingKey));
+  assert.equal(
+    (await readMediaNotBefore(f.community.db, communityId)).dates.get(stageKey),
+    clock + MEDIA_CACHE_MIN_AGE_MS,
+  );
+
+  // 3. Unreadable karaoke_state (DB read failure) -> fails closed and drops nothing.
+  await resetMediaNotBefore(f.community.db, stageKey, clock - 1_000);
+  await resetMediaNotBefore(f.community.db, audioKey, clock - 1_000);
+  const brokenDb = new Proxy(f.community.db, {
+    get(target, prop) {
+      if (prop === "prepare") {
+        return (sql: string) => {
+          if (sql.includes("karaoke_state")) {
+            throw new Error("karaoke_state_unreadable");
+          }
+          return target.prepare(sql);
+        };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  assert.equal(await trim(brokenDb), false);
+  assert.ok(await f.community.media.head(stagingKey));
+  assert.ok(await f.community.media.head(cacheKey));
+
+  // 4. Forward clock jump (> CLOCK_FORWARD_JUMP_MS without ticks) -> drops nothing
+  // and sets every file's notBefore anew to now + 7 days.
+  clock += CLOCK_FORWARD_JUMP_MS + 10_000;
+  assert.equal(await trim(), false);
+  assert.ok(await f.community.media.head(stagingKey));
+  assert.ok(await f.community.media.head(cacheKey));
+  assert.equal(
+    (await readMediaNotBefore(f.community.db, communityId)).dates.get(stageKey),
+    clock + MEDIA_CACHE_MIN_AGE_MS,
+  );
+
+  // 5. Backward clock jump (> CLOCK_BACKWARD_TOLERANCE_MS) -> drops nothing and resets dates.
+  await resetMediaNotBefore(f.community.db, stageKey, clock - 1_000);
+  await resetMediaNotBefore(f.community.db, audioKey, clock - 1_000);
+  clock -= CLOCK_BACKWARD_TOLERANCE_MS + 60_000;
+  assert.equal(await trim(), false);
+  assert.ok(await f.community.media.head(stagingKey));
+  assert.ok(await f.community.media.head(cacheKey));
+  assert.equal(
+    (await readMediaNotBefore(f.community.db, communityId)).dates.get(stageKey),
+    clock + MEDIA_CACHE_MIN_AGE_MS,
+  );
+
+  // 6. song_cache counts by item.uploaded as well: even when stored notBefore has
+  // passed, a recent item.uploaded protects the cached song for 7 days from upload.
+  clock += MEDIA_CACHE_MIN_AGE_MS;
+  await writeMediaCacheClock(f.community.db, communityId, clock, true);
+  // First clear staging so only song_cache remains.
+  assert.equal(await trim(), true);
+  assert.equal(await f.community.media.head(stagingKey), null);
+  const recentUploadMs = clock - 2 * 86_400_000;
+  const bucketWithRecentUpload = new Proxy(f.community.media, {
+    get(target, prop) {
+      if (prop === "list") {
+        return async (options?: R2ListOptions) => {
+          const page = await target.list(options);
+          return {
+            ...page,
+            objects: page.objects.map((item) =>
+              item.key === cacheKey
+                ? { ...item, uploaded: new Date(recentUploadMs) }
+                : item,
+            ),
+          };
+        };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  await resetMediaNotBefore(f.community.db, audioKey, clock - 1_000);
+  assert.equal(await trim(f.community.db, bucketWithRecentUpload), false);
+  assert.ok(await f.community.media.head(cacheKey));
+  assert.equal(
+    (await readMediaNotBefore(f.community.db, communityId)).dates.get(audioKey),
+    recentUploadMs + MEDIA_CACHE_MIN_AGE_MS,
+  );
+  // Once 7 days pass from item.uploaded, it evicts cleanly.
+  clock = recentUploadMs + MEDIA_CACHE_MIN_AGE_MS;
+  await writeMediaCacheClock(f.community.db, communityId, clock, true);
+  assert.equal(await trim(f.community.db, bucketWithRecentUpload), true);
+  assert.equal(await f.community.media.head(cacheKey), null);
+
+  // 7. community-return (placeCommunityReturn) clears old mediaNotBefore and clock
+  // rows from the restored application database so every restored file starts with 7 fresh days.
+  const returnRoot = await realpath(await mkdtemp(join(tmpdir(), "return-cache-dates-")));
+  t.after(() => rm(returnRoot, { recursive: true, force: true }));
+  const putFile = async (rel: string, text: string) => {
+    const target = join(returnRoot, rel);
+    await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+    await writeFile(target, text, { mode: 0o600 });
+  };
+  await putFile(
+    "opened/setup/public/identities.json",
+    JSON.stringify({
+      schema: "pirate.web2-host-identities/1",
+      hostname: "community.example",
+      swarmTokenSha256: "0".repeat(64),
+    }),
+  );
+  await putFile(
+    "opened/state/wizard/web2-wizard-original.json",
+    JSON.stringify({
+      schema: "pirate.web2-wizard-original/1",
+      revision: 1,
+      phase: "running",
+      enrollment: { operations: [{ kind: "registration", state: "consumed" }] },
+    }),
+  );
+  const openedDbPath = join(returnRoot, "opened/state/data/db/app.sqlite");
+  await mkdir(dirname(openedDbPath), { recursive: true, mode: 0o700 });
+  const srcDb = new DatabaseSync(openedDbPath);
+  try {
+    srcDb.exec("CREATE TABLE karaoke_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    srcDb.prepare("INSERT INTO karaoke_state VALUES(?,?)").run(`mediaNotBefore:${communityId}:video:v1`, "1000");
+    srcDb.prepare("INSERT INTO karaoke_state VALUES(?,?)").run(`mediaCache:clock:${communityId}`, "1000");
+    srcDb.prepare("INSERT INTO karaoke_state VALUES(?,?)").run("mediaCache:stagingTrimmed:sub1", "1000");
+    srcDb.prepare("INSERT INTO karaoke_state VALUES(?,?)").run(`mediaCache:refused:${communityId}:v2`, '{"nextTryAt":9999,"attempts":1}');
+  } finally {
+    srcDb.close();
+  }
+  for (const rel of [
+    "new/state/maintenance",
+    "new/state/data/db",
+    "new/state/plans",
+    "new/state/wizard",
+    "new/state/service",
+    "new/state/inputs",
+    "new/keys",
+    "new/setup/public",
+  ]) {
+    await mkdir(join(returnRoot, rel), { recursive: true, mode: 0o700 });
+  }
+  await chmod(join(returnRoot, "new/setup"), 0o755);
+  await placeCommunityReturn({
+    opened: join(returnRoot, "opened"),
+    copySha256: "a".repeat(64),
+    state: join(returnRoot, "new/state"),
+    keys: join(returnRoot, "new/keys"),
+    setup: join(returnRoot, "new/setup"),
+  });
+  const returnedDb = new DatabaseSync(join(returnRoot, "new/state/data/db/app.sqlite"), {
+    readOnly: true,
+  });
+  try {
+    const keys = returnedDb
+      .prepare("SELECT key FROM karaoke_state ORDER BY key")
+      .all()
+      .map((row) => String((row as { key: string }).key));
+    assert.deepEqual(keys, [
+      `mediaCache:refused:${communityId}:v2`,
+      "mediaCache:stagingTrimmed:sub1",
+    ]);
+  } finally {
+    returnedDb.close();
+  }
+});
+
+test("openInstalledCommunityDanceRenderer wires signed policy.graph.stateRoots.objects rather than wizard/data/objects", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "installed-renderer-objects-")));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const bin = join(root, "bin");
+  const wizardDir = join(root, "wizard");
+  const objectsDir = join(root, "data/objects");
+  const socketsDir = join(root, "sockets");
+  for (const dir of [bin, wizardDir, objectsDir, socketsDir]) {
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+  }
+  const readbackKeyFile = join(socketsDir, "readback.key");
+  await writeFile(readbackKeyFile, "key\n", { mode: 0o600 });
+  for (const tool of ["ffmpeg", "ffprobe"]) {
+    await writeFile(
+      join(bin, tool),
+      `#!/bin/sh\ncase "$*" in *-encoders*) echo " V..... libx264"; echo " A..... aac";; *) echo "${tool} version 6.1.1";; esac\n`,
+    );
+    await chmod(join(bin, tool), 0o700);
+  }
+  const keys = generateKeyPairSync("ed25519");
+  const trust = {
+    keyId: "installed-renderer-test",
+    spki: keys.publicKey.export({ format: "der", type: "spki" }).toString("base64"),
+  };
+  const policy = signRecord(
+    {
+      installationId: "installed-renderer-objects",
+      privatePractice: { dance: {} },
+      graph: {
+        readbackKeyFile,
+        stateRoots: { objects: objectsDir },
+      },
+    } as unknown as Web2RuntimeBindingPolicy,
+    trust,
+    new Uint8Array(keys.privateKey.export({ format: "der", type: "pkcs8" })),
+  );
+  const lease = { installationId: "installed-renderer-objects" } as OperationLease;
+
+  // Populate verified song audio at <state>/data/objects (the real installed objects dir),
+  // leaving <state>/wizard/data/objects absent.
+  const audio = new Uint8Array(128).fill(0x33);
+  const audioSha = await sha256Hex(audio);
+  const indexDir = join(objectsDir, "miniflare-R2BucketObject");
+  const blobsDir = join(objectsDir, "media/blobs");
+  await mkdir(indexDir, { recursive: true });
+  await mkdir(blobsDir, { recursive: true });
+  await writeFile(join(blobsDir, "0a"), audio);
+  const idx = new DatabaseSync(join(indexDir, "index.sqlite"));
+  try {
+    idx.exec("CREATE TABLE _mf_objects(blob_id TEXT, key TEXT, size INTEGER, etag TEXT)");
+    idx
+      .prepare("INSERT INTO _mf_objects(blob_id,key,size,etag) VALUES(?,?,?,?)")
+      .run("0a", `public-ipfs/v1/bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/0x${audioSha}`, audio.byteLength, "e");
+  } finally {
+    idx.close();
+  }
+
+  const renderer = await openInstalledCommunityDanceRenderer(
+    wizardDir,
+    { policy, trust, lease },
+    { ffmpegPath: join(bin, "ffmpeg"), ffprobePath: join(bin, "ffprobe") },
+  );
+  try {
+    const config = JSON.parse(
+      await readFile(join(wizardDir, "dance-renderer/config.json"), "utf8"),
+    ) as { mediaObjectsDir: string };
+    assert.equal(config.mediaObjectsDir, objectsDir);
+    assert.notEqual(config.mediaObjectsDir, join(wizardDir, "data/objects"));
+    assert.equal(
+      await serverHasVerifiedSongAudio(config.mediaObjectsDir, audioSha, audio.byteLength),
+      true,
+    );
+    assert.equal(
+      await serverHasVerifiedSongAudio(join(wizardDir, "data/objects"), audioSha, audio.byteLength),
+      false,
+    );
+  } finally {
+    await renderer.close();
+  }
 });

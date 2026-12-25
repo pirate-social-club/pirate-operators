@@ -19,7 +19,7 @@ import {
   SONG_CLIP_POLICY,
   validateIntent,
 } from "../packages/community-media/validation.ts";
-import { ipfsPlayedKey, noteMediaPlayed } from "./media-cache-state.ts";
+import { ipfsNotBeforeKey, noteMediaNotBefore } from "./media-cache-state.ts";
 import { publicIpfsCache } from "./public-ipfs-cache.ts";
 
 async function sha256Hex(bytes: Uint8Array): Promise<string> {
@@ -156,9 +156,9 @@ export default {
               audioKey(song.songKey, song.songRevision, song.audioSha256),
             );
             requireMedia(Boolean(audioUri), "media_song_not_found", 404);
-            await noteMediaPlayed(
+            await noteMediaNotBefore(
               env.DB,
-              ipfsPlayedKey(
+              ipfsNotBeforeKey(
                 song.communityId,
                 audioUri!,
                 `0x${song.audioSha256}` as Hex,

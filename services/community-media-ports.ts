@@ -38,6 +38,12 @@ export interface CommunityMediaPorts {
     key: string,
     revision: number,
     head?: import("../packages/community-media/video-post.ts").VideoHead,
+    knownDuration?: {
+      readonly postId: string;
+      readonly manifestSha256: string;
+      readonly audioSha256: string;
+      readonly durationSamples: number;
+    },
   ): Promise<PublishedMediaSong>;
   /** Optional PostId-indexed song facts for normal-entry video composer preflight. */
   songByPostId?(postId: string): Promise<CanonicalVideoSongFacts>;
@@ -69,8 +75,6 @@ export interface CommunityMediaPorts {
   diskRoom?(): Promise<number | undefined>;
   /** Upper bound on cached published media bytes; defaults to PUBLISHED_MEDIA_CACHE_BYTES. */
   cacheLimitBytes?: number;
-  /** Ends any kept song-audio proof in PUBLIC_RESULTS when its cached file is dropped. */
-  onDropSongAudio?(postId: string): void;
   /** The account of the community's owner, once there is one. */
   owner?(): Promise<string | undefined>;
   /** Frozen by community/Dance admission, never selected by the browser. */

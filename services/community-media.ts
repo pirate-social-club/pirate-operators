@@ -84,8 +84,24 @@ export class CommunityMedia {
   async actor(actor: MediaActor) {
     requireMedia(await this.ports.active(actor), "media_account_inactive", 403);
   }
-  async song(record: MediaBinding, head?: VideoHead) {
-    const song = await this.ports.song(record.songKey, record.songRevision, head);
+  async song(
+    record: MediaBinding & { readonly publicSong?: MediaRecord["publicSong"] },
+    head?: VideoHead,
+  ) {
+    const knownDuration = record.publicSong
+      ? {
+          postId: record.publicSong.postId,
+          manifestSha256: record.publicSong.manifestSha256,
+          audioSha256: record.audioSha256,
+          durationSamples: record.publicSong.durationSamples,
+        }
+      : undefined;
+    const song = await this.ports.song(
+      record.songKey,
+      record.songRevision,
+      head,
+      knownDuration,
+    );
     requireMedia(
       song.communityId === record.communityId &&
         song.songKey === record.songKey &&

@@ -2,13 +2,18 @@
  *
  * Only files already backed by the owner's active Filebase bucket are eligible:
  * 1. Redundant `staging/<submissionId>/<lease>` copies of already-published
- *    songs (evicted first, since public playback reads `public-ipfs/v1/`).
+ *    non-withdrawn songs (evicted first, since public playback reads
+ *    `public-ipfs/v1/`).
  * 2. Published feed videos and `new_choreography` dance references (once
  *    `!routinePending`) and cached `public-ipfs/v1/` published song audio,
- *    evicted least-recently-played first.
+ *    evicted oldest-"not before" first.
  *
  * Server-only files (stems, covers, profile images, private Dance takes,
  * non-consent videos, Live files, and databases) are never candidates.
+ * Every file has one stored "not before" date and is never dropped earlier;
+ * missing/unreadable dates or clock jumps suspend deletion and set dates anew.
+ * Refused drops persist with escalating backoff and stay excluded from the cap
+ * for healthy eviction until a later probe succeeds.
  * Every deletion requires the exact three checks within TRIM_MS (15 s):
  * storage confirms holding the pin -> uncached external readback verifies
  * bytes/digest/CID -> storage confirms holding the pin again. */
@@ -39,20 +44,26 @@ import {
   type HeldRole,
   type VideoPinSite,
 } from "../packages/community-media/video-pin.ts";
-import {
-  clearVideoTrim,
-  deferVideoTrim,
-  forgetVerifiedLocalVideo,
-  PINNED_RETRY_MS,
-  videoTrimAt,
-} from "./community-video-publication.ts";
+import { forgetVerifiedLocalVideo } from "./community-video-publication.ts";
 import { forgetVerifiedR2Audio } from "./community-public.ts";
 import {
-  ipfsPlayedKey,
+  clearMediaCacheRefusal,
+  CLOCK_BACKWARD_TOLERANCE_MS,
+  CLOCK_FORWARD_JUMP_MS,
+  forgetMediaNotBefore,
+  ipfsNotBeforeKey,
+  noteMediaNotBefore,
   noteStagingTrimmed,
-  readMediaPlayed,
+  readMediaCacheClock,
+  readMediaCacheRefusals,
+  readMediaNotBefore,
+  recordMediaCacheRefusal,
+  resetMediaNotBefore,
+  stagingNotBeforeKey,
   unnoteStagingTrimmed,
-  videoPlayedKey,
+  videoNotBeforeKey,
+  writeMediaCacheClock,
+  type MediaCacheRefusal,
 } from "./media-cache-state.ts";
 import { publicIpfsCacheKey } from "./public-ipfs-cache.ts";
 
@@ -77,8 +88,6 @@ export interface PublishedMediaCachePorts {
   diskRoom?: () => Promise<number | undefined>;
   /** Upper bound on cached published bytes; defaults to PUBLISHED_MEDIA_CACHE_BYTES (20 GiB). */
   cacheLimitBytes?: number;
-  /** Ends any kept song-audio proof in PUBLIC_RESULTS when its cached file is dropped. */
-  onDropSongAudio?: (postId: string) => void;
 }
 
 type CacheCandidate =
@@ -86,34 +95,39 @@ type CacheCandidate =
       readonly kind: "song_staging";
       readonly priority: 0;
       readonly retryKey: string;
+      readonly notBeforeKey: string;
       readonly submissionId: string;
       readonly postId: string;
       readonly objectKey: string;
       readonly intent: PinIntent;
       readonly bytes: number;
-      readonly lastUsedAt: number;
+      readonly uploadedAt: 0;
     }
   | {
       readonly kind: "video";
       readonly priority: 1;
       readonly retryKey: string;
+      readonly notBeforeKey: string;
       readonly record: MediaRecord;
       readonly postId: string;
       readonly objectKey: string;
       readonly intent: PinIntent;
       readonly bytes: number;
-      readonly lastUsedAt: number;
+      readonly uploadedAt: 0;
     }
   | {
       readonly kind: "song_cache";
       readonly priority: 1;
       readonly retryKey: string;
+      readonly notBeforeKey: string;
       readonly postId: string;
       readonly objectKey: string;
       readonly intent: PinIntent;
       readonly bytes: number;
-      readonly lastUsedAt: number;
+      readonly uploadedAt: number;
     };
+
+type ResolvedCandidate = CacheCandidate & { readonly notBefore: number };
 
 /** Ends the wait after this time, also when the work does not heed its signal. */
 async function within<T>(
@@ -182,7 +196,11 @@ function audioFromManifestJson(
     const manifest = object(JSON.parse(manifestJson));
     if (!Array.isArray(manifest.media)) return null;
     for (const item of manifest.media) {
-      if (item && typeof item === "object" && (item as { role?: unknown }).role === "audio") {
+      if (
+        item &&
+        typeof item === "object" &&
+        (item as { role?: unknown }).role === "audio"
+      ) {
         return parseAudioPin(item, expectedSha256, expectedBytes);
       }
     }
@@ -296,7 +314,6 @@ async function collectPublishedCandidates(
   ports: PublishedMediaCachePorts,
 ): Promise<CacheCandidate[]> {
   const { db, bucket, communityId } = ports;
-  const played = await readMediaPlayed(db, communityId);
   const candidates: CacheCandidate[] = [];
 
   const [hasMedia, hasSubmissions, hasJobs, hasRevisions, hasKaraokeState] =
@@ -308,58 +325,39 @@ async function collectPublishedCandidates(
       hasTable(db, "karaoke_state"),
     ]);
 
-  // Index authenticated song audio intents from public_post_revisions (used for
-  // both song_cache matching and fallback for song_staging).
+  // Index authenticated song audio intents from public_post_revisions.
   const audioByCacheKey = new Map<
     string,
-    { postId: string; intent: PinIntent; publishedAt: number }
+    { postId: string; intent: PinIntent }
   >();
   const audioByPostId = new Map<string, PinIntent>();
   if (hasRevisions) {
-    const query =
-      hasSubmissions && hasJobs
-        ? `SELECT r.post_id, r.manifest_json,
-                  MAX(COALESCE(s.sealed_at, 0), COALESCE(j.updated_at, 0), COALESCE(s.created_at, 0)) AS published_at
-           FROM public_post_revisions r
-           LEFT JOIN media_submissions s ON s.post_id = r.post_id
-           LEFT JOIN publication_jobs j ON j.submission_id = s.submission_id
-           WHERE r.community_id = ? AND r.quarantined = 0
-           ORDER BY r.revision DESC`
-        : `SELECT post_id, manifest_json, 0 AS published_at
-           FROM public_post_revisions
-           WHERE community_id = ? AND quarantined = 0
-           ORDER BY revision DESC`;
     const { results } = await db
-      .prepare(query)
+      .prepare(
+        `SELECT post_id, manifest_json
+         FROM public_post_revisions
+         WHERE community_id = ? AND quarantined = 0
+         ORDER BY revision DESC`,
+      )
       .bind(communityId)
-      .all<{
-        post_id: string;
-        manifest_json: string;
-        published_at: number;
-      }>();
+      .all<{ post_id: string; manifest_json: string }>();
     for (const row of results) {
       const intent = audioFromManifestJson(row.manifest_json);
       if (!intent) continue;
       if (!audioByPostId.has(row.post_id)) audioByPostId.set(row.post_id, intent);
       const cacheKey = publicIpfsCacheKey(intent.uri, intent.sha256);
-      const existing = audioByCacheKey.get(cacheKey);
-      const publishedAt = Number(row.published_at) || 0;
-      if (!existing || publishedAt > existing.publishedAt) {
-        audioByCacheKey.set(cacheKey, {
-          postId: row.post_id,
-          intent,
-          publishedAt,
-        });
+      if (!audioByCacheKey.has(cacheKey)) {
+        audioByCacheKey.set(cacheKey, { postId: row.post_id, intent });
       }
     }
   }
 
-  // 1. Priority 0: redundant staging/<submissionId>/<lease> of already-published songs.
+  // 1. Priority 0: redundant staging/<submissionId>/<lease> of already-published
+  // non-withdrawn songs.
   if (hasSubmissions && hasJobs && hasKaraokeState) {
     const { results } = await db
       .prepare(
         `SELECT s.submission_id, s.post_id, s.object_key, s.audio_sha256, s.audio_bytes,
-                MAX(COALESCE(s.sealed_at, 0), COALESCE(j.updated_at, 0), COALESCE(s.created_at, 0)) AS published_at,
                 j.authority_json, j.progress_json
          FROM media_submissions s
          JOIN publication_jobs j ON j.submission_id = s.submission_id
@@ -367,15 +365,20 @@ async function collectPublishedCandidates(
            AND NOT EXISTS (
              SELECT 1 FROM karaoke_state k
              WHERE k.key = 'mediaCache:stagingTrimmed:' || s.submission_id
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM karaoke_state w
+             WHERE w.key = 'publicSong:' || ? || ':' || s.post_id
+               AND json_extract(w.value, '$.withdrawnAt') IS NOT NULL
            )`,
       )
+      .bind(communityId)
       .all<{
         submission_id: string;
         post_id: string;
         object_key: string;
         audio_sha256: string;
         audio_bytes: number;
-        published_at: number;
         authority_json: string;
         progress_json: string;
       }>();
@@ -418,12 +421,13 @@ async function collectPublishedCandidates(
         kind: "song_staging",
         priority: 0,
         retryKey: `staging:${row.submission_id}`,
+        notBeforeKey: stagingNotBeforeKey(communityId, row.submission_id),
         submissionId: row.submission_id,
         postId: row.post_id,
         objectKey: row.object_key,
         intent,
         bytes: row.audio_bytes,
-        lastUsedAt: Number(row.published_at) || 0,
+        uploadedAt: 0,
       });
     }
   }
@@ -457,19 +461,17 @@ async function collectPublishedCandidates(
         !record.renditionKey?.startsWith(ports.mediaPrefix(record.id))
       )
         continue;
-      const playedAt = played.get(videoPlayedKey(communityId, record.id)) ?? 0;
-      const postedAt = record.readyAt ?? record.createdAt;
-      const lastUsedAt = Math.max(playedAt, postedAt);
       candidates.push({
         kind: "video",
         priority: 1,
         retryKey: record.id,
+        notBeforeKey: videoNotBeforeKey(communityId, record.id),
         record,
         postId: record.videoPost.postId,
         objectKey: record.renditionKey,
         intent: record.videoPost.video,
         bytes: record.rendition.bytes,
-        lastUsedAt,
+        uploadedAt: 0,
       });
     }
   }
@@ -482,24 +484,24 @@ async function collectPublishedCandidates(
       for (const item of page.objects) {
         const matched = audioByCacheKey.get(item.key);
         if (!matched || item.size !== matched.intent.byteLength) continue;
-        const playedAt =
-          played.get(
-            ipfsPlayedKey(
-              communityId,
-              matched.intent.uri,
-              matched.intent.sha256,
-            ),
-          ) ?? 0;
-        const lastUsedAt = Math.max(playedAt, matched.publishedAt);
+        const uploadedMs =
+          item.uploaded instanceof Date ? item.uploaded.getTime() : 0;
+        const uploadedAt =
+          Number.isSafeInteger(uploadedMs) && uploadedMs > 0 ? uploadedMs : 0;
         candidates.push({
           kind: "song_cache",
           priority: 1,
           retryKey: `cache:${item.key}`,
+          notBeforeKey: ipfsNotBeforeKey(
+            communityId,
+            matched.intent.uri,
+            matched.intent.sha256,
+          ),
           postId: matched.postId,
           objectKey: item.key,
           intent: matched.intent,
           bytes: item.size,
-          lastUsedAt,
+          uploadedAt,
         });
       }
       if (!page.truncated || !page.cursor || page.cursor === cursor) break;
@@ -510,20 +512,27 @@ async function collectPublishedCandidates(
   return candidates;
 }
 
-function compareCandidates(a: CacheCandidate, b: CacheCandidate) {
+function compareHealthy(a: ResolvedCandidate, b: ResolvedCandidate) {
   if (a.priority !== b.priority) return a.priority - b.priority;
-  const aTried = videoTrimAt(a.retryKey);
-  const bTried = videoTrimAt(b.retryKey);
-  const aFailed = aTried > 0 ? 1 : 0;
-  const bFailed = bTried > 0 ? 1 : 0;
-  // Never-failed items go first in strict LRU order; items that failed stay
-  // behind healthy ones and round-robin by oldest retry time.
-  if (aFailed !== bFailed) return aFailed - bFailed;
-  if (aFailed && aTried !== bTried) return aTried - bTried;
-  if (a.lastUsedAt !== b.lastUsedAt) return a.lastUsedAt - b.lastUsedAt;
+  if (a.notBefore !== b.notBefore) return a.notBefore - b.notBefore;
   return a.retryKey < b.retryKey ? -1 : a.retryKey > b.retryKey ? 1 : 0;
 }
 
+function compareRefused(
+  refusals: ReadonlyMap<string, MediaCacheRefusal>,
+) {
+  return (a: ResolvedCandidate, b: ResolvedCandidate) => {
+    if (a.priority !== b.priority) return a.priority - b.priority;
+    const aNext = refusals.get(a.retryKey)!.nextTryAt;
+    const bNext = refusals.get(b.retryKey)!.nextTryAt;
+    if (aNext !== bNext) return aNext - bNext;
+    if (a.notBefore !== b.notBefore) return a.notBefore - b.notBefore;
+    return a.retryKey < b.retryKey ? -1 : a.retryKey > b.retryKey ? 1 : 0;
+  };
+}
+
+/** Dropping a file invalidates only local byte verification (#702), never #709's
+ * kept song-audio proof (which still takes a fresh chain look before any restore). */
 function forgetCheckedLocalCopy(
   ports: PublishedMediaCachePorts,
   candidate: CacheCandidate,
@@ -532,7 +541,6 @@ function forgetCheckedLocalCopy(
     forgetVerifiedLocalVideo(ports.bucket, candidate.objectKey);
   } else if (candidate.kind === "song_cache") {
     forgetVerifiedR2Audio(ports.bucket, candidate.objectKey);
-    ports.onDropSongAudio?.(candidate.postId);
   }
 }
 
@@ -562,36 +570,18 @@ async function candidateStillActive(
            AND NOT EXISTS (
              SELECT 1 FROM karaoke_state k
              WHERE k.key = 'mediaCache:stagingTrimmed:' || s.submission_id
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM karaoke_state w
+             WHERE w.key = 'publicSong:' || ? || ':' || s.post_id
+               AND json_extract(w.value, '$.withdrawnAt') IS NOT NULL
            )`,
       )
-      .bind(candidate.submissionId, candidate.objectKey)
+      .bind(candidate.submissionId, candidate.objectKey, ports.communityId)
       .first<{ ok: number }>();
     return row?.ok === 1;
   }
   return true;
-}
-
-const isProtectedByAge = (lastUsedAt: number, now: number) =>
-  lastUsedAt > now || now - lastUsedAt < MEDIA_CACHE_MIN_AGE_MS;
-
-async function candidateUsedRecently(
-  ports: PublishedMediaCachePorts,
-  candidate: CacheCandidate,
-  now: number,
-): Promise<boolean> {
-  if (isProtectedByAge(candidate.lastUsedAt, now)) return true;
-  if (candidate.kind === "song_staging") return false;
-  const freshPlayed = await readMediaPlayed(ports.db, ports.communityId);
-  const key =
-    candidate.kind === "video"
-      ? videoPlayedKey(ports.communityId, candidate.record.id)
-      : ipfsPlayedKey(
-          ports.communityId,
-          candidate.intent.uri,
-          candidate.intent.sha256,
-        );
-  const lastUsedAt = Math.max(candidate.lastUsedAt, freshPlayed.get(key) ?? 0);
-  return isProtectedByAge(lastUsedAt, now);
 }
 
 async function markTrimmed(
@@ -622,26 +612,152 @@ async function unmarkTrimmed(
 
 /** Evicts at most one cached published media object when non-refused cached
  * published bytes exceed PUBLISHED_MEDIA_CACHE_BYTES (20 GiB) or the host
- * reports fewer than POST_ROOM_LOW (5 GiB) remaining for uploads. Files posted,
- * fetched back or played within MEDIA_CACHE_MIN_AGE_MS (7 days) are never
- * dropped, even when disk room is low. */
+ * reports fewer than POST_ROOM_LOW (5 GiB) remaining for uploads, or re-probes
+ * one due refused item when refused bytes alone exceed the cap. Every file has
+ * one stored "not before" date (7 days ahead on post, fetch-back, play, first
+ * run after update/return, or clock-jump/unreadable reset) and is never dropped
+ * earlier. */
 export async function trimPublishedMediaCache(
   ports: PublishedMediaCachePorts,
 ): Promise<boolean> {
-  const candidates = await collectPublishedCandidates(ports);
-  if (!candidates.length) return false;
   const now = ports.now();
-  // Refused drops (deferred for 24 h) do not count towards the 20 GiB cap so
-  // they never push out healthy newer files.
-  const countableBytes = candidates.reduce(
-    (sum, candidate) =>
-      videoTrimAt(candidate.retryKey) <= now ? sum + candidate.bytes : sum,
-    0,
-  );
+  if (!Number.isSafeInteger(now) || now <= 0) return false;
+
+  const candidates = await collectPublishedCandidates(ports);
+  if (!candidates.length) {
+    try {
+      const clockState = await readMediaCacheClock(ports.db, ports.communityId);
+      const jumped =
+        clockState.corrupt ||
+        (clockState.clock !== undefined &&
+          (now < clockState.clock - CLOCK_BACKWARD_TOLERANCE_MS ||
+            now - clockState.clock > CLOCK_FORWARD_JUMP_MS));
+      await writeMediaCacheClock(
+        ports.db,
+        ports.communityId,
+        now,
+        jumped || clockState.clock === undefined,
+      );
+    } catch {
+      /* Minimal fixtures without karaoke_state have no candidates to trim. */
+    }
+    return false;
+  }
+
+  // Fail closed: if protection dates, clock anchor, or refusals cannot be read,
+  // drop nothing.
+  let notBeforeState: Awaited<ReturnType<typeof readMediaNotBefore>>;
+  let clockState: Awaited<ReturnType<typeof readMediaCacheClock>>;
+  let refusals: Awaited<ReturnType<typeof readMediaCacheRefusals>>;
+  try {
+    [notBeforeState, clockState, refusals] = await Promise.all([
+      readMediaNotBefore(ports.db, ports.communityId),
+      readMediaCacheClock(ports.db, ports.communityId),
+      readMediaCacheRefusals(ports.db, ports.communityId),
+    ]);
+  } catch {
+    return false;
+  }
+
+  const clockJumped =
+    clockState.corrupt ||
+    (clockState.clock !== undefined &&
+      (now < clockState.clock - CLOCK_BACKWARD_TOLERANCE_MS ||
+        now - clockState.clock > CLOCK_FORWARD_JUMP_MS));
+
+  if (clockJumped) {
+    // Clock jumped backward or forward (or clock record corrupt): drop nothing
+    // and set every file's "not before" date anew to seven days ahead.
+    try {
+      const freshDeadline = now + MEDIA_CACHE_MIN_AGE_MS;
+      for (const candidate of candidates) {
+        await resetMediaNotBefore(ports.db, candidate.notBeforeKey, freshDeadline);
+      }
+      await writeMediaCacheClock(ports.db, ports.communityId, now, true);
+    } catch {
+      /* Fail closed on write error too. */
+    }
+    return false;
+  }
+
+  // Initialize or repair any missing, corrupt, or future-anomalous "not before"
+  // date (including every inherited file after an update or community-return).
+  const toReset: CacheCandidate[] = [];
+  const resolved: ResolvedCandidate[] = [];
+  for (const candidate of candidates) {
+    const stored = notBeforeState.dates.get(candidate.notBeforeKey);
+    const corrupt = notBeforeState.corruptKeys.has(candidate.notBeforeKey);
+    const futureNotBefore =
+      stored !== undefined &&
+      stored > now + MEDIA_CACHE_MIN_AGE_MS + CLOCK_BACKWARD_TOLERANCE_MS;
+    const futureUpload =
+      candidate.uploadedAt > now + CLOCK_BACKWARD_TOLERANCE_MS;
+    if (stored === undefined || corrupt || futureNotBefore || futureUpload) {
+      toReset.push(candidate);
+      continue;
+    }
+    let effectiveNotBefore = stored;
+    if (candidate.uploadedAt > 0) {
+      const uploadDeadline = candidate.uploadedAt + MEDIA_CACHE_MIN_AGE_MS;
+      if (uploadDeadline > effectiveNotBefore) {
+        effectiveNotBefore = uploadDeadline;
+        await noteMediaNotBefore(
+          ports.db,
+          candidate.notBeforeKey,
+          candidate.uploadedAt,
+          true,
+        );
+      }
+    }
+    resolved.push({ ...candidate, notBefore: effectiveNotBefore });
+  }
+
+  if (toReset.length > 0) {
+    try {
+      const freshDeadline = now + MEDIA_CACHE_MIN_AGE_MS;
+      for (const candidate of toReset) {
+        await resetMediaNotBefore(ports.db, candidate.notBeforeKey, freshDeadline);
+      }
+      await writeMediaCacheClock(
+        ports.db,
+        ports.communityId,
+        now,
+        clockState.clock === undefined,
+      );
+    } catch {
+      /* Fail closed on write error too. */
+    }
+    return false;
+  }
+
+  try {
+    await writeMediaCacheClock(
+      ports.db,
+      ports.communityId,
+      now,
+      clockState.clock === undefined,
+    );
+  } catch {
+    return false;
+  }
+
+  // Persisted refusals stay excluded from healthy eviction until a later probe
+  // succeeds, even after their retry time arrives or across restarts.
+  const healthy: ResolvedCandidate[] = [];
+  const refused: ResolvedCandidate[] = [];
+  for (const candidate of resolved) {
+    if (refusals.has(candidate.retryKey)) refused.push(candidate);
+    else healthy.push(candidate);
+  }
+
+  const healthyBytes = healthy.reduce((sum, c) => sum + c.bytes, 0);
+  const totalBytes = resolved.reduce((sum, c) => sum + c.bytes, 0);
   const limit = ports.cacheLimitBytes ?? PUBLISHED_MEDIA_CACHE_BYTES;
-  const overLimit = countableBytes > limit;
+  const healthyOverLimit = healthyBytes > limit;
+  const totalOverLimit = totalBytes > limit;
+
   let lowDiskRoom = false;
-  if (!overLimit && ports.diskRoom) {
+  if (!healthyOverLimit && ports.diskRoom) {
     try {
       const free = await ports.diskRoom();
       lowDiskRoom = free !== undefined && free < POST_ROOM_LOW;
@@ -649,50 +765,90 @@ export async function trimPublishedMediaCache(
       lowDiskRoom = false;
     }
   }
-  if (!overLimit && !lowDiskRoom) return false;
 
-  const eligible = candidates
-    .filter(
-      (candidate) =>
-        videoTrimAt(candidate.retryKey) <= now &&
-        !isProtectedByAge(candidate.lastUsedAt, now),
-    )
-    .sort(compareCandidates);
-  const [candidate] = eligible;
+  const healthyPressure = healthyOverLimit || lowDiskRoom;
+  if (!healthyPressure && !totalOverLimit) return false;
+
+  const eligibleHealthy = healthy
+    .filter((c) => now >= c.notBefore)
+    .sort(compareHealthy);
+  const dueRefused = refused
+    .filter((c) => {
+      const state = refusals.get(c.retryKey)!;
+      return now >= c.notBefore && now >= state.nextTryAt;
+    })
+    .sort(compareRefused(refusals));
+
+  // Only healthy pressure may select a healthy file; if total bytes exceed the
+  // cap solely because of refused items, re-probe due refused items only.
+  const candidate = healthyPressure
+    ? (eligibleHealthy[0] ?? dueRefused[0])
+    : dueRefused[0];
   if (!candidate) return false;
 
-  deferVideoTrim(candidate.retryKey, now + PINNED_RETRY_MS);
-  const end = performance.now() + TRIM_MS;
+  const previousAttempts = refusals.get(candidate.retryKey)?.attempts ?? 0;
+  const recordRefusal = async () => {
+    try {
+      await recordMediaCacheRefusal(
+        ports.db,
+        ports.communityId,
+        candidate.retryKey,
+        now,
+        previousAttempts,
+      );
+    } catch {
+      /* Next sweep will fail closed if state remains unwritable. */
+    }
+    return false;
+  };
 
+  const end = performance.now() + TRIM_MS;
   const local = !!(await ports.bucket.head(candidate.objectKey));
   // Also when the index lost the local file, confirm storage and read it back
   // before clearing the backup warning.
-  if (!(await inStorage(ports, candidate, end))) return false;
+  if (!(await inStorage(ports, candidate, end))) return recordRefusal();
   // A member may have withdrawn or changed the item while storage ran.
   if (!(await candidateStillActive(ports, candidate))) {
-    clearVideoTrim(candidate.retryKey);
+    await clearMediaCacheRefusal(ports.db, ports.communityId, candidate.retryKey);
     return false;
   }
   if (
     !(await pinnedCopyReads(ports, candidate, end)) ||
     !(await inStorage(ports, candidate, end))
-  )
-    return false;
+  ) {
+    return recordRefusal();
+  }
 
-  // Final activity and state recheck before marking trimmed or deleting bytes.
+  // Final activity, clock, and state recheck before marking trimmed or deleting.
   const dropNow = ports.now();
   if (
-    !(await candidateStillActive(ports, candidate)) ||
-    (await candidateUsedRecently(ports, candidate, dropNow))
+    !Number.isSafeInteger(dropNow) ||
+    dropNow <= 0 ||
+    dropNow < now - CLOCK_BACKWARD_TOLERANCE_MS ||
+    dropNow - now > CLOCK_FORWARD_JUMP_MS
   ) {
-    clearVideoTrim(candidate.retryKey);
+    return false;
+  }
+  let freshNotBefore: Awaited<ReturnType<typeof readMediaNotBefore>>;
+  try {
+    freshNotBefore = await readMediaNotBefore(ports.db, ports.communityId);
+  } catch {
+    return false;
+  }
+  const latestDeadline = freshNotBefore.dates.get(candidate.notBeforeKey);
+  if (
+    freshNotBefore.corruptKeys.has(candidate.notBeforeKey) ||
+    latestDeadline === undefined ||
+    dropNow < Math.max(candidate.notBefore, latestDeadline) ||
+    !(await candidateStillActive(ports, candidate))
+  ) {
     return false;
   }
 
   // Mark trimmed in D1 before deleting from R2 so concurrent backups never see
   // an unexcused missing blob; roll back the marker if deletion throws.
   if (!(await markTrimmed(ports, candidate, dropNow))) {
-    clearVideoTrim(candidate.retryKey);
+    await clearMediaCacheRefusal(ports.db, ports.communityId, candidate.retryKey);
     return false;
   }
   if (local) {
@@ -702,12 +858,13 @@ export async function trimPublishedMediaCache(
     } catch {
       await unmarkTrimmed(ports, candidate, dropNow);
       console.warn(candidateNotice(candidate, "local_copy_not_deleted"));
-      return false;
+      return recordRefusal();
     }
     forgetCheckedLocalCopy(ports, candidate);
   } else {
     forgetCheckedLocalCopy(ports, candidate);
   }
-  clearVideoTrim(candidate.retryKey);
+  await clearMediaCacheRefusal(ports.db, ports.communityId, candidate.retryKey);
+  await forgetMediaNotBefore(ports.db, candidate.notBeforeKey);
   return true;
 }

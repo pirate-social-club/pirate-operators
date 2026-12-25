@@ -14,6 +14,7 @@ import { songKeyOf } from "../packages/protocol/records.ts";
 import { readMp3Probe } from "../packages/moderation/mp3-windows.ts";
 import { publicSongs, publishedSongs, type PublicReadPorts } from "./community-public.ts";
 import { noteSongAudioDuration, readSongAudioDuration } from "./media-cache-state.ts";
+import { readOnlyPublicIpfsCache } from "./public-ipfs-cache.ts";
 import { songChange, type SongChange } from "./song-changes.ts";
 import { songPosts } from "./song-posts.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
@@ -132,7 +133,13 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
     };
     return songs(input.db, fresh, reads, postId, head);
   }
-  async function measurePost(post: Awaited<ReturnType<typeof publicSongs>>[number]["post"]) {
+  async function measurePost(
+    post: Awaited<ReturnType<typeof publicSongs>>[number]["post"],
+    knownDuration?: {
+      readonly audioSha256: string;
+      readonly durationSamples: number;
+    },
+  ) {
     insist(
       post.chainId === config.chainId &&
         post.postsContract === config.postsContract && post.communityId === config.communityId &&
@@ -143,31 +150,30 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
     const audio = post.media.filter((row) => row.role === "audio");
     insist(audio.length === 1, "dance_song_audio_changed", 409);
     const reference = audio[0]!;
-    let durationSamples = input.probe
-      ? undefined
-      : await readSongAudioDuration(
-          input.db,
-          reference.uri,
-          reference.sha256,
-          reference.byteLength,
-        );
+    let durationSamples: number | undefined =
+      knownDuration &&
+      knownDuration.audioSha256 === reference.sha256.slice(2) &&
+      Number.isSafeInteger(knownDuration.durationSamples) &&
+      knownDuration.durationSamples > 0
+        ? knownDuration.durationSamples
+        : undefined;
+    if (durationSamples === undefined && !input.probe) {
+      durationSamples = await readSongAudioDuration(
+        input.db,
+        reference.uri,
+        reference.sha256,
+        reference.byteLength,
+      );
+    }
     if (durationSamples === undefined) {
       // Read existing local cache if present, but never re-cache evicted audio
       // or count feed/projection measurement as a user play.
-      const readOnlyCache = input.reads.contentCache
-        ? {
-            label: input.reads.contentCache.label,
-            read: (uri: string, digest: Hex, maximum: number) =>
-              input.reads.contentCache!.read(uri, digest, maximum),
-            write: async () => {},
-          }
-        : undefined;
       const { bytes } = await fetchPublicIpfs(
         reference.uri,
         reference.sha256,
         reference.byteLength,
         input.reads.transport,
-        readOnlyCache,
+        readOnlyPublicIpfsCache(input.reads.contentCache),
       );
       insist(bytes.byteLength === reference.byteLength, "dance_song_audio_changed", 409);
       const measured = await probe(bytes.slice());
@@ -221,7 +227,7 @@ export function createDancePublishedSongProjection(
   input: DancePublishedSongProjectionInput,
 ): CommunityMediaPorts["song"] {
   const { config, verifiedSongs, measurePost } = validatedProjectionScope(input);
-  return async (songKey, songRevision, head) => {
+  return async (songKey, songRevision, head, knownDuration) => {
     bytes32(songKey);
     insist(Number.isSafeInteger(songRevision) && songRevision > 0, "dance_song_revision_changed", 409);
     // A recording made before its song was withdrawn can still be finished and
@@ -240,12 +246,22 @@ export function createDancePublishedSongProjection(
     insist(matches.length === 1, "dance_song_not_found", 404);
     const post = matches[0]!.post;
     insist(post.revision === songRevision, "dance_song_revision_changed", 409);
+    const manifestSha256 = hashJson(post);
+    const matchedDuration =
+      knownDuration &&
+      knownDuration.postId === post.postId &&
+      knownDuration.manifestSha256 === manifestSha256
+        ? {
+            audioSha256: knownDuration.audioSha256,
+            durationSamples: knownDuration.durationSamples,
+          }
+        : undefined;
     const change = await songChange(input.db, config.communityId, post.postId);
     return {
-      ...await measurePost(post),
+      ...await measurePost(post, matchedDuration),
       ...corrected(change),
       ...(change.withdrawnAt ? { withdrawn: true as const } : {}),
-      publication: { postId: post.postId, manifestSha256: hashJson(post) },
+      publication: { postId: post.postId, manifestSha256 },
     };
   };
 }

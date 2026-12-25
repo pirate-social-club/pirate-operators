@@ -39,7 +39,12 @@ import {
   songGenerationFromSnapshot,
 } from "../services/public-result-local.ts";
 import { MEDIA_CACHE_MIN_AGE_MS } from "../packages/community-media/room.ts";
-import { forgetMediaPlayed, ipfsPlayedKey, readMediaPlayed } from "../services/media-cache-state.ts";
+import {
+  forgetMediaNotBefore,
+  ipfsNotBeforeKey,
+  readMediaNotBefore,
+  writeMediaCacheClock,
+} from "../services/media-cache-state.ts";
 import { publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
 import { trimPublishedMediaCache } from "../services/published-media-cache.ts";
 import {
@@ -47,7 +52,7 @@ import {
   PUBLIC_RESULT_MAX_MS,
   PublicResultStore,
 } from "../services/public-result-store.ts";
-import { dropSongAudio, publicSongAudio } from "../services/public-song-audio.ts";
+import { publicSongAudio } from "../services/public-song-audio.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
 import { web2Other, web2Publisher } from "./fixtures/web2-first-song-chain.ts";
 import { reservationFixture } from "./recognition-reservation-fixture.ts";
@@ -1219,23 +1224,33 @@ test(
     assert.equal((await ask(audioPath, { headers: { range: "bytes=0-63" } })).status, 206);
     await Promise.all(refreshes);
     refreshes = [];
-    // 0. Plays served from the kept #709 proof (warm GET range and 304) still count.
-    const playedKey = ipfsPlayedKey(config.communityId, proofAudio.uri, proofAudio.sha256);
-    await forgetMediaPlayed(f.application.db, playedKey);
+    // 0. Plays served from the kept #709 proof (warm GET range and 304) still count
+    // after the final revalidation gate without awaiting D1 inline.
+    const notBeforeKey = ipfsNotBeforeKey(config.communityId, proofAudio.uri, proofAudio.sha256);
+    await forgetMediaNotBefore(f.application.db, notBeforeKey);
     const warm = await ask(audioPath, { headers: { range: "bytes=0-63" } });
     assert.deepEqual([warm.status, warm.chainReads], [206, 0]);
     assert.ok(store.peek(audioStoreKey), "kept proof is warm");
-    const playedAfterGet = (await readMediaPlayed(f.application.db, config.communityId)).get(playedKey) ?? 0;
-    assert.ok(playedAfterGet > 0, "warm GET range under #709 must record play time");
+    const deadlineAfterGet =
+      (await readMediaNotBefore(f.application.db, config.communityId)).dates.get(notBeforeKey) ?? 0;
+    assert.ok(deadlineAfterGet >= now + MEDIA_CACHE_MIN_AGE_MS - 60_000, "warm GET range under #709 must update notBefore immediately");
+    await Promise.all(refreshes);
+    refreshes = [];
 
-    await forgetMediaPlayed(f.application.db, playedKey);
+    await forgetMediaNotBefore(f.application.db, notBeforeKey);
     const cond304 = await ask(audioPath, { headers: { "if-none-match": `"${proofAudio.sha256}"` } });
     assert.deepEqual([cond304.status, cond304.chainReads], [304, 0]);
-    const playedAfter304 = (await readMediaPlayed(f.application.db, config.communityId)).get(playedKey) ?? 0;
-    assert.ok(playedAfter304 > 0, "warm 304 under #709 must still count as played");
+    const deadlineAfter304 =
+      (await readMediaNotBefore(f.application.db, config.communityId)).dates.get(notBeforeKey) ?? 0;
+    assert.ok(deadlineAfter304 >= now + MEDIA_CACHE_MIN_AGE_MS - 60_000, "warm 304 under #709 must update notBefore immediately");
+    await Promise.all(refreshes);
+    refreshes = [];
 
-    // 1. Dropping a cached song via trimPublishedMediaCache ends the kept #709 proof immediately.
+    // 1. Dropping a cached song via trimPublishedMediaCache ends ONLY local byte
+    // verification (#702), leaving #709's kept proof intact; playback after drop
+    // takes a fresh chain look before restoring the local copy.
     const futureNow = Date.now() + MEDIA_CACHE_MIN_AGE_MS + 60_000;
+    await writeMediaCacheClock(f.application.db, config.communityId, futureNow, true);
     const dropOnce = () =>
       trimPublishedMediaCache({
         db: f.application.db,
@@ -1246,24 +1261,87 @@ test(
         pin: async () => Response.json({ storage: "held" }),
         transport: async () => new Response(fullAudio),
         cacheLimitBytes: 0,
-        onDropSongAudio: (id) => dropSongAudio(store, config.communityId, id),
       });
     // Staging (priority 0) then cached song audio (priority 1).
     assert.equal(await dropOnce(), true);
     assert.equal(await dropOnce(), true);
     assert.equal(await env.MEDIA.head(audioCacheKey), null);
-    assert.equal(store.peek(audioStoreKey), undefined, "dropping cached song audio must end kept #709 proof at once");
+    assert.ok(
+      store.peek(audioStoreKey),
+      "dropping a cached file must end only local byte verification, not #709's kept proof",
+    );
 
-    // Playing again restores the cached audio and re-warms the kept proof.
+    // Playing while the kept proof is still warm must verify freshly on-chain before writing back.
     const restoredAfterTrim = await ask(audioPath, { headers: { range: "bytes=0-63" } });
     assert.equal(restoredAfterTrim.status, 206);
-    assert.ok(restoredAfterTrim.chainReads > 0);
+    assert.ok(restoredAfterTrim.chainReads > 0, "dropped file restore must verify freshly on-chain");
     await Promise.all(refreshes);
     refreshes = [];
-    assert.ok(await env.MEDIA.head(audioCacheKey));
+    assert.ok(await env.MEDIA.head(audioCacheKey), "restored after fresh chain proof");
+    const deadlineAfterRestore =
+      (await readMediaNotBefore(f.application.db, config.communityId)).dates.get(notBeforeKey) ?? 0;
+    assert.ok(deadlineAfterRestore > now, "cold restore must persist fresh notBefore");
+
+    // Re-warm the kept proof for the next checks.
+    assert.equal((await ask(audioPath, { headers: { range: "bytes=0-63" } })).status, 206);
+    await Promise.all(refreshes);
+    refreshes = [];
     assert.ok(store.peek(audioStoreKey), "kept proof re-warmed after restore");
 
-    // 2. Replacing the local R2 object with different bytes ends the kept proof's
+    // 2. Local operator withdrawal DURING cold restoration rolls back the write-back,
+    // refuses with 404, and leaves neither R2 bytes nor a protection date.
+    await env.MEDIA.delete(audioCacheKey);
+    await forgetMediaNotBefore(f.application.db, notBeforeKey);
+    const realMedia = env.MEDIA;
+    let withdrewMidRestore = false;
+    env.MEDIA = new Proxy(realMedia, {
+      get(target, prop) {
+        if (prop === "put") {
+          return async (...args: Parameters<R2Bucket["put"]>) => {
+            const result = await target.put(...args);
+            if (!withdrewMidRestore && args[0] === audioCacheKey) {
+              withdrewMidRestore = true;
+              await f.application.db
+                .prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,?)")
+                .bind(`publicSong:${config.communityId}:${postId}`, JSON.stringify({ withdrawnAt: now }))
+                .run();
+            }
+            return result;
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    try {
+      const midWithdraw = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+      assert.equal(withdrewMidRestore, true, "cold restore attempted write-back before withdrawal check");
+      assert.equal(midWithdraw.status, 404);
+      assert.deepEqual(JSON.parse(midWithdraw.text), { error: "public_song_not_found" });
+      assert.equal(await realMedia.head(audioCacheKey), null, "mid-restore withdrawal must delete written R2 object");
+      assert.equal(
+        (await readMediaNotBefore(f.application.db, config.communityId)).dates.get(notBeforeKey),
+        undefined,
+        "mid-restore withdrawal must not stamp notBefore",
+      );
+    } finally {
+      env.MEDIA = realMedia;
+      await f.application.db
+        .prepare("DELETE FROM karaoke_state WHERE key=?")
+        .bind(`publicSong:${config.communityId}:${postId}`)
+        .run();
+    }
+
+    // Re-warm R2 + kept proof after clearing the withdrawal fixture.
+    assert.equal((await ask(audioPath, { headers: { range: "bytes=0-63" } })).status, 206);
+    await Promise.all(refreshes);
+    refreshes = [];
+    assert.equal((await ask(audioPath, { headers: { range: "bytes=0-63" } })).status, 206);
+    await Promise.all(refreshes);
+    refreshes = [];
+    assert.ok(store.peek(audioStoreKey), "kept proof warm before replace check");
+
+    // 3. Replacing the local R2 object with different bytes ends the kept proof's
     // use inside the 15 s fresh window, verifies freshly on-chain, and restores.
     await env.MEDIA.put(audioCacheKey, new Uint8Array(fullAudio.byteLength).fill(0xee));
     const afterReplace = await ask(audioPath, { headers: { range: "bytes=0-63" } });
@@ -1276,7 +1354,7 @@ test(
       fullAudio,
     );
 
-    // 2. Re-warm the kept proof, then drop the local file AND revoke the publisher
+    // 4. Re-warm the kept proof, then drop the local file AND revoke the publisher
     // on-chain inside the 15 s fresh window: must refuse 404 and write nothing back.
     assert.equal((await ask(audioPath, { headers: { range: "bytes=0-63" } })).status, 206);
     await Promise.all(refreshes);

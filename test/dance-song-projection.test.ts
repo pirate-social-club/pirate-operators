@@ -24,7 +24,7 @@ import {
   createDancePublishedSongProjection,
   probeDanceSongAudio,
 } from "../services/dance-song-projection.ts";
-import { readMediaPlayed } from "../services/media-cache-state.ts";
+import { readMediaNotBefore } from "../services/media-cache-state.ts";
 import {
   publicIpfsCache,
   publicIpfsCacheKey,
@@ -498,26 +498,17 @@ test("song projection reuses measured duration without downloading evicted audio
       currentConfiguration: async () => f.config,
     });
 
-    // First measurement when audio is evicted from R2: probes once, does NOT
-    // write evicted audio back to R2, and does NOT mark the song as played.
+    // With an already-published clip's publicSong.durationSamples, even an
+    // uncached song with no songAudioDuration row and offline audio storage
+    // downloads zero song audio bytes and writes nothing to R2.
     assert.equal(await f.f.media.head(cacheKey), null);
-    const first = await projection(key, 1);
-    assert.equal(audioDownloads, 1);
-    assert.equal(first.durationSamples, 250 * 1152);
-    assert.equal(await f.f.media.head(cacheKey), null);
-    assert.equal(
-      (await readMediaPlayed(f.f.db, f.config.communityId)).size,
-      0,
-    );
-
-    // Subsequent feed/projection checks download 0 audio bytes even when audio storage is offline.
-    audioDownloads = 0;
+    let offlineAudioCalls = 0;
     const offlineReads = {
       ...f.reads,
       contentCache,
       transport: async (request: Request) => {
         if (new URL(request.url).pathname.endsWith(cid)) {
-          audioDownloads++;
+          offlineAudioCalls++;
           return new Response("offline", { status: 503 });
         }
         return baseTransport(request);
@@ -529,6 +520,44 @@ test("song projection reuses measured duration without downloading evicted audio
       reads: offlineReads,
       currentConfiguration: async () => f.config,
     });
+    const manifestSha256 = hashJson(f.post);
+    const fromClipRecord = await offlineProjection(key, 1, undefined, {
+      postId: f.post.postId,
+      manifestSha256,
+      audioSha256: f.audio.sha256.slice(2),
+      durationSamples: 250 * 1152,
+    });
+    assert.equal(offlineAudioCalls, 0);
+    assert.equal(fromClipRecord.durationSamples, 250 * 1152);
+    assert.equal(await f.f.media.head(cacheKey), null);
+    assert.equal(
+      (await readMediaNotBefore(f.f.db, f.config.communityId)).dates.size,
+      0,
+    );
+    // A mismatched manifest digest must not reuse an unverified duration.
+    await assert.rejects(
+      offlineProjection(key, 1, undefined, {
+        postId: f.post.postId,
+        manifestSha256: `0x${"ff".repeat(32)}`,
+        audioSha256: f.audio.sha256.slice(2),
+        durationSamples: 999,
+      }),
+    );
+    assert.ok(offlineAudioCalls > 0);
+    offlineAudioCalls = 0;
+
+    // First measurement without a clip record when audio is evicted from R2:
+    // probes once, does NOT write evicted audio back to R2, and does NOT stamp notBefore.
+    const first = await projection(key, 1);
+    assert.equal(audioDownloads, 1);
+    assert.equal(first.durationSamples, 250 * 1152);
+    assert.equal(await f.f.media.head(cacheKey), null);
+    assert.equal(
+      (await readMediaNotBefore(f.f.db, f.config.communityId)).dates.size,
+      0,
+    );
+
+    // Subsequent projection and postId checks reuse the saved duration with 0 audio downloads.
     const offlineByPostId = createDancePublishedSongFactsByPostId({
       db: f.f.db,
       config: f.config,
@@ -537,11 +566,11 @@ test("song projection reuses measured duration without downloading evicted audio
     });
     const second = await offlineProjection(key, 1);
     const third = await offlineByPostId(f.post.postId);
-    assert.equal(audioDownloads, 0);
+    assert.equal(offlineAudioCalls, 0);
     assert.equal(second.durationSamples, first.durationSamples);
     assert.equal(third.durationSamples, first.durationSamples);
     assert.equal(
-      (await readMediaPlayed(f.f.db, f.config.communityId)).size,
+      (await readMediaNotBefore(f.f.db, f.config.communityId)).dates.size,
       0,
     );
   } finally {

@@ -21,7 +21,11 @@ import {
   verifyPublicIpfsBytes,
   watchVerifiedR2Stream,
 } from "./public-ipfs-cache.ts";
-import { noteMediaPlayed, videoPlayedKey } from "./media-cache-state.ts";
+import {
+  clearMediaCacheRefusal,
+  noteMediaNotBefore,
+  videoNotBeforeKey,
+} from "./media-cache-state.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
 import {
   closeUnsentVideoCreate,
@@ -502,6 +506,12 @@ async function publishInTurn(
     expiresAt: NO_LIMIT,
     error: undefined,
   });
+  await noteMediaNotBefore(
+    repository.db,
+    videoNotBeforeKey(record.communityId, record.id),
+    ready.readyAt!,
+    true,
+  );
   if (journal.routinePending) await projectVideoRoutine(service, ready);
 }
 
@@ -719,17 +729,6 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord, files: { 
   return repository.save(record, { videoPost: { ...journal, removed: true } });
 }
 
-/** When a video that was just restored or not confirmed may be tried again. */
-export const PINNED_RETRY_MS = 24 * 60 * 60_000;
-const nextTrim = new Map<string, number>();
-export const videoTrimAt = (id: string) => nextTrim.get(id) ?? 0;
-export const deferVideoTrim = (id: string, until: number) => {
-  nextTrim.set(id, until);
-};
-export const clearVideoTrim = (id: string) => {
-  nextTrim.delete(id);
-};
-
 interface VerifiedLocalVideo {
   readonly etag: string;
   readonly version?: string;
@@ -892,10 +891,14 @@ async function restoreLocalVideo(
     if (refusal) throw refusal;
     return;
   }
-  clearVideoTrim(record.id);
-  await noteMediaPlayed(
+  await clearMediaCacheRefusal(
     service.ports.repository.db,
-    videoPlayedKey(record.communityId, record.id),
+    record.communityId,
+    record.id,
+  );
+  await noteMediaNotBefore(
+    service.ports.repository.db,
+    videoNotBeforeKey(record.communityId, record.id),
     service.ports.now(),
     true,
   );

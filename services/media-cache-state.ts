@@ -1,31 +1,67 @@
-/** Play timestamps and staging-trim notes for the server's published-media
- * cache. Stored in karaoke_state (installed by 0008_karaoke.sql on every
- * community) so no SQL migration is added and batch 30 still opens the DB. */
+/** Unified protection deadlines ("not before"), clock anchors, persisted drop
+ * refusals, song audio durations, and staging-trim notes for the server's
+ * published-media cache. Stored in karaoke_state (installed by 0008_karaoke.sql
+ * on every community) so no SQL migration is added and batch 30 still opens the DB. */
 import type { Hex } from "viem";
+import { MEDIA_CACHE_MIN_AGE_MS } from "../packages/community-media/room.ts";
 import { publicIpfsCacheKey } from "./public-ipfs-cache.ts";
 
-/** At most one D1 timestamp write per item per hour; fresh plays stay in RAM
- * immediately so LRU eviction never treats a newly played item as stale. */
-export const PLAY_WRITE_INTERVAL_MS = 60 * 60_000;
+/** Persist "not before" to D1 immediately when it advances by at least a day,
+ * so a restart loses at most one day of a seven-day window while keeping RAM
+ * exact immediately. */
+export const NOT_BEFORE_WRITE_INTERVAL_MS = 24 * 60 * 60_000;
+
+/** Persist the monotonic cache clock at most every 15 minutes during steady state. */
+export const CLOCK_WRITE_INTERVAL_MS = 15 * 60_000;
+
+/** A single forward step beyond this without intervening sweeps is treated as
+ * an unexpected clock jump (or long outage): nothing is dropped and every
+ * file's "not before" date is reset to seven days ahead. */
+export const CLOCK_FORWARD_JUMP_MS = 6 * 60 * 60_000;
+
+/** Small NTP adjustments up to one minute do not trigger a backward-jump reset;
+ * anything larger resets every file's "not before" date and drops nothing. */
+export const CLOCK_BACKWARD_TOLERANCE_MS = 60_000;
+
+/** Exponential backoff bounds for refused drops: 1d, 2d, 4d, 8d, capped at 14d. */
+export const REFUSAL_BASE_MS = 24 * 60 * 60_000;
+export const REFUSAL_MAX_MS = 14 * 24 * 60 * 60_000;
+
+export const refusalBackoffMs = (attempts: number) =>
+  Math.min(
+    REFUSAL_MAX_MS,
+    REFUSAL_BASE_MS * 2 ** Math.min(Math.max(0, attempts - 1), 4),
+  );
+
 const MEMORY_LIMIT = 4_096;
 
-interface MemoryEntry {
-  playedAt: number;
-  persistedAt: number;
+interface NotBeforeMemory {
+  notBefore: number;
+  persistedNotBefore: number;
 }
-const memoryByDb = new WeakMap<D1Database, Map<string, MemoryEntry>>();
+interface ClockMemory {
+  clock: number;
+  persisted: number;
+}
 
-function memoryFor(db: D1Database) {
-  let map = memoryByDb.get(db);
+const notBeforeMemoryByDb = new WeakMap<D1Database, Map<string, NotBeforeMemory>>();
+const clockMemoryByDb = new WeakMap<D1Database, Map<string, ClockMemory>>();
+
+function notBeforeMemoryFor(db: D1Database) {
+  let map = notBeforeMemoryByDb.get(db);
   if (!map) {
     map = new Map();
-    memoryByDb.set(db, map);
+    notBeforeMemoryByDb.set(db, map);
   }
   return map;
 }
 
-function touchMemory(db: D1Database, key: string, entry: MemoryEntry) {
-  const map = memoryFor(db);
+function touchNotBeforeMemory(
+  db: D1Database,
+  key: string,
+  entry: NotBeforeMemory,
+) {
+  const map = notBeforeMemoryFor(db);
   map.delete(key);
   map.set(key, entry);
   while (map.size > MEMORY_LIMIT) {
@@ -35,17 +71,47 @@ function touchMemory(db: D1Database, key: string, entry: MemoryEntry) {
   }
 }
 
-export const mediaPlayedPrefix = (communityId: string) =>
-  `mediaPlayed:${communityId}:`;
+function clockMemoryFor(db: D1Database) {
+  let map = clockMemoryByDb.get(db);
+  if (!map) {
+    map = new Map();
+    clockMemoryByDb.set(db, map);
+  }
+  return map;
+}
 
-export const videoPlayedKey = (communityId: string, mediaId: string) =>
-  `${mediaPlayedPrefix(communityId)}video:${mediaId}`;
+/** Clears process-local cache-state maps for `db` (used to test restarts). */
+export function clearMediaCacheMemory(db: D1Database) {
+  notBeforeMemoryByDb.delete(db);
+  clockMemoryByDb.delete(db);
+}
 
-export const ipfsPlayedKey = (
+export const mediaNotBeforePrefix = (communityId: string) =>
+  `mediaNotBefore:${communityId}:`;
+
+export const stagingNotBeforeKey = (
+  communityId: string,
+  submissionId: string,
+) => `${mediaNotBeforePrefix(communityId)}staging:${submissionId}`;
+
+export const videoNotBeforeKey = (communityId: string, mediaId: string) =>
+  `${mediaNotBeforePrefix(communityId)}video:${mediaId}`;
+
+export const ipfsNotBeforeKey = (
   communityId: string,
   uri: string,
   digest: Hex,
-) => `${mediaPlayedPrefix(communityId)}ipfs:${publicIpfsCacheKey(uri, digest)}`;
+) =>
+  `${mediaNotBeforePrefix(communityId)}ipfs:${publicIpfsCacheKey(uri, digest)}`;
+
+export const mediaCacheClockKey = (communityId: string) =>
+  `mediaCache:clock:${communityId}`;
+
+export const mediaCacheRefusedPrefix = (communityId: string) =>
+  `mediaCache:refused:${communityId}:`;
+
+export const mediaCacheRefusedKey = (communityId: string, retryKey: string) =>
+  `${mediaCacheRefusedPrefix(communityId)}${retryKey}`;
 
 export const stagingTrimmedKey = (submissionId: string) =>
   `mediaCache:stagingTrimmed:${submissionId}`;
@@ -126,56 +192,92 @@ export async function noteSongAudioDuration(
   }
 }
 
-/** Records that a published song or video was played or fetched back at `now`.
- * Never throws: playback must not fail if a minimal test DB lacks karaoke_state. */
-export async function noteMediaPlayed(
+/** Updates a file's "not before" date (now + 7 days) synchronously in RAM and
+ * returns a D1 persistence thunk when the date is new, forced (post/fetch-back),
+ * or has moved forward by at least a day. Zero awaits run synchronously so
+ * callers with a zero-await final proof gate can schedule the thunk via waitUntil. */
+export function noteMediaNotBeforeSync(
   db: D1Database | undefined,
   key: string,
   now: number,
-  persist = false,
-) {
-  if (!db || !Number.isSafeInteger(now) || now <= 0) return;
-  const map = memoryFor(db);
+  forcePersist = false,
+): (() => Promise<void>) | undefined {
+  if (!db || !Number.isSafeInteger(now) || now <= 0) return undefined;
+  const target = now + MEDIA_CACHE_MIN_AGE_MS;
+  const map = notBeforeMemoryFor(db);
   const existing = map.get(key);
-  const playedAt = Math.max(existing?.playedAt ?? 0, now);
-  if (
-    !persist &&
-    existing &&
-    now >= existing.persistedAt &&
-    now - existing.persistedAt < PLAY_WRITE_INTERVAL_MS
-  ) {
-    touchMemory(db, key, { playedAt, persistedAt: existing.persistedAt });
-    return;
+  const notBefore = Math.max(existing?.notBefore ?? 0, target);
+  const needsWrite =
+    forcePersist ||
+    !existing ||
+    notBefore - existing.persistedNotBefore >= NOT_BEFORE_WRITE_INTERVAL_MS;
+  if (!needsWrite) {
+    touchNotBeforeMemory(db, key, {
+      notBefore,
+      persistedNotBefore: existing.persistedNotBefore,
+    });
+    return undefined;
   }
-  touchMemory(db, key, { playedAt, persistedAt: now });
-  try {
-    await db
-      .prepare(
-        `INSERT INTO karaoke_state(key,value) VALUES(?,?)
-         ON CONFLICT(key) DO UPDATE SET value=excluded.value
-         WHERE CAST(karaoke_state.value AS INTEGER) < CAST(excluded.value AS INTEGER)`,
-      )
-      .bind(key, String(playedAt))
-      .run();
-  } catch {
-    // Retry on the next play if the write failed, while keeping playedAt in RAM.
-    const current = map.get(key);
-    if (current && current.persistedAt === now) {
-      touchMemory(db, key, {
-        playedAt: current.playedAt,
-        persistedAt: existing?.persistedAt ?? 0,
-      });
+  touchNotBeforeMemory(db, key, { notBefore, persistedNotBefore: notBefore });
+  return async () => {
+    try {
+      await db
+        .prepare(
+          `INSERT INTO karaoke_state(key,value) VALUES(?,?)
+           ON CONFLICT(key) DO UPDATE SET value=excluded.value
+           WHERE CAST(karaoke_state.value AS INTEGER) < CAST(excluded.value AS INTEGER)`,
+        )
+        .bind(key, String(notBefore))
+        .run();
+    } catch {
+      const current = map.get(key);
+      if (current && current.persistedNotBefore === notBefore) {
+        touchNotBeforeMemory(db, key, {
+          notBefore: current.notBefore,
+          persistedNotBefore: existing?.persistedNotBefore ?? 0,
+        });
+      }
     }
-  }
+  };
 }
 
-/** Removes play-tracking state for a withdrawn or erased media item. */
-export async function forgetMediaPlayed(
+/** Records that a published file was posted, fetched back, or played at `now`,
+ * setting its "not before" date to at least `now + 7 days`. Never throws. */
+export async function noteMediaNotBefore(
+  db: D1Database | undefined,
+  key: string,
+  now: number,
+  forcePersist = false,
+) {
+  const persist = noteMediaNotBeforeSync(db, key, now, forcePersist);
+  if (persist) await persist();
+}
+
+/** Unconditionally writes a file's "not before" date (used when initializing
+ * inherited files or resetting after a corrupt date or clock jump). Throws on
+ * D1 failure so maintenance fails closed. */
+export async function resetMediaNotBefore(
+  db: D1Database,
+  key: string,
+  notBefore: number,
+) {
+  await db
+    .prepare(
+      `INSERT INTO karaoke_state(key,value) VALUES(?,?)
+       ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+    )
+    .bind(key, String(notBefore))
+    .run();
+  touchNotBeforeMemory(db, key, { notBefore, persistedNotBefore: notBefore });
+}
+
+/** Removes the stored "not before" date for an evicted, withdrawn, or erased item. */
+export async function forgetMediaNotBefore(
   db: D1Database | undefined,
   key: string,
 ) {
   if (!db) return;
-  memoryByDb.get(db)?.delete(key);
+  notBeforeMemoryByDb.get(db)?.delete(key);
   try {
     await db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(key).run();
   } catch {
@@ -183,34 +285,200 @@ export async function forgetMediaPlayed(
   }
 }
 
-/** Reads every recorded play timestamp for `communityId`, combining persisted
- * rows in karaoke_state with fresher in-memory timestamps from this process. */
-export async function readMediaPlayed(
+export interface MediaNotBeforeState {
+  readonly dates: Map<string, number>;
+  readonly corruptKeys: Set<string>;
+}
+
+/** Reads every stored "not before" date for `communityId`. Does NOT swallow D1
+ * errors: callers must fail closed and drop nothing when state is unreadable. */
+export async function readMediaNotBefore(
   db: D1Database,
   communityId: string,
-): Promise<Map<string, number>> {
-  const from = mediaPlayedPrefix(communityId);
-  const played = new Map<string, number>();
-  try {
-    const { results } = await db
-      .prepare("SELECT key,value FROM karaoke_state WHERE key>=? AND key<?")
-      .bind(from, from.slice(0, -1) + ";")
-      .all<{ key: string; value: string }>();
-    for (const row of results) {
-      const ts = Number(row.value);
-      if (Number.isSafeInteger(ts) && ts > 0) played.set(row.key, ts);
-    }
-  } catch {
-    /* Minimal test fixtures without karaoke_state fall back to memory/publish times. */
+): Promise<MediaNotBeforeState> {
+  const from = mediaNotBeforePrefix(communityId);
+  const dates = new Map<string, number>();
+  const corruptKeys = new Set<string>();
+  const { results } = await db
+    .prepare("SELECT key,value FROM karaoke_state WHERE key>=? AND key<?")
+    .bind(from, from.slice(0, -1) + ";")
+    .all<{ key: string; value: string }>();
+  for (const row of results) {
+    const ts = Number(row.value);
+    if (Number.isSafeInteger(ts) && ts > 0) dates.set(row.key, ts);
+    else corruptKeys.add(row.key);
   }
-  const mem = memoryByDb.get(db);
+  const mem = notBeforeMemoryByDb.get(db);
   if (mem) {
     for (const [key, entry] of mem) {
-      if (!key.startsWith(from)) continue;
-      played.set(key, Math.max(played.get(key) ?? 0, entry.playedAt));
+      if (!key.startsWith(from) || corruptKeys.has(key)) continue;
+      dates.set(key, Math.max(dates.get(key) ?? 0, entry.notBefore));
     }
   }
-  return played;
+  return { dates, corruptKeys };
+}
+
+export interface MediaCacheClockState {
+  readonly clock: number | undefined;
+  readonly corrupt: boolean;
+}
+
+/** Reads the last trusted cache-maintenance clock for `communityId`. Throws on
+ * D1 errors so maintenance fails closed when clock history cannot be read. */
+export async function readMediaCacheClock(
+  db: D1Database,
+  communityId: string,
+): Promise<MediaCacheClockState> {
+  const key = mediaCacheClockKey(communityId);
+  const row = await db
+    .prepare("SELECT value FROM karaoke_state WHERE key=?")
+    .bind(key)
+    .first<{ value: string }>();
+  let dbClock: number | undefined;
+  if (row) {
+    const parsed = Number(row.value);
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      return { clock: undefined, corrupt: true };
+    }
+    dbClock = parsed;
+  }
+  const memClock = clockMemoryByDb.get(db)?.get(key)?.clock;
+  const clock =
+    dbClock !== undefined && memClock !== undefined
+      ? Math.max(dbClock, memClock)
+      : (dbClock ?? memClock);
+  return { clock, corrupt: false };
+}
+
+/** Advances (or resets when `force = true`) the cache-maintenance clock anchor. */
+export async function writeMediaCacheClock(
+  db: D1Database,
+  communityId: string,
+  now: number,
+  force = false,
+) {
+  if (!Number.isSafeInteger(now) || now <= 0) return;
+  const key = mediaCacheClockKey(communityId);
+  const map = clockMemoryFor(db);
+  const existing = map.get(key);
+  const clock = force ? now : Math.max(existing?.clock ?? 0, now);
+  const needsWrite =
+    force ||
+    !existing ||
+    clock - existing.persisted >= CLOCK_WRITE_INTERVAL_MS;
+  if (!needsWrite) {
+    map.set(key, { clock, persisted: existing.persisted });
+    return;
+  }
+  if (force) {
+    await db
+      .prepare(
+        `INSERT INTO karaoke_state(key,value) VALUES(?,?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+      )
+      .bind(key, String(clock))
+      .run();
+  } else {
+    await db
+      .prepare(
+        `INSERT INTO karaoke_state(key,value) VALUES(?,?)
+         ON CONFLICT(key) DO UPDATE SET value=excluded.value
+         WHERE CAST(karaoke_state.value AS INTEGER) < CAST(excluded.value AS INTEGER)`,
+      )
+      .bind(key, String(clock))
+      .run();
+  }
+  map.set(key, { clock, persisted: clock });
+}
+
+export interface MediaCacheRefusal {
+  readonly nextTryAt: number;
+  readonly attempts: number;
+  readonly corrupt?: true;
+}
+
+/** Reads every persisted drop refusal for `communityId`, keyed by `retryKey`.
+ * Throws on D1 errors so maintenance fails closed. */
+export async function readMediaCacheRefusals(
+  db: D1Database,
+  communityId: string,
+): Promise<Map<string, MediaCacheRefusal>> {
+  const from = mediaCacheRefusedPrefix(communityId);
+  const refusals = new Map<string, MediaCacheRefusal>();
+  const { results } = await db
+    .prepare("SELECT key,value FROM karaoke_state WHERE key>=? AND key<?")
+    .bind(from, from.slice(0, -1) + ";")
+    .all<{ key: string; value: string }>();
+  for (const row of results) {
+    const retryKey = row.key.slice(from.length);
+    try {
+      const parsed = JSON.parse(row.value) as {
+        nextTryAt?: unknown;
+        attempts?: unknown;
+      };
+      if (
+        typeof parsed.nextTryAt === "number" &&
+        Number.isSafeInteger(parsed.nextTryAt) &&
+        parsed.nextTryAt > 0 &&
+        typeof parsed.attempts === "number" &&
+        Number.isSafeInteger(parsed.attempts) &&
+        parsed.attempts >= 1
+      ) {
+        refusals.set(retryKey, {
+          nextTryAt: parsed.nextTryAt,
+          attempts: parsed.attempts,
+        });
+        continue;
+      }
+    } catch {
+      /* Treated as corrupt refusal below (stays excluded from healthy cap). */
+    }
+    refusals.set(retryKey, {
+      nextTryAt: Number.MAX_SAFE_INTEGER,
+      attempts: 1,
+      corrupt: true,
+    });
+  }
+  return refusals;
+}
+
+/** Persists a drop refusal with escalating backoff so the item stays excluded
+ * from healthy eviction across 24 hours and restarts until a later probe succeeds. */
+export async function recordMediaCacheRefusal(
+  db: D1Database,
+  communityId: string,
+  retryKey: string,
+  now: number,
+  previousAttempts = 0,
+): Promise<MediaCacheRefusal> {
+  const attempts = Math.max(1, previousAttempts + 1);
+  const nextTryAt = now + refusalBackoffMs(attempts);
+  const value: MediaCacheRefusal = { nextTryAt, attempts };
+  await db
+    .prepare(
+      `INSERT INTO karaoke_state(key,value) VALUES(?,?)
+       ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+    )
+    .bind(mediaCacheRefusedKey(communityId, retryKey), JSON.stringify(value))
+    .run();
+  return value;
+}
+
+/** Clears a persisted drop refusal once a later attempt succeeds or the item leaves. */
+export async function clearMediaCacheRefusal(
+  db: D1Database | undefined,
+  communityId: string,
+  retryKey: string,
+) {
+  if (!db) return;
+  try {
+    await db
+      .prepare("DELETE FROM karaoke_state WHERE key=?")
+      .bind(mediaCacheRefusedKey(communityId, retryKey))
+      .run();
+  } catch {
+    /* Minimal test fixtures without karaoke_state have nothing to delete. */
+  }
 }
 
 /** True only when a sealed song submission is already published and its

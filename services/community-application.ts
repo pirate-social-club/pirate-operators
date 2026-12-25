@@ -224,7 +224,7 @@ import { attended, type PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
-import { dropSongAudio, publicSongAudio, type ProvedSongAudio } from "./public-song-audio.ts";
+import { publicSongAudio, type ProvedSongAudio } from "./public-song-audio.ts";
 import { songAhead } from "./song-ahead.ts";
 import { openLessonHeader, openLessonReading } from "./open-lesson-first.ts";
 import { asksBeforePost, expectedAuthority, keepForRunningLive, keptAuthority, memberReading, reusedAuthority, runningLiveConfiguration, showsOnly, type KeptAuthority } from "./member-reading.ts";
@@ -1002,12 +1002,6 @@ function web2PrivateDanceV2Factory(
                 captured.app.origin,
                 10_000,
               ).then((disk) => disk?.uploads),
-          }
-        : {}),
-      ...(env.PUBLIC_RESULTS
-        ? {
-            onDropSongAudio: (postId: string) =>
-              dropSongAudio(env.PUBLIC_RESULTS!, captured.communityId, postId),
           }
         : {}),
       song,
@@ -3888,12 +3882,6 @@ async function maintainWeb2Media(
           deployment.origin,
           10_000,
         ).then((disk) => disk?.uploads),
-      ...(env.PUBLIC_RESULTS
-        ? {
-            onDropSongAudio: (postId: string) =>
-              dropSongAudio(env.PUBLIC_RESULTS!, config.communityId, postId),
-          }
-        : {}),
     });
   }
 }

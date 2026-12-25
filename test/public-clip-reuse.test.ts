@@ -13,6 +13,13 @@ import { MediaRepository } from "../packages/community-media/repository.ts";
 import { PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
 import { videoManifest } from "../packages/community-media/video-post.ts";
 import { CommunityMedia, type CommunityMediaPorts } from "../services/community-media.ts";
+import {
+  resetMediaNotBefore,
+  stagingNotBeforeKey,
+  videoNotBeforeKey,
+  writeMediaCacheClock,
+} from "../services/media-cache-state.ts";
+import { publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
 import { chainUnreachable } from "../services/public-chain-watch.ts";
 import { PublicResultStore } from "../services/public-result-store.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
@@ -200,10 +207,23 @@ test("a play under way and the next feed outlast the deletion of the local copy"
     id = ids[0]!,
     repository = new MediaRepository(db, config.communityId),
     media = env.MEDIA;
+  const expired = Date.now() - 1_000;
   await db
     .prepare("UPDATE community_media SET body=json_set(body,'$.readyAt',?) WHERE id=?")
     .bind(Date.now() - PUBLIC_RETENTION_MS, id)
     .run();
+  await resetMediaNotBefore(db, videoNotBeforeKey(config.communityId, id), expired);
+  const subs = await db
+    .prepare("SELECT submission_id FROM media_submissions")
+    .all<{ submission_id: string }>();
+  for (const sub of subs.results) {
+    await resetMediaNotBefore(
+      db,
+      stagingNotBeforeKey(config.communityId, sub.submission_id),
+      expired,
+    );
+  }
+  await writeMediaCacheClock(db, config.communityId, Date.now(), true);
   const { renditionKey, videoPost } = await repository.get(id),
     file = new Uint8Array(await (await media.get(renditionKey!))!.arrayBuffer());
   f.chain.contents.set(videoPost!.video.uri.slice(7), file);
@@ -283,6 +303,43 @@ test("a play under way and the next feed outlast the deletion of the local copy"
   assert.ok(await media.head(renditionKey!), "restored locally after fresh check");
   const warm = await ask(`/api/media/${id}/playback`);
   assert.deepEqual([warm.status, warm.chainReads], [200, 0], "restored copy stays warm");
+
+  // Cold feed refresh without any cached song audio or songAudioDuration row uses
+  // the clip's own publicSong.durationSamples and never downloads song audio.
+  const revRow = await db
+    .prepare(
+      "SELECT manifest_json FROM public_post_revisions WHERE community_id=? AND json_extract(manifest_json,'$.kind')='song' ORDER BY revision DESC LIMIT 1",
+    )
+    .bind(config.communityId)
+    .first<{ manifest_json: string }>();
+  const songManifest = JSON.parse(revRow!.manifest_json) as {
+    media: Array<{ role: string; uri: string; sha256: `0x${string}` }>;
+  };
+  const songAudio = songManifest.media.find((m) => m.role === "audio")!;
+  const songAudioKey = publicIpfsCacheKey(songAudio.uri, songAudio.sha256);
+  const songAudioCid = songAudio.uri.slice(7);
+  await media.delete(songAudioKey);
+  await db
+    .prepare("DELETE FROM karaoke_state WHERE key LIKE 'songAudioDuration:%'")
+    .run();
+  env.PUBLIC_RESULTS = undefined;
+  const savedSongBytes = f.chain.contents.get(songAudioCid);
+  f.chain.contents.delete(songAudioCid);
+  try {
+    const coldFeed = await ask("/api/media/feed");
+    assert.equal(coldFeed.status, 200, "cold feed refresh must not download song audio");
+    assert.equal(
+      (JSON.parse(coldFeed.text) as { items: Array<{ id: string }> }).items[0]?.id,
+      id,
+    );
+    assert.equal(
+      await media.head(songAudioKey),
+      null,
+      "feed refresh must never write evicted song audio back",
+    );
+  } finally {
+    if (savedSongBytes) f.chain.contents.set(songAudioCid, savedSongBytes);
+  }
 });
 
 test("an externally hidden clip is refused and never written back even while proof reuse is warm", { timeout: 240_000 }, async (t) => {

@@ -381,10 +381,9 @@ export function createHostVerifiedAudioCache(options: {
           return raw;
         }
         await rm(diskPath(audioSha256), { force: true });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-          await rm(diskPath(audioSha256), { force: true }).catch(() => {});
-        }
+      } catch {
+        // A transient read error (EIO, EMFILE, EACCES, etc.) must never destroy
+        // a cached renderer copy.
       }
       return null;
     },

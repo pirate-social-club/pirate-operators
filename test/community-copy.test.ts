@@ -1390,8 +1390,10 @@ test("community copy excuses only confirmed public dropped media, reports onlyIn
   const tx = "0x" + "ab".repeat(32);
   const sha1 = "0x" + "11".repeat(32);
   const sha2 = "0x" + "22".repeat(32);
+  const sha3 = "0x" + "33".repeat(32);
   const cid1 = "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
   const cid2 = "bafkrebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const cid3 = "bafkrecccccccccccccccccccccccccccccccc";
   const cachedKey1 = `public-ipfs/v1/${cid1}/${sha1}`;
   const cachedKey2 = `public-ipfs/v1/${cid2}/${sha2}`;
   await database("state/data/db/one.sqlite", `
@@ -1405,16 +1407,20 @@ test("community copy excuses only confirmed public dropped media, reports onlyIn
       ('sub_pub_only_storage', 'post_1', 'staging/sub_pub_only_storage/1', 12000, 'sealed'),
       ('sub_pub_still_cached', 'post_2', 'staging/sub_pub_still_cached/1', 15000, 'sealed'),
       ('sub_pub_kept', 'post_3', 'staging/sub_pub_kept/1', 9000, 'sealed'),
-      ('sub_unpub_spoofed', 'post_4', 'staging/sub_unpub_spoofed/1', 8000, 'sealed');
+      ('sub_unpub_spoofed', 'post_4', 'staging/sub_unpub_spoofed/1', 8000, 'sealed'),
+      ('sub_withdrawn', 'post_5', 'staging/sub_withdrawn/1', 11000, 'sealed');
     INSERT INTO publication_jobs VALUES
       ('sub_pub_only_storage', 'published', '{"communityId":"c","artwork":{"version":1}}', '${JSON.stringify({ pin_audio: { pin: { uri: `ipfs://${cid1}`, sha256: sha1, byteLength: 12000, mediaType: "audio/mpeg" } } })}'),
       ('sub_pub_still_cached', 'published', '{}', '${JSON.stringify({ pin_audio: { pin: { uri: `ipfs://${cid2}`, sha256: sha2, byteLength: 15000, mediaType: "audio/mpeg" } } })}'),
       ('sub_pub_kept', 'published', '{}', '{}'),
-      ('sub_unpub_spoofed', 'pin_audio', '{}', '{}');
+      ('sub_unpub_spoofed', 'pin_audio', '{}', '{}'),
+      ('sub_withdrawn', 'published', '{"communityId":"c"}', '${JSON.stringify({ pin_audio: { pin: { uri: `ipfs://${cid3}`, sha256: sha3, byteLength: 11000, mediaType: "audio/mpeg" } } })}');
     INSERT INTO karaoke_state VALUES
       ('mediaCache:stagingTrimmed:sub_pub_only_storage', '${now}'),
       ('mediaCache:stagingTrimmed:sub_pub_still_cached', '${now}'),
-      ('mediaCache:stagingTrimmed:sub_unpub_spoofed', '${now}');
+      ('mediaCache:stagingTrimmed:sub_unpub_spoofed', '${now}'),
+      ('mediaCache:stagingTrimmed:sub_withdrawn', '${now}'),
+      ('publicSong:c:post_5', '${JSON.stringify({ withdrawnAt: now })}');
     INSERT INTO media_stems VALUES ('stems/sub_pub_only_storage/vocals', 'sealed');
     INSERT INTO community_profiles VALUES ('c', '/api/public/authors/a/avatar/1', NULL);
     INSERT INTO community_media VALUES
@@ -1444,6 +1450,7 @@ test("community copy excuses only confirmed public dropped media, reports onlyIn
     "song-artwork/c/post_1/1",
     "staging/sub_pub_kept/1",
     "staging/sub_unpub_spoofed/1",
+    "staging/sub_withdrawn/1",
     "stems/sub_pub_only_storage/vocals",
     "video/no-consent-spoofed",
     "video/private-spoofed",
@@ -1451,6 +1458,9 @@ test("community copy excuses only confirmed public dropped media, reports onlyIn
     "video/routine-pending-spoofed",
     "video/unconfirmed-spoofed",
   ]);
+  // A withdrawn song's missing file is never excused as public and is listed as withdrawn.
+  const withdrawnEntry = done.notComplete.find(row => row.object === "staging/sub_withdrawn/1");
+  assert.equal(withdrawnEntry?.reason, "withdrawn song: the site's index of media does not name it");
   const expectedStorageOnly = {
     files: 3,
     bytes: 12000 + 25000 + 30000,

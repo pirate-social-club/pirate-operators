@@ -1,7 +1,7 @@
 import { publicVideoRange } from "../../services/community-video-publication.ts";
 import {
-  noteMediaPlayed,
-  videoPlayedKey,
+  noteMediaNotBefore,
+  videoNotBeforeKey,
 } from "../../services/media-cache-state.ts";
 import type { MediaActor } from "./contracts.ts";
 import type { CommunityMedia } from "../../services/community-media.ts";
@@ -86,9 +86,9 @@ export async function mediaPlayback(
     if (matches(request.headers.get("if-none-match"), etag)) {
       await revalidate();
       if (published) {
-        await noteMediaPlayed(
+        await noteMediaNotBefore(
           service.ports.repository.db,
-          videoPlayedKey(record.communityId, record.id),
+          videoNotBeforeKey(record.communityId, record.id),
           service.ports.now(),
         );
       }
@@ -116,9 +116,9 @@ export async function mediaPlayback(
       return new Response(null, { status: partial ? 206 : 200, headers });
     }
     if (request.method === "GET") {
-      await noteMediaPlayed(
+      await noteMediaNotBefore(
         service.ports.repository.db,
-        videoPlayedKey(record.communityId, record.id),
+        videoNotBeforeKey(record.communityId, record.id),
         service.ports.now(),
       );
     }

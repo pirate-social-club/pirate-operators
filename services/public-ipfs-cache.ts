@@ -11,11 +11,39 @@ import {
 } from "../packages/community/ipfs.ts";
 import { ipfsUri } from "../packages/community/manifest-core.ts";
 import { bytes32, CommunityError, insist, MAX_AUDIO_BYTES } from "../packages/community/common.ts";
-import { hasMediaRoom, type MediaRoom } from "../packages/community-media/room.ts";
+import {
+  hasCacheWriteBackRoom,
+  hasMediaRoom,
+  type MediaRoom,
+} from "../packages/community-media/room.ts";
 
 const cacheBucket = new WeakMap<PublicIpfsCache, R2Bucket>();
+const cacheRoom = new WeakMap<PublicIpfsCache, MediaRoom | undefined>();
 export const bucketOfPublicIpfsCache = (cache?: PublicIpfsCache) =>
   cache ? cacheBucket.get(cache) : undefined;
+
+/** Checks whether `cache` has write-back room above the 5 GiB + 256 MiB margin
+ * for writing back a fetched published song audio file. */
+export async function hasPublicIpfsWriteBackRoom(
+  cache: PublicIpfsCache | undefined,
+  bytes: number,
+): Promise<boolean> {
+  if (!cache) return false;
+  return hasCacheWriteBackRoom(cacheRoom.get(cache), bytes);
+}
+
+/** Wraps `cache` so callers can read warm local entries without ever writing
+ * bytes back to R2 (used by `/health` and song projection measurement). */
+export function readOnlyPublicIpfsCache(
+  cache?: PublicIpfsCache,
+): PublicIpfsCache | undefined {
+  if (!cache) return undefined;
+  return {
+    label: cache.label,
+    read: (uri, digest, maximum) => cache.read(uri, digest, maximum),
+    write: async () => {},
+  };
+}
 
 /** Warm local R2 verification holds for one hour before the next read re-hashes the whole file. */
 export const VERIFIED_R2_TTL_MS = 60 * 60 * 1000;
@@ -340,6 +368,7 @@ export function publicIpfsCache(media: R2Bucket, room?: MediaRoom): PublicIpfsCa
     },
   };
   cacheBucket.set(cache, media);
+  cacheRoom.set(cache, room);
   return cache;
 }
 

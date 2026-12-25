@@ -22,6 +22,11 @@ import { BoundMediaProcessor, communityMediaRender } from "../packages/community
 import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS, sha256 } from "../packages/community-media/validation.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
+import {
+  clearMediaCacheMemory,
+  refusalBackoffMs,
+  writeMediaCacheClock,
+} from "../services/media-cache-state.ts";
 import { publicIpfsCache, publicIpfsCacheKey, waitForSharedDownloadWaiters } from "../services/public-ipfs-cache.ts";
 import { actor, fixture, reviewer } from "./community-media-fixture.ts";
 import { socketFetch } from "./fixtures/community-pin-socket.ts";
@@ -108,7 +113,11 @@ async function videos(t: TestContext) {
     f.http(`/api/media/${id}/playback`, null, {
       headers: { range: "bytes=0-4" },
     });
-  return { ...f, publish, play, cache, objects, posts };
+  const pass = async (ms: number) => {
+    f.setNow(f.now() + ms);
+    await writeMediaCacheClock(f.db, communityId, f.now(), true);
+  };
+  return { ...f, publish, play, pass, cache, objects, posts };
 }
 
 // Ways the limits can wrong a member or an owner:
@@ -172,11 +181,11 @@ test("the disk limit counts what is on the disk at every stage, also in a commun
     /^Error: media_capacity_full$/,
   );
 
-  f.setNow(f.now() + PUBLIC_RETENTION_MS - 1);
+  await f.pass(PUBLIC_RETENTION_MS - 1);
   await f.service.recover();
   assert.equal((await f.repository.get(take.id)).state, "expired");
   assert.equal(await onDisk("the day before 30 days"), 2);
-  f.setNow(f.now() + 1);
+  await f.pass(1);
   await f.service.recover();
   assert.equal(await onDisk("at 30 days while there is room"), 2);
   f.service.ports.cacheLimitBytes = f.source.length;
@@ -722,7 +731,7 @@ test("verified ranges avoid duplicate MP4s and fall back safely after local rete
     await f.cache.read(intent.uri, intent.sha256, intent.byteLength),
     undefined,
   );
-  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.pass(PUBLIC_RETENTION_MS);
   const take = await f.ready({ requestId: "private_take" });
   f.service.ports.cacheLimitBytes = 0;
   await f.service.recover();
@@ -785,7 +794,7 @@ test("a trimmed video is fetched once across concurrent requests, kept again, an
   const post = await f.publish("coalesced_video");
   const intent = post.videoPost!.video;
   const cid = intent.uri.slice(7);
-  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.pass(PUBLIC_RETENTION_MS);
   f.service.ports.cacheLimitBytes = 0;
   await f.service.recover();
   assert.equal(await f.media.head(post.renditionKey!), null);
@@ -852,7 +861,7 @@ test("a withdrawn, revoked, blocked or hidden video never comes back onto disk",
       const f = await videos(st);
       const post = await f.publish(`gone_${kind}`);
       const key = post.renditionKey!;
-      f.setNow(f.now() + PUBLIC_RETENTION_MS);
+      await f.pass(PUBLIC_RETENTION_MS);
       f.service.ports.cacheLimitBytes = 0;
       await f.service.recover();
       assert.equal(await f.media.head(key), null);
@@ -951,7 +960,7 @@ test("without write-back room a missing video still plays without keeping a loca
   const f = await videos(t);
   const post = await f.publish("no_room_video");
   const intent = post.videoPost!.video;
-  f.setNow(f.now() + MEDIA_CACHE_MIN_AGE_MS);
+  await f.pass(MEDIA_CACHE_MIN_AGE_MS);
   f.service.ports.cacheLimitBytes = 0;
   await f.service.recover();
   assert.equal(await f.media.head(post.renditionKey!), null);
@@ -986,7 +995,7 @@ test("published videos stay past 30 days while under the cap and room stays avai
     readCalls++;
     return transport!(request);
   };
-  f.setNow(f.now() + PUBLIC_RETENTION_MS + 86_400_000);
+  await f.pass(PUBLIC_RETENTION_MS + 86_400_000);
 
   // Under cap and room above POST_ROOM_LOW: nothing leaves and storage is never asked.
   f.service.ports.diskRoom = async () => POST_ROOM_LOW;
@@ -1023,13 +1032,13 @@ test("published videos stay past 30 days while under the cap and room stays avai
   f.service.ports.diskRoom = async () => 0;
   await f.service.recover();
   assert.ok(await f.media.head(fresh.renditionKey!));
-  f.setNow(f.now() + MEDIA_CACHE_MIN_AGE_MS - 1);
+  await f.pass(MEDIA_CACHE_MIN_AGE_MS - 1);
   await f.service.recover();
   assert.ok(await f.media.head(fresh.renditionKey!));
   assert.deepEqual([pinCalls, readCalls], [0, 0]);
 
   // Once 7 full days have passed with no play, low disk room trims it.
-  f.setNow(f.now() + 1);
+  await f.pass(1);
   await f.service.recover();
   assert.equal(await f.media.head(fresh.renditionKey!), null);
   assert.equal((await f.repository.get(fresh.id)).renditionTrimmed, true);
@@ -1083,7 +1092,7 @@ test("dropping a published video from disk immediately ends its 1-hour warm veri
   // 1. Advance past retention first, then warm #702's 1-hour entry with HEAD
   // (which warms verification without counting as a user play) so the drop and
   // post-drop check stay strictly inside that 1-hour window.
-  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.pass(PUBLIC_RETENTION_MS);
   assert.equal((await f.http(`/api/media/${post.id}/playback`, null, { method: "HEAD" }))?.status, 200);
   assert.deepEqual([counts.fullReads, counts.headReads], [1, 0]);
   assert.equal((await f.http(`/api/media/${post.id}/playback`, null, { method: "HEAD" }))?.status, 200);
@@ -1140,7 +1149,7 @@ test("the local copy of a video stays until its pinned copy was read back", asyn
   };
 
   f.service.ports.cacheLimitBytes = 0;
-  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.pass(PUBLIC_RETENTION_MS);
   f.objects.delete(cid(posts[0]!));
   await sweeps(1);
   f.objects.set(cid(posts[0]!), new Uint8Array(pinned.length));
@@ -1155,11 +1164,11 @@ test("the local copy of a video stays until its pinned copy was read back", asyn
 
   // Back again: because all three were just played, they stay protected for 7 days.
   f.objects.set(cid(posts[0]!), pinned);
-  f.setNow(f.now() + 86_400_000);
+  await f.pass(86_400_000);
   await sweeps(3);
   assert.equal(await local(), 3);
   // Once 7 days pass since those plays, every local copy goes, one with each sweep.
-  f.setNow(f.now() + MEDIA_CACHE_MIN_AGE_MS);
+  await f.pass(MEDIA_CACHE_MIN_AGE_MS);
   await sweeps(3);
   assert.equal(await local(), 0);
   assert.equal(notices.length, 3);
@@ -1225,9 +1234,9 @@ test("the local copy of a video stays until the bucket in use has the file", asy
   f.ports.quota.bytesPerCommunity = post.rendition!.bytes + f.source.length - 1;
   let uploads = 0;
   const reserveNext = () => f.reserve({ ...upload, requestId: `room_probe_${++uploads}` });
-  /** A day later: three sweeps, one of which asks. */
+  /** Next due retry under exponential backoff: three sweeps, one of which asks. */
   const nextDay = async () => {
-    f.setNow(f.now() + (notices.length ? 86_400_000 : PUBLIC_RETENTION_MS));
+    await f.pass(notices.length ? refusalBackoffMs(notices.length) : PUBLIC_RETENTION_MS);
     for (let i = 0; i < 3; i++) await f.service.recover();
     return notices.at(-1);
   };
@@ -1295,11 +1304,11 @@ test("a video that the index has lost is asked for, and named every day until th
   t.mock.method(console, "warn", (line: string) => { notices.push(JSON.parse(line).event); });
   const trimmed = async () => (await f.repository.get(post.id)).renditionTrimmed === true;
   f.service.ports.cacheLimitBytes = 0;
-  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.pass(PUBLIC_RETENTION_MS);
   for (let day = 1; day <= 2; day++) {
     for (let i = 0; i < 3; i++) await f.service.recover();
     assert.deepEqual([notices.length, await trimmed()], [day, false]);
-    f.setNow(f.now() + 86_400_000);
+    await f.pass(refusalBackoffMs(day));
   }
   assert.deepEqual(new Set(notices), new Set(["video_missing_in_storage"]));
   // Listed in storage, but missing or corrupt on readback: keep the warning until it reads back.
@@ -1307,11 +1316,11 @@ test("a video that the index has lost is asked for, and named every day until th
   f.objects.delete(cid);
   await f.service.recover();
   assert.deepEqual([notices.at(-1), await trimmed()], ["video_pinned_copy_unreadable", false]);
-  f.setNow(f.now() + 86_400_000);
+  await f.pass(refusalBackoffMs(3));
   f.objects.set(cid, new Uint8Array(file.length));
   await f.service.recover();
   assert.deepEqual([notices.at(-1), await trimmed()], ["video_pinned_copy_unreadable", false]);
-  f.setNow(f.now() + 86_400_000);
+  await f.pass(refusalBackoffMs(4));
   // Storage drops the pin during readback: keep the warning.
   f.objects.set(cid, file);
   const { transport } = video.reads;
@@ -1323,7 +1332,7 @@ test("a video that the index has lost is asked for, and named every day until th
   assert.deepEqual([notices.at(-1), await trimmed()], ["video_missing_in_storage", false]);
   video.reads.transport = transport;
   storage = "held";
-  f.setNow(f.now() + 86_400_000);
+  await f.pass(refusalBackoffMs(5));
   await f.service.recover();
   assert.deepEqual([notices.length, await trimmed()], [5, true]);
 });
@@ -1350,7 +1359,7 @@ test("the local copy stays when storage loses the file during the local look", a
   const notices: string[] = [];
   t.mock.method(console, "warn", (line: string) => { notices.push(JSON.parse(line).event); });
   f.service.ports.cacheLimitBytes = 0;
-  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.pass(PUBLIC_RETENTION_MS);
   await f.service.recover();
   assert.deepEqual(notices, ["video_missing_in_storage"]);
   assert.equal(reads, 0);
@@ -1382,7 +1391,7 @@ test("a video withdrawn before readback is left alone without fetching it back",
     };
     try {
       f.service.ports.cacheLimitBytes = 0;
-      f.setNow(f.now() + PUBLIC_RETENTION_MS);
+      await f.pass(PUBLIC_RETENTION_MS);
       await f.service.recover();
       assert.equal(withdrew, true);
       assert.equal(reads, 0, `missingLocal=${missingLocal}: withdrawn video must not be read back`);
@@ -1409,10 +1418,10 @@ test("videos that stay for good keep no other from its turn, however long a roun
     return Response.json({ storage: message.scope.postId === last.videoPost!.postId ? "held" : "missing" });
   };
   f.service.ports.cacheLimitBytes = 0;
-  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.pass(PUBLIC_RETENTION_MS);
   for (let round = 0; round < 3; round++) {
     await f.service.recover();
-    f.setNow(f.now() + 86_400_000);
+    await f.pass(86_400_000);
   }
   const there = await Promise.all(posts.map(async (post) => !!(await f.media.head(post.renditionKey!))));
   assert.deepEqual(there, [true, true, false]);
@@ -1445,13 +1454,13 @@ test("a video whose deletion fails waits a day behind the others, with one notic
   });
   const there = () => Promise.all(posts.map(async (post) => !!(await f.media.head(post.renditionKey!))));
   f.service.ports.cacheLimitBytes = 0;
-  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.pass(PUBLIC_RETENTION_MS);
   for (let sweep = 0; sweep < 3; sweep++) await f.service.recover();
   assert.deepEqual(await there(), [true, false, false]);
   assert.equal(tries, 1);
   assert.deepEqual(notices, [["video_local_copy_not_deleted", first.id]]);
   broken = false;
-  f.setNow(f.now() + 86_400_000);
+  await f.pass(86_400_000);
   await f.service.recover();
   assert.deepEqual(await there(), [false, false, false]);
   assert.equal(notices.length, 1);
@@ -1473,7 +1482,7 @@ test("both questions and the reading of one deletion share one time limit", { ti
       request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
     });
   f.service.ports.cacheLimitBytes = 0;
-  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.pass(PUBLIC_RETENTION_MS);
   const begun = performance.now();
   await f.service.recover();
   const seconds = (performance.now() - begun) / 1000;
@@ -1772,7 +1781,7 @@ test("evicts least-recently-played published videos and finished routines first,
   f.service.ports.diskRoom = undefined;
 
   // After 7 days, cap at 2 items: newerVideo (least recently used) leaves first; next sweep stops.
-  f.setNow(f.now() + MEDIA_CACHE_MIN_AGE_MS);
+  await f.pass(MEDIA_CACHE_MIN_AGE_MS);
   f.service.ports.cacheLimitBytes = 2 * f.source.length;
   await f.service.recover();
   assert.equal(await f.media.head(newerVideo.renditionKey!), null);
@@ -1808,47 +1817,77 @@ test("evicts least-recently-played published videos and finished routines first,
   f.service.ports.cacheLimitBytes = 0;
   await f.service.recover();
   assert.ok(await f.media.head(finishedRoutine.renditionKey!));
-  f.setNow(f.now() + MEDIA_CACHE_MIN_AGE_MS);
+  await f.pass(MEDIA_CACHE_MIN_AGE_MS);
   await f.service.recover();
   assert.equal(await f.media.head(finishedRoutine.renditionKey!), null);
   await f.service.recover();
   assert.ok(await f.media.head(pendingRoutine.renditionKey!));
 });
 
-test("refused video drops do not count towards the cache limit and never push out newer healthy videos", async (t) => {
+test("refused video drops stay excluded across 24 hours and restarts with escalating backoff until a later probe succeeds", async (t) => {
   const f = await videos(t);
   const oldMissing = await f.publish("refused_old_video");
   f.setNow(f.now() + 1_000);
   const healthyNew = await f.publish("healthy_new_video");
-  f.setNow(f.now() + MEDIA_CACHE_MIN_AGE_MS);
+  await f.pass(MEDIA_CACHE_MIN_AGE_MS);
 
   const video = f.service.ports.video!;
   const { pin } = video;
   const askedPosts: string[] = [];
+  let missingInStorage = true;
   video.pin = async (request) => {
     const frame = await request.clone().arrayBuffer();
     const offset = 4 + new DataView(frame).getUint32(0);
     const { message } = JSON.parse(new TextDecoder().decode(frame.slice(4, offset)));
     const postId = String(message.scope.postId);
     askedPosts.push(postId);
-    if (postId === oldMissing.videoPost!.postId) {
+    if (missingInStorage && postId === oldMissing.videoPost!.postId) {
       return Response.json({ storage: "missing" });
     }
     return pin(request);
   };
 
-  // Limit fits one video. Sweep 1 tries oldMissing, gets "missing", and defers it for 24 h.
+  // Limit fits one video. Sweep 1 tries oldMissing, gets "missing", and persists refusal (1-day backoff).
   f.service.ports.cacheLimitBytes = f.source.length;
   await f.service.recover();
   assert.ok(await f.media.head(oldMissing.renditionKey!));
   assert.ok(await f.media.head(healthyNew.renditionKey!));
   assert.deepEqual(askedPosts, [oldMissing.videoPost!.postId]);
 
-  // Sweep 2 excludes deferred oldMissing from the cap count, so healthyNew is untouched.
+  // Sweep 2 excludes refused oldMissing from the cap count, so healthyNew is untouched.
   await f.service.recover();
   assert.ok(await f.media.head(oldMissing.renditionKey!));
   assert.ok(await f.media.head(healthyNew.renditionKey!));
   assert.deepEqual(askedPosts, [oldMissing.videoPost!.postId]);
+
+  // After a simulated restart AND 24 hours later (when oldMissing is due again),
+  // oldMissing STILL does not count towards healthy eviction: only oldMissing is re-probed,
+  // backs off to 2 days, and healthyNew stays untouched.
+  clearMediaCacheMemory(f.db);
+  await f.pass(86_400_000);
+  await f.service.recover();
+  assert.ok(await f.media.head(oldMissing.renditionKey!));
+  assert.ok(await f.media.head(healthyNew.renditionKey!));
+  assert.deepEqual(askedPosts, [
+    oldMissing.videoPost!.postId,
+    oldMissing.videoPost!.postId,
+  ]);
+  await f.service.recover();
+  assert.ok(await f.media.head(healthyNew.renditionKey!));
+  assert.equal(askedPosts.length, 2);
+
+  // One day later is still inside the 2-day exponential backoff: zero storage asks and healthyNew stays.
+  await f.pass(86_400_000);
+  await f.service.recover();
+  assert.equal(askedPosts.length, 2);
+  assert.ok(await f.media.head(healthyNew.renditionKey!));
+
+  // One more day later (2 days after attempt 2) with storage restored: oldMissing is re-probed and drops cleanly.
+  missingInStorage = false;
+  await f.pass(86_400_000);
+  await f.service.recover();
+  assert.equal(await f.media.head(oldMissing.renditionKey!), null);
+  assert.ok(await f.media.head(healthyNew.renditionKey!));
 });
 
 test("VIDEO_HELD_PATH accepts role audio on the real pin executor while VIDEO_PIN_PATH refuses it", async (t) => {

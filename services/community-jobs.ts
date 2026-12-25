@@ -20,12 +20,19 @@ import {
   type ExternalOperation,
 } from "../packages/community/publication-store.ts";
 import {
+  bytes32,
   CommunityError,
   canonical,
   hashJson,
   insist,
   object,
 } from "../packages/community/common.ts";
+import { ipfsUri } from "../packages/community/manifest-core.ts";
+import {
+  ipfsNotBeforeKey,
+  noteMediaNotBefore,
+  stagingNotBeforeKey,
+} from "./media-cache-state.ts";
 import { POSTED_JOB, isOutdatedPosted } from "../packages/community/outdated-posted.ts";
 import { NOT_WAITING, PERMISSION_ENDED, PERMISSION_UPLOAD_OPEN, permissionWaits } from "../packages/community/publication-permission.ts";
 import { permissionGate, waitForPermission, watchPermission } from "./publication-permission-gate.ts";
@@ -272,6 +279,14 @@ export async function runCommunityJob(
   let outcome = "threw";
   try {
     outcome = await runLeasedJob(ports, jobs, id, expectedRevision, run, opening);
+    if (outcome === "published" && run.job) {
+      await recordPublishedSongNotBefore(
+        ports.db,
+        id,
+        run.job.submission_id,
+        ports.clock?.now() ?? Date.now(),
+      );
+    }
     return outcome;
   } catch (error) {
     run.code = timingCode(error);
@@ -308,6 +323,44 @@ export async function runCommunityJob(
         nextWakeSeconds: run.nextWakeSeconds,
       }));
     }
+  }
+}
+
+async function recordPublishedSongNotBefore(
+  db: D1Database,
+  jobId: string,
+  submissionId: string,
+  now: number,
+) {
+  try {
+    const row = await db
+      .prepare("SELECT authority_json, progress_json FROM publication_jobs WHERE job_id=?")
+      .bind(jobId)
+      .first<{ authority_json: string; progress_json: string }>();
+    if (!row) return;
+    const communityId = object(JSON.parse(row.authority_json)).communityId;
+    if (typeof communityId !== "string" || !communityId) return;
+    await noteMediaNotBefore(
+      db,
+      stagingNotBeforeKey(communityId, submissionId),
+      now,
+      true,
+    );
+    const progress = object(JSON.parse(row.progress_json));
+    const pinAudio = progress.pin_audio ? object(progress.pin_audio) : undefined;
+    if (pinAudio?.pin) {
+      const pin = object(pinAudio.pin);
+      const uri = ipfsUri(pin.uri);
+      const digest = bytes32(pin.sha256);
+      await noteMediaNotBefore(
+        db,
+        ipfsNotBeforeKey(communityId, uri, digest),
+        now,
+        true,
+      );
+    }
+  } catch {
+    /* Non-fatal: first cache sweep initializes any missing date safely. */
   }
 }
 
