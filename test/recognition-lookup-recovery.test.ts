@@ -16,7 +16,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { hashText } from "../packages/community/common.ts";
-import { acceptedIntent } from "../packages/recognition/intent.ts";
+import { acceptedIntent, reservationId } from "../packages/recognition/intent.ts";
 import { inspectRecognition, resolveRecognition } from "../packages/recognition/operator-recovery.ts";
 import { LOOKUP_REPEAT_DELAYS_MS, lookupRepeat } from "../packages/recognition/original-identification.ts";
 import { ReservationStore } from "../packages/recognition/reservation-store.ts";
@@ -226,10 +226,13 @@ test("the song at the gate is woken even when many earlier-sorted songs wait", {
     const song = await s.song();
     await s.f.runShared(song.id);
     const store = new ReservationStore(s.f.db, s.f.profile.namespace);
+    // The gate song's id is random. Only songs that sort before it are stored, so
+    // there are always 21 of them, however early its own id sorts.
     for (let i = 0, ahead = 0; ahead < 21; i++) {
-      const waiting = await store.accept(acceptedIntent({ ...song.intent, submissionId: `waiting-${i}`, jobId: `publication:waiting-${i}` }));
-      if (waiting.reservation_id < song.id) ahead++;
-      assert.ok(i < 5000);
+      const intent = acceptedIntent({ ...song.intent, submissionId: `waiting-${i}`, jobId: `publication:waiting-${i}` });
+      if (reservationId(intent) >= song.id) continue;
+      assert.ok((await store.accept(intent)).reservation_id < song.id);
+      ahead++;
     }
     s.f.wakes.length = 0;
     await s.f.recoverShared();
