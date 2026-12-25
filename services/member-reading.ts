@@ -91,8 +91,8 @@ export async function reusedAuthority<T extends Authority>(
     const value = await read();
     if (!value.provisional && !value.once) {
       const config = value.history.at(-1)!;
-      if (use === "untouched") retireOtherConfigurations(store, config, startedAt);
-      else store.put(key, structuredClone({ ...value, config }), startedAt);
+      retireOtherConfigurations(store, config, startedAt);
+      if (use !== "untouched") store.put(key, structuredClone({ ...value, config }), startedAt);
     }
     return value;
   } catch (error) {

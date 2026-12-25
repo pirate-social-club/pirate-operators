@@ -137,7 +137,7 @@ export async function publicSongFeed(
     }));
     if (settled) {
       keepSongs(store, config, songs, value.published, check.startedAt);
-      keepAudioSongs(store, config, songs, value.published, check.startedAt);
+      await keepAudioSongs(store, db, config, songs, value.published, check.startedAt);
     } else check.incomplete();
     return { config, posts: value.views, older: value.older, songs, block: value.block };
   };

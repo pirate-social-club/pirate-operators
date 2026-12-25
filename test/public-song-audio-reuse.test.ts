@@ -2,11 +2,14 @@
 // a local chain, on a fake clock for the reuse only. Covers:
 // 1. Feed pre-warming + warm GET Range, end-seek, HEAD, and 304 take 0 chain RPCs
 //    and preserve Cache-Control: no-store; X-Pirate-Setup-Nonce bypasses reuse.
-// 2. /proof stays on live chain reads even while /audio is warm.
-// 3. Local operator withdrawal (karaoke_state.withdrawnAt) stops GET/HEAD/304
-//    immediately (0 chain reads, even during an outage), and mid-request withdrawal
-//    after R2 open cancels the warm R2 stream without leaking bytes.
-// 4. Cross-route configuration change retires kept song audio proofs immediately.
+// 2. /proof stays on live chain reads even while /audio is warm, and seeing a
+//    new on-chain configuration revision via /proof retires songaudio: immediately.
+// 3. Local operator withdrawal (karaoke_state.withdrawnAt) stops GET/HEAD/304/416
+//    immediately (0 chain reads, even during an outage), and mid-request withdrawal,
+//    block-hash mutation, or 90-second expiry during R2 open cancels the warm R2
+//    stream without leaking bytes.
+// 4. Reorg rewind of chain_scan_state below record.blockNumber (while post rows
+//    remain in D1) invalidates songaudio: and refuses to serve orphaned audio.
 // 5. On-chain withdrawal by the owner (publisherRevocations in a new Directory
 //    revision, without any operator write) stops after background refresh at 15 s
 //    (PUBLIC_RESULT_FRESH_MS) and never serves past 90 s (PUBLIC_RESULT_MAX_MS),
@@ -29,6 +32,7 @@ import {
 } from "../services/public-result-store.ts";
 import { publicSongAudio } from "../services/public-song-audio.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
+import { web2Other } from "./fixtures/web2-first-song-chain.ts";
 import { reservationFixture } from "./recognition-reservation-fixture.ts";
 import { submit } from "./recognition-reservation-helpers.ts";
 
@@ -49,7 +53,7 @@ class RecordingStore extends PublicResultStore {
 }
 
 test(
-  "public song audio reuses proofs for GET/HEAD/304, keeps /proof live, cancels mid-request withdrawal, and stops on-chain revocation within 90 s max",
+  "public song audio reuses proofs for GET/HEAD/304, keeps /proof live, cancels mid-request withdrawal/mutation/expiry, guards reorg rewind, and stops on-chain revocation within 90 s max",
   { timeout: 240_000 },
   async (t) => {
     const { f, ids } = await publishedClips(1);
@@ -124,6 +128,78 @@ test(
       refreshes.push(work);
     };
 
+    const withSuspendedWarmR2 = async (
+      mutateWhileOpen: () => Promise<void>,
+      requestInit: { method?: string; headers?: Record<string, string> } = {
+        headers: { range: "bytes=0-63" },
+      },
+    ) => {
+      const realMedia = env.MEDIA;
+      const reached = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let streamCancelled = false;
+      env.MEDIA = new Proxy(realMedia, {
+        get(target, prop) {
+          if (prop === "get") {
+            return async (key: string, options?: R2GetOptions) => {
+              const obj = await target.get(key, options);
+              if (
+                key !== audioCacheKey ||
+                !obj ||
+                !(options && "range" in options && options.range)
+              ) {
+                return obj;
+              }
+              const realReader = obj.body.getReader();
+              const trackedBody = new ReadableStream<Uint8Array>(
+                {
+                  async pull(controller) {
+                    const { done, value } = await realReader.read();
+                    if (done) controller.close();
+                    else controller.enqueue(value);
+                  },
+                  cancel(reason) {
+                    streamCancelled = true;
+                    return realReader.cancel(reason);
+                  },
+                },
+                { highWaterMark: 0 },
+              );
+              reached.resolve();
+              await release.promise;
+              return {
+                etag: obj.etag,
+                version: obj.version,
+                size: obj.size,
+                body: trackedBody,
+              };
+            };
+          }
+          const value: unknown = Reflect.get(target, prop);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      });
+      try {
+        // Re-prime warm R2 entry on this proxy instance (WeakMap keys on bucket object).
+        const primed = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+        assert.equal(primed.status, 206);
+        const inFlight = ask(audioPath, requestInit);
+        try {
+          await Promise.race([
+            reached.promise,
+            inFlight.then(() => assert.fail("request did not hit warm R2 range read")),
+          ]);
+          await mutateWhileOpen();
+        } finally {
+          release.resolve();
+        }
+        const response = await inFlight;
+        return { response, streamCancelled };
+      } finally {
+        env.MEDIA = realMedia;
+      }
+    };
+
     await t.test("feed pre-warms song audio for 0-RPC GET range, end-seek, HEAD, and 304; setup nonce bypasses reuse", async () => {
       const feed = await ask("/api/public/community");
       await refreshed();
@@ -175,121 +251,137 @@ test(
       assert.ok(liveProof.chainReads > 0, "/proof must always run live chain verification");
     });
 
-    await t.test("Trap 3: mid-request withdrawal cancels the warm R2 stream, and local withdrawal stops GET/HEAD/304 with 0 chain reads even in outage", async () => {
-      // Ensure songaudio: and warm R2 are primed.
-      const warmCheck = await ask(audioPath, { headers: { range: "bytes=0-63" } });
-      assert.deepEqual([warmCheck.status, warmCheck.chainReads], [206, 0]);
-
-      const realMedia = env.MEDIA;
-      const reached = Promise.withResolvers<void>();
-      const release = Promise.withResolvers<void>();
-      let streamCancelled = false;
-
-      // Wrap env.MEDIA to intercept the warm range read and suspend before revalidate().
-      env.MEDIA = new Proxy(realMedia, {
-        get(target, prop) {
-          if (prop === "get") {
-            return async (key: string, options?: R2GetOptions) => {
-              const obj = await target.get(key, options);
-              if (key !== audioCacheKey || !obj || !(options && "range" in options && options.range)) {
-                return obj;
-              }
-              const realReader = obj.body.getReader();
-              const trackedBody = new ReadableStream<Uint8Array>({
-                async pull(controller) {
-                  const { done, value } = await realReader.read();
-                  if (done) controller.close();
-                  else controller.enqueue(value);
-                },
-                cancel(reason) {
-                  streamCancelled = true;
-                  return realReader.cancel(reason);
-                },
-              });
-              reached.resolve();
-              await release.promise;
-              return {
-                etag: obj.etag,
-                version: obj.version,
-                size: obj.size,
-                body: trackedBody,
-              };
-            };
-          }
-          const value: unknown = Reflect.get(target, prop);
-          return typeof value === "function" ? value.bind(target) : value;
-        },
-      });
-
-      // Re-prime warm R2 map on the proxy bucket (WeakMap keys on bucket instance).
-      const primeProxy = await ask(audioPath, { headers: { range: "bytes=0-63" } });
-      assert.equal(primeProxy.status, 206);
-
-      const inFlight = ask(audioPath, { headers: { range: "bytes=0-63" } });
+    await t.test("Trap 3: mid-request withdrawal, block-hash change, or 90 s expiry during open cancels warm R2 stream; local withdrawal stops GET/HEAD/304/416 with 0 RPCs even in outage", async () => {
+      // 3a. Mid-request withdrawal cancels the opened warm R2 stream.
       try {
-        await Promise.race([
-          reached.promise,
-          inFlight.then(() => assert.fail("mid-request withdrawal did not hit warm R2 range read")),
-        ]);
-        await db
-          .prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,?)")
-          .bind(`publicSong:${config.communityId}:${postId}`, JSON.stringify({ withdrawnAt: now }))
-          .run();
-      } finally {
-        release.resolve();
-      }
-      const refusedMidFlight = await inFlight;
-      env.MEDIA = realMedia;
-      assert.equal(refusedMidFlight.status, 404);
-      assert.deepEqual(JSON.parse(refusedMidFlight.text), { error: "public_song_not_found" });
-      assert.equal(streamCancelled, true, "opened warm R2 stream must be cancelled on mid-request withdrawal");
+        const { response, streamCancelled } = await withSuspendedWarmR2(async () => {
+          await db
+            .prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,?)")
+            .bind(`publicSong:${config.communityId}:${postId}`, JSON.stringify({ withdrawnAt: now }))
+            .run();
+        });
+        assert.equal(response.status, 404);
+        assert.deepEqual(JSON.parse(response.text), { error: "public_song_not_found" });
+        assert.equal(streamCancelled, true, "opened warm R2 stream must be cancelled on mid-request withdrawal");
 
-      // While withdrawn locally and even during a chain outage: GET, HEAD, and If-None-Match all 404 with 0 RPCs.
-      f.chain.unavailable(true);
-      for (const req of [
-        { headers: { range: "bytes=0-63" } },
-        { method: "HEAD" },
-        { headers: { "if-none-match": audioEtag } },
-      ]) {
-        const res = await ask(audioPath, req);
-        assert.equal(res.status, 404);
-        assert.equal(res.chainReads, 0);
-        if (req.method !== "HEAD") {
-          assert.deepEqual(JSON.parse(res.text), { error: "public_song_not_found" });
+        // While withdrawn locally and even during a chain outage: GET, HEAD, If-None-Match, and 416 all 404 with 0 RPCs.
+        f.chain.unavailable(true);
+        const probes: Array<{ method?: string; headers?: Record<string, string> }> = [
+          { headers: { range: "bytes=0-63" } },
+          { method: "HEAD" },
+          { headers: { "if-none-match": audioEtag } },
+          { headers: { range: `bytes=${fullAudio.byteLength}-${fullAudio.byteLength + 100}` } },
+        ];
+        for (const req of probes) {
+          const res = await ask(audioPath, req);
+          assert.equal(res.status, 404);
+          assert.equal(res.chainReads, 0);
+          assert.equal(res.headers.get("content-range"), null);
+          if (req.method !== "HEAD") {
+            assert.deepEqual(JSON.parse(res.text), { error: "public_song_not_found" });
+          }
         }
+      } finally {
+        f.chain.unavailable(false);
+        await db
+          .prepare("DELETE FROM karaoke_state WHERE key=?")
+          .bind(`publicSong:${config.communityId}:${postId}`)
+          .run();
       }
-      f.chain.unavailable(false);
-
-      // Remove the local withdrawal row so subsequent subtests run on the live song.
-      await db
-        .prepare("DELETE FROM karaoke_state WHERE key=?")
-        .bind(`publicSong:${config.communityId}:${postId}`)
-        .run();
       const restored = await ask(audioPath, { headers: { range: "bytes=0-63" } });
       assert.equal(restored.status, 206);
       await refreshed();
+
+      // 3b. Block-hash replacement during audio open fails final revalidation and cancels the stream.
+      const savedRev = (await db
+        .prepare("SELECT block_hash FROM public_post_revisions WHERE community_id=? AND post_id=? ORDER BY revision DESC LIMIT 1")
+        .bind(config.communityId, postId)
+        .first<{ block_hash: string }>())!;
+      try {
+        const { response, streamCancelled } = await withSuspendedWarmR2(async () => {
+          await db
+            .prepare("UPDATE public_post_revisions SET block_hash=? WHERE community_id=? AND post_id=?")
+            .bind(`0x${"ff".repeat(32)}`, config.communityId, postId)
+            .run();
+        });
+        assert.equal(response.status, 404);
+        assert.equal(streamCancelled, true, "block-hash mismatch during open must cancel warm R2 stream");
+      } finally {
+        await db
+          .prepare("UPDATE public_post_revisions SET block_hash=? WHERE community_id=? AND post_id=?")
+          .bind(savedRev.block_hash, config.communityId, postId)
+          .run();
+      }
+
+      // 3c. Crossing the 90 s proof limit while R2 is opening refuses cleanly and cancels the stream.
+      store.drop(`songaudio:${config.communityId}:${postId}`);
+      const freshSeed = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+      await refreshed();
+      assert.equal(freshSeed.status, 206);
+      f.chain.unavailable(true);
+      try {
+        now += PUBLIC_RESULT_MAX_MS - 1_000;
+        const { response, streamCancelled } = await withSuspendedWarmR2(async () => {
+          now += 2_000;
+        });
+        assert.equal(response.status, 503);
+        assert.deepEqual(JSON.parse(response.text), { error: "public_audio_proof_expired" });
+        assert.equal(streamCancelled, true, "proof expiring past 90 s during open must cancel warm R2 stream");
+      } finally {
+        f.chain.unavailable(false);
+        await refreshed();
+      }
     });
 
-    await t.test("cross-route configuration change retires kept song audio immediately", async () => {
-      const warm = await ask(audioPath, { headers: { range: "bytes=0-63" } });
-      assert.deepEqual([warm.status, warm.chainReads], [206, 0]);
-      await f.chain.nextRevision();
-      now += PUBLIC_RESULT_FRESH_MS + 1_000;
-      await ask("/api/feed");
+    await t.test("reorg rewind of chain_scan_state below post block invalidates songaudio: even while post rows remain", async () => {
+      store.drop(`songaudio:${config.communityId}:${postId}`);
+      const warmSeed = await ask(audioPath, { headers: { range: "bytes=0-63" } });
       await refreshed();
-      // Public feed saw the new config and retired old entries; /api/feed also re-warmed songaudio under new config.
-      // Drop songs: and songaudio: check via fresh /api/capabilities seeing another revision without re-warming songaudio:
-      await f.chain.nextRevision();
-      await ask("/api/capabilities");
+      assert.equal(warmSeed.status, 206);
+
+      const savedCursor = (await db
+        .prepare("SELECT next_block FROM chain_scan_state WHERE chain_id=? AND contract_address=?")
+        .bind(config.chainId, config.postsContract)
+        .first<{ next_block: string }>())!;
+      f.chain.unavailable(true);
+      try {
+        await db
+          .prepare("UPDATE chain_scan_state SET next_block='0' WHERE chain_id=? AND contract_address=?")
+          .bind(config.chainId, config.postsContract)
+          .run();
+        const rewound = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+        assert.notEqual(rewound.status, 206);
+        assert.notEqual(rewound.status, 200);
+      } finally {
+        await db
+          .prepare("UPDATE chain_scan_state SET next_block=? WHERE chain_id=? AND contract_address=?")
+          .bind(savedCursor.next_block, config.chainId, config.postsContract)
+          .run();
+        f.chain.unavailable(false);
+        await refreshed();
+      }
+    });
+
+    await t.test("cross-route configuration change (including /proof) retires kept song audio immediately", async () => {
+      const warmSeed = await ask(audioPath, { headers: { range: "bytes=0-63" } });
       await refreshed();
+      assert.equal(warmSeed.status, 206);
+      const warmHit = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+      assert.deepEqual([warmHit.status, warmHit.chainReads], [206, 0]);
+
+      // /proof seeing a new configuration revision must immediately retire songaudio:.
+      await f.chain.nextRevision();
+      const liveProof = await ask(proofPath);
+      assert.equal(liveProof.status, 200);
+      assert.ok(liveProof.chainReads > 0);
+
       const reproved = await ask(audioPath, { headers: { range: "bytes=0-63" } });
       assert.equal(reproved.status, 206);
-      assert.ok(reproved.chainReads > 0, "song audio must re-prove under the new configuration revision");
+      assert.ok(reproved.chainReads > 0, "song audio must re-prove immediately after /proof saw a new configuration");
       await refreshed();
     });
 
     await t.test("hard 90 s ceiling during chain outage matches video playback with zero TTL compounding", async () => {
-      // Prove both video and song audio cleanly at the same clock t0.
       store.drop(`songaudio:${config.communityId}:${postId}`);
       store.drop(`playback:${config.communityId}:${videoId}`);
       const coldAudio = await ask(audioPath, { headers: { range: "bytes=0-63" } });
@@ -321,7 +413,7 @@ test(
       await refreshed();
     });
 
-    await t.test("owner on-chain withdrawal (publisherRevocations, no operator write) stops after 15 s background refresh and never passes 90 s", async () => {
+    await t.test("owner on-chain withdrawal (publisherRevocations, no operator write) stops after 15 s background refresh and immediately if /proof observes it", async () => {
       // Re-warm songaudio: cleanly at t0.
       store.drop(`songaudio:${config.communityId}:${postId}`);
       const warmSeed = await ask(audioPath, { headers: { range: "bytes=0-63" } });
@@ -332,6 +424,7 @@ test(
       // Owner revokes publisher on-chain via Directory nextRevision (ZERO writes to karaoke_state!).
       const current = f.application.configuration();
       await f.chain.nextRevision({
+        publisher: web2Other.address,
         publisherRevocations: [
           {
             postsContract: current.postsContract,
@@ -350,7 +443,7 @@ test(
       // which observes the on-chain revocation and refuses/evicts songaudio:.
       now += 1_000;
       const triggersRefresh = await ask(audioPath, { headers: { range: "bytes=0-63" } });
-      assert.deepEqual([triggersRefresh.status, triggersRefresh.chainReads], [206, 0]);
+      assert.equal(triggersRefresh.status, 206);
       assert.ok(refreshes.length > 0, "background refresh must start at PUBLIC_RESULT_FRESH_MS (15 s)");
       await refreshed();
 

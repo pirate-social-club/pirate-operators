@@ -683,7 +683,8 @@ export async function publicSongResource(
   let partial = false;
   if (range) {
     const parts = /^bytes=(\d*)-(\d*)$/.exec(range);
-    const invalidRange = () => {
+    const invalidRange = async () => {
+      await provedAudio?.revalidate();
       headers.set("content-range", `bytes */${audio.byteLength}`);
       return new Response(null, { status: 416, headers });
     };
