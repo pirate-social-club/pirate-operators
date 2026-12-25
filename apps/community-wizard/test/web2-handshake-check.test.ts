@@ -54,7 +54,6 @@ test("wire UDP/TCP check marks exact A and TLSA records matched and handles rota
     () => 1800,
   );
   assert.equal(result.state, "matched");
-  if (result.state === "unavailable") assert.fail("expected matched records");
   assert.equal(result.checkedAt, 1800);
   assert.deepEqual(
     result.records.map((r) => [r.type, r.status]),
@@ -95,7 +94,6 @@ test("wire check reports mismatch on missing/wrong records and remove on extra A
     () => 1900,
   );
   assert.equal(result.state, "wrong");
-  if (result.state === "unavailable") assert.fail("expected wrong records");
   assert.deepEqual(result.records, [
     { type: "A", at: "club.hns-test", value: "203.0.113.10", status: "matched" },
     { type: "TLSA", at: "_443._tcp.club.hns-test", value: `3 1 1 ${SPKI_1}`, status: "mismatch" },
@@ -144,7 +142,6 @@ test("truncated UDP answer falls back to TCP; SERVFAIL, timeout and wrong-owner 
     () => 2001,
   );
   assert.equal(wrongOwner.state, "wrong");
-  if (wrongOwner.state === "unavailable") assert.fail("expected wrong records");
   assert.equal(wrongOwner.records[0]?.status, "mismatch");
 
   // SERVFAIL on any query fails closed as unavailable.

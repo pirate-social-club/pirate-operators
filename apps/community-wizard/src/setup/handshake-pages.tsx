@@ -160,11 +160,11 @@ export function ConnectHandshakePage(props: ConnectHandshakePageProps) {
   const isTld = () => (props.kind ?? (props.name.includes(".") ? "hostname" : "tld")) === "tld";
   const tldLabel = () => `.${props.name.replace(/^\./, "")}`;
   // A failed check never shows ticks or claims a record matched.
-  const shownRecords = () =>
+  const shownRecords = (): readonly HandshakeConnectRecord[] =>
     props.checkFailed
       ? props.records
           .filter((record) => record.status !== "remove")
-          .map(({ status: _ignored, ...record }) => record)
+          .map(({ status: _ignored, ...record }): HandshakeConnectRecord => record)
       : props.records;
   const hasWrong = () =>
     !props.checkFailed &&

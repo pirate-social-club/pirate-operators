@@ -109,7 +109,10 @@ export async function startWireDnsFixture(initial: TestDnsHandler) {
   const calls: Array<{ name: string; type: number; transport: "udp" | "tcp" }> = [];
 
   for (let attempt = 0; attempt < 10; attempt++) {
+    const sockets = new Set<net.Socket>();
     const tcp = net.createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
       let buf = Buffer.alloc(0);
       socket.on("data", (chunk: Buffer) => {
         buf = Buffer.concat([buf, chunk]);
@@ -167,7 +170,7 @@ export async function startWireDnsFixture(initial: TestDnsHandler) {
       },
       async close() {
         await new Promise<void>((resolve) => udp.close(() => resolve()));
-        tcp.closeAllConnections();
+        for (const socket of sockets) socket.destroy();
         await new Promise<void>((resolve) => tcp.close(() => resolve()));
       },
     };
