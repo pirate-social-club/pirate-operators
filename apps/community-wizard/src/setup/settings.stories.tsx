@@ -1,10 +1,12 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import type { Web2PostingWalletView } from "../../server/web2-posting-wallet.ts";
 import type { Web2MediaStorageView } from "../../server/web2-storage-setup.ts";
+import { BackupCopyPage } from "./backup-copy-page.tsx";
 import { PostRoomPage } from "./post-room-page.tsx";
 import { PostingWalletPage } from "./posting-wallet-page.tsx";
 import { SettingsGroup, SettingsPage, SettingsRow } from "./settings-page.tsx";
 import {
+  backupCopyValue,
   ensValue,
   handshakeValue,
   roomValue,
@@ -45,6 +47,7 @@ interface State {
   storage: Web2MediaStorageView;
   wallet: Web2PostingWalletView;
   room: Parameters<typeof roomValue>[0];
+  backupCopy: Parameters<typeof backupCopyValue>[0];
 }
 const settled: State = {
   running: true,
@@ -54,6 +57,7 @@ const settled: State = {
   storage: saved("ok", 128),
   wallet: wallet({ posts: 120, low: false }),
   room: { left: 41 * GB, low: false, live: true },
+  backupCopy: { at: Date.UTC(2026, 11, 25, 14, 30), overdue: false },
 };
 const settings = (part: Partial<State> = {}) => () => {
   const state = { ...settled, ...part };
@@ -71,6 +75,7 @@ const settings = (part: Partial<State> = {}) => () => {
       <SettingsGroup label="Server">
         <SettingsRow name="Posting wallet" onOpen={act} value={walletValue(state.wallet)} />
         <SettingsRow name="Room for new posts" onOpen={act} value={roomValue(state.room)} />
+        <SettingsRow name="Backup copy" onOpen={act} value={backupCopyValue(state.backupCopy)} />
       </SettingsGroup>
     </SettingsPage>
   );
@@ -88,6 +93,7 @@ export const NeedsOwner: Story = {
     storage: saved("declined"),
     wallet: wallet({ posts: 0, low: true, waitingSongs: 2 }),
     room: { left: 3 * GB, low: true, live: true },
+    backupCopy: { at: Date.UTC(2026, 11, 22, 14, 30), overdue: true },
   }),
 };
 /** The server could not read these, or they are not connected. */
@@ -99,6 +105,7 @@ export const Unread: Story = {
     storage: saved("unavailable"),
     wallet: wallet(undefined),
     room: { left: undefined, low: true, live: true },
+    backupCopy: { overdue: true, unreadable: true },
   }),
 };
 export const FeesAndFull: Story = {
@@ -134,6 +141,28 @@ export const RoomNoSong: Story = { name: "settings-room-no-song", render: roomPa
 export const RoomNothingFits: Story = { name: "settings-room-nothing-fits", render: roomPage(32 * 1024 ** 2, true) };
 export const RoomFull: Story = { name: "settings-room-full", render: roomPage(0, true) };
 export const RoomUnread: Story = { name: "settings-room-unread", render: roomPage(undefined, true) };
+
+const backupCopyPage = (copy: Parameters<typeof backupCopyValue>[0]) => () => <BackupCopyPage onBack={act} copy={copy} />;
+export const BackupCopy: Story = {
+  name: "settings-backup-copy",
+  render: backupCopyPage({ at: Date.UTC(2026, 11, 25, 14, 30), overdue: false }),
+};
+export const BackupCopyOverdue: Story = {
+  name: "settings-backup-copy-overdue",
+  render: backupCopyPage({ at: Date.UTC(2026, 11, 22, 14, 30), overdue: true }),
+};
+export const BackupCopyNone: Story = {
+  name: "settings-backup-copy-none",
+  render: backupCopyPage({ overdue: false }),
+};
+export const BackupCopyNoneOverdue: Story = {
+  name: "settings-backup-copy-none-overdue",
+  render: backupCopyPage({ overdue: true }),
+};
+export const BackupCopyUnread: Story = {
+  name: "settings-backup-copy-unread",
+  render: backupCopyPage({ overdue: true, unreadable: true }),
+};
 
 export const Storage: Story = {
   name: "settings-storage",
