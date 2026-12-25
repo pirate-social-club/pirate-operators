@@ -365,16 +365,14 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     assert.equal(baseline.songs.posts.length, 1);
     assert.deepEqual(listed(baseline), ids);
 
-    // 1. A new song published before restart or quiet night (first unindexed, then indexed).
+    // 1. A new song published before restart or quiet night (both indexed and unindexed).
     const published = await f.publish(owner),
       secondSong = (await db
         .prepare("SELECT post_id FROM media_submissions WHERE submission_id=?")
         .bind(published.submissionId)
         .first<{ post_id: Hex }>())!.post_id;
-    assert.equal(
-      (await db.prepare("SELECT COUNT(*) AS n FROM public_post_revisions WHERE post_id=?").bind(secondSong).first<{ n: number }>())!.n,
-      0,
-    );
+    const indexedCount = async () =>
+      (await db.prepare("SELECT COUNT(*) AS n FROM public_post_revisions WHERE post_id=?").bind(secondSong).first<{ n: number }>())!.n;
     const feedIds = async () => {
       const res = await f.application.fetch("/api/feed");
       assert.equal(res.status, 200);
@@ -382,19 +380,21 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
       await settle();
       return idsOut;
     };
-    restart();
-    await openPublicPage(env);
-    assert.equal(store.peek(`songs:${communityId}`), undefined, "unindexed new song blocks opening songs");
-    assert.ok((await feedIds()).includes(secondSong), "first visit after restart shows unindexed new song");
-    assert.equal(
-      (await db.prepare("SELECT COUNT(*) AS n FROM public_post_revisions WHERE post_id=?").bind(secondSong).first<{ n: number }>())!.n,
-      1,
-    );
     // Indexed in D1 while R2 CheckedState still has only the first song.
+    assert.equal(await indexedCount(), 1);
     restart();
     await openPublicPage(env);
     assert.equal(store.peek(`songs:${communityId}`), undefined, "indexed new song blocks opening songs");
     assert.ok((await feedIds()).includes(secondSong), "first visit after restart shows indexed new song");
+    // Published in publication_jobs before the song index caught up.
+    await db.prepare("DELETE FROM public_post_revisions WHERE post_id=?").bind(secondSong).run();
+    await db.prepare("DELETE FROM chain_scan_state").run();
+    assert.equal(await indexedCount(), 0);
+    restart();
+    await openPublicPage(env);
+    assert.equal(store.peek(`songs:${communityId}`), undefined, "unindexed new song blocks opening songs");
+    assert.ok((await feedIds()).includes(secondSong), "first visit after restart shows unindexed new song");
+    assert.equal(await indexedCount(), 1);
     // Quiet night (>10 min idle, same store) triggers wakePublicPage on first visit.
     now += 15 * MINUTE;
     assert.equal(store.peek(`songs:${communityId}`), undefined);

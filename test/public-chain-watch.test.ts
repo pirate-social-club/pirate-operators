@@ -4,6 +4,8 @@ import {
   BaseError,
   BlockNotFoundError,
   ContractFunctionRevertedError,
+  ContractFunctionZeroDataError,
+  decodeEventLog,
   encodeErrorResult,
   ExecutionRevertedError,
   HttpRequestError,
@@ -98,6 +100,20 @@ test("every real refusal kind is distinguished from dropped connections and a st
     functionName: "getPost",
     data: encodeErrorResult({ abi: postsAbi, errorName: "UnknownPost" }),
   });
+  let emptyTopics: unknown;
+  try {
+    decodeEventLog({
+      abi: postsAbi,
+      eventName: "PostRevisionPublished",
+      topics: [],
+      data: "0x",
+      strict: true,
+    });
+  } catch (error) {
+    emptyTopics = error;
+  }
+  assert.ok(emptyTopics instanceof BaseError);
+  const zeroData = new ContractFunctionZeroDataError({ functionName: "getPost" });
   const realRefusals: [string, unknown][] = [
     ["CommunityError configuration changed", new CommunityError("community_configuration_changed", 503)],
     ["CommunityError wrong chain", new CommunityError("wrong_application_chain", 503)],
@@ -112,6 +128,9 @@ test("every real refusal kind is distinguished from dropped connections and a st
     ["Mp3WindowFailure duration exceeded", new Mp3WindowFailure("duration_exceeded")],
     ["ContractFunctionRevertedError", reverted],
     ["wrapped ExecutionRevertedError", new BaseError("call failed", { cause: new ExecutionRevertedError({ message: "execution reverted" }) })],
+    ["AbiEventSignatureEmptyTopicsError", emptyTopics],
+    ["ContractFunctionZeroDataError", zeroData],
+    ["wrapped ContractFunctionZeroDataError", new BaseError("call failed", { cause: zeroData })],
     ["TransactionReceiptNotFoundError", new TransactionReceiptNotFoundError({ hash })],
     ["BlockNotFoundError", new BlockNotFoundError({ blockNumber: 1n })],
     ["cause-wrapped BlockNotFoundError", new Error("read failed", { cause: Object.assign(new Error("missing"), { name: "BlockNotFoundError" }) })],

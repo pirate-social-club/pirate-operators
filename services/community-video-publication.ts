@@ -936,6 +936,23 @@ async function resolvedVideoBytes(
   const key = record.renditionKey;
   requireMedia(key, "media_not_ready", 409);
   const bucket = service.ports.bucket;
+  const readLocal = async () => {
+    const local = await verifiedLocalVideo(bucket, key, intent);
+    if (!local) return null;
+    if (local.etag) {
+      rememberVerifiedLocalVideo(bucket, key, {
+        etag: local.etag,
+        version: local.version,
+        uri: intent.uri,
+        sha256: intent.sha256,
+        byteLength: intent.byteLength,
+        verifiedAt: service.ports.now(),
+      });
+    }
+    return local.bytes;
+  };
+  const local = await readLocal();
+  if (local) return local;
   const resolved = await shareBucketDownload<{
     readonly bytes: Uint8Array<ArrayBuffer>;
     readonly remote: boolean;
@@ -945,20 +962,8 @@ async function resolvedVideoBytes(
     budgetMs: DOWNLOAD_SHARE_BUDGET_MS,
     waitUntil: service.ports.background,
     read: async (budgetMs, signal) => {
-      const local = await verifiedLocalVideo(bucket, key, intent);
-      if (local) {
-        if (local.etag) {
-          rememberVerifiedLocalVideo(bucket, key, {
-            etag: local.etag,
-            version: local.version,
-            uri: intent.uri,
-            sha256: intent.sha256,
-            byteLength: intent.byteLength,
-            verifiedAt: service.ports.now(),
-          });
-        }
-        return { bytes: local.bytes, remote: false };
-      }
+      const cached = await readLocal();
+      if (cached) return { bytes: cached, remote: false };
       const { bytes } = await fetchPublicIpfs(
         intent.uri,
         intent.sha256,

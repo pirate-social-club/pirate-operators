@@ -21,6 +21,16 @@ const NOT_REFUSED = new Set([
   "public_result_busy", "public_audio_proof_expired",
 ]);
 const CHAIN_NOT_FOUND = new Set(["TransactionReceiptNotFoundError", "BlockNotFoundError"]);
+const CHAIN_DECODE_REFUSALS = new Set([
+  "AbiEventSignatureEmptyTopicsError",
+  "AbiEventSignatureNotFoundError",
+  "DecodeLogTopicsMismatch",
+  "DecodeLogDataMismatch",
+  "ContractFunctionZeroDataError",
+  "AbiDecodingZeroDataError",
+  "AbiDecodingDataSizeTooSmallError",
+  "AbiDecodingDataSizeInvalidError",
+]);
 const MP3_TRANSIENT = new Set(["aborted", "stream_failed"]);
 
 function chainNotFound(error: unknown): boolean {
@@ -34,15 +44,22 @@ function chainNotFound(error: unknown): boolean {
   return false;
 }
 
-/** Whether the chain or verified reader explicitly refused authority. */
+/** Whether the chain or verified reader explicitly refused authority or
+ * returned an undecodable contract/log answer. */
 export const authorityRefused = (error: unknown) =>
   error instanceof CommunityError
     ? !NOT_REFUSED.has(error.code)
     : error instanceof BaseError &&
-      !!error.walk((part) => part instanceof ContractFunctionRevertedError || part instanceof ExecutionRevertedError);
+      !!error.walk(
+        (part) =>
+          part instanceof ContractFunctionRevertedError ||
+          part instanceof ExecutionRevertedError ||
+          (part instanceof BaseError && CHAIN_DECODE_REFUSALS.has(part.name)),
+      );
 
 /** Real refusals: coded CommunityError (outside NOT_REFUSED), MediaError,
- * non-transient Mp3WindowFailure, EVM reverts, and receipt/block not-found. */
+ * non-transient Mp3WindowFailure, EVM reverts, ABI/log decode refusals, and
+ * receipt/block not-found. */
 export const answerRefused = (error: unknown) =>
   !(error instanceof ChainUnreachable) &&
   (authorityRefused(error) ||
