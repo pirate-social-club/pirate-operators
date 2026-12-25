@@ -11,7 +11,7 @@ import {
 } from "../packages/community/ipfs.ts";
 import { ipfsUri } from "../packages/community/manifest-core.ts";
 import { bytes32, CommunityError, insist, MAX_AUDIO_BYTES } from "../packages/community/common.ts";
-import { hasCacheWriteBackRoom, type MediaRoom } from "../packages/community-media/room.ts";
+import { hasMediaRoom, type MediaRoom } from "../packages/community-media/room.ts";
 
 const cacheBucket = new WeakMap<PublicIpfsCache, R2Bucket>();
 export const bucketOfPublicIpfsCache = (cache?: PublicIpfsCache) =>
@@ -29,6 +29,7 @@ interface DownloadSlot<T = unknown> {
   readonly deadlineMs: number;
   waiters: number;
   done: boolean;
+  expire?: () => void;
   result?: { readonly value: T };
 }
 
@@ -81,6 +82,20 @@ export async function waitForSharedDownloadWaiters(
     hooks!.add(onChange);
     onChange();
   });
+}
+
+/** Deterministically triggers timeout expiry on active shared downloads for `bucket`. */
+export function expireSharedDownloads(bucket: R2Bucket): number {
+  const slots = downloadsByBucket.get(bucket);
+  if (!slots) return 0;
+  let expired = 0;
+  for (const slot of [...slots.values()]) {
+    if (!slot.done && slot.expire) {
+      expired++;
+      slot.expire();
+    }
+  }
+  return expired;
 }
 
 /** Binds an independent abort signal to an IPFS transport without mutating callers' requests. */
@@ -156,7 +171,7 @@ export async function shareBucketDownload<T>(input: {
       slots.delete(id);
     }
   }
-  const remaining = viewerDeadlineMs - now;
+  const remaining = Math.min(budgetMs, viewerDeadlineMs - now);
   if (remaining <= 0) {
     throw new CommunityError("public_ipfs_unavailable", 503);
   }
@@ -171,18 +186,39 @@ export async function shareBucketDownload<T>(input: {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const running = new Promise<T>((resolve, reject) => {
-    timer = setTimeout(() => {
+    let settled = false;
+    const onTimeout = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      own.expire = undefined;
+      own.done = true;
+      if (slots.get(key) === own) slots.delete(key);
       const error = new CommunityError("public_ipfs_unavailable", 503);
       controller.abort(error);
       reject(error);
-    }, remaining);
+    };
+    own.expire = onTimeout;
+    timer = setTimeout(onTimeout, remaining);
     (timer as { unref?: () => void }).unref?.();
     Promise.resolve()
       .then(() => input.read(remaining, controller.signal))
-      .then(resolve, reject);
+      .then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          reject(error);
+        },
+      );
   }).then(
     (value) => {
       clearTimeout(timer);
+      own.expire = undefined;
       own.result = { value };
       own.done = true;
       if (slots.get(key) === own) slots.delete(key);
@@ -190,6 +226,7 @@ export async function shareBucketDownload<T>(input: {
     },
     (error) => {
       clearTimeout(timer);
+      own.expire = undefined;
       own.done = true;
       if (slots.get(key) === own) slots.delete(key);
       throw error;
@@ -301,8 +338,8 @@ export function publicIpfsCache(media: R2Bucket, room?: MediaRoom): PublicIpfsCa
       return readBoundedStream(stored.body, maximum);
     },
     async write(uri, digest, bytes) {
-      // Without room above the cache write-back margin, serve from memory and keep no copy.
-      if (!await hasCacheWriteBackRoom(room, bytes.byteLength)) return;
+      // Without room for the bytes, serve from memory and keep no copy.
+      if (!await hasMediaRoom(room, bytes.byteLength)) return;
       await media.put(publicIpfsCacheKey(uri, digest), new Uint8Array(bytes), {
         sha256: hexToBytes(digest),
         httpMetadata: { contentType: "application/octet-stream" },
