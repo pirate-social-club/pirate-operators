@@ -16,6 +16,7 @@ import type {
   StudySong,
 } from "../packages/study/lesson.ts";
 import type { StudyAttempt } from "../packages/study/contracts.ts";
+import { fixtureWebmOpus } from "./fixtures/study-audio.ts";
 
 async function json<T>(response: Response): Promise<T> {
   const value = await response.json();
@@ -56,9 +57,7 @@ async function open(
   );
 }
 function recording(auth: Record<string, string>, suffix = 1): RequestInit {
-  const bytes = new Uint8Array(40000); // Exceeds generic JSON route limit.
-  bytes.set([0x1a, 0x45, 0xdf, 0xa3]);
-  bytes[39999] = suffix;
+  const bytes = fixtureWebmOpus(1000, suffix, { minBytes: 40_000 }); // Exceeds generic JSON route limit.
   return {
     method: "PUT",
     headers: {

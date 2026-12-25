@@ -7,6 +7,7 @@ import { firstSong } from "../services/first-song-profile.ts";
 import type { StudyLesson, StudySong } from "../packages/study/lesson.ts";
 import type { StudyAttempt } from "../packages/study/contracts.ts";
 import { STUDY_HISTORY_EXPORT_WINDOW_MS } from "../services/study-history.ts";
+import { fixtureWebmOpus } from "./fixtures/study-audio.ts";
 
 test(
   "private Study export is account/Origin/CSRF scoped, complete past fifty attempts and independent of practice availability",
@@ -38,8 +39,7 @@ test(
         )
       ).json()) as { attempt: StudyAttempt };
       f.heard("private fixture words");
-      const audio = new Uint8Array(40000);
-      audio.set([0x1a, 0x45, 0xdf, 0xa3]);
+      const audio = fixtureWebmOpus(1000, 1, { minBytes: 40_000 });
       const response = await f.call(
         path + "/attempts/" + opened.attempt.attemptId + "/audio",
         {

@@ -743,6 +743,7 @@ export class TelegramTrialSpeech {
     const claimed = ownership.claim({
       ...job,
       audioDigest,
+      durationMs: audio.durationMs,
       reservation: {
         keyGeneration: this.config.keyGeneration,
         started: hadReservation,

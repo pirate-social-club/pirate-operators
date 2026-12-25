@@ -11,6 +11,8 @@
 import { decodeKaraokeBinaryFrame } from "../packages/karaoke/binary-codec.ts";
 import { admittedKaraokeAdapter } from "./karaoke-speech-adapter.ts";
 import {
+  KARAOKE_AUDIO_RATE_RESERVE_MS,
+  KARAOKE_MAX_AUDIO_OVERAGE_MS,
   KaraokeAudioRelay,
   SEEK_WORD_TOLERANCE_MS,
   type KaraokeRelaySnapshot,
@@ -20,6 +22,7 @@ import type { SpeechAdmissionEnv } from "./study-speech-reservation.ts";
 import { isSpeechDayLimit } from "./study-speech-admission.ts";
 import {
   RECONNECT_WINDOW_S,
+  songEndMs,
   type KaraokeManifest,
 } from "../packages/protocol/payments.ts";
 import type { KaraokeRecognizedWord } from "../packages/scoring/scoring.ts";
@@ -217,7 +220,7 @@ export class KaraokeAudioState extends ServiceState {
     const manifest =
       ticket &&
       this.store.get<KaraokeManifest>(`manifest:${ticket.manifestSha256}`);
-    if (!manifest) return undefined;
+    if (!ticket || !manifest) return undefined;
     const key = `audioRelay:${ticketId}`;
     const audioEnv = this.env as KaraokeAudioEnv;
     const apiKey = audioEnv.ELEVENLABS_API_KEY;
@@ -231,6 +234,15 @@ export class KaraokeAudioState extends ServiceState {
         startMs,
         endMs,
       })),
+      maxAudioMs: Math.min(
+        ticket.maxDurationMs,
+        songEndMs(manifest) + KARAOKE_MAX_AUDIO_OVERAGE_MS,
+      ),
+      rateLimit: {
+        startedAtMs: attempt.startedAt * 1_000,
+        nowMs: () => this.store.now() * 1_000,
+        reserveMs: KARAOKE_AUDIO_RATE_RESERVE_MS,
+      },
       createAdapter:
         live && (apiKey || speechService)
           ? () =>

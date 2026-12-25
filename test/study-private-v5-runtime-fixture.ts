@@ -14,6 +14,7 @@ import type { StudyEnv } from "../services/study-community.ts";
 import type { Store } from "../services/operator-store.ts";
 import type { StudyLesson, StudySong } from "../packages/study/lesson.ts";
 import type { StudyTranscript } from "../packages/study/speech-transcriber.ts";
+import { fixtureWebmOpus } from "./fixtures/study-audio.ts";
 
 export const path = (id: string) => "/api/study/lessons/" + id;
 export async function json<T = unknown>(response: Response): Promise<T> {
@@ -25,9 +26,7 @@ export function recording(
   auth: Record<string, string>,
   suffix = 1,
 ): RequestInit {
-  const bytes = new Uint8Array(40000);
-  bytes.set([0x1a, 0x45, 0xdf, 0xa3]);
-  bytes[39999] = suffix;
+  const bytes = fixtureWebmOpus(1000, suffix, { minBytes: 40_000 });
   return {
     method: "PUT",
     headers: {

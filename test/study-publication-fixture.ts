@@ -25,6 +25,7 @@ import type {
 import { terminalStudyFacts } from "../packages/study/result-adapter.ts";
 import type { StudyOperatorPorts } from "../services/study-operator-client.ts";
 import { startLegacyThroughRoutes } from "./study-close-bound-fixture.ts";
+import { fixtureWebmOpus } from "./fixtures/study-audio.ts";
 
 export async function json<T>(response: Response) {
   const value = await response.json();
@@ -116,9 +117,7 @@ export async function studyPublicationFixture(
                 "content-type": "audio/webm",
                 "x-study-duration-ms": "1000",
               },
-              body: new Uint8Array([
-                0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0, 0, 0, 0, 1,
-              ]),
+              body: fixtureWebmOpus(1000, 1),
             },
           ),
         );

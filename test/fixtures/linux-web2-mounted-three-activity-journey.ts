@@ -26,6 +26,7 @@ import { sha256, type Address, type Hex } from "viem";
 import { CATALOG_OWNER_POLICY_VERSION } from "../../packages/community/owner-policy.ts";
 import { sha256 as mediaSha256 } from "../../packages/community-media/validation.ts";
 import { encodeKaraokeBinaryFrame } from "../../packages/karaoke/binary-codec.ts";
+import { fixtureWebmOpus } from "./study-audio.ts";
 import type {
   KaraokeManifest,
   KaraokeResultBody,
@@ -526,8 +527,7 @@ export const registerMountedJourney = (options: MountedJourneyOptions = {}) => t
       const lesson = (await startLessonRes.json()) as StudyLesson;
       assert.ok(lesson.progress.total >= 1);
 
-      const fakeStudyAudio = new Uint8Array(40_000);
-      fakeStudyAudio.set([0x1a, 0x45, 0xdf, 0xa3]);
+      const fakeStudyAudio = fixtureWebmOpus(1000, 1, { minBytes: 40_000 });
       const study = await finishMountedStudy({
         call: community.call, setNextStudyTranscript: community.setNextStudyTranscript,
         headers: studyHeaders(learner), initial: lesson, postId, audio: fakeStudyAudio,

@@ -7,6 +7,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import type { Address, Hex } from "viem";
 import { accounts } from "../harness/runtime.ts";
+import { fixtureWebmOpus } from "./fixtures/study-audio.ts";
 import { resultsV4Abi } from "../packages/protocol/learning-results-v4.ts";
 import type { StudyLesson } from "../packages/study/lesson.ts";
 import { firstSong } from "../services/first-song-profile.ts";
@@ -140,7 +141,7 @@ async function finish(f: Fixture, auth: Auth, lesson: StudyLesson) {
               "content-type": "audio/webm",
               "x-study-duration-ms": "1000",
             },
-            body: new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0, 0, 0, 0, 1]),
+            body: fixtureWebmOpus(1000, 1),
           },
         ),
       )

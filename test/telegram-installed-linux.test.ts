@@ -15,6 +15,7 @@ import { request as httpsRequest } from "node:https";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { ensureRfc1918Peer } from "./fixtures/rfc1918-peer.ts";
+import { fixtureOggOpus } from "./fixtures/study-audio.ts";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
@@ -127,10 +128,7 @@ function shaHex(bytes: Uint8Array | string): string {
 }
 
 function makeOggBytes(label: string): Uint8Array<ArrayBuffer> {
-  const payload = Buffer.from(`OggS\x00\x02${label.padEnd(64, ".")}`, "utf8");
-  const out = new Uint8Array(new ArrayBuffer(payload.length));
-  out.set(payload);
-  return out;
+  return fixtureOggOpus(2000, label);
 }
 
 function makeAlarmStorage(path = ":memory:") {

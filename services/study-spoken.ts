@@ -1,9 +1,10 @@
 import { Effect } from "effect";
-import { sha256, toHex } from "viem";
+import { sha256 } from "viem";
 import {
   StudyAttemptStore,
   attemptView,
 } from "../packages/study/attempt-store.ts";
+import { readStudyAudioDurationMs } from "../packages/study/audio-duration.ts";
 import {
   MAX_STUDY_AUDIO_BYTES,
   MIN_STUDY_RECORDING_MS,
@@ -32,18 +33,15 @@ import type { AdmittedStudyGrader } from "../packages/study/grader-revision.ts";
 import type { StudySpeechContext } from "../packages/study/speech-transcriber.ts";
 
 export async function readStudyAudio(request: Request) {
-  const durationMs = Number(request.headers.get("x-study-duration-ms"));
-  studyCheck(
-    Number.isSafeInteger(durationMs) && durationMs >= MIN_STUDY_RECORDING_MS,
-    "study_recording_too_short",
-  );
-  studyCheck(durationMs <= MAX_STUDY_RECORDING_MS, "study_recording_too_long");
   const type = (request.headers.get("content-type") ?? "")
     .split(";")[0]
     .trim()
     .toLowerCase();
   studyCheck(
-    ["audio/webm", "audio/ogg", "audio/wav", "audio/mp4"].includes(type),
+    type === "audio/webm" ||
+      type === "audio/ogg" ||
+      type === "audio/wav" ||
+      type === "audio/mp4",
     "unsupported_study_audio",
     415,
   );
@@ -74,19 +72,15 @@ export async function readStudyAudio(request: Request) {
     audio.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  const ascii = new TextDecoder().decode(audio.subarray(0, 12));
+  const measuredMs = readStudyAudioDurationMs(audio, type);
+  studyCheck(measuredMs !== null, "invalid_study_audio", 415);
+  studyCheck(measuredMs <= MAX_STUDY_RECORDING_MS, "study_recording_too_long");
+  const durationMs = Math.round(measuredMs);
   studyCheck(
-    size >= 12 &&
-      ((type === "audio/webm" &&
-        toHex(audio.subarray(0, 4)) === "0x1a45dfa3") ||
-        (type === "audio/ogg" && ascii.startsWith("OggS")) ||
-        (type === "audio/wav" &&
-          ascii.startsWith("RIFF") &&
-          ascii.slice(8, 12) === "WAVE") ||
-        (type === "audio/mp4" && ascii.slice(4, 8) === "ftyp")),
-    "invalid_study_audio",
-    415,
+    Number.isSafeInteger(durationMs) && durationMs >= MIN_STUDY_RECORDING_MS,
+    "study_recording_too_short",
   );
+  studyCheck(durationMs <= MAX_STUDY_RECORDING_MS, "study_recording_too_long");
   return { audio, contentType: type, durationMs };
 }
 

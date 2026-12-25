@@ -18,6 +18,7 @@
 //   succeed cleanly.
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomBytes } from "node:crypto";
+import { fixtureWebmOpus } from "./fixtures/study-audio.ts";
 import { execFile, spawn } from "node:child_process";
 import {
   createServer as createHttpServer,
@@ -2538,8 +2539,7 @@ if (cmd[0] === "info") {
         "x-csrf-token": u.csrf,
         "content-type": "application/json",
       });
-      const fakeStudyAudio = new Uint8Array(40_000);
-      fakeStudyAudio.set([0x1a, 0x45, 0xdf, 0xa3]);
+      const fakeStudyAudio = fixtureWebmOpus(1000, 1, { minBytes: 40_000 });
 
       type StudySteps = { maxSteps?: number; missFirstPassLine1?: boolean };
       async function runStudySession(

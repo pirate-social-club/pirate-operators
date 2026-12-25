@@ -10,6 +10,7 @@ import type {
 } from "../packages/study/telegram-publication.ts";
 import { frozenTelegramStudy } from "../services/telegram-frozen-study.ts";
 import { studyPublicationFixtureV4 } from "./study-publication-fixture.ts";
+import { fixtureWebmOpus } from "./fixtures/study-audio.ts";
 
 test("actual V4 linked speech recovers a lost reply using a minimal operator receipt, with no raw D1/operator write or redispatch", async () => {
   const f = await studyPublicationFixtureV4(20173);
@@ -128,7 +129,7 @@ test("actual V4 linked speech recovers a lost reply using a minimal operator rec
           "content-type": "audio/webm",
           "x-study-duration-ms": "1000",
         },
-        body: new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0, 0, 0, 0, 1]),
+        body: fixtureWebmOpus(1000, 1),
       }),
     );
     assert.equal(first.attempt.state, "uncertain");
