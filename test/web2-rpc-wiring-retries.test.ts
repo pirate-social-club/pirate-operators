@@ -1077,7 +1077,7 @@ test("firstSongRuntime batches concurrent reads, reports single methods to obser
 
     const [chainId, blockNum, nonce, gasPrice, logs, sent] = await Promise.allSettled([
       client.getChainId(),
-      client.getBlockNumber(),
+      client.getBlockNumber({ cacheTime: 0 }),
       client.getTransactionCount({ address: publisher.address }),
       client.getGasPrice(),
       client.getLogs({ fromBlock: 1n, toBlock: 2n }),
@@ -1103,22 +1103,36 @@ test("firstSongRuntime batches concurrent reads, reports single methods to obser
     // Partial error isolation + whole-batch -32005 retry.
     recorded.length = 0;
     mode = "partial-error";
-    const [okNum, badFee] = await Promise.allSettled([client.getBlockNumber(), client.getGasPrice()]);
+    const [okNum, badFee] = await Promise.allSettled([
+      client.getBlockNumber({ cacheTime: 0 }),
+      client.getGasPrice(),
+    ]);
     assert.deepEqual(okNum, { status: "fulfilled", value: 42n });
     assert.equal(badFee.status, "rejected");
     assert.match(String((badFee as PromiseRejectedResult).reason), /fee unavailable/);
+    assert.deepEqual(recorded.map((r) => r.batch), [true]);
+    assert.deepEqual(recorded[0]!.methods.slice().sort(), ["eth_blockNumber", "eth_gasPrice"]);
 
     recorded.length = 0;
     mode = "rate-limit-once";
-    assert.deepEqual(await Promise.all([client.getChainId(), client.getBlockNumber()]), [6343, 42n]);
+    assert.deepEqual(
+      await Promise.all([client.getChainId(), client.getBlockNumber({ cacheTime: 0 })]),
+      [6343, 42n],
+    );
     assert.deepEqual(recorded.map((r) => r.batch), [true, true]);
 
     // Refusal fallback on a fresh runtime instance.
     recorded.length = 0;
     mode = "refuse-400";
     const fallbackClient = firstSongRuntime(env, configuration, async () => configuration, deployment).posting.client;
-    assert.deepEqual(await Promise.all([fallbackClient.getChainId(), fallbackClient.getBlockNumber()]), [6343, 42n]);
-    assert.deepEqual(await Promise.all([fallbackClient.getChainId(), fallbackClient.getBlockNumber()]), [6343, 42n]);
+    assert.deepEqual(
+      await Promise.all([fallbackClient.getChainId(), fallbackClient.getBlockNumber({ cacheTime: 0 })]),
+      [6343, 42n],
+    );
+    assert.deepEqual(
+      await Promise.all([fallbackClient.getChainId(), fallbackClient.getBlockNumber({ cacheTime: 0 })]),
+      [6343, 42n],
+    );
     assert.equal(recorded.filter((r) => r.batch).length, 1);
     assert.equal(recorded.length, 5);
   } finally {
