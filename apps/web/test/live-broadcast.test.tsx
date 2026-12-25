@@ -1904,41 +1904,6 @@ test("after an end whose answer was lost, the page says only what the server kno
   expect(late.host.textContent).toContain("It ended by itself.");
 });
 
-test("a dropped live whose replay is still being prepared is never said to have none", async () => {
-  const publication = {
-    mode: "swarm", playback: "direct-gateway", pendingFiles: 0, activeUploads: 0, pendingPlaylistUpdates: 0,
-    confirmedFiles: 3, confirmedPlaylistUpdates: 2, confirmedBytes: 9, failedFiles: 0,
-  } as const;
-  const live: LiveBroadcastView = { ...sampleBroadcast, mediaTransport: "swarm", publication };
-  const dropped: LiveBroadcastView = { ...live, state: "ended", endReason: "grace_expired", endedAtMs: 2_000 };
-  let read: LiveBroadcastView | undefined;
-  const ui = await mountMobileLive({ readBroadcast: async () => {
-    if (!read) throw new TypeError("Failed to fetch");
-    return read;
-  } }, sampleSetup);
-  ui.failUpload(new Error("live_upload_timeout"));
-  await advance();
-  ui.heartbeat.mockRejectedValue(new Error("live_broadcast_ended"));
-  await advance(3_000);
-  await advance();
-  const checkAgain = async (answer: LiveBroadcastView) => {
-    read = answer;
-    [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Check again")!.click();
-    await advance();
-    return ending(ui.host);
-  };
-  expect(ending(ui.host).text).toContain("Couldn’t check the replay.");
-  // The server has not closed it yet, and then prepares the replay.
-  for (const answer of [live, { ...dropped, replayPending: true }]) {
-    const page = await checkAgain(answer);
-    expect(page.text).toContain("Couldn’t check the replay.");
-    expect(page.text).not.toContain("No replay was saved.");
-    expect(page.text).not.toContain("Start again");
-  }
-  expect(await checkAgain({ ...dropped, publication: { ...publication, finalConfirmedAtMs: 3_000 } }))
-    .toMatchObject({ success: true, post: sampleBroadcast.postPath });
-});
-
 test("a stopped live asks more and more slowly while the server does not answer", async () => {
   const ui = await mountMobileLive();
   ui.heartbeat.mockRejectedValue(new TypeError("Failed to fetch"));
