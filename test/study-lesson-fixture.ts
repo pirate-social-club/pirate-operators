@@ -7,7 +7,6 @@ import { songOf, type StudyLesson } from "../packages/study/lesson.ts";
 import { StudySpeechError } from "../packages/study/speech-transcriber.ts";
 import type { StudyLine } from "../packages/study/contracts.ts";
 import { makeLegacyLesson } from "./study-close-bound-fixture.ts";
-import { fixtureWebmOpus } from "./fixtures/study-audio.ts";
 
 export function lessonRecording(duration = 1000, suffix = 1) {
   return new Request("https://study.example/audio", {
@@ -16,7 +15,7 @@ export function lessonRecording(duration = 1000, suffix = 1) {
       "content-type": "audio/webm",
       "x-study-duration-ms": String(duration),
     },
-    body: fixtureWebmOpus(duration, suffix),
+    body: new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0, 0, 0, 0, suffix]),
   });
 }
 export async function lessonFixture(

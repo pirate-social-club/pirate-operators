@@ -24,9 +24,10 @@ import type {
 import { StudySpeechError } from "../packages/study/speech-transcriber.ts";
 import type { StudyLine } from "../packages/study/contracts.ts";
 import type { TelegramStudyWork } from "../packages/telegram/work.ts";
-import { fixtureOggOpus } from "./fixtures/study-audio.ts";
 
-export const voiceBytes = fixtureOggOpus(4000, 1);
+export const voiceBytes = new Uint8Array([
+  79, 103, 103, 83, 0, 0, 0, 0, 0, 0, 0, 1,
+]);
 export async function botFixture(
   options: {
     path?: string;

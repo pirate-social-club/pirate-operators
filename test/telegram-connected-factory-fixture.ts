@@ -15,7 +15,6 @@ import { CommunitySpeechAdmission } from "../services/study-speech-admission.ts"
 import { studyCommunityFixture } from "./study-community-fixture.ts";
 import { journalFixture } from "./telegram-fixture.ts";
 import { boundaryError } from "./telegram-factory-boundary.ts";
-import { fixtureOggOpus } from "./fixtures/study-audio.ts";
 
 export function deferred<T = void>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -24,7 +23,9 @@ export function deferred<T = void>() {
   });
   return { promise, resolve };
 }
-export const connectedVoice = fixtureOggOpus(4000, 1);
+export const connectedVoice = new Uint8Array([
+  79, 103, 103, 83, 0, 0, 0, 0, 0, 0, 0, 1,
+]);
 
 /** Integration-only fixture: actual login/relay, shared SQL authority, signed
  * operator routes, frozen Study and native bot handlers. Only transport/media,

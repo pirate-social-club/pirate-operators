@@ -12,7 +12,6 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { toFunctionSelector, zeroHash, type Address, type Hex } from "viem";
 import { accounts } from "../harness/runtime.ts";
-import { fixtureWebmOpus } from "./fixtures/study-audio.ts";
 import type { StudyLesson } from "../packages/study/lesson.ts";
 import type { StudyAttempt } from "../packages/study/contracts.ts";
 import {
@@ -145,7 +144,9 @@ async function answerAs(
             "content-type": "audio/webm",
             "x-study-duration-ms": "1000",
           },
-          body: fixtureWebmOpus(1000, 1),
+          body: new Uint8Array([
+            0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0, 0, 0, 0, 1,
+          ]),
         },
       ),
     )

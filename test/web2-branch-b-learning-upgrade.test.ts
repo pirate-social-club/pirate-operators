@@ -18,7 +18,6 @@ import type { Address, Hex } from "viem";
 import { communitySpeechService } from "../deploy/linux/community-speech-service.ts";
 import { listenCommunitySpeech } from "../deploy/linux/community-speech-socket.ts";
 import { readPrivateJSON } from "../deploy/linux/installed-records.ts";
-import { fixtureWebmOpus } from "./fixtures/study-audio.ts";
 import type { Web2PreMigrationBackupManifest } from "../deploy/linux/web2-append-only-backup.ts";
 import type { CompletedWeb2UpgradeReceipt } from "../deploy/linux/web2-state-preserving-upgrade.ts";
 import {
@@ -358,7 +357,8 @@ test(
           .replace("nothin'", "nothing")
           .replace("jazzin'", "jazz and");
         said.set(attempt.line.text, host.heard);
-        const audio = fixtureWebmOpus(1000, 1, { minBytes: 40_000 });
+        const audio = new Uint8Array(40_000);
+        audio.set([0x1a, 0x45, 0xdf, 0xa3]);
         const submitted = await write<StudyLessonSubmission>(
           `${base}/attempts/${attempt.attemptId}/audio`,
           audio,

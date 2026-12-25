@@ -30,7 +30,6 @@ import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } fro
 import { tmpdir } from "node:os";
 import { ensureRfc1918Peer } from "./fixtures/rfc1918-peer.ts";
 import { listenMediaRoom } from "./fixtures/media-room.ts";
-import { fixtureWebmOpus } from "./fixtures/study-audio.ts";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -3814,7 +3813,8 @@ if (cmd[0] === "info") {
       attempt: StudyAttempt;
       lesson: StudyLesson;
     };
-    const fakeStudyAudio = fixtureWebmOpus(1000, 1, { minBytes: 40_000 });
+    const fakeStudyAudio = new Uint8Array(40_000);
+    fakeStudyAudio.set([0x1a, 0x45, 0xdf, 0xa3]);
     const studySubmitRes = await rt.call(
       `/api/study/lessons/${studyLessonId}/attempts/${openedStudyAttempt.attempt.attemptId}/audio`,
       {

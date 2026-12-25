@@ -11,7 +11,6 @@ import {
   StudySpeechError,
   type StudyTranscriber,
 } from "../packages/study/speech-transcriber.ts";
-import { fixtureWebmOpus } from "./fixtures/study-audio.ts";
 
 const line: StudyLine = {
   chainId: 6343,
@@ -34,7 +33,7 @@ const recording = (suffix = 1) =>
       "content-type": "audio/webm;codecs=opus",
       "x-study-duration-ms": "1000",
     },
-    body: fixtureWebmOpus(1000, suffix),
+    body: new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0, 0, 0, 0, suffix]),
   });
 async function runtime(persist?: string) {
   const mf = new Miniflare({

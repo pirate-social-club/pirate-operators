@@ -8,7 +8,6 @@ import test from "node:test";
 import { mkdir, writeFile } from "node:fs/promises";
 import assert from "node:assert/strict";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
-import { fixtureWebmOpus } from "./fixtures/study-audio.ts";
 import { admittedKaraokeAdapter } from "../services/karaoke-speech-adapter.ts";
 import { speechRepairFixture } from "./karaoke-admission-repair1-fixture.ts";
 import { accounts, keys } from "../harness/runtime.ts";
@@ -343,7 +342,8 @@ test(
         }),
       );
       heard = opened.attempt.line.text;
-      const audio = fixtureWebmOpus(1000, 1, { minBytes: 40_000 });
+      const audio = new Uint8Array(40000);
+      audio.set([0x1a, 0x45, 0xdf, 0xa3]);
       const result = await ok<StudyLessonSubmission>(
         await owner.write(
           base + "/attempts/" + opened.attempt.attemptId + "/audio",

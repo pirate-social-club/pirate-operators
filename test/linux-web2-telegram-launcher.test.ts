@@ -18,7 +18,6 @@ import { request as httpsRequest } from "node:https";
 import { createRequire } from "node:module";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
-import { fixtureOggOpus } from "./fixtures/study-audio.ts";
 import { elevenLabsAccepts, elevenLabsInvalidKey } from "./fixtures/elevenlabs.ts";
 import { ensureRfc1918Peer } from "./fixtures/rfc1918-peer.ts";
 import { dirname, join } from "node:path";
@@ -124,7 +123,10 @@ async function shaFile(filePath: string): Promise<string> {
 }
 
 function makeOggBytes(label: string): Uint8Array<ArrayBuffer> {
-  return fixtureOggOpus(2000, label);
+  const payload = Buffer.from(`OggS\x00\x02${label.padEnd(64, ".")}`, "utf8");
+  const out = new Uint8Array(new ArrayBuffer(payload.length));
+  out.set(payload);
+  return out;
 }
 
 async function reservePort(host = "127.0.0.1"): Promise<number> {

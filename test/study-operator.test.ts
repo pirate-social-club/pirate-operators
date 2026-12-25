@@ -33,9 +33,9 @@ import {
 import { resultsTarget } from "../services/learning-contract.ts";
 import { digest } from "../packages/protocol/index.ts";
 import type { Hex } from "viem";
-import { fixtureWebmOpus } from "./fixtures/study-audio.ts";
 
-const recording = () => fixtureWebmOpus(1000, 1);
+const recording = () =>
+  new Uint8Array([0x1a, 0x45, 0xdf, 0xa3, 0, 0, 0, 0, 0, 0, 0, 1]);
 async function fixture(port: number) {
   const f = await learningBindingFixture(port);
   f.env.RESULTS_V3_CONTRACT = f.v3;
@@ -175,7 +175,7 @@ test(
       assert.equal(recovered.receipt.state, "assessed");
       assert.deepEqual(f.counts(), { calls: 1, observations: 1 });
       const changed = recording();
-      changed[changed.length - 1]++;
+      changed[11]++;
       await assert.rejects(
         speech.transcribe(changed, "audio/webm", "en", f.context),
         /request_changed/,
@@ -275,7 +275,7 @@ test(
       await speech.transcribe(recording(), "audio/webm", "en", f.context);
       const original = f.lastRequest();
       const altered = recording();
-      altered[altered.length - 1]++;
+      altered[11]++;
       await assert.rejects(
         f.invoke(
           new Request(original.url, {

@@ -17,7 +17,6 @@ import {
 } from "../packages/community/owner-policy.ts";
 import { ABSENT_REGISTRATION, validatePost } from "../packages/community/post-manifest.ts";
 import { web2Publisher } from "./fixtures/web2-first-song-chain.ts";
-import { fixtureOggOpus } from "./fixtures/study-audio.ts";
 import {
   CommunitySpeechAdmission,
   openExistingLocalSpeechAdmission,
@@ -75,8 +74,8 @@ function makeMemorySqlStorage() {
   };
 }
 
-/** Valid Ogg/Opus payload accepted by readStudyAudio. */
-const SAMPLE_VOICE_AUDIO = fixtureOggOpus(3000, 1);
+/** Minimal valid OGG/Opus-like payload accepted by readStudyAudio (>= 12 bytes, OggS magic). */
+const SAMPLE_VOICE_AUDIO = new TextEncoder().encode("OggS\x00\x02sample-voice-payload-0123456789abcdef");
 
 interface SentBotMessage {
   method: string;
