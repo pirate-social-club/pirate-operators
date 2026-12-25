@@ -1170,7 +1170,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           ? "rejected"
           : outcome?.state === "other-bucket"
             ? "other-bucket"
-            : outcome?.state === "unavailable" && outcome.unreadable
+            : outcome?.action === "storage-save" && outcome.state === "unavailable" && outcome.unreadable
               ? "unreadable"
               : "unreachable",
       );
