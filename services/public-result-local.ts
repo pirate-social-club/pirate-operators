@@ -87,8 +87,10 @@ interface CommunityAuthorityState {
   maxSongGen: number;
   /** Songs in this community whose most recent live chain verdict was a refusal. */
   readonly refusedSongs: Set<string>;
-  /** Songs in this community that have been validly proved or seeded (bounded LRU). */
-  readonly knownSongs: Set<string>;
+  /** Songs in this community that have been validly proved or seeded (bounded LRU
+   * mapping postId -> monotonic insertion token, preventing ABA revival after eviction). */
+  readonly knownSongs: Map<string, number>;
+  maxKnownToken: number;
   /** Active in-flight audio proofs per `postId` in this community. */
   readonly activeSongs: Map<string, number>;
   /** Active in-flight song feed proofs in this community. */
@@ -120,7 +122,8 @@ function communityAuthorityState(
       songFloor: 0,
       maxSongGen: 0,
       refusedSongs: new Set(),
-      knownSongs: new Set(),
+      knownSongs: new Map(),
+      maxKnownToken: 0,
       activeSongs: new Map(),
       activeFeeds: 0,
     };
@@ -405,24 +408,42 @@ export function retireSongAudio(
   store.refuse(`songaudio:${communityId}:${postId}`, since);
 }
 
-/** Whether `postId` is currently tracked in the community's bounded known-song LRU. */
-export function songAudioKnown(
+function knownLruTouch(state: CommunityAuthorityState, postId: string): number {
+  const existing = state.knownSongs.get(postId);
+  if (existing !== undefined) {
+    state.knownSongs.delete(postId);
+    state.knownSongs.set(postId, existing);
+    return existing;
+  }
+  const token = ++state.maxKnownToken;
+  state.knownSongs.set(postId, token);
+  while (state.knownSongs.size > MAX_SONG_TRACKING) {
+    const oldest = state.knownSongs.keys().next().value;
+    if (oldest === undefined) break;
+    state.knownSongs.delete(oldest);
+  }
+  return token;
+}
+
+/** Current bounded known-song LRU token for `postId`, or undefined if absent/evicted. */
+export function songAudioKnownToken(
   store: PublicResultStore,
   communityId: string,
   postId: string,
-): boolean {
-  return communityAuthorityState(store, communityId).knownSongs.has(postId);
+): number | undefined {
+  return communityAuthorityState(store, communityId).knownSongs.get(postId);
 }
 
-/** Records a song as tracked in the bounded LRU without clearing refusal
- * state, so live refusals still fence in-flight provisional R2 revalidations. */
+/** Records a song as tracked in the bounded LRU without clearing refusal state,
+ * preserving its existing token while present and minting a new token on
+ * reinsertion after eviction so evicted provisional handles cannot be revived. */
 export function trackKnownSongAudio(
   store: PublicResultStore,
   communityId: string,
   postId: string,
-) {
+): number {
   const state = communityAuthorityState(store, communityId);
-  lruAdd(state.knownSongs, postId);
+  return knownLruTouch(state, postId);
 }
 
 /** Marks a song as validly proved and clears any prior refusal marker. */
@@ -433,7 +454,7 @@ export function clearSongAudioRefusal(
 ) {
   const state = communityAuthorityState(store, communityId);
   state.refusedSongs.delete(postId);
-  lruAdd(state.knownSongs, postId);
+  knownLruTouch(state, postId);
 }
 
 /** Bounded internal size counters for testing that missing-ID probes do not leak

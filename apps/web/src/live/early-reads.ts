@@ -4,6 +4,8 @@
 // session is known. Here only the community's settings are looked at: a
 // community without rewards is not asked for them.
 import type { EarlyReads, EarlyVideo } from "./early-read.ts";
+import type { MEDIA_VERSION as MediaVersionContract } from "../../../../packages/community-media/contracts.ts";
+const MEDIA_VERSION: typeof MediaVersionContract = "pirate.community-media/1";
 
 /** Fetches the code of the page this address names beside the application's own,
  * and runs none of it. The build writes the names of the files on this script. */
@@ -103,7 +105,7 @@ function warmFirstVideo(
       if (
         !feed ||
         typeof feed !== "object" ||
-        feed.version !== "pirate.community-media/2" ||
+        feed.version !== MEDIA_VERSION ||
         !Array.isArray(feed.items) ||
         feed.items.length === 0
       ) {

@@ -14,7 +14,7 @@ import {
   retireSongAudio,
   songAudioCurrent,
   songAudioGeneration,
-  songAudioKnown,
+  songAudioKnownToken,
   songAudioRefused,
   songGenerationFromSnapshot,
   trackKnownSongAudio,
@@ -52,6 +52,8 @@ interface KeptAudioSong extends SongRowAnchor {
   readonly provisional?: true;
   /** Settled observation epoch captured when a provisional proof began. */
   readonly settledEpoch?: number;
+  /** Monotonic known-song LRU token captured for a provisional proof. */
+  readonly knownToken?: number;
   readonly record: PublicSongRecord;
 }
 
@@ -281,7 +283,10 @@ function isProofLive(store: PublicResultStore, kept: KeptAudioSong): boolean {
   ) {
     return false;
   }
-  if (kept.provisional && !songAudioKnown(store, kept.config.communityId, kept.record.post.postId)) {
+  if (
+    kept.provisional &&
+    songAudioKnownToken(store, kept.config.communityId, kept.record.post.postId) !== kept.knownToken
+  ) {
     return false;
   }
   return true;
@@ -397,7 +402,7 @@ async function revalidateAudioSong(
       }
       throw new CommunityError("public_audio_proof_expired", 503);
     }
-    if (kept.provisional && !songAudioKnown(store, communityId, postId)) {
+    if (kept.provisional && songAudioKnownToken(store, communityId, postId) !== kept.knownToken) {
       throw new CommunityError("public_audio_proof_expired", 503);
     }
     insist(
@@ -552,14 +557,16 @@ export async function publicSongAudio(
         check.incomplete();
         throw new AuthoritySupersededError();
       }
-      if (provisional) trackKnownSongAudio(store, communityId, postId);
-      else clearSongAudioRefusal(store, communityId, postId);
+      const knownToken = provisional ? trackKnownSongAudio(store, communityId, postId) : undefined;
+      if (!provisional) clearSongAudioRefusal(store, communityId, postId);
       return {
         config,
         authorityGeneration: authGen,
         songGeneration: beforeSongGen,
         verifiedAt: attemptStartedAt,
-        ...(provisional ? { provisional: true as const, settledEpoch: beforeSettledEpoch } : {}),
+        ...(provisional
+          ? { provisional: true as const, settledEpoch: beforeSettledEpoch, knownToken }
+          : {}),
         blockHash: anchor.blockHash,
         manifestSha256: anchor.manifestSha256,
         record,
@@ -654,13 +661,15 @@ export async function publicSongAudio(
       throw new CommunityError("public_index_catching_up", 503);
     }
     insist(anchor.status === "ok", "public_song_not_found", 404);
-    if (provisional) trackKnownSongAudio(store, communityId, postId);
+    const knownToken = provisional ? trackKnownSongAudio(store, communityId, postId) : undefined;
     const own: KeptAudioSong = {
       config,
       authorityGeneration: authGen,
       songGeneration: beforeSongGen,
       verifiedAt: attemptStartedAt,
-      ...(provisional ? { provisional: true as const, settledEpoch: beforeSettledEpoch } : {}),
+      ...(provisional
+        ? { provisional: true as const, settledEpoch: beforeSettledEpoch, knownToken }
+        : {}),
       blockHash: anchor.blockHash,
       manifestSha256: anchor.manifestSha256,
       record,

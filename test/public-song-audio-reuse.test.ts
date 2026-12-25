@@ -1341,7 +1341,9 @@ test("provisional configuration reads never latch a higher revision ahead of set
   await initialSettled.revalidate();
 
   // 4. Evicting an uncached provisional handle from knownSongs via 1,024 other
-  // songs fails closed with 503 instead of letting a later /proof retire no-op.
+  // songs fails closed with 503, and even if retireSongAudio returns early on
+  // the evicted ID and a newer provisional proof re-inserts the same ID, the
+  // old handle still gets 503 while the new handle succeeds (no ABA revival).
   const evictStore = new PublicResultStore({ now: () => now, unreachable: chainUnreachable });
   const provBeforeEvict = await publicSongAudio(
     {
@@ -1361,6 +1363,23 @@ test("provisional configuration reads never latch a higher revision ahead of set
     () => provBeforeEvict.revalidate(),
     (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
   );
+  retireSongAudio(evictStore, rev1.communityId, intent.postId, now);
+  const provAfterReinsert = await publicSongAudio(
+    {
+      store: evictStore,
+      db,
+      communityId: rev1.communityId,
+      configuration: async () => rev2,
+      reads: provReads,
+      background: () => {},
+    },
+    intent.postId,
+  );
+  await assert.rejects(
+    () => provBeforeEvict.revalidate(),
+    (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
+  );
+  await provAfterReinsert.revalidate();
 });
 
 test("NTP backward clock step after retireCommunity does not reject fresh same-revision reads", () => {
