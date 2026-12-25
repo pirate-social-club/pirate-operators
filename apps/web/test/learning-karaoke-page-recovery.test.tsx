@@ -8,6 +8,7 @@ import type {
   KaraokeAttemptView,
 } from "../src/karaoke/operator-karaoke-adapter.ts";
 import { KARAOKE_START_UNKNOWN_MESSAGE } from "../src/karaoke/operator-karaoke-adapter.ts";
+import { LearningServiceError } from "../src/karaoke/operator-learning-http.ts";
 import { ShownError } from "../src/ui/readable-error.ts";
 import type {
   UseKaraokeCaptureOptions,
@@ -657,7 +658,7 @@ test("Sing again shows that it is working while the next take is requested", asy
   });
   await vi.waitFor(() => expect(host.textContent).not.toContain("Great work!"));
 });
-test.each(["speech_member_daily_limit_reached", "speech_budget_exhausted"])("a singer is told in plain words that the day is used up: %s", async (code) => {
+test.each(["speech_member_daily_limit_reached", "speech_budget_exhausted"])("a singer is told in plain words that the day is used up without Try again: %s", async (code) => {
   const { host, capture } = mount(port(), "idle");
   await start(host);
   await vi.waitFor(() => expect(capture.started).toHaveBeenCalled());
@@ -668,4 +669,36 @@ test.each(["speech_member_daily_limit_reached", "speech_budget_exhausted"])("a s
     ),
   );
   expect(host.textContent).not.toContain(code);
+  expect(buttonNamed(host, "Try again")).toBeUndefined();
+});
+
+test.each(["speech_member_daily_limit_reached", "speech_budget_exhausted"])("a day-limit refusal before a take opens shows no Try again: %s", async (code) => {
+  const service = port();
+  vi.mocked(service.attempt).mockResolvedValue({ state: "none" });
+  vi.mocked(service.ticket).mockRejectedValueOnce(
+    new LearningServiceError(
+      409,
+      code,
+      "Practice is used up today. Try again tomorrow.",
+    ),
+  );
+  const { host } = mount(service, "idle");
+  await start(host);
+  await vi.waitFor(() =>
+    expect(host.textContent).toContain(
+      "Practice is used up today. Try again tomorrow.",
+    ),
+  );
+  expect(buttonNamed(host, "Try again")).toBeUndefined();
+});
+
+test("non-day-limit scoring failure keeps Try again", async () => {
+  const { host, capture } = mount(port(), "idle");
+  await start(host);
+  await vi.waitFor(() => expect(capture.started).toHaveBeenCalled());
+  capture.message({ type: "error", code: "stt_reconnect_failed" });
+  await vi.waitFor(() =>
+    expect(host.textContent).toContain("Scoring stopped. Start again."),
+  );
+  expect(buttonNamed(host, "Try again")).toBeDefined();
 });

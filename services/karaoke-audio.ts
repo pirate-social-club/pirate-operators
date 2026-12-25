@@ -150,8 +150,11 @@ export class KaraokeAudioState extends ServiceState {
    * drops and reconnects, so this cannot wait for the next frame.
    */
   private tellLimit(ticketId: string, relay: KaraokeAudioRelay) {
-    const code = relay.terminal?.replace(/^stt_/, "");
-    if (!isSpeechDayLimit(code)) return;
+    if (!relay.terminal) return;
+    const stripped = relay.terminal.replace(/^stt_/, "");
+    const code = isSpeechDayLimit(stripped)
+      ? stripped
+      : "stt_reconnect_failed";
     for (const socket of this.ctx.getWebSockets(ticketId)) {
       if (this.toldLimit.has(socket)) continue;
       this.toldLimit.add(socket);

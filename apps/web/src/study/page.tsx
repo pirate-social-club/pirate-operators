@@ -27,6 +27,7 @@ import { ActivityStatusShell } from "../ui/activity-status-shell.tsx";
 import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../live/chain-wait.ts";
 import {
   createPreparePoller,
+  isTransientPrepareError,
   songPrepareWords,
   waitsForStudySong,
 } from "../live/song-prepare-wait.ts";
@@ -245,7 +246,10 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
       );
     } catch (error) {
       if (!current() || generation !== revision) return;
-      if (waitsForStudySong(error)) {
+      if (
+        waitsForStudySong(error) ||
+        (quiet && wasWaiting && isTransientPrepareError(error))
+      ) {
         wasWaiting = true;
         setWaitState("preparing");
         setError("");

@@ -102,6 +102,7 @@ export class KaraokeAudioRelay {
   private closed = false;
   private state: KaraokeRelaySnapshot;
   private readonly delay: (ms: number) => Promise<void>;
+  private cancelDelay: (() => void) | null = null;
   private readonly setTimer: (callback: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
   private readonly maxAudioMs: number | undefined;
@@ -150,7 +151,12 @@ export class KaraokeAudioRelay {
       ((handle) => clearTimeout(handle as ReturnType<typeof setTimeout>));
     this.delay =
       options.delay ??
-      ((ms) => new Promise((resolve) => this.setTimer(() => resolve(), ms)));
+      ((ms) =>
+        new Promise((resolve) => {
+          const done = () => { this.cancelDelay = null; resolve(); };
+          const timer = this.setTimer(done, ms);
+          this.cancelDelay = () => { this.clearTimer(timer); done(); };
+        }));
   }
 
   get terminal(): string | null {
@@ -197,9 +203,12 @@ export class KaraokeAudioRelay {
     this.submittedMs = Math.max(this.submittedMs, frame.songEndMs);
     if (this.reconnecting) {
       // Buffered, not dropped, while the provider stream reconnects; oldest
-      // frames go first on overflow (a small leading audio gap).
+      // frames go first on overflow and stay unmeasured, never silent.
       this.buffer.push(frame);
-      if (this.buffer.length > MAX_RECONNECT_BUFFER_FRAMES) this.buffer.shift();
+      if (this.buffer.length > MAX_RECONNECT_BUFFER_FRAMES) {
+        const dropped = this.buffer.shift()!;
+        this.failRange(dropped.songStartMs, dropped.songEndMs, false);
+      }
       return this.save();
     }
     // The next connection must see every accepted sequence even while provider
@@ -306,6 +315,7 @@ export class KaraokeAudioRelay {
   async close(): Promise<void> {
     if (this.closed) return;
     this.closed = true;
+    this.cancelDelay?.();
     // A commit still unanswered, or audio buffered for a reconnect, will never
     // be measured: those lines are unmeasured, never silent.
     if (this.pending !== null)
@@ -321,9 +331,15 @@ export class KaraokeAudioRelay {
 
   private ensureStarted(): Promise<boolean> {
     if (this.adapter !== null) return Promise.resolve(true);
-    this.starting ??= this.start().finally(() => {
-      this.starting = null;
-    });
+    this.starting ??= this.start()
+      .then((ok) => {
+        if (!ok && !this.closed && this.state.terminal === null)
+          void this.reconnect(MAX_RECONNECT_ATTEMPTS - 1);
+        return ok;
+      })
+      .finally(() => {
+        this.starting = null;
+      });
     return this.starting;
   }
 
@@ -354,24 +370,25 @@ export class KaraokeAudioRelay {
     return true;
   }
 
-  private async reconnect(): Promise<void> {
+  private async reconnect(
+    maxAttempts = MAX_RECONNECT_ATTEMPTS,
+  ): Promise<void> {
     if (this.reconnecting || this.closed || this.state.terminal !== null)
       return;
     this.reconnecting = true;
     this.adapter = null;
+    // Mark unconfirmed audio sent before the break before a new connection can
+    // move coveredMs past it.
+    if (this.pending !== null) this.orphanPending();
+    if (this.submittedMs > this.coveredMs)
+      this.failRange(this.coveredMs, this.submittedMs, false);
+    this.save();
     try {
-      for (let attempt = 1; attempt <= MAX_RECONNECT_ATTEMPTS; attempt += 1) {
+      for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
         await this.delay(reconnectBackoffMs(attempt));
         if (this.closed || this.state.terminal !== null) return;
         if (await this.start()) {
           const fresh = this.adapter as KaraokeStreamingSttAdapter | null;
-          // The dead stream's commit can never be acknowledged by the new one.
-          const pending = this.pending as PendingCommit | null;
-          if (
-            pending !== null &&
-            pending.streamGeneration !== fresh?.streamGeneration
-          )
-            this.orphanPending();
           while (this.buffer.length > 0 && fresh !== null) {
             const frame = this.buffer.shift()!;
             await fresh.sendPcm16(frame);
@@ -379,6 +396,7 @@ export class KaraokeAudioRelay {
           await this.requestCommitIfDue();
           return;
         }
+        if (this.closed || this.state.terminal !== null) return;
       }
       this.abort("stt_reconnect_failed");
     } finally {
