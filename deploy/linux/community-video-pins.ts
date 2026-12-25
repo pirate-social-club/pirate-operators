@@ -298,7 +298,12 @@ export async function removePinnedRoot(
       .all<{ generation: number }>();
     seenGenerations = results.map((r) => r.generation);
   }
-  const tokenGeneration = await input.vault.removalGeneration(rowGeneration, cid, seenGenerations);
+  const tokenGeneration = await input.vault.removalGeneration(
+    rowGeneration,
+    cid,
+    seenGenerations,
+    send,
+  );
   let seenInBucket = false;
   if (unverifiedBucket) {
     for (const g of seenGenerations) {

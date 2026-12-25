@@ -404,6 +404,7 @@ export async function createCommunityMediaStorage(
       generation: number,
       cid?: string,
       seenGenerations?: readonly number[],
+      probeSend?: IpfsTransport,
     ): Promise<number> {
       assert(!disposed);
       const list = await generations();
@@ -421,8 +422,9 @@ export async function createCommunityMediaStorage(
           }
           candidates.push(number);
         }
+        const transport = probeSend ?? send;
         for (const number of candidates) {
-          const held = await api.useToken((token) => holdsPin(cid, token, send), number);
+          const held = await api.useToken((token) => holdsPin(cid, token, transport), number);
           if (held === "held") return number;
         }
         if (seenGenerations?.length) {

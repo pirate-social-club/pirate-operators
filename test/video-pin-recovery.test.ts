@@ -711,7 +711,7 @@ test("follow-up: copied attempts and failed song audio stay pending under anothe
         configurationRevision: config.configurationRevision,
         nonce: hashText(`song-rm-${++nonceSeq}`),
         issuedAt: nowSec - 5,
-        expiresAt: nowSec + 300,
+        expiresAt: nowSec + 120,
       },
       { jobId: failedJobId, role: "audio" },
     );
