@@ -38,7 +38,6 @@
     "cf": "1.0.0-beta.19",
     "esbuild": "0.28.2",
     "miniflare": "4.20260730.0",
-    "prettier": "3.6.2",
     "solc": "0.8.30",
     "typescript": "7.0.2",
     "vite": "8.3.5"

@@ -28,6 +28,23 @@ import { ownerSongFixture } from "./fixtures/owner-song-job.ts";
 test("one owner song publishes as pirate.community-post/3 with no registration service", async () => {
   const f = await ownerSongFixture();
   try {
+    const key = ownerBudgetKey(f.grant, "post_fee_wei");
+    const spent = async (db: D1Database, asset: string) =>
+      (await db
+        .prepare(
+          "SELECT reserved,spent FROM spending_budgets WHERE scope=? AND period=? AND asset=?",
+        )
+        .bind(key.scope, key.period, asset)
+        .first<{ reserved: string; spent: string }>()) ?? null;
+    const fees = async () =>
+      (await f.community.db
+        .prepare(
+          "SELECT reservation_id,scope,period,status,actual FROM spending_reservations WHERE asset='post_fee_wei'",
+        )
+        .all<Record<string, unknown>>()).results;
+    // Count every fee in this fresh community, including one under a different ID.
+    assert.equal((await fees()).length, 0);
+    const before = BigInt((await spent(f.community.db, key.asset))?.spent ?? "0");
     const { sealed } = await f.addSong(
       "Owner song one",
       "owner-song-one-key-1",
@@ -41,10 +58,10 @@ test("one owner song publishes as pirate.community-post/3 with no registration s
     assert.equal(f.registrationRequests(), 0);
     const steps = await f.community.db
       .prepare(
-        "SELECT step FROM external_operations WHERE job_id=? ORDER BY rowid",
+        "SELECT step,operation_id FROM external_operations WHERE job_id=? ORDER BY rowid",
       )
       .bind(sealed.jobId)
-      .all<{ step: string }>();
+      .all<{ step: string; operation_id: string }>();
     assert.equal(
       steps.results.some((r) => r.step === "registration"),
       false,
@@ -73,13 +90,6 @@ test("one owner song publishes as pirate.community-post/3 with no registration s
       reason: "deferred_for_launch",
     });
     assert.equal(feed[0]!.post.title, "Owner song one");
-    const spent = async (db: D1Database, asset: string) =>
-      (await db
-        .prepare(
-          "SELECT reserved,spent FROM spending_budgets WHERE scope=? AND asset=?",
-        )
-        .bind(ownerBudgetKey(f.grant, "songs").scope, asset)
-        .first<{ reserved: string; spent: string }>()) ?? null;
     assert.deepEqual(
       { ...(await spent(f.managed.db, "songs")) },
       {
@@ -90,9 +100,20 @@ test("one owner song publishes as pirate.community-post/3 with no registration s
     assert.equal((await spent(f.managed.db, "pin_adds"))!.spent, "3");
     assert.equal((await spent(f.managed.db, "pin_adds"))!.reserved, "0");
     assert.ok(Number((await spent(f.managed.db, "pin_bytes"))!.spent) > 0);
-    const fee = await spent(f.community.db, "post_fee_wei");
-    assert.equal(fee!.reserved, "0");
-    assert.ok(BigInt(fee!.spent) > 0n);
+    const fee = await spent(f.community.db, key.asset);
+    assert.ok(fee);
+    assert.equal(fee.reserved, "0");
+    const charged = BigInt(fee.spent) - before;
+    assert.ok(charged > 0n);
+    const published = steps.results.filter((row) => row.step === "publication");
+    assert.equal(published.length, 1);
+    assert.deepEqual((await fees()).map((row) => ({ ...row })), [{
+      reservation_id: published[0]!.operation_id + ":fee",
+      scope: key.scope,
+      period: key.period,
+      status: "settled",
+      actual: charged.toString(),
+    }]);
   } finally {
     await f.dispose();
   }
