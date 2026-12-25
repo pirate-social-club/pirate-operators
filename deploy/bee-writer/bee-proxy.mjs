@@ -36,6 +36,8 @@ const playlist = /^\/bzz\?name=playlist-[0-9]+\.m3u8$/
 const siteId = /^[a-z0-9][a-z0-9-]{0,53}$/
 const bindingsPath = /^(?:\/[A-Za-z0-9._-]+){2,}$/
 const bindingsSchema = 'pirate.bee-proxy-batch-bindings/1'
+const bindingsCheckPath = '/pirate-writer/bindings-check'
+const bindingsCheckReply = Buffer.from(JSON.stringify({ schema: 'pirate.bee-proxy-bindings-check/1', writable: true }))
 const flock = '/usr/bin/flock'
 
 const validHex = (s, n) => typeof s === 'string' && s.length === n &&
@@ -175,6 +177,11 @@ function routeFor(req, res, pins) {
     if (bzz.test(url)) return { ...route, limit: maxMedia }
     if (site.feed.test(url)) return { ...route, feed: true }
     if (chunk.test(url)) return route
+  }
+  if (post && url === bindingsCheckPath) {
+    if (encoding !== undefined || (h['content-length'] ?? '0') !== '0') return reject(res, 400)
+    if (batchHeader in h) return reject(res, 403)
+    return { ...route, site, bindingsCheck: true }
   }
   const batch = h[batchHeader]
   if (!post || !batchId.test(batch ?? '') || pins.denied.has(batch)) return reject(res, 403)
@@ -411,6 +418,26 @@ function bindingStore(path, retained) {
     })
   }
 
+  function nextFits(site) {
+    // Match decide()'s compact JSON and trailing newline for one more batch of this site.
+    const base = JSON.stringify({ schema: bindingsSchema, bindings: known.bindings })
+    const entry = JSON.stringify({ site: site.id, feedOwner: site.feedOwner, boundAtUtc: new Date().toISOString() })
+    const comma = Object.keys(known.bindings).length ? 1 : 0
+    return base.length + comma + 67 + entry.length + 1 <= maxBindings
+  }
+
+  // Runs in the same queue as binding writes: prove the file is valid, one more
+  // entry for this site still fits, and an unchanged durable rewrite succeeds.
+  async function probe(site, signal) {
+    return queue(async () => {
+      must(!signal.aborted)
+      await load()
+      must(!signal.aborted && nextFits(site))
+      await write(known)
+      return 0
+    })
+  }
+
   // An abandoned request gives its upload slot back at once, even behind a slow write.
   const abandoned = signal => new Promise(done => {
     if (signal.aborted) done(503)
@@ -418,6 +445,8 @@ function bindingStore(path, retained) {
   })
   const check = (route, signal, commit) =>
     Promise.race([decide(route, signal, commit).catch(() => 503), abandoned(signal)])
+  const verify = (site, signal) =>
+    Promise.race([probe(site, signal).catch(() => 503), abandoned(signal)])
 
   // Lock and prove the store before the first upload.
   queue(async () => {
@@ -426,6 +455,7 @@ function bindingStore(path, retained) {
   }).catch(() => {})
   return {
     check,
+    verify,
     close: () => queue(async () => {
       closed = true
       await held?.close()
@@ -500,6 +530,14 @@ export function startProxy(config, { beePort = 1633, listenPort = 17633 } = {}) 
         const { signal } = controller
         return await withPiece(req.url, signal, piece =>
           sendPiece(piece, res, { range: route.range, head: req.method === 'HEAD', pace, signal }))
+      }
+      if (route.bindingsCheck) {
+        const refused = await store.verify(route.site, controller.signal)
+        if (refused) return reject(res, refused)
+        if (controller.signal.aborted || res.destroyed) return
+        res.writeHead(200, { 'content-type': 'application/json', 'content-length': String(bindingsCheckReply.length) })
+          .end(bindingsCheckReply)
+        return
       }
       let body
       if (route.uploadLimit) {

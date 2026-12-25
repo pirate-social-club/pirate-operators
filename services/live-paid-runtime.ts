@@ -39,10 +39,17 @@ export function withInstalledPaidLive(
       getIssuer: issuer.getIssuer, now, fetchImpl,
     });
     const { admission } = liveOrders(env.DB, paidOwner, source, now);
+    const requireWritable = () => issuer.bindingsReady().catch(() => {
+      throw new CommunityError("live_disk_unknown", 503);
+    });
     const liveOrderQuote: LiveOrderQuote = async scope => {
       // Report the writer first. Waiting for a quote cannot repair it.
-      const [status, quoted] = await Promise.allSettled([issuer.status(), quote(scope)]);
-      const node = settled(status), terms = settled(quoted);
+      const [status, writable, quoted] = await Promise.allSettled([
+        issuer.status(), requireWritable(), quote(scope),
+      ]);
+      settled(writable);
+      const node = settled(status);
+      const terms = settled(quoted);
       if (node.owner !== scope.owner || Math.abs(node.syncedBlock - (terms.first - 1)) > 12)
         throw new Error("live_order_unavailable");
       return terms;
