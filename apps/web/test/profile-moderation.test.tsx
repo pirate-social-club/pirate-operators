@@ -30,7 +30,7 @@ const member = {
   communityId,
   authorId,
   revision: 7,
-  displayName: "Member",
+  displayName: "Member" as string | null,
   bio: null,
   avatarRef: avatar as string | null,
   coverRef: cover as string | null,
