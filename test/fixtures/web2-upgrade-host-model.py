@@ -1282,10 +1282,10 @@ class Upgrade(unittest.TestCase):
                     self.lock = "service"
 
             def run_release(self, digest, rel_root, *flags):
-                cluster = self
+                cluster, real_host = self, host.Host
                 uid = os.geteuid()
 
-                class ClusterHost(host.Host):
+                class ClusterHost(real_host):
                     updates = updates.Updates(SYSTEM_ROOT)
                     def as_service(self, args, *_, **__):
                         return account.files([str(a) for a in args])
@@ -1320,17 +1320,17 @@ class Upgrade(unittest.TestCase):
                             raise base.Stop("agent_unit_not_enabled")
                         assert AGENT in cluster.on
                     def save(self, name, value):
-                        cluster.effect(f"save {name}", lambda: host.Host.save(self, name, value))
+                        cluster.effect(f"save {name}", lambda: real_host.save(self, name, value))
                     def save_stage(self, stage):
                         def change():
                             if stage == "rolled_back":
                                 self.drop("candidate")
                                 self.done.pop("stopped", None)
-                            host.Host.save(self, "stage", stage)
+                            real_host.save(self, "stage", stage)
                         cluster.effect("save " + stage, change)
                     def write_unit(self, unit, data):
                         assert not cluster.on and unit not in cluster.running, "unit changed while boot could start it"
-                        cluster.effect("write " + unit, lambda: host.Host.write_unit(self, unit, data))
+                        cluster.effect("write " + unit, lambda: real_host.write_unit(self, unit, data))
                     def systemctl(self, action, unit=None):
                         def change():
                             if action == "disable":
@@ -1442,7 +1442,7 @@ class Upgrade(unittest.TestCase):
                       mock.patch.object(host, "SYSTEM", self.system), mock.patch.object(base, "UID", uid),
                       mock.patch.object(account, "UID", uid), mock.patch.object(host, "Host", ClusterHost),
                       mock.patch.object(owner, "Approved", ClusterOwner), mock.patch.object(cli.signal, "signal"),
-                      mock.patch.object(clean, "clean", lambda *_: True),
+                      mock.patch.object(clean, "clean", lambda *_: True), mock.patch.object(os, "fsync", lambda _: None),
                       mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
                     code = cli.upgrade(Path("/srv/release"), digest, set(flags), "site")
                 return code, out.getvalue()

@@ -120,11 +120,11 @@ class Machine:
         """Refuse if this record is superseded or belongs to an older generation than the site."""
         require(self.stage() != "superseded", "upgrade_superseded", by=self.done.get("supersededBy"),
                 next="A newer release took over from this upgrade. Nothing was changed. Use the newer release.")
-        facts = self.done.get("facts")
-        if not facts:
+        facts = self.done.get("facts") or {}
+        target = facts.get("nextGeneration")
+        if type(target) is not int:
             return
         present = self.completed_generation(facts.get("bindingDirectory"))
-        target = facts.get("nextGeneration")
         ok = (present == target) if exact else (target == 2 if present is None else target in (present, present + 1))
         require(ok, "upgrade_generation_outdated", targetGeneration=target, installedGeneration=present,
                 next="This upgrade is for an older generation than the site runs now. Nothing was changed.")
