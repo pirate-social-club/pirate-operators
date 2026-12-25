@@ -958,10 +958,9 @@ export class CommunitySongController {
     };
     if (reposting) this.verifiedJobId = undefined;
     const elapsed = (job.observedAt ?? 0) - (job.postedAt ?? job.publishedAt ?? 0);
-    // The list takes a posted song before its job has ended. Until it does, a
-    // read of the list that fails changes nothing: the song stays posted.
+    // The list can take a posted song before its job has ended.
     const early = job.phase !== "published" && reason === "publication_posted" &&
-      RUNNING_PHASES.includes(job.phase) ? saved : null;
+      RUNNING_PHASES.includes(job.phase);
     if (job.phase === "published" || early) {
       const linked = {
         status: "published" as const,
@@ -969,10 +968,21 @@ export class CommunitySongController {
         postId: draft.postId!,
         postHref: `/#song-${draft.postId}`,
       };
-      const unanswered = () => this.verifiedJobId === job.jobId ? linked : early!;
+      const unlisted = (): SongSubmissionView => {
+        if (saved && (early || !detailed || reason === "publication_outdated_posted" || elapsed >= 60_000))
+          return saved;
+        return {
+          status: "reconciling",
+          submissionId: job.submissionId,
+          resumable: false,
+          reasonCode: null,
+          ...(!detailed ? progress : {}),
+        };
+      };
+      const unanswered = () => this.verifiedJobId === job.jobId ? linked : unlisted();
       const look = <T>(path: string) => {
         const read = this.http<T>(path, {}, signal);
-        return early ? read.catch(() => null) : read;
+        return early || (detailed && reason === "publication_posted") ? read.catch(() => null) : read;
       };
       const feed = await look<CommunityFeed>("/api/feed");
       this.assertActive();
@@ -982,22 +992,17 @@ export class CommunitySongController {
           post.manifest.postId === draft.postId &&
           post.manifest.authorId === draft.authorId,
       );
-      // A posted song that the feed does not show yet stays posted.
-      if (feed.communityId !== draft.communityId || matches.length !== 1)
-        return (
-          (detailed && !early && elapsed < 60_000 && reason !== "publication_outdated_posted" ? null : saved) || {
-            status: "reconciling",
-            submissionId: draft.submissionId,
-            resumable: false,
-            reasonCode: null,
-            ...(!detailed ? progress : {}),
-          }
-        );
+      // A successful read can show a withdrawal. A later outage cannot undo it.
+      if (feed.communityId !== draft.communityId || matches.length !== 1) {
+        this.verifiedJobId = undefined;
+        return unlisted();
+      }
       const proof = await look<{
         schema: string;
         post: { communityId: string; postId: string; authorId: string };
         transactionHash: string;
       }>(`/api/public/posts/${draft.postId}/proof`);
+      this.assertActive();
       if (!proof) return unanswered();
       if (
         proof.schema !== "pirate.community-publication-proof/1" ||
@@ -1007,7 +1012,6 @@ export class CommunitySongController {
         proof.transactionHash !== matches[0].transactionHash
       )
         throw new Error("Published feed/proof identity changed.");
-      this.assertActive();
       this.verifiedJobId = job.jobId;
       return linked;
     }

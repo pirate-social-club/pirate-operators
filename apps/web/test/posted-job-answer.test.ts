@@ -242,6 +242,64 @@ test("a listed song follows its journal through confirmation and waits at most 1
 const confirming = { phase: "catalog_confirm", errorCode: "catalog_pending" };
 const publishing = [{ key: "publishing", state: "current", startedAt: 1 }];
 
+test("receipt, feed and proof decide the song view before and after one minute", async (t) => {
+  const page = await sent();
+  const { postId } = page.server.uploads[0]!, postHref = `/#song-${postId}`;
+  const linked = { status: "published", submissionId, postId, postHref };
+  const watching = { status: "processing", submissionId, phase: "publish", steps: publishing, observedAt: 159_999 };
+  const withLink = { ...watching, postHref };
+  const checking = { status: "reconciling", submissionId, resumable: false, reasonCode: null };
+  const lost = [watching, { ...watching, observedAt: 161_000 }];
+  // Each pair gives the view just before the minute and after it.
+  // Feed         Proof         Prior link   Confirming            Published           Block lost
+  const table = [
+    ["listed",    "good",       false,       [withLink, linked],   [linked, linked],   lost],
+    ["listed",    "good",       true,        [withLink, linked],   [linked, linked],   lost],
+    ["listed",    "unreadable", false,       [watching, posted],   [checking, posted], lost],
+    ["listed",    "unreadable", true,        [withLink, linked],   [linked, linked],   lost],
+    ["missing",   "good",       false,       [watching, posted],   [checking, posted], lost],
+    ["missing",   "good",       true,        [watching, posted],   [checking, posted], lost],
+    ["missing",   "unreadable", false,       [watching, posted],   [checking, posted], lost],
+    ["missing",   "unreadable", true,        [watching, posted],   [checking, posted], lost],
+    ["unreadable","good",       false,       [watching, posted],   [checking, posted], lost],
+    ["unreadable","good",       true,        [withLink, linked],   [linked, linked],   lost],
+    ["unreadable","unreadable", false,       [watching, posted],   [checking, posted], lost],
+    ["unreadable","unreadable", true,        [withLink, linked],   [linked, linked],   lost],
+  ] as const;
+  page.server.state.posted = page.server.state.listsPosted = true;
+  for (const [feed, proof, proved, ...views] of table) {
+    for (const [column, phase] of ["catalog_confirm", "published", "publication"].entries()) {
+      for (const [age, observedAt] of [159_999, 161_000].entries()) {
+        await t.test(`${phase}, feed ${feed}, proof ${proof}, prior link ${proved}, ${observedAt - 100_000} ms`, async () => {
+          const source = page.open().source();
+          page.unavailable.clear();
+          page.server.state.inFeed = proved;
+          page.answers(confirming, { steps: publishing, postedAt: 100_000, observedAt: 159_999 });
+          assert.deepEqual(await source.refresh(), proved ? withLink : watching);
+
+          // A lost block removes the receipt even if the feed still lists the song.
+          page.answers({ phase, errorCode: null }, {
+            observedAt, steps: phase === "published" ? [{ ...publishing[0], state: "done" }] : publishing,
+            ...(phase === "publication" ? { posted: undefined } : { postedAt: 100_000 }),
+            ...(phase === "published" ? { publishedAt: 155_000 } : {}),
+          });
+          page.server.state.inFeed = feed !== "missing";
+          if (feed === "unreadable") page.unavailable.add("/api/feed");
+          if (proof === "unreadable") page.unavailable.add(`/api/public/posts/${postId}/proof`);
+          const expected = views[column][age];
+          assert.deepEqual(await source.refresh(), expected);
+          if (feed === "missing") {
+            // An outage after a withdrawal must not restore the old link.
+            page.unavailable.add("/api/feed");
+            assert.deepEqual(await source.refresh(), expected);
+          }
+        });
+      }
+    }
+  }
+  assert.equal(page.server.writes(), page.writes);
+});
+
 test("only a proved link survives unanswered feed and proof reads during confirmation", async () => {
   const page = await sent();
   page.server.state.posted = page.server.state.inFeed = page.server.state.listsPosted = true;
