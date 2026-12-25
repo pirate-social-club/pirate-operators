@@ -91,7 +91,11 @@ function storedRoots(state: string, names: string[]) {
     try {
       const has = (name: string) => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
       if (!has(table)) return [];
-      const kept = has("video_pin_removals") ? " AND operation_id NOT IN (SELECT operation_id FROM video_pin_removals)" : "";
+      const kept = has("video_pin_removals")
+        ? has("video_pin_removal_attempts")
+          ? " AND operation_id NOT IN (SELECT operation_id FROM video_pin_removals WHERE completed=1 UNION SELECT operation_id FROM video_pin_removal_attempts)"
+          : " AND operation_id NOT IN (SELECT operation_id FROM video_pin_removals WHERE completed=1)"
+        : "";
       const liveBucket =
         excludeGone && has("pin_credentials") && has("pin_buckets_gone")
           ? " AND operation_id NOT IN (SELECT operation_id FROM pin_credentials WHERE generation <= COALESCE((SELECT max(through) FROM pin_buckets_gone), 0))"

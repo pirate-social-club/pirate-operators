@@ -1092,6 +1092,7 @@ export async function createProductionWeb2BootstrapInputs(
             stageWithToken: async (pin, token) => (await getPins()).stageWithToken(pin, token),
             commitGeneration: async (entries, generation) => (await getPins()).commitGeneration(entries, generation),
             isConfirmedAt: async (operationId, generation) => (await getPins()).isConfirmedAt(operationId, generation),
+            journal: async (operationId) => (await getPins()).journal(operationId),
           } });
         const closeRuntime = runtime.close.bind(runtime);
         runtime.close = async () => {

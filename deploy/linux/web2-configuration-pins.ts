@@ -96,6 +96,7 @@ export async function openWeb2ConfigurationPins(input: {
         };
       insist(computed.uri === value.uri && computed.sha256 === value.sha256, "web2_configuration_pin_input_changed", 409);
       let row = await load(value.operationId);
+      const existedPrepared = row?.state === "prepared";
       if (!row) {
         await db.prepare(
           "INSERT INTO setup_pins(operation_id,uri,sha256,byte_length,generation,state,created_at) VALUES(?,?,?,?,NULL,'prepared',?)",
@@ -167,16 +168,22 @@ export async function openWeb2ConfigurationPins(input: {
           }
         }
       }
-      if (row.state === "prepared" && value.checkBeforeAdd) {
+      if (row.state === "prepared" && (value.checkBeforeAdd || existedPrepared)) {
         const active = await input.vault.activeGeneration();
         insist(active !== null, "community_storage_access_unconfirmed", 503);
         const found = await probe(active);
         insist(found !== "unavailable", "community_storage_access_unconfirmed", 503);
         if (found === "held") {
-          const pin = await waitForKeyService(
-            () => input.vault.useToken((token) => reconcilePin(intent, token, send), active),
-            () => false,
-          );
+          let pin: Awaited<ReturnType<typeof reconcilePin>>;
+          try {
+            pin = await waitForKeyService(
+              () => input.vault.useToken((token) => reconcilePin(intent, token, send), active),
+              () => false,
+            );
+          } catch (error) {
+            if (error instanceof CommunityError) throw error;
+            throw new CommunityError("web2_configuration_pin_uncertain", 503);
+          }
           await db.prepare(
             "UPDATE setup_pins SET state='confirmed',generation=?,result_json=? WHERE operation_id=? AND state='prepared'",
           ).bind(active, canonical(pin), value.operationId).run();
@@ -204,11 +211,13 @@ export async function openWeb2ConfigurationPins(input: {
       };
       insist(generation !== null, "web2_configuration_pin_generation_missing", 503);
       const used = generation;
+      let addStatus: number | undefined;
       try {
         const pin = await waitForKeyService(() => input.vault.useToken(async (token) => {
           if (firstDispatch) {
             await claim();
             return await addPin(intent, value.bytes, token, async (receipt) => {
+              addStatus = receipt.status;
               const thin = canonical({
                 status: receipt.status,
                 bodySha256: receipt.bodySha256,
@@ -233,6 +242,9 @@ export async function openWeb2ConfigurationPins(input: {
         if (claimed || (!firstDispatch && !inFlight.has(value.operationId))) await db.prepare(
           "UPDATE setup_pins SET state='uncertain' WHERE operation_id=? AND state='running'",
         ).bind(value.operationId).run();
+        if (error instanceof CommunityError && error.code === "pin_provider_unavailable" && addStatus !== undefined) {
+          throw new CommunityError(error.code, error.status, { status: addStatus });
+        }
         throw error;
       } finally {
         if (claimed) inFlight.delete(value.operationId);
@@ -266,11 +278,19 @@ export async function openWeb2ConfigurationPins(input: {
       }
       const found = await holdsPin(intent.uri.slice(7), token, send);
       insist(found !== "unavailable", "community_storage_access_unconfirmed", 503);
+      let addStatus: number | undefined;
       try {
         if (found === "held") return await reconcilePin(intent, token, send);
-        return await addPin(intent, value.bytes, token, async () => {}, send);
+        return await addPin(intent, value.bytes, token, async (receipt) => {
+          addStatus = receipt.status;
+        }, send);
       } catch (error) {
-        if (error instanceof CommunityError) throw error;
+        if (error instanceof CommunityError) {
+          if (error.code === "pin_provider_unavailable" && addStatus !== undefined) {
+            throw new CommunityError(error.code, error.status, { status: addStatus });
+          }
+          throw error;
+        }
         throw new CommunityError("web2_configuration_pin_uncertain", 503);
       }
     },

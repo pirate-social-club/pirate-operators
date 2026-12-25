@@ -378,6 +378,13 @@ export async function createCommunityMediaStorage(
       if (first === undefined) return 0;
       return (gone = (await load(first)).oldBucketGone ? first - 1 : 0);
     },
+    /** True when `generation` came from a lost server that used more than one
+     * storage key, so the single token entered after return cannot prove a file
+     * from another old bucket is absent. */
+    returnedMultiGeneration(generation: number): boolean {
+      assert(!disposed);
+      return lost > 0 && generation <= lost;
+    },
     /** The token that removes a file stored with an older one. Filebase can end that
      * one when it is replaced, so it is the newest that names the same bucket. The
      * answer of another bucket says nothing about the file, and may name a namesake. */

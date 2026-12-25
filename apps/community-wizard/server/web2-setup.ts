@@ -327,7 +327,7 @@ export interface Web2SetupInputs {
    * under a first/returned key surface as needing attention. */
   configurationPins?: Pick<
     Web2ConfigurationPins,
-    "stageWithToken" | "commitGeneration" | "isConfirmedAt"
+    "stageWithToken" | "commitGeneration" | "isConfirmedAt" | "journal"
   >;
   installation?: LinuxWeb2Installation;
   /** Community-owned media credential custody, constructed by the bootstrap
@@ -618,7 +618,12 @@ export async function createWeb2Setup(
       },
     ];
     if (journal.request && journal.prepared && journal.deployment && journal.controllerSignature) {
-      const rev2 = await activation.configurationDocument(enrollmentDraft());
+      const rev2 = await activation.configurationDocument(
+        enrollmentDraft(),
+        input.configurationPins
+          ? async (operationId) => Boolean(await input.configurationPins!.journal(operationId))
+          : undefined,
+      );
       if (rev2) docs.push(rev2);
     }
     return docs;
@@ -1696,7 +1701,7 @@ export async function createWeb2Setup(
           const activeStorage = input.mediaStorage?.activeGeneration
             ? await input.mediaStorage.activeGeneration()
             : null;
-          if (activeStorage !== null) await pinConfigurationsAgain();
+          if (activeStorage !== null) await pinConfigurationsAgain(activeStorage);
           const proposed = await input.installation.prepare(
             structuredClone(journal.installDraft),
             structuredClone(journal.installationReselection) ?? undefined,
@@ -1889,13 +1894,20 @@ export async function createWeb2Setup(
     sha256: hashJson(plan.config),
   });
   /** Every active bucket must hold the community's own configuration files,
-   * and nobody can post while those cannot be read. Repeating this stores
-   * nothing twice. */
-  async function pinConfigurationsAgain() {
-    if (!journal.plan) return;
-    await pinRegistered(parsePlan(journal.plan));
-    if (journal.request && journal.prepared && journal.deployment && journal.controllerSignature)
-      await activation.pinAgain(enrollmentDraft());
+   * and nobody can post while those cannot be read. Already-confirmed files at
+   * `generation` are skipped without contacting Filebase. */
+  async function pinConfigurationsAgain(generation?: number | null) {
+    const docs = await configurationDocuments();
+    for (const doc of docs) {
+      if (
+        generation !== undefined &&
+        generation !== null &&
+        input.configurationPins &&
+        (await input.configurationPins.isConfirmedAt(doc.operationId, generation))
+      )
+        continue;
+      await input.pinConfiguration(doc);
+    }
   }
   // Storage actions never touch the enrollment journal: the vault carries
   // its own immutable generations, so no revision fencing or journal mutation
@@ -1929,23 +1941,22 @@ export async function createWeb2Setup(
               }
             : undefined,
         });
-        storageCache = await readStorage();
         if (outcome.state === "saved") {
           if (staged.length && stagedGeneration === outcome.generation) {
             await input.configurationPins.commitGeneration(staged, outcome.generation);
           } else {
-            await pinConfigurationsAgain();
+            await pinConfigurationsAgain(outcome.generation);
           }
-          storageCache = await readStorage();
         }
+        storageCache = await readStorage();
       } else {
         outcome = await storage.act(action, body);
         storageCache = await readStorage();
         if (outcome.state === "saved") {
-          await pinConfigurationsAgain();
+          await pinConfigurationsAgain(outcome.generation);
           storageCache = await readStorage();
         } else if (action === "storage-check" && outcome.state === "ok" && storageCache?.configurationMissing) {
-          await pinConfigurationsAgain();
+          await pinConfigurationsAgain(storageCache.generation);
           storageCache = await readStorage();
         }
       }

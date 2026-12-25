@@ -117,11 +117,15 @@ function makeFilebase() {
   const allBuckets: Bucket[] = [];
   let adds = 0;
   let removals = 0;
+  let calls = 0;
   let networkErrorOnPinLs = false;
+  let offline = false;
   return {
     get adds() { return adds; },
     get removals() { return removals; },
+    get calls() { return calls; },
     setNetworkErrorOnPinLs(value: boolean) { networkErrorOnPinLs = value; },
+    setOffline(value: boolean) { offline = value; },
     key(token: string, sibling?: string) {
       const bucket = sibling
         ? buckets.get(sibling)!
@@ -165,6 +169,8 @@ function makeFilebase() {
       return allBuckets.some((b) => !b.gatewayRefused && b.pins.has(cid));
     },
     async send(request: Request) {
+      calls++;
+      if (offline) throw new Error("simulated Filebase outage");
       const url = new URL(request.url);
       if (url.pathname.startsWith("/ipfs/")) {
         const cid = url.pathname.slice(6);
@@ -794,6 +800,24 @@ async function createSetupHarness(t: TestContext) {
       await send("publishing-attach");
       await send("activation-prepare");
       assert.equal(setup.snapshot().activation?.prepared, true);
+    },
+    async reachPublishingAttached() {
+      await send("prepare", selection);
+      await send("authorize", { signature: SIGNATURE });
+      await send("installation-prepare");
+      await send("install", { planId: "plan-1", planDigest: "a".repeat(64), approved: true, installationSignature: SIGNATURE });
+      const prepared = await send("publishing-prepare", { ownerWallet: controller, rolesReviewed: true });
+      const typed = ownerAuthorizationTypedData(prepared.publishing!.authorization, {
+        schema: "pirate.community-config/4",
+        chainId: 6343,
+        directory,
+        communityId: COMMUNITY_ID,
+      });
+      const sig = await ownerAccount.signTypedData(typed);
+      await send("publishing-authorize", { signature: sig, requestDigest: prepared.publishing!.requestDigest, reviewed: true });
+      await send("publishing-attach");
+      assert.equal(setup.snapshot().publishing?.attached, true);
+      assert.equal(setup.snapshot().activation?.prepared, false);
     },
   };
 }
@@ -2005,4 +2029,144 @@ test("Review 5 & 6: repair prefers signed installation plan over stale wizard pl
   assert.equal(f.filebase.adds, addsBeforePrepared, "prepared row already held in active bucket must confirm with zero uploads");
   assert.equal((await f.pins.journal(f.rev1.operationId))?.state, "confirmed");
   assert.equal((await f.pins.journal(f.rev1.operationId))?.generation, 4);
+});
+
+test("Round 2 Point 1: during setup a pending rev 2 upload refused by the old storage must also confirm in the new bucket before switching, and HTTP 402/storage codes show plain copy", { timeout: 60_000 }, async (t) => {
+  const f = await createSetupHarness(t);
+  await f.reachPublishingAttached();
+  const rev1Cid = f.rev1.uri.slice(7);
+
+  // Mount real Wizard HTTP server to check the exact status and plain-prose message.
+  const server = createWizardServer(
+    undefined,
+    join(f.root, "wizard"),
+    { infisical: false, cloudflare: false },
+    { web2: f.setup, authorizeWeb2: async () => {} },
+  );
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const postAction = async (action: string, body: Record<string, unknown> = {}) => {
+    const state = await (await fetch(`${origin}/api/web2/state`)).json() as { csrf: string; view: { revision: number } };
+    const res = await fetch(`${origin}/api/web2/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", "X-Wizard-Token": state.csrf, Origin: origin },
+      body: JSON.stringify({ ...body, revision: state.view.revision }),
+    });
+    return { status: res.status, body: await res.json() as { code?: string; error?: string; view?: Web2ActionView } };
+  };
+
+  // Bucket 1 is full when activation-prepare tries rev 2 (no sidecar saved yet!).
+  f.filebase.setFull("token-1", true);
+  const firstFail = await postAction("activation-prepare");
+  assert.equal(firstFail.status, 503);
+  assert.equal(firstFail.body.code, "pin_provider_unavailable");
+  assert.equal(
+    firstFail.body.error,
+    "This storage bucket is full. Use another storage key, or free space and try again.",
+    "HTTP 402 full bucket must say so in plain words",
+  );
+  assert.equal(f.setup.snapshot().activation?.prepared, false, "sidecar is not saved yet");
+
+  // Bucket 2 has room for rev 1 ONLY: storage-save MUST also require pending rev 2 and keep bucket 1 active!
+  f.filebase.key("token-2");
+  f.filebase.setMaxAdds("token-2", 1);
+  const partialSwitch = await postAction("storage-save", { token: "token-2", requestId: "d1".repeat(16), baseGeneration: 1 });
+  assert.equal(partialSwitch.status, 503);
+  assert.equal(partialSwitch.body.code, "pin_provider_unavailable");
+  assert.equal(
+    partialSwitch.body.error,
+    "This storage bucket is full. Use another storage key, or free space and try again.",
+  );
+  assert.equal(await f.vault.activeGeneration(), 1, "bucket 2 must NOT become active before pending rev 2 confirms");
+  assert.equal(f.filebase.has("token-2", rev1Cid), true);
+
+  // Stale baseGeneration (409) also returns plain words, never generic admin copy.
+  const stale409 = await postAction("storage-save", { token: "token-2", requestId: "d2".repeat(16), baseGeneration: 99 });
+  assert.equal(stale409.status, 409);
+  assert.equal(stale409.body.code, "media_storage_generation_changed");
+  assert.equal(stale409.body.error, "Storage was changed in another tab. Try again with the current storage.");
+
+  // Free bucket 2 and retry storage-save: rev 1 is already held (not sent twice), pending rev 2 uploads, gen 2 commits!
+  const addsBeforeRetry = f.filebase.adds;
+  f.filebase.setMaxAdds("token-2", undefined);
+  const okSwitch = await postAction("storage-save", { token: "token-2", requestId: "d3".repeat(16), baseGeneration: 1 });
+  assert.equal(okSwitch.status, 200);
+  assert.equal(await f.vault.activeGeneration(), 2);
+  assert.equal(f.filebase.adds, addsBeforeRetry + 1, "only pending rev 2 uploads; rev 1 is not sent twice");
+
+  // Finishing activation-prepare now writes the sidecar with ZERO extra uploads.
+  const addsBeforeAct = f.filebase.adds;
+  const actDone = await postAction("activation-prepare");
+  assert.equal(actDone.status, 200);
+  assert.equal(f.setup.snapshot().activation?.prepared, true);
+  assert.equal(f.filebase.adds, addsBeforeAct, "activation-prepare must not re-upload confirmed rev 2");
+});
+
+test("Round 2 Point 2: healthy first setup makes zero Filebase calls during installation-prepare and settled storage-reconcile", { timeout: 60_000 }, async (t) => {
+  const f = await createSetupHarness(t);
+  await f.send("prepare", f.selection);
+  await f.send("authorize", { signature: SIGNATURE });
+  assert.equal((await f.pins.journal(f.rev1.operationId))?.state, "confirmed");
+  assert.equal((await f.pins.journal(f.rev1.operationId))?.generation, 1);
+
+  // Simulate a temporary Filebase outage right before installation-prepare!
+  f.filebase.setOffline(true);
+  const callsBeforeInstall = f.filebase.calls;
+  const planned = await f.send("installation-prepare");
+  assert.ok(planned.installPlan?.planId, "healthy first setup must proceed through installation-prepare during a Filebase outage");
+  assert.equal(f.filebase.calls, callsBeforeInstall, "installation-prepare must make zero Filebase calls when active gen is already confirmed");
+
+  // Reconciling an already-settled requestId also makes zero Filebase calls!
+  const rec: Web2ActionView = await f.send("storage-reconcile", { requestId: "11".repeat(16) });
+  assert.equal(rec.outcome?.state, "saved");
+  assert.equal(f.filebase.calls, callsBeforeInstall, "settled storage-reconcile must make zero Filebase calls");
+  f.filebase.setOffline(false);
+});
+
+test("Round 2 Point 4: unreadable signed plan never falls back to wizard plan, and Check again probes prepared rows before adding", { timeout: 60_000 }, async (t) => {
+  const f = await createSetupHarness(t);
+  await f.reachRev2Prepared();
+  const rev1Cid = f.rev1.uri.slice(7);
+  const rev2Cid = f.rev2.uri.slice(7);
+
+  // Write a corrupted (unreadable/invalid) signed plans/web2-original.json while valid web2-wizard-original.json exists.
+  await mkdir(join(f.root, "plans"), { recursive: true, mode: 0o700 });
+  await writeFile(join(f.root, "plans", "web2-original.json"), "{corrupt json", { mode: 0o600 });
+  f.filebase.key("token-2");
+  await f.vault.checkAndSave({ requestId: "e1".repeat(16), token: "token-2", baseGeneration: 1 });
+  const addsBeforeCorrupt = f.filebase.adds;
+  const corruptRes = await repairWeb2ConfigurationPins({
+    wizardDirectory: join(f.root, "wizard"),
+    planDirectory: join(f.root, "plans"),
+    trust: f.trust,
+    vault: f.vault,
+    lease: f.lease,
+    installationId: f.installationId,
+    send: f.filebase.send,
+  });
+  assert.deepEqual(corruptRes, { checked: 0, repaired: 0 }, "corrupt signed plan must not fall back to wizard plan");
+  assert.equal(f.filebase.adds, addsBeforeCorrupt);
+
+  // Check again (storage-check) on a site with configurationMissing=true probes an existing prepared row before adding!
+  const rev1Bytes = f.bucket1.pins.get(rev1Cid);
+  const rev2Bytes = f.bucket1.pins.get(rev2Cid);
+  assert.ok(rev1Bytes && rev2Bytes);
+  // Seed bucket 2 with BOTH files already held, and leave rev 1 as 'prepared' (interrupted look) in configuration-pins.sqlite.
+  f.filebase.seed("token-2", rev1Cid, rev1Bytes);
+  f.filebase.seed("token-2", rev2Cid, rev2Bytes);
+  const pinDb = new DatabaseSync(join(f.root, "wizard", "web2-configuration-pins", "configuration-pins.sqlite"));
+  pinDb.prepare("UPDATE setup_pins SET state='prepared',generation=NULL,provider_receipt_json=NULL,result_json=NULL WHERE operation_id=?").run(f.rev1.operationId);
+  pinDb.close();
+
+  await f.reopenStorageAndSetup();
+  assert.equal(f.setup.snapshot().mediaStorage?.configurationMissing, true);
+  const addsBeforeCheck = f.filebase.adds;
+  const checked: Web2ActionView = await f.send("storage-check", {});
+  assert.equal(checked.outcome?.state, "ok");
+  assert.equal(checked.mediaStorage?.configurationMissing, undefined);
+  assert.equal(f.filebase.adds, addsBeforeCheck, "Check again must confirm an already-held prepared row with zero uploads");
+  assert.equal((await f.pins.journal(f.rev1.operationId))?.state, "confirmed");
+  assert.equal((await f.pins.journal(f.rev1.operationId))?.generation, 2);
 });

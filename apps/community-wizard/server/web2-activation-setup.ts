@@ -1606,23 +1606,66 @@ export async function createWeb2ActivationSetup(
     return resendActivationTransaction(directory, chain.client, saved.transactionHash);
   }
 
-  /** Reconstructs the rev 2 configuration document from the saved terms, or null if none is prepared. */
-  async function configurationDocument(draft: LinuxWeb2Draft) {
-    const saved = journal.value;
-    if (!host || !saved) return null;
-    const targets = resolveTargets(draft);
-    await assertSavedMatchesProposal(saved, draft, targets);
-    const { sidecar, rev2Bytes } = await web2ActivationProposal(draft, targets, saved.validFromSeconds);
+  async function rev2Document(
+    draft: LinuxWeb2Draft,
+    targets: ReturnType<typeof resolveTargets>,
+  ) {
+    const profile = parseWeb2ProfileDocument(draft.deployment.directoryProfile);
+    const rev2Config = validateWeb2Configuration(
+      {
+        ...structuredClone(draft.configuration),
+        configurationRevision: 2,
+        learningRecords: targets.learningRecords,
+      },
+      profile,
+    );
+    const bytes = new TextEncoder().encode(canonical(rev2Config));
+    const sha256 = hashJson(rev2Config);
+    const pin = await preparePin(bytes, "application/json");
     return {
       operationId: hashJson({
         schema: "pirate.web2-activation-rev2-pin/1",
-        communityId: sidecar.communityId,
-        sha256: sidecar.configurationSha256,
+        communityId: targets.communityId,
+        sha256,
       }),
-      uri: sidecar.configurationUri,
-      bytes: rev2Bytes,
-      sha256: sidecar.configurationSha256,
+      uri: pin.uri,
+      bytes,
+      sha256,
     };
+  }
+
+  /** Reconstructs the rev 2 configuration document from the saved terms, or
+   * from a pending setup_pins upload whose first attempt failed before the
+   * sidecar was written. Returns null if rev 2 has not been started. */
+  async function configurationDocument(
+    draft: LinuxWeb2Draft,
+    hasPendingUpload?: (operationId: Hex) => Promise<boolean>,
+  ) {
+    if (!host) return null;
+    const saved = journal.value;
+    if (saved) {
+      const targets = resolveTargets(draft);
+      await assertSavedMatchesProposal(saved, draft, targets);
+      const { sidecar, rev2Bytes } = await web2ActivationProposal(draft, targets, saved.validFromSeconds);
+      return {
+        operationId: hashJson({
+          schema: "pirate.web2-activation-rev2-pin/1",
+          communityId: sidecar.communityId,
+          sha256: sidecar.configurationSha256,
+        }),
+        uri: sidecar.configurationUri,
+        bytes: rev2Bytes,
+        sha256: sidecar.configurationSha256,
+      };
+    }
+    if (!hasPendingUpload) return null;
+    let doc: Awaited<ReturnType<typeof rev2Document>>;
+    try {
+      doc = await rev2Document(draft, resolveTargets(draft));
+    } catch {
+      return null;
+    }
+    return (await hasPendingUpload(doc.operationId)) ? doc : null;
   }
 
   /** Pins the configuration of a prepared activation again, from the saved terms. */

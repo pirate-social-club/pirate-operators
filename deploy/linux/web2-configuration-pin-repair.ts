@@ -62,29 +62,42 @@ async function readOptionalPrivateJson<T>(path: string): Promise<T | null> {
   }
 }
 
+type OriginalPlanState =
+  | { state: "present"; plan: Web2InstallPlan }
+  | { state: "missing" }
+  | { state: "unreadable" };
+
 async function loadOriginalPlan(input: {
   originalPlan?: Web2InstallPlan;
   planDirectory?: string;
   trust?: TrustAnchor;
-}): Promise<Web2InstallPlan | null> {
-  if (input.originalPlan) return input.originalPlan;
-  if (!input.planDirectory || !input.trust) return null;
-  const record = await readOptionalPrivateJson<SignedRecord<Web2InstallPlan>>(
-    join(input.planDirectory, "web2-original.json"),
-  );
-  if (!record) return null;
+}): Promise<OriginalPlanState> {
+  if (input.originalPlan) return { state: "present", plan: input.originalPlan };
+  if (!input.planDirectory || !input.trust) return { state: "missing" };
+  let record: SignedRecord<Web2InstallPlan>;
   try {
-    return verifyRecord(record, input.trust);
+    record = await readPrivateJSON<SignedRecord<Web2InstallPlan>>(
+      join(input.planDirectory, "web2-original.json"),
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException | null)?.code === "ENOENT")
+      return { state: "missing" };
+    return { state: "unreadable" };
+  }
+  try {
+    return { state: "present", plan: verifyRecord(record, input.trust) };
   } catch {
-    return null;
+    return { state: "unreadable" };
   }
 }
 
 async function buildRev1(
   wizardDirectory: string,
-  originalPlan: Web2InstallPlan | null,
+  originalPlanState: OriginalPlanState,
 ): Promise<Rev1Document | null> {
-  if (originalPlan) {
+  if (originalPlanState.state === "unreadable") return null;
+  if (originalPlanState.state === "present") {
+    const originalPlan = originalPlanState.plan;
     try {
       const profile = parseWeb2ProfileDocument(originalPlan.draft.deployment.directoryProfile);
       const plan = prepareWeb2Registration(
@@ -274,11 +287,12 @@ export async function repairWeb2ConfigurationPins(input: {
   const active = await input.vault.activeGeneration();
   if (active === null) return { checked: 0, repaired: 0 };
 
-  const originalPlan = await loadOriginalPlan(input);
-  const rev1 = await buildRev1(input.wizardDirectory, originalPlan);
+  const originalPlanState = await loadOriginalPlan(input);
+  const rev1 = await buildRev1(input.wizardDirectory, originalPlanState);
   if (!rev1) return { checked: 0, repaired: 0 };
 
   const docs: ConfigurationDocument[] = [rev1.doc];
+  const originalPlan = originalPlanState.state === "present" ? originalPlanState.plan : null;
   const rev2Source = await resolveRev2Source(input.wizardDirectory, originalPlan, input);
   if (rev2Source) {
     const rev2 = await buildRev2(rev1, rev2Source);

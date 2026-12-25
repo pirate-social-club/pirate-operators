@@ -609,6 +609,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         localBusy: busy(),
         failureKind: f?.kind,
         savedInstallStopped: f?.kind === "stopped" && f.recovery?.action === "install",
+        storageBusyStopped: f?.kind === "stopped" && Boolean(f.storageAction),
       });
     },
     (poll) => {
@@ -1124,7 +1125,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     let needsReconcile = false;
     const retryRecovery: Recovery = {
       action: "storage-save",
-      retry: () => void saveStorage(oldStorageGone, { token: entered, requestId, baseGeneration }),
+      retry: () => {
+        const currentGeneration = media()?.state === "saved" ? (media()?.generation ?? null) : null;
+        void saveStorage(oldStorageGone, { token: entered, requestId, baseGeneration: currentGeneration });
+      },
     };
     const saved = await perform(
       () =>

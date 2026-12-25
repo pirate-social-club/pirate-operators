@@ -1082,6 +1082,9 @@ test("replacing with a bucket that fills up after rev 1 keeps the old key active
 
   await shown(heading(page, "Setup stopped"));
   await expect(page.locator('[data-error-code="pin_provider_unavailable"]')).toBeVisible();
+  await expect(
+    page.getByText("This storage bucket is full. Use another storage key, or free space and try again.", { exact: true }),
+  ).toBeVisible();
   await shown(button(page, "Try again"));
   await shown(button(page, "Change storage key"));
   // A coded refusal must NEVER fire an automatic storage-reconcile!
@@ -1194,6 +1197,71 @@ test("a storage save and reconcile timeout still offers Change storage key on Se
   await shown(button(page, "Change storage key"));
   await button(page, "Change storage key").click();
   await shown(heading(page, "Connect storage"));
+});
+
+test("when the server stays busy after a lost storage reply, polling continues until idle so Change storage key works", async ({ page }) => {
+  const f = await setupFixture();
+  await f.stageLive();
+
+  await openWizard(page, f.setup);
+  await shown(heading(page, "Your community is live"));
+  await button(page, "Settings").click();
+  await page.getByRole("button", { name: /Storage/ }).click();
+  await button(page, "Replace key").click();
+  await shown(heading(page, "Connect storage"));
+
+  // Drop storage-save and report busy: true on the first two /api/web2/state reads, then idle.
+  let stateReadsWhileBusy = 0;
+  await page.route("**/api/web2/storage-save", (route) => route.abort("failed"), { times: 1 });
+  await page.route("**/api/web2/state", async (route) => {
+    const res = await route.fetch();
+    const json = await res.json() as { view: Record<string, unknown> };
+    stateReadsWhileBusy++;
+    if (stateReadsWhileBusy <= 2) json.view.busy = true;
+    await route.fulfill({ response: res, body: JSON.stringify(json) });
+  });
+
+  await page.getByLabel("Filebase key").fill("token-busy");
+  await button(page, "Save").click();
+
+  await shown(heading(page, "Setup stopped"));
+  // Wait for polling to observe idle (3rd state read) and verify Change storage key then responds.
+  await expect.poll(() => stateReadsWhileBusy, { timeout: 10_000 }).toBeGreaterThanOrEqual(3);
+  await button(page, "Change storage key").click();
+  await shown(heading(page, "Connect storage"));
+});
+
+test("a 409 storage generation conflict shows plain text and Try again uses the present generation", async ({ page }) => {
+  const f = await setupFixture();
+  await f.stageLive();
+
+  await openWizard(page, f.setup);
+  await shown(heading(page, "Your community is live"));
+  await button(page, "Settings").click();
+  await page.getByRole("button", { name: /Storage/ }).click();
+  await button(page, "Replace key").click();
+  await shown(heading(page, "Connect storage"));
+
+  // Another tab rotates storage from gen 1 to gen 2 before this tab clicks Save.
+  f.filebase.key("token-tab2", "token-1");
+  await f.send("storage-save", { token: "token-tab2", requestId: "cc".repeat(16), baseGeneration: 1 });
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(2);
+
+  f.filebase.key("token-tab1");
+  await page.getByLabel("Filebase key").fill("token-tab1");
+  await button(page, "Save").click();
+
+  await shown(heading(page, "Setup stopped"));
+  await expect(page.locator('[data-error-code="media_storage_generation_changed"]')).toBeVisible();
+  await expect(
+    page.getByText("Storage was changed in another tab. Try again with the current storage.", { exact: true }),
+  ).toBeVisible();
+
+  // Clicking Try again takes the present generation (2) and saves token-tab1 cleanly as generation 3.
+  await button(page, "Try again").click();
+  await shown(heading(page, "Storage"));
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(3);
 });
 
 test("Setup stopped for a non-storage reason does not show Change storage key", async ({ page }) => {
