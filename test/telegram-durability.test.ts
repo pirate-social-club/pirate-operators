@@ -660,7 +660,7 @@ test("defect 4: connected bot (linkingAvailable=true) acknowledges non-private/n
     },
   ];
   for (const tc of privateFallbackCases) {
-    const before = f.sent.length;
+    const before: number = f.sent.length;
     const res = await f.webhook(tc.payload);
     assert.equal(res.status, 200, `${tc.name} must return 200`);
     assert.deepEqual(await res.json(), { ok: true });
