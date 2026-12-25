@@ -19,3 +19,9 @@ export const communityTelegramSocket = (readbackKeyFile: string) =>
  * actor without TCP ports, public URLs, or outbound egress. */
 export const communityDanceRendererSocket = (readbackKeyFile: string) =>
   join(dirname(readbackKeyFile), "community-dance-renderer.sock");
+
+/** Private host socket mediating community coin operations from the Worker
+ * without exposing the coin signer key, database, or owner actions into
+ * workerd or signed graphs. */
+export const communityCoinSocket = (readbackKeyFile: string) =>
+  join(dirname(readbackKeyFile), "community-coin.sock");
