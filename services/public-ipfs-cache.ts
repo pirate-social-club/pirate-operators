@@ -44,7 +44,7 @@ const within = (now: number, from: number, until: number) =>
 export function hasSharedBucketDownload(bucket: R2Bucket, key: string): boolean {
   const slot = downloadsByBucket.get(bucket)?.get(key);
   return Boolean(
-    slot && !slot.done && within(Date.now(), slot.startedAtMs, slot.deadlineMs),
+    slot && !slot.done && (slot.finishing || within(Date.now(), slot.startedAtMs, slot.deadlineMs)),
   );
 }
 
