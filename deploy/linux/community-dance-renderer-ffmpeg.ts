@@ -1,9 +1,11 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { open, readdir, readFile, rename, rm } from "node:fs/promises";
+import { open, readdir, readFile, rename, rm, stat, utimes } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { promisify } from "node:util";
 import { MAX_AUDIO_BYTES } from "../../packages/community/common.ts";
+import { RENDERER_AUDIO_CACHE_BYTES } from "../../packages/community-media/room.ts";
 import { requireMedia, sha256 } from "../../packages/community-media/validation.ts";
 import { privateDirectory } from "./backend-state.ts";
 
@@ -14,6 +16,145 @@ export const PINNED_FFMPEG_MINOR = 1;
 export const REQUIRED_FFMPEG_ENCODERS = ["libx264", "aac"] as const;
 
 const DIGEST_HEX_RE = /^[0-9a-f]{64}$/;
+const AUDIO_CACHE_FILE_RE = /^[0-9a-f]{64}\.audio$/;
+const BLOB_ID_RE = /^[0-9a-f]{1,128}$/;
+
+/** Checks read-only whether the community server's local R2 object store still
+ * holds a SHA-256-verified copy of this song audio (under `public-ipfs/v1/` or
+ * `staging/`). Fails closed (returns false) on any missing dir, SQLite error,
+ * or digest mismatch so the renderer never drops the last local copy. */
+export async function serverHasVerifiedSongAudio(
+  mediaObjectsDir: string,
+  audioSha256: string,
+  expectedSize: number,
+): Promise<boolean> {
+  if (
+    !DIGEST_HEX_RE.test(audioSha256) ||
+    !Number.isSafeInteger(expectedSize) ||
+    expectedSize <= 0
+  ) {
+    return false;
+  }
+  try {
+    const indexDir = join(mediaObjectsDir, "miniflare-R2BucketObject");
+    const indexEntries = await readdir(indexDir, { withFileTypes: true }).catch(
+      () => [],
+    );
+    const sqliteFiles = indexEntries
+      .filter((entry) => entry.isFile() && entry.name.endsWith(".sqlite"))
+      .map((entry) => join(indexDir, entry.name));
+    if (!sqliteFiles.length) return false;
+
+    const topEntries = await readdir(mediaObjectsDir, {
+      withFileTypes: true,
+    }).catch(() => []);
+    const blobDirs: string[] = [];
+    for (const entry of topEntries) {
+      if (!entry.isDirectory()) continue;
+      if (entry.name === "blobs") {
+        blobDirs.push(join(mediaObjectsDir, "blobs"));
+      } else if (entry.name !== "miniflare-R2BucketObject") {
+        blobDirs.push(join(mediaObjectsDir, entry.name, "blobs"));
+      }
+    }
+    if (!blobDirs.length) return false;
+
+    const candidateBlobs = new Set<string>();
+    const ipfsPattern = `public-ipfs/v1/%/0x${audioSha256}`;
+    for (const sqlitePath of sqliteFiles) {
+      let db: DatabaseSync | undefined;
+      try {
+        db = new DatabaseSync(sqlitePath, { readOnly: true, timeout: 1_000 });
+        const hasTable =
+          db
+            .prepare(
+              "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='_mf_objects'",
+            )
+            .get() !== undefined;
+        if (!hasTable) continue;
+        const rows = db
+          .prepare(
+            `SELECT blob_id FROM _mf_objects
+             WHERE blob_id IS NOT NULL AND size = ?
+               AND (key LIKE ? OR key LIKE 'staging/%')`,
+          )
+          .all(expectedSize, ipfsPattern) as { blob_id?: unknown }[];
+        for (const row of rows) {
+          const blobId = typeof row.blob_id === "string" ? row.blob_id : "";
+          if (BLOB_ID_RE.test(blobId)) candidateBlobs.add(blobId);
+        }
+      } catch {
+        /* Fail closed across unreadable stores. */
+      } finally {
+        db?.close();
+      }
+    }
+
+    for (const blobId of candidateBlobs) {
+      for (const blobDir of blobDirs) {
+        try {
+          const raw = new Uint8Array(await readFile(join(blobDir, blobId)));
+          if (
+            raw.byteLength === expectedSize &&
+            (await sha256(raw)) === audioSha256
+          ) {
+            return true;
+          }
+        } catch {
+          /* Try other blob directories or candidate blobs. */
+        }
+      }
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function pruneDiskAudioCache(
+  directory: string,
+  maxDiskBytes: number,
+  keepFile: string,
+  canPruneFile?: (audioSha256: string, size: number) => Promise<boolean>,
+) {
+  // Never drop a renderer sound file unless we can positively confirm the
+  // server still holds its own verified copy of that song.
+  if (!canPruneFile) return;
+  const entries = await readdir(directory).catch(() => [] as string[]);
+  const files: { name: string; size: number; mtimeMs: number }[] = [];
+  let total = 0;
+  for (const name of entries) {
+    if (!AUDIO_CACHE_FILE_RE.test(name)) continue;
+    try {
+      const info = await stat(join(directory, name));
+      if (!info.isFile()) continue;
+      files.push({ name, size: info.size, mtimeMs: info.mtimeMs });
+      total += info.size;
+    } catch {
+      /* Removed concurrently. */
+    }
+  }
+  if (total <= maxDiskBytes) return;
+  files.sort(
+    (a, b) =>
+      (a.name === keepFile ? 1 : 0) - (b.name === keepFile ? 1 : 0) ||
+      a.mtimeMs - b.mtimeMs ||
+      (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+  );
+  for (const file of files) {
+    if (total <= maxDiskBytes || file.name === keepFile) break;
+    const digest = file.name.slice(0, 64);
+    let allowed = false;
+    try {
+      allowed = await canPruneFile(digest, file.size);
+    } catch {
+      allowed = false;
+    }
+    if (!allowed) continue;
+    await rm(join(directory, file.name), { force: true }).catch(() => {});
+    total -= file.size;
+  }
+}
 
 export interface PinnedFfmpegObservation {
   ffmpegPath: string;
@@ -160,15 +301,28 @@ export interface HostVerifiedAudioCache {
   write(audioSha256: string, bytes: Uint8Array): Promise<void>;
 }
 
-/** Host-side sha256-keyed verified audio cache (memory LRU + private 0700 disk).
- * Re-verifies SHA-256 on every read so corrupted bytes are never trusted. */
+/** Host-side sha256-keyed verified audio cache (memory LRU + bounded private
+ * 0700 disk LRU capped at RENDERER_AUDIO_CACHE_BYTES). Re-verifies SHA-256 on
+ * every read so corrupted bytes are never trusted. */
 export function createHostVerifiedAudioCache(options: {
   directory?: string;
   maxMemoryEntries?: number;
   maxMemoryBytes?: number;
+  maxDiskBytes?: number;
+  mediaObjectsDir?: string;
+  canPruneFile?: (audioSha256: string, size: number) => Promise<boolean>;
+  now?: () => number;
 }): HostVerifiedAudioCache {
   const maxEntries = options.maxMemoryEntries ?? 16;
   const maxBytes = options.maxMemoryBytes ?? 128 * 1024 * 1024;
+  const maxDiskBytes = options.maxDiskBytes ?? RENDERER_AUDIO_CACHE_BYTES;
+  const now = options.now ?? Date.now;
+  const canPruneFile =
+    options.canPruneFile ??
+    (options.mediaObjectsDir
+      ? (digest: string, size: number) =>
+          serverHasVerifiedSongAudio(options.mediaObjectsDir!, digest, size)
+      : undefined);
   const memory = new Map<string, Uint8Array>();
   let memoryBytes = 0;
 
@@ -190,6 +344,11 @@ export function createHostVerifiedAudioCache(options: {
   };
 
   const diskPath = (key: string) => join(options.directory!, `${key}.audio`);
+  const touchDisk = async (key: string) => {
+    if (!options.directory) return;
+    const at = new Date(now());
+    await utimes(diskPath(key), at, at).catch(() => {});
+  };
 
   return {
     async has(audioSha256: string) {
@@ -202,6 +361,7 @@ export function createHostVerifiedAudioCache(options: {
         if ((await sha256(inMem)) === audioSha256) {
           memory.delete(audioSha256);
           memory.set(audioSha256, inMem);
+          await touchDisk(audioSha256);
           return inMem.slice();
         }
         memoryBytes -= inMem.byteLength;
@@ -217,13 +377,13 @@ export function createHostVerifiedAudioCache(options: {
           (await sha256(raw)) === audioSha256
         ) {
           remember(audioSha256, raw);
+          await touchDisk(audioSha256);
           return raw;
         }
         await rm(diskPath(audioSha256), { force: true });
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-          await rm(diskPath(audioSha256), { force: true }).catch(() => {});
-        }
+      } catch {
+        // A transient read error (EIO, EMFILE, EACCES, etc.) must never destroy
+        // a cached renderer copy.
       }
       return null;
     },
@@ -237,7 +397,7 @@ export function createHostVerifiedAudioCache(options: {
         422,
       );
       remember(audioSha256, bytes);
-      if (!options.directory) return;
+      if (!options.directory || bytes.byteLength > maxDiskBytes) return;
       await privateDirectory(options.directory);
       const target = diskPath(audioSha256);
       const tmp = join(
@@ -257,6 +417,16 @@ export function createHostVerifiedAudioCache(options: {
         await rm(tmp, { force: true }).catch(() => {});
         throw error;
       }
+      if (options.now) {
+        const at = new Date(now());
+        await utimes(target, at, at).catch(() => {});
+      }
+      await pruneDiskAudioCache(
+        options.directory,
+        maxDiskBytes,
+        `${audioSha256}.audio`,
+        canPruneFile,
+      );
     },
   };
 }

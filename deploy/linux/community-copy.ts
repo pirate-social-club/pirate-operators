@@ -20,7 +20,6 @@ import { accountAddress, certificateFits, type HostIdentities } from "./web2-hos
 import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { web2NativeOriginal, web2NativeUpgrade } from "../../packages/community/web2-native-business-binding.ts";
 import { copyNeeds } from "../../packages/community-media/room.ts";
-import { PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
 import { readFilesystemSpace, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
 
 const WORK = /^copy-work-(\d+)$/;
@@ -122,10 +121,11 @@ function finishSnapshot(name: string, target: string) {
 }
 
 /** What must be in the store at `now`, by the rows that name it. The site removes
- * unfinished uploads, old videos and old recordings, and keeps the rows of some of
- * them. It marks an old video once the owner's storage has confirmed that it has it. It removes the original of a video while it posts it, before the row says so. */
+ * unfinished uploads, trimmed published copies and old recordings, and keeps the rows
+ * of some of them. It marks a trimmed video or published song staging copy once the
+ * owner's storage has confirmed that it holds the file. It removes the original of a
+ * video while it posts it, before the row says so. */
 const STORED: [tables: string[], query: string][] = [
-  [["media_submissions"], "SELECT object_key AS key, object_key AS object FROM media_submissions WHERE upload_state='sealed'"],
   [["media_stems"], "SELECT object_key AS key, object_key AS object FROM media_stems WHERE state='sealed'"],
   [["publication_jobs", "media_submissions"], `SELECT key, key AS object FROM (
     SELECT 'song-artwork/'||json_extract(j.authority_json,'$.communityId')||'/'||s.post_id||'/'||json_extract(j.authority_json,'$.artwork.version') AS key
@@ -138,9 +138,14 @@ const STORED: [tables: string[], query: string][] = [
     SELECT community_id, cover_ref AS ref FROM community_profiles WHERE cover_ref LIKE '/api/public/authors/%')`],
   [["community_media"], `SELECT key, key AS object FROM (
     SELECT json_extract(body,CASE WHEN state IN ('queued','processing') THEN '$.sourceKey' ELSE '$.renditionKey' END) AS key
-    FROM community_media WHERE state IN ('queued','processing','publishing') OR state='ready' AND expires_at>:now AND
-      (purpose='private-review' OR ready_at>:now-${PUBLIC_RETENTION_MS} OR json_extract(body,'$.danceIntent')='new_choreography' OR
-        json_extract(body,'$.renditionTrimmed') IS NULL))
+    FROM community_media WHERE state IN ('queued','processing','publishing') OR (
+      state='ready' AND expires_at>:now AND (
+        purpose<>'public-feed'
+        OR COALESCE(json_extract(body,'$.publicationConsent'),'')<>'pirate.public-video/1'
+        OR json_extract(body,'$.videoPost.transactionHash') IS NULL
+        OR COALESCE(json_extract(body,'$.videoPost.routinePending'),0)<>0
+        OR COALESCE(json_extract(body,'$.renditionTrimmed'),0)<>1
+      )))
     WHERE key IS NOT NULL`],
   // One broadcast has thousands of files, so the answer names it once.
   [["live_broadcasts", "live_swarm_publication_events"], `SELECT folder||'/swarm-version/'||printf('%08d',sequence)||'/'||path AS key, folder AS object FROM (
@@ -193,18 +198,223 @@ function checkIssuer(key: Buffer | undefined, record: Buffer | undefined) {
 const REGISTRATION = "state/wizard/web2-wizard-original.json";
 /** By the reading of the return itself. */
 const registrationReads = (record: Buffer | undefined) => reads(() => returnedJournal(record!.toString("utf8")));
+function withdrawnSongPosts(db: DatabaseSync) {
+  const byCommunityPost = new Set<string>();
+  const byPostId = new Set<string>();
+  if (
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='karaoke_state'").get() === undefined
+  ) {
+    return { byCommunityPost, byPostId };
+  }
+  for (const row of db.prepare(
+    `SELECT key FROM karaoke_state
+     WHERE key LIKE 'publicSong:%:%'
+       AND json_extract(value,'$.withdrawnAt') IS NOT NULL`,
+  ).iterate()) {
+    const rest = String(row.key).slice("publicSong:".length);
+    const sep = rest.lastIndexOf(":");
+    if (sep <= 0 || sep === rest.length - 1) continue;
+    const communityId = rest.slice(0, sep);
+    const postId = rest.slice(sep + 1);
+    byCommunityPost.add(`${communityId}:${postId}`);
+    byPostId.add(postId);
+  }
+  return { byCommunityPost, byPostId };
+}
+
+const isWithdrawnSong = (
+  withdrawn: ReturnType<typeof withdrawnSongPosts>,
+  communityId: string | undefined,
+  postId: string | undefined,
+) =>
+  Boolean(
+    postId &&
+      (communityId
+        ? withdrawn.byCommunityPost.has(`${communityId}:${postId}`)
+        : withdrawn.byPostId.has(postId)),
+  );
+
 /** The objects that the community's database names and the store's index does not. */
 function notIndexed(application: string, index: Set<string>, now: number) {
-  const db = new DatabaseSync(application, { readOnly: true }), gone = new Set<string>();
+  const db = new DatabaseSync(application, { readOnly: true }),
+    gone = new Set<string>(),
+    withdrawnObjects = new Set<string>();
+  const hasTable = (name: string) =>
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name) !== undefined;
+  const hasColumn = (table: string, name: string) =>
+    db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name=?`).get(name) !== undefined;
   try {
+    const withdrawn = withdrawnSongPosts(db);
+    if (hasTable("media_submissions")) {
+      const hasSubmissionId = hasColumn("media_submissions", "submission_id");
+      const hasPostId = hasColumn("media_submissions", "post_id");
+      const hasJobs = hasTable("publication_jobs");
+      const hasAuthority = hasJobs && hasColumn("publication_jobs", "authority_json");
+      const hasKaraoke = hasTable("karaoke_state");
+      const query = hasSubmissionId && hasJobs && hasKaraoke
+        ? `SELECT s.object_key AS key, s.object_key AS object,
+                  ${hasPostId ? "s.post_id" : "NULL"} AS post_id,
+                  ${hasAuthority ? "json_extract(j.authority_json,'$.communityId')" : "NULL"} AS community_id,
+                  CASE WHEN j.phase='published' AND k.key IS NOT NULL THEN 1 ELSE 0 END AS trimmed
+           FROM media_submissions s
+           LEFT JOIN publication_jobs j ON j.submission_id=s.submission_id
+           LEFT JOIN karaoke_state k ON k.key='mediaCache:stagingTrimmed:'||s.submission_id
+           WHERE s.upload_state='sealed'`
+        : `SELECT object_key AS key, object_key AS object,
+                  ${hasPostId ? "post_id" : "NULL"} AS post_id,
+                  NULL AS community_id, 0 AS trimmed
+           FROM media_submissions WHERE upload_state='sealed'`;
+      for (const row of db.prepare(query).iterate()) {
+        const key = String(row.key);
+        if (index.has(key)) continue;
+        const postId = typeof row.post_id === "string" && row.post_id ? row.post_id : undefined;
+        const communityId = typeof row.community_id === "string" && row.community_id ? row.community_id : undefined;
+        if (isWithdrawnSong(withdrawn, communityId, postId)) {
+          withdrawnObjects.add(String(row.object));
+        } else if (Number(row.trimmed) !== 1) {
+          gone.add(String(row.object));
+        }
+      }
+    }
     for (const [tables, query] of STORED) {
-      if (!tables.every(table => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined)) continue;
+      if (!tables.every(hasTable)) continue;
       const values: Record<string, number> = query.includes(":now") ? { now } : {};
       for (const row of db.prepare(query).iterate(values))
         if (!index.has(String(row.key))) gone.add(String(row.object));
     }
   } finally { db.close(); }
-  return [...gone];
+  return { unnamed: [...gone], withdrawn: [...withdrawnObjects] };
+}
+
+const IPFS_URI_RE = /^ipfs:\/\/([a-z0-9]{16,128})$/i;
+const BYTES32_RE = /^0x[0-9a-f]{64}$/;
+
+function audioCacheObject(raw: unknown): { key: string; bytes: number } | undefined {
+  if (!raw || typeof raw !== "object") return undefined;
+  const entry = raw as { uri?: unknown; sha256?: unknown; byteLength?: unknown; mediaType?: unknown };
+  const cid = typeof entry.uri === "string" ? IPFS_URI_RE.exec(entry.uri)?.[1] : undefined;
+  const sha = typeof entry.sha256 === "string" ? entry.sha256.toLowerCase() : "";
+  const bytes = typeof entry.byteLength === "number" && Number.isSafeInteger(entry.byteLength) && entry.byteLength > 0 ? entry.byteLength : 0;
+  if (!cid || !BYTES32_RE.test(sha) || entry.mediaType !== "audio/mpeg") return undefined;
+  return { key: `public-ipfs/v1/${cid}/${sha}`, bytes };
+}
+
+interface StorageOnlyObject { object: string; bytes: number }
+interface StorageOnlySummary { files: number; bytes: number; objects: StorageOnlyObject[] }
+
+/** Published media whose local files are no longer on the server and therefore
+ * exist only in the community's storage (not inside this copy). */
+function storageOnly(application: string, index: Set<string>, now: number): StorageOnlySummary {
+  const db = new DatabaseSync(application, { readOnly: true });
+  const objects = new Map<string, number>();
+  const hasTable = (name: string) =>
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name) !== undefined;
+  const hasColumn = (table: string, name: string) =>
+    db.prepare(`SELECT 1 FROM pragma_table_info('${table}') WHERE name=?`).get(name) !== undefined;
+  const safeBytes = (value: unknown) =>
+    typeof value === "number" && Number.isSafeInteger(value) && value >= 0 ? value : 0;
+  const record = (object: string, bytes: number) => {
+    const prev = objects.get(object);
+    if (prev === undefined || bytes > prev) objects.set(object, bytes);
+  };
+  try {
+    const withdrawn = withdrawnSongPosts(db);
+    if (hasTable("community_media")) {
+      for (const row of db.prepare(
+        `SELECT json_extract(body,'$.renditionKey') AS key,
+                COALESCE(json_extract(body,'$.rendition.bytes'), json_extract(body,'$.videoPost.video.byteLength'), 0) AS bytes
+         FROM community_media
+         WHERE state='ready' AND purpose='public-feed' AND expires_at>:now
+           AND json_extract(body,'$.publicationConsent')='pirate.public-video/1'
+           AND json_extract(body,'$.videoPost.transactionHash') IS NOT NULL
+           AND COALESCE(json_extract(body,'$.videoPost.routinePending'),0)=0
+           AND json_extract(body,'$.renditionTrimmed')=1
+           AND json_extract(body,'$.renditionKey') IS NOT NULL`,
+      ).iterate({ now })) {
+        const key = String(row.key);
+        if (!index.has(key)) record(key, safeBytes(row.bytes));
+      }
+    }
+
+    const audioByPostId = new Map<string, { key: string; bytes: number; communityId?: string }>();
+    if (hasTable("public_post_revisions")) {
+      const hasRevCommunity = hasColumn("public_post_revisions", "community_id");
+      for (const row of db.prepare(
+        `SELECT ${hasRevCommunity ? "community_id" : "NULL"} AS community_id, post_id, manifest_json
+         FROM public_post_revisions
+         WHERE quarantined=0 ORDER BY revision DESC`,
+      ).iterate()) {
+        const postId = String(row.post_id);
+        const communityId = typeof row.community_id === "string" && row.community_id ? row.community_id : undefined;
+        if (audioByPostId.has(postId) || isWithdrawnSong(withdrawn, communityId, postId)) continue;
+        try {
+          const manifest = JSON.parse(String(row.manifest_json)) as { media?: unknown[] };
+          const audio = Array.isArray(manifest.media)
+            ? manifest.media.find(item => item && typeof item === "object" && (item as { role?: unknown }).role === "audio")
+            : undefined;
+          const found = audioCacheObject(audio);
+          if (found) audioByPostId.set(postId, { ...found, communityId });
+        } catch { /* Ignore malformed rows. */ }
+      }
+    }
+
+    const localSubmissionPosts = new Set<string>();
+    if (hasTable("media_submissions") && hasColumn("media_submissions", "submission_id")) {
+      const hasPostId = hasColumn("media_submissions", "post_id");
+      const hasAudioBytes = hasColumn("media_submissions", "audio_bytes");
+      const hasJobs = hasTable("publication_jobs");
+      const hasAuthority = hasJobs && hasColumn("publication_jobs", "authority_json");
+      const hasProgress = hasJobs && hasColumn("publication_jobs", "progress_json");
+      const hasKaraoke = hasTable("karaoke_state");
+      if (hasPostId) {
+        for (const row of db.prepare(
+          "SELECT post_id FROM media_submissions WHERE upload_state='sealed' AND post_id IS NOT NULL",
+        ).iterate()) {
+          localSubmissionPosts.add(String(row.post_id));
+        }
+      }
+      if (hasJobs && hasKaraoke) {
+        const query = `SELECT s.object_key AS object_key,
+            ${hasPostId ? "s.post_id" : "NULL"} AS post_id,
+            ${hasAuthority ? "json_extract(j.authority_json,'$.communityId')" : "NULL"} AS community_id,
+            ${hasAudioBytes ? "s.audio_bytes" : "0"} AS audio_bytes,
+            ${hasProgress ? "j.progress_json" : "NULL"} AS progress_json
+          FROM media_submissions s
+          JOIN publication_jobs j ON j.submission_id=s.submission_id
+          JOIN karaoke_state k ON k.key='mediaCache:stagingTrimmed:'||s.submission_id
+          WHERE s.upload_state='sealed' AND j.phase='published'`;
+        for (const row of db.prepare(query).iterate()) {
+          const stagingKey = String(row.object_key);
+          const postId = row.post_id ? String(row.post_id) : undefined;
+          const communityId = typeof row.community_id === "string" && row.community_id ? row.community_id : undefined;
+          if (isWithdrawnSong(withdrawn, communityId, postId)) continue;
+          let cached: { key: string; bytes: number } | undefined;
+          if (typeof row.progress_json === "string") {
+            try {
+              const progress = JSON.parse(row.progress_json) as { pin_audio?: { pin?: unknown } };
+              cached = audioCacheObject(progress.pin_audio?.pin);
+            } catch { /* Fall back to public_post_revisions. */ }
+          }
+          if (!cached && postId) cached = audioByPostId.get(postId);
+          if (index.has(stagingKey) || (cached && index.has(cached.key))) continue;
+          record(cached?.key ?? stagingKey, cached?.bytes || safeBytes(row.audio_bytes));
+        }
+      }
+    }
+
+    for (const [postId, cached] of audioByPostId) {
+      if (localSubmissionPosts.has(postId) || index.has(cached.key)) continue;
+      record(cached.key, cached.bytes);
+    }
+  } finally { db.close(); }
+  const list = [...objects.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([object, bytes]) => ({ object, bytes }));
+  return {
+    files: list.length,
+    bytes: list.reduce((sum, item) => sum + item.bytes, 0),
+    objects: list,
+  };
 }
 
 /** What a return reads from the community's database: the signed installation record,
@@ -454,9 +664,11 @@ export async function writeCommunityCopy(input: {
       const appCopy = join(work, String(application[0]![0]));
       // Without the disk of the media the store makes a new index at the first request, and
       // the site soon fills it again. Only the community's own rows say what was in the old one.
-      const unnamed = notIndexed(appCopy, stored, Date.now());
+      const snapshotAt = Date.now();
+      const { unnamed, withdrawn } = notIndexed(appCopy, stored, snapshotAt);
+      const onlyInStorage = storageOnly(appCopy, stored, snapshotAt);
       const recordWhole = await installationRecordWhole(appCopy);
-      const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0);
+      const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0 || withdrawn.length > 0);
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
       for (const row of files) await addFile(row.name, row.path);
@@ -476,6 +688,7 @@ export async function writeCommunityCopy(input: {
         .map(([object, reason]) => ({ object, reason }));
       if (indexGone) notComplete.push({ object: `state/${OBJECTS}`, reason: "the index of all media is missing on the server" });
       for (const object of unnamed) notComplete.push({ object, reason: "the site's index of media does not name it" });
+      for (const object of withdrawn) notComplete.push({ object, reason: "withdrawn song: the site's index of media does not name it" });
       const media = notComplete.length;
       const renewed = files.some(row => row.name.startsWith("state/") && RENEWED.test(row.name.slice("state/".length)));
       if (renewed)
@@ -506,14 +719,19 @@ export async function writeCommunityCopy(input: {
           notComplete.push({ object: named(handshake.key), reason: `the key of the Handshake name ${handshake.name} does not fit its certificate` });
       }
       // Also in the copy itself, because nobody may have read the answer of this run.
-      const report = { notComplete, leftOut: [...leftOut, ...removed] }, text = Buffer.from(JSON.stringify(report));
+      const report = { notComplete, leftOut: [...leftOut, ...removed], onlyInStorage }, text = Buffer.from(JSON.stringify(report));
       await writer.file(REPORT, text.length, [text]); count++;
       // The machine that pulls reads a short answer, in which no list of media hides a file
       // that the site needs. The copy has the whole lists.
       const first = notComplete.length > ANSWERED ? [...notComplete.slice(media), ...notComplete.slice(0, media)] : notComplete;
-      const more = Object.fromEntries(Object.entries(report).filter(([, rows]) => rows.length > ANSWERED).map(([list, rows]) => [list, rows.length]));
+      const more: Record<string, number> = {};
+      if (notComplete.length > ANSWERED) more.notComplete = notComplete.length;
+      if (report.leftOut.length > ANSWERED) more.leftOut = report.leftOut.length;
+      if (onlyInStorage.objects.length > ANSWERED) more.onlyInStorage = onlyInStorage.objects.length;
       const finished = await writer.finish({ files: count, databases: databases.length, objects: copied.size,
-        notComplete: first.slice(0, ANSWERED), leftOut: report.leftOut.slice(0, ANSWERED), ...(Object.keys(more).length ? { all: more } : {}) });
+        notComplete: first.slice(0, ANSWERED), leftOut: report.leftOut.slice(0, ANSWERED),
+        onlyInStorage: { files: onlyInStorage.files, bytes: onlyInStorage.bytes, objects: onlyInStorage.objects.slice(0, ANSWERED) },
+        ...(Object.keys(more).length ? { all: more } : {}) });
       if (!notComplete.length) await recordCompleteCopy(state, finished.createdAt).catch(() => {});
       return finished;
     }

@@ -22,7 +22,10 @@ import {
 import { postsAbi } from "../packages/community/post-chain.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { canonical } from "../packages/community/common.ts";
-import { publicIpfsCache } from "../services/public-ipfs-cache.ts";
+import {
+  publicIpfsCache,
+  publicIpfsCacheKey,
+} from "../services/public-ipfs-cache.ts";
 import { verifyLoginOffline } from "../harness/login-verifier.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import {
@@ -153,6 +156,7 @@ async function makeHealthFixture(options?: {
   let configCalls = 0;
   let rpcCalls = 0;
   let ipfsCalls = 0;
+  let audioCalls = 0;
   let configError: Error | undefined;
   let failAudio = false;
   let holdConfig:
@@ -177,6 +181,7 @@ async function makeHealthFixture(options?: {
     if (cid === postCid) return new Response(postBytes);
     if (cid === lyricsCid) return new Response(firstSongFixture.lyricBytes);
     if (cid === audioCid) {
+      audioCalls++;
       if (failAudio) return new Response("corrupted", { status: 200 });
       return new Response(audioBytes);
     }
@@ -258,6 +263,7 @@ async function makeHealthFixture(options?: {
     drainWaitUntil,
     pendingCount: () => pendingWaitUntil.length,
     counts: () => ({ configCalls, rpcCalls, ipfsCalls }),
+    audioCalls: () => audioCalls,
     advanceMs: (delta: number) => {
       nowMs += delta;
     },
@@ -784,5 +790,34 @@ test("Web2 /health returns immediately without inline config/RPC waits, coalesce
     await withFailTimeout(Promise.all(pending.splice(0)), "web2 waitUntil");
   } finally {
     await runtime.dispose();
+  }
+});
+
+test("/health never writes files back to R2 and never downloads song audio", async () => {
+  const f = await makeHealthFixture();
+  try {
+    const postKey = publicIpfsCacheKey(postPin.uri, postPin.sha256);
+    const lyricsKey = publicIpfsCacheKey(lyricsPin.uri, lyricsPin.sha256);
+    const audioKey = publicIpfsCacheKey(audioPin.uri, audioPin.sha256);
+    f.setFailAudio(true);
+
+    const check = await f.callHealth(true, undefined, true);
+    assert.equal(check.status, 200);
+    assert.equal(check.body.firstSong, "ready");
+    assert.equal(check.body.firstSongCheck, "ready");
+    assert.equal(f.audioCalls(), 0, "/health must never download song audio");
+    assert.equal(await f.runtime.media.head(audioKey), null, "/health must never write song audio back");
+    assert.equal(await f.runtime.media.head(postKey), null, "/health must never write post manifest back");
+    assert.equal(await f.runtime.media.head(lyricsKey), null, "/health must never write lyrics back");
+
+    // Repeated refresh after TTL expires still downloads zero audio and writes nothing.
+    f.advanceMs(65_000);
+    const second = await f.callHealth(true, undefined, true);
+    assert.equal(second.body.firstSong, "ready");
+    assert.equal(f.audioCalls(), 0);
+    assert.equal(await f.runtime.media.head(audioKey), null);
+  } finally {
+    await f.drainWaitUntil();
+    await f.runtime.dispose();
   }
 });

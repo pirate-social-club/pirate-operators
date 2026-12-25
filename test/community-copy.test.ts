@@ -383,9 +383,12 @@ async function copyAndOpen(folder: string, readSpace: () => Promise<{ device: nu
   const done = await writeCommunityCopy({ site: SITE, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(copy),
     state: join(folder, "state"), keys: join(folder, "keys"), setup: join(folder, "setup"), steps: Buffer.from("{}"),
     policy, readSpace, ...(about ? { about } : {}) });
-  const { notComplete, leftOut } = await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
-  assert.deepEqual({ notComplete, leftOut }, { notComplete: done.notComplete, leftOut: done.leftOut });
-  return { opened, done };
+  const result = await openCopy({ copy, privateKeyFile: privateKey, folder: opened });
+  assert.deepEqual(
+    { notComplete: result.notComplete, leftOut: result.leftOut, onlyInStorage: result.onlyInStorage },
+    { notComplete: done.notComplete, leftOut: done.leftOut, onlyInStorage: done.onlyInStorage },
+  );
+  return { opened, done, result };
 }
 const roomy = async () => ({ device: 1, free: 2 ** 50 });
 
@@ -646,12 +649,14 @@ test("no copy without the community's own database, a key that setup made or a r
     INSERT INTO live_swarm_publication_events VALUES('c','${id}',1,'init.m4s'),('c','${id}',2,'live.m3u8');`;
   // Nothing of these has to be there.
   await database(main, `INSERT INTO media_submissions VALUES('staging/open','uploading'); INSERT INTO media_stems VALUES(NULL,'reserved');
-    ${video("expired", old, {}, "public-feed", old)} ${video("ready", old, { renditionKey: "video/old", renditionTrimmed: true })}
+    ${video("expired", old, {}, "public-feed", old)} ${video("ready", old, { renditionKey: "video/old", publicationConsent: "pirate.public-video/1", videoPost: { transactionHash: "0x" + "11".repeat(32) }, rendition: { bytes: 4096 }, renditionTrimmed: true })}
     ${video("ready", Date.now(), { renditionKey: "video/review-over" }, "private-review", old)}
     ${video("publishing", 0, { sourceKey: "video/just-removed" })}
     ${live("over", "ended", { replayUntilMs: old })} ${live("lost", "ended", { replayUntilMs: later, replayLostAtMs: 1 })}
     ${live("unseen", "preparing", { replayUntilMs: later })}`);
-  assert.deepEqual((await attempt()).notComplete, [], "no index, and nothing that needs one");
+  const initialCopy = await attempt();
+  assert.deepEqual(initialCopy.notComplete, [], "no index, and nothing that needs one");
+  assert.deepEqual(initialCopy.onlyInStorage, { files: 1, bytes: 4096, objects: [{ object: "video/old", bytes: 4096 }] });
   await put(folder, { "state/data/objects/media/blobs/0a": "song" });
   assert.deepEqual((await attempt()).notComplete, [noIndex], "files that nothing names");
   await rm(join(folder, "state/data/objects"), { recursive: true });
@@ -1377,6 +1382,108 @@ exec unshare --mount bash -ec '
   const lock = join(folder, "setup", SITE, "lock");
   const held = execFileSync("bash", ["-c", `exec 9<"$1"; flock -n 9; (sleep 30) >/dev/null 2>&1 & echo $!`, "-", lock], { encoding: "utf8" }).trim();
   try { await assert.rejects(run(), /setup_or_upgrade_running/); } finally { process.kill(Number(held)); }
+});
+
+test("community copy excuses only confirmed public dropped media, reports onlyInStorage separately, and keeps exit code 0 when complete", async t => {
+  const { folder, database } = await smallSite(t);
+  const now = Date.now();
+  const tx = "0x" + "ab".repeat(32);
+  const sha1 = "0x" + "11".repeat(32);
+  const sha2 = "0x" + "22".repeat(32);
+  const sha3 = "0x" + "33".repeat(32);
+  const cid1 = "bafkreiaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const cid2 = "bafkrebbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+  const cid3 = "bafkrecccccccccccccccccccccccccccccccc";
+  const cachedKey1 = `public-ipfs/v1/${cid1}/${sha1}`;
+  const cachedKey2 = `public-ipfs/v1/${cid2}/${sha2}`;
+  await database("state/data/db/one.sqlite", `
+    CREATE TABLE media_submissions(submission_id TEXT PRIMARY KEY, post_id TEXT, object_key TEXT, audio_bytes INTEGER, upload_state TEXT);
+    CREATE TABLE publication_jobs(submission_id TEXT PRIMARY KEY, phase TEXT, authority_json TEXT, progress_json TEXT);
+    CREATE TABLE karaoke_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE media_stems(object_key TEXT, state TEXT);
+    CREATE TABLE community_profiles(community_id TEXT, avatar_ref TEXT, cover_ref TEXT);
+    CREATE TABLE community_media(state TEXT, purpose TEXT, expires_at INTEGER, ready_at INTEGER, body TEXT);
+    INSERT INTO media_submissions VALUES
+      ('sub_pub_only_storage', 'post_1', 'staging/sub_pub_only_storage/1', 12000, 'sealed'),
+      ('sub_pub_still_cached', 'post_2', 'staging/sub_pub_still_cached/1', 15000, 'sealed'),
+      ('sub_pub_kept', 'post_3', 'staging/sub_pub_kept/1', 9000, 'sealed'),
+      ('sub_unpub_spoofed', 'post_4', 'staging/sub_unpub_spoofed/1', 8000, 'sealed'),
+      ('sub_withdrawn', 'post_5', 'staging/sub_withdrawn/1', 11000, 'sealed');
+    INSERT INTO publication_jobs VALUES
+      ('sub_pub_only_storage', 'published', '{"communityId":"c","artwork":{"version":1}}', '${JSON.stringify({ pin_audio: { pin: { uri: `ipfs://${cid1}`, sha256: sha1, byteLength: 12000, mediaType: "audio/mpeg" } } })}'),
+      ('sub_pub_still_cached', 'published', '{}', '${JSON.stringify({ pin_audio: { pin: { uri: `ipfs://${cid2}`, sha256: sha2, byteLength: 15000, mediaType: "audio/mpeg" } } })}'),
+      ('sub_pub_kept', 'published', '{}', '{}'),
+      ('sub_unpub_spoofed', 'pin_audio', '{}', '{}'),
+      ('sub_withdrawn', 'published', '{"communityId":"c"}', '${JSON.stringify({ pin_audio: { pin: { uri: `ipfs://${cid3}`, sha256: sha3, byteLength: 11000, mediaType: "audio/mpeg" } } })}');
+    INSERT INTO karaoke_state VALUES
+      ('mediaCache:stagingTrimmed:sub_pub_only_storage', '${now}'),
+      ('mediaCache:stagingTrimmed:sub_pub_still_cached', '${now}'),
+      ('mediaCache:stagingTrimmed:sub_unpub_spoofed', '${now}'),
+      ('mediaCache:stagingTrimmed:sub_withdrawn', '${now}'),
+      ('publicSong:c:post_5', '${JSON.stringify({ withdrawnAt: now })}');
+    INSERT INTO media_stems VALUES ('stems/sub_pub_only_storage/vocals', 'sealed');
+    INSERT INTO community_profiles VALUES ('c', '/api/public/authors/a/avatar/1', NULL);
+    INSERT INTO community_media VALUES
+      ('ready', 'public-feed', 9e15, ${now}, '${JSON.stringify({ renditionKey: "video/confirmed-trimmed", publicationConsent: "pirate.public-video/1", videoPost: { transactionHash: tx }, rendition: { bytes: 25000 }, renditionTrimmed: true })}'),
+      ('ready', 'public-feed', 9e15, ${now}, '${JSON.stringify({ renditionKey: "video/routine-confirmed-trimmed", danceIntent: "new_choreography", publicationConsent: "pirate.public-video/1", videoPost: { transactionHash: tx, routinePending: false }, rendition: { bytes: 30000 }, renditionTrimmed: true })}'),
+      ('ready', 'public-feed', 9e15, ${now}, '${JSON.stringify({ renditionKey: "video/no-consent-spoofed", videoPost: { transactionHash: tx }, renditionTrimmed: true })}'),
+      ('ready', 'public-feed', 9e15, ${now}, '${JSON.stringify({ renditionKey: "video/unconfirmed-spoofed", publicationConsent: "pirate.public-video/1", renditionTrimmed: true })}'),
+      ('ready', 'public-feed', 9e15, ${now}, '${JSON.stringify({ renditionKey: "video/routine-pending-spoofed", danceIntent: "new_choreography", publicationConsent: "pirate.public-video/1", videoPost: { transactionHash: tx, routinePending: true }, renditionTrimmed: true })}'),
+      ('ready', 'private-review', 9e15, ${now}, '${JSON.stringify({ renditionKey: "video/private-spoofed", publicationConsent: "pirate.public-video/1", videoPost: { transactionHash: tx }, renditionTrimmed: true })}'),
+      ('ready', 'public-feed', 9e15, ${now}, '${JSON.stringify({ renditionKey: "video/recent-kept", publicationConsent: "pirate.public-video/1", videoPost: { transactionHash: tx } })}');
+  `);
+  // Put cachedKey2 (song 2) into the server index so song 2 is still in the copy and NOT onlyInStorage.
+  await database("state/data/objects/miniflare-R2BucketObject/index.sqlite", `
+    CREATE TABLE _mf_objects(blob_id TEXT, key TEXT, size INTEGER, etag TEXT);
+    INSERT INTO _mf_objects(blob_id, key, size) VALUES
+      ('0b', 'public-checked-state/v1/c.json', 2),
+      ('0c', '${cachedKey2}', 2);
+  `);
+  await put(folder, {
+    "state/data/objects/media/blobs/0b": "{}",
+    "state/data/objects/media/blobs/0c": "ok",
+  });
+  const { done, result } = await copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "check-")));
+  const missing = done.notComplete.map(row => row.object).sort();
+  assert.deepEqual(missing, [
+    "profile-media/c/api/public/authors/a/avatar/1",
+    "song-artwork/c/post_1/1",
+    "staging/sub_pub_kept/1",
+    "staging/sub_unpub_spoofed/1",
+    "staging/sub_withdrawn/1",
+    "stems/sub_pub_only_storage/vocals",
+    "video/no-consent-spoofed",
+    "video/private-spoofed",
+    "video/recent-kept",
+    "video/routine-pending-spoofed",
+    "video/unconfirmed-spoofed",
+  ]);
+  // A withdrawn song's missing file is never excused as public and is listed as withdrawn.
+  const withdrawnEntry = done.notComplete.find(row => row.object === "staging/sub_withdrawn/1");
+  assert.equal(withdrawnEntry?.reason, "withdrawn song: the site's index of media does not name it");
+  const expectedStorageOnly = {
+    files: 3,
+    bytes: 12000 + 25000 + 30000,
+    objects: [
+      { object: cachedKey1, bytes: 12000 },
+      { object: "video/confirmed-trimmed", bytes: 25000 },
+      { object: "video/routine-confirmed-trimmed", bytes: 30000 },
+    ],
+  };
+  assert.deepEqual(done.onlyInStorage, expectedStorageOnly);
+  assert.deepEqual(result.onlyInStorage, expectedStorageOnly);
+
+  // When every required file is present, notComplete is empty (exit 0) while onlyInStorage still lists external media.
+  for (const [index, key] of missing.entries()) {
+    const id = `a${index}`;
+    await database("state/data/objects/miniflare-R2BucketObject/index.sqlite",
+      `INSERT INTO _mf_objects(blob_id, key, size) VALUES('${id}', '${key}', 2);`);
+    await put(folder, { [`state/data/objects/media/blobs/${id}`]: "ok" });
+  }
+  const clean = await copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "clean-")));
+  assert.deepEqual(clean.done.notComplete, []);
+  assert.deepEqual(clean.done.onlyInStorage, expectedStorageOnly);
+  assert.deepEqual(clean.result.onlyInStorage, expectedStorageOnly);
 });
 
 // Ways to fail: a copy whose database lacks the installation record, active upgrade row,

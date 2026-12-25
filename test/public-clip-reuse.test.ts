@@ -10,11 +10,30 @@ import { canonical } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
+import {
+  MEDIA_CACHE_MIN_AGE_MS,
+  MEDIA_ROOM_PATH,
+  POST_ROOM_LOW,
+  WRITE_BACK_ROOM_MIN,
+} from "../packages/community-media/room.ts";
 import { PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
+import { VIDEO_HELD_PATH } from "../packages/community-media/video-pin.ts";
 import { videoManifest } from "../packages/community-media/video-post.ts";
+import { communityTick } from "../services/community-application.ts";
 import { CommunityMedia, type CommunityMediaPorts } from "../services/community-media.ts";
+import {
+  ipfsNotBeforeKey,
+  readMediaNotBefore,
+  resetMediaNotBefore,
+  stagingNotBeforeKey,
+  videoNotBeforeKey,
+  writeMediaCacheClock,
+} from "../services/media-cache-state.ts";
+import { publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
 import { chainUnreachable } from "../services/public-chain-watch.ts";
 import { PublicResultStore } from "../services/public-result-store.ts";
+import { PUBLIC_WARM_IDLE_MS } from "../services/public-result-warmup.ts";
+import { createPublicResults } from "../services/public-song-feed.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
 import { web2Publisher } from "./fixtures/web2-first-song-chain.ts";
 
@@ -200,10 +219,23 @@ test("a play under way and the next feed outlast the deletion of the local copy"
     id = ids[0]!,
     repository = new MediaRepository(db, config.communityId),
     media = env.MEDIA;
+  const expired = Date.now() - 1_000;
   await db
     .prepare("UPDATE community_media SET body=json_set(body,'$.readyAt',?) WHERE id=?")
     .bind(Date.now() - PUBLIC_RETENTION_MS, id)
     .run();
+  await resetMediaNotBefore(db, videoNotBeforeKey(config.communityId, id), expired);
+  const subs = await db
+    .prepare("SELECT submission_id FROM media_submissions")
+    .all<{ submission_id: string }>();
+  for (const sub of subs.results) {
+    await resetMediaNotBefore(
+      db,
+      stagingNotBeforeKey(config.communityId, sub.submission_id),
+      expired,
+    );
+  }
+  await writeMediaCacheClock(db, config.communityId, Date.now(), true);
   const { renditionKey, videoPost } = await repository.get(id),
     file = new Uint8Array(await (await media.get(renditionKey!))!.arrayBuffer());
   f.chain.contents.set(videoPost!.video.uri.slice(7), file);
@@ -244,17 +276,46 @@ test("a play under way and the next feed outlast the deletion of the local copy"
   try {
     await Promise.race([reached.promise, playing.then(() => assert.fail("the play did not read the local copy"))]);
     // The scheduler's own sweep. Only the storage and the gateway are simulated.
-    await new CommunityMedia({
+    // Published song staging (priority 0) trims before the video clip (priority 1).
+    const maintenance = new CommunityMedia({
       repository,
       bucket: media,
       now: Date.now,
       enqueue: async () => {},
+      cacheLimitBytes: 0,
       video: {
         posting: () => ({ config, publisher: web2Publisher }),
         pin: async () => Response.json({ storage: "held" }),
-        reads: { transport: async () => new Response(file) },
+        reads: {
+          transport: async (request: Request) => {
+            const bytes = new Uint8Array(
+              f.chain.contents.get(new URL(request.url).pathname.slice(6)) ??
+                file,
+            );
+            const range = request.headers.get("range");
+            const match = range ? /^bytes=(\d+)-(\d+)$/.exec(range) : null;
+            if (match) {
+              const start = Number(match[1]);
+              const end = Math.min(Number(match[2]), bytes.length - 1);
+              if (start >= 0 && start <= end && start < bytes.length) {
+                return new Response(
+                  new Uint8Array(bytes.subarray(start, end + 1)),
+                  {
+                    status: 206,
+                    headers: {
+                      "content-range": `bytes ${start}-${end}/${bytes.length}`,
+                    },
+                  },
+                );
+              }
+            }
+            return new Response(bytes);
+          },
+        },
       },
-    } as unknown as CommunityMediaPorts).recover();
+    } as unknown as CommunityMediaPorts);
+    for (let sweep = 0; sweep < 3 && !(await repository.get(id)).renditionTrimmed; sweep++)
+      await maintenance.recover();
     assert.equal(await media.head(renditionKey!), null);
     assert.equal((await repository.get(id)).renditionTrimmed, true);
   } finally {
@@ -271,6 +332,69 @@ test("a play under way and the next feed outlast the deletion of the local copy"
   assert.ok(await media.head(renditionKey!), "restored locally after fresh check");
   const warm = await ask(`/api/media/${id}/playback`);
   assert.deepEqual([warm.status, warm.chainReads], [200, 0], "restored copy stays warm");
+
+  // Cold feed refresh without any cached song audio or songAudioDuration row uses
+  // the clip's own publicSong.durationSamples and never downloads song audio.
+  const revRow = await db
+    .prepare(
+      "SELECT manifest_json FROM public_post_revisions WHERE community_id=? AND json_extract(manifest_json,'$.kind')='song' ORDER BY revision DESC LIMIT 1",
+    )
+    .bind(config.communityId)
+    .first<{ manifest_json: string }>();
+  const songManifest = JSON.parse(revRow!.manifest_json) as {
+    media: Array<{ role: string; uri: string; sha256: `0x${string}` }>;
+  };
+  const songAudio = songManifest.media.find((m) => m.role === "audio")!;
+  const songAudioKey = publicIpfsCacheKey(songAudio.uri, songAudio.sha256);
+  const songAudioCid = songAudio.uri.slice(7);
+  await media.delete(songAudioKey);
+  await db
+    .prepare("DELETE FROM karaoke_state WHERE key LIKE 'songAudioDuration:%'")
+    .run();
+  env.PUBLIC_RESULTS = undefined;
+  const savedSongBytes = f.chain.contents.get(songAudioCid);
+  f.chain.contents.delete(songAudioCid);
+  try {
+    const coldFeed = await ask("/api/media/feed");
+    assert.equal(coldFeed.status, 200, "cold feed refresh must not download song audio");
+    assert.equal(
+      (JSON.parse(coldFeed.text) as { items: Array<{ id: string }> }).items[0]?.id,
+      id,
+    );
+    assert.equal(
+      await media.head(songAudioKey),
+      null,
+      "feed refresh must never write evicted song audio back",
+    );
+
+    // A clip with a wrong duration length is refused at feed refresh with zero audio downloads.
+    const origBodyRow = await db
+      .prepare("SELECT body FROM community_media WHERE id=?")
+      .bind(id)
+      .first<{ body: string }>();
+    const readsBefore = f.chain.documentReads.filter((u) => u.includes(songAudioCid)).length;
+    await db
+      .prepare("UPDATE community_media SET body=json_set(body,'$.publicSong.durationSamples',100) WHERE id=?")
+      .bind(id)
+      .run();
+    try {
+      const badFeed = await ask("/api/media/feed");
+      assert.equal(badFeed.status, 200);
+      assert.deepEqual((JSON.parse(badFeed.text) as { items: unknown[] }).items, []);
+      assert.equal(
+        f.chain.documentReads.filter((u) => u.includes(songAudioCid)).length,
+        readsBefore,
+        "wrong-length clip refusal must not download song audio",
+      );
+    } finally {
+      await db
+        .prepare("UPDATE community_media SET body=? WHERE id=?")
+        .bind(origBodyRow!.body, id)
+        .run();
+    }
+  } finally {
+    if (savedSongBytes) f.chain.contents.set(songAudioCid, savedSongBytes);
+  }
 });
 
 test("an externally hidden clip is refused and never written back even while proof reuse is warm", { timeout: 240_000 }, async (t) => {
@@ -403,4 +527,255 @@ test("a clip removed by its author or the community owner leaves the kept answer
       }
       assert.equal((await ask(`/api/media/${third}/playback`)).status, 200, "another clip stays");
     });
+});
+
+test("quiet-site ticks still run cache cleanup and non-visitor fetch-backs without waking feed renewals", { timeout: 240_000 }, async (t) => {
+  const { f, ids } = await publishedClips(1);
+  t.after(f.close);
+  const { env, db } = f.application;
+  const config = f.application.configuration();
+  const id = ids[0]!;
+  const repository = new MediaRepository(db, config.communityId);
+  const media = env.MEDIA;
+  const record = await repository.get(id);
+  const renditionKey = record.renditionKey!;
+  const videoBytes = new Uint8Array(await (await media.get(renditionKey))!.arrayBuffer());
+  f.chain.contents.set(record.videoPost!.video.uri.slice(7), videoBytes);
+
+  const sub = await db
+    .prepare(
+      `SELECT s.submission_id, s.post_id, s.object_key
+       FROM media_submissions s
+       JOIN publication_jobs j ON j.submission_id=s.submission_id
+       WHERE j.phase='published' LIMIT 1`,
+    )
+    .first<{ submission_id: string; post_id: string; object_key: string }>();
+  assert.ok(sub);
+  const songPostId = sub.post_id;
+  const stagingKey = sub.object_key;
+  const proofRes = await f.application.fetch(`/api/public/posts/${songPostId}/proof`);
+  assert.equal(proofRes.status, 200);
+  const proofAudio = (
+    (await proofRes.json()) as {
+      post: {
+        media: Array<{
+          role: string;
+          uri: string;
+          sha256: `0x${string}`;
+          byteLength: number;
+        }>;
+      };
+    }
+  ).post.media.find((m) => m.role === "audio")!;
+  const audioCacheKey = publicIpfsCacheKey(proofAudio.uri, proofAudio.sha256);
+  const audioPath = `/api/public/posts/${songPostId}/audio`;
+  const audioStoreKey = `songaudio:${config.communityId}:${songPostId}`;
+
+  let diskFree = WRITE_BACK_ROOM_MIN + 10_000_000;
+  let heldChecks = 0;
+  env.COMMUNITY_PIN_SERVICE = {
+    fetch: async (request: Request) => {
+      const pathname = new URL(request.url).pathname;
+      if (pathname === MEDIA_ROOM_PATH) {
+        return Response.json({ bytes: diskFree, uploads: diskFree, below: 0 });
+      }
+      if (pathname === VIDEO_HELD_PATH) {
+        heldChecks++;
+        return Response.json({ storage: "held" });
+      }
+      return new Response("unexpected", { status: 404 });
+    },
+  } as unknown as NonNullable<typeof env.COMMUNITY_PIN_SERVICE>;
+
+  let audioOldUpload = false;
+  let oldUploadMs = Date.now() - MEDIA_CACHE_MIN_AGE_MS - 60_000;
+  env.MEDIA = new Proxy(media, {
+    get(target, prop) {
+      if (prop === "list") {
+        return async (options?: Parameters<typeof media.list>[0]) => {
+          const page = await target.list(options);
+          if (!audioOldUpload) return page;
+          return {
+            ...page,
+            objects: page.objects.map((item) =>
+              item.key === audioCacheKey
+                ? { ...item, uploaded: new Date(oldUploadMs) }
+                : item,
+            ),
+          };
+        };
+      }
+      const value: unknown = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  t.after(() => {
+    env.MEDIA = media;
+  });
+
+  let now = Date.now();
+  const MINUTE = 60_000;
+  let refreshes: Promise<unknown>[] = [];
+  const store = createPublicResults(() => now);
+  env.PUBLIC_RESULTS = store;
+  env.LIVE_WAIT_UNTIL = (work) => {
+    refreshes.push(work);
+  };
+  const settleRefreshes = async () => {
+    await Promise.allSettled(refreshes);
+    refreshes = [];
+  };
+
+  // Warm the site: cache song audio, warm public feeds, and let one active tick
+  // save CheckedState and enable Dance for the song.
+  const fullSongRes = await f.application.fetch(audioPath);
+  assert.equal(fullSongRes.status, 200);
+  const songBytes = new Uint8Array(await fullSongRes.arrayBuffer());
+  assert.equal(songBytes.byteLength, proofAudio.byteLength);
+  assert.ok(await media.head(audioCacheKey), "song audio cached on warm play");
+  assert.equal((await f.application.fetch("/api/feed")).status, 200);
+  assert.equal((await f.application.fetch("/api/media/feed")).status, 200);
+  await settleRefreshes();
+  now += MINUTE;
+  await communityTick(env);
+  await settleRefreshes();
+  assert.ok(store.peek(`songs:${config.communityId}`), "active tick warmed songs");
+  assert.ok(store.peek(`clips:${config.communityId}:20`), "active tick warmed clips");
+
+  // Go quiet past the 10-minute idle cutoff and expire all three protection dates.
+  now += PUBLIC_WARM_IDLE_MS;
+  assert.equal(store.peek(`songs:${config.communityId}`), undefined);
+  assert.equal(store.peek(`clips:${config.communityId}:20`), undefined);
+  const expiredBase = Date.now() - 10_000;
+  oldUploadMs = expiredBase - MEDIA_CACHE_MIN_AGE_MS;
+  audioOldUpload = true;
+  const stagingNotBefore = stagingNotBeforeKey(config.communityId, sub.submission_id);
+  const videoNotBefore = videoNotBeforeKey(config.communityId, id);
+  const audioNotBefore = ipfsNotBeforeKey(config.communityId, proofAudio.uri, proofAudio.sha256);
+  await resetMediaNotBefore(db, stagingNotBefore, expiredBase);
+  await resetMediaNotBefore(db, videoNotBefore, expiredBase + 1_000);
+  await resetMediaNotBefore(db, audioNotBefore, expiredBase + 2_000);
+  await writeMediaCacheClock(db, config.communityId, Date.now(), true);
+
+  // Low disk room triggers cache trimming on quiet ticks without waking feeds.
+  diskFree = POST_ROOM_LOW - 1;
+  for (const [step, expectedGone, label] of [
+    [1, stagingKey, "priority-0 song staging"],
+    [2, renditionKey, "priority-1 published video"],
+    [3, audioCacheKey, "priority-1 cached song audio"],
+  ] as const) {
+    now += MINUTE;
+    await f.chain.rpc("anvil_mine", ["0x1", "0x0"]);
+    const tagStart = f.chain.blockTags.length;
+    await communityTick(env);
+    assert.equal(
+      f.chain.blockTags.slice(tagStart).filter((tag) => tag === "safe").length,
+      1,
+      `quiet cleanup tick ${step} must make only the single authority safe read`,
+    );
+    assert.equal(await media.head(expectedGone), null, `quiet tick ${step} trimmed ${label}`);
+    assert.equal(store.peek(`songs:${config.communityId}`), undefined, `quiet tick ${step} must not wake songs`);
+    assert.equal(store.peek(`clips:${config.communityId}:20`), undefined, `quiet tick ${step} must not wake clips`);
+  }
+  assert.equal(heldChecks, 6, "all three quiet trims completed both storage pin checks");
+  assert.equal((await repository.get(id)).renditionTrimmed, true);
+
+  // Non-visitor fetch-backs run on the quiet site without waking it: first while
+  // disk room is low (serves bytes without writing back), then with room (restores).
+  audioOldUpload = false;
+  const lowVideo = await f.application.fetch(`/api/media/${id}/playback`, {
+    headers: { "X-Pirate-Setup-Nonce": "quiet-probe-1" },
+  });
+  assert.equal(lowVideo.status, 200);
+  assert.deepEqual(new Uint8Array(await lowVideo.arrayBuffer()), videoBytes);
+  assert.equal(await media.head(renditionKey), null, "low room serves video without write-back");
+
+  const lowVideoSeek = await f.application.fetch(`/api/media/${id}/playback`, {
+    headers: { "X-Pirate-Setup-Nonce": "quiet-probe-1b", range: "bytes=0-3" },
+  });
+  assert.equal(lowVideoSeek.status, 206);
+  assert.deepEqual(new Uint8Array(await lowVideoSeek.arrayBuffer()), videoBytes.slice(0, 4));
+  assert.equal(await media.head(renditionKey), null, "low-room reuse serves seeks without write-back");
+
+  const lowSong = await f.application.fetch(audioPath, {
+    headers: { "X-Pirate-Setup-Nonce": "quiet-probe-2" },
+  });
+  assert.equal(lowSong.status, 200);
+  assert.deepEqual(new Uint8Array(await lowSong.arrayBuffer()), songBytes);
+  assert.equal(await media.head(audioCacheKey), null, "low room serves song without write-back");
+
+  diskFree = WRITE_BACK_ROOM_MIN + 10_000_000;
+  const restoredVideo = await f.application.fetch(`/api/media/${id}/playback`, {
+    headers: { "X-Pirate-Setup-Nonce": "quiet-probe-3" },
+  });
+  assert.equal(restoredVideo.status, 200);
+  assert.deepEqual(new Uint8Array(await restoredVideo.arrayBuffer()), videoBytes);
+  assert.ok(await media.head(renditionKey), "video restored locally on quiet site");
+  assert.equal((await repository.get(id)).renditionTrimmed, undefined);
+
+  const restoredSong = await f.application.fetch(audioPath, {
+    headers: { "X-Pirate-Setup-Nonce": "quiet-probe-4" },
+  });
+  assert.equal(restoredSong.status, 200);
+  assert.deepEqual(new Uint8Array(await restoredSong.arrayBuffer()), songBytes);
+  assert.ok(await media.head(audioCacheKey), "song restored locally on quiet site");
+
+  now += MINUTE;
+  await f.chain.rpc("anvil_mine", ["0x1", "0x0"]);
+  const afterProbeTags = f.chain.blockTags.length;
+  await communityTick(env);
+  assert.equal(f.chain.blockTags.slice(afterProbeTags).filter((tag) => tag === "safe").length, 1);
+  assert.equal(store.peek(`songs:${config.communityId}`), undefined, "non-visitor fetch-back must not wake quiet site");
+  assert.equal(store.peek(`clips:${config.communityId}:20`), undefined, "non-visitor fetch-back must not wake clips");
+
+  // Songs-only quiet tick (no Dance runtime) also trims cached song audio without waking feeds.
+  const danceProfile = env.COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON!;
+  const songsOnlyProfile = JSON.parse(danceProfile) as { activities: Record<string, unknown> };
+  songsOnlyProfile.activities.dance = null;
+  env.COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON = JSON.stringify(songsOnlyProfile);
+  audioOldUpload = true;
+  oldUploadMs = Date.now() - MEDIA_CACHE_MIN_AGE_MS - 60_000;
+  await resetMediaNotBefore(db, audioNotBefore, Date.now() - 1_000);
+  diskFree = POST_ROOM_LOW - 1;
+  try {
+    now += MINUTE;
+    await f.chain.rpc("anvil_mine", ["0x1", "0x0"]);
+    const songsOnlyTags = f.chain.blockTags.length;
+    await communityTick(env);
+    assert.equal(f.chain.blockTags.slice(songsOnlyTags).filter((tag) => tag === "safe").length, 1);
+    assert.equal(await media.head(audioCacheKey), null, "songs-only quiet tick trims song audio cache");
+    assert.equal(store.peek(`songs:${config.communityId}`), undefined, "songs-only quiet tick must not wake site");
+  } finally {
+    env.COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON = danceProfile;
+    audioOldUpload = false;
+  }
+
+  // A real visitor fetching back the trimmed song restores R2, keeps the #719 proof
+  // so the next seek takes zero chain reads, and resumes feed renewals on the next tick.
+  diskFree = WRITE_BACK_ROOM_MIN + 10_000_000;
+  const visitorPlay = await f.application.fetch(audioPath, {
+    headers: { range: "bytes=0-63" },
+  });
+  assert.equal(visitorPlay.status, 206);
+  assert.deepEqual(new Uint8Array(await visitorPlay.arrayBuffer()), songBytes.slice(0, 64));
+  await settleRefreshes();
+  assert.ok(await media.head(audioCacheKey), "visitor playback restored song audio");
+  assert.ok(store.peek(audioStoreKey), "visitor playback kept #719 song audio proof");
+  const seekStart = f.chain.rpcMethods.length;
+  const visitorSeek = await f.application.fetch(audioPath, {
+    headers: { range: "bytes=64-127" },
+  });
+  assert.equal(visitorSeek.status, 206);
+  assert.equal(f.chain.rpcMethods.length - seekStart, 0, "next seek uses kept #719 proof with zero chain reads");
+  assert.deepEqual(new Uint8Array(await visitorSeek.arrayBuffer()), songBytes.slice(64, 128));
+  await settleRefreshes();
+  assert.ok(
+    ((await readMediaNotBefore(db, config.communityId)).dates.get(audioNotBefore) ?? 0) >=
+      Date.now() + MEDIA_CACHE_MIN_AGE_MS - 60_000,
+    "restored song received fresh 7-day notBefore",
+  );
+  now += MINUTE;
+  await communityTick(env);
+  await settleRefreshes();
+  assert.ok(store.peek(`songs:${config.communityId}`), "real visitor resumes feed renewal on next tick");
 });

@@ -299,7 +299,10 @@ async function signedVideoRequest(request: Request, config: VideoPinSite, path: 
     intent = object(message.intent);
   const role = scope.role;
   insist(
-    role === "video" || role === "manifest" || role === "hidden",
+    role === "video" ||
+      role === "manifest" ||
+      role === "hidden" ||
+      (path === VIDEO_HELD_PATH && role === "audio"),
     "video_pin_invalid",
   );
   insist(
@@ -329,7 +332,12 @@ export async function videoHeld(
 ) {
   await input.lease.assertHeld();
   const { message, intent, role, bytes } = await signedVideoRequest(request, config, VIDEO_HELD_PATH);
-  insist(message.action === "held" && !bytes.length && role === "video", "video_held_invalid");
+  insist(
+    message.action === "held" &&
+      !bytes.length &&
+      (role === "video" || role === "audio"),
+    "video_held_invalid",
+  );
   const root = ipfsUri(intent.uri).slice(7),
     limit = AbortSignal.any([request.signal, AbortSignal.timeout(HELD_MS)]);
   // Without a number this is the token in use now, so a file that is only in an
@@ -358,6 +366,7 @@ export function videoPins(
   ) {
     await input.lease.assertHeld();
     const { message, scope, intent, role, bytes } = parsed;
+    insist(role !== "audio", "video_pin_invalid");
     const first = hashJson(scope),
       later = message.action === "pin" && role === "hidden" && (await isLaterPage(db, first, { scope, intent }, bytes, config)),
       id = later ? hashJson({ scope, intent }) : first;

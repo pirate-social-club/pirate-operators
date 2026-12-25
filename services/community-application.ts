@@ -161,6 +161,7 @@ import {
   createDanceProtectedHostProducers,
 } from "./dance-protected-host.ts";
 import { publicIpfsCache } from "./public-ipfs-cache.ts";
+import { trimPublishedMediaCache } from "./published-media-cache.ts";
 import {
   beginCreatorConnection,
   completeCreatorConnection,
@@ -1223,6 +1224,7 @@ function dependencies(
       registrationBlock,
       background: attended(env.LIVE_WAIT_UNTIL),
       contentCache: publicIpfsCache(env.MEDIA, () => mediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin)),
+      now: env.CLOCK_NOW,
       configurationHistory,
       configurationBlock: async () => {
         const { web2Registration: read, provisional } = await loadSnapshot();
@@ -1274,7 +1276,7 @@ function dependencies(
               privatePractice,
               ordinaryPublicReads,
               async () => (await readHistory()).at(-1)!,
-              undefined,
+              env.CLOCK_NOW,
               keptSongs && { kept: keptSongs, showing: kept === "reused" },
               danceDb,
             )
@@ -3871,6 +3873,7 @@ async function maintainWeb2Media(
   config: CommunityConfig,
   provided?: CommunityDependencies,
 ) {
+  let ranMediaCache = false;
   let runtime: CommunityPrivateDance | null = null;
   try {
     try {
@@ -3888,11 +3891,41 @@ async function maintainWeb2Media(
       }
       throw error;
     }
-    await runtime?.tick({ reuseConfiguration: true });
+    if (runtime) {
+      await runtime.tick({ reuseConfiguration: true });
+      ranMediaCache = true;
+    }
   } finally {
     // After the tick: a new selection advances the host context revision that
     // the tick's own decisions are checked against.
     await enableWeb2Dance(env, deployment, ports, config, provided, undefined, runtime);
+  }
+  // Songs-only sites have no Dance runtime; still bound their published song cache.
+  if (
+    !ranMediaCache &&
+    env.COMMUNITY_PIN_SERVICE &&
+    env.MEDIA &&
+    /^0x[0-9a-f]{64}$/i.test(env.COMMUNITY_PUBLISHER_PRIVATE_KEY ?? "")
+  ) {
+    const publisher = privateKeyToAccount(
+      env.COMMUNITY_PUBLISHER_PRIVATE_KEY as Hex,
+    );
+    await trimPublishedMediaCache({
+      db: env.DB,
+      bucket: env.MEDIA,
+      communityId: config.communityId,
+      now: ports.now ?? env.CLOCK_NOW ?? Date.now,
+      posting: () => ({ config, publisher }),
+      pin: (request) => env.COMMUNITY_PIN_SERVICE!.fetch(request),
+      transport:
+        ports.publicReads?.transport ?? communityIpfsTransport(deployment),
+      diskRoom: () =>
+        readMediaDisk(
+          env.COMMUNITY_PIN_SERVICE,
+          deployment.origin,
+          10_000,
+        ).then((disk) => disk?.uploads),
+    });
   }
 }
 /** Dance for the published songs of a Web2 community that chose it: the songs
@@ -4527,7 +4560,7 @@ function withWeb2Dance(
         practice,
         resolvedReads,
         freshAuthority(ports, deployment),
-        ports.now,
+        ports.now ?? env.CLOCK_NOW,
       ),
     };
   }

@@ -238,6 +238,7 @@ async function pollRendererHealth(
 export async function superviseCommunityDanceRenderer(options: {
   stateRoot: string;
   readbackKeyFile: string;
+  mediaObjectsDir?: string;
   ffmpegPath?: string;
   ffprobePath?: string;
   renderTimeoutMs?: number;
@@ -265,6 +266,9 @@ export async function superviseCommunityDanceRenderer(options: {
     readbackKeyFile: options.readbackKeyFile,
     tempRoot,
     audioCacheDir,
+    mediaObjectsDir: options.mediaObjectsDir
+      ? resolve(options.mediaObjectsDir)
+      : resolve(root, "data/objects"),
     ipfsGateways: [...(options.ipfsGateways ?? publicGateways)],
     ...(options.ffmpegPath ? { ffmpegPath: options.ffmpegPath } : {}),
     ...(options.ffprobePath ? { ffprobePath: options.ffprobePath } : {}),
@@ -434,6 +438,9 @@ export async function openInstalledCommunityDanceRenderer(
         stateRoot,
         readbackKeyFile: policy.graph.readbackKeyFile,
         ...danceRenderer,
+        ...(policy.graph.stateRoots?.objects
+          ? { mediaObjectsDir: policy.graph.stateRoots.objects }
+          : {}),
       });
     } catch (error) {
       if (

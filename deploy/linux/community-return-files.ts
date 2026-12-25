@@ -190,6 +190,49 @@ const readOr = async (path: string) => readFile(path, "utf8").catch((error: Node
   throw error;
 });
 
+const SQLITE_HEADER = Buffer.from("SQLite format 3\0", "utf8");
+
+/** Clears per-file media cache protection deadlines and clock anchors on the
+ * returned application DB so every restored file starts with seven fresh days. */
+async function resetReturnedMediaCacheDates(state: string, names: string[]) {
+  for (const path of names) {
+    if (!/^data\/db\/([\w.-]+\/)*[\w.-]+\.sqlite$/.test(path)) continue;
+    const filePath = join(state, path);
+    const handle = await open(filePath, "r");
+    let isSqlite = false;
+    try {
+      const magic = Buffer.alloc(SQLITE_HEADER.length);
+      const { bytesRead } = await handle.read(magic, 0, magic.length, 0);
+      isSqlite = bytesRead === SQLITE_HEADER.length && magic.equals(SQLITE_HEADER);
+    } finally {
+      await handle.close();
+    }
+    if (!isSqlite) continue;
+    const db = new DatabaseSync(filePath);
+    try {
+      if (
+        !db
+          .prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='karaoke_state'")
+          .get()
+      ) {
+        continue;
+      }
+      const hasRows = db
+        .prepare(
+          "SELECT 1 FROM karaoke_state WHERE key LIKE 'mediaNotBefore:%' OR key LIKE 'mediaCache:clock:%' LIMIT 1",
+        )
+        .get();
+      if (!hasRows) continue;
+      db.exec("PRAGMA synchronous = FULL;");
+      db.prepare(
+        "DELETE FROM karaoke_state WHERE key LIKE 'mediaNotBefore:%' OR key LIKE 'mediaCache:clock:%'",
+      ).run();
+    } finally {
+      db.close();
+    }
+  }
+}
+
 /** Puts an opened copy into the folders that a fresh setup just made. The guard
  * is first, so nothing starts on a half placed community, and the identities are
  * last, because setup takes their presence for a complete set. A cut run goes on
@@ -250,6 +293,9 @@ export async function placeCommunityReturn(input: {
     written[root].push(target);
     count++;
   }
+  // Reset persisted media-cache "not before" dates so every restored file gets
+  // seven fresh days from the returned server's first maintenance sweep.
+  await resetReturnedMediaCacheDates(input.state, names.state);
   // With only one token ever, the first one of this server has its number already.
   const highest = lastToken(join(opened, "state"), names.state), last = highest > 1 ? highest : 0;
   const roots = storedRoots(join(opened, "state"), names.state);

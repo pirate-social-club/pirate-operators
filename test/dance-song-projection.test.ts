@@ -24,6 +24,11 @@ import {
   createDancePublishedSongProjection,
   probeDanceSongAudio,
 } from "../services/dance-song-projection.ts";
+import { readMediaNotBefore } from "../services/media-cache-state.ts";
+import {
+  publicIpfsCache,
+  publicIpfsCacheKey,
+} from "../services/public-ipfs-cache.ts";
 
 const h = (s: string) => keccak256(new TextEncoder().encode(s));
 
@@ -462,5 +467,149 @@ test("server-owned song projection proves verified post terms and refuses revisi
   } finally {
     await allowed.dispose();
     await blocked.dispose();
+  }
+});
+
+test("song projection reuses measured duration without downloading evicted audio, re-caching it, or counting as played", async () => {
+  const f = await publishedCatalogSongFixture("Cached duration song", true);
+  try {
+    const cid = f.audio.uri.slice(7);
+    const cacheKey = publicIpfsCacheKey(f.audio.uri, f.audio.sha256);
+    const contentCache = publicIpfsCache(f.f.media);
+    let audioDownloads = 0;
+    const baseTransport = f.reads.transport;
+    const key = songKeyOf({
+      chainId: 6343,
+      posts: f.config.postsContract,
+      communityId: f.config.communityId,
+      postId: f.post.postId,
+    });
+    const projection = createDancePublishedSongProjection({
+      db: f.f.db,
+      config: f.config,
+      reads: {
+        ...f.reads,
+        contentCache,
+        transport: async (request) => {
+          if (new URL(request.url).pathname.endsWith(cid)) audioDownloads++;
+          return baseTransport(request);
+        },
+      },
+      currentConfiguration: async () => f.config,
+    });
+
+    // With an already-published clip's publicSong.durationSamples, even an
+    // uncached song with no songAudioDuration row and offline audio storage
+    // downloads zero song audio bytes and writes nothing to R2.
+    assert.equal(await f.f.media.head(cacheKey), null);
+    let offlineAudioCalls = 0;
+    const offlineReads = {
+      ...f.reads,
+      contentCache,
+      transport: async (request: Request) => {
+        if (new URL(request.url).pathname.endsWith(cid)) {
+          offlineAudioCalls++;
+          return new Response("offline", { status: 503 });
+        }
+        return baseTransport(request);
+      },
+    };
+    const offlineProjection = createDancePublishedSongProjection({
+      db: f.f.db,
+      config: f.config,
+      reads: offlineReads,
+      currentConfiguration: async () => f.config,
+    });
+    const manifestSha256 = hashJson(f.post);
+    const fromClipRecord = await offlineProjection(key, 1, undefined, {
+      postId: f.post.postId,
+      manifestSha256,
+      audioSha256: f.audio.sha256.slice(2),
+      durationSamples: 250 * 1152,
+    });
+    assert.equal(offlineAudioCalls, 0);
+    assert.equal(fromClipRecord.durationSamples, 250 * 1152);
+    assert.equal(await f.f.media.head(cacheKey), null);
+    assert.equal(
+      (await readMediaNotBefore(f.f.db, f.config.communityId)).dates.size,
+      0,
+    );
+    // Mismatched or invalid duration info on a clip is refused immediately
+    // without downloading song audio from IPFS.
+    for (const bad of [
+      {
+        postId: f.post.postId,
+        manifestSha256: `0x${"ff".repeat(32)}`,
+        audioSha256: f.audio.sha256.slice(2),
+        durationSamples: 250 * 1152,
+      },
+      {
+        postId: `0x${"ee".repeat(32)}`,
+        manifestSha256,
+        audioSha256: f.audio.sha256.slice(2),
+        durationSamples: 250 * 1152,
+      },
+      {
+        postId: f.post.postId,
+        manifestSha256,
+        audioSha256: "00".repeat(32),
+        durationSamples: 250 * 1152,
+      },
+      {
+        postId: f.post.postId,
+        manifestSha256,
+        audioSha256: f.audio.sha256.slice(2),
+        durationSamples: 0,
+      },
+    ]) {
+      await assert.rejects(
+        offlineProjection(key, 1, undefined, bad),
+        /dance_song_revision_changed/,
+      );
+    }
+    assert.equal(offlineAudioCalls, 0);
+
+    // First measurement without a clip record when audio is evicted from R2:
+    // probes once, does NOT write evicted audio back to R2, and does NOT stamp notBefore.
+    const first = await projection(key, 1);
+    assert.equal(audioDownloads, 1);
+    assert.equal(first.durationSamples, 250 * 1152);
+    assert.equal(await f.f.media.head(cacheKey), null);
+    assert.equal(
+      (await readMediaNotBefore(f.f.db, f.config.communityId)).dates.size,
+      0,
+    );
+
+    // Once songAudioDuration is saved, a clip reporting the wrong duration is
+    // refused immediately without any audio download.
+    await assert.rejects(
+      offlineProjection(key, 1, undefined, {
+        postId: f.post.postId,
+        manifestSha256,
+        audioSha256: f.audio.sha256.slice(2),
+        durationSamples: 999,
+      }),
+      /dance_song_revision_changed/,
+    );
+    assert.equal(offlineAudioCalls, 0);
+
+    // Subsequent projection and postId checks reuse the saved duration with 0 audio downloads.
+    const offlineByPostId = createDancePublishedSongFactsByPostId({
+      db: f.f.db,
+      config: f.config,
+      reads: offlineReads,
+      currentConfiguration: async () => f.config,
+    });
+    const second = await offlineProjection(key, 1);
+    const third = await offlineByPostId(f.post.postId);
+    assert.equal(offlineAudioCalls, 0);
+    assert.equal(second.durationSamples, first.durationSamples);
+    assert.equal(third.durationSamples, first.durationSamples);
+    assert.equal(
+      (await readMediaNotBefore(f.f.db, f.config.communityId)).dates.size,
+      0,
+    );
+  } finally {
+    await f.dispose();
   }
 });

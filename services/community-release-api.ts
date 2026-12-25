@@ -1,3 +1,4 @@
+import { isPublishedStagingTrimmed } from "./media-cache-state.ts";
 import { saveUploadArtist } from "./song-changes.ts";
 import { CATALOG_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
@@ -101,9 +102,12 @@ export async function communityReleaseApi(
     ).bind(item[1]!,session.account_id).first<Submission>();
     insist(row,"submission_not_found",404);
     if(row.upload_state==="uploaded"||row.upload_state==="sealed"){
-      const head=await env.MEDIA.head(row.object_key);
-      insist(head && head.etag===row.object_etag && head.size===row.audio_bytes &&
-        head.customMetadata?.sha256===row.audio_sha256,"sealed_media_missing_or_changed",409);
+      const trimmed=row.upload_state==="sealed" && await isPublishedStagingTrimmed(env.DB,row.submission_id);
+      if(!trimmed){
+        const head=await env.MEDIA.head(row.object_key);
+        insist(head && head.etag===row.object_etag && head.size===row.audio_bytes &&
+          head.customMetadata?.sha256===row.audio_sha256,"sealed_media_missing_or_changed",409);
+      }
     }
     return reply({submissionId:row.submission_id,postId:row.post_id,state:row.upload_state,
       audioSha256:row.audio_sha256,audioBytes:row.audio_bytes,objectEtag:row.object_etag});

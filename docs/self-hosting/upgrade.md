@@ -222,7 +222,7 @@ The command ends with 5 and `"status":"done","siteOk":false`. The upgrade is fin
 
 Read the reason with `sudo journalctl --no-pager -n 100 -u pirate-web2-SITE.service`. The service tries again every five seconds. "Waiting for network confirmation" ends by itself. Otherwise check the clock with `timedatectl`, the disks with `df -h`, and that nothing else uses ports 80 and 443.
 
-Do not restore the backup. It is meant for an upgrade that never finished. With paid Live it is always refused. Without it, it is refused once the new version has worked for a minute or two, and otherwise everything since the upgrade would be lost.
+Do not restore the backup. It is meant for an upgrade that never finished. With paid Live it is always refused. Without it, it is refused once the new version has worked for a minute or two, and otherwise everything since the upgrade would be lost. Once cached published files have been dropped from disk, the pre-upgrade backup can no longer be put back by `restore-backup`. The automatic way back of the upgrade itself is not touched by this, because nothing is dropped while an upgrade is unfinished.
 
 If the reason is in the release, ask the people who gave it to you for a repaired one and install it with `community-upgrade` as usual. All data stays. This needs the new version's container to run: `sudo docker ps --filter name=pirate-web2-SITE-gen-` must show it as `Up`, twice, a minute apart. If it does not, start no other upgrade and ask for help.
 

@@ -11,14 +11,144 @@ import {
 } from "../packages/community/ipfs.ts";
 import { ipfsUri } from "../packages/community/manifest-core.ts";
 import { bytes32, CommunityError, insist, MAX_AUDIO_BYTES } from "../packages/community/common.ts";
-import { hasMediaRoom, type MediaRoom } from "../packages/community-media/room.ts";
+import {
+  hasCacheWriteBackRoom,
+  hasMediaRoom,
+  type MediaRoom,
+} from "../packages/community-media/room.ts";
 
 const cacheBucket = new WeakMap<PublicIpfsCache, R2Bucket>();
+const cacheRoom = new WeakMap<PublicIpfsCache, MediaRoom | undefined>();
 export const bucketOfPublicIpfsCache = (cache?: PublicIpfsCache) =>
   cache ? cacheBucket.get(cache) : undefined;
 
+/** Checks whether `cache` has write-back room above the 5 GiB + 256 MiB margin
+ * for writing back a fetched published song audio file. */
+export async function hasPublicIpfsWriteBackRoom(
+  cache: PublicIpfsCache | undefined,
+  bytes: number,
+): Promise<boolean> {
+  if (!cache) return false;
+  return hasCacheWriteBackRoom(cacheRoom.get(cache), bytes);
+}
+
+/** Wraps `cache` so callers can read warm local entries without ever writing
+ * bytes back to R2 (used by `/health` and song projection measurement). */
+export function readOnlyPublicIpfsCache(
+  cache?: PublicIpfsCache,
+): PublicIpfsCache | undefined {
+  if (!cache) return undefined;
+  return {
+    label: cache.label,
+    read: (uri, digest, maximum) => cache.read(uri, digest, maximum),
+    write: async () => {},
+  };
+}
+
 /** Warm local R2 verification holds for one hour before the next read re-hashes the whole file. */
 export const VERIFIED_R2_TTL_MS = 60 * 60 * 1000;
+
+/** Short-lived in-memory reuse of verified remote downloads when disk room is
+ * below the write-back margin, so successive seeks do not re-download the whole file. */
+export const LOW_ROOM_REUSE_TTL_MS = 5 * 60 * 1000;
+export const LOW_ROOM_REUSE_MAX_BYTES = 64 * 1024 * 1024;
+
+interface LowRoomEntry {
+  readonly bytes: Uint8Array<ArrayBuffer>;
+  readonly uri: string;
+  readonly sha256: Hex;
+  readonly byteLength: number;
+  readonly storedAt: number;
+}
+
+const lowRoomByBucket = new WeakMap<R2Bucket, Map<string, LowRoomEntry>>();
+
+function pruneLowRoomBucket(map: Map<string, LowRoomEntry>, now: number) {
+  let total = 0;
+  for (const [k, entry] of map) {
+    if (now < entry.storedAt || now - entry.storedAt >= LOW_ROOM_REUSE_TTL_MS) {
+      map.delete(k);
+    } else {
+      total += entry.bytes.byteLength;
+    }
+  }
+  while (total > LOW_ROOM_REUSE_MAX_BYTES && map.size > 0) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = map.get(oldestKey)!;
+    total -= oldest.bytes.byteLength;
+    map.delete(oldestKey);
+  }
+}
+
+export function rememberLowRoomBytes(
+  bucket: R2Bucket,
+  key: string,
+  entry: {
+    readonly bytes: Uint8Array;
+    readonly uri: string;
+    readonly sha256: Hex;
+    readonly byteLength: number;
+    readonly now: number;
+  },
+) {
+  if (
+    entry.bytes.byteLength !== entry.byteLength ||
+    entry.byteLength <= 0 ||
+    entry.byteLength > LOW_ROOM_REUSE_MAX_BYTES ||
+    !Number.isSafeInteger(entry.now) ||
+    entry.now <= 0
+  ) {
+    return;
+  }
+  let map = lowRoomByBucket.get(bucket);
+  if (!map) {
+    map = new Map();
+    lowRoomByBucket.set(bucket, map);
+  }
+  map.delete(key);
+  map.set(key, {
+    bytes: Uint8Array.from(entry.bytes),
+    uri: entry.uri,
+    sha256: entry.sha256,
+    byteLength: entry.byteLength,
+    storedAt: entry.now,
+  });
+  pruneLowRoomBucket(map, entry.now);
+}
+
+export function readLowRoomBytes(
+  bucket: R2Bucket,
+  key: string,
+  expected: {
+    readonly uri: string;
+    readonly sha256: Hex;
+    readonly byteLength: number;
+    readonly now: number;
+  },
+): Uint8Array<ArrayBuffer> | undefined {
+  const map = lowRoomByBucket.get(bucket);
+  if (!map) return undefined;
+  const entry = map.get(key);
+  if (!entry) return undefined;
+  if (
+    entry.uri !== expected.uri ||
+    entry.sha256 !== expected.sha256 ||
+    entry.byteLength !== expected.byteLength ||
+    expected.now < entry.storedAt ||
+    expected.now - entry.storedAt >= LOW_ROOM_REUSE_TTL_MS
+  ) {
+    map.delete(key);
+    return undefined;
+  }
+  map.delete(key);
+  map.set(key, entry);
+  return entry.bytes;
+}
+
+export function forgetLowRoomBytes(bucket: R2Bucket, key: string) {
+  lowRoomByBucket.get(bucket)?.delete(key);
+}
 
 /** Independent wall-clock budget for one shared cold download across gateway retries. */
 export const DOWNLOAD_SHARE_BUDGET_MS = 36_000;
@@ -359,6 +489,7 @@ export function publicIpfsCache(media: R2Bucket, room?: MediaRoom): PublicIpfsCa
     },
   };
   cacheBucket.set(cache, media);
+  cacheRoom.set(cache, room);
   return cache;
 }
 

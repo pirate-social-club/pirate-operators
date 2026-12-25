@@ -32,6 +32,21 @@ export const POST_ROOM_LOW = 5 * 1024 ** 3;
  * media back to the local cache, so write-backs never fight trimming. */
 export const WRITE_BACK_HEADROOM = 256 * 1024 ** 2;
 export const WRITE_BACK_ROOM_MIN = POST_ROOM_LOW + WRITE_BACK_HEADROOM;
+/** Upper bound on cached published media kept on a community server (songs and videos). */
+export const PUBLISHED_MEDIA_CACHE_BYTES = 20 * 1024 ** 3;
+/** Minimum time after posting, fetch-back or last play before a cached published
+ * file may be dropped from disk, even when disk room is low. */
+export const MEDIA_CACHE_MIN_AGE_MS = 7 * 24 * 60 * 60_000;
+/** Maximum slice length read from a public gateway when confirming a pinned copy
+ * before dropping the local file (strictly within 256 KiB). */
+export const TRIM_PROBE_MAX_BYTES = 64 * 1024;
+/** Daily remote fetch-back allowance per community so one evicted file cannot
+ * exhaust a monthly gateway bandwidth allowance. */
+export const DAILY_FETCH_BACK_BYTES = 256 * 1024 * 1024;
+/** Daily public gateway probe allowance for deletion read-back checks. */
+export const DAILY_TRIM_PROBE_BYTES = 16 * 1024 * 1024;
+/** Upper bound on verified song audio kept on disk by the host Dance renderer. */
+export const RENDERER_AUDIO_CACHE_BYTES = 256 * 1024 ** 2;
 /** What Status in the Wizard says about it. Without `left`, the disk could not be read and new posts wait. */
 export interface PostRoom { left?: number; low: boolean; live: boolean }
 export const postRoom = (left: number | undefined, live: boolean): PostRoom =>
