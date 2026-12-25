@@ -176,16 +176,7 @@ export async function communityProfilesApi(
         ids.length > 0 && ids.length <= 32 && new Set(ids).size === ids.length,
         "invalid_profile_authors",
       );
-      const profiles = [];
-      for (const author of ids) {
-        bytes32(author);
-        try {
-          profiles.push(await store.public(author));
-        } catch (error) {
-          if (!(error instanceof CommunityError && error.status === 404))
-            throw error;
-        }
-      }
+      const profiles = await store.publicMany(ids);
       return reply({
         schema: "pirate.community-profile-list/1",
         communityId: ports.context.communityId,

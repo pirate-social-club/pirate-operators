@@ -112,6 +112,7 @@ import {
   CommunityError,
   cookie,
   hashJson,
+  hashText,
   insist,
   jsonBody,
   requestOrigin,
@@ -1246,11 +1247,15 @@ function dependencies(
     settledConfiguration: async () => (await readSettledSnapshot(true)).history.at(-1)!,
     publicReads: ordinaryPublicReads,
     async verifyLogin(address, proof, signature) {
-      const client = megaethReadClient(timing.chainCall,deployment.rpcUrl);
-      insist((await client.getChainId()) === deployment.directoryProfile.chainId, "wrong_moss_network", 503);
-      // The plain and the V4 sign-in are both personal-sign texts; this
-      // covers EOAs and ERC-1271/6492 smart accounts such as MOSS.
-      return client.verifyMessage({ address, message: proof, signature });
+      const client = megaethReadClient(timing.chainCall, deployment.rpcUrl, true);
+      const [chainId, verified] = await Promise.all([
+        client.getChainId(),
+        // The plain and the V4 sign-in are both personal-sign texts; this
+        // covers EOAs and ERC-1271/6492 smart accounts such as MOSS.
+        client.verifyMessage({ address, message: proof, signature }),
+      ]);
+      insist(chainId === deployment.directoryProfile.chainId, "wrong_moss_network", 503);
+      return verified;
     },
     async creatorHealth() {
       if (isWeb2Deployment(deployment)) return false;
@@ -1491,15 +1496,44 @@ function timed(response: Response, pathname: string, timing: RequestTiming) {
   headers.set("server-timing", timing.header());
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
 }
+const TELEGRAM_BOT_CACHE_MS = 15_000;
+const telegramBotCache = new WeakMap<Pick<Fetcher, "fetch">, { value: ReturnType<typeof publicTelegram>; at: number }>();
+
+const pirateNamesProxyCache = new Map<string, ReturnType<typeof parsePirateNamesProxyEnv>>();
+function cachedPirateNamesProxyEnv(
+  configJson: string | undefined,
+  signingKeyPem: string | undefined,
+  communityId: Hex,
+) {
+  const key = hashJson([
+    communityId,
+    configJson ?? null,
+    signingKeyPem ? hashText(signingKeyPem) : null,
+  ]);
+  if (pirateNamesProxyCache.has(key)) return pirateNamesProxyCache.get(key)!;
+  const parsed = parsePirateNamesProxyEnv(configJson, signingKeyPem, communityId);
+  if (pirateNamesProxyCache.size >= 16) {
+    const oldest = pirateNamesProxyCache.keys().next().value;
+    if (oldest !== undefined) pirateNamesProxyCache.delete(oldest);
+  }
+  pirateNamesProxyCache.set(key, parsed);
+  return parsed;
+}
+
 /** The name of the bot that is connected now. The page opens without it, so a
  * slow or missing answer only leaves the link out. */
 async function connectedTelegramBot(env: CommunityEnv) {
   if (!env.TELEGRAM_SIGNUP_FREE || !env.COMMUNITY_TELEGRAM_SERVICE || env.TELEGRAM_BOT_TOKEN) return {};
+  const now = Date.now();
+  const cached = telegramBotCache.get(env.COMMUNITY_TELEGRAM_SERVICE);
+  if (cached && now - cached.at < TELEGRAM_BOT_CACHE_MS) return cached.value;
   try {
     const active = await env.COMMUNITY_TELEGRAM_SERVICE.fetch(
       new Request("https://telegram.internal/v1/active", { signal: AbortSignal.timeout(1000) }),
     );
-    return active.ok ? publicTelegram(((await active.json()) as { username?: unknown }).username) : {};
+    const value = active.ok ? publicTelegram(((await active.json()) as { username?: unknown }).username) : {};
+    if (active.ok) telegramBotCache.set(env.COMMUNITY_TELEGRAM_SERVICE, { value, at: now });
+    return value;
   } catch {
     return {};
   }
@@ -2479,7 +2513,7 @@ async function communityFetchBusiness(
     if (url.pathname === "/api/pirate-names" || url.pathname.startsWith("/api/pirate-names/")) {
       const proxyConfig =
         ports.pirateNamesProxy ??
-        parsePirateNamesProxyEnv(
+        cachedPirateNamesProxyEnv(
           env.PIRATE_NAMES_PROXY_CONFIG_JSON,
           env.PIRATE_NAMES_PROXY_SIGNING_KEY_PEM,
           context.communityId,

@@ -7,6 +7,7 @@ import {
   type Hex,
 } from "viem";
 import { insist } from "../community/common.ts";
+import { readBatchingFetch } from "../community/chain.ts";
 import type {
   ConfirmedTransfer,
   RewardChain,
@@ -22,6 +23,15 @@ const clientFor = (p: RewardsProfile) =>
       retryCount: 0,
       timeout: 10000,
       // workerd rejects "error". viem refuses the unfollowed 3xx as not ok.
+      fetchOptions: { credentials: "omit", redirect: "manual" },
+    }),
+  });
+const batchClientFor = (p: RewardsProfile) =>
+  createPublicClient({
+    transport: http(p.rpcUrl, {
+      retryCount: 0,
+      timeout: 10000,
+      fetchFn: readBatchingFetch(fetch),
       fetchOptions: { credentials: "omit", redirect: "manual" },
     }),
   });
@@ -190,15 +200,38 @@ export function rewardChain(): RewardChain {
       return String(value);
     },
     async balance(p, owner) {
+      if (
+        /^0x[0-9a-fA-F]{40}$/.test(p.token) &&
+        /^0x[0-9a-fA-F]{40}$/.test(owner)
+      ) {
+        const client = batchClientFor(p);
+        const token = rewardAddress(p.token) as Hex;
+        const [chainId, decimals, value] = await Promise.all([
+          client.getChainId(),
+          client.readContract({
+            address: token,
+            abi: erc20Abi,
+            functionName: "decimals",
+          }),
+          client.readContract({
+            address: token,
+            abi: erc20Abi,
+            functionName: "balanceOf",
+            args: [rewardAddress(owner) as Hex],
+          }),
+        ]);
+        insist(chainId === 6343, "wrong_reward_chain", 503);
+        insist(decimals === p.decimals, "reward_token_decimals_changed", 503);
+        return value.toString();
+      }
       const client = await checkedClient(p);
-      return (
-        await client.readContract({
-          address: p.token as Hex,
-          abi: erc20Abi,
-          functionName: "balanceOf",
-          args: [rewardAddress(owner) as Hex],
-        })
-      ).toString();
+      const value = await client.readContract({
+        address: rewardAddress(p.token) as Hex,
+        abi: erc20Abi,
+        functionName: "balanceOf",
+        args: [rewardAddress(owner) as Hex],
+      });
+      return value.toString();
     },
     async position(p) {
       const client = await checkedClient(p);

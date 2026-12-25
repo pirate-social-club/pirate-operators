@@ -350,6 +350,45 @@ export async function pendingWeb2Activation(client: PublicClient, hash: Hex) {
   return true;
 }
 
+/** Read the current canonical receipt for a draft's original registration
+ * transaction so `latest` setup reads start at the registration block instead
+ * of rescanning from `deploymentBlock`. Always queries the live RPC to remain
+ * safe across chain reorgs; `readWeb2Community` re-verifies every block/event. */
+export async function initialRegistrationFor(
+  client: PublicClient,
+  draft: LinuxWeb2Draft,
+): Promise<{ transactionHash: Hex; blockNumber: bigint; blockHash: Hex } | undefined> {
+  const original = draft.enrollment.operations.find(
+    (op) => op.kind === "registration",
+  );
+  if (
+    !original ||
+    original.state !== "consumed" ||
+    !original.transactionHash ||
+    original.receipt === null
+  ) {
+    return undefined;
+  }
+  const hash = original.transactionHash;
+  const receipt = await client
+    .getTransactionReceipt({ hash })
+    .catch(() => null);
+  if (
+    !receipt ||
+    receipt.status !== "success" ||
+    receipt.transactionHash.toLowerCase() !== hash.toLowerCase() ||
+    typeof receipt.blockNumber !== "bigint" ||
+    !isBlockHash(receipt.blockHash)
+  ) {
+    return undefined;
+  }
+  return {
+    transactionHash: hash,
+    blockNumber: receipt.blockNumber,
+    blockHash: receipt.blockHash,
+  };
+}
+
 /** Activation and publication use the same verified history as the installer.
  * The reader authenticates retained events and queries the live head again. */
 export function readWeb2InstallationDirectory(

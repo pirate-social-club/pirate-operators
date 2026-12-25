@@ -1358,8 +1358,7 @@ export function createDancePrivateCatalogue(input: {
   async function hostReady() {
     try {
       const fences = await context();
-      await store.assert(fences);
-      return true;
+      return await danceFencesHold(db, fences);
     } catch {
       return false;
     }

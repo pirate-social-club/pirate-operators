@@ -37,14 +37,19 @@ export function memberReading(request: Request) {
 }
 
 const SHOWN_PATHS = new Set(["/api/capabilities", "/api/notifications"]);
+const AUTH_PATHS = new Set(["/api/auth/challenge", "/api/auth/verify"]);
 /** Whether the answer only shows something, so that what the chain said at the
  * very safe block it names now need not be asked again. Wider than
  * `memberReading`, because this answer is never older than a new one: it holds
  * for that block alone, and its age is judged every time. Whatever posts, pays,
  * signs, grants or decides is not here and asks everything. */
-export const showsOnly = (request: Request) =>
-  request.method === "GET" && !request.headers.has("X-Pirate-Setup-Nonce") &&
-  (memberReading(request) || publicPage(request) || SHOWN_PATHS.has(new URL(request.url).pathname));
+export const showsOnly = (request: Request) => {
+  if (request.headers.has("X-Pirate-Setup-Nonce")) return false;
+  const { pathname } = new URL(request.url);
+  if (request.method === "POST" && AUTH_PATHS.has(pathname)) return true;
+  return request.method === "GET" &&
+    (memberReading(request) || publicPage(request) || SHOWN_PATHS.has(pathname));
+};
 
 /** Whether a member asks if a video would be taken for this song. It proves the
  * configuration itself, and again at its end, and shares nothing with another

@@ -130,28 +130,41 @@ export async function publicClipFeed(
     key = keys(communityId),
     pageKey = key.page(limit, author);
   /** Every listed clip needs an answer for exactly the rows there are now. */
+  let cachedSongs: Awaited<ReturnType<typeof localSongs>> | undefined;
+  let reusedDirectly = false;
   const covered = async () => {
     const rows = await firstRows(new MediaRepository(db, communityId), limit, author),
       songs = await localSongs(db, communityId);
+    cachedSongs = songs;
     return rows.every(
       (row) =>
         same(store.peek<Proof>(key.clip(row.id)), row, songs) ||
         same(store.peek<Refused>(key.refused(row.id)), row, songs),
     );
   };
-  if (store.peek<Page>(pageKey) && !(await covered())) store.drop(pageKey);
+  const hadPage = !!store.peek<Page>(pageKey);
+  if (hadPage) {
+    if (await covered()) reusedDirectly = !input.renew;
+    else store.drop(pageKey);
+  }
   // What this request proved itself, in case it may not be kept. A clip it left
   // out as young enough is not in here: that one ends with its own 90 s, also
   // when the others took so long that it has run out meanwhile.
-  const own = new Map<string, Proof>(),
-    prove = (check: PublicCheck) => provePage(input, limit, check, own, author);
+  const own = new Map<string, Proof>();
+  let proved = false;
+  const prove = (check: PublicCheck) => {
+    proved = true;
+    return provePage(input, limit, check, own, author);
+  };
   const page = await (input.renew
     ? store.renew<Page>(pageKey, prove, async (page) => page.whole && (await covered()))
     : store.read<Page>(pageKey, prove, input.background)
   ).catch((error: unknown) => {
     throw reported(error);
   });
-  const songs = await localSongs(db, communityId);
+  const songs = reusedDirectly && !proved && cachedSongs
+    ? cachedSongs
+    : await localSongs(db, communityId);
   return {
     config: page.config,
     reuse: {

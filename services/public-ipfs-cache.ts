@@ -10,12 +10,16 @@ import { ipfsUri } from "../packages/community/manifest-core.ts";
 import { bytes32, insist } from "../packages/community/common.ts";
 import { hasMediaRoom, type MediaRoom } from "../packages/community-media/room.ts";
 
+const cacheBucket = new WeakMap<PublicIpfsCache, R2Bucket>();
+export const bucketOfPublicIpfsCache = (cache?: PublicIpfsCache) =>
+  cache ? cacheBucket.get(cache) : undefined;
+
 export function publicIpfsCacheKey(uri: string, digest: Hex) {
   return `public-ipfs/v1/${ipfsUri(uri).slice(7)}/${bytes32(digest)}`;
 }
 
 export function publicIpfsCache(media: R2Bucket, room?: MediaRoom): PublicIpfsCache {
-  return {
+  const cache: PublicIpfsCache = {
     async read(uri, digest, maximum) {
       const stored = await media.get(publicIpfsCacheKey(uri, digest));
       if (!stored) return undefined;
@@ -34,4 +38,6 @@ export function publicIpfsCache(media: R2Bucket, room?: MediaRoom): PublicIpfsCa
       });
     },
   };
+  cacheBucket.set(cache, media);
+  return cache;
 }

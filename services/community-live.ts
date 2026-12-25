@@ -480,11 +480,26 @@ function authorityFromRow(row: Record<string, unknown> | null | undefined): Broa
     return null;
   }
 }
+const knownLiveBroadcastTable = new WeakSet<D1Database>();
 async function liveBroadcastTableExists(db: D1Database) {
+  if (knownLiveBroadcastTable.has(db)) return true;
   const row = await db.prepare(
     `SELECT name FROM sqlite_master WHERE type='table' AND name='live_broadcasts'`,
   ).first<Record<string, unknown>>();
+  if (row) knownLiveBroadcastTable.add(db);
   return !!row;
+}
+// Pre-authority legacy R2 broadcasts are never newly created once live_broadcasts
+// exists. Cache empty scans per bucket+community so 2.5s feed polls skip R2 bucket.list().
+const LEGACY_EMPTY_TTL_MS = 5 * 60_000;
+const legacyBroadcastsEmptyAt = new WeakMap<R2Bucket, Map<string, number>>();
+function legacyEmptyMap(bucket: R2Bucket) {
+  let map = legacyBroadcastsEmptyAt.get(bucket);
+  if (!map) {
+    map = new Map();
+    legacyBroadcastsEmptyAt.set(bucket, map);
+  }
+  return map;
 }
 // R2 predates paid admission. Only a D1 winner may carry a purchase.
 function legacyBroadcast(value: StoredLiveBroadcast | null) {
@@ -837,11 +852,19 @@ export async function liveFeedPosts(
       represented.add(authority.broadcast.postId);
     }
   }
-  for (const legacy of await legacyLiveBroadcasts(bucket, communityId)) {
-    if (!represented.has(legacy.id) && !represented.has(legacy.postId)) {
-      if (hasTable && await broadcastAuthority(db, communityId, legacy.id)) continue;
-      await adoptLegacyBroadcast(db, legacy);
-      rows.push(legacy);
+  const emptyCheckedAt = hasTable ? legacyEmptyMap(bucket).get(communityId) : undefined;
+  const skipLegacy = emptyCheckedAt !== undefined && nowMs - emptyCheckedAt >= 0 && nowMs - emptyCheckedAt < LEGACY_EMPTY_TTL_MS;
+  if (!skipLegacy) {
+    const legacyRows = await legacyLiveBroadcasts(bucket, communityId);
+    if (hasTable && legacyRows.length === 0) {
+      legacyEmptyMap(bucket).set(communityId, nowMs);
+    }
+    for (const legacy of legacyRows) {
+      if (!represented.has(legacy.id) && !represented.has(legacy.postId)) {
+        if (hasTable && await broadcastAuthority(db, communityId, legacy.id)) continue;
+        await adoptLegacyBroadcast(db, legacy);
+        rows.push(legacy);
+      }
     }
   }
   rows.sort((a, b) => b.startedAtMs - a.startedAtMs);

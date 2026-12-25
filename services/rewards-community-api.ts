@@ -265,18 +265,17 @@ export async function rewardsCommunityApi(
   }
   if (path === "/api/rewards/wallet") {
     get();
-    let balance: string | null = null;
-    try {
-      balance = await ports.chain.balance(ports.profile, principal.wallet);
-    } catch {
-      /* Never render an unavailable balance as zero. */
-    }
-    const drawings = await store
-      .statement(
-        "SELECT * FROM reward_offers WHERE program_id=? AND json_extract(purchase_evidence,'$.missed') IS NULL ORDER BY cutoff_at DESC LIMIT 100",
-        store.program,
-      )
-      .all<OfferRow>();
+    const [balance, drawings] = await Promise.all([
+      ports.chain
+        .balance(ports.profile, principal.wallet)
+        .catch(() => null),
+      store
+        .statement(
+          "SELECT * FROM reward_offers WHERE program_id=? AND json_extract(purchase_evidence,'$.missed') IS NULL ORDER BY cutoff_at DESC LIMIT 100",
+          store.program,
+        )
+        .all<OfferRow>(),
+    ]);
     const undecided = ports.profile.mode === "quicknet-6343"
       ? drawings.results.filter((row) => row.entries_json === null)
       : [];

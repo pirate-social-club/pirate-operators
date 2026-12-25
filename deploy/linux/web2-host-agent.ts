@@ -17,8 +17,9 @@
  */
 import assert from "node:assert/strict";
 import { policyDockerBinary } from "./web2-docker-transition.ts";
-import { policyMaintenance } from "./web2-maintenance-transition.ts";
-import { verifyLiveSigningPolicy } from "./web2-live-release.ts";
+import { policyMaintenance, requireMaintenanceGraph } from "./web2-maintenance-transition.ts";
+import { requireLiveGraph, verifyLiveSigningPolicy } from "./web2-live-release.ts";
+import type { NativeGraph } from "./full-native-config.ts";
 import { createHash, createPrivateKey, createPublicKey } from "node:crypto";
 import { lstat, readFile, readlink, realpath, unlink } from "node:fs/promises";
 import { userInfo } from "node:os";
@@ -36,11 +37,14 @@ import {
 import { installedExecutionPaths, verifyWeb2BootstrapRelease, type InstalledArtifactVerificationScope, type Web2BootstrapRelease } from "./installed-release.ts";
 import { validateAttendedGate, type AttendedGate } from "./web2-attended-import.ts";
 import { startManagedKeyAgent, type Web2SigningAdmission } from "./managed-key-channel.ts";
-import { emittedAgentPath, upgradeSigningGuard } from "./web2-upgrade-agent.ts";
 import type { RegisteredPlanPolicy } from "./web2-plan-signing.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
-import { web2TargetDigest, type Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
+import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { acquireWeb2ServiceControl } from "./web2-service-lease.ts";
+
+function emittedAgentPath(directory: string, unit: string, generation: number) {
+  return join(directory, generation === 1 ? unit : "gen-" + generation + "-" + unit);
+}
 
 export interface Web2HostAgentKeyEntry {
   ref: string;
@@ -272,11 +276,11 @@ export function deriveHostAdmissions(input: {
   policy: Web2RuntimeBindingPolicy;
   registrationAuthority: RegisteredPlanPolicy["registrationAuthority"];
 }): Web2SigningAdmission[] {
-  const targetDigest = web2TargetDigest(
-    input.policy.target,
-    publicIngressFrom(input.policy.ingress),
-    input.policy.nativeRuntimeDirectory,
-  );
+  const targetDigest = canonicalDigest({
+    target: input.policy.target,
+    ingress: publicIngressFrom(input.policy.ingress),
+    nativeRuntimeDirectory: input.policy.nativeRuntimeDirectory,
+  });
   const durableScope = input.policy.graph.durableScope;
   const hostFingerprint = input.policy.hostFingerprint;
   const { generation } = input.policy;
@@ -581,7 +585,19 @@ export async function resolveWeb2HostAgentConfig(
   });
 
   const bootstrapDigest = canonicalDigest(bootstrapRaw);
-  const { pendingAtOpen, beforeSign } = await upgradeSigningGuard(cfg, policy, now, bootstrapDigest);
+  const { pendingAtOpen, beforeSign } =
+    policy.generation === 1
+      ? {
+          pendingAtOpen: true,
+          beforeSign: async (_generation: number, body: Record<string, unknown>) => {
+            if (body.schema === "pirate.complete-linux-web2-release/1" && Object.hasOwn(body, "requiredRoles")) {
+              requireMaintenanceGraph(policy, body.graph as NativeGraph);
+              await verifyLiveSigningPolicy(policy, cfg.trust);
+              requireLiveGraph(policy, body.graph as NativeGraph);
+            }
+          },
+        }
+      : await (await import("./web2-upgrade-agent.ts")).upgradeSigningGuard(cfg, policy, now, bootstrapDigest);
   if (!pendingAtOpen) admissions = admissions.filter(a => a.generation === 1);
 
   return {

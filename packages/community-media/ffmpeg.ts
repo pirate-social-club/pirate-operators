@@ -141,27 +141,28 @@ export class FFmpegMediaProcessor implements MediaProcessor {
         const original = join(dir, "recording"),
           canonical = join(dir, "song"),
           output = join(dir, "rendition.mp4");
-        await writeFile(original, source, { mode: 0o600 });
-        await writeFile(canonical, audio, { mode: 0o600 });
+        await Promise.all([
+          writeFile(original, source, { mode: 0o600 }),
+          writeFile(canonical, audio, { mode: 0o600 }),
+        ]);
         throwIfAborted();
-        let videoProbe: Probe;
-        let audioProbe: Probe;
-        try {
-          videoProbe = await this.probe(original, signal);
-        } catch (error) {
-          throwIfAborted();
-          throw toolFailure(error);
+        const [videoResult, audioResult] = await Promise.allSettled([
+          this.probe(original, signal),
+          this.probe(canonical, signal),
+        ]);
+        throwIfAborted();
+        if (videoResult.status === "rejected") {
+          throw toolFailure(videoResult.reason);
         }
-        try {
-          audioProbe = await this.probe(canonical, signal);
-        } catch (error) {
-          throwIfAborted();
+        if (audioResult.status === "rejected") {
           // These are the song's bytes, never the recording's.
-          const failure = toolFailure(error);
+          const failure = toolFailure(audioResult.reason);
           throw failure.code === "media_video_invalid"
             ? new MediaError("media_song_audio_unavailable", 503)
             : failure;
         }
+        const videoProbe = videoResult.value;
+        const audioProbe = audioResult.value;
         const video = videoProbe.streams.find((s) => s.codec_type === "video"),
           duration = media.durationSamples / 48_000;
         requireMedia(

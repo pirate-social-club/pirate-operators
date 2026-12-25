@@ -22,6 +22,7 @@ import {
   syncDirectory,
   type OperationLease,
 } from "./backend-state.ts";
+import { streamFileSha256 } from "./backend-command.ts";
 
 export interface HnsRedirectEntrance {
   schema: "pirate.hns-redirect-entrance/1";
@@ -450,7 +451,7 @@ export async function startHnsRedirectEntrance(
   const retained = await retainHnsRedirectEntrance(p, lease);
   assert(
     (await realpath(p.executable)) === p.executable &&
-      hash(await readFile(p.executable)) === p.executableSha256,
+      (await streamFileSha256(p.executable)) === p.executableSha256,
     "hns_entrance_binary_changed",
   );
   await assertCurrent();

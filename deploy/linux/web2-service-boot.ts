@@ -116,11 +116,7 @@ export async function resolveWeb2ServiceBootCommand(
   };
 }
 
-/** Run the verified packaged web2-service.ts selected by configurationFile,
- * forwarding SIGINT/SIGTERM/SIGHUP and returning the child exit code or signal. */
-export async function runInstalledWeb2Service(
-  configurationFile: string,
-): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+async function spawnInstalledWeb2Service(configurationFile: string) {
   const handover = createStartHandover();
   const cmd = await resolveWeb2ServiceBootCommand(configurationFile, process.env, handover.scope);
   const child = spawn(cmd.node, cmd.argv, {
@@ -128,6 +124,16 @@ export async function runInstalledWeb2Service(
     stdio: handover.stdio,
   });
   handover.send(child);
+  return child;
+}
+
+/** Run the verified packaged web2-service.ts selected by configurationFile,
+ * forwarding SIGINT/SIGTERM/SIGHUP and returning the child exit code or signal. */
+export async function runInstalledWeb2Service(
+  configurationFile: string,
+): Promise<{ code: number | null; signal: NodeJS.Signals | null }> {
+  // Release the verified release inventory and handover scope before waiting.
+  const child = await spawnInstalledWeb2Service(configurationFile);
   const forward = (sig: NodeJS.Signals) => {
     if (child.exitCode === null && child.signalCode === null) {
       child.kill(sig);

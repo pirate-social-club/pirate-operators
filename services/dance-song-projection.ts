@@ -7,7 +7,7 @@
 import { sha256, type Hex } from "viem";
 import { canonical, bytes32, hashJson, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
-import { fetchPublicIpfs } from "../packages/community/ipfs.ts";
+import { fetchPublicIpfs, readBoundedStream, type PublicIpfsCache } from "../packages/community/ipfs.ts";
 import type { DanceCanonicalSource } from "../packages/dance-chain/reader.ts";
 import type { CanonicalVideoSongFacts } from "../packages/community-media/contracts.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
@@ -85,6 +85,39 @@ export interface DanceShownSongInput extends DancePublishedSongProjectionInput {
   provedSong?: (postId: string) => ReturnType<typeof publicSongs>;
 }
 
+import { bucketOfPublicIpfsCache, publicIpfsCacheKey } from "./public-ipfs-cache.ts";
+
+interface VerifiedSongAudioProbe {
+  readonly etag: string;
+  readonly version?: string;
+  readonly uri: string;
+  readonly sha256: string;
+  readonly byteLength: number;
+  readonly measured: Awaited<ReturnType<typeof probeDanceSongAudio>>;
+}
+const verifiedSongAudioProbes = new WeakMap<R2Bucket, Map<string, VerifiedSongAudioProbe>>();
+const VERIFIED_SONG_PROBE_LIMIT = 128;
+
+function bucketSongProbes(bucket: R2Bucket) {
+  let map = verifiedSongAudioProbes.get(bucket);
+  if (!map) {
+    map = new Map();
+    verifiedSongAudioProbes.set(bucket, map);
+  }
+  return map;
+}
+
+function rememberSongProbe(bucket: R2Bucket, key: string, entry: VerifiedSongAudioProbe) {
+  const map = bucketSongProbes(bucket);
+  map.delete(key);
+  map.set(key, entry);
+  while (map.size > VERIFIED_SONG_PROBE_LIMIT) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
 function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
   const config = structuredClone(input.config),
     source = input.source ? structuredClone(input.source) : undefined;
@@ -142,15 +175,84 @@ function validatedProjectionScope(input: DancePublishedSongProjectionInput) {
     const audio = post.media.filter((row) => row.role === "audio");
     insist(audio.length === 1, "dance_song_audio_changed", 409);
     const reference = audio[0]!;
-    const { bytes } = await fetchPublicIpfs(
-      reference.uri,
-      reference.sha256,
-      reference.byteLength,
-      input.reads.transport,
-      input.reads.contentCache,
-    );
-    insist(bytes.byteLength === reference.byteLength, "dance_song_audio_changed", 409);
-    const measured = await probe(bytes.slice());
+    const r2 = !input.probe ? bucketOfPublicIpfsCache(input.reads.contentCache) : undefined;
+    const cacheKey = r2 ? publicIpfsCacheKey(reference.uri, reference.sha256) : undefined;
+    let measured: Awaited<ReturnType<typeof probeDanceSongAudio>> | undefined;
+    if (r2 && cacheKey) {
+      const known = bucketSongProbes(r2).get(cacheKey);
+      if (
+        known &&
+        known.uri === reference.uri &&
+        known.sha256 === reference.sha256 &&
+        known.byteLength === reference.byteLength
+      ) {
+        const head = await r2.head(cacheKey).catch(() => null);
+        if (
+          head &&
+          head.etag === known.etag &&
+          head.version === known.version &&
+          head.size === reference.byteLength
+        ) {
+          measured = known.measured;
+        } else {
+          bucketSongProbes(r2).delete(cacheKey);
+        }
+      }
+    }
+    if (!measured) {
+      let readEtag: string | undefined;
+      let readVersion: string | undefined;
+      let readMatched = false;
+      const localDanceAudioLabel = "r2:verified-dance-song-audio";
+      const observedCache: PublicIpfsCache | undefined =
+        r2 && cacheKey && input.reads.contentCache
+          ? {
+              label: localDanceAudioLabel,
+              async read(uri, digest, maximum) {
+                if (uri !== reference.uri || digest !== reference.sha256) {
+                  return input.reads.contentCache!.read(uri, digest, maximum);
+                }
+                const stored = await r2.get(cacheKey);
+                if (!stored) return undefined;
+                if (stored.size > maximum) {
+                  await stored.body.cancel();
+                  insist(false, "ipfs_content_too_large", 503);
+                }
+                readEtag = stored.etag;
+                readVersion = stored.version;
+                readMatched = stored.size === reference.byteLength;
+                return readBoundedStream(stored.body, maximum);
+              },
+              write: (uri, digest, data) =>
+                input.reads.contentCache!.write(uri, digest, data),
+            }
+          : input.reads.contentCache;
+      const { bytes, gateway } = await fetchPublicIpfs(
+        reference.uri,
+        reference.sha256,
+        reference.byteLength,
+        input.reads.transport,
+        observedCache,
+      );
+      insist(bytes.byteLength === reference.byteLength, "dance_song_audio_changed", 409);
+      measured = await probe(bytes.slice());
+      if (
+        r2 &&
+        cacheKey &&
+        gateway === localDanceAudioLabel &&
+        readMatched &&
+        readEtag
+      ) {
+        rememberSongProbe(r2, cacheKey, {
+          etag: readEtag,
+          version: readVersion,
+          uri: reference.uri,
+          sha256: reference.sha256,
+          byteLength: reference.byteLength,
+          measured,
+        });
+      }
+    }
     insist(
       measured.sampleRate === 48_000 && measured.samples > 0 &&
         typeof measured.receiptBytes === "string" && measured.receiptBytes.length <= 128 * 1024,

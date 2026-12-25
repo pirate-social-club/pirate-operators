@@ -117,7 +117,7 @@ export function createHandleStep(options: {
       if (!mine.claim || mine.claim.state === "expired-unconsumed") {
         if (state.mode === null && !options.offered(owner)) {
           options.markOffered(owner);
-          void open("offer");
+          void open("offer", true);
         }
       }
     } catch {
@@ -172,7 +172,7 @@ export function createHandleStep(options: {
       update({ claim: view, confirming: false, phase: state.mode && state.phase === "getting" ? "failed" : state.phase });
     }
   }
-  async function open(mode: HandleSheetMode) {
+  async function open(mode: HandleSheetMode, skipMineCheck = false) {
     sync();
     if (!canGetHandle(state)) return;
     if (state.mode !== null) {
@@ -181,17 +181,19 @@ export function createHandleStep(options: {
     }
     const g = generation, s = ++sheet;
     update({ mode, phase: "suggesting", label: "", invalid: null });
-    // Re-read the account first: a claim may have settled elsewhere.
-    try {
-      const mine = await options.names.mine();
-      if (!sheetCurrent(g, s)) return;
-      update({ claim: mine.claim });
-      if (mine.claim?.state === "consumed") { settle(mine.claim); return; }
-      if (mine.claim?.state === "pending") { settle(mine.claim); return; }
-    } catch {
-      if (!sheetCurrent(g, s)) return;
-      update({ phase: "failed" });
-      return;
+    // Re-read the account first unless refresh() just checked it moments ago.
+    if (!skipMineCheck) {
+      try {
+        const mine = await options.names.mine();
+        if (!sheetCurrent(g, s)) return;
+        update({ claim: mine.claim });
+        if (mine.claim?.state === "consumed") { settle(mine.claim); return; }
+        if (mine.claim?.state === "pending") { settle(mine.claim); return; }
+      } catch {
+        if (!sheetCurrent(g, s)) return;
+        update({ phase: "failed" });
+        return;
+      }
     }
     try {
       const suggestion = await options.names.suggest();

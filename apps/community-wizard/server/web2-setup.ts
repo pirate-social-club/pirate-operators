@@ -1985,44 +1985,46 @@ export async function createWeb2Setup(
     const origin = httpsOrigin(probe.signingOrigin);
     const opener = loopbackSigningOpener(probe.openerOrigin);
     const sendProbe = input.signingPreflightTransport ?? globalThis.fetch;
-    const manifestRes = await sendProbe(`${origin}${OPERATOR_SIGNING_MANIFEST_PATH}`, {
-      method: "GET",
-      redirect: "error",
-      headers: { accept: "application/json" },
-      signal: AbortSignal.timeout(5_000),
-    });
-    if (manifestRes.status !== 200) {
-      await manifestRes.body?.cancel().catch(() => {});
-      throw new CommunityError("web2_signing_unavailable", 503);
-    }
-    const manifestText = await readBoundedUtf8(manifestRes, 65_536);
-    const manifest = parseOperatorSigningManifest(JSON.parse(manifestText));
-    insist(
-      manifest.schema === OPERATOR_SIGNING_MANIFEST_SCHEMA &&
-        manifest.origin === origin &&
-        SUPPORTED_SIGNING_PURPOSES.every((purpose) => manifest.supportedPurposes.includes(purpose)),
-      "web2_signing_unavailable",
-      503,
-    );
-    // When signed host inputs carry an exact helper closure digest, pin it here;
-    // otherwise no Wizard pin exists and J9 provisioning preflight verifies the release.
-    if (input.signingClosureSha256 !== undefined) {
+    const [manifestRes, htmlRes] = await Promise.all([
+      sendProbe(`${origin}${OPERATOR_SIGNING_MANIFEST_PATH}`, {
+        method: "GET",
+        redirect: "error",
+        headers: { accept: "application/json" },
+        signal: AbortSignal.timeout(5_000),
+      }),
+      sendProbe(
+        `${origin}/operator-signing?openerOrigin=${encodeURIComponent(opener)}`,
+        {
+          method: "GET",
+          redirect: "error",
+          headers: { accept: "text/html" },
+          signal: AbortSignal.timeout(5_000),
+        },
+      ),
+    ]);
+    try {
+      if (manifestRes.status !== 200) {
+        await manifestRes.body?.cancel().catch(() => {});
+        throw new CommunityError("web2_signing_unavailable", 503);
+      }
+      const manifestText = await readBoundedUtf8(manifestRes, 65_536);
+      const manifest = parseOperatorSigningManifest(JSON.parse(manifestText));
       insist(
-        manifest.closureSha256.toLowerCase() === input.signingClosureSha256.toLowerCase(),
+        manifest.schema === OPERATOR_SIGNING_MANIFEST_SCHEMA &&
+          manifest.origin === origin &&
+          SUPPORTED_SIGNING_PURPOSES.every((purpose) => manifest.supportedPurposes.includes(purpose)),
         "web2_signing_unavailable",
         503,
       );
-    }
-    const htmlRes = await sendProbe(
-      `${origin}/operator-signing?openerOrigin=${encodeURIComponent(opener)}`,
-      {
-        method: "GET",
-        redirect: "error",
-        headers: { accept: "text/html" },
-        signal: AbortSignal.timeout(5_000),
-      },
-    );
-    try {
+      // When signed host inputs carry an exact helper closure digest, pin it here;
+      // otherwise no Wizard pin exists and J9 provisioning preflight verifies the release.
+      if (input.signingClosureSha256 !== undefined) {
+        insist(
+          manifest.closureSha256.toLowerCase() === input.signingClosureSha256.toLowerCase(),
+          "web2_signing_unavailable",
+          503,
+        );
+      }
       const contentType = (htmlRes.headers.get("content-type") ?? "").toLowerCase();
       insist(htmlRes.status === 200 && contentType.includes("text/html"), "web2_signing_unavailable", 503);
     } finally {
@@ -2041,16 +2043,16 @@ export async function createWeb2Setup(
       throw new CommunityError("web2_signing_unavailable", 503);
     }
     // The browser offers Connect wallet only after this preflight passes.
-    await requireActivationCommunity();
-    await preflightStateStorage();
-    try {
-      await (input.checkSigningOrigin ?? defaultCheckSigningOrigin)({
+    await Promise.all([
+      requireActivationCommunity(),
+      preflightStateStorage(),
+      (input.checkSigningOrigin ?? defaultCheckSigningOrigin)({
         signingOrigin,
         openerOrigin,
-      });
-    } catch {
-      throw new CommunityError("web2_signing_unavailable", 503);
-    }
+      }).catch(() => {
+        throw new CommunityError("web2_signing_unavailable", 503);
+      }),
+    ]);
     return snapshot();
   }
   const sendAction = (action: string, value: unknown) => {

@@ -33,6 +33,7 @@ import {
   writePrivateFileOnce,
   type OperationLease,
 } from "./backend-state.ts";
+import { streamFileSha256 } from "./backend-command.ts";
 import {
   createStaleSafeWaitingError,
   isStaleSafeError,
@@ -372,7 +373,7 @@ async function launchPublicIngress(
   if (!p.hnsRedirect) {
     assert(
       (await realpath(p.executable)) === p.executable &&
-        hash(await readFile(p.executable)) === p.executableSha256,
+        (await streamFileSha256(p.executable)) === p.executableSha256,
       "ingress_binary_changed",
     );
   }
@@ -402,6 +403,8 @@ async function launchPublicIngress(
         XDG_DATA_HOME: p.dataDirectory,
         XDG_CONFIG_HOME: p.dataDirectory,
         TZ: "UTC",
+        GOMEMLIMIT: "32MiB",
+        GOGC: "50",
       },
       stdio: ["ignore", "inherit", "inherit", ...files.map(file => file.fd)],
     },
@@ -839,27 +842,33 @@ async function waitForIngressAnswer(
     error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
       ? (error as { code: string }).code
       : undefined;
+  let lastHostCheckAt = 0;
+  const HOST_CHECK_INTERVAL_MS = 1_500;
   for (;;) {
     if (remainingMs() <= 0) {
       failExpired();
     }
-    try {
-      await checkCurrent(false);
-    } catch (error) {
-      if (!isTransientStaleSafeIngressError(error)) {
-        finish(remainingMs() <= 0 ? "deadline_exceeded" : "error");
-        throw error;
+    const nowCheck = Date.now();
+    if (lastHostCheckAt === 0 || nowCheck - lastHostCheckAt >= HOST_CHECK_INTERVAL_MS) {
+      try {
+        await checkCurrent(false);
+        lastHostCheckAt = Date.now();
+      } catch (error) {
+        if (!isTransientStaleSafeIngressError(error)) {
+          finish(remainingMs() <= 0 ? "deadline_exceeded" : "error");
+          throw error;
+        }
+        observation.last = {
+          class: "safe_block_stale",
+          errorName: error instanceof Error ? error.name : undefined,
+          errorCode: staleSafeErrorCode(error),
+          tlsEstablished: false,
+          httpStatus: null,
+          socketTimeoutObserved: false,
+        };
+        await sleepBounded(250);
+        continue;
       }
-      observation.last = {
-        class: "safe_block_stale",
-        errorName: error instanceof Error ? error.name : undefined,
-        errorCode: staleSafeErrorCode(error),
-        tlsEstablished: false,
-        httpStatus: null,
-        socketTimeoutObserved: false,
-      };
-      await sleepBounded(250);
-      continue;
     }
     const attemptRemaining = remainingMs();
     if (attemptRemaining <= 0) {
@@ -1426,12 +1435,16 @@ export async function waitForPrivatePracticeCapabilities(
       throw new CommunityError("web2_private_practice_capabilities_inactive", 503);
     const signal = AbortSignal.timeout(remainingMs);
     try {
-      const capabilities = await inspectCommunityCapabilities(
-        ingress,
-        signal,
-        Math.min(requestTimeoutMs, remainingMs),
-        expected.activation,
-      );
+      const capTimeout = Math.min(requestTimeoutMs, remainingMs);
+      const [capabilities, health] = await Promise.all([
+        inspectCommunityCapabilities(
+          ingress,
+          signal,
+          capTimeout,
+          expected.activation,
+        ),
+        inspectCommunityHealth(ingress, signal, capTimeout),
+      ]);
       const activitiesReady = capabilities.confirming === true || (
         capabilities.upload === true &&
         capabilities.publication === true &&
@@ -1440,11 +1453,6 @@ export async function waitForPrivatePracticeCapabilities(
             capabilities.studyRuntime === "private-v5")) &&
         (!expected.karaoke || capabilities.learningServiceMode === "internal"));
       if (activitiesReady) {
-        const health = await inspectCommunityHealth(
-          ingress,
-          signal,
-          Math.min(requestTimeoutMs, Math.max(1, wait.remainingMs())),
-        );
         const healthReady =
           (!expected.dance ||
             expected.danceOwnerContextExpiresAtSeconds === undefined ||

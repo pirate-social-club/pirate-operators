@@ -30,12 +30,13 @@ import { address } from "../../../packages/community/manifest-core.ts";
 import { ownerOnly } from "../../../packages/community/owner-policy.ts";
 import { ownerAuthorizationTypedData, ownerAuthorizationRecord } from "../../../packages/community/owner-authorization-typed-data.ts";
 import { validateOwnerAuthorization, requireAuthorizedOwner } from "../../../packages/community/owner-authorization.ts";
-import { readWeb2Community } from "../../../packages/community/web2-directory-reader.ts";
 import { parseWeb2ProfileDocument } from "../../../packages/community/web2-directory.ts";
 import type { LinuxWeb2Draft } from "../../../packages/community-setup/linux-web2-profile.ts";
 import {
   authenticateWeb2Enrollment,
+  initialRegistrationFor,
   ownWeb2ChainAuthority,
+  readWeb2InstallationDirectory,
   type Web2ChainAuthority,
   type Web2PrivatePracticeRevisionBinding,
 } from "../../../deploy/linux/web2-profile-authority.ts";
@@ -234,17 +235,16 @@ export async function createWeb2PublishingSetup(
     const zeroAddress = "0x0000000000000000000000000000000000000000";
     const currentConfiguration = async () => {
       const { revision: activePpRev, activation: current } = await resolveRevision();
-      const read = await readWeb2Community(
-        chain.client,
-        parseWeb2ProfileDocument(draft.deployment.directoryProfile),
+      const registration = initialSetup
+        ? await initialRegistrationFor(chain.client, draft)
+        : undefined;
+      const read = await readWeb2InstallationDirectory(
         {
-          now: chain.now,
-          maxSafeBlockAgeSeconds: chain.maxSafeBlockAgeSeconds,
+          ...chain,
+          initialSetup,
         },
-        chain.send,
-        chain.cache,
-        undefined,
-        initialSetup ? "latest" : "safe",
+        parseWeb2ProfileDocument(draft.deployment.directoryProfile),
+        registration,
       );
       if (options?.renewal && activation)
         insist(
