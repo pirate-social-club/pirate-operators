@@ -17,8 +17,8 @@
 //     refused instead of unreachable.
 //  4. /api/public/configuration-diagnostics runs concurrent gateway fetches,
 //     re-fetches within a minute, or hangs waiting callers forever.
-//  5. /api/capabilities makes an extra fresh configuration read when quicknet
-//     rewards are enabled.
+//  5. /api/capabilities/opening makes a fresh configuration read when quicknet
+//     rewards are enabled, or /api/capabilities skips the fresh authority read.
 //  6. Logical JSON-RPC calls per minute exceed the quiet-site budget on an
 //     advancing chain for an empty site or for ten songs with ten videos.
 import assert from "node:assert/strict";
@@ -582,7 +582,7 @@ test(
 });
 
 test(
-  "capabilities reuses the kept configuration for quicknet rewards",
+  "opening capabilities stays quiet while /api/capabilities keeps the fresh rewards authority read",
   { timeout: 60_000 },
   async (t) => {
   const runtime = await communityRuntime({ installed: true });
@@ -727,16 +727,54 @@ test(
       }) as unknown as CommunityPrivateDance,
   };
 
+  const openingRes = await communityFetch(
+    new Request(`${deployment.origin}/api/capabilities/opening`),
+    env,
+    ports,
+  );
+  assert.equal(openingRes.status, 200, await openingRes.clone().text());
+  const openingBody = (await openingRes.json()) as {
+    rewards?: boolean;
+    rewardsPage?: boolean;
+  };
+  assert.equal(openingBody.rewards, undefined);
+  assert.equal(openingBody.rewardsPage, true);
+  assert.equal(freshCalls, 0, "opening capabilities must not call freshConfiguration");
+
   const capRes = await communityFetch(
     new Request(`${deployment.origin}/api/capabilities`),
     env,
     ports,
   );
   assert.equal(capRes.status, 200, await capRes.clone().text());
-  const capBody = (await capRes.json()) as { rewards?: boolean };
+  const capBody = (await capRes.json()) as {
+    rewards?: boolean;
+    rewardsPage?: boolean;
+  };
   assert.equal(capBody.rewards, true);
-  assert.equal(configCalls, 1);
-  assert.equal(freshCalls, 0, "capabilities must not call freshConfiguration");
+  assert.equal(capBody.rewardsPage, true);
+  assert.equal(configCalls, 2);
+  assert.equal(freshCalls, 1, "capabilities must use freshConfiguration for quicknet rewards");
+
+  const changedRes = await communityFetch(
+    new Request(`${deployment.origin}/api/capabilities`),
+    env,
+    {
+      ...ports,
+      freshConfiguration: async () => {
+        freshCalls++;
+        return { ...config, publisher: config.postsContract };
+      },
+    },
+  );
+  assert.equal(changedRes.status, 200, await changedRes.clone().text());
+  const changedBody = (await changedRes.json()) as {
+    rewards?: boolean;
+    rewardsPage?: boolean;
+  };
+  assert.equal(changedBody.rewards, undefined, "changed fresh authority must refuse rewards");
+  assert.equal(changedBody.rewardsPage, true);
+  assert.equal(freshCalls, 2);
 });
 
 test(
