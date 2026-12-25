@@ -1214,7 +1214,10 @@ test(
       .prepare("INSERT OR IGNORE INTO karaoke_state(key,value) VALUES(?,?)")
       .bind("karaokeVerdict:2:op-quiet-0", JSON.stringify("usable"))
       .run();
-    for (let i = 0; i < 10; i++) await communityTick(env);
+    for (let i = 0; i < 10; i++) {
+      await communityTick(env);
+      now += MINUTE;
+    }
     const danceCount = await db
       .prepare("SELECT COUNT(*) AS n FROM dance_host_selections")
       .first<number>("n");
