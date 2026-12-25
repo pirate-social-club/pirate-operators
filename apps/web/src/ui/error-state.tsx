@@ -121,7 +121,7 @@ export function StatusGlyph(props: {
             props.class,
           )}
         >
-          <Spinner class={props.size === "page" ? "size-14" : "size-10"} decorative />
+          <Spinner class={props.size === "page" ? "size-14 text-primary" : "size-10"} decorative />
         </span>
       </Match>
       <Match when={props.kind === "uncertain"}>
