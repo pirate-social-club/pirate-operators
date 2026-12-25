@@ -57,6 +57,12 @@ test("the page says posted from the confirmed receipt on, and links the song as 
       if (now.phase !== "catalog_confirm" || seen.open) return run();
       seen.open++;
       assert.deepEqual(view, linked(), "the link does not wait for the catalogue entry");
+      // The continuing page follows the catalogue as well as keeping the
+      // verified link. A one-off receipt above stays usable on its own.
+      const watching = await controller.source().refresh();
+      assert.ok(watching?.status === "processing");
+      assert.equal(watching.postHref, linked().postHref);
+      assert.equal(watching.steps?.find(step => step.key === "publishing")?.state, "current");
       // The catalogue entry fails once. The server then answers "uncertain",
       // and the page keeps the link.
       env.CATALOG_TRANSPORT = async () => { throw new Error("connection lost"); };
@@ -64,6 +70,10 @@ test("the page says posted from the confirmed receipt on, and links the song as 
       const after = await answer(jobId);
       assert.deepEqual([after.phase, after.posted, after.errorCode], ["uncertain", true, "catalog_pending"], "the case this test is about");
       assert.deepEqual(await controller.observe(), linked());
+      const paused = await controller.source().refresh();
+      assert.ok(paused?.status === "processing");
+      assert.equal(paused.postHref, linked().postHref);
+      assert.equal(paused.steps?.find(step => step.key === "publishing")?.state, "current");
       await assert.rejects(controller.resume(), /cannot be resumed/);
     },
   });

@@ -881,7 +881,7 @@ export class CommunitySongController {
     return this.exclusive(async () => {
       if (!this.record || this.record.editing) throw new Error("Prepare the saved release first.");
       if (!this.require().jobId) await this.publishSaved();
-      return this.observeSaved();
+      return this.followPosting();
     });
   }
   /** Post: save, upload and publish under one lock, so that a stop at any
@@ -892,7 +892,7 @@ export class CommunitySongController {
         await this.saveInput(input);
         await this.publishSaved(onPublishing);
       }
-      return this.observeSaved();
+      return this.followPosting();
     });
   }
   private async observeSaved(
@@ -955,15 +955,7 @@ export class CommunitySongController {
       phase: "publish" as const,
       reasonCode: reason,
     };
-    // On newer servers a receipt can precede catalogue confirmation. Keep
-    // observing the same job, including a replacement after a lost block.
     const elapsed = (job.observedAt ?? 0) - (job.publishedAt ?? 0);
-    const timing = detailed && job.phase === "published" &&
-      job.steps!.some(step => step.key === "timing" && step.state === "current");
-    if (detailed && reason !== "publication_outdated_posted" &&
-        ((reason === "publication_posted" && RUNNING_PHASES.includes(job.phase)) ||
-          (timing && elapsed < 15_000)))
-      return { status: "processing", submissionId: draft.submissionId, phase: "publish", ...progress };
     // The list takes a posted song before its job has ended. Until it does, a
     // read of the list that fails changes nothing: the song stays posted.
     const early = job.phase !== "published" && reason === "publication_posted" &&
@@ -1012,7 +1004,6 @@ export class CommunitySongController {
         submissionId: draft.submissionId,
         postId: draft.postId!,
         postHref: `/#song-${draft.postId}`,
-        ...(timing ? { karaokePending: true as const } : {}),
       };
     }
     if (saved) return saved;
@@ -1064,6 +1055,29 @@ export class CommunitySongController {
       ...progress,
     };
   }
+  /** A confirmed receipt and link can arrive while the page is still
+   * following catalogue confirmation or timing. A link only comes from
+   * the feed and proof checks above. Keep it usable during those steps. */
+  private async followPosting(signal?: AbortSignal): Promise<SongSubmissionView> {
+    const receipt = await this.observeSaved(signal);
+    const job = this.require().job!;
+    if (!job.steps?.length || (receipt.status !== "published" &&
+        !(receipt.status === "processing" && receipt.reasonCode === "publication_posted")))
+      return receipt;
+    if (job.phase === "published") {
+      if (receipt.status !== "published" ||
+          !job.steps.some(step => step.key === "timing" && step.state === "current"))
+        return receipt;
+      if ((job.observedAt ?? 0) - (job.publishedAt ?? 0) >= 15_000)
+        return { ...receipt, karaokePending: true };
+    } else if (!RUNNING_PHASES.includes(job.phase)) return receipt;
+    return {
+      status: "processing", submissionId: job.submissionId, phase: "publish",
+      steps: job.steps, observedAt: job.observedAt,
+      ...(receipt.status === "published" ? { postHref: receipt.postHref } : {}),
+    };
+  }
+  /** One read returns the receipt as soon as it can be proved. */
   observe(signal?: AbortSignal) {
     return this.exclusive(() => this.observeSaved(signal));
   }
@@ -1091,12 +1105,12 @@ export class CommunitySongController {
           return this.require();
         },
       );
-      return this.observeSaved(signal);
+      return this.followPosting(signal);
     });
   }
   source(): SongObservationSource {
     return {
-      refresh: (signal) => this.observe(signal),
+      refresh: (signal) => this.exclusive(() => this.followPosting(signal)),
       retry: (signal) => this.resume(signal),
     };
   }

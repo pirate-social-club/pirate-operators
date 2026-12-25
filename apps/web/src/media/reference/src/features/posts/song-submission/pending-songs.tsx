@@ -169,7 +169,7 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
         );
         const postHref = () => {
           const view = item().view;
-          return view.status === "published" ? view.postHref : null;
+          return view.status === "published" || view.status === "processing" ? view.postHref ?? null : null;
         };
         const publishing = () =>
           songPublishing(item().view) && !songSaved(item().view) && !songPaused(item().view);

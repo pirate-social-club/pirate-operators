@@ -127,7 +127,7 @@ export function PostingSteps(props: PostingReport): JSX.Element {
   return (
     <div
       aria-busy="true"
-      class="mx-auto grid w-full max-w-[400px] grid-rows-[minmax(0,1fr)_auto_minmax(0,1fr)] self-stretch px-2 md:grid-rows-[0fr_auto_auto]"
+      class="mx-auto grid w-full max-w-[400px] grid-rows-[minmax(0,1fr)_auto_minmax(min-content,1fr)] self-stretch px-2 md:grid-rows-[0fr_auto_auto]"
       {...liveStatusLocaleAttrs(props.locale ?? liveStatusLocale())}
     >
       <div class="row-start-2 flex flex-col items-center gap-4 text-center" role="status">
@@ -137,7 +137,7 @@ export function PostingSteps(props: PostingReport): JSX.Element {
           <Type class="text-muted-foreground" variant="body">{postingLine(props)}</Type>
         </div>
       </div>
-      <ol class="row-start-3 mt-6 flex w-full flex-col gap-3.5 self-start rounded-xl border border-border px-6 py-5">
+      <ol class="row-start-3 mt-6 flex w-full flex-col gap-3.5 self-start rounded-xl border border-border px-6 py-5 [@media(max-height:760px)]:mt-4 [@media(max-height:760px)]:gap-1.5 [@media(max-height:760px)]:py-2">
         <For each={props.steps}>
           {(step) => (
             <li

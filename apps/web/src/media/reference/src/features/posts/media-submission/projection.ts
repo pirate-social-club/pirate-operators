@@ -27,6 +27,8 @@ export type SongSubmissionView =
     }
   | {
       readonly status: "processing";
+      /** Already listed and proved while catalogue confirmation or timing continues. */
+      readonly postHref?: string;
       readonly submissionId: string;
       readonly phase:
         | "reserve"

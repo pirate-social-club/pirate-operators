@@ -178,7 +178,7 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
 
   const action = () => {
     const current = view();
-    if (current.status === "published")
+    if (current.status === "published" || (current.status === "processing" && current.postHref))
       // A full page load, as the pending card's link does: the post page is
       // server-rendered for its canonical address.
       return (
@@ -290,7 +290,9 @@ export function SongStateFrame(props: {
             {heading()}
           </Type>
         </header>
-        <div class="flex min-h-0 flex-1 items-center justify-center py-8">{body()}</div>
+        <div class={cn("flex flex-1 items-center justify-center", props.reserveAction ? "min-h-96 py-4" : "py-8")}>
+          {body()}
+        </div>
         <Show when={action()} fallback={props.reserveAction && (
           <div aria-hidden="true" class="h-[calc(4.8125rem+env(safe-area-inset-bottom))] shrink-0" />
         )}>
