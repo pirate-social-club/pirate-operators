@@ -139,3 +139,10 @@ export async function authorizeCreatorRequest(
   );
   return { authorization: a, body, wireHash: hashJson(envelope) };
 }
+
+export interface CreatorConnectionBody {
+  connectionId: string;
+  accountRef: Hex;
+  state: string;
+  verifierHash: string;
+}
