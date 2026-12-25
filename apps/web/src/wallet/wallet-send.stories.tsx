@@ -1,5 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, waitFor, within } from "storybook/test";
+import { inArabic } from "../../test/story-language.ts";
 import { WalletSponsoredSendSheet } from "./established/wallet-sponsored-send-sheet.tsx";
 import {
   createWalletSendStoryDependencies,
@@ -181,6 +182,15 @@ const recorded = (
   },
 });
 
+/** The rest of Review is English only. */
+export const ReviewArabic: Story = {
+  ...Review,
+  beforeEach: inArabic,
+  play: async (context) => {
+    await Review.play!(context);
+    await expect(within(document.body).getByText("حتى \u20680.02 USDm\u2069")).toBeVisible();
+  },
+};
 export const Sending = recorded("sending", "Sending", "5 test USDm to 0x9f2c…3a1c", []);
 export const Declined = recorded("declined", "Couldn’t confirm the send", "Check your wallet before you send again.", ["Try again", "Cancel"]);
 const failed = recorded("failed", "Send failed", "Your 5 test USDm didn’t move.", ["Try again"]);

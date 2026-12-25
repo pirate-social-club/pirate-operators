@@ -807,7 +807,8 @@ function SponsoredSendSheet(
             <Show
               when={earlierSend()}
               fallback={
-                <ModalDescription>
+                // Under the close button, so it needs no room beside it.
+                <ModalDescription class="-me-14">
                   <span {...words}>{network.feeDescription}</span>
                 </ModalDescription>
               }
@@ -1006,7 +1007,11 @@ function SponsoredSendSheet(
                 <ReviewRow label="To">{recipient()}</ReviewRow>
                 <ReviewRow label="Network">{network.label}</ReviewRow>
                 <ReviewRow label="Fee">
-                  {`Up to ${formatUnits(BigInt(quote()!.fee.reserveAtomic), quote()!.fee.decimals)} ${quote()!.fee.symbol.replace(/^test /u, "")}`}
+                  <span {...words}>
+                    {walletStatusMessage(locale, "sendFeeLimit", {
+                      amount: `${formatUnits(BigInt(quote()!.fee.reserveAtomic), quote()!.fee.decimals)} ${quote()!.fee.symbol.replace(/^test /u, "")}`,
+                    })}
+                  </span>
                 </ReviewRow>
               </dl>
               <Button disabled={busy()} onClick={() => void confirm()}>
