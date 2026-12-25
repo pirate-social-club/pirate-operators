@@ -88,6 +88,8 @@ let server: {
   defaultCapabilities: CapabilitiesReply;
   sessionQueue: SessionReply[];
   defaultSession: SessionReply;
+  challengeQueue: Array<{ status: number; error: string }>;
+  challengeAddresses: string[];
   verifyQueue: number[];
   publicResultsOnCalls: number;
   challengeCount: number;
@@ -206,6 +208,12 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
     return Response.json({ uploads: [] });
   }
   if (url.pathname === "/api/auth/challenge") {
+    const body = init?.body ? (JSON.parse(String(init.body)) as { address?: string }) : {};
+    if (body.address) server.challengeAddresses.push(body.address);
+    const queued = server.challengeQueue.shift();
+    if (queued) {
+      return Response.json({ error: queued.error }, { status: queued.status });
+    }
     const n = ++server.challengeCount;
     return Response.json({ id: `challenge-${n}`, message: `Sign in #${n}` });
   }
@@ -242,6 +250,8 @@ async function open(
     defaultCapabilities: {},
     sessionQueue: [401],
     defaultSession: { communityId: COMMUNITY_A, mossAddress: WALLET_A, publicResults: "unavailable" },
+    challengeQueue: [],
+    challengeAddresses: [],
     verifyQueue: [],
     publicResultsOnCalls: 0,
     challengeCount: 0,
@@ -655,4 +665,64 @@ test("wallet page sign-in completes with held capabilities retry without repeati
     Boolean(button("Receive")),
   );
   expect(times("/api/capabilities")).toBe(2);
+});
+
+test("sign-out of account A then fast-path sign-in of account B skips redundant refresh and replaces session state", async () => {
+  await open({
+    sessionQueue: [
+      401,
+      { communityId: COMMUNITY_A, mossAddress: WALLET_A, csrf: "csrf-a" },
+      { communityId: COMMUNITY_A, mossAddress: WALLET_B, csrf: "csrf-b" },
+    ],
+    defaultSession: { communityId: COMMUNITY_A, mossAddress: WALLET_B, csrf: "csrf-b" },
+  });
+  const firstSignIn = await until(() => button("Sign in"));
+  await until(() => times("/api/capabilities") === 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  firstSignIn.click();
+  await until(() => bodyText().includes("Signed in") && Boolean(button("Sign out")));
+  expect(times(CONFIG)).toBe(1);
+  expect(times("/api/public/community")).toBe(1);
+  expect(times("/api/capabilities")).toBe(1);
+  expect(times("/api/session")).toBe(2);
+
+  button("Sign out")!.click();
+  await until(() => server.logoutCsrf.length === 1 && Boolean(button("Sign in")));
+  expect(server.logoutCsrf).toEqual(["csrf-a"]);
+
+  wallet.connectAddress = WALLET_B;
+  button("Sign in")!.click();
+  (await until(() => button("Use another account"))).click();
+  await until(() => bodyText().includes("Signed in") && Boolean(button("Sign out")));
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  expect(server.challengeAddresses).toEqual([WALLET_A, WALLET_B]);
+  expect(times(CONFIG)).toBe(1);
+  expect(times("/api/public/community")).toBe(1);
+  expect(times("/api/capabilities")).toBe(1);
+  expect(times("/api/session")).toBe(3);
+
+  button("Sign out")!.click();
+  await until(() => server.logoutCsrf.length === 2);
+  expect(server.logoutCsrf).toEqual(["csrf-a", "csrf-b"]);
+});
+
+test("waiting on chain during challenge forces full refresh instead of fast path", async () => {
+  await open({
+    challengeQueue: [{ status: 503, error: "community_configuration_changed" }],
+  });
+  const signIn = await until(() => button("Sign in"));
+  await until(() => times("/api/capabilities") === 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  signIn.click();
+  await until(() => Boolean(document.querySelector('[data-sign-in-state="waiting"]')));
+  await until(() => bodyText().includes("Signed in") && !button("Sign in"));
+
+  expect(times("/api/auth/challenge")).toBe(2);
+  expect(times(CONFIG)).toBe(2);
+  expect(times("/api/public/community")).toBe(2);
+  expect(times("/api/capabilities")).toBe(2);
+  expect(times("/api/session")).toBe(3);
 });

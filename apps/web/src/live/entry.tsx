@@ -1667,6 +1667,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     attempt: number,
     sheet: SignInSheetState | null,
     ask: () => Promise<T>,
+    onWait?: () => void,
   ): Promise<T> {
     for (;;) {
       try {
@@ -1674,6 +1675,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       } catch (failure) {
         if (!signInGuard.isActive(attempt) || !waitsForChain(failure)) throw failure;
       }
+      onWait?.();
       setSignInSheet("waiting");
       await signInGuard.awaitActive(attempt, new Promise<void>((resolve) => setTimeout(resolve, CHAIN_WAIT_MS)));
       setSignInSheet(sheet);
@@ -1692,6 +1694,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     );
     if (account?.status === "cancelled") throw new SignInCancelledByUser();
     if (!account?.address) throw new Error("Couldn’t sign in. Try again.");
+    let waitedForChain = false;
+    const onWait = () => { waitedForChain = true; };
     // Plain SIWE, or the V4 sign-in: one SIWE text that is both the sign-in
     // and the standing publication permission. Either is signed as text.
     const challenge = await onceChainAnswers(attempt, null, () =>
@@ -1700,6 +1704,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         message: string;
         kind?: "sign-in-v4";
       }>("/api/auth/challenge", { address: account.address }),
+      onWait,
     );
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     setSignInSheet(null);
@@ -1716,7 +1721,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       post("/api/auth/verify", {
         id: challenge.id,
         signature: signed.signature,
-      }));
+      }), onWait);
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     // Only the session here: the page (and any Study link) opens once, after
     // the permission below is settled.
@@ -1732,6 +1737,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       minAppliedRead,
       chainWaitingAtRead,
       chainRecoveriesAtRead,
+      waitedForChain,
     };
   }
   function openPendingSignInLearning() {
@@ -1841,6 +1847,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const shownFeed = feed();
     const canSkipRefresh =
       !secondAttempt &&
+      !firstAttempt.waitedForChain &&
       appliedRead >= firstAttempt.minAppliedRead &&
       appliedRead === sessionRead &&
       verified !== null &&

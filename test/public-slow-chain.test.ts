@@ -163,6 +163,50 @@ test("public pages stay open while the chain is only slow, and nothing else does
   assert.deepEqual([before.offers.upload, before.offers.publication, before.offers.waiting], [true, true, undefined]);
   await f.chain.holdSafe();
 
+  await t.test("a warm 90 s authority answer still omits communityId when publisher or dance checks fail", async () => {
+    const readSession = async ({ cookie }: { cookie: string }) => {
+      const response = await f.application.fetch("/api/session", { headers: { cookie } });
+      assert.equal(response.status, 200, await response.clone().text());
+      return (await response.json()) as Record<string, unknown>;
+    };
+    const healthyOwner = await readSession(owner),
+      healthyController = await readSession(controller);
+    assert.deepEqual([healthyOwner.publisher, healthyOwner.communityId], [true, communityId]);
+    assert.deepEqual(
+      [healthyController.operator, healthyController.publisher, healthyController.danceBootstrap, healthyController.communityId],
+      [true, false, true, communityId],
+    );
+
+    const safeBlock = await f.chain.client.getBlock({ blockTag: "safe" }),
+      ageNow = Math.floor(Date.now() / 1_000) - Number(safeBlock.timestamp);
+    await pass(Math.max(0, limit - ageNow - 30));
+    restart();
+    assert.equal((await f.application.fetch("/api/feed")).status, 200);
+    await settled();
+    await pass(45);
+
+    const staleOwner = await readSession(owner),
+      staleController = await readSession(controller);
+    assert.deepEqual([staleOwner.publisher, staleOwner.communityId], [false, undefined]);
+    assert.deepEqual(
+      [staleController.operator, staleController.publisher, staleController.danceBootstrap, staleController.communityId],
+      [true, false, true, communityId],
+    );
+
+    const savedDance = env.DANCE_PRIVATE_V2_INPUTS;
+    assert.ok(savedDance);
+    env.DANCE_PRIVATE_V2_INPUTS = {
+      ...savedDance,
+      policy: { ...savedDance.policy, rulesEpoch: savedDance.policy.rulesEpoch + 1 },
+    };
+    try {
+      const degradedDance = await readSession(controller);
+      assert.deepEqual([degradedDance.danceBootstrap, degradedDance.communityId], [false, undefined]);
+    } finally {
+      env.DANCE_PRIVATE_V2_INPUTS = savedDance;
+    }
+  });
+
   for (const [name, seconds] of [["700 s", 700], ["several hours", 5 * 3_600]] as const)
     await t.test(`a safe block of ${name} closes no public page and opens nothing else`, async () => {
       await pass(seconds);
