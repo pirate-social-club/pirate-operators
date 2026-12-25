@@ -54,13 +54,16 @@ test("owner notices name the server operator in one English sentence each and pu
     "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.",
     "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.",
     "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.",
-    "No complete backup copy has left this server for two days; ask your server operator to check backups.",
+    "No backup for two days. Ask your server operator.",
   ]);
   for (const text of texts) {
-    expect(text).toContain("ask your server operator");
+    expect(text.toLowerCase()).toContain("ask your server operator");
     expect(text).not.toMatch(/setup[’']s Settings|Settings|pirate/i);
+  }
+  for (const text of texts.slice(0, 3)) {
     expect(sentenceCount(text)).toBe(1);
   }
+  expect(sentenceCount(texts[3]!)).toBe(2);
   const speech = texts[1]!;
   expect(speech.indexOf("ElevenLabs")).toBeLessThan(speech.indexOf("ask your server operator"));
   expect(speech.indexOf("credits or limit")).toBeLessThan(speech.indexOf("ask your server operator"));
@@ -80,13 +83,17 @@ test("owner notices also render in one Arabic RTL sentence each without Settings
     "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد.",
     "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر.",
     "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها.",
-    "لم تخرج نسخة احتياطية كاملة من هذا الخادم منذ يومين؛ اطلب من مشغّل الخادم التحقّق من النسخ الاحتياطي.",
+    "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم.",
   ]);
   for (const text of texts) {
-    expect(text).toContain("اطلب من مشغّل الخادم");
+    expect(text).toContain("مشغّل الخادم");
     expect(text).not.toMatch(/Settings|pirate/i);
+  }
+  for (const text of texts.slice(0, 3)) {
+    expect(text).toContain("اطلب من مشغّل الخادم");
     expect(sentenceCount(text)).toBe(1);
   }
+  expect(sentenceCount(texts[3]!)).toBe(2);
   const speech = texts[1]!;
   expect(speech.indexOf("ElevenLabs")).toBeLessThan(speech.indexOf("اطلب من مشغّل الخادم"));
 });

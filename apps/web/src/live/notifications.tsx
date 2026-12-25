@@ -60,7 +60,7 @@ const ownerNotices = {
     ens_page:
       "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.",
     backup_copy:
-      "No complete backup copy has left this server for two days; ask your server operator to check backups.",
+      "No backup for two days. Ask your server operator.",
     live_disk_full:
       "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.",
   },
@@ -72,7 +72,7 @@ const ownerNotices = {
     ens_page:
       "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها.",
     backup_copy:
-      "لم تخرج نسخة احتياطية كاملة من هذا الخادم منذ يومين؛ اطلب من مشغّل الخادم التحقّق من النسخ الاحتياطي.",
+      "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم.",
     live_disk_full:
       "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.",
   },

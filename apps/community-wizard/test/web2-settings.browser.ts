@@ -143,7 +143,7 @@ for (const direction of ["ltr", "rtl"] as const) {
               expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(wallet.address);
             }
             if (open === "Room for new posts") await expect(page.locator("main")).toContainText("New posts are kept here.LeftAbout 24 GB");
-            if (open === "Backup copy") await expect(page.locator("main")).toContainText("This server notes when a complete copy leaves it.Last2026-12-25 14:30 UTC");
+            if (open === "Backup copy") await expect(page.locator("main")).toContainText("Last backup2026-12-25 14:30 UTC");
             await button(page, "Back").click();
             await settings(page);
           }
@@ -178,9 +178,9 @@ const waits: [string, () => Partial<Web2WizardView>, string, string, string][] =
   ["not even a small video fits", () => ({ postRoom: { left: 32 * 1024 ** 2, low: true, live: true } }), "Room for new posts", "Full", "Full. Nobody can post or set up a new live."],
   ["only a small video fits", () => ({ postRoom: { left: 32 * 1024 ** 2 + 1, low: true, live: true } }), "Room for new posts", "Almost full", "Almost full. Nobody can post a song or set up a new live."],
   ["no song fits any more", () => ({ postRoom: { left: 100 * 1024 ** 2 - 1, low: true, live: true } }), "Room for new posts", "Almost full", "Almost full. Nobody can post a song or set up a new live."],
-  ["the backup copy is older than two days", () => ({ backupCopy: { at: Date.UTC(2026, 11, 22, 14, 30), overdue: true } }), "Backup copy", "2026-12-22 14:30 UTC", "No complete backup copy has left this server for two days."],
-  ["no backup copy has left after two days", () => ({ backupCopy: { overdue: true } }), "Backup copy", "None yet", "No complete backup copy has left this server yet."],
-  ["the backup copy record cannot be read", () => ({ backupCopy: { overdue: true, unreadable: true } }), "Backup copy", "Couldn’t check", "Couldn’t check when the last backup copy left this server."],
+  ["the backup copy is older than two days", () => ({ backupCopy: { at: Date.UTC(2026, 11, 22, 14, 30), overdue: true } }), "Backup copy", "2026-12-22 14:30 UTC", "No backup for two days. Ask your server operator."],
+  ["no backup copy has left after two days", () => ({ backupCopy: { overdue: true } }), "Backup copy", "None yet", "No backup for two days. Ask your server operator."],
+  ["the backup copy record cannot be read", () => ({ backupCopy: { overdue: true, unreadable: true } }), "Backup copy", "Couldn’t check", "Couldn’t check the last backup. Ask your server operator."],
   ["Filebase refused the key", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "declined", checkedAt: 1 } } }), "Storage", "Needs attention", "Filebase refused the key."],
   ["Filebase did not answer the last check", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 1 } } }), "Storage", "Needs attention", "Couldn’t reach Filebase. Try again."],
   ["ElevenLabs refused the key", () => ({ speechCredential: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 2 }, definitiveObservation: { outcome: "declined", checkedAt: 1 } } }), "ElevenLabs", "Needs attention", "ElevenLabs"],

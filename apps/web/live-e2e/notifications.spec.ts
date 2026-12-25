@@ -69,7 +69,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Removing old practice history isn’t working. The site keeps trying. Reason: practice_cleanup_unfinished_take_incomplete.2dNew",
       "2 dances to review. The first expires in 4 days.2dNew",
       "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.2dNew",
-      "No complete backup copy has left this server for two days; ask your server operator to check backups.2dNew",
+      "No backup for two days. Ask your server operator.2dNew",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2dNew",
       "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.2dNew",
       "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.2dNew",
@@ -97,7 +97,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Removing old practice history isn’t working. The site keeps trying. Reason: practice_cleanup_unfinished_take_incomplete.2d",
       "2 dances to review. The first expires in 4 days.2d",
       "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.2d",
-      "No complete backup copy has left this server for two days; ask your server operator to check backups.2d",
+      "No backup for two days. Ask your server operator.2d",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2d",
       "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.2d",
       "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.2d",
@@ -236,7 +236,7 @@ test("owner posting, speech, .eth renewal, backup copy and live disk notices als
     "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد.1hNew",
     "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر.2hNew",
     "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها.3hNew",
-    "لم تخرج نسخة احتياطية كاملة من هذا الخادم منذ يومين؛ اطلب من مشغّل الخادم التحقّق من النسخ الاحتياطي.3hNew",
+    "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم.3hNew",
     "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.4hNew",
   ]);
   for (let i = 0; i < 5; i++) {
