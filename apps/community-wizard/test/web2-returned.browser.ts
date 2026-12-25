@@ -303,7 +303,7 @@ test("a returned community completes setup on the page alone from speech through
   }
 });
 
-test("installation-prepare refusals open speech when missing and show English and Arabic words otherwise", async ({
+test("installation-prepare refusals open speech when missing and show owner words or the server code in English and Arabic", async ({
   page,
   context,
 }) => {
@@ -340,20 +340,43 @@ test("installation-prepare refusals open speech when missing and show English an
     await expect(heading("Connect speech")).toBeVisible({ timeout: 15_000 });
     expect(prepareCalls).toBe(1);
 
-    // Authority-changed refusal shows its words in English and Arabic.
+    // An unknown coded refusal shows the general server sentence with its code
+    // and Try again, in both English and Arabic.
     refusal = {
       status: 409,
-      code: "install_current_authority_changed",
-      error: "This community changed on the network after this copy was made. Use a newer copy, or ask the administrator.",
+      code: "web2_future_unknown_code",
+      error: "This step didn’t finish. Try again. If this message returns, ask the administrator.",
     };
     await page.reload();
     await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByRole("alert")).toContainText("Use a newer copy");
-    await expect(page.locator('[data-error-code="install_current_authority_changed"]')).toBeVisible();
+    await expect(page.getByRole("alert")).toContainText(
+      "Setup stopped on the server. Send this code to whoever runs it: web2_future_unknown_code",
+    );
+    await expect(page.getByRole("button", { name: "Try again", exact: true })).toBeVisible();
+    await expect(page.locator('[data-error-code="web2_future_unknown_code"]')).toBeVisible();
 
     await page.goto(f.origin + "/?setup=linux-web2&lang=ar");
     await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByRole("alert")).toContainText("استخدم نسخة أحدث");
+    await expect(page.getByRole("alert")).toContainText(
+      "توقّف الإعداد على الخادم. أرسل هذا الرمز إلى من يديره: web2_future_unknown_code",
+    );
+    await expect(page.getByRole("button", { name: "Try again", exact: true })).toBeVisible();
+
+    // An owner-actionable refusal (storage full) shows its own words and button in both languages.
+    refusal = {
+      status: 503,
+      code: "pin_provider_unavailable",
+      error: "This storage bucket is full. Use another storage key, or free space and try again.",
+    };
+    await page.goto(f.origin + "/?setup=linux-web2");
+    await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByRole("alert")).toContainText("This storage bucket is full.");
+    await expect(page.getByRole("button", { name: "Change storage key", exact: true })).toBeVisible();
+
+    await page.goto(f.origin + "/?setup=linux-web2&lang=ar");
+    await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
+    await expect(page.getByRole("alert")).toContainText("مساحة التخزين ممتلئة.");
+    await expect(page.getByRole("button", { name: "Change storage key", exact: true })).toBeVisible();
   } finally {
     await page.unrouteAll({ behavior: "ignoreErrors" });
     await f.close();

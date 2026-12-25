@@ -144,21 +144,6 @@ const SETTLING_STEPS = new Set([
   "register-host", "install-observe", "install-check", "register-status", "register-send",
   "register-confirm", "funding-settlement", "topup-confirm", "publishing-reconcile", "activation-reconcile",
 ]);
-const AR_STOPPED: Record<string, string> = {
-  web2_activation_approval_mismatch: "لم تطابق الموافقة السجلّ المحفوظ. توقّف واسأل المسؤول.",
-  web2_activation_readback_pending: "حُفظت موافقتك. لم يردّ المجتمع بعد. حاول مرة أخرى.",
-  web2_activation_readback_refused: "تعذّر التحقّق من المجتمع. توقّف واسأل المسؤول.",
-  web2_private_practice_capabilities_inactive: "حُفظت موافقتك. الأنشطة غير جاهزة بعد. حاول مرة أخرى.",
-  install_current_authority_changed: "تغيّر المجتمع على الشبكة بعد هذه النسخة. استخدم نسخة أحدث أو اسأل المسؤول.",
-  owner_authorization_outside_window: "انتهت صلاحية النشر. اسأل المسؤول لتجديدها.",
-  owner_grant_outside_window: "انتهت صلاحية النشر. اسأل المسؤول لتجديدها.",
-  community_return_too_early: "قرأ هذا الخادم حسابات المجتمع قبل أقل من خمس دقائق. انتظر خمس دقائق ثم حاول مرة أخرى.",
-  community_return_old_site_answers: "لا يزال الخادم القديم يردّ على عنوان المجتمع. لم يتغيّر شيء. اسأل المسؤول لإتلافه ثم حاول مرة أخرى.",
-  community_return_keys_in_use: "لا يزال الخادم القديم يعمل ويرسل معاملات بمفاتيح المجتمع. لا تحاول قبل أن يتلفه المسؤول، ثم انتظر خمس دقائق.",
-  community_return_address_unread: "تعذّر البحث عن عنوان المجتمع. حاول مرة أخرى بعد دقيقة.",
-  community_return_other_release: "يعمل هذا الخادم بإصدار مختلف عن الخادم المفقود. لم يتغيّر شيء. توقّف واسأل المسؤول.",
-  web2_host_admission_expired: "انتهت صلاحية إذن الإعداد لهذا الخادم. اسأل المسؤول لتجديده.",
-};
 const installRecovery = { action: "install" } as const;
 type Recovery =
   | typeof installRecovery
@@ -538,8 +523,6 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       if (storageAction && !stopped.detail && isWeb2TransportError(e)) {
         stopped.detail = "Storage didn’t answer in time. Try again, or change the storage key.";
       }
-      if (new URLSearchParams(location.search).get("lang") === "ar" && stopped.code && AR_STOPPED[stopped.code])
-        stopped.detail = AR_STOPPED[stopped.code];
       const correction = addressCorrection(stopped.code);
       if (correction) stopped.detail = correction;
       const speechBlocked = stopped.code === "web2_speech_credential_required" || stopped.code === "web2_speech_check_required";

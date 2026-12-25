@@ -86,6 +86,53 @@ test("stoppedStatusPresentation stays terse and validates code", () => {
     title: "Setup stopped",
     line: "Your progress is saved.",
   });
+  // An unknown coded refusal never falls back to generic "This step didn't finish."
+  // without naming its code, in either English or Arabic.
+  const generic = "This step didn’t finish. Try again. If this message returns, ask the administrator.";
+  assert.deepEqual(
+    stoppedStatusPresentation({ code: "web2_future_unknown_code", detail: generic }),
+    {
+      title: "Setup stopped",
+      line: "Your progress is saved.",
+      code: "web2_future_unknown_code",
+      detail: "Setup stopped on the server. Send this code to whoever runs it: web2_future_unknown_code",
+    },
+  );
+  assert.deepEqual(
+    stoppedStatusPresentation({ code: "web2_future_unknown_code", detail: generic, lang: "ar" }),
+    {
+      title: "Setup stopped",
+      line: "Your progress is saved.",
+      code: "web2_future_unknown_code",
+      detail: "توقّف الإعداد على الخادم. أرسل هذا الرمز إلى من يديره: web2_future_unknown_code",
+    },
+  );
+  assert.deepEqual(
+    stoppedStatusPresentation({ code: "web2_future_unknown_code" }),
+    {
+      title: "Setup stopped",
+      line: "Your progress is saved.",
+      code: "web2_future_unknown_code",
+      detail: "Setup stopped on the server. Send this code to whoever runs it: web2_future_unknown_code",
+    },
+  );
+  // Owner-actionable refusals keep their own Arabic words.
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "pin_provider_unavailable",
+      detail: "This storage bucket is full. Use another storage key, or free space and try again.",
+      lang: "ar",
+    }).detail,
+    "مساحة التخزين ممتلئة. استخدم مفتاح تخزين آخر أو أفرغ مساحة ثم حاول مرة أخرى.",
+  );
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "install_directory_unavailable",
+      detail: "Waiting for network confirmation.",
+      lang: "ar",
+    }).detail,
+    "بانتظار تأكيد الشبكة.",
+  );
   assert.equal(
     safeErrorCode("web2_installation_start_timeout"),
     "web2_installation_start_timeout",
