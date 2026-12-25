@@ -406,10 +406,9 @@ export function createOperatorStudyingClient(
             throw error;
           // The service says so before it reserves anything, and no audio was
           // sent: the card stays as it was, with these words on it.
-          if (!opened && (error as { code?: string }).code === "study_recording_unavailable")
-            throw Object.assign(new Error((error as Error).message), {
-              code: "study_recording_unavailable",
-            });
+          const refusal = (error as { code?: string }).code;
+          if (!opened && (refusal === "study_recording_unavailable" || refusal === "study_speech_retry_later"))
+            throw Object.assign(new Error((error as Error).message), { code: refusal });
           return reconcile(
             opened?.attemptId,
             revision,
