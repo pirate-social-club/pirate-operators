@@ -1,3 +1,4 @@
+import { isBlocked } from "../community/blocks.ts";
 import { captureNativeBusiness } from "../community/native-business-binding.ts";
 import {
   VIDEO_CONSENT,
@@ -486,6 +487,8 @@ export class MediaRepository {
       .all<{ body: string }>();
     return rows.results.map((r) => JSON.parse(r.body) as MediaRecord);
   }
+  /** Everybody's videos. Those of blocked accounts are passed over here, or many of
+   * them in a row would leave a whole page empty. */
   async feed(
     limit: number,
     cursor?: { readyAt: number; id: string },
@@ -493,6 +496,7 @@ export class MediaRepository {
     const rows = await this.db
       .prepare(
         `SELECT body FROM community_media WHERE community_id=? AND purpose='public-feed' AND state='ready'
+      AND NOT ${isBlocked("account_id")}
       AND (ready_at < ? OR (ready_at = ? AND id < ?)) ORDER BY ready_at DESC,id DESC LIMIT ?`,
       )
       .bind(

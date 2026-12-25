@@ -577,9 +577,14 @@ export class CommunityMedia {
       "media_unavailable",
       410,
     );
-    if (activeAuthors)
-      requireMedia(activeAuthors.has(record.accountId), "media_account_inactive", 403);
-    else await this.actor({ accountId: record.accountId });
+    // Nobody else learns that its author is blocked.
+    requireMedia(
+      activeAuthors
+        ? activeAuthors.has(record.accountId)
+        : await this.ports.active({ accountId: record.accountId }),
+      "media_unavailable",
+      410,
+    );
     requireMedia(
       record.state === "ready" && record.renditionKey && record.rendition,
       "media_not_ready",

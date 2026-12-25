@@ -2564,7 +2564,7 @@ test("a lost send is repeated although its author was blocked, and the next post
   assert.equal((await f.repository.get(id)).state, "ready");
   assert.deepEqual([f.sent.length, f.sent[0] === f.sent[1], (await f.logs()).length], [2, true, 1]);
   assert.deepEqual((await f.service.feed()).items, []);
-  assert.equal((await f.http(`/api/media/${id}/playback`, null))?.status, 403);
+  assert.equal((await f.http(`/api/media/${id}/playback`, null))?.status, 410);
   await assert.rejects(executePosting(await prepareSong(f), f.posting), /publication_pending/);
   assert.equal(f.posts.broadcasts(), 2);
   f.service.ports.active = async () => true;

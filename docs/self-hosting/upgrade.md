@@ -179,7 +179,7 @@ Ctrl-C ends the command until the switch begins. It then says `interrupted`, or 
 | 1 | Refused. This run stopped nothing. Read `error` and `next`. With `upgrade_already_running`, another run is at work, and the site may be down until it ends. Ctrl-C before the switch ends with 1 too |
 | 3 | The command was stopped while it waited for the owner, for example with Ctrl-C. Repeat it to open the page again |
 | 4 | The old version is back. A repeat asks the owner again |
-| 5 | The site may be down, also after Ctrl-C on a repeat of an upgrade that had begun. Read the message and repeat the command |
+| 5 | The site may be down, also after Ctrl-C on a repeat of an upgrade that had begun. Read the message and repeat the command. With `"status":"done"` a repeat does not help, see [below](#if-the-site-does-not-answer-after-the-upgrade) |
 
 If the new key agent does not start in two tries, the old version comes back, also after a power cut.
 
@@ -209,6 +209,16 @@ umask 077 && cd / && sudo setpriv --reuid 1000 --regid 1000 --groups "$(stat -c 
 `RELEASE` is the part of the program's path before `/toolchain/node`. To keep the new version instead, use `--action abort-restore-pre-swap`. That works only before the database was replaced. If the upgrade itself was never finished, repeat `community-upgrade` after it: it finishes the upgrade or brings the old version back. Until then the new version does no work of its own.
 
 If every repeat ends with `upgrade_cleanup_unfinished`, the new version may have lost its container after the last check. Nobody has reached it yet, so you may go back: run the command above with `--action restore-backup --successor-never-opened`, also if it refuses, then repeat `community-upgrade`. It finishes the way back, or upgrades again.
+
+## If the site does not answer after the upgrade
+
+The command ends with 5 and `"status":"done","siteOk":false`. The upgrade is finished and the data is there, but the site cannot open. A repeat only looks again, and the old version does not come back by itself.
+
+Read the reason with `sudo journalctl --no-pager -n 100 -u pirate-web2-SITE.service`. The service tries again every five seconds. "Waiting for network confirmation" ends by itself. Otherwise check the clock with `timedatectl`, the disks with `df -h`, and that nothing else uses ports 80 and 443.
+
+Do not restore the backup. It is meant for an upgrade that never finished. With paid Live it is always refused. Without it, it is refused once the new version has worked for a minute or two, and otherwise everything since the upgrade would be lost.
+
+If the reason is in the release, ask the people who gave it to you for a repaired one and install it with `community-upgrade` as usual. All data stays. This needs the new version's container to run: `sudo docker ps --filter name=pirate-web2-SITE-gen-` must show it as `Up`, twice, a minute apart. If it does not, start no other upgrade and ask for help.
 
 ## What it does not do
 
