@@ -1127,6 +1127,7 @@ test(
         {
           deployment,
           configuration: async () => config,
+          freshConfiguration: async () => config,
           verifyLogin: async () => true,
           creatorHealth: async () => false,
           publicReads: {
@@ -1138,7 +1139,10 @@ test(
                 },
               },
             ) as never,
-            profile: deployment.posts,
+            profile: {
+              ...deployment.posts,
+              deploymentBlock: BigInt(deployment.posts.deploymentBlock),
+            },
           },
         },
       );
