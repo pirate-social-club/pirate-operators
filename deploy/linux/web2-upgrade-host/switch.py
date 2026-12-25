@@ -123,13 +123,13 @@ class Switch:
                 self.h.save("priorDown", down)
             self.h.save("stopped", True)
         self.down = True
+        if self.h.done.get("priorContainerRunning") is False and self.h.drawing_container_running():
+            self.h.save("priorContainerRunning", True)
         if self.h.active(self.web):
             if self.h.done.get("priorActive") is False:
                 self.h.save("priorActive", True)
                 if self.h.done.get("priorDown") and self.h.site_up():
                     self.h.save("priorDown", False)
-            if self.h.done.get("priorContainerRunning") is False and self.h.drawing_container_running():
-                self.h.save("priorContainerRunning", True)
             self.h.terminate(self.web)
         left = self.h.leftovers()
         if left:

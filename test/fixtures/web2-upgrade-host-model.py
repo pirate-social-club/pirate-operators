@@ -543,6 +543,11 @@ class Upgrade(unittest.TestCase):
         for label, rc, stdout, expected in (
             ("running", 0, b'[{"State":{"Running":true}}]', True),
             ("stopped", 0, b'[{"State":{"Running":false}}]', False),
+            ("missing_state", 0, b"[{}]", True),
+            ("missing_running", 0, b'[{"State":{}}]', True),
+            ("non_bool_running_zero", 0, b'[{"State":{"Running":0}}]', True),
+            ("non_bool_running_str", 0, b'[{"State":{"Running":"false"}}]', True),
+            ("non_object_row", 0, b"[null]", True),
             ("docker_error", 1, b"", True),
             ("bad_json", 0, b"not-json", True),
             ("missing_row", 0, b"[]", True),
@@ -604,6 +609,28 @@ class Upgrade(unittest.TestCase):
                 self.assertEqual(run_down(s_pay), 1)
                 self.assertIs(s_pay.last_check_drawings, ctr_up)
                 self.assertIn("web2_upgrade_old_reward_payment_in_flight", s_pay.said)
+
+        # 4. Cut after "stopped" saved with stopped container; on repeat the container runs again while web unit stays down:
+        #    hold() must save priorContainerRunning=True before going on, and upgrade() must NOT pass --allow-drawing-interruption.
+        probe = Server()
+        probe.running.pop(WEB, None)
+        probe.lock = None
+        probe.container_running = False
+        self.assertEqual(run_down(probe), 0)
+        stop_idx = probe.trace.index("save stopped") + 1
+        s_cut = Server(cut=stop_idx, after=True)
+        s_cut.running.pop(WEB, None)
+        s_cut.lock = None
+        s_cut.container_running = False
+        with self.assertRaises(Cut):
+            run_down(s_cut)
+        self.assertEqual((s_cut.done.get("stopped"), s_cut.done.get("priorContainerRunning"), s_cut.active(WEB)), (True, False, False))
+        s_cut.cut = None
+        s_cut.container_running = True  # Container runs again while web unit stays down.
+        self.assertEqual(run_down(s_cut), 0)
+        self.assertIs(s_cut.done.get("priorContainerRunning"), True)
+        self.assertNotIn("--allow-drawing-interruption", s_cut.last_upgrade_flags)
+        self.ends(s_cut, 2)
 
     def test_a_state_that_cannot_be_read_costs_no_outage_and_no_approval(self):
         for name, code in (("live", "web2_live_paid_state_unavailable"), ("live", "web2_live_state_unavailable"),

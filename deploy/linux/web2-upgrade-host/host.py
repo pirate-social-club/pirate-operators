@@ -246,7 +246,10 @@ class Host(Machine):
             rows = json.loads(res.stdout)
             if not isinstance(rows, list) or len(rows) != len(names):
                 return True
-            return any(bool((row.get("State") or {}).get("Running")) for row in rows if isinstance(row, dict))
+            return not all(
+                isinstance(row, dict) and isinstance(row.get("State"), dict) and row["State"].get("Running") is False
+                for row in rows
+            )
         except (Stop, OSError, ValueError, TypeError, AttributeError):
             return True
 
