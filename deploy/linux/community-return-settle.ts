@@ -104,18 +104,16 @@ export function settleOperator(file: string, chainNonce: number) {
   });
 }
 
-/** After a return from a copy, every unfinished pin operation without a result
- * is marked as returned in doubt and left uncertain with its receipt cleared.
- * Its credential binding stays untouched: nothing sends it again by itself,
- * while readback still confirms files already in storage and removal works as
- * before. */
+/** After a return from a copy, mark every unfinished pin operation without a
+ * result so nothing claims it for a new send or resets it. Its state, receipt,
+ * credential binding and sending time stay untouched. */
 export function settlePinJournal(file: string) {
   return change(file, (db) => {
     if (!has(db, "funded_pins")) return 0;
     db.exec(
       "CREATE TABLE IF NOT EXISTS pin_returned_doubt (operation_id TEXT PRIMARY KEY)",
     );
-    let changed = count(
+    return count(
       db
         .prepare(
           `INSERT OR IGNORE INTO pin_returned_doubt(operation_id)
@@ -124,15 +122,5 @@ export function settlePinJournal(file: string) {
         )
         .run(),
     );
-    changed += count(
-      db
-        .prepare(
-          `UPDATE funded_pins SET state='uncertain', provider_receipt_json=NULL
-           WHERE state IN ('prepared','running','uncertain') AND result_json IS NULL
-             AND (state<>'uncertain' OR provider_receipt_json IS NOT NULL)`,
-        )
-        .run(),
-    );
-    return changed;
   });
 }

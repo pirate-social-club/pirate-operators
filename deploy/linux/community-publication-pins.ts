@@ -568,7 +568,7 @@ export async function openCommunityPinExecutor(
               );
               // Commit bucket selection, send time and exclusive add ownership in one transaction.
               const claimable =
-                "EXISTS(SELECT 1 FROM funded_pins WHERE operation_id=? AND state='prepared' AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id))";
+                "EXISTS(SELECT 1 FROM funded_pins WHERE operation_id=? AND state='prepared' AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id) AND NOT EXISTS(SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id=funded_pins.operation_id))";
               const rows = await db.batch([
                 db
                   .prepare(
@@ -589,6 +589,7 @@ export async function openCommunityPinExecutor(
                     `UPDATE funded_pins SET state='running',provider_receipt_json=NULL
                 WHERE operation_id=? AND state='prepared'
                   AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id)
+                  AND NOT EXISTS(SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id=funded_pins.operation_id)
                 RETURNING operation_id`,
                   )
                   .bind(operationId),

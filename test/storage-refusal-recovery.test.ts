@@ -145,13 +145,16 @@ async function videoPinHost(t: TestContext) {
   let activeToken = "video-token-1";
   const acceptedTokens = new Set<string>([activeToken]);
   let addCount = 0;
+  let storageCalls = 0;
   let gatewayFetches = 0;
   let addOverride: ((req: Request) => Promise<Response> | Response) | undefined;
   let lsOverride: ((url: URL, req: Request) => Promise<Response> | Response) | undefined;
   let vaultStatusHook: (() => Promise<void> | void) | undefined;
+  let leaseAssertHook: (() => Promise<void> | void) | undefined;
   const send = async (req: Request) => {
     const url = new URL(req.url);
     if (url.origin === "https://rpc.filebase.io") {
+      storageCalls++;
       const bearer = (req.headers.get("authorization") ?? "").replace(/^Bearer /, "");
       if (!acceptedTokens.has(bearer)) return new Response("forbidden", { status: 403 });
       if (url.pathname === "/api/v0/add") {
@@ -199,10 +202,17 @@ async function videoPinHost(t: TestContext) {
       return vault.status();
     },
   };
+  const hookedLease = {
+    ...host.lease,
+    async assertHeld() {
+      await host.lease.assertHeld();
+      await leaseAssertHook?.();
+    },
+  };
   const open = () =>
     openCommunityPinExecutor({
       stateRoot,
-      lease: host.lease,
+      lease: hookedLease,
       vault: hookedVault,
       installationId,
       send,
@@ -228,6 +238,9 @@ async function videoPinHost(t: TestContext) {
     get addCount(): number {
       return addCount;
     },
+    get storageCalls(): number {
+      return storageCalls;
+    },
     get gatewayFetches(): number {
       return gatewayFetches;
     },
@@ -239,6 +252,9 @@ async function videoPinHost(t: TestContext) {
     },
     setVaultStatus(fn: typeof vaultStatusHook) {
       vaultStatusHook = fn;
+    },
+    setLeaseAssert(fn: typeof leaseAssertHook) {
+      leaseAssertHook = fn;
     },
     advanceMinutes(minutes: number) {
       clockOffsetMs += minutes * 60_000;
@@ -679,7 +695,7 @@ test("Linux pin executor pauses refusals 10m, keeps in-doubt and empty 403s unce
   }
 });
 
-test("returned copy never resends unfinished rows, confirms files already in storage, and keeps removal working", { timeout: 30_000 }, async (t) => {
+test("returned copy keeps rows untouched, never resends or resets marked rows, withdraws prepared/refused without storage, and confirms bound doubt", { timeout: 30_000 }, async (t) => {
   const { settlePinJournal } = await import("../deploy/linux/community-return-settle.ts");
   const h = await videoPinHost(t);
   const sample = async (text: string) => {
@@ -702,127 +718,215 @@ test("returned copy never resends unfinished rows, confirms files already in sto
   };
   const grantReturn = { sha256: `0x${"7".repeat(64)}`, period: "2026-01", maximumAdds: 6 };
   const opConfirmed = `0x${"1".repeat(64)}`;
-  const opPreparedAfterDoubt = `0x${"2".repeat(64)}`;
-  const opRefused = `0x${"3".repeat(64)}`;
-  const opInDoubt = `0x${"4".repeat(64)}`;
+  const opPreparedUnbound = `0x${"2".repeat(64)}`;
+  const opPreparedBound = `0x${"3".repeat(64)}`;
+  const opRefused = `0x${"4".repeat(64)}`;
+  const opInDoubt = `0x${"5".repeat(64)}`;
   const sConfirmed = await sample("confirmed before copy");
-  const sPrep = await sample("prepared after doubt before copy");
+  const sPrepUnbound = await sample("prepared without binding before copy");
+  const sPrepBound = await sample("prepared after doubt before copy");
   const sRefused = await sample("refused 402 before copy");
-  const sDoubt = await sample("in doubt before copy");
+  const sDoubt = await sample("in doubt with binding before copy");
 
   // 1. Confirmed row stays confirmed across return.
   assert.equal(
     (await h.executor.pin(opConfirmed, grantReturn, sConfirmed.intent, sConfirmed.bytes, "execute")).state,
     "confirmed",
   );
-  // 2. Prepared after doubt: lost connection -> 71m -> reset to prepared (retaining gen 1 credential).
-  h.setAdd(() => { throw new Error("lost before copy"); });
-  assert.deepEqual(
-    await h.executor.pin(opPreparedAfterDoubt, grantReturn, sPrep.intent, sPrep.bytes, "execute"),
-    { state: "uncertain" },
-  );
-  h.advanceMinutes(DOUBT_WAIT_MIN + 1);
-  assert.deepEqual(
-    await h.executor.pin(opPreparedAfterDoubt, grantReturn, sPrep.intent, sPrep.bytes, "reconcile"),
-    { state: "absent" },
-  );
-  assert.equal((await h.executor.journal(opPreparedAfterDoubt))?.state, "prepared");
-  assert.equal(readMeta(opPreparedAfterDoubt).generation, 1);
-  // 3. Refused (402) row before copy.
+  // 2. Prepared row WITHOUT a key binding (song + video): 402 -> 10m -> freed to prepared.
+  const vPrepBytes = new TextEncoder().encode("prepared unbound video before copy");
+  const vPrepIntent = await preparePin(vPrepBytes, "video/mp4");
+  const vPrepPost = hashText("copied-prepared-unbound-video");
+  const vPrepOp = hashJson(videoPinScope(videoConfig, vPrepPost, "video"));
   h.setAdd(() => new Response("plan full", { status: 402 }));
   assert.deepEqual(
-    await h.executor.pin(opRefused, grantReturn, sRefused.intent, sRefused.bytes, "execute"),
+    await h.executor.pin(opPreparedUnbound, grantReturn, sPrepUnbound.intent, sPrepUnbound.bytes, "execute"),
     { state: "uncertain" },
   );
-  assert.equal(readMeta(opRefused).generation, 1);
-  // 4. In-doubt row before copy.
-  h.setAdd(() => { throw new Error("lost in doubt before copy"); });
-  assert.deepEqual(
-    await h.executor.pin(opInDoubt, grantReturn, sDoubt.intent, sDoubt.bytes, "execute"),
-    { state: "uncertain" },
-  );
-  assert.equal(readMeta(opInDoubt).generation, 1);
-  // 5. Refused video row before copy (to verify removal works as before after return).
-  const vBytes = new TextEncoder().encode("refused video before copy");
-  const vIntent = await preparePin(vBytes, "video/mp4");
-  const vCid = vIntent.uri.slice(7);
-  const vPost = hashText("copied-video-for-removal");
-  const vOp = hashJson(videoPinScope(videoConfig, vPost, "video"));
-  h.setAdd(() => new Response("plan full", { status: 402 }));
   assert.equal(
     (await h.executor.video(
-      await videoPinRequest(videoConfig, publisher, vPost, "video", vIntent, vBytes),
+      await videoPinRequest(videoConfig, publisher, vPrepPost, "video", vPrepIntent, vPrepBytes),
       videoConfig,
       h.grant,
       async () => {},
     )).status,
     503,
   );
-  assert.equal(readMeta(vOp).generation, 1);
+  h.advanceMinutes(REFUSAL_PAUSE_MIN);
+  assert.deepEqual(
+    await h.executor.pin(opPreparedUnbound, grantReturn, sPrepUnbound.intent, sPrepUnbound.bytes, "reconcile"),
+    { state: "absent" },
+  );
+  assert.equal(
+    (await h.executor.video(
+      await videoPinRequest(videoConfig, publisher, vPrepPost, "video", vPrepIntent, vPrepBytes),
+      videoConfig,
+      h.grant,
+      async () => {},
+    )).status,
+    503,
+  );
+  assert.equal((await h.executor.journal(opPreparedUnbound))?.state, "prepared");
+  assert.deepEqual(readMeta(opPreparedUnbound), { generation: null, sentAt: null });
+  assert.equal((await h.executor.journal(vPrepOp))?.state, "prepared");
+  assert.deepEqual(readMeta(vPrepOp), { generation: null, sentAt: null });
 
-  // Settle journal for return from a copy; idempotent on a second run.
+  // 3. Prepared row WITH a key binding (prepared after doubt): lost -> 71m -> freed.
+  h.setAdd(() => { throw new Error("lost before copy"); });
+  assert.deepEqual(
+    await h.executor.pin(opPreparedBound, grantReturn, sPrepBound.intent, sPrepBound.bytes, "execute"),
+    { state: "uncertain" },
+  );
+  h.advanceMinutes(DOUBT_WAIT_MIN + 1);
+  assert.deepEqual(
+    await h.executor.pin(opPreparedBound, grantReturn, sPrepBound.intent, sPrepBound.bytes, "reconcile"),
+    { state: "absent" },
+  );
+  assert.equal((await h.executor.journal(opPreparedBound))?.state, "prepared");
+  assert.deepEqual(readMeta(opPreparedBound), { generation: 1, sentAt: null });
+
+  // 4. Refused (402) rows (song + video) before copy.
+  const vRefBytes = new TextEncoder().encode("refused video before copy");
+  const vRefIntent = await preparePin(vRefBytes, "video/mp4");
+  const vRefPost = hashText("copied-refused-video");
+  const vRefOp = hashJson(videoPinScope(videoConfig, vRefPost, "video"));
+  h.setAdd(() => new Response("plan full", { status: 402 }));
+  assert.deepEqual(
+    await h.executor.pin(opRefused, grantReturn, sRefused.intent, sRefused.bytes, "execute"),
+    { state: "uncertain" },
+  );
+  assert.equal(
+    (await h.executor.video(
+      await videoPinRequest(videoConfig, publisher, vRefPost, "video", vRefIntent, vRefBytes),
+      videoConfig,
+      h.grant,
+      async () => {},
+    )).status,
+    503,
+  );
+  const refusedReceiptBefore = (await h.executor.journal(opRefused))?.providerReceipt;
+  const refusedMetaBefore = readMeta(opRefused);
+  const vRefReceiptBefore = (await h.executor.journal(vRefOp))?.providerReceipt;
+  const vRefMetaBefore = readMeta(vRefOp);
+  assert.equal((refusedReceiptBefore as { status?: number })?.status, 402);
+  assert.equal(refusedMetaBefore.generation, 1);
+  assert.notEqual(refusedMetaBefore.sentAt, null);
+
+  // 5. In-doubt row WITH a key binding before copy.
+  h.setAdd(() => { throw new Error("lost in doubt before copy"); });
+  assert.deepEqual(
+    await h.executor.pin(opInDoubt, grantReturn, sDoubt.intent, sDoubt.bytes, "execute"),
+    { state: "uncertain" },
+  );
+  const doubtMetaBefore = readMeta(opInDoubt);
+  assert.equal(doubtMetaBefore.generation, 1);
+  assert.notEqual(doubtMetaBefore.sentAt, null);
+
+  // Return settlement ONLY writes marks; state, receipt, binding and time stay untouched.
   await h.executor.close();
-  assert.ok(settlePinJournal(h.journalPath) >= 4);
+  assert.equal(settlePinJournal(h.journalPath), 6);
   assert.equal(settlePinJournal(h.journalPath), 0, "settlePinJournal is idempotent");
   await h.restart();
   h.setAdd(undefined);
 
-  const returnOps = [
-    ["prepared-after-doubt", opPreparedAfterDoubt, sPrep],
-    ["refused-402", opRefused, sRefused],
-    ["in-doubt", opInDoubt, sDoubt],
-  ] as const;
   assert.equal((await h.executor.journal(opConfirmed))?.state, "confirmed");
-  for (const [label, op] of returnOps) {
-    const view = await h.executor.journal(op);
-    assert.equal(view?.state, "uncertain", `${label} is uncertain after return`);
-    assert.equal(view?.providerReceipt, null, `${label} receipt cleared on return`);
-    assert.equal(readMeta(op).generation, 1, `${label} keeps its original credential binding`);
-  }
-  assert.equal(readMeta(vOp).generation, 1, "copied video keeps its original credential binding");
+  assert.equal((await h.executor.journal(opPreparedUnbound))?.state, "prepared");
+  assert.deepEqual(readMeta(opPreparedUnbound), { generation: null, sentAt: null });
+  assert.equal((await h.executor.journal(vPrepOp))?.state, "prepared");
+  assert.deepEqual(readMeta(vPrepOp), { generation: null, sentAt: null });
+  assert.equal((await h.executor.journal(opPreparedBound))?.state, "prepared");
+  assert.deepEqual(readMeta(opPreparedBound), { generation: 1, sentAt: null });
+  assert.equal((await h.executor.journal(opRefused))?.state, "uncertain");
+  assert.deepEqual((await h.executor.journal(opRefused))?.providerReceipt, refusedReceiptBefore);
+  assert.deepEqual(readMeta(opRefused), refusedMetaBefore);
+  assert.equal((await h.executor.journal(vRefOp))?.state, "uncertain");
+  assert.deepEqual((await h.executor.journal(vRefOp))?.providerReceipt, vRefReceiptBefore);
+  assert.deepEqual(readMeta(vRefOp), vRefMetaBefore);
+  assert.equal((await h.executor.journal(opInDoubt))?.state, "uncertain");
+  assert.equal((await h.executor.journal(opInDoubt))?.providerReceipt, null);
+  assert.deepEqual(readMeta(opInDoubt), doubtMetaBefore);
 
-  // Neither at once, nor after 10m, nor after 75m with exact missing-pin is anything sent.
+  // Neither at once, nor after 10m/75m, nor after rotating to a new key is any marked row sent or reset.
+  const songReturnOps = [
+    ["prepared-unbound", opPreparedUnbound, sPrepUnbound, "prepared"],
+    ["prepared-bound", opPreparedBound, sPrepBound, "prepared"],
+    ["refused-402", opRefused, sRefused, "uncertain"],
+    ["in-doubt-bound", opInDoubt, sDoubt, "uncertain"],
+  ] as const;
   const addsBeforeReturn: number = h.addCount;
-  for (const delta of [0, REFUSAL_PAUSE_MIN, DOUBT_WAIT_MIN + 5]) {
-    if (delta > 0) {
-      h.advanceMinutes(delta);
-      await h.restart();
-    }
-    for (const [label, op, s] of returnOps) {
+  const checkNoSend = async (stage: string) => {
+    for (const [label, op, s, expectedState] of songReturnOps) {
       assert.deepEqual(
         await h.executor.pin(op, grantReturn, s.intent, s.bytes, "reconcile"),
         { state: "uncertain" },
-        `${label} reconcile at +${delta}m never resets`,
+        `${label} reconcile (${stage})`,
       );
       assert.deepEqual(
         await h.executor.pin(op, grantReturn, s.intent, s.bytes, "execute"),
         { state: "uncertain" },
-        `${label} execute at +${delta}m never sends`,
+        `${label} execute (${stage})`,
       );
-      assert.equal((await h.executor.journal(op))?.state, "uncertain");
+      assert.equal((await h.executor.journal(op))?.state, expectedState, `${label} state unchanged (${stage})`);
     }
-    assert.equal(h.addCount, addsBeforeReturn, `no copied row sent at +${delta}m`);
-  }
+    assert.equal(
+      (await h.executor.video(
+        await videoPinRequest(videoConfig, publisher, vPrepPost, "video", vPrepIntent, vPrepBytes),
+        videoConfig,
+        h.grant,
+        async () => {},
+      )).status,
+      202,
+      `unbound prepared video never sends (${stage})`,
+    );
+    assert.equal(
+      (await h.executor.video(
+        await videoPinRequest(videoConfig, publisher, vRefPost, "video", vRefIntent, vRefBytes),
+        videoConfig,
+        h.grant,
+        async () => {},
+      )).status,
+      503,
+      `refused video never sends (${stage})`,
+    );
+    assert.equal(h.addCount, addsBeforeReturn, `no copied row sent (${stage})`);
+  };
+  await checkNoSend("at +0m");
+  h.advanceMinutes(REFUSAL_PAUSE_MIN);
+  await h.restart();
+  await checkNoSend("at +10m");
+  h.advanceMinutes(DOUBT_WAIT_MIN + 5);
+  await h.restart();
+  await checkNoSend("at +85m");
+  assert.equal(await h.rotateKey(), 2);
+  await h.restart();
+  await checkNoSend("after new key gen 2");
 
-  // When storage already holds the file, each copied row still confirms without sending.
-  for (const [label, op, s] of returnOps) {
-    h.pins.set(s.intent.uri.slice(7), s.bytes);
-    const confirmed = await h.executor.pin(op, grantReturn, s.intent, s.bytes, "reconcile");
-    assert.equal(confirmed.state, "confirmed", `${label} confirms once storage has the file`);
-    assert.equal((await h.executor.journal(op))?.state, "confirmed");
+  // Withdrawal of copied unbound prepared and refused videos finishes without asking storage.
+  const storageBeforeWithdraw: number = h.storageCalls;
+  for (const [label, post, intent] of [
+    ["prepared-unbound", vPrepPost, vPrepIntent],
+    ["refused-402", vRefPost, vRefIntent],
+  ] as const) {
+    const res = await h.executor.video(
+      await videoPinRequest(videoConfig, publisher, post, "video", intent),
+      videoConfig,
+      h.grant,
+      async () => {},
+    );
+    assert.equal(res.status, 200, `${label} withdrawal succeeds`);
   }
-  assert.equal(h.addCount, addsBeforeReturn, "confirming copied rows from storage sends nothing");
-
-  // Removal of a copied row still removes a file that may have landed in its bound bucket.
-  h.pins.set(vCid, vBytes);
-  const removeRes = await h.executor.video(
-    await videoPinRequest(videoConfig, publisher, vPost, "video", vIntent),
-    videoConfig,
-    h.grant,
-    async () => {},
+  assert.equal(
+    h.storageCalls,
+    storageBeforeWithdraw,
+    "withdrawing copied prepared-without-binding and refused rows must not contact storage",
   );
-  assert.equal(removeRes.status, 200);
-  assert.equal(h.pins.has(vCid), false, "removal still unpins copied row from its bound bucket");
+
+  // Copied row in doubt with a key binding still confirms once storage has the file.
+  h.pins.set(sDoubt.intent.uri.slice(7), sDoubt.bytes);
+  const confirmed = await h.executor.pin(opInDoubt, grantReturn, sDoubt.intent, sDoubt.bytes, "reconcile");
+  assert.equal(confirmed.state, "confirmed");
+  assert.equal((await h.executor.journal(opInDoubt))?.state, "confirmed");
+  assert.equal(h.addCount, addsBeforeReturn, "confirming copied in-doubt row sends nothing");
 });
 
 test("video 4xx refusals pause 10m, allow key rotation, recover to public with exact single-counted budgets, and work with offline status", async (t) => {
@@ -1645,36 +1749,49 @@ test("signed video requests expiring while queued on tail or during authorizatio
     let releaseBlocker!: () => void;
     const bE = new Promise<void>((r) => { blockerEntered = r; });
     const bH = new Promise<void>((r) => { releaseBlocker = r; });
-    t.after(() => releaseBlocker());
+    t.after(() => {
+      releaseBlocker();
+      h.setLeaseAssert(undefined);
+    });
     let queuedPurchaseCalled = false;
+    let queuedRunEntered = false;
     try {
       const blockerPromise = h.executor.video(blockerReq, videoConfig, h.grant, async () => {
         blockerEntered();
         await bH;
       });
       await waitEntry(bE, blockerPromise, "queue blocker");
+      // Observe queuedPromise's pre-queue assertHeld() while Date.now() is frozen at +60s
+      // (60s before queuedReq expires), then advance Date right when queuedPromise gets its
+      // turn in run() on tail (the first executor assertHeld() after blocker's /api/v0/add).
+      let preQueueSeen!: () => void;
+      const preQueueEntered = new Promise<void>((r) => { preQueueSeen = r; });
+      let sawPreQueue = false;
+      h.setLeaseAssert(() => {
+        if (!sawPreQueue) {
+          sawPreQueue = true;
+          preQueueSeen();
+          return;
+        }
+        if (h.addCount === 1 && !queuedRunEntered) {
+          queuedRunEntered = true;
+          t.mock.timers.tick(65_000);
+        }
+      });
       const queuedPromise = h.executor.video(queuedReq, videoConfig, h.grant, async () => {
         queuedPurchaseCalled = true;
       });
-      let queuedSettled = false;
-      queuedPromise.then(
-        () => { queuedSettled = true; },
-        () => { queuedSettled = true; },
-      );
       const queuedReject = assert.rejects(queuedPromise, /video_pin_unauthorized/);
-      // Date.now() is frozen at +60s (60s before queuedReq expires), so signedVideoRequest completes
-      // and queuedPromise waits on tail without expiring regardless of runner speed.
-      await new Promise((r) => setTimeout(r, 30));
-      assert.equal(queuedSettled, false, "queued request must be waiting on tail before expiry");
-      // Advance Date past queuedReq's 120s TTL while keeping blockerReq valid (expires at +180s).
-      t.mock.timers.tick(65_000);
+      await waitEntry(preQueueEntered, queuedPromise, "queued pre-queue assertHeld");
       releaseBlocker();
       assert.equal((await blockerPromise).status, 200);
       await queuedReject;
+      assert.equal(queuedRunEntered, true, "queued request must expire when its turn starts in run()");
       assert.equal(queuedPurchaseCalled, false, "queued expired request must abort before prepareExecute");
       assert.equal(await h.executor.journal(queuedOpId), null);
     } finally {
       releaseBlocker();
+      h.setLeaseAssert(undefined);
     }
 
     const addsAfterBlocker: number = h.addCount;
