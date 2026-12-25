@@ -116,7 +116,17 @@ test("a dropped provider stream reconnects and replays audio; its unacknowledged
   try {
     const a = await c.attempt();
     await c.payAll(a);
-    await c.sing(a.socket, a, 0, 22500);
+    await c.sing(a.socket, a, 0, 5000);
+    // Establish that stream 1's drop at 5 s reached the relay before line-03
+    // audio begins, so chunk 51 is buffered for stream 2 rather than lost.
+    await c.waitForProviderChunks(50);
+    for (let i = 0; i < 100; i++) {
+      const relay = (await c.state(`audioRelay:${a.ticket.body.ticketId}`))[0]
+        ?.value as { failedLineIds?: string[] } | undefined;
+      if (relay?.failedLineIds?.includes("line-02")) break;
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    await c.sing(a.socket, a, 5000, 22500);
     const result = await finish(c, a);
     assert.deepEqual(
       result.lines.map((l) => l.status),
