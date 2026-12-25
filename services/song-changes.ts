@@ -120,18 +120,19 @@ export async function songChangeApi(
     insist(freshConfiguration, "fresh_community_authority_required", 503);
     const config = await freshConfiguration();
     insist((await accountSession(request, db, context)).wallet.toLowerCase() === config.controller.toLowerCase(), "song_operator_required", 403);
+    const info = await db.prepare(
+      `SELECT EXISTS(SELECT 1 FROM public_post_revisions WHERE community_id=? AND post_id=? AND quarantined=0) AS known,
+        EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='community_media') AS hasMedia`,
+    ).bind(context.communityId, postId).first<{ known: number; hasMedia: number }>();
+    insist(info && info.known, "public_song_not_found", 404);
+    if (!info.hasMedia) return { videos: 0 };
     const key = songKeyOf({ chainId: config.chainId, posts: config.postsContract, communityId: context.communityId, postId });
-    const row = await db
-      .prepare(
-        `SELECT EXISTS(SELECT 1 FROM public_post_revisions WHERE community_id=? AND post_id=? AND quarantined=0) AS known,
-          (SELECT COUNT(*) FROM community_media WHERE community_id=? AND purpose='public-feed' AND state='ready'
-            AND expires_at>? AND NOT ${isBlocked("account_id")}
-            AND (json_extract(body,'$.publicSong.postId')=? OR json_extract(body,'$.songKey')=?)) AS videos`,
-      )
-      .bind(context.communityId, postId, context.communityId, now(), postId, key)
-      .first<{ known: number; videos: number }>();
-    insist(row && row.known, "public_song_not_found", 404);
-    return { videos: Number(row.videos) };
+    const row = await db.prepare(
+      `SELECT COUNT(*) AS videos FROM community_media WHERE community_id=? AND purpose='public-feed' AND state='ready'
+        AND expires_at>? AND NOT ${isBlocked("account_id")}
+        AND (json_extract(body,'$.publicSong.postId')=? OR json_extract(body,'$.songKey')=?)`,
+    ).bind(context.communityId, now(), postId, key).first<{ videos: number }>();
+    return { videos: Number(row?.videos ?? 0) };
   }
   const session = await authenticatedWrite(request, db, context),
     body = await jsonBody(request, 4096);

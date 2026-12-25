@@ -3,6 +3,7 @@
 // song, a kept feed that shows the old title or a withdrawn song, and a
 // receipt that no longer matches the chain.
 import assert from "node:assert/strict";
+import { readFile } from "node:fs/promises";
 import test from "node:test";
 import type { Hex } from "viem";
 import { songKeyOf } from "../packages/protocol/records.ts";
@@ -177,6 +178,15 @@ test("only the operator reads how many active member videos a song withdrawal hi
     assert.equal(response.headers.get("cache-control"), "no-store");
     return (await response.json()) as { videos: number };
   };
+  assert.deepEqual(await count(), { videos: 0 });
+  const mediaSql = await readFile(
+    new URL("../apps/community-wizard/infra/migrations/0015_community_media.sql", import.meta.url),
+    "utf8",
+  );
+  await db.batch(
+    mediaSql.replace(/--[^\n]*/g, "").split(/;\s*(?=(?:CREATE|INSERT|DROP|ALTER|PRAGMA)\s|$)/)
+      .map((sql) => sql.trim()).filter(Boolean).map((sql) => db.prepare(sql)),
+  );
   assert.deepEqual(await count(), { videos: 0 });
 
   const accountOf = (wallet: string) =>
