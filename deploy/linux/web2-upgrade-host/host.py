@@ -42,6 +42,11 @@ UNFINISHED = {
     "web2_upgrade_old_reward_payment_in_flight": "A prize payment that was opened in the wallet is not settled, and the new version cannot settle it. "
                                                  "Settle it on the running site until it is confirmed or cancelled, then repeat the command. "
                                                  "If the wallet refuses, stop and ask for help. Do not pay the prize by hand.",
+    "web2_upgrade_reward_drawing_opening": "A prize drawing is being opened. Repeat the command once it is open or finished.",
+    "web2_upgrade_reward_drawing_closing_soon": "A prize drawing closes within 60 minutes. Repeat the command once it has been drawn.",
+    "web2_upgrade_reward_drawing_sealing": "A prize drawing is closing or being sealed. Repeat the command once it has been drawn.",
+    "web2_upgrade_reward_drawing_awaiting_draw": "A prize drawing is sealed and waiting to be drawn. Repeat the command once it has been drawn.",
+    "web2_upgrade_reward_drawing_overdue": "A prize drawing passed its deadline and has not finished yet. Repeat the command once it has settled or been marked missed.",
 }
 # The upgrade tool would refuse this too, but only after the stop.
 UNREADABLE = "The database of the site could not be read, so it is not known if work is unfinished. Nothing was stopped or changed. "
@@ -225,12 +230,47 @@ class Host(Machine):
         require(code is None, "live_work_unfinished", code=code, **({"until": until} if until else {}),
                 next=UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help."))
 
+    def drawing_container_running(self):
+        """Whether the installed container that runs scheduled drawings is running.
+        If its state cannot be read, assume running so drawing protection stays on."""
+        containers = (self.facts or {}).get("containers")
+        if not isinstance(containers, list) or not containers:
+            return True
+        names = [c.get("name") for c in containers if isinstance(c, dict)]
+        if not names or not all(isinstance(n, str) and n for n in names):
+            return True
+        try:
+            res = self.docker("inspect", "--type", "container", *names, check=False, seconds=15)
+            if res.returncode != 0:
+                return True
+            rows = json.loads(res.stdout)
+            if not isinstance(rows, list) or len(rows) != len(names):
+                return True
+            return not all(
+                isinstance(row, dict) and isinstance(row.get("State"), dict) and row["State"].get("Running") is False
+                for row in rows
+            )
+        except (Stop, OSError, ValueError, TypeError, AttributeError):
+            return True
+
     def check_rewards(self):
-        row = self.helper("reward-payments", service=self.facts["service"])
-        code = row.get("code")
+        if self.done.get("stopped"):
+            running = self.done.get("priorContainerRunning", True) or self.drawing_container_running()
+        else:
+            running = self.drawing_container_running()
+        row = self.helper("reward-payments", service=self.facts["service"], checkDrawings=running)
+        warnings = row.get("warnings") or []
+        if warnings:
+            say(warning="reward_drawing_time_unknown", drawings=warnings,
+                next="A prize drawing row has no usable deadline time, so it did not block this upgrade. Check the drawings page after the upgrade.")
+        code, until = row.get("code"), row.get("until")
         require(code != "web2_upgrade_reward_payment_state_unavailable", "reward_payments_unknown", code=code,
                 next=UNREADABLE + WHY[row.get("why")])
-        require(code is None, "reward_payment_unfinished", code=code, next=UNFINISHED.get(code))
+        note = UNFINISHED.get(code)
+        if note and until:
+            when = re.sub(r"\.\d+Z$|Z$", " UTC", until.replace("T", " "))
+            note = f"{note} Look again at {when}."
+        require(code is None, "reward_payment_unfinished", code=code, **({"until": until} if until else {}), next=note)
 
     def stage(self):
         return self.done.get("stage", "ready")

@@ -332,6 +332,10 @@ export interface Web2StatePreservingUpgradeInputs {
    * predecessor container if a reboot left it stopped (--restart=no) before
    * capturing the predecessor baseline. Never creates a container. */
   startStoppedPredecessor?: boolean;
+  /** Explicit opt-in from community-upgrade when the site was already down
+   * before the update began: skip prize drawing refusals while still enforcing
+   * old in-flight reward payment refusals. */
+  allowDrawingInterruption?: boolean;
   priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
   successorBootstrap: SignedRecord<Web2BootstrapRelease>;
   successorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
@@ -4289,7 +4293,15 @@ async function runWeb2StatePreservingUpgrade(
     await verifyWeb2LiveSecretCustody(successorGraph);
     // Refuse while the writer still runs, so a capture is never cut off here.
     await requireSettledPaidLive(priorPolicy, now());
-    await requireNoOldRewardPayment(priorPolicy);
+    {
+      const warnings: string[] = [];
+      await requireNoOldRewardPayment(priorPolicy, {
+        now: now(),
+        checkDrawings: !inputs.allowDrawingInterruption,
+        warnings,
+      });
+      if (warnings.length) await lease.record("web2-upgrade-reward-drawing-time-unknown", { warnings });
+    }
     await verifyWeb2PirateNamesSecretCustody(
       successorGraph,
       originalPlan.draft.enrollment.communityId,
@@ -4357,7 +4369,15 @@ async function runWeb2StatePreservingUpgrade(
     // Work may have begun between the first check and the stop barrier. Nothing
     // has been retired yet, so the ordinary rollback restarts this generation.
     await requireSettledPaidLive(priorPolicy, now());
-    await requireNoOldRewardPayment(priorPolicy);
+    {
+      const warnings: string[] = [];
+      await requireNoOldRewardPayment(priorPolicy, {
+        now: now(),
+        checkDrawings: !inputs.allowDrawingInterruption,
+        warnings,
+      });
+      if (warnings.length) await lease.record("web2-upgrade-reward-drawing-time-unknown", { warnings });
+    }
     if (journal.phase !== "backing_up") {
       await advance("backing_up", upgradeDigest);
     }

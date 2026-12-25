@@ -99,7 +99,7 @@ class Switch:
         except Stop:
             if self.h.done.get("stopped"):
                 self.settle("old", allow_down=not self.h.done.get("priorActive", True))  # An earlier run was cut while it stopped the site.
-                for key in ("priorActive", "priorDown"):
+                for key in ("priorActive", "priorContainerRunning", "priorDown"):
                     self.h.done.pop(key, None)
                 self.h.save("stopped", False)
             raise
@@ -113,13 +113,18 @@ class Switch:
             require(self.h.read_unit(unit) == self.p["old"][unit], "installed_unit_changed", unit=unit)
         if not self.h.done.get("stopped"):
             active = self.h.active(self.web)
+            container_running = self.h.drawing_container_running()
             down = not active or not self.h.site_up()
             if not active or down or "priorActive" in self.h.done:
                 self.h.save("priorActive", active)
+            if not container_running or not active or down or "priorContainerRunning" in self.h.done:
+                self.h.save("priorContainerRunning", container_running)
             if down or self.h.done.get("priorDown"):
                 self.h.save("priorDown", down)
             self.h.save("stopped", True)
         self.down = True
+        if self.h.done.get("priorContainerRunning") is False and self.h.drawing_container_running():
+            self.h.save("priorContainerRunning", True)
         if self.h.active(self.web):
             if self.h.done.get("priorActive") is False:
                 self.h.save("priorActive", True)
@@ -145,7 +150,7 @@ class Switch:
             self.h.systemctl("start", self.web)
             require(self.h.active(self.web), "unit_not_running", 5, unit=self.web, **facts)
         self.down = False
-        for key in ("priorActive", "priorDown"):
+        for key in ("priorActive", "priorContainerRunning", "priorDown"):
             self.h.done.pop(key, None)
         self.h.save("stopped", False)
 
@@ -192,7 +197,8 @@ class Switch:
         """`forward`, `back` or `undo`. A new version that fails twice goes back.
         Nobody has reached it, because the site opens only in `settle`."""
         # The tool asks for a recent safe block once more, and may wait for it.
-        wait = ("--wait-for-chain-until", str(self.h.done["candidate"]["restartDeadlineAt"]), "--start-stopped-predecessor")
+        wait = ("--wait-for-chain-until", str(self.h.done["candidate"]["restartDeadlineAt"]), "--start-stopped-predecessor",
+                *(("--allow-drawing-interruption",) if self.h.done.get("priorContainerRunning") is False else ()))
         for _attempt in (1, 2):
             state = self.h.status()
             if state["state"] in ("rolling_back", "restoring"):
