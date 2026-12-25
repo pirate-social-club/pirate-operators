@@ -907,11 +907,12 @@ export class CommunitySongController {
       { headers: { "x-pirate-posting-steps": "1" } },
       signal,
     );
-    // An older server can omit "posted". A detailed return to publication
-    // without it means the block was lost and the host is posting again.
-    const reposting = answer.phase === "publication" && answer.steps?.length && !answer.posted;
+    const detailed = Array.isArray(answer.steps) && answer.steps.length > 0;
+    // An older server without steps can omit "posted". A detailed answer
+    // without it means the song is no longer confirmed on the chain.
+    const unposted = detailed && answer.posted !== true;
     const job: CommunityJobView =
-      !reposting && draft.job?.posted === true && draft.job.jobId === answer.jobId
+      !unposted && draft.job?.posted === true && draft.job.jobId === answer.jobId
         ? { ...answer, posted: true }
         : answer;
     // A page opened before an update must survive what the server says after it.
@@ -944,7 +945,6 @@ export class CommunitySongController {
           : draft.pending,
     });
     this.assertActive();
-    const detailed = Array.isArray(job.steps) && job.steps.length > 0;
     const progress = detailed
       ? { steps: job.steps, observedAt: job.observedAt }
       : publishProgress(job.progress);
@@ -956,7 +956,7 @@ export class CommunitySongController {
       phase: "publish" as const,
       reasonCode: reason,
     };
-    if (reposting) this.verifiedJobId = undefined;
+    if (unposted) this.verifiedJobId = undefined;
     const elapsed = (job.observedAt ?? 0) - (job.postedAt ?? job.publishedAt ?? 0);
     // The list can take a posted song before its job has ended.
     const early = job.phase !== "published" && reason === "publication_posted" &&
@@ -980,11 +980,11 @@ export class CommunitySongController {
         };
       };
       const unanswered = () => this.verifiedJobId === job.jobId ? linked : unlisted();
-      const look = <T>(path: string) => {
-        const read = this.http<T>(path, {}, signal);
-        return early || (detailed && reason === "publication_posted") ? read.catch(() => null) : read;
-      };
-      const feed = await look<CommunityFeed>("/api/feed");
+      const tolerate = early || (detailed && reason === "publication_posted");
+      const feed = await this.http<CommunityFeed>("/api/feed", {}, signal).catch((error) => {
+        if (tolerate) return null;
+        throw error;
+      });
       this.assertActive();
       if (!feed) return unanswered();
       const matches = feed.posts.filter(
@@ -997,11 +997,24 @@ export class CommunitySongController {
         this.verifiedJobId = undefined;
         return unlisted();
       }
-      const proof = await look<{
+      type Proof = {
         schema: string;
         post: { communityId: string; postId: string; authorId: string };
         transactionHash: string;
-      }>(`/api/public/posts/${draft.postId}/proof`);
+      };
+      let proof: Proof | null;
+      try {
+        proof = await this.http<Proof>(`/api/public/posts/${draft.postId}/proof`, {}, signal);
+      } catch (error) {
+        this.assertActive();
+        // A 404 from the proof means the song was withdrawn, not an outage.
+        if (error instanceof CommunityPortError && error.status === 404) {
+          this.verifiedJobId = undefined;
+          return unlisted();
+        }
+        if (!tolerate) throw error;
+        proof = null;
+      }
       this.assertActive();
       if (!proof) return unanswered();
       if (

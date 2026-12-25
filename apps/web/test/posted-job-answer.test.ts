@@ -45,8 +45,10 @@ async function sent() {
   const context = hostContext();
   let over: Record<string, unknown> = {};
   const unavailable = new Set<string>();
+  const missing = new Set<string>();
   const transport: typeof fetch = async (url, init) => {
     if (unavailable.has(String(url))) return Response.json({}, { status: 503 });
+    if (missing.has(String(url))) return Response.json({ error: "public_song_not_found" }, { status: 404 });
     const reply = await server.transport(url, init);
     if (!String(url).startsWith("/api/jobs/") || !reply.ok) return reply;
     return Response.json({ ...(await reply.json() as object), ...over });
@@ -70,7 +72,7 @@ async function sent() {
   });
   server.state.inFeed = false;
   return {
-    server, controller, open, unavailable, writes: server.writes(), draft: () => draft,
+    server, controller, open, unavailable, missing, writes: server.writes(), draft: () => draft,
     answers(next: { phase: string; errorCode: string | null }, more: Record<string, unknown> = {}) {
       server.state.phase = next.phase;
       server.state.errorCode = next.errorCode;
@@ -111,6 +113,12 @@ test("the link appears once the feed and the proof show the song", async () => {
   assert.deepEqual(await page.controller.observe(), {
     status: "published", submissionId, postId, postHref: `/#song-${postId}`,
   });
+  const proof = `/api/public/posts/${postId}/proof`;
+  page.missing.add(proof);
+  assert.deepEqual(await page.controller.observe(), posted);
+  page.missing.clear();
+  page.unavailable.add(proof);
+  await assert.rejects(page.controller.observe(), { status: 503 });
 });
 
 // Ways this can fail: the page waits for the job although the list has the song;
@@ -250,45 +258,56 @@ test("receipt, feed and proof decide the song view before and after one minute",
   const withLink = { ...watching, postHref };
   const checking = { status: "reconciling", submissionId, resumable: false, reasonCode: null };
   const lost = [watching, { ...watching, observedAt: 161_000 }];
+  const failedStep = [{ ...publishing[0], state: "failed" }];
+  const failed = { status: "processing_failed", submissionId, reasonCode: "publication_configuration_outdated", retryable: false };
+  const ended = [failed, failed];
   // Each pair gives the view just before the minute and after it.
-  // Feed         Proof         Prior link   Confirming            Published           Block lost
+  // Feed         Proof         Prior link   Confirming            Published           Block lost   Failed
   const table = [
-    ["listed",    "good",       false,       [withLink, linked],   [linked, linked],   lost],
-    ["listed",    "good",       true,        [withLink, linked],   [linked, linked],   lost],
-    ["listed",    "unreadable", false,       [watching, posted],   [checking, posted], lost],
-    ["listed",    "unreadable", true,        [withLink, linked],   [linked, linked],   lost],
-    ["missing",   "good",       false,       [watching, posted],   [checking, posted], lost],
-    ["missing",   "good",       true,        [watching, posted],   [checking, posted], lost],
-    ["missing",   "unreadable", false,       [watching, posted],   [checking, posted], lost],
-    ["missing",   "unreadable", true,        [watching, posted],   [checking, posted], lost],
-    ["unreadable","good",       false,       [watching, posted],   [checking, posted], lost],
-    ["unreadable","good",       true,        [withLink, linked],   [linked, linked],   lost],
-    ["unreadable","unreadable", false,       [watching, posted],   [checking, posted], lost],
-    ["unreadable","unreadable", true,        [withLink, linked],   [linked, linked],   lost],
+    ["listed",    "good",       false,       [withLink, linked],   [linked, linked],   lost,        ended],
+    ["listed",    "good",       true,        [withLink, linked],   [linked, linked],   lost,        ended],
+    ["listed",    "missing",    false,       [watching, posted],   [checking, posted], lost,        ended],
+    ["listed",    "missing",    true,        [watching, posted],   [checking, posted], lost,        ended],
+    ["listed",    "unreadable", false,       [watching, posted],   [checking, posted], lost,        ended],
+    ["listed",    "unreadable", true,        [withLink, linked],   [linked, linked],   lost,        ended],
+    ["missing",   "good",       false,       [watching, posted],   [checking, posted], lost,        ended],
+    ["missing",   "good",       true,        [watching, posted],   [checking, posted], lost,        ended],
+    ["missing",   "unreadable", false,       [watching, posted],   [checking, posted], lost,        ended],
+    ["missing",   "unreadable", true,        [watching, posted],   [checking, posted], lost,        ended],
+    ["unreadable","good",       false,       [watching, posted],   [checking, posted], lost,        ended],
+    ["unreadable","good",       true,        [withLink, linked],   [linked, linked],   lost,        ended],
+    ["unreadable","unreadable", false,       [watching, posted],   [checking, posted], lost,        ended],
+    ["unreadable","unreadable", true,        [withLink, linked],   [linked, linked],   lost,        ended],
   ] as const;
   page.server.state.posted = page.server.state.listsPosted = true;
   for (const [feed, proof, proved, ...views] of table) {
-    for (const [column, phase] of ["catalog_confirm", "published", "publication"].entries()) {
+    for (const [column, phase] of ["catalog_confirm", "published", "publication", "failed"].entries()) {
       for (const [age, observedAt] of [159_999, 161_000].entries()) {
         await t.test(`${phase}, feed ${feed}, proof ${proof}, prior link ${proved}, ${observedAt - 100_000} ms`, async () => {
           const source = page.open().source();
           page.unavailable.clear();
+          page.missing.clear();
           page.server.state.inFeed = proved;
           page.answers(confirming, { steps: publishing, postedAt: 100_000, observedAt: 159_999 });
           assert.deepEqual(await source.refresh(), proved ? withLink : watching);
 
-          // A lost block removes the receipt even if the feed still lists the song.
-          page.answers({ phase, errorCode: null }, {
-            observedAt, steps: phase === "published" ? [{ ...publishing[0], state: "done" }] : publishing,
-            ...(phase === "publication" ? { posted: undefined } : { postedAt: 100_000 }),
+          // A detailed reply without "posted" takes the receipt back, even if the feed still lists the song.
+          const unposted = phase === "publication" || phase === "failed";
+          page.answers({ phase, errorCode: phase === "failed" ? "publication_configuration_outdated" : null }, {
+            observedAt,
+            steps: phase === "published" ? [{ ...publishing[0], state: "done" }]
+              : phase === "failed" ? failedStep : publishing,
+            ...(unposted ? { posted: undefined } : { postedAt: 100_000 }),
             ...(phase === "published" ? { publishedAt: 155_000 } : {}),
           });
           page.server.state.inFeed = feed !== "missing";
           if (feed === "unreadable") page.unavailable.add("/api/feed");
           if (proof === "unreadable") page.unavailable.add(`/api/public/posts/${postId}/proof`);
+          if (proof === "missing") page.missing.add(`/api/public/posts/${postId}/proof`);
           const expected = views[column][age];
           assert.deepEqual(await source.refresh(), expected);
-          if (feed === "missing") {
+          if (unposted) assert.equal(page.draft()?.job?.posted, undefined);
+          if (feed === "missing" || proof === "missing") {
             // An outage after a withdrawal must not restore the old link.
             page.unavailable.add("/api/feed");
             assert.deepEqual(await source.refresh(), expected);
@@ -297,6 +316,33 @@ test("receipt, feed and proof decide the song view before and after one minute",
       }
     }
   }
+  // Detailed answers without "posted" take the receipt back in every other phase too.
+  page.unavailable.clear();
+  page.missing.clear();
+  page.server.state.inFeed = false;
+  for (const [phase, errorCode, expectedStatus] of [
+    ["catalog_confirm", "catalog_pending", "processing"],
+    ["uncertain", null, "reconciling"],
+    ["held", "moderation_held", "processing_failed"],
+    ["published", null, "reconciling"],
+  ] as const) {
+    const controller = page.open();
+    page.answers(confirming, { steps: publishing, postedAt: 100_000, observedAt: 159_999 });
+    await controller.observe();
+    assert.equal(page.draft()?.job?.posted, true);
+    page.answers({ phase, errorCode }, { steps: publishing, posted: undefined, observedAt: 161_000 });
+    const view = await controller.source().refresh();
+    assert.equal(view?.status, expectedStatus, phase);
+    assert.equal(songSaved(view!), false, phase);
+    assert.equal(page.draft()?.job?.posted, undefined, phase);
+  }
+  // After a listed failure takes "posted" back, Edit song is allowed again.
+  page.answers({ phase: "failed", errorCode: "publication_configuration_outdated" }, {
+    steps: failedStep, posted: undefined, observedAt: 161_000,
+  });
+  assert.deepEqual(await page.open().source().refresh(), failed);
+  await page.open().edit(undefined);
+  assert.equal(page.draft()?.editing, true);
   assert.equal(page.server.writes(), page.writes);
 });
 

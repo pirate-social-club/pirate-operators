@@ -10,8 +10,8 @@ import {
   Type,
   cn,
 } from "../../../../../../design-system.ts";
-import { wordsAttrs } from "../../../../../../live-status-locale.ts";
-import { postingSummary } from "./posting-steps.tsx";
+import { liveStatusLocale, wordsAttrs } from "../../../../../../live-status-locale.ts";
+import { postingSummary, postingWords } from "./posting-steps.tsx";
 import type { SongSubmissionView } from "../media-submission/projection.ts";
 import {
   SONG_FAILED_HEADING,
@@ -73,15 +73,16 @@ export const UPLOAD_CHECK_PROCESSING_TEXT = "Still checking your song.";
 /** What a processing song is waiting for, or null when it is not waiting. */
 export function songWaitText(view: SongSubmissionView): string | null {
   if (view.status !== "processing") return null;
+  const words = liveStatusLocale() === "ar" ? postingWords("ar") : null;
   switch (view.reasonCode) {
     case "publication_fee_exceeds_cap":
-      return FEE_WAIT_PROCESSING_TEXT;
+      return words ? words.fees : FEE_WAIT_PROCESSING_TEXT;
     case "publication_publisher_balance_low":
-      return FUNDS_WAIT_PROCESSING_TEXT;
+      return words ? words.funds : FUNDS_WAIT_PROCESSING_TEXT;
     case "community_registration_confirming":
-      return NETWORK_WAIT_PROCESSING_TEXT;
+      return words ? words.notReady : NETWORK_WAIT_PROCESSING_TEXT;
     case "publication_upload_unclear":
-      return UPLOAD_CHECK_PROCESSING_TEXT;
+      return words ? words.checkingUpload : UPLOAD_CHECK_PROCESSING_TEXT;
     default:
       return null;
   }
@@ -92,7 +93,7 @@ export function songProcessingStatusText(view: SongSubmissionView): string {
     const summary = postingSummary({ steps: view.steps, reason: view.reasonCode });
     if (summary) return summary;
   }
-  return songWaitText(view) ?? `${SONG_PUBLISHING_TEXT}.`;
+  return songWaitText(view) ?? `${postingWords().posting}.`;
 }
 
 /** The song is with the server and will be public without the author acting. */
@@ -255,7 +256,7 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
             </div>
             <Show when={item().slow}>
               <div class="flex flex-wrap items-center gap-2" role="status">
-                <Type variant="caption">{SONG_UNREACHABLE_TEXT}</Type>
+                <Type {...wordsAttrs(postingWords().unreachable)} variant="caption">{postingWords().unreachable}</Type>
                 {/* Not a cancel: the server goes on with the song either way. */}
                 <Button
                   onClick={() => props.onDismiss(item().submissionId)}

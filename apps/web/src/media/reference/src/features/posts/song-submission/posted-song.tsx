@@ -19,8 +19,6 @@ import { PostKindsContext, PostPageHead } from "../../../../../post-page.tsx";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
 import {
   PendingSongs,
-  SONG_PUBLISHING_TEXT,
-  SONG_UNREACHABLE_TEXT,
   songWaitText,
 } from "./pending-songs.tsx";
 import {
@@ -168,8 +166,8 @@ export function PostedSong(props: PostedSongProps): JSX.Element {
         <Match when={true}>
           <SongState
             mark="waiting"
-            title={SONG_PUBLISHING_TEXT}
-            detail={props.item.slow ? SONG_UNREACHABLE_TEXT : songWaitText(view()) ?? "You can leave this page."}
+            title={words.posting}
+            detail={props.item.slow ? words.unreachable : songWaitText(view()) ?? words.leave}
           />
         </Match>
       </Switch>
