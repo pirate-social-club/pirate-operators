@@ -25,6 +25,7 @@ import { openCommunityPinExecutor } from "./community-publication-pins.ts";
 import { communityReleaseService } from "./community-release-service.ts";
 import { listenCommunityRelease } from "./community-release-socket.ts";
 import { ensRenewalOverdue } from "./community-ens-overdue.ts";
+import { backupCopyOverdue } from "./community-copy-status.ts";
 
 type VaultInputs = Parameters<typeof openCommunityMediaVault>[0];
 export interface CommunityPackageStorage
@@ -215,6 +216,7 @@ export async function openInstalledCommunityStorage(
       policy.target.stateRoot,
       policy.ensMirrorAdmissionSha256 === undefined ? undefined
         : () => ensRenewalOverdue(join(policy.target.stateRoot, "wizard/ens-mirror")),
+      () => backupCopyOverdue(policy.target.stateRoot),
     );
     return {
       vault,
