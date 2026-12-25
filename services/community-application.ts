@@ -230,7 +230,7 @@ import { asksBeforePost, expectedAuthority, keepForRunningLive, keptAuthority, m
 import { SameBlockReads } from "./same-block-reads.ts";
 import { ownerAuthorizationRecord } from "../packages/community/owner-authorization-typed-data.ts";
 import { validateOwnerGrant } from "../packages/release/owner-grant.ts";
-import { retireCommunity } from "./public-result-local.ts";
+import { retireCommunity, retireSongAudio } from "./public-result-local.ts";
 import { practising, publicReading, requireOnlySlow, runningBroadcast, takingAway } from "./public-slow-chain.ts";
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
 import { saveCheckedState } from "./public-checked-state.ts";
@@ -451,6 +451,11 @@ export interface CommunityDependencies {
   /** The writer of a paid broadcast by itself, for ending one without the chain. */
   liveWriter?(): FirstSongDriverPorts["liveTransport"];
   publicReads?: PublicReadPorts;
+  /** Fresh unmemoized configuration+reads pair for one public proof attempt. */
+  freshPublicAttempt?(): {
+    readonly configuration: () => Promise<CommunityConfig>;
+    readonly reads: PublicReadPorts;
+  };
   /** Optional same-origin `.pirate` handle claim proxy config (unset disables proxy -> 404). */
   pirateNamesProxy?: PirateNamesProxyConfig;
   alignmentTransport?: ProviderTransport;
@@ -475,6 +480,11 @@ export function communityPrivateDanceDefaults(
     currentConfiguration?: () => Promise<CommunityConfig>;
     /** Ordinary dependency-owned public post/proof reader for canonical song projection. */
     publicReads?: PublicReadPorts;
+  /** Fresh unmemoized configuration+reads pair for one public proof attempt. */
+  freshPublicAttempt?(): {
+    readonly configuration: () => Promise<CommunityConfig>;
+    readonly reads: PublicReadPorts;
+  };
   /** Optional same-origin `.pirate` handle claim proxy config (unset disables proxy -> 404). */
   pirateNamesProxy?: PirateNamesProxyConfig;
   },
@@ -1162,28 +1172,29 @@ function dependencies(
   let historySnapshot: Promise<HistoryRead> | undefined;
   const loadHistorySnapshot = () =>
     (historySnapshot ??= timing.measure("configuration", readOrReuse));
-  const configurationHistory = async (): Promise<CommunityConfig[]> =>
-    (await loadHistorySnapshot()).history;
-  let registrationBlockPromise: Promise<bigint | undefined> | undefined;
-  const registrationBlock = () =>
-    (registrationBlockPromise ??= timing.measure("registration_block", async () => {
-      const snapshot = await loadHistorySnapshot();
-      if (isWeb2Deployment(deployment)) {
-        insist(snapshot.web2Registration, "community_authority_unavailable", 503);
-        return authenticatedRegistrationBlock({
-          client,
-          profile: snapshot.web2Registration.profile,
-          through: snapshot.web2Registration.through,
-          currentEvidence: snapshot.web2Registration.evidence,
-        });
-      }
-      const directory = {
-        ...deployment.directoryProfile,
-        deploymentBlock: BigInt(deployment.directoryProfile.deploymentBlock),
-      };
-      return authenticatedRegistrationBlock({ client, profile: directory });
-    }));
-  const ordinaryPublicReads: PublicReadPorts = {
+  const buildPublicReads = (loadSnapshot: () => Promise<HistoryRead>): PublicReadPorts => {
+    const configurationHistory = async (): Promise<CommunityConfig[]> =>
+      (await loadSnapshot()).history;
+    let registrationBlockPromise: Promise<bigint | undefined> | undefined;
+    const registrationBlock = () =>
+      (registrationBlockPromise ??= timing.measure("registration_block", async () => {
+        const snapshot = await loadSnapshot();
+        if (isWeb2Deployment(deployment)) {
+          insist(snapshot.web2Registration, "community_authority_unavailable", 503);
+          return authenticatedRegistrationBlock({
+            client,
+            profile: snapshot.web2Registration.profile,
+            through: snapshot.web2Registration.through,
+            currentEvidence: snapshot.web2Registration.evidence,
+          });
+        }
+        const directory = {
+          ...deployment.directoryProfile,
+          deploymentBlock: BigInt(deployment.directoryProfile.deploymentBlock),
+        };
+        return authenticatedRegistrationBlock({ client, profile: directory });
+      }));
+    return {
       client: env.PUBLIC_RESULTS ? watchChain(client) : client,
       transport,
       profile: publicPostsProfile(deployment),
@@ -1192,7 +1203,7 @@ function dependencies(
       contentCache: publicIpfsCache(env.MEDIA, () => mediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin)),
       configurationHistory,
       configurationBlock: async () => {
-        const { web2Registration: read, provisional } = await loadHistorySnapshot();
+        const { web2Registration: read, provisional } = await loadSnapshot();
         return read && !provisional ? { blockNumber: read.through, blockHash: read.blockHash } : undefined;
       },
       artwork: {
@@ -1207,6 +1218,17 @@ function dependencies(
           }
         : {}),
     };
+  };
+  const ordinaryPublicReads = buildPublicReads(loadHistorySnapshot);
+  const freshPublicAttempt = () => {
+    let attemptSnapshot: Promise<HistoryRead> | undefined;
+    const loadAttemptSnapshot = () =>
+      (attemptSnapshot ??= timing.measure("configuration", readOrReuse));
+    return {
+      configuration: async () => (await loadAttemptSnapshot()).history.at(-1)!,
+      reads: buildPublicReads(loadAttemptSnapshot),
+    };
+  };
   const danceDb = countsRows ? timedDatabase(env.DB, timing) : env.DB,
     keptSongs = songProofs({ ...env, DB: danceDb });
   return {
@@ -1240,12 +1262,13 @@ function dependencies(
         publicReads: ordinaryPublicReads,
       }),
     async configuration() {
-      return (await configurationHistory()).at(-1)!;
+      return (await loadHistorySnapshot()).history.at(-1)!;
     },
     awaitsSafe: async () => !!(await loadHistorySnapshot()).provisional,
     onlySlow: () => slow,
     settledConfiguration: async () => (await readSettledSnapshot(true)).history.at(-1)!,
     publicReads: ordinaryPublicReads,
+    freshPublicAttempt,
     async verifyLogin(address, proof, signature) {
       const client = megaethReadClient(timing.chainCall,deployment.rpcUrl);
       insist((await client.getChainId()) === deployment.directoryProfile.chainId, "wrong_moss_network", 503);
@@ -2953,6 +2976,7 @@ async function communityFetchBusiness(
             communityId: context.communityId,
             configuration,
             reads: publicReads,
+            attempt: ports.freshPublicAttempt,
             renew: env.PUBLIC_RESULTS_RENEW === true,
             background: env.LIVE_WAIT_UNTIL ?? (() => {}),
           }
@@ -2973,6 +2997,7 @@ async function communityFetchBusiness(
           communityId: context.communityId,
           configuration,
           reads: publicReads,
+          attempt: ports.freshPublicAttempt,
           background: env.LIVE_WAIT_UNTIL ?? (() => {}),
         },
         audioPostId,
@@ -3309,13 +3334,38 @@ async function communityFetchBusiness(
       env,
     );
     if (referenceAudio) return referenceAudio;
-    const publicResource = await publicSongResource(
-      request,
-      env.DB,
-      config,
-      publicReads,
-      keptAudio,
-    );
+    const songResourceMatch =
+      web2 && env.PUBLIC_RESULTS
+        ? /^\/api\/public\/posts\/(0x[0-9a-f]{64})(?:\/(audio|proof|artwork))?$/.exec(url.pathname)
+        : null;
+    const songResourceStartedAt = songResourceMatch ? env.PUBLIC_RESULTS!.now() : 0;
+    let publicResource: Response | null;
+    try {
+      publicResource = await publicSongResource(
+        request,
+        env.DB,
+        config,
+        publicReads,
+        keptAudio,
+      );
+    } catch (error) {
+      if (
+        songResourceMatch &&
+        env.PUBLIC_RESULTS &&
+        !keptAudio &&
+        !env.PUBLIC_RESULTS.unreachable(error) &&
+        error instanceof CommunityError &&
+        error.code === "public_song_not_found"
+      ) {
+        retireSongAudio(
+          env.PUBLIC_RESULTS,
+          context.communityId,
+          songResourceMatch[1]!,
+          songResourceStartedAt,
+        );
+      }
+      throw error;
+    }
     if (publicResource) {
       publicResource.headers.set("server-timing", timing.header());
       return publicResource;

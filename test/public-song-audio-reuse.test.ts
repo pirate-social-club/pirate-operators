@@ -6,14 +6,17 @@
 //    new on-chain configuration revision via /proof retires songaudio: immediately.
 // 3. Local operator withdrawal (karaoke_state.withdrawnAt) stops GET/HEAD/304/416
 //    immediately (0 chain reads, even during an outage), and mid-request withdrawal,
-//    block-hash mutation, or 90-second expiry during R2 open cancels the warm R2
-//    stream without leaking bytes.
-// 4. Reorg rewind of chain_scan_state below record.blockNumber (while post rows
-//    remain in D1) invalidates songaudio: and refuses to serve orphaned audio.
+//    block-hash mutation, 90 s expiry during R2 open, or crossing 90 s / clock
+//    rollback inside the final D1 revalidation batch cancels the warm R2 stream
+//    and refuses GET/HEAD/304/416 without leaking bytes.
+// 4. Reorg rewind or missing chain_scan_state cursor (including deletion between
+//    chain proof and anchor read) and post-proof block_hash mutation refuse and
+//    never cache an unanchored or cursorless proof.
 // 5. On-chain withdrawal by the owner (publisherRevocations in a new Directory
-//    revision, without any operator write) stops after background refresh at 15 s
-//    (PUBLIC_RESULT_FRESH_MS) and never serves past 90 s (PUBLIC_RESULT_MAX_MS),
-//    matching video playback today with zero TTL compounding.
+//    revision, without any operator write) stops after 15 s background refresh,
+//    never serves past 90 s (matching video playback today with zero TTL
+//    compounding), and concurrent stale cold proofs, warm R2 reads, delayed feed
+//    prewarms, and 91 s retries never restore or re-stamp the revoked authority.
 // 6. Scope separation: early-listed `posted` v4 songs awaiting catalogue ack reuse
 //    only `songaudio:` (never leaking into `published`-only `song:` callers) and
 //    stop immediately when their job fails.
@@ -52,8 +55,78 @@ class RecordingStore extends PublicResultStore {
   }
 }
 
+/** Wraps D1's `withSession` so tests can deterministically pause or advance the
+ * clock around specific `session.batch(...)` queries (anchor read, final
+ * revalidation batch, or feed `keepAudioSongs` batch). */
+function interceptPrimaryBatches(
+  env: { DB: D1Database },
+  hook: (sqls: readonly string[], run: () => Promise<D1Result<unknown>[]>) => Promise<D1Result<unknown>[]>,
+) {
+  const realDb = env.DB;
+  const sqlOf = new WeakMap<object, string>();
+  const wrapStmt = <T extends object>(stmt: T, sql: string): T => {
+    sqlOf.set(stmt, sql);
+    return new Proxy(stmt, {
+      get(target, prop) {
+        if (prop === "bind") {
+          const fn = Reflect.get(target, prop) as (...args: unknown[]) => object;
+          return (...args: unknown[]) => wrapStmt(fn.apply(target, args), sql);
+        }
+        const value: unknown = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  };
+  const wrapSession = (session: D1DatabaseSession): D1DatabaseSession =>
+    new Proxy(session, {
+      get(target, prop) {
+        if (prop === "prepare") {
+          const fn = Reflect.get(target, prop) as (sql: string) => D1PreparedStatement;
+          return (sql: string) => wrapStmt(fn.call(target, sql), sql);
+        }
+        if (prop === "batch") {
+          const fn = Reflect.get(target, prop) as <T = unknown>(
+            stmts: D1PreparedStatement[],
+          ) => Promise<D1Result<T>[]>;
+          return (stmts: D1PreparedStatement[]) => {
+            const sqls = stmts.map((s) => sqlOf.get(s) ?? "");
+            return hook(sqls, () => fn.call(target, stmts));
+          };
+        }
+        const value: unknown = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  env.DB = new Proxy(realDb, {
+    get(target, prop) {
+      if (prop === "withSession") {
+        const fn = Reflect.get(target, prop) as (
+          constraint?: string,
+        ) => D1DatabaseSession;
+        return (constraint?: string) => wrapSession(fn.call(target, constraint));
+      }
+      const value: unknown = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  return () => {
+    env.DB = realDb;
+  };
+}
+
+const isSingleSongAudioBatch = (sqls: readonly string[]) =>
+  sqls.length >= 3 &&
+  sqls[0]!.includes("FROM karaoke_state WHERE key=?") &&
+  sqls[1]!.includes("FROM public_post_revisions") &&
+  sqls[2]!.includes("FROM chain_scan_state");
+
+const isFeedKeepAudioBatch = (sqls: readonly string[]) =>
+  sqls.length === 2 &&
+  sqls[0]!.includes("SELECT r.post_id,r.revision,r.quarantined,r.transaction_hash,r.block_number,r.block_hash,r.manifest_sha256") &&
+  sqls[1]!.includes("FROM chain_scan_state");
+
 test(
-  "public song audio reuses proofs for GET/HEAD/304, keeps /proof live, cancels mid-request withdrawal/mutation/expiry, guards reorg rewind, and stops on-chain revocation within 90 s max",
+  "public song audio reuses proofs for GET/HEAD/304, keeps /proof live, guards D1/clock/cursor/anchor invariants, and stops owner revocation within 90 s max",
   { timeout: 240_000 },
   async (t) => {
     const { f, ids } = await publishedClips(1);
@@ -96,6 +169,7 @@ test(
     const postId = posts[0]!.manifest.postId;
     const audioPath = posts[0]!.audioUrl;
     const proofPath = `/api/public/posts/${postId}/proof`;
+    const audioStoreKey = `songaudio:${config.communityId}:${postId}`;
 
     const proofCold = await ask(proofPath);
     assert.equal(proofCold.status, 200);
@@ -251,7 +325,7 @@ test(
       assert.ok(liveProof.chainReads > 0, "/proof must always run live chain verification");
     });
 
-    await t.test("Trap 3: mid-request withdrawal, block-hash change, or 90 s expiry during open cancels warm R2 stream; local withdrawal stops GET/HEAD/304/416 with 0 RPCs even in outage", async () => {
+    await t.test("Trap 3: mid-request withdrawal, block-hash change, 90 s expiry during open or final D1 await, and clock rollback refuse and cancel warm R2 stream", async () => {
       // 3a. Mid-request withdrawal cancels the opened warm R2 stream.
       try {
         const { response, streamCancelled } = await withSuspendedWarmR2(async () => {
@@ -314,7 +388,7 @@ test(
       }
 
       // 3c. Crossing the 90 s proof limit while R2 is opening refuses cleanly and cancels the stream.
-      store.drop(`songaudio:${config.communityId}:${postId}`);
+      store.drop(audioStoreKey);
       const freshSeed = await ask(audioPath, { headers: { range: "bytes=0-63" } });
       await refreshed();
       assert.equal(freshSeed.status, 206);
@@ -331,18 +405,140 @@ test(
         f.chain.unavailable(false);
         await refreshed();
       }
+
+      // 3d. Crossing 90,000 ms (90,000 -> 91,000 ms) OR clock rollback INSIDE the
+      // final revalidateAudioSong D1 batch refuses GET 206, HEAD, 304, and 416.
+      store.drop(audioStoreKey);
+      const t0 = now;
+      const seededAtT0 = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+      await refreshed();
+      assert.equal(seededAtT0.status, 206);
+
+      const finalBatchCases: Array<{
+        label: string;
+        req: { method?: string; headers?: Record<string, string> };
+        jumpTo: number;
+      }> = [
+        { label: "GET 206 crossing 90 s", req: { headers: { range: "bytes=0-63" } }, jumpTo: t0 + PUBLIC_RESULT_MAX_MS + 1_000 },
+        { label: "HEAD crossing 90 s", req: { method: "HEAD" }, jumpTo: t0 + PUBLIC_RESULT_MAX_MS + 1_000 },
+        { label: "304 crossing 90 s", req: { headers: { "if-none-match": audioEtag } }, jumpTo: t0 + PUBLIC_RESULT_MAX_MS + 1_000 },
+        { label: "416 crossing 90 s", req: { headers: { range: `bytes=${fullAudio.byteLength}-${fullAudio.byteLength + 100}` } }, jumpTo: t0 + PUBLIC_RESULT_MAX_MS + 1_000 },
+        { label: "GET 206 clock rollback", req: { headers: { range: "bytes=0-63" } }, jumpTo: t0 - 1_000 },
+      ];
+      f.chain.unavailable(true);
+      try {
+        for (const c of finalBatchCases) {
+          now = t0 + PUBLIC_RESULT_MAX_MS;
+          let singleSongBatchCount = 0;
+          const restoreDb = interceptPrimaryBatches(env, async (sqls, run) => {
+            const out = await run();
+            if (isSingleSongAudioBatch(sqls)) {
+              singleSongBatchCount++;
+              // 1st batch is publicSongAudio warm check; 2nd batch is final revalidateAudioSong.
+              if (singleSongBatchCount === 2) {
+                now = c.jumpTo;
+              }
+            }
+            return out;
+          });
+          try {
+            const res = await ask(audioPath, c.req);
+            assert.equal(singleSongBatchCount, 2, `${c.label}: expected pre-read + final revalidate batches`);
+            assert.equal(res.status, 503, `${c.label}: must refuse after final D1 await`);
+            if (c.req.method !== "HEAD") {
+              assert.deepEqual(JSON.parse(res.text), { error: "public_audio_proof_expired" });
+            }
+          } finally {
+            restoreDb();
+            await refreshed();
+          }
+        }
+      } finally {
+        now = t0 + PUBLIC_RESULT_MAX_MS + 2_000;
+        f.chain.unavailable(false);
+        await refreshed();
+      }
     });
 
-    await t.test("reorg rewind of chain_scan_state below post block invalidates songaudio: even while post rows remain", async () => {
-      store.drop(`songaudio:${config.communityId}:${postId}`);
+    await t.test("missing or rewound chain_scan_state cursor and post-proof block_hash mutation refuse and never cache", async () => {
+      const savedCursor = (await db
+        .prepare("SELECT next_block,checkpoint_hash FROM chain_scan_state WHERE chain_id=? AND contract_address=?")
+        .bind(config.chainId, config.postsContract)
+        .first<{ next_block: string; checkpoint_hash: string | null }>())!;
+      const savedRev = (await db
+        .prepare("SELECT block_hash FROM public_post_revisions WHERE community_id=? AND post_id=? ORDER BY revision DESC LIMIT 1")
+        .bind(config.communityId, postId)
+        .first<{ block_hash: string }>())!;
+
+      // 4a. Deleting chain_scan_state between chain verification and anchor read
+      // must NOT store a cursorless entry and must refuse even when offline later.
+      store.drop(audioStoreKey);
+      let deletedCursor = false;
+      let restoreDb = interceptPrimaryBatches(env, async (sqls, run) => {
+        if (!deletedCursor && isSingleSongAudioBatch(sqls)) {
+          deletedCursor = true;
+          await db
+            .prepare("DELETE FROM chain_scan_state WHERE chain_id=? AND contract_address=?")
+            .bind(config.chainId, config.postsContract)
+            .run();
+        }
+        return run();
+      });
+      try {
+        const missingCursorRes = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+        assert.equal(deletedCursor, true);
+        assert.equal(missingCursorRes.status, 503);
+        assert.deepEqual(JSON.parse(missingCursorRes.text), { error: "public_index_catching_up" });
+        assert.equal(store.peek(audioStoreKey), undefined);
+
+        // Subsequent offline GET with cursor still missing must NOT serve 206.
+        f.chain.unavailable(true);
+        const offlineRes = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+        assert.equal(offlineRes.status, 503);
+      } finally {
+        restoreDb();
+        f.chain.unavailable(false);
+        await db
+          .prepare("INSERT OR REPLACE INTO chain_scan_state(chain_id,contract_address,next_block,checkpoint_hash) VALUES(?,?,?,?)")
+          .bind(config.chainId, config.postsContract, savedCursor.next_block, savedCursor.checkpoint_hash)
+          .run();
+        await refreshed();
+      }
+
+      // 4b. Mutating block_hash between chain proof and anchor read must be caught
+      // by receipt-bound evidence and refused (never cached with the mutated hash).
+      store.drop(audioStoreKey);
+      let mutatedHash = false;
+      restoreDb = interceptPrimaryBatches(env, async (sqls, run) => {
+        if (!mutatedHash && isSingleSongAudioBatch(sqls)) {
+          mutatedHash = true;
+          await db
+            .prepare("UPDATE public_post_revisions SET block_hash=? WHERE community_id=? AND post_id=?")
+            .bind(`0x${"ee".repeat(32)}`, config.communityId, postId)
+            .run();
+        }
+        return run();
+      });
+      try {
+        const mutatedRes = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+        assert.equal(mutatedHash, true);
+        assert.equal(mutatedRes.status, 404);
+        assert.equal(store.peek(audioStoreKey), undefined);
+      } finally {
+        restoreDb();
+        await db
+          .prepare("UPDATE public_post_revisions SET block_hash=? WHERE community_id=? AND post_id=?")
+          .bind(savedRev.block_hash, config.communityId, postId)
+          .run();
+        await refreshed();
+      }
+
+      // 4c. Rewinding chain_scan_state below record.blockNumber while post rows remain
+      // invalidates a warm songaudio: entry immediately.
+      store.drop(audioStoreKey);
       const warmSeed = await ask(audioPath, { headers: { range: "bytes=0-63" } });
       await refreshed();
       assert.equal(warmSeed.status, 206);
-
-      const savedCursor = (await db
-        .prepare("SELECT next_block FROM chain_scan_state WHERE chain_id=? AND contract_address=?")
-        .bind(config.chainId, config.postsContract)
-        .first<{ next_block: string }>())!;
       f.chain.unavailable(true);
       try {
         await db
@@ -382,7 +578,7 @@ test(
     });
 
     await t.test("hard 90 s ceiling during chain outage matches video playback with zero TTL compounding", async () => {
-      store.drop(`songaudio:${config.communityId}:${postId}`);
+      store.drop(audioStoreKey);
       store.drop(`playback:${config.communityId}:${videoId}`);
       const coldAudio = await ask(audioPath, { headers: { range: "bytes=0-63" } });
       const coldVideo = await ask(`/api/media/${videoId}/playback`, { headers: { range: "bytes=0-63" } });
@@ -413,18 +609,17 @@ test(
       await refreshed();
     });
 
-    await t.test("owner on-chain withdrawal (publisherRevocations, no operator write) stops after 15 s background refresh and immediately if /proof observes it", async () => {
-      // Re-warm songaudio: cleanly at t0.
-      store.drop(`songaudio:${config.communityId}:${postId}`);
+    await t.test("owner on-chain withdrawal (publisherRevocations, no operator write) stops after 15 s background refresh", async () => {
+      store.drop(audioStoreKey);
       const warmSeed = await ask(audioPath, { headers: { range: "bytes=0-63" } });
       await refreshed();
       assert.equal(warmSeed.status, 206);
       assert.ok(warmSeed.chainReads > 0);
 
-      // Owner revokes publisher on-chain via Directory nextRevision (ZERO writes to karaoke_state!).
+      // Owner rotates publisher and revokes the original publisher on-chain (ZERO writes to karaoke_state).
       const current = f.application.configuration();
       await f.chain.nextRevision({
-        publisher: web2Other.address,
+        publisher: web2Other.address.toLowerCase() as typeof current.publisher,
         publisherRevocations: [
           {
             postsContract: current.postsContract,
@@ -439,11 +634,14 @@ test(
       const beforeFresh = await ask(audioPath, { headers: { range: "bytes=0-63" } });
       assert.deepEqual([beforeFresh.status, beforeFresh.chainReads, refreshes.length], [206, 0, 0]);
 
-      // At 15 s (PUBLIC_RESULT_FRESH_MS): serves current piece AND triggers background refresh
-      // which observes the on-chain revocation and refuses/evicts songaudio:.
+      // At 15 s (PUBLIC_RESULT_FRESH_MS): triggers background refresh which sees rev 2
+      // and refuses/evicts songaudio:. If refresh finishes before final admission, refusal is also valid.
       now += 1_000;
       const triggersRefresh = await ask(audioPath, { headers: { range: "bytes=0-63" } });
-      assert.equal(triggersRefresh.status, 206);
+      assert.ok(
+        triggersRefresh.status === 206 || triggersRefresh.status === 404 || triggersRefresh.status === 503,
+        `unexpected status at 15 s refresh trigger: ${triggersRefresh.status}`,
+      );
       assert.ok(refreshes.length > 0, "background refresh must start at PUBLIC_RESULT_FRESH_MS (15 s)");
       await refreshed();
 
@@ -454,6 +652,252 @@ test(
       const headAfter = await ask(audioPath, { method: "HEAD" });
       assert.equal(headAfter.status, 404);
     });
+  },
+);
+
+test(
+  "concurrent stale cold proof, open warm R2 read, delayed feed prewarm, and 91 s retry never restore a revoked song after live /proof refusal",
+  { timeout: 240_000 },
+  async (t) => {
+    const { f } = await publishedClips(1);
+    t.after(f.close);
+    const { env } = f.application;
+    const config = f.application.configuration();
+    let now = Date.now();
+    let refreshes: Promise<unknown>[] = [];
+
+    const ask = async (
+      path: string,
+      init: { method?: string; headers?: Record<string, string> } = {},
+    ) => {
+      const start = f.chain.rpcMethods.length;
+      const response = await f.application.fetch(path, init);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      return {
+        status: response.status,
+        bytes,
+        text: new TextDecoder().decode(bytes),
+        headers: response.headers,
+        chainReads: f.chain.rpcMethods.length - start,
+      };
+    };
+
+    const communityCold = await ask("/api/public/community");
+    assert.equal(communityCold.status, 200);
+    const posts = (
+      JSON.parse(communityCold.text) as {
+        posts: Array<{ manifest: { postId: string }; audioUrl: string }>;
+      }
+    ).posts;
+    const postId = posts[0]!.manifest.postId;
+    const audioPath = posts[0]!.audioUrl;
+    const proofPath = `/api/public/posts/${postId}/proof`;
+    const audioStoreKey = `songaudio:${config.communityId}:${postId}`;
+
+    const proofCold = await ask(proofPath);
+    assert.equal(proofCold.status, 200);
+    const proofAudio = (
+      JSON.parse(proofCold.text) as {
+        post: { media: Array<{ role: string; uri: string; sha256: `0x${string}`; byteLength: number }> };
+      }
+    ).post.media.find((m) => m.role === "audio")!;
+    const audioCacheKey = publicIpfsCacheKey(proofAudio.uri, proofAudio.sha256);
+
+    // Seed R2 + certify warm local R2 entry.
+    assert.equal((await ask(audioPath, { headers: { range: "bytes=0-63" } })).status, 206);
+    const seed2 = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+    assert.equal(seed2.status, 206);
+    const audioEtag = seed2.headers.get("etag")!;
+
+    const makeStore = () =>
+      new RecordingStore({
+        now: () => now,
+        unreachable: (error) =>
+          chainUnreachable(error) ||
+          (error instanceof CommunityError && error.code === "public_index_catching_up"),
+        places: { playback: 8, clips: 2, song: 8, songaudio: 8 },
+      });
+
+    const storeA = makeStore();
+    const storeB = makeStore();
+    env.PUBLIC_RESULTS = storeA;
+    env.LIVE_WAIT_UNTIL = (work) => {
+      refreshes.push(work);
+    };
+
+    // Prime warm R2 on a proxied MEDIA bucket so we can suspend warm R2 open cleanly.
+    const realMedia = env.MEDIA;
+    let suspendNextWarmR2 = false;
+    const warmR2Reached = Promise.withResolvers<void>();
+    const warmR2Release = Promise.withResolvers<void>();
+    let warmStreamCancelled = false;
+    env.MEDIA = new Proxy(realMedia, {
+      get(target, prop) {
+        if (prop === "get") {
+          return async (key: string, options?: R2GetOptions) => {
+            const obj = await target.get(key, options);
+            if (
+              !suspendNextWarmR2 ||
+              key !== audioCacheKey ||
+              !obj ||
+              !(options && "range" in options && options.range)
+            ) {
+              return obj;
+            }
+            suspendNextWarmR2 = false;
+            const realReader = obj.body.getReader();
+            const trackedBody = new ReadableStream<Uint8Array>(
+              {
+                async pull(controller) {
+                  const { done, value } = await realReader.read();
+                  if (done) controller.close();
+                  else controller.enqueue(value);
+                },
+                cancel(reason) {
+                  warmStreamCancelled = true;
+                  return realReader.cancel(reason);
+                },
+              },
+              { highWaterMark: 0 },
+            );
+            warmR2Reached.resolve();
+            await warmR2Release.promise;
+            return {
+              etag: obj.etag,
+              version: obj.version,
+              size: obj.size,
+              body: trackedBody,
+            };
+          };
+        }
+        const value: unknown = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    // Pause gates for: (1) cold proof A on storeA, (2) delayed feed prewarm on storeA,
+    // and (3) 91-second retry cold proof B on storeB.
+    let pauseColdA = false;
+    const coldAReached = Promise.withResolvers<void>();
+    const coldARelease = Promise.withResolvers<void>();
+
+    let pauseFeedPrewarm = false;
+    const feedReached = Promise.withResolvers<void>();
+    const feedRelease = Promise.withResolvers<void>();
+
+    let pauseColdB = false;
+    const coldBReached = Promise.withResolvers<void>();
+    const coldBRelease = Promise.withResolvers<void>();
+
+    const restoreDb = interceptPrimaryBatches(env, async (sqls, run) => {
+      if (pauseColdA && isSingleSongAudioBatch(sqls)) {
+        pauseColdA = false;
+        coldAReached.resolve();
+        await coldARelease.promise;
+      } else if (pauseFeedPrewarm && isFeedKeepAudioBatch(sqls)) {
+        pauseFeedPrewarm = false;
+        feedReached.resolve();
+        await feedRelease.promise;
+      } else if (pauseColdB && isSingleSongAudioBatch(sqls)) {
+        pauseColdB = false;
+        coldBReached.resolve();
+        await coldBRelease.promise;
+      }
+      return run();
+    });
+
+    try {
+      // Prime warm R2 + storeA under rev 1.
+      assert.equal((await ask(audioPath, { headers: { range: "bytes=0-63" } })).status, 206);
+      assert.equal((await ask(audioPath, { headers: { range: "bytes=0-63" } })).status, 206);
+
+      // 1. Start warm R2 request under rev 1 and hold it open before revalidateAudioSong.
+      suspendNextWarmR2 = true;
+      const warmReq = ask(audioPath, { headers: { range: "bytes=0-63" } });
+      await warmR2Reached.promise;
+
+      // 2. Drop songaudio: so no entry exists in storeA, then start cold proof A under rev 1
+      //    and hold it right after chain reads and before its anchor D1 read.
+      storeA.drop(audioStoreKey);
+      pauseColdA = true;
+      const coldAReq = ask(audioPath, { headers: { range: "bytes=0-63" } });
+      await coldAReached.promise;
+
+      // 3. Drop songs: and start a feed read under rev 1; hold its keepAudioSongs batch.
+      storeA.drop(`songs:${config.communityId}`);
+      pauseFeedPrewarm = true;
+      const feedReq = ask("/api/public/community");
+      await feedReached.promise;
+
+      // 4. Start cold proof B on storeB under rev 1 and hold it before its anchor D1 read
+      //    (to test the 91-second memoized history retry bug independently).
+      env.PUBLIC_RESULTS = storeB;
+      pauseColdB = true;
+      const coldBReq = ask(audioPath, { headers: { range: "bytes=0-63" } });
+      await coldBReached.promise;
+
+      // Switch back to storeA, advance only 10 ms, rotate publisher + revoke original
+      // publisher from block 0, and run live /proof on storeA -> 404!
+      env.PUBLIC_RESULTS = storeA;
+      now += 10;
+      const current = f.application.configuration();
+      await f.chain.nextRevision({
+        publisher: web2Other.address.toLowerCase() as typeof current.publisher,
+        publisherRevocations: [
+          {
+            postsContract: current.postsContract,
+            publisher: current.publisher,
+            fromBlock: "0",
+          },
+        ],
+      });
+
+      const liveProofA = await ask(proofPath);
+      assert.equal(liveProofA.status, 404);
+      assert.equal(storeA.peek(audioStoreKey), undefined);
+
+      // Release delayed feed prewarm, cold proof A, and open warm R2 read on storeA.
+      feedRelease.resolve();
+      coldARelease.resolve();
+      warmR2Release.resolve();
+
+      const [warmRes, coldARes, feedRes] = await Promise.all([warmReq, coldAReq, feedReq]);
+      assert.equal(feedRes.status, 200);
+      assert.ok(warmRes.status === 404 || warmRes.status === 503, `warm R2 must refuse after live /proof: got ${warmRes.status}`);
+      assert.equal(warmStreamCancelled, true, "open warm R2 stream must be cancelled after live /proof revocation");
+      assert.equal(coldARes.status, 404, `paused cold proof must re-prove rev 2 and return 404: got ${coldARes.status}`);
+      assert.equal(storeA.peek(audioStoreKey), undefined, "superseded proofs and delayed feed must NEVER repopulate songaudio:");
+
+      // Brand-new GET, HEAD, and conditional 304 must all refuse with 404.
+      const newGet = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+      const newHead = await ask(audioPath, { method: "HEAD" });
+      const newCond = await ask(audioPath, { headers: { "if-none-match": audioEtag } });
+      assert.equal(newGet.status, 404);
+      assert.equal(newHead.status, 404);
+      assert.equal(newCond.status, 404);
+
+      // Now advance 91 seconds, run live /proof on storeB -> 404, and release cold proof B.
+      // Its retry MUST build a genuinely fresh rev 2 snapshot instead of re-stamping memoized rev 1!
+      env.PUBLIC_RESULTS = storeB;
+      now += PUBLIC_RESULT_MAX_MS + 1_000;
+      const liveProofB = await ask(proofPath);
+      assert.equal(liveProofB.status, 404);
+
+      coldBRelease.resolve();
+      const coldBRes = await coldBReq;
+      assert.equal(coldBRes.status, 404, `91 s retry must use fresh rev 2 and return 404: got ${coldBRes.status}`);
+      assert.equal(storeB.peek(audioStoreKey), undefined, "91 s retry must NEVER cache memoized rev 1");
+      const afterRetryGet = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+      assert.equal(afterRetryGet.status, 404);
+    } finally {
+      warmR2Release.resolve();
+      coldARelease.resolve();
+      feedRelease.resolve();
+      coldBRelease.resolve();
+      restoreDb();
+      env.MEDIA = realMedia;
+      await Promise.all(refreshes);
+    }
   },
 );
 
