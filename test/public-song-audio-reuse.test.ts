@@ -1923,3 +1923,157 @@ test(
     assert.equal(await env.MEDIA.head(audioCacheKey), null, "revoked song must never be written back");
   },
 );
+
+test("verifyFresh guards newer settled proofs from stale reverted receipts and still fences copied handles after 1,024-entry known-song eviction", async (t) => {
+  const { db, configuration, reads, intent } = await postedV4Fixture(t);
+  let now = 300_000;
+  const key = `songaudio:${configuration.communityId}:${intent.postId}`;
+
+  let nextReceiptHook:
+    | ((orig: () => Promise<Record<string, unknown>>) => Promise<Record<string, unknown>>)
+    | undefined;
+  const hookedReads = {
+    ...reads,
+    client: new Proxy(reads.client, {
+      get(target, prop, receiver) {
+        if (prop === "getTransactionReceipt") {
+          const orig = Reflect.get(target, prop, receiver) as (...args: unknown[]) => Promise<Record<string, unknown>>;
+          return async (...args: unknown[]) => {
+            const hook = nextReceiptHook;
+            if (hook) {
+              nextReceiptHook = undefined;
+              return hook(() => orig.apply(target, args));
+            }
+            return orig.apply(target, args);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }),
+  };
+
+  // Case 1: pause warm.verifyFresh() at the receipt, let a newer cold proof
+  // succeed under the same settled configuration, then release the older lookup
+  // with a reverted receipt. The old call fails with public_post_provenance_changed
+  // while the newer entry, song generation, and copied handle survive.
+  const store1 = new PublicResultStore({ now: () => now, unreachable: chainUnreachable });
+  const input1 = {
+    store: store1,
+    db,
+    communityId: configuration.communityId,
+    configuration: async () => configuration,
+    reads: hookedReads,
+    background: () => {},
+  };
+
+  await publicSongAudio(input1, intent.postId);
+  const warm = await publicSongAudio(input1, intent.postId);
+  assert.ok(warm.verifyFresh, "warm settled handle must expose verifyFresh");
+
+  const pausedEntered = Promise.withResolvers<void>();
+  const pausedRelease = Promise.withResolvers<void>();
+  nextReceiptHook = async (orig) => {
+    const real = await orig();
+    pausedEntered.resolve();
+    await pausedRelease.promise;
+    return { ...real, status: "reverted" };
+  };
+  const oldVerify = warm.verifyFresh!();
+  await pausedEntered.promise;
+  assert.equal(store1.peek(key), undefined, "dropFirst drops the prior entry while verifyFresh runs");
+
+  // Advance clock +1 s and let a newer cold proof succeed cleanly.
+  now += 1_000;
+  const newer = await publicSongAudio(input1, intent.postId);
+  await newer.revalidate();
+  const newerEntry = store1.peek<{ verifiedAt: number }>(key);
+  assert.equal(newerEntry?.verifiedAt, now, "newer cold proof must populate store at +1 s");
+  const newerGen = songAudioGeneration(store1, configuration.communityId, intent.postId);
+
+  // Release the older verifyFresh() with a reverted receipt.
+  pausedRelease.resolve();
+  await assert.rejects(
+    () => oldVerify,
+    (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_post_provenance_changed",
+  );
+  assert.equal(
+    store1.peek<{ verifiedAt: number }>(key)?.verifiedAt,
+    newerEntry?.verifiedAt,
+    "older reverted receipt must not drop a newer successful proof",
+  );
+  assert.equal(
+    songAudioGeneration(store1, configuration.communityId, intent.postId),
+    newerGen,
+    "older reverted receipt must not advance song generation past a newer proof",
+  );
+  await newer.revalidate();
+
+  // Case 1b: without a replacement proof, a reverted receipt from verifyFresh()
+  // MUST still invalidate the old handle with 503.
+  const warmUnreplaced = await publicSongAudio(input1, intent.postId);
+  assert.ok(warmUnreplaced.verifyFresh);
+  nextReceiptHook = async (orig) => ({ ...(await orig()), status: "reverted" });
+  await assert.rejects(
+    () => warmUnreplaced.verifyFresh!(),
+    (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_post_provenance_changed",
+  );
+  assert.equal(store1.peek(key), undefined);
+  await assert.rejects(
+    () => warmUnreplaced.revalidate(),
+    (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
+  );
+
+  // Case 2: fresh store, settled song with no prior invalidation and no active
+  // feed. Keep a copied warm handle, pause verifyFresh() after dropFirst, evict
+  // the song from knownSongs with 1,024 other IDs, then reject the receipt with
+  // TransactionReceiptNotFoundError. Re-tracking right before invalidation must
+  // still fence the copied handle with 503 while preserving the 1,024 bound.
+  const store2 = new PublicResultStore({ now: () => now, unreachable: chainUnreachable });
+  const input2 = {
+    store: store2,
+    db,
+    communityId: configuration.communityId,
+    configuration: async () => configuration,
+    reads: hookedReads,
+    background: () => {},
+  };
+
+  await publicSongAudio(input2, intent.postId);
+  const warmCopied = await publicSongAudio(input2, intent.postId);
+  assert.ok(warmCopied.verifyFresh);
+
+  const pressureEntered = Promise.withResolvers<void>();
+  const pressureGate = Promise.withResolvers<never>();
+  nextReceiptHook = async () => {
+    pressureEntered.resolve();
+    return pressureGate.promise;
+  };
+  const pressureVerify = warmCopied.verifyFresh!();
+  await pressureEntered.promise;
+  assert.equal(store2.peek(key), undefined);
+
+  for (let i = 0; i < 1_024; i++) {
+    trackKnownSongAudio(
+      store2,
+      configuration.communityId,
+      `0x${"f".repeat(56)}${i.toString(16).padStart(8, "0")}`,
+    );
+  }
+  pressureGate.reject(
+    Object.assign(new Error("Transaction receipt could not be found."), {
+      name: "TransactionReceiptNotFoundError",
+    }),
+  );
+  await assert.rejects(
+    () => pressureVerify,
+    (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_post_provenance_unavailable",
+  );
+  await assert.rejects(
+    () => warmCopied.revalidate(),
+    (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
+  );
+  const counts = songAudioTrackingCounts(store2, configuration.communityId);
+  assert.ok(counts.knownSongs <= 1_024, `knownSongs exceeded bound: ${counts.knownSongs}`);
+  assert.ok(counts.songs <= 1_024, `songs exceeded bound: ${counts.songs}`);
+});

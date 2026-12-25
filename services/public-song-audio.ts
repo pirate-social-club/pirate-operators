@@ -604,16 +604,15 @@ export async function publicSongAudio(
         );
       };
       check.guard?.(stillValid);
+      const supersededByNewerProof = () => {
+        const current = store.peek<KeptAudioSong>(key);
+        return current !== undefined && current.verifiedAt > attemptStartedAt;
+      };
       let missingInvalidated = false;
       const invalidateMissingReceipt = () => {
         if (missingInvalidated || provisional) return;
         missingInvalidated = true;
-        const current = store.peek<KeptAudioSong>(key);
-        if (current && current.verifiedAt > attemptStartedAt) {
-          check.incomplete();
-          return;
-        }
-        if (stillValid()) {
+        if (!supersededByNewerProof() && stillValid()) {
           invalidateSongAudio(store, communityId, postId, proofActive);
         } else {
           check.incomplete();
@@ -657,7 +656,7 @@ export async function publicSongAudio(
           !skipSongInvalidation &&
           (authorityRefused(error) || !rpcTransportFailed());
         if (shouldInvalidate) {
-          if (stillValid()) {
+          if (!supersededByNewerProof() && stillValid()) {
             if (error instanceof CommunityError && error.status === 404) {
               retireSongAudio(store, communityId, postId, attemptStartedAt, true);
             } else {
@@ -670,7 +669,7 @@ export async function publicSongAudio(
         throw error;
       }
       if (records.length !== 1) {
-        if (!provisional && stillValid()) {
+        if (!provisional && !supersededByNewerProof() && stillValid()) {
           retireSongAudio(store, communityId, postId, attemptStartedAt, true);
         } else {
           check.incomplete();
@@ -730,10 +729,7 @@ export async function publicSongAudio(
   };
 
   const proveFreshUnshared = async (dropFirst = false): Promise<ProvedSongAudio> => {
-    if (dropFirst) {
-      trackKnownSongAudio(store, communityId, postId);
-      store.drop(key);
-    }
+    if (dropFirst) store.drop(key);
     const endUnsharedActive = beginSongAudioProof(store, communityId, postId);
     let proofActive = true;
     try {
@@ -768,15 +764,24 @@ export async function publicSongAudio(
           songAudioCurrent(store, communityId, postId, beforeSongGen)
         );
       };
+      const supersededByNewerProof = () => {
+        const current = store.peek<KeptAudioSong>(key);
+        return current !== undefined && current.verifiedAt > attemptStartedAt;
+      };
+      const mutateKnownSong = (mode: "invalidate" | "retire", selfActive: boolean) => {
+        if (provisional || supersededByNewerProof() || !stillValid()) return;
+        if (dropFirst) trackKnownSongAudio(store, communityId, postId);
+        if (mode === "retire") {
+          retireSongAudio(store, communityId, postId, attemptStartedAt, selfActive);
+        } else {
+          invalidateSongAudio(store, communityId, postId, selfActive);
+        }
+      };
       let missingInvalidated = false;
       const invalidateMissingReceipt = () => {
         if (missingInvalidated || provisional) return;
         missingInvalidated = true;
-        const current = store.peek<KeptAudioSong>(key);
-        if (current && current.verifiedAt > attemptStartedAt) return;
-        if (stillValid()) {
-          invalidateSongAudio(store, communityId, postId, proofActive);
-        }
+        mutateKnownSong("invalidate", proofActive);
       };
       const { reads: observedReads, receipts, rpcTransportFailed, receiptMissing } =
         observeProvedReceipts(attempt.reads, invalidateMissingReceipt);
@@ -799,21 +804,17 @@ export async function publicSongAudio(
           !provisional &&
           !store.unreachable(error) &&
           !transientSongError &&
-          (authorityRefused(error) || !rpcTransportFailed()) &&
-          stillValid()
+          (authorityRefused(error) || !rpcTransportFailed())
         ) {
-          if (error instanceof CommunityError && error.status === 404) {
-            retireSongAudio(store, communityId, postId, attemptStartedAt, true);
-          } else {
-            invalidateSongAudio(store, communityId, postId, true);
-          }
+          mutateKnownSong(
+            error instanceof CommunityError && error.status === 404 ? "retire" : "invalidate",
+            true,
+          );
         }
         throw error;
       }
       if (records.length !== 1) {
-        if (!provisional && stillValid()) {
-          retireSongAudio(store, communityId, postId, attemptStartedAt, true);
-        }
+        mutateKnownSong("retire", true);
         throw new CommunityError("public_song_not_found", 404);
       }
       const record = records[0]!;
