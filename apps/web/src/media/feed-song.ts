@@ -9,12 +9,44 @@ export interface SongIdentity {
 
 const BYTES32 = /^0x[0-9a-f]{64}$/;
 const ADDRESS = /^0x[0-9a-f]{40}$/;
+const cachedIdentities = new Map<string, SongIdentity>();
+
+/** Derive song identity synchronously from already-loaded songs when possible,
+ * avoiding a live-chain RPC fetch to /.well-known/pirate-community.json. */
+export function songIdentityFromSongs(
+  communityId: string,
+  songs: readonly { readonly practice?: { readonly chainId: number; readonly postsContract: string } }[],
+): SongIdentity | null {
+  if (!BYTES32.test(communityId)) return null;
+  for (const song of songs) {
+    const chainId = song.practice?.chainId;
+    const postsContract = song.practice?.postsContract;
+    if (
+      typeof chainId === "number" &&
+      Number.isSafeInteger(chainId) &&
+      chainId > 0 &&
+      typeof postsContract === "string" &&
+      ADDRESS.test(postsContract.toLowerCase())
+    ) {
+      return {
+        chainId,
+        posts: postsContract.toLowerCase() as `0x${string}`,
+        communityId: communityId as `0x${string}`,
+      };
+    }
+  }
+  return null;
+}
 
 /** Null unless the community's own document says it is this community. */
 export async function readSongIdentity(
   communityId: string,
   transport: typeof fetch = fetch,
 ): Promise<SongIdentity | null> {
+  if (transport === fetch) {
+    const cached = cachedIdentities.get(communityId);
+    if (cached) return cached;
+  }
   try {
     const response = await transport("/.well-known/pirate-community.json", {
       credentials: "omit",
@@ -33,11 +65,13 @@ export async function readSongIdentity(
       !ADDRESS.test(postsContract.toLowerCase())
     )
       return null;
-    return {
+    const found: SongIdentity = {
       chainId,
       posts: postsContract.toLowerCase() as `0x${string}`,
       communityId: communityId as `0x${string}`,
     };
+    if (transport === fetch) cachedIdentities.set(communityId, found);
+    return found;
   } catch {
     return null;
   }

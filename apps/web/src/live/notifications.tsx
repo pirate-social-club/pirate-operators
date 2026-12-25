@@ -2,7 +2,6 @@
 // that could not be posted
 // and, for the operator, work of the site that keeps failing.
 import { createSignal, onCleanup } from "solid-js";
-import { formatUnits } from "viem";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../api-contract.ts";
 import {
   NotificationsContent,
@@ -12,7 +11,23 @@ import {
 import { compactRelativeTime } from "../shell/reference/relative-time.ts";
 import { danceUrl } from "../shell/routing.ts";
 import { get } from "./api.ts";
-import { notificationMark as mark, rememberNotifications, unseenNotifications } from "./notifications-seen.ts";
+import {
+  cacheNotifications,
+  notificationMark as mark,
+  peekCachedNotifications,
+  rememberNotifications,
+  unseenNotifications,
+} from "./notifications-seen.ts";
+
+/** Format an atomic integer token amount without pulling viem into the entry chunk. */
+function formatUnits(value: bigint, decimals: number): string {
+  const negative = value < 0n;
+  const digits = (negative ? -value : value).toString().padStart(decimals + 1, "0");
+  if (decimals <= 0) return (negative ? "-" : "") + digits;
+  const integer = digits.slice(0, digits.length - decimals);
+  const fraction = digits.slice(digits.length - decimals).replace(/0+$/, "");
+  return `${negative ? "-" : ""}${integer}${fraction ? `.${fraction}` : ""}`;
+}
 
 /** For the operator only. */
 const jobNames: Partial<Record<MaintenanceJob, string>> = {
@@ -100,25 +115,31 @@ export function LiveNotifications(props: {
       onOpen: open && (() => open(href)),
     };
   };
-  const load = async () => {
-    setView({ status: "loading" });
+  const present = (items: readonly CommunityNotification[]) => {
+    const fresh = unseenNotifications(props.communityId, props.authorId, items);
+    rememberNotifications(props.communityId, props.authorId, items);
+    setView({
+      status: "ready",
+      todos: [],
+      results: items.map((item) => row(item, fresh.has(mark(item)))),
+    });
+  };
+  const cached = peekCachedNotifications(props.communityId, props.authorId);
+  if (cached) present(cached);
+  const load = async (silent = false) => {
+    if (!silent) setView({ status: "loading" });
     try {
       const { items } = await get<CommunityNotifications>("/api/notifications", {
         timeoutMs: 15_000,
         signal: left.signal,
       });
       if (left.signal.aborted) return;
-      const fresh = unseenNotifications(props.communityId, props.authorId, items);
-      rememberNotifications(props.communityId, props.authorId, items);
-      setView({
-        status: "ready",
-        todos: [],
-        results: items.map((item) => row(item, fresh.has(mark(item)))),
-      });
+      cacheNotifications(props.communityId, props.authorId, items);
+      present(items);
     } catch {
-      if (!left.signal.aborted) setView({ status: "failed", onRetry: () => void load() });
+      if (!left.signal.aborted && !silent) setView({ status: "failed", onRetry: () => void load() });
     }
   };
-  void load();
+  void load(Boolean(cached));
   return <NotificationsContent view={view()} />;
 }

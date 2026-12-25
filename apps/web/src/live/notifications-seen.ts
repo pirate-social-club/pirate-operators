@@ -34,6 +34,24 @@ export function rememberNotifications(
 
 /** Not on every return to the tab. */
 const READ_AGAIN_AFTER_MS = 60_000;
+const cachedNotifications = new Map<string, { items: readonly CommunityNotification[]; at: number }>();
+
+export function peekCachedNotifications(
+  communityId: string,
+  authorId: string,
+): readonly CommunityNotification[] | undefined {
+  const hit = cachedNotifications.get(`${communityId}\0${authorId}`);
+  if (!hit || Date.now() - hit.at >= READ_AGAIN_AFTER_MS) return undefined;
+  return hit.items;
+}
+
+export function cacheNotifications(
+  communityId: string,
+  authorId: string,
+  items: readonly CommunityNotification[],
+) {
+  cachedNotifications.set(`${communityId}\0${authorId}`, { items, at: Date.now() });
+}
 
 /** True while something is new to this member, until the page has been opened.
  * It reads once a member is known and when they come back to the tab, but not
@@ -57,8 +75,10 @@ export function createUnreadNotifications(input: {
         timeoutMs: 15_000,
         signal: left.signal,
       });
-      if (mine === current)
+      if (mine === current) {
+        cacheNotifications(communityId, authorId, items);
         setUnread(unseenNotifications(communityId, authorId, items).size > 0);
+      }
     } catch { /* The next return asks again. */ }
   };
   /** A member is known, and the first read waits for the bell to show. */

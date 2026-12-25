@@ -70,6 +70,21 @@ export class CommunityProfileStore {
     insist(row, "profile_not_found", 404);
     return projection(this.context.communityId, row);
   }
+  async publicMany(authors: readonly string[]) {
+    if (!authors.length) return [];
+    for (const author of authors) bytes32(author);
+    const placeholders = authors.map(() => "?").join(",");
+    const { results } = await this.db
+      .prepare(
+        `SELECT ${columns} FROM community_accounts a LEFT JOIN community_profiles p ON p.account_id=a.account_id AND p.community_id=? WHERE a.author_id IN (${placeholders})`,
+      )
+      .bind(this.context.communityId, ...authors)
+      .all<Row>();
+    const byAuthor = new Map(results.map((row) => [row.author_id, projection(this.context.communityId, row)]));
+    return authors
+      .map((author) => byAuthor.get(author))
+      .filter((profile): profile is PublicProfile => profile !== undefined);
+  }
   async receipt(
     session: AccountSession,
     id: string,

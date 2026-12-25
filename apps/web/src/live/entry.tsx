@@ -148,15 +148,21 @@ const LazyLiveBroadcastMount = lazy(() => import("./live-broadcast-mount.tsx"), 
   export: "LiveBroadcastMount",
 });
 
-async function moss() {
-  const { mega } = await import("@megaeth-labs/wallet-sdk");
-  await mega.initialise({
-    network: "testnet",
-    logging: "error",
-    debug: false,
-    handshakeTimeoutMs: 45000,
-  });
-  return mega;
+let mossReady: Promise<(typeof import("@megaeth-labs/wallet-sdk"))["mega"]> | undefined;
+function moss() {
+  return (mossReady ??= (async () => {
+    const { mega } = await import("@megaeth-labs/wallet-sdk");
+    await mega.initialise({
+      network: "testnet",
+      logging: "error",
+      debug: false,
+      handshakeTimeoutMs: 45000,
+    });
+    return mega;
+  })().catch((error) => {
+    mossReady = undefined;
+    throw error;
+  }));
 }
 /** The learner's consent, signed by their MOSS account. */
 const mossWallet: KaraokeWallet = {
@@ -1290,7 +1296,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       songsShownAt = performance.now();
       feedDueAt = songsShownAt + FEED_FRESH_MS;
     }
-    if (live) liveShown = read;
+    if (live) {
+      liveShown = read;
+      if (next.livePosts) {
+        // The feed just brought broadcasts; avoid polling /api/live/posts 1s later.
+        liveDueAt = Math.max(liveDueAt, performance.now() + 2_500);
+      }
+    }
     const { livePosts, ...rest } = next;
     const broadcasts = live ? livePosts : before?.livePosts;
     if (songs) olderSongs.list(next);
@@ -1797,9 +1809,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       }
     }
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
-    if (!declined) setSignInSheet("working");
-    await refresh();
-    if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+    if (!boot() || !capabilitiesReady() || capabilities()?.waiting || error()) {
+      if (!declined) setSignInSheet("working");
+      await refresh();
+      if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+    } else if (session() && capabilities()?.rewards && !walletPage) {
+      void loadRewardOffers();
+    }
     if (!session()) {
       throw new Error("Couldn’t sign in. Try again.");
     }

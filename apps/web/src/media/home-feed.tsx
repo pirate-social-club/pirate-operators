@@ -3,7 +3,12 @@ import { publicReport } from "../../../../packages/community/public-report.ts";
 import { reportContent, shareCommunityLink } from "../shell/reference/community-more-menu.tsx";
 import type { PublicLivePostView, PublicSongView } from "../api-contract.ts";
 import { mediaClient, type MediaFeedItem } from "./client.ts";
-import { postsBySongKey, readSongIdentity, type SongIdentity } from "./feed-song.ts";
+import {
+  postsBySongKey,
+  readSongIdentity,
+  songIdentityFromSongs,
+  type SongIdentity,
+} from "./feed-song.ts";
 import type { AuthorJoin } from "../shell/decentralized-adapter.ts";
 import type { KeptFeed } from "./kept-feed.ts";
 import { MediaFeed, type FeedActivity } from "./MediaFeed.tsx";
@@ -41,10 +46,15 @@ export function HomeFeed(props: {
   refreshKey?: number;
   transport?: typeof fetch;
 }) {
-  const transport: typeof fetch = (input, init) =>
-    (props.transport ?? fetch)(input, init);
+  const transport: typeof fetch = props.transport
+    ? (input, init) => props.transport!(input, init)
+    : fetch;
   const client = mediaClient(() => "", transport);
-  const [identity, setIdentity] = createSignal<SongIdentity | null>(null);
+  const derivedIdentity = createMemo(() =>
+    songIdentityFromSongs(props.communityId, props.songs),
+  );
+  const [fetchedIdentity, setFetchedIdentity] = createSignal<SongIdentity | null>(null);
+  const identity = () => derivedIdentity() ?? fetchedIdentity();
   const [localRefresh, setLocalRefresh] = createSignal(0);
   const posts = createMemo(() => postsBySongKey(identity(), props.songs));
   const moderation = createVideoModeration({
@@ -66,13 +76,16 @@ export function HomeFeed(props: {
     live = false;
   });
   /** Asked again after a failure, so one lost answer does not unlink every song. */
-  const identify = () =>
-    (reading ??= readSongIdentity(props.communityId, transport).then((found) => {
+  const identify = () => {
+    const known = derivedIdentity();
+    if (known) return Promise.resolve(known);
+    return (reading ??= readSongIdentity(props.communityId, transport).then((found) => {
       reading = undefined;
-      if (live) setIdentity(found);
+      if (live) setFetchedIdentity(found);
       return found;
     }));
-  void identify();
+  };
+  if (!derivedIdentity()) void identify();
 
   async function openSong(item: MediaFeedItem) {
     const tap = ++taps;

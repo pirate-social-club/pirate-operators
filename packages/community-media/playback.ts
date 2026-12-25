@@ -1,4 +1,4 @@
-import { publicVideoBytes } from "../../services/community-video-publication.ts";
+import { publicVideoRange } from "../../services/community-video-publication.ts";
 import type { MediaActor } from "./contracts.ts";
 import type { CommunityMedia } from "../../services/community-media.ts";
 import { requireMedia } from "./validation.ts";
@@ -86,10 +86,29 @@ export async function mediaPlayback(
     }
   }
   if (published) {
-    const bytes = await publicVideoBytes(service, record, published);
-    await revalidate();
+    const resolved = await publicVideoRange(
+      service,
+      record,
+      published,
+      { start, end },
+      request.method as "GET" | "HEAD",
+    );
+    try {
+      await revalidate();
+    } catch (error) {
+      if (resolved.kind === "stream") {
+        await resolved.body.cancel().catch(() => {});
+      }
+      throw error;
+    }
+    if (resolved.kind === "head") {
+      return new Response(null, { status: partial ? 206 : 200, headers });
+    }
+    if (resolved.kind === "stream") {
+      return new Response(resolved.body, { status: partial ? 206 : 200, headers });
+    }
     return new Response(
-      request.method === "HEAD" ? null : bytes.slice(start, end + 1),
+      request.method === "HEAD" ? null : resolved.bytes.slice(start, end + 1),
       { status: partial ? 206 : 200, headers },
     );
   }
