@@ -180,6 +180,7 @@ export async function hostedOriginFixture(t: {
       reconcile: unused,
       useApiKey: unused,
       recheckActive: unused,
+      lastVerifiedAt: () => 0,
       dispose() {},
     },
     async pinConfiguration(pin) {
