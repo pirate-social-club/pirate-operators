@@ -1,5 +1,5 @@
 // Independently owned source copy @ c7cb87835a1858a1955c820b03d566365e6d42db
-// Exact source and dependency differences: docs/archive/lanes/v1/v1-shell-owner-correction-20261111.md.
+// Exact source and dependency differences: docs/source-provenance.md.
 import { Show } from "solid-js";
 import { CommunityNavigation } from "./community-navigation.tsx";
 import { ComingSoonRow, IconStorefront } from "./coming-soon.tsx";

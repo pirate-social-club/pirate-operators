@@ -1,47 +1,59 @@
-# App-owned Storybook catalog
+# Storybook of the community site
 
-This app owns its catalog, configuration and audits. Stories import the same production components the app imports; the app never depends on story files. Fixtures supply presentation state and simulated boundary responses without replacing component markup, and screen stories should render the real route with data mocked at the data boundary so the catalog stays representative of production.
+This app owns its Storybook, its settings and its checks. A story imports the component that the app imports, and the app never imports a story. Made-up data goes in at the edge, as state or as a simulated answer. It does not replace markup. A screen story should render the real route with such data, so that the Storybook shows what the app shows.
 
-## Sidebar: feature-first
+[The coverage map](coverage-map.md) says how the stories belong to the Paper designs and which of them the site does not have yet.
 
-The sidebar groups by feature, because that is how a reviewer reaches for it: one place per feature, no duplicates. Under each feature the tiers order themselves:
+## Sidebar
+
+The sidebar groups stories by feature, with one place for each, and orders the tiers under it:
 
     Studying / Screens / Route
-    Studying / Parts  / Surface
+    Studying / Parts / Surface
 
-The design system's shared tiers follow the features, since those are not tied to one feature:
+The shared tiers of the design system follow the features, because they belong to no single one:
 
     Foundations / Components / Patterns
 
-## Tiers live in tags, enforced by script
+## Tiers
 
-The sidebar position carries no discipline; the metadata does. Every story file declares exactly one tier tag, and `npm run check:ui:stories` fails the build on violations:
+Every story file has exactly one of these tags, and `npm run check:ui:stories` fails if one breaks the rules:
 
-- `screen`: a route-level view or a shell a router renders. A screen owns the page structure, so it must not disable the three page-level axe rules (`landmark-one-main`, `page-has-heading-one` and `region`); if it needs them off, it is a fragment and belongs to part.
-- `flow`: a multi-step journey through a route-level view. Like a screen it owns the page structure, and the same three axe rules apply to it and may not be disabled. A flow-tagged file carries an interactive play through the happy path plus a failure state. The script can only check that one exported story has a play function; whether both paths are covered is for review.
-- `part`: a feature-scoped component below screen level. Parts are fragments: the host page owns the three page-level axe rules, so the preview turns them off for parts.
+- `screen` is a whole page, or the shell that a router fills. It owns the structure of the page, so it must not switch off the three page rules of axe: `landmark-one-main`, `page-has-heading-one` and `region`. If it needs them off, it is a part.
+- `flow` is a journey through a page in several steps. The same three rules apply. A flow plays the good case and at least one failure. The script only checks that one story has a play function; a reviewer checks the rest.
+- `part` is a component of one feature, below a page. The page around it owns those three rules, so the preview switches them off here.
 
-A screen or flow also may not switch the accessibility addon off: no `a11y.disable`, no `a11y.test: "off"` and no `globals.a11y.manual`. Each of these makes the addon skip the story, so every axe rule would go unchecked. Only a part may opt out. In a screen or flow, write `parameters`, `globals` and `a11y` in place as object literals, without spreads, shorthands, variables or computed keys other than strings: the script cannot rule out an opt-out hidden in any other spelling, so it reports one. It reads only the story file, so settings imported from another module are invisible to it.
+A screen or flow must not switch off the accessibility check: no `a11y.disable`, no `a11y.test: "off"` and no `globals.a11y.manual`. Each of them skips every rule for that story. Only a part may do this. In a screen or flow, write `parameters`, `globals` and `a11y` in place as object literals, without spreads, shorthands, variables or computed keys other than strings. The script cannot see through any other form and reports it. It reads only the story file, so it does not notice settings that come from another module. Keep `a11y: { test: "error" }` in the preview: a violation is a failure.
 
-The script also reads each file's title from its default export and holds it to the sidebar order in `.storybook/preview.tsx`. An app story reads Feature/Tier/Name, its tier (Screens, Flows or Parts) agrees with its tag, and its feature is listed in the order. A feature that is not listed sinks below the design system in the sidebar, so add it to the order with its first story. A shared story under Foundations, Components or Patterns sits in one of the groups listed there and is always tagged `part`. A file whose default export carries no string title fails, and so does a preview whose order the script cannot read.
+The script also reads the title and compares it with the order in `.storybook/preview.tsx`. The title of an app story is Feature/Tier/Name. The tier, `Screens`, `Flows` or `Parts`, must agree with the tag, and the feature must be in the order, so add a new feature there with its first story. A shared story under Foundations, Components or Patterns belongs to one of the groups listed there and is always a `part`. A title that the script cannot read is a failure.
 
-Pick the tier by asking what the story is, then name the feature, then the component: `Parts/Bookings/SlotPicker` becomes `Bookings/Parts/SlotPicker` in the sidebar. Keep `a11y: { test: "error" }`; violations are failures, not opt-outs.
+To place a story, ask first what it is, then which feature it belongs to, then what the component is called.
 
-## Review modes
+## Review
 
-The toolbars review everything the lock requires: theme (dark, light, system), direction (auto, LTR, RTL) and document locale (English, Arabic, Chinese, pseudo). Locale is a document-language and direction smoke check, not proof of translated product copy. A component is not locked until every state has a story reviewed in both themes and both directions. The vendored package's Foundations pages document the token sheet: colors, typography, spacing and sizing, radius and elevation, icons and motion.
+The toolbar sets the theme, the direction and the language of the document. The site is dark only, so review its stories in dark. The light theme is there for the shared kit. Look at every state from left to right and from right to left. The language setting changes only the language and direction of the document. It does not show whether a text is translated.
 
-## Existing tooling
+The Foundations pages come from the kit and show its colors, type, spacing, radius, elevation, icons and motion.
+
+## Commands
 
 From `apps/web`:
 
 ```sh
-npm run storybook                # dev catalog on port 6176
-npm run build-storybook          # static build
-npm run check:storybook:imports  # production reachability audit
-npm run check:ui:tokens          # raw-hex conformance over app source
-npm run check:ui:stories         # tier-tag conformance over app stories
-npm run audit:storybook          # exact-source-bound browser audit
+npm run storybook                     # on port 6176
+npm run build-storybook               # into storybook-static
+npm run check:ui:stories              # tags and titles
+npm run check:ui:tokens               # no hex colors in the source
+npm run check:storybook:imports       # stories show what the app imports
+npm run check:storybook:boards        # stories named for the Paper boards exist
+npm run check:storybook:interactions  # chosen stories in Chromium, needs the build
+npm run check:storybook:paper         # linked Paper components, needs both builds
 ```
 
-The import checker traverses imports from actual client/live entrypoints and follows explicitly admitted fixture helpers; it rejects unreachable substitutes. The token checker fails on raw hex outside the named exemptions recorded in its script. Static reachability does not establish a mounted export or rendered parity; the browser audit and the behavior contract suite carry that load.
+The import check follows the imports from the entries of the community site and of the example site. It refuses a story that shows something neither of them reaches, unless its list names the module as test support or planned work. It also refuses an import of the kit that does not go through `src/design-system.ts`. It reads code only, so it cannot tell that a component is really on a page.
+
+The token check refuses hex colors outside the files that its script names, with a reason for each.
+
+The interaction check opens a fixed list of stories in Chromium. It fails if a story's play function fails, if axe reports a violation or if an Arabic story is wider than the screen, and it tries dialogs, menus, seeking, playback errors and joining itself. A new story is not in it until you add it to `scripts/storybook/check-interactions.mjs`.
+
+`npm run audit:storybook` opens the whole Storybook, or the stories given with `--stories`, at a phone and a desktop width, and writes screenshots and a report into a new folder. `--matrix` adds themes, directions and languages, with `accessibility`, `locales`, `system`, `smoke` or `full`. It needs a running Storybook on this computer and these options: `--base-url`, `--out`, `--source-ref` with the full commit, `--source-seal` with the SHA-256 of a list of the source files, `--browser-executable` with an absolute path, and `--browser-sha256`. The report repeats the commit and the seal; it does not check them.

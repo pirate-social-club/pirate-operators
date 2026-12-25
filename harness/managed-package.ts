@@ -419,7 +419,6 @@ export async function managedWeb2ServicesPackage(input: {
     "apps/managed-moderation/alchemy.run.ts", "apps/managed-moderation/encrypted-state.ts", "apps/managed-moderation/protected-data.ts",
     "apps/managed-moderation/package.json", "apps/managed-moderation/package-lock.json", "package.json", "package-lock.json",
     ...migrations.map(name => "apps/managed-moderation/migrations/" + name),
-    "docs/self-hosting/managed-first-song-services.md",
   ])].sort();
   const sourceHashes = hashWorkerSources(sources);
   if (prepared) {
@@ -611,8 +610,7 @@ export async function hostedCommunityPackage(input: {
   const sources = [...new Set([...(await ownedModuleGraph("harness/managed-package.ts")),
     ...Object.keys(bundle.metafile!.inputs).filter(path => !path.includes("node_modules/")), "packages/community/schema/hosted-enrollment.sql",
     "apps/managed-moderation/alchemy.run.ts", "apps/managed-moderation/encrypted-state.ts", "apps/managed-moderation/protected-data.ts",
-    "apps/managed-moderation/package.json", "apps/managed-moderation/package-lock.json", "package.json", "package-lock.json",
-    "docs/self-hosting/managed-first-song-services.md"])].sort();
+    "apps/managed-moderation/package.json", "apps/managed-moderation/package-lock.json", "package.json", "package-lock.json"])].sort();
   const sourceHashes = Object.fromEntries(await Promise.all(sources.map(async path => [path, sha256(new Uint8Array(await readFile(path)))])));
   const bytes = bundle.outputFiles[0]!.contents, profile = { schema: "pirate.hosted-community-package/1", packageProfile: "hosted-enrollment" as const,
     prefix: identity.prefix, identity, configuration, sourceHashes, migrations, bundleSha256: sha256(bytes), compatibilityDate: "2026-08-06",

@@ -1,5 +1,5 @@
 // Queue facts adopted from api-next a5c63b8 study-shared-lesson-engine.ts and
-// study-v2-repository.ts. See the pinned rules and hashes in the source handoff.
+// study-v2-repository.ts. See docs/source-provenance.md.
 import {
   selection,
   selectionOf,

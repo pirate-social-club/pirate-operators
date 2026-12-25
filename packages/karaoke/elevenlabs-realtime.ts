@@ -1,4 +1,4 @@
-// Independently adopted from api-next a5c63b8 packages/platform-cf/src/elevenlabs-karaoke-stt.ts; see docs/archive/handoffs/karaoke-capture-handoff.md.
+// Independently adopted from api-next a5c63b8 packages/platform-cf/src/elevenlabs-karaoke-stt.ts; see docs/source-provenance.md.
 import { SPEECH_UNSENT_HEADER } from "../alignment/speech-proxy.ts";
 import {
   readElevenLabsRefusal,

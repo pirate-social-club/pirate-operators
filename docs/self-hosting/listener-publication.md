@@ -1,208 +1,43 @@
-# Offline listener archive check
+# The listening page of an ENS name
 
-Use the existing listener builder for development. For a candidate, run the
-check below. It builds a new signed-out site, checks the release and CAR
-against the pins, repacks the site and compares every archive byte. It never
-uploads, resolves a name, issues a certificate or changes a record.
+An ENS name such as `your-name.eth` opens a page for listening, stored on IPFS. The page has no sign-in. It reads the songs from the site's web address each time it opens and links there for everything else. The web address stays the main address of the community.
 
-1. Obtain the reviewed full commit independently. Use a clean checkout of
-   that revision with matching dependencies and Node 24. Keep it quiescent.
-   An exported tree without Git cannot establish a clean HEAD.
-2. Take the Directory community ID from the verified installation and the
-   exact HTTPS origin from its verified selection. Keep a verified ordinary
-   domain primary. For name-only setup use the permanent issued origin after
-   verifying its binding. Never substitute the mirror, derive the origin from
-   the visitor URL or infer it from a reservation. See
-   [hosted origin setup](wizard-hosted-origin.md).
-3. From the checkout's `apps/web`, supply those three independent values and
-   a new absolute directory outside the checkout. Keep the receipt outside
-   the checkout too. Use a fresh receipt path. Start outside Git hooks with
-   `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE`, `GIT_COMMON_DIR`,
-   `GIT_CONFIG_COUNT`, `GIT_CONFIG_PARAMETERS`, `GIT_CONFIG_GLOBAL` and
-   `LISTENER_SITE_TITLE` unset. The gate refuses inherited overrides. Both
-   HTML documents must exactly match the pinned listener configuration,
-   security policy and host-derived titles, even after repacking. The site
-   must contain only the fixed documents, redirects, release manifest and
-   the listed assets with matching sizes and digests. Use a full checkout
-   without assume-unchanged or skip-worktree flags. Local and global excludes
-   cannot hide extra source files from the additional untracked-file check.
-   It respects project ignore files and shared `node_modules` links.
+For a new site, enter the name and let setup make the page. The guide has [the steps](../BARE-SERVER-GUIDE.md#ens-name), and an installed site gets a name in [an upgrade](upgrade.md#add-a-name). This page is for the two cases that need more: a page that you build and sign yourself, and a token of its own for the name. It also says how the name is renewed.
 
-```sh
-node scripts/check-listener-publication.ts \
-  --source-commit "$REVIEWED_COMMIT" \
-  --canonical-origin "$VERIFIED_ORIGIN" \
-  --expected-community-id "$DIRECTORY_COMMUNITY_ID" \
-  --out-dir "$NEW_DIRECTORY" > "$RECEIPT"
-```
+## What the archive check compares
 
-Stop on any nonzero exit or missing receipt. Discard the candidate from
-consideration even if files exist. On success retain the receipt independently.
-Compare its pins to the installation and its root CID and hashes to
-`car/car.json`. Recheck `sha256sum "$NEW_DIRECTORY/car/site.car"` against
-`carSha256` before any later handoff. Only those bytes were checked. An
-unsigned local receipt provides no authority to publish or enable routing.
+`apps/web/scripts/check-listener-publication.ts` builds the page from one commit, for one web address and one community, and writes the archive `car/site.car` and a receipt. [Build and check the archive](host-setup.md#build-and-check-the-archive) has the commands and the comparison before you sign.
 
-## Visitor acceptance still required
+The check compares both HTML documents, the file list and every size and digest with the release, packs the page a second time and compares every byte of the archive. It uploads nothing and changes no name.
 
-ENS needs independent evidence of current control, contenthash matching
-the checked CID, native resolution and an ordinary browser opening
-`https://<name>.eth.limo`. An intercepted URL or local Kubo subdomain
-only exercises the read path and links.
+It must start in `apps/web` of a clean checkout of exactly that commit. It refuses changed or extra files, files that Git was told to ignore (`assume-unchanged`, `skip-worktree`), and variables that could change Git or the page title, such as `GIT_DIR` or `LISTENER_SITE_TITLE`. So do not start it from a Git hook.
 
-Handshake separately needs current control and validated signed records for
-`club.<tld>` through a Handshake-aware resolver. Record the actual browser,
-trust path and served community and song. Check that a stale or invalid
-binding fails closed. No Handshake gateway or signed route is established by
-the builder, a synthetic host, a reservation or the ENS check.
-
-For each path, confirm anonymous reads and playback, then click through at
-top level to the verified HTTPS app. Expect `/#/` or `/#song-<postId>` with
-no mirror query, login proof or session transfer. With third-party cookies
-blocked, verify the same community and song, wallet, sign-in, Study and
-posting on that app after restart. Record failures separately. Keep each
-unqualified name mode disabled.
+If it ends with an error, throw the archive away, even if the files exist. The receipt is not signed. It gives nobody the right to publish.
 
 ## Optional ENS mirror host setup
 
-To offer the optional additive ENS mirror in the Wizard for a verified ordinary
-Web2 community (keeping the verified HTTPS domain canonical), provide a
-host-signed `pirate.web2-ens-mirror-admission/1` record either at the private
-`ensMirrorAdmissionFile` path in the production bootstrap configuration or at
-`web2-ens-mirror-admission.json` inside `wizardDirectory` (mode `0600`).
+The code calls the page an ENS mirror. The server needs an admission for it: a record with the schema `pirate.web2-ens-mirror-admission/1`, signed by the host issuer. With `ensName`, setup makes and signs it. [By hand](host-setup.md#ens-mirror-from-the-first-day), you sign it with `web2-ens-mirror-admission-issuer.ts`.
 
-The signed admission record must be verified by the installation trust anchor
-and pin `installationId`, `canonicalOrigin`, the checked
-`pirate.listener-offline-check/1` receipt (`expectedCommunityId`,
-`canonicalOrigin`, `sourceCommit`, `rootCid`, `carSha256`,
-`releaseManifestSha256`), an absolute `0600` private path `carFile` whose
-SHA-256 matches `carSha256`, and explicit server `ensConfig` (HTTPS `rpcUrl`,
-`keyLabel`, and either a canonical bare IPNS libp2p-key `expectedIpns` such as
-`k51...` or `k2k4...`, or opt-in `allowCreate: true`). Unsigned local receipts
-never authorize mirror publication or release bindings. If the signed host
-policy has `ensMirrorAdmissionSha256`, only the file with exactly those bytes
-is accepted, and a new admission needs a new signed policy. A missing or
-refused file switches off only the mirror. Explicit ENS mirror
-admission is refused in exclusive hosted-origin named mode.
+The admission names the installation, the web address, the whole receipt of the check, the path of the archive and the ENS settings: an HTTPS address for Ethereum, the label of the key at Filebase, and either the exact IPNS key or the permission to create one. The signed host policy holds the digest of the admission file as `ensMirrorAdmissionSha256`, so only exactly this file counts, and a new admission needs a new signed policy. If the file is missing or refused, only the ENS page is switched off. The site itself runs on.
 
-With `ensName` in the choices, setup makes this record itself. See
-[ENS name](../BARE-SERVER-GUIDE.md#ens-name). The rest of this section applies
-to both ways.
+### A token of its own for the name
 
-The key from “Connect storage” publishes and renews the name. A host can use a
-separate token file instead. While that file exists, only the file counts. A
-damaged one stops publication and is never replaced by the storage key. Before
-upgrading a host with an active mirror, confirm that the key in use can access
-the original IPNS key and the recursively pinned root. Preserve the current key
-and target. Stop the upgrade if access is unproven.
+The key under “Connect storage” also publishes and renews the name. A server can use another Filebase token for the name alone, for example when the IPNS key is in another account. While the file for it exists, only the file counts. A damaged file stops publishing and renewal, and the storage key does not replace it.
 
-Never give a test server a token of the Filebase account that holds a live name,
-not even for another bucket. Give it an account of its own. See
-[a Filebase account for each site](../BARE-SERVER-GUIDE.md#a-filebase-account-for-each-site).
+Put the token at `<wizardDirectory>/ens-mirror/filebase-ipns.token`. The folder must be private. The file belongs to the service account, has mode `0400` or `0600` and no links, and holds one token of at most 1024 characters, with or without a line feed at the end. Replace it by moving a new file over it. The server reads it again for every use.
 
-For a separate token, an authorized host operator projects the managed secret at
-`<wizardDirectory>/ens-mirror/filebase-ipns.token` in the private directory
-owned by the service user. Use a regular file owned by that user with mode
-`0400` or `0600`, no links, and one bearer token of at most 1024 ASCII bytes
-with an optional final LF. Keep the plaintext projection out of snapshots,
-release artifacts, evidence, browser requests and admission records. Rotate
-by atomic replacement. The host reopens the file on every operation. The
-Wizard checks file metadata only. Actual authorization is checked on use.
+Reload the page of the name in the Wizard after you add, replace or remove the file. The Wizard looks only at the owner, mode and size of the file. Whether Filebase accepts the token shows when you choose Publish, which changes nothing if it fails.
 
-Reload the ENS page in the Wizard after adding, replacing or removing the file.
-If it still reports a missing key, check the path, ownership, permissions and
-size. A malformed file can pass the metadata check. Publish then reports the
-error and changes nothing. Correct the file and choose Publish again. Keep the
-same admitted key. A scheduled renewal keeps its retry delay.
+Never give a test server a token of the Filebase account that holds a live name, not even for another bucket. See [a Filebase account for each site](../BARE-SERVER-GUIDE.md#a-filebase-account-for-each-site). Keep the token out of backups, evidence and messages.
 
-To reuse a key, set `allowCreate: false` and supply
-the exact `expectedIpns`. Verify the key appears in the bucket's `key/list`.
-Resolve missing or conflicting keys before retrying. Never replace a key just
-because its label is unavailable.
+If the name already points to an IPNS key, give exactly that key and do not allow a new one. Never replace a key because its label cannot be found. First look for it in the account that made it.
 
-The ENS Content record points to `ipns://<key>`, which resolves to the checked
-`rootCid`. [Filebase RPC](https://filebase.com/docs/ipfs/rpc-api) documents a
-48-hour default validity and a separate five-minute resolver cache. It gives
-no maximum validity. Filebase describes [four-hour republication for managed
-Names](https://filebase.com/blog/unveiling-names-a-dive-into-ipns-on-filebase/).
-The RPC documentation makes no such promise for bucket keys.
+### Publishing and renewal
 
-The running Web2 service renews the same IPNS record after 24 hours with
-`validity=168h`. Closing the Wizard or letting pairing expire leaves renewal
-running. The host checks for overdue work on startup, backs off after failures
-and drains any active refresh before closing storage.
+The Content record of the ENS name is `ipns://<key>`. That key points to the page. Publish in the Wizard sets the page behind the key, and the running service renews it, also when the Wizard is closed.
 
-Each renewal requires the service lease, matching signed admission, the
-canonical site's active mirror entry, the original key and a recursive pin.
-A conflicting target stops the refresh. The host requires a successful
-publish reply and an uncached readback before recording success. It never
-creates keys, uploads archives or edits ENS during renewal. After 168 hours
-without confirmation (or 48 hours for pre-upgrade entries before their first
-168-hour refresh), the Wizard says “This name may no longer open your page.”
-Check only reads ENS and the site's mirror configuration.
+A renewal is valid for seven days. The service renews after 24 hours, looks for overdue work every 15 minutes and after each start, and waits longer after each failure, up to an hour. It renews only the original key and only the page that is already published, and it records success only after it has read the new value back. It never creates a key, uploads a page or changes the ENS name.
 
-A renewal that is skipped, for example while the site does not answer, records
-no failure. The Wizard therefore also warns once two days have passed since the
-last renewal. It also warns after three failures in a row. In both cases it says
-what the owner can do and offers Publish for the same page, which renews it.
+After two days without a renewal, or three failures in a row, the Wizard says “Needs attention” and what the owner can do. After seven days it says “This name may no longer open your page.”
 
-A new host can name the `rootCid` in its first signed policy. See
-[ENS mirror from the first day](host-setup.md#ens-mirror-from-the-first-day).
-
-The Wizard never modifies signed releases. On an installed host, to enable the immutable `rootCid` in
-`COMMUNITY_MIRRORS_JSON` while preserving existing mirrors, derive the next
-signed release inputs through `deriveWeb2EnsMirrorSuccessorInputs` (which wraps
-`deriveWeb2SuccessorInputs` and checks `installationId`, `origin`, and
-`originalPlan.draft.enrollment.communityId`). The Wizard treats mirror admission
-as active only after a no-redirect readback of `/.well-known/pirate-client.json`
-on the exact verified Web2 origin confirms `communityId`, `canonicalOrigin`,
-non-fixture mode, and `mirrors` containing `rootCid`.
-
-## Rehearsing additional entrances on an existing installation
-
-First record the installed release, host installation ID, Directory community
-ID, canonical origin, current mirror list and a published song with its audio
-digest. Keep the host installation ID separate from the public registration
-identifier. Check the bootstrap directly over trusted HTTPS without redirects.
-Compare the community and feed with the recorded identity and song. From a
-different origin, check anonymous access to bootstrap, community, feed, author,
-proof and ranged audio. Expect wildcard CORS without credentials on these
-public reads. A successful same-origin player alone cannot establish this.
-
-### When media and IPNS custody must stay separate
-
-Use a dedicated destination and a credential scoped to that destination.
-Never project the media token into the IPNS file. The service cannot infer
-provider permissions or detect copied values from file metadata. Require
-independent confirmation of scope. For an existing key the publisher needs
-key listing, recursive pin inspection, archive import when missing, name
-publication and resolution. Keep key creation disabled for this rehearsal.
-Confirm the exact key label and public IPNS ID and establish that no existing
-entrance depends on that key.
-Verify custody and the prior target independently. Preserve the prior target
-and its pin for rollback. Stop on unknown ownership or a conflicting target.
-Require a checked archive, independent retention and retrieval, a signed
-successor preserving prior mirrors, and readback of the admitted CID.
-Record uncached IPNS resolution and renewal evidence separately. An unchanged
-resolution after a lost renewal reply cannot prove extension of validity.
-
-### Handshake redirect on a host already serving HTTPS
-
-Confirm a dedicated listener address or a reviewed routing plan for TCP 443.
-The redirect uses a separate Caddy configuration. An existing
-wildcard listener can prevent a second bind. Preserve the canonical service
-and authoritative DNS on both transports. Compare the existing delegation,
-signed zone, addresses and TLSA records before considering any change.
-
-The operator CLI in `harness/hns-entrance-cli.ts` expects a running redirect.
-Even `verify` requires local TLS file access and supplied custody evidence.
-It rejects anchored custody. The reconciliation mode can publish challenges
-and change records. Neither mode is a public probe. For public observations,
-query the authority over UDP and TCP and independently validate the parent
-DS through a Handshake trust path. Check signed A and AAAA answers or denial
-and the leaf SPKI against TLSA `3 1 1` at `_443._tcp.club.<tld>.`.
-
-With validated trust, request a disposable path and query. Expect a no-store
-302 to the exact canonical root with no cookie, path or query carried over.
-Verify the destination bootstrap again and open the recorded song there.
-Repeat after restart. Preserve the existing entrances if any step fails.
+The Wizard says Connected only when the ENS name points to the page and `/.well-known/pirate-client.json` on the site's own address lists it. An upgrade [keeps the page](../../deploy/linux/README-web2-upgrade.md#the-page-of-an-eth-name) that the name already shows.

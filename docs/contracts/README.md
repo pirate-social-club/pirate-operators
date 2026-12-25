@@ -1,72 +1,45 @@
-# Decentralized contract boundaries
+# Contracts
 
-Current delivery decision, November 14: the [Web2 release plan](../self-hosting/checkpoint-1-pilot-delivery-20261114.md)
-supersedes HNS-required registration/discovery and combined login/publication
-consent below. Web2 and HNS communities share the same on-chain identities and
-publication/discovery rules. The first-song profile disables learning-results.
-The baseline [PR58](https://github.com/pirate-social-club/pirate-operators/pull/58)
-at `9374f4c`, Directory [PR56](https://github.com/pirate-social-club/pirate-operators/pull/56)
-at `aef30d0`, and consent [PR59](https://github.com/pirate-social-club/pirate-operators/pull/59)
-at `c6c98cb` are merged and CI-qualified source. First-song application/runtime source is merged and CI-qualified;
-selected-host acceptance remains unqualified. V5 and Dance V2 stay inactive
-pending application and policy gates; listing-service and indexer acceptance
-remain separate work.
+This page says which of the Solidity contracts in [`contracts/`](../../contracts) an installed community uses, and which ones it does not. They run on MegaETH testnet, chain `6343`, and on a local chain, `31337`.
 
-The [application contract inventory](inventory.md) is the current entry point.
-It distinguishes the supported target from retained predecessor implementations,
-the separate reward experiment and testnet helpers. It also records the shared
-naming cutover gates and the retained V1 and inactive V2 Dance pairs.
+## What an installed community uses
 
-Pirate manages shared contract infrastructure. Community operators use
-application permissions. Name-holder ownership and external TLD authority remain
-separate from infrastructure administration. SharedNameRegistryV3 has an accepted
-compiled source boundary; this does not establish deployment or adoption of a
-new naming successor. Web2 enrollment does not require naming.
-[Directory V3](community-directory-v3.md) is the explicit Web2-first enrollment
-source foundation. Optional HNS naming requires its own verified attachment and issuance
-authority; existing manifests and deployments are not silently migrated.
+Four contracts are shared by all communities. They are on the chain already, so nobody sends them for a new community. The first three are in the [record of shared contracts](../self-hosting/shared-contracts.md). The address of `PayOnce` and the digest of its code are in `packages/rewards/pay-once.ts`.
 
-The first-song profile has no learning-results target. LearningResultsV5 and
-DanceVerdictsV2 publish under community Terms served at `/terms` and `/privacy`
-without per-member publication grants or on-chain document hashes, and become
-admitted once a community moves to configuration revision 2 or later. The
-[V4 sign-in specification](../deferred/learning-results-v4-sign-in.md),
-[V4 rollout](../deferred/learning-v4-rollout.md), LearningRecords and LearningResultsV2/V3
-remain retained source and history, not alternative new-community setup paths.
-Preserve their original policies, result identities and pending journals.
+| Shared contract | What it does |
+| --- | --- |
+| `CommunityDirectoryV3` | Holds the identity of every community, who controls it, who publishes for it, and its configuration. See [Community directory](community-directory.md) |
+| `CommunityPostsV1` | Records each revision of a song or video: its author, its kind, and where its manifest is. See [Community posts](community-posts.md) |
+| `DanceCapturePolicyV2` | Checks a Dance recording and its decision for `DanceVerdictsV2`. It stores nothing |
+| `PayOnce` | Pays a Rewards prize from the caller's own tokens. Each payment ID works once. Only sites with Rewards use it |
 
-## Contract responsibilities
+A site with Study, Karaoke or Dance also has two contracts of its own. The operator [sends them](../self-hosting/launch-contracts.md) before the setup. A site with songs only has neither.
 
-[Community directory](community-directory.md) owns community configuration and
-publisher authorization. [Posts](community-posts.md) stores published references
-and revisions, not raw media. [Namespace authority](namespace-verifier-authority.md)
-and [listing authority](community-listing-authority.md) separate namespace
-attestation from discovery control; delisting affects discovery.
+| Contract of one community | What it does |
+| --- | --- |
+| `LearningResultsV5` | Shows that the owner has approved the activities: `isAdmitted()` is true once the community's configuration names this contract. No result is published to it. Results of Study and Karaoke are signed on the server and stay in the site's database |
+| `DanceVerdictsV2` | Records each submitted dance and the owner's decision about it. The site's publisher sends both |
 
-[Operator payments](../operator-payments.md) handles deposits and signed work
-payments. Its spending-cap limitation remains a separate finding. A learning
-result or Dance verdict does not itself authorize payment or fund a reward.
-[Dance verdicts](dance-verdicts-v1.md) use a separate capture-policy validator.
-[RewardPool](../deferred/reward-pool.md) remains an independent drawing experiment.
+Some features also use contracts from elsewhere. Rewards uses the drand Quicknet verifier on MegaETH. Paid Live uses the postage and xBZZ contracts on Gnosis. The optional `.pirate` names use `SharedNameRegistryV4` from the `pirate-registry` repository. The programs that pay fees ask the chain's fee oracle for the price.
 
-The [implementation profile](community-implementation.md),
-[disposable profile](disposable-first-song.md),
-[media boundary](media-publication.md) and [feed indexing](feed-indexing.md)
-describe their respective interfaces. Historical LearningRecords source and
-[digest record](learning-records-source.json) remain unchanged. A source or ABI
-specification is not evidence of a deployed and accepted community.
+## What no installation uses
 
-## Setup and migration
+| Contract | Why it is still here |
+| --- | --- |
+| `OperatorPayments` | Payment for Karaoke line by line. Only local runs and tests use it, and a setup writes the zero address in its place. See [Karaoke results and operator payments](../operator-payments.md) |
+| `LearningRecords`, `LearningResultsV2`, `LearningResultsV3`, `LearningResultsV4` | Earlier contracts for learning results. The services still contain readers and publishers for them, but no setup selects one |
+| `CommunityDirectoryV1`, `CommunityDirectoryV2`, `NamespaceVerifierAuthorityV1`, `CommunityListingAuthorityV1`, `testnet/DisabledDiscoveryAuthority` | Earlier directories and their role accounts. Only Solidity tests deploy them |
+| `DanceVerdictsV1`, `DanceCapturePolicyV1`, `DanceVerdictAuthority`, `DanceVerdictWire` | The first Dance pair. The services still contain code for it, but no setup turns it on |
+| `RewardPool`, `interfaces/IMegapot` | A prize drawing on the chain. Only the local acceptance run and tests use it |
+| `testnet/StagingControllerAccount`, `testnet/StagingControllerRehearsal` | Accounts for the rehearsal tools `harness/staging-controller*.ts` |
+| `test/*` | Stand-ins for the local acceptance run and tests |
 
-The archived [setup design](../archive/design/decentralized-setup.md) records the earlier HTTPS path; the release plan governs current scope.
-Its per-TLD registry prerequisites reflect the retained deployment model, pending
-the shared-registry caller migration; do not create a new clone as a shortcut to
-shared naming. The wizard and directory cannot switch merely by substituting a
-V3 address for an old registry address.
+`ICommunityDirectoryV1` is not one of them. The posts, learning and Dance contracts read the directory through it.
 
-New selection requires accepted build and ABI evidence, migrated directory and
-client interfaces, and explicit treatment of existing holders, locked renewal
-terms, community identities and historical post references. Preserve existing
-deployment manifests and original transaction reconciliation sources throughout
-the cutover. No deployed address, authority, reward setting or funds are changed
-by this documentation.
+## Changing a contract
+
+A contract on the chain cannot be changed. A change to its source makes a different contract with a different address, and existing communities do not move to it.
+
+The programs compare the code on the chain with the code that this repository compiles to. For the contracts of an installed community that code includes a digest of the sources, so even a changed comment makes a different contract. Leave these files as they are: `CommunityDirectoryV3.sol`, `CommunityPostsV1.sol`, `PublicationReference.sol`, `LearningResultsV5.sol`, the four files in `dance/` whose names end in `V2`, and the interfaces `ICommunityDirectoryV1.sol`, `ICommunityDirectoryV3.sol` and `ICommunityPostsV1.sol`. `PayOnce` is compiled without that digest, so only its code counts.
+
+After an intended change, run `forge build --offline --ast`, then `node harness/megaeth/generate-directory-v3.ts` and `node harness/megaeth/generate-publication-consent.ts`. They write the interface and the digest that the programs compare with.

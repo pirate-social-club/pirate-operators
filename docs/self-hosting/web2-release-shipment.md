@@ -1,87 +1,18 @@
-# Fresh Linux Web2 release shipment
+# Release shipment
 
-Choose the installed paths before the paired build. Use two separate absolute
-directories, for example `/opt/pirate/releases/gen1` and
-`/var/lib/pirate/state/configuration`. Neither may contain the other.
-Every component of `oci.installedReleasePath` and `oci.planDirectory`, including
-their parents, must use only ASCII letters, digits, underscores and hyphens.
-Use single slashes with no trailing slash. A period anywhere in these paths
-will fail, including in `/srv/example.club/gen1`. The restriction does not
-apply to the name of the configuration file or the shipment inbox.
+A release shipment is the set of files from which a server installs one release. The release builder packs it once. [Host setup](host-setup.md) checks it, loads the image and installs the release with one command. The [reference](../BARE-SERVER-REFERENCE.md#copy-and-verify-the-release) has the same steps by hand.
 
-The build reports `web2_release_build_release_path_invalid` or
-`web2_release_build_plan_directory_invalid`. If the packer reports
-`shipment_pack_refused` or the receiver reports `shipment_refused`, check these
-paths against the reviewed build and the host configuration. Those errors
-can also indicate other failed checks. When one of the receiver's own checks
-failed, its message also has a `code`, such as `image_id_mismatch`. Without a
-`code` the failure was unexpected, and the message says nothing more about it. To change an installed path, rebuild
-with the corrected configuration and review the new shipment.
+This page is for the person who packs a shipment, and for anyone who wants to know what the receiver checks.
 
-[Set up a new host](host-setup.md) runs the receiver and every later step on this
-page with one command. The packer also prints `setupSha256`, the digest of that
-command's program in the release.
-
-This handoff starts with a reviewed [paired build](../../deploy/linux/README-web2-release-build.md)
-in `build-and-smoke` mode. It ends with one verified release directory and the
-unsigned `bootstrapBody` for [host provisioning](../../deploy/linux/README-web2-host-provision.md).
-Use a fresh Linux amd64 destination. No checkout, earlier installation, system
-Node, registry, signing material or daemon access is needed by the receiver.
-The upgrade preparation and installed inspection commands require prior state.
-
-## Authority and ordering
-
-An administrator loading an image alone cannot make the service work. The
-retired installation used separate administrator image handling and a launcher
-that gave selected non-root children Docker access. The direct foreground
-command and the exact system unit emitted by `web2-host-provision.ts` supply
-no such entitlement. The unit sets a non-root user. The verified boot selector
-spawns the packaged service under the caller's identity.
-
-A fresh private Wizard can listen before binding. Installation preparation
-calls `web2-runtime-binding.ts` to authenticate the enrolled host. The local
-controller runs the pinned Docker client against the selected socket for
-daemon identity, resource inventory and host fingerprint checks. After
-approval, `web2-local-installation.ts` records start intent and the controller
-checks the existing private bridge, creates with `--pull=never` and
-`--restart=no`, inspects and starts. Before listening on restart the service
-revalidates the retained binding. Ordinary approved restart checks original
-resource identities and starts stopped containers. A prepared plan alone
-cannot authorize a start. Missing resources after a recorded intent require
-reconciliation.
-
-Control of a normal rootful Docker daemon effectively grants host root
-authority, as the [Docker post-installation guidance](https://docs.docker.com/engine/install/linux-postinstall/)
-explains. Require a separately reviewed host policy and actual evidence for
-the intended foreground command and unattended service lifetimes only.
-No blanket account membership or privilege changes belong here. Keep the
-daemon socket out of the application container. Rootless Docker and a narrower
-control interface remain unqualified. Check bridge ownership and lifecycle,
-daemon identity, effective container configuration and restart separately.
+The receiver is the Python program `web2-release-shipment-cli.py`, which is one of the files. It uses only the standard library and runs as an ordinary user with a private inbox. It needs no checkout, no Node, no registry and no signing key. It never contacts Docker and never runs code from the release.
 
 ## Prepare the shipment on the build side
 
-Use the approved source revision and independently reviewed pins. Keep one
-writer. Use canonical absolute paths, private operator-owned directories
-(`0700`) and regular single-link files (`0600`). Use fresh destinations for
-each attempt. Keep partial results for reconciliation.
+Start from a reviewed [paired build](../../deploy/linux/README-web2-release-build.md) in `build-and-smoke` mode. The two [installed directories](../../deploy/linux/README-web2-release-build.md#choose-the-installed-directories) are fixed there. To change one, build again and pack a new shipment.
 
-1. Retain the builder's two original output directories and result directory.
-   Review the source head, tree, raw manifest SHA-256 and actual smoke result.
-   The packer relies on that manifest for normalized input equality. It
-   independently hashes both archives and both raw inventories and checks
-   each inventory against its own artifact record. The two raw inventories
-   may have different build paths.
-2. A separately authorized operator inspects the exact manifest image ID on
-   the build engine. Require Linux amd64, user `1000:1000`, the release Node
-   entrypoint and the two launch arguments below. Use the standard
-   `docker image save "$IMAGE_ID"` output stream by full ID into an exclusively
-   created private file. Retain the command result and independently pin its
-   raw SHA-256. Never substitute a tag, the image ID or the release tar hash
-   for this transport hash. No export or load is performed by the tools here.
-3. Independently pin `deploy/linux/web2-release-shipment-cli.py`. Review a
-   private pack input with this shape. All SHA-256 values are lowercase bare
-   hex except Docker image IDs, which include `sha256:`.
+1. Keep the two output directories and the result directory of the builder. Compare the source commit, the source tree, the SHA-256 of `release-build-manifest.json` and the smoke result with the reviewed build.
+2. Export the image by its full ID, which is `oci.imageId` in the manifest, with `docker image save "$IMAGE_ID"` into a new private file. Take the SHA-256 of that file. Never export by a tag, because the receiver refuses a tagged image. After an [external classic export](../../deploy/linux/README-web2-release-build.md#build-on-a-containerd-engine-with-an-external-classic-export), use exactly the file that was qualified.
+3. Write the pack request. All directories must be private (`0700`) and all files `0600`, owned by you and without links. `output` must not exist yet.
 
 ```json
 {
@@ -98,40 +29,29 @@ each attempt. Keep partial results for reconciliation.
 }
 ```
 
+`receiverSha256` is the digest of `deploy/linux/web2-release-shipment-cli.py` in the reviewed commit. All digests are lowercase hex without a prefix.
+
 ```sh
 node deploy/linux/web2-release-shipment.ts --config /review/pack.json
 ```
 
-The default v1 output contains `release-primary.tar` once for both byte-identical
-builds, `release-build-manifest.json`, `image.tar`, `bootstrap-body.json` and
-`web2-release-shipment-cli.py`. The last file written is `shipment.json`, which
-binds the other five names, sizes and SHA-256 values. The unsigned bootstrap
-contains the file, authored source and execution maps. Build inputs, temporary
-paths, graph, roles, mode map, signatures and receipts stay outside it.
+The packer hashes both archives and both build inventories again, compares them with the manifest and writes six files: `release-primary.tar`, `image.tar`, `release-build-manifest.json`, `bootstrap-body.json`, `web2-release-shipment-cli.py` and, last, `shipment.json`. That index holds the size and SHA-256 of the other five. `bootstrap-body.json` is the unsigned release record that the host issuer signs later.
 
-For an approved Bee shipment, add `beePayload` to the pack input with the
-absolute private path to the reviewed Linux amd64 Bee 2.8.5 binary. This
-selects `pirate.web2-release-shipment/2`. The index also binds
-`bee-2.8.5-linux-amd64`, a non-executable file at mode `0400`.
-Keep the other six files at `0600`. The receiver remains a Python file
-in each inbox. Obtain its exact SHA-256 and the index SHA-256 independently
-for each release. A v1-only receiver cannot verify v2. Never replace the
-receiver inside an already indexed shipment or use the inbox to approve
-its own receiver.
+It prints `shipmentSha256`, `receiverSha256`, `imageId` and `setupSha256`, the digest of the setup program in the release. Give them to the operator by another route than the files. If anything is wrong it prints only `shipment_pack_refused`. Keep a partial `output` for comparison and pack again into a new one.
 
-Independently review the output descriptor and receiver digests against the
-approved cut. The pack summary alone cannot establish provenance or validate
-the saved image layout. Use the same offline verification below on the lab
-output before admitting transfer. Retain the original records unchanged.
+Run `verify` as below on the result before you hand it over. The digests that the packer prints do not show that the saved image is right.
+
+### Shipment with a Bee program
+
+This kind is only for a site whose signed policy has a `liveClient` with a `shipmentSha256`. Paid Live does not use it. Host setup and the one-command upgrade refuse it.
+
+Add `beePayload` to the pack request, with the absolute path of the reviewed Bee 2.8.5 program for Linux amd64. The index then has the schema `pirate.web2-release-shipment/2` and names a seventh file, `bee-2.8.5-linux-amd64`, which must keep mode `0400`.
+
+A new installation with this kind must carry the program's digest as `binarySha256` and the digest of `shipment.json` as `shipmentSha256` in `bindingPolicyBody.liveClient`. With six files the import refuses a policy that has a `liveClient`. For an installed site, follow [upgrading an already shipped Bee client](../../deploy/linux/README-web2-upgrade-prepare.md#upgrading-an-already-shipped-bee-client).
 
 ## Receive and verify before loading
 
-Copy exactly six files for v1 or seven for v2, including `shipment.json`,
-into an exclusively created private inbox. Preserve the specified modes. Recheck
-the source and destination bytes against the external review. Preserve a
-partial inbox and start another exclusive attempt if transfer is interrupted.
-Keep the inbox under exclusive custody until final readback. In a clean shell
-with the reviewed absolute inbox path and pins, stop at the first failure.
+Copy all files, including `shipment.json`, into a new private inbox, and nothing else. Keep the modes. `receiver_sha256` and `shipment_sha256` are the values that came by another route. Stop at the first failure.
 
 ```sh
 set -eu
@@ -141,105 +61,31 @@ printf '%s  %s\n' "$shipment_sha256" "$inbox/shipment.json" | /usr/bin/sha256sum
 /usr/bin/python3 -I -B "$receiver" verify "$inbox" "$shipment_sha256"
 ```
 
-For v2 also compare `beeBinarySha256` with the reviewed binary digest.
-For a fresh v2 installation, the full `bindingPolicyBody.liveClient` must
-include that `binarySha256` and the verified index digest as `shipmentSha256`.
-A fresh v1 import refuses a client selection. For an existing installation,
-follow [successor preparation](../../deploy/linux/README-web2-upgrade-prepare.md)
-after verification. The `import` and `check` actions below require generation one.
+`verify` checks every file against the index, the release archive against the bootstrap record and the build manifest, and the saved image against the image ID, platform, user and start command of the build. It prints one line of JSON. With seven files it also prints `beeBinarySha256`. Compare that with the reviewed program.
 
-Use Python 3.11 or newer with the standard library. Verification checks the
-single untagged Docker save manifest, config hash against the image ID,
-platform, user and launch arrays. If present, the OCI index must select one
-untagged manifest with the same config digest. The external transport pin
-covers every archive byte. This inspection neither executes layers nor
-establishes daemon acceptance. The current receiver expects uncompressed tar
-containers up to 32 GiB each and the builder's deterministic GNU release tar.
+Each inbox must be checked by its own copy of the receiver. Never replace the receiver in a packed shipment.
 
-Separately authorized administration owns the engine operation. Record the
-selected daemon and pre-load inventory, confirm the intended ID is absent,
-and recheck the exact export SHA-256 immediately before one standard
-`docker image load --input "$inbox/image.tar"`. Read back the same daemon,
-inventory delta and full ID immediately afterward. If the response is lost,
-preserve the evidence and reconcile the observed delta before any further
-action. Do not repeat the load or adopt unrelated images.
+`daemonChecked` is always `false`, because the receiver does not ask Docker anything. Whoever loads the image checks the daemon and the resulting image ID. If the reply to `docker image load` is lost, look at the images on that daemon before you do anything else.
 
-Use only the following projection of `docker image inspect` for the approved
-ID. Store the single JSON object in a new private file outside the inbox,
-review and pin its raw bytes independently. Do not retain the full environment.
+## Import the release
 
-```sh
-docker image inspect --format '{"Id":{{json .Id}},"Os":{{json .Os}},"Architecture":{{json .Architecture}},"User":{{json .Config.User}},"Entrypoint":{{json .Config.Entrypoint}},"Cmd":{{json .Config.Cmd}}}' "$IMAGE_ID"
-```
+The [reference](../BARE-SERVER-REFERENCE.md#import-the-release) has the command. `import` is only for a first installation, of generation 1. It compares these parts of the provisioning file with the shipment and leaves the rest to [host provisioning](../../deploy/linux/README-web2-host-provision.md).
 
-## Promote the fresh release
+- `bootstrapBody` is exactly the object in `bootstrap-body.json`, and the installation ID is the same everywhere.
+- The release root, the schema path and the migration path are those of the build. The binding directory and the configuration root are the `planDirectory` of the build.
+- The application container has the image ID, user and start command of the build.
+- The whole configuration directory is mounted read-only, once, at its own path. A mount of the single file `web2-launch.json` is not enough, because the start also reads `web2-original.json` beside it.
+- The runtime directory below `/run/` is mounted writable, once, at its own path. A mount of the release must be read-only and at its own path.
+- The container has one published port, on `127.0.0.1`. The host port is the one in `ingress.upstream`, and the container port is the one in `graph.listenAddress`.
 
-Use the reviewed host-provision config outside the inbox. Copy the unsigned
-bootstrap object exactly into `bootstrapBody`. Review and pin the entire config
-separately. Keep it private. The importer compares only the fields involved
-in this handoff. Provisioning and the issuer independently validate the rest.
-Account for the actual serialized sizes of the complete config, requests,
-signed envelopes and local installation file within each 16 MiB reader limit.
+The parent of the release directory must be private, and the release directory must not exist, not even empty. No parent directory may contain `.git` or `node_modules`. Each JSON file can be at most 16 MiB.
 
-The manifest's `installedReleasePath` is the bootstrap and graph release root.
-The source root is its `source` child. The graph schema and migration paths
-are `workerd.capnp` and `migration-plan.json` at that root. The separate
-`planDirectory` is the binding directory and configuration state root.
-Require the same installation identity throughout. The application target
-must use the inspected image ID and user, with the following effective argv
-in order.
+The receiver writes the release into a new folder beside the destination, checks every file, makes it durable with one `syncfs` and then renames it without replacing anything. This needs Linux 5.8 or newer, because older kernels do not report a failed write there. Other heavy writes on the same filesystem can make it slower. A failed run removes its own folder. The next import removes a folder that an interrupted run left behind, if the folder still carries the receiver's marker.
 
-1. `<installedReleasePath>/toolchain/node`
-2. `<installedReleasePath>/full-launch.mjs`
-3. `<planDirectory>/web2-launch.json`
+Keep the JSON receipt. If it is missing, run the same command with `check` in place of `import`. It only compares the installed files and changes nothing. If the last sync failed, the complete release is already in place but there is no receipt, and a power loss could still undo the rename. `check` does not repeat that sync.
 
-Mount the entire configuration directory read-only exactly once, with both
-source and target equal to `planDirectory`. The launcher reads both
-`web2-launch.json` and its sibling `web2-original.json`. A single-file mount
-leaves the original plan unavailable. Do not overlay the directory with
-parent or child mounts. Any release mount must be the identical read-only
-release root. The application has one
-loopback mapping. Its host port must match the HTTPS upstream on `127.0.0.1`
-and its container port must match the graph listener on `0.0.0.0` or `*`.
-The separate target configuration digest still requires real engine readback.
+## Refusals
 
-Run as the intended non-root service reader with a private parent for the
-absent release root. Exclude checkout and dependency ancestors. Repeat the
-external pin checks above before each invocation.
+The receiver prints `{"error":"shipment_refused"}`. If one of its own checks failed, there is also a `code`, such as `image_id_mismatch` or `destination_exists`. Without a `code` the failure was unexpected, and the message says nothing more about it. The possible codes are the `SAFE_CODES` in the program.
 
-```sh
-/usr/bin/python3 -I -B "$receiver" import "$inbox" "$shipment_sha256" \
-  "$provision" "$provision_sha256" "$inspect" "$inspect_sha256"
-```
-
-The receiver preflights `release/` and refuses a top-level
-`release/node_modules` entry even when empty. The packaged dependencies under
-`release/source/node_modules` and `release/toolchain/node_modules` remain
-part of the verified tree. The receiver writes checked members into a new
-private sibling staging directory. It ignores archive ownership, preserves
-`0400` for the backend, `0444` for ordinary files and `0555` for directories and
-executables. It verifies the full tree, then makes it durable with one checked
-`syncfs(2)` instead of a sync per file. Only then does it promote with Linux
-`renameat2(RENAME_NOREPLACE)`, sync the parent directory and verify the final
-tree again. Any sync failure refuses the import. Linux 5.8 or newer is required,
-because older kernels do not report writeback errors from `syncfs(2)`. The sync
-covers the whole filesystem, so other heavy writes there can delay it. Even
-an empty existing destination is refused. No code from the release runs.
-
-If the parent directory sync fails, the complete verified release is already at
-its path but no receipt is written, and a power loss could still undo the
-rename. `check` compares bytes and does not repeat that sync.
-
-Capture exit status and the JSON receipt outside the release and inbox.
-A missing receipt leaves completion uncertain. Preserve the original attempt
-and any staging directory. For an existing destination use the same pinned
-arguments with `check` instead of `import` for read-only comparison. Matching
-bytes alone cannot establish authorship, authorize adoption or recreate a
-missing receipt. Reconcile with the original custody evidence before continuing.
-
-The receipt reports `daemonChecked=false`. It binds offline inputs and the
-observed action only. It cannot authenticate the inspect producer, endorse
-the target, issue signatures or establish service readiness. After separate
-review use the verified packaged Node and loader for the existing provision
-and issuer commands. Keep sign-off for private pairing, live application
-readback, unattended restart and recovery separate.
+Installed paths with a period are a common cause. The build then reports `web2_release_build_release_path_invalid` or `web2_release_build_plan_directory_invalid`.

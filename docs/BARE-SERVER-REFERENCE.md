@@ -1566,10 +1566,10 @@ The numbers in the guide’s policy are the ones the recorded installation used 
 | `topupGas` | Gas limit of a top-up. Must be above zero although no top-up is sent |
 | `extraFeeField`, `extraFeeCeiling` | `l1Fee` and the highest data fee to accept. With `none`, the ceiling must be `"0"`, and a receipt that shows a data fee stops with `unexpected_receipt_extra_fee` after the transaction was sent |
 | `globalCeiling` | All that this service may ever reserve for registrations and top-ups |
-| `communityCeiling` | The most reserved for one community |
-| `recipientCeiling` | The most reserved for top-ups to one address. `"0"` is right when nothing is sent |
+| `communityCeiling` | The most reserved for one community. Counts only with an invite, which a normal registration does not have |
+| `recipientCeiling` | The most reserved for top-ups to one address, also only with an invite. `"0"` is right when nothing is sent |
 
-One registration reserves `registrationGas` times `maxFeePerGas`, plus `extraFeeCeiling`. Here that is 8,000,000 × 2,000,000 + 4,000,000,000,000 = 20,000,000,000,000 wei, or 0.00002 test ETH. `globalCeiling` must be at least that, and `communityCeiling` too. The reservation is charged in full and never returned, so the example allows exactly one registration. Multiply `globalCeiling` by the number of communities this service will register. The registrar’s balance must cover one reservation.
+One registration reserves `registrationGas` times `maxFeePerGas`, plus `extraFeeCeiling`. Here that is 8,000,000 × 2,000,000 + 4,000,000,000,000 = 20,000,000,000,000 wei, or 0.00002 test ETH. `globalCeiling` must be at least that. The example gives `communityCeiling` the same value. The reservation is charged in full and never returned, so the example allows exactly one registration. Multiply `globalCeiling` by the number of communities this service will register. The registrar’s balance must cover one reservation.
 
 ### Registration request
 

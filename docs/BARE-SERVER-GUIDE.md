@@ -4,7 +4,7 @@ This guide takes one community from an empty Linux server to a public HTTPS site
 
 ## What you receive and from whom
 
-A release can be a public download, but there is no public contact for outside teams. Continue only if you already work with someone who can act as `release_builder`, `service_operator` and `reviewer`. Ask them for the release, the operator tools, the signing site, room in the registrar, sponsorship and the review, all before you pay for anything.
+A release can be a public download, but there is no public contact for outside teams. Continue only if you already work with someone who can act as `release_builder`, `service_operator` and `reviewer`. Before you pay for anything, arrange the release, the operator tools, the signing site, room in the registrar and the review. Check the table below for who pays each network fee.
 
 The shortest route is a site with songs only. Set `"features": []` in step 3. You then need no Karaoke test token and no Learning or Dance contract, and there is no approval 4. You still need the community key in step 2, the ElevenLabs key and everything else in the table. Activities cannot be added later. Nobody has finished this route on a server yet.
 

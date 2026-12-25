@@ -55,3 +55,7 @@ live Send opens MOSS itself. Both points need a fix before that changes.
   account shown under From. See "Another account inside MOSS".
 - A slow answer from before the wallet was asked can arrive after a lost
   `submit`, and turns "Checking this send" into "Not sent" for good.
+
+## Before any payment on a mainnet
+
+The owner ruled on 8 November 2026 that prizes and other payouts stay on MegaETH testnet until the wallet's approval shows the token, the recipient and the amount, and excludes changes of keys or permissions.
