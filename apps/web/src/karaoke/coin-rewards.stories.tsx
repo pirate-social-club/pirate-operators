@@ -112,6 +112,7 @@ export const AlreadyEarnedToday: Story = {
       lines={storyStageLines}
       onExit={noop}
       onStartSinging={noop}
+      resultExitLabel="Done"
       resultNote="You already earned today’s $HARBOR."
       singingStatus="ended"
       summary={endedSummary}

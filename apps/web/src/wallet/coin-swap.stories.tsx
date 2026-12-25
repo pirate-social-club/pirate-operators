@@ -31,6 +31,12 @@ const sampleActivity: readonly CoinActivityItem[] = [
   { id: "a3", kind: "dance", dateLabel: "23 Dec", amountLabel: "+1,100", positive: true },
 ];
 
+const arabicSampleActivity: readonly CoinActivityItem[] = [
+  { id: "a1", kind: "study", dateKey: "today", amountLabel: "+1,300", positive: true },
+  { id: "a2", kind: "karaoke", dateKey: "yesterday", amountLabel: "+1,200", positive: true },
+  { id: "a3", kind: "dance", dateLabel: "23 ديسمبر", amountLabel: "+1,100", positive: true },
+];
+
 export const Swap: Story = {
   name: "Swap, amount and quote (planned)",
   globals: { viewport: { value: "mobile1", isRotated: false } },
@@ -318,7 +324,7 @@ export const SwapArabic: Story = {
   globals: { viewport: { value: "mobile1", isRotated: false } },
   render: () => (
     <CoinDetailScreen
-      activity={sampleActivity}
+      activity={arabicSampleActivity}
       balanceLabel="48,000"
       locale="ar"
       onBack={noop}
@@ -346,6 +352,8 @@ export const SwapArabic: Story = {
       "dialog",
       { name: "مبادلة" },
     );
-    await expect(within(dialog).getByText("0.05 USDm")).toBeVisible();
+    const sheet = within(dialog);
+    await expect(sheet.getByDisplayValue("48,000")).toBeVisible();
+    await expect(sheet.getByText("0.05 USDm")).toBeVisible();
   },
 };

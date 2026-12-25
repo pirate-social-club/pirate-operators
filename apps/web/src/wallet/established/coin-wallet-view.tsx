@@ -225,11 +225,8 @@ export function CoinWalletScreen(props: CoinWalletScreenProps) {
         aria-label={t("wallet")}
         class="flex flex-col gap-5 rounded-xl bg-card p-5"
       >
-        <p
-          class="text-[40px] font-bold leading-[48px] tracking-[-0.02em] tabular-nums text-foreground"
-          dir="ltr"
-        >
-          {props.totalUsd}
+        <p class="text-start text-[40px] font-bold leading-[48px] tracking-[-0.02em] tabular-nums text-foreground">
+          <span dir="ltr">{props.totalUsd}</span>
         </p>
         <div class="flex gap-3">
           <ActionTile
@@ -285,11 +282,11 @@ export function CoinWalletScreen(props: CoinWalletScreenProps) {
                       {token.name}
                     </span>
                   </span>
-                  <span class="flex shrink-0 flex-col items-end tabular-nums" dir="ltr">
-                    <span class="font-semibold leading-6 text-foreground">
+                  <span class="flex shrink-0 flex-col items-end tabular-nums">
+                    <span class="font-semibold leading-6 text-foreground" dir="ltr">
                       {token.amount}
                     </span>
-                    <span class="text-sm leading-5 text-muted-foreground">
+                    <span class="text-sm leading-5 text-muted-foreground" dir="ltr">
                       {token.usdValue}
                     </span>
                   </span>

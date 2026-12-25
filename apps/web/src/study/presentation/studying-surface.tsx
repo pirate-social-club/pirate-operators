@@ -46,6 +46,8 @@ export interface StudyingSurfaceProps {
   onStudyAgain?: () => void;
   /** Overrides the completion CTA for a static state story or host surface. */
   completeActionLabel?: string;
+  /** Optional label for the exit button on the completion state while keeping Study again. */
+  completeExitLabel?: string;
   /** Optional note shown under the completion results. */
   completeNote?: string;
   /** Reward pill rendered into the header progress capsule. */
@@ -482,7 +484,7 @@ export function StudyingSurface(props: StudyingSurfaceProps) {
     ? undefined
     : complete()
       ? props.completeActionLabel
-        ?? (props.onExit ? "Continue" : props.onStudyAgain ? "Study again" : undefined)
+        ?? (props.onExit ? (props.completeExitLabel ?? "Continue") : props.onStudyAgain ? "Study again" : undefined)
       : primaryActionLabel(props.state, props.sayItBackIdleLabel);
   const primaryAction = () => recordingBlocked()
     ? undefined

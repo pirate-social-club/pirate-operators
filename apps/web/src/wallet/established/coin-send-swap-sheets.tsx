@@ -119,7 +119,7 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
       open
     >
       <ModalContent
-        class="flex max-h-[88dvh] w-full flex-col gap-4 overflow-y-auto px-5 pb-6 pt-3 md:max-w-[480px] md:p-6"
+        class="flex max-h-[88dvh] w-full flex-col gap-4 overflow-y-auto px-5 pb-6 pt-3 focus:outline-none md:max-w-[480px] md:p-6"
         dir={attrs().dir}
         hideCloseButtonOnMobile
         mobileSide="bottom"
@@ -199,27 +199,32 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                       {t("available", { amount: selectedToken().availableLabel })}
                     </span>
                   </div>
-                  <div class="relative">
+                  <div
+                    class={cn(
+                      "flex h-11 w-full items-center gap-2 rounded-[var(--radius-lg)] border border-input bg-background ps-4 pe-2 shadow-sm transition-[color,box-shadow,border-color] focus-within:border-border focus-within:ring-1 focus-within:ring-border-soft",
+                      overDailyLimit() && "border-destructive focus-within:border-destructive",
+                    )}
+                  >
                     <TextFieldInput
                       autocomplete="off"
                       class={cn(
-                        "pe-36 tabular-nums",
-                        overDailyLimit() && "border-destructive",
+                        "h-full min-w-0 flex-1 tabular-nums",
+                        attrs().dir === "rtl" && "text-right",
                       )}
+                      dir="ltr"
                       inputmode="decimal"
+                      variant="flat"
                     />
-                    <div class="absolute inset-y-0 end-2 flex items-center gap-2">
-                      <span class="text-sm text-muted-foreground">
-                        {selectedToken().symbol}
-                      </span>
-                      <button
-                        class="rounded-md bg-secondary px-2.5 py-1 text-sm font-medium text-foreground hover:bg-secondary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        onClick={fillMax}
-                        type="button"
-                      >
-                        {t("max")}
-                      </button>
-                    </div>
+                    <span class="shrink-0 text-sm text-muted-foreground">
+                      {selectedToken().symbol}
+                    </span>
+                    <button
+                      class="shrink-0 rounded-md bg-secondary px-2.5 py-1 text-sm font-medium text-foreground hover:bg-secondary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={fillMax}
+                      type="button"
+                    >
+                      {t("max")}
+                    </button>
                   </div>
                 </TextField>
 
@@ -394,7 +399,7 @@ export function CoinSwapSheet(props: CoinSwapSheetProps) {
       open
     >
       <ModalContent
-        class="flex max-h-[88dvh] w-full flex-col gap-5 overflow-y-auto px-5 pb-6 pt-3 md:max-w-[480px] md:p-6"
+        class="flex max-h-[88dvh] w-full flex-col gap-5 overflow-y-auto px-5 pb-6 pt-3 focus:outline-none md:max-w-[480px] md:p-6"
         dir={attrs().dir}
         hideCloseButtonOnMobile
         mobileSide="bottom"
@@ -424,27 +429,32 @@ export function CoinSwapSheet(props: CoinSwapSheetProps) {
                       {t("available", { amount: formatWholeCoins(props.available) })}
                     </span>
                   </div>
-                  <div class="relative">
+                  <div
+                    class={cn(
+                      "flex h-11 w-full items-center gap-2 rounded-[var(--radius-lg)] border border-input bg-background ps-4 pe-2 shadow-sm transition-[color,box-shadow,border-color] focus-within:border-border focus-within:ring-1 focus-within:ring-border-soft",
+                      overDailyLimit() && "border-destructive focus-within:border-destructive",
+                    )}
+                  >
                     <TextFieldInput
                       autocomplete="off"
                       class={cn(
-                        "pe-36 tabular-nums",
-                        overDailyLimit() && "border-destructive",
+                        "h-full min-w-0 flex-1 tabular-nums",
+                        attrs().dir === "rtl" && "text-right",
                       )}
+                      dir="ltr"
                       inputmode="numeric"
+                      variant="flat"
                     />
-                    <div class="absolute inset-y-0 end-2 flex items-center gap-2">
-                      <span class="text-sm text-muted-foreground">
-                        {props.symbol}
-                      </span>
-                      <button
-                        class="rounded-md bg-secondary px-2.5 py-1 text-sm font-medium text-foreground hover:bg-secondary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-                        onClick={fillMax}
-                        type="button"
-                      >
-                        {t("max")}
-                      </button>
-                    </div>
+                    <span class="shrink-0 text-sm text-muted-foreground">
+                      {props.symbol}
+                    </span>
+                    <button
+                      class="shrink-0 rounded-md bg-secondary px-2.5 py-1 text-sm font-medium text-foreground hover:bg-secondary/80 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                      onClick={fillMax}
+                      type="button"
+                    >
+                      {t("max")}
+                    </button>
                   </div>
                 </TextField>
 

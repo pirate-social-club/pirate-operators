@@ -48,6 +48,8 @@ export interface KaraokePracticeSurfaceProps {
   lines: readonly KaraokeStageLine[];
   rewardLabel?: string;
   rewardSlot?: JSX.Element;
+  /** Optional label for the exit button on the results footer. */
+  resultExitLabel?: string;
   /** Optional note shown under the results summary when the take has no caveat of its own. */
   resultNote?: string;
   rating?: KaraokeLineRating | null;
@@ -302,7 +304,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
               : footerKind() === "issue"
                 ? "Try again"
                 : resultsFooter()
-                  ? "Continue"
+                  ? (props.resultExitLabel ?? "Continue")
                   : startLabel()) : undefined}
           primaryLoading={footerKind() === "status"
             ? props.centeredStatusAction?.loading

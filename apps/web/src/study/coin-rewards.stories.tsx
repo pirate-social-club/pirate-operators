@@ -213,6 +213,7 @@ export const AlreadyEarnedToday: Story = {
     <main aria-label="Study results">
       <h1 class="sr-only">Study results</h1>
       <StudyingSurface
+        completeExitLabel="Done"
         completeNote="You already earned today’s $HARBOR."
         onExit={noop}
         onStudyAgain={noop}

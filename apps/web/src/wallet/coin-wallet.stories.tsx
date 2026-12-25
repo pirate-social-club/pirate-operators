@@ -77,6 +77,12 @@ const sampleActivity: readonly CoinActivityItem[] = [
   { id: "a3", kind: "dance", dateLabel: "23 Dec", amountLabel: "+1,100", positive: true },
 ];
 
+const arabicSampleActivity: readonly CoinActivityItem[] = [
+  { id: "a1", kind: "study", dateKey: "today", amountLabel: "+1,300", positive: true },
+  { id: "a2", kind: "karaoke", dateKey: "yesterday", amountLabel: "+1,200", positive: true },
+  { id: "a3", kind: "dance", dateLabel: "23 ديسمبر", amountLabel: "+1,100", positive: true },
+];
+
 const zeroActivity: readonly CoinActivityItem[] = [
   { id: "z0", kind: "sent", dateKey: "today", amountLabel: "-48,000", positive: false },
   ...sampleActivity,
@@ -273,7 +279,7 @@ export const TokensArabic: Story = {
   globals: { viewport: { value: "mobile1", isRotated: false } },
   render: () => (
     <CoinWalletScreen
-      activity={sampleActivity}
+      activity={arabicSampleActivity}
       locale="ar"
       onReceive={noop}
       onRefresh={noop}
@@ -294,7 +300,7 @@ export const CoinPageArabic: Story = {
   globals: { viewport: { value: "mobile1", isRotated: false } },
   render: () => (
     <CoinDetailScreen
-      activity={sampleActivity}
+      activity={arabicSampleActivity}
       balanceLabel="48,000"
       locale="ar"
       onBack={noop}
