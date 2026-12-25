@@ -121,7 +121,8 @@ export function createSavedStudyHistory(
               (error.status === 401 || error.status === 403)))
         )
           setSaved(null);
-        if (error.status === 401) void recheckSessionOn401();
+        if (error.status === 401 && error.code !== "study_account_changed")
+          void recheckSessionOn401();
         throw error;
       });
       if (!current())

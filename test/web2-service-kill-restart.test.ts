@@ -316,11 +316,14 @@ test("a service and key agent killed with SIGKILL start again", {
     socketFetch(socket, new Request("https://probe.invalid/"));
 
   /** The running service fetches the vault key from the agent and decrypts the
-   * saved credential with it. Nothing is sent to the speech provider. */
+   * saved credential with it. The fixture backend answers locally, so nothing
+   * leaves this machine. */
   const keyOperation = async () => {
     const response = await socketFetch(
       speechSocket,
-      new Request("https://probe.invalid/ready", { method: "POST" }),
+      new Request("https://probe.invalid/v1/single-use-token/realtime_scribe", {
+        method: "POST",
+      }),
     );
     return { status: response.status, body: await response.json() };
   };
@@ -372,7 +375,7 @@ test("a service and key agent killed with SIGKILL start again", {
 
     assert.deepEqual(await keyOperation(), {
       status: 200,
-      body: { ready: true },
+      body: { token: "fixture" },
     });
 
     // The community itself is never replaced by a control service restart.
@@ -423,7 +426,10 @@ test("a service and key agent killed with SIGKILL start again", {
       assert(serving, "the previous restart did not finish");
       const lock = await readFile(lockFile, "utf8");
       await killOutright(currentAgent);
-      assert.equal((await keyOperation()).status, 503);
+      assert.deepEqual(await keyOperation(), {
+        status: 503,
+        body: { error: "speech_credential_unavailable" },
+      });
       currentAgent = await startKeyAgent(agent, started);
       await assertServing(serving);
       assert.equal(await readFile(lockFile, "utf8"), lock);
@@ -436,7 +442,10 @@ test("a service and key agent killed with SIGKILL start again", {
       assert.equal(await readFile(agent.lockFile, "utf8"), lock);
       assert((await lstat(keySocket)).isSocket());
       // The service still runs, so this shows the operation needs the agent.
-      assert.equal((await keyOperation()).status, 503);
+      assert.deepEqual(await keyOperation(), {
+        status: 503,
+        body: { error: "speech_credential_unavailable" },
+      });
       await killLeavingIncident(serving);
       serving = undefined;
       await end(() => ingresses(f));

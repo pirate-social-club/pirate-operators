@@ -2572,7 +2572,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setBusy(false);
       // The private owner controller resolves a lost response on its next read;
       // no account/wallet is inferred from the transport outcome.
-      await profileIntegration.controller()?.load();
+      await profileIntegration.controller()?.load({ notifyUnauthorized: false });
     }
   };
   // The first answer about the session is no older than the page. Asking again

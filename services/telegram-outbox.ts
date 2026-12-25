@@ -851,6 +851,9 @@ export class TelegramOutbox {
           `prompt-delivery:${actorKey(row.actor)}:${receipt.messageId}`,
           row.payload.promptKey,
         );
+      const headKey = `outbox-head:${actorKey(row.actor)}`;
+      if ((this.grants.store.get<number>(headKey) ?? 1) === row.sequence)
+        this.advanceHead(row.actor, headKey, row.sequence + 1);
     });
   }
 }

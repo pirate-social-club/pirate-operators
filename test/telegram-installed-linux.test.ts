@@ -4166,6 +4166,17 @@ const config :Workerd.Config=(extensions=[(modules=[
       15_000,
       "chat5005_bot2_delivered",
     );
+    await waitForCondition(
+      async () => {
+        try {
+          return (await queryTelegramJournalRows("outbox-ready:")).length === 0;
+        } catch {
+          return false;
+        }
+      },
+      15_000,
+      "chat5005_bot2_outbox_settled",
+    );
     const postRotationEvents = telegramEvents.slice(eventsBeforeBot2Rotation);
     assert.equal(
       postRotationEvents.filter((e) => e.botToken === BOT_TOKEN).length,
