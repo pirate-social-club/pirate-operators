@@ -294,7 +294,7 @@ export function StateText(props: { title: string; line?: string }) {
         {props.title}
       </Type>
       <Show when={props.line}>
-        <Type as="p" class="text-muted-foreground" variant="body">
+        <Type as="p" dir="auto" class="text-muted-foreground" variant="body">
           {props.line}
         </Type>
       </Show>

@@ -14,6 +14,8 @@ import { fileURLToPath } from "node:url";
 
 const MAX_SHARDS = 16;
 const MAX_CONCURRENCY = 8;
+// Real-time latency tests must not compete with a neighbour file on the same shard.
+const SOLO_FILES = new Set(["test/community-live-slow-chain.test.ts"]);
 
 async function main() {
   // Deterministic LPT bin-packing across 1..total shards using timing hints.
@@ -182,30 +184,61 @@ async function main() {
   ]);
   // Reporter failure cancels the same run and remains a nonzero result.
   reports.catch(() => controller.abort());
-  try {
-    run({
-      files,
-      concurrency,
-      isolation: "process",
-      execArgv: [
-        `--require=${fileURLToPath(new URL("./miniflare-sync-wait.cjs", import.meta.url))}`,
-      ],
-      forceExit: false,
-      signal: controller.signal,
-      setup(stream) {
-        stream.on("test:fail", () => {
-          process.exitCode = 1;
-        });
-        stream.on("error", (error) => {
-          process.exitCode = 1;
-          specEvents.destroy(error);
-          junitEvents.destroy(error);
-          controller.abort();
-        });
-        stream.pipe(specEvents);
-        stream.pipe(junitEvents);
-      },
+  const solo = files.filter((file) => SOLO_FILES.has(file));
+  const parallel = files.filter((file) => !SOLO_FILES.has(file));
+  const batches = [
+    ...solo.map((file) => ({ files: [file], concurrency: 1 })),
+    ...(parallel.length ? [{ files: parallel, concurrency }] : []),
+  ];
+  const runBatch = (/** @type {{ files: string[]; concurrency: number }} */ batch) =>
+    new Promise((resolve, reject) => {
+      /** @type {ReturnType<typeof run> | undefined} */
+      let active;
+      let settled = false;
+      const done = (/** @type {unknown} */ error) => {
+        if (settled) return;
+        settled = true;
+        active?.unpipe(specEvents);
+        active?.unpipe(junitEvents);
+        if (error) reject(error);
+        else resolve(undefined);
+      };
+      const stream = run({
+        files: batch.files,
+        concurrency: batch.concurrency,
+        isolation: "process",
+        execArgv: [
+          `--require=${fileURLToPath(new URL("./miniflare-sync-wait.cjs", import.meta.url))}`,
+        ],
+        forceExit: false,
+        signal: controller.signal,
+        setup(s) {
+          active = s;
+          s.on("test:fail", () => {
+            process.exitCode = 1;
+          });
+          s.on("error", (error) => {
+            process.exitCode = 1;
+            specEvents.destroy(error);
+            junitEvents.destroy(error);
+            controller.abort();
+            done(error);
+          });
+          s.pipe(specEvents, { end: false });
+          s.pipe(junitEvents, { end: false });
+        },
+      });
+      active = stream;
+      stream.once("end", () => done(undefined));
+      stream.once("close", () => done(undefined));
     });
+  try {
+    for (const batch of batches) {
+      if (controller.signal.aborted) break;
+      await runBatch(batch);
+    }
+    if (!specEvents.destroyed) specEvents.end();
+    if (!junitEvents.destroyed) junitEvents.end();
     await reports;
   } catch (error) {
     controller.abort();
