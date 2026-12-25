@@ -30,6 +30,10 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
     /** Only for the operator. A dance that nobody judges by `firstEndsAt` expires.
      * `id` is a time in ms: only a later one than was shown is new. */
     | Readonly<{ kind: "dances_waiting"; count: number; firstEndsAt: number }>
+    /** Only for the operator: songs or videos wait because the posting account needs ETH. */
+    | Readonly<{ kind: "posting_funds_low" }>
+    /** Only for the operator: the speech service was refused lately. */
+    | Readonly<{ kind: "speech_refused" }>
   );
 /** GET /api/notifications: the signed-in member's own list, newest first. */
 export interface CommunityNotifications {

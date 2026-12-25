@@ -58,7 +58,7 @@ import { communityNotificationsApi } from "./community-notifications.ts";
 import { lastPrizeWallets, prizeWallets, rememberPrizeWallets } from "./community-account-block.ts";
 import { removeEarlyPins } from "./early-pin-removal.ts";
 import { cancelEndedSongs } from "./ended-song-cancel.ts";
-import { ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
+import { failureCode, ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
 import { call } from "./service-call.ts";
 import { communityProfilesApi } from "./community-profiles.ts";
 import { songChangeApi } from "./song-changes.ts";
@@ -2448,6 +2448,19 @@ async function communityFetchBusiness(
         rewards: rewards(),
         dance: web2 ? !!ports.privateDance : !!env.DANCE_PRODUCTION_INPUTS,
         failing: () => scheduledJobs.failing(),
+        speechRefused: env.COMMUNITY_SPEECH_SERVICE
+          ? async () => {
+              const response = await env.COMMUNITY_SPEECH_SERVICE!.fetch(
+                new Request("https://api.elevenlabs.io/status", {
+                  method: "POST",
+                  signal: AbortSignal.timeout(2_000),
+                }),
+              );
+              if (response.status !== 200) return null;
+              const { refusedAt } = (await response.json()) as { refusedAt?: unknown };
+              return typeof refusedAt === "number" && Number.isSafeInteger(refusedAt) ? refusedAt : null;
+            }
+          : undefined,
         // While the chain cannot be read, its last known owner is still told so.
         controller: async () => (await configuration().catch((error: unknown) => {
           const controller = lastController.get(context.communityId);
@@ -3783,35 +3796,25 @@ async function enableWeb2Dance(
     );
   }
 }
-/** The automatic forced alignments of a Web2 community that chose Karaoke. Its
- * failures are reported here and never reach the caller. */
+/** The automatic forced alignments of a Web2 community that chose Karaoke. */
 async function alignWeb2Karaoke(
   env: CommunityEnv,
   deployment: CommunityDeploymentProfile,
   ports: CommunityDependencies,
   config: CommunityConfig,
 ) {
-  try {
-    const practice = communityPrivatePractice(env, deployment);
-    if (!practice?.activities.karaoke || !ports.publicReads) return;
-    requirePrivateKaraoke(env, config, practice);
-    await alignUntimedSongs({
-      env,
-      db: env.DB,
-      media: env.MEDIA,
-      config,
-      reads: ports.publicReads,
-      now: ports.now,
-    });
-    await judgeTimedSongs(env.DB, config, ports.publicReads);
-  } catch (error) {
-    console.warn(
-      JSON.stringify({
-        event: "karaoke_alignment_unavailable",
-        code: error instanceof Error ? error.message : "unknown",
-      }),
-    );
-  }
+  const practice = communityPrivatePractice(env, deployment);
+  if (!practice?.activities.karaoke || !ports.publicReads) return;
+  requirePrivateKaraoke(env, config, practice);
+  await alignUntimedSongs({
+    env,
+    db: env.DB,
+    media: env.MEDIA,
+    config,
+    reads: ports.publicReads,
+    now: ports.now,
+  });
+  await judgeTimedSongs(env.DB, config, ports.publicReads);
 }
 // Use the same private Web2 reader for capability, HTTP and scheduled
 // readiness. A partial dependency set must not silently acquire a default RPC.
@@ -4445,7 +4448,14 @@ export async function communityQueue(
   if (publishedJobs.length && config)
     await Promise.all([
       enableWeb2Dance(env, deployment, ports, config, provided, publishedJobs),
-      alignWeb2Karaoke(env, deployment, ports, config),
+      alignWeb2Karaoke(env, deployment, ports, config).catch((error: unknown) => {
+        console.warn(
+          JSON.stringify({
+            event: "karaoke_alignment_unavailable",
+            code: failureCode(error),
+          }),
+        );
+      }),
     ]);
 }
 

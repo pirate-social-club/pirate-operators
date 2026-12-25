@@ -217,11 +217,14 @@ test("the writer beside the site must say that it can take a Live, and one that 
         clock += 60_000;
         await jobs.run("live_storage", () => requireLiveWriter({ COMMUNITY_PIN_SERVICE: host }, origin), () => ({ quick: 0, longestMs: 60_000 }));
       }
-      return jobs.failing().length > 0;
+      return jobs.failing();
     };
     return async () => {
       const disk = await readMediaDisk(host, origin);
-      assert.equal(await heard(), disk?.writerUnknown === true);
+      const failing = await heard();
+      assert.equal(failing.length > 0, disk?.writerUnknown === true || disk?.writerFull === true);
+      if (disk?.writerFull) assert.equal(failing[0]?.code, "live_disk_full");
+      else if (disk?.writerUnknown) assert.equal(failing[0]?.code, undefined);
       // The room of the site's own disk is told whatever the writer says. The start of a paid Live needs it.
       assert.equal(typeof disk?.bytes, "number");
       return disk?.writerFull ? "full" : disk?.writerUnknown ? "unknown" : "room";

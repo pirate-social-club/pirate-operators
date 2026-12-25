@@ -190,8 +190,8 @@ const codeOf = (error: unknown) =>
 
 /**
  * Aligns published songs that still need it, sending at most one per call so a
- * tick stays short. Never throws: a song that cannot be aligned yet waits for
- * the next call, and nothing else in the caller depends on it.
+ * tick stays short. A song that cannot be aligned yet waits for the next call;
+ * sweep-level failures reach the scheduler so the owner is told.
  */
 export async function alignUntimedSongs(input: {
   env: AlignmentSpeechEnv;
@@ -205,51 +205,47 @@ export async function alignUntimedSongs(input: {
     now = input.now ?? Date.now,
     service = env.COMMUNITY_SPEECH_SERVICE,
     outcomes: Array<{ postId: Hex; state: string }> = [];
-  try {
-    if (!service) return outcomes;
-    await syncPublicSongs(db, config, reads);
-    const songs = await unalignedSongs(db, config.communityId, now());
-    if (!songs.length) return outcomes;
-    const ready =
-      songs.some((song) => !answered(song.state)) &&
-      (await speechReady(service));
-    if (!ready) warn("karaoke_alignment_waiting_for_speech");
-    for (const song of songs) {
-      // A saved answer needs no provider, so it finishes even without one.
-      if (!ready && !answered(song.state)) continue;
-      try {
-        if (
-          song.state === "unavailable" &&
-          !(await judgeAnswerAgain(db, song.operation_id!))
-        )
-          continue;
-        if (
-          lost(song.state) &&
-          !(await reopenLostAlignment(
-            db,
-            {
-              communityId: config.communityId,
-              postId: song.post_id,
-              lyricsRevision: song.lyrics_revision!,
-            },
-            { startedAt: song.started_at, tries: song.tries },
-          ))
-        )
-          continue;
-        const { state } = await alignOne(input, service, song.post_id, now());
-        outcomes.push({ postId: song.post_id, state });
-        if (state !== "complete")
-          warn("karaoke_alignment_incomplete", { postId: song.post_id, state });
-        if (!answered(song.state)) break;
-      } catch (error) {
-        warn("karaoke_alignment_deferred", {
-          postId: song.post_id,
-          code: codeOf(error),
-        });
-      }
+  if (!service) return outcomes;
+  await syncPublicSongs(db, config, reads);
+  const songs = await unalignedSongs(db, config.communityId, now());
+  if (!songs.length) return outcomes;
+  const ready =
+    songs.some((song) => !answered(song.state)) &&
+    (await speechReady(service));
+  if (!ready) warn("karaoke_alignment_waiting_for_speech");
+  for (const song of songs) {
+    // A saved answer needs no provider, so it finishes even without one.
+    if (!ready && !answered(song.state)) continue;
+    try {
+      if (
+        song.state === "unavailable" &&
+        !(await judgeAnswerAgain(db, song.operation_id!))
+      )
+        continue;
+      if (
+        lost(song.state) &&
+        !(await reopenLostAlignment(
+          db,
+          {
+            communityId: config.communityId,
+            postId: song.post_id,
+            lyricsRevision: song.lyrics_revision!,
+          },
+          { startedAt: song.started_at, tries: song.tries },
+        ))
+      )
+        continue;
+      const { state } = await alignOne(input, service, song.post_id, now());
+      outcomes.push({ postId: song.post_id, state });
+      if (state !== "complete")
+        warn("karaoke_alignment_incomplete", { postId: song.post_id, state });
+      if (!answered(song.state)) break;
+    } catch (error) {
+      warn("karaoke_alignment_deferred", {
+        postId: song.post_id,
+        code: codeOf(error),
+      });
     }
-  } catch (error) {
-    warn("karaoke_alignment_sweep_failed", { code: codeOf(error) });
   }
   return outcomes;
 }
