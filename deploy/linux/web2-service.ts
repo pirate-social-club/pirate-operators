@@ -79,6 +79,7 @@ import {
 } from "./web2-profile-authority.ts";
 
 import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./community-release-bootstrap.ts";
+import { repairWeb2ConfigurationPins } from "./web2-configuration-pin-repair.ts";
 import { openInstalledCommunitySpeech, type CommunityPackageSpeech } from "./community-speech-bootstrap.ts";
 import { openInstalledCommunityTelegram, type CommunityPackageTelegram } from "./community-telegram-bootstrap.ts";
 import {
@@ -835,6 +836,39 @@ export async function launchWeb2LocalInstallation(
         inputs.communityEnsMirror,
         storage?.vault,
       );
+    }
+    if (storage && inputs.communityStorage) {
+      const policyBody = inputs.binding.policy.body;
+      await repairWeb2ConfigurationPins({
+        wizardDirectory: runtime.wizardDirectory,
+        ...(typeof policyBody.bindingDirectory === "string"
+          ? { planDirectory: policyBody.bindingDirectory }
+          : {}),
+        ...(typeof policyBody.currentAdmissionFile === "string"
+          ? {
+              privatePracticeActivationFile: join(
+                dirname(policyBody.currentAdmissionFile),
+                "web2-private-practice-activation.json",
+              ),
+            }
+          : {}),
+        ...(policyBody.privatePractice
+          ? { privatePracticePolicy: policyBody.privatePractice }
+          : {}),
+        trust: inputs.binding.trust,
+        vault: storage.vault,
+        lease: inputs.binding.lease,
+        installationId: runtime.installationId,
+        ...(inputs.communityStorage.send ? { send: inputs.communityStorage.send } : {}),
+      }).catch((error) => {
+        const code =
+          error instanceof CommunityError
+            ? error.code
+            : "web2_configuration_pin_repair_failed";
+        console.error(
+          JSON.stringify({ event: "web2_configuration_pin_repair_failed", code }),
+        );
+      });
     }
     const paired = await startPairedOperator({
       installationId: runtime.installationId,
