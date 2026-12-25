@@ -131,6 +131,8 @@ const STORAGE_STOPPED_CODES = new Set([
   "community_storage_access_unconfirmed",
   "ipfs_unavailable",
   "pin_not_retained",
+  "public_ipfs_unavailable",
+  "web2_configuration_pin_uncertain",
 ]);
 const installRecovery = { action: "install" } as const;
 type Recovery = typeof installRecovery | { action: "storage-reconcile"; requestId: string };

@@ -1824,12 +1824,14 @@ export async function createWeb2Setup(
     bytes: new TextEncoder().encode(canonical(plan.config)),
     sha256: hashJson(plan.config),
   });
-  /** The old bucket also held the community's own configuration, and nobody can post
-   * while that cannot be read. Repeating this stores nothing twice. */
+  /** Every active bucket must hold the community's own configuration files,
+   * and nobody can post while those cannot be read. Repeating this stores
+   * nothing twice. */
   async function pinConfigurationsAgain() {
-    if (!journal.prepared || !journal.enrollment || !(await input.mediaStorage?.goneThrough())) return;
+    if (!journal.plan) return;
     await pinRegistered(parsePlan(journal.plan));
-    await activation.pinAgain(enrollmentDraft());
+    if (journal.request && journal.prepared && journal.deployment && journal.controllerSignature)
+      await activation.pinAgain(enrollmentDraft());
   }
   // Storage actions never touch the enrollment journal: the vault carries
   // its own immutable generations, so no revision fencing or journal mutation

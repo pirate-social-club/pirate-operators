@@ -39,7 +39,7 @@ import {
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { createWizardServer } from "../apps/community-wizard/server/http.ts";
 import { createWeb2DnsSetup } from "../apps/community-wizard/server/web2-dns-setup.ts";
-import { createWeb2Setup } from "../apps/community-wizard/server/web2-setup.ts";
+import { createWeb2Setup, type Web2ActionView } from "../apps/community-wizard/server/web2-setup.ts";
 import { acquireOperation, privateDirectory, processIdentity } from "../deploy/linux/backend-state.ts";
 import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
 import type { CommunitySpeechCredential } from "../deploy/linux/community-speech-credential.ts";
@@ -782,8 +782,8 @@ test("Point 1: saving a new storage key during setup, on a running site, and on 
   assert.equal(f.filebase.adds, 1);
 
   const bucket2 = f.filebase.key("token-2");
-  const midSave = await f.send("storage-save", { token: "token-2", requestId: "22".repeat(16), baseGeneration: 1 });
-  assert.equal("outcome" in midSave ? midSave.outcome?.state : undefined, "saved");
+  const midSave: Web2ActionView = await f.send("storage-save", { token: "token-2", requestId: "22".repeat(16), baseGeneration: 1 });
+  assert.equal(midSave.outcome?.state, "saved");
   assert.equal(f.filebase.has("token-2", rev1Cid), true, "mid-setup key change must put rev 1 in bucket 2");
   assert.equal(f.filebase.bucketHas(f.bucket1, rev1Cid), true, "nothing deleted from bucket 1");
   assert.equal(f.filebase.adds, 2);
@@ -805,8 +805,8 @@ test("Point 1: saving a new storage key during setup, on a running site, and on 
 
   // Running site: switching to a fresh bucket 2 puts BOTH rev 1 and rev 2 into bucket 2.
   running.filebase.key("token-2");
-  const liveSave = await running.send("storage-save", { token: "token-2", requestId: "33".repeat(16), baseGeneration: 1 });
-  assert.equal("outcome" in liveSave ? liveSave.outcome?.state : undefined, "saved");
+  const liveSave: Web2ActionView = await running.send("storage-save", { token: "token-2", requestId: "33".repeat(16), baseGeneration: 1 });
+  assert.equal(liveSave.outcome?.state, "saved");
   assert.equal(running.filebase.has("token-2", r1Cid), true, "running-site key change must put rev 1 in active bucket");
   assert.equal(running.filebase.has("token-2", r2Cid), true, "running-site key change must put rev 2 in active bucket");
   assert.equal(running.filebase.bucketHas(running.bucket1, r1Cid), true, "nothing deleted from bucket 1");
@@ -841,8 +841,8 @@ test("Point 1: saving a new storage key during setup, on a running site, and on 
   returned.filebase.key("token-returned-bucket2");
   returned.filebase.seed("token-returned-bucket2", postCid, new TextEncoder().encode("post-in-bucket-2"));
   const addsBeforeReturn = returned.filebase.adds;
-  const retSave = await returned.send("storage-save", { token: "token-returned-bucket2", requestId: "44".repeat(16), baseGeneration: null });
-  assert.equal("outcome" in retSave ? retSave.outcome?.state : undefined, "saved");
+  const retSave: Web2ActionView = await returned.send("storage-save", { token: "token-returned-bucket2", requestId: "44".repeat(16), baseGeneration: null });
+  assert.equal(retSave.outcome?.state, "saved");
   assert.equal(await returned.vault.goneThrough(), 0, "seen post keeps goneThrough at 0");
   assert.equal(returned.filebase.has("token-returned-bucket2", retRev1Cid), true, "returned site must put rev 1 in active bucket even when goneThrough is 0");
   assert.equal(returned.filebase.has("token-returned-bucket2", retRev2Cid), true, "returned site must put rev 2 in active bucket even when goneThrough is 0");

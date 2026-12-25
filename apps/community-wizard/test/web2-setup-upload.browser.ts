@@ -916,13 +916,14 @@ for (const cfg of configurations) {
     await button(page, "Save").click();
 
     await shown(heading(page, cfg.nextHeading));
-    expect(f.filebase.adds).toBe(addsBefore + 3);
+    expect(f.filebase.adds).toBe(addsBefore + (cfg.retryAction === "activation-prepare" ? 4 : 3));
     expect(posts.filter((p) => p === cfg.retryAction)).toHaveLength(3);
     const pin = f.lastPin();
     const journal = await f.pins.journal(pin.operationId);
     expect(journal?.state).toBe("confirmed");
     expect(journal?.generation).toBe(2);
     expect(f.filebase.has("token-2", pin.uri.slice(7))).toBe(true);
+    expect(f.filebase.has("token-2", f.rev1Pin().uri.slice(7))).toBe(true);
   });
   test(`${cfg.name}: refusing gateway shows Change storage key on Setup stopped and switches to a fresh bucket`, async ({ page }) => {
     const f = await setupFixture();
