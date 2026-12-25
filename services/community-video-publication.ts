@@ -11,6 +11,7 @@ import {
   preparePin,
   type PinIntent,
 } from "../packages/community/ipfs.ts";
+import { VERIFIED_R2_TTL_MS, watchVerifiedR2Stream } from "./public-ipfs-cache.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
 import {
   closeUnsentVideoCreate,
@@ -447,8 +448,8 @@ async function publishInTurn(
       "video_intent_changed",
       409,
     );
-    await current(service, record);
     const pinned = journal;
+    await current(service, record);
     await times.measure("pin_video", () =>
       changePin(service, posting, pinned, "video", intent, bytes, () => {
         place.sent = true;
@@ -727,6 +728,7 @@ interface VerifiedLocalVideo {
   readonly uri: string;
   readonly sha256: string;
   readonly byteLength: number;
+  readonly verifiedAt: number;
 }
 // Keyed per R2Bucket instance so distinct test fixtures never share verification state.
 const verifiedLocalVideos = new WeakMap<R2Bucket, Map<string, VerifiedLocalVideo>>();
@@ -780,12 +782,15 @@ export async function publicVideoRange(
   const key = record.renditionKey;
   requireMedia(key, "media_not_ready", 409);
   const bucket = service.ports.bucket;
+  const nowMs = service.ports.now();
   const known = bucketVerifiedVideos(bucket).get(key);
   if (
     known &&
     known.uri === intent.uri &&
     known.sha256 === intent.sha256 &&
-    known.byteLength === intent.byteLength
+    known.byteLength === intent.byteLength &&
+    nowMs >= known.verifiedAt &&
+    nowMs - known.verifiedAt < VERIFIED_R2_TTL_MS
   ) {
     try {
       if (method === "HEAD") {
@@ -799,8 +804,9 @@ export async function publicVideoRange(
           return { kind: "head" };
         }
       } else {
+        const expectedBytes = range.end - range.start + 1;
         const object = await bucket.get(key, {
-          range: { offset: range.start, length: range.end - range.start + 1 },
+          range: { offset: range.start, length: expectedBytes },
         });
         if (object) {
           if (
@@ -808,7 +814,13 @@ export async function publicVideoRange(
             object.version === known.version &&
             object.size === intent.byteLength
           ) {
-            return { kind: "stream", body: object.body };
+            return {
+              kind: "stream",
+              body: watchVerifiedR2Stream(object.body, expectedBytes, () => {
+                const currentEntry = bucketVerifiedVideos(bucket).get(key);
+                if (currentEntry === known) bucketVerifiedVideos(bucket).delete(key);
+              }) as unknown as NonNullable<Awaited<ReturnType<R2Bucket["get"]>>>["body"],
+            };
           }
           await object.body.cancel().catch(() => {});
         }
@@ -816,6 +828,8 @@ export async function publicVideoRange(
     } catch {
       // Fall through to verified IPFS fetch when local storage errors on a warm lookup.
     }
+    bucketVerifiedVideos(bucket).delete(key);
+  } else if (known) {
     bucketVerifiedVideos(bucket).delete(key);
   }
   let localEtag: string | undefined;
@@ -854,6 +868,7 @@ export async function publicVideoRange(
       uri: intent.uri,
       sha256: intent.sha256,
       byteLength: intent.byteLength,
+      verifiedAt: service.ports.now(),
     });
   }
   return method === "HEAD" ? { kind: "head" } : { kind: "bytes", bytes };

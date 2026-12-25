@@ -16,13 +16,6 @@ function readInventory(raw) {
   }
   return cachedInventory;
 }
-function etagMatches(header, etag) {
-  if (!header) return false;
-  return header.split(',').some((part) => {
-    const token = part.trim().replace(/^W\//, '');
-    return token === '*' || token === etag;
-  });
-}
 
 export default {
   async fetch(request, env) {
@@ -44,22 +37,6 @@ export default {
     if (!metadata || !ALLOWED_TYPES.has(metadata.contentType)) {
       return new Response(null, { status: 503, headers: NO_STORE_HEADERS });
     }
-    const etag = '"' + metadata.sha256 + '"';
-    const isImmutableHashedAsset =
-      directInventoried &&
-      HASHED_ASSET.test(file) &&
-      metadata.contentType !== 'text/html; charset=utf-8';
-    const cacheControl = isImmutableHashedAsset ? IMMUTABLE_CACHE_CONTROL : 'no-store';
-    if (etagMatches(request.headers.get('if-none-match'), etag)) {
-      return new Response(null, {
-        status: 304,
-        headers: {
-          etag,
-          'cache-control': cacheControl,
-          'x-content-type-options': 'nosniff',
-        },
-      });
-    }
     const response = await env.FILES.fetch(new Request('http://release.invalid/' + file, {
       method: request.method,
     }));
@@ -69,10 +46,15 @@ export default {
     const headers = new Headers(response.headers);
     headers.set('content-type', metadata.contentType);
     headers.set('x-content-type-options', 'nosniff');
-    headers.set('etag', etag);
+    headers.set('etag', '"' + metadata.sha256 + '"');
+    const isImmutableHashedAsset =
+      directInventoried &&
+      response.status === 200 &&
+      HASHED_ASSET.test(file) &&
+      metadata.contentType !== 'text/html; charset=utf-8';
     headers.set(
       'cache-control',
-      response.status === 200 ? cacheControl : 'no-store',
+      isImmutableHashedAsset ? IMMUTABLE_CACHE_CONTROL : 'no-store',
     );
     return new Response(response.body, { status: response.status, headers });
   },

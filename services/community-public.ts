@@ -29,7 +29,12 @@ import {
   isRegistrationAnchorFallbackAllowed,
   postsIndexProfile,
 } from "./community-registration-block.ts";
-import { bucketOfPublicIpfsCache, publicIpfsCacheKey } from "./public-ipfs-cache.ts";
+import {
+  bucketOfPublicIpfsCache,
+  publicIpfsCacheKey,
+  VERIFIED_R2_TTL_MS,
+  watchVerifiedR2Stream,
+} from "./public-ipfs-cache.ts";
 
 interface VerifiedR2Audio {
   readonly etag: string;
@@ -37,6 +42,7 @@ interface VerifiedR2Audio {
   readonly uri: string;
   readonly sha256: string;
   readonly byteLength: number;
+  readonly verifiedAt: number;
 }
 const verifiedR2Audio = new WeakMap<R2Bucket, Map<string, VerifiedR2Audio>>();
 const VERIFIED_R2_AUDIO_LIMIT = 512;
@@ -77,6 +83,7 @@ export interface PublicReadPorts {
   registrationBlock?: () => Promise<bigint | undefined>;
   transport?: IpfsTransport;
   contentCache?: PublicIpfsCache;
+  now?: () => number;
   /** Keeps work alive after the answer, as waitUntil does. */
   background?: (work: Promise<unknown>) => void;
   configurationHistory?: () => Promise<readonly CommunityConfig[]>;
@@ -657,39 +664,56 @@ export async function publicSongResource(
     headers.delete("content-type");
     return new Response(null, { status: 304, headers });
   }
-  const range = request.headers.get("range");
+  const condition = request.headers.get("if-range");
+  // A range of another version is answered with the whole of this one.
+  const range =
+    condition && condition !== audioEtag ? null : request.headers.get("range");
   let start = 0;
   let end = audio.byteLength - 1;
   let partial = false;
   if (range) {
-    const parts = /^bytes=(\d+)-(\d*)$/.exec(range);
-    insist(parts, "invalid_audio_range", 416);
-    start = Number(parts[1]);
-    end = parts[2]
-      ? Math.min(Number(parts[2]), audio.byteLength - 1)
+    const parts = /^bytes=(\d*)-(\d*)$/.exec(range);
+    const invalidRange = () => {
+      headers.set("content-range", `bytes */${audio.byteLength}`);
+      return new Response(null, { status: 416, headers });
+    };
+    if (!parts || (!parts[1] && !parts[2])) return invalidRange();
+    start = parts[1]
+      ? Number(parts[1])
+      : Math.max(0, audio.byteLength - Number(parts[2]));
+    end = parts[1]
+      ? parts[2]
+        ? Math.min(Number(parts[2]), audio.byteLength - 1)
+        : audio.byteLength - 1
       : audio.byteLength - 1;
-    insist(
-      Number.isSafeInteger(start) &&
-        Number.isSafeInteger(end) &&
-        start >= 0 &&
-        start <= end &&
-        start < audio.byteLength,
-      "invalid_audio_range",
-      416,
-    );
+    if (
+      !Number.isSafeInteger(start) ||
+      !Number.isSafeInteger(end) ||
+      start < 0 ||
+      start > end ||
+      start >= audio.byteLength ||
+      (!parts[1] && Number(parts[2]) === 0)
+    ) {
+      return invalidRange();
+    }
     partial = true;
     headers.set("content-range", `bytes ${start}-${end}/${audio.byteLength}`);
   }
-  headers.set("content-length", String(end - start + 1));
+  const expectedBytes = end - start + 1;
+  headers.set("content-length", String(expectedBytes));
   const r2 = bucketOfPublicIpfsCache(ports.contentCache);
   const cacheKey = r2 ? publicIpfsCacheKey(audio.uri, audio.sha256) : undefined;
+  const now = ports.now ?? Date.now;
   if (r2 && cacheKey) {
+    const nowMs = now();
     const known = bucketVerifiedAudio(r2).get(cacheKey);
     if (
       known &&
       known.uri === audio.uri &&
       known.sha256 === audio.sha256 &&
-      known.byteLength === audio.byteLength
+      known.byteLength === audio.byteLength &&
+      nowMs >= known.verifiedAt &&
+      nowMs - known.verifiedAt < VERIFIED_R2_TTL_MS
     ) {
       try {
         if (request.method === "HEAD") {
@@ -704,7 +728,7 @@ export async function publicSongResource(
           }
         } else {
           const object = await r2.get(cacheKey, {
-            range: { offset: start, length: end - start + 1 },
+            range: { offset: start, length: expectedBytes },
           });
           if (object) {
             if (
@@ -712,7 +736,15 @@ export async function publicSongResource(
               object.version === known.version &&
               object.size === audio.byteLength
             ) {
-              return new Response(object.body as unknown as BodyInit, {
+              const watched = watchVerifiedR2Stream(
+                object.body,
+                expectedBytes,
+                () => {
+                  const currentEntry = bucketVerifiedAudio(r2).get(cacheKey);
+                  if (currentEntry === known) bucketVerifiedAudio(r2).delete(cacheKey);
+                },
+              );
+              return new Response(watched as unknown as BodyInit, {
                 status: partial ? 206 : 200,
                 headers,
               });
@@ -723,6 +755,8 @@ export async function publicSongResource(
       } catch {
         // Fall through to verified IPFS fetch when local storage errors on a warm lookup.
       }
+      bucketVerifiedAudio(r2).delete(cacheKey);
+    } else if (known) {
       bucketVerifiedAudio(r2).delete(cacheKey);
     }
   }
@@ -767,6 +801,7 @@ export async function publicSongResource(
       uri: audio.uri,
       sha256: audio.sha256,
       byteLength: audio.byteLength,
+      verifiedAt: now(),
     });
   }
   if (!partial) {
