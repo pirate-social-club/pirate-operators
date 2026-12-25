@@ -163,6 +163,8 @@ export interface Web2WizardView {
   revision: number;
   phase: Phase;
   busy: boolean;
+  /** This server came back from a copy of a lost server. */
+  returned?: true;
   signingOrigin:string|null;
   serverPublisher: {
     address: `0x${string}`;
@@ -353,6 +355,8 @@ export interface Web2SetupInputs {
   hostedOrigin?: HostedOriginPorts;
   /** Trusted persistent host identity; distinct from the Directory installation ID. */
   hostInstallationId?: string;
+  /** True when this server came back from a copy of a lost server. */
+  returned?: boolean;
   transport?: typeof fetch;
   clock?: () => number;
   /** Time between the reads that settle an unfunded registration. */
@@ -978,6 +982,7 @@ export async function createWeb2Setup(
       revision: journal.revision,
       phase: journal.phase,
       busy,
+      ...(input.returned ? { returned: true as const } : {}),
       signingOrigin,
       serverPublisher,
       publishing: publishingView,
@@ -1874,6 +1879,8 @@ export async function createWeb2Setup(
         throw await withStateWriters(error);
     } finally {
       storageCache = await readStorage().catch(() => storageCache);
+      if (input.telegram)
+        telegramCache = await input.telegram.read().catch(() => telegramCache);
       if (needsRegistrar()) await registrarOpen();
       busy = false;
     }

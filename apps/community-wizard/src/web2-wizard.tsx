@@ -135,7 +135,30 @@ const STORAGE_STOPPED_CODES = new Set([
   "pin_not_retained",
   "public_ipfs_unavailable",
   "web2_configuration_pin_uncertain",
+  "media_storage_credential_missing",
+  "media_storage_bucket_gone",
+  "pin_credentials_missing",
 ]);
+/** Steps that settle an effect already sent and need no speech key first. */
+const SETTLING_STEPS = new Set([
+  "register-host", "install-observe", "install-check", "register-status", "register-send",
+  "register-confirm", "funding-settlement", "topup-confirm", "publishing-reconcile", "activation-reconcile",
+]);
+const AR_STOPPED: Record<string, string> = {
+  web2_activation_approval_mismatch: "لم تطابق الموافقة السجلّ المحفوظ. توقّف واسأل المسؤول.",
+  web2_activation_readback_pending: "حُفظت موافقتك. لم يردّ المجتمع بعد. حاول مرة أخرى.",
+  web2_activation_readback_refused: "تعذّر التحقّق من المجتمع. توقّف واسأل المسؤول.",
+  web2_private_practice_capabilities_inactive: "حُفظت موافقتك. الأنشطة غير جاهزة بعد. حاول مرة أخرى.",
+  install_current_authority_changed: "تغيّر المجتمع على الشبكة بعد هذه النسخة. استخدم نسخة أحدث أو اسأل المسؤول.",
+  owner_authorization_outside_window: "انتهت صلاحية النشر. اسأل المسؤول لتجديدها.",
+  owner_grant_outside_window: "انتهت صلاحية النشر. اسأل المسؤول لتجديدها.",
+  community_return_too_early: "قرأ هذا الخادم حسابات المجتمع قبل أقل من خمس دقائق. انتظر خمس دقائق ثم حاول مرة أخرى.",
+  community_return_old_site_answers: "لا يزال الخادم القديم يردّ على عنوان المجتمع. لم يتغيّر شيء. اسأل المسؤول لإتلافه ثم حاول مرة أخرى.",
+  community_return_keys_in_use: "لا يزال الخادم القديم يعمل ويرسل معاملات بمفاتيح المجتمع. لا تحاول قبل أن يتلفه المسؤول، ثم انتظر خمس دقائق.",
+  community_return_address_unread: "تعذّر البحث عن عنوان المجتمع. حاول مرة أخرى بعد دقيقة.",
+  community_return_other_release: "يعمل هذا الخادم بإصدار مختلف عن الخادم المفقود. لم يتغيّر شيء. توقّف واسأل المسؤول.",
+  web2_host_admission_expired: "انتهت صلاحية إذن الإعداد لهذا الخادم. اسأل المسؤول لتجديده.",
+};
 const installRecovery = { action: "install" } as const;
 type Recovery =
   | typeof installRecovery
@@ -185,10 +208,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [sessionRemaining, setSessionRemaining] = createSignal<number | undefined>(undefined);
   const [publishingAnchor, setPublishingAnchor] = createSignal<PublishingClockAnchor | null>(null);
   const [recoveringSpeechSave, setRecoveringSpeechSave] = createSignal(false);
+  const [returnedSite, setReturnedSite] = createSignal(false);
   const setSnapshot = (next: Web2Snapshot) => {
     // The recovery read may find the runner still working. Keep the warning
     // through busy snapshots until the state poll sees an idle runner.
     if (!next.view.busy) setRecoveringSpeechSave(false);
+    if (next.view.returned || (next.view.publishing?.grantAttached && !next.view.publishing.attached && !next.view.observation))
+      setReturnedSite(true);
     if (next.sessionRemainingSeconds !== undefined) {
       const anchor = createSessionAnchor(next.sessionRemainingSeconds);
       setSessionAnchor(anchor);
@@ -335,7 +361,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         setFailure(null);
         setSpeechDetour(false);
         // Also after a reload, which opens an unanswered save's page by itself.
-        if (isLive()) setSettingsOpen(true);
+        if (isLive() && !storageNeedsReturn()) setSettingsOpen(true);
       } else {
         go("wallet");
       }
@@ -360,13 +386,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   };
   // A retained reservation owns the next step even before an origin is issued.
   const continuation = () => Boolean(view()?.selection || view()?.communityAddress);
+  const returning = () => Boolean(view()?.returned || returnedSite());
   const isLive = () => continuation() && stage().page === "live";
+  const storageNeedsReturn = () => isLive() && returning() && media()?.state === "empty";
   // Something new that waits for the owner opens Settings, so that it is never
   // hidden behind the finished page's button. It stays open once that is settled.
   createEffect(
     () => ({
       known: Boolean(snapshot()),
-      live: isLive(),
+      live: isLive() && !storageNeedsReturn(),
       needs: ownerNeeds(view()),
       left: needsLeft(),
     }),
@@ -510,16 +538,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       if (storageAction && !stopped.detail && isWeb2TransportError(e)) {
         stopped.detail = "Storage didn’t answer in time. Try again, or change the storage key.";
       }
-      if (new URLSearchParams(location.search).get("lang") === "ar") {
-        if (stopped.code === "web2_activation_approval_mismatch")
-          stopped.detail = "لم تطابق الموافقة السجلّ المحفوظ. توقّف واسأل المسؤول.";
-        if (stopped.code === "web2_activation_readback_pending")
-          stopped.detail = "حُفظت موافقتك. لم يردّ المجتمع بعد. حاول مرة أخرى.";
-        if (stopped.code === "web2_activation_readback_refused")
-          stopped.detail = "تعذّر التحقّق من المجتمع. توقّف واسأل المسؤول.";
-        if (stopped.code === "web2_private_practice_capabilities_inactive")
-          stopped.detail = "حُفظت موافقتك. الأنشطة غير جاهزة بعد. حاول مرة أخرى.";
-      }
+      if (new URLSearchParams(location.search).get("lang") === "ar" && stopped.code && AR_STOPPED[stopped.code])
+        stopped.detail = AR_STOPPED[stopped.code];
       const correction = addressCorrection(stopped.code);
       if (correction) stopped.detail = correction;
       const speechBlocked = stopped.code === "web2_speech_credential_required" || stopped.code === "web2_speech_check_required";
@@ -534,7 +554,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       try {
         setSnapshot(await api.state());
         if (storageBlocked) setStorageDetour(true);
-        if (speechBlocked && !continuation()) go("speech");
+        if (speechBlocked) {
+          if (continuation()) setSpeechDetour(true);
+          else go("speech");
+        }
         if (recovery?.action === "install" && nextFailure?.kind === "stopped" && savedInstallResolved()) {
           resetAttempts();
           setFailure(null);
@@ -1346,7 +1369,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     return seen === "found" ? undefined : seen;
   };
   /** The optional step before the finish page. */
-  const telegramStep = () => offersTelegramStep({ telegram: telegram(), skipped: skippedTelegram() });
+  const telegramStep = () => offersTelegramStep({ telegram: telegram(), skipped: skippedTelegram(), returned: returning() });
   async function telegramAct(
     action: "telegram-connect" | "telegram-check" | "telegram-disconnect" | "telegram-skip",
     input: Record<string, unknown>,
@@ -1391,7 +1414,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     if (tg?.state === "connected" && tg.cleanupPending && (telegramCleanupAutoTried() || tg.cleanupCustodyMissing))
       return "bot";
     const requested = Boolean(pendingTelegram()) && pendingTelegram() !== leftTelegram();
-    return opensTelegramFirst({ telegram: tg, skipped: skippedTelegram(), requested }) ? "connect" : "live";
+    return opensTelegramFirst({ telegram: tg, skipped: skippedTelegram(), requested, returned: returning() }) ? "connect" : "live";
   };
   /** Leaving a save does not answer it: its request is kept for the next
    * visit to the page. */
@@ -1985,7 +2008,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       return { page: "approve", kind: "publish", approve: () => approvePublishing(v, terms!) };
     }
     // A community that comes back has its permission, but no site here yet.
-    if (publishing.grantAttached && !publishing.attached && !v.observation) return installStage();
+    if (publishing.grantAttached && !publishing.attached && !installRunning()) return installStage();
     if (!publishing.attached) {
       if (!publishing.pending && !publishing.live)
         return { page: "approve", kind: "publish", expired: true, approve: () => send("publishing-attach") };
@@ -2105,16 +2128,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     });
   };
   const recoveringEffect = () => {
-    const v = view();
-    if (!v) return false;
-    return Boolean(
-      v.publishing?.pending ||
-        v.activation?.pending ||
-        v.activation?.waitingForSafeBlock ||
-        v.installationUnconfirmed ||
-        v.observation?.state === "starting" ||
-        v.registrationRetryRequired,
-    );
+    if (!view()) return false;
+    if (installing() || checkingSent()) return true;
+    const next = nextStage();
+    return next.page === "wait" && Boolean(next.auto && SETTLING_STEPS.has(next.auto[0]));
   };
   const speechNeedsRepair = () =>
     continuation() &&
@@ -2127,7 +2144,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [sawPublishingGap, setSawPublishingGap] = createSignal(false);
   const [reconnecting, setReconnecting] = createSignal(false);
   const shownPage = () =>
-    snapshot() && continuation() && !storageDetour() && !speechDetour() && !speechNeedsRepair()
+    snapshot() && continuation() && !storageDetour() && !storageNeedsReturn() && !speechDetour() && !speechNeedsRepair()
       ? stage()
       : undefined;
   const operatorWait = createMemo(() => {
@@ -2461,13 +2478,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           <Match when={view()?.approvalBlock === "web2_signed_home_required"}>
             <StatusPage kind="stopped" code="web2_signed_home_required" detail="This server doesn’t match its signed installation. Ask the administrator." onAction={tryAgain} />
           </Match>
-          <Match when={!continuation() || storageDetour() || speechDetour() || speechNeedsRepair() || view()?.approvalBlock === "web2_storage_check_required"}>
+          <Match when={!continuation() || storageDetour() || storageNeedsReturn() || speechDetour() || speechNeedsRepair() || view()?.approvalBlock === "web2_storage_check_required"}>
             <Switch>
-              <Match when={storageDetour() || view()?.approvalBlock === "web2_storage_check_required" || (!speechDetour() && !speechNeedsRepair() && activeScreen() === "storage")}>
+              <Match when={storageDetour() || (storageNeedsReturn() && !speechDetour()) || view()?.approvalBlock === "web2_storage_check_required" || (!speechDetour() && !speechNeedsRepair() && activeScreen() === "storage")}>
                 <StoragePage
                   busy={busy() || Boolean(view()?.busy)}
                   error={storagePageError()}
-                  onBack={view()?.approvalBlock === "web2_storage_check_required" ? undefined : () => {
+                  onBack={storageNeedsReturn() || view()?.approvalBlock === "web2_storage_check_required" ? undefined : () => {
                     if (storageDetour()) {
                       setToken("");
                       setStorageError(undefined);

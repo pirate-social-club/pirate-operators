@@ -103,7 +103,12 @@ test("the refusals of a return say what to do about the old server", async (t) =
   refusal = () => otherSites({ hostname: "community.example", own: [], old: [] });
   assert.match(await said("community_return_address_unread"), /address/);
   for (const [code, text] of [["community_return_too_early", /Wait five minutes/], ["community_return_old_site_answers", /old server still answers/],
-    ["community_return_keys_in_use", /old server is still running.*destroyed/]] as const) {
+    ["community_return_keys_in_use", /old server is still running.*destroyed/],
+    ["install_current_authority_changed", /newer copy/],
+    ["owner_authorization_outside_window", /Publishing has expired/],
+    ["web2_host_admission_expired", /setup permission expired/],
+    ["managed_inputs_unavailable", /Publishing isn’t set up/],
+    ["web2_upgrade_in_progress_control_service_refused", /upgrade is in progress/]] as const) {
     refusal = async () => assert.fail(code);
     assert.match(await said(code), text);
   }
