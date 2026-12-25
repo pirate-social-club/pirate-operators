@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { launchDiagnostics, startupReads, startupRpcFetch } from "../deploy/linux/web2-launch.ts";
-import { proofsAtOnce } from "../packages/community/chain.ts";
+import { proofsAtOnce, readBatchingFetch, readRetryingFetch } from "../packages/community/chain.ts";
+import { batchLimitsAsStatus } from "../packages/community/chain-batch-limits.ts";
 import { CommunityError } from "../packages/community/common.ts";
 import { fetchPublicIpfs, preparePin } from "../packages/community/ipfs.ts";
 import type { CommunityDeploymentProfile } from "../services/community-deployment-profile.ts";
@@ -274,14 +275,37 @@ test("startup retries truncated batch streams and rejects oversized batch replie
   assert.deepEqual(truncated.waits, [250]);
 
   let pulled = 0;
+  let cancelled = false;
   const chunk = new Uint8Array(1024 * 1024);
   chunk.fill(0x20);
-  const oversized = openRpc(() => new Response(new ReadableStream({
-    pull(controller) {
-      pulled++;
-      controller.enqueue(chunk);
-    },
-  })));
+  const oversized = openRpc((_parsed, _attempt, init) => {
+    let closed = false;
+    return new Response(new ReadableStream({
+      start(controller) {
+        init?.signal?.addEventListener("abort", () => {
+          cancelled = true;
+          if (!closed) {
+            closed = true;
+            controller.error(init.signal!.reason);
+          }
+        }, { once: true });
+      },
+      pull(controller) {
+        if (closed) return;
+        if (pulled >= 13) {
+          closed = true;
+          controller.close();
+          return;
+        }
+        pulled++;
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        cancelled = true;
+        closed = true;
+      },
+    }));
+  });
   const results = await Promise.allSettled([
     oversized.client.getChainId(),
     oversized.client.getBalance({ address: account(3) }),
@@ -289,15 +313,177 @@ test("startup retries truncated batch streams and rejects oversized batch replie
   assert.deepEqual(results.map((s) => s.status), ["rejected", "rejected"]);
   assert.equal(oversized.requests.length, 1);
   assert.deepEqual(oversized.waits, []);
+  assert.equal(cancelled, true, "expected oversized stream to cancel early");
   assert.ok(pulled <= 12, `expected stream to stop near 10 MiB cap, pulled ${pulled} MiB`);
 });
 
+test("startup falls back immediately on batch-size refusals (bare object or 1-element list) at 13 reads with a cap of 10", async () => {
+  const cases: readonly { name: string; status: number; body: unknown }[] = [
+    {
+      name: "bare -32600 batch size limit exceeded",
+      status: 200,
+      body: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } },
+    },
+    {
+      name: "bare batch too large",
+      status: 200,
+      body: { jsonrpc: "2.0", id: null, error: { code: -32000, message: "batch too large" } },
+    },
+    {
+      name: "bare too many requests in batch",
+      status: 200,
+      body: { jsonrpc: "2.0", id: null, error: { code: -32000, message: "too many requests in batch" } },
+    },
+    {
+      name: "HTTP 400 bare -32600 batch size limit exceeded",
+      status: 400,
+      body: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } },
+    },
+    {
+      name: "1-element list -32600 batch size limit exceeded",
+      status: 200,
+      body: [{ jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } }],
+    },
+    {
+      name: "1-element list too many requests in batch",
+      status: 200,
+      body: [{ jsonrpc: "2.0", id: null, error: { code: -32000, message: "too many requests in batch" } }],
+    },
+    {
+      name: "HTTP 400 1-element list -32600 batch size limit exceeded",
+      status: 400,
+      body: [{ jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } }],
+    },
+  ];
+
+  const thirteen = Array.from({ length: 13 }, (_, i) => i + 1);
+  for (const item of cases) {
+    const fallback = openRpc((parsed) =>
+      Array.isArray(parsed) && parsed.length > 10
+        ? new Response(JSON.stringify(item.body), {
+            status: item.status,
+            headers: { "content-type": "application/json" },
+          })
+        : Response.json(Array.isArray(parsed) ? parsed.map(rpcAnswer) : rpcAnswer(parsed)),
+    );
+    assert.deepEqual(
+      await Promise.all(thirteen.map((n) => fallback.client.getBalance({ address: account(n) }))),
+      thirteen.map((n) => BigInt(n)),
+      item.name,
+    );
+    assert.equal(fallback.requests.filter((r) => r.batch).length, 1, item.name);
+    assert.equal(fallback.requests.length, 14, item.name);
+    assert.deepEqual(fallback.waits, [], item.name);
+
+    // Follow-up burst stays single-read without repeating an oversized batch.
+    assert.deepEqual(
+      await Promise.all([
+        fallback.client.getBalance({ address: account(14) }),
+        fallback.client.getBalance({ address: account(15) }),
+      ]),
+      [14n, 15n],
+      item.name,
+    );
+    assert.equal(fallback.requests.filter((r) => r.batch).length, 1, item.name);
+    assert.equal(fallback.requests.length, 16, item.name);
+  }
+
+  // Same bare-object and 1-element-list batch-size refusals through batchLimitsAsStatus.
+  for (const body of [
+    { jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } },
+    [{ jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } }],
+  ]) {
+    const requests: boolean[] = [];
+    const waits: number[] = [];
+    const send = readBatchingFetch(
+      readRetryingFetch(
+        batchLimitsAsStatus(async (_url, init) => {
+          const parsed = JSON.parse(String(init?.body)) as RpcCall | RpcCall[];
+          requests.push(Array.isArray(parsed));
+          if (Array.isArray(parsed) && parsed.length > 10) {
+            return new Response(JSON.stringify(body), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          return Response.json(Array.isArray(parsed) ? parsed.map(rpcAnswer) : rpcAnswer(parsed));
+        }),
+        async (ms) => { waits.push(ms); },
+      ),
+    );
+    const answers = await Promise.all(
+      thirteen.map(async (n) => {
+        const res = await send("https://rpc.example", {
+          method: "POST",
+          body: JSON.stringify({ jsonrpc: "2.0", id: n, method: "eth_getBalance", params: [account(n)] }),
+        });
+        return ((await res.json()) as { result: string }).result;
+      }),
+    );
+    assert.deepEqual(answers, thirteen.map((n) => `0x${n.toString(16)}`));
+    assert.equal(requests.filter(Boolean).length, 1);
+    assert.equal(requests.length, 14);
+    assert.deepEqual(waits, []);
+  }
+
+  // True throttling wrapped in a 1-element list still retries as a batch without splitting.
+  const wrappedRateLimit = JSON.stringify([
+    { jsonrpc: "2.0", id: null, error: { code: -32005, message: "Rate limit exceeded" } },
+  ]);
+  const throttled = openRpc((parsed, attempt) =>
+    attempt === 1
+      ? new Response(wrappedRateLimit, { status: 200, headers: { "content-type": "application/json" } })
+      : Response.json((parsed as RpcCall[]).map(rpcAnswer)),
+  );
+  assert.deepEqual(
+    await Promise.all([
+      throttled.client.getBalance({ address: account(1) }),
+      throttled.client.getBalance({ address: account(2) }),
+    ]),
+    [1n, 2n],
+  );
+  assert.deepEqual(throttled.requests.map((r) => r.batch), [true, true]);
+  assert.deepEqual(throttled.waits, [250]);
+});
+
+test("startupRpcFetch retries only RETRYABLE_READ_METHODS and sends eth_sendRawTransaction once", async () => {
+  let attempts = 0;
+  const waits: number[] = [];
+  const rpc = startupRpcFetch(
+    async () => {
+      attempts++;
+      return new Response("busy", { status: 503 });
+    },
+    async (ms) => { waits.push(ms); },
+  );
+  const res = await rpc("https://rpc.example", {
+    method: "POST",
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_sendRawTransaction", params: ["0x01"] }),
+  });
+  assert.equal(res.status, 503);
+  assert.equal(attempts, 1);
+  assert.deepEqual(waits, []);
+});
+
 test("startup batch abort keeps remaining callers running and cancels upstream once all callers leave", async () => {
+  const waitBounded = (ready: Promise<void>, label: string) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      ready,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`timed out waiting for ${label}`)), 5_000);
+      }),
+    ]).finally(() => clearTimeout(timer));
+  };
+
   let upstreamSignal: AbortSignal | null | undefined;
   let release!: () => void;
+  let markFirstStarted!: () => void;
   const held = new Promise<void>((resolve) => { release = resolve; });
+  const firstStarted = new Promise<void>((resolve) => { markFirstStarted = resolve; });
   const rpc = startupRpcFetch(async (_url, init) => {
     upstreamSignal = init?.signal;
+    markFirstStarted();
     await held;
     const calls = JSON.parse(String(init?.body)) as RpcCall[];
     return Response.json(calls.map(rpcAnswer));
@@ -310,7 +496,7 @@ test("startup batch abort keeps remaining callers running and cancels upstream o
 
   const one = new AbortController(), two = new AbortController();
   const p1 = ask(1, one.signal), p2 = ask(2, two.signal);
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await waitBounded(firstStarted, "first upstream batch");
   one.abort(new Error("first left"));
   await assert.rejects(p1, /first left/);
   assert.equal(upstreamSignal?.aborted, false);
@@ -320,9 +506,12 @@ test("startup batch abort keeps remaining callers running and cancels upstream o
   let allSignal: AbortSignal | null | undefined;
   let attempts = 0;
   const waits: number[] = [];
+  let markAllStarted!: () => void;
+  const allStarted = new Promise<void>((resolve) => { markAllStarted = resolve; });
   const rpcAll = startupRpcFetch(async (_url, init) => {
     attempts++;
     allSignal = init?.signal;
+    markAllStarted();
     return await new Promise<Response>((_resolve, reject) => {
       init?.signal?.addEventListener("abort", () => reject(init.signal!.reason), { once: true });
     });
@@ -338,7 +527,7 @@ test("startup batch abort keeps remaining callers running and cancels upstream o
     signal: b.signal,
     body: JSON.stringify({ jsonrpc: "2.0", id: 11, method: "eth_blockNumber", params: [] }),
   });
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await waitBounded(allStarted, "second upstream batch");
   a.abort(new Error("a left"));
   b.abort(new Error("b left"));
   await assert.rejects(ra, /a left/);

@@ -60,8 +60,8 @@ import { verifyWeb2LiveSecretCustody } from "./web2-live-release.ts";
 import { verifyWeb2DrawingKeyCustody } from "./web2-drawing-key.ts";
 import { verifyWeb2PirateNamesSecretCustody } from "./web2-pirate-names-release.ts";
 import { assertStartAllowed } from "./maintenance-guard.ts";
-import { READ_RETRY_DELAYS_MS, readBatchingFetch } from "../../packages/community/chain.ts";
-import { isWholeBatchRateLimitError, readBoundedRpcText } from "../../packages/community/chain-batch-limits.ts";
+import { READ_RETRY_DELAYS_MS, RETRYABLE_READ_METHODS, readBatchingFetch } from "../../packages/community/chain.ts";
+import { normalizeBatchRpcResponse } from "../../packages/community/chain-batch-limits.ts";
 import { CommunityError } from "../../packages/community/common.ts";
 import { readBounded } from "../../packages/community/ipfs.ts";
 import {
@@ -358,38 +358,48 @@ async function readAgain(
 const RPC_ATTEMPT_MS = 10_000;
 const CONFIGURATION_BYTES = 65_536;
 
-/** Batched read-only RPC fetch for startup: retries unanswered reads with a
- * per-attempt deadline, enforces the 10 MiB cap inside each batch attempt, and
- * normalizes whole-batch HTTP 200 rate-limit errors for retry. */
+const retryableRpcBody = (body: unknown): boolean => {
+  try {
+    const parsed: unknown = JSON.parse(String(body));
+    const calls = Array.isArray(parsed) ? parsed : [parsed];
+    return (
+      calls.length > 0 &&
+      calls.every((call) =>
+        RETRYABLE_READ_METHODS.has(String((call as { method?: unknown })?.method)),
+      )
+    );
+  } catch {
+    return false;
+  }
+};
+
+/** Batched read-only RPC fetch for startup: retries only retryable read methods
+ * with a per-attempt deadline, enforces the 10 MiB cap inside each batch
+ * attempt, and normalizes whole-batch throttling and batch-size refusals. */
 export function startupRpcFetch(
   send: typeof fetch,
   sleep = defaultStaleSafeSleep,
 ): typeof fetch {
+  const once = async (
+    input: Parameters<typeof fetch>[0],
+    init?: RequestInit,
+  ) => {
+    const deadline = AbortSignal.timeout(RPC_ATTEMPT_MS);
+    const response = await send(input, {
+      ...init,
+      signal: init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline,
+    });
+    if (String(init?.body).startsWith("[")) {
+      return normalizeBatchRpcResponse(response, init);
+    }
+    // Read the body here, so a connection lost halfway is also retried.
+    if (!response.ok) return response;
+    return new Response(await response.arrayBuffer(), response);
+  };
   const retryRead: typeof fetch = (input, init) =>
-    readAgain(async () => {
-      const deadline = AbortSignal.timeout(RPC_ATTEMPT_MS);
-      const response = await send(input, {
-        ...init,
-        signal: init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline,
-      });
-      // Read the body here, so a connection lost halfway is also retried.
-      // Batches read with the 10 MiB bound inside the attempt so an oversized
-      // reply fails before buffering, and a sole rate-limit error on 200 retries.
-      if (!response.ok) return response;
-      if (String(init?.body).startsWith("[")) {
-        const text = await readBoundedRpcText(response);
-        if (response.status === 200 && isWholeBatchRateLimitError(text)) {
-          return new Response(text, { status: 429 });
-        }
-        const type = response.headers.get("content-type");
-        return new Response(text, {
-          status: response.status,
-          statusText: response.statusText,
-          headers: type ? { "content-type": type } : {},
-        });
-      }
-      return new Response(await response.arrayBuffer(), response);
-    }, sleep, init?.signal);
+    retryableRpcBody(init?.body)
+      ? readAgain(() => once(input, init), sleep, init?.signal)
+      : once(input, init);
   return readBatchingFetch(retryRead);
 }
 
