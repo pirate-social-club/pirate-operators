@@ -1384,8 +1384,8 @@ test(
 
       // 8. Post-createObjectURL handoff failure (owner disposal, feed removal, or abort) revokes the allocated Blob URL immediately.
       for (const fault of ["dispose", "remove", "abort"] as const) {
-        const beforeCreated = created.length;
-        const beforeRevoked = revoked.length;
+        const beforeCreated: number = created.length;
+        const beforeRevoked: number = revoked.length;
         const f = makeFixture();
         const pickAbort = new AbortController();
         onCreateUrl = () => {
@@ -1401,11 +1401,12 @@ test(
           await assert.rejects(
             f.ports.readMobileSong!({ kind: "post", postId }, pickAbort.signal),
           );
+          assert.equal(created.length, beforeCreated + 1, fault);
+          assert.deepEqual(revoked.slice(beforeRevoked), [created[beforeCreated]], fault);
         } finally {
           onCreateUrl = undefined;
           f.owner.dispose();
         }
-        assert.equal(created.length, beforeCreated + 1, fault);
         assert.deepEqual(revoked.slice(beforeRevoked), [created[beforeCreated]], fault);
       }
     } finally {
