@@ -9,8 +9,7 @@ import { createCommunityProfileIntegration } from "../shell/profiles/integration
 import { MountedCommunityProfiles } from "../shell/profiles/mounted-routes.tsx";
 import { BlockedAccounts } from "../shell/profiles/blocked-accounts.tsx";
 import { publicProfileAuthor } from "../shell/profiles/pages.tsx";
-import { setAccountRestricted } from "./account-restricted.ts";
-import { RestrictedAccountBanner } from "./restricted-notice.tsx";
+import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, setAccountRestricted, setRestrictedSessionCheck } from "./account-restricted.ts";
 import { render } from "@solidjs/web";
 import {
   createEffect,
@@ -401,7 +400,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       } : null)) setDanceRevision(value => value + 1);
     },
   );
-  onCleanup(() => { setAccountRestricted(false); sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
+  setRestrictedSessionCheck(async () => {
+    await refreshSession({ keep: true });
+    const blocked = !settling() && session()?.blocked === true;
+    setAccountRestricted(blocked);
+    return blocked;
+  });
+  onCleanup(() => { setRestrictedSessionCheck(null); setAccountRestricted(false); sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
   createEffect(
     () => ({ postId: liveWatchPostId(), currentFeed: feed() }),
     ({ postId, currentFeed }) => {
@@ -680,7 +685,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   function danceAccessLost() {
     // The mount filters planned teardown/stale callbacks before this boundary.
-    if (session()?.blocked === true) return;
+    if (!session() || session()?.blocked === true || isAccountRestricted()) return;
     sessionRead++;
     invalidateDance();
     composerRuntime.invalidate();
@@ -2093,7 +2098,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         caps?.upload === true &&
         caps?.publication === true) ||
       videoPublishing();
-    if (!config || !current || !accountId || !caps || !songs || !allowed) {
+    if (!config || !current || current.blocked === true || isAccountRestricted() || !accountId || !caps || !songs || !allowed) {
       composerScope = "";
       return null;
     }
@@ -2144,6 +2149,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     if (chainWaiting() && boot() && session() && !canOpenComposer())
       return { tone: "calm", title: chainWaitWords().title, description: chainWaitWords().posting };
+    if (!bootPending() && sessionReady() && capabilitiesReady() && boot() && session() && (session()?.blocked === true || isAccountRestricted()))
+      return { tone: "calm", title: accountRestrictedSentence(), description: "" };
     if (
       !bootPending() &&
       sessionReady() &&
@@ -2233,7 +2240,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               (!error() &&
                 session() !== null &&
                 Boolean(boot()) &&
-                profileIntegration.state().view.kind === "loading"),
+                !(session()?.blocked === true || isAccountRestricted()) &&
+                (profileIntegration.state().view.kind === "loading" || (profileIntegration.state().view.kind === "unavailable" && isCheckingAccountRestricted()))),
             refreshFeed: async () => {
               const owner = scope.runtime();
               if (!owner) return;
@@ -2810,7 +2818,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       composing={view() === "publish" && (gate().kind === "signed-out" || canOpenComposer() || Boolean(boot() && !settling() && session()?.liveHost === true))}
       onSignIn={() => void startFreshSignIn()}
     >
-      <RestrictedAccountBanner blocked={!settling() && session()?.blocked === true} />
       <Show when={handleState().mode !== null || chooseHandleLoaded()}>
         <DeferredFeatureBoundary
           feature="Handle picker"
@@ -3250,6 +3257,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                                 tone={failure().tone}
                                 title={failure().title}
                                 description={failure().description || undefined}
+                                {...wordsAttrs(failure().title)}
                                 primaryAction={
                                   failure().actionLabel && failure().onAction
                                     ? {

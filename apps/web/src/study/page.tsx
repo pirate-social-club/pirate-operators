@@ -24,7 +24,7 @@ import {
 } from "../live/study-enrollment.ts";
 import { readableError } from "../ui/readable-error.ts";
 import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../live/chain-wait.ts";
-import { accountRestrictedSentence, isAccountRestricted } from "../live/account-restricted.ts";
+import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, recheckIfForbidden } from "../live/account-restricted.ts";
 
 export interface StudyPageProps {
   postId: string;
@@ -150,6 +150,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
     setPublication(null);
     setChecking(false);
     clearActions();
+    recheckIfForbidden(error);
   }
   const enroll = () => {
     if (!props.wallet)
@@ -299,14 +300,14 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
   return (
     <Show
       when={!auth()}
-      fallback={
+      fallback={isCheckingAccountRestricted() ? <StudyLoading onExit={props.onExit} /> : (
         <StudyAuthRequiredState
           title={isAccountRestricted() ? accountRestrictedSentence() : "Sign in to study"}
           description={isAccountRestricted() ? undefined : authMessage()}
           onConnect={isAccountRestricted() ? undefined : props.onConnect}
           onExit={props.onExit}
         />
-      }
+      )}
     >
       <Show
         when={client()}

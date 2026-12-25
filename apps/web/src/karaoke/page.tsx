@@ -48,7 +48,7 @@ import type {
 import { enrollmentDisclosure } from "../live/learning-consent.ts";
 import { readableError, ShownError } from "../ui/readable-error.ts";
 import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../live/chain-wait.ts";
-import { accountRestrictedSentence, isAccountRestricted } from "../live/account-restricted.ts";
+import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, recheckIfForbidden } from "../live/account-restricted.ts";
 export type {
   KaraokeConsentRequest,
   KaraokeWallet,
@@ -245,6 +245,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     setResume(null);
     learningActions?.(null);
     props.onHistoryTicket?.(null);
+    recheckIfForbidden(error);
   }
   const validateEnrollment = (request: KaraokeConsentRequest) => {
     // The disclosure bound by the signature must be the expected one.
@@ -931,7 +932,9 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
   return (
     <Show
       when={!authRequired()}
-      fallback={
+      fallback={isCheckingAccountRestricted() ? (
+        <ActivityStatusShell title="Loading karaoke…" loading exitIcon="close" exitLabel="Back" onExit={props.onExit} asMain mainLabel="Loading karaoke" />
+      ) : (
         <ActivityStatusShell
           title={isAccountRestricted() ? accountRestrictedSentence() : "Sign in to sing"}
           description={isAccountRestricted() ? undefined : authMessage()}
@@ -944,7 +947,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
             !isAccountRestricted() && props.onConnect ? { label: "Sign in", onClick: props.onConnect } : undefined
           }
         />
-      }
+      )}
     >
       <div class="live-karaoke">
         <Show

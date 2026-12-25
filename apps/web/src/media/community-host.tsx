@@ -15,6 +15,7 @@ import {
   type SavedSong,
 } from "./community-ui/post-composer.tsx";
 import { ErrorState } from "../ui/error-state.tsx";
+import { wordsAttrs } from "../live-status-locale.ts";
 import type { PostComposerProps } from "./reference/src/features/posts/post-composer/types.ts";
 import {
   acceptsCover,
@@ -118,6 +119,7 @@ export function CommunityComposerHost(props: CommunityComposerHostProps) {
                       tone={failure().tone}
                       title={failure().title}
                       description={failure().description || undefined}
+                      {...wordsAttrs(failure().title)}
                       primaryAction={
                         failure().actionLabel && failure().onAction
                           ? {

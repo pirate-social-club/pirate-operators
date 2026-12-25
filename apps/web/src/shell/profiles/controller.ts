@@ -10,7 +10,8 @@ export interface ProfileIdentity {
   scopeKey: string;
 }
 export type OwnerProfileState =
-  | { kind: "loading" | "anonymous" | "unavailable" }
+  | { kind: "loading" | "anonymous" }
+  | { kind: "unavailable"; forbidden?: true }
   | { kind: "ready"; owner: OwnerProfile };
 export interface ProfileControllerState {
   view: OwnerProfileState;
@@ -105,12 +106,9 @@ export function createProfileController(options: {
       if (task.current())
         emit({
           ...state,
-          view: {
-            kind:
-              error instanceof ProfileRequestError && error.status === 401
-                ? "anonymous"
-                : "unavailable",
-          },
+          view: error instanceof ProfileRequestError && error.status === 401
+            ? { kind: "anonymous" }
+            : { kind: "unavailable", ...(error instanceof ProfileRequestError && error.status === 403 ? { forbidden: true as const } : {}) },
         });
     }
   };
@@ -141,7 +139,9 @@ export function createProfileController(options: {
         (error.status === 401 || error.status === 403);
       emit({
         ...state,
-        ...(authorityLost ? { view: { kind: "unavailable" as const } } : {}),
+        ...(authorityLost
+          ? { view: { kind: "unavailable" as const, ...(error.status === 403 ? { forbidden: true as const } : {}) } }
+          : {}),
         mutation: definite ? "conflict" : "unknown",
       });
     };

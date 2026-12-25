@@ -1,6 +1,7 @@
 import { isServer } from "@solidjs/web";
 import { createEffect, createSignal, onCleanup } from "solid-js";
 import { createProfileClient, type ProfileClient } from "./client.ts";
+import { checkAccountRestricted } from "../../live/account-restricted.ts";
 import {
   createProfileController,
   type ProfileControllerState,
@@ -29,6 +30,8 @@ export function createCommunityProfileIntegration(options: {
     if (disposed) return;
     setStateKey(key());
     setState(value);
+    if (value.view.kind === "unavailable" && value.view.forbidden)
+      void checkAccountRestricted();
   };
   const safeState = (): ProfileControllerState =>
     !disposed && options.ready() && stateKey() === key()
