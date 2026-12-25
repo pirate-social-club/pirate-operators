@@ -17,9 +17,12 @@ import {
   type KaraokeLive,
 } from "../harness/karaoke-live.ts";
 import type { SimulatedAlignment } from "../harness/karaoke-elevenlabs-simulator.ts";
+import type { KaraokeRelaySnapshot } from "../packages/karaoke/audio-relay.ts";
+import { encodeKaraokeBinaryFrame } from "../packages/karaoke/binary-codec.ts";
 import { digest, sign, type Signed, type Ticket } from "../packages/protocol/index.ts";
 import {
   quoteIdOf,
+  songEndMs,
   type KaraokeManifest,
   type OperatorQuote,
 } from "../packages/protocol/payments.ts";
@@ -192,15 +195,30 @@ async function settled(ticketId: Hex) {
   }
   throw new Error(`publication_unsettled:${JSON.stringify(await publication(ticketId))}`);
 }
-/** The take's socket; `stopEarly` leaves after a few seconds, as a learner who exits. */
+/** Sings to the song's end; `stopEarly` leaves after a few seconds, as a learner who exits. */
 async function sing(ticketId: Hex, proof: Hex, stopEarly = false) {
   const socket = await openAttempt(live.mf, ticketId, { proof });
   assert(!("refused" in socket), JSON.stringify(socket));
   if (stopEarly) {
     await live.at(live.now() + 3);
     socket.close();
+    return socket;
   }
-  return socket;
+  const end = songEndMs(timed);
+  for (let ms = 0, sequence = 1; ms < end; ms += 100, sequence++) {
+    socket.ws.send(encodeKaraokeBinaryFrame({
+      protocolVersion: 1, sessionId: ticketId, attemptId: String(socket.ready.attemptId), sequence,
+      type: "audio_chunk", chunkId: sequence, pcm16: new ArrayBuffer(3200), sampleRate: 16000,
+      songStartMs: ms, songEndMs: ms + 100,
+    }));
+    await new Promise((resolve) => setTimeout(resolve, 2));
+  }
+  for (let i = 0; i < 100; i++) {
+    const relay = await operatorValue<KaraokeRelaySnapshot>(`audioRelay:${ticketId}`);
+    if ((relay?.lastAudioEndMs ?? 0) >= end) return socket;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  throw new Error("song_not_heard");
 }
 /** Every public result on the V4 contract, read and verified independently. */
 async function publicResults() {

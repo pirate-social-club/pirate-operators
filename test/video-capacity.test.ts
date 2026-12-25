@@ -812,6 +812,27 @@ test("the local copy of a video stays until the bucket in use has the file", asy
   assert.deepEqual(new Set(asked), new Set(["bucket-in-use"]));
 });
 
+test("a video that the index has lost is asked for, and named every day until the storage has it", async (t) => {
+  const f = await videos(t);
+  const post = await f.publish("ordinary_video"), video = f.service.ports.video!;
+  await f.media.delete(post.renditionKey!);
+  let storage = "missing";
+  video.pin = async () => Response.json({ storage });
+  const notices: string[] = [];
+  t.mock.method(console, "warn", (line: string) => { notices.push(JSON.parse(line).event); });
+  const trimmed = async () => (await f.repository.get(post.id)).renditionTrimmed === true;
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  for (let day = 1; day <= 2; day++) {
+    for (let i = 0; i < 3; i++) await f.service.recover();
+    assert.deepEqual([notices.length, await trimmed()], [day, false]);
+    f.setNow(f.now() + 86_400_000);
+  }
+  assert.deepEqual(new Set(notices), new Set(["video_missing_in_storage"]));
+  storage = "held";
+  await f.service.recover();
+  assert.deepEqual([notices.length, await trimmed()], [2, true]);
+});
+
 test("videos that stay for good keep no other from its turn, however long a round of all pages takes", async (t) => {
   const f = await videos(t);
   const posts = [await f.publish("video_one"), await f.publish("video_two"), await f.publish("video_three")]

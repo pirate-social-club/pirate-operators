@@ -325,6 +325,7 @@ test("a song that the operator withdraws leaves the older ones too", async () =>
   const confirm = () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
     .find((button) => button.textContent!.trim() === "Withdraw")!;
   await soon(() => expect(confirm()).toBeTruthy());
+  expect(document.querySelector('[role="dialog"]')!.textContent).toContain("You can’t undo this.");
   confirm().click();
   await soon(() => expect(all).not.toContain(3));
   await soon(() => expect(location.hash).not.toContain("song-"));

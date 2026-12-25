@@ -69,13 +69,14 @@ export interface AddressesPageProps {
   onAdd?: () => void;
   /** Change a connected domain; the domain name becomes a button. */
   onEdit?: () => void;
+  onBack?: () => void;
   onContinue?: () => void;
 }
 
 export function AddressesPage(props: AddressesPageProps) {
   return (
     <SetupShell step="addresses">
-      <SetupHeading title="Domains" />
+      <SetupHeading onBack={props.onBack} title="Domains" />
       <SetupRow
         addIcon
         addLabel="Add Web2 domain"
