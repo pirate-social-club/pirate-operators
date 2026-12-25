@@ -99,7 +99,7 @@ export function operatorStudyResult(
         attempt.failure === "speech_budget_exhausted"
         ? "Practice is used up today. Try again tomorrow."
         : lesson.speechRetryAfter
-        ? "Speech is busy. Not counted. Try again in a minute."
+        ? "Speech is busy. Try again in a minute."
         : "Couldn’t check that. Record it again.",
     );
   // The server reads an upload body before claiming assessing. A ready

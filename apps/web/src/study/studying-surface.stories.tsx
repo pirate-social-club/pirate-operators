@@ -303,6 +303,22 @@ export const MultipleChoiceWrong: Story = {
   },
 };
 
+/** Not counted: the same line, with Record offered again. */
+export const SpeechBusy: Story = {
+  render: surface({
+    kind: "say_it_back",
+    attemptNumber: 1,
+    exercise: storySayItBackExercise,
+    phase: "idle",
+    submitError: "Speech is busy. Try again in a minute.",
+  }, { lessonProgress }),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(canvas.getByRole("alert")).toHaveTextContent("Speech is busy. Try again in a minute.");
+    await expect(canvasElement.querySelector("[data-study-result]")).toBeNull();
+  },
+};
+
 export const MultipleChoiceSubmitError: Story = {
   render: surface({
     kind: "multiple_choice",

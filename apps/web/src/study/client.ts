@@ -179,7 +179,7 @@ export function createStudyClient(
               : body.error === "study_recording_unavailable"
                 ? "Recording isn’t possible right now. Your lesson is kept. Try again."
               : body.error === "study_speech_retry_later"
-                ? "Speech is busy. Not counted. Try again in a minute."
+                ? "Speech is busy. Try again in a minute."
                 : body.error === "study_recording_too_short"
                   ? "Record at least one second."
                   : chainWaitCode(body.error)
