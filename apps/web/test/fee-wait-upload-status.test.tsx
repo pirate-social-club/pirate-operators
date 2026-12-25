@@ -119,6 +119,25 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
   setItem(normalProcessingItem);
   await shows("Posting your song.", "You can leave this page.");
 
+  const steps = [
+    { key: "checking", state: "done", startedAt: 1 },
+    { key: "saving", state: "current", startedAt: 40_000 },
+    { key: "registering", state: "current", startedAt: 40_000 },
+    { key: "publishing", state: "todo", startedAt: null },
+  ] as const;
+  const report = (observedAt: number) => setItem({ ...normalProcessingItem,
+    view: { status: "processing", submissionId, phase: "publish", observedAt, steps } });
+  report(50_000);
+  await shows("Saving to Filebase (IPFS)", "You can leave this page.");
+  expect(root.querySelectorAll('li[aria-current="step"]')).toHaveLength(2);
+  report(83_000);
+  await shows("Saving to Filebase (IPFS)", "This is taking longer than usual.");
+  setItem({ ...feeWaitItem, view: { status: "processing", submissionId, phase: "publish",
+    reasonCode: "publication_fee_exceeds_cap", observedAt: 120_000,
+    steps: [{ key: "publishing", state: "waiting", startedAt: 60_000 }] } });
+  await shows("Waiting for lower fees.", "Waiting for lower fees.");
+  expect(root.querySelector('li[data-step-state="waiting"]')).toBeTruthy();
+
   // Both audio refusals name their reason on both surfaces and offer no retry.
   for (const [reasonCode, reason] of [
     ["recognition_music_match", "It matches an existing recording."],
@@ -126,6 +145,7 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
   ] as const) {
     setItem({ ...feeWaitItem, view: { status: "processing_failed", submissionId, reasonCode, retryable: false } });
     await vi.waitFor(() => {
+      expect(root.querySelector("ol")).toBeNull();
       for (const surface of ["pending", "posted"]) {
         const element = root.querySelector(`[data-surface="${surface}"]`);
         expect(element?.textContent).toContain(reason);

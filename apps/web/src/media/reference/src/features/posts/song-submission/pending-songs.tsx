@@ -9,6 +9,8 @@ import {
   Type,
   cn,
 } from "../../../../../../design-system.ts";
+import { wordsAttrs } from "../../../../../../live-status-locale.ts";
+import { postingSummary } from "./posting-steps.tsx";
 import type { SongSubmissionView } from "../media-submission/projection.ts";
 import {
   SONG_FAILED_HEADING,
@@ -85,6 +87,10 @@ export function songWaitText(view: SongSubmissionView): string | null {
 }
 
 export function songProcessingStatusText(view: SongSubmissionView): string {
+  if ((view.status === "processing" || view.status === "reconciling") && view.steps) {
+    const summary = postingSummary({ steps: view.steps, reason: view.reasonCode });
+    if (summary) return summary;
+  }
   return songWaitText(view) ?? `${SONG_PUBLISHING_TEXT}.`;
 }
 
@@ -227,6 +233,7 @@ export function PendingSongs(props: PendingSongsProps): JSX.Element {
                 </Show>
                 <Show when={publishing()}>
                   <Type
+                    {...wordsAttrs(songProcessingStatusText(item().view))}
                     class="block"
                     id={statusId}
                     role="status"

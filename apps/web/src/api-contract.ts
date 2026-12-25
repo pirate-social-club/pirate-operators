@@ -221,7 +221,7 @@ export interface CommunityUploadView {
 /** Unix milliseconds. Null means the step has no recorded start. */
 export interface PostingStep {
   key: "checking" | "saving" | "registering" | "publishing" | "timing" | "converting";
-  state: "todo" | "current" | "waiting" | "done" | "failed" | "unavailable";
+  state: "todo" | "current" | "waiting" | "done" | "failed" | "stopped" | "unavailable";
   startedAt: number | null;
 }
 export interface CommunityJobView {

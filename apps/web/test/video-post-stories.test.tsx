@@ -173,7 +173,7 @@ test("the song is read and decoded once, however often its start changes", async
 
 /** Two tabs of one browser: they share the saved copy and its lock, and a host
  * that tells their videos apart by request. */
-function twoTabs() {
+function twoTabs(detailed = false) {
   const community = { id: "0x" + "2".repeat(64), name: "Harbor Collective" };
   const song = { postId: "0x" + "3".repeat(64), title: "Midnight Waves" };
   const timing = { sample_rate_hz: 48_000, policy_revision: 1, min_clip_duration_samples: 3 * 48_000, max_clip_duration_samples: 15 * 48_000 } as const;
@@ -217,6 +217,14 @@ function twoTabs() {
         );
       host.received.push((init.body as File).name);
       states.set(id, "queued");
+    }
+    if (detailed && states.get(id) === "queued") {
+      const ready = init?.method !== "PUT";
+      return Response.json({ id, state: ready ? "ready" : "queued", purpose: "public-feed", canRetry: false,
+        expiresAt: 4_102_444_800_000, observedAt: 2000,
+        steps: ["converting", "saving", "publishing"].map((key, index) => ({
+          key, state: ready ? "done" : index === 0 ? "current" : "todo", startedAt: ready || !index ? 1000 : null,
+        })) });
     }
     const failed = states.get(id) === "failed";
     return Response.json({ id, state: states.get(id), purpose: "public-feed", canRetry: failed, ...(failed ? { error: "media_render_timeout" } : {}), expiresAt: 4_102_444_800_000 });
@@ -492,3 +500,15 @@ test("while the host cannot be asked, the last video's copy stays, also when New
   await vi.waitFor(() => expect(next.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
   expect(host.received).toEqual(["first.mp4", "next.mp4"]);
 }, 40_000);
+
+test("a video with steps stays open through the first status read and reaches Posted once", async () => {
+  const { host, open } = twoTabs(true);
+  const { root, left, post, press } = await open("steps.mp4");
+  await post();
+  await vi.waitFor(() => expect(root.querySelector('li[aria-current="step"]')?.textContent).toBe("Converting"), { timeout: 5_000 });
+  expect(left).not.toHaveBeenCalled();
+  await vi.waitFor(() => expect(root.querySelector("h2")?.textContent).toBe("Posted"), { timeout: 8_000 });
+  await press("Home");
+  expect(left).toHaveBeenCalledWith(false);
+  expect(host.received).toEqual(["steps.mp4"]);
+}, 20_000);

@@ -643,6 +643,7 @@ export class MediaAttemptController {
    * again. Nothing is withdrawn: that would take down the post. */
   openNew() {
     return this.exclusive(async (active) => {
+      const following = this.record?.status?.steps?.length && this.record.status.state !== "ready";
       let answered = false;
       // A reconnect hold is not retried here, as in an automatic restore. For a
       // video the host had, asking retries nothing, and the answer ends the hold.
@@ -653,7 +654,10 @@ export class MediaAttemptController {
         } catch (error) {
           if (!mediaHeldByHost(this.record)) throw error;
         }
-      if (!mediaHeldByHost(this.record)) return this.record;
+      // Keep a post in flight across reload, including the read that first
+      // finds it ready. A later visit can start a new video.
+      if (!mediaHeldByHost(this.record) || (following && this.record?.status?.steps?.length))
+        return this.record;
       active.assert();
       if (answered) await this.ports.storage.remove();
       this.forget(active);

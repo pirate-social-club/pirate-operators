@@ -201,6 +201,8 @@ test("a song the recognition service gives up ends on the site and takes its ear
   assert.deepEqual([job.phase, (job as { error_code?: string | null }).error_code], ["failed", "recognition_original_unresolved"]);
   await communityScheduled(f.application.env).catch(() => {});
   assert.equal(there(), 0);
+  const stopped = await posting(f, owner.cookie, jobId);
+  assert.deepEqual(stopped.map(step => step.state), ["done", "stopped", "failed", "todo"]);
   assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "failed"]));
   assert.equal(f.effects.broadcasts, 0);
   assert.equal(await shown(f), 0);

@@ -202,3 +202,31 @@ test("a posted song can be left for another: only this browser's copy goes", asy
     assert.equal(page.server.writes(), page.writes);
   }
 });
+
+test("a listed song follows its journal through confirmation and waits at most 15 seconds for timing", async () => {
+  const page = await sent();
+  page.server.state.posted = page.server.state.inFeed = page.server.state.listsPosted = true;
+  const publishedAt = 100_000;
+  const report = (phase: string, elapsed: number, state: string) => {
+    page.answers({ phase, errorCode: null }, {
+      publishedAt, observedAt: publishedAt + elapsed,
+      steps: [
+        { key: "publishing", state: phase === "published" ? "done" : "current", startedAt: 80_000 },
+        { key: "timing", state, startedAt: state === "todo" ? null : publishedAt },
+      ],
+    });
+    return page.controller.observe();
+  };
+  assert.equal((await report("catalog_confirm", 0, "todo")).status, "processing");
+  assert.equal((await report("published", 14_999, "current")).status, "processing");
+  const late = await report("published", 15_000, "current");
+  assert.ok(late.status === "published" && late.karaokePending);
+  for (const state of ["done", "unavailable"]) {
+    const finished = await report("published", 1_000, state);
+    assert.ok(finished.status === "published" && !finished.karaokePending);
+  }
+  page.server.state.inFeed = false;
+  assert.equal((await report("published", 59_999, "done")).status, "reconciling");
+  assert.deepEqual(await report("published", 60_000, "done"), posted);
+  assert.equal(page.server.writes(), page.writes);
+});

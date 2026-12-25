@@ -903,7 +903,7 @@ export class CommunitySongController {
       throw new Error("Publication job is not confirmed.");
     const answer = await this.http<CommunityJobView>(
       `/api/jobs/${encodeURIComponent(draft.jobId)}`,
-      {},
+      { headers: { "x-pirate-posting-steps": "1" } },
       signal,
     );
     // The server never takes "posted" back, so neither does this page: a later
@@ -943,7 +943,10 @@ export class CommunitySongController {
           : draft.pending,
     });
     this.assertActive();
-    const progress = publishProgress(job.progress);
+    const detailed = Array.isArray(job.steps) && job.steps.length > 0;
+    const progress = detailed
+      ? { steps: job.steps, observedAt: job.observedAt }
+      : publishProgress(job.progress);
     // Read like a running song, so that it turns published by itself.
     const reason = songSavedReason(job);
     const saved = reason && {
@@ -952,6 +955,15 @@ export class CommunitySongController {
       phase: "publish" as const,
       reasonCode: reason,
     };
+    // On newer servers a receipt can precede catalogue confirmation. Keep
+    // observing the same job, including a replacement after a lost block.
+    const elapsed = (job.observedAt ?? 0) - (job.publishedAt ?? 0);
+    const timing = detailed && job.phase === "published" &&
+      job.steps!.some(step => step.key === "timing" && step.state === "current");
+    if (detailed && reason !== "publication_outdated_posted" &&
+        ((reason === "publication_posted" && RUNNING_PHASES.includes(job.phase)) ||
+          (timing && elapsed < 15_000)))
+      return { status: "processing", submissionId: draft.submissionId, phase: "publish", ...progress };
     // The list takes a posted song before its job has ended. Until it does, a
     // read of the list that fails changes nothing: the song stays posted.
     const early = job.phase !== "published" && reason === "publication_posted" &&
@@ -972,12 +984,12 @@ export class CommunitySongController {
       // A posted song that the feed does not show yet stays posted.
       if (feed.communityId !== draft.communityId || matches.length !== 1)
         return (
-          saved || {
+          (detailed && elapsed < 60_000 && reason !== "publication_outdated_posted" ? null : saved) || {
             status: "reconciling",
             submissionId: draft.submissionId,
             resumable: false,
             reasonCode: null,
-            ...progress,
+            ...(!detailed ? progress : {}),
           }
         );
       const proof = await look<{
@@ -1000,6 +1012,7 @@ export class CommunitySongController {
         submissionId: draft.submissionId,
         postId: draft.postId!,
         postHref: `/#song-${draft.postId}`,
+        ...(timing ? { karaokePending: true as const } : {}),
       };
     }
     if (saved) return saved;

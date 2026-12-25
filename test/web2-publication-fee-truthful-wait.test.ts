@@ -92,11 +92,14 @@ async function publicationWaitFixture() {
       .bind(intentJson),
   ]);
 
-  async function ownerGetJobView() {
+  async function ownerGetJobView(detailed = false) {
     const response = await communityReleaseApi(
       new Request(`${ORIGIN}/api/jobs/job`, {
         method: "GET",
-        headers: { cookie: `__Host-community_session=${sessionCookie}` },
+        headers: {
+          cookie: `__Host-community_session=${sessionCookie}`,
+          ...(detailed ? { "x-pirate-posting-steps": "1" } : {}),
+        },
       }),
       {
         DB: f.db,
@@ -116,6 +119,7 @@ async function publicationWaitFixture() {
       errorCode: string | null;
       catalog?: { state: string; stage: string };
       progress?: { completed: number; total: number };
+      steps?: { key: string; state: string; startedAt: number | null }[];
       resumable: boolean;
     };
   }
@@ -209,6 +213,9 @@ test("driver.prepare publication_fee_exceeds_cap surfaces truthful errorCode via
     assert.equal(highFeeView.errorCode, "publication_fee_exceeds_cap");
     assert.equal(highFeeView.catalog?.state, "pending");
     assert.equal(highFeeView.resumable, false);
+    const detailed = await f.ownerGetJobView(true);
+    assert.equal(detailed.progress, undefined);
+    assert.deepEqual(detailed.steps?.at(-1), { key: "publishing", state: "waiting", startedAt: null });
 
     // Once lease expires and fee drops below cap (no manual resume), leaseJob atomically clears error_code and advances publication -> catalog_confirm -> published.
     time = afterHighFee.lease_until + 1;

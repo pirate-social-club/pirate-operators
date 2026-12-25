@@ -10,6 +10,8 @@ import {
   Spinner,
   Type,
 } from "../../../../../../design-system.ts";
+import { SongState, SongStateFrame } from "../song-submission/posted-song.tsx";
+import { PostingSteps, postingWords } from "../song-submission/posting-steps.tsx";
 import { SongExcerptComposer } from "../post-composer/song-excerpt-composer.tsx";
 import {
   OriginalVideoCaptureSurface,
@@ -91,6 +93,9 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
   // Decided once: turning the page over halfway would drop the chosen song.
   const phone = createPhoneLayout();
   const page = !mobile && !untrack(phone);
+  const words = postingWords();
+  const following = () => !uploading() && completedUpload() && !!record()?.status?.steps?.length;
+  const ready = () => record()?.status?.state === "ready";
   let picker: HTMLInputElement | undefined;
   let viewfinder: HTMLVideoElement | undefined;
   // Counts the chosen part of the song down. The take itself runs a moment
@@ -230,7 +235,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
   return (
     <section class="relative grid gap-3" aria-label="Video composer">
       {/* The song choice is a screen of its own and names itself. */}
-      <Show when={page ? !editing() && !reviewVisible() : !(editing() && songSheetOpen())}>
+      <Show when={!following() && (page ? !editing() && !reviewVisible() : !(editing() && songSheetOpen()))}>
         <h1 class="sr-only">
           {reviewVisible() ? "Review" : record() || flow.unreadable() || !mobile ? "Video" : "New video"}
         </h1>
@@ -469,7 +474,19 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
           onExit={props.onExit}
         />
       </Show>
-      <Show when={record() && !reviewVisible()}>
+      <Show when={following()}>
+        <SongStateFrame video closeLabel={words.closeVideo} onClose={props.onExit}
+          reserveAction={!ready()}
+          action={ready() && <Button class="w-full" size="lg" onClick={posted}>{words.home}</Button>}>
+          <Show when={ready()} fallback={
+            <PostingSteps video steps={record()!.status!.steps!} observedAt={record()!.status!.observedAt}
+              reason={record()!.status!.error} />
+          }>
+            <SongState mark="done" title={words.posted} detail={words.video} />
+          </Show>
+        </SongStateFrame>
+      </Show>
+      <Show when={record() && !reviewVisible() && !following()}>
         <ActionFooterShell
           class="bg-background text-foreground"
           bodyClass={uploading() ? "flex flex-col" : undefined}

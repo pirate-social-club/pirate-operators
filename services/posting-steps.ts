@@ -47,25 +47,34 @@ export function songPosting(job: PostingColumns & {
 }) {
   const operations: Operation[] = JSON.parse(job.operations);
   const sequence = jobSteps(job);
+  const progress = JSON.parse(job.progress_json);
   const at = ["uncertain", "failed", "held"].includes(job.phase)
-    ? JSON.parse(job.progress_json).resumePhase : job.phase;
+    ? progress.resumePhase ?? sequence.find(step => !(step in progress)) : job.phase;
   const failed = job.phase === "failed";
   const published = job.phase === "published";
   const op = (step: PublicationStep) => operations.find(o => o.step === step);
   const reserve = op("catalog_reserve");
   const pins = operations.filter(o => o.step.startsWith("pin_"));
-  const firstPin = pins.flatMap(o => o.start === null ? [] : [o.start]).sort((a,b) => a-b)[0];
+  const firstPin = pins.flatMap(o => o.start === null ? [] : [o.start]).sort((a, b) => a - b)[0];
   const saved = pins.length === 3 && pins.every(o => o.status === "confirmed");
   const steps: PostingStep[] = [];
+  // An ended reservation can have its early pins removed later. Those files
+  // stopped being saved, but the reservation is still the step that failed.
+  const failedStep = at === "catalog_reserve" ? (firstPin === undefined ? "checking" : "registering")
+    : at?.startsWith("pin_") ? "saving" : at === "registration" ? "registering" : "publishing";
   function add(key: PostingStep["key"], start: number | null | undefined, done: boolean, active: boolean) {
-    steps.push({ key, startedAt: start ?? null, state: done ? "done" : !active ? "todo"
-      : failed ? "failed" : key === "publishing" && unpaid(job.error_code) ? "waiting" : "current" });
+    const state = failed && key === failedStep ? "failed"
+      : done ? "done" : !active ? "todo"
+      : failed ? "stopped"
+      : job.phase === "held" || (key === "publishing" && unpaid(job.error_code)) ? "waiting"
+      : "current";
+    steps.push({ key, startedAt: start ?? null, state });
   }
   // Only an identified song starts its pins. A reservation can also finish
   // outright, without an intermediate enrollment wait.
   const identified = firstPin !== undefined || reserve?.status === "confirmed";
   if (sequence.includes("catalog_reserve"))
-    add("checking", reserve?.start, identified, reserve?.start != null || failed);
+    add("checking", reserve?.start, identified, reserve?.start != null);
   add("saving", firstPin, saved, firstPin !== undefined || at?.startsWith("pin_"));
   if (sequence.includes("catalog_reserve"))
     add("registering", firstPin === undefined ? reserve?.end : Math.min(firstPin, reserve?.end ?? firstPin),
