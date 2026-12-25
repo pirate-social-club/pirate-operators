@@ -1188,6 +1188,9 @@ test("production bootstrap requires cfg.speech and wires installed Wizard Telegr
     if (method === "getMe") {
       return Response.json({ ok: true, result: { id: Number(bot.id), is_bot: true, username: bot.username } });
     }
+    if (method === "getWebhookInfo") {
+      return Response.json({ ok: true, result: { url: telegramWebhooks.get(bot.id)?.url ?? "" } });
+    }
     if (method === "setWebhook") {
       telegramWebhooks.set(bot.id, {
         url: String(body.url ?? ""),
@@ -2070,6 +2073,7 @@ test("community-telegram-service binds credentials to immutable generation files
     [bot2Token, { id: bot2Id, username: "genboundtwobot" }],
   ]);
   const secretsByBot = new Map<string, string>();
+  const webhooksByBot = new Map<string, string>();
   const deliveredCalls: Array<{ botId: string; token: string; method: string }> = [];
   let delayNextSetWebhookMs = 0;
 
@@ -2090,6 +2094,9 @@ test("community-telegram-service binds credentials to immutable generation files
     if (method === "getMe") {
       return Response.json({ ok: true, result: { id: Number(bot.id), is_bot: true, username: bot.username } });
     }
+    if (method === "getWebhookInfo") {
+      return Response.json({ ok: true, result: { url: webhooksByBot.get(bot.id) ?? "" } });
+    }
     if (method === "setWebhook") {
       if (delayNextSetWebhookMs > 0) {
         const ms = delayNextSetWebhookMs;
@@ -2097,6 +2104,7 @@ test("community-telegram-service binds credentials to immutable generation files
         await new Promise((r) => setTimeout(r, ms));
       }
       secretsByBot.set(bot.id, String(parsed.secret_token ?? ""));
+      webhooksByBot.set(bot.id, String(parsed.url ?? ""));
       return Response.json({ ok: true, result: true });
     }
     if (method === "setMyCommands") {
@@ -2104,6 +2112,7 @@ test("community-telegram-service binds credentials to immutable generation files
     }
     if (method === "deleteWebhook") {
       secretsByBot.delete(bot.id);
+      webhooksByBot.delete(bot.id);
       return Response.json({ ok: true, result: true });
     }
     deliveredCalls.push({ botId: bot.id, token: token!, method: method! });
@@ -2450,7 +2459,7 @@ test("wizard-managed Telegram DO alarm re-arms on transient 503/throw and comple
   //    and drains the acknowledged update without a second webhook.
   const botId = "9511969501";
   const botToken = `${botId}:AlarmRecoveryBot_0123456789abcdef`;
-  let webhookSecret = "";
+  let webhookSecret = "", webhookUrl = "";
   const deliveredCalls: Array<{ method: string; token: string }> = [];
   const telegramTransport: typeof fetch = async (input, init) => {
     const url = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
@@ -2468,8 +2477,12 @@ test("wizard-managed Telegram DO alarm re-arms on transient 503/throw and comple
     if (method === "getMe") {
       return Response.json({ ok: true, result: { id: Number(botId), is_bot: true, username: "alarmrecoverybot" } });
     }
+    if (method === "getWebhookInfo") {
+      return Response.json({ ok: true, result: { url: webhookUrl } });
+    }
     if (method === "setWebhook") {
       webhookSecret = String(parsed.secret_token ?? "");
+      webhookUrl = String(parsed.url ?? "");
       return Response.json({ ok: true, result: true });
     }
     if (method === "setMyCommands") {
@@ -2477,6 +2490,7 @@ test("wizard-managed Telegram DO alarm re-arms on transient 503/throw and comple
     }
     if (method === "deleteWebhook") {
       webhookSecret = "";
+      webhookUrl = "";
       return Response.json({ ok: true, result: true });
     }
     deliveredCalls.push({ method: method!, token: token! });

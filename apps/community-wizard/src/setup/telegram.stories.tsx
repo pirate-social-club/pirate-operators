@@ -42,6 +42,17 @@ export const TelegramReplyLost: Story = {
   name: "telegram-reply-lost",
   render: () => <ConnectTelegramPage confirming error="unknown" onSkip={back} value="" />,
 };
+export const TelegramBotInUse: Story = {
+  name: "telegram-bot-in-use",
+  render: () => (
+    <ConnectTelegramPage
+      error={{ message: "", settled: true, otherWebhook: "other.example" }}
+      onBack={back}
+      onTakeOver={back}
+      value={token}
+    />
+  ),
+};
 export const TelegramRefused: Story = {
   name: "telegram-refused",
   render: () => (

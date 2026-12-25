@@ -25,7 +25,12 @@ import {
   type StudyingLessonPayload,
   type StudyingRecorder,
 } from "./studying-route-model";
-import { closedLessonWords, lessonIsClosed } from "./closed-lesson.ts";
+import {
+  closedLessonWords,
+  lessonIsClosed,
+  songGoneWords,
+  songIsGone,
+} from "./closed-lesson.ts";
 import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, recheckIfForbidden } from "../live/account-restricted.ts";
 import { StudyingSurface } from "./presentation/studying-surface.tsx";
 import { ActivityStatusShell } from "../ui/activity-status-shell.tsx";
@@ -104,6 +109,7 @@ function initialSurface(payload: StudyingLessonPayload): StudyingSurfaceState {
 function LoadedStudyingLesson(
   props: StudyingRouteViewProps & {
     onAuthHold: (rejection: StudyingAttemptRejection) => void;
+    onSongGone: (rejection: StudyingAttemptRejection) => void;
     onReload: () => void;
     restartError?: string;
     payload: StudyingLessonPayload;
@@ -306,6 +312,10 @@ function LoadedStudyingLesson(
         if (!active) return;
         if (isStudyingAuthError(rejection)) {
           props.onAuthHold(rejection);
+          return;
+        }
+        if (songIsGone(rejection)) {
+          props.onSongGone(rejection);
           return;
         }
         const recordingFailure =
@@ -739,6 +749,15 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
     }
   };
   let requestPending = false;
+  const markSongGone = (rejection: StudyingAttemptRejection) => {
+    generation += 1;
+    requestPending = false;
+    setPayload(undefined);
+    setLoading(false);
+    setLessonClosed(false);
+    setLoadError(rejection);
+    void props.recorder?.cancel?.();
+  };
   const load = (restart = false) => {
     if (requestPending) return;
     requestPending = true;
@@ -763,6 +782,10 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
         if (!active || revision !== generation) return;
         if (isStudyingAuthError(rejection)) {
           holdForAuth(rejection);
+          return;
+        }
+        if (songIsGone(rejection)) {
+          markSongGone(rejection);
           return;
         }
         if (lessonIsClosed(rejection)) setLessonClosed(true);
@@ -807,26 +830,44 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
               )
             }
           >
-            <StudyRouteLoadFailureState
-              description={
-                lessonIsClosed(loadError())
-                  ? closedLessonWords().page
-                  : errorMessage(
-                      loadError(),
-                      (loadError() as unknown) instanceof TypeError
-                        ? "Check your connection."
-                        : "",
-                    )
+            <Show
+              when={!songIsGone(loadError())}
+              fallback={
+                <ActivityStatusShell
+                  title={songGoneWords().title}
+                  tone="calm"
+                  exitIcon="close"
+                  exitLabel="Exit study"
+                  onExit={props.onExit}
+                  primaryAction={
+                    props.onExit
+                      ? { label: songGoneWords().action, onClick: props.onExit }
+                      : undefined
+                  }
+                />
               }
-              onGoHome={props.onExit}
-              onRetry={() => load(lessonClosed())}
-              retryLabel={lessonClosed() ? closedLessonWords().action : undefined}
-              title={
-                lessonIsClosed(loadError())
-                  ? closedLessonWords().title
-                  : "Couldn’t load this lesson"
-              }
-            />
+            >
+              <StudyRouteLoadFailureState
+                description={
+                  lessonIsClosed(loadError())
+                    ? closedLessonWords().page
+                    : errorMessage(
+                        loadError(),
+                        (loadError() as unknown) instanceof TypeError
+                          ? "Check your connection."
+                          : "",
+                      )
+                }
+                onGoHome={props.onExit}
+                onRetry={() => load(lessonClosed())}
+                retryLabel={lessonClosed() ? closedLessonWords().action : undefined}
+                title={
+                  lessonIsClosed(loadError())
+                    ? closedLessonWords().title
+                    : "Couldn’t load this lesson"
+                }
+              />
+            </Show>
           </Show>
         }
       >
@@ -871,6 +912,7 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
               <LoadedStudyingLesson
                 {...props}
                 onAuthHold={holdForAuth}
+                onSongGone={markSongGone}
                 restartError={restartError()}
                 onStudyAgain={() => load(true)}
                 onReload={() => load()}
