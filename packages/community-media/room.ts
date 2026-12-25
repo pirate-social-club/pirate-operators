@@ -27,7 +27,7 @@ export const uploadsLeave = (databases: number) => DISK_RESERVE + 512 * 1024 ** 
   (UPGRADE_DATABASE_COPIES.maintenance + UPGRADE_DATABASE_COPIES.database + 3) * databases;
 
 /** The owner is told from here on, before new posts and Lives stop. */
-const POST_ROOM_LOW = 5 * 1024 ** 3;
+export const POST_ROOM_LOW = 5 * 1024 ** 3;
 /** What Status in the Wizard says about it. Without `left`, the disk could not be read and new posts wait. */
 export interface PostRoom { left?: number; low: boolean; live: boolean }
 export const postRoom = (left: number | undefined, live: boolean): PostRoom =>

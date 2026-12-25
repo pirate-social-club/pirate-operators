@@ -702,7 +702,27 @@ test(
       error.code === "dance_public_reference_unavailable";
     const temporary = (error: unknown) =>
       error instanceof CommunityError && error.status === 503;
-    assert.ok((await lease()).url.endsWith(routine.id + "/playback"));
+    const granted = await lease();
+    assert.ok(granted.url.endsWith(routine.id + "/playback"));
+    const fenceHolds = async () =>
+      (
+        await replica.db
+          .prepare(`SELECT ${granted.fence.sql} AS ok`)
+          .bind(...granted.fence.values)
+          .first<{ ok: number }>()
+      )?.ok;
+    assert.equal(await fenceHolds(), 1);
+    // Toggling renditionTrimmed does not break an in-flight Dance reference fence.
+    await replica.repository.noteTrimmed(await replica.repository.get(routine.id));
+    assert.equal(await fenceHolds(), 1);
+    assert.equal(
+      await replica.repository.noteRestored(
+        await replica.repository.get(routine.id),
+        Date.now(),
+      ),
+      true,
+    );
+    assert.equal(await fenceHolds(), 1);
     // Nobody can choose the routine of a blocked member, whose video is hidden.
     const blocked = blockKey((await replica.repository.get(routine.id)).accountId);
     await replica.db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'1')").bind(blocked).run();

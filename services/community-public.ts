@@ -31,6 +31,7 @@ import {
 } from "./community-registration-block.ts";
 import {
   bucketOfPublicIpfsCache,
+  fetchCachedPublicIpfs,
   publicIpfsCacheKey,
   VERIFIED_R2_TTL_MS,
   watchVerifiedR2Stream,
@@ -65,6 +66,11 @@ function rememberVerifiedR2Audio(bucket: R2Bucket, key: string, entry: VerifiedR
     if (oldest === undefined) break;
     map.delete(oldest);
   }
+}
+
+/** Ends a warm local R2 verification entry immediately when a file is dropped from disk. */
+export function forgetVerifiedR2Audio(bucket: R2Bucket, key: string) {
+  verifiedR2Audio.get(bucket)?.delete(key);
 }
 
 function etagMatches(header: string | null, etag: string) {
@@ -786,12 +792,14 @@ export async function publicSongResource(
           write: (uri, digest, data) => ports.contentCache!.write(uri, digest, data),
         }
       : ports.contentCache;
-  const { bytes, gateway } = await fetchPublicIpfs(
+  const { bytes, gateway } = await fetchCachedPublicIpfs(
     audio.uri,
     audio.sha256,
     audio.byteLength,
     ports.transport,
     observedCache,
+    Infinity,
+    r2,
   );
   insist(bytes.length === audio.byteLength, "public_audio_length_changed", 503);
   if (r2 && cacheKey && gateway === localAudioLabel && readMatched && readEtag) {

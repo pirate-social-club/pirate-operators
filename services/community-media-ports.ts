@@ -60,6 +60,9 @@ export interface CommunityMediaPorts {
   quota?: MediaQuota;
   /** Bytes the disk can still take; nothing where that is not known. */
   room?(): Promise<number | undefined>;
+  /** Free upload room read from the host, or undefined if the host did not
+   * answer. Used for trimming so an unread disk never deletes a file. */
+  diskRoom?(): Promise<number | undefined>;
   /** The account of the community's owner, once there is one. */
   owner?(): Promise<string | undefined>;
   /** Frozen by community/Dance admission, never selected by the browser. */

@@ -1,3 +1,4 @@
+import { hexToBytes } from "viem";
 import {
   bytes32,
   canonical,
@@ -11,7 +12,13 @@ import {
   preparePin,
   type PinIntent,
 } from "../packages/community/ipfs.ts";
-import { VERIFIED_R2_TTL_MS, watchVerifiedR2Stream } from "./public-ipfs-cache.ts";
+import { hasMediaRoom } from "../packages/community-media/room.ts";
+import {
+  coalesceBucketWork,
+  VERIFIED_R2_TTL_MS,
+  verifyPublicIpfsBytes,
+  watchVerifiedR2Stream,
+} from "./public-ipfs-cache.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
 import {
   closeUnsentVideoCreate,
@@ -38,6 +45,7 @@ import {
 } from "../packages/community-media/video-pin.ts";
 import {
   failedLimit,
+  MediaError,
   NO_LIMIT,
   requireMedia,
   terminal,
@@ -729,6 +737,17 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord, files: { 
   return repository.save(record, { videoPost: { ...journal, removed: true } });
 }
 
+/** When a video that was just restored or not confirmed may be tried again. */
+export const PINNED_RETRY_MS = 24 * 60 * 60_000;
+const nextTrim = new Map<string, number>();
+export const videoTrimAt = (id: string) => nextTrim.get(id) ?? 0;
+export const deferVideoTrim = (id: string, until: number) => {
+  nextTrim.set(id, until);
+};
+export const clearVideoTrim = (id: string) => {
+  nextTrim.delete(id);
+};
+
 interface VerifiedLocalVideo {
   readonly etag: string;
   readonly version?: string;
@@ -763,6 +782,169 @@ function rememberVerifiedLocalVideo(
     if (oldest === undefined) break;
     map.delete(oldest);
   }
+}
+
+/** Ends a warm local R2 verification entry immediately when a video file is dropped from disk. */
+export function forgetVerifiedLocalVideo(bucket: R2Bucket, key: string) {
+  verifiedLocalVideos.get(bucket)?.delete(key);
+}
+
+async function verifiedLocalVideo(
+  bucket: R2Bucket,
+  key: string,
+  intent: Awaited<ReturnType<typeof verifiedVideo>>,
+): Promise<
+  | {
+      readonly bytes: Uint8Array<ArrayBuffer>;
+      readonly etag?: string;
+      readonly version?: string;
+    }
+  | undefined
+> {
+  try {
+    const object = await bucket.get(key);
+    if (!object) return undefined;
+    const matchedSize = object.size === intent.byteLength;
+    const bytes = await readBoundedStream(object.body, intent.byteLength);
+    await verifyPublicIpfsBytes(
+      intent.uri,
+      intent.sha256,
+      intent.byteLength,
+      bytes,
+    );
+    if (bytes.length !== intent.byteLength) return undefined;
+    return {
+      bytes,
+      etag: matchedSize ? object.etag : undefined,
+      version: matchedSize ? object.version : undefined,
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+const DEFINITIVE_VIDEO_CODES = new Set([
+  "video_post_unavailable",
+  "video_post_missing",
+  "video_song_changed",
+  "video_manifest_invalid",
+]);
+const isDefinitiveRefusal = (error: unknown) =>
+  (error instanceof MediaError || error instanceof CommunityError) &&
+  (error.status === 404 ||
+    error.status === 409 ||
+    error.status === 410 ||
+    DEFINITIVE_VIDEO_CODES.has(error.code));
+
+/** Keeps a fetched published copy again only while the clip is still active,
+ * unhidden and fits in available upload room. Any withdrawal, revocation,
+ * expiry, author block, song withdrawal or on-chain hide prevents retention
+ * and cleans up a racing write immediately. */
+async function restoreLocalVideo(
+  service: CommunityMedia,
+  record: MediaRecord,
+  intent: Awaited<ReturnType<typeof verifiedVideo>>,
+  key: string,
+  bytes: Uint8Array,
+) {
+  const stillAllowed = async () => {
+    const live = await service.openPlayback(record.id, null);
+    const livePublished = "published" in live ? live.published : undefined;
+    return (
+      live.record.revision === record.revision &&
+      live.record.state === "ready" &&
+      live.record.renditionKey === key &&
+      livePublished?.uri === intent.uri &&
+      livePublished?.sha256 === intent.sha256 &&
+      livePublished?.byteLength === intent.byteLength
+    );
+  };
+  let allowed = false;
+  try {
+    allowed = await stillAllowed();
+  } catch (error) {
+    if (isDefinitiveRefusal(error)) throw error;
+    return;
+  }
+  if (!allowed) return;
+  try {
+    if (!(await hasMediaRoom(service.ports.room, bytes.byteLength))) return;
+    forgetVerifiedLocalVideo(service.ports.bucket, key);
+    await service.ports.bucket.put(key, new Uint8Array(bytes), {
+      sha256: hexToBytes(intent.sha256),
+      httpMetadata: { contentType: "video/mp4" },
+    });
+  } catch {
+    return;
+  }
+  let keep = false;
+  let restoredRow = false;
+  let refusal: unknown;
+  try {
+    restoredRow = await service.ports.repository.noteRestored(
+      record,
+      service.ports.now(),
+    );
+    keep = restoredRow && (await stillAllowed());
+  } catch (error) {
+    if (isDefinitiveRefusal(error)) refusal = error;
+    keep = false;
+  }
+  if (!keep) {
+    forgetVerifiedLocalVideo(service.ports.bucket, key);
+    await service.ports.bucket.delete(key).catch(() => {});
+    forgetVerifiedLocalVideo(service.ports.bucket, key);
+    if (restoredRow && record.renditionTrimmed)
+      await service.ports.repository.noteTrimmed(record).catch(() => {});
+    if (refusal) throw refusal;
+    return;
+  }
+  deferVideoTrim(record.id, service.ports.now() + PINNED_RETRY_MS);
+}
+
+async function resolvedVideoBytes(
+  service: CommunityMedia,
+  record: MediaRecord,
+  intent: Awaited<ReturnType<typeof verifiedVideo>>,
+): Promise<Uint8Array<ArrayBuffer>> {
+  const video = service.ports.video;
+  requireMedia(video, "media_publication_unavailable", 503);
+  const key = record.renditionKey;
+  requireMedia(key, "media_not_ready", 409);
+  const bucket = service.ports.bucket;
+  return coalesceBucketWork(
+    bucket,
+    `video:${key}\n${intent.uri}\n${intent.sha256}\n${intent.byteLength}`,
+    async () => {
+      const local = await verifiedLocalVideo(bucket, key, intent);
+      if (local) {
+        if (local.etag) {
+          rememberVerifiedLocalVideo(bucket, key, {
+            etag: local.etag,
+            version: local.version,
+            uri: intent.uri,
+            sha256: intent.sha256,
+            byteLength: intent.byteLength,
+            verifiedAt: service.ports.now(),
+          });
+        }
+        return local.bytes;
+      }
+      const { bytes } = await fetchPublicIpfs(
+        intent.uri,
+        intent.sha256,
+        intent.byteLength,
+        video.reads.transport,
+      );
+      requireMedia(
+        bytes.length === intent.byteLength,
+        "media_rendition_mismatch",
+        503,
+      );
+      await restoreLocalVideo(service, record, intent, key, bytes);
+      return bytes;
+    },
+  );
 }
 
 export type PublicVideoRangeResult =
@@ -839,45 +1021,7 @@ export async function publicVideoRange(
   } else if (known) {
     bucketVerifiedVideos(bucket).delete(key);
   }
-  let localEtag: string | undefined;
-  let localVersion: string | undefined;
-  let localMatched = false;
-  const localCacheLabel = "r2:verified-local-video";
-  const { bytes, gateway } = await fetchPublicIpfs(
-    intent.uri,
-    intent.sha256,
-    intent.byteLength,
-    video.reads.transport,
-    // The rendition is a read-only cache for this MP4 only. Manifest reads
-    // keep their own cache. A late playback cannot recreate withdrawn bytes.
-    {
-      label: localCacheLabel,
-      async read(_uri, _digest, maximum) {
-        const object = await bucket.get(key);
-        if (!object) return;
-        localEtag = object.etag;
-        localVersion = object.version;
-        localMatched = object.size === intent.byteLength;
-        return readBoundedStream(object.body, maximum);
-      },
-      async write() {},
-    },
-  );
-  requireMedia(
-    bytes.length === intent.byteLength,
-    "media_rendition_mismatch",
-    503,
-  );
-  if (gateway === localCacheLabel && localMatched && localEtag) {
-    rememberVerifiedLocalVideo(bucket, key, {
-      etag: localEtag,
-      version: localVersion,
-      uri: intent.uri,
-      sha256: intent.sha256,
-      byteLength: intent.byteLength,
-      verifiedAt: service.ports.now(),
-    });
-  }
+  const bytes = await resolvedVideoBytes(service, record, intent);
   return method === "HEAD" ? { kind: "head" } : { kind: "bytes", bytes };
 }
 
@@ -886,32 +1030,7 @@ export async function publicVideoBytes(
   record: MediaRecord,
   intent: Awaited<ReturnType<typeof verifiedVideo>>,
 ) {
-  const video = service.ports.video;
-  requireMedia(video, "media_publication_unavailable", 503);
-  const key = record.renditionKey;
-  requireMedia(key, "media_not_ready", 409);
-  const { bytes } = await fetchPublicIpfs(
-    intent.uri,
-    intent.sha256,
-    intent.byteLength,
-    video.reads.transport,
-    // The rendition is a read-only cache for this MP4 only. Manifest reads
-    // keep their own cache. A late playback cannot recreate withdrawn bytes.
-    {
-      async read(_uri, _digest, maximum) {
-        const object = await service.ports.bucket.get(key);
-        if (!object) return;
-        return readBoundedStream(object.body, maximum);
-      },
-      async write() {},
-    },
-  );
-  requireMedia(
-    bytes.length === intent.byteLength,
-    "media_rendition_mismatch",
-    503,
-  );
-  return bytes;
+  return resolvedVideoBytes(service, record, intent);
 }
 
 /** The create transaction may have reached the chain. Until its retry deadline

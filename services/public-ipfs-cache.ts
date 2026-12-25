@@ -1,21 +1,63 @@
 // Only published public content enters this namespace. No public key-serving
 // route or bucket-access change is introduced; current chain authority is still
 // checked by each caller before resolving these bytes.
-import { hexToBytes, type Hex } from "viem";
+import { hexToBytes, sha256, type Hex } from "viem";
 import {
+  fetchPublicIpfs,
+  preparePin,
   readBoundedStream,
+  type IpfsTransport,
   type PublicIpfsCache,
 } from "../packages/community/ipfs.ts";
 import { ipfsUri } from "../packages/community/manifest-core.ts";
-import { bytes32, insist } from "../packages/community/common.ts";
+import { bytes32, insist, MAX_AUDIO_BYTES } from "../packages/community/common.ts";
 import { hasMediaRoom, type MediaRoom } from "../packages/community-media/room.ts";
 
 const cacheBucket = new WeakMap<PublicIpfsCache, R2Bucket>();
 export const bucketOfPublicIpfsCache = (cache?: PublicIpfsCache) =>
   cache ? cacheBucket.get(cache) : undefined;
+const inFlightByBucket = new WeakMap<R2Bucket, Map<string, Promise<unknown>>>();
 
 /** Warm local R2 verification holds for one hour before the next read re-hashes the whole file. */
 export const VERIFIED_R2_TTL_MS = 60 * 60 * 1000;
+
+/** Shares one in-flight miss per bucket and key until it settles. */
+export function coalesceBucketWork<T>(
+  bucket: R2Bucket,
+  key: string,
+  work: () => Promise<T>,
+): Promise<T> {
+  let flights = inFlightByBucket.get(bucket);
+  if (!flights) {
+    flights = new Map();
+    inFlightByBucket.set(bucket, flights);
+  }
+  const existing = flights.get(key) as Promise<T> | undefined;
+  if (existing) return existing;
+  const running = Promise.resolve()
+    .then(work)
+    .finally(() => {
+      if (flights!.get(key) === running) flights!.delete(key);
+    });
+  flights.set(key, running);
+  return running;
+}
+
+export async function verifyPublicIpfsBytes(
+  uri: string,
+  expectedSha256: Hex,
+  maximum: number,
+  bytes: Uint8Array,
+) {
+  insist(bytes.length <= maximum, "ipfs_content_too_large", 503);
+  insist(sha256(bytes) === expectedSha256, "ipfs_digest_mismatch", 503);
+  // A correct file hash is not the root CID for a multi-block file.
+  const root = await preparePin(
+    bytes,
+    bytes.length > MAX_AUDIO_BYTES ? "video/mp4" : "application/json",
+  );
+  insist(root.uri === uri, "ipfs_root_mismatch", 503);
+}
 
 /**
  * Wraps a warm R2 stream so any read error, short read (truncated disk blob),
@@ -113,4 +155,25 @@ export function publicIpfsCache(media: R2Bucket, room?: MediaRoom): PublicIpfsCa
   };
   cacheBucket.set(cache, media);
   return cache;
+}
+
+/** Reads verified public IPFS content through `cache`, coalescing concurrent
+ * misses per bucket and key when a bucket is known. */
+export async function fetchCachedPublicIpfs(
+  uri: string,
+  expectedSha256: Hex,
+  maximum: number,
+  send?: IpfsTransport,
+  cache?: PublicIpfsCache,
+  deadline = Infinity,
+  coalesceBucket?: R2Bucket,
+) {
+  const bucket = coalesceBucket ?? bucketOfPublicIpfsCache(cache);
+  if (!bucket || deadline !== Infinity) {
+    return fetchPublicIpfs(uri, expectedSha256, maximum, send, cache, deadline);
+  }
+  const key = `${publicIpfsCacheKey(uri, expectedSha256)}\n${maximum}`;
+  return coalesceBucketWork(bucket, key, () =>
+    fetchPublicIpfs(uri, expectedSha256, maximum, send, cache),
+  );
 }
