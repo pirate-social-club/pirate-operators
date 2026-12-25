@@ -1045,7 +1045,7 @@ test("video 4xx refusals pause 10m, allow key rotation, recover to public with e
   // Offline status (unchanged batch-30 reader) accepts the cleared prepared row.
   await host.executor.close();
   const statusOk = await host.readOfflineStatus();
-  assert.equal(statusOk.available, true);
+  assert.equal(statusOk.available, true, statusOk.available ? "" : statusOk.reason);
   if (statusOk.available) assert.equal(statusOk.prepared, 1);
   await host.restart();
 
@@ -1226,6 +1226,16 @@ test("rows returned to prepared match batch-30 readers (web2-pin-status, reconci
   assert.equal((await h.executor.video(await reqB(), videoConfig, h.grant, async () => {})).status, 503);
 
   await h.executor.close();
+  // 1. Batch-30 offline status reader (web2-pin-status.ts) runs before opening
+  //    the WAL journal read-only, which would create a -shm sidecar.
+  const offline = await h.readOfflineStatus();
+  assert.equal(offline.available, true, offline.available ? "" : offline.reason);
+  if (offline.available) {
+    assert.equal(offline.prepared, 2);
+    assert.equal(offline.uncertain, 0);
+    assert.equal(offline.running, 0);
+  }
+
   // Verify exact on-disk shape matches batch 30.
   const inspectDb = new DatabaseSync(h.journalPath, { readOnly: true });
   try {
@@ -1242,15 +1252,6 @@ test("rows returned to prepared match batch-30 readers (web2-pin-status, reconci
     }
   } finally {
     inspectDb.close();
-  }
-
-  // 1. Batch-30 offline status reader (web2-pin-status.ts).
-  const offline = await h.readOfflineStatus();
-  assert.equal(offline.available, true);
-  if (offline.available) {
-    assert.equal(offline.prepared, 2);
-    assert.equal(offline.uncertain, 0);
-    assert.equal(offline.running, 0);
   }
 
   // 2. Batch-30 offline video reconciler (reconcile-video-purchase.ts) and
