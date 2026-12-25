@@ -12,7 +12,6 @@ This is testnet software for disposable data. Nothing here is production qualifi
 
 - `apps/web` — Solid community client and static/IPFS release tooling.
 - `apps/community-wizard` — operator setup wizard for the Linux/Web2 journey.
-- `apps/creator-spike` — isolated creator-wallet testnet spike; not a pilot dependency.
 - `services` and `packages` — community runtime, publication, learning, media, reward, and protocol implementation.
 - `contracts` — MegaETH application contracts and interfaces.
 - `deploy` — Linux installation and ingress packaging.
@@ -71,7 +70,7 @@ sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256
 
 Set `TEST_SHARD` to `1/4`, `2/4`, `3/4`, or `4/4`. The shard runner writes `.local/root-tests-<shard>.xml`. The image-runtime container probe and the upgrade with a real Docker daemon are separate CI jobs, not part of those root shards.
 
-The root check runs TypeScript, root integration tests, Solidity tests, and the repeatable acceptance harness. Hosted CI additionally runs the Web, Study, Karaoke, Wizard, and Creator suites before `release-ready` can pass; a draft pull request runs only type checks and the tests near its change. Local acceptance uses real handlers, cryptography, WebSockets, SQLite persistence, and Anvil; external providers and payment services are explicit simulations. Fixture keys are public test material only.
+The root check runs TypeScript, root integration tests, Solidity tests, and the repeatable acceptance harness. Hosted CI additionally runs the Web, Study, Karaoke and Wizard suites before `release-ready` can pass; a draft pull request runs only type checks and the tests near its change. Local acceptance uses real handlers, cryptography, WebSockets, SQLite persistence, and Anvil; external providers and payment services are explicit simulations. Fixture keys are public test material only.
 
 ## Current documentation
 

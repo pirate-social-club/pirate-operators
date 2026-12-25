@@ -151,7 +151,7 @@ or the combined hosted journey.
 ## Required CI and merge path
 
 Advance main through a reviewed pull request, never a direct push. Before
-merging, require the complete current-base CI caller, all six suites and
+merging, require the complete current-base CI caller, all five suites and
 `release-ready` on the exact candidate.
 
 A draft pull request runs only draft.yml: every type check, plus the tests near
@@ -160,7 +160,7 @@ the full suites, as does every later push to it and every push to main.
 Run named tests on a branch [with draft.yml](docs/draft-runs.md), not a new workflow.
 
 The caller, `.github/workflows/ci.yml`, owns pull request and main-push
-verification. `release-ready` needs Local, Web, Study, Karaoke, Wizard, Creator
+verification. `release-ready` needs Local, Web, Study, Karaoke, Wizard
 and the `image-runtime-ca` job to succeed. Manual suite runs are diagnostics and
 do not replace the required gate. Keep concurrency in the caller so reused suites cannot cancel one another.
 
