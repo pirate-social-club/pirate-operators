@@ -46,6 +46,7 @@ async function runner(
     useToken: unused,
     goneThrough: async () => 0,
     returnedMultiGeneration: () => false,
+    sameBucket: async () => false,
     removalGeneration: unused,
     dispose() {},
   };

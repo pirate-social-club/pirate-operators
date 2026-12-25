@@ -132,6 +132,8 @@ function lastToken(state: string, names: string[]) {
       // The token after a bucket that was given up may not have stored a file yet.
       if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pin_buckets_gone'").get())
         last = Math.max(last, Number(db.prepare("SELECT max(through)+1 AS last FROM pin_buckets_gone").get()!.last ?? 0));
+      if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pin_removal_bucket_attempts'").get())
+        last = Math.max(last, Number(db.prepare("SELECT max(generation) AS last FROM pin_removal_bucket_attempts").get()!.last ?? 0));
     } finally { db.close(); }
   }
   return last;

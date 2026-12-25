@@ -385,11 +385,58 @@ export async function createCommunityMediaStorage(
       assert(!disposed);
       return lost > 0 && generation <= lost;
     },
+    /** True when both generations were saved on this server (> lost) and name
+     * the same bucket (exact match, or both tokens parse to the same bucket). */
+    async sameBucket(a: number, b: number): Promise<boolean> {
+      assert(!disposed);
+      if (a <= lost || b <= lost) return false;
+      if (a === b) return true;
+      const bucket = async (number: number) => api.useToken(async (token) => bucketOf(token), number);
+      const first = await bucket(a);
+      return first !== undefined && first === (await bucket(b));
+    },
     /** The token that removes a file stored with an older one. Filebase can end that
-     * one when it is replaced, so it is the newest that names the same bucket. The
-     * answer of another bucket says nothing about the file, and may name a namesake. */
-    async removalGeneration(generation: number): Promise<number> {
-      const later = (await generations()).filter((number) => number > generation).reverse();
+     * one when it is replaced, so it is the newest that names the same bucket. On a
+     * returned site that used more than one storage, the generation alone cannot tell
+     * which old bucket holds the file, so probe each connected bucket (newest key per
+     * bucket) for `cid` and ask the one where the file is really found. */
+    async removalGeneration(
+      generation: number,
+      cid?: string,
+      seenGenerations?: readonly number[],
+    ): Promise<number> {
+      assert(!disposed);
+      const list = await generations();
+      if (api.returnedMultiGeneration(generation) && cid) {
+        if (!list.length) return generation;
+        const bucket = async (number: number) => api.useToken(async (token) => bucketOf(token), number);
+        const candidates: number[] = [];
+        const seenBuckets = new Set<string>();
+        for (let i = list.length - 1; i >= 0; i--) {
+          const number = list[i]!;
+          const name = await bucket(number);
+          if (name !== undefined) {
+            if (seenBuckets.has(name)) continue;
+            seenBuckets.add(name);
+          }
+          candidates.push(number);
+        }
+        for (const number of candidates) {
+          const held = await api.useToken((token) => holdsPin(cid, token, send), number);
+          if (held === "held") return number;
+        }
+        if (seenGenerations?.length) {
+          for (const seen of seenGenerations) {
+            if (seen <= lost || !list.includes(seen)) continue;
+            for (const candidate of candidates) {
+              if (await api.sameBucket(seen, candidate)) return candidate;
+            }
+            return seen;
+          }
+        }
+        return candidates[0]!;
+      }
+      const later = list.filter((number) => number > generation).reverse();
       if (!later.length) return generation;
       const bucket = async (number: number) => api.useToken(async (token) => bucketOf(token), number);
       const own = await bucket(generation);

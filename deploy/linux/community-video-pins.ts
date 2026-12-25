@@ -68,6 +68,11 @@ CREATE TABLE IF NOT EXISTS pin_removals_impossible(
 );
 CREATE TABLE IF NOT EXISTS video_pin_removals_unconfirmed(
   operation_id TEXT PRIMARY KEY, since INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS pin_removal_bucket_attempts(
+  operation_id TEXT NOT NULL,
+  generation INTEGER NOT NULL CHECK(generation>0),
+  PRIMARY KEY(operation_id, generation)
 );`;
 
 /** The highest token number whose bucket the owner has given up, or 0. The vault
@@ -167,6 +172,7 @@ export async function removeRoot(
   token: string,
   send: IpfsTransport,
   now: () => number = Date.now,
+  bucketCheck?: { tokenGeneration: number; seenInBucket: boolean },
 ) {
   const ask = (verb: "ls" | "rm") =>
     send(
@@ -198,10 +204,14 @@ export async function removeRoot(
     );
     return body;
   };
-  const attempted = await db
-    .prepare("SELECT 1 FROM video_pin_removal_attempts WHERE operation_id=?")
-    .bind(id)
-    .first();
+  const attempted = bucketCheck
+    ? bucketCheck.seenInBucket
+    : Boolean(
+        await db
+          .prepare("SELECT 1 FROM video_pin_removal_attempts WHERE operation_id=?")
+          .bind(id)
+          .first(),
+      );
   const isRetained = async () => {
     const response = await ask("ls");
     if (response.status !== 200) return (await answer("ls", response)) !== null;
@@ -232,6 +242,14 @@ export async function removeRoot(
     )
     .bind(id)
     .run();
+  if (bucketCheck) {
+    await db
+      .prepare(
+        "INSERT INTO pin_removal_bucket_attempts(operation_id, generation) VALUES(?, ?) ON CONFLICT DO NOTHING",
+      )
+      .bind(id, bucketCheck.tokenGeneration)
+      .run();
+  }
   // A removal without an answer can still arrive, also after a repeat has
   // succeeded. The time stays unless this very request is answered, and then
   // that of an earlier one comes back.
@@ -252,6 +270,58 @@ export async function removeRoot(
     503,
   );
   insist(!(await isRetained()), "video_unpin_pending", 503);
+}
+
+/** Shared removal dispatch for videos and failed song audio. On a returned site
+ * that used more than one storage, asks the connected bucket where `cid` is
+ * really found and treats "not found" as removed only if `cid` was already seen
+ * in that very bucket after the return. */
+export async function removePinnedRoot(
+  db: D1Database,
+  input: Pick<CommunityPinExecutorInputs, "vault" | "now">,
+  send: IpfsTransport,
+  id: string,
+  cid: string,
+  rowGeneration: number,
+  settled: boolean,
+) {
+  if (rowGeneration <= (await bucketsGone(db, input)).through) {
+    await removalImpossible(db, id);
+    return;
+  }
+  const unverifiedBucket = Boolean(input.vault.returnedMultiGeneration?.(rowGeneration));
+  let seenGenerations: number[] = [];
+  if (unverifiedBucket) {
+    const { results } = await db
+      .prepare("SELECT generation FROM pin_removal_bucket_attempts WHERE operation_id=? ORDER BY generation DESC")
+      .bind(id)
+      .all<{ generation: number }>();
+    seenGenerations = results.map((r) => r.generation);
+  }
+  const tokenGeneration = await input.vault.removalGeneration(rowGeneration, cid, seenGenerations);
+  let seenInBucket = false;
+  if (unverifiedBucket) {
+    for (const g of seenGenerations) {
+      if (await input.vault.sameBucket(g, tokenGeneration)) {
+        seenInBucket = true;
+        break;
+      }
+    }
+  }
+  await input.vault.useToken(
+    (token) =>
+      removeRoot(
+        db,
+        id,
+        cid,
+        unverifiedBucket ? false : settled,
+        token,
+        send,
+        input.now,
+        unverifiedBucket ? { tokenGeneration, seenInBucket } : undefined,
+      ),
+    tokenGeneration,
+  );
 }
 
 /** A removal's page names the community's settings. When they change before the
@@ -430,21 +500,7 @@ export function videoPins(
               .bind(id).first<number>("since");
             settled = since !== null && since < now - LATE_ADD_MS;
           }
-          const unverifiedBucket = Boolean(input.vault.returnedMultiGeneration?.(row.generation));
-          if (row.generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
-          else await input.vault.useToken(
-            (token) =>
-              removeRoot(
-                db,
-                id,
-                uri.slice(7),
-                settled && !unverifiedBucket,
-                token,
-                send,
-                input.now,
-              ),
-            await input.vault.removalGeneration(row.generation),
-          );
+          await removePinnedRoot(db, input, send, id, uri.slice(7), row.generation, settled);
         }
       }
       await db

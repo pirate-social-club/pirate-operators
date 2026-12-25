@@ -10,8 +10,7 @@ import type { CommunityPinExecutorInputs } from "./community-publication-pins.ts
 import {
   bucketsGone,
   LATE_ADD_MS,
-  removalImpossible,
-  removeRoot,
+  removePinnedRoot,
 } from "./community-video-pins.ts";
 import { pinRefusalStatus } from "./pin-refusal.ts";
 
@@ -142,9 +141,7 @@ export async function removeSongPin(
         const since = await db.prepare("SELECT since FROM video_pin_removals_unconfirmed WHERE operation_id=?").bind(id).first<number>("since");
         settled = since !== null && since < now - LATE_ADD_MS;
       }
-      if (row.generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
-      else await input.vault.useToken((token) => removeRoot(db, id, uri.slice(7), settled, token, send, input.now),
-        await input.vault.removalGeneration(row.generation));
+      await removePinnedRoot(db, input, send, id, uri.slice(7), row.generation, settled);
     }
   }
   await db.prepare("UPDATE video_pin_removals SET completed=1 WHERE operation_id=?").bind(id).run();

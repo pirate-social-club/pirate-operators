@@ -18,10 +18,13 @@ import {
   videoPinRequest,
   videoPinScope,
 } from "../packages/community-media/video-pin.ts";
+import { signServiceRequest, type ManagedPairing } from "../packages/moderation/pairing.ts";
+import { pinOperationId } from "../packages/release/artifacts.ts";
 import {
   ownerGrantDigest,
   type OwnerBudgetGrant,
 } from "../packages/release/owner-grant.ts";
+import { ownerReleaseKey } from "../packages/release/owner-release.ts";
 import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
 import { openCommunityPinExecutor } from "../deploy/linux/community-publication-pins.ts";
 import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
@@ -407,6 +410,336 @@ test("after a multi-storage return, removing an older file absent from the conne
   // Only once the file is actually found in the connected bucket does removal succeed.
   f.provider.retained = true;
   assert.deepEqual(await (await ret.run(true)).json(), { removed: true });
+});
+
+test("follow-up: copied attempts and failed song audio stay pending under another bucket, and reconnecting the old bucket removes from it", async (t) => {
+  const b64 = (s: string) => Buffer.from(s, "latin1").toString("base64");
+  const tokenA1 = b64("ak1:as1:bucket-a");
+  const tokenA2 = b64("ak2:as2:bucket-a");
+  const tokenB1 = b64("bk1:bs1:bucket-b");
+  const tokenB2 = b64("bk2:bs2:bucket-b");
+
+  const makeMultiBucketSend = () => {
+    const bucketA = new Map<string, Uint8Array>();
+    const bucketB = new Map<string, Uint8Array>();
+    const tokens = new Map<string, Map<string, Uint8Array>>([
+      [tokenA1, bucketA],
+      [tokenA2, bucketA],
+      [tokenB1, bucketB],
+      [tokenB2, bucketB],
+    ]);
+    const rmBuckets: string[] = [];
+    let failRmOn: string | undefined;
+    let loseRmOn: string | undefined;
+    const send = async (req: Request) => {
+      const url = new URL(req.url);
+      if (url.pathname.startsWith("/ipfs/")) {
+        const cid = url.pathname.slice(6);
+        const data = bucketA.get(cid) ?? bucketB.get(cid);
+        return data ? new Response(data.slice()) : new Response("missing", { status: 404 });
+      }
+      const auth = req.headers.get("authorization")?.slice("Bearer ".length) ?? "";
+      const bucket = tokens.get(auth);
+      if (!bucket) return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      const name = bucket === bucketA ? "bucket-a" : "bucket-b";
+      if (url.pathname === "/api/v0/add") {
+        const raw = new Uint8Array(await ((await req.formData()).get("file") as File).arrayBuffer());
+        const pinned = await preparePin(raw, raw.length > 0 ? "video/mp4" : "application/json");
+        const hash = pinned.uri.slice(7);
+        bucket.set(hash, raw);
+        return Response.json({ Hash: hash });
+      }
+      if (url.pathname === "/api/v0/pin/ls") return filebasePinLs(url, bucket.keys());
+      if (url.pathname === "/api/v0/pin/rm") {
+        const target = url.searchParams.get("arg")!;
+        rmBuckets.push(name);
+        if (failRmOn === name) return new Response(JSON.stringify({ error: "refused" }), { status: 503 });
+        bucket.delete(target);
+        if (loseRmOn === name) throw new Error("lost remove reply");
+        return Response.json({ Pins: [target] });
+      }
+      throw new Error(`unexpected ${url.pathname}`);
+    };
+    return {
+      bucketA,
+      bucketB,
+      rmBuckets,
+      revoke: (tok: string) => tokens.delete(tok),
+      setFailRmOn: (name: string | undefined) => { failRmOn = name; },
+      setLoseRmOn: (name: string | undefined) => { loseRmOn = name; },
+      send,
+    };
+  };
+
+  // Helper to stage a multi-bucket server, run placeCommunityReturn, and open vault + pin executor.
+  const stageReturn = async (setupOld: (
+    ctx: {
+      vault: Awaited<ReturnType<typeof openCommunityMediaVault>>;
+      pins: Awaited<ReturnType<typeof openCommunityPinExecutor>>;
+      journalPath: string;
+      mb: ReturnType<typeof makeMultiBucketSend>;
+      grant: OwnerBudgetGrant;
+    },
+  ) => Promise<void>) => {
+    const mb = makeMultiBucketSend();
+    const host = await communityStorageHost(installationId);
+    t.after(() => host.close());
+    const grant = windowGrant(Math.floor(Date.now() / 1000) - 60, Math.floor(Date.now() / 1000) + 3600);
+    const oldRoot = join(host.root, "old");
+    await mkdir(oldRoot, { mode: 0o700 });
+    const oldVault = await openCommunityMediaVault({
+      stateRoot: oldRoot,
+      lease: host.lease,
+      channel: host.channel,
+      keyRef: "community-media",
+      keyGeneration: 1,
+      installationId,
+      send: mb.send,
+    });
+    const oldPins = await openCommunityPinExecutor({
+      stateRoot: oldRoot,
+      lease: host.lease,
+      vault: oldVault,
+      installationId,
+      send: mb.send,
+    });
+    const oldJournal = join(oldRoot, "community-pin-journal", "pin-journal.sqlite");
+    await save(oldVault, tokenA1, null);
+    await setupOld({ vault: oldVault, pins: oldPins, journalPath: oldJournal, mb, grant });
+    await oldPins.close();
+    oldVault.dispose();
+
+    const dir = join(host.root, "returned");
+    const at = (p: string) => join(dir, p);
+    for (const sub of [
+      "",
+      "opened",
+      "opened/state",
+      "opened/state/wizard",
+      "opened/state/wizard/community-pin-journal",
+      "opened/keys",
+      "opened/setup",
+      "opened/setup/public",
+      "state",
+      "state/data",
+      "state/maintenance",
+      "state/plans",
+      "state/wizard",
+      "state/service",
+      "keys",
+      "setup",
+      "setup/public",
+    ]) {
+      await mkdir(at(sub), { mode: 0o700 });
+    }
+    const copiedJournal = at("opened/state/wizard/community-pin-journal/pin-journal.sqlite");
+    const oldDb = new DatabaseSync(oldJournal);
+    try {
+      await backup(oldDb, copiedJournal);
+    } finally {
+      oldDb.close();
+    }
+    const cleanCopy = new DatabaseSync(copiedJournal);
+    cleanCopy.exec("PRAGMA journal_mode=DELETE");
+    cleanCopy.close();
+    await writeFile(
+      at("opened/state/wizard/web2-wizard-original.json"),
+      JSON.stringify({
+        schema: "pirate.web2-wizard-original/1",
+        revision: 1,
+        phase: "running",
+        enrollment: { operations: [{ kind: "registration", state: "consumed" }] },
+      }),
+      { mode: 0o600 },
+    );
+    await writeFile(at("opened/setup/public/identities.json"), "{}", { mode: 0o600 });
+    await placeCommunityReturn({
+      opened: at("opened"),
+      copySha256: "a".repeat(64),
+      state: at("state"),
+      keys: at("keys"),
+      setup: at("setup"),
+    });
+
+    const stateRoot = at("state/wizard");
+    const vault = await openCommunityMediaVault({
+      stateRoot,
+      lease: host.lease,
+      channel: host.channel,
+      keyRef: "community-media",
+      keyGeneration: 1,
+      installationId,
+      send: mb.send,
+    });
+    const pins = await openCommunityPinExecutor({
+      stateRoot,
+      lease: host.lease,
+      vault,
+      installationId,
+      send: mb.send,
+    });
+    t.after(async () => {
+      await pins.close();
+      vault.dispose();
+    });
+    return { mb, vault, pins, grant, journalPath: join(stateRoot, "community-pin-journal/pin-journal.sqlite") };
+  };
+
+  // Case 1: Video seen in bucket A (copied video_pin_removal_attempts row) before return using bucket B;
+  // bucket B cannot mark it removed; reconnecting bucket A (even followed by switching back to B) removes it from A!
+  const vid = await stageReturn(async ({ vault, pins, mb, grant }) => {
+    assert.equal((await pins.video(await request(post, false), config, grant, async () => {})).status, 200);
+    assert.equal(mb.bucketA.has(cid), true);
+    // Bucket A sees the video (writes video_pin_removal_attempts) then refuses rm before the copy.
+    mb.setFailRmOn("bucket-a");
+    await assert.rejects(pins.video(await request(post, true), config, grant, async () => {}), /video_unpin_pending/);
+    mb.setFailRmOn(undefined);
+    // Switch to bucket B (gen 2) and pin a second post in bucket B.
+    await save(vault, tokenB1, 1);
+    const bytesB = new TextEncoder().encode("video-in-bucket-b");
+    const intentB = await preparePin(bytesB, "video/mp4");
+    assert.equal(
+      (await pins.video(await videoPinRequest(config, publisher, second, "video", intentB, bytesB), config, grant, async () => {})).status,
+      200,
+    );
+    assert.equal(mb.bucketB.has(intentB.uri.slice(7)), true);
+  });
+
+  // Connect bucket B first (gen 3): copied attempt from A MUST NOT make B's negative answer succeed!
+  assert.equal((await save(vid.vault, tokenB1, null)).state, "saved");
+  vid.mb.rmBuckets.length = 0;
+  await assert.rejects(
+    vid.pins.video(await request(post, true), config, vid.grant, async () => {}),
+    /video_pin_outcome_unknown/,
+  );
+  assert.equal(vid.mb.bucketA.has(cid), true, "video must still be in bucket A");
+  assert.deepEqual(vid.mb.rmBuckets, [], "bucket B must never be sent rm for bucket A's file");
+
+  // Reconnect bucket A (gen 4), and even switch back to bucket B (gen 5): removal finds video in A and removes from A!
+  assert.equal((await save(vid.vault, tokenA1, 3)).state, "saved");
+  assert.equal((await save(vid.vault, tokenB2, 4)).state, "saved");
+  assert.deepEqual(
+    await (await vid.pins.video(await request(post, true), config, vid.grant, async () => {})).json(),
+    { removed: true },
+  );
+  assert.equal(vid.mb.bucketA.has(cid), false, "video must be removed from bucket A");
+  assert.deepEqual(vid.mb.rmBuckets, ["bucket-a"], "rm must go only to bucket A, not gen 3 / bucket B");
+
+  // Case 2: Lost rm reply on reconnected bucket A followed by same-bucket rotation completes cleanly.
+  const lostRm = await stageReturn(async ({ vault, pins, mb, grant }) => {
+    assert.equal((await pins.video(await request(post, false), config, grant, async () => {})).status, 200);
+    await save(vault, tokenB1, 1);
+    const bytesB = new TextEncoder().encode("video-in-bucket-b-2");
+    const intentB = await preparePin(bytesB, "video/mp4");
+    assert.equal(
+      (await pins.video(await videoPinRequest(config, publisher, second, "video", intentB, bytesB), config, grant, async () => {})).status,
+      200,
+    );
+    assert.equal(mb.bucketA.has(cid), true);
+  });
+  assert.equal((await save(lostRm.vault, tokenB1, null)).state, "saved"); // gen 3 = B
+  assert.equal((await save(lostRm.vault, tokenA1, 3)).state, "saved"); // gen 4 = A
+  lostRm.mb.setLoseRmOn("bucket-a");
+  await assert.rejects(lostRm.pins.video(await request(post, true), config, lostRm.grant, async () => {}), /lost remove reply/);
+  assert.equal(lostRm.mb.bucketA.has(cid), false, "bucket A deleted it before the reply was lost");
+  lostRm.mb.setLoseRmOn(undefined);
+  // Rotate bucket A key to tokenA2 (gen 5) and revoke tokenA1; retry must confirm via sameBucket(4, 5)!
+  assert.equal((await save(lostRm.vault, tokenA2, 4)).state, "saved");
+  lostRm.mb.revoke(tokenA1);
+  assert.deepEqual(
+    await (await lostRm.pins.video(await request(post, true), config, lostRm.grant, async () => {})).json(),
+    { removed: true },
+  );
+
+  // Case 3: Failed song's confirmed audio (removeSongPin) in bucket A after multi-storage return using bucket B.
+  const audioBytes = new TextEncoder().encode("failed-song-audio-bytes");
+  const audioIntent = await preparePin(audioBytes, "audio/mpeg");
+  const audioCid = audioIntent.uri.slice(7);
+  const failedJobId = "failed-song-job-1";
+  const song = await stageReturn(async ({ vault, pins, mb, grant }) => {
+    const releaseKey = ownerReleaseKey(grant, failedJobId);
+    const opId = pinOperationId(releaseKey, "audio");
+    const pinned = await pins.pin(
+      opId,
+      { sha256: releaseKey, period: "test", maximumAdds: 4 },
+      audioIntent,
+      audioBytes,
+      "execute",
+    );
+    assert.equal(pinned.state, "confirmed");
+    assert.equal(mb.bucketA.has(audioCid), true);
+    await save(vault, tokenB1, 1);
+    const bytesB = new TextEncoder().encode("video-in-bucket-b-3");
+    const intentB = await preparePin(bytesB, "video/mp4");
+    assert.equal(
+      (await pins.video(await videoPinRequest(config, publisher, second, "video", intentB, bytesB), config, grant, async () => {})).status,
+      200,
+    );
+  });
+
+  const serviceOrigin = "https://release.example";
+  const pairing: ManagedPairing = {
+    schema: "pirate.managed-pairing/2",
+    chainId: 6343,
+    communityId: config.communityId,
+    communityKey: config.communityKey,
+    installationId: config.installationId,
+    directory: config.directory,
+    controller: config.controller,
+    communityOrigin: config.app.origin,
+    serviceOrigin,
+    enabled: true,
+    budgetPeriod: "test",
+    requestCap: 10,
+  };
+  const authority = {
+    origin: serviceOrigin,
+    ownerGrant: song.grant,
+    pairings: [pairing],
+    currentConfiguration: async () => config,
+  };
+  let nonceSeq = 0;
+  const removeAudioReq = async () => {
+    const nowSec = Math.floor(Date.now() / 1000);
+    const signed = await signServiceRequest(
+      publisher,
+      {
+        action: "release_pin_remove",
+        communityId: config.communityId,
+        communityOrigin: config.app.origin,
+        serviceOrigin,
+        configurationRevision: config.configurationRevision,
+        nonce: hashText(`song-rm-${++nonceSeq}`),
+        issuedAt: nowSec - 5,
+        expiresAt: nowSec + 300,
+      },
+      { jobId: failedJobId, role: "audio" },
+    );
+    return new Request(`${serviceOrigin}/remove`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(signed),
+    });
+  };
+
+  // Connect bucket B first (gen 3): failed song audio in bucket A MUST stay pending!
+  assert.equal((await save(song.vault, tokenB1, null)).state, "saved");
+  song.mb.rmBuckets.length = 0;
+  await assert.rejects(
+    song.pins.remove(await removeAudioReq(), authority),
+    /video_pin_outcome_unknown/,
+  );
+  assert.equal(song.mb.bucketA.has(audioCid), true, "failed song audio must still be in bucket A");
+  assert.deepEqual(song.mb.rmBuckets, []);
+
+  // Reconnect bucket A (gen 4): failed song audio is found in bucket A and removed cleanly!
+  assert.equal((await save(song.vault, tokenA1, 3)).state, "saved");
+  assert.deepEqual(
+    await (await song.pins.remove(await removeAudioReq(), authority)).json(),
+    { removed: true },
+  );
+  assert.equal(song.mb.bucketA.has(audioCid), false, "failed song audio must be removed from bucket A");
+  assert.deepEqual(song.mb.rmBuckets, ["bucket-a"]);
 });
 
 test("the word of the owner does not count if the token sees the files of the lost site", async (t) => {
