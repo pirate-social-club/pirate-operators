@@ -63,6 +63,14 @@ jobs:
       - run: npm run typecheck --prefix apps/creator-spike
       - name: Pinned digests of the managed Workers
         run: node --test test/managed-worker-bundle-pins.test.ts
+      - name: Managed Worker updates and receipts without network access
+        if: steps.near.outputs.managed == 'true'
+        timeout-minutes: 2
+        run: harness/ci/managed-update-tests.sh offline
+      - name: Managed Worker update wrapper in a real user session
+        if: steps.near.outputs.managed == 'true'
+        timeout-minutes: 2
+        run: harness/ci/managed-update-tests.sh wrapper
       - name: Web unit and component tests
         if: steps.near.outputs.web == 'true'
         working-directory: apps/web

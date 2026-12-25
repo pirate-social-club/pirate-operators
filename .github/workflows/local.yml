@@ -173,6 +173,12 @@ jobs:
         run: |
           npm ci --ignore-scripts
           npm ci --ignore-scripts --prefix apps/community-wizard
+      - name: Managed Worker updates and receipts without network access
+        timeout-minutes: 2
+        run: harness/ci/managed-update-tests.sh offline
+      - name: Managed Worker update wrapper in a real user session
+        timeout-minutes: 2
+        run: harness/ci/managed-update-tests.sh wrapper
       - name: Set up a bare host from the six release files
         run: |
           set -euo pipefail

@@ -100,6 +100,10 @@ function select() {
   const touches = (pattern) => changed.some((file) => pattern.test(file));
   const outputs = {
     root: files.length + filtered.length > 0,
+    managed:
+      touches(/^\.github\/workflows\/(draft|local)\.yml$/) ||
+      touches(/^harness\/ci\/(draft-tests\.mjs|managed-update-tests\.sh)$/) ||
+      [...distance.keys()].some((file) => /^harness\/managed-[^/]+\.test\.mjs$/.test(file)),
     solidity: touches(/^(contracts\/|test\/solidity\/|foundry\.toml$)/),
     web: touches(/^apps\/web\//),
     wizard: touches(/^apps\/community-wizard\//),
