@@ -284,9 +284,17 @@ const STORAGE_ERRORS = {
   "missing-config": "Key saved. Community files aren’t confirmed in this storage yet.",
 } as const;
 
+function expectedBucketsSentence(buckets: readonly string[]) {
+  return buckets.length === 1
+    ? `This site’s files are in the bucket ${buckets[0]}.`
+    : `This site’s files are in the buckets ${buckets.join(", ")}.`;
+}
+
 export function StoragePage(
   props: FieldPageProps & {
     error?: keyof typeof STORAGE_ERRORS;
+    /** Known bucket name(s) holding the lost site's files after a return. */
+    expectedBuckets?: readonly string[];
     filebaseUrl?: string;
     onBack?: () => void;
     /** The second choice after "other-bucket". */
@@ -321,13 +329,27 @@ export function StoragePage(
                 : "Save"
             }
             busy={props.busy}
-            error={inField() ? STORAGE_ERRORS[props.error!] : undefined}
+            error={
+              inField()
+                ? props.error === "other-bucket" && props.expectedBuckets?.length
+                  ? `${expectedBucketsSentence(props.expectedBuckets)} Use a key of ${props.expectedBuckets.length === 1 ? "that bucket" : "one of those buckets"}. If the old storage is gone, use this one: songs that aren’t posted yet then have to start again.`
+                  : STORAGE_ERRORS[props.error!]
+                : undefined
+            }
             label="Filebase key"
-            line={{
-              before: "Create a bucket in ",
-              link: { label: "Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" },
-              after: ", then copy its key from Access Keys.",
-            }}
+            line={
+              props.expectedBuckets?.length
+                ? {
+                    before: `${expectedBucketsSentence(props.expectedBuckets)} Copy ${props.expectedBuckets.length === 1 ? "its" : "a"} key from `,
+                    link: { label: "Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" },
+                    after: ".",
+                  }
+                : {
+                    before: "Create a bucket in ",
+                    link: { label: "Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" },
+                    after: ", then copy its key from Access Keys.",
+                  }
+            }
             note={props.error && !inField() ? STORAGE_ERRORS[props.error] : undefined}
             onAction={props.onContinue}
             onBack={props.onBack}

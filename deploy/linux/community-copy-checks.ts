@@ -13,6 +13,7 @@ import { createWeb2SigningJournal } from "../../apps/community-wizard/server/web
 import { savedTelegramState } from "../../apps/community-wizard/server/web2-telegram-setup.ts";
 import { parsePolicyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { APPROVED_INPUTS, NEEDED_TO_POST } from "./community-copy-files.ts";
+import { parseMediaBuckets } from "./community-media-storage.ts";
 import { CHANGED, returnedActivation, returnedHost, returnedPublishing } from "./community-return-files.ts";
 import { copiedEnsAdmission, type EnsAdmission } from "./community-return-names.ts";
 import { refusedApproval, type AttendedGate } from "./web2-attended-import.ts";
@@ -49,6 +50,7 @@ const authorityWhole = (body: Buffer, { upstreamCaSha256 }: HostIdentities) => c
 
 /** Each by itself, and how a return, setup or the first start reads it. */
 export const READ_ALONE: [name: RegExp, read: (body: Buffer, identities: HostIdentities) => unknown][] = [
+  [/^state\/wizard\/community-media-buckets\.json$/, body => parseMediaBuckets(json(body))],
   [/^state\/wizard\/web2-signing-sidecar\.json$/, body => returnedPublishing(body.toString("utf8"))],
   [/^state\/wizard\/web2-activation-sidecar\.json$/, body => returnedActivation(body.toString("utf8"))],
   [/^state\/wizard\/ens-mirror\/web2-ens-mirror-original\.json$/, body => savedEnsMirror(json(body))],

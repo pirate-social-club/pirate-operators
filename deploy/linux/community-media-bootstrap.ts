@@ -4,6 +4,7 @@ import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import {
   createCommunityMediaStorage,
+  MEDIA_BUCKETS_FILE,
   type CommunityMediaStorage,
 } from "./community-media-storage.ts";
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
@@ -56,6 +57,7 @@ export async function openCommunityMediaVault(input: {
     keyRef: input.keyRef,
     keyGeneration: input.keyGeneration,
     installationId: input.installationId,
+    bucketsFile: join(root, MEDIA_BUCKETS_FILE),
     openRemovals: () => openRemovals(root),
     ...(input.send ? { send: input.send } : {}),
   });

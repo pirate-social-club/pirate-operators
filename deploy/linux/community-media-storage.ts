@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
+import { constants } from "node:fs";
 import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
-import { join } from "node:path";
-import { readdir } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { open, readdir, rename, unlink } from "node:fs/promises";
 import {
   readPrivateJSON,
   immutableRecord,
   canonicalDigest,
   evidenceId,
 } from "./installed-records.ts";
-import { privateDirectory, type OperationLease } from "./backend-state.ts";
+import { privateDirectory, syncDirectory, type OperationLease } from "./backend-state.ts";
 import {
   checkPinListAccess,
   type IpfsTransport,
@@ -35,6 +36,9 @@ export interface CommunityMediaStorageInputs {
   keyRef: string;
   keyGeneration: number;
   installationId: string;
+  /** Non-secret per-generation bucket name map persisted outside the secret vault
+   * so daily copies and returns know which bucket each key number belonged to. */
+  bucketsFile?: string;
   send?: IpfsTransport;
   /** Files that were to be removed and are not known to be gone. */
   openRemovals?: () => string[];
@@ -85,6 +89,14 @@ const counted = (check: { pinCount?: number; responseSha256?: string }) =>
   check.pinCount === undefined
     ? {}
     : { pinCount: check.pinCount, responseSha256: check.responseSha256 };
+const BUCKET_NAME = /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/;
+/** Non-secret file beside the vault mapping each key generation to its bucket name. */
+export const MEDIA_BUCKETS_FILE = "community-media-buckets.json";
+export const UNKNOWN_BUCKET = "unknown";
+export interface MediaBucketsRecord {
+  schema: "pirate.community-media-buckets/1";
+  buckets: Record<string, string>;
+}
 /** The bucket that a Filebase token names. A token is the account's key pair and the
  * bucket, joined by colons, in base64. Nothing if this one does not look so. */
 function bucketOf(token: string) {
@@ -92,17 +104,44 @@ function bucketOf(token: string) {
   if (Buffer.from(text, "latin1").toString("base64").replace(/=+$/, "") !== token.replace(/=+$/, "")) return undefined;
   return /^[!-9;-~]+:[!-9;-~]+:([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])$/.exec(text)?.[1];
 }
+export function bucketNameOf(token: string): string {
+  const name = bucketOf(token);
+  return name && name !== UNKNOWN_BUCKET ? name : UNKNOWN_BUCKET;
+}
+export function parseMediaBuckets(raw: unknown): Record<string, string> {
+  assert(typeof raw === "object" && raw !== null && !Array.isArray(raw), "community_media_buckets_invalid");
+  const record = raw as Record<string, unknown>;
+  assert(
+    record.schema === "pirate.community-media-buckets/1" &&
+      typeof record.buckets === "object" &&
+      record.buckets !== null &&
+      !Array.isArray(record.buckets),
+    "community_media_buckets_invalid",
+  );
+  const result: Record<string, string> = {};
+  for (const [key, value] of Object.entries(record.buckets as Record<string, unknown>)) {
+    assert(
+      /^[1-9][0-9]{0,8}$/.test(key) &&
+        typeof value === "string" &&
+        (value === UNKNOWN_BUCKET || BUCKET_NAME.test(value)),
+      "community_media_buckets_invalid",
+    );
+    result[key] = value;
+  }
+  return result;
+}
 const CREDENTIAL_ID = "filebase-ipfs-rpc";
 const fileName = (generation: number) =>
   evidenceId(CREDENTIAL_ID) + "-" + generation + ".json";
 /** Written by a return. The pin journals came back with token numbers up to
  * `last`, and the tokens themselves did not. `last` is 0 if the only number was
- * 1, which the first token here gets again. `roots` are files that the lost
- * site had stored: the first token must see one of them. */
+ * 1, which the first token here gets again. `buckets` names the lost site's
+ * known bucket(s); `roots` is only used when a bucket name is unknown. */
 export const RETURNED_TOKENS = "returned-tokens.json";
 export interface ReturnedTokens {
   schema: "pirate.community-media-returned-tokens/1";
   last: number;
+  buckets?: string[];
   roots?: string[];
 }
 const observationName = (sequence: number) =>
@@ -131,13 +170,60 @@ export async function createCommunityMediaStorage(
       (returned.schema === "pirate.community-media-returned-tokens/1" &&
         Number.isSafeInteger(returned.last) &&
         returned.last >= 0 &&
+        (returned.buckets === undefined ||
+          (Array.isArray(returned.buckets) &&
+            returned.buckets.every(
+              (name) => typeof name === "string" && name !== UNKNOWN_BUCKET && BUCKET_NAME.test(name),
+            ))) &&
         (returned.roots === undefined ||
           (Array.isArray(returned.roots) &&
             returned.roots.every((root) => typeof root === "string" && /^[A-Za-z0-9]+$/.test(root))))),
     "community_media_returned_tokens_invalid",
   );
   const lost = returned?.last ?? 0,
+    expectedBuckets = returned?.buckets ?? [],
     lostRoots = returned?.roots ?? [];
+  let buckets: Record<string, string> = {};
+  if (input.bucketsFile) {
+    const raw = await readPrivateJSON<unknown>(input.bucketsFile).catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (raw !== undefined) buckets = parseMediaBuckets(raw);
+  }
+  async function saveBuckets() {
+    if (!input.bucketsFile) return;
+    const dir = dirname(input.bucketsFile);
+    await privateDirectory(dir);
+    const tmp = join(dir, `.${basename(input.bucketsFile)}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`);
+    const bytes = Buffer.from(
+      JSON.stringify({ schema: "pirate.community-media-buckets/1", buckets } satisfies MediaBucketsRecord) + "\n",
+    );
+    try {
+      const handle = await open(tmp, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
+      try {
+        await handle.writeFile(bytes);
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await rename(tmp, input.bucketsFile);
+      await syncDirectory(dir);
+    } catch (error) {
+      await unlink(tmp).catch(() => {});
+      throw error;
+    }
+  }
+  const knownBucket = (generation: number): string | undefined => {
+    const name = buckets[String(generation)];
+    return name && name !== UNKNOWN_BUCKET ? name : undefined;
+  };
+  const latestForBucket = (name: string, list: number[]): number | undefined => {
+    for (let i = list.length - 1; i >= 0; i--) {
+      if (knownBucket(list[i]!) === name) return list[i]!;
+    }
+    return undefined;
+  };
   /** Settled for good by the first token of this server. */
   let gone: number | undefined;
   const aad = (generation: number) =>
@@ -148,6 +234,30 @@ export async function createCommunityMediaStorage(
         installationId: input.installationId,
       }),
     );
+  async function decryptRecord<T>(record: CipherRecord, action: (token: string) => Promise<T>): Promise<T> {
+    return input.channel.withKey(
+      input.keyRef,
+      input.keyGeneration,
+      async (key) => {
+        const decipher = createDecipheriv(
+          "aes-256-gcm",
+          key,
+          Buffer.from(record.iv, "base64url"),
+        );
+        decipher.setAAD(aad(record.generation));
+        decipher.setAuthTag(Buffer.from(record.tag, "base64url"));
+        const value = Buffer.concat([
+          decipher.update(Buffer.from(record.ciphertext, "base64url")),
+          decipher.final(),
+        ]);
+        try {
+          return await action(value.toString("utf8"));
+        } finally {
+          value.fill(0);
+        }
+      },
+    );
+  }
   async function generations(): Promise<number[]> {
     const prefix = evidenceId(CREDENTIAL_ID) + "-";
     const result: number[] = [];
@@ -262,7 +372,7 @@ export async function createCommunityMediaStorage(
       | { state: "saved"; generation: number; recovered: boolean; notRemoved?: string[] }
       | { state: "declined" }
       | { state: "unavailable" }
-      | { state: "other-bucket" }
+      | { state: "other-bucket"; expectedBuckets?: string[] }
     > {
       assert(!disposed);
       await input.lease.assertHeld();
@@ -274,10 +384,16 @@ export async function createCommunityMediaStorage(
         token.length > 0 && token.length <= 1024 && !/[\s\x00-\x1f]/.test(token),
         "media_storage_token_invalid",
       );
+      const candidateBucket = bucketNameOf(token);
       for (const existing of await generations()) {
         const record = await load(existing);
-        if (record.requestId === requestId)
+        if (record.requestId === requestId) {
+          if (!(String(existing) in buckets)) {
+            buckets[String(existing)] = candidateBucket;
+            await saveBuckets();
+          }
           return { state: "saved", generation: existing, recovered: true, ...leftBehind(record) };
+        }
       }
       const list = await generations();
       const activeGeneration = list.length ? list[list.length - 1]! : null;
@@ -289,17 +405,25 @@ export async function createCommunityMediaStorage(
       const outcome = await checkPinListAccess(token, send);
       if (outcome.state === "declined") return { state: "declined" };
       if (outcome.state === "unavailable") return { state: "unavailable" };
-      // The first token after a return stands in for the lost ones for good. One
-      // of another bucket would never find their files, and could not be corrected.
+      // The first token after a return must belong to a bucket of the lost site
+      // unless the owner confirms the old storage is gone. Known bucket names
+      // answer this directly; file probing is only needed when a name is unknown.
       let oldBucketGone: CipherRecord["oldBucketGone"];
-      if (!list.length && lostRoots.length) {
-        let seen = false;
-        for (const root of lostRoots) {
-          const held = await holdsPin(root, token, send);
-          if (held === "unavailable") return { state: "unavailable" };
-          if ((seen = held === "held")) break;
+      if (!list.length && (expectedBuckets.length || lostRoots.length)) {
+        let seen = candidateBucket !== UNKNOWN_BUCKET && expectedBuckets.includes(candidateBucket);
+        if (!seen && lostRoots.length) {
+          for (const root of lostRoots) {
+            const held = await holdsPin(root, token, send);
+            if (held === "unavailable") return { state: "unavailable" };
+            if ((seen = held === "held")) break;
+          }
         }
-        if (!seen && !oldStorageGone) return { state: "other-bucket" };
+        if (!seen && !oldStorageGone) {
+          return {
+            state: "other-bucket",
+            ...(expectedBuckets.length ? { expectedBuckets: [...expectedBuckets] } : {}),
+          };
+        }
         if (!seen) oldBucketGone = { notRemoved: input.openRemovals?.() ?? [] };
       }
       // Then no number of the lost site may name this token, also not number 1.
@@ -346,6 +470,8 @@ export async function createCommunityMediaStorage(
       } finally {
         value.fill(0);
       }
+      buckets[String(generation)] = candidateBucket;
+      await saveBuckets();
       return { state: "saved", generation, recovered: false, ...(oldBucketGone?.notRemoved.length ? oldBucketGone : {}) };
     },
     /** Recover a possibly-completed save after a lost reply. The request id is
@@ -378,72 +504,40 @@ export async function createCommunityMediaStorage(
       if (first === undefined) return 0;
       return (gone = (await load(first)).oldBucketGone ? first - 1 : 0);
     },
-    /** True when `generation` came from a lost server that used more than one
-     * storage key, so the single token entered after return cannot prove a file
-     * from another old bucket is absent. */
+    /** Known bucket name(s) expected on a returned site before the first key is saved. */
+    expectedBuckets(): string[] {
+      assert(!disposed);
+      return [...expectedBuckets];
+    },
+    /** True only when `generation` came from a multi-generation lost server AND its
+     * bucket name is unknown, so a negative lookup cannot prove removal without a
+     * post-return positive observation in that bucket. */
     returnedMultiGeneration(generation: number): boolean {
       assert(!disposed);
-      return lost > 0 && generation <= lost;
+      return lost > 0 && generation <= lost && knownBucket(generation) === undefined;
     },
-    /** True when both generations were saved on this server (> lost) and name
-     * the same bucket (exact match, or both tokens parse to the same bucket). */
-    async sameBucket(a: number, b: number): Promise<boolean> {
+    /** True when both generations were saved on this server (> lost) and belong to
+     * the same bucket. */
+    sameBucket(a: number, b: number): boolean {
       assert(!disposed);
       if (a <= lost || b <= lost) return false;
-      if (a === b) return true;
-      const bucket = async (number: number) => api.useToken(async (token) => bucketOf(token), number);
-      const first = await bucket(a);
-      return first !== undefined && first === (await bucket(b));
+      return a === b || (knownBucket(a) !== undefined && knownBucket(a) === knownBucket(b));
     },
-    /** The token that removes a file stored with an older one. Filebase can end that
-     * one when it is replaced, so it is the newest that names the same bucket. On a
-     * returned site that used more than one storage, the generation alone cannot tell
-     * which old bucket holds the file, so probe each connected bucket (newest key per
-     * bucket) for `cid` and ask the one where the file is really found. */
-    async removalGeneration(
-      generation: number,
-      cid?: string,
-      seenGenerations?: readonly number[],
-      probeSend?: IpfsTransport,
-    ): Promise<number> {
+    /** The token that removes a file stored with `generation`: the newest local key
+     * naming that same bucket, or null when that bucket is not connected on this
+     * server. Only when the bucket name is unknown does this fall back to the raw
+     * generation (or the first post-return key). */
+    async removalGeneration(generation: number): Promise<number | null> {
       assert(!disposed);
       const list = await generations();
-      if (api.returnedMultiGeneration(generation) && cid) {
-        if (!list.length) return generation;
-        const bucket = async (number: number) => api.useToken(async (token) => bucketOf(token), number);
-        const candidates: number[] = [];
-        const seenBuckets = new Set<string>();
-        for (let i = list.length - 1; i >= 0; i--) {
-          const number = list[i]!;
-          const name = await bucket(number);
-          if (name !== undefined) {
-            if (seenBuckets.has(name)) continue;
-            seenBuckets.add(name);
-          }
-          candidates.push(number);
-        }
-        const transport = probeSend ?? send;
-        for (const number of candidates) {
-          const held = await api.useToken((token) => holdsPin(cid, token, transport), number);
-          if (held === "held") return number;
-        }
-        if (seenGenerations?.length) {
-          for (const seen of seenGenerations) {
-            if (seen <= lost || !list.includes(seen)) continue;
-            for (const candidate of candidates) {
-              if (await api.sameBucket(seen, candidate)) return candidate;
-            }
-            return seen;
-          }
-        }
-        return candidates[0]!;
+      const own = knownBucket(generation);
+      if (own !== undefined) return latestForBucket(own, list) ?? null;
+      if (lost > 0 && generation <= lost) {
+        const first = list[0];
+        if (first === undefined) return generation;
+        const firstBucket = knownBucket(first);
+        return firstBucket !== undefined ? (latestForBucket(firstBucket, list) ?? first) : first;
       }
-      const later = list.filter((number) => number > generation).reverse();
-      if (!later.length) return generation;
-      const bucket = async (number: number) => api.useToken(async (token) => bucketOf(token), number);
-      const own = await bucket(generation);
-      if (own !== undefined)
-        for (const number of later) if ((await bucket(number)) === own) return number;
       return generation;
     },
     /** Resolve the active generation for local publication use only. The
@@ -452,36 +546,16 @@ export async function createCommunityMediaStorage(
       assert(!disposed);
       await input.lease.assertHeld();
       insist(generation === undefined || generation > (await api.goneThrough()), "media_storage_bucket_gone", 409);
-      // The first token of this server stands in for all that the lost one had.
-      const number =
-        generation !== undefined && generation <= lost
-          ? ((await generations())[0] ?? null)
-          : generation;
+      const list = await generations();
+      let number: number | null | undefined = generation;
+      if (generation !== undefined && generation <= lost) {
+        const own = knownBucket(generation);
+        number = own !== undefined ? (latestForBucket(own, list) ?? null) : (list[0] ?? null);
+      }
       const record =
         number === undefined ? await active() : number && (await load(number));
       insist(record, "media_storage_credential_missing", 409);
-      return input.channel.withKey(
-        input.keyRef,
-        input.keyGeneration,
-        async (key) => {
-          const decipher = createDecipheriv(
-            "aes-256-gcm",
-            key,
-            Buffer.from(record.iv, "base64url"),
-          );
-          decipher.setAAD(aad(record.generation));
-          decipher.setAuthTag(Buffer.from(record.tag, "base64url"));
-          const value = Buffer.concat([
-            decipher.update(Buffer.from(record.ciphertext, "base64url")),
-            decipher.final(),
-          ]);
-          try {
-            return await action(value.toString("utf8"));
-          } finally {
-            value.fill(0);
-          }
-        },
-      );
+      return decryptRecord(record, action);
     },
     /** Re-probe the committed credential read-only. The generation itself is
      * never mutated by a check: a declined result is the operator's signal to
@@ -546,6 +620,16 @@ export async function createCommunityMediaStorage(
       disposed = true;
     },
   };
+  // Backfill bucket names once at startup for keys saved before this file existed.
+  const existing = await generations();
+  const missing = existing.filter((g) => !(String(g) in buckets));
+  if (missing.length) {
+    await input.lease.assertHeld();
+    for (const g of missing) {
+      buckets[String(g)] = await decryptRecord(await load(g), async (token) => bucketNameOf(token));
+    }
+    await saveBuckets();
+  }
   return api;
 }
 export type CommunityMediaStorage = Awaited<

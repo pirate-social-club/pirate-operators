@@ -20,6 +20,8 @@ export interface Web2MediaStorageView {
   };
   /** True when the active storage does not yet hold every community configuration file. */
   configurationMissing?: boolean;
+  /** Known bucket name(s) holding the lost site's files after a return, before the first key is saved. */
+  expectedBuckets?: string[];
 }
 
 /** The typed result of a storage action, part of the public view contract.
@@ -28,7 +30,7 @@ export type Web2StorageOutcome =
   | { action: "storage-save"; state: "saved"; generation: number; recovered: boolean; notRemoved?: string[] }
   | { action: "storage-save"; state: "declined" }
   | { action: "storage-save"; state: "unavailable" }
-  | { action: "storage-save"; state: "other-bucket" }
+  | { action: "storage-save"; state: "other-bucket"; expectedBuckets?: string[] }
   | { action: "storage-reconcile"; state: "saved"; generation: number; notRemoved?: string[] }
   | { action: "storage-reconcile"; state: "not-saved" }
   | { action: "storage-check"; state: "ok"; pinCount?: number }
@@ -41,7 +43,10 @@ export function createWeb2StorageSetup(input: {
   async function read(): Promise<Web2MediaStorageView | null> {
     if (!input.storage) return null;
     const status = await input.storage.status();
-    if (!status) return { state: "empty" };
+    if (!status) {
+      const expectedBuckets = input.storage.expectedBuckets();
+      return expectedBuckets.length ? { state: "empty", expectedBuckets } : { state: "empty" };
+    }
     return {
       state: "saved",
       generation: status.generation,

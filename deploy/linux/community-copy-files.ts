@@ -68,7 +68,7 @@ export const FILES: Record<CopyRoot, RegExp[]> = {
     each("service/service-secrets/", "backend\\.json|managed-inputs\\.json(\\.attended-(request|proof)|\\.renewal)?"),
     each("wizard/", "web2-(wizard-(original|initialized)|signing-(selection|initialized|accepted|sidecar)|renewal-[a-z0-9-]+|" +
       "activation-(sidecar|transaction)|ens-mirror-admission)\\.json"),
-    each("wizard/", "dns-journal/web2-dns-original\\.json|ens-mirror/web2-ens-mirror-original\\.json|telegram-bot/state\\.json"),
+    each("wizard/", "community-media-buckets\\.json|dns-journal/web2-dns-original\\.json|ens-mirror/web2-ens-mirror-original\\.json|telegram-bot/state\\.json"),
   ],
   keys: [
     each("roles/", "(channel|media|speech|publisher)\\.bin|service-auth\\.txt"),

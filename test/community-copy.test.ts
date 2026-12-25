@@ -83,6 +83,7 @@ const KEPT: Record<string, string | Buffer> = {
   ...siteIssuer(),
   "state/installation-owner.json": "{}",
   "state/inputs/upstream-ca.crt": "certificate",
+  "state/wizard/community-media-buckets.json": JSON.stringify({ schema: "pirate.community-media-buckets/1", buckets: { "1": "community-a" } }),
   "state/wizard/telegram-bot/state.json": JSON.stringify({ schema: "pirate.web2-telegram-setup/1", state: "disconnected", generation: 1, updatedAt: 1 }),
   "state/plans/web2-original.json": "{\"original\":true}",
   "keys/gen-2-0123456789abcdef-1798067670/owner-approval.json": "{}",

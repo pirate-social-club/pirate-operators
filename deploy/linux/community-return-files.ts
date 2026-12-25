@@ -7,8 +7,15 @@ import { DatabaseSync } from "node:sqlite";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { DATABASES, RENEWED, type CopyRoot } from "./community-copy-files.ts";
-import { RETURNED_TOKENS, type ReturnedTokens } from "./community-media-storage.ts";
+import {
+  MEDIA_BUCKETS_FILE,
+  parseMediaBuckets,
+  RETURNED_TOKENS,
+  UNKNOWN_BUCKET,
+  type ReturnedTokens,
+} from "./community-media-storage.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
+import { pinRefusalStatus } from "./pin-refusal.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
 
 /** What a copy gives to the new machine. Everything else in it describes the old
@@ -20,6 +27,7 @@ const BACK: Record<CopyRoot, RegExp[]> = {
     /^inputs\/((publisher|operator|live-feed|drawing)\.hex|readback\.key|server\.(key|crt)|upstream-ca\.crt)$/,
     // The key agent gives out the publishing credential only with the approval of these inputs beside them.
     /^service\/service-secrets\/managed-inputs\.json(\.attended-(request|proof))?$/,
+    /^wizard\/community-media-buckets\.json$/,
     /^wizard\/web2-(wizard-(original|initialized)|signing-(selection|initialized|accepted|sidecar)|activation-sidecar)\.json$/,
     /^wizard\/ens-mirror\/web2-ens-mirror-original\.json$/,
     /^wizard\/telegram-bot\/state\.json$/,
@@ -120,10 +128,74 @@ function storedRoots(state: string, names: string[]) {
     false,
   );
 }
+/** Known bucket names of the lost site's live or open files, newest first.
+ * Includes open removals (even attempted ones) so returning with a bucket
+ * whose only remaining file has an open removal is never refused. */
+function returnBuckets(state: string, names: string[], copiedBuckets: Record<string, string>) {
+  const collect = (generations: Array<number | null>) => {
+    const buckets: string[] = [];
+    let hasUnknown = false;
+    for (const gen of generations) {
+      const name = gen ? copiedBuckets[String(gen)] : undefined;
+      if (name && name !== UNKNOWN_BUCKET) {
+        if (!buckets.includes(name)) buckets.push(name);
+      } else {
+        hasUnknown = true;
+      }
+    }
+    return { buckets, hasUnknown };
+  };
+  const pinPath = "wizard/community-pin-journal/pin-journal.sqlite";
+  if (names.includes(pinPath)) {
+    const db = new DatabaseSync(join(state, pinPath), { readOnly: true });
+    try {
+      const has = (name: string) => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+      if (has("funded_pins")) {
+        const cols = new Set((db.prepare("PRAGMA table_info(funded_pins)").all() as Array<{ name: string }>).map((c) => c.name));
+        const hasCreds = has("pin_credentials");
+        const joinCreds = hasCreds ? "LEFT JOIN pin_credentials c ON c.operation_id=f.operation_id" : "";
+        const genExpr = hasCreds ? "c.generation" : "NULL";
+        const receiptExpr = cols.has("provider_receipt_json") ? "f.provider_receipt_json" : "NULL";
+        const resultExpr = cols.has("result_json") ? "f.result_json" : "NULL";
+        const notDone = has("video_pin_removals")
+          ? " AND f.operation_id NOT IN (SELECT operation_id FROM video_pin_removals WHERE completed=1)"
+          : "";
+        const liveBucket =
+          hasCreds && has("pin_buckets_gone")
+            ? " AND (c.generation IS NULL OR c.generation > COALESCE((SELECT max(through) FROM pin_buckets_gone), 0))"
+            : "";
+        const rows = (
+          db.prepare(
+            `SELECT ${genExpr} AS generation, ${receiptExpr} AS receipt, ${resultExpr} AS result
+             FROM funded_pins f ${joinCreds}
+             WHERE f.state<>'prepared'${notDone}${liveBucket}
+             ORDER BY f.created_at DESC`,
+          ).all() as Array<{ generation: number | null; receipt: string | null; result: string | null }>
+        ).filter((r) => r.result !== null || pinRefusalStatus(r.receipt) === null);
+        if (rows.length) return collect(rows.map((r) => (r.generation === null ? null : Number(r.generation))));
+      }
+    } finally { db.close(); }
+  }
+  const setupPath = "wizard/web2-configuration-pins/configuration-pins.sqlite";
+  if (names.includes(setupPath)) {
+    const db = new DatabaseSync(join(state, setupPath), { readOnly: true });
+    try {
+      const has = (name: string) => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+      if (has("setup_pins")) {
+        const rows = db.prepare(
+          "SELECT generation FROM setup_pins WHERE state='confirmed' ORDER BY created_at DESC",
+        ).all() as Array<{ generation: number | null }>;
+        if (rows.length) return collect(rows.map((r) => (r.generation === null ? null : Number(r.generation))));
+      }
+    } finally { db.close(); }
+  }
+  return { buckets: [] as string[], hasUnknown: false };
+}
 /** The highest token number in the copy. The tokens are not in it, and a new
  * server counts from 1 again, so an old number would name nothing or another token. */
-function lastToken(state: string, names: string[]) {
+function lastToken(state: string, names: string[], copiedBuckets: Record<string, string>) {
   let last = 0;
+  for (const key of Object.keys(copiedBuckets)) last = Math.max(last, Number(key));
   for (const [path, table] of Object.entries(PINS)) if (names.includes(path)) {
     const db = new DatabaseSync(join(state, path), { readOnly: true });
     try {
@@ -252,12 +324,22 @@ export async function placeCommunityReturn(input: {
     written[root].push(target);
     count++;
   }
+  const copiedBuckets = names.state.includes(`wizard/${MEDIA_BUCKETS_FILE}`)
+    ? parseMediaBuckets(JSON.parse(await readFile(join(opened, "state/wizard", MEDIA_BUCKETS_FILE), "utf8")))
+    : {};
   // With only one token ever, the first one of this server has its number already.
-  const highest = lastToken(join(opened, "state"), names.state), last = highest > 1 ? highest : 0;
-  const roots = storedRoots(join(opened, "state"), names.state);
-  if (last || roots.length) {
+  const highest = lastToken(join(opened, "state"), names.state, copiedBuckets), last = highest > 1 ? highest : 0;
+  const { buckets, hasUnknown } = returnBuckets(join(opened, "state"), names.state, copiedBuckets);
+  const roots = !hasUnknown && buckets.length ? [] : storedRoots(join(opened, "state"), names.state);
+  if (last || buckets.length || roots.length) {
     const target = join(input.state, "wizard/community-media-vault", RETURNED_TOKENS);
-    await write(target, { text: JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last, roots } satisfies ReturnedTokens) });
+    const payload: ReturnedTokens = {
+      schema: "pirate.community-media-returned-tokens/1",
+      last,
+      ...(buckets.length ? { buckets } : {}),
+      ...(roots.length ? { roots } : {}),
+    };
+    await write(target, { text: JSON.stringify(payload) });
     written.state.push(target);
   }
   // The old token is revoked and is not in the copy. The storage node gets a new one.

@@ -272,10 +272,11 @@ export async function removeRoot(
   insist(!(await isRetained()), "video_unpin_pending", 503);
 }
 
-/** Shared removal dispatch for videos and failed song audio. On a returned site
- * that used more than one storage, asks the connected bucket where `cid` is
- * really found and treats "not found" as removed only if `cid` was already seen
- * in that very bucket after the return. */
+/** Shared removal dispatch for videos and failed song audio. Asks a key of the
+ * file's own bucket and no other. When that bucket is not connected after a
+ * return, the removal stays pending without asking another bucket. Only when
+ * the generation's bucket name is unknown on a multi-generation return does
+ * "not found" require a post-return positive observation in that bucket. */
 export async function removePinnedRoot(
   db: D1Database,
   input: Pick<CommunityPinExecutorInputs, "vault" | "now">,
@@ -289,29 +290,17 @@ export async function removePinnedRoot(
     await removalImpossible(db, id);
     return;
   }
+  const tokenGeneration = await input.vault.removalGeneration(rowGeneration);
+  insist(tokenGeneration !== null, "video_pin_outcome_unknown", 503);
   const unverifiedBucket = Boolean(input.vault.returnedMultiGeneration?.(rowGeneration));
-  let seenGenerations: number[] = [];
+  let bucketCheck: { tokenGeneration: number; seenInBucket: boolean } | undefined;
   if (unverifiedBucket) {
     const { results } = await db
       .prepare("SELECT generation FROM pin_removal_bucket_attempts WHERE operation_id=? ORDER BY generation DESC")
       .bind(id)
       .all<{ generation: number }>();
-    seenGenerations = results.map((r) => r.generation);
-  }
-  const tokenGeneration = await input.vault.removalGeneration(
-    rowGeneration,
-    cid,
-    seenGenerations,
-    send,
-  );
-  let seenInBucket = false;
-  if (unverifiedBucket) {
-    for (const g of seenGenerations) {
-      if (await input.vault.sameBucket(g, tokenGeneration)) {
-        seenInBucket = true;
-        break;
-      }
-    }
+    const seenInBucket = results.some((r) => input.vault.sameBucket(r.generation, tokenGeneration));
+    bucketCheck = { tokenGeneration, seenInBucket };
   }
   await input.vault.useToken(
     (token) =>
@@ -323,7 +312,7 @@ export async function removePinnedRoot(
         token,
         send,
         input.now,
-        unverifiedBucket ? { tokenGeneration, seenInBucket } : undefined,
+        bucketCheck,
       ),
     tokenGeneration,
   );

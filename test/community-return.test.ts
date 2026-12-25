@@ -178,6 +178,7 @@ test("a copy is put on a fresh server, blocked until it is finished, with a new 
     installationCommitment: {}, observation: {}, installationReselection: null };
   const back = {
     "state/data/db/x/community.sqlite": "database", "state/data/objects/media/blobs/0a1b": "song", "state/inputs/publisher.hex": "publisher",
+    "state/wizard/community-media-buckets.json": JSON.stringify({ schema: "pirate.community-media-buckets/1", buckets: { "1": "community-a" } }),
     "state/wizard/telegram-bot/state.json": "{}", "keys/issuer/issuer-ed25519.pkcs8.der": "issuer", "keys/roles/channel.bin": "channel",
   };
   const old = {

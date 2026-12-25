@@ -138,6 +138,8 @@ export async function hostedWizardFixture(
     speech?: boolean;
     /** The site came back from its copy, with these files in its old bucket. */
     returnedRoots?: string[];
+    /** Known bucket name(s) holding the lost site's files after a return. */
+    returnedBuckets?: string[];
     /** False where the test drives speech verification itself; defaults to
      * matching preVerifyDns so enrollment tests start from the honest precondition. */
     preVerifySpeech?: boolean;
@@ -471,9 +473,14 @@ export async function hostedWizardFixture(
     async function openFixtureMedia() {
       for (const name of ["media-operation", "media-keys", "media-agent", "media-vault", "speech-vault", "media-cohort", "dns-journal"])
         await mkdir(join(directory, name), { mode: 0o700 });
-      if (options.returnedRoots)
+      if (options.returnedRoots || options.returnedBuckets)
         await writeFile(join(directory, "media-vault", "returned-tokens.json"),
-          JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0, roots: options.returnedRoots }), { mode: 0o600 });
+          JSON.stringify({
+            schema: "pirate.community-media-returned-tokens/1",
+            last: 0,
+            ...(options.returnedBuckets ? { buckets: options.returnedBuckets } : {}),
+            ...(options.returnedRoots ? { roots: options.returnedRoots } : {}),
+          }), { mode: 0o600 });
       const mediaFrame = await processIdentity(process.pid);
       assert(mediaFrame);
       const mediaLease = await acquireOperation(

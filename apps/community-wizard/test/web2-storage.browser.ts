@@ -224,3 +224,33 @@ for (const gone of [false, true]) test(`after a return a key of another bucket i
     await f.close();
   }
 });
+
+test("after a return with a known bucket name, the storage page names that bucket and accepts a key for it", async ({ page, context }) => {
+  test.setTimeout(120000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({ preVerifyDns: false, returnedBuckets: ["community-a"] });
+  try {
+    const b64 = (s: string) => Buffer.from(s, "latin1").toString("base64");
+    const wrongKey = b64("k1:s1:other-bucket");
+    const rightKey = b64("k2:s2:community-a");
+    f.filebase.accepted.set(wrongKey, 0).set(rightKey, 0);
+    await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
+    await page.goto(f.origin + "/?setup=linux-web2");
+    await page.getByLabel("Community name").fill(f.communityName);
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(page.getByText("This site’s files are in the bucket community-a.", { exact: false })).toBeVisible();
+    const field = page.getByLabel("Filebase key");
+    await field.fill(wrongKey);
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByText("This site’s files are in the bucket community-a. Use a key of that bucket.", { exact: false })).toBeVisible();
+    expect((await f.state()).mediaStorage?.state).toBe("empty");
+    await field.fill(rightKey);
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(page.getByRole("heading", { level: 1, name: "Domains", exact: true })).toBeVisible();
+    expect((await f.state()).mediaStorage?.state).toBe("saved");
+  } finally {
+    process.chdir(previous);
+    await f.close();
+  }
+});

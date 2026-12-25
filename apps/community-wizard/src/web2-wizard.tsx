@@ -1569,6 +1569,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         : media()?.state === "saved" && media()?.configurationMissing
           ? "missing-config"
           : undefined);
+  const storageExpectedBuckets = () => {
+    const out = storageOutcome();
+    if (out?.action === "storage-save" && out.state === "other-bucket" && out.expectedBuckets?.length)
+      return out.expectedBuckets;
+    return media()?.state === "empty" ? media()?.expectedBuckets : undefined;
+  };
 
   // Wallet and enrollment ------------------------------------------------
   /** `another` signs out of MOSS first, so that the owner can choose. */
@@ -2467,6 +2473,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                 <StoragePage
                   busy={busy() || Boolean(view()?.busy)}
                   error={storagePageError()}
+                  expectedBuckets={storageExpectedBuckets()}
                   onBack={view()?.approvalBlock === "web2_storage_check_required" ? undefined : () => {
                     if (storageDetour()) {
                       setToken("");

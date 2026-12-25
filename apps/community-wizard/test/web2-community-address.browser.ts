@@ -45,8 +45,9 @@ async function runner(
     recheckActive: unused,
     useToken: unused,
     goneThrough: async () => 0,
+    expectedBuckets: () => [],
     returnedMultiGeneration: () => false,
-    sameBucket: async () => false,
+    sameBucket: () => false,
     removalGeneration: unused,
     dispose() {},
   };
