@@ -1,5 +1,5 @@
 import type { JSX } from "@solidjs/web";
-import { createEffect, createSignal, onCleanup, Show, untrack } from "solid-js";
+import { createSignal, onCleanup, Show, untrack } from "solid-js";
 import type {
   StudyLesson,
   StudySong,
@@ -116,8 +116,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
     timer: ReturnType<typeof setTimeout> | undefined,
     loadTimer: ReturnType<typeof setTimeout> | undefined,
     container: HTMLDivElement | undefined,
-    wasWaiting = false,
-    focusOnReady = false;
+    wasWaiting = false;
   let active = true,
     generation = 0;
   const owned = () =>
@@ -139,17 +138,6 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
       setWaitState("slow");
     },
   });
-  createEffect(
-    () => Boolean(client()),
-    (ready) => {
-      if (!ready || !focusOnReady) return;
-      focusOnReady = false;
-      queueMicrotask(() => {
-        if (!current() || !client()) return;
-        container?.querySelector<HTMLElement>("main")?.focus();
-      });
-    },
-  );
   onCleanup(() => {
     active = false;
     generation += 1;
@@ -239,11 +227,6 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
       setWaitState(null);
       setError("");
       setChainWaits(false);
-      if (wasWaiting) {
-        wasWaiting = false;
-        focusOnReady = true;
-        setReadyAnnouncement(songPrepareWords().studyReady);
-      }
       setClient(
         createStudyClient(
           song,
@@ -292,6 +275,14 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
   }
   function observe(lesson: StudyLesson) {
     if (!current()) return;
+    if (wasWaiting) {
+      wasWaiting = false;
+      setReadyAnnouncement(songPrepareWords().studyReady);
+      queueMicrotask(() => {
+        if (!current() || !client()) return;
+        container?.querySelector<HTMLElement>("main")?.focus();
+      });
+    }
     const revision = generation;
     actions?.({
       download: async () => {

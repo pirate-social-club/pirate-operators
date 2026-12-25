@@ -420,18 +420,27 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     setResultPhase(null);
     setStartPhase("idle");
     try {
-      // Asked beside the song on open; waiting retries defer attempt until the
-      // song is ready so polling avoids uncached chain reads.
-      const asked = quiet
-        ? undefined
-        : attemptView(true).then((view) => ({ view, at: performance.now() }));
-      asked?.catch(() => {}); // A song that failed is reported first.
+      // Check the song's readiness first, then ask for an existing attempt only
+      // once the song is ready so waiting members never hit /api/karaoke/attempt.
       const loaded = await port.song();
       if (!isCurrentOwner() || mine !== loads) return;
       if (!loaded.lines.length)
         throw new ShownError("This song does not have scorable lyrics yet.");
-      const { view: previous, at } = await (asked ??
-        attemptView(true).then((view) => ({ view, at: performance.now() })));
+      let previous: AttemptView = { state: "none" };
+      let at = performance.now();
+      try {
+        previous = await attemptView(true);
+        at = performance.now();
+      } catch (error) {
+        if (isLearningAuthorityLoss(error)) {
+          preparePoller.cancel();
+          setWaitState(null);
+          loseAuthority(error);
+          return;
+        }
+        if (!isCurrentOwner() || mine !== loads) return;
+        // A late refusal of /api/karaoke/attempt never hides a ready song.
+      }
       if (!isCurrentOwner() || mine !== loads) return;
       preparePoller.reset();
       setWaitState(null);

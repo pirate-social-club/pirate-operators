@@ -317,7 +317,10 @@ export function SongExcerptComposer(props: {
   ) => {
     if (!preflight || communityId === undefined) return;
     stopPlanCheck();
-    if (!fromPoller) preparePoller.reset();
+    if (!fromPoller) {
+      preparePoller.reset();
+      if (plan().kind === "failed") setPlan({ kind: "checking" });
+    }
     const controller = new AbortController();
     check = controller;
     const onLoadAbort = () => controller.abort();
@@ -340,7 +343,10 @@ export function SongExcerptComposer(props: {
           if (fromPoller || plan().kind === "measuring") {
             void checkPlan(songPostId, clamped, true);
           }
-        } else if (plan().kind === "measuring") {
+        } else if (
+          plan().kind === "measuring" ||
+          plan().kind === "checking"
+        ) {
           setPlanState({ kind: "none" });
           reportPlan?.({ kind: "none" });
         }
@@ -360,16 +366,29 @@ export function SongExcerptComposer(props: {
           else void requestTiming(songPostId, mine, true);
         };
         preparePoller.schedule();
+      } else if (
+        fromPoller ||
+        plan().kind === "measuring" ||
+        plan().kind === "checking"
+      ) {
+        preparePoller.reset();
+        setPlan({ kind: "failed", retryable: true });
       }
     } catch (failure) {
       if (mine !== generation || check !== controller) return;
       check = undefined;
-      if (controller.signal.aborted || !(failure instanceof ApiClientError)) return;
-      const state = songPlanFromError(failure);
+      if (controller.signal.aborted) return;
+      const state =
+        failure instanceof ApiClientError
+          ? songPlanFromError(failure)
+          : { kind: "failed" as const, retryable: true };
       if (
         state.kind === "not_available" ||
         state.kind === "ineligible" ||
-        state.kind === "timing_unavailable"
+        state.kind === "timing_unavailable" ||
+        fromPoller ||
+        plan().kind === "measuring" ||
+        plan().kind === "checking"
       ) {
         preparePoller.reset();
         setPlan(state);

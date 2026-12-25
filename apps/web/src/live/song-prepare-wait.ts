@@ -31,6 +31,8 @@ export function createPreparePoller(options: {
 
   const isHidden = () =>
     typeof document !== "undefined" && document.visibilityState === "hidden";
+  const isOffline = () =>
+    typeof navigator !== "undefined" && navigator.onLine === false;
 
   const clearTimer = () => {
     if (timer !== undefined) clearTimeout(timer);
@@ -62,6 +64,8 @@ export function createPreparePoller(options: {
     if (disposed || !waiting) return;
     if (isHidden()) {
       clearTimer();
+    } else if (isOffline()) {
+      arm();
     } else {
       clearTimer();
       waiting = false;
@@ -69,8 +73,18 @@ export function createPreparePoller(options: {
     }
   };
 
+  const onOnline = () => {
+    if (disposed || !waiting || isHidden()) return;
+    clearTimer();
+    waiting = false;
+    options.onRetry();
+  };
+
   if (typeof document !== "undefined") {
     document.addEventListener("visibilitychange", onVisibility);
+  }
+  if (typeof window !== "undefined") {
+    window.addEventListener("online", onOnline);
   }
 
   return {
@@ -104,6 +118,9 @@ export function createPreparePoller(options: {
       waiting = false;
       if (typeof document !== "undefined") {
         document.removeEventListener("visibilitychange", onVisibility);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", onOnline);
       }
     },
   };

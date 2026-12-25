@@ -427,7 +427,7 @@ test("Karaoke backs off on a set clock, skips /attempt on retries, announces and
   await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
   expect(counts.karaoke).toBe(1);
-  expect(counts.attempt).toBe(1);
+  expect(counts.attempt).toBe(0);
 
   // 5 s backoff: no poll at 4.9 s, poll #2 at 5 s without calling /attempt.
   state.karaokePhase = "karaoke_preparing";
@@ -435,14 +435,15 @@ test("Karaoke backs off on a set clock, skips /attempt on retries, announces and
   expect(counts.karaoke).toBe(1);
   await advanceForResponse(page, "/karaoke", 200);
   expect(counts.karaoke).toBe(2);
-  expect(counts.attempt).toBe(1);
+  expect(counts.attempt).toBe(0);
 
-  // 10 s backoff opens Karaoke, announces once to screen readers, and focuses main.
+  // 10 s backoff opens Karaoke, asks /attempt once, announces once, and focuses main.
   state.karaokePhase = "ready";
   await page.clock.runFor(9_900);
   expect(counts.karaoke).toBe(2);
   await advanceForResponse(page, "/karaoke", 200);
   await expect(page.getByText("First harbor line").first()).toBeVisible();
+  expect(counts.attempt).toBe(1);
   await expect(
     page.getByRole("status").filter({ hasText: "Karaoke is ready" }),
   ).toHaveCount(1);
@@ -464,6 +465,7 @@ test("Karaoke shows calm non-polling pages for coming later and unavailable, and
   await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
   const laterCalls = counts.karaoke;
+  expect(counts.attempt).toBe(0);
   await page.clock.runFor(60_000);
   expect(counts.karaoke).toBe(laterCalls);
 
@@ -473,6 +475,7 @@ test("Karaoke shows calm non-polling pages for coming later and unavailable, and
   await expect(page.getByRole("alert")).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
   const unavailCalls = counts.karaoke;
+  expect(counts.attempt).toBe(0);
   await page.clock.runFor(60_000);
   expect(counts.karaoke).toBe(unavailCalls);
 

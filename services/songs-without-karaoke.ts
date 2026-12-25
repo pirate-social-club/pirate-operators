@@ -14,7 +14,7 @@ import type { PublicReadPorts } from "./community-public.ts";
 import {
   ALIGNMENT_RETRY_MS,
   karaokeSpeechCapacity,
-  speechReady,
+  speechReadiness,
   type AlignmentSpeechEnv,
 } from "./karaoke-auto-alignment.ts";
 import { KARAOKE_MAX_SEGMENT_MS, publishedLyrics } from "./karaoke-song.ts";
@@ -179,7 +179,10 @@ export async function checkKaraokeReadiness(
   }
   insist(sub?.has_vocal && (sub.awaiting_catalog || sub.phase === "published") &&
     submissionHasSungWords(sub.metadata_json, indexed?.lyrics_sha256) !== false, "karaoke_timing_unavailable", 404);
-  insist(env.COMMUNITY_SPEECH_SERVICE && await speechReady(env.COMMUNITY_SPEECH_SERVICE), "karaoke_timing_unavailable", 404);
-  insist(await karaokeSpeechCapacity(env), "karaoke_coming_tomorrow", 404);
+  insist(env.COMMUNITY_SPEECH_SERVICE, "karaoke_timing_unavailable", 404);
+  const speech = await speechReadiness(env.COMMUNITY_SPEECH_SERVICE);
+  insist(speech !== "missing", "karaoke_timing_unavailable", 404);
+  if (speech === "unknown") insist(false, "karaoke_preparing", 404);
+  insist(await karaokeSpeechCapacity(env).catch(() => true), "karaoke_coming_tomorrow", 404);
   insist(false, "karaoke_preparing", 404);
 }

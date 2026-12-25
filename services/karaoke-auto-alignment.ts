@@ -168,21 +168,35 @@ async function unalignedSongs(
   ).results;
 }
 
+/** Whether the host's speech proxy holds an active key ("ready"), knows none
+ * is saved ("missing"), or could not be checked right now ("unknown"). */
+export async function speechReadiness(
+  service: NonNullable<AlignmentSendPorts["speechService"]>,
+): Promise<"ready" | "missing" | "unknown"> {
+  try {
+    const response = await service.fetch(
+      new Request(SPEECH_READY_URL, { method: "POST" }),
+    );
+    if (response.status === 200) {
+      await response.body?.cancel();
+      return "ready";
+    }
+    const body = (await response.json().catch(() => null)) as {
+      error?: unknown;
+    } | null;
+    return body?.error === "speech_credential_missing" ? "missing" : "unknown";
+  } catch {
+    return "unknown";
+  }
+}
+
 /** Whether the host's speech proxy is up and holds a usable key. Asked before
  * a song claims its one call, so neither a host that is still starting nor a
  * missing key can spend it. */
 export async function speechReady(
   service: NonNullable<AlignmentSendPorts["speechService"]>,
 ) {
-  try {
-    const response = await service.fetch(
-      new Request(SPEECH_READY_URL, { method: "POST" }),
-    );
-    await response.body?.cancel();
-    return response.status === 200;
-  } catch {
-    return false;
-  }
+  return (await speechReadiness(service)) === "ready";
 }
 
 /** Whether the day's voice budget still has room for a Karaoke alignment. */

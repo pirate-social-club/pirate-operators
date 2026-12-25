@@ -53,6 +53,7 @@ import {
   alignmentRequestMessage,
   type AlignmentRequest,
 } from "../services/karaoke-song.ts";
+import { karaokeAttempt } from "../services/karaoke-community.ts";
 import { walletAuthorityFixture } from "./fixtures/wallet-account-authority.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 import {
@@ -1152,12 +1153,89 @@ test(
       };
     };
 
+    // An empty learner attempt returns { state: "none" } from D1 without asking the chain.
+    const emptyAttempt = await karaokeAttempt(
+      {
+        env,
+        db,
+        config: configuration(),
+        reads: {
+          client: new Proxy(
+            {},
+            {
+              get() {
+                throw new Error("empty attempt must not ask the chain");
+              },
+            },
+          ) as never,
+          profile: {
+            ...deployment.posts,
+            deploymentBlock: BigInt(deployment.posts.deploymentBlock),
+          },
+        },
+      },
+      { wallet: accounts[2].address.toLowerCase() },
+      postId,
+    );
+    assert.deepEqual(emptyAttempt, { state: "none" });
+
+    // /ready checks activeGeneration without opening the key agent, and distinguishes missing vs transient error.
+    let activeGen: number | null | "error" = 1;
+    const readyOnlyProxy = communitySpeechService({
+      vault: {
+        async useApiKey() {
+          throw new Error("/ready must not open the key via useApiKey");
+        },
+        async activeGeneration() {
+          if (activeGen === "error") throw new Error("io_busy");
+          return activeGen;
+        },
+      },
+    });
+    const readyCall = async () => {
+      const res = await readyOnlyProxy(
+        new Request("https://api.elevenlabs.io/ready", { method: "POST" }),
+      );
+      return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+    };
+    assert.deepEqual(await readyCall(), { status: 200, body: { ready: true } });
+    activeGen = null;
+    assert.deepEqual(await readyCall(), {
+      status: 503,
+      body: { error: "speech_credential_missing" },
+    });
+    activeGen = "error";
+    assert.deepEqual(await readyCall(), {
+      status: 503,
+      body: { error: "speech_credential_unavailable" },
+    });
+
     // No speech key saved: not available (no polling), without adding to songsWithoutKaraoke.
     assert.deepEqual(await noChainKaraoke(), {
       status: 404,
       body: { error: "karaoke_timing_unavailable" },
     });
     assert.equal(await f.withoutKaraoke(), undefined);
+
+    // A transient speech /ready failure answers karaoke_preparing ("not yet"), never unavailable.
+    const originalSpeech = env.COMMUNITY_SPEECH_SERVICE;
+    for (const transient of [
+      async () => {
+        throw new Error("socket_temporarily_away");
+      },
+      async () =>
+        Response.json(
+          { error: "speech_credential_unavailable" },
+          { status: 503 },
+        ),
+    ]) {
+      env.COMMUNITY_SPEECH_SERVICE = { fetch: transient as never };
+      assert.deepEqual(await noChainKaraoke(), {
+        status: 404,
+        body: { error: "karaoke_preparing" },
+      });
+    }
+    env.COMMUNITY_SPEECH_SERVICE = originalSpeech;
 
     // Speech key saved and voice limit has room: coming (karaoke_preparing).
     f.host.key = "fixture-elevenlabs-key";

@@ -231,6 +231,8 @@ export function createCommunityVideoPorts(options: {
                 throw new ServiceRefusal(403, "derivative_video_blocked", false, {
                   reason_code: "derivative_video_blocked",
                 });
+              if (error.status >= 500)
+                throw new ServiceRefusal(error.status, error.code, true);
               throw new ServiceRefusal(error.status, error.code, false, {
                 reason_code: "capability_unavailable",
               });

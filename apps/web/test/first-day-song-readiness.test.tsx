@@ -258,7 +258,7 @@ test("Karaoke backs off 5/10/20/30 s, skips /attempt on retries, announces once 
   expect(host.querySelector('[role="alert"]')).toBeNull();
   expect([...host.querySelectorAll("button")].map((b) => b.textContent?.trim())).not.toContain("Try again");
   expect(song).toHaveBeenCalledTimes(1);
-  expect(attempt).toHaveBeenCalledTimes(1);
+  expect(attempt).toHaveBeenCalledTimes(0);
 
   for (const [index, delay] of SONG_PREPARE_DELAYS_MS.entries()) {
     await vi.advanceTimersByTimeAsync(delay - 1);
@@ -268,8 +268,8 @@ test("Karaoke backs off 5/10/20/30 s, skips /attempt on retries, announces once 
     await flushMicrotasks();
     expect(song).toHaveBeenCalledTimes(index + 2);
     if (index < SONG_PREPARE_DELAYS_MS.length - 1) {
-      // Waiting retries never call /api/karaoke/attempt.
-      expect(attempt).toHaveBeenCalledTimes(1);
+      // Waiting checks never call /api/karaoke/attempt until the song is ready.
+      expect(attempt).toHaveBeenCalledTimes(0);
     }
   }
 
@@ -277,13 +277,75 @@ test("Karaoke backs off 5/10/20/30 s, skips /attempt on retries, announces once 
     expect(host.textContent).toContain("Meet me by the old harbor");
   });
   await flushMicrotasks();
-  expect(attempt).toHaveBeenCalledTimes(2);
+  expect(attempt).toHaveBeenCalledTimes(1);
   expect(host.textContent).not.toContain("Getting Karaoke ready");
   const live = [...host.querySelectorAll<HTMLElement>('[role="status"]')].find(
     (node) => node.textContent?.trim() === "Karaoke is ready",
   );
   expect(live).toBeDefined();
   expect(document.activeElement).toBe(host.querySelector("main"));
+
+  // A late refusal of /api/karaoke/attempt never hides a ready song.
+  const hostLate = document.body.appendChild(document.createElement("div"));
+  let lateReady = false;
+  const latePort: OperatorKaraokePort = {
+    playbackUrl: () => undefined,
+    song: vi.fn(async () => {
+      if (!lateReady)
+        throw new LearningServiceError(404, "karaoke_preparing", "preparing");
+      return readyKaraokeSong();
+    }),
+    attempt: vi.fn(async () => {
+      throw new LearningServiceError(
+        404,
+        "karaoke_timing_unavailable",
+        "stale refusal",
+      );
+    }),
+    ticket: vi.fn(async () => {
+      throw new Error("unused");
+    }),
+    request: async () => {
+      throw new Error("unused");
+    },
+    dispose: vi.fn(),
+  };
+  disposers.push(
+    render(
+      () => (
+        <KaraokePage
+          postId={POST_ID}
+          title="Harbor Lights"
+          account={ACCOUNT}
+          csrf={CSRF}
+          serviceMode="internal"
+          signInPermission
+          port={latePort}
+          createCapture={idleCapture}
+          onExit={() => {}}
+        />
+      ),
+      hostLate,
+    ),
+  );
+  await waitUntil(() => {
+    expect(hostLate.querySelector("h1")?.textContent?.trim()).toBe("Getting Karaoke ready");
+  });
+  expect(latePort.attempt).toHaveBeenCalledTimes(0);
+  lateReady = true;
+  window.dispatchEvent(new Event("online"));
+  await waitUntil(() => {
+    expect(hostLate.textContent).toContain("Meet me by the old harbor");
+  });
+  await flushMicrotasks();
+  expect(latePort.attempt).toHaveBeenCalledTimes(1);
+  expect(hostLate.textContent).not.toContain("Karaoke isn’t available");
+  expect(
+    [...hostLate.querySelectorAll<HTMLElement>('[role="status"]')].some(
+      (node) => node.textContent?.trim() === "Karaoke is ready",
+    ),
+  ).toBe(true);
+  expect(document.activeElement).toBe(hostLate.querySelector("main"));
 });
 
 test("Karaoke pauses while hidden, checks at once when visible, stops at 5 minutes with Try again, and renders Arabic RTL", async () => {
@@ -334,8 +396,9 @@ test("Karaoke pauses while hidden, checks at once when visible, stops at 5 minut
   expect(host.textContent).toContain("تُفتح من تلقاء نفسها.");
   expect(song).toHaveBeenCalledTimes(1);
 
-  // Hiding the page stops polling until visible again.
+  // Hiding the page stops polling (and ignores online events) until visible again.
   setDocumentVisibility("hidden");
+  window.dispatchEvent(new Event("online"));
   await vi.advanceTimersByTimeAsync(120_000);
   await flushMicrotasks();
   expect(song).toHaveBeenCalledTimes(1);
@@ -344,6 +407,11 @@ test("Karaoke pauses while hidden, checks at once when visible, stops at 5 minut
   setDocumentVisibility("visible");
   await flushMicrotasks();
   expect(song).toHaveBeenCalledTimes(2);
+
+  // Coming back online while visible and waiting checks once immediately.
+  window.dispatchEvent(new Event("online"));
+  await flushMicrotasks();
+  expect(song).toHaveBeenCalledTimes(3);
 
   // Reaching 5 minutes stops polling and shows "This takes longer than usual" + "Try again".
   await vi.advanceTimersByTimeAsync(SONG_PREPARE_MAX_MS);
@@ -442,9 +510,14 @@ test("Karaoke shows calm non-polling pages for coming tomorrow and unavailable, 
   }
 });
 
-test("Study backs off 5/10 s, pauses while hidden, times out at 5 minutes, and announces/focuses on ready", async () => {
+test("Study backs off 5/10 s, pauses while hidden, checks on online, times out at 5 minutes, and announces/focuses only once the lesson loads", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   let songCalls = 0;
+  let lessonRequested = false;
+  let releaseLesson!: () => void;
+  const lessonGate = new Promise<void>((resolve) => {
+    releaseLesson = resolve;
+  });
   let pending = true;
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
     const path = new URL(String(input), location.href).pathname;
@@ -461,8 +534,11 @@ test("Study backs off 5/10 s, pauses while hidden, times out at 5 minutes, and a
         return Response.json({ error: "catalog_pending" }, { status: 503 });
       return Response.json(studySongFixture());
     }
-    if (path === "/api/study/lessons")
+    if (path === "/api/study/lessons") {
+      lessonRequested = true;
+      await lessonGate;
       return Response.json(activeLessonFixture());
+    }
     throw new Error(`unexpected fetch ${path}`);
   });
 
@@ -498,7 +574,7 @@ test("Study backs off 5/10 s, pauses while hidden, times out at 5 minutes, and a
   await flushMicrotasks();
   expect(songCalls).toBe(2);
 
-  // Hidden tab pauses Study polling; visible checks immediately.
+  // Hidden tab pauses Study polling; visible and online each check immediately.
   setDocumentVisibility("hidden");
   await vi.advanceTimersByTimeAsync(60_000);
   await flushMicrotasks();
@@ -506,6 +582,9 @@ test("Study backs off 5/10 s, pauses while hidden, times out at 5 minutes, and a
   setDocumentVisibility("visible");
   await flushMicrotasks();
   expect(songCalls).toBe(3);
+  window.dispatchEvent(new Event("online"));
+  await flushMicrotasks();
+  expect(songCalls).toBe(4);
 
   // 5-minute timeout shows "This takes longer than usual" + "Try again".
   await vi.advanceTimersByTimeAsync(SONG_PREPARE_MAX_MS);
@@ -524,7 +603,19 @@ test("Study backs off 5/10 s, pauses while hidden, times out at 5 minutes, and a
 
   pending = false;
   tryAgain!.click();
+  await waitUntil(() => {
+    expect(lessonRequested).toBe(true);
+  });
   await flushMicrotasks();
+  // While /api/study/lessons is still loading, Study is not announced as ready yet.
+  expect(
+    [...host.querySelectorAll<HTMLElement>('[role="status"]')].some(
+      (node) => node.textContent?.trim() === "Study is ready",
+    ),
+  ).toBe(false);
+  expect(document.activeElement).not.toBe(host.querySelector("main"));
+
+  releaseLesson();
   await waitUntil(() => {
     expect(host.textContent).toContain("Hold me close by the pier");
   });
@@ -760,7 +851,7 @@ test("song picker never speaks of links and states empty songs in one short sent
 test("Use this song runs one loop, skips /proof while catalog_pending, times out to Try again, and announces when ready", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
   let pending = true;
-  let preflightPending = false;
+  let preflightMode: "ready" | "pending" | "server500" = "ready";
   let proofCalls = 0;
   let mediaSongCalls = 0;
   const samples = 20 * 48_000;
@@ -845,8 +936,10 @@ test("Use this song runs one loop, skips /proof while catalog_pending, times out
       });
     }
     if (path === `/api/media/songs/${POST_ID}/preflight`) {
-      if (preflightPending)
+      if (preflightMode === "pending")
         return Response.json({ error: "catalog_pending" }, { status: 503 });
+      if (preflightMode === "server500")
+        return Response.json({ error: "internal_error" }, { status: 500 });
       return Response.json({
         state: "ready",
         song_post_id: POST_ID,
@@ -925,7 +1018,7 @@ test("Use this song runs one loop, skips /proof while catalog_pending, times out
   expect(mediaSongCalls).toBe(2);
   expect(proofCalls).toBe(1);
 
-  // Hidden tab pauses; visible checks immediately.
+  // Hidden tab pauses; visible and online each check immediately.
   setDocumentVisibility("hidden");
   await vi.advanceTimersByTimeAsync(60_000);
   await flushMicrotasks();
@@ -933,6 +1026,10 @@ test("Use this song runs one loop, skips /proof while catalog_pending, times out
   setDocumentVisibility("visible");
   await flushMicrotasks();
   expect(mediaSongCalls).toBe(3);
+  expect(proofCalls).toBe(1);
+  window.dispatchEvent(new Event("online"));
+  await flushMicrotasks();
+  expect(mediaSongCalls).toBe(4);
   expect(proofCalls).toBe(1);
 
   // Reaching 5 minutes ends with failed (clearing Next spinner) + "This takes longer than usual" + "Try again".
@@ -1023,8 +1120,8 @@ test("Use this song runs one loop, skips /proof while catalog_pending, times out
   );
   expect(readyLive).toBeDefined();
 
-  // Also verify catalog_pending on /preflight itself yields measuring rather than capability_unavailable.
-  preflightPending = true;
+  // Also verify catalog_pending on /preflight yields measuring and 5xx yields a retryable error rather than capability_unavailable.
+  preflightMode = "pending";
   const answer = await ports.songPreflight({
     path: { communityId: COMMUNITY },
     body: { song_post_id: POST_ID },
@@ -1034,6 +1131,13 @@ test("Use this song runs one loop, skips /proof while catalog_pending, times out
     song_post_id: POST_ID,
     retry_after_ms: 5_000,
   });
+  preflightMode = "server500";
+  await expect(
+    ports.songPreflight({
+      path: { communityId: COMMUNITY },
+      body: { song_post_id: POST_ID },
+    }),
+  ).rejects.toMatchObject({ status: 500, retryable: true });
 });
 
 test("Use this song preparing and timeout messages render Arabic RTL under ?lang=ar", async () => {
@@ -1093,4 +1197,84 @@ test("Use this song preparing and timeout messages render Arabic RTL under ?lang
     (b) => b.textContent?.trim() === "حاول مرة أخرى",
   );
   expect([retry?.lang, retry?.dir]).toEqual(["ar", "rtl"]);
+});
+
+test("Use this song ends in Try again on a connection drop or server error before audio loads, never stuck waiting", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  let mode: "measuring" | "offline" | "server500" = "measuring";
+  let preflightCalls = 0;
+  const plans: SongPlanState[] = [];
+  const host = document.body.appendChild(document.createElement("div"));
+  disposers.push(
+    render(
+      () => (
+        <SongExcerptComposer
+          communityId={COMMUNITY}
+          personaId="member"
+          initialSong={{ postId: POST_ID, communityId: COMMUNITY }}
+          read={async () => ({
+            postId: POST_ID,
+            title: "Harbor Lights",
+            audioUrl: "blob:song",
+          })}
+          songs={async () => ({ songs: [], nextCursor: null })}
+          preflight={async () => {
+            preflightCalls++;
+            if (mode === "offline") throw new TypeError("Failed to fetch");
+            if (mode === "server500") throw new Error("server_error");
+            return {
+              state: "measuring",
+              song_post_id: POST_ID,
+              retry_after_ms: 5_000,
+            };
+          }}
+          store={createMemoryExcerptDraftStore()}
+          onPlan={(plan) => plans.push(plan)}
+        />
+      ),
+      host,
+    ),
+  );
+
+  // Audio metadata has NOT loaded (bounds().endMs === 0).
+  await waitUntil(() => {
+    expect(host.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("measuring");
+  });
+  expect(preflightCalls).toBe(1);
+
+  // Connection drop on retry leaves measuring and offers Try again.
+  mode = "offline";
+  await vi.advanceTimersByTimeAsync(SONG_PREPARE_DELAYS_MS[0]);
+  await flushMicrotasks();
+  await waitUntil(() => {
+    expect(host.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("failed");
+  });
+  expect(plans.at(-1)).toEqual({ kind: "failed", retryable: true });
+  const tryAgain1 = [...host.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "Try again",
+  );
+  expect(tryAgain1).toBeDefined();
+  const afterDrop = preflightCalls;
+  await vi.advanceTimersByTimeAsync(60_000);
+  await flushMicrotasks();
+  expect(preflightCalls).toBe(afterDrop);
+
+  // Clicking Try again restarts cleanly; a server 5xx on the next retry also ends in Try again.
+  mode = "measuring";
+  tryAgain1!.click();
+  await waitUntil(() => {
+    expect(host.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("measuring");
+  });
+  mode = "server500";
+  await vi.advanceTimersByTimeAsync(SONG_PREPARE_DELAYS_MS[0]);
+  await flushMicrotasks();
+  await waitUntil(() => {
+    expect(host.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("failed");
+  });
+  expect(plans.at(-1)).toEqual({ kind: "failed", retryable: true });
+  expect(
+    [...host.querySelectorAll("button")].some(
+      (b) => b.textContent?.trim() === "Try again",
+    ),
+  ).toBe(true);
 });
