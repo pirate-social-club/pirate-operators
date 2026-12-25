@@ -43,11 +43,20 @@ function distinctAudio(base: Uint8Array, tag: number) {
   return copy;
 }
 
+async function sealedObjectKey(db: D1Database, submissionId: string) {
+  const row = await db
+    .prepare("SELECT object_key FROM media_submissions WHERE submission_id=?")
+    .bind(submissionId)
+    .first<{ object_key: string }>();
+  assert.ok(row?.object_key, `missing media_submissions row for ${submissionId}`);
+  return row.object_key;
+}
+
 async function addSongWithAudio(
   f: Awaited<ReturnType<typeof ownerSongFixture>>,
   title: string,
   key: string,
-  audio: Uint8Array,
+  audio: Uint8Array<ArrayBuffer>,
 ) {
   const row = await reserveOwnerSubmission(
     f.community.db,
@@ -107,7 +116,8 @@ async function addSongWithAudio(
     Date.now(),
     f.authorization,
   );
-  return { row, sealed };
+  const objectKey = await sealedObjectKey(f.community.db, row.submission_id);
+  return { row: { ...row, object_key: objectKey }, sealed };
 }
 
 function pinHandler(
@@ -136,12 +146,27 @@ test("song staging trims before song audio cache in LRU order, keeps GET /api/up
   const audio2 = distinctAudio(f.managed.audio, 2);
   const audio3 = distinctAudio(f.managed.audio, 3);
 
-  const song1 = await addSongWithAudio(f, "Song One", "song-one-key", audio1);
+  const song1 = await addSongWithAudio(
+    f,
+    "Song One",
+    "song-one-idemp-key",
+    audio1,
+  );
   assert.equal((await f.drive(song1.sealed.jobId)).phase, "published");
-  const song2 = await addSongWithAudio(f, "Song Two", "song-two-key", audio2);
+  const song2 = await addSongWithAudio(
+    f,
+    "Song Two",
+    "song-two-idemp-key",
+    audio2,
+  );
   assert.equal((await f.drive(song2.sealed.jobId)).phase, "published");
   // Song 3 stays sealed and unpublished; its staging file is server-only.
-  const song3 = await addSongWithAudio(f, "Song Three", "song-three-key", audio3);
+  const song3 = await addSongWithAudio(
+    f,
+    "Song Three",
+    "song-three-idemp-key",
+    audio3,
+  );
 
   // Authenticate owner session for GET /api/uploads/:id checks.
   const sessionToken = "a".repeat(64);
@@ -345,6 +370,10 @@ test("song staging and cache stay on disk when storage lacks the pin or gateway 
   t.after(f.dispose);
   const song = await f.addSong("Protected Song", "protected-song-key");
   assert.equal((await f.drive(song.sealed.jobId)).phase, "published");
+  const stagingKey = await sealedObjectKey(
+    f.community.db,
+    song.row.submission_id,
+  );
   const pin = await preparePin(f.managed.audio, "audio/mpeg");
   const cid = pin.uri.slice(7);
 
@@ -382,7 +411,7 @@ test("song staging and cache stay on disk when storage lacks the pin or gateway 
   assert.equal(await trim(), false);
   assert.equal(await trim(), false);
   assert.deepEqual(notices, ["song_missing_in_storage"]);
-  assert.ok(await f.community.media.head(song.row.object_key));
+  assert.ok(await f.community.media.head(stagingKey));
 
   // 2. Pin service unreachable -> keep + 24h backoff.
   clock += 86_400_000;
@@ -393,7 +422,7 @@ test("song staging and cache stay on disk when storage lacks the pin or gateway 
     "song_missing_in_storage",
     "song_storage_unconfirmed",
   ]);
-  assert.ok(await f.community.media.head(song.row.object_key));
+  assert.ok(await f.community.media.head(stagingKey));
 
   // 3. Held in storage, gateway unreadable -> keep + 24h backoff.
   clock += 86_400_000;
@@ -405,13 +434,13 @@ test("song staging and cache stay on disk when storage lacks the pin or gateway 
     "song_storage_unconfirmed",
     "song_pinned_copy_unreadable",
   ]);
-  assert.ok(await f.community.media.head(song.row.object_key));
+  assert.ok(await f.community.media.head(stagingKey));
 
   // 4. Storage held and gateway reads back -> evicted cleanly.
   clock += 86_400_000;
   gatewayDown = false;
   assert.equal(await trim(), true);
-  assert.equal(await f.community.media.head(song.row.object_key), null);
+  assert.equal(await f.community.media.head(stagingKey), null);
 });
 
 test("play tracking throttles D1 writes to once per hour while keeping immediate in-memory LRU timestamps", async (t) => {

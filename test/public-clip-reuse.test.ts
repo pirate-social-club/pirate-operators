@@ -244,7 +244,8 @@ test("a play under way and the next feed outlast the deletion of the local copy"
   try {
     await Promise.race([reached.promise, playing.then(() => assert.fail("the play did not read the local copy"))]);
     // The scheduler's own sweep. Only the storage and the gateway are simulated.
-    await new CommunityMedia({
+    // Published song staging (priority 0) trims before the video clip (priority 1).
+    const maintenance = new CommunityMedia({
       repository,
       bucket: media,
       now: Date.now,
@@ -253,9 +254,19 @@ test("a play under way and the next feed outlast the deletion of the local copy"
       video: {
         posting: () => ({ config, publisher: web2Publisher }),
         pin: async () => Response.json({ storage: "held" }),
-        reads: { transport: async () => new Response(file) },
+        reads: {
+          transport: async (request: Request) =>
+            new Response(
+              new Uint8Array(
+                f.chain.contents.get(new URL(request.url).pathname.slice(6)) ??
+                  file,
+              ),
+            ),
+        },
       },
-    } as unknown as CommunityMediaPorts).recover();
+    } as unknown as CommunityMediaPorts);
+    for (let sweep = 0; sweep < 3 && !(await repository.get(id)).renditionTrimmed; sweep++)
+      await maintenance.recover();
     assert.equal(await media.head(renditionKey!), null);
     assert.equal((await repository.get(id)).renditionTrimmed, true);
   } finally {

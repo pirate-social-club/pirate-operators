@@ -922,6 +922,8 @@ test("published videos stay past 30 days while under the cap and room stays avai
 
   // Below POST_ROOM_LOW: trims under the three checks (even at age 0).
   const fresh = await f.publish("fresh_low_disk_video");
+  pinCalls = 0;
+  readCalls = 0;
   f.service.ports.diskRoom = async () => POST_ROOM_LOW - 1;
   await f.service.recover();
   assert.equal(await f.media.head(post.renditionKey!), null);
@@ -1057,6 +1059,12 @@ test("the local copy of a video stays until its pinned copy was read back", asyn
   await sweeps(3);
   assert.equal(await local(), 0);
   assert.equal(notices.length, 3);
+  // Once trimmed, further sweeps never download missing copies again.
+  reads = 0;
+  await sweeps(3);
+  assert.equal(reads, 0);
+  // Playing restores them again; while under the cap, sweeps leave them alone.
+  f.service.ports.cacheLimitBytes = undefined;
   for (const post of posts) assert.equal((await f.play(post.id))?.status, 206);
   reads = 0;
   await sweeps(3);
