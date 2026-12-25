@@ -5,6 +5,7 @@ import type {
 } from "../../../../packages/study/lesson.ts";
 import { STUDY_MAX_TAKES } from "../../../../packages/study/lesson.ts";
 import type { StudyClient } from "./client.ts";
+import { songIsGone } from "./closed-lesson.ts";
 import type {
   StudyingAttemptResult,
   StudyingServerExercise,
@@ -231,7 +232,8 @@ export function createOperatorStudyingClient(
       if (
         (error as { status?: number }).status === 401 ||
         (error as { status?: number }).status === 403 ||
-        (error as { code?: string }).code === "study_account_changed"
+        (error as { code?: string }).code === "study_account_changed" ||
+        songIsGone(error)
       )
         throw error;
       // Offline from the first request: the reservation never completed, no
@@ -327,7 +329,7 @@ export function createOperatorStudyingClient(
         return remember(value, revision);
       } catch (error) {
         ensureCurrent(revision);
-        reconciliationRequired = true;
+        if (!songIsGone(error)) reconciliationRequired = true;
         throw error;
       }
     },
@@ -401,7 +403,8 @@ export function createOperatorStudyingClient(
           if (
             (error as { status?: number }).status === 401 ||
             (error as { status?: number }).status === 403 ||
-            (error as { code?: string }).code === "study_account_changed"
+            (error as { code?: string }).code === "study_account_changed" ||
+            songIsGone(error)
           )
             throw error;
           // The service says so before it reserves anything, and no audio was

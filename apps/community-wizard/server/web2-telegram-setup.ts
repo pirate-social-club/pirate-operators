@@ -69,6 +69,7 @@ export type Web2TelegramOutcome =
     }
   | { action: "telegram-connect"; state: "declined" }
   | { action: "telegram-connect"; state: "unavailable" }
+  | { action: "telegram-connect"; state: "in-use"; botId: string; username: string; otherWebhook: string }
   | {
       action: "telegram-check";
       state: "connected";
@@ -207,6 +208,15 @@ function dedupeCleanups(entries: PendingCleanup[]): PendingCleanup[] {
     ordered.push(entry);
   }
   return ordered;
+}
+
+function webhookPlace(raw: string, ownOrigin: string): string {
+  try {
+    const url = new URL(raw);
+    return url.origin === ownOrigin ? url.host + url.pathname : url.host;
+  } catch {
+    return "another address";
+  }
 }
 
 function highestGeneration(state: PersistedTelegramState): number {
@@ -522,6 +532,14 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     }).catch(() => undefined);
   }
 
+  async function getWebhookUrl(botToken: string) {
+    const reply = await callBotApi<{ url?: unknown }>(botToken, "getWebhookInfo", {});
+    if (reply.state !== "ok") return reply;
+    return typeof reply.result?.url === "string"
+      ? { state: "ok" as const, url: reply.result.url.trim() }
+      : { state: "unavailable" as const };
+  }
+
   async function deleteWebhook(
     botToken: string,
   ): Promise<"ok" | "declined" | "unavailable"> {
@@ -533,6 +551,15 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     return "unavailable";
   }
 
+  async function deleteOwnWebhook(botToken: string, ownWebhookUrl?: string) {
+    if (ownWebhookUrl) {
+      const hook = await getWebhookUrl(botToken);
+      if (hook.state !== "ok") return hook.state;
+      if (hook.url !== ownWebhookUrl) return "skipped" as const;
+    }
+    return deleteWebhook(botToken);
+  }
+
   /** Retries deleting every retired or superseded bot webhook in
    * `pendingCleanups` (skipping any `skipBotId`, e.g. when a bot is currently
    * active or being re-connected). Entries are tried newest-first per botId;
@@ -542,6 +569,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
   async function drainPendingCleanups(
     state: PersistedTelegramState,
     skipBotIds?: ReadonlySet<string>,
+    ownWebhookUrl?: string,
   ): Promise<PersistedTelegramState> {
     const entries = state.pendingCleanups;
     if (!entries || entries.length === 0) return state;
@@ -576,9 +604,9 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         });
         continue;
       }
-      let result: "ok" | "declined" | "unavailable";
+      let result: "ok" | "skipped" | "declined" | "unavailable";
       try {
-        result = await deleteWebhook(retiring.toString("utf8"));
+        result = await deleteOwnWebhook(retiring.toString("utf8"), ownWebhookUrl ?? state.webhookUrl);
       } finally {
         retiring.fill(0);
       }
@@ -586,7 +614,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         if (entry.custodyMissing) stateChanged = true;
         remaining.push({ generation: entry.generation, botId: entry.botId });
       } else {
-        if (result === "ok") deletedBots.add(entry.botId);
+        if (result === "ok" || result === "skipped") deletedBots.add(entry.botId);
         unlinkGenerations.push(entry.generation);
       }
     }
@@ -734,7 +762,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         await removeGenerationFiles(gen);
       }
       await registerPrivateCommands(tokenBuf.toString("utf8"));
-      promoted = await drainPendingCleanups(promoted, new Set([candidate.botId]));
+      promoted = await drainPendingCleanups(promoted, new Set([candidate.botId]), webhookUrl);
       return { state: "connected", persisted: promoted };
     } finally {
       tokenBuf.fill(0);
@@ -804,6 +832,10 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     context: { origin?: string | null },
   ): Promise<Web2TelegramOutcome> {
     let current = await loadState();
+    const originWebhook =
+      typeof context.origin === "string" && context.origin.length > 0
+        ? `${httpsOrigin(context.origin)}/api/telegram/webhook`
+        : undefined;
 
     if (action === "telegram-skip") {
       exact(body, []);
@@ -812,13 +844,14 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     }
 
     if (action === "telegram-connect") {
-      exact(body, ["botToken", "requestId", "baseGeneration"]);
+      exact(body, ["botToken", "requestId", "baseGeneration", ...(Object.hasOwn(body, "takeOver") ? ["takeOver"] : [])]);
       insist(
         typeof body.botToken === "string" &&
           typeof body.requestId === "string" &&
           REQUEST_ID_PATTERN.test(body.requestId) &&
           Number.isSafeInteger(body.baseGeneration) &&
-          (body.baseGeneration as number) >= 0,
+          (body.baseGeneration as number) >= 0 &&
+          (body.takeOver === undefined || typeof body.takeOver === "boolean"),
         "web2_telegram_input_invalid",
       );
       insist(
@@ -842,7 +875,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         current.botId &&
         current.username
       ) {
-        current = await drainPendingCleanups(current, new Set([current.botId]));
+        current = await drainPendingCleanups(current, new Set([current.botId]), webhookUrl);
         return {
           action,
           state: "connected",
@@ -894,6 +927,13 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
       if (verified.state === "declined") return { action, state: "declined" };
       if (verified.state === "unavailable")
         return { action, state: "unavailable" };
+      if (body.takeOver !== true) {
+        const hook = await getWebhookUrl(botToken);
+        if (hook.state === "declined") return { action, state: "declined" };
+        if (hook.state === "unavailable") return { action, state: "unavailable" };
+        if (hook.url && hook.url !== webhookUrl)
+          return { action, state: "in-use", botId: verified.botId, username: verified.username, otherWebhook: webhookPlace(hook.url, origin) };
+      }
 
       // Reconcile any uncertain staged candidate before superseding it so a
       // candidate whose setWebhook already landed on Telegram is never unlinked
@@ -952,7 +992,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
       if (current.pendingCleanups && current.pendingCleanups.length > 0) {
         const keepLive = new Set<string>([verified.botId]);
         if (activeBotId) keepLive.add(activeBotId);
-        current = await drainPendingCleanups(current, keepLive);
+        current = await drainPendingCleanups(current, keepLive, webhookUrl);
         const blocking = (current.pendingCleanups ?? []).filter(
           (entry) => !keepLive.has(entry.botId),
         );
@@ -1047,6 +1087,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
             current = await drainPendingCleanups(
               current,
               new Set([current.botId]),
+              originWebhook,
             );
             return {
               action,
@@ -1102,11 +1143,11 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         !current.username
       ) {
         if (current.pendingCleanups && current.pendingCleanups.length > 0) {
-          current = await drainPendingCleanups(current);
+          current = await drainPendingCleanups(current, undefined, originWebhook);
         }
         return { action, state: "not-saved" };
       }
-      current = await drainPendingCleanups(current, new Set([current.botId]));
+      current = await drainPendingCleanups(current, new Set([current.botId]), originWebhook);
       return {
         action,
         state: "connected",
@@ -1172,10 +1213,12 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
       await saveState(disconnectingState);
       await syncActiveDeliveryFiles(disconnectingState);
 
+      const ownWebhookUrl = disconnectingState.webhookUrl ?? originWebhook;
       // Drain every distinct retired or uncertain candidate bot's webhook first.
       let drained = await drainPendingCleanups(
         disconnectingState,
         disconnectingState.botId ? new Set([disconnectingState.botId]) : undefined,
+        ownWebhookUrl,
       );
 
       // Delete the active bot's own webhook (trying newest token generation
@@ -1193,20 +1236,25 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
       if (!activeDeleted) {
         let sawUnavailable = false;
         let sawOk = false;
+        let sawSkipped = false;
         let sawDeclined = false;
         let foundAnyToken = false;
         for (const gen of activeGenerations) {
           const tokenBuf = await readOptionalSecret(generationTokenPath(gen));
           if (!tokenBuf) continue;
           foundAnyToken = true;
-          let res: "ok" | "declined" | "unavailable";
+          let res: "ok" | "skipped" | "declined" | "unavailable";
           try {
-            res = await deleteWebhook(tokenBuf.toString("utf8"));
+            res = await deleteOwnWebhook(tokenBuf.toString("utf8"), ownWebhookUrl);
           } finally {
             tokenBuf.fill(0);
           }
           if (res === "ok") {
             sawOk = true;
+            break;
+          }
+          if (res === "skipped") {
+            sawSkipped = true;
             break;
           }
           if (res === "declined") {
@@ -1219,7 +1267,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         if (sawOk) {
           activeDeleted = true;
           activeRevoked = false;
-        } else if (!sawUnavailable && sawDeclined) {
+        } else if (sawSkipped || (!sawUnavailable && sawDeclined)) {
           activeDeleted = true;
           activeRevoked = true;
         }

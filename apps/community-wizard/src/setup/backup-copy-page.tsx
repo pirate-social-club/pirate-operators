@@ -3,7 +3,7 @@ import { Show } from "solid-js";
 import type { BackupCopy } from "../../../../packages/community-media/room.ts";
 import { SettingsFact, SettingsFacts } from "./settings-facts.tsx";
 import { backupCopyTime } from "./settings-values.ts";
-import { SetupHeading, SetupShell } from "./setup-shell.tsx";
+import { isArabic, SetupHeading, SetupShell } from "./setup-shell.tsx";
 
 /** What is wrong, if anything is. */
 export function backupCopyProblem({ overdue, unreadable }: BackupCopy): string | undefined {
@@ -22,7 +22,7 @@ export function BackupCopyPage(props: { copy: BackupCopy; onBack?: () => void })
       <Show when={!props.copy.unreadable}>
         <SettingsFacts label="Backup copy">
           <SettingsFact
-            label="Last backup"
+            label={isArabic() ? "آخر نسخة احتياطية أُرسلت" : "Last backup sent"}
             value={props.copy.at === undefined ? "None yet" : backupCopyTime(props.copy.at)}
           />
         </SettingsFacts>

@@ -1,7 +1,7 @@
 import { practiceReadSignal } from "../live/practice-read.ts";
 import { chainWaitCode, chainWaitWords } from "../live/chain-wait.ts";
 import { accountRestrictedSentence, setAccountRestricted } from "../live/account-restricted.ts";
-import { lessonIsClosed } from "./closed-lesson.ts";
+import { lessonIsClosed, songGoneWords } from "./closed-lesson.ts";
 import type { StudyAttempt } from "../../../../packages/study/contracts.ts";
 import {
   STUDY_LESSON_SCHEMA,
@@ -183,9 +183,11 @@ export function createStudyClient(
                 ? "Speech is busy. Not counted. Try again in a minute."
                 : body.error === "study_recording_too_short"
                   ? "Record at least one second."
-                  : chainWaitCode(body.error)
-                    ? chainWaitWords().action
-                    : "Couldn’t save. Try again.",
+                  : body.error === "public_song_not_found"
+                    ? songGoneWords().title
+                    : chainWaitCode(body.error)
+                      ? chainWaitWords().action
+                      : "Couldn’t save. Try again.",
         ),
         { status: response.status, code: body.error },
       );

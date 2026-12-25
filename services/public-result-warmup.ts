@@ -1,5 +1,8 @@
 import { withoutVisitor } from "./public-result-store.ts";
 
+/** Without a visitor within this window, the minute tick skips feed renewals. */
+export const PUBLIC_WARM_IDLE_MS = 10 * 60_000;
+
 /** Runs the scheduler's work with the public answers kept ready beside it. The
  * next tick starts only after this one has ended, on the same one-minute grid,
  * so work that takes longer would leave them to run out. */

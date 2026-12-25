@@ -725,6 +725,7 @@ test("installed authority blocks payment overrides and rechecks the operator bef
   let loseDuringScan = false, rotateDuringScan = false, rotated = false;
   const ports: CommunityDependencies = {
     ...f.ports(chain), now: Date.now,
+    configuration: async () => rotated ? { ...config, publisher: config.postsContract } : config,
     freshConfiguration: async () => rotated ? { ...config, publisher: config.postsContract } : config,
     publicReads: { profile: publicPostsProfile(deployment), client: {
       ...client, async getChainId() {

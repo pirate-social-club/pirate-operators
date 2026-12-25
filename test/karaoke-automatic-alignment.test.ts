@@ -41,7 +41,10 @@ import {
 } from "../packages/community/lyric-manifest.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
 import { validatePost } from "../packages/community/post-manifest.ts";
-import { communityScheduled } from "../services/community-application.ts";
+import {
+  communityFetch,
+  communityScheduled,
+} from "../services/community-application.ts";
 import {
   alignmentRequestTypedData,
   verifyAlignmentSignature,
@@ -50,6 +53,7 @@ import {
   alignmentRequestMessage,
   type AlignmentRequest,
 } from "../services/karaoke-song.ts";
+import { karaokeAttempt } from "../services/karaoke-community.ts";
 import { walletAuthorityFixture } from "./fixtures/wallet-account-authority.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 import {
@@ -1089,5 +1093,229 @@ test(
       }).catch((error: Error) => error.message),
       "alignment_controller_changed",
     );
+  },
+);
+
+test(
+  "Karaoke readiness reports preparing, coming tomorrow, and unavailable from D1 without asking the chain",
+  { timeout: 300_000 },
+  async (t) => {
+    // A song with only section cues (no sung words) is never sent for alignment,
+    // is listed in songsWithoutKaraoke, and answers karaoke_timing_unavailable.
+    const instrumental = await karaokeCommunity({ lyrics: "[Instrumental]" });
+    t.after(instrumental.close);
+    instrumental.host.key = "fixture-elevenlabs-key";
+    await instrumental.publish(await instrumental.login());
+    const cueOnlyPostId = await instrumental.posted();
+    assert.deepEqual(instrumental.host.sent, []);
+    assert.deepEqual(await instrumental.withoutKaraoke(), [cueOnlyPostId]);
+    assert.deepEqual(await instrumental.karaoke(cueOnlyPostId), {
+      status: 404,
+      body: { error: "karaoke_timing_unavailable" },
+    });
+
+    // A song with sung words transitions cleanly across readiness states using D1 only.
+    const f = await karaokeCommunity();
+    t.after(f.close);
+    await f.publish(await f.login());
+    const postId = await f.posted();
+    const { env, deployment, configuration, db } = f.application;
+    const noChainKaraoke = async () => {
+      const config = configuration();
+      const response = await communityFetch(
+        new Request(`${deployment.origin}/api/public/posts/${postId}/karaoke`),
+        env,
+        {
+          deployment,
+          configuration: async () => config,
+          freshConfiguration: async () => config,
+          verifyLogin: async () => true,
+          creatorHealth: async () => false,
+          publicReads: {
+            client: new Proxy(
+              {},
+              {
+                get() {
+                  throw new Error("waiting karaoke must not ask the chain");
+                },
+              },
+            ) as never,
+            profile: {
+              ...deployment.posts,
+              deploymentBlock: BigInt(deployment.posts.deploymentBlock),
+            },
+          },
+        },
+      );
+      return {
+        status: response.status,
+        body: (await response.json()) as Record<string, unknown>,
+      };
+    };
+
+    // An empty learner attempt returns { state: "none" } from D1 without asking the chain.
+    const emptyAttempt = await karaokeAttempt(
+      {
+        env,
+        db,
+        config: configuration(),
+        reads: {
+          client: new Proxy(
+            {},
+            {
+              get() {
+                throw new Error("empty attempt must not ask the chain");
+              },
+            },
+          ) as never,
+          profile: {
+            ...deployment.posts,
+            deploymentBlock: BigInt(deployment.posts.deploymentBlock),
+          },
+        },
+      },
+      { wallet: accounts[2].address.toLowerCase() },
+      postId,
+    );
+    assert.deepEqual(emptyAttempt, { state: "none" });
+
+    // /ready checks activeGeneration without opening the key agent, and distinguishes missing vs transient error.
+    let activeGen: number | null | "error" = 1;
+    const readyOnlyProxy = communitySpeechService({
+      vault: {
+        async useApiKey() {
+          throw new Error("/ready must not open the key via useApiKey");
+        },
+        async activeGeneration() {
+          if (activeGen === "error") throw new Error("io_busy");
+          return activeGen;
+        },
+      },
+    });
+    const readyCall = async () => {
+      const res = await readyOnlyProxy(
+        new Request("https://api.elevenlabs.io/ready", { method: "POST" }),
+      );
+      return { status: res.status, body: (await res.json()) as Record<string, unknown> };
+    };
+    assert.deepEqual(await readyCall(), { status: 200, body: { ready: true } });
+    activeGen = null;
+    assert.deepEqual(await readyCall(), {
+      status: 503,
+      body: { error: "speech_credential_missing" },
+    });
+    activeGen = "error";
+    assert.deepEqual(await readyCall(), {
+      status: 503,
+      body: { error: "speech_credential_unavailable" },
+    });
+
+    // No speech key saved: not available (no polling), without adding to songsWithoutKaraoke.
+    assert.deepEqual(await noChainKaraoke(), {
+      status: 404,
+      body: { error: "karaoke_timing_unavailable" },
+    });
+    assert.equal(await f.withoutKaraoke(), undefined);
+
+    // A transient speech /ready failure answers karaoke_preparing ("not yet"), never unavailable.
+    const originalSpeech = env.COMMUNITY_SPEECH_SERVICE;
+    for (const transient of [
+      async () => {
+        throw new Error("socket_temporarily_away");
+      },
+      async () =>
+        Response.json(
+          { error: "speech_credential_unavailable" },
+          { status: 503 },
+        ),
+    ]) {
+      env.COMMUNITY_SPEECH_SERVICE = { fetch: transient as never };
+      assert.deepEqual(await noChainKaraoke(), {
+        status: 404,
+        body: { error: "karaoke_preparing" },
+      });
+    }
+    env.COMMUNITY_SPEECH_SERVICE = originalSpeech;
+
+    // Speech key saved and voice limit has room: coming (karaoke_preparing).
+    f.host.key = "fixture-elevenlabs-key";
+    assert.deepEqual(await noChainKaraoke(), {
+      status: 404,
+      body: { error: "karaoke_preparing" },
+    });
+
+    // Day's voice limit used up: coming tomorrow (karaoke_coming_tomorrow), still not permanent.
+    f.budget.admission.reserve({
+      communityId: f.budget.policy.communityId,
+      keyGeneration: f.budget.policy.keyGeneration,
+      channel: "website-karaoke",
+      requestId: "spent-today",
+      payloadDigest: hashText("spent today"),
+      units: 1,
+    });
+    assert(f.budget.admission.dispatch("spent-today").dispatch);
+    assert.deepEqual(await noChainKaraoke(), {
+      status: 404,
+      body: { error: "karaoke_coming_tomorrow" },
+    });
+    assert.equal(await f.withoutKaraoke(), undefined);
+
+    // An alignment actively running right now still reports preparing even if budget is full.
+    const lyricsSha = (
+      await db
+        .prepare(
+          `SELECT json_extract(l.value,'$.sha256') AS sha
+           FROM public_post_revisions p, json_each(p.manifest_json,'$.media') l
+           WHERE p.post_id=? AND json_extract(l.value,'$.role')='lyrics'
+           ORDER BY p.revision DESC LIMIT 1`,
+        )
+        .bind(postId)
+        .first<{ sha: string }>()
+    )!.sha;
+    await db
+      .prepare(
+        `INSERT INTO song_alignments(operation_id,community_id,post_id,lyrics_revision,grant_hash,request_hash,request_json,state,started_at)
+         VALUES(?,?,?,?,?,?,?,?,?)`,
+      )
+      .bind(
+        "op-readiness-test",
+        configuration().communityId,
+        postId,
+        1,
+        hashText("grant"),
+        hashText("request"),
+        JSON.stringify({ intent: { lyricsSha256: lyricsSha } }),
+        "running",
+        Date.now(),
+      )
+      .run();
+    assert.deepEqual(await noChainKaraoke(), {
+      status: 404,
+      body: { error: "karaoke_preparing" },
+    });
+
+    // Failed for good: unavailable, and hidden from Karaoke after next load.
+    await db
+      .prepare("UPDATE song_alignments SET state='unavailable' WHERE operation_id='op-readiness-test'")
+      .run();
+    assert.deepEqual(await noChainKaraoke(), {
+      status: 404,
+      body: { error: "karaoke_timing_unavailable" },
+    });
+    assert.deepEqual(await f.withoutKaraoke(), [postId]);
+
+    // Tries spent on an uncertain alignment: unavailable and listed in songsWithoutKaraoke.
+    await db
+      .prepare("UPDATE song_alignments SET state='uncertain' WHERE operation_id='op-readiness-test'")
+      .run();
+    await db
+      .prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,'3')")
+      .bind(`karaokeTries:${configuration().communityId}:${postId}:1`)
+      .run();
+    assert.deepEqual(await noChainKaraoke(), {
+      status: 404,
+      body: { error: "karaoke_timing_unavailable" },
+    });
+    assert.deepEqual(await f.withoutKaraoke(), [postId]);
   },
 );

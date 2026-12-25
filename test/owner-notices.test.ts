@@ -22,6 +22,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { keccak256, stringToHex, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { POST_ROOM_LOW } from "../packages/community-media/room.ts";
 import type { CommunityNotifications } from "../apps/web/src/api-contract.ts";
 import {
   createCommunitySpeechCredential,
@@ -821,7 +822,64 @@ test("Karaoke timing failures reach ScheduledJobs without stopping other jobs an
   await communityScheduled(copyEnv, ports, jobs);
   assert.deepEqual(jobs.failing(), []);
 
-  // Sweep-level failures in alignUntimedSongs surface instead of being swallowed.
+  // Less than POST_ROOM_LOW (5 GiB) left for posts rings the owner's bell before posting stops.
+  let uploads = POST_ROOM_LOW - 1;
+  const roomEnv = {
+    ...env(null),
+    COMMUNITY_PIN_SERVICE: {
+      fetch: async () => Response.json({ bytes: 100 * 1024 ** 3, uploads, below: 0 }),
+    },
+  } as unknown as CommunityEnv;
+  clock += MINUTE;
+  await communityScheduled(roomEnv, ports, jobs);
+  clock += MINUTE;
+  await communityScheduled(roomEnv, ports, jobs);
+  assert.deepEqual(jobs.failing().map(({ job, code }) => ({ job, code })), [{ job: "media_space", code: "post_room_low" }]);
+  const ownerLowReply = await communityNotificationsApi(
+    new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: owner.cookie } }),
+    { db, context, rewards: null, dance: true, failing: () => jobs.failing(), controller: async () => owner.wallet, now: () => clock },
+  );
+  const memberLowReply = await communityNotificationsApi(
+    new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: member.cookie } }),
+    { db, context, rewards: null, dance: true, failing: () => jobs.failing(), controller: async () => owner.wallet, now: () => clock },
+  );
+  const ownerLowItems = ((await ownerLowReply.json()) as CommunityNotifications).items;
+  assert.deepEqual(
+    ownerLowItems.map((item) =>
+      item.kind === "site_job_failing" ? { job: item.job, reason: item.reason } : item.kind,
+    ),
+    [{ job: "media_space", reason: "post_room_low" }],
+  );
+  const lowId = ownerLowItems[0]!.id;
+  assert.match(lowId, /^media_space:\d+:post_room_low$/);
+  assert.deepEqual(((await memberLowReply.json()) as CommunityNotifications).items, []);
+
+  // Escalating from low room to a full disk keeps since but changes the notice id so the bell lights again.
+  uploads = 0;
+  clock += MINUTE;
+  await communityScheduled(roomEnv, ports, jobs);
+  const ownerFullReply = await communityNotificationsApi(
+    new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: owner.cookie } }),
+    { db, context, rewards: null, dance: true, failing: () => jobs.failing(), controller: async () => owner.wallet, now: () => clock },
+  );
+  const ownerFullItems = ((await ownerFullReply.json()) as CommunityNotifications).items;
+  assert.deepEqual(
+    ownerFullItems.map((item) =>
+      item.kind === "site_job_failing" ? { job: item.job, reason: item.reason } : item.kind,
+    ),
+    [{ job: "media_space", reason: undefined }],
+  );
+  assert.notEqual(ownerFullItems[0]!.id, lowId);
+  assert.equal(ownerFullItems[0]!.at, ownerLowItems[0]!.at);
+
+  uploads = POST_ROOM_LOW;
+  clock += MINUTE;
+  await communityScheduled(roomEnv, ports, jobs);
+  assert.deepEqual(jobs.failing(), []);
+
+  // On an empty database alignUntimedSongs skips chain reads; with a published
+  // vocal song waiting in D1, sweep-level failures still surface instead of
+  // being swallowed.
   const leakedText = "https://secret.rpc.example/key=secret provider-body-leak";
   const brokenClient = new Proxy(
     {},
@@ -833,6 +891,64 @@ test("Karaoke timing failures reach ScheduledJobs without stopping other jobs an
       },
     },
   ) as NonNullable<CommunityDependencies["publicReads"]>["client"];
+  assert.deepEqual(
+    await alignUntimedSongs({
+      env: {
+        COMMUNITY_SPEECH_SERVICE: { fetch: async () => Response.json({ ready: true }) },
+      },
+      db,
+      media,
+      config,
+      reads: {
+        client: brokenClient,
+        profile: ports.publicReads!.profile,
+      },
+      now: () => clock,
+    }),
+    [],
+  );
+  await db
+    .prepare(
+      `INSERT INTO media_submissions(
+        submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+        metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
+        object_key,upload_state,created_at,sealed_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    )
+    .bind(
+      "sub-q1",
+      member.accountId,
+      publicId(),
+      h("post-q1"),
+      "idem-q1",
+      h("req-q1"),
+      "{}",
+      member.wallet,
+      "{}",
+      h("audio-q1"),
+      1024,
+      "uploads/q1.mp3",
+      "sealed",
+      clock,
+      clock,
+    )
+    .run();
+  await db
+    .prepare(
+      `INSERT INTO publication_jobs(
+        job_id,submission_id,input_hash,authority_json,phase,due_at,created_at,updated_at
+      ) VALUES('job-q1','sub-q1',?,?, 'published', ?, ?, ?)`,
+    )
+    .bind(h("in-q1"), JSON.stringify({ communityId: COMMUNITY_ID }), clock, clock, clock)
+    .run();
+  await db
+    .prepare(
+      `INSERT INTO media_stems(
+        submission_id,slot,sha256,byte_length,state,object_key,created_at,sealed_at
+      ) VALUES('sub-q1','vocals',?,1024,'sealed','uploads/q1-vocals.mp3',?,?)`,
+    )
+    .bind(h("vocals-q1"), clock, clock)
+    .run();
   await assert.rejects(
     alignUntimedSongs({
       env: {
@@ -898,40 +1014,6 @@ test("Karaoke timing failures reach ScheduledJobs without stopping other jobs an
 
   // communityQueue still finishes cleanly when Karaoke alignment fails after a
   // song publishes, and logs a bounded failure code rather than provider text.
-  await db
-    .prepare(
-      `INSERT INTO media_submissions(
-        submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
-        metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
-        object_key,upload_state,created_at,sealed_at
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    )
-    .bind(
-      "sub-q1",
-      member.accountId,
-      publicId(),
-      h("post-q1"),
-      "idem-q1",
-      h("req-q1"),
-      "{}",
-      member.wallet,
-      "{}",
-      h("audio-q1"),
-      1024,
-      "uploads/q1.mp3",
-      "sealed",
-      clock,
-      clock,
-    )
-    .run();
-  await db
-    .prepare(
-      `INSERT INTO publication_jobs(
-        job_id,submission_id,input_hash,authority_json,phase,due_at,created_at,updated_at
-      ) VALUES('job-q1','sub-q1',?,?, 'published', ?, ?, ?)`,
-    )
-    .bind(h("in-q1"), JSON.stringify({ communityId: COMMUNITY_ID }), clock, clock, clock)
-    .run();
   const speechPolicy = {
     communityId: COMMUNITY_ID,
     keyGeneration: "gen-1",

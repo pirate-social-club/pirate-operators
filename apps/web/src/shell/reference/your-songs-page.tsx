@@ -181,6 +181,7 @@ function SongCollection(props: {
                         alt=""
                         aria-hidden="true"
                         class="size-full object-cover"
+                        loading="lazy"
                         src={src()}
                         onError={() => setFailedArtwork(src())}
                       />

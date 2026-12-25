@@ -22,6 +22,9 @@ import {
 import { SETUP_STEPS, type SetupStep } from "./setup-order.ts";
 
 export type { SetupStep };
+export const isArabic = () =>
+  typeof location !== "undefined" &&
+  new URLSearchParams(location.search).get("lang")?.trim().toLowerCase() === "ar";
 
 export type RailStep = SetupStep | "usernames" | "telegram";
 
@@ -170,6 +173,8 @@ export interface SetupHeadingProps {
   /** Where this page is in its set, such as "3 of 4". */
   count?: string;
   onBack?: () => void;
+  /** Move keyboard/screen-reader focus to the heading when this view mounts. */
+  focusTitle?: boolean;
 }
 
 export function SetupBack(props: { onBack?: () => void }) {
@@ -224,8 +229,20 @@ export function SetupHeading(props: SetupHeadingProps) {
           <span class="text-sm leading-5 text-muted-foreground">{props.count}</span>
         </div>
       </Show>
-      <div class="flex flex-col gap-2">
-        <Type as="h1" class="text-[32px] leading-10 tracking-[-0.025em]" variant="h1">
+      <div
+        class="flex flex-col gap-2"
+        ref={(el) => {
+          if (!props.focusTitle) return;
+          queueMicrotask(() => {
+            const heading = el.querySelector("h1");
+            if (heading?.isConnected) {
+              heading.tabIndex = -1;
+              heading.focus();
+            }
+          });
+        }}
+      >
+        <Type as="h1" class="text-[32px] leading-10 tracking-[-0.025em] outline-none" variant="h1">
           {props.title}
         </Type>
         <Show
@@ -300,6 +317,7 @@ export interface SetupKeyFormProps {
     label: string;
     onClick: () => void;
     disabled?: boolean;
+    ref?: (el: HTMLElement) => void;
   };
   busy?: boolean;
 }
@@ -328,6 +346,7 @@ export function SetupKeyForm(props: SetupKeyFormProps) {
               class="px-6"
               disabled={props.busy || secondary().disabled}
               onClick={secondary().onClick}
+              ref={(el: HTMLElement) => secondary().ref?.(el)}
               size="lg"
               type="button"
               variant="outline"
@@ -488,7 +507,7 @@ export function SetupField(props: SetupFieldProps) {
       </div>
       <TextFieldErrorMessage class="text-sm leading-5">{props.error}</TextFieldErrorMessage>
       <Show when={!props.error && props.note}>
-        <p class="text-sm leading-5 text-destructive-text" role="alert">
+        <p class="text-sm leading-5 text-destructive-text" dir="auto" role="alert">
           {props.note}
         </p>
       </Show>
