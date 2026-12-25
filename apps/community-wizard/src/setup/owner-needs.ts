@@ -4,7 +4,7 @@ import type { Web2WizardView } from "../../server/web2-setup.ts";
 import { ensPageState, ensRowProblem } from "./ens-mirror-model.ts";
 import { storageRowStatus } from "./storage-status.ts";
 
-export type OwnerNeed = "posting-wallet" | "post-room" | "storage" | "speech" | "handshake" | "ens" | "ens-publish";
+export type OwnerNeed = "posting-wallet" | "post-room" | "backup-copy" | "storage" | "speech" | "handshake" | "ens" | "ens-publish";
 
 /** Only what the owner can settle. The last check of a key is kept until the
  * owner checks again, so a Filebase that did not answer waits for them too. A
@@ -12,13 +12,14 @@ export type OwnerNeed = "posting-wallet" | "post-room" | "storage" | "speech" | 
  * themselves; the wallet's row still says so. */
 export function ownerNeeds(
   view:
-    | Pick<Web2WizardView, "postingWallet" | "postRoom" | "mediaStorage" | "speechCredential" | "handshake" | "ensMirror" | "ensMirrorDown">
+    | Pick<Web2WizardView, "postingWallet" | "postRoom" | "backupCopy" | "mediaStorage" | "speechCredential" | "handshake" | "ensMirror" | "ensMirrorDown">
     | undefined,
 ): OwnerNeed[] {
   if (!view) return [];
   const needs: OwnerNeed[] = [];
   if (view.postingWallet?.balance?.low) needs.push("posting-wallet");
   if (view.postRoom?.low) needs.push("post-room");
+  if (view.backupCopy?.overdue) needs.push("backup-copy");
   if (view.mediaStorage && storageRowStatus(view.mediaStorage).warning) needs.push("storage");
   const speech = view.speechCredential;
   if (speech?.state === "saved" && (speech.definitiveObservation ?? speech.observation)?.outcome === "declined")

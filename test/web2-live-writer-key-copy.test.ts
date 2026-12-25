@@ -1,8 +1,8 @@
 // The guide's own commands for a copy of the writer's key, run as they are written.
 // Ways this can fail:
 // 1. sudo wants a password, and the copy is an encrypted file with nothing in it.
-// 2. The key or the password that opens it is missing, and the operator is not told.
-// 3. The check shows the key, or a failed attempt leaves a file that looks like a copy.
+// 2. Any of the seven required writer files is missing or empty, and the operator is not told.
+// 3. The check shows a secret, or a failed attempt leaves a file that looks like a copy.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { chmod, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
@@ -24,8 +24,15 @@ test("the copy of the writer's key is proved to hold the key, or there is none",
     await rm(base, { recursive: true, force: true });
   });
   const address = "ab".repeat(20), key = `{"address":"${address}","crypto":{"ciphertext":"synthetic-key"}}`;
-  const files = { "var/lib/pirate-writer-bee/keys/swarm.key": key, "etc/pirate-writer/bee.password": "synthetic-password",
-    "var/lib/pirate-writer-bindings/batches.json": "{}", "var/lib/pirate-writer-setup/node.json": "{}" };
+  const files = {
+    "var/lib/pirate-writer-bee/keys/swarm.key": key,
+    "var/lib/pirate-writer-bee/keys/libp2p_v2.key": "synthetic-libp2p-key",
+    "var/lib/pirate-writer-bee/keys/pss.key": "synthetic-pss-key",
+    "etc/pirate-writer/bee.password": "synthetic-password",
+    "var/lib/pirate-writer-bindings/batch-bindings.json": '{"schema":"pirate.bee-proxy-batch-bindings/1","bindings":{}}',
+    "var/lib/pirate-writer-setup/binding-file.json": '{"schema":"pirate.bee-writer-binding-file/1"}',
+    "var/lib/pirate-writer-setup/node.json": JSON.stringify({ address: `0x${address}` }),
+  };
   for (const [name, text] of Object.entries(files)) {
     await mkdir(join(server, name, ".."), { recursive: true });
     await writeFile(join(server, name), text);
@@ -63,11 +70,17 @@ test("the copy of the writer's key is proved to hold the key, or there is none",
   await run("bash", ["-c", 'gpg --decrypt "$1" | tar -xzf - -C "$2"', "open", join(good.cwd, good.files[0]!), bin], { env });
   for (const [name, text] of Object.entries(files)) assert.equal(await readFile(join(bin, name), "utf8"), text);
 
-  for (const name of Object.keys(files).slice(0, 2)) {
+  for (const name of Object.keys(files)) {
     await rm(join(server, name));
-    const lacking = await copy();
-    assert.notEqual(lacking.code, 0, name);
-    assert.deepEqual(lacking.files, [], name);
+    const missing = await copy();
+    assert.notEqual(missing.code, 0, `${name} missing`);
+    assert.deepEqual(missing.files, [], `${name} missing`);
+    assert.doesNotMatch(missing.stdout + missing.stderr, /synthetic/, `${name} missing`);
+    await writeFile(join(server, name), "");
+    const empty = await copy();
+    assert.notEqual(empty.code, 0, `${name} empty`);
+    assert.deepEqual(empty.files, [], `${name} empty`);
+    assert.doesNotMatch(empty.stdout + empty.stderr, /synthetic/, `${name} empty`);
     await writeFile(join(server, name), files[name as keyof typeof files]);
   }
 });

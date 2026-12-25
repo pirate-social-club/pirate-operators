@@ -1,8 +1,12 @@
 import { BaseError, ContractFunctionRevertedError, ExecutionRevertedError } from "viem";
 import { CommunityError } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
-import { ChainUnreachable, reported } from "./public-chain-watch.ts";
-import { retireOtherConfigurations } from "./public-result-local.ts";
+import { authorityRefused, ChainUnreachable, reported } from "./public-chain-watch.ts";
+import {
+  authorityGeneration,
+  retireCommunity,
+  retireOtherConfigurations,
+} from "./public-result-local.ts";
 import { PUBLIC_RESULT_FRESH_MS, type PublicResultStore } from "./public-result-store.ts";
 import { publicPage } from "./public-slow-chain.ts";
 
@@ -86,17 +90,24 @@ export async function reusedAuthority<T extends Authority>(
     kept = use === "reused" ? store.peek<T>(key) : undefined;
   // Several requests share it, and none may change it for another.
   if (kept) return structuredClone(kept);
+  const beforeGen = authorityGeneration(store, communityId);
   const startedAt = store.now();
   try {
     const value = await read();
     if (!value.provisional && !value.once) {
       const config = value.history.at(-1)!;
-      if (use === "untouched") retireOtherConfigurations(store, config, startedAt);
-      else store.put(key, structuredClone({ ...value, config }), startedAt);
+      const accepted = retireOtherConfigurations(store, config, startedAt, beforeGen);
+      if (accepted && use !== "untouched")
+        store.put(key, structuredClone({ ...value, config }), startedAt);
     }
     return value;
   } catch (error) {
-    if (!store.unreachable(error)) store.refuse(key, startedAt);
+    if (!store.unreachable(error)) {
+      store.refuse(key, startedAt);
+      if (authorityRefused(error)) {
+        retireCommunity(store, communityId, startedAt);
+      }
+    }
     throw error;
   }
 }

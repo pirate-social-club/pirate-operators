@@ -23,6 +23,7 @@ const items = () => [
   { kind: "site_job_failing", id: "practice_cleanup:1", at: Date.now() - 52 * hour, job: "practice_cleanup", reason: "practice_cleanup_unfinished_take_incomplete" },
   { kind: "dances_waiting", id: "2", at: Date.now() - 53 * hour, count: 2, firstEndsAt: Date.now() + 118 * hour },
   { kind: "site_job_failing", id: "ens_page:1", at: Date.now() - 54 * hour, job: "ens_page" },
+  { kind: "site_job_failing", id: "backup_copy:1", at: Date.now() - 54.5 * hour, job: "backup_copy" },
   { kind: "site_job_failing", id: "live_storage:1", at: Date.now() - 55 * hour, job: "live_storage" },
   { kind: "posting_funds_low", id: "1", at: Date.now() - 56 * hour },
   { kind: "speech_refused", id: "3", at: Date.now() - 58 * hour },
@@ -68,6 +69,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Removing old practice history isn’t working. The site keeps trying. Reason: practice_cleanup_unfinished_take_incomplete.2dNew",
       "2 dances to review. The first expires in 4 days.2dNew",
       "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.2dNew",
+      "No backup for two days. Ask your server operator.2dNew",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2dNew",
       "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.2dNew",
       "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.2dNew",
@@ -95,6 +97,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Removing old practice history isn’t working. The site keeps trying. Reason: practice_cleanup_unfinished_take_incomplete.2d",
       "2 dances to review. The first expires in 4 days.2d",
       "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.2d",
+      "No backup for two days. Ask your server operator.2d",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2d",
       "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.2d",
       "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.2d",
@@ -216,13 +219,14 @@ test("a visitor's bell has no dot and asks for nothing", async ({ page }) => {
   expect(state.events.filter((event) => event.path === "/api/notifications")).toEqual([]);
 });
 
-test("owner posting, speech, .eth renewal and live disk notices also appear in Arabic with rtl attributes", async ({ page }) => {
+test("owner posting, speech, .eth renewal, backup copy and live disk notices also appear in Arabic with rtl attributes", async ({ page }) => {
   await serve(page, true, false, true, "strict-origin", {
     ...options(),
     notifications: [
       { kind: "posting_funds_low", id: "1", at: Date.now() - hour },
       { kind: "speech_refused", id: "3", at: Date.now() - 2 * hour },
       { kind: "site_job_failing", id: "ens_page:1", at: Date.now() - 3 * hour, job: "ens_page" },
+      { kind: "site_job_failing", id: "backup_copy:1", at: Date.now() - 3.5 * hour, job: "backup_copy" },
       { kind: "site_job_failing", id: "live_storage:2", at: Date.now() - 4 * hour, job: "live_storage", reason: "live_disk_full" },
     ],
   });
@@ -232,9 +236,10 @@ test("owner posting, speech, .eth renewal and live disk notices also appear in A
     "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد.1hNew",
     "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر.2hNew",
     "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها.3hNew",
+    "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم.3hNew",
     "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.4hNew",
   ]);
-  for (let i = 0; i < 4; i++) {
+  for (let i = 0; i < 5; i++) {
     const label = rows.nth(i).locator('[lang="ar"][dir="rtl"]');
     await expect(label).toHaveCount(1);
   }
