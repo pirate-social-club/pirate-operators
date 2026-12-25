@@ -18,6 +18,7 @@ interface PinRow {
   grant_hash: string;
   intent_json: string;
   state: "prepared" | "running" | "uncertain" | "confirmed";
+  provider_receipt_json: string | null;
   result_json: string | null;
 }
 export interface PinGrant {
@@ -28,13 +29,51 @@ export interface PinGrant {
 export type RetainedPin = Awaited<ReturnType<typeof reconcilePin>>;
 export type PinStatus =
   | { state: "confirmed"; pin: RetainedPin }
+  | { state: "prepared" }
   | { state: "uncertain" }
   | { state: "absent" }
   /** A file of the song was in a bucket that is gone for good. */
   | { state: "lost" };
-/** One add attempt for an immutable pin operation. Unknown responses keep their
- * quota reservation. Every later wakeup is retention/retrieval reconciliation;
- * absence from pin/ls never authorizes another non-idempotent add. */
+/** HTTP status from a saved provider receipt that proves nothing was stored
+ * (a complete 4xx answer other than 408), or null for any other or missing receipt. */
+export function pinRefusalStatus(
+  receiptJson: string | null | undefined,
+): number | null {
+  if (!receiptJson) return null;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(receiptJson);
+  } catch {
+    return null;
+  }
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))
+    return null;
+  const { status, bodySha256 } = parsed as Record<string, unknown>;
+  if (
+    typeof status !== "number" ||
+    !Number.isSafeInteger(status) ||
+    status < 400 ||
+    status > 499 ||
+    status === 408
+  )
+    return null;
+  if (typeof bodySha256 !== "string" || !/^0x[0-9a-f]{64}$/.test(bodySha256))
+    return null;
+  return status;
+}
+const isHangingRefusal = (row: {
+  state: string;
+  provider_receipt_json: string | null;
+  result_json: string | null;
+}) =>
+  (row.state === "uncertain" || row.state === "running") &&
+  row.result_json === null &&
+  pinRefusalStatus(row.provider_receipt_json) !== null;
+/** Bounded pin operation backed by one quota reservation. A complete 4xx
+ * refusal (other than 408) proves nothing was stored and returns the row to
+ * prepared with its receipt kept. Uncertain outcomes keep their reservation
+ * and reconcile by the expected root until either confirmed or, on the local
+ * executor, proved missing after LATE_ADD_MS with no removal or key rotation. */
 export async function fundedPin(
   db: D1Database,
   id: string,
@@ -82,10 +121,15 @@ export async function fundedPin(
   } else {
     const prior = await db
       .prepare(
-        "SELECT request_hash,state FROM funded_pins WHERE operation_id=?",
+        "SELECT request_hash,state,provider_receipt_json,result_json FROM funded_pins WHERE operation_id=?",
       )
       .bind(id)
-      .first<{ request_hash: string; state: string }>();
+      .first<{
+        request_hash: string;
+        state: string;
+        provider_receipt_json: string | null;
+        result_json: string | null;
+      }>();
     if (!prior) return { state: "absent" };
     insist(
       prior.request_hash === requestHash,
@@ -93,6 +137,15 @@ export async function fundedPin(
       409,
     );
     if (prior.state === "prepared") return { state: "absent" };
+    if (isHangingRefusal(prior)) {
+      await db
+        .prepare(
+          "UPDATE funded_pins SET state='prepared' WHERE operation_id=? AND state IN ('running','uncertain') AND result_json IS NULL AND provider_receipt_json=?",
+        )
+        .bind(id, prior.provider_receipt_json)
+        .run();
+      return { state: "absent" };
+    }
   }
   const load = async () => {
     const row = await db
@@ -109,7 +162,16 @@ export async function fundedPin(
     );
     return row;
   };
-  const row = await load();
+  let row = await load();
+  if (mode === "execute" && isHangingRefusal(row)) {
+    await db
+      .prepare(
+        "UPDATE funded_pins SET state='prepared' WHERE operation_id=? AND state IN ('running','uncertain') AND result_json IS NULL AND provider_receipt_json=?",
+      )
+      .bind(id, row.provider_receipt_json)
+      .run();
+    row = await load();
+  }
   if (row.state === "confirmed") {
     insist(row.result_json, "funded_pin_receipt_missing", 503);
     try {
@@ -123,10 +185,18 @@ export async function fundedPin(
       pin: JSON.parse(row.result_json) as RetainedPin,
     };
   }
-  const claim = claimPrepared ?? (() => db.prepare(
-    "UPDATE funded_pins SET state='running' WHERE operation_id=? AND state='prepared' RETURNING operation_id"
-  ).bind(id).first());
-  const claimed = mode === "execute" && row.state === "prepared" && await claim();
+  const claim =
+    claimPrepared ??
+    (() =>
+      db
+        .prepare(
+          "UPDATE funded_pins SET state='running',provider_receipt_json=NULL WHERE operation_id=? AND state='prepared' RETURNING operation_id",
+        )
+        .bind(id)
+        .first());
+  const claimed =
+    mode === "execute" && row.state === "prepared" && (await claim());
+  let refusalReceipt: string | null = null;
   try {
     const pin = claimed
       ? await addPin(
@@ -153,6 +223,7 @@ export async function fundedPin(
               "funded_pin_provider_receipt_changed",
               409,
             );
+            if (pinRefusalStatus(saved) !== null) refusalReceipt = saved;
           },
           send,
         )
@@ -176,6 +247,15 @@ export async function fundedPin(
     };
   } catch {
     if (claimed) {
+      if (refusalReceipt !== null) {
+        await db
+          .prepare(
+            "UPDATE funded_pins SET state='prepared' WHERE operation_id=? AND state='running' AND provider_receipt_json=?",
+          )
+          .bind(id, refusalReceipt)
+          .run();
+        return { state: "prepared" };
+      }
       await db
         .prepare(
           "UPDATE funded_pins SET state='uncertain' WHERE operation_id=? AND state='running'",

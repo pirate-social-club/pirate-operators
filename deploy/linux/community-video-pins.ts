@@ -35,9 +35,10 @@ import {
   requireOwnerGrantTime,
   type OwnerBudgetGrant,
 } from "../../packages/release/owner-grant.ts";
+import { pinRefusalStatus } from "../../packages/release/pin-operations.ts";
 import type {
-  CommunityPinExecutor,
   CommunityPinExecutorInputs,
+  VideoPinDispatch,
 } from "./community-publication-pins.ts";
 
 /** An add or a removal whose answer was lost can still arrive. After this it
@@ -82,6 +83,63 @@ export async function bucketsGone(db: D1Database, input: Pick<CommunityPinExecut
 /** Ends the removal of a file whose bucket is gone. Nobody can remove it there. */
 export const removalImpossible = (db: D1Database, id: string) =>
   db.prepare("INSERT INTO pin_removals_impossible VALUES(?) ON CONFLICT DO NOTHING").bind(id).run();
+
+/** Returns an operation whose saved receipt proves a definite 4xx refusal (other
+ * than 408) back to prepared with its receipt kept, and clears its credential
+ * and send-time records. Also cleans up a leftover credential record on a
+ * prepared refusal row after an interrupted rollback. */
+export async function freeRefusedPin(
+  db: D1Database,
+  operationId: string,
+  expectedRequestHash?: string,
+): Promise<boolean> {
+  const row = await db
+    .prepare(
+      "SELECT request_hash,state,provider_receipt_json,result_json FROM funded_pins WHERE operation_id=?",
+    )
+    .bind(operationId)
+    .first<{
+      request_hash: string;
+      state: string;
+      provider_receipt_json: string | null;
+      result_json: string | null;
+    }>();
+  if (
+    !row ||
+    row.result_json !== null ||
+    pinRefusalStatus(row.provider_receipt_json) === null ||
+    (expectedRequestHash !== undefined && row.request_hash !== expectedRequestHash)
+  )
+    return false;
+  const kept =
+    "EXISTS(SELECT 1 FROM funded_pins WHERE operation_id=? AND state='prepared' AND result_json IS NULL AND provider_receipt_json=?)";
+  if (row.state === "prepared") {
+    await db.batch([
+      db
+        .prepare(`DELETE FROM pin_credentials WHERE operation_id=? AND ${kept}`)
+        .bind(operationId, operationId, row.provider_receipt_json),
+      db
+        .prepare(`DELETE FROM pin_adds_sent WHERE operation_id=? AND ${kept}`)
+        .bind(operationId, operationId, row.provider_receipt_json),
+    ]);
+    return false;
+  }
+  if (row.state !== "uncertain" && row.state !== "running") return false;
+  const [updated] = await db.batch([
+    db
+      .prepare(
+        "UPDATE funded_pins SET state='prepared' WHERE operation_id=? AND state IN ('running','uncertain') AND result_json IS NULL AND provider_receipt_json=?",
+      )
+      .bind(operationId, row.provider_receipt_json),
+    db
+      .prepare(`DELETE FROM pin_credentials WHERE operation_id=? AND ${kept}`)
+      .bind(operationId, operationId, row.provider_receipt_json),
+    db
+      .prepare(`DELETE FROM pin_adds_sent WHERE operation_id=? AND ${kept}`)
+      .bind(operationId, operationId, row.provider_receipt_json),
+  ]);
+  return updated!.meta.changes === 1;
+}
 
 /** Also removes the files of songs, under the same records. */
 export async function removeRoot(
@@ -272,7 +330,7 @@ export function videoPins(
   db: D1Database,
   input: CommunityPinExecutorInputs,
   send: IpfsTransport,
-  pinFor: (role: VideoRole) => CommunityPinExecutor["pin"],
+  pinFor: (role: VideoRole) => VideoPinDispatch,
 ) {
   let tail = Promise.resolve();
   async function run(
@@ -295,8 +353,7 @@ export function videoPins(
         .first<{ completed: number }>();
     const row = await db
       .prepare(
-        `SELECT f.intent_json,f.state,f.request_hash,f.grant_hash,c.generation,
-        f.provider_receipt_json IS NULL AND f.result_json IS NULL AS no_receipt_or_result
+        `SELECT f.intent_json,f.state,f.request_hash,f.grant_hash,f.provider_receipt_json,f.result_json,c.generation
         FROM funded_pins f
         LEFT JOIN pin_credentials c ON c.operation_id=f.operation_id WHERE f.operation_id=?`,
       )
@@ -306,7 +363,8 @@ export function videoPins(
         state: string;
         request_hash: string;
         grant_hash: string;
-        no_receipt_or_result: number;
+        provider_receipt_json: string | null;
+        result_json: string | null;
         generation: number | null;
       }>();
     if (message.action === "remove") {
@@ -323,16 +381,21 @@ export function videoPins(
         .bind(id)
         .run();
       if ((await removed())?.completed) return Response.json({ removed: true });
-      if (row && row.state !== "prepared") {
+      if (row && row.state !== "prepared" && !(await freeRefusedPin(db, id))) {
         const uri = ipfsUri(intent.uri);
-        const shared = await db
+        const { results: others } = await db
           .prepare(
-            `SELECT 1 FROM funded_pins f
+            `SELECT f.provider_receipt_json,f.result_json FROM funded_pins f
           WHERE f.operation_id<>? AND f.state<>'prepared' AND json_extract(f.intent_json,'$.uri')=?
           AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=f.operation_id)`,
           )
           .bind(id, uri)
-          .first();
+          .all<{ provider_receipt_json: string | null; result_json: string | null }>();
+        const shared = others.some(
+          (other) =>
+            other.result_json !== null ||
+            pinRefusalStatus(other.provider_receipt_json) === null,
+        );
         if (!shared) {
           insist(row.generation, "community_pin_generation_unknown", 409);
           let settled = row.state === "confirmed";
@@ -396,7 +459,6 @@ export function videoPins(
       { asset: "pin_adds", key: id + ":adds", amount: "1" },
       { asset: "pin_bytes", key: id + ":bytes", amount: String(bytes.length) },
     ] as const;
-    const reconcile = row !== null && row.state !== "prepared";
     const attempt = {
       scope: "release:pins:" + pinGrant.sha256,
       asset: "ipfs_add_attempts",
@@ -441,12 +503,28 @@ export function videoPins(
         "video_pin_budget_changed",
         409,
       );
-      if (reconcile) pinGrant.period = original.period;
-      else
+      if (await freeRefusedPin(db, id, row.request_hash)) {
+        row.state = "prepared";
+        row.generation = null;
+      } else if (
+        row.state === "prepared" &&
+        row.result_json === null &&
+        pinRefusalStatus(row.provider_receipt_json) !== null
+      ) {
+        row.generation = null;
+      }
+    }
+    const reconcile = row !== null && row.state !== "prepared";
+    const unstored =
+      row !== null &&
+      row.result_json === null &&
+      (row.provider_receipt_json === null ||
+        pinRefusalStatus(row.provider_receipt_json) !== null);
+    if (row) {
+      if (reconcile) pinGrant.period = original!.period;
+      else if (original!.period !== owner.period)
         insist(
-          role === "hidden"
-            ? row.generation === null && row.no_receipt_or_result
-            : original.period === owner.period,
+          role === "hidden" && row.generation === null && unstored,
           "video_pin_period_changed",
           409,
         );
@@ -485,7 +563,7 @@ export function videoPins(
         409,
       );
     }
-    if (!reconcile) {
+    const prepareExecute = async () => {
       requireOwnerGrantTime(grant);
       await beforePurchase();
       for (const charge of charges)
@@ -506,15 +584,19 @@ export function videoPins(
         await configureBudget(db, attempt, String(pinGrant.maximumAdds));
         requireOwnerGrantTime(grant);
         await reserveBudget(db, id, hash, [attempt], "1", window);
+        const refusedReceipt =
+          pinRefusalStatus(row.provider_receipt_json) !== null
+            ? row.provider_receipt_json
+            : null;
         const rebound = await db
           .prepare(
             `UPDATE funded_pins SET request_hash=?
            WHERE operation_id=? AND request_hash=? AND state='prepared'
-           AND provider_receipt_json IS NULL AND result_json IS NULL
+           AND (provider_receipt_json IS NULL OR provider_receipt_json=?) AND result_json IS NULL
            AND NOT EXISTS(SELECT 1 FROM pin_credentials WHERE operation_id=?)
            AND ${window.clause} RETURNING operation_id`,
           )
-          .bind(hash, id, row.request_hash, id, ...window.binds)
+          .bind(hash, id, row.request_hash, refusedReceipt, id, ...window.binds)
           .first();
         insist(rebound, "video_pin_period_changed", 409);
       }
@@ -523,25 +605,49 @@ export function videoPins(
       for (const r of saved)
         if (r.period !== owner.period && r.status === "reserved")
           await settleBudget(db, r.reservation_id, [r], "0");
-    }
-    const result = await pinFor(role)(
+    };
+    const authorizeAdd = async () => {
+      await beforePurchase();
+      // Existing reservations can replay after expiry. A new add cannot.
+      const window = ownerWindowCondition(grant);
+      const current = await db
+        .prepare(`SELECT 1 WHERE ${window.clause}`)
+        .bind(...window.binds)
+        .first();
+      insist(current, window.code, 409);
+      requireOwnerGrantTime(grant);
+    };
+    if (!reconcile) await prepareExecute();
+    const nowSec = Math.floor(Date.now() / 1000);
+    const canLateReset =
+      !reconcile ||
+      (original!.period === owner.period &&
+        nowSec >= grant.validFrom &&
+        nowSec < grant.expiresAt);
+    let result = await pinFor(role)(
       id,
       pinGrant,
       expected,
       bytes,
       reconcile ? "reconcile" : "execute",
-      async () => {
-        await beforePurchase();
-        // Existing reservations can replay after expiry. A new add cannot.
-        const window = ownerWindowCondition(grant);
-        const current = await db
-          .prepare(`SELECT 1 WHERE ${window.clause}`)
-          .bind(...window.binds)
-          .first();
-        insist(current, window.code, 409);
-        requireOwnerGrantTime(grant);
-      },
+      authorizeAdd,
+      canLateReset,
     );
+    if (reconcile && result.state === "absent" && canLateReset) {
+      insist(!(await removed()), "video_pin_withdrawn", 409);
+      await prepareExecute();
+      result = await pinFor(role)(
+        id,
+        pinGrant,
+        expected,
+        bytes,
+        "execute",
+        authorizeAdd,
+        false,
+      );
+    }
+    if (result.state === "prepared")
+      return Response.json(result, { status: 503 });
     if (result.state !== "confirmed")
       return Response.json(result, { status: 202 });
     for (const charge of charges)
