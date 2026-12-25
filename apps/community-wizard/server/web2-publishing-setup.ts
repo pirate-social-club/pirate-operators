@@ -35,6 +35,7 @@ import { parseWeb2ProfileDocument } from "../../../packages/community/web2-direc
 import type { LinuxWeb2Draft } from "../../../packages/community-setup/linux-web2-profile.ts";
 import {
   authenticateWeb2Enrollment,
+  liveWeb2RegistrationAnchor,
   ownWeb2ChainAuthority,
   type Web2ChainAuthority,
   type Web2PrivatePracticeRevisionBinding,
@@ -234,6 +235,9 @@ export async function createWeb2PublishingSetup(
     const zeroAddress = "0x0000000000000000000000000000000000000000";
     const currentConfiguration = async () => {
       const { revision: activePpRev, activation: current } = await resolveRevision();
+      const initialRegistration = initialSetup
+        ? await liveWeb2RegistrationAnchor(chain.client, draft)
+        : undefined;
       const read = await readWeb2Community(
         chain.client,
         parseWeb2ProfileDocument(draft.deployment.directoryProfile),
@@ -245,6 +249,7 @@ export async function createWeb2PublishingSetup(
         chain.cache,
         undefined,
         initialSetup ? "latest" : "safe",
+        initialRegistration,
       );
       if (options?.renewal && activation)
         insist(
