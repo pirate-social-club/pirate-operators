@@ -1252,6 +1252,7 @@ class Upgrade(unittest.TestCase):
                 self.command, self.repeat_command = cmd, cmd if rep is None else rep
                 captured.append((list(cmd), list(self.repeat_command)))
             repeat = host.Host.repeat
+        # State 1: before anything is saved, repeat keeps sudo and all caller options.
         class RefusingOwner(Owner):
             def all(self, ask=False, speech_units=None):
                 raise base.Stop("live_writer_outdated")
@@ -1270,22 +1271,55 @@ class Upgrade(unittest.TestCase):
         self.assertNotIn("--names", captured[0][0])
         self.assertNotIn("--speech-units", captured[0][0])
 
-        # names_already_installed drops --names from the printed repeat while keeping sudo and other options.
-        out_names = io.StringIO()
-        class NamesInstalledOwner(Owner):
-            def all(self, ask=False, speech_units=None):
-                raise base.Stop("names_already_installed", next="The site has both names. Repeat without --names.")
-        with (mock.patch.object(host, "Host", RefusingHost), mock.patch.object(owner, "Approved", NamesInstalledOwner),
-              mock.patch.object(cli.signal, "signal"), mock.patch("sys.stdout", out_names), mock.patch("sys.stderr", out_names)):
-            code_names = cli.upgrade(Path("/srv/release"), "0" * 64, {"--check", "--names"}, "site", {"speechDailyUnits": 900})
-        self.assertEqual(code_names, 1)
-        err_names = json.loads(out_names.getvalue().splitlines()[-1])
-        self.assertTrue(err_names["repeat"].startswith("sudo "))
-        self.assertNotIn("--names", err_names["repeat"])
-        self.assertIn("--check", err_names["repeat"])
-        self.assertIn("--speech-units 900", err_names["repeat"])
+        # State 2: once names are saved (or names_already_installed), repeat drops --names while keeping sudo, --check and other options.
+        for label, flags, stop_in, err_code, status in (
+            ("ports_after_saved_names", {"--check", "--names"}, "all", "hns_unprivileged_ports_required", 1),
+            ("awaiting_owner_after_saved_names", {"--names"}, "rest", "awaiting_owner_approval", 3),
+            ("names_already_installed", {"--check", "--names"}, "already", "names_already_installed", 1),
+        ):
+            with self.subTest(state2=label):
+                out_saved = io.StringIO()
+                class SavedNamesOwner(Owner):
+                    def all(self, ask=False, speech_units=None):
+                        if stop_in == "already":
+                            raise base.Stop(err_code, status)
+                        self.h.done["names"] = {"hns": "site.hns", "ens": None}
+                        if stop_in == "all":
+                            raise base.Stop(err_code, status)
+                    def rest(self):
+                        if stop_in == "rest":
+                            raise base.Stop(err_code, status)
+                        super().rest()
+                with (mock.patch.object(host, "Host", RefusingHost), mock.patch.object(owner, "Approved", SavedNamesOwner),
+                      mock.patch.object(cli.signal, "signal"), mock.patch("sys.stdout", out_saved), mock.patch("sys.stderr", out_saved)):
+                    code_saved = cli.upgrade(Path("/srv/release"), "0" * 64, flags, "site", {"speechDailyUnits": 900})
+                self.assertEqual(code_saved, status)
+                err_saved = json.loads(out_saved.getvalue().splitlines()[-1])
+                self.assertTrue(err_saved["repeat"].startswith("sudo "))
+                self.assertNotIn("--names", err_saved["repeat"])
+                self.assertIn("--speech-units 900", err_saved["repeat"])
+                if "--check" in flags:
+                    self.assertIn("--check", err_saved["repeat"])
+                else:
+                    self.assertNotIn("--check", err_saved["repeat"])
 
-        # Once the switch has begun, upgrade_has_begun tells the operator to repeat plainly with sudo.
+        # State 3: once the switch has begun (status-5 switch stop or upgrade_has_begun), repeat drops every option refused there.
+        out_switch = io.StringIO()
+        class SwitchFailHost(RefusingHost):
+            def __init__(self, site, digest, cmd=(), rep=None):
+                Server.__init__(self, fail_at="created", always=True)
+                self.refuse.add("rollback")
+                self.command, self.repeat_command = cmd, cmd if rep is None else rep
+        with (mock.patch.object(host, "Host", SwitchFailHost), mock.patch.object(owner, "Approved", Owner),
+              mock.patch.object(cli.signal, "signal"), mock.patch("sys.stdout", out_switch), mock.patch("sys.stderr", out_switch)):
+            code_switch = cli.upgrade(Path("/srv/release"), "0" * 64, {"--names"}, "site", {"speechDailyUnits": 900})
+        self.assertEqual(code_switch, 5)
+        err_switch = json.loads(out_switch.getvalue().splitlines()[-1])
+        self.assertTrue(err_switch["repeat"].startswith("sudo "))
+        self.assertNotIn("--names", err_switch["repeat"])
+        self.assertNotIn("--speech-units", err_switch["repeat"])
+        self.assertNotIn("--check", err_switch["repeat"])
+
         out2 = io.StringIO()
         class BegunHost(RefusingHost):
             def __init__(self, *args):
@@ -1293,13 +1327,15 @@ class Upgrade(unittest.TestCase):
                 self.done.update(plan=PLAN, stage="held")
         with (mock.patch.object(host, "Host", BegunHost), mock.patch.object(cli.signal, "signal"),
               mock.patch("sys.stdout", out2), mock.patch("sys.stderr", out2)):
-            code2 = cli.upgrade(Path("/srv/release"), "0" * 64, {"--check"}, "site")
+            code2 = cli.upgrade(Path("/srv/release"), "0" * 64, {"--check", "--names"}, "site", {"speechDailyUnits": 900})
         self.assertEqual(code2, 5)
         err2 = json.loads(out2.getvalue().splitlines()[-1])
         self.assertEqual(err2["error"], "upgrade_has_begun")
         self.assertTrue(err2["repeat"].startswith("sudo "))
         self.assertIn("Repeat it plainly: sudo ", err2["next"])
         self.assertNotIn("--check", err2["repeat"])
+        self.assertNotIn("--names", err2["repeat"])
+        self.assertNotIn("--speech-units", err2["repeat"])
 
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""

@@ -369,9 +369,9 @@ def upgrade(folder, digest, flags, site, units=None):
     except Stop as stop:
         if stop.reason == "upgrade_already_running":
             stop.facts.setdefault("next", f"It goes on by itself. After a reboot, watch it with: journalctl -fu {h.boot_unit()}")
-        if stop.reason == "upgrade_has_begun":
+        if stop.reason == "upgrade_has_begun" or stop.status == 5:
             repeat = shlex.join(["sudo", *command])
-        elif stop.reason == "names_already_installed":
+        elif stop.reason == "names_already_installed" or "names" in h.done:
             repeat = shlex.join(["sudo", *(part for part in asked if part != "--names")])
         else:
             repeat = h.repeat()
