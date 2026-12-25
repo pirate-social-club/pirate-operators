@@ -32,7 +32,11 @@ import {
 import { playCameraPreview } from "./reference/src/features/posts/video-submission/camera-preview.ts";
 import { useOwnedActor } from "./reference/src/features/posts/video-submission/solid-actor.ts";
 import { createMemoryExcerptDraftStore } from "./reference/src/features/posts/post-composer/song-excerpt-draft.ts";
-import type { SongSourceReader } from "./reference/src/features/posts/post-composer/song-excerpt-source.ts";
+import type {
+  SongSourceRead,
+  SongSourceReader,
+  SongSourceRequest,
+} from "./reference/src/features/posts/post-composer/song-excerpt-source.ts";
 import type { SongPickerSource } from "./reference/src/features/posts/post-composer/song-picker.tsx";
 import type { SongIntervalPreflight } from "./reference/src/features/posts/video-submission/song-reference.ts";
 import type { SongVideoSelection } from "./reference/src/features/posts/video-submission/contracts.ts";
@@ -46,6 +50,14 @@ import { VideoCaptureError } from "./reference/src/features/posts/video-submissi
 export interface VideoComposerPorts {
   readonly storage: MediaAttemptStorage;
   readonly songReader: SongSourceReader;
+  /** Single-proof mobile soundtrack read: proves the selected post once,
+   * verifies and buffers the guide audio for HTTPS origins, and ties Blob URL
+   * release to the pick signal (or owner disposal). The caller must abort
+   * `signal` when the pick ends so the Blob URL is revoked. */
+  readonly readMobileSong?: (
+    request: SongSourceRequest,
+    signal: AbortSignal,
+  ) => Promise<SongSourceRead>;
   readonly songPicker: SongPickerSource;
   readonly songPreflight: SongIntervalPreflight;
   readonly prepareGuideSource: GuideSourcePreparation;
@@ -618,6 +630,14 @@ export interface VideoComposerSurfaceProps {
   readonly flow: ReturnType<typeof useCommunityVideoFlow>;
   readonly communityId: string;
   readonly songReader: SongSourceReader;
+  /** Single-proof mobile soundtrack read: proves the selected post once,
+   * verifies and buffers the guide audio for HTTPS origins, and ties Blob URL
+   * release to the pick signal (or owner disposal). The caller must abort
+   * `signal` when the pick ends so the Blob URL is revoked. */
+  readonly readMobileSong?: (
+    request: SongSourceRequest,
+    signal: AbortSignal,
+  ) => Promise<SongSourceRead>;
   readonly songPicker: SongPickerSource;
   readonly onExit: () => void;
   readonly personaOptions?: readonly { id: string }[];

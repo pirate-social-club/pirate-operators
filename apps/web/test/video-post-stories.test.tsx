@@ -6,7 +6,15 @@ import { flush } from "solid-js";
 import { userEvent } from "storybook/test";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { mediaClient } from "../src/media/client.ts";
+import {
+  captureCommunityOwner,
+  fileHash,
+  OWNER_RELEASE_POLICY,
+  type CommunityHostContext,
+} from "../src/media/community-contracts.ts";
+import { communityHttp } from "../src/media/community-http.ts";
 import { CommunityPostComposer } from "../src/media/community-post-composer.tsx";
+import { createCommunityVideoPorts } from "../src/media/community-video-ports.ts";
 import type { MediaAttempt } from "../src/media/media-attempt.ts";
 import type { VideoComposerPorts } from "../src/media/video-flow.ts";
 import meta, * as stories from "../src/media/video-post.stories.tsx";
@@ -492,3 +500,197 @@ test("while the host cannot be asked, the last video's copy stays, also when New
   await vi.waitFor(() => expect(next.left).toHaveBeenCalledWith(false), { timeout: 5_000 });
   expect(host.received).toEqual(["first.mp4", "next.mp4"]);
 }, 40_000);
+
+test("mobile composer preview and Use each issue one proof via readMobileSong and never fall back on failure", async () => {
+  vi.stubGlobal("matchMedia", (media: string) => ({
+    matches: media.includes("pointer: coarse"),
+    media,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  vi.stubGlobal("OfflineAudioContext", class {
+    async decodeAudioData() {
+      return { duration: 214, numberOfChannels: 1, getChannelData: () => new Float32Array(2_140).fill(0.5) };
+    }
+  });
+  const createdUrls: string[] = [];
+  const revokedUrls: string[] = [];
+  URL.createObjectURL = () => {
+    const next = `blob:mobile-ui-${createdUrls.length + 1}`;
+    createdUrls.push(next);
+    return next;
+  };
+  URL.revokeObjectURL = (url: string) => {
+    revokedUrls.push(url);
+  };
+
+  const community = { id: "0x" + "2".repeat(64), name: "Harbor Collective" };
+  const postId = "0x" + "3".repeat(64);
+  const authorId = "0x" + "4".repeat(64);
+  const tx = "0x" + "5".repeat(64);
+  const bytes = new Uint8Array([1, 2, 3, 4, 5, 6, 7, 8]);
+  const sha = await fileHash(new Blob([bytes]));
+  const current: CommunityHostContext = {
+    community: { id: community.id, name: community.name, origin: "https://harbor.invalid" },
+    language: "en",
+    owner: { accountId: "22222222-2222-4222-8222-222222222222", authorId, communityId: community.id, generation: "g1" },
+    session: {
+      authenticated: true,
+      authorId,
+      mossAddress: "0x" + "6".repeat(40),
+      csrf: "csrf-1",
+      creator: null,
+      pendingConnection: null,
+      publicResults: "off",
+      publisher: true,
+    },
+    capabilities: {
+      schema: "pirate.community-capabilities/1",
+      upload: true,
+      publication: true,
+      signIn: true,
+      creatorConnection: false,
+      policyVersion: OWNER_RELEASE_POLICY,
+    },
+    feed: {
+      schema: "pirate.community-feed/1",
+      communityId: community.id,
+      posts: [
+        {
+          schema: "pirate.community-post/1",
+          transactionHash: tx,
+          audioUrl: `/api/public/posts/${postId}/audio`,
+          manifest: {
+            schema: "pirate.community-post/1",
+            postId,
+            authorId,
+            title: "Midnight Waves",
+            lyrics: "lines",
+            audio: { uri: "ipfs://audio", sha256: sha, byteLength: bytes.byteLength, mediaType: "audio/mpeg" },
+          },
+        },
+      ],
+    } as unknown as CommunityHostContext["feed"],
+  };
+  const owner = captureCommunityOwner(() => current);
+  disposers.push(() => owner.dispose());
+
+  let proofs = 0;
+  let audios = 0;
+  const transport: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url.endsWith("/proof")) {
+      proofs++;
+      return Response.json({
+        schema: "pirate.community-publication-proof/1",
+        transactionHash: tx,
+        post: {
+          communityId: community.id,
+          postId,
+          authorId,
+          revision: 1,
+          media: [{ role: "audio", sha256: sha, byteLength: bytes.byteLength }],
+        },
+      });
+    }
+    if (url.endsWith("/audio")) {
+      audios++;
+      return new Response(bytes, { headers: { "content-type": "audio/mpeg" } });
+    }
+    return new Response("not found", { status: 404 });
+  };
+  const realPorts = createCommunityVideoPorts({
+    owner,
+    http: communityHttp(owner, transport),
+    media: mediaClient(() => "csrf-1", transport),
+    storage: { exclusive: (work) => work(), load: async () => null, save: async () => {}, remove: async () => {} },
+    transport,
+  }).ports;
+  const fallbackSongReader = vi.fn(realPorts.songReader);
+  const fallbackGuide = vi.fn(realPorts.prepareGuideSource);
+  const ports: VideoComposerPorts = {
+    ...realPorts,
+    songReader: fallbackSongReader,
+    prepareGuideSource: fallbackGuide,
+    songPreflight: async (request) => ({
+      state: "ready",
+      song_post_id: postId,
+      audio_revision: 1,
+      canonical_duration_samples: 214 * 48_000,
+      interval_policy: {
+        policy_revision: 1,
+        sample_rate_hz: 48_000,
+        min_clip_duration_samples: 3 * 48_000,
+        max_clip_duration_samples: 15 * 48_000,
+      },
+      interval: request.body.interval ? { accepted: true } : null,
+    }),
+  };
+
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(() => (
+    <CommunityPostComposer
+      open
+      onOpenChange={() => {}}
+      community={community}
+      accountId="22222222-2222-4222-8222-222222222222"
+      client={mediaClient(() => "csrf-1", transport)}
+      video={ports}
+      initialMode="video"
+    />
+  ), host);
+  disposers.push(dispose);
+
+  // Tap song row to preview: 1 proof + 1 audio via readMobileSong (zero fallback calls).
+  const rowButton = await vi.waitFor(() => {
+    const btn = [...host.querySelectorAll("button")].find((b) => b.textContent?.includes("Midnight Waves"));
+    expect(btn).toBeTruthy();
+    return btn!;
+  }, { timeout: 5_000 });
+  await userEvent.click(rowButton);
+  const useButton = await vi.waitFor(() => {
+    const btn = host.querySelector<HTMLButtonElement>('button[aria-label="Use Midnight Waves"]');
+    expect(btn).toBeTruthy();
+    return btn!;
+  }, { timeout: 5_000 });
+  await vi.waitFor(() => expect(audios).toBe(1), { timeout: 5_000 });
+  expect(proofs).toBe(1);
+  expect(createdUrls).toHaveLength(1);
+  expect(revokedUrls).toHaveLength(0);
+
+  // Tap Use: preview URL is revoked once, Use reads once more (2 proofs total, not 4).
+  await userEvent.click(useButton);
+  await vi.waitFor(() => expect(host.querySelector<HTMLElement>("[data-song-track]")?.dataset.songTrack).toBe("drawn"), { timeout: 5_000 });
+  expect(proofs).toBe(2);
+  expect(audios).toBe(2);
+  expect(fallbackSongReader).not.toHaveBeenCalled();
+  expect(fallbackGuide).not.toHaveBeenCalled();
+  expect(revokedUrls).toEqual([createdUrls[0]]);
+
+  dispose();
+  expect(revokedUrls).toEqual([createdUrls[0], createdUrls[1]]);
+
+  // Failed readMobileSong must never fall back to songReader or prepareGuideSource.
+  const failingPorts: VideoComposerPorts = {
+    ...ports,
+    readMobileSong: async () => { throw new Error("Canonical audio proof changed."); },
+  };
+  const failHost = document.createElement("div");
+  document.body.append(failHost);
+  disposers.push(render(() => (
+    <CommunityPostComposer
+      open
+      onOpenChange={() => {}}
+      community={community}
+      accountId="22222222-2222-4222-8222-222222222222"
+      client={mediaClient(() => "csrf-1", transport)}
+      video={failingPorts}
+      initialMode="video"
+      initialVideo={{ song: { postId, communityId: community.id } }}
+    />
+  ), failHost));
+  await vi.waitFor(() => expect(failHost.textContent).toContain("couldn’t load"), { timeout: 5_000 });
+  expect(fallbackSongReader).not.toHaveBeenCalled();
+  expect(fallbackGuide).not.toHaveBeenCalled();
+}, 20_000);

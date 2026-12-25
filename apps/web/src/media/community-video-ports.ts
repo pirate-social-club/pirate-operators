@@ -9,7 +9,11 @@ import type { CommunityOwner } from "./community-contracts.ts";
 import { fileHash, SONG_BYTES } from "./community-contracts.ts";
 import { CommunityPortError, jsonWrite, type CommunityHttp } from "./community-http.ts";
 import { ServiceRefusal } from "./reference/src/service-refusal.ts";
-import type { SongSourceReader } from "./reference/src/features/posts/post-composer/song-excerpt-source.ts";
+import type {
+  SongSourceRead,
+  SongSourceReader,
+  SongSourceRequest,
+} from "./reference/src/features/posts/post-composer/song-excerpt-source.ts";
 import type {
   SongIntervalPreflight,
   SongIntervalPreflightResponse,
@@ -53,8 +57,28 @@ export function createCommunityVideoPorts(options: {
       throw new Error("The published song is unavailable in this community.");
     return post[0];
   };
-  const proof = async (postId: string, signal?: AbortSignal) => {
+  const feedSnapshot = (postId: string) => {
     const post = feedSong(postId);
+    return {
+      authorId: post.manifest.authorId,
+      transactionHash: post.transactionHash,
+      title: post.manifest.title,
+    };
+  };
+  const assertSameFeedSong = (
+    postId: string,
+    expected: { authorId: string; transactionHash: string; title: string },
+  ) => {
+    const current = feedSnapshot(postId);
+    if (
+      current.authorId !== expected.authorId ||
+      current.transactionHash !== expected.transactionHash ||
+      current.title !== expected.title
+    )
+      throw new Error("Canonical audio proof changed.");
+  };
+  const proof = async (postId: string, signal?: AbortSignal) => {
+    const expected = feedSnapshot(postId);
     const result = await http<Proof>(
       `/api/public/posts/${postId}/proof`,
       {},
@@ -65,8 +89,8 @@ export function createCommunityVideoPorts(options: {
       result.schema !== "pirate.community-publication-proof/1" ||
       result.post.communityId !== owner.communityId ||
       result.post.postId !== postId ||
-      result.post.authorId !== post.manifest.authorId ||
-      result.transactionHash !== post.transactionHash ||
+      result.post.authorId !== expected.authorId ||
+      result.transactionHash !== expected.transactionHash ||
       !Number.isSafeInteger(result.post.revision) ||
       audio.length !== 1 ||
       !/^0x[0-9a-f]{64}$/.test(audio[0].sha256) ||
@@ -76,7 +100,54 @@ export function createCommunityVideoPorts(options: {
     )
       throw new Error("Canonical audio proof changed.");
     owner.assert();
-    return { proof: result, audio: audio[0], song: post };
+    return { proof: result, audio: audio[0], song: expected };
+  };
+  const bufferVerifiedGuideBytes = async (
+    postId: string,
+    audio: Proof["post"]["media"][number],
+    signal: AbortSignal,
+  ) => {
+    owner.assert();
+    signal.throwIfAborted();
+    const response = await (options.transport ?? fetch)(
+      `/api/public/posts/${postId}/audio`,
+      {
+        credentials: "same-origin",
+        cache: "no-store",
+        redirect: "error",
+        signal: AbortSignal.any([
+          owner.signal,
+          signal,
+          AbortSignal.timeout(30000),
+        ]),
+      },
+    );
+    if (!response.ok || !response.body)
+      throw new Error("Canonical guide audio is unavailable.");
+    const bytes = new Uint8Array(audio.byteLength),
+      stream = response.body.getReader();
+    let length = 0;
+    try {
+      for (;;) {
+        const part = await stream.read();
+        if (part.done) break;
+        if (length + part.value.byteLength > bytes.length)
+          throw new Error("Guide audio exceeded canonical size.");
+        bytes.set(part.value, length);
+        length += part.value.byteLength;
+      }
+    } finally {
+      await stream.cancel().catch(() => {});
+      stream.releaseLock();
+    }
+    if (
+      length !== bytes.length ||
+      (await fileHash(new Blob([bytes]))) !== audio.sha256
+    )
+      throw new Error("Guide audio digest changed.");
+    owner.assert();
+    signal.throwIfAborted();
+    return new Blob([bytes], { type: "audio/mpeg" });
   };
   const facts = async (postId: string, signal?: AbortSignal) => {
     feedSong(postId);
@@ -96,7 +167,7 @@ export function createCommunityVideoPorts(options: {
       value.postId !== postId ||
       value.postRevision !== published.proof.post.revision ||
       value.audioSha256 !== published.audio.sha256.slice(2) ||
-      value.title !== published.song.manifest.title ||
+      value.title !== published.song.title ||
       !Number.isSafeInteger(value.durationSamples) ||
       value.durationSamples <= 0 ||
       !Number.isSafeInteger(value.audioRevision) ||
@@ -115,11 +186,73 @@ export function createCommunityVideoPorts(options: {
     const published = await proof(request.postId, signal);
     return {
       postId: request.postId,
-      title: published.song.manifest.title,
+      title: published.song.title,
       audioUrl: new URL(
         `/api/public/posts/${request.postId}/audio`,
         owner.current.community.origin,
       ).href,
+    };
+  };
+  const readMobileSong = async (
+    request: SongSourceRequest,
+    signal: AbortSignal,
+  ): Promise<SongSourceRead> => {
+    if (request.kind !== "post")
+      throw new Error("This community resolves canonical Post IDs only.");
+    if (
+      request.communityId !== undefined &&
+      request.communityId !== owner.communityId
+    )
+      throw new Error("Song source scope changed.");
+    const postId = request.postId;
+    const expected = feedSnapshot(postId);
+    const published = await proof(postId, signal);
+    const audioUrl = new URL(
+      `/api/public/posts/${postId}/audio`,
+      owner.current.community.origin,
+    ).href;
+    if (!audioUrl.startsWith("https:")) {
+      assertSameFeedSong(postId, expected);
+      return {
+        postId,
+        title: expected.title,
+        audioUrl,
+      };
+    }
+    signal.throwIfAborted();
+    assertSameFeedSong(postId, expected);
+    const blob = await bufferVerifiedGuideBytes(postId, published.audio, signal);
+    assertSameFeedSong(postId, expected);
+    const url = URL.createObjectURL(blob);
+    let released = false;
+    const release = () => {
+      if (!released) {
+        released = true;
+        signal.removeEventListener("abort", release);
+        owner.signal.removeEventListener("abort", release);
+        URL.revokeObjectURL(url);
+      }
+    };
+    try {
+      owner.assert();
+      signal.throwIfAborted();
+      assertSameFeedSong(postId, expected);
+      signal.addEventListener("abort", release, { once: true });
+      owner.signal.addEventListener("abort", release, { once: true });
+    } catch (error) {
+      release();
+      throw error;
+    }
+    return {
+      postId,
+      title: expected.title,
+      audioUrl: url,
+      readBytes: async (reading) => {
+        owner.assert();
+        signal.throwIfAborted();
+        reading.throwIfAborted();
+        return blob;
+      },
     };
   };
   return {
@@ -127,6 +260,7 @@ export function createCommunityVideoPorts(options: {
     ports: {
       storage: options.storage,
       songReader: reader,
+      readMobileSong,
       songPicker: async (communityId, cursor) => {
         owner.assert();
         if (communityId !== owner.communityId)
@@ -263,46 +397,8 @@ export function createCommunityVideoPorts(options: {
       },
       prepareGuideSource: async (postId, signal) => {
         const published = await proof(postId, signal);
-        owner.assert();
-        const response = await (options.transport ?? fetch)(
-          `/api/public/posts/${postId}/audio`,
-          {
-            credentials: "same-origin",
-            cache: "no-store",
-            redirect: "error",
-            signal: AbortSignal.any([
-              owner.signal,
-              signal,
-              AbortSignal.timeout(30000),
-            ]),
-          },
-        );
-        if (!response.ok || !response.body)
-          throw new Error("Canonical guide audio is unavailable.");
-        const bytes = new Uint8Array(published.audio.byteLength),
-          stream = response.body.getReader();
-        let length = 0;
-        try {
-          for (;;) {
-            const part = await stream.read();
-            if (part.done) break;
-            if (length + part.value.byteLength > bytes.length)
-              throw new Error("Guide audio exceeded canonical size.");
-            bytes.set(part.value, length);
-            length += part.value.byteLength;
-          }
-        } finally {
-          await stream.cancel().catch(() => {});
-          stream.releaseLock();
-        }
-        if (
-          length !== bytes.length ||
-          (await fileHash(new Blob([bytes]))) !== published.audio.sha256
-        )
-          throw new Error("Guide audio digest changed.");
-        owner.assert();
-        const blob = new Blob([bytes], { type: "audio/mpeg" }),
-          url = URL.createObjectURL(blob);
+        const blob = await bufferVerifiedGuideBytes(postId, published.audio, signal);
+        const url = URL.createObjectURL(blob);
         let released = false;
         return {
           url,
