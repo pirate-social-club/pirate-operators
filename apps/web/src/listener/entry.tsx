@@ -68,7 +68,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     | { readonly kind: "loading" }
     | { readonly kind: "error" }
     | { readonly kind: "ready"; readonly snapshot: ListenerSnapshot }
-  >({ kind: "loading" });
+  >({ kind: "loading" }, { ownedWrite: true });
   /** What was read behind the first list, and the authors that came with it. */
   const [older, setOlder] = createSignal<{
     readonly rows: ListenerRows;
@@ -85,7 +85,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     readonly song?: PublicSongView;
   }>();
   const [avatarSrc, setAvatarSrc] = createSignal<string>();
-  const [coverFailed, setCoverFailed] = createSignal(false);
+  const [coverFailed, setCoverFailed] = createSignal(false, { ownedWrite: true });
 
   let inflight: AbortController | undefined;
   let linkRead: AbortController | undefined;
