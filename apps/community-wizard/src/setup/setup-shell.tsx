@@ -52,11 +52,18 @@ export interface SetupShellProps {
   step?: RailStep;
   /** Draw content over the page, such as the wallet window. */
   overlay?: JSX.Element;
+  /** Explicit direction and language for RTL views. */
+  dir?: "ltr" | "rtl";
+  lang?: string;
 }
 
 export function SetupShell(props: ParentProps<SetupShellProps>) {
   return (
-    <div class="relative flex min-h-dvh flex-col bg-background text-foreground antialiased">
+    <div
+      class="relative flex min-h-dvh flex-col bg-background text-foreground antialiased"
+      dir={props.dir}
+      lang={props.lang}
+    >
       <header class={cn("flex h-16 shrink-0 items-center gap-3 border-b border-border-soft px-5 lg:px-8", props.step && "max-lg:hidden")}>
         <PirateBrandMark class="size-8 rounded-md" />
         <span class="text-[15px] font-medium leading-5 text-muted-foreground">Community setup</span>
@@ -173,16 +180,18 @@ export interface SetupHeadingProps {
   /** Where this page is in its set, such as "3 of 4". */
   count?: string;
   onBack?: () => void;
+  /** Accessible name of the back button when localized. */
+  backLabel?: string;
   /** Move keyboard/screen-reader focus to the heading when this view mounts. */
   focusTitle?: boolean;
 }
 
-export function SetupBack(props: { onBack?: () => void }) {
+export function SetupBack(props: { onBack?: () => void; label?: string }) {
   return (
     <Show when={props.onBack}>
       {(back) => (
         <Button
-          aria-label="Back"
+          aria-label={props.label ?? "Back"}
           class="size-10 border-border-soft lg:border"
           onClick={back()}
           size="icon"
@@ -224,7 +233,7 @@ export function SetupHeading(props: SetupHeadingProps) {
         {/* Below lg this row lies on the bar that names the step. */}
         <div class="flex min-h-10 items-center justify-between max-lg:[nav~main_&]:pointer-events-none max-lg:[nav~main_&]:absolute max-lg:[nav~main_&]:inset-x-5 max-lg:[nav~main_&]:top-0 max-lg:[nav~main_&]:h-14 max-lg:[nav~main_&]:*:pointer-events-auto">
           <span class="max-lg:-ms-2.5">
-            <SetupBack onBack={props.onBack} />
+            <SetupBack label={props.backLabel} onBack={props.onBack} />
           </span>
           <span class="text-sm leading-5 text-muted-foreground">{props.count}</span>
         </div>
