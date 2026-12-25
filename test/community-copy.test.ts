@@ -1302,3 +1302,43 @@ exec unshare --mount bash -ec '
   const held = execFileSync("bash", ["-c", `exec 9<"$1"; flock -n 9; (sleep 30) >/dev/null 2>&1 & echo $!`, "-", lock], { encoding: "utf8" }).trim();
   try { await assert.rejects(run(), /setup_or_upgrade_running/); } finally { process.kill(Number(held)); }
 });
+
+test("community copy exempts verified-trimmed published song staging and recent or routine trimmed videos, never unpublished staging or stems", async t => {
+  const { folder, database, notComplete } = await smallSite(t);
+  const now = Date.now();
+  await database("state/data/db/one.sqlite", `
+    CREATE TABLE media_submissions(submission_id TEXT PRIMARY KEY, object_key TEXT, upload_state TEXT);
+    CREATE TABLE publication_jobs(submission_id TEXT PRIMARY KEY, phase TEXT);
+    CREATE TABLE karaoke_state(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE media_stems(object_key TEXT, state TEXT);
+    CREATE TABLE community_media(state TEXT, purpose TEXT, expires_at INTEGER, ready_at INTEGER, body TEXT);
+    INSERT INTO media_submissions VALUES
+      ('sub_pub_trimmed', 'staging/sub_pub_trimmed/1', 'sealed'),
+      ('sub_pub_kept', 'staging/sub_pub_kept/1', 'sealed'),
+      ('sub_unpub_spoofed', 'staging/sub_unpub_spoofed/1', 'sealed');
+    INSERT INTO publication_jobs VALUES
+      ('sub_pub_trimmed', 'published'),
+      ('sub_pub_kept', 'published'),
+      ('sub_unpub_spoofed', 'pin_audio');
+    INSERT INTO karaoke_state VALUES
+      ('mediaCache:stagingTrimmed:sub_pub_trimmed', '${now}'),
+      ('mediaCache:stagingTrimmed:sub_unpub_spoofed', '${now}');
+    INSERT INTO media_stems VALUES ('stems/sub_pub_trimmed/vocals', 'sealed');
+    INSERT INTO community_media VALUES
+      ('ready', 'public-feed', 9e15, ${now}, '${JSON.stringify({ renditionKey: "video/recent-trimmed", renditionTrimmed: true })}'),
+      ('ready', 'public-feed', 9e15, ${now}, '${JSON.stringify({ renditionKey: "video/routine-trimmed", danceIntent: "new_choreography", renditionTrimmed: true })}'),
+      ('ready', 'public-feed', 9e15, ${now}, '${JSON.stringify({ renditionKey: "video/recent-kept" })}'),
+      ('ready', 'public-feed', 9e15, ${now}, '${JSON.stringify({ renditionKey: "video/routine-kept", danceIntent: "new_choreography" })}');
+  `);
+  await database("state/data/objects/miniflare-R2BucketObject/index.sqlite",
+    "CREATE TABLE _mf_objects(blob_id TEXT, key TEXT, size INTEGER, etag TEXT); INSERT INTO _mf_objects(blob_id, key, size) VALUES('0b', 'public-checked-state/v1/c.json', 2)");
+  await put(folder, { "state/data/objects/media/blobs/0b": "{}" });
+  const missing = (await notComplete()).map(row => row.object).sort();
+  assert.deepEqual(missing, [
+    "staging/sub_pub_kept/1",
+    "staging/sub_unpub_spoofed/1",
+    "stems/sub_pub_trimmed/vocals",
+    "video/recent-kept",
+    "video/routine-kept",
+  ]);
+});

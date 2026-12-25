@@ -1,16 +1,18 @@
 import type { PrivateKeyAccount } from "viem/accounts";
-import { canonical, hashJson } from "../community/common.ts";
+import { canonical, hashJson, insist } from "../community/common.ts";
 import type { CommunityConfig } from "../community/config-manifest.ts";
 import type { PinIntent } from "../community/ipfs.ts";
 
 export const VIDEO_PIN_PATH = "/v1/owner-releases/video";
-/** Where the site asks whether the storage in use has a video. It changes nothing. */
+/** Where the site asks whether the storage in use has a published video or song
+ * audio file. It changes nothing and reads nothing from the chain. */
 export const VIDEO_HELD_PATH = "/v1/owner-releases/video/held";
 export const VIDEO_PIN_LIMIT = 32 * 1024 * 1024 + 8196;
 export type VideoRole = "video" | "manifest" | "hidden";
+export type HeldRole = "video" | "audio";
 
-/** What a question or request about a video is bound to. None of it changes
- * while a site is installed, so checking it needs no read from the chain. */
+/** What a question or request about a pinned file is bound to. None of it
+ * changes while a site is installed, so checking it needs no read from the chain. */
 export type VideoPinSite = Pick<CommunityConfig, "communityId" | "postsContract" | "publisher"> & {
   readonly app: Pick<CommunityConfig["app"], "origin">;
 };
@@ -18,7 +20,7 @@ export type VideoPinSite = Pick<CommunityConfig, "communityId" | "postsContract"
 export function videoPinScope(
   config: VideoPinSite,
   postId: string,
-  role: VideoRole,
+  role: VideoRole | HeldRole,
 ) {
   return {
     schema: "pirate.video-pin/1",
@@ -31,14 +33,15 @@ export function videoPinScope(
 }
 
 export async function videoPinRequest(
-  config: CommunityConfig,
+  config: VideoPinSite,
   signer: PrivateKeyAccount,
   postId: string,
-  role: VideoRole,
+  role: VideoRole | HeldRole,
   intent: PinIntent,
   bytes?: Uint8Array,
   action: "pin" | "remove" | "held" = bytes ? "pin" : "remove",
 ) {
+  insist(action === "held" || role !== "audio", "video_pin_invalid");
   const scope = videoPinScope(config, postId, role);
   const message = {
     scope,

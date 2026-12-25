@@ -1,9 +1,10 @@
 import { execFile } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { open, readdir, readFile, rename, rm } from "node:fs/promises";
+import { open, readdir, readFile, rename, rm, stat, utimes } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
 import { MAX_AUDIO_BYTES } from "../../packages/community/common.ts";
+import { RENDERER_AUDIO_CACHE_BYTES } from "../../packages/community-media/room.ts";
 import { requireMedia, sha256 } from "../../packages/community-media/validation.ts";
 import { privateDirectory } from "./backend-state.ts";
 
@@ -14,6 +15,40 @@ export const PINNED_FFMPEG_MINOR = 1;
 export const REQUIRED_FFMPEG_ENCODERS = ["libx264", "aac"] as const;
 
 const DIGEST_HEX_RE = /^[0-9a-f]{64}$/;
+const AUDIO_CACHE_FILE_RE = /^[0-9a-f]{64}\.audio$/;
+
+async function pruneDiskAudioCache(
+  directory: string,
+  maxDiskBytes: number,
+  keepFile: string,
+) {
+  const entries = await readdir(directory).catch(() => [] as string[]);
+  const files: { name: string; size: number; mtimeMs: number }[] = [];
+  let total = 0;
+  for (const name of entries) {
+    if (!AUDIO_CACHE_FILE_RE.test(name)) continue;
+    try {
+      const info = await stat(join(directory, name));
+      if (!info.isFile()) continue;
+      files.push({ name, size: info.size, mtimeMs: info.mtimeMs });
+      total += info.size;
+    } catch {
+      /* Removed concurrently. */
+    }
+  }
+  if (total <= maxDiskBytes) return;
+  files.sort(
+    (a, b) =>
+      (a.name === keepFile ? 1 : 0) - (b.name === keepFile ? 1 : 0) ||
+      a.mtimeMs - b.mtimeMs ||
+      (a.name < b.name ? -1 : a.name > b.name ? 1 : 0),
+  );
+  for (const file of files) {
+    if (total <= maxDiskBytes || file.name === keepFile) break;
+    await rm(join(directory, file.name), { force: true }).catch(() => {});
+    total -= file.size;
+  }
+}
 
 export interface PinnedFfmpegObservation {
   ffmpegPath: string;
@@ -160,15 +195,20 @@ export interface HostVerifiedAudioCache {
   write(audioSha256: string, bytes: Uint8Array): Promise<void>;
 }
 
-/** Host-side sha256-keyed verified audio cache (memory LRU + private 0700 disk).
- * Re-verifies SHA-256 on every read so corrupted bytes are never trusted. */
+/** Host-side sha256-keyed verified audio cache (memory LRU + bounded private
+ * 0700 disk LRU capped at RENDERER_AUDIO_CACHE_BYTES). Re-verifies SHA-256 on
+ * every read so corrupted bytes are never trusted. */
 export function createHostVerifiedAudioCache(options: {
   directory?: string;
   maxMemoryEntries?: number;
   maxMemoryBytes?: number;
+  maxDiskBytes?: number;
+  now?: () => number;
 }): HostVerifiedAudioCache {
   const maxEntries = options.maxMemoryEntries ?? 16;
   const maxBytes = options.maxMemoryBytes ?? 128 * 1024 * 1024;
+  const maxDiskBytes = options.maxDiskBytes ?? RENDERER_AUDIO_CACHE_BYTES;
+  const now = options.now ?? Date.now;
   const memory = new Map<string, Uint8Array>();
   let memoryBytes = 0;
 
@@ -190,6 +230,11 @@ export function createHostVerifiedAudioCache(options: {
   };
 
   const diskPath = (key: string) => join(options.directory!, `${key}.audio`);
+  const touchDisk = async (key: string) => {
+    if (!options.directory) return;
+    const at = new Date(now());
+    await utimes(diskPath(key), at, at).catch(() => {});
+  };
 
   return {
     async has(audioSha256: string) {
@@ -202,6 +247,7 @@ export function createHostVerifiedAudioCache(options: {
         if ((await sha256(inMem)) === audioSha256) {
           memory.delete(audioSha256);
           memory.set(audioSha256, inMem);
+          await touchDisk(audioSha256);
           return inMem.slice();
         }
         memoryBytes -= inMem.byteLength;
@@ -217,6 +263,7 @@ export function createHostVerifiedAudioCache(options: {
           (await sha256(raw)) === audioSha256
         ) {
           remember(audioSha256, raw);
+          await touchDisk(audioSha256);
           return raw;
         }
         await rm(diskPath(audioSha256), { force: true });
@@ -237,7 +284,7 @@ export function createHostVerifiedAudioCache(options: {
         422,
       );
       remember(audioSha256, bytes);
-      if (!options.directory) return;
+      if (!options.directory || bytes.byteLength > maxDiskBytes) return;
       await privateDirectory(options.directory);
       const target = diskPath(audioSha256);
       const tmp = join(
@@ -257,6 +304,15 @@ export function createHostVerifiedAudioCache(options: {
         await rm(tmp, { force: true }).catch(() => {});
         throw error;
       }
+      if (options.now) {
+        const at = new Date(now());
+        await utimes(target, at, at).catch(() => {});
+      }
+      await pruneDiskAudioCache(
+        options.directory,
+        maxDiskBytes,
+        `${audioSha256}.audio`,
+      );
     },
   };
 }

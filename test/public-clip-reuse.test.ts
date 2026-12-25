@@ -249,6 +249,7 @@ test("a play under way and the next feed outlast the deletion of the local copy"
       bucket: media,
       now: Date.now,
       enqueue: async () => {},
+      cacheLimitBytes: 0,
       video: {
         posting: () => ({ config, publisher: web2Publisher }),
         pin: async () => Response.json({ storage: "held" }),

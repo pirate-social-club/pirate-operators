@@ -17,7 +17,6 @@ import { returnedJournal } from "./community-return-files.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { accountAddress, certificateFits, type HostIdentities } from "./web2-host-keys.ts";
 import { copyNeeds } from "../../packages/community-media/room.ts";
-import { PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
 import { readFilesystemSpace, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
 
 const WORK = /^copy-work-(\d+)$/;
@@ -119,10 +118,11 @@ function finishSnapshot(name: string, target: string) {
 }
 
 /** What must be in the store at `now`, by the rows that name it. The site removes
- * unfinished uploads, old videos and old recordings, and keeps the rows of some of
- * them. It marks an old video once the owner's storage has confirmed that it has it. It removes the original of a video while it posts it, before the row says so. */
+ * unfinished uploads, trimmed published copies and old recordings, and keeps the rows
+ * of some of them. It marks a trimmed video or published song staging copy once the
+ * owner's storage has confirmed that it holds the file. It removes the original of a
+ * video while it posts it, before the row says so. */
 const STORED: [tables: string[], query: string][] = [
-  [["media_submissions"], "SELECT object_key AS key, object_key AS object FROM media_submissions WHERE upload_state='sealed'"],
   [["media_stems"], "SELECT object_key AS key, object_key AS object FROM media_stems WHERE state='sealed'"],
   [["publication_jobs", "media_submissions"], `SELECT key, key AS object FROM (
     SELECT 'song-artwork/'||json_extract(j.authority_json,'$.communityId')||'/'||s.post_id||'/'||json_extract(j.authority_json,'$.artwork.version') AS key
@@ -136,8 +136,7 @@ const STORED: [tables: string[], query: string][] = [
   [["community_media"], `SELECT key, key AS object FROM (
     SELECT json_extract(body,CASE WHEN state IN ('queued','processing') THEN '$.sourceKey' ELSE '$.renditionKey' END) AS key
     FROM community_media WHERE state IN ('queued','processing','publishing') OR state='ready' AND expires_at>:now AND
-      (purpose='private-review' OR ready_at>:now-${PUBLIC_RETENTION_MS} OR json_extract(body,'$.danceIntent')='new_choreography' OR
-        json_extract(body,'$.renditionTrimmed') IS NULL))
+      (purpose='private-review' OR json_extract(body,'$.renditionTrimmed') IS NULL))
     WHERE key IS NOT NULL`],
   // One broadcast has thousands of files, so the answer names it once.
   [["live_broadcasts", "live_swarm_publication_events"], `SELECT folder||'/swarm-version/'||printf('%08d',sequence)||'/'||path AS key, folder AS object FROM (
@@ -193,9 +192,22 @@ const registrationReads = (record: Buffer | undefined) => reads(() => returnedJo
 /** The objects that the community's database names and the store's index does not. */
 function notIndexed(application: string, index: Set<string>, now: number) {
   const db = new DatabaseSync(application, { readOnly: true }), gone = new Set<string>();
+  const hasTable = (name: string) =>
+    db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name) !== undefined;
   try {
+    if (hasTable("media_submissions")) {
+      const hasSubmissionId = db.prepare("SELECT 1 FROM pragma_table_info('media_submissions') WHERE name='submission_id'").get() !== undefined;
+      const query = hasSubmissionId && hasTable("publication_jobs") && hasTable("karaoke_state")
+        ? `SELECT s.object_key AS key, s.object_key AS object FROM media_submissions s
+           WHERE s.upload_state='sealed' AND NOT EXISTS(
+             SELECT 1 FROM publication_jobs j JOIN karaoke_state k ON k.key='mediaCache:stagingTrimmed:'||s.submission_id
+             WHERE j.submission_id=s.submission_id AND j.phase='published')`
+        : "SELECT object_key AS key, object_key AS object FROM media_submissions WHERE upload_state='sealed'";
+      for (const row of db.prepare(query).iterate())
+        if (!index.has(String(row.key))) gone.add(String(row.object));
+    }
     for (const [tables, query] of STORED) {
-      if (!tables.every(table => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined)) continue;
+      if (!tables.every(hasTable)) continue;
       const values: Record<string, number> = query.includes(":now") ? { now } : {};
       for (const row of db.prepare(query).iterate(values))
         if (!index.has(String(row.key))) gone.add(String(row.object));

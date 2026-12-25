@@ -13,8 +13,9 @@ import { ensRenewalOverdue } from "../deploy/linux/community-ens-overdue.ts";
 import { postRoomAfterUpgrade, readPostRoom } from "../deploy/linux/community-post-room.ts";
 import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
 import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, POST_ROOM_LOW, postRoom, readMediaDisk, uploadsLeave, WRITE_BACK_ROOM_MIN } from "../packages/community-media/room.ts";
-import { CommunityError } from "../packages/community/common.ts";
-import { VIDEO_HELD_PATH, VIDEO_PIN_PATH } from "../packages/community-media/video-pin.ts";
+import { canonical, CommunityError, hashJson } from "../packages/community/common.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
+import { VIDEO_HELD_PATH, VIDEO_PIN_PATH, videoPinRequest, videoPinScope } from "../packages/community-media/video-pin.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { BoundMediaProcessor, communityMediaRender } from "../packages/community-media/processor-transport.ts";
 import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS, sha256 } from "../packages/community-media/validation.ts";
@@ -173,8 +174,11 @@ test("the disk limit counts what is on the disk at every stage, also in a commun
   f.setNow(f.now() + PUBLIC_RETENTION_MS - 1);
   await f.service.recover();
   assert.equal((await f.repository.get(take.id)).state, "expired");
-  assert.equal(await onDisk("the day before the copy goes"), 2);
+  assert.equal(await onDisk("the day before 30 days"), 2);
   f.setNow(f.now() + 1);
+  await f.service.recover();
+  assert.equal(await onDisk("at 30 days while there is room"), 2);
+  f.service.ports.cacheLimitBytes = f.source.length;
   await f.service.recover();
   assert.equal(await onDisk("only the routine is left"), 1);
   assert.equal((await f.play(post.id))?.status, 206);
@@ -636,6 +640,7 @@ test("verified ranges avoid duplicate MP4s and fall back safely after local rete
   );
   f.setNow(f.now() + PUBLIC_RETENTION_MS);
   const take = await f.ready({ requestId: "private_take" });
+  f.service.ports.cacheLimitBytes = 0;
   await f.service.recover();
   assert.equal(await f.media.head(post.renditionKey!), null);
   assert.equal(
@@ -697,6 +702,7 @@ test("a trimmed video is fetched once across concurrent requests, kept again, an
   const intent = post.videoPost!.video;
   const cid = intent.uri.slice(7);
   f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  f.service.ports.cacheLimitBytes = 0;
   await f.service.recover();
   assert.equal(await f.media.head(post.renditionKey!), null);
   assert.equal((await f.repository.get(post.id)).renditionTrimmed, true);
@@ -763,6 +769,7 @@ test("a withdrawn, revoked, blocked or hidden video never comes back onto disk",
       const post = await f.publish(`gone_${kind}`);
       const key = post.renditionKey!;
       f.setNow(f.now() + PUBLIC_RETENTION_MS);
+      f.service.ports.cacheLimitBytes = 0;
       await f.service.recover();
       assert.equal(await f.media.head(key), null);
 
@@ -860,7 +867,7 @@ test("without write-back room a missing video still plays without keeping a loca
   const f = await videos(t);
   const post = await f.publish("no_room_video");
   const intent = post.videoPost!.video;
-  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  f.service.ports.cacheLimitBytes = 0;
   await f.service.recover();
   assert.equal(await f.media.head(post.renditionKey!), null);
   f.service.ports.room = async () => WRITE_BACK_ROOM_MIN + intent.byteLength - 1;
@@ -878,7 +885,7 @@ test("without write-back room a missing video still plays without keeping a loca
   assert.equal((await f.repository.get(post.id)).renditionTrimmed, undefined);
 });
 
-test("the 30-day rule keeps videos while room stays available or unread, and trims when room is low", async (t) => {
+test("published videos stay past 30 days while under the cap and room stays available, and trim when disk room is low", async (t) => {
   const f = await videos(t);
   const post = await f.publish("room_gated_video");
   let pinCalls = 0;
@@ -894,9 +901,9 @@ test("the 30-day rule keeps videos while room stays available or unread, and tri
     readCalls++;
     return transport!(request);
   };
-  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  f.setNow(f.now() + PUBLIC_RETENTION_MS + 86_400_000);
 
-  // Room above POST_ROOM_LOW: nothing leaves and storage is never asked.
+  // Under cap and room above POST_ROOM_LOW: nothing leaves and storage is never asked.
   f.service.ports.diskRoom = async () => POST_ROOM_LOW;
   await f.service.recover();
   assert.ok(await f.media.head(post.renditionKey!));
@@ -913,13 +920,18 @@ test("the 30-day rule keeps videos while room stays available or unread, and tri
   assert.ok(await f.media.head(post.renditionKey!));
   assert.deepEqual([pinCalls, readCalls], [0, 0]);
 
-  // Below POST_ROOM_LOW: trims under the three checks.
+  // Below POST_ROOM_LOW: trims under the three checks (even at age 0).
+  const fresh = await f.publish("fresh_low_disk_video");
   f.service.ports.diskRoom = async () => POST_ROOM_LOW - 1;
   await f.service.recover();
   assert.equal(await f.media.head(post.renditionKey!), null);
   assert.equal((await f.repository.get(post.id)).renditionTrimmed, true);
   assert.equal(pinCalls, 2);
   assert.equal(readCalls, 1);
+  // Next sweep trims the age-0 video too while disk room remains low.
+  await f.service.recover();
+  assert.equal(await f.media.head(fresh.renditionKey!), null);
+  assert.equal((await f.repository.get(fresh.id)).renditionTrimmed, true);
 });
 
 test("dropping a published video from disk immediately ends its 1-hour warm verification entry", async (t) => {
@@ -1025,6 +1037,7 @@ test("the local copy of a video stays until its pinned copy was read back", asyn
     for (let i = 0; i < count; i++) await f.service.recover();
   };
 
+  f.service.ports.cacheLimitBytes = 0;
   f.setNow(f.now() + PUBLIC_RETENTION_MS);
   f.objects.delete(cid(posts[0]!));
   await sweeps(1);
@@ -1112,6 +1125,7 @@ test("the local copy of a video stays until the bucket in use has the file", asy
   };
 
   video.pin = service;
+  f.service.ports.cacheLimitBytes = 0;
   assert.equal(await nextDay(), "video_missing_in_storage");
   await kept("only the earlier bucket and the gateway have it");
   buckets["bucket-in-use"] = [cid];
@@ -1168,6 +1182,7 @@ test("a video that the index has lost is asked for, and named every day until th
   const notices: string[] = [];
   t.mock.method(console, "warn", (line: string) => { notices.push(JSON.parse(line).event); });
   const trimmed = async () => (await f.repository.get(post.id)).renditionTrimmed === true;
+  f.service.ports.cacheLimitBytes = 0;
   f.setNow(f.now() + PUBLIC_RETENTION_MS);
   for (let day = 1; day <= 2; day++) {
     for (let i = 0; i < 3; i++) await f.service.recover();
@@ -1279,6 +1294,7 @@ test("videos that stay for good keep no other from its turn, however long a roun
     const { message } = JSON.parse(new TextDecoder().decode(frame.slice(4)));
     return Response.json({ storage: message.scope.postId === last.videoPost!.postId ? "held" : "missing" });
   };
+  f.service.ports.cacheLimitBytes = 0;
   f.setNow(f.now() + PUBLIC_RETENTION_MS);
   for (let round = 0; round < 3; round++) {
     await f.service.recover();
@@ -1314,6 +1330,7 @@ test("a video whose deletion fails waits a day behind the others, with one notic
     },
   });
   const there = () => Promise.all(posts.map(async (post) => !!(await f.media.head(post.renditionKey!))));
+  f.service.ports.cacheLimitBytes = 0;
   f.setNow(f.now() + PUBLIC_RETENTION_MS);
   for (let sweep = 0; sweep < 3; sweep++) await f.service.recover();
   assert.deepEqual(await there(), [true, false, false]);
@@ -1341,6 +1358,7 @@ test("both questions and the reading of one deletion share one time limit", { ti
     new Promise((_, reject) => {
       request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
     });
+  f.service.ports.cacheLimitBytes = 0;
   f.setNow(f.now() + PUBLIC_RETENTION_MS);
   const begun = performance.now();
   await f.service.recover();
@@ -1606,4 +1624,144 @@ test("a waiting video whose song was withdrawn fails with that reason", async (t
   assert.deepEqual([failed?.id, failed?.error], [id, "song_withdrawn"]);
   await f.service.recover();
   assert.equal((await f.service.status(id, actor)).state, "failed");
+});
+
+test("evicts least-recently-played published videos and finished routines first, skips routinePending, and restores evicted routines", async (t) => {
+  const f = await videos(t);
+  const olderVideo = await f.publish("lru_older_video");
+  f.setNow(f.now() + 1_000);
+  const newerVideo = await f.publish("lru_newer_video");
+  f.setNow(f.now() + 1_000);
+  const finishedRoutine = await f.publish("lru_finished_routine", true);
+  f.setNow(f.now() + 1_000);
+  const pendingBase = await f.publish("lru_pending_routine", true);
+  const pendingRoutine = await f.repository.save(pendingBase, {
+    videoPost: { ...pendingBase.videoPost!, routinePending: true },
+  });
+
+  // Play olderVideo (GET, then 304) so it becomes the most recently used.
+  f.setNow(f.now() + 10_000);
+  assert.equal((await f.play(olderVideo.id))?.status, 206);
+  f.setNow(f.now() + 10_000);
+  const notModified = await f.http(`/api/media/${olderVideo.id}/playback`, null, {
+    headers: { "if-none-match": `"${olderVideo.rendition!.sha256}"` },
+  });
+  assert.equal(notModified?.status, 304);
+
+  // Cap at 2 items: newerVideo (least recently used) leaves first; next sweep stops.
+  f.service.ports.cacheLimitBytes = 2 * f.source.length;
+  await f.service.recover();
+  assert.equal(await f.media.head(newerVideo.renditionKey!), null);
+  assert.equal((await f.repository.get(newerVideo.id)).renditionTrimmed, true);
+  assert.ok(await f.media.head(finishedRoutine.renditionKey!));
+  assert.ok(await f.media.head(olderVideo.renditionKey!));
+  assert.ok(await f.media.head(pendingRoutine.renditionKey!));
+  await f.service.recover();
+  assert.ok(await f.media.head(finishedRoutine.renditionKey!));
+
+  // Cap at 1 item: finishedRoutine (older than played olderVideo) leaves next.
+  f.service.ports.cacheLimitBytes = f.source.length;
+  await f.service.recover();
+  assert.equal(await f.media.head(finishedRoutine.renditionKey!), null);
+  assert.equal((await f.repository.get(finishedRoutine.id)).renditionTrimmed, true);
+  assert.ok(await f.media.head(olderVideo.renditionKey!));
+  assert.ok(await f.media.head(pendingRoutine.renditionKey!));
+
+  // Playing the evicted routine restores it and updates its play time past olderVideo.
+  f.setNow(f.now() + 1_000);
+  const restored = await f.play(finishedRoutine.id);
+  assert.equal(restored?.status, 206);
+  assert.equal(await restored?.text(), "local");
+  assert.ok(await f.media.head(finishedRoutine.renditionKey!));
+  assert.equal((await f.repository.get(finishedRoutine.id)).renditionTrimmed, undefined);
+
+  // Now olderVideo is older than restored finishedRoutine, so olderVideo leaves.
+  await f.service.recover();
+  assert.equal(await f.media.head(olderVideo.renditionKey!), null);
+  assert.ok(await f.media.head(finishedRoutine.renditionKey!));
+
+  // Cap at 0: finishedRoutine leaves, while routinePending never leaves.
+  f.service.ports.cacheLimitBytes = 0;
+  await f.service.recover();
+  assert.equal(await f.media.head(finishedRoutine.renditionKey!), null);
+  await f.service.recover();
+  assert.ok(await f.media.head(pendingRoutine.renditionKey!));
+});
+
+test("VIDEO_HELD_PATH accepts role audio on the real pin executor while VIDEO_PIN_PATH refuses it", async (t) => {
+  const owner = await ownerSongFixture();
+  t.after(owner.dispose);
+  const { configuration, ports, grant } = owner;
+  const audioBytes = new Uint8Array(256).fill(0x55);
+  const intent = await preparePin(audioBytes, "audio/mpeg");
+  const cid = intent.uri.slice(7);
+  const postId = `0x${"ab".repeat(32)}` as const;
+
+  const installationId = "fixture-audio-held-role";
+  const host = await communityStorageHost(installationId);
+  t.after(() => host.close());
+  const buckets: Record<string, string[]> = { "earlier-bucket": [cid], "bucket-in-use": [] };
+  const send = async (request: Request) => {
+    const url = new URL(request.url);
+    const token = request.headers.get("authorization")!.slice("Bearer ".length);
+    return filebasePinLs(url, buckets[token]!);
+  };
+  const { lease, channel } = host;
+  const stateRoot = join(host.root, "pins");
+  const vault = await openCommunityMediaVault({
+    stateRoot,
+    lease,
+    channel,
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId,
+    send,
+  });
+  for (const [index, token] of Object.keys(buckets).entries()) {
+    assert.equal(
+      (await vault.checkAndSave({ requestId: `${index + 1}`.repeat(32), token, baseGeneration: index || null })).state,
+      "saved",
+    );
+  }
+  const pins = await openCommunityPinExecutor({ stateRoot, lease, vault, installationId, send });
+  t.after(() => pins.close());
+
+  const heldReq = () =>
+    videoPinRequest(configuration, ports.posting.publisher, postId, "audio", intent, undefined, "held");
+  const missingRes = await pins.held(await heldReq(), configuration);
+  assert.equal(missingRes.status, 200);
+  assert.deepEqual(await missingRes.json(), { storage: "missing" });
+
+  buckets["bucket-in-use"] = [cid];
+  const heldRes = await pins.held(await heldReq(), configuration);
+  assert.equal(heldRes.status, 200);
+  assert.deepEqual(await heldRes.json(), { storage: "held" });
+
+  // Client helper refuses role "audio" for pin/remove actions.
+  await assert.rejects(
+    videoPinRequest(configuration, ports.posting.publisher, postId, "audio", intent, audioBytes, "pin"),
+    /video_pin_invalid/,
+  );
+  // Even a manually signed role "audio" request to VIDEO_PIN_PATH is refused by the host executor.
+  const message = {
+    scope: videoPinScope(configuration, postId, "audio"),
+    intent,
+    action: "pin",
+    expiresAt: Date.now() + 120_000,
+  };
+  const signature = await ports.posting.publisher.signMessage({ message: hashJson(message) });
+  const header = new TextEncoder().encode(canonical({ message, signature }));
+  const body = new Uint8Array(4 + header.length + audioBytes.length);
+  new DataView(body.buffer).setUint32(0, header.length);
+  body.set(header, 4);
+  body.set(audioBytes, header.length + 4);
+  const forgedPin = new Request(configuration.app.origin + VIDEO_PIN_PATH, {
+    method: "POST",
+    body,
+    redirect: "manual",
+  });
+  await assert.rejects(
+    pins.video(forgedPin, configuration, grant, async () => {}),
+    (error: unknown) => error instanceof CommunityError && error.code === "video_pin_invalid",
+  );
 });

@@ -21,6 +21,7 @@ import {
   verifyPublicIpfsBytes,
   watchVerifiedR2Stream,
 } from "./public-ipfs-cache.ts";
+import { noteMediaPlayed, videoPlayedKey } from "./media-cache-state.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
 import {
   closeUnsentVideoCreate,
@@ -141,27 +142,6 @@ async function changePin(
     "video_pin_unverified",
     503,
   );
-}
-
-/** Whether the owner's storage that is in use now has the file of a posted video. */
-export async function storageHolds(
-  service: CommunityMedia,
-  journal: VideoJournal,
-  signal: AbortSignal,
-): Promise<"held" | "missing" | "unavailable"> {
-  try {
-    const port = service.ports.video!;
-    const { config, publisher } = port.posting();
-    const request = await videoPinRequest(
-      config, publisher, journal.postId, "video", journal.video, undefined, "held",
-    );
-    const response = await port.pin(new Request(request, { signal }));
-    if (response.status !== 200) return "unavailable";
-    const { storage } = (await response.json()) as { storage?: unknown };
-    return storage === "held" || storage === "missing" ? storage : "unavailable";
-  } catch {
-    return "unavailable";
-  }
 }
 
 // Only an explicit null proves a new journal never crossed the send boundary.
@@ -912,7 +892,12 @@ async function restoreLocalVideo(
     if (refusal) throw refusal;
     return;
   }
-  deferVideoTrim(record.id, service.ports.now() + PINNED_RETRY_MS);
+  clearVideoTrim(record.id);
+  await noteMediaPlayed(
+    service.ports.repository.db,
+    videoPlayedKey(record.communityId, record.id),
+    service.ports.now(),
+  );
 }
 
 async function resolvedVideoBytes(

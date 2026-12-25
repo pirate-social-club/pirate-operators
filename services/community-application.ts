@@ -161,6 +161,7 @@ import {
   createDanceProtectedHostProducers,
 } from "./dance-protected-host.ts";
 import { publicIpfsCache } from "./public-ipfs-cache.ts";
+import { trimPublishedMediaCache } from "./published-media-cache.ts";
 import {
   beginCreatorConnection,
   completeCreatorConnection,
@@ -1201,6 +1202,7 @@ function dependencies(
       registrationBlock,
       background: attended(env.LIVE_WAIT_UNTIL),
       contentCache: publicIpfsCache(env.MEDIA, () => mediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin)),
+      now: env.CLOCK_NOW,
       configurationHistory,
       configurationBlock: async () => {
         const { web2Registration: read, provisional } = await loadHistorySnapshot();
@@ -3749,6 +3751,7 @@ async function maintainWeb2Media(
   config: CommunityConfig,
   provided?: CommunityDependencies,
 ) {
+  let ranMediaCache = false;
   try {
     let runtime: CommunityPrivateDance | null;
     try {
@@ -3766,11 +3769,41 @@ async function maintainWeb2Media(
       }
       throw error;
     }
-    await runtime?.tick();
+    if (runtime) {
+      await runtime.tick();
+      ranMediaCache = true;
+    }
   } finally {
     // After the tick: a new selection advances the host context revision that
     // the tick's own decisions are checked against.
     await enableWeb2Dance(env, deployment, ports, config, provided);
+  }
+  // Songs-only sites have no Dance runtime; still bound their published song cache.
+  if (
+    !ranMediaCache &&
+    env.COMMUNITY_PIN_SERVICE &&
+    env.MEDIA &&
+    /^0x[0-9a-f]{64}$/i.test(env.COMMUNITY_PUBLISHER_PRIVATE_KEY ?? "")
+  ) {
+    const publisher = privateKeyToAccount(
+      env.COMMUNITY_PUBLISHER_PRIVATE_KEY as Hex,
+    );
+    await trimPublishedMediaCache({
+      db: env.DB,
+      bucket: env.MEDIA,
+      communityId: config.communityId,
+      now: ports.now ?? env.CLOCK_NOW ?? Date.now,
+      posting: () => ({ config, publisher }),
+      pin: (request) => env.COMMUNITY_PIN_SERVICE!.fetch(request),
+      transport:
+        ports.publicReads?.transport ?? communityIpfsTransport(deployment),
+      diskRoom: () =>
+        readMediaDisk(
+          env.COMMUNITY_PIN_SERVICE,
+          deployment.origin,
+          10_000,
+        ).then((disk) => disk?.uploads),
+    });
   }
 }
 /** Dance for the published songs of a Web2 community that chose it: the songs

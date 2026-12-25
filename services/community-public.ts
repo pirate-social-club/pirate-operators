@@ -4,6 +4,7 @@ import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import type { PublicSongView } from "../packages/community/application-api.ts";
 import { awaitingCatalog } from "../packages/community/confirmed-post.ts";
 import { songArtworkUrl } from "../packages/community/song-artwork.ts";
+import { ipfsPlayedKey, noteMediaPlayed } from "./media-cache-state.ts";
 import {
   fetchPublicIpfs,
   readBoundedStream,
@@ -663,10 +664,16 @@ export async function publicSongResource(
   }
   const audio = record.post.media.find((m) => m.role === "audio")!;
   const audioEtag = `"${audio.sha256}"`;
+  const now = ports.now ?? Date.now;
   headers.set("content-type", "audio/mpeg");
   headers.set("accept-ranges", "bytes");
   headers.set("etag", audioEtag);
   if (etagMatches(request.headers.get("if-none-match"), audioEtag)) {
+    await noteMediaPlayed(
+      db,
+      ipfsPlayedKey(record.post.communityId, audio.uri, audio.sha256),
+      now(),
+    );
     headers.delete("content-type");
     return new Response(null, { status: 304, headers });
   }
@@ -709,7 +716,6 @@ export async function publicSongResource(
   headers.set("content-length", String(expectedBytes));
   const r2 = bucketOfPublicIpfsCache(ports.contentCache);
   const cacheKey = r2 ? publicIpfsCacheKey(audio.uri, audio.sha256) : undefined;
-  const now = ports.now ?? Date.now;
   if (r2 && cacheKey) {
     const nowMs = now();
     const known = bucketVerifiedAudio(r2).get(cacheKey);
@@ -749,6 +755,11 @@ export async function publicSongResource(
                   const currentEntry = bucketVerifiedAudio(r2).get(cacheKey);
                   if (currentEntry === known) bucketVerifiedAudio(r2).delete(cacheKey);
                 },
+              );
+              await noteMediaPlayed(
+                db,
+                ipfsPlayedKey(record.post.communityId, audio.uri, audio.sha256),
+                nowMs,
               );
               return new Response(watched as unknown as BodyInit, {
                 status: partial ? 206 : 200,
@@ -812,6 +823,13 @@ export async function publicSongResource(
       byteLength: audio.byteLength,
       verifiedAt: now(),
     });
+  }
+  if (request.method === "GET") {
+    await noteMediaPlayed(
+      db,
+      ipfsPlayedKey(record.post.communityId, audio.uri, audio.sha256),
+      now(),
+    );
   }
   if (!partial) {
     return new Response(request.method === "HEAD" ? null : bytes, { headers });

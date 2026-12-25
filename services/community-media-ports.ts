@@ -67,6 +67,8 @@ export interface CommunityMediaPorts {
   /** Free upload room read from the host, or undefined if the host did not
    * answer. Used for trimming so an unread disk never deletes a file. */
   diskRoom?(): Promise<number | undefined>;
+  /** Upper bound on cached published media bytes; defaults to PUBLISHED_MEDIA_CACHE_BYTES. */
+  cacheLimitBytes?: number;
   /** The account of the community's owner, once there is one. */
   owner?(): Promise<string | undefined>;
   /** Frozen by community/Dance admission, never selected by the browser. */
