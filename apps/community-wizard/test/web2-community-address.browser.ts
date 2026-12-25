@@ -131,6 +131,32 @@ const test = base.extend<{ start: (kinds: Kind[], dns?: boolean) => ReturnType<t
   },
 });
 
+// Ways this can fail: one of the two Domains pages has no arrow; the arrow goes elsewhere
+// than the step list; the saved key is asked for again or saved again; a name typed on
+// Domains is lost on the way.
+for (const kinds of [[], ["ens"]] as Kind[][])
+  test(`the arrow on Domains ${kinds.length ? "with a name" : "for a web domain"} leads to Storage, and the saved key is not asked for again`, async ({ page, start }) => {
+    const f = await start(kinds, !kinds.length);
+    if (kinds.length) {
+      await button(page, "Add ENS name").click();
+      await page.getByLabel("ENS name").fill("sound.eth");
+      await button(page, "Continue").click();
+    }
+    const heading = (name: string) => page.getByRole("heading", { level: 1, name, exact: true });
+    const storage = page.getByRole("navigation", { name: "Setup steps" }).getByRole("button", { name: "Storage", exact: true });
+    const written = f.writes.length;
+    for (const way of [button(page, "Back"), storage]) {
+      await expect(heading("Domains")).toBeVisible();
+      await way.click();
+      await expect(heading("Connect storage")).toBeVisible();
+      await expect(page.getByLabel("Filebase key")).toHaveValue("");
+      await button(page, "Save").click();
+    }
+    await expect(heading("Domains")).toBeVisible();
+    if (kinds.length) await expect(page.getByText("sound.eth", { exact: true })).toBeVisible();
+    expect(f.writes.slice(written)).toEqual([]);
+  });
+
 for (const kind of ["ens", "hns"] as const) {
   test(
     kind + " alone verifies control and reviews the issued HTTPS origin",
