@@ -126,33 +126,45 @@ test("a posted song shows and plays while its catalogue entry is open, and nothi
   const settledShort = await feedSong(intent.postId);
   assert.equal(settledShort?.practice?.study, false);
   assert.equal(settledShort?.practice?.lyricRevision, undefined);
+});
 
-  // A song with four distinct lyric lines still offers Study while waiting for
-  // catalog_confirm (without lyricRevision yet), then gains lyricRevision once published.
-  const fourLine = await submit(
-    f,
-    0,
-    "alternate",
-    false,
-    "[Verse]\nFirst harbor line\nSecond harbor line\nThird harbor line\nFourth harbor line",
-  );
-  for (let round = 0; round < 40 && posts.broadcasts() < 2; round++) {
+test("a song with four distinct lyric lines offers Study while catalog_confirm is open and gains lyricRevision once published", { timeout: 240_000 }, async (t) => {
+  const f = await reservationFixture();
+  t.after(() => f.dispose());
+  const { app, jobId, intent } = await submit(
+      f,
+      0,
+      "master",
+      false,
+      "[Verse]\nFirst harbor line\nSecond harbor line\nThird harbor line\nFourth harbor line",
+    ),
+    { community: { db }, posts, configuration } = app.f,
+    reads = app.ports.publicReads!;
+  const feedSong = async () => {
+    const response = await app.call("/api/feed");
+    assert.equal(response.status, 200, await response.clone().text());
+    const body = (await response.json()) as {
+      posts: { manifest: { postId: string }; practice?: { study?: false; lyricRevision?: number } }[];
+    };
+    return body.posts.find((post) => post.manifest.postId === intent.postId);
+  };
+  for (let round = 0; round < 40 && !posts.broadcasts(); round++) {
     await f.recoverShared();
     for (let n = 0; n < 6 && f.wakes.length; n++) await f.deliverShared();
-    await app.deliver(fourLine.jobId);
+    await app.deliver(jobId);
   }
-  assert.equal(posts.broadcasts(), 2);
-  for (let round = 0; round < 6 && (await loadJob(db, fourLine.jobId)).phase !== "catalog_confirm"; round++) {
+  assert.equal(posts.broadcasts(), 1);
+  for (let round = 0; round < 6 && (await loadJob(db, jobId)).phase !== "catalog_confirm"; round++) {
     posts.mine();
-    await app.deliver(fourLine.jobId);
+    await app.deliver(jobId);
   }
-  assert.equal((await loadJob(db, fourLine.jobId)).phase, "catalog_confirm");
-  const pendingFour = await feedSong(fourLine.intent.postId);
+  assert.equal((await loadJob(db, jobId)).phase, "catalog_confirm");
+  const pendingFour = await feedSong();
   assert.equal(pendingFour?.practice?.study, undefined);
   assert.equal(pendingFour?.practice?.lyricRevision, undefined);
-  await assert.rejects(publicSongs(db, configuration, reads, fourLine.intent.postId), /catalog_pending/);
-  assert.equal((await drive(f, fourLine.jobId)).phase, "published");
-  const readyFour = await feedSong(fourLine.intent.postId);
+  await assert.rejects(publicSongs(db, configuration, reads, intent.postId), /catalog_pending/);
+  assert.equal((await drive(f, jobId)).phase, "published");
+  const readyFour = await feedSong();
   assert.equal(readyFour?.practice?.study, undefined);
   assert.equal(readyFour?.practice?.lyricRevision, 1);
 });
