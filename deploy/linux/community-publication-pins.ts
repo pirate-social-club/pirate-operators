@@ -327,6 +327,12 @@ export async function openCommunityPinExecutor(
           .bind(operationId)
           .first<number>("sent_at");
       };
+      const returnedDoubt =
+        prior !== null &&
+        (await db
+          .prepare("SELECT 1 FROM pin_returned_doubt WHERE operation_id=?")
+          .bind(operationId)
+          .first()) !== null;
       const priorMatches =
         prior !== null &&
         prior.request_hash === requestHash &&
@@ -336,6 +342,7 @@ export async function openCommunityPinExecutor(
       // REFUSAL_PAUSE_MS it returns to prepared and drops its old credential
       // binding so a later wake may send with the site's active key.
       if (
+        !returnedDoubt &&
         priorMatches &&
         prior.result_json === null &&
         pinRefusalStatus(prior.provider_receipt_json) !== null &&
@@ -362,6 +369,8 @@ export async function openCommunityPinExecutor(
         }
         return { state: "uncertain" };
       }
+      if (returnedDoubt && prior?.state === "prepared")
+        return { state: "uncertain" };
       const hadPriorDispatch = prior !== null && prior.state !== "prepared";
       const active = await input.vault.status();
       // An in-doubt row freed after DOUBT_WAIT_MS keeps its original generation
@@ -388,30 +397,13 @@ export async function openCommunityPinExecutor(
           503,
         );
       // A dispatched operation from the older journal has no generation column.
-      // It can only be attributed if this vault has never rotated, except for
-      // unfinished rows put into doubt on return from a copy (which adopt the
-      // returned server's active key).
-      const returnedDoubt =
-        prior !== null &&
-        storedGeneration === null &&
-        (await db
-          .prepare("SELECT 1 FROM pin_returned_doubt WHERE operation_id=?")
-          .bind(operationId)
-          .first()) !== null;
-      if (prior && prior.state !== "prepared" && storedGeneration === null) {
-        if (returnedDoubt)
-          insist(
-            active?.observation.outcome === "ok",
-            "community_storage_access_unconfirmed",
-            503,
-          );
-        else
-          insist(
-            active?.generation === 1,
-            "community_pin_generation_unknown",
-            409,
-          );
-      }
+      // It can only be attributed if this vault has never rotated.
+      if (prior && prior.state !== "prepared" && storedGeneration === null)
+        insist(
+          active?.generation === 1,
+          "community_pin_generation_unknown",
+          409,
+        );
       const generation = boundPrepared
         ? storedGeneration
         : prior?.state === "prepared"
@@ -430,16 +422,12 @@ export async function openCommunityPinExecutor(
           "community_pin_generation_changed",
           409,
         );
-        if (returnedDoubt)
-          await db
-            .prepare("DELETE FROM pin_returned_doubt WHERE operation_id=?")
-            .bind(operationId)
-            .run();
       };
       if (prior && prior.state !== "prepared" && storedGeneration === null)
         await capture();
       return input.vault.useToken(async (token): Promise<PinStatus> => {
         if (
+          !returnedDoubt &&
           priorMatches &&
           (prior.state === "uncertain" ||
             (!inFlight.has(operationId) && prior.state === "running")) &&
@@ -487,7 +475,8 @@ export async function openCommunityPinExecutor(
                        WHERE operation_id=? AND request_hash=? AND state IN ${states} AND result_json IS NULL
                          AND provider_receipt_json IS ?
                          AND EXISTS(SELECT 1 FROM pin_adds_sent s WHERE s.operation_id=funded_pins.operation_id AND s.sent_at=?)
-                         AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id)`,
+                         AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id)
+                         AND NOT EXISTS(SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id=funded_pins.operation_id)`,
                     )
                     .bind(
                       operationId,
@@ -652,7 +641,7 @@ export async function openCommunityPinExecutor(
           }
           throw refusal.error;
         }
-        if (result.state === "uncertain") {
+        if (!returnedDoubt && result.state === "uncertain") {
           const current = await db
             .prepare(
               "SELECT state,provider_receipt_json,result_json FROM funded_pins WHERE operation_id=?",

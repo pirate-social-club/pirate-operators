@@ -10,7 +10,7 @@
 //   two separate calls, letting a withdrawal during the lookup be bypassed;
 // - two overlapping missing-pin lookups let an old negative reset a newer send;
 // - a stale 4xx receipt from an earlier refusal leaks onto a later lost connection;
-// - stored send times survive a return from a copy instead of starting anew;
+// - unfinished rows copied before a return are sent again instead of staying readback-only;
 // - a launch-release (batch 30) hanging row without a receipt fails to reach a
 //   public post for a song or a video;
 // - repeated refusals or an in-doubt retry count any budget twice.
@@ -80,6 +80,20 @@ function emptyStreamResponse(status: number) {
   );
 }
 
+function waitEntry(entered: Promise<void>, op: Promise<unknown>, label: string) {
+  return Promise.race([
+    entered,
+    op.then(
+      (value) => {
+        throw new Error(`${label} finished before barrier: ${JSON.stringify(value)}`);
+      },
+      (err) => {
+        throw err;
+      },
+    ),
+  ]);
+}
+
 const policy = {
   version: CATALOG_OWNER_POLICY_VERSION,
   sha256: CATALOG_OWNER_POLICY_HASH,
@@ -134,6 +148,7 @@ async function videoPinHost(t: TestContext) {
   let gatewayFetches = 0;
   let addOverride: ((req: Request) => Promise<Response> | Response) | undefined;
   let lsOverride: ((url: URL, req: Request) => Promise<Response> | Response) | undefined;
+  let vaultStatusHook: (() => Promise<void> | void) | undefined;
   const send = async (req: Request) => {
     const url = new URL(req.url);
     if (url.origin === "https://rpc.filebase.io") {
@@ -177,11 +192,18 @@ async function videoPinHost(t: TestContext) {
     token: activeToken,
     baseGeneration: null,
   });
+  const hookedVault = {
+    ...vault,
+    async status() {
+      await vaultStatusHook?.();
+      return vault.status();
+    },
+  };
   const open = () =>
     openCommunityPinExecutor({
       stateRoot,
       lease: host.lease,
-      vault,
+      vault: hookedVault,
       installationId,
       send,
       now: () => Date.now() + clockOffsetMs,
@@ -214,6 +236,9 @@ async function videoPinHost(t: TestContext) {
     },
     setLs(fn: typeof lsOverride) {
       lsOverride = fn;
+    },
+    setVaultStatus(fn: typeof vaultStatusHook) {
+      vaultStatusHook = fn;
     },
     advanceMinutes(minutes: number) {
       clockOffsetMs += minutes * 60_000;
@@ -297,7 +322,7 @@ async function videoPinHost(t: TestContext) {
   };
 }
 
-test("Linux pin executor pauses refusals 10m, keeps in-doubt and empty 403s uncertain 70m, separates ask from send, guards sent_at, and resets times on return", async (t) => {
+test("Linux pin executor pauses refusals 10m, keeps in-doubt and empty 403s uncertain 70m, separates ask from send, and guards sent_at", { timeout: 30_000 }, async (t) => {
   const h = await videoPinHost(t);
   const sample = async (text: string) => {
     const bytes = new TextEncoder().encode(text);
@@ -502,6 +527,7 @@ test("Linux pin executor pauses refusals 10m, keeps in-doubt and empty 403s unce
   assert.equal(h.addCount, before503Ask + 2);
 
   // 3. Stale 402 receipt cleared on claim: 402 -> 10m -> freed -> lost connection leaves receipt null.
+  const grantLeak = { sha256: `0x${"6".repeat(64)}`, period: "2026-01", maximumAdds: 3 };
   const opLeak = `0x${"a".repeat(64)}`;
   const sLeak = await sample("stale 402 receipt must not leak");
   const addsBeforeLeak = h.addCount;
@@ -512,16 +538,16 @@ test("Linux pin executor pauses refusals 10m, keeps in-doubt and empty 403s unce
     throw new Error("connection dropped after upload");
   });
   assert.deepEqual(
-    await h.executor.pin(opLeak, grant2, sLeak.intent, sLeak.bytes, "execute"),
+    await h.executor.pin(opLeak, grantLeak, sLeak.intent, sLeak.bytes, "execute"),
     { state: "uncertain" },
   );
   h.advanceMinutes(REFUSAL_PAUSE_MIN);
   assert.deepEqual(
-    await h.executor.pin(opLeak, grant2, sLeak.intent, sLeak.bytes, "reconcile"),
+    await h.executor.pin(opLeak, grantLeak, sLeak.intent, sLeak.bytes, "reconcile"),
     { state: "absent" },
   );
   assert.deepEqual(
-    await h.executor.pin(opLeak, grant2, sLeak.intent, sLeak.bytes, "execute"),
+    await h.executor.pin(opLeak, grantLeak, sLeak.intent, sLeak.bytes, "execute"),
     { state: "uncertain" },
   );
   const leakedView = await h.executor.journal(opLeak);
@@ -529,14 +555,13 @@ test("Linux pin executor pauses refusals 10m, keeps in-doubt and empty 403s unce
   assert.equal(leakedView?.providerReceipt, null);
   h.advanceMinutes(REFUSAL_PAUSE_MIN);
   assert.deepEqual(
-    await h.executor.pin(opLeak, grant2, sLeak.intent, sLeak.bytes, "reconcile"),
+    await h.executor.pin(opLeak, grantLeak, sLeak.intent, sLeak.bytes, "reconcile"),
     { state: "uncertain" },
   );
   assert.equal(h.addCount, addsBeforeLeak + 2, "stale 402 receipt must not authorize a third add");
 
-  // 4. Finding #5 & #6: two overlapping missing-pin lookups use separate barriers;
-  //    the older negative cannot reset a newer send, and a stale observer cannot
-  //    recreate pin_adds_sent on a prepared row.
+  // 4. Two overlapping missing-pin lookups use separate barriers; the older
+  //    negative cannot reset a newer send.
   const opRace = `0x${"d".repeat(64)}`;
   const sRace = await sample("overlapping missing-pin lookups");
   h.setAdd(() => { throw new Error("first send lost"); });
@@ -574,9 +599,9 @@ test("Linux pin executor pauses refusals 10m, keeps in-doubt and empty 403s unce
   let secondLookup!: Promise<unknown>;
   try {
     firstLookup = h.executor.pin(opRace, grant2, sRace.intent, sRace.bytes, "reconcile");
-    await firstEntered;
+    await waitEntry(firstEntered, firstLookup, "first lookup");
     secondLookup = h.executor.pin(opRace, grant2, sRace.intent, sRace.bytes, "reconcile");
-    await secondEntered;
+    await waitEntry(secondEntered, secondLookup, "second lookup");
     releaseFirstLs();
     assert.deepEqual(await firstLookup, { state: "absent" });
     assert.equal((await h.executor.journal(opRace))?.state, "prepared");
@@ -605,8 +630,9 @@ test("Linux pin executor pauses refusals 10m, keeps in-doubt and empty 403s unce
     h.setLs(undefined);
   }
 
-  // Finding #6: a stale observer finishing after another call returned the row
-  // to prepared must not recreate a pin_adds_sent row on the prepared operation.
+  // 5. A stale observer paused during vault work (after reading the uncertain
+  //    row and before its first timestamp insertion) must not recreate
+  //    pin_adds_sent after another observer resets the row to prepared.
   const opStaleTime = `0x${"e".repeat(64)}`;
   const sStaleTime = await sample("stale observer timestamp guard");
   h.setAdd(() => { throw new Error("lost for stale observer"); });
@@ -615,128 +641,188 @@ test("Linux pin executor pauses refusals 10m, keeps in-doubt and empty 403s unce
     { state: "uncertain" },
   );
   h.advanceMinutes(DOUBT_WAIT_MIN + 1);
-  let staleCalls = 0;
-  let staleEntered1!: () => void;
-  let staleRelease1!: () => void;
-  let staleEntered2!: () => void;
-  let staleRelease2!: () => void;
-  const sE1 = new Promise<void>((r) => { staleEntered1 = r; });
-  const sH1 = new Promise<void>((r) => { staleRelease1 = r; });
-  const sE2 = new Promise<void>((r) => { staleEntered2 = r; });
-  const sH2 = new Promise<void>((r) => { staleRelease2 = r; });
+  let statusEntered!: () => void;
+  let releaseStatus!: () => void;
+  const sEntered = new Promise<void>((r) => { statusEntered = r; });
+  const sHold = new Promise<void>((r) => { releaseStatus = r; });
   t.after(() => {
-    staleRelease1();
-    staleRelease2();
+    releaseStatus();
+    h.setVaultStatus(undefined);
   });
-  h.setLs(async (url) => {
-    staleCalls++;
-    const call = staleCalls;
-    if (call === 1) {
-      staleEntered1();
-      await sH1;
-      return filebasePinLs(url, []);
+  let pausedStatus = false;
+  h.setVaultStatus(async () => {
+    if (!pausedStatus) {
+      pausedStatus = true;
+      statusEntered();
+      await sHold;
     }
-    if (call === 2) {
-      staleEntered2();
-      await sH2;
-      return new Response("unavailable", { status: 503 });
-    }
-    return new Response("unavailable", { status: 503 });
   });
   try {
-    const p1 = h.executor.pin(opStaleTime, grant2, sStaleTime.intent, sStaleTime.bytes, "reconcile");
-    await sE1;
-    const p2 = h.executor.pin(opStaleTime, grant2, sStaleTime.intent, sStaleTime.bytes, "reconcile");
-    await sE2;
-    staleRelease1();
-    assert.deepEqual(await p1, { state: "absent" });
+    const staleObserver = h.executor.pin(opStaleTime, grant2, sStaleTime.intent, sStaleTime.bytes, "reconcile");
+    await waitEntry(sEntered, staleObserver, "stale observer vault.status");
+    // Unhook vault.status so the faster observer finishes resetting the row to prepared.
+    h.setVaultStatus(undefined);
+    assert.deepEqual(
+      await h.executor.pin(opStaleTime, grant2, sStaleTime.intent, sStaleTime.bytes, "reconcile"),
+      { state: "absent" },
+    );
     assert.equal((await h.executor.journal(opStaleTime))?.state, "prepared");
     assert.equal(readMeta(opStaleTime).sentAt, null);
-    staleRelease2();
-    assert.deepEqual(await p2, { state: "uncertain" });
+    // Resume the delayed observer before its recordFirstLook() call.
+    releaseStatus();
+    assert.deepEqual(await staleObserver, { state: "absent" });
     assert.equal((await h.executor.journal(opStaleTime))?.state, "prepared");
     assert.equal(readMeta(opStaleTime).sentAt, null, "stale observer must not recreate sent_at on prepared row");
   } finally {
-    staleRelease1();
-    staleRelease2();
-    h.setLs(undefined);
+    releaseStatus();
+    h.setVaultStatus(undefined);
   }
+});
 
-  // 5. Return from a copy (settlePinJournal): every unfinished row (prepared,
-  //    refused 402, or uncertain) becomes in doubt with no sent_at and no old
-  //    credential; waits 70m from first look and sends with the active key.
+test("returned copy never resends unfinished rows, confirms files already in storage, and keeps removal working", { timeout: 30_000 }, async (t) => {
   const { settlePinJournal } = await import("../deploy/linux/community-return-settle.ts");
-  const opRefusedCopy = `0x${"f".repeat(64)}`;
-  const sRefusedCopy = await sample("refused before copy");
-  h.setAdd(() => new Response("plan full", { status: 402 }));
+  const h = await videoPinHost(t);
+  const sample = async (text: string) => {
+    const bytes = new TextEncoder().encode(text);
+    return { bytes, intent: await preparePin(bytes, "application/json") };
+  };
+  const readMeta = (op: string) => {
+    const db = new DatabaseSync(h.journalPath, { readOnly: true });
+    try {
+      const cred = db
+        .prepare("SELECT generation FROM pin_credentials WHERE operation_id=?")
+        .get(op) as { generation: number } | undefined;
+      const sent = db
+        .prepare("SELECT sent_at FROM pin_adds_sent WHERE operation_id=?")
+        .get(op) as { sent_at: number } | undefined;
+      return { generation: cred?.generation ?? null, sentAt: sent?.sent_at ?? null };
+    } finally {
+      db.close();
+    }
+  };
+  const grantReturn = { sha256: `0x${"7".repeat(64)}`, period: "2026-01", maximumAdds: 6 };
+  const opConfirmed = `0x${"1".repeat(64)}`;
+  const opPreparedAfterDoubt = `0x${"2".repeat(64)}`;
+  const opRefused = `0x${"3".repeat(64)}`;
+  const opInDoubt = `0x${"4".repeat(64)}`;
+  const sConfirmed = await sample("confirmed before copy");
+  const sPrep = await sample("prepared after doubt before copy");
+  const sRefused = await sample("refused 402 before copy");
+  const sDoubt = await sample("in doubt before copy");
+
+  // 1. Confirmed row stays confirmed across return.
+  assert.equal(
+    (await h.executor.pin(opConfirmed, grantReturn, sConfirmed.intent, sConfirmed.bytes, "execute")).state,
+    "confirmed",
+  );
+  // 2. Prepared after doubt: lost connection -> 71m -> reset to prepared (retaining gen 1 credential).
+  h.setAdd(() => { throw new Error("lost before copy"); });
   assert.deepEqual(
-    await h.executor.pin(opRefusedCopy, grant2, sRefusedCopy.intent, sRefusedCopy.bytes, "execute"),
+    await h.executor.pin(opPreparedAfterDoubt, grantReturn, sPrep.intent, sPrep.bytes, "execute"),
     { state: "uncertain" },
   );
-  // opStaleTime is currently prepared (with gen 2 credential), opRefusedCopy is refused (402), opRace is uncertain.
-  h.advanceMinutes(DOUBT_WAIT_MIN + 5);
+  h.advanceMinutes(DOUBT_WAIT_MIN + 1);
+  assert.deepEqual(
+    await h.executor.pin(opPreparedAfterDoubt, grantReturn, sPrep.intent, sPrep.bytes, "reconcile"),
+    { state: "absent" },
+  );
+  assert.equal((await h.executor.journal(opPreparedAfterDoubt))?.state, "prepared");
+  assert.equal(readMeta(opPreparedAfterDoubt).generation, 1);
+  // 3. Refused (402) row before copy.
+  h.setAdd(() => new Response("plan full", { status: 402 }));
+  assert.deepEqual(
+    await h.executor.pin(opRefused, grantReturn, sRefused.intent, sRefused.bytes, "execute"),
+    { state: "uncertain" },
+  );
+  assert.equal(readMeta(opRefused).generation, 1);
+  // 4. In-doubt row before copy.
+  h.setAdd(() => { throw new Error("lost in doubt before copy"); });
+  assert.deepEqual(
+    await h.executor.pin(opInDoubt, grantReturn, sDoubt.intent, sDoubt.bytes, "execute"),
+    { state: "uncertain" },
+  );
+  assert.equal(readMeta(opInDoubt).generation, 1);
+  // 5. Refused video row before copy (to verify removal works as before after return).
+  const vBytes = new TextEncoder().encode("refused video before copy");
+  const vIntent = await preparePin(vBytes, "video/mp4");
+  const vCid = vIntent.uri.slice(7);
+  const vPost = hashText("copied-video-for-removal");
+  const vOp = hashJson(videoPinScope(videoConfig, vPost, "video"));
+  h.setAdd(() => new Response("plan full", { status: 402 }));
+  assert.equal(
+    (await h.executor.video(
+      await videoPinRequest(videoConfig, publisher, vPost, "video", vIntent, vBytes),
+      videoConfig,
+      h.grant,
+      async () => {},
+    )).status,
+    503,
+  );
+  assert.equal(readMeta(vOp).generation, 1);
+
+  // Settle journal for return from a copy; idempotent on a second run.
   await h.executor.close();
-  assert.ok(settlePinJournal(h.journalPath) >= 3);
+  assert.ok(settlePinJournal(h.journalPath) >= 4);
   assert.equal(settlePinJournal(h.journalPath), 0, "settlePinJournal is idempotent");
-  // Simulate returned server with a newer active key (generation 3).
-  assert.equal(await h.rotateKey(), 3);
   await h.restart();
   h.setAdd(undefined);
+
   const returnOps = [
-    ["prepared-in-copy", opStaleTime, sStaleTime],
-    ["refused-in-copy", opRefusedCopy, sRefusedCopy],
-    ["uncertain-in-copy", opRace, sRace],
+    ["prepared-after-doubt", opPreparedAfterDoubt, sPrep],
+    ["refused-402", opRefused, sRefused],
+    ["in-doubt", opInDoubt, sDoubt],
   ] as const;
-  assert.equal((await h.executor.journal(op1))?.state, "confirmed", "confirmed rows stay confirmed on return");
+  assert.equal((await h.executor.journal(opConfirmed))?.state, "confirmed");
   for (const [label, op] of returnOps) {
-    const v = await h.executor.journal(op);
-    assert.equal(v?.state, "uncertain", `${label} becomes uncertain on return`);
-    assert.equal(v?.providerReceipt, null, `${label} receipt cleared on return`);
-    assert.deepEqual(readMeta(op), { generation: null, sentAt: null }, `${label} time and old credential cleared`);
+    const view = await h.executor.journal(op);
+    assert.equal(view?.state, "uncertain", `${label} is uncertain after return`);
+    assert.equal(view?.providerReceipt, null, `${label} receipt cleared on return`);
+    assert.equal(readMeta(op).generation, 1, `${label} keeps its original credential binding`);
   }
+  assert.equal(readMeta(vOp).generation, 1, "copied video keeps its original credential binding");
+
+  // Neither at once, nor after 10m, nor after 75m with exact missing-pin is anything sent.
   const addsBeforeReturn: number = h.addCount;
-  // First look adopts active generation 3 and records fresh sent_at without sending.
-  for (const [label, op, s] of returnOps) {
-    assert.deepEqual(
-      await h.executor.pin(op, grant2, s.intent, s.bytes, "reconcile"),
-      { state: "uncertain" },
-      `${label} first look after return`,
-    );
-    assert.equal(readMeta(op).generation, 3, `${label} binds returned active generation`);
-    assert.notEqual(readMeta(op).sentAt, null);
-  }
-  assert.equal(h.addCount, addsBeforeReturn);
-  // At +10m and +69m (with restart): all three stay uncertain and send nothing.
-  for (const delta of [REFUSAL_PAUSE_MIN, DOUBT_WAIT_MIN - REFUSAL_PAUSE_MIN - 1]) {
-    h.advanceMinutes(delta);
-    await h.restart();
+  for (const delta of [0, REFUSAL_PAUSE_MIN, DOUBT_WAIT_MIN + 5]) {
+    if (delta > 0) {
+      h.advanceMinutes(delta);
+      await h.restart();
+    }
     for (const [label, op, s] of returnOps) {
       assert.deepEqual(
-        await h.executor.pin(op, grant2, s.intent, s.bytes, "reconcile"),
+        await h.executor.pin(op, grantReturn, s.intent, s.bytes, "reconcile"),
         { state: "uncertain" },
-        `${label} waits full 70m after return`,
+        `${label} reconcile at +${delta}m never resets`,
       );
+      assert.deepEqual(
+        await h.executor.pin(op, grantReturn, s.intent, s.bytes, "execute"),
+        { state: "uncertain" },
+        `${label} execute at +${delta}m never sends`,
+      );
+      assert.equal((await h.executor.journal(op))?.state, "uncertain");
     }
-    assert.equal(h.addCount, addsBeforeReturn);
+    assert.equal(h.addCount, addsBeforeReturn, `no copied row sent at +${delta}m`);
   }
-  // At +71m with exact missing-pin: Call 1 resets each to prepared (no send), Call 2 confirms with generation 3.
-  h.advanceMinutes(2);
+
+  // When storage already holds the file, each copied row still confirms without sending.
   for (const [label, op, s] of returnOps) {
-    const beforeCall: number = h.addCount;
-    assert.deepEqual(
-      await h.executor.pin(op, grant2, s.intent, s.bytes, "reconcile"),
-      { state: "absent" },
-      `${label} ask call resets after 70m`,
-    );
-    assert.equal(h.addCount, beforeCall);
-    assert.equal(
-      (await h.executor.pin(op, grant2, s.intent, s.bytes, "execute")).state,
-      "confirmed",
-      `${label} second call sends with active key 3`,
-    );
-    assert.equal(h.addCount, beforeCall + 1);
-    assert.equal(readMeta(op).generation, 3);
+    h.pins.set(s.intent.uri.slice(7), s.bytes);
+    const confirmed = await h.executor.pin(op, grantReturn, s.intent, s.bytes, "reconcile");
+    assert.equal(confirmed.state, "confirmed", `${label} confirms once storage has the file`);
+    assert.equal((await h.executor.journal(op))?.state, "confirmed");
   }
+  assert.equal(h.addCount, addsBeforeReturn, "confirming copied rows from storage sends nothing");
+
+  // Removal of a copied row still removes a file that may have landed in its bound bucket.
+  h.pins.set(vCid, vBytes);
+  const removeRes = await h.executor.video(
+    await videoPinRequest(videoConfig, publisher, vPost, "video", vIntent),
+    videoConfig,
+    h.grant,
+    async () => {},
+  );
+  assert.equal(removeRes.status, 200);
+  assert.equal(h.pins.has(vCid), false, "removal still unpins copied row from its bound bucket");
 });
 
 test("video 4xx refusals pause 10m, allow key rotation, recover to public with exact single-counted budgets, and work with offline status", async (t) => {
@@ -1274,7 +1360,7 @@ test("launch-release (batch 30) hanging video row without a receipt recovers aft
   );
 });
 
-test("withdrawing a video while storage is being asked, during authorization, or after request expiry never sends", { timeout: 30_000 }, async (t) => {
+test("withdrawing a video while storage is being asked or during authorization never sends", { timeout: 30_000 }, async (t) => {
   const makeCase = async (requestId: string) => {
     const owner = await ownerSongFixture();
     t.after(owner.dispose);
@@ -1359,7 +1445,7 @@ test("withdrawing a video while storage is being asked, during authorization, or
     const opId = hashJson(videoPinScope(cfg, rec.videoPost!.postId, "video"));
     try {
       const askPromise = media.service.process(rec.id);
-      await entered;
+      await waitEntry(entered, askPromise, "case A holdsPin");
       // With ports.background set (as in production), withdraw returns immediately
       // while erasure dispatches removeVideo in the background.
       await media.service.withdraw(rec.id, actor);
@@ -1432,7 +1518,7 @@ test("withdrawing a video while storage is being asked, during authorization, or
     });
     try {
       const askPromise = media.service.process(rec.id);
-      await entered;
+      await waitEntry(entered, askPromise, "case B holdsPin");
       await media.service.withdraw(rec.id, actor);
       releaseLs();
       await askPromise;
@@ -1480,7 +1566,7 @@ test("withdrawing a video while storage is being asked, during authorization, or
           await hold;
         }
       });
-      await entered;
+      await waitEntry(entered, pinPromise, "video authorizeAdd");
       const removePromise = h.executor.video(vRemReq, videoConfig, h.grant, async () => {});
       const vOpId = hashJson(videoPinScope(videoConfig, vPost, "video"));
       const deadline = Date.now() + 5000;
@@ -1519,7 +1605,7 @@ test("withdrawing a video while storage is being asked, during authorization, or
         songEntered();
         await sH;
       });
-      await sE;
+      await waitEntry(sE, songPromise, "song beforeAdd");
       const db = new DatabaseSync(h.journalPath);
       try {
         db.prepare("INSERT INTO video_pin_removals(operation_id) VALUES(?) ON CONFLICT DO NOTHING").run(sOp);
@@ -1533,71 +1619,84 @@ test("withdrawing a video while storage is being asked, during authorization, or
     } finally {
       releaseSong();
     }
+  }
+});
 
-    // Finding #4: signed video request expiring while queued on tail or paused before dispatch aborts cleanly.
-    const signShortVideoReq = async (postId: string, text: string, ttlMs: number) => {
-      const b = new TextEncoder().encode(text);
-      const intent = await preparePin(b, "video/mp4");
-      const scope = videoPinScope(videoConfig, postId, "video");
-      const message = { scope, intent, action: "pin" as const, expiresAt: Date.now() + ttlMs };
-      const signature = await publisher.signMessage({ message: hashJson(message) });
-      const header = new TextEncoder().encode(canonical({ message, signature }));
-      const body = new Uint8Array(4 + header.length + b.length);
-      new DataView(body.buffer).setUint32(0, header.length);
-      body.set(header, 4);
-      body.set(b, header.length + 4);
-      return {
-        opId: hashJson(scope),
-        req: new Request(videoConfig.app.origin + "/v1/owner-releases/video", {
-          method: "POST",
-          body,
-          redirect: "manual",
-        }),
-      };
-    };
+test("signed video requests expiring while queued on tail or during authorization never send", { timeout: 30_000 }, async (t) => {
+  const h = await videoPinHost(t);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  t.after(() => t.mock.timers.reset());
+  try {
     // 1. Expires while waiting behind another request on tail (caught at run() entry).
+    const queuedPost = hashText("queued-expiring-video-post");
+    const queuedBytes = new TextEncoder().encode("queued-expiring-bytes");
+    const queuedIntent = await preparePin(queuedBytes, "video/mp4");
+    const queuedOpId = hashJson(videoPinScope(videoConfig, queuedPost, "video"));
+    const queuedReq = await videoPinRequest(videoConfig, publisher, queuedPost, "video", queuedIntent, queuedBytes);
+
+    // Advance 60s before signing blockerReq so blockerReq outlives queuedReq when we tick 65s more.
+    t.mock.timers.tick(60_000);
+    const blockerPost = hashText("queue-blocker-video-post");
+    const blockerBytes = new TextEncoder().encode("queue-blocker-video-bytes");
+    const blockerIntent = await preparePin(blockerBytes, "video/mp4");
+    const blockerReq = await videoPinRequest(videoConfig, publisher, blockerPost, "video", blockerIntent, blockerBytes);
+
     let blockerEntered!: () => void;
     let releaseBlocker!: () => void;
     const bE = new Promise<void>((r) => { blockerEntered = r; });
     const bH = new Promise<void>((r) => { releaseBlocker = r; });
     t.after(() => releaseBlocker());
-    const blockerPost = hashText("queue-blocker-video-post");
-    const blockerBytes = new TextEncoder().encode("queue-blocker-video-bytes");
-    const blockerIntent = await preparePin(blockerBytes, "video/mp4");
-    const blockerReq = await videoPinRequest(videoConfig, publisher, blockerPost, "video", blockerIntent, blockerBytes);
-    const queued = await signShortVideoReq(hashText("queued-expiring-video-post"), "queued-expiring-bytes", 60);
     let queuedPurchaseCalled = false;
     try {
       const blockerPromise = h.executor.video(blockerReq, videoConfig, h.grant, async () => {
         blockerEntered();
         await bH;
       });
-      await bE;
-      const queuedPromise = h.executor.video(queued.req, videoConfig, h.grant, async () => {
+      await waitEntry(bE, blockerPromise, "queue blocker");
+      const queuedPromise = h.executor.video(queuedReq, videoConfig, h.grant, async () => {
         queuedPurchaseCalled = true;
       });
-      await new Promise((r) => setTimeout(r, 100));
+      let queuedSettled = false;
+      queuedPromise.then(
+        () => { queuedSettled = true; },
+        () => { queuedSettled = true; },
+      );
+      const queuedReject = assert.rejects(queuedPromise, /video_pin_unauthorized/);
+      // Date.now() is frozen at +60s (60s before queuedReq expires), so signedVideoRequest completes
+      // and queuedPromise waits on tail without expiring regardless of runner speed.
+      await new Promise((r) => setTimeout(r, 30));
+      assert.equal(queuedSettled, false, "queued request must be waiting on tail before expiry");
+      // Advance Date past queuedReq's 120s TTL while keeping blockerReq valid (expires at +180s).
+      t.mock.timers.tick(65_000);
       releaseBlocker();
       assert.equal((await blockerPromise).status, 200);
-      await assert.rejects(queuedPromise, /video_pin_unauthorized/);
+      await queuedReject;
       assert.equal(queuedPurchaseCalled, false, "queued expired request must abort before prepareExecute");
-      assert.equal(await h.executor.journal(queued.opId), null);
+      assert.equal(await h.executor.journal(queuedOpId), null);
     } finally {
       releaseBlocker();
     }
-    const addsAfterBlocker = h.addCount;
+
+    const addsAfterBlocker: number = h.addCount;
     // 2. Expires during paused authorizeAdd (caught by synchronous pre-send check).
-    const exp = await signShortVideoReq(hashText("expiring-video-request-post"), "expiring-video-request-bytes", 80);
+    const expPost = hashText("expiring-video-request-post");
+    const expBytes = new TextEncoder().encode("expiring-video-request-bytes");
+    const expIntent = await preparePin(expBytes, "video/mp4");
+    const expOpId = hashJson(videoPinScope(videoConfig, expPost, "video"));
+    const expReq = await videoPinRequest(videoConfig, publisher, expPost, "video", expIntent, expBytes);
     let expCalls = 0;
     await assert.rejects(
-      h.executor.video(exp.req, videoConfig, h.grant, async () => {
+      h.executor.video(expReq, videoConfig, h.grant, async () => {
         expCalls++;
-        if (expCalls === 2) await new Promise((r) => setTimeout(r, 120));
+        if (expCalls === 2) t.mock.timers.tick(121_000);
       }),
       /video_pin_unauthorized/,
     );
+    assert.equal(expCalls, 2);
     assert.equal(h.addCount, addsAfterBlocker, "expired video request must never send");
-    assert.equal((await h.executor.journal(exp.opId))?.state, "prepared");
+    assert.equal((await h.executor.journal(expOpId))?.state, "prepared");
+  } finally {
+    t.mock.timers.reset();
   }
 });
 

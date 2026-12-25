@@ -135,7 +135,8 @@ export async function freeRefusedPin(
          WHERE operation_id=? AND request_hash=? AND state IN ${states}
            AND result_json IS NULL AND provider_receipt_json=?
            AND EXISTS(SELECT 1 FROM pin_adds_sent s WHERE s.operation_id=funded_pins.operation_id AND s.sent_at=?)
-           AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id)`,
+           AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id)
+           AND NOT EXISTS(SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id=funded_pins.operation_id)`,
       )
       .bind(
         operationId,
@@ -417,17 +418,7 @@ export function videoPins(
             pinRefusalStatus(other.provider_receipt_json) === null,
         );
         if (!shared) {
-          let generation = row.generation;
-          if (
-            generation === null &&
-            (await db
-              .prepare("SELECT 1 FROM pin_returned_doubt WHERE operation_id=?")
-              .bind(id)
-              .first())
-          ) {
-            generation = (await input.vault.status())?.generation ?? null;
-          }
-          insist(generation, "community_pin_generation_unknown", 409);
+          insist(row.generation, "community_pin_generation_unknown", 409);
           let settled = row.state === "confirmed";
           if (!settled) {
             // The removal above lets no add start any more, so one that was sent
@@ -439,7 +430,7 @@ export function videoPins(
               .bind(id).first<number>("since");
             settled = since !== null && since < now - LATE_ADD_MS;
           }
-          if (generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
+          if (row.generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
           else await input.vault.useToken(
             (token) =>
               removeRoot(
@@ -451,7 +442,7 @@ export function videoPins(
                 send,
                 input.now,
               ),
-            await input.vault.removalGeneration(generation),
+            await input.vault.removalGeneration(row.generation),
           );
         }
       }

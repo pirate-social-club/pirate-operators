@@ -105,46 +105,34 @@ export function settleOperator(file: string, chainNonce: number) {
 }
 
 /** After a return from a copy, every unfinished pin operation without a result
- * is in doubt with no stored send time and no old credential binding: the new
- * server waits seventy minutes from its first look, checks for an exact
- * missing-pin answer, and sends with its active key. */
+ * is marked as returned in doubt and left uncertain with its receipt cleared.
+ * Its credential binding stays untouched: nothing sends it again by itself,
+ * while readback still confirms files already in storage and removal works as
+ * before. */
 export function settlePinJournal(file: string) {
   return change(file, (db) => {
-    let changed = 0;
-    if (has(db, "funded_pins")) {
-      db.exec(
-        "CREATE TABLE IF NOT EXISTS pin_returned_doubt (operation_id TEXT PRIMARY KEY)",
-      );
-      changed += count(
-        db
-          .prepare(
-            `INSERT OR IGNORE INTO pin_returned_doubt(operation_id)
-             SELECT operation_id FROM funded_pins
-             WHERE state IN ('prepared','running','uncertain') AND result_json IS NULL`,
-          )
-          .run(),
-      );
-      changed += count(
-        db
-          .prepare(
-            `UPDATE funded_pins SET state='uncertain', provider_receipt_json=NULL
-             WHERE state IN ('prepared','running','uncertain') AND result_json IS NULL
-               AND (state<>'uncertain' OR provider_receipt_json IS NOT NULL)`,
-          )
-          .run(),
-      );
-      if (has(db, "pin_credentials")) {
-        changed += count(
-          db
-            .prepare(
-              "DELETE FROM pin_credentials WHERE operation_id IN (SELECT operation_id FROM pin_returned_doubt)",
-            )
-            .run(),
-        );
-      }
-    }
-    if (has(db, "pin_adds_sent"))
-      changed += count(db.prepare("DELETE FROM pin_adds_sent").run());
+    if (!has(db, "funded_pins")) return 0;
+    db.exec(
+      "CREATE TABLE IF NOT EXISTS pin_returned_doubt (operation_id TEXT PRIMARY KEY)",
+    );
+    let changed = count(
+      db
+        .prepare(
+          `INSERT OR IGNORE INTO pin_returned_doubt(operation_id)
+           SELECT operation_id FROM funded_pins
+           WHERE state IN ('prepared','running','uncertain') AND result_json IS NULL`,
+        )
+        .run(),
+    );
+    changed += count(
+      db
+        .prepare(
+          `UPDATE funded_pins SET state='uncertain', provider_receipt_json=NULL
+           WHERE state IN ('prepared','running','uncertain') AND result_json IS NULL
+             AND (state<>'uncertain' OR provider_receipt_json IS NOT NULL)`,
+        )
+        .run(),
+    );
     return changed;
   });
 }

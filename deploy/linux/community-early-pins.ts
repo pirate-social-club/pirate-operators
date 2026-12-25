@@ -132,17 +132,7 @@ export async function removeSongPin(
         pinRefusalStatus(other.provider_receipt_json) === null,
     );
     if (!shared) {
-      let generation = row.generation;
-      if (
-        generation === null &&
-        (await db
-          .prepare("SELECT 1 FROM pin_returned_doubt WHERE operation_id=?")
-          .bind(id)
-          .first())
-      ) {
-        generation = (await input.vault.status())?.generation ?? null;
-      }
-      insist(generation, "community_pin_generation_unknown", 409);
+      insist(row.generation, "community_pin_generation_unknown", 409);
       let settled = row.state === "confirmed";
       if (!settled) {
         // Counted from here, as for videos. The file's own record can be made
@@ -152,9 +142,9 @@ export async function removeSongPin(
         const since = await db.prepare("SELECT since FROM video_pin_removals_unconfirmed WHERE operation_id=?").bind(id).first<number>("since");
         settled = since !== null && since < now - LATE_ADD_MS;
       }
-      if (generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
+      if (row.generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
       else await input.vault.useToken((token) => removeRoot(db, id, uri.slice(7), settled, token, send, input.now),
-        await input.vault.removalGeneration(generation));
+        await input.vault.removalGeneration(row.generation));
     }
   }
   await db.prepare("UPDATE video_pin_removals SET completed=1 WHERE operation_id=?").bind(id).run();
