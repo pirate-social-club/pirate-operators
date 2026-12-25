@@ -447,8 +447,8 @@ async function publishInTurn(
       "video_intent_changed",
       409,
     );
-    const pinned = journal;
     await current(service, record);
+    const pinned = journal;
     await times.measure("pin_video", () =>
       changePin(service, posting, pinned, "video", intent, bytes, () => {
         place.sent = true;
@@ -719,6 +719,144 @@ async function hideVideo(service: CommunityMedia, record: MediaRecord, files: { 
   }
   insist(files.removed, "video_unpin_pending", 503);
   return repository.save(record, { videoPost: { ...journal, removed: true } });
+}
+
+interface VerifiedLocalVideo {
+  readonly etag: string;
+  readonly version?: string;
+  readonly uri: string;
+  readonly sha256: string;
+  readonly byteLength: number;
+}
+// Keyed per R2Bucket instance so distinct test fixtures never share verification state.
+const verifiedLocalVideos = new WeakMap<R2Bucket, Map<string, VerifiedLocalVideo>>();
+const VERIFIED_LOCAL_VIDEO_LIMIT = 512;
+
+function bucketVerifiedVideos(bucket: R2Bucket) {
+  let map = verifiedLocalVideos.get(bucket);
+  if (!map) {
+    map = new Map();
+    verifiedLocalVideos.set(bucket, map);
+  }
+  return map;
+}
+
+function rememberVerifiedLocalVideo(
+  bucket: R2Bucket,
+  key: string,
+  entry: VerifiedLocalVideo,
+) {
+  const map = bucketVerifiedVideos(bucket);
+  map.delete(key);
+  map.set(key, entry);
+  while (map.size > VERIFIED_LOCAL_VIDEO_LIMIT) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) break;
+    map.delete(oldest);
+  }
+}
+
+export type PublicVideoRangeResult =
+  | { readonly kind: "head" }
+  | {
+      readonly kind: "stream";
+      readonly body: NonNullable<Awaited<ReturnType<R2Bucket["get"]>>>["body"];
+    }
+  | { readonly kind: "bytes"; readonly bytes: Uint8Array };
+
+/** Stream a verified published video range directly from local R2 once its
+ * exact (key, etag, version, uri, sha256, byteLength) has been cryptographically
+ * proved in this process, avoiding full-MP4 RAM reads and 3x pure-JS SHA-256 on
+ * every HTTP Range request and HEAD probe. */
+export async function publicVideoRange(
+  service: CommunityMedia,
+  record: MediaRecord,
+  intent: Awaited<ReturnType<typeof verifiedVideo>>,
+  range: { readonly start: number; readonly end: number },
+  method: "GET" | "HEAD",
+): Promise<PublicVideoRangeResult> {
+  const video = service.ports.video;
+  requireMedia(video, "media_publication_unavailable", 503);
+  const key = record.renditionKey;
+  requireMedia(key, "media_not_ready", 409);
+  const bucket = service.ports.bucket;
+  const known = bucketVerifiedVideos(bucket).get(key);
+  if (
+    known &&
+    known.uri === intent.uri &&
+    known.sha256 === intent.sha256 &&
+    known.byteLength === intent.byteLength
+  ) {
+    try {
+      if (method === "HEAD") {
+        const head = await bucket.head(key);
+        if (
+          head &&
+          head.etag === known.etag &&
+          head.version === known.version &&
+          head.size === intent.byteLength
+        ) {
+          return { kind: "head" };
+        }
+      } else {
+        const object = await bucket.get(key, {
+          range: { offset: range.start, length: range.end - range.start + 1 },
+        });
+        if (object) {
+          if (
+            object.etag === known.etag &&
+            object.version === known.version &&
+            object.size === intent.byteLength
+          ) {
+            return { kind: "stream", body: object.body };
+          }
+          await object.body.cancel().catch(() => {});
+        }
+      }
+    } catch {
+      // Fall through to verified IPFS fetch when local storage errors on a warm lookup.
+    }
+    bucketVerifiedVideos(bucket).delete(key);
+  }
+  let localEtag: string | undefined;
+  let localVersion: string | undefined;
+  let localMatched = false;
+  const localCacheLabel = "r2:verified-local-video";
+  const { bytes, gateway } = await fetchPublicIpfs(
+    intent.uri,
+    intent.sha256,
+    intent.byteLength,
+    video.reads.transport,
+    // The rendition is a read-only cache for this MP4 only. Manifest reads
+    // keep their own cache. A late playback cannot recreate withdrawn bytes.
+    {
+      label: localCacheLabel,
+      async read(_uri, _digest, maximum) {
+        const object = await bucket.get(key);
+        if (!object) return;
+        localEtag = object.etag;
+        localVersion = object.version;
+        localMatched = object.size === intent.byteLength;
+        return readBoundedStream(object.body, maximum);
+      },
+      async write() {},
+    },
+  );
+  requireMedia(
+    bytes.length === intent.byteLength,
+    "media_rendition_mismatch",
+    503,
+  );
+  if (gateway === localCacheLabel && localMatched && localEtag) {
+    rememberVerifiedLocalVideo(bucket, key, {
+      etag: localEtag,
+      version: localVersion,
+      uri: intent.uri,
+      sha256: intent.sha256,
+      byteLength: intent.byteLength,
+    });
+  }
+  return method === "HEAD" ? { kind: "head" } : { kind: "bytes", bytes };
 }
 
 export async function publicVideoBytes(
