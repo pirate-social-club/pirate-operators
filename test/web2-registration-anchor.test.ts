@@ -31,7 +31,7 @@ import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../packages/community-setup/linux-web2-profile.ts";
 import { danceSourceHash } from "../packages/dance-chain/v2/wire.ts";
 import { digest } from "../packages/protocol/index.ts";
-import { DANCE_PRIVATE_MEDIA_POLICY } from "../services/dance-private-catalogue.ts";
+import { DANCE_PRIVATE_MEDIA_POLICY } from "../packages/dance/contracts.ts";
 import { renewalFixture } from "./fixtures/web2-publishing-renewal.ts";
 
 const UNCLOSED_BLOCK_HASH = `0x${"f".repeat(64)}` as Hex;
