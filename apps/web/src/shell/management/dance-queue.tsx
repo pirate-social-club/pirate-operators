@@ -39,8 +39,6 @@ export interface DanceQueueProps {
   readonly state?: "ready" | "loading" | "failed";
   /** Some recordings behind the list have been removed. */
   readonly someGone?: boolean;
-  /** A dance of the reviewer's own waits. It is not listed. */
-  readonly ownWaits?: boolean;
   readonly onRetry?: () => void;
   readonly onLoadMore?: () => void;
   readonly loadingMore?: boolean;
@@ -75,9 +73,6 @@ function DanceRow(props: { dance: QueuedDance }) {
   );
 }
 
-/** Only the community's owner reviews, and never an own dance. */
-const OWN_WAITS = "You can’t review your own dance, and nobody else can. It ends 7 days after you sent it, without a result.";
-
 /** Oldest first; the caller supplies the order. */
 export function DanceQueue(props: DanceQueueProps) {
   return (
@@ -95,12 +90,7 @@ export function DanceQueue(props: DanceQueueProps) {
         />
       </Match>
       <Match when={!props.dances.length && !props.onLoadMore}>
-        <ErrorState
-          page="whole"
-          tone="calm"
-          title={props.ownWaits ? "Only your own dance is waiting" : "Nothing to review"}
-          description={props.ownWaits ? OWN_WAITS : undefined}
-        />
+        <ErrorState page="whole" tone="calm" title="Nothing to review" />
       </Match>
       <Match when={true}>
         <div class="flex flex-col gap-3">
@@ -124,9 +114,6 @@ export function DanceQueue(props: DanceQueueProps) {
             <p class="text-center text-sm text-muted-foreground">
               Some recordings are no longer available.
             </p>
-          </Show>
-          <Show when={props.ownWaits}>
-            <p class="text-center text-sm text-muted-foreground">{OWN_WAITS}</p>
           </Show>
           <Show when={props.onLoadMore}>
             <Show when={props.moreFailed}>

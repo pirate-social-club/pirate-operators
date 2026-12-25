@@ -34,7 +34,6 @@ const refusals: Record<string, string> = {
   drawing_balance_low: "Add money for fees to the drawing account, then try again.",
   drawing_fee_ceiling: "Fees are high. Try again later.",
   reward_drawing_lead: "Choose an opening time at least 30 minutes from now.",
-  reward_drawing_too_far: "Entries must close within 14 days. Check the closing date.",
   reward_anchor_busy: "Another drawing is still in progress. Finish it first.",
   reward_window_invalid:
     "Entries must open at least 30 minutes from now and close after they open.",

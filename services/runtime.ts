@@ -10,7 +10,7 @@ import { community } from "./community.ts";
 import { operator } from "./operator.ts";
 import { linkedBindingCleanupAlarm } from "./study-binding-retention.ts";
 import { studyPublicationAlarm } from "./study-publication-recovery.ts";
-import { dropLostConnections, onClose, onMessage, tick } from "./karaoke.ts";
+import { onClose, onMessage, tick } from "./karaoke.ts";
 import { communityTick } from "./community-purchases.ts";
 import { D1Store, localControl } from "./storage.ts";
 import { body, signatureChainId } from "./service-call.ts";
@@ -102,8 +102,6 @@ export class ServiceState extends DurableObject<Env> {
       isLearningProfile(env) || installedPractice(env),
       parseWithdrawalSources(env.STUDY_WITHDRAWAL_SOURCES_JSON),
     );
-    if (env.ROLE === "operator")
-      dropLostConnections(this.store, (ticketId) => ctx.getWebSockets(ticketId));
     ctx.blockConcurrencyWhile(async () => {
       if (
         (this.store.hasLinkedStudyBinding() ||

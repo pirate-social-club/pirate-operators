@@ -14,9 +14,6 @@ import { rewardId, rewardTime } from "./validation.ts";
 
 /** A new drawing opens no sooner than this. Retries of a stored one are exempt. */
 export const DRAWING_MIN_LEAD_MS = 30 * 60 * 1000;
-/** Nobody can cancel a drawing, and no other opens before it ends, so a mistyped
- * month is refused. */
-export const DRAWING_MAX_AHEAD_MS = 14 * 24 * 60 * 60 * 1000;
 /** The longest expected gap between scheduled ticks. */
 export const DRAWING_TICK_MS = 60 * 1000;
 const POLL_MS = 5000;
@@ -132,7 +129,6 @@ export class ManagedDrawings {
     if (prior) insist(hashJson(prior) === hashJson(terms), "reward_offer_conflict", 409);
     else {
       insist(terms.opensAt - this.now() >= DRAWING_MIN_LEAD_MS, "reward_drawing_lead", 409);
-      insist(terms.cutoffAt - this.now() <= DRAWING_MAX_AHEAD_MS, "reward_drawing_too_far", 409);
       insist(await published(), "reward_song_not_published", 409);
       // A sealed drawing frees the pair, but opening over it would hide an
       // unsettled one from the operator.

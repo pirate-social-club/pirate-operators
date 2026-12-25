@@ -253,14 +253,6 @@ async function trimOne(service: CommunityMedia, due: MediaRecord[]) {
   if (!record) return;
   nextTrim.set(record.id, service.ports.now() + PINNED_RETRY_MS);
   const end = performance.now() + TRIM_MS;
-  // The index may have lost a file that was never deleted here. Then only the
-  // storage can say that the video is not gone, and it is named until it does.
-  if (!(await service.ports.bucket.head(record.renditionKey!))) {
-    if (!(await inStorage(service, record, end))) return;
-    nextTrim.delete(record.id);
-    await service.ports.repository.noteTrimmed(record);
-    return;
-  }
   if (
     !(await inStorage(service, record, end)) ||
     !(await pinnedCopyReads(service, record, end)) ||
@@ -339,8 +331,10 @@ export async function recoverCommunityMedia(
         !record.renditionTrimmed &&
         record.renditionKey?.startsWith(service.prefix(record.id)) &&
         triedAt(record) <= service.ports.now()
-      )
-        due.push(record);
+      ) {
+        if (await service.ports.bucket.head(record.renditionKey)) due.push(record);
+        else await service.ports.repository.noteTrimmed(record);
+      }
     }
     if (
       ["receiving", "processing"].includes(record.state) &&

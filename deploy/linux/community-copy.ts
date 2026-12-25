@@ -120,15 +120,14 @@ function finishSnapshot(name: string, target: string) {
 
 /** What must be in the store at `now`, by the rows that name it. The site removes
  * unfinished uploads, old videos and old recordings, and keeps the rows of some of
- * them. It marks an old video once the owner's storage has confirmed that it has it. It removes the original of a video while it posts it, before the row says so. */
+ * them. It removes the original of a video while it posts it, before the row says so. */
 const STORED: [tables: string[], query: string][] = [
   [["media_submissions"], "SELECT object_key AS key, object_key AS object FROM media_submissions WHERE upload_state='sealed'"],
   [["media_stems"], "SELECT object_key AS key, object_key AS object FROM media_stems WHERE state='sealed'"],
   [["community_media"], `SELECT key, key AS object FROM (
     SELECT json_extract(body,CASE WHEN state IN ('queued','processing') THEN '$.sourceKey' ELSE '$.renditionKey' END) AS key
     FROM community_media WHERE state IN ('queued','processing','publishing') OR state='ready' AND expires_at>:now AND
-      (purpose='private-review' OR ready_at>:now-${PUBLIC_RETENTION_MS} OR json_extract(body,'$.danceIntent')='new_choreography' OR
-        json_extract(body,'$.renditionTrimmed') IS NULL))
+      (purpose='private-review' OR ready_at>:now-${PUBLIC_RETENTION_MS} OR json_extract(body,'$.danceIntent')='new_choreography'))
     WHERE key IS NOT NULL`],
   // One broadcast has thousands of files, so the answer names it once.
   [["live_broadcasts", "live_swarm_publication_events"], `SELECT folder||'/swarm-version/'||printf('%08d',sequence)||'/'||path AS key, folder AS object FROM (

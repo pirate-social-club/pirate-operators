@@ -1942,6 +1942,11 @@ export class DancePrivateReviewService {
     const review = await this.observed(
       loadPrivateReview(this.store, this.db, this.communityId, reviewId),
     );
+    insist(
+      review.capture.learner.accountId !== actor.accountId,
+      "dance_self_review_forbidden",
+      403,
+    );
     const now = await this.observed(this.clockNow());
     insist(
       review.state === "awaiting_review" && !review.localDenied,
@@ -1952,12 +1957,6 @@ export class DancePrivateReviewService {
       now < review.receipt.reviewDeadlineMs,
       "dance_review_expired",
       410,
-    );
-    // After the two above, so that this names only an own dance that still waits.
-    insist(
-      review.capture.learner.accountId !== actor.accountId,
-      "dance_self_review_forbidden",
-      403,
     );
     const mediaRow = await this.observed(
       this.db

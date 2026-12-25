@@ -1655,7 +1655,6 @@ async function communityFetchBusiness(
         config.chainId === deployment.directoryProfile.chainId && config.directory === deployment.directoryProfile.directory &&
         config.communityKey === deployment.directoryProfile.communityKey && config.installationId === deployment.directoryProfile.installationId &&
         config.postsContract === deployment.posts.address, "community_configuration_changed", 503);
-      lastController.set(context.communityId, config.controller);
       return config;
     };
     const configuration = async (fresh = false) =>
@@ -2448,12 +2447,7 @@ async function communityFetchBusiness(
         rewards: rewards(),
         dance: web2 ? !!ports.privateDance : !!env.DANCE_PRODUCTION_INPUTS,
         failing: () => scheduledJobs.failing(),
-        // While the chain cannot be read, its last known owner is still told so.
-        controller: async () => (await configuration().catch((error: unknown) => {
-          const controller = lastController.get(context.communityId);
-          if (controller) return { controller };
-          throw error;
-        })).controller,
+        controller: async () => (await configuration()).controller,
         now: ports.now,
       });
       for (const [name, value] of security) listed.headers.set(name, value);
@@ -4471,9 +4465,6 @@ export async function openPublicPage(env: CommunityEnv, now?: () => number) {
   });
 }
 const scheduledJobs = new ScheduledJobs(() => Date.now());
-/** The owner as the chain last named one to this process. Only the owner's bell
- * uses it, to say that the chain cannot be read. It gives no right to do anything. */
-const lastController = new Map<string, string>();
 /** Less than the minute between two ticks, or two rounds in a long one. */
 const WARM_NOT_BEFORE_MS = 45_000;
 let warmedAt = -Infinity;

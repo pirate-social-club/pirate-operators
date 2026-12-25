@@ -49,7 +49,6 @@ export function DanceOperatorQueueView(props: {
   const [state, setState] = createSignal<"ready" | "loading" | "failed">("loading");
   const [more, setMore] = createSignal<"reading" | "failed" | null>(null);
   const [someGone, setSomeGone] = createSignal(false);
-  const [ownWaits, setOwnWaits] = createSignal(false);
   const [openId, setOpenId] = createSignal<string | null>(null);
   const [savingIds, setSavingIds] = createSignal<readonly string[]>([]);
   const [failedIds, setFailedIds] = createSignal<readonly string[]>([]);
@@ -127,8 +126,6 @@ export function DanceOperatorQueueView(props: {
       setCursor(page.cursor);
       setSomeGone((gone) =>
         (!!after && gone) || Object.keys(page.skipped.reasons).some((reason) => GONE.has(reason)));
-      setOwnWaits((own) =>
-        (!!after && own) || !!page.skipped.reasons.dance_self_review_forbidden);
       setState("ready");
       setMore(null);
       void nameSongs(items);
@@ -315,7 +312,6 @@ export function DanceOperatorQueueView(props: {
                   dances={rows()}
                   state={state()}
                   someGone={someGone()}
-                  ownWaits={ownWaits()}
                   onRetry={() => void load()}
                   loadingMore={more() === "reading"}
                   moreFailed={more() === "failed"}
