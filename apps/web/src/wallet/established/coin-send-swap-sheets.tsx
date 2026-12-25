@@ -211,7 +211,6 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                         "h-full min-w-0 flex-1 tabular-nums",
                         attrs().dir === "rtl" && "text-right",
                       )}
-                      dir="ltr"
                       inputmode="decimal"
                       variant="flat"
                     />
@@ -441,7 +440,6 @@ export function CoinSwapSheet(props: CoinSwapSheetProps) {
                         "h-full min-w-0 flex-1 tabular-nums",
                         attrs().dir === "rtl" && "text-right",
                       )}
-                      dir="ltr"
                       inputmode="numeric"
                       variant="flat"
                     />
