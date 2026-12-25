@@ -1,4 +1,4 @@
-import type { DanceConsentPolicy } from "./contracts.ts";
+import type { DanceCapture, DanceConsentPolicy } from "./contracts.ts";
 
 /** Same-origin production DTOs. Selection is supplied by the selected canonical
  * song/rules producer, never reconstructed from public profile metadata. */
@@ -39,6 +39,14 @@ export interface DanceReferenceGrant {
   expiresAt: number;
   renewAt: number;
 }
+
+export function captureProductionTarget(c: DanceCapture): DanceProductionTarget {
+  return { communityId: c.communityId, songKey: c.songKey,
+    songRevision: c.songRevision, audioSha256: c.audioSha256,
+    reference: c.reference ? { id: c.reference.id, revision: c.reference.revision } : null,
+    offerId: c.offer?.offerId ?? null };
+}
+
 export function sameDanceTarget(a: DanceProductionTarget, b: DanceProductionTarget) {
   return a.communityId === b.communityId && a.songKey === b.songKey &&
     a.songRevision === b.songRevision && a.audioSha256 === b.audioSha256 &&

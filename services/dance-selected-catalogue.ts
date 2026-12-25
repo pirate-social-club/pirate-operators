@@ -15,10 +15,9 @@ import type { DanceCapture, DanceFence, DanceOfferSelection } from "../packages/
 import { DANCE_PRIVATE_MEDIA_POLICY, DANCE_VERSION } from "../packages/dance/contracts.ts";
 import { danceId, validateFence } from "../packages/dance/validation.ts";
 import type { DanceProductionTarget } from "../packages/dance/production.ts";
-import { sameDanceTarget } from "../packages/dance/production.ts";
+import { captureProductionTarget, sameDanceTarget } from "../packages/dance/production.ts";
 import type { DanceAccountAuthorityFacts } from "./dance-production-authority.ts";
 import type { DanceSelectedCatalogue } from "./dance-production.ts";
-import { captureProductionTarget } from "./dance-production.ts";
 import { readDanceHostContext, hostBody, hostCount, hostRowFence, joinDanceFences, type HostRow } from "./dance-account-facts-store.ts";
 
 export interface DanceSelectedSong {
