@@ -59,7 +59,7 @@ import {
   type CommunityLivePosts,
   type CommunitySessionView,
 } from "./api.ts";
-import { earlyRead, forgetEarlyReads } from "./early-read.ts";
+import { disposeEarlyVideo, earlyRead, forgetEarlyReads } from "./early-read.ts";
 import { openingFeed } from "./opening-feed.ts";
 import "./style.css";
 import type { CommunityHostContext } from "../media/community-contracts.ts";
@@ -1506,6 +1506,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       posts = openingFeed(config.communityId, rawFeed.posts, rawFeed);
     }
     if (gen !== bootGeneration) return;
+    if (
+      config.publicVideo !== true ||
+      posts.livePosts?.some((post) => post.state === "live")
+    ) {
+      disposeEarlyVideo();
+    }
     const switched =
       boot() !== null && boot()!.communityId !== config.communityId;
     const stagedReady =
@@ -1571,6 +1577,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         forgetNotOpen();
       }
     } catch (failure) {
+      disposeEarlyVideo();
       if (gen === bootGeneration && !boot() && failure instanceof CommunityRequestError && failure.code === NOT_OPEN) {
         // Not a fault: one calm page, and the watch below asks again. The
         // opening deadline will have passed by the time it answers.

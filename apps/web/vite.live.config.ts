@@ -44,7 +44,11 @@ function earlyReads(): Plugin {
           const files = withImports(fileOf(fileURLToPath(new URL(path, import.meta.url))));
           return [`data-code-${name}`, [...files].filter((next) => !own.has(next)).join(" ")];
         }).filter(([, files]) => files));
-        return [{ tag: "script", attrs: { type: "module", async: true, src: `/${file}`, ...code }, injectTo: "head-prepend" }];
+        return [{
+          tag: "script",
+          attrs: { type: "module", async: true, fetchpriority: "high", src: `/${file}`, ...code },
+          injectTo: "head-prepend",
+        }];
       },
     },
   };
