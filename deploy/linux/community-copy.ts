@@ -10,7 +10,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { createHash, createPrivateKey, createPublicKey, type Hash, type KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
-import { AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { AGENT, APPROVED_INPUTS, asksForApproval, COIN_DATABASE_PATTERN, COIN_KEY_PATTERN, COIN_NETWORK_RECORD, COIN_NETWORKS, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, readCopiedCoinNetwork, RENEWED, type CopiedCoinNetwork, type CopyRoot } from "./community-copy-files.ts";
 import { damagedTogether, ENS_ADMISSION, READ_ALONE, reads, TOGETHER, type CopiedSite } from "./community-copy-checks.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { recordCompleteCopy } from "./community-copy-status.ts";
@@ -156,6 +156,11 @@ const STORED: [tables: string[], query: string][] = [
 ];
 
 const IDENTITIES = "setup/public/identities.json";
+const COIN_NETWORK_PATH = `state/${COIN_NETWORK_RECORD}`;
+const COIN_LOWER_KEY = /^0x[0-9a-f]{64}$/;
+const COIN_ADDRESS = /^0x[0-9a-f]{40}$/;
+const coinDbPath = (network: CopiedCoinNetwork) => `state/wizard/community-coin/${network}/coin.sqlite`;
+const coinKeyPath = (network: CopiedCoinNetwork) => `state/wizard/community-coin/${network}/signer.hex`;
 type Account = keyof HostIdentities["addresses"];
 /** Setup makes these keys once and checks them so again when a copy comes back: the
  * length, and that an account's key gives the address that the identities name. */
@@ -164,9 +169,35 @@ const KEYS = new Map<string, { length: number; account?: Account }>([
   ["keys/roles/publisher.bin", { length: 32, account: "publisher" }], ["state/inputs/readback.key", { length: 64 }],
   ...(["publisher", "operator", "live-feed"] as const).map(account => [`state/inputs/${account}.hex`, { length: 66, account }] as const),
 ]);
-function keyWhole({ length, address }: { length: number; address?: string }, body: Buffer) {
-  if (body.length !== length || !address) return body.length === length;
+function keyWhole({ length, address, lowerHex }: { length: number; address?: string; lowerHex?: boolean }, body: Buffer) {
+  if (body.length !== length) return false;
+  if (lowerHex && !COIN_LOWER_KEY.test(body.toString("latin1"))) return false;
+  if (!address) return true;
   try { return accountAddress(length === 32 ? Buffer.from("0x" + body.toString("hex")) : body) === address; } catch { return false; }
+}
+/** Reads the snapshotted coin database's custody row so `signer.hex` can be verified against it. */
+function coinSnapshotMeta(snapshotPath: string, network: CopiedCoinNetwork): { signerAddress: string; live: boolean } {
+  const db = new DatabaseSync(snapshotPath, { readOnly: true });
+  try {
+    const row = db.prepare("SELECT schema_version, network, chain_id, community_id, signer_address FROM meta WHERE one = 1")
+      .get() as { schema_version?: unknown; network?: unknown; chain_id?: unknown; community_id?: unknown; signer_address?: unknown } | undefined;
+    const expectedChainId = network === "main" ? 4326 : 6343;
+    if (
+      !row ||
+      row.schema_version !== 1 ||
+      row.network !== network ||
+      row.chain_id !== expectedChainId ||
+      typeof row.community_id !== "string" || !COIN_LOWER_KEY.test(row.community_id) ||
+      typeof row.signer_address !== "string" || !COIN_ADDRESS.test(row.signer_address)
+    ) throw new CopyRefused("copy_database_damaged", { path: coinDbPath(network) });
+    const hasAttempts = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='attempts'").get() !== undefined;
+    const live = hasAttempts &&
+      db.prepare("SELECT 1 FROM attempts WHERE json_extract(data, '$.state') = 'live' LIMIT 1").get() !== undefined;
+    return { signerAddress: row.signer_address, live };
+  } catch (error) {
+    if (error instanceof CopyRefused) throw error;
+    throw new CopyRefused("copy_database_damaged", { path: coinDbPath(network) });
+  } finally { db.close(); }
 }
 async function hostIdentities(setup: string) {
   const text = await readFile(join(setup, "public/identities.json"), "utf8").catch(error => {
@@ -335,6 +366,19 @@ export async function writeCommunityCopy(input: {
     for (const path of wantedKeys) throw new CopyRefused("copy_key_outside_folders", { path });
     for (const path of NEEDED_KEYS) if (!files.some(row => row.name === path)) throw new CopyRefused("copy_key_missing", { path });
     for (const [path, pattern] of NEEDED_RECORDS) if (!files.some(row => pattern.test(row.name))) throw new CopyRefused("copy_record_missing", { path });
+    for (const net of COIN_NETWORKS) {
+      const hasDb = databases.some(row => row.name === coinDbPath(net));
+      const hasKey = files.some(row => row.name === coinKeyPath(net));
+      if (hasDb && !hasKey) throw new CopyRefused("copy_key_missing", { path: coinKeyPath(net) });
+      if (hasKey && !hasDb) throw new CopyRefused("copy_database_missing", { path: coinDbPath(net) });
+    }
+    // Pin the coin database after the site's D1 database in holdMoment so a receipt confirmed
+    // between the two snapshots is present in coin.sqlite rather than missing from both.
+    if (databases.some(row => COIN_DATABASE_PATTERN.test(row.name))) {
+      const siteDbs = databases.filter(row => !COIN_DATABASE_PATTERN.test(row.name));
+      const coinDbs = databases.filter(row => COIN_DATABASE_PATTERN.test(row.name));
+      databases.splice(0, databases.length, ...siteDbs, ...coinDbs);
+    }
     return { databases, files, blobFolders, leftOut };
   }
 
@@ -351,7 +395,9 @@ export async function writeCommunityCopy(input: {
   let count = 0;
   const { handshake, drawing } = input.policy;
   /** Names and paths of keys that are compared with another file, and their bytes as they went into the copy. */
-  const compared = new Set([...TOGETHER, ISSUER_KEY, ISSUER_PUBLIC, REGISTRATION, handshake?.key, handshake?.certificate]), bytes = new Map<string | undefined, Buffer>();
+  const compared = new Set([...TOGETHER, ISSUER_KEY, ISSUER_PUBLIC, REGISTRATION, COIN_NETWORK_PATH, handshake?.key, handshake?.certificate]), bytes = new Map<string | undefined, Buffer>();
+  const coinSigners = new Map<string, string>();
+  let coinMainLive = false;
   let attended = false;
   const unread = new Set<string>();
   const add = (name: string, file: FileHandle, hash?: Hash) => reading(file, async (length, content) => {
@@ -370,8 +416,10 @@ export async function writeCommunityCopy(input: {
   /** A small file that the site writes in place can change while it is read. */
   async function addFile(name: string, path: string) {
     const known = KEYS.get(name);
+    const coinSigner = coinSigners.get(name);
     const key = known ? { length: known.length, address: known.account && addresses[known.account] }
-      : path === drawing?.key ? { length: 66, address: drawing.wallet.toLowerCase() } : undefined;
+      : path === drawing?.key ? { length: 66, address: drawing.wallet.toLowerCase() }
+      : coinSigner ? { length: 66, address: coinSigner, lowerHex: true } : undefined;
     if (!key && (await size(path)) > 16 * 1024 ** 2) return add(name, await openSource(path));
     for (let attempt = 1; ; attempt++) {
       let body: Buffer;
@@ -382,7 +430,8 @@ export async function writeCommunityCopy(input: {
           return Buffer.concat(parts);
         });
       } catch (error) {
-        if (absent(error) && (NEEDED_KEYS.includes(name) || input.policy.keys.includes(path))) throw new CopyRefused("copy_key_missing", { path: name });
+        if (absent(error) && (NEEDED_KEYS.includes(name) || input.policy.keys.includes(path) || COIN_KEY_PATTERN.test(name)))
+          throw new CopyRefused("copy_key_missing", { path: name });
         if (absent(error) && NEEDED_RECORDS.some(([, pattern]) => pattern.test(name))) throw new CopyRefused("copy_record_missing", { path: name });
         if (absent(error)) { removed.push({ path: name, reason: REMOVED }); return; }
         if (attempt === 5 || (error as Error).message !== "copy_source_changed") throw error;
@@ -390,11 +439,15 @@ export async function writeCommunityCopy(input: {
       }
       // The Wizard makes some of its records empty and writes them right after.
       if (!body.length && attempt < 5 && name.startsWith("state/wizard/")) { await pause(250); continue; }
-      if (key && !keyWhole(key, body)) throw new CopyRefused("copy_key_damaged", { path: name });
+      if (key && !keyWhole(key, body)) {
+        if (COIN_KEY_PATTERN.test(name)) body.fill(0);
+        throw new CopyRefused("copy_key_damaged", { path: name });
+      }
       for (const id of [name, path]) if (compared.has(id) || ENS_ADMISSION.test(id)) bytes.set(id, body);
       if (READ_ALONE.some(([pattern, read]) => pattern.test(name) && !reads(() => read(body, identities)))) unread.add(name);
       if (AGENT.test(name)) attended ||= asksForApproval(body);
       await writer.file(name, body.length, [body]);
+      if (COIN_KEY_PATTERN.test(name)) body.fill(0);
       count++;
       return;
     }
@@ -451,6 +504,16 @@ export async function writeCommunityCopy(input: {
       } finally { release(); }
       const application = [...databases.entries()].filter(([number, row]) => finishSnapshot(row.name, join(work, String(number))));
       if (application.length !== 1) throw new CopyRefused("copy_community_database_not_one", { found: application.map(([, row]) => row.name) });
+      coinSigners.clear();
+      coinMainLive = false;
+      for (const [number, row] of databases.entries()) {
+        const match = COIN_DATABASE_PATTERN.exec(row.name);
+        if (!match) continue;
+        const net = match[1] as CopiedCoinNetwork;
+        const meta = coinSnapshotMeta(join(work, String(number)), net);
+        coinSigners.set(coinKeyPath(net), meta.signerAddress);
+        if (net === "main" && meta.live) coinMainLive = true;
+      }
       const appCopy = join(work, String(application[0]![0]));
       // Without the disk of the media the store makes a new index at the first request, and
       // the site soon fills it again. Only the community's own rows say what was in the old one.
@@ -495,6 +558,13 @@ export async function writeCommunityCopy(input: {
           notComplete.push({ object, reason: "it is damaged, and a site that comes back would not start or could not post with it" });
       for (const object of unchecked) notComplete.push({ object, reason: "it could not be checked, so pull again" });
       if (nameless) notComplete.push({ object: nameless, reason: "it is missing or damaged, and a return cannot bring the .eth name back with its key" });
+      if (coinMainLive) {
+        const choice = bytes.get(COIN_NETWORK_PATH);
+        let choosesMain = false;
+        if (choice) try { choosesMain = readCopiedCoinNetwork(choice.toString("utf8")).network === "main"; } catch { /* Already listed via READ_ALONE. */ }
+        if (!choosesMain && !notComplete.some(row => row.object === COIN_NETWORK_PATH))
+          notComplete.push({ object: COIN_NETWORK_PATH, reason: "it does not name the main network where the coin is live, so a return would not open it" });
+      }
       // Setup makes this key once. A new one needs a new record at the name.
       if (handshake) {
         const named = (path: string) => path.startsWith(keys + "/") ? "keys" + path.slice(keys.length) : path;

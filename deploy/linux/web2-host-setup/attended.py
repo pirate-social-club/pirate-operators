@@ -18,10 +18,10 @@ from web2_host_setup_units import UnitSteps
 
 ATTENDED = "pirate-web2-attended.service"
 START_SECONDS, STOP_SECONDS = 300, 300
-SOCKETS = ("pin", "speech", "telegram", "dance-renderer")
-# A release never unlinks these two. After a clean stop a dead one stays, and
+SOCKETS = ("pin", "speech", "telegram", "dance-renderer", "coin")
+# A release never unlinks these three. After a clean stop a dead one stays, and
 # refuses connections until the next listener takes its place.
-STAYING = ("telegram", "dance-renderer")
+STAYING = ("telegram", "dance-renderer", "coin")
 # Exit 0 only for a path that is absent or a socket that refuses a connection.
 # A connection to a file that is no socket is refused too, so check the type
 # first. Any other result is an uncaught exception or a connection: exit 1.

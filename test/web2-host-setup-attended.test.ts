@@ -41,8 +41,8 @@ async function host(t: TestContext) {
     .map(row => JSON.parse(row) as string[]).filter(row => row[0] === "/usr/bin/" + name);
   return { base, site, state, args, setup, commands, pid };
 }
-/** The two sockets that a release leaves behind when it stops. */
-const staying = ["community-dance-renderer.sock", "community-telegram.sock"];
+/** The three sockets that a release leaves behind when it stops. */
+const staying = ["community-coin.sock", "community-dance-renderer.sock", "community-telegram.sock"];
 /** Bind a Unix socket. `dead` has no process, `live` listens and `full` listens with no room for another connection. */
 async function bind(t: TestContext, folder: string, name: string, way: "dead" | "live" | "full") {
   const child = spawn("/usr/bin/python3", ["-I", "-c", `

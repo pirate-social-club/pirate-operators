@@ -6,10 +6,10 @@ import { dirname, join, relative } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts";
 import { hash, privateDirectory, syncDirectory } from "./backend-state.ts";
-import { DATABASES, RENEWED, type CopyRoot } from "./community-copy-files.ts";
+import { COIN_NETWORK_RECORD, COIN_NETWORKS, DATABASES, readCopiedCoinNetwork, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { RETURNED_TOKENS, type ReturnedTokens } from "./community-media-storage.ts";
 import { RETURN_GUARD } from "./maintenance-guard.ts";
-import type { HostIdentities } from "./web2-host-keys.ts";
+import { accountAddress, type HostIdentities } from "./web2-host-keys.ts";
 
 /** What a copy gives to the new machine. Everything else in it describes the old
  * one: it is kept in `returned/`, and nothing there is ever read as current. */
@@ -23,6 +23,7 @@ const BACK: Record<CopyRoot, RegExp[]> = {
     /^wizard\/web2-(wizard-(original|initialized)|signing-(selection|initialized|accepted|sidecar)|activation-sidecar)\.json$/,
     /^wizard\/ens-mirror\/web2-ens-mirror-original\.json$/,
     /^wizard\/telegram-bot\/state\.json$/,
+    /^wizard\/community-coin\/(network\.json|(test|main)\/signer\.hex)$/,
   ],
   keys: [
     /^roles\/((channel|media|speech|publisher)\.bin|service-auth\.txt)$/,
@@ -190,6 +191,79 @@ const readOr = async (path: string) => readFile(path, "utf8").catch((error: Node
   throw error;
 });
 
+const COIN_LOWER_KEY = /^0x[0-9a-f]{64}$/;
+const COIN_ADDRESS = /^0x[0-9a-f]{40}$/;
+
+/** Verifies coin database, signer key, and network choice in an opened copy
+ * before anything is placed: never a database without its key or vice versa,
+ * never a mismatched signer key, and never a main-to-test downgrade while a
+ * mainnet coin is live. Older copies without coin files pass untouched. */
+async function verifyReturnedCoin(openedState: string, stateFiles: string[]) {
+  let mainLive = false;
+  for (const net of COIN_NETWORKS) {
+    const dbRel = `wizard/community-coin/${net}/coin.sqlite`;
+    const keyRel = `wizard/community-coin/${net}/signer.hex`;
+    const hasDb = stateFiles.includes(dbRel);
+    const hasKey = stateFiles.includes(keyRel);
+    assert(hasDb === hasKey, "community_return_coin_incomplete");
+    if (!hasDb) continue;
+    const keyBytes = await readFile(join(openedState, keyRel));
+    let derived: string;
+    try {
+      assert(keyBytes.length === 66 && COIN_LOWER_KEY.test(keyBytes.toString("latin1")), "community_return_coin_key_invalid");
+      derived = accountAddress(keyBytes);
+    } finally {
+      keyBytes.fill(0);
+    }
+    let db: DatabaseSync;
+    try {
+      db = new DatabaseSync(join(openedState, dbRel), { readOnly: true });
+    } catch {
+      assert.fail("community_return_coin_invalid");
+    }
+    try {
+      let row: { schema_version?: unknown; network?: unknown; chain_id?: unknown; community_id?: unknown; signer_address?: unknown } | undefined;
+      try {
+        row = db.prepare("SELECT schema_version, network, chain_id, community_id, signer_address FROM meta WHERE one = 1")
+          .get() as typeof row;
+      } catch {
+        assert.fail("community_return_coin_invalid");
+      }
+      const expectedChainId = net === "main" ? 4326 : 6343;
+      assert(
+        row &&
+          row.schema_version === 1 &&
+          row.network === net &&
+          row.chain_id === expectedChainId &&
+          typeof row.community_id === "string" && COIN_LOWER_KEY.test(row.community_id) &&
+          typeof row.signer_address === "string" && COIN_ADDRESS.test(row.signer_address),
+        "community_return_coin_invalid",
+      );
+      assert(row.signer_address === derived, "community_return_coin_key_mismatch");
+      if (net === "main") {
+        const hasAttempts = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='attempts'").get() !== undefined;
+        if (hasAttempts && db.prepare("SELECT 1 FROM attempts WHERE json_extract(data, '$.state') = 'live' LIMIT 1").get() !== undefined) {
+          mainLive = true;
+        }
+      }
+    } finally {
+      db.close();
+    }
+  }
+  let networkChoice: "test" | "main" | undefined;
+  if (stateFiles.includes(COIN_NETWORK_RECORD)) {
+    try {
+      networkChoice = readCopiedCoinNetwork(await readFile(join(openedState, COIN_NETWORK_RECORD), "utf8")).network;
+    } catch {
+      assert.fail("community_return_coin_network_invalid");
+    }
+  }
+  if (mainLive) {
+    assert(networkChoice !== undefined, "community_return_coin_network_invalid");
+    assert(networkChoice === "main", "community_return_coin_network_downgrade");
+  }
+}
+
 /** Puts an opened copy into the folders that a fresh setup just made. The guard
  * is first, so nothing starts on a half placed community, and the identities are
  * last, because setup takes their presence for a complete set. A cut run goes on
@@ -216,6 +290,7 @@ export async function placeCommunityReturn(input: {
     [root, await files(join(opened, root))]))) as Record<CopyRoot, string[]>;
   assert(!names.state.some((path) => RENEWED.test(path)), "community_return_after_renewal_unsupported");
   assert(names.setup.includes(IDENTITIES) && names.state.includes(JOURNAL), "community_return_copy_incomplete");
+  await verifyReturnedCoin(join(opened, "state"), names.state);
   const identities = JSON.parse(await readFile(join(opened, "setup", IDENTITIES), "utf8")) as HostIdentities;
   const changed = new Map<string, string>();
   for (const [path, change] of Object.entries(CHANGED)) if (names.state.includes(path))

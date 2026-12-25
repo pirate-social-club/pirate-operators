@@ -64,10 +64,11 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   if (!site) {
     const client = createPublicClient({ transport: http(host.rpcTransportUrl, { timeout: 20_000, retryCount: 2 }) });
     const drawing = await drawingAddress(join(input.opened, "keys"));
+    const coin = await coinTestSignerAddress(join(input.opened, "state"));
     try {
       assert(await client.getChainId() === 6343);
       site = { schema: "pirate.community-return-site/1", hostname: input.hostname, own, old, readAt: Date.now(),
-        accounts: Object.fromEntries(await Promise.all(Object.entries({ ...identities.addresses, ...(drawing ? { drawing } : {}) })
+        accounts: Object.fromEntries(await Promise.all(Object.entries({ ...identities.addresses, ...(drawing ? { drawing } : {}), ...(coin ? { coin } : {}) })
           .map(async ([name, address]) => [name, { address, transactions: await client.getTransactionCount({ address: address as Address }) }]))) };
     } catch {
       throw new Error("community_return_chain_unreadable"); // An RPC error can quote its address.
@@ -88,6 +89,21 @@ async function drawingAddress(keys: string) {
   if (raw === undefined) return undefined;
   const { privateKeyToAccount } = await import("viem/accounts");
   return privateKeyToAccount(raw.trim() as `0x${string}`).address.toLowerCase();
+}
+async function coinTestSignerAddress(state: string) {
+  const bytes = await readFile(join(state, "wizard/community-coin/test/signer.hex")).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return undefined;
+    throw error;
+  });
+  if (bytes === undefined) return undefined;
+  try {
+    const raw = bytes.toString("latin1");
+    assert(bytes.length === 66 && /^0x[0-9a-f]{64}$/.test(raw), "community_return_coin_key_invalid");
+    const { privateKeyToAccount } = await import("viem/accounts");
+    return privateKeyToAccount(raw as `0x${string}`).address.toLowerCase();
+  } finally {
+    bytes.fill(0);
+  }
 }
 
 /** Allows exactly this copy to come back on exactly this machine. */
