@@ -58,6 +58,10 @@ function server(state: Record<string, unknown>, extra: Record<string, unknown> =
     let reply: Reply;
     if (path === "/api/operator/rewards") reply = { body: { ...overview, ...s.extra } };
     else if (path === "/api/operator/rewards/audit" && init.method === "POST") reply = { body: s.audit };
+    else if (path === "/api/operator/rewards/funding" && init.method === "POST") {
+      s.extra.inventory = { ...overview.inventory, received_atomic: "1000000" };
+      reply = { body: {} };
+    }
     else if (path.startsWith("/api/operator/rewards/songs?after=")) reply = s.older(path.split("=")[1]!);
     else if (path.startsWith("/api/operator/rewards/ready?after=")) reply = s.ready(path.split("=")[1]!);
     else if (path.startsWith("/api/operator/rewards/winners")) reply = s.winners(path.split("=")[1]);
@@ -446,6 +450,47 @@ test("the drawing shows the exact window and keeps the first song across an audi
   expect(s.writes).toEqual([expect.objectContaining({ action: "open", songKey: "song_a", opensAt, cutoffAt })]);
 });
 
+test.each(["Entries open", "Entries close"])("an invalid year in %s clears the drawing preview and blocks opening", async label => {
+  const s = server({ phase: "idle", next: "open" });
+  const p = await page();
+  const preview = () => p.panel().querySelector("output")?.textContent?.trim();
+  const valid = p.field(label).value;
+  expect(preview()).toContain("First song");
+  await p.type(label, "20260-12-26T15:15");
+  expect(preview()).toBe("");
+  expect(p.buttons()).not.toContain("Open drawing");
+  p.click("Open drawing");
+  await settle();
+  expect(s.writes).toHaveLength(0);
+  await p.type(label, valid);
+  expect(preview()).toContain(valid.replace("T", " "));
+  expect(p.buttons()).toContain("Open drawing");
+});
+
+test("a time zone change after editing cannot move the displayed drawing window", async () => {
+  const s = server({ phase: "idle", next: "open" });
+  try {
+    vi.stubEnv("TZ", "UTC");
+    const p = await page();
+    await p.type("Entries open", "2026-12-22T16:10");
+    await p.type("Entries close", "2026-12-22T17:20");
+    const shown = p.panel().querySelector("output")!.textContent;
+    expect(shown).toContain("16:10 UTC");
+    expect(shown).toContain("17:20 UTC");
+    vi.stubEnv("TZ", "Etc/GMT-2");
+    expect(new Date(start).getTimezoneOffset()).toBe(-120);
+    await p.type("Song", "song_b");
+    expect(p.panel().querySelector("output")!.textContent).toBe(shown!.replace("First song", "Second song"));
+    p.click("Open drawing");
+    await settle();
+    expect(s.writes).toEqual([expect.objectContaining({
+      songKey: "song_b", opensAt: Date.UTC(2026, 11, 22, 16, 10), cutoffAt: Date.UTC(2026, 11, 22, 17, 20),
+    })]);
+  } finally {
+    vi.unstubAllEnvs();
+  }
+});
+
 test.each(["en", "ar"])("audit shows progress, completion and an empty inventory in %s", async lang => {
   const before = location.href;
   history.replaceState(null, "", "?lang=" + lang);
@@ -471,7 +516,25 @@ test.each(["en", "ar"])("audit shows progress, completion and an empty inventory
   }
 });
 
-test.each(["unclaimed", "held"])("a later %s prize claim appears without another drawing or a click", async state => {
+test("a quiet refresh keeps the audit result but recording a deposit clears it", async () => {
+  const s = server({}, { liabilities: { ...overview.liabilities, total: "1000000", unclaimed: "1000000" } });
+  s.audit = { complete: true, range: null };
+  const { host } = await page();
+  const click = (label: string) => [...host.querySelectorAll("button")].find(b => b.textContent?.trim() === label)!.click();
+  click("Audit outgoing transfers");
+  await settle(15100);
+  expect(host.textContent).toContain("No deposits recorded.");
+  const input = [...host.querySelectorAll("label")].find(l => l.textContent?.includes("Incoming prize token transaction"))!.querySelector("input")!;
+  input.value = "0x" + "ab".repeat(32);
+  input.dispatchEvent(new Event("input", { bubbles: true }));
+  click("Verify incoming funds");
+  await settle();
+  expect(host.textContent).toContain("Received: $1.00");
+  expect(host.textContent).not.toContain("No deposits recorded.");
+});
+
+// The last claim can be accepted between the ready list and the liabilities read.
+test.each(["unclaimed", "held", "accepted"])("a later %s prize claim appears without another drawing or a click", async state => {
   const s = server({}, { liabilities: { ...overview.liabilities, [state]: "1000000", total: "1000000" } });
   const { host } = await page();
   expect(host.textContent).toContain("No verified claims");

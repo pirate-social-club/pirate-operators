@@ -63,8 +63,8 @@ export function LiveRewardOperator(props: {
     const current = view();
     if (
       busy() || refreshing || !current ||
-      (current.liabilities.unclaimed === "0" && current.liabilities.held === "0" &&
-        !current.offers.some((offer) => offer.state === "open"))
+      // The last claim can already count as accepted before it appears in ready.
+      (current.liabilities.total === "0" && !current.offers.some((offer) => offer.state === "open"))
     )
       return;
     refreshing = true;
@@ -170,6 +170,7 @@ export function LiveRewardOperator(props: {
     if (busy()) return;
     const initialLoad = !view();
     setBusy(true);
+    setAudit("");
     if (!initialLoad) setNotice("");
     try {
       await action();
@@ -336,7 +337,6 @@ export function LiveRewardOperator(props: {
                   disabled={busy()}
                   onClick={() =>
                     void run(async () => {
-                      setAudit("");
                       const { complete, range } = await data.operation<{
                         complete: boolean; range: { through: string } | null;
                       }>("/audit", {});

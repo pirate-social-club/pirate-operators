@@ -1,7 +1,7 @@
 // Operator controls for the shared drawing that the service holds and sends.
 // The server decides every step. This page shows one state and one next step,
 // and offers that step only while its last answer is still current.
-import { createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
+import { createMemo, createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import { Button, Card, CardContent, CardHeader, Type } from "../design-system.ts";
 import { liveStatusLocale, liveStatusLocaleAttrs, wordsAttrs } from "../live-status-locale.ts";
 import { CommunityRequestError } from "./api.ts";
@@ -395,8 +395,12 @@ function OpenForm(props: {
     [opens, setOpens] = createSignal(localTime(Date.now() + 3600000)),
     [cutoff, setCutoff] = createSignal(localTime(Date.now() + 7200000));
   const selected = () => props.songs.find((s) => s.songKey === song());
-  const terms = () => ({
-    songKey: song(), opensAt: new Date(opens()).getTime(), cutoffAt: new Date(cutoff()).getTime(),
+  // Keep the displayed offsets and instants together until a time is edited.
+  const times = createMemo(() => {
+    const opensAt = new Date(opens()).getTime(), cutoffAt = new Date(cutoff()).getTime();
+    if (!Number.isFinite(opensAt) || !Number.isFinite(cutoffAt) ||
+        localTime(opensAt) !== opens() || localTime(cutoffAt) !== cutoff()) return null;
+    return { opensAt, cutoffAt, from: drawingTime(opensAt), to: drawingTime(cutoffAt) };
   });
   return (
     <form
@@ -404,10 +408,10 @@ function OpenForm(props: {
       {...liveStatusLocaleAttrs(locale)}
       onSubmit={(event) => {
         event.preventDefault();
-        const fields = new FormData(event.currentTarget);
-        if (props.ready && selected() && fields.get("song") === song() &&
+        const fields = new FormData(event.currentTarget), shown = times();
+        if (props.ready && selected() && shown && fields.get("song") === song() &&
             fields.get("opens") === opens() && fields.get("cutoff") === cutoff())
-          props.onOpen(terms());
+          props.onOpen({ songKey: song(), opensAt: shown.opensAt, cutoffAt: shown.cutoffAt });
       }}
     >
       <label class="flex flex-col gap-2">
@@ -430,6 +434,7 @@ function OpenForm(props: {
         {ar ? "بدء المشاركة" : "Entries open"}
         <input
           name="opens"
+          max="9999-12-31T23:59"
           required
           class={field}
           type="datetime-local"
@@ -442,6 +447,7 @@ function OpenForm(props: {
         {ar ? "نهاية المشاركة" : "Entries close"}
         <input
           name="cutoff"
+          max="9999-12-31T23:59"
           required
           class={field}
           type="datetime-local"
@@ -452,12 +458,12 @@ function OpenForm(props: {
       </label>
       <div class="flex flex-wrap items-center gap-3">
         <output class="min-w-0 break-words text-sm">
-          <Show when={selected() && opens() && cutoff()}>
-            <bdi>{selected()?.title}</bdi> · {ar ? "من" : "From"} <bdi dir="ltr">{drawingTime(terms().opensAt)}</bdi>
-            {" "}{ar ? "إلى" : "to"} <bdi dir="ltr">{drawingTime(terms().cutoffAt)}</bdi>
+          <Show when={selected() && times()}>
+            <bdi>{selected()?.title}</bdi> · {ar ? "من" : "From"} <bdi dir="ltr">{times()?.from}</bdi>
+            {" "}{ar ? "إلى" : "to"} <bdi dir="ltr">{times()?.to}</bdi>
           </Show>
         </output>
-        <Button disabled={!props.ready || !selected()} type="submit">
+        <Button disabled={!props.ready || !selected() || !times()} type="submit">
           {ar ? "افتح السحب" : "Open drawing"}
         </Button>
       </div>
