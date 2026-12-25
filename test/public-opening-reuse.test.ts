@@ -188,6 +188,7 @@ test("dropped connections and a stalled chain keep the answer and saved state; o
     ["workerd dropped connection", new Error("Network connection lost.")],
     ["viem HttpRequestError without status", new HttpRequestError({ url: "https://rpc.example", cause: new TypeError("Network connection lost.") })],
     ["stalled chain", new CommunityError("community_authority_unavailable", 503)],
+    ["IPFS gateway outage", new CommunityError("public_ipfs_unavailable", 503)],
   ];
   for (const [label, failure] of outages) {
     read = async () => { throw failure; };
@@ -207,6 +208,9 @@ test("dropped connections and a stalled chain keep the answer and saved state; o
   // Every real authority refusal kind drops the held configuration, marks refused, and deletes R2.
   const refusals: [string, unknown][] = [
     ["CommunityError configuration changed", new CommunityError("community_configuration_changed", 503)],
+    ["CommunityError invalid configuration document", new CommunityError("invalid_directory_configuration", 503)],
+    ["CommunityError invalid post manifest", new CommunityError("invalid_post_manifest", 503)],
+    ["CommunityError digest mismatch", new CommunityError("ipfs_digest_mismatch", 503)],
     ["ContractFunctionRevertedError", new ContractFunctionRevertedError({
       abi: postsAbi,
       functionName: "getPost",

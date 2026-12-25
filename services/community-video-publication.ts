@@ -944,8 +944,7 @@ async function resolvedVideoBytes(
     key: `video:${key}\n${intent.uri}\n${intent.sha256}\n${intent.byteLength}`,
     budgetMs: DOWNLOAD_SHARE_BUDGET_MS,
     waitUntil: service.ports.background,
-    deferWaitUntil: true,
-    read: async (budgetMs, signal, keepAlive) => {
+    read: async (budgetMs, signal) => {
       const local = await verifiedLocalVideo(bucket, key, intent);
       if (local) {
         if (local.etag) {
@@ -960,7 +959,6 @@ async function resolvedVideoBytes(
         }
         return { bytes: local.bytes, remote: false };
       }
-      keepAlive();
       const { bytes } = await fetchPublicIpfs(
         intent.uri,
         intent.sha256,

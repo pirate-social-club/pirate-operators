@@ -115,9 +115,7 @@ export async function shareBucketDownload<T>(input: {
   readonly key: string;
   readonly budgetMs?: number;
   readonly waitUntil?: (promise: Promise<unknown>) => void;
-  /** When true, `waitUntil` runs only once `read` invokes `keepAlive()`. */
-  readonly deferWaitUntil?: boolean;
-  readonly read: (budgetMs: number, signal: AbortSignal, keepAlive: () => void) => Promise<T>;
+  readonly read: (budgetMs: number, signal: AbortSignal) => Promise<T>;
   /** Runs once after `read` succeeds, outside the download's time limit, while
    * keeping waiting viewers attached and propagating any refusal once. */
   readonly after?: (value: T) => Promise<void>;
@@ -134,7 +132,9 @@ export async function shareBucketDownload<T>(input: {
 
   for (;;) {
     const slot = slots.get(key) as DownloadSlot<T> | undefined;
-    if (!slot || slot.done || !within(now, slot.startedAtMs, slot.deadlineMs)) {
+    if (!slot || slot.done) break;
+    if (!within(now, slot.startedAtMs, slot.deadlineMs)) {
+      if (slot.finishing) throw new CommunityError("public_ipfs_unavailable", 503);
       break;
     }
     slot.waiters++;
@@ -142,7 +142,11 @@ export async function shareBucketDownload<T>(input: {
       for (;;) {
         if (slot.result) return slot.result.value;
         if (slot.error) throw slot.error.value;
-        if (slot.done || !within(now, slot.startedAtMs, slot.deadlineMs)) break;
+        if (slot.done) break;
+        if (!within(now, slot.startedAtMs, slot.deadlineMs)) {
+          if (slot.finishing) throw new CommunityError("public_ipfs_unavailable", 503);
+          break;
+        }
         if (!slot.finishing && now >= viewerDeadlineMs) {
           throw new CommunityError("public_ipfs_unavailable", 503);
         }
@@ -159,7 +163,7 @@ export async function shareBucketDownload<T>(input: {
   }
 
   for (const [id, slot] of slots) {
-    if (slot.done || !within(now, slot.startedAtMs, slot.deadlineMs)) {
+    if (slot.done || (!slot.finishing && !within(now, slot.startedAtMs, slot.deadlineMs))) {
       slots.delete(id);
     }
   }
@@ -179,13 +183,6 @@ export async function shareBucketDownload<T>(input: {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
-  let keptAlive = false;
-  let running!: Promise<T>;
-  const keepAlive = () => {
-    if (keptAlive) return;
-    keptAlive = true;
-    input.waitUntil?.(running.catch(() => undefined));
-  };
   const fetched = new Promise<T>((resolve, reject) => {
     let settled = false;
     const onTimeout = () => {
@@ -215,7 +212,7 @@ export async function shareBucketDownload<T>(input: {
     };
     scheduleCheck();
     Promise.resolve()
-      .then(() => input.read(remaining, controller.signal, keepAlive))
+      .then(() => input.read(remaining, controller.signal))
       .then(
         (value) => {
           if (settled) return;
@@ -231,7 +228,7 @@ export async function shareBucketDownload<T>(input: {
         },
       );
   });
-  running = fetched
+  const running = fetched
     .then(async (value) => {
       if (input.after) {
         own.finishing = true;
@@ -253,8 +250,27 @@ export async function shareBucketDownload<T>(input: {
       if (slots.get(key) === own) slots.delete(key);
       throw error;
     });
-  if (!input.deferWaitUntil) keepAlive();
-  return running;
+  input.waitUntil?.(running.catch(() => undefined));
+  if (!input.after) return running;
+  return new Promise<T>((resolve, reject) => {
+    let settled = false, waitTimer: ReturnType<typeof setTimeout> | undefined;
+    const done = (ok: boolean, out: unknown) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(waitTimer);
+      ok ? resolve(out as T) : reject(out);
+    };
+    running.then((value) => done(true, value), (error) => done(false, error));
+    const poll = () => {
+      if (settled) return;
+      const current = Date.now();
+      if (own.finishing && !within(current, own.startedAtMs, own.deadlineMs))
+        return done(false, new CommunityError("public_ipfs_unavailable", 503));
+      waitTimer = setTimeout(poll, Math.min(Math.max(1, own.finishing ? own.deadlineMs - current : DOWNLOAD_LOOK_MS), DOWNLOAD_LOOK_MS));
+      (waitTimer as { unref?: () => void }).unref?.();
+    };
+    poll();
+  });
 }
 
 export async function verifyPublicIpfsBytes(

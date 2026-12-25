@@ -5,21 +5,26 @@ import {
   BlockNotFoundError,
   ContractFunctionRevertedError,
   ContractFunctionZeroDataError,
+  decodeAbiParameters,
   decodeEventLog,
   encodeErrorResult,
   ExecutionRevertedError,
   HttpRequestError,
+  InternalRpcError,
+  TimeoutError,
   TransactionReceiptNotFoundError,
+  UnknownNodeError,
   type Hex,
   type PublicClient,
 } from "viem";
 import { CommunityError } from "../packages/community/common.ts";
-import { postsAbi } from "../packages/community/post-chain.ts";
+import { postsAbi, together } from "../packages/community/post-chain.ts";
 import { MediaError } from "../packages/community-media/validation.ts";
 import { Mp3WindowFailure } from "../packages/moderation/mp3-frames.ts";
 import {
   answerRefused,
   chainUnreachable,
+  decodeRefusal,
   reported,
   watchChain,
   watched,
@@ -113,6 +118,13 @@ test("every real refusal kind is distinguished from dropped connections and a st
     emptyTopics = error;
   }
   assert.ok(emptyTopics instanceof BaseError);
+  let shortAbi: unknown;
+  try {
+    decodeAbiParameters([{ type: "uint256" }], "0x1234");
+  } catch (error) {
+    shortAbi = error;
+  }
+  assert.ok(shortAbi instanceof BaseError);
   const zeroData = new ContractFunctionZeroDataError({ functionName: "getPost" });
   const realRefusals: [string, unknown][] = [
     ["CommunityError configuration changed", new CommunityError("community_configuration_changed", 503)],
@@ -121,6 +133,12 @@ test("every real refusal kind is distinguished from dropped connections and a st
     ["CommunityError post state changed", new CommunityError("public_post_state_changed", 503)],
     ["CommunityError video unavailable", new CommunityError("video_post_unavailable", 503)],
     ["CommunityError song not found", new CommunityError("public_song_not_found", 404)],
+    ["CommunityError ipfs digest mismatch", new CommunityError("ipfs_digest_mismatch", 503)],
+    ["CommunityError ipfs root mismatch", new CommunityError("ipfs_root_mismatch", 503)],
+    ["CommunityError ipfs content too large", new CommunityError("ipfs_content_too_large", 503)],
+    ["CommunityError invalid directory configuration", new CommunityError("invalid_directory_configuration", 503)],
+    ["CommunityError invalid post manifest", new CommunityError("invalid_post_manifest", 503)],
+    ["CommunityError video manifest invalid", new CommunityError("video_manifest_invalid", 503)],
     ["MediaError unavailable", new MediaError("media_unavailable", 410)],
     ["MediaError song revision changed", new MediaError("media_song_revision_changed", 409)],
     ["Mp3WindowFailure unsupported codec", new Mp3WindowFailure("unsupported_codec")],
@@ -129,6 +147,7 @@ test("every real refusal kind is distinguished from dropped connections and a st
     ["ContractFunctionRevertedError", reverted],
     ["wrapped ExecutionRevertedError", new BaseError("call failed", { cause: new ExecutionRevertedError({ message: "execution reverted" }) })],
     ["AbiEventSignatureEmptyTopicsError", emptyTopics],
+    ["decodeAbiParameters truncated data", shortAbi],
     ["ContractFunctionZeroDataError", zeroData],
     ["wrapped ContractFunctionZeroDataError", new BaseError("call failed", { cause: zeroData })],
     ["TransactionReceiptNotFoundError", new TransactionReceiptNotFoundError({ hash })],
@@ -149,7 +168,12 @@ test("every real refusal kind is distinguished from dropped connections and a st
     ["workerd refused connection", new Error("internal error; reference = 0123456789abcdef")],
     ["viem HttpRequestError without status", dropped],
     ["wrapped viem HttpRequestError without status", new BaseError("call failed", { cause: dropped })],
+    ["BaseError wrapping plain TypeError", new BaseError("call failed", { cause: new TypeError("Network connection lost.") })],
+    ["viem TimeoutError", new TimeoutError({ body: {}, url: "https://rpc.example" })],
+    ["viem InternalRpcError", new InternalRpcError(new Error("internal"))],
+    ["viem UnknownNodeError", new UnknownNodeError({ cause: new Error("node error") })],
     ["stalled chain (community_authority_unavailable)", new CommunityError("community_authority_unavailable", 503)],
+    ["IPFS gateway outage (public_ipfs_unavailable)", new CommunityError("public_ipfs_unavailable", 503)],
     ["confirming registration", new CommunityError("community_registration_confirming", 503)],
     ["catching up index", new CommunityError("public_index_catching_up", 503)],
     ["unconfirmed posts", new CommunityError("posts_not_confirmed", 503)],
@@ -174,4 +198,36 @@ test("every real refusal kind is distinguished from dropped connections and a st
     assert.equal(chainUnreachable(await proofOf(reverted, code)), false, `masked revert (${code})`);
     assert.equal(chainUnreachable(await proofOf(new BlockNotFoundError({ blockNumber: 1n }), code)), false, `masked missing block (${code})`);
   }
+});
+
+test("in one batch, a lost receipt does not excuse another song's missing receipt", async () => {
+  const batchError = async (second: () => Promise<unknown>) => {
+    const client = watchChain({
+      getTransactionReceipt: ({ hash }: { hash: string }) =>
+        hash === "0x1" ? Promise.reject(timeout) : second(),
+    } as unknown as PublicClient);
+    const readOne = (hash: "0x1" | "0x2") =>
+      client
+        .getTransactionReceipt({ hash })
+        .catch(() => {
+          throw new CommunityError("public_post_provenance_unavailable", 503);
+        })
+        .then((receipt) => {
+          if (!receipt) throw new CommunityError("public_post_provenance_unavailable", 503);
+        });
+    return watched(() => together([readOne("0x1"), readOne("0x2")])).then(
+      () => assert.fail("batch should have failed"),
+      (error: unknown) => error,
+    );
+  };
+  assert.equal(chainUnreachable(await batchError(() => Promise.reject(missing))), false);
+  assert.equal(chainUnreachable(await batchError(() => Promise.resolve(null))), false);
+  assert.equal(chainUnreachable(await batchError(() => Promise.reject(timeout))), true);
+  for (const broken of [new SyntaxError("Unexpected token"), new TypeError("invalid utf-8")]) {
+    const refused = await Promise.reject(broken).catch(decodeRefusal("invalid_directory_configuration")).catch((e: unknown) => e);
+    assert.ok(refused instanceof CommunityError && refused.code === "invalid_directory_configuration");
+    assert.equal(answerRefused(refused), true);
+  }
+  const passed = await Promise.reject(timeout).catch(decodeRefusal("invalid_post_manifest")).catch((e: unknown) => e);
+  assert.equal(passed, timeout);
 });

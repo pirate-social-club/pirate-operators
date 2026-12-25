@@ -194,18 +194,19 @@ test("a tick checks once, also when that check fails", async () => {
 });
 
 test("one clip's refusal or timeout leaves the other clips as they are", async () => {
-  const f = page(6);
+  const f = page(7);
   await f.ask();
   f.failing.set("clip-1", new CommunityError("video_post_unavailable", 503));
   f.failing.set("clip-2", Object.assign(new Error("The request timed out."), { name: "TimeoutError" }));
   f.failing.set("clip-3", new MediaError("media_unavailable", 410));
   f.failing.set("clip-4", new Mp3WindowFailure("unsupported_codec"));
   f.failing.set("clip-5", new Error("Network connection lost."));
+  f.failing.set("clip-6", new CommunityError("public_ipfs_unavailable", 503));
   f.pass(50_000);
   await f.ask();
   // Real refusals (CommunityError, MediaError, deterministic Mp3WindowFailure) leave at once;
-  // timeout and dropped connection keep their proofs for their 90 s.
-  assert.equal((await f.ask()).shown, 3);
+  // timeout, dropped connection, and public_ipfs_unavailable keep their proofs for their 90 s.
+  assert.equal((await f.ask()).shown, 4);
   f.pass(41_000);
   assert.equal((await f.ask()).shown, 1);
 });

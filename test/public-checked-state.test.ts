@@ -498,6 +498,7 @@ test("a missing, damaged or foreign state is not used, and never an error", asyn
     "a clip without its row": { ...good, clips: [{ ...good.clips[0], record: undefined }] },
     "a clip without the time of its proof": { ...good, clips: [{ ...good.clips[0], provedAt: undefined }] },
     "a clip without its bytes": { ...good, clips: [{ ...good.clips[0], published: undefined }] },
+    "a damaged looked list": { ...good, looked: { songs: [123], clips: [] } },
   }))
     assert.equal(await given(value), undefined, name);
   // A refusal that cannot be carried out is not reported as done.
