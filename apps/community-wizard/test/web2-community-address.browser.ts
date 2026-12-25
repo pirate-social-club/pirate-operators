@@ -143,14 +143,20 @@ for (const kinds of [[], ["ens"]] as Kind[][])
       await button(page, "Continue").click();
     }
     const heading = (name: string) => page.getByRole("heading", { level: 1, name, exact: true });
-    const storage = page.getByRole("navigation", { name: "Setup steps" }).getByRole("button", { name: "Storage", exact: true });
+    const step = (name: string) =>
+      page.getByRole("navigation", { name: "Setup steps" }).getByRole("button", { name, exact: true });
     const written = f.writes.length;
-    for (const way of [button(page, "Back"), storage]) {
+    for (const way of [button(page, "Back"), step("Storage")]) {
       await expect(heading("Domains")).toBeVisible();
       await way.click();
       await expect(heading("Connect storage")).toBeVisible();
       await expect(page.getByLabel("Filebase key")).toHaveValue("");
       await button(page, "Save").click();
+      // Forward is the first step that is not done. With a name and a speech key that is the wallet.
+      if (kinds.length) {
+        await expect(heading("Connect your wallet")).toBeVisible();
+        await step("Domains").click();
+      }
     }
     await expect(heading("Domains")).toBeVisible();
     if (kinds.length) await expect(page.getByText("sound.eth", { exact: true })).toBeVisible();
