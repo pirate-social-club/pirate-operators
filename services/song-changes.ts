@@ -5,7 +5,9 @@
  * The signed manifest and the chain never change, so every reader applies this
  * after a song is proved. Only changed songs have a row. The rows share
  * karaoke_state, so an installed community needs no migration. */
-import { authenticatedWrite } from "../packages/community/accounts.ts";
+import { accountSession, authenticatedWrite } from "../packages/community/accounts.ts";
+import { isBlocked } from "../packages/community/blocks.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
   exact,
   insist,
@@ -15,6 +17,7 @@ import {
 } from "../packages/community/common.ts";
 import { ownedSubmission } from "../packages/community/submissions.ts";
 import type { DanceFence } from "../packages/dance/contracts.ts";
+import { songKeyOf } from "../packages/protocol/records.ts";
 import type { CommunityProfilePorts } from "./community-profiles.ts";
 
 export interface SongChange {
@@ -94,32 +97,52 @@ export function songShownFence(communityId: string, postId: string): DanceFence 
 
 const route = /^\/api\/operator\/songs\/(0x[0-9a-f]{64})\/(title|withdraw)$/;
 
-/** POST /api/operator/songs/:postId/title and /withdraw. */
+/** GET /api/operator/songs/:postId/withdraw; POST .../title and .../withdraw. */
 export async function songChangeApi(
   request: Request,
   {
     db,
     context,
-    freshController,
+    freshConfiguration,
     now = Date.now,
-  }: Pick<CommunityProfilePorts, "db" | "context" | "freshController" | "now">,
+  }: Pick<CommunityProfilePorts, "db" | "context" | "now"> & {
+    freshConfiguration?: () => Promise<Pick<CommunityConfig, "chainId" | "postsContract" | "communityId" | "controller">>;
+  },
 ) {
   const url = new URL(request.url),
     match = route.exec(url.pathname);
   if (!match) return null;
-  insist(request.method === "POST" && !url.search, "not_found", 404);
-  const session = await authenticatedWrite(request, db, context),
-    body = await jsonBody(request, 4096),
-    postId = match[1]!,
+  const postId = match[1]! as `0x${string}`,
     renaming = match[2] === "title";
+  insist(!url.search && (request.method === "POST" || (!renaming && request.method === "GET")), "not_found", 404);
+  if (request.method === "GET") {
+    await accountSession(request, db, context);
+    insist(freshConfiguration, "fresh_community_authority_required", 503);
+    const config = await freshConfiguration();
+    insist((await accountSession(request, db, context)).wallet.toLowerCase() === config.controller.toLowerCase(), "song_operator_required", 403);
+    const key = songKeyOf({ chainId: config.chainId, posts: config.postsContract, communityId: context.communityId, postId });
+    const row = await db
+      .prepare(
+        `SELECT EXISTS(SELECT 1 FROM public_post_revisions WHERE community_id=? AND post_id=? AND quarantined=0) AS known,
+          (SELECT COUNT(*) FROM community_media WHERE community_id=? AND purpose='public-feed' AND state='ready'
+            AND expires_at>? AND NOT ${isBlocked("account_id")}
+            AND (json_extract(body,'$.publicSong.postId')=? OR json_extract(body,'$.songKey')=?)) AS videos`,
+      )
+      .bind(context.communityId, postId, context.communityId, now(), postId, key)
+      .first<{ known: number; videos: number }>();
+    insist(row && row.known, "public_song_not_found", 404);
+    return { videos: Number(row.videos) };
+  }
+  const session = await authenticatedWrite(request, db, context),
+    body = await jsonBody(request, 4096);
   exact(body, renaming ? ["title", ...("artist" in body ? ["artist"] : [])] : []);
   // The same limit as a title that is posted.
   const title = renaming ? text(body.title, 200).trim() : undefined;
   insist(title !== "", "invalid_post_text");
   const artist = "artist" in body ? text(body.artist, 200).trim() : undefined;
 
-  insist(freshController, "fresh_community_authority_required", 503);
-  const controller = (await freshController()).toLowerCase();
+  insist(freshConfiguration, "fresh_community_authority_required", 503);
+  const controller = (await freshConfiguration()).controller.toLowerCase();
   insist(
     session.wallet.toLowerCase() === controller,
     "song_operator_required",

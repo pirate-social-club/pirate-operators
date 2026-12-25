@@ -88,13 +88,14 @@ export async function accountBlock(
   );
   const member = await db
     .prepare(
-      `SELECT a.account_id,${isBlocked("a.account_id")} AS blocked,
+      `SELECT a.account_id,${isBlocked("a.account_id")} AS blocked,p.revision,p.avatar_ref,p.cover_ref,
         EXISTS(SELECT 1 FROM credential_bindings b WHERE b.account_id=a.account_id
           AND lower(b.subject) IN (SELECT value FROM json_each(?))) AS kept
-      FROM community_accounts a WHERE a.author_id=?`,
+      FROM community_accounts a LEFT JOIN community_profiles p ON p.account_id=a.account_id AND p.community_id=?
+      WHERE a.author_id=?`,
     )
-    .bind(JSON.stringify(kept), author)
-    .first<{ account_id: string; blocked: number; kept: number }>();
+    .bind(JSON.stringify(kept), context.communityId, author)
+    .first<{ account_id: string; blocked: number; kept: number; revision: number | null; avatar_ref: string | null; cover_ref: string | null }>();
   insist(member, "profile_not_found", 404);
   // One that is blocked already can always be let back in.
   insist(
@@ -102,7 +103,10 @@ export async function accountBlock(
     "account_not_blockable",
     409,
   );
-  if (!write) return { blocked: !!member.blocked };
+  if (!write)
+    return member.blocked
+      ? { blocked: true, revision: member.revision ?? 0, avatarRef: member.avatar_ref ?? null, coverRef: member.cover_ref ?? null }
+      : { blocked: false };
   const key = blockKey(member.account_id);
   await (blocked
     ? db

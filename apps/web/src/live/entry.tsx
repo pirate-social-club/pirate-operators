@@ -613,6 +613,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           retitle: (postId: string, title: string, artist?: string) =>
             changeSong(postId, "title", { title, ...(artist === undefined ? {} : { artist }) }),
           withdraw: (postId: string) => changeSong(postId, "withdraw", {}),
+          videos: async (postId: string, signal: AbortSignal) => {
+            const { videos } = await get<{ videos?: unknown }>(`/api/operator/songs/${postId}/withdraw`, { signal });
+            if (typeof videos !== "number" || !Number.isSafeInteger(videos) || videos < 0) throw new Error("invalid_song_videos");
+            return videos;
+          },
         }
       : undefined;
   const danceNavigation = () => boot() && danceAvailable() ? {

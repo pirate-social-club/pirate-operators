@@ -4,6 +4,8 @@
 // receipt that no longer matches the chain.
 import assert from "node:assert/strict";
 import test from "node:test";
+import type { Hex } from "viem";
+import { songKeyOf } from "../packages/protocol/records.ts";
 import { createPublicResults } from "../services/public-song-feed.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
@@ -51,7 +53,7 @@ async function published(
       return ((await response.json()) as { posts: { manifest: { title: string } }[] }).posts
         .map((post) => post.manifest.title);
     };
-  return { db, owner, submissionId, operator, member, get, titles, postId: row.post_id,
+  return { db, config: f.application.configuration(), owner, submissionId, operator, member, get, titles, postId: row.post_id,
     path: `/api/operator/songs/${row.post_id}` };
 }
 type Fixture = Awaited<ReturnType<typeof web2FirstSongFixture>>;
@@ -157,4 +159,80 @@ test("an artist named at posting is shown beside the signed post, and only the o
   assert.deepEqual(await shown(), ["Corrected title", "Low Tide"]);
   assert.equal((await send(operator, `${path}/title`, { title: "Corrected title", artist: "" })).status, 200);
   assert.deepEqual(await shown(), ["Corrected title", undefined]);
+});
+
+test("only the operator reads how many active member videos a song withdrawal hides", { timeout: 180_000 }, async (t) => {
+  const { db, config, owner, operator, member, get, postId, path } = await published(t);
+  assert.deepEqual(await refusal(await get(`${path}/withdraw`)), [401, "session_required"]);
+  assert.deepEqual(await refusal(await get(`${path}/withdraw`, member.cookie)), [403, "song_operator_required"]);
+  assert.deepEqual(await refusal(await get(`${path}/title`, operator.cookie)), [404, "not_found"]);
+  assert.deepEqual(
+    await refusal(await get(`/api/operator/songs/0x${"de".repeat(32)}/withdraw`, operator.cookie)),
+    [404, "public_song_not_found"],
+  );
+
+  const count = async () => {
+    const response = await get(`${path}/withdraw`, operator.cookie);
+    assert.equal(response.status, 200, await response.clone().text());
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    return (await response.json()) as { videos: number };
+  };
+  assert.deepEqual(await count(), { videos: 0 });
+
+  const accountOf = (wallet: string) =>
+    db.prepare(
+      `SELECT a.account_id, a.author_id FROM community_accounts a
+       JOIN credential_bindings b ON b.account_id=a.account_id WHERE lower(b.subject)=?`,
+    ).bind(wallet.toLowerCase()).first<{ account_id: string; author_id: string }>();
+  const ownerAccount = await accountOf(owner.session.mossAddress);
+  const memberAccount = await accountOf(member.session.mossAddress);
+  assert.ok(ownerAccount && memberAccount);
+
+  const key = songKeyOf({
+    chainId: config.chainId,
+    posts: config.postsContract,
+    communityId: config.communityId,
+    postId: postId as Hex,
+  });
+  const otherPost = `0x${"aa".repeat(32)}` as Hex;
+  const otherKey = songKeyOf({
+    chainId: config.chainId,
+    posts: config.postsContract,
+    communityId: config.communityId,
+    postId: otherPost,
+  });
+  const future = Date.now() + 86_400_000;
+  const insert = (id: string, accountId: string, state: string, purpose: string, expiresAt: number, body: object) =>
+    db.prepare(
+      `INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body)
+       VALUES(?,?,?,?,1,?,?,?,1,?)`,
+    ).bind(id, config.communityId, accountId, id, state, purpose, expiresAt, JSON.stringify(body)).run();
+
+  await insert("v-public-song", ownerAccount.account_id, "ready", "public-feed", future, {
+    songKey: key, publicSong: { postId },
+  });
+  await insert("v-song-key-only", memberAccount.account_id, "ready", "public-feed", future, {
+    songKey: key,
+  });
+  await insert("v-withdrawn", ownerAccount.account_id, "withdrawn", "public-feed", future, {
+    songKey: key, publicSong: { postId },
+  });
+  await insert("v-failed", ownerAccount.account_id, "failed", "public-feed", future, {
+    songKey: key, publicSong: { postId },
+  });
+  await insert("v-expired", ownerAccount.account_id, "ready", "public-feed", 1, {
+    songKey: key, publicSong: { postId },
+  });
+  await insert("v-private", ownerAccount.account_id, "ready", "private-review", future, {
+    songKey: key,
+  });
+  await insert("v-other-song", ownerAccount.account_id, "ready", "public-feed", future, {
+    songKey: otherKey, publicSong: { postId: otherPost },
+  });
+
+  assert.deepEqual(await count(), { videos: 2 });
+  assert.equal((await send(operator, `/api/profile/operator/block/${memberAccount.author_id}`, { blocked: true })).status, 200);
+  assert.deepEqual(await count(), { videos: 1 });
+  assert.equal((await send(operator, `/api/profile/operator/block/${memberAccount.author_id}`, { blocked: false })).status, 200);
+  assert.deepEqual(await count(), { videos: 2 });
 });
