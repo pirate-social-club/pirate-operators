@@ -66,7 +66,7 @@ function phonePlayer(position = 60, edge = 72, options: { refuse?: boolean; wide
   replace(Element.prototype, "requestFullscreen", {
     value(this: HTMLElement) {
       filling = this;
-      for (const [name, size] of [["position", "fixed"], ["inset", "0"], ["width", "100%"], ["height", "100%"]] as const)
+      for (const [name, size] of [["position", "fixed"], ["inset", "0"], ["width", "100%"], ["height", "100%"], ["z-index", "9999"]] as const)
         this.style.setProperty(name, size, "important");
       document.dispatchEvent(new Event("fullscreenchange"));
       return Promise.resolve();
