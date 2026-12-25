@@ -4,6 +4,7 @@ import { digest } from "../packages/protocol/index.ts";
 import { readStudyAudio } from "./study-spoken.ts";
 import {
   reportStudySpeechRefusal,
+  STUDY_SPEECH_OVERLONG_MS,
   StudySpeechError,
   type StudyTranscript,
   type StudyTranscriber,
@@ -30,6 +31,7 @@ import {
 } from "./telegram-work-claim.ts";
 import { readTelegramSpeechJob } from "./telegram-job-privacy.ts";
 import {
+  exhaustTrialQuota,
   refundTrialDebit,
   refundUnsentTrialDebit,
 } from "./telegram-trial-quota.ts";
@@ -202,6 +204,7 @@ export class TelegramTrialSpeech {
     job: TelegramSpeechJob,
     change: Partial<TelegramSpeechJob>,
     refund?: "if-unsent" | "always",
+    exhaustDay = false,
   ) {
     return this.store.transaction(() => {
       const current = this.get(job.id);
@@ -216,6 +219,7 @@ export class TelegramTrialSpeech {
         return current;
       if (refund === "always") refundTrialDebit(this.store, current);
       else if (refund) refundUnsentTrialDebit(this.store, current);
+      if (exhaustDay) exhaustTrialQuota(this.store, current);
       const next = { ...current, ...change };
       this.store.set("speech-job:" + job.id, next);
       return next;
@@ -529,6 +533,13 @@ export class TelegramTrialSpeech {
     if (!activeSubmission(current) || current.submissionStarted === false)
       return current;
     const assessed = receipt.state === "assessed";
+    const { observedDurationMs, ...transcript } = assessed
+      ? receipt.transcript
+      : ({ text: "", language: null } as StudyTranscript);
+    const overlong =
+      assessed &&
+      observedDurationMs !== undefined &&
+      observedDurationMs > STUDY_SPEECH_OVERLONG_MS;
     const next = this.advance(current, {
       state: "settling",
       resolution: {
@@ -540,14 +551,14 @@ export class TelegramTrialSpeech {
               : "refused",
         evidenceDigest:
           evidenceDigest ??
-          digest(assessed ? receipt.transcript : { failure: receipt.error }),
+          digest(assessed ? transcript : { failure: receipt.error }),
       },
       finishedAt: this.now(),
       grade: assessed
         ? telegramGrade(
             this.grading.grade({
               line: job.line,
-              transcript: receipt.transcript,
+              transcript,
               policy: job.policy,
               take: job.take,
             }),
@@ -558,7 +569,7 @@ export class TelegramTrialSpeech {
       ...(!assessed && receipt.error === UNSENT
         ? { unsentTries: (current.unsentTries ?? 0) + 1 }
         : {}),
-    }, assessed || retryOnRefusal ? undefined : "always");
+    }, assessed || retryOnRefusal ? undefined : "always", overlong);
     return next.state === "settling" ? this.settle(next) : next;
   }
   private async recover(job: TelegramSpeechJob) {

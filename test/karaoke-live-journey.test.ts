@@ -154,6 +154,9 @@ async function buy(
 }
 let sequence = 0;
 async function sing(
+  live: KaraokeLive,
+  startedAt: number,
+  nominalEnd: number,
   socket: Attempt,
   ticketId: Hex,
   attemptId: Hex,
@@ -161,6 +164,11 @@ async function sing(
   toMs: number,
 ) {
   for (let ms = fromMs; ms < toMs; ms += 100) {
+    const target = Math.min(
+      nominalEnd - 1,
+      startedAt + Math.floor(ms / 1000),
+    );
+    if (target - live.now() >= 5) await live.at(target);
     sequence += 1;
     socket.ws.send(
       encodeKaraokeBinaryFrame({
@@ -296,6 +304,9 @@ test("a learner sings the published song, reloads, consents, and the grades reac
       await buy(live, session, socket, ticketId, segment.segmentId, start);
     }
     await sing(
+      live,
+      start.body.startedAt,
+      start.body.startedAt + Math.ceil(songEndMs(manifest) / 1000),
       socket,
       ticketId,
       start.body.attemptId,
@@ -456,6 +467,9 @@ test("a MOSS account consents with an ERC-8010 activation and its grades publish
       await buy(live, session, socket, ticketId, segment.segmentId, start);
     }
     await sing(
+      live,
+      start.body.startedAt,
+      start.body.startedAt + Math.ceil(songEndMs(manifest) / 1000),
       socket,
       ticketId,
       start.body.attemptId,
