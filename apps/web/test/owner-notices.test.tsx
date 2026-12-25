@@ -42,15 +42,25 @@ function sentenceCount(text: string): number {
     .filter(Boolean).length;
 }
 
+function noticeText(el: Element): string {
+  return Array.from(el.childNodes)
+    .filter((node) => node.nodeType === Node.TEXT_NODE)
+    .map((node) => node.textContent ?? "")
+    .join("")
+    .trim();
+}
+
 test("owner notices name the server operator in one English sentence each and put ElevenLabs credits/limit first", async () => {
   stubNotifications();
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
   await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(5));
 
-  const texts = Array.from(host.querySelectorAll("li"), (li) =>
-    li.querySelector("span.flex-1")!.textContent!.trim(),
-  );
+  const labels = Array.from(host.querySelectorAll("li"), (li) => li.querySelector("span.flex-1")!);
+  const texts = labels.map(noticeText);
+  expect(labels.map((el) => el.querySelector("span")?.textContent?.trim())).toEqual([
+    "1m", "2m", "3m", "4m", "5m",
+  ]);
   expect(texts).toEqual([
     "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.",
     "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.",
@@ -82,7 +92,10 @@ test("owner notices also render in one Arabic RTL sentence each without Settings
 
   const labels = Array.from(host.querySelectorAll('li span[lang="ar"][dir="rtl"]'));
   expect(labels.length).toBe(5);
-  const texts = labels.map((el) => el.textContent!.trim());
+  const texts = labels.map(noticeText);
+  expect(labels.map((el) => el.querySelector("span")?.textContent?.trim())).toEqual([
+    "1m", "2m", "3m", "4m", "5m",
+  ]);
   expect(texts).toEqual([
     "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد.",
     "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر.",
