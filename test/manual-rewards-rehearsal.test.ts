@@ -8,7 +8,6 @@ import {
 import { RewardOffers } from "../packages/rewards/offers.ts";
 import { RewardStore } from "../packages/rewards/store.ts";
 import {
-  isRehearsalRollover,
   rehearsalTerms,
   rehearsalTermsFor,
   rewardProfileAncestors,
@@ -21,7 +20,6 @@ import type {
   RewardSources,
   RewardsProfile,
 } from "../packages/rewards/contracts.ts";
-import { applicationRewardsBindings } from "../apps/community-wizard/infra/rewards-bindings.ts";
 
 const config = {
   schema: "pirate.reward-rehearsal/1" as const,
@@ -67,27 +65,6 @@ test("rehearsal is an explicit immutable testnet profile option, with exact amou
     { rehearsal: { ...config, offerId: "short" } },
   ])
     assert.throws(() => rewardProfile(JSON.stringify({ ...p, ...change })));
-  const env = {
-    REWARDS_PROFILE_JSON: JSON.stringify(p),
-    REWARDS_RESULT_SOURCE_JSON: JSON.stringify({
-      schema: "pirate.reward-result-source/1",
-    }),
-  };
-  assert.deepEqual(applicationRewardsBindings(env), env);
-  for (const r of [
-    { ...config, prizeUsdcAtomic: "-1" },
-    { ...config, prizeUsdcAtomic: (2n ** 256n - 1n).toString() },
-    { ...config, offerId: "short" },
-    { ...config, extra: 1 },
-  ])
-    assert.throws(
-      () =>
-        applicationRewardsBindings({
-          ...env,
-          REWARDS_PROFILE_JSON: JSON.stringify({ ...p, rehearsal: r }),
-        }),
-      /reward_release_binding_invalid/,
-    );
   const f = await manualRewardsFixture(p);
   try {
     await assert.rejects(
@@ -332,21 +309,6 @@ test("a rehearsal rollover keeps the program, its stored hash and the retired of
     );
   assert.equal(canonical(rewardProfileAncestors(p1)), canonical([p0]));
   assert.equal(canonical(rewardProfileAncestors(p2)), canonical([p1, p0]));
-  assert.ok(isRehearsalRollover(p0, p1) && isRehearsalRollover(p1, p2));
-  assert.ok(!isRehearsalRollover(p1, p0) && !isRehearsalRollover(p0, p2));
-  assert.ok(!isRehearsalRollover(p0, p0));
-  assert.ok(
-    !isRehearsalRollover(
-      p0,
-      rewardProfile(
-        JSON.stringify({
-          ...p1,
-          rehearsal: { ...next, prizeUsdcAtomic: "999000000" },
-        }),
-      ),
-    ),
-    "a rollover cannot enlarge the simulated prize",
-  );
   for (const bad of [
     { ...p0, rehearsalHistory: [] },
     { ...p0, rehearsalHistory: [config] },

@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import type { Address, Hex } from "viem";
-import { scopeSignal } from "../harness/very/proof.ts";
+import { scopeSignal } from "../packages/rewards/very-proof.ts";
 import {
   VERY_SCALAR_FIELD,
   expectedVeryScopeSignal,
@@ -24,7 +24,7 @@ const context: RewardPoolContext = {
   drawingId: 7n,
 };
 
-test("Very reward mapping agrees with independent frozen vectors and the probe parser", () => {
+test("Very reward mapping agrees with independent frozen vectors and the proof parser", () => {
   assert.equal(fixture.version, "pirate-very-reward-scope/1");
   assert.equal(fixture.vectors.length, 4);
   for (const vector of fixture.vectors) {

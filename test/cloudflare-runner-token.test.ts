@@ -18,21 +18,9 @@ import {
   type RunnerCloudflareVerifyInit,
   type RunnerInfisicalSdk,
 } from "../harness/cloudflare-runner-token.ts";
-import { communityDiagnoseCloudflareToken } from "../harness/community-diagnose.ts";
-import { communityReleaseCloudflareToken } from "../harness/community-release.ts";
-import { communityAccount } from "../harness/community-package.ts";
-import { creatorServiceCloudflareToken } from "../harness/creator-service.ts";
-import { creatorAccount } from "../harness/creator-state.ts";
-import { curatedCloudContext } from "../harness/curated-release-plan.ts";
 import { nativeTransport } from "../harness/enrollment-bootstrap-alchemy.ts";
 import { originProviderCustodyAndToken } from "../harness/enrollment-origin-provider.ts";
-import { managedServiceCloudflareToken } from "../harness/managed-service.ts";
-import {
-  makeLiveOperatorPorts,
-  managedOperatorReferences,
-} from "../harness/study-operator-live.ts";
 import type { Scope } from "../harness/enrollment-bootstrap.ts";
-import type { OperatorProfile } from "../harness/study-operator-profile.ts";
 
 const PROJECT_ID = "43d2261a-f739-428f-92f2-5f907db24c07";
 const CURATED_ACCOUNT_ID = "08a4c22cf52e2ecae883e36f80a33f4a";
@@ -370,7 +358,7 @@ test("runnerCloudflareToken performs least-read on default path and fails closed
   }
 });
 
-test("all eight harness callers enforce verified staging /runner CLOUDFLARE_API_TOKEN without leaking credentials", async (t) => {
+test("both enrollment tools enforce verified staging /runner CLOUDFLARE_API_TOKEN without leaking credentials", async (t) => {
   const prevTmpdir = process.env.TMPDIR;
   if (!prevTmpdir) process.env.TMPDIR = tmpdir();
   t.after(() => {
@@ -387,14 +375,10 @@ test("all eight harness callers enforce verified staging /runner CLOUDFLARE_API_
     registrarReference: "HOSTED_REGISTRAR_PRIVATE_KEY",
     rpcUrl: "https://carrot.megaeth.com/rpc",
   };
-  const studyProfile = {
-    worker: { accountId: CURATED_ACCOUNT_ID },
-  } as unknown as OperatorProfile;
 
   type CallerCase = {
     name: string;
     accountId: string;
-    usesManagedCustody?: boolean;
     invoke: (ports: RunnerCloudflareTokenPorts & {
       openCustody?: (
         projectId: string,
@@ -405,29 +389,8 @@ test("all eight harness callers enforce verified staging /runner CLOUDFLARE_API_
 
   const callers: CallerCase[] = [
     {
-      name: "harness/community-diagnose.ts",
-      accountId: communityAccount,
-      invoke: (ports) => communityDiagnoseCloudflareToken(safeEnv, ports),
-    },
-    {
-      name: "harness/community-release.ts",
-      accountId: communityAccount,
-      invoke: (ports) => communityReleaseCloudflareToken(PROJECT_ID, safeEnv, ports),
-    },
-    {
-      name: "harness/creator-service.ts",
-      accountId: creatorAccount,
-      invoke: (ports) => creatorServiceCloudflareToken(PROJECT_ID, safeEnv, ports),
-    },
-    {
-      name: "harness/curated-release-plan.ts",
-      accountId: CURATED_ACCOUNT_ID,
-      invoke: async (ports) => (await curatedCloudContext(ports)).token,
-    },
-    {
       name: "harness/enrollment-bootstrap-alchemy.ts",
       accountId: ENROLLMENT_ACCOUNT_ID,
-      usesManagedCustody: true,
       invoke: async (ports) => {
         const transport = await nativeTransport(bootstrapScope, ports);
         assert.equal(transport.state, MOCK_STATE_MATERIAL);
@@ -437,7 +400,6 @@ test("all eight harness callers enforce verified staging /runner CLOUDFLARE_API_
     {
       name: "harness/enrollment-origin-provider.ts",
       accountId: ENROLLMENT_ACCOUNT_ID,
-      usesManagedCustody: true,
       invoke: async (ports) => {
         const { custody, access } = await originProviderCustodyAndToken(
           PROJECT_ID,
@@ -449,29 +411,7 @@ test("all eight harness callers enforce verified staging /runner CLOUDFLARE_API_
         return access;
       },
     },
-    {
-      name: "harness/managed-service.ts",
-      accountId: CURATED_ACCOUNT_ID,
-      invoke: (ports) =>
-        managedServiceCloudflareToken(PROJECT_ID, CURATED_ACCOUNT_ID, safeEnv, undefined, ports),
-    },
-    {
-      name: "harness/study-operator-live.ts",
-      accountId: CURATED_ACCOUNT_ID,
-      invoke: async (ports) => {
-        assert.equal(managedOperatorReferences.state.projectId, PROJECT_ID);
-        const livePorts = makeLiveOperatorPorts(process.cwd(), ports);
-        const cloud = (await livePorts.loadCloudCredential(studyProfile)) as {
-          token: string;
-          accountId: string;
-        };
-        assert.equal(cloud.accountId, CURATED_ACCOUNT_ID);
-        return cloud.token;
-      },
-    },
   ];
-
-  assert.equal(callers.length, 8);
 
   for (const caller of callers) {
     // (a) Missing staging /runner CLOUDFLARE_API_TOKEN fails closed with zero leak
@@ -582,47 +522,9 @@ test("all eight harness callers enforce verified staging /runner CLOUDFLARE_API_
     assert.equal(verifyCalls.length, 1, caller.name);
     assert.equal(okRes.out, "", `${caller.name} must not log token`);
     assert.equal(okRes.err, "", `${caller.name} must not log token to stderr`);
-    if (caller.usesManagedCustody) {
-      assert.equal(openCustodyCount, 1, `${caller.name} must open managedCustody exactly once`);
-      assert.equal(sdkOk.requests.length, 0, `${caller.name} must reuse custody instead of opening second SDK`);
-    } else {
-      assert.deepEqual(
-        sdkOk.requests,
-        [
-          {
-            projectId: PROJECT_ID,
-            environment: RUNNER_SECRET_ENVIRONMENT,
-            secretPath: RUNNER_SECRET_PATH,
-            secretName: RUNNER_CLOUDFLARE_TOKEN_NAME,
-          },
-        ],
-        `${caller.name} must read ONLY staging /runner CLOUDFLARE_API_TOKEN`,
-      );
-    }
+    assert.equal(openCustodyCount, 1, `${caller.name} must open managedCustody exactly once`);
+    assert.equal(sdkOk.requests.length, 0, `${caller.name} must reuse custody instead of opening second SDK`);
   }
-
-  // Also prove managedServiceCloudflareToken reuses pre-opened gateInfisical SDK directly (zero second Infisical login)
-  const preopened = makeCheckedSdk(PROJECT_ID, MOCK_CRED);
-  let openSdkShouldNotRun = 0;
-  const sdkVerifyCalls: Array<{ url: string; init: RunnerCloudflareVerifyInit }> = [];
-  const managedViaSdk = await managedServiceCloudflareToken(
-    PROJECT_ID,
-    CURATED_ACCOUNT_ID,
-    safeEnv,
-    preopened.sdk,
-    {
-      openSdk: async () => {
-        openSdkShouldNotRun++;
-        throw new Error("must reuse gateInfisical SDK");
-      },
-      verify: makeActiveVerify(CURATED_ACCOUNT_ID, MOCK_CRED, sdkVerifyCalls),
-      now: () => FIXED_NOW_MS,
-    },
-  );
-  assert.equal(managedViaSdk, MOCK_CRED);
-  assert.equal(openSdkShouldNotRun, 0);
-  assert.equal(preopened.requests.length, 1);
-  assert.equal(sdkVerifyCalls.length, 1);
 });
 
 test("packaged operator launcher accepts api-token, refuses cf-login in plain words, and rejects --cf-profile", async (t) => {

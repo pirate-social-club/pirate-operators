@@ -6,12 +6,6 @@ import {
   type Hex,
   type TransactionReceipt,
 } from "viem";
-import { capturePublishedState } from "../harness/published-state.ts";
-import {
-  assertRetainedRows,
-  deriveSideBaseline,
-  type Rows,
-} from "../harness/retained-state-rules.ts";
 import { actor, fixture, reviewer } from "./community-media-fixture.ts";
 import { ownerSongFixture } from "./fixtures/owner-song-job.ts";
 import { CommunityMedia } from "../services/community-media.ts";
@@ -654,38 +648,6 @@ test("a claimed hide stays held when its hash disappears and counts advance", as
   assert.deepEqual(current.videoPost!.hide, prior);
   assert.deepEqual(await heldFees(f.posting), [prior.operation_id + ":fee"]);
   assert.equal(f.sent.length, 1);
-});
-
-test("an owner Song passes application retained-state validation after publication", async (t) => {
-  const f = await ownerSongFixture();
-  t.after(f.dispose);
-  const db = f.community.db;
-  await db
-    .prepare("INSERT INTO credential_bindings VALUES(?,?,?,?,?,?)")
-    .bind(
-      "owner-binding",
-      f.session.account_id,
-      "moss",
-      6343,
-      f.session.wallet.toLowerCase(),
-      Date.now(),
-    )
-    .run();
-  const rows = async () =>
-    (await capturePublishedState(db, "application")).rows as Rows;
-  const baseline = deriveSideBaseline("application", await rows());
-  const start = Date.now();
-  const { sealed } = await f.addSong("Retained song", "broadcast-song-0001");
-  assert.equal((await f.drive(sealed.jobId)).phase, "published");
-  const growth = assertRetainedRows(
-    "application",
-    await rows(),
-    baseline,
-    f.grant,
-    Math.floor(Date.now() / 1000),
-    start,
-  );
-  assert.equal(growth.spending_reservations, 1);
 });
 
 for (const outcome of ["confirmed", "dropped", "duplicate holds"]) {

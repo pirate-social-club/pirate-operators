@@ -48,8 +48,6 @@ test("portable artifacts build the real application with explicit asset fixtures
     assert.ok(result.sourceHashes["services/community-application.ts"]);
     assert.ok(result.sourceHashes["harness/community-artifacts.ts"]);
     assert.ok(result.sourceHashes["harness/package-migrations.ts"]);
-    assert.ok(!result.sourcePaths.includes("harness/community-package.ts"));
-    assert.ok(!result.sourcePaths.includes("harness/creator-state.ts"));
     assert.ok(result.sourcePaths.every((path) => !path.startsWith("/") && !path.startsWith("..")));
     const binarySources=result.sourcePaths.filter(path=>/\.(ttf|png)$/.test(path));
     assert.ok(binarySources.length>0,"the actual client inventory includes binary assets");

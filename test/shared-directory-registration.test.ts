@@ -7,8 +7,6 @@ import { prepareSharedRegistration, bindSharedRegistrationTransaction, observeSh
 import { sharedBinding, sharedDirectoryAbi } from "../packages/community/shared-directory.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { canonical, hashText } from "../packages/community/common.ts";
-import { inspectSharedSetup } from "../harness/megaeth/setup-community-shared.ts";
-import { verifySharedCommunity } from "../harness/megaeth/verify-community-shared.ts";
 
 // Public disposable LOCAL fixture key only; never used with a provider.
 const account = privateKeyToAccount("0x" + "1".repeat(64) as Hex);
@@ -46,12 +44,6 @@ test("original signed transaction refuses different nonce, gas, destination, sen
   const changedRaw = await account.signTransaction({ type: "eip1559", chainId: 31337, to: "0x" + "9".repeat(40) as Hex,
     data: plan.data, value: 0n, ...limits });
   await assert.rejects(bindSharedRegistrationTransaction(plan, changedRaw, limits));
-});
-test("setup inspection pins the exact current admin and source without claiming issuance permission", async () => {
-  const f = await sharedDirectoryFixture(), pin = await preparePin(new TextEncoder().encode(canonical(f.config)), "application/json");
-  const plan = prepareSharedRegistration(f.profile, f.config, pin.uri, f.config.controller);
-  assert.equal((await inspectSharedSetup(f.client, plan)).issuanceAuthorized, false);
-  await assert.rejects(inspectSharedSetup(f.client, { ...plan, admin: "0x" + "9".repeat(40) as Hex }));
 });
 test("confirmed registration is recovered from the original successful canonical receipt, independently of current controller", async () => {
   const { f, plan, operation } = await prepared();
@@ -181,56 +173,6 @@ test("recovery queries and returns one immutable original despite mutation durin
     result.original.plan.config.policies.admission, result.original.plan.config.publisherRevocations])
     assert.ok(Object.isFrozen(value));
   assert.throws(() => { result.original.plan.config.app.origin = "https://changed.example"; }, TypeError);
-});
-
-test("adjacent setup inspection checks and returns its reconstructed plan across deferred reads", async () => {
-  const f = await sharedDirectoryFixture(), pin = await preparePin(new TextEncoder().encode(canonical(f.config)), "application/json");
-  const originalPlan = prepareSharedRegistration(f.profile, f.config, pin.uri, f.config.controller), mutable = structuredClone(originalPlan);
-  let arrived!: () => void, release!: (chainId: number) => void;
-  const atRead = new Promise<void>((resolve) => { arrived = resolve; });
-  const chainId = new Promise<number>((resolve) => { release = resolve; });
-  const client = new Proxy(f.client, { get(target, key) {
-    if (key === "getChainId") return () => { arrived(); return chainId; };
-    return Reflect.get(target, key);
-  } });
-  const pending = inspectSharedSetup(client, mutable);
-  await atRead;
-  mutable.admin = "0x" + "9".repeat(40) as Hex;
-  mutable.profile.communityId = "0x" + "e".repeat(64) as Hex;
-  mutable.config.publisher = "0x" + "9".repeat(40) as Hex;
-  mutable.config.feed.endpoint = "https://changed.example/api/feed";
-  mutable.data = "0x";
-  release(31337);
-  const result = await pending;
-  assert.deepEqual(result.plan, originalPlan);
-  assert.notStrictEqual(result.plan, mutable);
-  assert.ok(Object.isFrozen(result.plan) && Object.isFrozen(result.plan.config.feed));
-  assert.equal(result.issuanceAuthorized, false);
-});
-
-test("adjacent verification keeps the verified and returned identity on one snapshot across deferred reads", async () => {
-  const f = await sharedDirectoryFixture(), original = structuredClone(f.profile), mutable = structuredClone(original);
-  let arrived!: () => void, release!: (chainId: number) => void;
-  const atRead = new Promise<void>((resolve) => { arrived = resolve; });
-  const chainId = new Promise<number>((resolve) => { release = resolve; });
-  const client = new Proxy(f.client, { get(target, key) {
-    if (key === "getChainId") return () => { arrived(); return chainId; };
-    return Reflect.get(target, key);
-  } });
-  const pending = verifySharedCommunity(client, mutable, f.transport);
-  await atRead;
-  mutable.communityId = "0x" + "b".repeat(64) as Hex;
-  mutable.registry = "0x" + "9".repeat(40) as Hex;
-  mutable.hostingOrigin = "https://changed.example";
-  mutable.namespaceId = "0x" + "e".repeat(64) as Hex;
-  release(31337);
-  const result = await pending;
-  assert.deepEqual(result.profile, original);
-  assert.notStrictEqual(result.profile, mutable);
-  assert.equal(result.config.communityId, original.communityId);
-  assert.ok(Object.isFrozen(result.profile));
-  assert.equal(result.directoryVerified, true);
-  assert.equal(result.issuanceAuthorized, false);
 });
 
 test("original recovery waits for the safe block and accepts its exact inclusive boundary for success and revert", async () => {

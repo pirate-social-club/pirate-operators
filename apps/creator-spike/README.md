@@ -108,38 +108,11 @@ and local qualification. Live reload acceptance remains open.
 
 ## Deployment
 
-Alchemy owns one D1 database and two Workers, all dedicated to this spike.
-Build this package, then install the separate `infra` package with `npm ci`.
-Use the existing `cf` login for diagnostics and deployment credentials.
-Do not introduce a second resource owner or deploy directly through Wrangler.
-
-From the repository root, build the source-bound update plan with:
-
-```sh
-apps/community-wizard/node_modules/.bin/tsx harness/creator-service.ts --write-plan
-apps/community-wizard/node_modules/.bin/tsx harness/creator-service.ts --preflight
-```
-
-Independent review must bind the exact source and profile before execution
-with `--execute --expected-profile`. The update preserves both origins, RP and
-database, checks original or exact successor Worker modules, requires quiescent
-native journals and has a 900-second execution limit. It authorizes no native
-transaction or new wallet activation. Existing managed bindings supply
-`SUI_OPERATOR_SECRET_KEY`; `SMOKE_TEST_SEED` is only for the manual local fixture.
-The dedicated operator address is
-`0xe80513f6f72a375ef3fc279f74e904ba4ab244554abbd468559a13a811a82ea6`.
-Live inventory must be checked before any separately bounded fresh activation.
-This rollout reuses the verified Active pilot wallet.
-
-Infisical is the credential source of truth. The historical private state under
-`~/.local/state/pirate-creator-wallet-testnet/alchemy` remains preserved unchanged.
-The update verifies its hashes and owned resource identities, then restores a
-separate encrypted Alchemy successor under the first-song runner. Resolved
-secrets and diagnostics stay encrypted and are scanned before and after apply.
-The old `infra/deploy.mjs` workflow now refuses execution; its original source
-remains in Git history. Do not publish private state, logs, smoke state, browser
-sessions or environment files. The deployed Workers disable observability and
-production never enables the local diagnostic binding.
+The two test Workers were last updated in November 2026. The tool that updated
+them, `harness/creator-service.ts` with the `infra` package of this app, was
+removed on 2026-12-25 and remains in Git history. The Workers, their database
+and the encrypted private state are untouched. Do not rename the wallet Worker
+or move its origin, and do not deploy these sources directly.
 
 This is an owner-operated spike with finite testnet funding. It does not
 implement device recovery, credential replacement, session renewal, operator

@@ -1,5 +1,4 @@
-import { CONTEXT_ID, FROM, TO, scopeSignal } from "../harness/very/proof.ts";
-import type { Provider } from "../harness/very/transport.ts";
+import { CONTEXT_ID, FROM, TO, scopeSignal } from "../packages/rewards/very-proof.ts";
 
 // Deliberately invalid cryptography: only an injected fake verifier accepts it.
 export function proofFixture(
@@ -32,35 +31,6 @@ export function proofFixture(
       TO,
     ],
   });
-}
-
-export function fakeProvider() {
-  const requests: { scope: string; binding: string; key: Buffer }[] = [];
-  let verifies = 0;
-  const provider: Provider = {
-    async open(_appId, scope, binding, key) {
-      requests.push({ scope, binding, key });
-      return { id: `fixture-${requests.length}` };
-    },
-    async poll(session) {
-      const request = requests[Number(session.id.split("-")[1]) - 1];
-      return proofFixture(
-        request.scope,
-        request.binding,
-        request.scope === "1000001" ? "12345" : "67890",
-      );
-    },
-    async verify() {
-      verifies++;
-    },
-  };
-  return {
-    provider,
-    requests,
-    get verifies() {
-      return verifies;
-    },
-  };
 }
 
 export function deferred<T>() {

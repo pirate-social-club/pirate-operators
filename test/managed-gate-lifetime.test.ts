@@ -1,10 +1,5 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
-import { access, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
-import { tmpdir } from "node:os";
-import { promisify } from "node:util";
 import { CommunityError } from "../packages/community/common.ts";
 import { MANAGED_GATE_EXECUTION_SECONDS } from "../harness/managed-package.ts";
 import {
@@ -12,10 +7,7 @@ import {
   assertManagedInfisicalLifetime,
   extractInfisicalTokenExpiryMs,
   preflightManagedInfisicalGate,
-  requiresManagedGateInfisical,
 } from "../harness/managed-gate-lifetime.ts";
-
-const execFileAsync = promisify(execFile);
 
 const makeJwt = (payload: unknown) =>
   `eyJhbGciOiJIUzI1NiJ9.${Buffer.from(JSON.stringify(payload)).toString("base64url")}.fixture-signature`;
@@ -47,21 +39,6 @@ function assertCommunityError(
   }
   return true;
 }
-
-test("only preflight and execute gates require Infisical and offline plan and inventory stay untouched", () => {
-  assert.equal(requiresManagedGateInfisical({}), false);
-  assert.equal(requiresManagedGateInfisical({ inventory: true }), false);
-  assert.equal(requiresManagedGateInfisical({ preflight: true }), true);
-  assert.equal(requiresManagedGateInfisical({ execute: true }), true);
-  assert.equal(
-    requiresManagedGateInfisical({ preflight: true, inventory: true }),
-    true,
-  );
-  assert.equal(
-    requiresManagedGateInfisical({ execute: true, inventory: true }),
-    true,
-  );
-});
 
 test("extractInfisicalTokenExpiryMs refuses missing and malformed tokens without leaking input", () => {
   for (const missing of [null, undefined, ""]) {
@@ -408,124 +385,4 @@ test("machine login preflight validates SDK token expiry locally without live ne
   } finally {
     globalThis.fetch = originalFetch;
   }
-});
-
-test("managed-service.ts preflight and execute gates stop before packaging with sanitized stderr", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "managed-gate-lifetime-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-
-  const nowSec = Math.floor(Date.now() / 1000);
-  const shortToken = makeJwt({ exp: nowSec + 300 });
-
-  await writeFile(
-    join(dir, "infisical"),
-    `#!${process.execPath}
-const fs = require("node:fs");
-fs.writeFileSync(${JSON.stringify(join(dir, "infisical-invoked"))}, process.argv.slice(2).join(" "));
-if (process.argv.includes("fail-profile")) {
-  console.error("sensitive-cli-stderr-leak-check");
-  process.exit(1);
-}
-if (process.argv[2] === "login") {
-  process.stdout.write(${JSON.stringify(JSON.stringify({ sessions: [verifiedSession] }))});
-} else {
-  process.stdout.write(${JSON.stringify(shortToken)});
-}
-`,
-    { mode: 0o700 },
-  );
-
-  // Sentinel cf binary: must never be reached because Infisical preflight runs before packaging and Cloudflare.
-  await writeFile(
-    join(dir, "cf"),
-    `#!${process.execPath}
-console.error("cf-should-not-be-invoked");
-process.exit(99);
-`,
-    { mode: 0o700 },
-  );
-
-  const baseEnv: NodeJS.ProcessEnv = {
-    PATH: `${dir}:${dirname(process.execPath)}`,
-    HOME: dir,
-    TMPDIR: tmpdir(),
-    INFISICAL_SITE_URL: verifiedSession.domain,
-    INFISICAL_PROFILE: verifiedSession.profile,
-  };
-
-  // Offline plan and inventory modes bypass Infisical preflight completely
-  for (const args of [
-    ["harness/managed-service.ts"],
-    ["harness/managed-service.ts", "--inventory"],
-  ]) {
-    await assert.rejects(
-      () =>
-        execFileAsync(process.execPath, args, {
-          env: { ...baseEnv, INFISICAL_PROFILE: "fail-profile" },
-          timeout: 15_000,
-        }),
-      (error: unknown) => {
-        const err = error as { code?: number; stderr?: string };
-        assert.equal(err.code, 1);
-        assert.ok(!err.stderr?.includes("managed_infisical_"));
-        return true;
-      },
-    );
-    await assert.rejects(() => access(join(dir, "infisical-invoked")), {
-      code: "ENOENT",
-    });
-  }
-
-  // Preflight gate refuses insufficient TTL before packaging
-  await assert.rejects(
-    () =>
-      execFileAsync(
-        process.execPath,
-        ["harness/managed-service.ts", "--preflight", "--update"],
-        {
-          env: baseEnv,
-          timeout: 15_000,
-        },
-      ),
-    (error: unknown) => {
-      const err = error as { code?: number; stdout?: string; stderr?: string };
-      assert.equal(err.code, 1);
-      assert.equal(err.stdout, "");
-      assert.equal(
-        err.stderr?.trim(),
-        "managed_infisical_token_lifetime_insufficient",
-      );
-      assert.ok(!err.stderr?.includes(shortToken));
-      assert.ok(!err.stderr?.includes("cf-should-not-be-invoked"));
-      return true;
-    },
-  );
-
-  // Execute gate refuses failed CLI login before packaging without leaking stderr
-  await assert.rejects(
-    () =>
-      execFileAsync(
-        process.execPath,
-        [
-          "harness/managed-service.ts",
-          "--execute",
-          "--update",
-          "--expected-profile",
-          "0x00",
-        ],
-        {
-          env: { ...baseEnv, INFISICAL_PROFILE: "fail-profile" },
-          timeout: 15_000,
-        },
-      ),
-    (error: unknown) => {
-      const err = error as { code?: number; stdout?: string; stderr?: string };
-      assert.equal(err.code, 1);
-      assert.equal(err.stdout, "");
-      assert.equal(err.stderr?.trim(), "managed_infisical_login_failed");
-      assert.ok(!err.stderr?.includes("sensitive-cli-stderr-leak-check"));
-      assert.ok(!err.stderr?.includes("cf-should-not-be-invoked"));
-      return true;
-    },
-  );
 });

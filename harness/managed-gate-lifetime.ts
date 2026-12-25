@@ -10,22 +10,10 @@ import { MANAGED_GATE_EXECUTION_SECONDS } from "./managed-package.ts";
 export const MANAGED_GATE_LIFETIME_BUFFER_MS = 30_000;
 const MAX_TOKEN_LENGTH = 16_384;
 
-export interface ManagedServiceGateFlags {
-  execute?: boolean;
-  preflight?: boolean;
-  inventory?: boolean;
-}
-
 export interface InfisicalTokenClient {
   auth(): {
     getAccessToken(): string | null;
   };
-}
-
-export function requiresManagedGateInfisical(
-  flags: ManagedServiceGateFlags,
-): boolean {
-  return Boolean(flags.preflight || flags.execute);
 }
 
 /**
