@@ -415,7 +415,7 @@ test("deferred 503 restart keeps the original 3/4 and retries only explicitly wi
       "Speech is busy. Try again in a minute.",
     ),
   );
-  expect(host.textContent).toContain("First account private line");
+  expect(host.textContent).toContain("Current account line");
   expect(host.textContent).not.toContain("Incorrect");
   expect([...host.querySelectorAll("button")].some((each) => each.textContent?.trim() === "Record")).toBe(true);
   expect(starts).toHaveLength(2);
