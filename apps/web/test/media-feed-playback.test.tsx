@@ -879,7 +879,10 @@ test("an error leaves no focusable playback toggle behind the notice", async () 
   video.dispatchEvent(new Event("error"));
   await settle();
   expect(host.querySelector('[role="alert"]')).toBeTruthy();
-  expect(host.querySelector('button:not(:disabled)')).toBeNull();
+  expect(surfaceButton(host).disabled).toBe(true);
+  expect([...host.querySelectorAll('button:not(:disabled)')].map((b) => b.textContent?.trim())).toEqual([
+    "Tap to try again",
+  ]);
 });
 
 test("tapping Play on a paused For You video invokes video.play() synchronously inside the click", async () => {
@@ -1158,8 +1161,8 @@ test("failed feed video can be tapped to try again in English and Arabic and aut
     await settle();
     const alert = arHost.querySelector<HTMLElement>('[role="alert"]');
     expect(alert?.textContent?.trim()).toBe("اضغط للمحاولة مرة أخرى");
-    expect(alert?.getAttribute("lang")).toBe("ar");
-    expect(alert?.getAttribute("dir")).toBe("rtl");
+    const rtl = arHost.querySelector<HTMLElement>('[lang="ar"][dir="rtl"]');
+    expect(rtl?.textContent?.trim()).toBe("اضغط للمحاولة مرة أخرى");
   } finally {
     history.replaceState(null, "", original);
   }

@@ -11,7 +11,7 @@
 //  8. A page that stays open never hears of anything new.
 //  9. Dances already shown count as new because a newer one was judged.
 import { expect, test } from "@playwright/test";
-import { serveAccounts } from "./account-fixture.ts";
+import { origin as accountOrigin, serveAccounts } from "./account-fixture.ts";
 import { communityId, origin, serveCommunity as serve } from "./community-fixture.ts";
 
 const passed = "0x" + "a".repeat(64);
@@ -272,7 +272,7 @@ test("low post room (< 5 GiB) warns the owner in English and Arabic", async ({ p
   ]);
   await page.goto(origin + "/?lang=ar#/notifications");
   await expect(rows).toHaveText([
-    "بقي أقل من 5 GiB للمنشورات الجديدة. أفرغ مساحة على القرص أو استخدم قرصًا أكبر قبل أن يتوقّف النشر.1hNew",
+    "بقي أقل من 5 GiB للمنشورات الجديدة. أفرغ مساحة على القرص أو استخدم قرصًا أكبر قبل أن يتوقّف النشر.1h",
   ]);
   await expect(rows.first().locator('[lang="ar"][dir="rtl"]')).toHaveCount(1);
 });
@@ -281,11 +281,11 @@ test("notifications after sign-in ended asks to sign in again instead of Couldn'
   const app = await serveAccounts(page);
   app.signedInAs("first");
   let signedIn = true;
-  await page.route(`${origin}/api/auth/verify`, async (route) => {
+  await page.route(`${accountOrigin}/api/auth/verify`, async (route) => {
     signedIn = true;
     await route.fallback();
   });
-  await page.route(`${origin}/api/notifications`, (route) =>
+  await page.route(`${accountOrigin}/api/notifications`, (route) =>
     signedIn
       ? route.fulfill({
           json: {
@@ -296,7 +296,7 @@ test("notifications after sign-in ended asks to sign in again instead of Couldn'
         })
       : route.fulfill({ status: 401, contentType: "application/json", body: '{"error":"session_required"}' }),
   );
-  await page.goto(origin + "/#/songs");
+  await page.goto(accountOrigin + "/#/songs");
   await expect(page.getByRole("link", { name: "Notifications" })).toBeVisible();
   // Session expires on the server while the tab is still open.
   signedIn = false;

@@ -590,7 +590,7 @@ export function CommunityPages(props: CommunityPagesProps) {
             keyed
             fallback={props.session && <NotificationsContent view={{ status: "loading" }} />}
           >
-            {() => {
+            {(_csrf) => {
               const authorId = props.session!.authorId;
               return (
                 <LiveNotifications

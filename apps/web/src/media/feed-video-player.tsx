@@ -196,19 +196,21 @@ export function FeedVideoPlayer(props: Props) {
         </div>
       </Show>
       <Show when={failed()}>
-        <button
-          type="button"
-          class="absolute inset-0 z-40 flex cursor-pointer items-center justify-center bg-black/80 text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white"
-          onClick={event => {
-            event.stopPropagation();
-            autoRetried = false;
-            loadVideo(untrack(() => props.videoUrl));
-          }}
-        >
-          <span role="alert" {...liveStatusLocaleAttrs(locale)}>
-            {retryWords[locale]}
-          </span>
-        </button>
+        <div role="alert" class="absolute inset-0 z-40 flex items-center justify-center bg-black/80">
+          <button
+            type="button"
+            class="flex h-full w-full cursor-pointer items-center justify-center text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white"
+            onClick={event => {
+              event.stopPropagation();
+              autoRetried = false;
+              loadVideo(untrack(() => props.videoUrl));
+            }}
+          >
+            <span {...liveStatusLocaleAttrs(locale)}>
+              {retryWords[locale]}
+            </span>
+          </button>
+        </div>
       </Show>
     </div>
   );

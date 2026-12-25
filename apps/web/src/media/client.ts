@@ -196,11 +196,14 @@ export function mediaClient(
       return send(path, { ...init, signal: outer }, credentials);
     let timedOut = false;
     const once = async (target: string, req: RequestInit) => {
+      if (outer?.aborted) throw outer.reason ?? new DOMException("Aborted", "AbortError");
       const limit = new AbortController();
       const timer = setTimeout(() => limit.abort(new DOMException("media_request_timeout", "TimeoutError")), timeoutMs);
+      const stop = () => clearTimeout(timer);
+      outer?.addEventListener("abort", stop, { once: true });
       try { return await send<T>(target, { ...req, signal: outer ? AbortSignal.any([outer, limit.signal]) : limit.signal }, credentials); }
       catch (error) { timedOut = limit.signal.aborted; throw error; }
-      finally { clearTimeout(timer); }
+      finally { stop(); outer?.removeEventListener("abort", stop); }
     };
     try { return await once(path, init); }
     catch (error) {
@@ -255,6 +258,7 @@ export function mediaClient(
         signal,
       });
       if (response.status === 204) return;
+      if (response.status === 401) void recheckSessionOn401();
       const authenticationStatus =
         response.status === 401 || response.status === 403;
       if (!response.ok) {
