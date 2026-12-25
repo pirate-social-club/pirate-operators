@@ -1069,10 +1069,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         return;
       }
       const stopped = stoppedFailureFromError(e);
-      if (storageAction && !stopped.detail && isWeb2TransportError(e)) {
-        stopped.detail = "Storage didn’t answer in time. Try again, or change the storage key.";
-      }
-      setStorageCheckError({ message: stopped.message, code: stopped.code });
+      const message = !stopped.detail && isWeb2TransportError(e)
+        ? "Storage didn’t answer in time. Try again, or change the storage key."
+        : stopped.message;
+      setStorageCheckError({ message, code: stopped.code });
       try {
         setSnapshot(await api.state());
       } catch (lost) {

@@ -700,7 +700,10 @@ async function createSetupHarness(t: TestContext) {
             name: savedDraft.name,
             controller: savedDraft.configuration.controller,
             publisher: savedDraft.configuration.publisher,
-            registrationTransaction: null,
+            registrationTransaction:
+              savedDraft.enrollment.operations.find(
+                (op) => op.kind === "registration" && op.state === "consumed",
+              )?.transactionHash ?? null,
             verifiedListing: false,
             namesEnabled: false,
             learningEnabled: false,
@@ -1698,21 +1701,28 @@ test("Review 3: returned bucket verification requires media files when the site 
     t.after(() => rm(dir, { recursive: true, force: true }));
     await privateDirectory(dir);
     for (const sub of [
+      "opened",
+      "opened/state",
+      "opened/state/wizard",
       "opened/state/wizard/web2-configuration-pins",
       "opened/state/wizard/community-pin-journal",
       "opened/keys",
+      "opened/setup",
       "opened/setup/public",
+      "state",
       "state/data",
+      "state/maintenance",
       "state/plans",
       "state/wizard",
       "state/service",
       "keys",
+      "setup",
       "setup/public",
       "lease",
       "agent",
       "handoff",
     ]) {
-      await mkdir(join(dir, sub), { recursive: true, mode: 0o700 });
+      await mkdir(join(dir, sub), { mode: 0o700 });
     }
     const rev1 = await preparePin(new TextEncoder().encode('{"rev":1}'), "application/json");
     const rev2 = await preparePin(new TextEncoder().encode('{"rev":2}'), "application/json");
@@ -1847,20 +1857,34 @@ test("Review 5 & 6: repair prefers signed installation plan over stale wizard pl
   const rev2Cid = f.rev2.uri.slice(7);
 
   // Write the genuine signed installation plan (plans/web2-original.json).
-  await mkdir(join(f.root, "plans"), { mode: 0o700 });
+  await mkdir(join(f.root, "plans"), { recursive: true, mode: 0o700 });
   const originalPlan: Web2InstallPlan = {
-    schema: "pirate.web2-install-plan/1",
+    schema: "pirate.linux-web2-install-plan/1",
     planId: "plan-1",
-    generation: 1,
-    durableScope: "1".repeat(64),
     installationId: f.installationId,
-    hostFingerprint: "e".repeat(64),
+    durableScope: "1".repeat(64),
+    generation: 1,
+    draft: f.savedDraft,
     releaseArtifactDigest: h("b"),
     releaseSourceDigest: h("c"),
     targetDigest: "d".repeat(64),
-    registrationAuthority: { registrar: f.base.policy.registrar, registrarRevision: f.base.policy.registrarRevision },
-    draft: f.savedDraft,
-    createdAt: NOW,
+    hostFingerprint: "e".repeat(64),
+    enrollment: {
+      schema: "pirate.linux-web2-enrollment-evidence/1",
+      transactionHash: REG_TX,
+      registrationBlock: String(BigInt(f.base.policy.deployment.deploymentBlock) + 1n),
+      registrationBlockHash: REG_BLOCK_HASH,
+      safeBlock: String(BigInt(f.base.policy.deployment.deploymentBlock) + 10n),
+      safeBlockHash: SAFE_BLOCK_HASH,
+      observedAt: String(NOW),
+      configurationRevision: 1,
+      configurationSha256: f.rev1.sha256.slice(2),
+    },
+    registrationAuthority: {
+      registrar: f.base.policy.registrar,
+      registrarRevision: String(f.base.policy.registrarRevision),
+      maxSafeBlockAgeSeconds: String(f.base.policy.maxSafeBlockAgeSeconds),
+    },
   };
   await writeFile(
     join(f.root, "plans", "web2-original.json"),
