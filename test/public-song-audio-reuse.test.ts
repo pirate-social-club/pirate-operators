@@ -1937,22 +1937,17 @@ test(
         ),
       ]);
       b5ResumeD1.resolve();
+      const is404 = (err: unknown) =>
+        err instanceof CommunityError && err.status === 404 && err.code === "public_song_not_found";
       const revStaggeredB = publicSongAudio(input, intent.postId);
+      const revRejections = Promise.all([
+        assert.rejects(() => revA, is404),
+        assert.rejects(() => revOverlappedB, is404),
+        assert.rejects(() => revStaggeredB, is404),
+      ]);
       await new Promise((resolve) => setTimeout(resolve, 10));
       revRelease.resolve();
-
-      await assert.rejects(
-        () => revA,
-        (err: unknown) => err instanceof CommunityError && err.status === 404 && err.code === "public_song_not_found",
-      );
-      await assert.rejects(
-        () => revOverlappedB,
-        (err: unknown) => err instanceof CommunityError && err.status === 404 && err.code === "public_song_not_found",
-      );
-      await assert.rejects(
-        () => revStaggeredB,
-        (err: unknown) => err instanceof CommunityError && err.status === 404 && err.code === "public_song_not_found",
-      );
+      await revRejections;
       assert.equal(
         configCalls - configsBeforeRev,
         1,
