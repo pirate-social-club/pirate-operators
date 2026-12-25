@@ -105,6 +105,11 @@ export function singableLines(line: TimedLine, maxMs: number): TimedLine[] {
   });
 }
 
+/** Whether a song can be sung without the lines that its alignment gives no
+ * length: three quarters of its published sung lines must remain. */
+export const enoughLines = (kept: number, published: number) =>
+  kept > 0 && kept * 4 >= published * 3;
+
 /** Whether a part's words are its text, spaces aside: those between words, and
  * those in a label such as "[Chorus x2]", which the provider times as one word. */
 function wordsMakeText(part: ManifestLine) {

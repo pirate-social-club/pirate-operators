@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { Miniflare } from "miniflare";
 import { alignmentOperation } from "../packages/alignment/operation.ts";
 import { hashText } from "../packages/community/common.ts";
+import { providerRequest } from "../packages/moderation/provider-http.ts";
 import {
   ALIGNMENT_RESPONSE_BYTES,
   ALIGNMENT_REQUEST_BYTES,
@@ -258,10 +259,13 @@ test("alignment status and denied authority cannot reserve a revision or poison 
     await f.dispose();
   }
 });
-test("the worst escaped bounded receipt and result fit one actual D1 row through restart", async () => {
+test("the largest answer and result fit one actual D1 row through restart", async () => {
   const f = await fixture();
   let sends = 0;
-  const body = "\0".repeat(ALIGNMENT_RESPONSE_BYTES),
+  // Quotes to escape, somewhat more of them than the provider sends.
+  const body = '{"text":"a"},'
+      .repeat(ALIGNMENT_RESPONSE_BYTES / 13 + 1)
+      .slice(0, ALIGNMENT_RESPONSE_BYTES),
     raw = { ...receipt, body, bodySha256: hashText(body) },
     largeIntent = {
       ...intent,
@@ -305,6 +309,39 @@ test("the worst escaped bounded receipt and result fit one actual D1 row through
     assert.equal(sends, 1);
   } finally {
     await f.dispose();
+  }
+});
+test("an answer too large to store is final and never asked for again", async () => {
+  for (const [label, body] of [
+    ["over the limit", "a".repeat(ALIGNMENT_RESPONSE_BYTES + 1)],
+    ["at the limit, every byte escaped sixfold", "\0".repeat(ALIGNMENT_RESPONSE_BYTES)],
+  ] as const) {
+    const f = await fixture();
+    let sends = 0;
+    const ports = {
+      authorize: async () => {},
+      send: async (received: (r: typeof receipt) => Promise<void>) => {
+        sends++;
+        await providerRequest(
+          new Request("https://provider.example"),
+          { request: async () => new Response(body) },
+          received as Parameters<typeof providerRequest>[2],
+          ALIGNMENT_RESPONSE_BYTES,
+        );
+      },
+      interpret: () => assert.fail("there is no answer to read"),
+    };
+    try {
+      for (let run = 0; run < 3; run++)
+        assert.equal(
+          (await alignmentOperation(f.db, identity, grant, intent, ports)).state,
+          "unavailable",
+          label,
+        );
+      assert.equal(sends, 1, label);
+    } finally {
+      await f.dispose();
+    }
   }
 });
 test("oversized intents cannot reserve a slot and oversized results retain the receipt without another send", async () => {

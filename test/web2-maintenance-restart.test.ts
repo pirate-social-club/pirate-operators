@@ -52,11 +52,13 @@ before(async () => {
           constructor(ctx, env) {
             const deliveries = [];
             // The server's clock runs ahead for as long as this process lives.
-            if (env.AHEAD) { const real = Date.now; Date.now = () => real() + Number(env.AHEAD); }
+            const real = Date.now;
+            if (env.AHEAD) Date.now = () => real() + Number(env.AHEAD);
             super(ctx, { ...env, CONSUMER: {
               async scheduled({ scheduledTime }) {
                 deliveries.push(scheduledTime.getTime());
-                if (env.TICK === "failed") throw new Error("fixture_outage");
+                if (env.TICK === "corrected") Date.now = real;
+                if (["failed", "corrected"].includes(env.TICK)) throw new Error("fixture_outage");
                 if (env.TICK === "interrupted") return new Promise(() => {});
                 return { outcome: "ok", noRetry: false };
               }
@@ -378,6 +380,20 @@ for (const kind of ["finished", "failed", "interrupted"])
     assert.ok(right.nextAt > start && right.nextAt <= Date.now() + 300_000, "and the one after it comes in time");
     assert.equal(right.alarm, right.nextAt);
   });
+
+test("a tick begun under the wrong clock that fails after the correction does not move the next one", { timeout }, async t => {
+  const { bootBindings } = await lab(t);
+  const ahead = 31 * 86_400_000;
+  const config = { MAINTENANCE_CONFIGURATION: JSON.stringify({ ...prior, retryDelaySeconds: 2 }) };
+  const failed = await bootBindings({ ...config, AHEAD: String(ahead), TICK: "corrected" });
+  assert.ok(failed.scheduledAt > Date.now() + ahead - 60_000 && failed.nextAt <= Date.now() + 2_000,
+    "only its own date is wrong, the retry is near");
+  const retried = await bootBindings(config, true, 10_000);
+  assert.equal(retried.last?.id, failed.tick);
+  assert.equal(retried.last?.outcome, "ok");
+  assert.ok(retried.nextAt <= Date.now() + 300_000, "the one after it comes in time");
+  assert.equal(retried.alarm, retried.nextAt);
+});
 
 test("a far tick of the version before is brought back by the start that takes it over", { timeout }, async t => {
   const { boot, disk } = await lab(t);

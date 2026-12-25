@@ -60,6 +60,23 @@ export interface AlignmentResult {
   words: AlignedWord[];
 }
 
+/** An entry of the provider's word list that holds several words: it returns a
+ * phrase in brackets, "(row with me)", as one. */
+const isPhrase = (text: string) =>
+  /\s/u.test(text) && !/^\s+$/u.test(text) && !isSectionCue(text);
+
+/** Whether an answer has such an entry. Earlier releases refused it for that. */
+export function hasPhrase(value: unknown) {
+  const words = (value as { words?: unknown } | null)?.words;
+  return (
+    Array.isArray(words) &&
+    words.some(
+      (word: { text?: unknown } | null) =>
+        typeof word?.text === "string" && isPhrase(word.text),
+    )
+  );
+}
+
 /** Provider text must reproduce the exact accepted transcript. Public timings
  * retain existing occurrence IDs; section cues never become sung words. */
 export function alignmentResult(
@@ -134,7 +151,8 @@ export function alignmentResult(
   // Word entries with an invalid shape, timing or loss make the whole
   // response unavailable, exactly as in the centralized adapter.
   const wordEntries: Timing[] = [];
-  let previousEnd = 0;
+  let previousEnd = 0,
+    phrase = false;
   for (const entry of response.words) {
     const row = object(entry);
     exact(row, ["text", "start", "end", "loss"]);
@@ -144,13 +162,14 @@ export function alignmentResult(
     // The real provider includes whitespace separators and whole section
     // labels in this list. Validate their timing, then omit separators.
     if (/^\s+$/u.test(t.text)) continue;
-    insist(!/\s/u.test(t.text) || isSectionCue(t.text), "invalid_alignment_word", 503);
+    phrase ||= isPhrase(t.text);
     wordEntries.push({ ...t, startOffset: -1, endOffset: -1 });
   }
   // The centralized adapter uses word timings only when every word binds to
-  // its exact character span; otherwise it keeps the character timings.
+  // its exact character span; otherwise it keeps the character timings. A
+  // phrase has no times for its single words, so its characters give them.
   const bound =
-    wordEntries.length > 0
+    wordEntries.length > 0 && !phrase
       ? wordsBindToCharacters(lyrics.sourceText, characters, wordEntries)
       : null;
   const mode = bound ? "word" : "character",
