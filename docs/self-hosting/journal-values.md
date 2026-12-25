@@ -2,6 +2,8 @@
 
 A fresh managed installation needs two journal values for each service and two evidence digests. The services check only their form, and compare the journal values with the ones saved at `init`. `harness/launch-journal-values.ts` makes the journal values and takes the digests from the files that prove them. `harness/launch-evidence-capture.ts` fetches those files. You never choose a value or type a reply.
 
+[The publishing handoff](launch-break.md) runs the custody steps itself, and its action `init-seal` proves that both databases are empty. The steps below for the databases are for a setup by hand.
+
 | Value | Where it goes | What proves it |
 | --- | --- | --- |
 | `epoch` | `journal` of the publishing and of the recognition settings, a different one in each | `installation.json`, through the config and the signed package it commits to |
@@ -19,7 +21,7 @@ A fresh managed installation needs two journal values for each service and two e
 | Before `intent` | Capture the inventory, run `custody` and write its digest into `catalog-custody.json` |
 | After `deploy`, before `init` | Capture the databases and run `journal`. Do not run `init` unless it succeeds |
 
-The first step cannot prove an empty database, because the settings are signed before the databases exist. The signed anchor is only a promise until `journal` has checked it. `init` does not require that check, so the reviewer must.
+The first step cannot prove an empty database, because the settings are signed before the databases exist. The signed anchor is only a promise until `journal` has checked it. `init` does not check it, so the reviewer must see `journal` succeed first.
 
 ## Rules for every file
 
@@ -37,7 +39,9 @@ The capture command sends each read itself, follows every page of a list and rec
 | `inventory` | Every Worker and queue of the Cloudflare account | `CLOUDFLARE_API_TOKEN` |
 | `databases` | Both deployed D1 databases, from the primary | `CLOUDFLARE_API_TOKEN` |
 
-Set the token only for this command, from the secret store and never as an argument. The command does not print or save it. It leaves out every ACRCloud or Cloudflare field whose name contains `secret`, `token` or `password`, and keeps only the name and type of each Worker binding. The capture command checks the ACRCloud access key in memory and saves only its verified digest in `accessKeySha256`. Keep the file private.
+Set the token only for this command, from the secret store and never as an argument. The command does not print or save it. It saves only the fields that the checks need, and of a Worker binding only the name and type. It checks the ACRCloud access key in memory and saves only its digest as `accessKeySha256`. Keep the file private.
+
+A fourth command, `names --account <ID>`, lists the names of all Workers, queues, databases and buckets of the account. It prints them, with the time each Worker was deployed, and writes no file. The handoff uses it to see that the names of the new installation are free and that the account has not changed since the inventory.
 
 A readback has this form. Do not edit it.
 

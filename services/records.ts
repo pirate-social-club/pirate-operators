@@ -1,4 +1,4 @@
-// The operator's learning-records publisher (docs/deferred/learning-records-contract.md).
+// The operator's publisher for contracts/LearningRecords.sol.
 // A finalized karaoke result is published only when its learner consented on
 // the live socket. Each write is an intent in the durable sender, persisted
 // before any RPC call, and the stages run strictly in order: open the attempt,
@@ -50,7 +50,7 @@ import { signatureChainId } from "./service-call.ts";
 
 /**
  * Gas limits with headroom over MegaETH testnet measurements
- * (docs/megaeth-testnet.md): open 380,190, one line about 230,000, and a
+ * from November 2026: open 380,190, one line about 230,000, and a
  * 40-line completion 283,019. Completion reads every line, so it scales.
  * Unused gas is not charged.
  */

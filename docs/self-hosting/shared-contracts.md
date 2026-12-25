@@ -2,7 +2,7 @@
 
 A new community uses contracts that already exist on MegaETH testnet: the Directory, the Posts contract, the Dance capture policy and the chain's fee oracle. [`shared-contracts-6343.v1.json`](shared-contracts-6343.v1.json) is version 1 of the verified record of them.
 
-Version 1 was verified live on chain 6343 at safe block `38184649` (`0x154f248b8cca141adbdc38cb5ee8cfa512be3b7f10a23175cfcb085b888ca008`) on `2026-12-21T23:26:13Z` using two reads (`https://carrot.megaeth.com` from the operator workstation and `https://timothy.megaeth.com` from the independent outside viewer host `149.5.178.157`), and every address, code hash and template hash matched Install B's real contract inputs. Its `status` is `verified-live-6343`.
+Version 1 was verified live on chain 6343 at safe block `38184649` (`0x154f248b8cca141adbdc38cb5ee8cfa512be3b7f10a23175cfcb085b888ca008`) on `2026-12-21T23:26:13Z` using two reads (`https://carrot.megaeth.com` from the operator workstation and `https://timothy.megaeth.com` from an independent host elsewhere), and every address, code hash and template hash matched Install B's real contract inputs. Its `status` is `verified-live-6343`.
 
 Each entry records its `value`, the `source` (either a repository file or a live chain read), and the `liveCheck` performed.
 

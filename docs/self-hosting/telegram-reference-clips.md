@@ -1,25 +1,27 @@
-# Optional voice examples for Telegram study
+# Voice examples for the Telegram bot
 
-Publishing a song does not generate voice examples. In a fresh community without examples, the bot asks the learner to repeat a line using a text prompt. Learners can still answer with a voice message.
+No setup or upgrade can switch voice examples on yet. The bot shows each line as text, and learners answer with a voice message. Posting a song makes no voice examples.
 
-For a local Web2 install with signup-free Telegram enabled, an operator can supply reviewed examples for one selected song. Selecting a post limits the bot catalogue to that post. Only include recordings cleared for public distribution. The public study reference endpoint serves them without sign-in and the bot sends them to Telegram. Removing a binding cannot recall copies already delivered.
+The server can already read reviewed voice examples for one song. It needs the two files below, named as `selectedPostFile` and `referenceAudioFile` in the Telegram part of the signed host policy. Setup writes that part before any song exists, and an upgrade accepts only `mode` and `stateRoot` there.
 
-## Prepare the files
+With a selected song, the bot offers only that song. Anyone can fetch the clips without signing in, and the bot sends them to Telegram. So use only recordings that are cleared for the public. Copies that were already sent cannot be taken back.
 
-Use a new private directory with an absolute, canonical path and mode 0700. Use regular files with mode 0600 owned by the operator. The packer refuses symlinks and hard-linked files.
+## The files
 
-1. Save the selected published song as `post.json` using `pirate.telegram-public-study-post/1`. Include the exact HTTPS origin, chain ID, community ID, posts contract, post ID, publication transaction hash, post manifest SHA-256, audio SHA-256, lyrics SHA-256 and lyric revision. The field names and rules are in `services/telegram-selected-post-catalog.ts`.
-2. Save the approved `pirate.telegram-reference-audio-selection/1` as `pins.json`. It binds the chain, community, contract, post and lyric revision to a list of clips. For each approved study line, record its `lineId`, `lineVersion`, `sha256` and `byteLength`. Use the full lowercase hexadecimal IDs and digests including the `0x` prefix. Check the words and audio against the published lyric manifest before approving the pins.
-3. Place one Ogg Opus voice file per approved line in that directory. Name each file with the full line ID followed by `.ogg`. The packer checks the Ogg signature, length and digest. Listening and checking the codec are operator review steps.
+Use a new private folder with mode `0700`, and files with mode `0600` owned by the operator, without links.
 
-From the source checkout with dependencies installed, run the following command with the directory path substituted.
+1. `post.json` names the published song, with the schema `pirate.telegram-public-study-post/1`: the HTTPS origin, chain ID, community ID, posts contract, post ID, transaction hash, the SHA-256 of the post manifest, the audio and the lyrics, and the lyric revision. The field names and rules are in `services/telegram-selected-post-catalog.ts`.
+2. `pins.json` lists the approved clips, with the schema `pirate.telegram-reference-audio-selection/1`. It repeats the chain, community, contract, post and lyric revision. Each clip has `lineId`, `lineVersion`, `sha256` and `byteLength`. All IDs and digests are lowercase with `0x`. Compare the words and the recording with the published lyrics before you approve a clip.
+3. One Ogg Opus file for each clip, named with the full line ID and `.ogg`.
+
+From a source checkout with its packages installed, pack them:
 
 ```sh
-node deploy/linux/pack-telegram-references.ts /absolute/private/clip-directory
+node deploy/linux/pack-telegram-references.ts /absolute/private/clip-folder
 ```
 
-The command creates `reference.json` once. The entire JSON file including base64 audio must fit within 1 MiB. Keep the original pins for review. Use a fresh directory for a replacement.
+This checks the Ogg signature, the length and the digest of each clip and writes `reference.json` once. The whole file must fit in 1 MiB. Listening to the clips stays the reviewer's work.
 
-Set the optional Telegram policy fields `selectedPostFile` to the absolute path of `post.json` and `referenceAudioFile` to that of `reference.json` before packaging the installation. Keep both files available on restart. A selection file alone still pins existing bucket objects and supplies no bytes. The bundle needs no bucket writer. A changed publication or lyric revision requires a new review and matching files. An omitted line gets a text prompt. A malformed bundle can prevent study from working.
+A line without a clip is shown as text. The clips fit one publication and one lyric revision only. If either changes, make a new folder. The server refuses a bundle that does not match, and the bot then offers no practice.
 
-Before enabling delivery, verify the intended lines on the local installation. For each approved pair, check that `GET /api/public/study-reference/<postId>/<lineId>` returns the reviewed byte count and SHA-256. Confirm a prompt and a new reply after restart using the offline fixture. This procedure does not register a webhook or enable any production service.
+`GET /api/public/study-reference/<postId>/<lineId>` on the site returns a clip, so its length and SHA-256 can be compared with `pins.json`.

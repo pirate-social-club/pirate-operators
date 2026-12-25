@@ -1,409 +1,110 @@
-# Community directory V1
+# Community directory
 
-Current delivery decision, November 14: the [Web2 release plan](../self-hosting/checkpoint-1-pilot-delivery-20261114.md)
-supersedes HNS-required registration/discovery and combined login/publication
-consent below. Web2 and HNS communities share the same on-chain identities and
-publication/discovery rules. The first-song profile disables learning-results;
-consent redesign starts now before Dance integration. Directory, listing and
-indexer changes remain implementation work; historical source/deployment claims
-below are not acceptance of the new design.
+`CommunityDirectoryV3` records which communities exist. For each one it holds the identity, the accounts that control it and publish for it, the digest of its web address, and the address and digest of its public configuration file. One contract serves all communities.
 
-[CommunityDirectoryV1](../../contracts/community/CommunityDirectoryV1.sol)
-implements [ICommunityDirectoryV1](../../contracts/interfaces/community/ICommunityDirectoryV1.sol)
-locally. The [implementation profile](community-implementation.md) defines its
-constructor and URI checks. Local adversarial tests cover on-chain behavior;
-namespace verification, governance/MOSS account acceptance and deployment are
-separate gates.
+This page says who may change what, and what the configuration file contains. The source is [`CommunityDirectoryV3.sol`](../../contracts/community/CommunityDirectoryV3.sol), and [`ICommunityDirectoryV3.sol`](../../contracts/interfaces/community/ICommunityDirectoryV3.sol) lists its functions and events. The [record of shared contracts](../self-hosting/shared-contracts.md) has the address in use.
 
-## Identity and state
+## Identity
 
-One deployment indexes registries on its own chain. The stable community ID is
-`keccak256(abi.encode(block.chainid, registry))`. The registry address and
-`tldHash = sha256(UTF8(canonical TLD label))` are immutable for that entry.
-Canonical labels follow the naming registry's accepted label rules, not a new
-normalizer. The factory must be approved and `isRegistry(registry)` must hold;
-read `registry.factory()` and `registry.tld()` as well. These code/provenance
-checks do not establish HNS delegation or ownership.
+A community has a random 32-byte community key. Its ID is:
 
-Registry replacement creates another ID in V1. Migrating its history or claiming
-it replaces an old community requires an explicit future migration policy.
-Never silently reuse an old ID after an HNS delegation change. Duplicate TLD
-claims can exist in chain history; discovery chooses only the currently verified
-binding. A directory migration also requires an explicit deployment manifest.
+```text
+communityId = keccak256(abi.encode(keccak256("pirate.community/2"), chainId, communityKey))
+```
 
-Configuration contains the controller, publication account, OperatorPayments
-and LearningRecords contract addresses, URI and SHA-256
-digest of the exact JCS bytes at that URI. The public manifest identifies schema
-`pirate.community-config/1`, chain/directory/community/registry/TLD, app label
-and token generation, canonical session/API origin, ordinary HTTPS alias if
-used, HNS ingress choice, public feed endpoint/signing-key ID, controller,
-publisher, those contract addresses, and versioned policy references. The two
-later contract addresses may be zero during first-song setup; clients must
-disable the corresponding operation rather than infer a deployment. Nonzero
-addresses must have code on this chain and their selected deployment/interface
-must be verified. Indexers retain address history and start blocks across
-changes; changing a pointer does not erase prior records. Private provider credentials,
-wallet-to-author mappings and deployment state do not belong in it.
+The ID does not depend on the web address, the names, the controller or the publisher, so changing one of them never makes another community. Registration also stores an installation ID, a second random value. The key and the installation ID never change, and the directory accepts each key once. A new key makes a new community, and the posts of the old one do not move to it.
 
-The V1 manifest must include `publisherRevocations`, initially an empty array.
-This is community-controller-authorized feed policy, committed by the manifest's
-on-chain hash; it is not a new Solidity field. Each entry contains a nonzero
-`postsContract`, a nonzero `publisher` (both lowercase 0x-prefixed 20-byte hex),
-and `fromBlock` (canonical unsigned decimal string, no leading zero except "0",
-within uint256 and no later than the configuration event's block). The publisher
-must occur in this community's earlier canonical configuration history. The
-entry applies only to this manifest's chain/directory/community and the named
-post deployment, never other communities using the same publisher.
+## Accounts
 
-Entries are cumulative across canonical config revisions. Later manifests must
-retain every entry unchanged; they may add entries, including an earlier cutoff
-for the same account/deployment. Matching entries combine by the earliest
-fromBlock. The resulting publisher must differ from every revoked publisher for
-the community's covered post deployments. A missing array, removed/altered entry,
-future cutoff, or reselected revoked publisher makes the manifest invalid for
-the compliant feed. The contract still accepts only a URI/hash and does not
-parse or enforce this policy. A client that ignores the policy is not a recovery-
-aware feed. No live JSON validator is supplied by these docs.
+| Account | May do |
+| --- | --- |
+| Admin | Choose the registrar, the verifiers and the listing authority, end all proofs of one kind, and admit registries for Handshake names. It hands over in two steps, `proposeAdmin` and then `acceptAdmin` from the new account |
+| Registrar | Register new communities, until its permission ends or its total is used up. It cannot also be the admin, a verifier or the listing authority |
+| Controller | Change the configuration and the web address of its community, and hand the community to another controller |
+| Publisher | Nothing in this contract. The [posts contract](community-posts.md) accepts posts from this account only |
+| Web2 verifier, namespace verifier | Record or withdraw the proof of a web address, or of a Handshake name |
+| Listing authority | List a community, or take it off the list |
 
-See [publisher recovery](community-posts.md#publisher-compromise-and-recovery)
-for the inclusive block rule, restoration and trust limits. Ordinary publisher
-rotation retains the array and does not retroactively distrust old publications.
+The contract looks at `msg.sender` only, so the controller can be an ordinary account or a smart account. Nobody can act in its place. The admin cannot change a configuration or name another controller, and a lost controller key cannot be replaced. That community must then be registered again with a new community key.
 
-The service and verifier check redundant manifest fields against chain state;
-the contract cannot fetch JSON. Every URI is a bounded immutable `ipfs://`
-reference, at most 512 UTF-8 bytes, with no query or fragment. Require nonzero
-controller, publisher and content hash. The deployment fixes the supported
-factory set and the namespace-verifier and listing-authority accounts; no
-unbounded super-admin or directory upgrade path is implied. For a deployment
-intended to support listings, both authority addresses must be stable
-governance-controlled contracts with signer rotation
-and a defined, tested recovery path. The recommended verifier is a
-[bounded authority contract](namespace-verifier-authority.md) whose service key
-is rotated by a recoverable governance Safe. A separate
-[listing authority contract](community-listing-authority.md) lets its governance
-Safe manage listings and an independent emergency key only remove them. Do not
-bind either directory role directly to a single hot EOA. Deployment
-acceptance must revoke/replace an operational signer while preserving the
-account, directory and posts addresses, configuration and all post IDs. The
-recovery authority must survive loss of an operational signer; it is not a
-claim that an account can recover after every recovery credential is lost.
-The interface defines no Pirate override of community control and no
-lost-community-key recovery bypass.
+## Registration
 
-The approved [disposable first-song profile](disposable-first-song.md) instead
-uses two distinct inert contracts and permanently disables verification/listing.
-It does not need governance custody or these real authority implementations.
-It cannot later install them; enabling listings requires a new deployment.
+`registerHostedCommunity(binding, configuration, originSha256, registrarRevision)` creates a community with configuration revision 1. `originSha256` is the SHA-256 of the web address as text, for example of `https://club.example.org`.
 
-## Configuration publication lifecycle
+The admin gives the registrar its permission with `configureRegistrar(account, validUntil, totalLimit, expectedRevision)`. Each such call raises the revision of the permission, and a registration must name the current one. The total counts every registration ever made and never goes down. The zero address with a zero end time turns registration off.
 
-Pin and verify configuration manifests before publishing their references, just
-as for [post manifests](media-publication.md). This applies to initial
-`registerCommunity`, every `configure` (including routine address changes and
-incident rotation), and `acceptControllerTransfer`. A missing current config
-withholds the community's whole compliant feed, not just one post.
+The hosted registration service sends the registration. Before that it reads the configuration file from IPFS, and `/.well-known/pirate-community.json` from the web address over HTTPS, and compares both with the registration that the controller approved.
 
-The operator service first reads canonical directory state and prepares the exact
-next configuration. Validate the complete schema, chain/community identity,
-controller/publisher and contract addresses, plus cumulative revocations against
-the retained canonical history. Serialize JCS once, compute SHA-256 over those
-exact bytes, and durably pin the immutable IPFS object. Confirm pin completion,
-then retrieve through the configured consumer retrieval path and verify the CID,
-exact byte digest, schema and chain bindings. An upload response or a hash of
-local bytes alone is insufficient. Retain the CID, digest, pin status and
-retrieval result with the publication job; never record private credentials.
+## Configuration
 
-Only then submit the matching URI/hash and expected revision. Reconcile canonical
-state immediately before submission. If a concurrent change invalidates the
-prepared configuration, rebuild and repeat validation rather than updating only
-the expected revision. A failed pin, unavailable body or mismatch holds the
-transaction for retry; incident urgency does not bypass this order.
+The contract stores the controller, the publisher, the addresses `operatorPayments` and `learningRecords`, and the IPFS address and SHA-256 of a file. It cannot read that file. The file is canonical JSON, with sorted keys and no spaces, of at most 64 KiB. `parseWeb2Configuration` in `packages/community/web2-config-manifest.ts` accepts exactly these fields. Addresses and digests are in lower case.
 
-For a transfer, complete the same preparation before `proposeControllerTransfer`
-so the receiving account can review the exact committed body. Before acceptance,
-the receiving account's client independently retrieves and verifies that same
-URI/hash and checks the live proposal ID, base revision, expiry and full
-configuration hash. Do not rely on the proposer's earlier availability check.
-If content cannot be verified, do not accept. Changed bytes or configuration
-require a replacement proposal; they cannot be substituted under the old ID.
+| Field | Content |
+| --- | --- |
+| `schema` | `pirate.community-config/4` |
+| `chainId`, `directory`, `postsContract` | The chain and the two shared contracts |
+| `communityKey`, `communityId`, `installationId` | The identity |
+| `configurationRevision` | The revision that this file belongs to, starting at 1 |
+| `controller`, `publisher` | The two accounts |
+| `operatorPayments` | The zero address on an installed community |
+| `learningRecords` | The community's `LearningResultsV5`, or the zero address |
+| `app` | `label`, the name of the community, and `origin`, its web address |
+| `feed` | `endpoint`, which is the web address followed by `/api/feed`, and `signingKeyId` |
+| `policies` | `admission`, the version and digest of the publishing policy; `moderationSigner`; and `recognition`, the profile of the service that checks songs |
+| `publisherRevocations` | Publishers whose later posts are not trusted, see [below](#revoking-a-publisher) |
 
-Keep current and historical config objects pinned and available for replay;
-rotation or transfer must not unpin the previous revision. Monitor availability
-and retry verified retrieval through another configured IPFS gateway as needed.
-A successful preflight is point-in-time evidence, not a perpetual availability
-guarantee. If content later disappears, the feed still follows its fail-closed
-policy until verified retrieval succeeds. These are service/client acceptance
-requirements; the directory cannot fetch JSON, and this PR adds no uploader,
-availability monitor or manifest validator.
+An installed community has the policy `pirate-owner-catalog/2026-11-13/1`. Only this policy has a `recognition` profile, and it must have one. The signer in that profile must differ from the controller, the publisher and the moderation signer.
 
-## Authorization and replay protection
+The IPFS reference in the contract is `ipfs://` and a CID, at most 512 bytes long. The contract also accepts older CIDs and paths. The programs accept only a CIDv1 without a path, with a SHA-256 digest.
 
-The current `registry.admin()` registers its own entry by an account transaction.
-Require `msg.sender == registry.admin()` and `configuration.controller == msg.sender`.
-The contract derives tldHash from the registry's canonical `tld()`, checks its
-`factory()` against the deployment's fixed approved factory set, and checks that
-factory's `isRegistry(registry)`. Check the expected clone/implementation profile;
-arbitrary contracts cannot establish provenance just by returning familiar values.
-No Pirate signature, HNS verification or listing approval is needed to register.
+## Publishing a configuration
 
-Registration is once per community ID, creates config revision 1, emits both
-registration and configuration events, and starts with listing=false,
-listingRevision=0 and verificationRevision=0. A factory clone of a claimed TLD
-is not its official namespace. Anyone able to create a genuine factory registry
-and act as its admin can self-register and publish under that registry's ID;
-Pirate discovery still requires independent HNS verification and listing.
-This supports independent publication without treating unverified claims as
-discoverable. The fixed factory profile remains a protocol compatibility limit,
-not a per-community approval queue.
+A configuration file is on IPFS before the chain names it.
 
-Only `msg.sender == current controller` can call `configure`. The submitted
-controller must remain the current one. The expected config revision must match,
-then it increments once. Publisher/address/config changes clear any pending
-controller transfer and stale namespace verification. Registry admin authority
-is used only for bootstrap: a later registry-admin change cannot seize an existing
-directory entry. A deliberate community-controller transfer is separate.
+1. The setup builds the complete next file, computes its IPFS address and SHA-256, and pins it with the community's own Filebase account.
+2. Only then the transaction is sent. A change names the revision that it replaces. If the community has changed in the meantime, the contract refuses it, and no transaction takes effect twice.
+3. Every file stays pinned. A reader goes through all revisions from the first one, and nobody can post while one of them cannot be read. If the community's Filebase bucket is lost, the Wizard stores the files again in the new one.
 
-Controller transfer uses two account transactions. The current controller calls
-`proposeControllerTransfer` with the exact next configuration, its current
-revision and a future deadline. Require a nonzero, different next controller.
-Store a per-community, strictly increasing proposalId, baseRevision, deadline,
-proposedController and `configurationHash = keccak256(abi.encode(configuration))`.
-This ABI hash commits every field, including the URI; the inner sha256Digest
-still binds the JCS manifest bytes. Replacing a proposal emits a cleared event
-for the previous proposal and consumes a new ID. IDs never reset after clearing.
+### What an installed community accepts
 
-The proposed controller calls `acceptControllerTransfer` from its account with
-the proposal ID and exact configuration. Require its sender, the stored hash,
-unchanged base revision and `block.timestamp <= deadline`. Acceptance increments
-the config revision, installs the configuration, clears the proposal and emits
-ConfigurationPublished. Only the current controller may cancel a specific
-proposal. Clearing on cancellation, replacement, acceptance or configure emits
-ControllerTransferCleared; a getter reports proposalId=0 when none is pending.
-Old, expired or replaced proposals cannot be accepted. Every failed call leaves
-directory state unchanged. There is no Pirate recovery override.
+Registration makes revision 1, in which `learningRecords` is the zero address. A site with songs only keeps it. On a site with Study, Karaoke or Dance the owner's [fourth approval](../BARE-SERVER-GUIDE.md#approval-4-turn-on-study-karaoke-and-dance) calls `configureHostedCommunity` and makes revision 2, which differs only in naming the community's `LearningResultsV5`.
 
-These are calls from the authorized account, not necessarily transactions whose
-outer sender is that account. A smart wallet may execute them through its own
-validated call path. Check `msg.sender`, never `tx.origin`, a relay address or
-an address supplied in calldata. The wallet transaction binds chain, destination
-and calldata; revisions/proposal IDs protect application-level retries. A relay
-calling the directory directly has no authority. The directory accepts no
-detached ECDSA/ERC-1271/ERC-8010 consent blob in V1.
+The contract allows further changes, but an installed community must never make one. The site and the hosted services accept no other configuration: posting stops, the site does not start again, and putting the old values back is one more change. This covers the publisher, the controller and the web address. The guide says what to do [if somebody else may have the publisher's key](../BARE-SERVER-GUIDE.md#if-somebody-else-may-have-the-publishers-key).
 
-An exact retry after success returns the retained receipt through the service;
-it does not increment the revision again. A repeated raw contract call reverts
-on its consumed revision/registration/proposal. Uncertain receipts remain pending
-until reconciled against canonical state.
+### Revoking a publisher
 
-## Operator bootstrap and recovery
+`publisherRevocations` says which posts of an earlier publisher are not trusted. It is a decision of the controller in the configuration file, and the contract does not know it. Every community starts with an empty list. An entry has `postsContract`, `publisher` and `fromBlock`, a decimal block number as text.
 
-The registry admin and community controller need not be MOSS accounts. V1
-supports an ordinary operator EOA making testnet bootstrap transactions with
-its own bounded gas budget. Treat that account as temporary: the wizard must
-track handoff to a controller account with demonstrated independent recovery
-before mainnet or real-user onboarding. Testnet first-song acceptance can count
-with the EOA; recovery readiness is a separate tracked result. A
-[Safe governance account](governance-accounts.md) is another candidate alongside
-MOSS. Each selected profile must pass its own recovery acceptance; successful
-execution or code presence alone is insufficient. The receiving account must
-execute acceptance. Keep the EOA controller until acceptance is confirmed; a failed
-initialization or expired proposal must not surrender control. Registry-admin transfer, publisher changes
-and community-controller transfer are separate authorities; transferring this
-directory entry alone does not move the registry admin or service credentials.
-A directory intended to support Pirate listings still requires the stable
-controlled authorities specified above. The separate
-[disposable first-song profile](disposable-first-song.md) uses two inert contracts
-and permanently disables verification/listing, without Safe or service-key setup.
-It cannot later enable discovery; replacing it changes the posts address and song keys.
+- `publisher` published for this community in an earlier revision, and is not the publisher of the new one.
+- `postsContract` is the community's own, and `fromBlock` is not later than the block of the new configuration.
+- Later files keep every entry unchanged and may add more. Of two entries for one publisher, the earlier block counts.
 
-An EOA has no protocol key-reset or recovery mechanism. If its private key is
-lost without a usable backup, or an attacker has taken control and no trusted
-handoff can be completed, neither the registry admin nor Pirate can recover the
-directory entry. A registry-admin transfer cannot overwrite an existing entry.
-A still-authorized publisher might continue writing under the old config, but
-that does not restore controller authority or the ability to rotate it safely.
-If access remains, a legitimate handoff may contain a compromise; this two-step
-protocol does not guarantee winning a race against a stolen controller key.
+[Community posts](community-posts.md#posts-of-a-revoked-publisher) says what readers then do. The readers support this today, but an installed community cannot use it, because it accepts no new publisher.
 
-Within the existing shared directory/posts deployment, restoring community
-control then requires a new registry and registration, producing a new
-communityId. The old community and post history remain on chain; they are not
-moved or erased. Even reusing a postId under the replacement community yields a
-different publication/streak key. There is no automatic history, author, grade
-or streak migration. Any successor link or migration needs its own explicit
-policy and authority checks. Replacing shared contracts is a different deployment
-migration, not a per-community recovery override.
+## Handing over control
 
-The wizard may complete the testnet first-song milestone with an EOA without
-waiting for MOSS or Safe recovery acceptance. Its receipt must identify testnet,
-the controller address/type and incomplete recovery; it is not production readiness.
-Its controller step must track `bootstrap-only`, `handoff-proposed`,
-`acceptance-pending`, `recovery-pending` and `recovery-verified`. Save the target account/profile,
-proposal ID, base revision, expiry and transaction receipts without secrets.
-On resume, re-read canonical directory state; an expired/replaced/cancelled
-proposal returns to bootstrap-only if the EOA still controls the entry. Reconcile
-any other completed handoff instead of trusting cached workflow state. An
-orphaned acceptance loses completion.
-An accepted handoff whose recovery check is still outstanding is recovery-pending:
-the new account already controls the entry, and the EOA no longer has authority.
-Verify the selected account's recovery before accepting wherever possible.
-Mark recovery-verified only after the chosen confirmation policy establishes
-the receiving controller and an actual signer-loss/independent-recovery check
-for that account has passed without changing its address. Record which credential
-losses/compromises that profile covers and prove the retired operational signer's
-requests are refused. Do not promise recovery from a stolen root/delegation key
-unless the account profile establishes it. Merely rotating a
-still-accessible signer, simulating a call, possessing a second copy of the same
-key or enrolling a passkey does not prove independent recovery.
+The contract can give a community to another controller in two transactions. The current controller calls `proposeControllerTransfer` with the complete next configuration and a deadline. The new controller calls `acceptControllerTransfer` from its own account with the number of the proposal and the same configuration, before the deadline has passed. A new proposal, any change of the configuration or `cancelControllerTransfer` ends the proposal. Its number is never used again.
 
-Recovery-verified is required before mainnet or real-user onboarding, not for
-the testnet first-song completion result. Track it separately from publication
-and playback acceptance so an EOA test run can pass without being described as
-recoverable setup. A pending recovery step remains visible after that run.
-Loss of every recovery credential remains outside the guarantee. This is a
-wizard acceptance requirement, not a new on-chain controller-type check.
-This describes the contract integration path, not a proven first-song journey:
-the directory/posts have local implementations, but the real wizard transaction
-flow still needs acceptance. It does not replace MOSS as the selected ordinary participant
-wallet or the separate Sui/Ika creator activation flow.
+The change also ends the listing and the proofs below. No program here offers it, and an installed community does not accept it.
 
-### MOSS-specific acceptance
+## Verified and listed
 
-The November 4 MOSS test account's first transaction was not demonstrated: it
-held ETH but no USDm, while the inspected CLI defaulted to USDm fees. Before
-selecting MOSS for setup or transfer, prove the actual fee asset, funding and
-successful account execution on the target chain. ETH balance alone is not
-that proof; no gas sponsorship or funded wallet operation follows from this doc.
+A verifier can record two kinds of proof for a community.
 
-The pinned official wallet CLI v0.1.6 bundles Porto 0.2.37 and viem 2.54.6.
-Porto's `core/internal/erc8010.ts` wraps an authorization, initialization data
-and the account signature. Viem's `actions/public/verifyHash.ts` unwraps it and
-uses an authorization-list simulation for an undelegated account, or ERC-1271
-with the inner signature when matching delegation exists. This source evidence
-does not prove the actual browser SDK's output or successful wallet acceptance.
+| | Web address | Handshake name |
+| --- | --- | --- |
+| Call | `verifyWeb2` | `attachHns` |
+| Longest validity | 30 days after the observation | 24 hours after the observation |
+| Ends early | When it is withdrawn, or the web address or the controller changes | When it is withdrawn, the controller changes, or the registry has other code than the admitted one |
 
-A zero-code account cannot be assumed to verify a passkey through ERC-1271,
-and a wrapped account signature is not a plain ECDSA signature. V1 therefore
-uses account transactions for both bootstrap and transfer acceptance. The wizard
-must prove the selected MOSS account can execute the required call: delegation
-and initialization may occur in that transaction, or in a confirmed setup
-transaction beforehand if that wallet requires it. A successful RPC simulation
-alone is insufficient. Do not claim an arbitrary first transaction or stripping
-a wrapper establishes correct account consent. No wallet/key operation ran here.
+`isDiscoverable` is true while the community is listed and at least one proof is valid. A new proof never puts a community back on the list. None of this touches posting: the posts contract asks only for the publisher and the configuration revision.
 
-The bootstrap test must start from actual empty code, register through the
-account and observe the intended directory sender/config. Repeat with an already
-activated account and a fresh receiving account for controller transfer. Verify
-wrong chain, target, calldata, account and unauthorized delegated-key refusal,
-plus failed/retried initialization. EIP-7702 delegation can persist even when
-later transaction execution reverts, so re-read account state on retry.
-See the pinned [CLI source](https://github.com/megaeth-labs/wallet-cli/tree/8c53ee64797ff0f451a8e8bda315d4e744d439b4)
-and [EIP-7702](https://eips.ethereum.org/EIPS/eip-7702).
+A proof is the word of the verifier. The contract checks revisions and times, not DNS, HTTPS or Handshake. An observation must be later than the previous one and than any withdrawal, and not older than the last change of the address or the controller. `setVerificationRoles` changes the verifiers and keeps their proofs. After a verifier's key is stolen, `invalidateWeb2Proofs` or `invalidateHnsProofs` replaces that verifier and ends every proof of that kind, and only later observations count.
 
-## Verification and listing are separate
+A new community is neither verified nor listed, and its site does not depend on either. `services/directory-verification-recheck-runner.ts` is a tool for those who run the directory. It reads `/.well-known/pirate-client.json` at the web address, compares the community ID and the address in it, and records or renews the proof with the verifier's key. It withdraws a proof only if its configuration allows that, and never because the address cannot be reached. No setup or service starts this tool, it cannot check a Handshake name by itself, and nothing here lists a community.
 
-V1 keeps HNS verification as the discovery prerequisite. The HTTPS-first testnet
-path deliberately allows registration, publication, direct post pages and the
-community's own feed while remaining unlisted in Pirate's directory and aggregate
-discovery. An HTTPS origin or domain-control challenge does not satisfy
-`verifyNamespace`; never manufacture HNS evidence or insert a dummy hnsBlockHash
-to list an HTTPS-only community. Raw indexing does not grant discovery status.
+## Reading the directory
 
-On a deployment with working authorities, an existing entry can become
-discoverable later only when the verifier proves
-the matching HNS TLD's binding to that same registry/current config and the
-listing authority lists it. Its publication identity then stays unchanged. If
-the matching namespace cannot be established, a different TLD cannot overwrite
-this entry's immutable tldHash; a new registry creates a new communityId. No
-automatic history migration is implied.
+`readWeb2Community` in `packages/community/web2-directory-reader.ts` reads a community at the chain's safe block, or at the newest block during a setup. It goes through all configurations in order, and checks each file against its digest, its event and the transaction receipt, and the last one against the state of the contract. It refuses the community if anything differs. A profile with schema `pirate.web2-directory/3` names the contract, the digests of its code and interface, and the community.
 
-This later-listing path does not exist on the disposable profile: both immutable
-authorities are inert, even if HNS evidence becomes available. Its replacement
-also changes the posts address and song keys.
-
-HTTPS-only discovery is not a V1 verification type. If that becomes a launch
-requirement, revise the verification model and ABI before deployment, including
-distinct identity/display semantics for HTTPS and HNS claims. Neither the
-directory nor the posts pointer is upgradeable; adding that capability after
-deployment would require a new deployment and an explicit identity/history
-migration plan. The current first-song test scope does not require that extension.
-
-Only the namespace verifier can submit a fresh verification. It checks HNS
-delegation to this chain/registry, current app ownership/records and endpoints,
-and the config/publisher binding. Record the HNS height and block hash, observed
-time, expiry, exact config revision and SHA-256 of the retained evidence body.
-The body also records relevant MegaETH block/hash and endpoint checks. The
-contract stores an attestation, not an on-chain HNS light-client proof.
-
-`verifyNamespace` consumes an exact verification revision, increments it once,
-and requires the current config revision. Require nonzero evidence/block hashes
-and `observedAt <= block.timestamp < validUntil`; expiry must satisfy a bounded
-maximum age fixed by the deployment profile. Evidence must be no older than
-the previous observation. A listing-capable profile without a selected freshness
-bound is not deployable. The disposable profile records a nonzero constructor
-value but cannot attest at all; it does not establish a production age policy.
-Key compromise can forge attestations on a deployment with working authorities;
-this is Pirate's explicit namespace-verification trust boundary. Treat maxVerificationAge as
-an immutable security ceiling, with a selected risk rationale and a measured
-refresh/reader-suppression budget. It bounds each record's lifetime, not an
-ongoing attacker who keeps renewing it; see the
-[evidence-age security rule](namespace-verifier-authority.md#evidence-age-as-a-security-bound).
-
-The [verifier authority design](namespace-verifier-authority.md) separates
-automated attestation from governance signer recovery. Its implementation and
-local integration are prerequisites to a listing-capable deployment; actual
-binding and refresh acceptance precede live listings. None is established by the current directory
-tests. Rotating or pausing its service key does not
-invalidate already recorded attestations; incident response also requires the
-separate listing authority to delist affected communities. Its emergency key
-can do so without waiting for Safe signers, but cannot restore a listing.
-
-Only the separate listing authority calls `setListed`, using an exact listing
-revision. Its governance Safe may list/delist; its restricted emergency path
-may only delist and record a public incident-reason digest. After any delisting,
-only a new governance-authorized listing can restore discovery. It cannot edit
-config, controller, publisher or content. `isDiscoverable` is true only for an
-existing, listed entry with a current, unexpired verification bound to its
-current config. Listing=true requires that predicate except the listing bit.
-Config changes immediately stale the verification. Verification refresh does
-not undo an explicit delisting. Namespace revocation/reorg invalidation requires
-prompt delisting; readers also apply their verified canonical HNS view.
-
-The posts contract checks the community's publisher and config revision, not
-the listing bit. Pirate can stop advertising a community without acquiring
-control over its publications. Conversely, being listed never authorizes a
-community to draw Pirate-funded rewards.
-
-## Required implementation tests
-
-Prove only the current genuine registry admin can bootstrap, the initial
-controller must equal that account, and no caller can overwrite an existing
-entry. Refuse fake factories, self-reported provenance and invalid registry
-profiles. A genuine unverified clone may register and publish but must remain
-undiscoverable; a lookalike TLD must not displace the verified community.
-
-Prove an arbitrary or former controller/publisher cannot change config or
-publish; config revisions cannot replay; and old registry admins have no
-recovery override. Exercise transfer proposal replacement, expiry, cancellation,
-config changes during a proposal, wrong account/hash/revision and duplicate
-acceptance. Verify successful acceptance changes exactly one config revision
-and invalidates old publisher authority. All failed directory calls preserve
-state. Exercise hostile external registry getters and reentrancy during
-bootstrap validation.
-
-Prove an unlisted community can publish from its first registered revision,
-listing expiry/stale-config filtering, delisting without config mutation,
-governance signer rotation without address/identity changes, and deterministic
-ID/event reconstruction. Prove EOA registration and continued controller access
-when a proposed MOSS transfer fails or expires, then acceptance by the correctly
-initialized receiving account. MOSS acceptance is the actual empty-account flow above;
-an ECDSA fixture or a successful compile is not that test. HNS authority and
-browser/gateway acceptance require the independent verifier integration.
-
-Service acceptance must also prove that failed pinning, unavailable retrieval,
-hash/schema mismatch and a stale configuration prevent registration/configure
-submission. Exercise transfer content becoming unavailable between proposal and
-acceptance, replacement of a changed proposal, retained historical pins and a
-routine address update whose config becomes unavailable after submission. The
-last case must withhold the feed until verified retrieval succeeds. These checks
-are not covered by the existing Solidity suite.
+The caller says how old the safe block may be. If it is older, the result has the status `unavailable`. That says something about the chain connection and nothing about the community.

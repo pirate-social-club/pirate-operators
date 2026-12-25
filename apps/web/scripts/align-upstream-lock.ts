@@ -4,7 +4,7 @@
 // Usage: node scripts/align-upstream-lock.ts <bun.lock> [--write]
 //
 // The client starts on the dependency set the centralized client already runs
-// and tests (contract section 7). npm resolves the design system's caret
+// and tests. npm resolves the design system's caret
 // ranges independently of that lockfile, so this script pins the Solid
 // runtime, compiler, design-system and Vite/Tailwind closure to the upstream
 // resolution. Other overlapping packages (Babel internals, browser data) are

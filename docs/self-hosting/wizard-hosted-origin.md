@@ -1,137 +1,45 @@
-# Name-only setup and the application origin
+# Starting without a web hostname
 
-The host can supply `Web2SetupInputs.hostedOrigin` to `createWeb2WizardRuntime`.
-There is no default zone, provider, resolver or trusted key. The hosting operator
-must supply the verifier and issuer adapters, pin their Ed25519 public keys,
-identify the zone operator and arrange routing and TLS for the dedicated zone.
-The Wizard performs no DNS or naming writes. An allocation receipt proves a
-reservation. The registrar must still independently verify the running site.
+No site can start this way yet. [Community addresses](../../README.md#community-addresses) has the requirement: an operator can start with only a Handshake name or only an ENS name. Setup still needs a web hostname, and the Handshake and ENS names that work today only add to it. This page is for whoever finishes the work.
 
-## Paired setup
+The code has one answer to the question how such a site proves its origin. A service gives it an HTTPS address in a DNS zone of the service, `https://c-<40 hex digits>.<zone>`. That is the address of the site. Sign-in, posting and sessions use only this address, and nothing of them moves to another one. The Handshake or ENS name leads visitors there. The registration on the chain does not record the name.
 
-Read `supportedCommunityAddresses` from the Wizard state. An empty list means
-only ordinary DNS is available. For ordinary HTTPS, omit `communityAddress` and
-complete the existing DNS proof. For an enabled name type, add exactly one
-`communityAddress` to the usual `prepare` request. Use `kind` of `ens` with a
-normalized name ending in `.eth`, or `hns` with a bare canonical TLD. The
-current app label limit is 63 characters. The browser never supplies evidence,
-a zone or an origin.
+## What exists
 
-The host verifier attests current control by the selected controller. It must
-account for expiry, delegation, revocation and unavailable observations. The
-Wizard checks the signed evidence digest and time window in Unix seconds.
-The window cannot exceed the enrollment policy's `challengeSeconds`. An expired
-proof needs a fresh check for the same binding before further preparation,
-installation or redemption. This check confers no naming or listing rights.
+| Part | Code |
+| --- | --- |
+| The Wizard offers the name and keeps the signed answers | `apps/community-wizard/server/web2-hosted-origin.ts` |
+| Starts a site with such an address | `deploy/linux/web2-hosted-service.ts` |
+| Confirms that the controller has the name | `services/hosted-name-verifier.ts` |
+| Reserves the address, with one ledger for each zone | `services/hosted-origin-issuer.ts`, `services/hosted-origin-ledger.ts` |
+| Keeps checked copies of the ledger elsewhere | `services/hosted-origin-custody.ts` |
+| Finds a reservation again after the server is lost | `services/hosted-origin-recovery.ts` |
 
-Both signed records cover `hashJson(binding)` as their operation ID. The binding
-includes the name and protocol, display label, controller, server publisher,
-policy hash, persistent host ID, Directory installation and community IDs,
-community key, zone and issuer public key digest. The zone issuer must verify
-the proof and durably reserve one exclusive HTTPS hostname directly beneath
-the configured zone. A repeated operation must return the same reservation,
-including after a timeout or proof refresh. Never recycle the hostname.
+Only tests use these parts. No command, setting or page switches them on. Without them, `supportedCommunityAddresses` in the state of the Wizard is empty, and the owner can only choose a web domain.
 
-The Wizard persists the verified binding before allocation and the signed
-allocation before enrollment. After an interrupted request, reload state.
-If `communityAddress` is retained and preparation is incomplete, use
-`resume-prepare` with the current revision even if `selection` is still null.
-Only `selection.origin` supplies the application origin. The controller's
-enrollment challenge binds that origin and the same Directory installation
-to the configuration and registration commitment. The registrar's existing
-Web2 enrollment does not attest an ENS or Handshake attachment on chain.
+## How it works
 
-Keep sign-in, the API, posting and host-only sessions on that one HTTPS origin.
-A visitor arriving through `club.<tld>`, native ENS or an ENS gateway must open
-the canonical HTTPS app for authenticated actions. No sessions or login proofs
-are transferred across origins. Name resolution, public ingress and installed
-browser acceptance require separate qualification.
+1. The address follows from the issuer's key, the zone, the installation ID and the installation's key. So it is known before the host policy is signed, and the policy names it. Another key or ID gives another address. Calculating it reserves nothing.
+2. The owner enters a Handshake top-level name or a name that ends in `.eth`, with at most 63 characters. An observer of that name system signs who controls the name now. The verifier accepts this for at most `challengeSeconds` of the registration policy.
+3. The issuer checks that signature, asks the server to prove its installation key, and reserves the address in its ledger. A reservation is permanent. A repeat gets the same one, and nobody else ever gets this name or address.
+4. The Wizard saves the proof and the reservation before it goes on. After an interruption `resume-prepare` continues with them. Registration then works as with a web domain.
 
-Run `node --test test/web2-hosted-origin.test.ts` for the offline Wizard flow
-with simulated authorities and a local HTTP handler.
+A site with such an address cannot have an ENS listening page.
 
-## Linux pairing and issuer recovery
+Several rules hold for the ledger. Only one process may write to it. Each reservation counts only after an independent place has confirmed the new state of the ledger, and a checked copy exists. If the confirmation is missing, the zone stays on hold until an independent operator has made sure that the writer is stopped, and has signed the decision. A copy that is behind the confirmed state never becomes the ledger again. An intact SQLite file alone does not show that it is the newest.
 
-For a named installation, compute the candidate HTTPS origin before signing
-the Linux policy and ingress. Use the issuer public key, zone, host installation
-ID and installation public key. Changing any of these inputs before provisioning
-changes the address. Computing it does not reserve the hostname or publish DNS.
-Keep the same signed origin across restarts. Require a separate recovery decision
-if the host loses its installation key. Never reassign the original hostname.
+## What is missing
 
-The packaged CLI calls `runWeb2Service(configurationFile)` with ordinary DNS
-only. Telegram selection is independent. For a dedicated named installation,
-`deploy/linux/web2-hosted-service.ts` provides the named-mode Linux startup
-entry point (`runHostedWeb2Service`, `launchHostedWeb2LocalInstallation`, and
-`openHostedWeb2ServiceInputs`). It reads and verifies a private signed
-installation registry (`pirate.web2-hosted-installation-registry/1`, mode `0600`
-in a `0700` directory) against a pinned Ed25519 `registryTrust` anchor, checks
-pairwise trust independence across the registry anchor and every `OriginScope`
-anchor (`issuer`, `verifier`, `installation.trust`, and enabled namespace
-authorities), verifies that each entry's `expectedOrigin` equals
-`hostedInstallationOrigin(scope)`, and builds a fail-closed
-`SelectWeb2HostedOrigin` callback via `createHostedOriginSelector` before
-delegating to `runWeb2Service(configurationFile, selectHostedOrigin)`. Any
-unknown installation ID, missing or drifted port trust/zone/kinds, or
-unavailable dependency fails closed before acquiring host control. Keep each
-name kind disabled until its authority is ready. Supply the same authenticated
-registry on every restart.
+1. Observers that read the present controller of a Handshake or ENS name. The tests use signed stand-ins.
+2. A remote place for the ledger's confirmed state and its witness, and a lock for one writer. Both interfaces are synchronous today, so a remote one needs a change.
+3. The issuer as a running service, with its DNS zone, routing that checks the host name, and public certificates.
+4. A way to suspend or withdraw an address, or to give it a new controller.
+5. A release that contains this, and a test on a real server for each kind of name.
 
-The signed backend must export `createHostedWeb2BootstrapInputs`. It checks
-the expected origin against the signed policy and parsed ingress before
-opening host control. The Wizard checks it again on allocation and reopen.
-An explicit named selection disables ordinary DNS for that installation.
-There is no CLI, environment, boot JSON or browser switch for this callback.
+## Tests
 
-Run `node --test test/web2-hosted-service-entry.test.ts` for the offline Linux
-startup integration check covering registry verification, fail-closed
-dependency boundaries, ordinary Web2 preservation, and restart consistency for
-both ENS and HNS.
+```sh
+node --test test/web2-hosted-origin.test.ts test/web2-hosted-service-entry.test.ts test/hosted-origin-*.test.ts
+```
 
-## Remaining infrastructure before live hosted naming
-
-This entry point is offline-testable only and does not establish live readiness
-or alter any sealed release image. The following infrastructure remains
-required before live hosted naming can be qualified:
-
-1. Live namespace observers. No live ENS or HNS observer exists in product
-   source yet. Any future HNS test must verify the target TLD's live on-chain
-   ownership, expiry, and resource record read-only through a synced `hsd` or
-   `hnsd` reader before any mutation rather than relying on an inferred HIP-5
-   record literal, and must never use or mutate `.pirate`.
-2. Async remote custody and writer fencing. `OriginCheckpoints` and
-   `ArchiveWitness` remain synchronous local simulations with no independent
-   physical failure domain or external exclusive writer lease. Converting them
-   to an async protocol backed by separately hosted linearizable storage with
-   fencing tokens is required before live issuance.
-3. Live issuer, installation signer, and ingress automation. A deployed issuer
-   service, per-installation `prove` signer, dedicated hosting DNS zone, edge
-   routing with `Host` enforcement, and public port 443 ACME TLS provisioning
-   (serving `/.well-known/pirate-community.json` with `200`, `no-store`, no
-   redirects, and no cached `Age`) remain out of scope for this offline entry
-   point.
-4. Origin revocation and suspension orchestration. As noted in
-   `docs/self-hosting/hosted-origin/CUSTODY.md`, `services/hosted-origin-*`
-   does not include controller transfer, suspension, or revocation workflows.
-   Edge ingress teardown, matching DNS record removal with readback, and ledger
-   tombstoning must be built as net-new operator control-plane scope.
-5. Sealed release packaging and acceptance sequencing. Including this entry
-   point in a deployed candidate requires a fresh reviewed release build and
-   independent ENS and HNS acceptance runs. If Dance is included in the
-   generation-1 `privatePracticeTemplate` and exercised during acceptance, the
-   controller must call `POST /api/dance/songs/:postId` after first-song
-   publication before Dance becomes visible.
-
-The issuer needs a private ledger per zone and an independently retained
-current checkpoint. Provision a fresh ledger only for a new zone. Serialize
-writers through local commit, durable external comparison and readback.
-An uncertain acknowledgement can leave the local ledger ahead of custody.
-Stop and reconcile it independently. Do not reset the ledger or accept a
-checkpoint from the backup. A lost reply after confirmed advancement can be
-recovered by repeating the same operation.
-
-Back up with the writer quiescent. Before admitting a restored copy, stop the
-previous writer and verify the complete snapshot against independent custody.
-A successful SQLite integrity check alone cannot detect an old backup.
-Untracked ledgers require separate reconciliation. The local checkpoint
-fixture does not provide production custody or exclude another writer.
+`test/lab/paired-hns.ts` and `test/lab/paired-ens.ts` run the whole setup in a browser with stand-ins. They are not part of any suite.

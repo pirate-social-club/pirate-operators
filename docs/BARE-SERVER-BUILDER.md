@@ -2,8 +2,6 @@
 
 This file is for the `release_builder` and for people who maintain the product. An operator who installs a site does not need it. The operator’s steps are in [From a bare server to a working community site](BARE-SERVER-GUIDE.md), and the formats and repairs in the [reference](BARE-SERVER-REFERENCE.md).
 
-Text under a heading that ends in “for the earlier release” was written for `586a9e81` and is kept unchanged in meaning. Everything else is for `0647af563dd4e337c753479025033e070cea4c1a`.
-
 ## What the builder hands over
 
 | Item | Goes to | Sent by another route |
@@ -50,17 +48,15 @@ node harness/linux-full-target/operator-tools.ts --head "$HEAD" --tree "$TREE" \
   --contracts "$PWD/out" --node "$NODE" --npm "$NPM" --output "$OUTPUT"
 ```
 
-`--node` and `--npm` come with a packing change that is not in `0647af56` yet. That change is `optools-fix.patch`, made for `9c534f86`. It runs `npm ci --ignore-scripts` for both lock files in a new folder with an empty cache, packs only from there, refuses any other Node, and leaves `operator-signing-helper-cli.ts` out. The packer in `0647af56` packs the Node that runs it and the packages of the checkout, and still includes that command. Do not send out an archive from it.
+The packer runs `npm ci --ignore-scripts` for both lock files in a new folder with an empty cache and packs only from there. It refuses any other Node. It leaves `operator-signing-helper-cli.ts` out.
 
-The archive holds the 26 commands listed in [the guide](BARE-SERVER-GUIDE.md#the-26-operator-commands). `operator-signing-helper-cli.ts` stays in the source checkout. The operator of the signing site runs it there, because it needs the `alchemy` program. Its `package` action also needs a retained dependency folder at a fixed path in one workstation’s home, and a checkout does not replace that. On any other machine it needs a source change first. Its page starts the command with `--import tsx`. Leave that out, because plain Node starts it and `tsx` is not a root package.
+The archive holds the 26 commands listed in [the guide](BARE-SERVER-GUIDE.md#the-26-operator-commands). `operator-signing-helper-cli.ts` stays in the source checkout. The operator of the signing site runs it there, because it needs the `alchemy` program. Its `package` action also needs a retained dependency folder at a fixed path in one workstation’s home, and a checkout does not replace that. On any other machine it needs a source change first.
 
 The release build, [`harness/ci/build-release.sh`](../harness/ci/build-release.sh), packs the archive and runs the start test itself. When you pack by hand, run the test yourself. It is separate from the packing, and it is the only part that runs without a network. It needs `/usr/bin/bwrap`. It unpacks the finished archive into an empty folder and starts each of the 26 commands with an empty home folder. Send its table, `COMMAND-SMOKE.md`, with the archive, and make sure that it names the same SHA-256. Without a passed test for that archive, do not tell an operator that the commands work without a checkout.
 
 ```sh
 OPERATOR_TOOLS_ARCHIVE="$OUTPUT/operator-tools.tar.gz" node --test test/operator-tools-smoke.test.ts
 ```
-
-The test build of 22 December 2026 passed for the 21 commands of that time. It came from `9c534f86d04192654be553d504ccb68c79753bc8` with the packing change, had 45,657 files and the list, and was 231,844,119 bytes. Download, install, pack, unpack and test took 7:37 together on a shared workstation. Its record has zeros in place of the commit, and it was deleted, so never expect its digests in a release. Pack and test again from the release commit.
 
 The archive is not signed, so send its digest by another route.
 
@@ -220,7 +216,7 @@ The single-session handoff needs a binding policy of generation 1 with `publishe
 
 ## Prepare the Worker file once per release
 
-The release builder does this once for the reviewed commit, before any community is selected. See [`docs/self-hosting/managed-worker-prebundle.md`](self-hosting/managed-worker-prebundle.md). It bundles the publishing and recognition Workers so that the operator does not compile them for each community. Run it from the root of the reviewed checkout with Node 24.18.1 and the locked root and Wizard dependencies. Set `WORKERS` to a new absolute path ending in `.json`, in a private `0700` directory outside the checkout. Use letters, digits and hyphens in the file name.
+The release builder does this once for the reviewed commit, before any community is selected. It bundles the publishing and recognition Workers so that the operator does not compile them for each community. Without `--workers` and `--workers-sha256` the installer builds them from source. Run it from the root of the reviewed checkout with Node 24.18.1 and the locked root and Wizard dependencies. Set `WORKERS` to a new absolute path ending in `.json`, in a private `0700` directory outside the checkout. Use letters, digits and hyphens in the file name.
 
 ```sh
 node harness/managed-install-cli.ts --action prebundle --workers "$WORKERS"
@@ -228,9 +224,7 @@ node harness/managed-install-cli.ts --action prebundle --workers "$WORKERS"
 
 The command prints the file name and its `sha256`, which has no `0x`. Put that digest in the reviewed release manifest. An existing file is never replaced. The file holds application code and source hashes only. It contains no community record, credential or approval, and it cannot authorize a deployment. Build a new one for every release.
 
-This work follows [approval 2](BARE-SERVER-GUIDE.md#step-8-approve-the-installation). The owner’s tab, the tunnel, the attended service and the key agent all stay up. The cloud steps belong on the operator machine. They require the managed service accounts, a signed publishing registration, signed recognition settings, an exclusive catalog and the stock launchers named below, which read the credentials from Infisical. They cannot be completed from a fresh VPS alone.
-
-An operator with the operator tools can run the same command, because it works offline. Its time was not recorded.
+An operator with the operator tools can run the same command, because it works offline.
 
 ## Upgrade a site
 
@@ -245,13 +239,11 @@ An installation with paid Live can move to a later release only while it keeps t
 - Wait out anything in progress. The upgrade refuses with `web2_live_paid_capture_active` during a broadcast, `web2_live_paid_replay_unsettled` while a replay is being closed or files are still being stored, `web2_live_paid_quote_open` while a quote is open, at most ten minutes, and `web2_live_paid_purchase_outstanding` until a bought order is used or released. The server releases it when the host opens Live again, from about four days after the payment; waiting alone does not.
 - An upgrade whose new version never passed its check can go back with `--action restore-backup`, only to the backup that this upgrade made. The site stays closed until then, so no order can be newer. After a completed upgrade, recovery is forward only and that action refuses with `web2_restore_paid_live_forward_only`. Before the successor has started, `--action rollback` restarts the installed release.
 
-## Notes moved from the operator steps
+## Notes for a program that stands in for the owner
 
-These lines are for rehearsal tools and for readers of the older documents. The guide or the reference now says what an operator has to do in each case.
+These matter only to a rehearsal tool that calls the Wizard or signs in place of a person.
 
-Use the direct browser Wizard as described there. Do not use the desktop launch tool in [`docs/self-hosting/wizard-operator-launch.md`](self-hosting/wizard-operator-launch.md) for this installation. It always stops the service and pairs again before approval 3, so it cannot use the single-session delivery below.
-
-The page nominates the owner of the publishing permission by itself, and it uses the controller address. This matters only to a rehearsal tool that calls the Wizard’s `publishing-prepare` action directly. It must send exactly `{ "ownerWallet": "<controller address>", "rolesReviewed": true }`. `ownerWallet` is the controller, not the ordinary account whose key signs for that controller. The first value is saved. A later correction is refused with `web2_original_owner_nomination_changed`, so compare it with the controller in the registration before sending.
+The page nominates the owner of the publishing permission by itself, and it uses the controller address. A tool that calls the Wizard’s `publishing-prepare` action directly must send exactly `{ "ownerWallet": "<controller address>", "rolesReviewed": true }`. `ownerWallet` is the controller, not the ordinary account whose key signs for that controller. The first value is saved. A later correction is refused with `web2_original_owner_nomination_changed`, so compare it with the controller in the registration before sending.
 
 Each call in the batch has exactly the fields `address`, `data` and `value`. A tool that looks for `to` finds nothing, so make sure it reads `address`. Both values must be `"0"`.
 
@@ -262,89 +254,6 @@ curl --fail --silent --show-error -H 'content-type: application/json' \
   --data "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"eth_call\",\"params\":[{\"to\":\"$CONNECTED_ACCOUNT\",\"data\":\"0xaffed0e0\"},\"latest\"]}" \
   https://carrot.megaeth.com/rpc
 ```
-
-### Hand over to the permanent service
-
-The administrator [stops the attended session](BARE-SERVER-REFERENCE.md#stop-the-attended-session), confirms it released control, then starts the permanent service. The permanent unit is started by systemd and belongs to no terminal. The operator [funds the publisher](BARE-SERVER-GUIDE.md#step-6-review-sign-and-open-the-setup-page) and confirms the balance. The temporary setup page can disappear before the public site is ready.
-
-[Start the permanent site](BARE-SERVER-GUIDE.md#hand-over-to-the-permanent-service) has the start command. Afterwards, [keep evidence of the run](BARE-SERVER-REFERENCE.md#keep-evidence-of-the-run).
-
-An operator may have a script that does both parts, such as `post-site-check.sh read` and `post-site-check.sh outside` from the rehearsal. It is not part of the release. Record the UTC time of the first outside answer separately.
-
-Do this after the permanent site is up, a song is published and Karaoke works. Run the [payout account check](BARE-SERVER-REFERENCE.md#check-the-payout-account) again before every drawing.
-
-The winner claims the prize in their wallet page and passes the Very palm check. An unclaimed prize expires 30 days after the singing cutoff. An accepted claim does not expire.
-
-- If a pairing code expires or is refused, check the existing tab first, then have the administrator run [the pairing check](BARE-SERVER-REFERENCE.md#check-the-code-and-the-pairing) on the server. Only if it shows that nobody has ever paired, [get a fresh code](BARE-SERVER-REFERENCE.md#get-a-fresh-code-before-pairing). Otherwise ask the operator.
-- If the page is titled “Setup stopped” and says your progress is saved, it is no longer checking. Wait, then choose “Try again”.
-- If the service stops at start with `web2_service_home_mismatch`, `HOME` differs from the signed value. Correct the unit’s setting. Do not change the policy.
-- Until the packet is staged, the page shows “Waiting for publishing” and has nothing to approve. It changes to “Turn on publishing” by itself.
-
-- If songs stay pending for more than an hour, see [Clear a stalled song check](BARE-SERVER-REFERENCE.md#clear-a-stalled-song-check).
-
-## Gaps today
-
-| Gap | State in this release |
-| --- | --- |
-| Retained dependency folder | Closed for registration by the committed lock. Not yet used against a live account. The signing site’s command still needs it |
-| Registrar revision fixed at `9` | Closed. Another revision is accepted when the request names it and the reviewer approves it |
-| Registration commands not qualified live | Partly closed. One staging installation completed `plan`, `create`, `arm-service`, `observe` and `disarm` with an earlier release and the retained folder. The committed lock, `observe-inclusion` and every refusal have no live record |
-| No published contract record | Closed by `shared-contracts-6343.v1.json`, checked live by two readers |
-| No fresh pairing code | Closed. The service adds a new code to its private file until the first pairing |
-| Recovery after a crash or power loss | A guest test covered the permanent units, socket checks and lease takeover with stand-in services. Recovery on the installed server and power loss with unwritten data remain untested. Ask the reviewer to check files left by an interrupted attended session |
-| Publisher gas | Open. The operator sends it by hand |
-| Service key creation | Open. Four keys were created and read back once on staging. The provider refused a duplicate name in a test on 24 December 2026. Two creates of one name at the same moment were not tried |
-| Recognition signer | Open. One staging installation used it, with a key file on an ordinary disk. The command stays labelled rehearsal-only, and the custody command has no live record |
-| Launchers tied to one Infisical setup | Closed. `launch-managed-login.ts` now takes `--login-project`, but it accepts only an installation ID that begins with `pirate-`, and the setup program makes the ID from the hostname |
-| No Cloudflare permission list | Written, not tried live |
-| Catalog exclusivity | Open. ACRCloud cannot show all outside writers, so a person signs for it. Use one project for each site |
-| Journal values | Closed. The capture command has not met a real reply |
-
-The notes below are the older versions, kept for the record.
-
-### Product gaps for the earlier release
-
-These are current limits of the product at `586a9e81` and `6a4597d1`, not steps you missed. The first one stops an installation by anyone outside the project’s own workstation.
-
-| Gap | What it means today |
-| --- | --- |
-| Retained dependency folder | Only one existing workstation can create, open or close a registration service. [Details](BARE-SERVER-GUIDE.md#step-1-prepare-the-operator-machine) |
-| Registrar revision fixed at `9` | An ordinary registration service works only with the project’s shared registrar at that revision. [Details](BARE-SERVER-REFERENCE.md#values-for-the-enrollment-policy) |
-| Registration commands not yet qualified live | Their own pages say so, and those pages name the wrong Cloudflare login. [Details](BARE-SERVER-GUIDE.md#registration-service) |
-| No published contract record | The shared addresses and hashes must come from the operator or a rehearsal record. [Details](BARE-SERVER-GUIDE.md#step-2-community-key-and-contracts) |
-| No fresh pairing code for a detached session | An expired code needs a clean stop and a new start. [Details](BARE-SERVER-REFERENCE.md#get-a-fresh-code-before-pairing) |
-| Publisher gas | Nothing sends it. The operator does it by hand. [Details](BARE-SERVER-GUIDE.md#step-6-review-sign-and-open-the-setup-page) |
-| Service key creation not yet qualified | Its own page forbids real use until a recorded probe passes. [Details](BARE-SERVER-GUIDE.md#four-service-keys) |
-| Recognition signer is rehearsal-only | There is no other signing command. [Details](BARE-SERVER-GUIDE.md#sign-the-registration) |
-| Launchers tied to one setup | One has a fixed Infisical project, all need `app.infisical.com` and `staging`, and none runs the song recovery actions. [Details](BARE-SERVER-GUIDE.md#deploy-once) |
-| No Cloudflare permission list | The list here was worked out from the source. [Details](BARE-SERVER-GUIDE.md#cloudflare-tokens) |
-| Catalog exclusivity | Nothing can prove it. A person signs for it. [Details](BARE-SERVER-GUIDE.md#recognition-catalog) |
-| Undefined journal values | The product checks only their form. [Details](BARE-SERVER-GUIDE.md#journal-values-and-catalog-evidence) |
-
-### What was checked for the earlier release
-
-The commands that set up Docker, Caddy, the account and the directories are not part of the release and have not been run on a server. The account checks, the shared values file, the pairing check, the short restart, the contract and registrar readings, the clean environment function and the cookie transfer are new in this version and have not been run on a server or against the chain either. The dependency check calls the product’s own function. The commands for certificates, keys, measurements and image inspection are not part of the release either. Their calculations were tried only on a workstation, with throwaway values and without Docker. The single-session delivery and the Worker file have automated tests in the repository. Migrating existing data and disaster recovery have yet to be demonstrated. [What has not been shown](BARE-SERVER-GUIDE.md#what-has-not-been-shown) lists the rest.
-
-The detached attended session, the drawing key check, the stop check and the evidence commands were written after the rehearsal below. They have not been run on a server in this form. That release has no recovery after a power cut or a crash of the whole server.
-
-#### Timing of one rehearsal
-
-One installation of `586a9e81` was timed on 21 December 2026, from the start of the server work to the running permanent site. The server already hosted other sites. Scripts did the operator’s work and signed the approvals with a test account, so a person may be slower.
-
-| Part | Elapsed | Active | Waiting |
-| --- | ---: | ---: | ---: |
-| Prepare the server | 0:27:15 | 0:08:34 | 0:18:42 |
-| Open the Wizard | 0:00:27 | 0:00:27 | 0:00:00 |
-| Name the community and connect providers | 0:04:16 | 0:04:11 | 0:00:05 |
-| Approve the installation | 0:21:07 | 0:12:15 | 0:08:52 |
-| Deliver publishing and activation | 0:21:08 | 0:14:07 | 0:07:01 |
-| Start the permanent site | 0:13:00 | 0:13:00 | 0:00:00 |
-| Whole run | 1:29:12 | 0:52:34 | 0:34:40 |
-| Whole run without the outage | 1:16:09 | 0:39:31 | 0:34:40 |
-
-The outage was the unclean exit described [above](BARE-SERVER-REFERENCE.md#after-an-unclean-exit). It lasted 0:13:03, from 22:19:43 to 22:32:46 UTC, and covers the last 0:00:54 of the publishing row and the first 0:12:09 of the last section. The remaining 0:01:59 of the run fell between sections. Rows are rounded.
-
-Of the waiting, 0:15:53 was the product waiting for a safe block: 0:08:52 for the registration and 0:07:01 for the activation. Once the leftovers were cleared, the permanent service took 0:48 from its start command to the first public answer.
 
 ## Appendix: use a server that already hosts a site
 

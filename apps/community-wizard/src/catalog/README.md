@@ -1,9 +1,13 @@
-# Community setup preview
+# Previews of the community setup
 
-Run `npm run storybook` from `apps/community-wizard`. Under `Wizard/Screens/Community preview (prototype)`, Setup, Options and Recovery follow the three rows of the [Community setup board](https://app.paper.design/file/01M78FZSWF8GN1VHBMDE7PQG33/PaK) in order. Storage is the exception: it now comes second, before Domains, and the board still shows it later. Identity covers community images and the Telegram bot profile. Each story name is the frame name. Open `Wizard/Flows/Community preview (prototype)` to replay the interactions. Open `Wizard/Flows/Community identity (prototype)` for the identity examples. The installed wizard is under `Wizard/Screens/Installed Web2`.
+Run `npm run storybook` in `apps/community-wizard`. The pages of the installed wizard are under `Wizard/Screens/Installed Web2` and in the other groups whose names do not say "prototype" or "proposed".
 
-Use fixture values only. Links to provider consoles open real sites. Copied values are examples, including shortened proofs and DNS names relative to the example zone. No preview configures DNS, saves a key, asks for a signature or starts an install. Wait screens show individual snapshots. The optional fourth approval belongs to a separate installation with activities enabled.
+This folder holds the previews of the board "Community setup" in Paper:
 
-`CommunityPreview` owns a draft for one story. The installed entry point must never import it. Keep presentation shared through `src/setup` and `src/design-system.ts`. Add a frame to `screens.ts` and the corresponding story file, then exercise any new journey in `community.stories.tsx`. Run `npm run test:stories` to check rendering, accessibility and layout at the supported widths.
+- `Wizard/Screens/Community preview (prototype)` has one story for each frame, with the name of the frame. Setup, Options and Recovery are the three rows of the board. Storage comes second here, as in the installed wizard, while the board still shows it later. Identity has the pictures of a community and the profile of its Telegram bot, which are not on the board yet.
+- `Wizard/Flows/Community preview (prototype)` plays parts of the setup.
+- `Wizard/Flows/Community identity (prototype)` plays the choice of pictures.
 
-The installed wizard still needs an authenticated origin for Handshake-only and ENS-only communities before enabling those paths. The preview makes no decision about the platform fee on paid usernames.
+The previews use made-up values. They change no DNS record, save no key, ask for no signature and install nothing. A waiting page shows one moment. Links to providers open the real sites, and the DNS records and proofs that you can copy are examples. The setup in the previews has three approvals, like a site with songs only. The story `activate-approve` shows the fourth, which a site with activities also needs.
+
+`CommunityPreview` keeps the answers for one story. The installed wizard must never import it, and the build fails if it does. Markup that both need belongs in `src/setup`, and the kit comes through `src/design-system.ts`. To add a frame, add its name to `screens.ts` and a story to the file of its row, and play a new path in `community.stories.tsx`. Then run `npm run test:stories`, which checks that every story runs, passes axe and fits the screen.

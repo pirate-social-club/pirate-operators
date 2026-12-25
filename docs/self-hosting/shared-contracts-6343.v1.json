@@ -17,7 +17,7 @@
       },
       {
         "role": "coordinator",
-        "observer": "outside-viewer-host-149.5.178.157",
+        "observer": "outside-viewer-host",
         "rpcOrigin": "https://timothy.megaeth.com"
       }
     ],

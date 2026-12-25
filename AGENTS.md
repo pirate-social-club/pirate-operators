@@ -1,23 +1,22 @@
 # Pirate operators
 
-Standalone, public, pre-launch software for independently run Pirate
-communities. Its contracts run on a test network, but two features use real
-networks: see "Keys, chains and money". Commit no secrets, server addresses,
-private domains or machine-specific evidence. `CLAUDE.md` only loads this file.
+Standalone, public software for independently run Pirate communities. Its
+contracts run on a test network, but two features use real networks: see "Keys,
+chains and money". Commit no secrets, server addresses, private domains or
+machine-specific evidence. `CLAUDE.md` only loads this file.
 
 Start with [README.md](README.md) for layout and local checks, and
-[docs/README.md](docs/README.md) for current documents. The
-[release plan](docs/self-hosting/checkpoint-1-pilot-delivery-20261114.md) sets
-scope, but its status notes are dated: check them against source. The
+[docs/README.md](docs/README.md) for the documents. The
 [bare server guide](docs/BARE-SERVER-GUIDE.md) covers installation, and
-[deploy/linux](deploy/linux/README-web2-upgrade.md) covers upgrades. The task
+[the upgrade guide](docs/self-hosting/upgrade.md) covers upgrades. The task
 record, not this file, holds owners, live state and next actions.
 
 ## Product scope
 
 One Linux profile serves a community over HTTPS at a Web2 hostname. Study,
-Karaoke, Dance, Live, Rewards, Telegram and `.pirate` name claims are opt-in; an
-unselected feature stays off at the server and in the UI. Sign-in is plain and
+Karaoke, Dance, Live, Rewards and Telegram are opt-in; an unselected feature
+stays off at the server and in the UI. `.pirate` name claims exist in the code,
+but no setup can select them yet. Sign-in is plain and
 origin-bound; keep it separate from consent to publish. `/api/learning/*` stays
 off. Once selected, Study, Karaoke and Dance serve results by wallet to anyone,
 without a session: `/api/public/study/results`, `/api/public/karaoke/results`
@@ -27,7 +26,7 @@ The community's Handshake and `.eth` names launch with v1, by the
 workspace_owner's decision of 2026-12-23. A Web2-only operator may still run
 without names, and an operator must be able to bring only HNS or only ENS, under
 the
-[community address requirements](docs/self-hosting/checkpoint-1-pilot-delivery-20261114.md#community-address-requirements).
+[community address requirements](README.md#community-addresses).
 Running without a Web2 hostname is unfinished. Specify how the installed app
 authenticates its origin before enabling either path. Every address type uses
 the same on-chain identity, publications and discovery policy, so adding a name
@@ -39,8 +38,10 @@ controller authority.
 
 An operator runs each upgrade and the community owner approves it; none is
 automatic. The backup made during an upgrade is only for immediate recovery
-before members return. General backup, restore and moving to another host are
-not supported. State storage, recovery and disposal limits explicitly.
+before members return. A [copy](docs/self-hosting/community-copy.md) can bring a
+community [back on a new server](docs/self-hosting/community-return.md), once
+the old one is destroyed. Two servers of one community must never run. State
+storage, recovery and disposal limits explicitly.
 
 Spaces is deferred: the Wizard may show it only as disabled "Coming soon"
 information. Do not implement or provision it, or generalize the directory for
@@ -54,6 +55,9 @@ account inspection without independently changing Alchemy-owned resources. This
 does not make Cloudflare the community-hosting target. Do not introduce Wrangler
 configuration. Infisical is the service-secret source.
 
+Each community owns and pays for its public file storage. Its storage key stays
+on its own server; there is no shared key.
+
 ## Keys, chains and money
 
 This file authorizes documentation and admitted implementation work, not an
@@ -66,9 +70,7 @@ The application-contract target is MegaETH testnet 6343; local tests use anvil.
 Use dedicated test keys only under an explicitly admitted testnet task. No new
 Pirate contract deployment belongs on another EVM application chain. External
 Megapot's Base deployment is a provider dependency, not our deployment target.
-Local fork inspection remains distinct from public writes. The creator-wallet
-design has its own Sui/Ika and Aeneid testnet scope; this file does not
-authorize that integration, new credentials or transactions.
+Local fork inspection remains distinct from public writes.
 
 Refuse mainnet chain IDs and public local fixture keys. Public-chain scripts are
 manual opt-in, use test tokens only and never run in default CI. Mainnet
@@ -89,7 +91,8 @@ handler, storage or queue effect and readback. An adapter probe or a disabled
 capability is not normal-route acceptance.
 
 Never write personal names; identify people by role. Preserve copied source
-provenance in `PROVENANCE.json` and the other provenance records. Keep each
+provenance in [docs/source-provenance.md](docs/source-provenance.md) and the
+records it lists. Keep each
 operational script under 400 lines where practical.
 
 Inspect the accepted centralized implementation and Paper designs before
@@ -99,8 +102,7 @@ Owners, reward payers and members each approve in the native MOSS confirmation.
 Keep it and strict request checks, and do not restore a Pirate approval page.
 
 Keep provider simulations explicit and run the actual handlers, cryptography,
-WebSockets, storage and pool locally. Name the local protocol subset; do not
-claim full revision 5 or M1 conformance.
+WebSockets, storage and pool locally.
 
 ## Testing behavior
 
@@ -151,7 +153,7 @@ or the combined hosted journey.
 ## Required CI and merge path
 
 Advance main through a reviewed pull request, never a direct push. Before
-merging, require the complete current-base CI caller, all six suites and
+merging, require the complete current-base CI caller, all five suites and
 `release-ready` on the exact candidate.
 
 A draft pull request runs only draft.yml: every type check, plus the tests near
@@ -160,7 +162,7 @@ the full suites, as does every later push to it and every push to main.
 Run named tests on a branch [with draft.yml](docs/draft-runs.md), not a new workflow.
 
 The caller, `.github/workflows/ci.yml`, owns pull request and main-push
-verification. `release-ready` needs Local, Web, Study, Karaoke, Wizard, Creator
+verification. `release-ready` needs Local, Web, Study, Karaoke, Wizard
 and the `image-runtime-ca` job to succeed. Manual suite runs are diagnostics and
 do not replace the required gate. Keep concurrency in the caller so reused suites cannot cancel one another.
 

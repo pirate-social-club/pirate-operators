@@ -1,4 +1,4 @@
-// Contract row D1: two clean builds of one committed tree must produce the
+// Two clean builds of one committed tree must produce the
 // same release manifest, CAR bytes and root CID.
 //
 // Usage: node scripts/reproducible.ts [commit]   (default HEAD)

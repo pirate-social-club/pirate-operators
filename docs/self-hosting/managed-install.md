@@ -40,8 +40,6 @@ Inclusion is weaker evidence than safe. If the included block is replaced after 
 
 `harness/managed-recognition-signer-cli.ts` is still marked rehearsal-only. It is the only command in this release that signs the recognition configuration. `harness/launch-key-custody.ts recognition` runs the same command with a key file that exists only in memory-backed storage.
 
-On 21 December 2026 (UTC) one staging installation, `pirate-v1-46f3b0c1c2f7`, deployed a signed recognition configuration at release `586a9e81`. The stock readers authenticate the record against the installation's `serviceIssuer` key. The deployed package contains that exact record. `deploy`, `init`, `seal`, `attach` and `health` completed, and the installation published its first song.
-
 The staging launcher called this signer directly and wrote the key to a temporary file on ordinary disk. Keep the rehearsal-only label until these paths have been verified.
 
 - a live run of `launch-key-custody.ts`, including its memory-only key file, cleanup and interruption handling

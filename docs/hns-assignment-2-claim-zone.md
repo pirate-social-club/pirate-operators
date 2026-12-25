@@ -1,45 +1,70 @@
-# HNS Assignment 2: V4 Claim Service, Signed `.pirate` Zone Publisher, and Mixed-Delegation Regtest
+# Free `.pirate` names for members
 
-This document describes the standalone `pirate-operators` implementation for HNS Assignment 2 (`pirate-hns-assignment-2-claim-zone-20261208`) and its follow-up pin/runtime wiring (`pirate-hns-v4-pin-and-runtime-20261208`), built against the reviewed `SharedNameRegistryV4` interface from merged `pirate-registry` `main` `491fc951020cfc4d83d860e982bf73c50f9e0112` (commit `9c6a951c870ad1d8242ba810a8766a46f22ee767`, tree `f2ff1ca5b187d96695469652b423e828176c1953`).
+A member of a community can claim one free name such as `quiet-harbor-4821.pirate`. The feature is optional and has its own programs. It is not the address of a community: for the Handshake name and the `.eth` name of a site, read [Community addresses](../README.md#community-addresses).
 
-## Source provenance and clean-break boundary
+It has three parts: the claim service, the community site that passes requests on to it, and the publisher of the signed `.pirate` DNS zone. No setup or upgrade command switches it on. The host setup has no choice for it, and the upgrade tools only keep a selection that is already signed.
 
-All V4 contract artifacts and codec helpers live independently inside `pirate-operators` with no workspace or runtime dependency on `pirate-registry` or legacy application trees.
+## The claim service
 
-- `packages/community-names/v4-registry-artifact.json`: copied from merged `pirate-registry` `main` `491fc951020cfc4d83d860e982bf73c50f9e0112` (commit `9c6a951c870ad1d8242ba810a8766a46f22ee767`, tree `f2ff1ca5b187d96695469652b423e828176c1953`, adding two-step operator handover and 5-argument `setNamespaceOperator(..., retireOperatorPolicy)`): `sourceSha256` `c5cd6b038d0b393f07590f91c887a6ff321def2c3cf05987739486a7cde2b11f`, `abiSha256` `dd62dcee0d5089485871625befed3719ca69676784e1fa82692df2b4b489277f`, `initCodeSha256` `5956e3efef1870897c143c638e868bf3b6d0dd5f00377d873ec7f35dab422f19`, `runtimeTemplateSha256` `afe3a8c54b66723e7f0ff39df626ba960aca69ca20ea44952e30897f27fcdeb8`, `runtimeBytes` 43,808, `initCodeBytes` 45,348, `completeInitCodeBytes` 45,444.
-- `packages/community-names/v4-codec.ts`, `v4-source.ts`, and `v4-claims.ts`: independently owned V4 identity formulas, DNS RRset codecs, safe-block EIP-1898 bytecode/immutable verifier, grant-only claim preparation (`claimFreeName(claim, grantSignature)`), resolution (`resolveSharedNameV4`), and canonical receipt reconciliation (`reconcileSharedClaimV4`).
+One claim service serves one community and one name ending. It listens on `127.0.0.1:8787` unless its configuration says otherwise:
 
-## Claim service (`services/pirate-name-claim-service.ts`)
-
-The claim service delivers eligible free `label.pirate` claims (canonical lowercase ASCII LDH labels of 8 to 63 characters, zero effective initial price, locked annual renewal rate) over HTTP:
-
-- `GET /api/pirate-names/mine`: requires an authenticated bearer token (`401` when unauthenticated) and returns `{ schema: "pirate.v4-name-mine/1", tld, claim: PirateClaimView | null }` backed by `pirate_v4_subject_claims` and `pirate_v4_recipient_claims`, failing closed (`409 account_claim_conflict`) if the authenticated subject and recipient disagree across two active or settled claims.
-- `GET /api/pirate-names/quote?label=<label>`: requires an authenticated bearer token (`401` when unauthenticated), verifies the pinned V4 contract at the safe block, checks live external HNS namespace and scope proofs, and returns eligibility, generation, zero initial price, renewal rate, and remaining caps.
-- `GET /api/pirate-names/suggest`: requires an authenticated bearer token (`401` when unauthenticated), enforces bounded per-caller rate limiting (`429 rate_limited` with `Retry-After`), generates canonical 8-63 char lowercase ASCII LDH labels (two-word plus 4-digit format such as `quiet-harbor-4821`), skips active local D1 slots and any taken/reserved/premium labels verified through `quoteLabel` with bounded retries, and returns `503` (`suggestion_unavailable`) when unavailable.
-- Runnable HTTP server entrypoint (`services/pirate-name-claim-server.ts`): mounts `pirateNameClaimApi` plus `GET /healthz`, validates typed configuration and V4 source hashes at startup, bootstraps `schema/pirate-name-claims-v4.sql` over an atomic `node:sqlite` D1 adapter (or injected Cloudflare D1), enforces asymmetric Ed25519 per-community bearer authentication (`iss`, `aud`, `communityId`, `kid`, bounded `maxTokenLifetimeSeconds <= 600`, and issuer-scoped `subjectId`), and handles graceful shutdown on `SIGINT`/`SIGTERM`.
-- Optional same-origin community proxy (`services/pirate-name-claim-proxy.ts`, optionally mounted in `services/community-application.ts`): disabled (`404`) by default when `PIRATE_NAMES_PROXY_CONFIG_JSON` / `PIRATE_NAMES_PROXY_SIGNING_KEY_PEM` (and `ports.pirateNamesProxy`) are absent; when configured, authenticates browsers via the community session cookie (`401` when signed out), enforces Origin plus `X-CSRF-Token` and strict `{ idempotencyKey, label }` body validation on `POST /api/pirate-names/claims`, derives `subjectId` and `recipient` exclusively from the server-side session, mints a short-lived Ed25519 bearer token, and forwards `/api/pirate-names/{mine,suggest,quote,claims,claims/:requestId}` to the claim service (returning safe `503` if upstream is unreachable).
-- `POST /api/pirate-names/claims`: validates the authenticated recipient and idempotency key, enforces strictly one active or settled free claim per `(namespace_id, subject_id)` and per `(namespace_id, recipient)` atomically in `pirate_v4_subject_claims` and `pirate_v4_recipient_claims` (with `expired-unconsumed` recovery provenance in `pirate_v4_account_claim_releases` and `409 already_claimed` once pending or consumed), prepares the grant-only `FreeClaimV4` (no recipient wallet signature per V4 launch scope), persists the original claim, active slot (`pirate_v4_active_slots`), account allowance rows, and gas budget reservation atomically in the append-only D1 schema (`schema/pirate-name-claims-v4.sql`) using transactional CAS guards (`pirate_v4_transaction_guards`). Concurrent and staggered identical-key callers recheck idempotency before slot-release evaluation and drive strictly from the winning persisted row. Explicit same-key `POST` retries resume an incomplete persisted original (after signer outage, service restart, or pre-broadcast failure) using the stored `PreparedSharedClaimV4`, stored grant, and stored signed transaction/nonce while rechecking `submitBy` and `deadline` before each signing and broadcast effect. Every signed EIP-1559 transaction is cryptographically validated (type, chain, registry target, zero value, nonce, gas/fee cap, recovered sender, `claimFreeName` calldata, and `requestHash`) before persistence and before broadcast. Active submitter nonces are tracked in `pirate_v4_active_nonces` with append-only `pirate_v4_nonce_releases` so canonically `expired-unconsumed` unbroadcast transactions can safely release their unused nonce for subsequent claims while preserving all historical `pirate_v4_claim_artifacts` immutably. A fresh explicit `POST` with a new idempotency key from an eligible account may supersede an active label slot only after canonical safe-block reconciliation proves either `expired-unconsumed` or `consumed` with on-chain `Released` status and a higher generation, preserving all historical rows and recording an immutable `pirate_v4_slot_releases` entry.
-- `GET /api/pirate-names/claims/:requestId` and `POST /api/pirate-names/claims/:requestId/reconcile`: remain observation-only, reconciling an original claim against on-chain `claimReceipt`, `FreeNameClaimed` logs, and canonical safe blocks without signing, broadcasting, or allocating a replacement request or nonce.
-
-## Signed `.pirate` zone publisher and DS delegation lifecycle
-
-The standalone publisher (`packages/community-names/pirate-zone-publisher.ts`) and DS lifecycle evaluator (`packages/community-names/hns-ds-lifecycle.ts`) were compared read-only against the legacy specifications `hns-verification-flow.md`, `hns-ds-delegation-lifecycle.md`, and `hns-authoritative-dns.md` while keeping the standalone `pirate-operators` implementation authoritative:
-
-- Single safe-block complete zone projection, destination binding, and ownership-aware deletion: `projectV4ClaimsForZone` delegates to `resolveSharedNamesV4`, pinning one canonical safe block once (enumerating active labels from on-chain events when `enumerateFromChain` is enabled) and verifying canonical finality at the end. `publishSignedZone` binds `snapshot.tld` and `snapshot.namespaceId` to `policy.zone` before any PowerDNS API call, preserves resolver-bounded small TTLs without raising them above remaining lifetime, refuses `authoritative-full-zone` deletion on partial projections, discovers and preserves unlisted subzone delegations (`NS`, `DS`, and in-bailiwick glue) unless explicitly listed in `policy.retireDelegations`, and removes stale RRsets only for `coveredLabels` in `managed-only` mode.
-- Cryptographic DNSSEC evidence and delegated endpoint binding: `probeAuthoritativeZoneHealth` cryptographically verifies RFC 4034/4035 `RRSIG` signatures over `DNSKEY`, `SOA`, and supplied `requiredPayloads` RRsets across one or more delegated endpoints via `node:crypto` (algorithms 13, 14, 15), retains full verifying `DnskeyRecord` identities and probed endpoint addresses, and refuses `delegatedAddress` overrides outside explicit local loopback forwarding fixtures. `HsdRpcClient.observeParent` verifies tip stability before and after reading name/resource state. `applyParentAndZoneObservation` binds the record to its intended network (`main` or `regtest`), verifies TLD match, strict `synced === true`, finite safe-integer heights/timestamps, monotonic chain height, tip recency (default 3h on mainnet), coverage of every inline glue/synth endpoint and every separate unglued `nsTargets` host (via `resolvedDelegatedNsAddresses`, withholding routing when unresolved), required payload checks, and full verifying DNSKEY DS equality (not just 16-bit keyTag). Operator-side key loss or replacement under an active exact issued DS is classified as `bogus` with `check_authority_health` failure (`dsUpdateRequired=false`), while an unsupported owner DS digest for a still-live key remains owner drift (`dsUpdateRequired=true`).
-- Freshness, committed-tree depth lag, unsupported transitions, and runnable sync runner: `evaluateDsDelegationState` requires finite positive `maxObservationAgeSeconds`, freshness of both parent chain observation and authoritative zone health, and satisfaction of Handshake's committed-tree confirmation horizon (`minCommittedTreeDepth`, defaulting to 36 blocks / one Urkel tree-commit interval on `main` and 0 on `regtest` unless explicitly configured, plus `committedTreeHeight >= anchorHeight`) before transitioning to `secure` and setting `secureDelegationVerified` / `authenticatedRoutingAllowed`. Key rollover transitions (`rolloverState !== "none"`, untracked/multiple live keys) fail closed and destructive zone retirement (`canRetireManagedZone`) remains explicitly disabled (`false`). Wildcard/TLSA payload probes remain deferred until those record types are introduced.
-- Key-preservation invariant, pre-existing live-zone reuse, and sync runner (`services/pirate-zone-sync-runner.ts`): `publishSignedZone` creates `pirate.` once with `dnssec: true` (or refuses auto-creation on 404 when `requireExistingZone: true`), refuses to silently mint keys onto an existing unsigned zone, applies incremental `PATCH` + `rectify` updates on republish, asserts active key tags and independently recomputed SHA-256/SHA-384 DS digests remain identical before and after every update, preserves existing apex `NS`/glue, static hosts (`app.pirate.`), and separately delegated subzones (`partner.pirate.`, unlisted subzones), and automatically drops seller records on republish when an on-chain transfer advances `recordVersion`. `SignedZoneSyncRunner` drives `projectV4ClaimsForZone`, `publishSignedZone`, and `applyParentAndZoneObservation` cleanly in one-shot (`--once`) and serialized non-overlapping `interval` modes with atomic lifecycle state persistence.
-
-## Reproducible local commands
-
-All local checks run with `TMPDIR=/media/t42/codedrive/Code/pirate-scratch/tmp` and serialize heavy runs through `bin/heavy-job`. Public deployment, live `.pirate` mutations, and funded mainnet actions remain out of scope.
-
-```bash
-# Offline CI-safe integration suites (ephemeral Anvil + Miniflare D1 / SQLite + loopback PowerDNS API)
-TMPDIR=/media/t42/codedrive/Code/pirate-scratch/tmp \
-  node --test test/pirate-hns-claim-and-zone.test.ts test/pirate-hns-runtime-and-lifecycle.test.ts
-
-# Full mixed-delegation regtest proof (Anvil + Miniflare D1 + 2x PowerDNS 5.1 + hsd 8.0.0 regtest)
-TMPDIR=/media/t42/codedrive/Code/pirate-scratch/tmp \
-  node harness/hns-mixed-delegation-regtest.ts
+```sh
+node services/pirate-name-claim-server.ts --config <path.json>
 ```
+
+`parseClaimServerConfig` in that file checks every field. Three secrets can come from the environment instead of the file: `PIRATE_CLAIM_GRANT_SIGNER_KEY`, `PIRATE_CLAIM_SUBMITTER_KEY` and `PIRATE_CLAIM_HSD_API_KEY`. The first key signs the permission for a name. The second sends the transaction and pays its gas. They must belong to different addresses. The service also needs a synchronized Handshake node (`hsd`).
+
+| Request | Answer |
+| --- | --- |
+| `GET /healthz` | whether the service runs; needs no sign-in |
+| `GET /api/pirate-names/mine` | the member's claim, or `claim: null` |
+| `GET /api/pirate-names/suggest` | a free name; by default ten requests a minute for each member, then `429` with `Retry-After` |
+| `GET /api/pirate-names/quote?label=<label>` | whether the name can be claimed, or the reason why not |
+| `POST /api/pirate-names/claims` | makes the claim; the body has exactly `idempotencyKey` and `label` |
+| `GET /api/pirate-names/claims/<requestId>` | the state of a claim: `pending`, `consumed` or `expired-unconsumed` |
+| `POST /api/pirate-names/claims/<requestId>/reconcile` | the same; it signs and sends nothing |
+
+A name has 8 to 63 lowercase letters, digits and hyphens. An account and its wallet get one free name between them, and a claimed name uses that up for good. The answer to a second claim is `409 already_claimed`.
+
+After a failed or unclear claim, send the same `idempotencyKey` again. It continues the same claim with the stored signature and transaction. A new claim is accepted only after the old one has expired unused at a safe block.
+
+Every claim reserves its highest possible gas cost from `gas.budgetLimitWei`, and a reservation is never given back. When the limit is reached, the answer is `409 budget_exhausted`. The limit of a `gas.budgetBucket` cannot be changed: a new limit needs a new bucket.
+
+Claims, signatures and transactions are kept in one SQLite file, `sqlitePath`. Its schema, `schema/pirate-name-claims-v4.sql`, lets no claim be changed or deleted.
+
+## The community site
+
+The site answers the same paths, without `/healthz` and `/reconcile`, for signed-in members (`services/pirate-name-claim-proxy.ts`). It takes the account and the wallet from the session, never from the request, and signs a short-lived token for the claim service with the community's own Ed25519 key. If the claim service cannot be reached, the answer is `503 claim_service_unavailable`. Without a selection these paths answer `404`, and the site shows no name step.
+
+The selection is `pirateNames` in the signed runtime policy. `deploy/linux/web2-pirate-names-release.ts` checks it. `claimServiceBaseUrl` must use HTTPS, and its origin must be in `graph.allowedOrigins` of the same policy. `issuer` is the site's host name. The key is made with the installation or with the upgrade that adds the feature, and `signingKeyFile` must be on storage that survives a restart.
+
+The claim service must know the community's public key. This prints the entry for its `auth.issuers` list:
+
+```sh
+node deploy/linux/web2-pirate-names-release.ts export-issuer \
+  --signing-key-file <signingKeyFile> --public-key-file <publicKeyFile> \
+  --issuer <host name> --community-id <community id> --key-id <keyId>
+```
+
+A later upgrade must keep the whole selection. Only `tokenLifetimeSeconds` and `timeoutMs` may change.
+
+## The zone publisher
+
+The zone runner reads the claimed names at one safe block and writes them into the zone on a PowerDNS server, once or in a loop:
+
+```sh
+node services/pirate-zone-sync-runner.ts --config <path.json> --once
+node services/pirate-zone-sync-runner.ts --config <path.json> --interval 60
+```
+
+`parseZoneSyncConfig` in that file checks the configuration. `PIRATE_PDNS_API_KEY` and `PIRATE_ZONE_HSD_API_KEY` replace the two keys of the file. These rules protect a zone that is in use:
+
+- A run never changes the DNSSEC keys. If they differ afterwards, it stops with `key_rotation_invariant_violated`. Changing a key and retiring a zone are not supported.
+- An existing zone without DNSSEC is refused. With `publishOptions.requireExistingZone`, a missing zone is refused too, instead of being created with new keys.
+- A delegated subzone that the configuration does not list stays. Only a name in `zonePolicy.retireDelegations` is removed.
+- By default only old records of names that this run has read are removed. `authoritative-full-zone` also removes all other unlisted records, and needs a complete read of the names from the chain.
+- `authenticatedRoutingAllowed` is true only when the parent's `DS` record matches the live key, has been there for 36 blocks on the main network, and every delegated name server has answered with valid signatures. The newest block may be at most three hours old.
+
+## Tests
+
+`test/pirate-hns-*.test.ts` and `test/linux-web2-pirate-names-launcher.test.ts` run with the other root tests. `harness/hns-mixed-delegation-regtest.ts` runs the whole path locally with Docker. It needs a PowerDNS 5.1 image and an `hsd` image (`PIRATE_PDNS_IMAGE`, `PIRATE_HSD_REGTEST_IMAGE`); this repository does not build the second one.

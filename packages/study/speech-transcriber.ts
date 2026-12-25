@@ -1,4 +1,4 @@
-// Adapted from pinned api-next study-spoken-audio.ts; see source handoff.
+// Adapted from pinned api-next study-spoken-audio.ts; see docs/source-provenance.md.
 import { SPEECH_UNSENT_HEADER } from "../alignment/speech-proxy.ts";
 import {
   readElevenLabsRefusal,

@@ -1,5 +1,5 @@
 // Independently adopted from api-next a5c63b8: exerciseRows ordering and
-// normalizeLyricLineIdentityV1. See source fingerprints in the handoff.
+// normalizeLyricLineIdentityV1. See docs/source-provenance.md.
 import type { StudyLine } from "./contracts.ts";
 import { validateStudySongLines, type StudySong } from "./lesson.ts";
 

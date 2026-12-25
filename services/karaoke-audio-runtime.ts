@@ -1,7 +1,5 @@
 // Operator entry with live Karaoke audio: services/runtime.ts unchanged, with
-// its state Durable Object extended to accept audio frames. The coordinator can
-// instead fold KaraokeAudioState's dispatch into runtime.ts; see
-// docs/archive/handoffs/karaoke-capture-handoff.md.
+// its state Durable Object extended to accept audio frames.
 import runtime, { type Env } from "./runtime.ts";
 import { authorityPath, quicknetOperatorAuthority } from "./quicknet-offchain-authority.ts";
 

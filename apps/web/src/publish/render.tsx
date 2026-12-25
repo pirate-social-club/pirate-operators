@@ -1,10 +1,10 @@
 // Publication-time HTML for document version 1.
 //
-// This stands in for the community publisher in contract section 3: it renders
+// This stands in for the community publisher in section 3 of docs/community-web-client.md: it renders
 // the presentational components to strings and writes one document per public
 // page, a tombstone target, the snapshot data a mirror needs, and the
 // community configuration copy. It is run once per build over fixture data; it
-// is not the idempotent job system (contract rows P2 and P5 are not claimed).
+// is not an idempotent job system.
 import { NoHydration, renderToString } from "@solidjs/web";
 import { createHash } from "node:crypto";
 import { CommunityContent, NotFoundContent, PostContent, RemovedContent, type ContentLabels } from "../document/content.tsx";

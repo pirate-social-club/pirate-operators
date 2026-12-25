@@ -1,203 +1,92 @@
-# Following one hosted registration
+# Open, follow and close registration
 
-Use this command for a new permissionless HTTPS community on testnet 6343.
-The stock Worker can serve multiple communities. Arming gives every eligible
-caller access to the registrar under the service policy and remaining limits.
-The reviewed digest identifies the registration to follow. It reserves no
-slot and creates no origin allowlist. Disarming affects the entire service.
-Coordinate that window with every operator using the stack.
+`harness/enrollment-origin-cli.ts` opens the [registration service](enrollment-bootstrap.md) for one new community on testnet 6343, follows that registration and closes the service again. [Setup with one start](launch-setup.md) runs it for you, and the guide has [the commands by hand](../BARE-SERVER-GUIDE.md#approval-2-install-on-this-server). This page says what the command checks, what its answers mean and what to do after an interruption.
 
-## Before starting
+One service can serve many communities. While it is open, every eligible caller can register within the service policy and its remaining limits. The reviewed digest only names the registration that this journal follows. It reserves no place and is no list of allowed sites. Closing also affects everyone, so agree on the time with every operator who uses the service.
 
-Use one Linux operator process at a time. Start in the same unpacked
-[operator tools](operator-tools.md) directory or source checkout that
-planned the package. Keep the disarmed output of `writeHostedCommunityPackage`
-and its encrypted Alchemy state at stage `managed`. A package marked
-`owned-committed-lock` requires the original Wizard dependencies in that
-directory. A package marked `historical-retained` requires the
-preserved installation verified by `verifyManagedDependencies`. Keep either
-one unchanged until `observe` reports `closed`. Every action makes the same
-check, including `disarm` and the `observe-inclusion` and `observe` that can
-follow it. The package must contain the stock Worker
-from this release, a single broadcast attempt per operation, the current
-registrar revision and no funder binding. A previous custom staging wrapper,
-a missing stack or an exhausted registrar needs separate provisioning.
-Never copy an earlier community's approval or change the D1 history.
+The command never prepares, redeems or funds a registration, and it never signs or sends a transaction. The Wizard and the service do that.
 
-Use the Infisical CLI login for the site, project and environment in the
-reviewed request. The command reads `PIRATE_WIZARD_STATE_PASSWORD` and
-`CLOUDFLARE_API_TOKEN` from `/runner`. The token must be active and owned
-by the reviewed account. `harness/cloudflare-runner-token.ts` checks it
-with the provider. A local `cf` login or a shell token cannot supply this
-access. See the [token permissions](cloudflare-token-permissions.md).
-Only a new arm reads the registrar reference from
-`/services/hosted-enrollment`. The command checks the signer against the
-policy. Keep all credentials, account data and receipts outside Git. Disable
-core dumps and terminal recording. Use a private canonical directory for
-each operation and preserve it across interruptions.
+## Before you start
 
-Prepare a private, operator-owned JSON request with these four fields.
+Run one command at a time, on Linux, from the same [operator tools](operator-tools.md) folder or checkout that planned the package. Keep the folder `deployment` of the bootstrap, with its Alchemy state, and the dependencies as [the bootstrap page](enrollment-bootstrap.md#before-you-start) says, until `observe` reports `closed`. Every action checks them again, also `disarm`. The package must hold the Worker of this release, unchanged.
 
-| Field | Source |
+The login and the two secrets in `/runner` are the same as for the bootstrap. Only opening also reads the registrar key, from the folder `/services/hosted-enrollment`, under the name in `registrarReference`. The key must belong to the registrar in the policy.
+
+Make a private folder for each registration and keep it, because it is the journal. Keep the request, the journal and all output outside Git.
+
+The reference lists [the fields of the request](../BARE-SERVER-REFERENCE.md#registration-request). `target` can also have `infisicalUrl` and `infisicalEnvironment`. `complete.json` includes them if the bootstrap request did, and they are part of the review digest. In `preparation`, keep the deployment block as the text that the Wizard wrote.
+
+## Actions
+
+| Action | What it does | Normal answer |
+| --- | --- | --- |
+| `ready` | Before approval 1. Checks the package, the login and the service. Its request has only `deployment` and `target` | `disarmed` |
+| `plan` | Compares the signed host policy, the prepared registration, the service and the chain, and writes `preview.json`. Prints `review` | `disarmed` |
+| `arm-service` | Gives the service the registrar key and an end time 15 minutes later | `armed` |
+| `observe` | Looks once at the registration | `prepared` before it is sent, `safe` or `closed` at the end |
+| `disarm` | Removes the key and the end time | `contained` or `closed` |
+| `observe-inclusion` | Confirms the registration in a block that is not safe yet | `included` |
+
+`plan` takes only the request. `arm-service`, `observe`, `disarm` and `observe-inclusion` also take the reviewed digest.
+
+```sh
+node harness/enrollment-origin-cli.ts plan "$REQUEST"
+node harness/enrollment-origin-cli.ts arm-service "$REQUEST" "$REVIEW"
+```
+
+`plan-and-arm` is for the setup program. It prints the plan, waits up to one minute for the digest on its input and then opens the service.
+
+`plan` and `arm-service` need a fresh newest block, so run [`launch-safe-block.ts setup`](launch-commands.md#safe-block-age) first. The reviewer compares `preview.json` with the intended account, Worker version, database, host, address, community, directory, controller, publisher, configuration, notice, policy and revision.
+
+Open the service only after approval 1, right before approval 2, and never leave it open over a pause. The Wizard offers approval 2 by itself once the service answers that registration is open. The service refuses to use the key after the 15 minutes. To go on later, close it and make a new plan in a new journal.
+
+Close the service as soon as the registration is in a block, and at any time when it must stop. Closing works even if the chain or the database cannot be read.
+
+## What the answers mean
+
+| Answer | Meaning |
 | --- | --- |
-| `deployment` | Absolute path of the installed stock package directory containing `alchemy.run.ts` and `.alchemy/state`. |
-| `journal` | Absolute path of a separate empty directory with mode 0700. Reuse this path on every subsequent invocation. |
-| `target` | Object with `accountId`, `workerId`, `databaseId`, `projectId` for Infisical, `registrarReference` for the existing key name and `packageDigest` for the reviewed package. Use the 0x-prefixed SHA-256 of the exact canonical `managed-web2-package.json` bytes. Optional `infisicalUrl` (a plain HTTPS origin) and `infisicalEnvironment` (a lowercase slug) default to `https://app.infisical.com` and `staging`. A value given here is part of the review digest. The bootstrap receipt includes them when its request did. |
-| `selection` | Object with `hostInstallationId`, `trust`, `hostPolicy` and `preparation` as described below. |
+| `observe-only` | The transaction of this registration is already signed. Do not open the service. Go on with `observe` |
+| `dispatched` | It was sent. The service has not yet seen it in a safe block |
+| `confirming` | It is in a block that is not safe yet, or the safe block could not be read |
+| `safe` | The registration is safe, but no removal of the key is recorded. `registration.json` has the transaction, nonce, block and safe block |
+| `contained` | The key is removed. The registration is not yet confirmed as safe. This is normal right after closing |
+| `closed` | The key is removed and the registration is safe |
+| `enrollment_change_interrupted` | An earlier `arm-service` or `disarm` was cut off. Run `disarm` with that request and digest first |
+| `disarm_outcome_unknown` | The reply was lost and the service may still be open. Run the same `disarm` again |
 
-Use the host provisioning installation ID and its independently trusted
-issuer record (`keyId` and `spki`). Supply the signed
-`pirate.web2-runtime-binding-policy/1` envelope as `hostPolicy`.
-For `preparation`, project only `profile`, `config` and `uri` from the
-Wizard's retained `plan`, plus `noticeSha256` from the approved service
-policy. Use the Wizard's original string encoding of the deployment block.
-Do not export a whole Wizard journal, invitation, cookie or controller
-signature. Keep the request at mode 0600. Confirm that the trust anchor,
-service policy, package and target came from the approved installation.
+An answer that is still waiting never means that another transaction is needed.
 
-## Operator sequence
+## Continue after inclusion
 
-Work from the product root. Stop the Wizard before an installation step
-that can redeem automatically. Let the Wizard retain its own preparation.
-The CLI never calls prepare, redeem or a top-up endpoint.
-
-1. Run `node harness/enrollment-origin-cli.ts plan "$REQUEST"`. Review
-   `preview.json` against the intended account, Worker version, D1, signed
-   host, HTTPS origin, community, Directory deployment and installation,
-   controller, publisher, configuration CID, notice, policy and revision.
-   This checks the stock bundle, primary ledger, original nonce, gas budget,
-   registrar permission and exact simulation at the newest block.
-   Both `plan` and a new `arm-service` need a fresh newest block. Run
-   [`launch-safe-block.ts setup`](launch-commands.md#safe-block-age) first.
-   `enrollment_change_interrupted` means that an earlier `arm-service` or
-   `disarm` was cut off. Run `disarm` with that request and review first.
-   An existing signed transaction instead yields `observe-only`. Skip
-   activation and proceed directly to observation.
-2. Set `REVIEW` to the reviewed `review` digest from the command output.
-   Run `node harness/enrollment-origin-cli.ts arm-service "$REQUEST" "$REVIEW"`.
-   Arm only after Approval 1, right before Approval 2, and never leave the
-   service armed over a pause. The Wizard offers Approval 2 by itself once
-   the service answers that registration is open. Wait for `armed` before letting the Wizard redeem. Alchemy must plan
-   only the registrar key and its end time, and leave D1 unchanged. The
-   service refuses to use the key 15 minutes after arming. To go on later,
-   disarm and make a new plan in a new journal. The Wizard
-   and Worker verify the controller authorization and publisher's live
-   HTTPS installation proof. They own signing and transaction submission.
-3. Run `node harness/enrollment-origin-cli.ts observe "$REQUEST" "$REVIEW"`.
-   The command is a single observation. Use the Wizard's authenticated
-   status path for settlement and repeat observation on the same journal.
-   A normal success reports `safe` and writes `registration.json` with
-   the original transaction hash, nonce, inclusion and safe block evidence.
-   A pending response never means that another transaction is needed.
-   For a first installation, do not wait here for `safe`. Continue with
-   step 4 when the registration is included.
-4. Run `node harness/enrollment-origin-cli.ts disarm "$REQUEST" "$REVIEW"`
-   as soon as the original registration is included or whenever containment is required.
-   The Wizard shows inclusion by moving from “Registering your community”
-   to “Waiting for publishing”, or to “Turn on publishing” when publishing is
-   already delivered. A funded installation shows “Waiting for the
-   network to confirm.” instead.
-   This removes the registrar key and its end time even if RPC or D1 reads are down.
-   `closed` requires fresh safe evidence as well as verified removal.
-   `contained` confirms removal only. It is the normal result while the
-   safe block catches up. Repeat observation later or when reads recover.
-   `disarm_outcome_unknown` means that the reply was lost and the service may
-   still be open. Repeat the same command. It removes the key again only while
-   the version that you armed still serves. It also goes on after a change
-   that was cut off inside Alchemy. It then uploads a worthless value in place
-   of the key first, because Alchemy deletes only a secret that it recorded.
-
-For a first installation you can continue while the safe block catches up.
-This read also works while the service is still open, so that closing can run
-beside the next steps. Close it at once in any case. If a removal has started,
-it must be verified before this read. If the Wizard has authenticated the original transaction,
-run the following read against the same journal.
+For the first installation of a community you need not wait for `safe`. Close the service, then run this with the same journal. It also works while the service is still open, but not while a removal has begun and is not verified.
 
 ```sh
 node harness/enrollment-origin-cli.ts observe-inclusion "$REQUEST" "$REVIEW"
 ```
 
-Only `included` permits the [early registration export](launch-commands.md#original-registration). Use the file named in `inclusionFile`. It is `inclusion.json` unless the network moved the registration to another block.
-The command checks the live version, open or closed, the sole reviewed nonce,
-the primary ledger receipt and the canonical transaction and events.
-It cannot arm, sign or send. A failed read leaves setup pending. Reconcile
-the original registration through the authenticated Wizard status path.
+Only `included` permits the [early registration export](launch-commands.md#original-registration). Use the file named in `inclusionFile`, normally `inclusion.json`. The command compares the serving Worker version, the only reviewed nonce, the receipt in the service's database, and the transaction and its events on the chain. An inclusion does not permit funding, a second registration or a new nonce.
 
-Keep the gas reservation and exclusive registrar custody until settlement.
-After the block becomes safe, use authenticated status again, then repeat
-`observe` until it reports `closed`. Until that status read, `observe` reports
-`dispatched`. The Wizard does this read. The page of a funded installation
-repeats it while it waits. For an installation without funding, the Wizard
-server repeats it every 30 seconds, also after the page has moved to “Turn on
-publishing”, after a restart and in the permanent service. If the service does not answer, the server
-waits longer between reads, up to 10 minutes. The read cannot redeem, fund or
-send. The permanent site can start before that: it runs the same server and
-finishes the read. Keep one of the two running until `observe` reports
-`closed`. A funded installation still needs its open page. Upgrade the
-enrollment service [before the Wizard](../../deploy/linux/README-web2-upgrade.md#upgrading-the-wizard-and-the-enrollment-service).
-The exception is a Wizard from before `a2307612`, such as `586a9e81`: finish or
-upgrade it first, because it saves the pending flag in its journal and does not
-repeat the read. Keep both records. An inclusion witness
-does not authorize funding, a second registration or a new nonce.
+## The settling read
 
-If the block that held the registration is replaced before it is safe, the
-same transaction can be included again in another block. Do not arm again.
-The next authenticated status read saves the new block. Until then
-`observe-inclusion` reports `registration_receipt_changed`. Repeat it after
-that read. It keeps the earlier witness and writes `inclusion-2.json` for the
-new block. It refuses when the earlier block is still part of the chain or
-when anything except the block changed. Repeat the export with the new file.
+The gas of a registration stays reserved until the service has seen the registration in a safe block. That happens only when the Wizard asks for the status with the owner's signature. Until then `observe` reports `dispatched` or `confirming`, and the next registration with this registrar has to wait.
 
-If the replacement chain does not contain the transaction, status returns to
-`dispatched` with no receipt. The gas stays reserved. With
-`maxBroadcastAttempts` set to 1 the service does not send the transaction
-again. Keep the journal and ask the reviewer. Do not arm again and do not use
-a new nonce. A receipt that was settled at a safe block never changes.
+The Wizard server asks every 30 seconds, during setup, after a restart and in the permanent service. If the service does not answer, it waits longer between reads, up to 10 minutes. The read cannot redeem, fund or send. For a funded installation the open page does it instead. Keep one of them running and repeat `observe` until it reports `closed`.
+
+The exception is a Wizard from before `a2307612`, such as `586a9e81`. It does not repeat this read after setup has moved on. Finish its setup, or upgrade the site, before you upgrade the registration service. In every other case [the registration service comes first](../../deploy/linux/README-web2-upgrade.md#upgrading-the-wizard-and-the-enrollment-service).
+
+## If the block is replaced
+
+If the block with the registration is replaced before it is safe, the same transaction can be included again in another block. Do not open the service again. The Wizard's next status read saves the new block. Until then `observe-inclusion` reports `registration_receipt_changed`. Repeat it afterwards. It keeps the earlier file and writes `inclusion-2.json` for the new block. It refuses if the earlier block is still part of the chain, or if anything except the block has changed. Repeat the export with the new file.
+
+If the new chain does not contain the transaction, the status goes back to `dispatched` without a receipt and the gas stays reserved. The policy allows one broadcast, so the service does not send it again. Keep the journal and ask the reviewer. Do not open the service again and do not use a new nonce.
 
 ## Interrupted work
 
-Keep the service exclusively owned through removal. Repeat the same action
-with the same arguments after a disconnect. If an apply intent exists the
-command checks live and encrypted versions without applying a second time.
-If they disagree, the result is unknown. Stop the Wizard, preserve the
-journal, retain service supervision and reconcile the exact Alchemy update
-before any further change. Do not delete an intent or start a second arm.
-An error exits 2 and can follow a real provider effect.
+An error has exit code 2 and can follow a real change. Repeat only the same action with the same values. Never delete a file of the journal.
 
-A disarmed redeem fails before it reserves a nonce or budget, so it does not
-block arming. A registrar deployed before this check could leave a `planned`
-row, and so can a failure between reservation and signing. An exact `planned`
-row can be reviewed for activation with the original nonce. A
-different pending registrar operation blocks activation. A signed original
-can still be dispatched without the key. Removing the binding cannot cancel
-a signed or dispatched transaction. For a retained original, keep the same
-controller authorization and operation identity. A stuck planned or signed
-row needs the original authenticated redeem flow. A status read alone cannot
-send it. The CLI does not retry a broadcast, renew approvals, clear a hold,
-repair inconsistent provider state or provision the stack.
+`arm-service` writes `arm-intent.json` right before its one change. After that a repeated `arm-service` only looks, and never opens the service twice. If the result is `arm_outcome_unknown_do_not_retry`, run `disarm`. If that gives the same answer, the opening never took effect and the service holds no key. `disarm` also repairs a change that broke off inside Alchemy: it first puts a worthless value in place of the key and then removes that, because Alchemy deletes only a secret that it recorded.
 
-## Live evidence
+If `disarm` answers `disarm_outcome_unknown_do_not_retry`, somebody else has changed the service. Keep the journal, make sure that nobody changes the service, and ask the reviewer.
 
-On 21 December 2026 (UTC) one staging installation, `pirate-v1-46f3b0c1c2f7`,
-followed one first registration on testnet 6343 with this command. `plan`
-returned `disarmed`, `arm-service` returned `armed`, `observe` returned `safe`
-and `disarm` returned `closed`. The registration is transaction
-`0x18beba78bcf73e047c0b6930015d41854da91706368ec7e24baaeb11f87554d5` in block
-38179141. The run used release `586a9e81`, live account access, the retained
-dependency installation and native Alchemy changes.
-
-That run waited for `safe` before it disarmed. The following paths have no
-live record in it and remain unqualified.
-
-- `observe-inclusion`, which that release did not have
-- disarm at inclusion, and the `contained` result that normally follows
-- a replaced registration block and an `inclusion-2.json` witness
-- every refusal, an interrupted arm or disarm, and reconciliation after a
-  lost reply
-- disarm while RPC or D1 reads are down
-- a workstation without the retained managed installation
-- an environment other than `staging`, or a chain other than 6343
-
-The focused test uses a disposable Directory, packaged stock Worker and
-persistent D1. It substitutes local Worker restarts for provider changes and
-uses encrypted fixture records. It does not qualify any path in this list.
+A closed service refuses a registration before it reserves a nonce or gas, so that does not block opening. A failure between the reservation and the signature leaves a `planned` registration. It can be planned and opened again with its original nonce, and the Wizard then finishes it. Another unfinished registration of the same registrar blocks opening with `other_registration_pending`. Removing the key does not cancel a transaction that is already signed or sent.

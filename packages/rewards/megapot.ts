@@ -1,6 +1,6 @@
 // Wire facts independently checked against the exact Base mainnet Sourcify ABI
 // (8453/0x3bAe643002069dBCbcd62B1A4eb4C4A397d042a2).
-// Runtime/source pins: docs/deferred/megapot-fork.md. No signer or financial execution is provided.
+// The addresses and the runtime hash below are the pins. No signer or financial execution is provided.
 import {
   createPublicClient,
   decodeEventLog,

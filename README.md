@@ -1,89 +1,98 @@
 # Pirate operators
 
-Pirate operators is the standalone, pre-launch implementation of independently operated Pirate communities. It contains the Solid community client, Linux/Web2 installation path, Worker services, MegaETH testnet contracts, publication pipeline, and local acceptance harness.
+This is the software for running an independent Pirate community on a server of your own. The owner publishes songs. Members sign in with a [MOSS account](https://account.megaeth.com/), post videos and follow the feed. Study, Karaoke, Dance, Live, Rewards and a Telegram bot are optional. The owner chooses them before setup, and only the bot can be added later.
 
-An operator must be able to start a community with a Web2 domain, a Handshake TLD alone, or an ENS (.eth) name alone. The HNS and ENS paths must work without the operator supplying a Web2 domain. The first operator release can qualify either HNS-only or ENS-only setup and add the other after its installed checks pass. The interactive origin and its proof for these paths are open design decisions. See the [community address requirements and delivery plan](docs/self-hosting/checkpoint-1-pilot-delivery-20261114.md#community-address-requirements).
+One Linux server runs the site. The community's identity and its posts are recorded on MegaETH testnet, chain `6343`, and its songs and videos are stored on IPFS through the owner's Filebase account. Hosted Cloudflare Workers register a community, check its songs and publish its posts.
 
-The current Linux Wizard implements the ordinary HTTPS pilot. Its next installed milestone is a fresh operator publishing a song through the community’s Filebase account and a signed-out listener playing that song before and after restart. The expanded journey includes Study, Karaoke, Dance and rewards. Spaces remain deferred.
+## State
 
-This is testnet software for disposable data. Nothing here is production qualified, backup/restore is unavailable in the pilot profile, and selected-host acceptance remains open even where source and hosted CI are green. Do not use real funds, production credentials, mainnet chain IDs, or irreplaceable content.
+Version 1 runs on a test network. Use test keys and test tokens with it. Two features cost real money, which a person pays from their own wallet: paid Live spends xBZZ and xDAI on Gnosis, and an `.eth` name needs an Ethereum transaction.
 
-## Repository layout
+A setup needs a release, a signing site and a registrar from people who run them, and there is no public contact for outside teams yet. The guide says [what you receive and from whom](docs/BARE-SERVER-GUIDE.md#what-you-receive-and-from-whom), and [what has not been shown](docs/BARE-SERVER-GUIDE.md#what-has-not-been-shown).
 
-- `apps/web` — Solid community client and static/IPFS release tooling.
-- `apps/community-wizard` — operator setup wizard for the Linux/Web2 journey.
-- `apps/creator-spike` — isolated creator-wallet testnet spike; not a pilot dependency.
-- `services` and `packages` — community runtime, publication, learning, media, reward, and protocol implementation.
-- `contracts` — MegaETH application contracts and interfaces.
-- `deploy` — Linux installation and ingress packaging.
-- `docs` — current contracts, deferred designs, evidence, and archived lane history; start with [docs/README.md](docs/README.md).
-- `harness` and `test` — local integration and acceptance harnesses.
+## Run a community
 
-## Development
+| To do this | Read |
+| --- | --- |
+| Set up a site on an empty server | [From a bare server to a working community site](docs/BARE-SERVER-GUIDE.md) |
+| Upgrade a site, or go back | [Upgrade your community](docs/self-hosting/upgrade.md) |
+| Keep an encrypted copy, because a lost server takes its accounts, records and keys with it | [Keep a copy away from the server](docs/self-hosting/community-copy.md) |
+| Put that copy on a new server | [Bring a community back](docs/self-hosting/community-return.md) |
 
-Use Node.js 24.15 or a later Node.js 24 release, Foundry 1.9.0, and ffmpeg/ffprobe. The root integration tests also require a pinned Caddy 2.11.9 executable, private `TMPDIR` scratch space, and a private `PIRATE_TEST_RUN_PARENT` directory under `/run`. `.github/workflows/local.yml` contains the verified Caddy download and hash-check commands; the required executable SHA-256 is `a563843e11cbce39c557bd429ebb787d56f49d51d9bbb3292cd9b36b37a60cdf`.
+The [documentation index](docs/README.md) lists everything else.
 
-From the repository root, the unsharded local check is:
+## Community addresses
+
+Every community has a web hostname. People sign in and post there. It can have two more names, which the owner enters during setup:
+
+- a Handshake name of two labels, such as `club.example-name`, which redirects to the hostname;
+- an ENS name, such as `your-name.eth`, which opens a page for listening.
+
+An upgrade can add a missing name. No upgrade changes or removes one. All addresses share one identity on the chain, the same posts and the same rules for being found, so a new name never makes a new community.
+
+An operator must also be able to start with only a Handshake name or only an ENS name, without a web hostname. That is a requirement and is unfinished: it is not settled how the site proves its origin at sign-in without a hostname.
+
+## What is in this repository
+
+| Folder | Content |
+| --- | --- |
+| `apps/web` | The community site in SolidJS, its Storybook, and the page that an ENS name opens |
+| `apps/community-wizard` | The setup pages that the owner opens on a new server |
+| `apps/managed-moderation` | The Cloudflare stack of the hosted Workers |
+| `services` | The server side of the site and of the hosted Workers |
+| `packages` | The parts that they share, such as publishing, recognition, Study, Karaoke, Dance, media and rewards |
+| `contracts` | The Solidity contracts for MegaETH |
+| `deploy/linux` | Installation, upgrade and operation of the server |
+| `deploy/bee-writer` | The storage writer for Live |
+| `harness` | Operator commands, release building, helpers for CI and local stand-ins for outside services |
+| `test`, `fixtures`, `schema` | The root tests and their data |
+| `docs` | Guides, specifications and accepted limits |
+
+## Develop
+
+You need Node.js 24, Foundry 1.9.0, `ffmpeg`, `ffprobe` and `openssl`. [AGENTS.md](AGENTS.md) has the rules for changes, tests and merges, for people too.
 
 ```sh
 npm ci --ignore-scripts
 npm ci --ignore-scripts --prefix apps/web
 npm ci --ignore-scripts --prefix apps/community-wizard
 forge build
-(
-  set -eu
-  runtime_dir=${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR must be set}
-  case $runtime_dir in
-    /run/*) ;;
-    *) echo "XDG_RUNTIME_DIR must be under /run" >&2; exit 1 ;;
-  esac
-  if [ ! -d "$runtime_dir" ] || [ ! -O "$runtime_dir" ] || [ ! -w "$runtime_dir" ]; then
-    echo "XDG_RUNTIME_DIR must be a writable user-owned directory" >&2
-    exit 1
-  fi
-  TMPDIR="$(mktemp -d)"
-  PIRATE_TEST_RUN_PARENT="$(mktemp -d "$runtime_dir/pirate-root-tests.XXXXXXXX")"
-  export TMPDIR PIRATE_TEST_RUN_PARENT
-  PIRATE_CADDY_BINARY=/path/to/caddy \
-  PIRATE_CADDY_SHA256=a563843e11cbce39c557bd429ebb787d56f49d51d9bbb3292cd9b36b37a60cdf \
-  npm run check
-)
+npm run build --prefix apps/community-wizard
 ```
-
-If `XDG_RUNTIME_DIR` is absent, provision a user-owned mode-0700 directory under `/run` and use that path in place of `$runtime_dir`. Do not use a root-owned parent for the ordinary local check.
-
-Hosted CI does not run that unsharded command in its network namespace. It runs four root-test shards through `harness/ci/run-root-tests.mjs`; each shard creates both private scratch directories inside the namespace. The CI-shaped command for one shard is:
 
 ```sh
-TEST_SHARD=1/4 \
-PIRATE_CADDY_BINARY=/path/to/caddy \
-PIRATE_CADDY_SHA256=a563843e11cbce39c557bd429ebb787d56f49d51d9bbb3292cd9b36b37a60cdf \
-sudo --preserve-env=PATH,HOME,TEST_SHARD,PIRATE_CADDY_BINARY,PIRATE_CADDY_SHA256 \
-  unshare --net bash -c '
-    set -euo pipefail
-    ip link set lo up
-    TMPDIR="$(mktemp -d)"
-    PIRATE_TEST_RUN_PARENT="$(mktemp -d /run/pirate-root-tests.XXXXXXXX)"
-    export TMPDIR PIRATE_TEST_RUN_PARENT
-    node harness/ci/run-root-tests.mjs
-  '
+npm run typecheck                       # the root; apps/web has its own
+node --test test/<name>.test.ts         # one root test
+npm run demo:live                       # the site on this computer, with stand-ins; prints how to open it
+npm run storybook --prefix apps/web     # its screens, one by one
 ```
 
-Set `TEST_SHARD` to `1/4`, `2/4`, `3/4`, or `4/4`. The shard runner writes `.local/root-tests-<shard>.xml`. The image-runtime container probe and the upgrade with a real Docker daemon are separate CI jobs, not part of those root shards.
+Tests run the real handlers, cryptography, WebSockets and databases with a local chain. Outside providers and payment services are stand-ins and say so. Keys in `fixtures` and `test` are public and must never hold funds.
 
-The root check runs TypeScript, root integration tests, Solidity tests, and the repeatable acceptance harness. Hosted CI additionally runs the Web, Study, Karaoke, Wizard, and Creator suites before `release-ready` can pass; a draft pull request runs only type checks and the tests near its change. Local acceptance uses real handlers, cryptography, WebSockets, SQLite persistence, and Anvil; external providers and payment services are explicit simulations. Fixture keys are public test material only.
+### Every root check on one computer
 
-## Current documentation
+`npm run check` runs the type check, all root tests, the Solidity tests and the acceptance run. The root tests alone take about three hours, so let GitHub run them, unless you need them here. Two of them need Docker and are skipped without it.
 
-- [From a bare server to a working community site](docs/BARE-SERVER-GUIDE.md): start here to set up a site. You also need a [MOSS account](https://account.megaeth.com/) as the owner’s wallet.
-- [Documentation index](docs/README.md)
-- [Web2 release plan](docs/self-hosting/checkpoint-1-pilot-delivery-20261114.md)
-- [Linux Web2 first-song installation](docs/self-hosting/linux-web2-first-song.md)
-- [Hosted Wizard contract](docs/web2-onboarding-linux-wizard.md)
-- [Application contract inventory](docs/contracts/inventory.md)
-- [First-song runtime](docs/first-song-runtime.md)
-- [Owner-only MegaETH song publication](docs/megaeth-song-publication.md)
+Some tests start a real HTTPS server and need Caddy 2.11.9 with a fixed digest. `harness/ci/install-caddy.sh` downloads and checks it. It wants a folder as `RUNNER_TEMP` and a file as `GITHUB_ENV`, and writes the two Caddy variables below to that file. The tests also need two private folders, one of them under `/run`, where `XDG_RUNTIME_DIR` normally is.
 
-Alchemy.run owns selected managed Cloudflare resources; Infisical is the service-secret source. Use `cf` for diagnostics only where it does not change Alchemy-owned resources. Do not add Wrangler configuration.
+```sh
+export TMPDIR="$(mktemp -d)"
+export PIRATE_TEST_RUN_PARENT="$(mktemp -d "$XDG_RUNTIME_DIR/pirate-root-tests.XXXXXXXX")"
+export PIRATE_CADDY_BINARY=/path/to/caddy
+export PIRATE_CADDY_SHA256=a563843e11cbce39c557bd429ebb787d56f49d51d9bbb3292cd9b36b37a60cdf
+npm run check
+```
 
-PROVENANCE.json records copied source provenance. There is no runtime dependency on api-next or the previous React application. No license grant has been added to this repository.
+### On GitHub
+
+A draft pull request onto `main` runs the type checks and the root tests near its change. Once it is ready for review, everything runs: the root tests in 14 parts without network access, a fresh setup as an ordinary user, an upgrade with a real Docker daemon, the Solidity tests and the acceptance run, and the suites Web, Study, Karaoke and Wizard. A change to the server image also runs a check of its certificates. `release-ready` is green only when all of it is.
+
+Four long browser journeys are in no suite: `paired-wizard`, `paired-hns`, `paired-ens` and `mounted-listen`. Run one with `node --test test/lab/<name>.ts`. They need Chromium from Playwright and the variables above.
+
+To run chosen tests on a branch, see [Run named tests on a branch](docs/draft-runs.md). The workflow `release-build.yml` [builds a release](deploy/linux/README-web2-release-build.md#build-on-github) from a commit on `main`.
+
+## Sources and license
+
+Some files began as copies from earlier applications. [Where copied source comes from](docs/source-provenance.md) lists them. Nothing here imports or calls those applications.
+
+No license has been added to this repository. The wallet pages in `apps/web/src/wallet/established` came with the AGPL, which is kept beside them in `LICENSE.upstream`.
