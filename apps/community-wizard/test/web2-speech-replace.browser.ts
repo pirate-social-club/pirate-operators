@@ -113,7 +113,8 @@ test.describe("ElevenLabs key replacement", () => {
       // Nothing entered is not the saved key entered again.
       await button("Save").click();
       await w.expectStillReplacing("Enter a key.");
-      expect(w.sent).toEqual([]);
+      // Only the Skip above was sent, for the server to remember.
+      expect(w.sent.map(({ action }) => action)).toEqual(["telegram-skip"]);
 
       f.elevenlabs.accepted.add(newKey);
       await w.save(newKey);
@@ -139,7 +140,7 @@ test.describe("ElevenLabs key replacement", () => {
       await expect(heading("Your community is live")).toBeVisible();
       await openSettings(page);
       await expect(w.row()).toContainText("Connected");
-      expect(w.sent.map(({ action }) => action)).toEqual(["speech-save", "speech-check"]);
+      expect(w.sent.map(({ action }) => action)).toEqual(["telegram-skip", "speech-save", "speech-check"]);
       expect(f.broadcasts()).toBe(broadcasts);
       expect(f.applies()).toBe(applies);
       await w.expectNoKeyShown();
