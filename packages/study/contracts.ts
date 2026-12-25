@@ -6,8 +6,6 @@ export const STUDY_POLICY = "script_aware_token_phonetic_v4" as const;
 export const MAX_STUDY_AUDIO_BYTES = 524_288;
 export const MIN_STUDY_RECORDING_MS = 1_000;
 export const MAX_STUDY_RECORDING_MS = 60_000;
-export const STUDY_SHORT_RECORDING_MESSAGE =
-  "Record for at least one second, then try again.";
 export interface StudyAttemptLesson {
   lessonId: string;
   presentationNumber: number;

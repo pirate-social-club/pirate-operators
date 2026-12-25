@@ -13,8 +13,6 @@ import { verifyDanceSourceAt } from "../packages/dance-chain/reader.ts";
 import { danceVerdictsAbi } from "../packages/dance-chain/abi.ts";
 import { canonicalDanceControlBinding } from "../packages/dance-chain/control-command.ts";
 import { address } from "../packages/community/manifest-core.ts";
-import { bytes32 } from "../packages/community/common.ts";
-import { songKeyOf } from "../packages/protocol/records.ts";
 import type { DanceCapture, DanceConsentPolicy, DanceFence, DancePorts, DanceSelection } from "../packages/dance/contracts.ts";
 import type { DanceCataloguePage, DanceGuideGrant, DanceProductionTarget, DanceReferenceGrant } from "../packages/dance/production.ts";
 import { sameDanceTarget, validDanceTarget } from "../packages/dance/production.ts";
@@ -64,13 +62,6 @@ export interface DanceSelectedCatalogue {
   reference(accountId: string, target: DanceProductionTarget): Promise<{
     grant: DanceReferenceGrant; fence: DanceFence;
   }>;
-}
-
-export function withProductionDanceSongKeys(source: DanceCanonicalSource,
-  metadata: Omit<DanceSelectedCatalogue, "songKeyForPost">): DanceSelectedCatalogue {
-  insist(source.domain.chainId === 6343n, "dance_wrong_chain", 503);
-  return { ...metadata, songKeyForPost: postId => songKeyOf({ chainId: Number(source.domain.chainId),
-    posts: source.pin.posts, communityId: source.domain.communityId, postId: bytes32(postId) }) };
 }
 
 /** Concrete assembly over the admitted hash/reader/V4 helpers. Identity,
@@ -158,7 +149,6 @@ export function requireProductionTarget(value: unknown, communityId: string): Da
 export function requireSameProductionTarget(c: DanceCapture, target: DanceProductionTarget) {
   insist(sameDanceTarget(captureProductionTarget(c), target), "dance_preparation_target_changed", 409);
 }
-
 
 /** Real host-input join. All selection/config/source/consent and source3 access
  * inputs come from Root's admitted composition. This does not mount a runtime,

@@ -7,7 +7,6 @@
 // asks the same predicate, and anything undeclared fails closed.
 
 import type {
-  AttachmentKind,
   ComposerCapability,
   ComposerTab,
   ComposerToolbarAction,
@@ -34,11 +33,6 @@ export function isComposerTab(
   capability: ComposerCapability,
 ): capability is ComposerTab {
   return capability !== "event";
-}
-
-/** An attachment kind is always a tab, so one predicate covers both. */
-export function attachmentCapability(kind: AttachmentKind): ComposerCapability {
-  return kind;
 }
 
 export function createComposerCapabilitySet(

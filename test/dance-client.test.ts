@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import {
   createDanceClient,
   DanceClientError,
-  type DanceClient,
 } from "../apps/web/src/dance/client.ts";
 import {
   identicalCommand,
@@ -11,7 +10,6 @@ import {
   type DanceJournalEntry,
   type DanceJournalScope,
 } from "../apps/web/src/dance/journal.ts";
-import { createDanceLearnerController } from "../apps/web/src/dance/learner-controller.ts";
 import { danceFixture, dh } from "./dance-fixture.ts";
 class MemoryJournal implements DanceJournal {
   pending: DanceJournalEntry | null = null;
@@ -155,197 +153,8 @@ test("authoritative pre-acceptance expiry allows fresh capture; 403 preserves un
   await assert.rejects(denied.submit("c2", "m2", dh(3)), /session_required/);
   assert.ok(j.pending);
 });
-async function learnerFixture(
-  overrides: Partial<DanceClient> = {},
-  recordCanceled = false,
-  current: () => boolean = () => true,
-) {
-  const f = danceFixture(),
-    prepared = await f.prepare();
-  const review = await f.store.review(prepared.reviewId);
-  let submitted = 0,
-    cleared = 0,
-    resets = 0;
-  const receipt = {
-    version: "pirate.dance/1" as const,
-    commandId: "fixture",
-    reviewId: review.reviewId,
-    revision: 1,
-    state: "awaiting_review" as const,
-    intentId: null,
-  };
-  const client: DanceClient = {
-    capture: async () => prepared.capture,
-    submit: async () => {
-      submitted++;
-      return receipt;
-    },
-    get: async () => review,
-    queue: async () => ({
-      version: "pirate.dance/1",
-      items: [],
-      cursor: null,
-      skipped: { count: 0, reasons: {} },
-    }),
-    decide: async () => receipt,
-    withdraw: async () => receipt,
-    recover: async () => null,
-    acknowledgeRecovery: async () => {},
-    resetDefiniteCapture: async () => {
-      resets++;
-    },
-    dispose() {},
-    ...overrides,
-  };
-  const controller = createDanceLearnerController({
-    client,
-    selection: {
-      songKey: prepared.capture.songKey,
-      offerId: null,
-      referenceId: null,
-    },
-    consent: { ...f.consent, text: "Fixture consent", admission: "admitted" },
-    record: async () =>
-      recordCanceled
-        ? { status: "canceled" }
-        : {
-            status: "ready",
-            take: {
-              mediaId: prepared.mediaId,
-              recordingSha256: prepared.recordingSha256,
-              previewKey: "local-only",
-            },
-          },
-    clearPrivate: () => {
-      cleared++;
-    },
-    changed: () => {},
-    current,
-  });
-  return {
-    controller,
-    submitted: () => submitted,
-    cleared: () => cleared,
-    resets: () => resets,
-  };
-}
-test("take preview does not auto-submit; cancellation resets and explicit Submit is separate", async () => {
-  const f = await learnerFixture();
-  await f.controller.record();
-  assert.equal(f.controller.state.phase, "preview");
-  assert.equal(f.submitted(), 0);
-  await f.controller.submit();
-  assert.equal(f.submitted(), 1);
-  assert.equal(f.controller.state.phase, "submitted");
-  const canceled = await learnerFixture({}, true);
-  await canceled.controller.record();
-  assert.equal(canceled.controller.state.capture, null);
-  assert.equal(canceled.resets(), 1);
-});
-test("uncertain submission blocks fresh capture; learner 401/403 clears result and private take/media", async () => {
-  const unknown = await learnerFixture({
-    submit: async () => {
-      throw new DanceClientError("dance_response_unknown", true);
-    },
-  });
-  await unknown.controller.record();
-  await unknown.controller.submit();
-  assert.equal(unknown.controller.state.phase, "submission_unknown");
-  await unknown.controller.reset();
-  assert.equal(unknown.resets(), 0);
-  assert.ok(unknown.controller.state.take);
-  for (const status of [401, 403]) {
-    const denied = await learnerFixture({
-      get: async () => {
-        throw new DanceClientError("denied", false, status);
-      },
-    });
-    await denied.controller.record();
-    await denied.controller.load("review");
-    assert.equal(denied.controller.state.phase, "denied");
-    assert.equal(denied.controller.state.take, null);
-    assert.equal(denied.controller.state.review, null);
-    assert.equal(denied.controller.state.capture, null);
-    assert.ok(denied.cleared());
-  }
-});
-test("recording options cancellation clears private state only after the original command is accepted", async () => {
-  let chosen: [string, number] | undefined;
-  const accepted = await learnerFixture({
-    withdraw: async (id, revision) => {
-      chosen = [id, revision];
-      return {
-        version: "pirate.dance/1",
-        commandId: "original-withdrawal",
-        reviewId: id,
-        revision: revision + 1,
-        state: "withdrawal_pending",
-        intentId: null,
-      };
-    },
-  });
-  await accepted.controller.load("original-review");
-  const before = accepted.controller.state.review!;
-  await accepted.controller.withdraw();
-  assert.deepEqual(chosen, [before.reviewId, before.revision]);
-  assert.equal(accepted.controller.state.phase, "denied");
-  assert.equal(accepted.controller.state.review, null);
-  assert.ok(accepted.cleared());
-
-  const unknown = await learnerFixture({
-    withdraw: async () => {
-      throw new DanceClientError("dance_response_unknown", true);
-    },
-  });
-  await unknown.controller.load("original-review");
-  await unknown.controller.withdraw();
-  assert.equal(unknown.controller.state.phase, "submitted");
-  assert.ok(unknown.controller.state.review);
-  assert.match(unknown.controller.state.error, /dance_response_unknown/);
-});
-test("a stale learner scope cannot start or replace a command", async () => {
-  let requests = 0;
-  const f = await learnerFixture(
-    {
-      capture: async () => {
-        requests++;
-        throw Error("unexpected capture");
-      },
-    },
-    false,
-    () => false,
-  );
-  await f.controller.record();
-  await f.controller.reset();
-  await f.controller.submit();
-  await f.controller.withdraw();
-  assert.equal(requests, 0);
-  assert.equal(f.submitted(), 0);
-  assert.equal(f.resets(), 0);
-});
-test("background status observation is read-only and cannot resume an uncertain withdrawal", async () => {
-  let recoveries = 0;
-  const f = await learnerFixture({
-    recover: async () => {
-      recoveries++;
-      return null;
-    },
-    withdraw: async () => {
-      throw new DanceClientError("dance_response_unknown", true);
-    },
-  });
-  await f.controller.load("original-review");
-  assert.equal(recoveries, 1);
-  await f.controller.observe("original-review");
-  assert.equal(recoveries, 1);
-  await f.controller.withdraw();
-  assert.match(f.controller.state.error, /dance_response_unknown/);
-  await f.controller.observe("original-review");
-  assert.match(f.controller.state.error, /dance_response_unknown/);
-  assert.equal(recoveries, 1);
-});
 for (const status of [401, 403]) {
-  test(`plain-text ${status} after private result load clears controller and private media`, async () => {
+  test(`plain-text ${status} after a private result load is a definite refusal`, async () => {
     const model = danceFixture();
     const prepared = await model.prepare();
     const review = await model.store.review(prepared.reviewId);
@@ -358,16 +167,7 @@ for (const status of [401, 403]) {
       }),
       accountId: "learner",
     });
-    const f = await learnerFixture(client);
-    await f.controller.load(review.reviewId);
-    assert.equal(f.controller.state.phase, "submitted");
-    assert.ok(f.controller.state.review);
-    await f.controller.observe(review.reviewId);
-    assert.equal(f.controller.state.phase, "denied");
-    assert.equal(f.controller.state.review, null);
-    assert.equal(f.controller.state.capture, null);
-    assert.equal(f.controller.state.take, null);
-    assert.ok(f.cleared());
+    assert.equal((await client.get(review.reviewId)).reviewId, review.reviewId);
     await assert.rejects(client.get(review.reviewId), (error) => {
       assert.ok(error instanceof DanceClientError);
       assert.equal(error.status, status);
@@ -378,7 +178,7 @@ for (const status of [401, 403]) {
   });
 }
 
-test("plain-text denial during original-command recovery clears private state without changing journal bytes", async () => {
+test("plain-text denial during original-command recovery repeats the same request and leaves the journal unchanged", async () => {
   const model = danceFixture(),
     prepared = await model.prepare();
   const review = await model.store.review(prepared.reviewId);
@@ -393,17 +193,16 @@ test("plain-text denial during original-command recovery clears private state wi
     }),
     accountId: "learner",
   });
-  const f = await learnerFixture(client);
-  await f.controller.load(review.reviewId);
   await assert.rejects(
     client.withdraw(review.reviewId, review.revision),
     /dance_response_unknown/,
   );
   const original = structuredClone(journal.pending);
-  await f.controller.load(review.reviewId);
-  assert.equal(f.controller.state.phase, "denied");
-  assert.equal(f.controller.state.review, null);
-  assert.ok(f.cleared());
+  await assert.rejects(client.get(review.reviewId), (error) => {
+    assert.ok(error instanceof DanceClientError);
+    assert.equal(error.status, 403);
+    return true;
+  });
   assert.equal(bodies.length, 2);
   assert.equal(bodies[0], bodies[1]);
   assert.deepEqual(journal.pending, original);

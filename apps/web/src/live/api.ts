@@ -144,20 +144,6 @@ export async function post<T>(
     );
   return value;
 }
-export async function putAudio(path: string, file: File, csrf: string) {
-  const response = await fetch(path, {
-    method: "PUT",
-    credentials: "same-origin",
-    headers: { "content-type": "audio/mpeg", "x-csrf-token": csrf },
-    body: file,
-  });
-  const value = (await response.json()) as { error?: string };
-  if (!response.ok)
-    throw new ShownError(
-      (chainWaitCode(value.error) ? chainWaitWords().action : messages[value.error ?? ""]) ??
-        "The upload didn’t finish. Continue with your saved recording.",
-    );
-}
 const WAITING_NETWORK_CONFIRMATION =
   "Still working. Your song is saved.";
 

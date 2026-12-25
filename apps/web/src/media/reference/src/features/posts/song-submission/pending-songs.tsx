@@ -41,11 +41,6 @@ export interface PendingSongsProps {
   readonly onOpenStatus?: (submissionId: string) => void;
 }
 
-/** The selector a host uses to return focus to a card's Status button. */
-export function pendingSongStatusSelector(submissionId: string): string {
-  return `[data-pending-song-open-status="${CSS.escape(submissionId)}"]`;
-}
-
 /**
  * What a submitted song says until it is public. One plain line: the server's
  * steps are not steps the author takes, and a pause the server clears by itself

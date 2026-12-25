@@ -103,5 +103,3 @@ export function createWeb2SpeechSetup(input: {
     },
   };
 }
-
-export type Web2SpeechSetup = ReturnType<typeof createWeb2SpeechSetup>;

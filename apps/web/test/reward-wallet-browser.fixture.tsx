@@ -1,7 +1,6 @@
 // Explicit presentation/provider simulation. These facts are not live chain, Very or MOSS evidence.
 import { render } from "@solidjs/web";
 import { createSignal, createMemo } from "solid-js";
-import { WalletReceivePanel } from "../src/wallet/receive-panel.tsx";
 import { LiveRewardOperator } from "../src/live/reward-operator.tsx";
 import { LiveRewardWallet } from "../src/live/rewards.tsx";
 import { RewardOfferPanel } from "../src/live/reward-offer-panel.tsx";
@@ -310,13 +309,6 @@ function OperatorFixture(props: { stalled?: boolean }) {
     />
   );
 }
-function ReceiveSwitchFixture() {
-  const [wallet, setWallet] = createSignal(view);
-  window.addEventListener("fixture-account-switch", () =>
-    setWallet({ ...view, address: "0x" + "22".repeat(20) }),
-  );
-  return <WalletReceivePanel view={wallet()} onClose={() => {}} />;
-}
 function SourceFlowFixture() {
   const scenario = new URL(location.href).searchParams.get("case");
   const fixture = sourceSendFixture({
@@ -363,8 +355,6 @@ render(
       <RewardWalletVerificationFixture />
     ) : mode === "source-flow" ? (
       <SourceFlowFixture />
-    ) : mode === "receive-switch" ? (
-      <ReceiveSwitchFixture />
     ) : mode === "operator-stall" ? (
       <OperatorFixture stalled />
     ) : mode === "operator" ? (

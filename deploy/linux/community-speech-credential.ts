@@ -30,7 +30,6 @@ import {
 export {
   checkElevenLabsAccess,
   DEFAULT_ELEVENLABS_VERIFY_URL,
-  type SpeechAccessOutcome,
   type SpeechProbeTransport,
 } from "./community-speech-access.ts";
 

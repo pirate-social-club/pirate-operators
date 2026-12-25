@@ -23,10 +23,6 @@ export interface LiveSetupView {
   readonly createdAtMs: number;
   readonly updatedAtMs: number;
 }
-export interface LiveSetupCreateRequest {
-  readonly requestId: string;
-  readonly title: string;
-}
 export interface LiveSetupCreateResponse {
   readonly setup: LiveSetupView;
 }

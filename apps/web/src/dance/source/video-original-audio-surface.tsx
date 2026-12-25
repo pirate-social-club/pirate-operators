@@ -4,12 +4,10 @@ import { Match, Show, Switch } from "solid-js";
 import {
   ActionFooterShell,
   Button,
-  FormNote,
   IconArrowsClockwise,
   IconButton,
   IconImage,
   IconMusicNote,
-  IconPlay,
   IconUploadSimple,
   IconWarningCircle,
   MobilePageHeader,
@@ -378,105 +376,5 @@ function CaptureSideAction(props: {
       </span>
       <span class="text-xs text-white">{props.label}</span>
     </button>
-  );
-}
-
-export interface OriginalVideoReviewSurfaceProps {
-  readonly preview?: JSX.Element;
-  readonly submitting?: boolean;
-  readonly submitLabel?: string;
-  readonly publishDisabled?: boolean;
-  readonly notice?: string;
-  /** The song this video is posted to, when it has one. */
-  readonly songLabel?: string;
-  /** Opens the song's controls, where the author can change the sound. */
-  readonly onSongTap?: () => void;
-  /** Anything the author must see before publishing, such as the audience
-   *  setting or a problem with the take. */
-  readonly details?: JSX.Element;
-  readonly onBack?: () => void;
-  readonly onPublish?: () => void;
-}
-
-/** Review step: the video, its song and one publication action. */
-export function OriginalVideoReviewSurface(
-  props: OriginalVideoReviewSurfaceProps,
-) {
-  return (
-    <ActionFooterShell
-      class="bg-background text-foreground"
-      footer={
-        <Button
-          class="mx-auto flex w-full max-w-4xl"
-          disabled={props.submitting || props.publishDisabled}
-          loading={props.submitting}
-          onClick={() => props.onPublish?.()}
-          size="lg"
-        >
-          {props.submitLabel ?? "Post"}
-        </Button>
-      }
-      fullViewport
-      header={
-        <MobilePageHeader
-          class="relative z-10"
-          title="Review video"
-          backAriaLabel="Back to capture"
-          onBackClick={() => props.onBack?.()}
-        />
-      }
-    >
-      <Show when={props.details}>
-        {(details) => (
-          <div class="mx-auto w-full max-w-4xl px-4 pt-4 md:px-6">
-            {details()}
-          </div>
-        )}
-      </Show>
-      <Show when={props.notice}>
-        {(message) => (
-          <FormNote tone="warning" class="mx-auto w-full max-w-4xl px-4 pt-4">
-            {message()}
-          </FormNote>
-        )}
-      </Show>
-      <div class="mx-auto grid w-full max-w-4xl gap-5 p-4 md:p-6">
-        <div class="grid gap-3">
-          <div
-            data-video-review-frame
-            class="relative mx-auto aspect-[9/16] w-[min(100%,32.625dvh)] overflow-hidden rounded-[var(--radius-2xl)] bg-gradient-to-b from-[#262a30] to-[#0d0f12]"
-          >
-            <Show
-              when={props.preview}
-              fallback={
-                <IconButton
-                  aria-label="Play video preview"
-                  class="absolute left-1/2 top-1/2 size-16 -translate-x-1/2 -translate-y-1/2 bg-black/60"
-                  variant="secondary"
-                >
-                  <IconPlay class="size-7" />
-                </IconButton>
-              }
-            >
-              {props.preview}
-            </Show>
-          </div>
-          <Show when={props.songLabel}>
-            {(label) => (
-              <button
-                aria-label={`Song: ${label()}. Change the sound`}
-                class="mx-auto inline-flex min-w-0 max-w-full cursor-pointer items-center gap-2 rounded-full px-3 py-1.5 text-sm text-muted-foreground outline-none hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring disabled:cursor-default disabled:hover:bg-transparent"
-                disabled={!props.onSongTap || props.submitting}
-                onClick={() => props.onSongTap?.()}
-                type="button"
-              >
-                <IconMusicNote aria-hidden="true" class="size-4 shrink-0" />
-                <span class="truncate">{label()}</span>
-              </button>
-            )}
-          </Show>
-        </div>
-      </div>
-    </ActionFooterShell>
   );
 }

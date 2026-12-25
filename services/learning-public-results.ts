@@ -459,20 +459,3 @@ export async function noteChainWithdrawal(
   await closeWithdrawnStudyLessons(db, learner.account_id, now);
   return later.withdrawn === null && marked.meta.changes > 0;
 }
-
-/** Runs `work`; on a known refusal for missing permission, notes a chain withdrawal first. */
-export async function noticingWithdrawal<T>(
-  env: { KARAOKE_OPERATOR?: Fetcher },
-  db: D1Database,
-  learner: Learner,
-  refusal: string,
-  work: () => Promise<T>,
-): Promise<T> {
-  try {
-    return await work();
-  } catch (error) {
-    if (error instanceof Error && error.message === refusal)
-      await noteChainWithdrawal(env, db, learner).catch(() => false);
-    throw error;
-  }
-}

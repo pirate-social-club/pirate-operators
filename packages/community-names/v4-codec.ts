@@ -149,9 +149,6 @@ export const addrKey = (coinType: bigint): Hex =>
 export const textKey = (key: string): Hex =>
   keccak256(encodeAbiParameters([{ type: "string" }, { type: "string" }], ["text", key]));
 
-export const contenthashKey = (): Hex =>
-  keccak256(encodeAbiParameters([{ type: "string" }], ["contenthash"]));
-
 export const RRTYPE = { A: 1, CNAME: 5, TXT: 16, AAAA: 28 } as const;
 export type DnsType = keyof typeof RRTYPE;
 export const DNS_TYPES = Object.keys(RRTYPE) as DnsType[];
@@ -314,19 +311,6 @@ export function decodeName(rdata: Uint8Array): string {
     offset += 1 + length;
   }
   return `${labels.join(".")}.`;
-}
-
-export function encodeRdata(type: DnsType, value: string): Uint8Array {
-  switch (type) {
-    case "A":
-      return encodeA(value);
-    case "AAAA":
-      return encodeAAAA(value);
-    case "TXT":
-      return encodeTXT([value]);
-    case "CNAME":
-      return encodeName(value);
-  }
 }
 
 export function decodeRdata(type: DnsType, rdata: Uint8Array): string | string[] {

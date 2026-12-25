@@ -102,8 +102,6 @@ const durable = <T>(value: T): T =>
       typeof item === "bigint" ? String(item) : item,
     ),
   );
-export const studyPublication = (store: ResultStore, id: string) =>
-  store.get<PublicationJob>(key(id))?.receipt ?? closedStudyReceipt(store, id);
 
 /** Pending must throw before permanent closure; true permanent denial still
  * permits private closure. Malformed binding errors are never swallowed. */

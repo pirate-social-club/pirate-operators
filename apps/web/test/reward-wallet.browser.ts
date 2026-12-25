@@ -579,38 +579,6 @@ test("same-account refresh updates the balance on the same hub", async ({
   );
   expect(errors).toEqual([]);
 });
-test("late clipboard completion cannot mark another identity as copied", async ({
-  page,
-}) => {
-  await page.addInitScript(() =>
-    Object.defineProperty(navigator, "clipboard", {
-      configurable: true,
-      value: {
-        writeText: () =>
-          new Promise<void>((resolve) =>
-            Object.assign(window, { releaseCopyOld: resolve }),
-          ),
-      },
-    }),
-  );
-  const errors = await fixture(page, "receive-switch");
-  const dialog = page.getByRole("dialog", { name: "Receive" });
-  await dialog.getByRole("button", { name: "Copy address" }).click();
-  await page.evaluate(() => dispatchEvent(new Event("fixture-account-switch")));
-  await expect(
-    dialog.getByText("0x" + "22".repeat(20), { exact: true }),
-  ).toBeVisible();
-  await page.evaluate(() =>
-    (window as unknown as { releaseCopyOld(): void }).releaseCopyOld(),
-  );
-  await expect(
-    dialog.getByRole("button", { name: "Copy address", exact: true }),
-  ).toBeVisible();
-  await expect(
-    dialog.getByRole("button", { name: "Copied", exact: true }),
-  ).toHaveCount(0);
-  expect(errors).toEqual([]);
-});
 test("quoted Max reviews exact fee/recipient; a reload follows the same send to its end without a second call", async ({
   page,
 }) => {

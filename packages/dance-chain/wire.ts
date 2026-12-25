@@ -28,12 +28,6 @@ export type DanceConsent = AbiParameterToPrimitiveType<
 export type DanceSubmission = AbiParameterToPrimitiveType<
   typeof danceShapes.submission
 >;
-export type DanceDecision = AbiParameterToPrimitiveType<
-  typeof danceShapes.decision
->;
-export type DancePolicy = AbiParameterToPrimitiveType<
-  typeof danceShapes.policy
->;
 export type DanceSourcePin = AbiParameterToPrimitiveType<
   typeof danceShapes.sourcePin
 >;
@@ -176,13 +170,6 @@ export const danceEventEvidenceHash = (
   d: DanceDomain,
   value: DanceEventEvidence,
 ) => committed(d, "event-evidence", [danceShapes.eventEvidence], [value]);
-export const dancePolicyHash = (value: DancePolicy) =>
-  keccak256(
-    encodeAbiParameters(
-      [bytes32[0], danceShapes.policy],
-      [literal("pirate.dance-policy/1"), value],
-    ),
-  );
 
 /** The contract stores immutable static ABI preimages. Refuse noncanonical or
  * trailing data and verify that both tuples name the committed submission. */

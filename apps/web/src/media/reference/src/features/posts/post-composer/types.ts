@@ -52,13 +52,6 @@ export type AttachmentState =
   | { kind: "file"; label: string }
   | null;
 
-type ComposerUploadValue = { name: string; previewUrl?: string } | null;
-
-export interface VideoDetailsState {
-  posterFrameSeconds: string;
-  thumbnail: ComposerUploadValue;
-}
-
 export type SongMode = "original" | "remix";
 
 export type AssetLicensePresetId =

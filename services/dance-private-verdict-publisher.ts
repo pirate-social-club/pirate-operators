@@ -64,7 +64,6 @@ import {
 export type { DancePrivateVerdictPublisher } from "./dance-verdict-publisher-wire.ts";
 export {
   createCanonicalChainVerdictPublisher,
-  type CanonicalChainVerdictPublisherInputs,
 } from "./dance-canonical-verdict-publisher.ts";
 
 const same = (a: string | null | undefined, b: string) =>

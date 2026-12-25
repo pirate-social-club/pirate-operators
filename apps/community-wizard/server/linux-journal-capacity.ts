@@ -14,7 +14,6 @@ export const OBSERVATION_RESERVE_BYTES=8_192;
 // Compact JSON uses exactly two array delimiter bytes per added result. The
 // fixed reserve also covers phase/digest/receipt/state/message/revision growth.
 export const TERMINAL_METADATA_BYTES=1_024;
-export const TERMINAL_RESERVE_BYTES=RESULT_MAX_BYTES+TERMINAL_METADATA_BYTES+OBSERVATION_RESERVE_BYTES;
 function observationGrowth(state:LinuxJournal,op:JournalOperation){
   // Exact scalar contribution, excluding constant keys/delimiters. Replacing
   // lifecycle fields spends the reservation instead of reserving them twice.

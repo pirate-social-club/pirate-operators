@@ -205,4 +205,3 @@ export async function openWeb2ConfigurationPins(input: {
   };
   return api;
 }
-export type Web2ConfigurationPins = Awaited<ReturnType<typeof openWeb2ConfigurationPins>>;

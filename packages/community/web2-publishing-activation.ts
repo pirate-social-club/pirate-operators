@@ -1,4 +1,4 @@
-import { canonical, exact, hashJson, insist, object } from "./common.ts";
+import { exact, hashJson, insist, object } from "./common.ts";
 import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../community-setup/linux-web2-profile.ts";
 import { publishingAttachment } from "../../deploy/linux/web2-publishing-attachment.ts";
 import type { Web2PublishingAttachment } from "../../deploy/linux/web2-operator-inputs.ts";
@@ -84,11 +84,4 @@ export function web2PublishingActivationBodyFor(input: {
     ...(input.managedProfileHash ? { managedProfileHash: input.managedProfileHash } : {}),
     ...(input.managedProfileGeneration === undefined ? {} : { managedProfileGeneration: input.managedProfileGeneration }),
   };
-}
-
-export function sameWeb2PublishingActivationBody(
-  left: Web2PublishingActivation,
-  right: Web2PublishingActivation,
-) {
-  return canonical(left) === canonical(right);
 }

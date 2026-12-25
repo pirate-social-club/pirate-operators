@@ -47,40 +47,6 @@ const videoQuality = new Quality({
 });
 const audioQuality = new Quality({ bitrate: 128_000 });
 
-/** Measures a chosen file's **video** duration in whole milliseconds, or null
- * when it cannot be read. The container duration is not the video's: an
- * aligned take carries the captured audio, which is not trimmed and can run
- * longer than the video, and a container that lasts longer than the excerpt
- * says nothing about whether the video itself covers it. The local duration
- * guard uses the video track; the sealed server probe remains authoritative. */
-export async function measureVideoDuration(
-  file: File,
-  signal?: AbortSignal,
-): Promise<number | null> {
-  signal?.throwIfAborted();
-  const input = new Input({
-    source: new BlobSource(file),
-    formats: ALL_FORMATS,
-  });
-  const abort = () => input.dispose();
-  signal?.addEventListener("abort", abort, { once: true });
-  try {
-    const video = await input.getPrimaryVideoTrack();
-    const duration =
-      video === null
-        ? await input.computeDuration()
-        : await video.computeDuration();
-    return Number.isFinite(duration) && duration > 0
-      ? Math.round(duration * 1_000)
-      : null;
-  } catch {
-    return null;
-  } finally {
-    signal?.removeEventListener("abort", abort);
-    input.dispose();
-  }
-}
-
 const DEFAULT_MAX_DURATION_SECONDS = 180;
 
 /** Browser admission is an early UX check; the sealed server probe stays authoritative. */

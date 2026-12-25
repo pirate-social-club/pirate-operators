@@ -4,7 +4,7 @@ import { mkdtemp, mkdir, readFile, readdir, rm, symlink, link, writeFile } from 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { acquireOperation, hash, privateFile, processIdentity } from "../deploy/linux/backend-state.ts";
-import { createBackupStaging, withRecoveryKeyFd } from "../deploy/linux/backup-staging.ts";
+import { createBackupStaging } from "../deploy/linux/backup-staging.ts";
 
 // Real filesystem unit boundaries only. These do not establish native host
 // custody, encryption, Docker writer fencing or application recovery acceptance.
@@ -60,7 +60,4 @@ test("private file reads reject aliases instead of reading another secret or ado
     const alias = join(f.staging, "alias"); await symlink(original, alias); await assert.rejects(privateFile(alias, 32));
     await link(original, join(f.staging, "hardlink")); await assert.rejects(privateFile(original, 32));
   } finally { await f.close(); }
-});
-test("the managed key reader refuses an unrelated fd before attempting to read it", async () => {
-  await assert.rejects(withRecoveryKeyFd(4, async () => { throw new Error("must not run"); }, []), /backup_dedicated_key_fd_required/);
 });

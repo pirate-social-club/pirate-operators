@@ -2,7 +2,7 @@ import {web2RequestTimeoutMs} from "../../packages/community-setup/web2-request-
 import assert from "node:assert/strict";
 import {createServer,request as httpRequest,type IncomingMessage,type Server,type ServerResponse} from "node:http";
 import {randomBytes,timingSafeEqual} from "node:crypto";
-import type {createLocalTargetImplementation,LocalTargetInputs,LocalTargetCreateInputs,LocalTargetFullInputs} from "./local-target-services.ts";
+import type {createLocalTargetImplementation,LocalTargetInputs,LocalTargetCreateInputs} from "./local-target-services.ts";
 import type {startManagedKeyAgent} from "./managed-key-channel.ts";
 import {releaseClearedOperation,type readWholeClearance} from "./independent-clearance.ts";
 import {createJSON} from "./backend-state.ts";
@@ -20,8 +20,6 @@ export interface LocalTargetBootstrapInputs {
   keyAgent:Omit<Parameters<typeof startManagedKeyAgent>[0],"installationId"|"authenticationKey"|"lease"|"capturedRoots">;
 }
 export type LocalTargetCreateBootstrapInputs = Omit<LocalTargetBootstrapInputs,"backend"> & {backend:LocalTargetCreateInputs};
-export type LocalTargetFullBootstrapInputs = Omit<LocalTargetBootstrapInputs,"backend"> & {backend:LocalTargetFullInputs};
-export type LocalTargetBootstrapResult = Awaited<ReturnType<typeof bootstrapLocalTarget>>;
 export interface PairedOperatorRuntime {
   server:Server;listen(port:number):Promise<void>;close():Promise<void>;
 }

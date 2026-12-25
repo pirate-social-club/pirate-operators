@@ -578,30 +578,3 @@ export class ElevenLabsKaraokeSttAdapter implements KaraokeStreamingSttAdapter {
     );
   }
 }
-
-export class FakeKaraokeSttAdapter implements KaraokeStreamingSttAdapter {
-  streamGeneration: string | null = null;
-  readonly frames: KaraokeClientBinaryFrame[] = [];
-  private onMessage:
-    | ((message: KaraokeSttAdapterMessage) => Promise<void>)
-    | null = null;
-
-  async start(
-    input: Parameters<KaraokeStreamingSttAdapter["start"]>[0],
-  ): Promise<void> {
-    this.streamGeneration = crypto.randomUUID();
-    this.onMessage = input.onMessage;
-  }
-  async sendPcm16(frame: KaraokeClientBinaryFrame): Promise<void> {
-    this.frames.push(frame);
-  }
-  async commit(): Promise<null> {
-    return null;
-  }
-  async close(): Promise<void> {
-    this.streamGeneration = null;
-  }
-  async emit(message: KaraokeSttAdapterMessage): Promise<void> {
-    await this.onMessage?.(message);
-  }
-}

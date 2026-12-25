@@ -185,8 +185,6 @@ export async function operatorOptions(args: string[], env: NodeJS.ProcessEnv) {
   };
 }
 
-export type OperatorOptions = Awaited<ReturnType<typeof operatorOptions>>;
-
 export async function executable(name: string, env: NodeJS.ProcessEnv) {
   for (const entry of (env.PATH ?? "").split(":")) {
     if (!isAbsolute(entry)) continue;

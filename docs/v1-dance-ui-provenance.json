@@ -40,16 +40,6 @@
   "producer": [
     {
       "commit": "7949d9cf80a63c7e3a4e2c4220c1c1fb2b171ac7",
-      "path": "apps/web/src/media/reference-capture.tsx",
-      "sha256": "c2e675de6efca6eb78f45da137ac9792210d09ed45efb6f6ada78ec34dd6a607"
-    },
-    {
-      "commit": "7949d9cf80a63c7e3a4e2c4220c1c1fb2b171ac7",
-      "path": "apps/web/src/media/dance-review-surface.tsx",
-      "sha256": "80dfa4c1933253ae2fdb553c06fcf0786f82b4a838679cac8f533378b3bb8b27"
-    },
-    {
-      "commit": "7949d9cf80a63c7e3a4e2c4220c1c1fb2b171ac7",
       "path": "packages/community-media/dance-projection.ts",
       "sha256": "10ec6556355d9e575f4b38d9080134f4157d692bb552335da3e409c144366d58"
     },
@@ -61,29 +51,9 @@
   ],
   "mapping": [
     {
-      "owned": "apps/web/src/dance/reference-owner-surface.tsx",
-      "adopted": "DanceOwnerPage pure queue/detail JSX: private recording, selected reference, captured rubric, interval, inspection copy",
-      "changes": "Pure props replace centralized API/session/router; same pinned Button/Type; versioned player port; only no-pose v2; pending canonical replaces local success"
-    },
-    {
-      "owned": "apps/web/src/dance/DancePanel.tsx",
-      "adopted": "Source3 actual OriginalVideoCaptureSurface and DanceRecordingReviewSurface via pirate.dance-surfaces/1",
-      "changes": "Exact stable producer pins; no second recorder; explicit preview and Submit; consent in existing notice; Back navigates without implicit withdrawal"
-    },
-    {
       "owned": "apps/web/src/dance/journal.ts",
       "adopted": "Central owner/review controller durable original-command recovery pattern",
       "changes": "Independent IndexedDB transactional scope; opaque command data; no central auth/persona/API dependency"
-    },
-    {
-      "owned": "apps/web/src/dance/reference-recording-status.tsx",
-      "adopted": "DanceReviewPage pure pending/result/footer and Recording options/cancel confirmation branches",
-      "changes": "Decentralized props, pending canonical copy, local-withdrawal semantics; existing pinned UI primitives, no central runtime"
-    },
-    {
-      "owned": "apps/web/src/dance/review-observer.ts",
-      "adopted": "DanceReviewPage visible-page 3-second/90-attempt observation, resume on return/online",
-      "changes": "Inject current/visible/read/timer ports; no command or media dispatch; pure unit coverage"
     }
   ],
   "departures": [
@@ -92,6 +62,5 @@
     "no public posting right inferred",
     "visual/device/current-authority integration still held"
   ],
-  "evidence": "Exact source/Storybook interaction comparison in v1-dance-owner-ui-comparison.json; no browser/Storybook execution in this round",
-  "ownerDirectionComparison": "docs/v1-dance-owner-ui-comparison.json"
+  "evidence": "Exact source and Storybook interaction comparison of 2026-11-10; the compared owner and recording surfaces were removed on 2026-12-25 because nothing used them"
 }

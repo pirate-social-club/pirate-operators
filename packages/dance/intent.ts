@@ -66,16 +66,3 @@ export function submissionIntentPreimage(r: DanceReview, commandId: string) {
     expected: r.capture.expected,
   };
 }
-export function assertSameIntent(
-  a: DanceDecisionIntent,
-  b: DanceDecisionIntent,
-) {
-  insist(
-    a.commandId === b.commandId &&
-      decisionEvidencePreimage(a.preimage) ===
-        decisionEvidencePreimage(b.preimage) &&
-      a.localIntegrityHash === decisionIntegrityHash(a.preimage),
-    "dance_intent_conflict",
-    409,
-  );
-}
