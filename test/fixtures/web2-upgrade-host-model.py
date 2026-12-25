@@ -1157,8 +1157,9 @@ class Upgrade(unittest.TestCase):
                     self.assertNotIn("terminate " + WEB, s.trace)
                     err = json.loads(s.said.splitlines()[-1])
                     self.assertEqual((err["error"], err["cause"]), ("live_writer_outdated", "files_differ"))
-                    self.assertIn("tar -xf /srv/release/release-primary.tar --strip-components=4 release/source/deploy/bee-writer", err["command"])
+                    self.assertIn("sudo tar -xf /srv/release/release-primary.tar --strip-components=4 release/source/deploy/bee-writer", err["command"])
                     self.assertIn("install-writer.py /etc/pirate-writer/choices.json", err["command"])
+                    self.assertIn('"status": "installed"', err["next"])
                     self.assertIn("no replay is still being prepared", err["next"])
                     self.ends(s, 1)
 
@@ -1172,7 +1173,8 @@ class Upgrade(unittest.TestCase):
                     self.assertNotIn("terminate " + WEB, s.trace)
                     err = json.loads(s.said.splitlines()[-1])
                     self.assertEqual((err["error"], err["cause"]), ("live_writer_outdated", "proxy_outdated"))
-                    self.assertIn("--strip-components=4", err["command"])
+                    self.assertIn("sudo tar -xf /srv/release/release-primary.tar --strip-components=4 release/source/deploy/bee-writer", err["command"])
+                    self.assertIn('"status": "installed"', err["next"])
                     self.assertIn("no replay is still being prepared", err["next"])
                     self.ends(s, 1)
 
@@ -1193,9 +1195,14 @@ class Upgrade(unittest.TestCase):
                 s.facts["writer"] = "here"
                 s.done["release"] = release
                 s.writer_ok = False
+                s.command = ["/usr/bin/python3", "-I", "-B", "/usr/local/lib/community-upgrade/d/web2-upgrade-host-cli.py",
+                             "/srv/manual-release", "0" * 64, "--site", "site"]
                 self.assertEqual(command(s), 1)
                 self.assertNotIn("terminate " + WEB, s.trace)
                 self.assertTrue(s.owner_approved())
+                err = json.loads(s.said.splitlines()[-1])
+                self.assertEqual(err["error"], "live_writer_not_running")
+                self.assertIn("sudo tar -xf /srv/manual-release/release-primary.tar --strip-components=4 release/source/deploy/bee-writer", err["command"])
                 self.ends(s, 1)
 
                 # 5b. A stalled systemd query times out at 5 seconds and refuses clearly instead of waiting.

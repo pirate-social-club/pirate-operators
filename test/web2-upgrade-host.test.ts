@@ -385,7 +385,27 @@ print(json.dumps(h.installed_facts("/service.json")["writer"]))`, parts, JSON.st
     assert.equal(JSON.parse(stdout), expected, label);
   }
 
-  // Copy.release records the five writer source digests from bootstrap-body.json, and local_listening checks loopback TCP.
+  // Host.installed_facts rejects damaged or missing writer placement values.
+  const paidFacts = await askFacts(paid, true);
+  const { stdout: rejectedWriter } = await run(python, ["-I", "-B", "-c", `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import base, host
+h = host.Host("site-1", "0" * 64)
+valid = json.loads(sys.argv[2])
+bad = [{**valid, "writer": "other"}, {**valid, "writer": True}, {k: v for k, v in valid.items() if k != "writer"}]
+reasons = []
+for row in bad:
+    h.helper = lambda action, _row=row, **_: _row
+    try:
+        h.installed_facts("/service.json")
+        reasons.append("accepted")
+    except base.Stop as stop:
+        reasons.append(stop.reason)
+print(json.dumps(reasons))`, parts, JSON.stringify(paidFacts)]);
+  assert.deepEqual(JSON.parse(rejectedWriter), ["installed_facts_unexpected", "installed_facts_unexpected", "installed_facts_unexpected"]);
+
+  // Copy.release records the five writer source digests from bootstrap-body.json, and Host.writer_running checks unit state and loopback TCP.
   const rel = join(base, "shipment");
   await mkdir(rel);
   const writerDigests = Object.fromEntries(
@@ -412,18 +432,56 @@ import json, sys
 from pathlib import Path
 from types import SimpleNamespace
 sys.path.insert(0, sys.argv[1])
-import host, prepare
+import base, host, prepare
 h = SimpleNamespace(work=None, release=sys.argv[3])
 rel = prepare.Copy(h, Path(sys.argv[2])).release()
-print(json.dumps({"writerFiles": rel["writerFiles"], "listening": host.local_listening(int(sys.argv[4]))}))`, parts, rel, sha256(shipment), String(port)]);
+port = int(sys.argv[4])
+host.WRITER_PORT = port
+real, calls = host.Host("site-1", "0" * 64), []
+def active(unit, name, seconds=None):
+    calls.append([unit, name, seconds])
+    return "active"
+real.show = active
+when_active = real.writer_running()
+real.show = lambda unit, name, seconds=None: "inactive"
+when_inactive = real.writer_running()
+def timed_out(unit, name, seconds=None):
+    raise base.Stop("command_timed_out", seconds=seconds)
+real.show = timed_out
+when_stop = real.writer_running()
+def broken(unit, name, seconds=None):
+    raise OSError("systemctl failed")
+real.show = broken
+when_oserror = real.writer_running()
+print(json.dumps({
+    "writerFiles": rel["writerFiles"],
+    "listening": host.local_listening(port),
+    "calls": calls,
+    "active": when_active,
+    "inactive": when_inactive,
+    "stop": when_stop,
+    "oserror": when_oserror,
+}))`, parts, rel, sha256(shipment), String(port)]);
     const seen = JSON.parse(stdout);
     assert.deepEqual(seen.writerFiles, Object.fromEntries(
       ["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py"].map(name => [name, sha256(name)])));
     assert.equal(seen.listening, true);
+    assert.deepEqual(seen.calls, [["pirate-writer-proxy.service", "ActiveState", 5]]);
+    assert.equal(seen.active, true);
+    assert.equal(seen.inactive, false);
+    assert.equal(seen.stop, false);
+    assert.equal(seen.oserror, false);
   } finally {
     await new Promise<void>(resolve => tcp.close(() => resolve()));
   }
   const { stdout: afterClose } = await run(python, ["-I", "-B", "-c", `
-import json, sys; sys.path.insert(0, sys.argv[1]); import host; print(json.dumps(host.local_listening(int(sys.argv[2]))))`, parts, String(port)]);
-  assert.equal(JSON.parse(afterClose), false);
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import host
+port = int(sys.argv[2])
+host.WRITER_PORT = port
+real = host.Host("site-1", "0" * 64)
+real.show = lambda unit, name, seconds=None: "active"
+print(json.dumps({"listening": host.local_listening(port), "activeClosed": real.writer_running()}))`, parts, String(port)]);
+  assert.deepEqual(JSON.parse(afterClose), { listening: false, activeClosed: false });
 });

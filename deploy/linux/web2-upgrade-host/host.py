@@ -418,13 +418,13 @@ class Host(Machine):
         command = getattr(self, "command", ())
         source = folder or (Path(command[4]) if len(command) > 4 else None)
         archive = shlex.quote(str(Path(source).resolve() / "release-primary.tar")) if source else "/path/to/release-primary.tar"
-        update = (f"tar -xf {archive} --strip-components=4 release/source/deploy/bee-writer && "
+        update = (f"sudo tar -xf {archive} --strip-components=4 release/source/deploy/bee-writer && "
                   'sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json "$PWD"')
         expected = self.done.get("release", {}).get("writerFiles") or {}
         if set(expected) != set(WRITER_FILES) or any(writer_digest(WRITER_LIB / name) != expected[name] for name in WRITER_FILES):
             raise Stop("live_writer_outdated", cause="files_differ", command=update,
                        next="Update the storage writer on this server first, when no Live is running and no replay is still being prepared: "
-                            f'in an empty folder run `{update}`, wait for exit 0 with "status":"installed", then repeat this command. The site was not stopped.')
+                            f'in an empty folder run `{update}`, wait for exit 0 with "status": "installed", then repeat this command. The site was not stopped.')
         if not self.writer_running():
             raise Stop("live_writer_not_running", cause="proxy_not_running", command=update,
                        next="The storage writer proxy on this server is not running, did not answer, or is not listening on port 17633. "
@@ -433,7 +433,7 @@ class Host(Machine):
         if not writer_stamp_matches():
             raise Stop("live_writer_outdated", cause="proxy_outdated", command=update,
                        next="The storage writer on this server still runs an older program. When no Live is running and no replay is still being prepared, "
-                            f'in an empty folder run `{update}`, wait for exit 0 with "status":"installed", then repeat this command. The site was not stopped.')
+                            f'in an empty folder run `{update}`, wait for exit 0 with "status": "installed", then repeat this command. The site was not stopped.')
 
     def approval_expired(self):
         return time.time() * 1000 >= self.done["candidate"]["restartDeadlineAt"]
