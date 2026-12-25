@@ -205,7 +205,7 @@ async function start(t: TestContext, beforePut?: (key:string)=>Promise<void>, ob
     db.prepare("INSERT INTO credential_bindings(binding_id,account_id,namespace,network,subject,created_at) "+
       "VALUES(?,?,'moss',6343,?,?)").bind(bindingId,binding.accountId,hostWallet,now),
     db.prepare("INSERT INTO community_sessions(session_hash,community_id,community_origin,account_id,binding_id,csrf_token,expires_at) "+
-      "VALUES(?,?,?,?,?,?,?)").bind(hashText(session),binding.communityId,context.origin,binding.accountId,bindingId,csrf,now+3600000),
+      "VALUES(?,?,?,?,?,?,?)").bind(hashText(session),binding.communityId,context.origin,binding.accountId,bindingId,csrf,now+30*86_400_000),
   ]);
   const env={DB:db,MEDIA:media,LIVE_HOST_WALLET:hostWallet,LIVE_PAID_OWNER:owner,
     LIVE_SWARM_NODE_URL:origin,LIVE_SWARM_GATEWAY_URL:origin,LIVE_SWARM_FEED_PRIVATE_KEY:config.feedPrivateKey};

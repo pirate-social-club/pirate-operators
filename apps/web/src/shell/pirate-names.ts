@@ -1,3 +1,5 @@
+import { recheckSessionOn401 } from "../live/session-recheck.ts";
+
 /** Browser port for the `.pirate` handle claim service.
  *
  * The views below copy `services/pirate-name-claim-service.ts` field for field
@@ -183,6 +185,7 @@ export function createPirateNamesHttp(options: {
       }
       const result: unknown = await response.json().catch(() => undefined);
       if (!response.ok) {
+        if (response.status === 401) void recheckSessionOn401();
         throw new PirateNamesError(record(result) && text(result.error) ? result.error : "unavailable",
           response.status);
       }

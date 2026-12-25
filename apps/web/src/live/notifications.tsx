@@ -12,9 +12,11 @@ import {
 } from "../shell/notifications-content.tsx";
 import { compactRelativeTime } from "../shell/reference/relative-time.ts";
 import { danceUrl } from "../shell/routing.ts";
-import { get } from "./api.ts";
+import { POST_ROOM_LOW } from "../../../../packages/community-media/room.ts";
+import { CommunityRequestError, get } from "./api.ts";
 import { isAccountRestricted, restrictedVideoFailedText } from "./account-restricted.ts";
 import { notificationMark as mark, rememberNotifications, unseenNotifications } from "./notifications-seen.ts";
+import { recheckSessionOn401 } from "./session-recheck.ts";
 
 /** For the operator only. */
 const jobNames: Partial<Record<MaintenanceJob, string>> = {
@@ -50,9 +52,12 @@ const videoAdvice = (reason?: string) => {
   }
 };
 
+const postRoomLowGiB = POST_ROOM_LOW / 1024 ** 3;
 /** Operator notices for posting, speech, .eth renewal, backup copies and live disk stops. */
 const ownerNotices = {
   en: {
+    post_room_low:
+      `Less than ${postRoomLowGiB} GiB is left for new posts. Free some disk space or use a larger disk before posting stops.`,
     posting_funds_low:
       "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.",
     speech_refused:
@@ -65,6 +70,8 @@ const ownerNotices = {
       "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.",
   },
   ar: {
+    post_room_low:
+      `بقي أقل من ${postRoomLowGiB} GiB للمنشورات الجديدة. أفرغ مساحة على القرص أو استخدم قرصًا أكبر قبل أن يتوقّف النشر.`,
     posting_funds_low:
       "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد.",
     speech_refused:
@@ -102,6 +109,8 @@ export function LiveNotifications(props: {
         // Never /wallet?claim=, which claims as it loads.
         href: "/wallet",
       };
+    if (item.kind === "site_job_failing" && item.job === "media_space" && item.reason === "post_room_low")
+      return { ...shared, tone: "problem", text: notices.post_room_low };
     if (item.kind === "site_job_failing" && item.job === "media_space")
       return { ...shared, tone: "problem", text: "The server’s disk is nearly full or can’t be read, so new videos and songs have to wait. The space that is left is kept for the next upgrade. Free some disk space or use a larger disk." };
     if (item.kind === "site_job_failing" && item.job === "ens_page")
@@ -175,7 +184,11 @@ export function LiveNotifications(props: {
           return built ? [built] : [];
         }),
       });
-    } catch {
+    } catch (error) {
+      if (error instanceof CommunityRequestError && error.status === 401) {
+        await recheckSessionOn401();
+        if (left.signal.aborted) return;
+      }
       if (!left.signal.aborted) setView({ status: "failed", onRetry: () => void load() });
     }
   };
