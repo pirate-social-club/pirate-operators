@@ -651,10 +651,11 @@ export function LiveWatchPage(props: {
       <IconBroadcast class="size-[26px]" />
     </span>
   );
-  const waitingMark = (key: LiveWatchStatusKey) => (
+  /** `quiet`: only a screen reader gets the words. */
+  const waitingMark = (key: LiveWatchStatusKey, quiet = false) => (
     <div role="status" {...words} class="grid justify-items-center gap-4">
       <span class="size-10 animate-spin rounded-full border-4 border-border border-t-primary" aria-hidden="true" />
-      <Type as="p" class="text-white" variant="body">{t(key)}</Type>
+      <Type as="p" class={quiet ? "sr-only" : "text-white"} variant="body">{t(key)}</Type>
     </div>
   );
   /** The one thing in the middle of the picture. */
@@ -682,7 +683,9 @@ export function LiveWatchPage(props: {
           <Drawn d={PLAY} class="size-7" />
         </Button>
       </Match>
-      <Match when={!picture()}>{waitingMark(current().state === "live" ? "preparingVideo" : "preparingRecording")}</Match>
+      <Match when={!picture()}>
+        {current().state === "live" ? waitingMark("preparingVideo", true) : waitingMark("preparingRecording")}
+      </Match>
       <Match when={behindLive()}>
         <Button class={cn(pill, "hover:bg-black/80")} {...words} onClick={backToLive} type="button" variant="ghost">
           <Drawn

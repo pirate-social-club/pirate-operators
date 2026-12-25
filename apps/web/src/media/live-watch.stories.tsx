@@ -1,5 +1,5 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { expect, fn, userEvent, within } from "storybook/test";
+import { expect, fireEvent, fn, userEvent, waitFor, within } from "storybook/test";
 import type { PublicLiveBroadcastView } from "../../../../packages/community/live.ts";
 import { LiveWatchPage } from "./live-watch.tsx";
 
@@ -8,11 +8,13 @@ const authorId = "0x" + "cd".repeat(32);
 const slug = "saturday-studio-session-abababab";
 
 // Stands in for the phone's own player with a picture on screen: no file is read.
-function phonePlayer(position = 60, edge = 72) {
+function phonePlayer(position = 60, edge = 72, options: { refuse?: boolean; wide?: boolean } = {}) {
   const video = HTMLMediaElement.prototype;
   const ranges = { length: 1, start: () => 0, end: () => edge };
   let currentTime = position;
   let paused = true;
+  let refused = false;
+  let filling: Element | null = null;
   const stand: Record<string, PropertyDescriptor> = {
     canPlayType: { value: () => "maybe" },
     src: { get: () => "", set: () => undefined },
@@ -24,11 +26,28 @@ function phonePlayer(position = 60, edge = 72) {
     play: {
       value(this: HTMLMediaElement) {
         // The page plays again on "loadeddata" while the player is paused.
-        if (paused) queueMicrotask(() => this.dispatchEvent(new Event("loadeddata")));
+        const picture = () => {
+          if (options.wide) this.dispatchEvent(new Event("loadedmetadata"));
+          this.dispatchEvent(new Event("loadeddata"));
+        };
+        if (options.refuse) {
+          if (!refused) queueMicrotask(picture);
+          refused = true;
+          return Promise.reject(new DOMException("A tap first", "NotAllowedError"));
+        }
+        if (paused) queueMicrotask(picture);
         paused = false;
         return Promise.resolve();
       },
     },
+    pause: {
+      value(this: HTMLMediaElement) {
+        if (paused) return;
+        paused = true;
+        this.dispatchEvent(new Event("pause"));
+      },
+    },
+    ...(options.wide ? { videoWidth: { get: () => 1280 }, videoHeight: { get: () => 720 } } : {}),
   };
   const held: [object, string, PropertyDescriptor | undefined][] = [];
   const replace = (target: object, key: string, next: PropertyDescriptor) => {
@@ -38,6 +57,18 @@ function phonePlayer(position = 60, edge = 72) {
   for (const [key, next] of Object.entries(stand)) replace(video, key, next);
   for (const key of ["MediaSource", "ManagedMediaSource", "WebKitMediaSource"])
     replace(window, key, { value: undefined });
+  // A browser fills the screen only for a real press, so the picture fills the page here.
+  replace(document, "fullscreenEnabled", { get: () => true });
+  replace(document, "fullscreenElement", { get: () => filling });
+  replace(Element.prototype, "requestFullscreen", {
+    value(this: HTMLElement) {
+      filling = this;
+      for (const [name, size] of [["position", "fixed"], ["inset", "0"], ["width", "100%"], ["height", "100%"]] as const)
+        this.style.setProperty(name, size, "important");
+      document.dispatchEvent(new Event("fullscreenchange"));
+      return Promise.resolve();
+    },
+  });
   return () => {
     for (const [target, key, was] of held.reverse()) {
       if (was) Object.defineProperty(target, key, was);
@@ -49,13 +80,16 @@ function phonePlayer(position = 60, edge = 72) {
 // The viewer polls the same metadata endpoint until unmount. Intercept only
 // this fixture's request and restore fetch on story teardown.
 function replay(
-  state: "replay" | "playing" | "mic-off" | "behind" | "preparing" | "expired" | "unavailable" | "gone" | "recover-preparing" | "interrupted" | "reconnecting",
+  state: "replay" | "playing" | "mic-off" | "behind" | "preparing" | "expired" | "unavailable" | "gone" | "recover-preparing" | "interrupted" | "reconnecting"
+    | "starting" | "refused" | "wide" | "ends",
 ) {
   return () => {
     const pending = state === "preparing" || state === "recover-preparing";
-    const isInterrupted = state === "interrupted" || state === "reconnecting" || state === "mic-off" || state === "behind" || state === "playing";
+    const isInterrupted = state === "interrupted" || state === "reconnecting" || state === "mic-off" || state === "behind" || state === "playing" ||
+      state === "starting" || state === "refused" || state === "wide" || state === "ends";
     const now = Date.now();
-    const playing = state === "replay" || state === "playing" || state === "mic-off" || state === "behind";
+    const playing = state === "replay" || state === "playing" || state === "mic-off" || state === "behind" ||
+      state === "refused" || state === "wide" || state === "ends";
     const endedAtMs = now - (pending ? 60_000 : playing ? 3_600_000 : 4 * 86_400_000);
     const broadcast: PublicLiveBroadcastView = isInterrupted
       ? {
@@ -89,7 +123,8 @@ function replay(
           replayUntilMs: endedAtMs + 72 * 3_600_000,
           playlistPath: "live.m3u8",
         };
-    const stopPlayer = playing ? phonePlayer(state === "behind" ? 10 : 60) : undefined;
+    const stopPlayer = playing ? phonePlayer(state === "behind" ? 10 : 60, 72,
+      { refuse: state === "refused", wide: state === "wide" }) : undefined;
     let attempts = 0;
     const original = window.fetch;
     const playlistUrl = "/api/public/live/" + postId + "/live.m3u8";
@@ -134,6 +169,8 @@ function replay(
       if (state === "recover-preparing" && attempts === 1) {
         return Response.json({ error: "service_unavailable" }, { status: 503 });
       }
+      if (state === "ends" && attempts > 1)
+        return Response.json({ broadcast: { ...broadcast, state: "ended", interrupted: false, endedAtMs: now } });
       return Response.json({ broadcast });
     };
     return () => {
@@ -152,7 +189,15 @@ const meta = {
   tags: ["screen"],
   component: LiveWatchPage,
   args: { postId, onBack: fn() },
-  parameters: { layout: "fullscreen" },
+  parameters: {
+    layout: "fullscreen",
+    viewport: {
+      options: {
+        watchPhone: { name: "Watch phone", styles: { width: "390px", height: "844px" } },
+        watchDesktop: { name: "Watch desktop", styles: { width: "1280px", height: "900px" } },
+      },
+    },
+  },
 } satisfies Meta<typeof LiveWatchPage>;
 
 export default meta;
@@ -167,6 +212,103 @@ export const Replay: Story = {
     await expect(await canvas.findByText("harbor.pirate")).toBeVisible();
     await expect(canvas.queryByText(/until/)).toBeNull();
     await expect(canvas.queryByText("Preparing recording")).toBeNull();
+  },
+};
+
+const onPhone = { viewport: { value: "watchPhone" } };
+const onComputer = { viewport: { value: "watchDesktop" } };
+
+/** Only the spinner. A screen reader is told what it waits for. */
+export const Starting: Story = {
+  globals: onPhone,
+  beforeEach: replay("starting"),
+  play: async ({ canvasElement }) => {
+    await expect(await within(canvasElement).findByText("Preparing live video")).toHaveClass("sr-only");
+  },
+};
+
+/** The browser starts nothing before a tap. */
+export const PlaybackRefused: Story = {
+  globals: onPhone,
+  beforeEach: replay("refused"),
+  play: async ({ canvasElement }) => {
+    await expect(await within(canvasElement).findByRole("button", { name: "Play" }, { timeout: 5_000 })).toBeVisible();
+  },
+};
+
+/** Somebody who was watching is offered the replay. */
+export const LiveEnded: Story = {
+  globals: onPhone,
+  beforeEach: replay("ends"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await waitFor(() =>
+      expect(canvasElement.querySelector("[data-live-watch]")).toHaveAttribute("data-live-broadcast-state", "ended"),
+      { timeout: 10_000 });
+    canvasElement.querySelector("video")!.dispatchEvent(new Event("ended"));
+    await expect(await canvas.findByRole("heading", { name: "Live ended" })).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "Watch replay" })).toBeEnabled();
+  },
+};
+
+export const ReplayPaused: Story = {
+  globals: onPhone,
+  beforeEach: replay("replay"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByRole("slider", { name: "Position" }, { timeout: 5_000 });
+    await userEvent.click(canvasElement.querySelector("video")!);
+    await expect(await canvas.findByRole("button", { name: "Play" })).toBeVisible();
+  },
+};
+
+/** A finger holds the line: only the picture, the line and the time show. */
+export const ReplayDragged: Story = {
+  globals: onPhone,
+  beforeEach: replay("replay"),
+  play: async ({ canvasElement }) => {
+    const line = await within(canvasElement).findByRole("slider", { name: "Position" }, { timeout: 5_000 });
+    // No real finger is down here, so there is none to capture.
+    line.setPointerCapture = () => undefined;
+    const box = line.getBoundingClientRect();
+    await fireEvent.pointerDown(line, { pointerId: 1, button: 0, clientX: box.left + box.width / 2, clientY: box.top + 12 });
+    await waitFor(() => expect(line.getAttribute("aria-valuenow")).toMatch(/^3[56]$/));
+    await waitFor(() => expect(within(canvasElement).queryByRole("button", { name: "Back" })).toBeNull());
+  },
+};
+
+/** A camera held sideways, on a computer. */
+export const WideLive: Story = {
+  globals: onComputer,
+  beforeEach: replay("wide"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByRole("button", { name: "Tap for sound" }, { timeout: 5_000 })).toBeVisible();
+    const box = canvasElement.querySelector("video")!.getBoundingClientRect();
+    await expect(box.width).toBeGreaterThan(box.height);
+  },
+};
+
+export const ComputerControls: Story = {
+  globals: onComputer,
+  beforeEach: replay("replay"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByRole("slider", { name: "Position" }, { timeout: 5_000 });
+    await userEvent.hover(canvasElement.querySelector("video")!);
+    for (const name of ["Pause", "Unmute", "Full screen"])
+      await waitFor(() => expect(canvas.getByRole("button", { name })).toBeVisible());
+  },
+};
+
+export const FullScreen: Story = {
+  globals: onComputer,
+  beforeEach: replay("replay"),
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await canvas.findByRole("slider", { name: "Position" }, { timeout: 5_000 });
+    await userEvent.click(canvas.getByRole("button", { name: "Full screen" }));
+    await expect(await canvas.findByRole("button", { name: "Exit full screen" })).toBeInTheDocument();
   },
 };
 
