@@ -4694,7 +4694,7 @@ test("go live rejects a host session ending within LIVE_MIN_SESSION_MS without t
 
   // Enough remaining lifetime: setup succeeds.
   await setExpiry(Date.now() + LIVE_MIN_SESSION_MS + 60_000);
-  const setup = await h.createSetup("Enough session time");
+  const setup = await h.createSetup("expiring-live-setup-ok");
 
   // If the session later falls inside LIVE_MIN_SESSION_MS before go-live, starting a new broadcast is refused.
   await setExpiry(Date.now() + LIVE_MIN_SESSION_MS - 60_000);
