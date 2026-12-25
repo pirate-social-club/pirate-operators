@@ -162,8 +162,8 @@ function end(
 const nominalEndOf = (attempt: Attempt, manifest: KaraokeManifest) =>
   attempt.startedAt + Math.ceil(songEndMs(manifest) / 1000);
 
-/** Whether the song was heard up to near its end. This alone decides whether a take
- * that runs out was sung or cut off: by a call, a lost network, a restart or a pause. */
+/** Whether the song was heard up to near its end: used only when a connection
+ * was lost before the end, or after a restart once the song's end has passed. */
 function heardToEnd(store: Store, attempt: Attempt, manifest: KaraokeManifest) {
   const relay = store.get<KaraokeRelaySnapshot>(`audioRelay:${attempt.ticketId}`);
   const heardMs = relay?.lastAudioEndMs ?? relay?.resolvedThroughMs;
@@ -187,7 +187,15 @@ export function dropLostConnections(
     if (sockets(attempt.ticketId).some((ws) =>
       (ws.deserializeAttachment() as { generation?: number } | null)?.generation ===
         attempt.generation)) continue;
-    const disconnectedAt = Math.min(store.now(), nominalEndOf(attempt, manifest));
+    const now = store.now(), nominalEnd = nominalEndOf(attempt, manifest);
+    // After the song's end we cannot tell when the process died, so only a take
+    // already heard to near its end keeps the song-end cutoff.
+    const disconnectedAt =
+      now < nominalEnd
+        ? now
+        : heardToEnd(store, attempt, manifest)
+          ? nominalEnd
+          : Math.max(attempt.startedAt, nominalEnd - 1);
     store.set(key, { ...attempt, connected: false, disconnectedAt });
   }
 }
@@ -223,7 +231,9 @@ export function settle(store: Store, env: Env, ticketId: string) {
     // Frames held up by the network can still arrive during the grace.
     events.push([
       nominalEnd + (internal && stayed ? INTERNAL_COMPLETION_GRACE_S : 0),
-      (internal ? heardToEnd(store, attempt, manifest) : stayed) ? "completed" : "abandoned",
+      stayed || (internal && heardToEnd(store, attempt, manifest))
+        ? "completed"
+        : "abandoned",
     ]);
     events.push([
       Math.min(

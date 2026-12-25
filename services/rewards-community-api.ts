@@ -103,29 +103,39 @@ async function songsInTime(
     await within(Promise.all(keys.map((key) => take([key]))), until - performance.now());
   return [...found.values()];
 }
-/** The offers whose song this wallet sang in time. It reads the index of public
- * results, and only decides what the wallet page says: who enters a draw is
- * decided when its entries close, from the signed results. */
+/** The offers whose song this wallet sang in time, split into takes that can
+ * enter and takes that cannot. It reads the index of public results, and only
+ * decides what the wallet page says: who enters a draw is decided when its
+ * entries close, from the signed results. */
 async function sungSongs(db: D1Database, wallet: string, offers: readonly OfferRow[]) {
   const prefix = `publicKaraokeResult:${wallet.toLowerCase()}:`;
   const takes = await db
     .prepare(
       `SELECT DISTINCT lower(json_extract(value,'$.result.body.songHash')) AS song,
-              CAST(json_extract(value,'$.result.body.endedAt') AS INTEGER)*1000 AS ended
+              CAST(json_extract(value,'$.result.body.endedAt') AS INTEGER)*1000 AS ended,
+              CASE WHEN json_extract(value,'$.result.body.status')='completed'
+                AND json_type(value,'$.result.body.lastAudioAt') IN ('integer','real')
+                AND json_type(value,'$.result.body.lines')='array'
+                AND EXISTS(SELECT 1 FROM json_each(value,'$.result.body.lines') l
+                           WHERE json_extract(l.value,'$.status')='assessed')
+              THEN 1 ELSE 0 END AS counts
        FROM karaoke_state WHERE key>=? AND key<? AND json_valid(value)
          AND json_extract(value,'$.result.body.mode')='performance'
+         AND json_type(value,'$.result.body.endedAt') IN ('integer','real')
          AND CAST(json_extract(value,'$.result.body.endedAt') AS INTEGER)*1000>=?`,
     )
     .bind(prefix, prefix + "\uffff", Math.min(...offers.map((offer) => offer.opens_at)))
-    .all<{ song: string; ended: number }>()
-    .catch(() => ({ results: [] as { song: string; ended: number }[] }));
-  return new Set(
-    offers
-      .filter((offer) => takes.results.some((take) =>
-        take.song === offer.song_key.toLowerCase() &&
-        take.ended >= offer.opens_at && take.ended < offer.cutoff_at))
-      .map((offer) => offer.offer_id),
-  );
+    .all<{ song: string; ended: number; counts: number }>()
+    .catch(() => ({ results: [] as { song: string; ended: number; counts: number }[] }));
+  const counted = new Set<string>(), notCounted = new Set<string>();
+  for (const offer of offers) {
+    const matching = takes.results.filter((take) =>
+      take.song === offer.song_key.toLowerCase() &&
+      take.ended >= offer.opens_at && take.ended < offer.cutoff_at);
+    if (matching.some((take) => take.counts === 1)) counted.add(offer.offer_id);
+    else if (matching.length > 0) notCounted.add(offer.offer_id);
+  }
+  return { counted, notCounted };
 }
 const READY_PAGE = 500;
 /** Accepted credits that wait for a payment, ordered by account. A page ends
@@ -272,7 +282,7 @@ export async function rewardsCommunityApi(
       : [];
     const sung = undecided.length
       ? await sungSongs(ports.db, principal.wallet, undecided)
-      : new Set<string>();
+      : { counted: new Set<string>(), notCounted: new Set<string>() };
     const value: RewardWalletView = {
       schema: "pirate.learner-wallet/1",
       address: principal.wallet,
@@ -293,7 +303,12 @@ export async function rewardsCommunityApi(
             : (JSON.parse(row.entries_json) as { accountId: string }[]).some(
                 (e) => e.accountId === principal.accountId,
               ),
-        ...(undecided.includes(row) ? { sung: sung.has(row.offer_id) } : {}),
+        ...(undecided.includes(row)
+          ? {
+              sung: sung.counted.has(row.offer_id),
+              ...(sung.notCounted.has(row.offer_id) ? { takeDidNotCount: true } : {}),
+            }
+          : {}),
       })),
     };
     return reply({ ...value, accountId: principal.accountId });

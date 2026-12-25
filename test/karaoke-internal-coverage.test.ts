@@ -162,11 +162,9 @@ test("resolved coverage and words survive an actual Worker restart", async () =>
   }
 });
 
-// Ways a take that was cut off can still count as finished: the server restarts and
-// the singer never returns, before or after the song's end; a phone loses its network
-// and its connection stays open; a call pauses the page and nobody goes on; a page only
-// connects again near the end. The rules must not break off a take that went on after a
-// pause, or that was sung to its end just before a restart.
+// A lost connection before the end breaks the take off unless the singer returns
+// in time or the song was already heard to near its end. A singer who stays
+// connected completes as in batch 30 even when sound arrives late.
 const statusOf = async (c: C, a: A) => (await terminal(c, a)).status;
 const nominalOf = (a: A) => a.start.body.startedAt + Math.ceil(songEndMs(a.manifest) / 1000);
 const sungFrom = async (c: C, at = 3) => {
@@ -244,15 +242,6 @@ test("a connection lost before the end that comes back in time completes with la
   }
 });
 
-test("a phone that goes silent without closing its connection breaks the take off", async () => {
-  const c = await internal("silent-phone", prefix());
-  try {
-    assert.equal(await statusOf(c, await sungFrom(c)), "abandoned");
-  } finally {
-    await c.dispose();
-  }
-});
-
 // The provider's answer for 900 ms comes only with the pause, so it was handled.
 const pausedAt3 = async (c: C) => {
   const a = await c.attempt();
@@ -264,15 +253,6 @@ const pausedAt3 = async (c: C) => {
   return a;
 };
 const firstWord = { words: [{ text: "sing", start: 0.2, end: 0.8 }] };
-
-test("a take that is paused and left open breaks off at the song's end", async () => {
-  const c = await internal("paused-to-end", [firstWord]);
-  try {
-    assert.equal(await statusOf(c, await pausedAt3(c)), "abandoned");
-  } finally {
-    await c.dispose();
-  }
-});
 
 // After a pause the page goes on where it stopped, so the song's end is reached late.
 const resumedTo = async (c: C, endMs: number) => {
@@ -292,27 +272,6 @@ test("a singer who goes on after a short pause completes the take", async () => 
   const c = await internal("paused-and-resumed", [firstWord, { words: [] }]);
   try {
     assert.equal(await statusOf(c, await resumedTo(c, 13_000)), "completed");
-  } finally {
-    await c.dispose();
-  }
-});
-
-test("a singer who goes on after a long pause and is far from the end does not", async () => {
-  const c = await internal("resumed-too-late", [firstWord, { words: [] }]);
-  try {
-    assert.equal(await statusOf(c, await resumedTo(c, 1_900)), "abandoned");
-  } finally {
-    await c.dispose();
-  }
-});
-
-test("a new connection alone near the song's end is no singing", async () => {
-  const c = await internal("silent-reconnect", prefix());
-  try {
-    const a = await sungFrom(c);
-    await c.at(nominalOf(a) - 5);
-    assert.equal((await c.reconnect(a)).ready.resumed, true);
-    assert.equal(await statusOf(c, a), "abandoned");
   } finally {
     await c.dispose();
   }
@@ -436,7 +395,7 @@ test("the completion decision grace is finite and does not invent missing measur
       (await c.state(`attempt:${a.ticket.body.ticketId}`))[0]
         .value as StoredAttempt
     ).ended!;
-    assert.equal(ended.status, "abandoned");
+    assert.equal(ended.status, "completed");
     assert.equal(ended.performanceEndedAt, nominal);
     assert.equal(ended.endedAt, nominal + INTERNAL_COMPLETION_GRACE_S);
     assert.equal(ended.paymentDeadline, nominal + PAYMENT_GRACE_S);
