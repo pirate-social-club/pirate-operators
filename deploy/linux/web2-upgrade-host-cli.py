@@ -313,6 +313,7 @@ def upgrade(folder, digest, flags, site, units=None):
     asked = [*command, *sorted(flags - {"--continue"}),
              *(part for word, key in SPEECH.items() if units and key in units for part in (word, str(units[key])))]
     h, switching = Host(site, digest, command, asked), False
+    h.continuing = "--continue" in flags
 
     def finish(stage):
         prior_down = stage == "rolled_back" and bool(h.done.get("priorDown"))
@@ -377,7 +378,7 @@ def upgrade(folder, digest, flags, site, units=None):
         if not begun and "--continue" not in flags:
             if stage == "rolled_back":
                 say(status="last_attempt_went_back", next="This run prepares a new attempt and asks the owner again.")
-                for key in ("refused", "stopped", "priorDown"):
+                for key in ("refused", "stopped", "priorDown", "priorActive"):
                     h.done.pop(key, None)
                 h.save("stage", "ready")
             prepare = Approved(h, folder)
@@ -398,6 +399,9 @@ def upgrade(folder, digest, flags, site, units=None):
         if stop.reason in ("upgrade_superseded", "upgrade_generation_outdated"):
             print(json.dumps({"error": stop.reason, **stop.facts}), file=sys.stderr, flush=True)
             return 1
+        if stop.reason == "another_upgrade_is_unfinished":
+            print(json.dumps({"error": stop.reason, **stop.facts}), file=sys.stderr, flush=True)
+            return 5 if not switching and "--continue" in flags else 1
         if stop.reason == "upgrade_has_begun" or stop.status == 5:
             repeat = shlex.join(["sudo", *command])
         elif stop.reason == "names_already_installed" or "names" in h.done:
@@ -429,7 +433,7 @@ def main(argv):
         except OSError as error:
             shutil.rmtree(LIBRARY / ("." + digest), ignore_errors=True)
             refuse("upgrade_program_not_installed", folder=str(LIBRARY), cause=errno.errorcode.get(error.errno, type(error).__name__),
-                   next="The site keeps running. Look at the free space of that disk, then repeat the command.")
+                   next="Nothing was changed. Look at the free space of that disk, then repeat the command.")
         os.execv("/usr/bin/python3", ["/usr/bin/python3", "-I", "-B", str(program), *argv])
     try:
         status = upgrade(folder, digest, flags, site, units)

@@ -14,7 +14,7 @@ import time
 UID = 1000
 SETUP, KEYS = Path("/var/lib/pirate-web2-setup"), Path("/var/lib/pirate-web2-keys")
 RECORDS = Path("/var/lib/pirate-web2-upgrade")  # Only root can enter.
-SYSTEM, RUNTIME = Path("/etc/systemd/system"), Path("/run/systemd/system")
+SYSTEM, RUNTIME, RUN = Path("/etc/systemd/system"), Path("/run/systemd/system"), Path("/run")
 WANTS = SYSTEM / "multi-user.target.wants"
 SRV = Path("/srv")  # Every release has its own folder below it.
 LOCK = "active-web2-service.json"
@@ -113,7 +113,7 @@ def require_space(needs, margin=0, temporary=()):
             device, free = disk(folder)
         except OSError:
             raise Stop("disk_space_unknown", folder=str(folder),
-                       next="The free space there cannot be read. The site keeps running on the old version.") from None
+                       next="The free space there cannot be read. Nothing was stopped or changed.") from None
         row = disks.setdefault(device, {"folders": [], "freeBytes": free, "requiredBytes": left})
         if str(folder) not in row["folders"]:
             row["folders"].append(str(folder))
@@ -122,7 +122,7 @@ def require_space(needs, margin=0, temporary=()):
              if row["freeBytes"] < row["requiredBytes"]]
     room = ", ".join(f"{-(-row['missingBytes'] * 10 // 1024 ** 3) / 10} GiB on the disk of {row['folders'][0]}" for row in short)
     require(not short, "disk_space_insufficient", disks=short,
-            next=f"Not enough disk space for the upgrade. The site keeps running on the old version. Free or add at least {room}, "
+            next=f"Not enough disk space for the upgrade. Nothing was stopped or changed. Free or add at least {room}, "
                  "then repeat the command. Do not delete files of the site or of this upgrade.")
     say(check="disk_space", disks=list(disks.values()))
 

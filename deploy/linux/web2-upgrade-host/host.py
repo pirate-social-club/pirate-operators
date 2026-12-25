@@ -14,7 +14,7 @@ import time
 from urllib.parse import urlsplit
 
 from base import (
-    DOCKER, KEPT_SOCKETS, KEYS, LOCK, RECORDS, RUNTIME, SETUP, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, discard_mounts, plain_path, require,
+    DOCKER, KEPT_SOCKETS, KEYS, LOCK, RECORDS, RUN, RUNTIME, SETUP, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, discard_mounts, plain_path, require,
     require_space, same, say, sha256, sync_dir, write,
 )
 from machine import Machine
@@ -48,7 +48,7 @@ UNFINISHED = {
     "web2_upgrade_reward_drawing_awaiting_draw": "A prize drawing is sealed and waiting to be drawn. Repeat the command once it has been drawn.",
 }
 # The upgrade tool would refuse this too, but only after the stop.
-UNREADABLE = "The database of the site could not be read, so it is not known if work is unfinished. The site keeps running. "
+UNREADABLE = "The database of the site could not be read, so it is not known if work is unfinished. Nothing was stopped or changed. "
 WHY = {
     "full": "It is copied beside the backups to look at it, and there is no room. Free or add space on that disk, then repeat the command.",
     "busy": "The site wrote to it during every try. Repeat the command, best when few people use the site.",
@@ -187,7 +187,7 @@ class Host(Machine):
                                      RECORDS, SETUP, KEYS, SYSTEM))]
         except (Stop, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             raise Stop("disk_space_unknown", cause=getattr(error, "reason", type(error).__name__),
-                       next="The space that the upgrade needs cannot be read. The site keeps running on the old version.") from None
+                       next="The space that the upgrade needs cannot be read. Nothing was stopped or changed.") from None
         require_space(needs, SPACE_MARGIN, [(RUNTIME, 0)])
         if self.warned:
             return  # This runs up to three times in one command.
@@ -516,6 +516,22 @@ class Host(Machine):
         self.systemctl("daemon-reload")
         self.systemctl("enable", unit)
         self.sync_enablement()
+
+    def inside_boot_unit(self):
+        try:
+            return self.boot_unit() in Path("/proc/self/cgroup").read_text(errors="replace")
+        except OSError:
+            return False
+
+    def retire_boot_unit(self):
+        """End a superseded release's waiting boot process and clear its failure count.
+        Never stop this process's own running boot unit."""
+        if self.continuing or self.inside_boot_unit():
+            return
+        unit = self.boot_unit()
+        self.run(["/usr/bin/systemctl", "stop", unit], check=False)
+        self.run(["/usr/bin/systemctl", "reset-failed", unit], check=False)
+        (RUN / f"community-upgrade-{self.id}.failures").unlink(missing_ok=True)
 
     def disarm(self):
         """Never stops the unit, because this process can be that unit."""
