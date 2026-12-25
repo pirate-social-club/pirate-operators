@@ -59,6 +59,7 @@ export function CommunityDomainsPage(props: {
   removeDomain: () => void;
   busy: boolean;
   add: (kind: Kind) => void;
+  back: () => void;
   next: () => void;
 }) {
   const rows = (): Kind[] =>
@@ -70,7 +71,7 @@ export function CommunityDomainsPage(props: {
   };
   return (
     <SetupShell step="addresses">
-      <SetupHeading title="Domains" line="Choose one address for your community." error={props.notice} />
+      <SetupHeading title="Domains" line="Choose one address for your community." error={props.notice} onBack={props.back} />
       <DomainOptions
         rows={rows()}
         addresses={selected()}

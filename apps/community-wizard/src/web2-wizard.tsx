@@ -2423,6 +2423,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                   notice={addressError()}
                   removeDomain={() => void removeDomain()}
                   add={chooseDomain}
+                  back={() => nav.open("storage")}
                   next={() => void leaveAddresses()}
                 />
               </Match>
@@ -2449,6 +2450,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                   handshakeName={handshake()?.hostname}
                   onAdd={() => go(dns()?.selection ? "records" : "add-domain")}
                   onEdit={() => go(pointsAway() ? "records" : "add-domain")}
+                  onBack={() => nav.open("storage")}
                   onContinue={() => void leaveAddresses()}
                 />
               </Match>
