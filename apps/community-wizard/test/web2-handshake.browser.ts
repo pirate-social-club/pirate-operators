@@ -1,9 +1,16 @@
 import { test, expect, type Page } from "@playwright/test";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { extname, join, normalize } from "node:path";
 import { fileURLToPath } from "node:url";
+import { DNS_TYPE_CODES } from "../../../packages/community-names/hns-regtest-dns.ts";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
 import { createWizardServer } from "../server/http.ts";
 import { handshakeRecords, type Web2HandshakeView } from "../server/web2-handshake-records.ts";
+import { startWireDnsFixture } from "./handshake-dns-fixture.ts";
+import { setupLayoutProblems } from "./setup-layout.ts";
 import { liveView, openSettings, settingsRow } from "./web2-live.ts";
 
 const SPKI = "4d".repeat(32);
@@ -121,50 +128,272 @@ test("Status gives both Handshake records to copy and only the server's own redi
   }
 });
 
-for (const [title, handshake] of [
-  ["a signed Handshake name", NAME],
-  ["no Handshake name", null],
-] as const) {
-  test(`Domains shows ${title} in one line and goes on`, async ({ page, context }) => {
-    test.setTimeout(120_000);
-    const previous = process.cwd();
-    process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
-    const f = await hostedWizardFixture({ signingOrigin: "https://signing.fixture.example", preVerifyDns: false, handshake });
-    try {
-      await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
-      await page.goto(f.origin + "/?setup=linux-web2");
-      await page.getByLabel("Community name").fill("Harbor Lights");
-      await page.getByRole("button", { name: "Continue", exact: true }).click();
-      f.filebase.accepted.set("token-alpha", 3);
-      await page.getByLabel("Filebase key").fill("token-alpha");
-      await page.getByRole("button", { name: "Save", exact: true }).click();
-      await expect(heading(page, "Domains")).toBeVisible();
+test("Domains opens one Handshake records page, checks the public zone and keeps wrong, unavailable and matched states on one page", async ({ page, context }, info) => {
+  test.setTimeout(120_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const hnsDns = await startWireDnsFixture(({ name, type }) => {
+    if (name === "club.hns-test." && type === DNS_TYPE_CODES.A) {
+      return { answers: [{ name, type: "A", value: "203.0.113.10" }] };
+    }
+    if (name === "club.hns-test." && type === DNS_TYPE_CODES.AAAA) {
+      return { answers: [{ name, type: "AAAA", value: "2001:db8::1" }] };
+    }
+    if (name === "_443._tcp.club.hns-test." && type === DNS_TYPE_CODES.TLSA) {
+      return { rcode: 3, answers: [] };
+    }
+    return { rcode: 0, answers: [] };
+  });
+  const f = await hostedWizardFixture({
+    signingOrigin: "https://signing.fixture.example",
+    preVerifyDns: false,
+    handshake: NAME,
+    handshakeResolver: { host: hnsDns.host, port: hnsDns.port, timeoutMs: 2000 },
+  });
+  try {
+    await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin: f.origin });
+    await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.goto(f.origin + "/?setup=linux-web2");
+    await page.getByLabel("Community name").fill("Harbor Lights");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    f.filebase.accepted.set("token-alpha", 3);
+    await page.getByLabel("Filebase key").fill("token-alpha");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(heading(page, "Domains")).toBeVisible();
 
-      const row = page.getByRole("region", { name: "Handshake name" });
-      if (handshake) {
-        await expect(row).toContainText("club.hns-test");
-        // It is part of the signed policy, so nothing here can change it.
-        await expect(row.getByRole("button")).toHaveCount(0);
-        await expect(row.getByRole("textbox")).toHaveCount(0);
-      } else {
-        await expect(row).toHaveCount(0);
-        await expect(page.getByText(/Handshake/)).toHaveCount(0);
+    const row = page.getByRole("region", { name: "Handshake name" });
+    await expect(row).toContainText("club.hns-test");
+    // The name is signed into the host policy: no field can rename it, only open its records.
+    await expect(row.getByRole("textbox")).toHaveCount(0);
+    await row.getByRole("button", { name: "Open Handshake records for club.hns-test", exact: true }).click();
+
+    await expect(heading(page, "Connect your Handshake name")).toBeVisible();
+    // Before Check runs, no tick is shown.
+    await expect(page.getByRole("img", { name: "Matches" })).toHaveCount(0);
+    const copyAllBtn = page.getByRole("button", { name: "Copy all", exact: true });
+    const checkBtn = page.getByRole("button", { name: "Check", exact: true });
+    const copyBoxDesktop = (await copyAllBtn.boundingBox())!;
+    const checkBoxDesktop = (await checkBtn.boundingBox())!;
+    expect(copyBoxDesktop.x).toBeLessThan(checkBoxDesktop.x);
+    expect(await page.evaluate(setupLayoutProblems, { rail: true })).toEqual([]);
+
+    await copyAllBtn.click();
+    await expect(page.getByRole("button", { name: "Copied", exact: true })).toBeVisible();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+      `club.hns-test A 203.0.113.10\n_443._tcp.club.hns-test TLSA 3 1 1 ${SPKI}`,
+    );
+
+    // Phone layout stacks buttons with Check first.
+    await page.setViewportSize({ width: 390, height: 844 });
+    const copyBoxPhone = (await page.getByRole("button", { name: /Copy all|Copied/ }).boundingBox())!;
+    const checkBoxPhone = (await checkBtn.boundingBox())!;
+    expect(checkBoxPhone.y).toBeLessThan(copyBoxPhone.y);
+    expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+
+    // First Check: A matches, TLSA is missing (Doesn't match), extra AAAA must be removed.
+    await checkBtn.click();
+    await expect(page.getByRole("alert")).toHaveText(
+      "The marked records are wrong. Save the whole list again.",
+    );
+    await expect(page.getByRole("img", { name: "Matches" })).toHaveCount(1);
+    await expect(page.getByText("Doesn’t match", { exact: true })).toBeVisible();
+    await expect(page.getByText("Remove", { exact: true })).toBeVisible();
+    await expect(page.getByText("Found", { exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /AAAA/ })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: /Copy TLSA/ })).toHaveCount(1);
+    await page.screenshot({ path: info.outputPath("installed-handshake-wrong-390.png") });
+    await page.setViewportSize({ width: 1440, height: 900 });
+    await page.screenshot({ path: info.outputPath("installed-handshake-wrong-1440.png") });
+
+    // Resolver outage: never claims a tick it has not seen.
+    hnsDns.setHandler(() => ({ rcode: 2 }));
+    await checkBtn.click();
+    await expect(page.getByRole("alert")).toHaveText("Couldn’t check right now.");
+    await expect(page.getByRole("img", { name: "Matches" })).toHaveCount(0);
+
+    // Public zone now serves exact A and TLSA with no extra records.
+    hnsDns.setHandler(({ name, type }) => {
+      if (name === "club.hns-test." && type === DNS_TYPE_CODES.A) {
+        return { answers: [{ name, type: "A", value: "203.0.113.10" }] };
       }
+      if (name === "_443._tcp.club.hns-test." && type === DNS_TYPE_CODES.TLSA) {
+        return { answers: [{ name, type: "TLSA", value: `3 1 1 ${SPKI}` }] };
+      }
+      return { rcode: 0, answers: [] };
+    });
+    await checkBtn.click();
+    await expect(page.getByText("Handshake takes a few hours to confirm it.")).toBeVisible();
+    await expect(page.getByRole("img", { name: "Matches" })).toHaveCount(2);
+    await expect(page.getByRole("button", { name: "Continue", exact: true })).toBeVisible();
+    await page.screenshot({ path: info.outputPath("installed-handshake-matched-1440.png") });
 
-      await page.getByRole("button", { name: "Add Web2 domain", exact: true }).click();
-      await page.getByLabel("Domain").fill("songs.example.com");
-      await page.getByRole("button", { name: "Continue", exact: true }).click();
-      await expect(heading(page, "Connect your domain")).toBeVisible();
-      const challenge = (await f.state()).dns!.challenge!;
-      f.dnsAnswers.txt.set(challenge.txtName, [challenge.value]);
-      f.dnsAnswers.a.set("songs.example.com", ["203.0.113.10"]);
-      await page.getByRole("button", { name: "Check", exact: true }).click();
-      await expect(heading(page, "Domains")).toBeVisible();
-      await page.getByRole("button", { name: "Continue", exact: true }).click();
-      await expect(heading(page, "Connect speech")).toBeVisible();
-    } finally {
-      await f.close();
-      process.chdir(previous);
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(heading(page, "Domains")).toBeVisible();
+    await expect(row.getByRole("img", { name: "Matches" })).toBeVisible();
+
+    // Arabic copy on the same page.
+    await page.goto(f.origin + "/?setup=linux-web2&lang=ar");
+    await expect(heading(page, "Domains")).toBeVisible();
+    await page.getByRole("button", { name: "افتح سجلات Handshake للاسم club.hns-test", exact: true }).click();
+    await expect(heading(page, "اربط اسم Handshake الخاص بك")).toBeVisible();
+    await expect(page.getByText("يستغرق Handshake بضع ساعات لتأكيد ذلك.")).toBeVisible();
+    await expect(page.getByRole("button", { name: "متابعة", exact: true })).toBeVisible();
+    await page.getByRole("button", { name: "متابعة", exact: true }).click();
+
+    await page.goto(f.origin + "/?setup=linux-web2");
+    await expect(heading(page, "Domains")).toBeVisible();
+    await page.getByRole("button", { name: "Add Web2 domain", exact: true }).click();
+    await page.getByLabel("Domain").fill("songs.example.com");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(heading(page, "Connect your domain")).toBeVisible();
+    const challenge = (await f.state()).dns!.challenge!;
+    f.dnsAnswers.txt.set(challenge.txtName, [challenge.value]);
+    f.dnsAnswers.a.set("songs.example.com", ["203.0.113.10"]);
+    await page.getByRole("button", { name: "Check", exact: true }).click();
+    await expect(heading(page, "Domains")).toBeVisible();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(heading(page, "Connect speech")).toBeVisible();
+  } finally {
+    await f.close();
+    await hnsDns.close();
+    process.chdir(previous);
+  }
+});
+
+test("A site without a Handshake name sees no Handshake row or page", async ({ page, context }) => {
+  test.setTimeout(120_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({
+    signingOrigin: "https://signing.fixture.example",
+    preVerifyDns: false,
+    handshake: null,
+  });
+  try {
+    await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
+    await page.goto(f.origin + "/?setup=linux-web2");
+    await page.getByLabel("Community name").fill("Harbor Lights");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    f.filebase.accepted.set("token-alpha", 3);
+    await page.getByLabel("Filebase key").fill("token-alpha");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await expect(heading(page, "Domains")).toBeVisible();
+    await expect(page.getByRole("region", { name: "Handshake name" })).toHaveCount(0);
+    await expect(page.getByText(/Handshake/)).toHaveCount(0);
+
+    await page.getByRole("button", { name: "Add Web2 domain", exact: true }).click();
+    await page.getByLabel("Domain").fill("songs.example.com");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    const challenge = (await f.state()).dns!.challenge!;
+    f.dnsAnswers.txt.set(challenge.txtName, [challenge.value]);
+    f.dnsAnswers.a.set("songs.example.com", ["203.0.113.10"]);
+    await page.getByRole("button", { name: "Check", exact: true }).click();
+    await expect(heading(page, "Domains")).toBeVisible();
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(heading(page, "Connect speech")).toBeVisible();
+  } finally {
+    await f.close();
+    process.chdir(previous);
+  }
+});
+
+test("Without a configured Handshake resolver, the setup records page omits Check and shows no ticks", async ({ page, context }) => {
+  test.setTimeout(120_000);
+  const previous = process.cwd();
+  process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
+  const f = await hostedWizardFixture({
+    signingOrigin: "https://signing.fixture.example",
+    preVerifyDns: false,
+    handshake: NAME,
+  });
+  try {
+    await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
+    await page.goto(f.origin + "/?setup=linux-web2");
+    await page.getByLabel("Community name").fill("Harbor Lights");
+    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    f.filebase.accepted.set("token-alpha", 3);
+    await page.getByLabel("Filebase key").fill("token-alpha");
+    await page.getByRole("button", { name: "Save", exact: true }).click();
+    await page.getByRole("button", { name: "Open Handshake records for club.hns-test", exact: true }).click();
+    await expect(heading(page, "Connect your Handshake name")).toBeVisible();
+    await expect(page.getByRole("button", { name: "Check", exact: true })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Copy all", exact: true })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Continue", exact: true })).toBeVisible();
+    await expect(page.getByRole("img", { name: "Matches" })).toHaveCount(0);
+    expect(await page.locator("body").innerText()).not.toMatch(CLAIMS);
+  } finally {
+    await f.close();
+    process.chdir(previous);
+  }
+});
+
+test("Built Storybook Handshake screens match layout and produce phone and desktop pictures", async ({ browser }, info) => {
+  const root = fileURLToPath(new URL("../dist/storybook", import.meta.url));
+  const indexPath = join(root, "index.json");
+  test.skip(!existsSync(indexPath), "Built Storybook directory is absent in standalone browser run.");
+
+  const index = JSON.parse(await readFile(indexPath, "utf8")) as {
+    entries: Record<string, { type: string; id: string; title: string; name: string }>;
+  };
+  const wanted: readonly [string, string, string][] = [
+    ["Wizard/Screens/Handshake name", "connect-handshake", "connect-handshake"],
+    ["Wizard/Screens/Handshake name", "handshake-confirming", "handshake-confirming"],
+    ["Wizard/Screens/Handshake name", "handshake-record-mismatch", "handshake-record-mismatch"],
+    ["Wizard/Screens/Handshake name", "connect-handshake-arabic", "connect-handshake-arabic"],
+    ["Wizard/Screens/Handshake name", "connect-handshake-server-records", "connect-handshake-server-records"],
+    ["Wizard/Screens/Handshake name", "handshake-check-failed", "handshake-check-failed"],
+    ["Wizard/Screens/Setup", "addresses-handshake-name", "addresses-handshake-name"],
+    ["Wizard/Screens/Setup", "connect-wallet", "connect-wallet"],
+  ];
+
+  const types: Record<string, string> = {
+    ".html": "text/html",
+    ".js": "text/javascript",
+    ".css": "text/css",
+    ".json": "application/json",
+    ".svg": "image/svg+xml",
+    ".woff2": "font/woff2",
+    ".png": "image/png",
+  };
+  const server = createServer(async (request, response) => {
+    const path = normalize(decodeURIComponent(new URL(request.url!, "http://x").pathname)).replace(/^(\.\.[/\\])+/, "");
+    try {
+      const body = await readFile(join(root, path === "/" ? "index.html" : path));
+      response.writeHead(200, { "content-type": types[extname(path)] ?? "application/octet-stream" }).end(body);
+    } catch {
+      response.writeHead(404).end();
     }
   });
-}
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  try {
+    const entries = Object.values(index.entries);
+    for (const [label, viewport, rail] of [
+      ["390", { width: 390, height: 844 }, false],
+      ["1440", { width: 1440, height: 900 }, true],
+    ] as const) {
+      const context = await browser.newContext({ viewport, colorScheme: "dark" });
+      const page = await context.newPage();
+      try {
+        for (const [title, storyName, slug] of wanted) {
+          const entry = entries.find((e) => e.type === "story" && e.title === title && e.name === storyName);
+          expect(entry, `Missing Storybook entry ${title} / ${storyName}`).toBeTruthy();
+          await page.goto(`${origin}/iframe.html?id=${entry!.id}&viewMode=story`);
+          await page.waitForSelector("#storybook-root main", { timeout: 15000 });
+          await page.evaluate(() => document.fonts.ready);
+          expect(
+            await page.evaluate(setupLayoutProblems, { rail }),
+            `${label} ${title} / ${storyName}`,
+          ).toEqual([]);
+          await page.screenshot({ path: info.outputPath(`storybook-${slug}-${label}.png`) });
+        }
+      } finally {
+        await context.close();
+      }
+    }
+  } finally {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});

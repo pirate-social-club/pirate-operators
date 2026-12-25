@@ -103,52 +103,50 @@ export function AddressesPage(props: AddressesPageProps) {
               <HandshakeLogo class="size-5" />
             </span>
             <Show
-              when={props.onOpenHandshake}
+              when={Boolean(props.onOpenHandshake)}
               fallback={
                 <p class="min-w-0 flex-1 text-base font-semibold leading-6 [overflow-wrap:anywhere]">{name()}</p>
               }
             >
-              {(open) => (
-                <>
-                  <button
-                    aria-label={
-                      isArabic()
-                        ? `افتح سجلات Handshake للاسم ${name()}`
-                        : `Open Handshake records for ${name()}`
-                    }
-                    class="min-w-0 flex-1 cursor-pointer text-start text-base font-semibold leading-6 underline-offset-4 hover:underline [overflow-wrap:anywhere]"
-                    onClick={open()}
-                    type="button"
-                  >
-                    {name()}
-                  </button>
-                  <Show
-                    when={props.handshakeStatus === "matched"}
-                    fallback={
-                      <Show
-                        when={props.handshakeStatus === "wrong"}
-                        fallback={
-                          <IconCaretRight
-                            aria-hidden="true"
-                            class="size-5 shrink-0 text-muted-foreground rtl:rotate-180"
-                          />
-                        }
-                      >
-                        <span class="shrink-0 text-sm font-medium text-destructive-text">
-                          {isArabic() ? "غير مطابق" : "Doesn’t match"}
-                        </span>
-                      </Show>
-                    }
-                  >
-                    <IconCheckCircle
-                      aria-hidden="false"
-                      aria-label={isArabic() ? "مطابق" : "Matches"}
-                      class="size-6 shrink-0 text-success"
-                      role="img"
-                    />
-                  </Show>
-                </>
-              )}
+              <>
+                <button
+                  aria-label={
+                    isArabic()
+                      ? `افتح سجلات Handshake للاسم ${name()}`
+                      : `Open Handshake records for ${name()}`
+                  }
+                  class="min-w-0 flex-1 cursor-pointer text-start text-base font-semibold leading-6 underline-offset-4 hover:underline [overflow-wrap:anywhere]"
+                  onClick={() => props.onOpenHandshake?.()}
+                  type="button"
+                >
+                  {name()}
+                </button>
+                <Show
+                  when={props.handshakeStatus === "matched"}
+                  fallback={
+                    <Show
+                      when={props.handshakeStatus === "wrong"}
+                      fallback={
+                        <IconCaretRight
+                          aria-hidden="true"
+                          class="size-5 shrink-0 text-muted-foreground rtl:rotate-180"
+                        />
+                      }
+                    >
+                      <span class="shrink-0 text-sm font-medium text-destructive-text">
+                        {isArabic() ? "غير مطابق" : "Doesn’t match"}
+                      </span>
+                    </Show>
+                  }
+                >
+                  <IconCheckCircle
+                    aria-hidden="false"
+                    aria-label={isArabic() ? "مطابق" : "Matches"}
+                    class="size-6 shrink-0 text-success"
+                    role="img"
+                  />
+                </Show>
+              </>
             </Show>
           </section>
         )}

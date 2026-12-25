@@ -6,7 +6,19 @@
 // check has actually observed the record.
 import { For, Show } from "solid-js";
 import { Button, IconCheck, IconCheckCircle, IconCopy, cn } from "../design-system.ts";
+import {
+  formatHandshakeCopyAll,
+  type HandshakeConnectRecord,
+  type HandshakeConnectRecordKind,
+  type HandshakeConnectRecordStatus,
+} from "./handshake-model.ts";
 import { RecordRow } from "./setup-pages.tsx";
+export {
+  formatHandshakeCopyAll,
+  type HandshakeConnectRecord,
+  type HandshakeConnectRecordKind,
+  type HandshakeConnectRecordStatus,
+};
 import {
   SetupAlert,
   SetupHeading,
@@ -40,27 +52,6 @@ export function HandshakePage(props: { records: readonly HandshakeRecord[]; onBa
       </div>
     </SetupShell>
   );
-}
-
-export type HandshakeConnectRecordKind =
-  | "TXT"
-  | "GLUE4"
-  | "NS"
-  | "DS"
-  | "A"
-  | "TLSA"
-  | "AAAA"
-  | "CNAME";
-
-export type HandshakeConnectRecordStatus = "matched" | "mismatch" | "remove";
-
-export interface HandshakeConnectRecord {
-  type: HandshakeConnectRecordKind;
-  /** Full owner name when records live at different owners (A/TLSA). Omit for TLD apex records. */
-  at?: string;
-  value: string;
-  /** Public-zone check result. Omit until a check has observed this record. */
-  status?: HandshakeConnectRecordStatus;
 }
 
 export interface ConnectHandshakePageProps {
@@ -127,13 +118,6 @@ const COPY = {
   },
 } as const;
 
-export function formatHandshakeCopyAll(records: readonly HandshakeConnectRecord[]): string {
-  return records
-    .filter((record) => record.status !== "remove")
-    .map((record) => (record.at ? `${record.at} ${record.type} ${record.value}` : `${record.type} ${record.value}`))
-    .join("\n");
-}
-
 function HandshakeRowCopy(props: {
   label: string;
   value: string;
@@ -153,6 +137,7 @@ function HandshakeRowCopy(props: {
         disabled={status() === "pending"}
         onClick={copy}
         size="icon"
+        type="button"
         variant="ghost"
       >
         <Show when={status() === "copied"} fallback={<IconCopy class="size-[18px]" />}>
@@ -294,38 +279,46 @@ export function ConnectHandshakePage(props: ConnectHandshakePageProps) {
               disabled={copyAllStatus() === "pending" || props.checking}
               onClick={copyAll}
               size="lg"
+              type="button"
               variant="outline"
             >
               {copyAllStatus() === "copied" ? text().copied : text().copyAll}
             </Button>
             <Show
-              when={props.onCheck}
+              when={Boolean(props.onCheck)}
               fallback={
-                <Show when={props.onContinue}>
-                  {(goOn) => (
-                    <Button class="w-full sm:w-auto sm:px-7" onClick={goOn()} size="lg">
-                      {text().continue}
-                    </Button>
-                  )}
+                <Show when={Boolean(props.onContinue)}>
+                  <Button
+                    class="w-full sm:w-auto sm:px-7"
+                    onClick={() => props.onContinue?.()}
+                    size="lg"
+                    type="button"
+                  >
+                    {text().continue}
+                  </Button>
                 </Show>
               }
             >
-              {(check) => (
-                <Button
-                  class="w-full sm:w-auto sm:px-7"
-                  loading={props.checking}
-                  onClick={check()}
-                  size="lg"
-                >
-                  {text().check}
-                </Button>
-              )}
+              <Button
+                class="w-full sm:w-auto sm:px-7"
+                loading={props.checking}
+                onClick={() => props.onCheck?.()}
+                size="lg"
+                type="button"
+              >
+                {text().check}
+              </Button>
             </Show>
           </div>
         }
       >
         <div class="flex flex-col pt-2 sm:flex-row sm:justify-end">
-          <Button class="w-full sm:w-auto sm:px-7" onClick={props.onContinue} size="lg">
+          <Button
+            class="w-full sm:w-auto sm:px-7"
+            onClick={() => props.onContinue?.()}
+            size="lg"
+            type="button"
+          >
             {text().continue}
           </Button>
         </div>
