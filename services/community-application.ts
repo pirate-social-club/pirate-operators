@@ -2558,6 +2558,7 @@ async function communityFetchBusiness(
         ...(rewards()?.operatorWallet === session.wallet.toLowerCase()
           ? { rewardsOperator: true }
           : {}),
+        ...(session.blocked ? { blocked: true as const } : {}),
         danceBootstrap,
       };
       return reply(view);

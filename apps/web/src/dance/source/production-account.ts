@@ -17,6 +17,7 @@ export function createProductionDanceAccount(input: {
 }) {
   let disposed = false, revision = 0;
   let deniedKey: string | null = null;
+  let deniedStatus: number | null = null;
   let retained: { account: DanceAccount; key: string; communityId: string; csrf: string } | null = null;
   const listeners = new Set<() => void>();
   const requests = new Set<AbortController>();
@@ -32,7 +33,7 @@ export function createProductionDanceAccount(input: {
       try { notify(); } catch { /* A listener cannot keep another private view alive. */ }
     }
   };
-  const unsubscribe = input.session.subscribe(invalidate);
+  const unsubscribe = input.session.subscribe(() => { deniedStatus = null; invalidate(); });
   const current = () => !disposed && retained && retained.key === key() ? retained.account : null;
   const port: DanceAccountPort = {
     current,
@@ -64,6 +65,7 @@ export function createProductionDanceAccount(input: {
         // An old response must never invalidate or publish into a later lifetime.
         if (!disposed && attempt === revision && key() === original &&
           error instanceof ProfileRequestError && [401, 403].includes(error.status)) {
+          deniedStatus = error.status;
           deniedKey = original;
           invalidate();
           throw new DanceClientError(error.code, false, error.status);
@@ -76,8 +78,9 @@ export function createProductionDanceAccount(input: {
     account: port,
     currentOwner: () => current() && retained ? { ...retained.account,
       communityId: retained.communityId, csrf: retained.csrf } : null,
+    deniedStatus: () => deniedStatus,
     invalidate,
-    deny() { deniedKey = key(); invalidate(); },
-    dispose() { if (disposed) return; disposed = true; unsubscribe(); invalidate(); listeners.clear(); },
+    deny(status?: number) { deniedStatus = status ?? null; deniedKey = key(); invalidate(); },
+    dispose() { if (disposed) return; disposed = true; deniedStatus = null; unsubscribe(); invalidate(); listeners.clear(); },
   };
 }

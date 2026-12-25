@@ -359,6 +359,13 @@ export class CommunityPrivateDance {
         } catch (error) {
           if (!write && error instanceof CommunityError && error.status === 401)
             return null;
+          if (!write && error instanceof CommunityError && error.code === "account_blocked") {
+            const playbackId = /^\/api\/media\/([a-f0-9-]{36})\/playback$/.exec(new URL(r.url).pathname)?.[1];
+            if (playbackId) {
+              const clip = await this.media.ports.repository.get(playbackId).catch(() => null);
+              if (clip?.purpose === "public-feed") return null;
+            }
+          }
           throw error;
         }
       },

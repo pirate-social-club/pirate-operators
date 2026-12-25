@@ -22,6 +22,8 @@ import { createBrowserDanceRecordingStorage } from "./source/dance-recording-sto
 import { assertCapture, captureTarget, danceScopeKey, type DanceScope, type DanceSourcePorts } from "./source/ports.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../live/chain-wait.ts";
+import { accountRestrictedSentence, checkAccountRestricted, isAccountRestricted, isCheckingAccountRestricted } from "../live/account-restricted.ts";
+import { wordsAttrs } from "../live-status-locale.ts";
 
 /** What the community's public answer calls a song, if it has the song. */
 export type DanceSongNames = (postId: string) =>
@@ -66,7 +68,7 @@ export function createProductionDanceProducer(input: {
         signal: init.signal ? AbortSignal.any([lifetime.signal, init.signal]) : lifetime.signal });
       if (!currentScope()) throw new DanceClientError("dance_account_changed");
       if (response.status === 401 || response.status === 403) {
-        owner.deny();
+        owner.deny(response.status);
         throw new DanceClientError("dance_request_denied", false, response.status);
       }
       return response;
@@ -96,6 +98,8 @@ export function createProductionDanceProducer(input: {
   }
   const unsubscribe = owner.account.subscribe(() => { for (const value of [...active]) value.dispose?.(); });
   return { account: owner.account, catalogue: api.catalogue, playback, source,
+    deniedStatus: owner.deniedStatus,
+    checkRestricted: () => checkAccountRestricted(input.fetcher),
     async songKeyForPost(postId: string, signal: AbortSignal) {
       if (!await owner.account.load(signal)) throw new DanceClientError("dance_request_denied", false, 401);
       // The key is a digest of these public names, so nobody has to be asked.
@@ -228,9 +232,16 @@ export function DanceProductionPage(props: {
     setSongLabel(undefined);
     setSongKey("");
   };
-  const unsubscribe = props.producer.account.subscribe(() => {
-    request.abort(); clear(); setDenied(true); setProblem("Sign in to view your recording."); props.onAccessLost();
-  });
+  let alive = true, lost = false;
+  const deniedTitle = route.kind === "post" || route.kind === "song" ? "Sign in to view this dance." : "Sign in to view your recording.";
+  const loseAccess = (title: string, status?: number) => {
+    if (lost) return;
+    lost = true;
+    request.abort(); clear(); setDenied(true); setProblem(title);
+    if (status === 403) void props.producer.checkRestricted().then((blocked) => { if (alive && !blocked) props.onAccessLost(); });
+    else props.onAccessLost();
+  };
+  const unsubscribe = route.kind === "queue" ? () => {} : props.producer.account.subscribe(() => loseAccess(deniedTitle, props.producer.deniedStatus() ?? undefined));
   let again: ReturnType<typeof setTimeout> | undefined;
   /** One that waits for the chain asks again by itself. */
   const failed = (error: unknown, title: string) => {
@@ -249,7 +260,7 @@ export function DanceProductionPage(props: {
         if (!request.signal.aborted) setSongKey(key);
       }).catch(error => {
         if (request.signal.aborted) return;
-        if (privateAccessLost(error)) { setDenied(true); setProblem("Sign in to view this dance."); props.onAccessLost(); }
+        if (privateAccessLost(error)) loseAccess("Sign in to view this dance.", (error as { status?: number })?.status ?? props.producer.deniedStatus() ?? undefined);
         else failed(error, "Couldn’t load this dance");
       });
       return;
@@ -263,25 +274,20 @@ export function DanceProductionPage(props: {
         setSongLabel(label);
       }).catch(error => {
         if (request.signal.aborted) return;
-        if (privateAccessLost(error)) {
-          clear();
-          setDenied(true);
-          setProblem("Sign in to view your recording.");
-          props.onAccessLost();
-        }
+        if (privateAccessLost(error)) loseAccess("Sign in to view your recording.", (error as { status?: number })?.status ?? props.producer.deniedStatus() ?? undefined);
       });
     }).catch(error => {
       if (request.signal.aborted) return;
       clear();
-      if (privateAccessLost(error)) { setDenied(true); setProblem("Sign in to view your recording."); props.onAccessLost(); }
+      if (privateAccessLost(error)) loseAccess("Sign in to view your recording.", (error as { status?: number })?.status ?? props.producer.deniedStatus() ?? undefined);
       else failed(error, "Couldn’t load your recording");
     });
   };
   onSettled(load);
-  onCleanup(() => { clearTimeout(again); unsubscribe(); request.abort(); loaded()?.source.dispose?.(); });
+  onCleanup(() => { alive = false; clearTimeout(again); unsubscribe(); request.abort(); loaded()?.source.dispose?.(); });
   const waiting = () => (
     <Show
-      when={problem()}
+      when={problem() && !(denied() && isCheckingAccountRestricted())}
       fallback={
         <DancePageLoading
           kind={route.kind === "post" || route.kind === "song" ? "song" : "recording"}
@@ -298,8 +304,13 @@ export function DanceProductionPage(props: {
               primaryAction={{ label: "Try again", onClick: load }} />
           }
         >
-          <ErrorState page="whole" tone="calm" title={problem()}
-            primaryAction={{ label: "Sign in", onClick: props.onSignIn }} />
+          <ErrorState
+            page="whole"
+            tone="calm"
+            title={isAccountRestricted() ? accountRestrictedSentence() : problem()}
+            {...(isAccountRestricted() ? wordsAttrs(accountRestrictedSentence()) : {})}
+            primaryAction={isAccountRestricted() ? undefined : { label: "Sign in", onClick: props.onSignIn }}
+          />
         </Show>
       </DancePage>
     </Show>
@@ -341,11 +352,12 @@ export function DanceProductionPage(props: {
       onOpenQueue={props.onOpenQueue}
       onBack={props.onBack} onSignIn={props.onSignIn} onReview={props.onReview} /></Show>;
   }
+  const childAccessLost = () => loseAccess("Sign in to view your recording.", props.producer.deniedStatus() ?? undefined);
   return <Show when={loaded()} fallback={waiting()} keyed>
     {value => route.kind === "result" ? <DanceResultPage source={value.source} songLabel={songLabel()} reviewId={route.reviewId}
-      onBack={props.onBack} onManage={() => props.onManage(route.reviewId)} onTryAgain={props.onTryAgain} onSignIn={props.onSignIn} onAccessLost={props.onAccessLost} /> :
+      onBack={props.onBack} onManage={() => props.onManage(route.reviewId)} onTryAgain={props.onTryAgain} onSignIn={props.onSignIn} onAccessLost={childAccessLost} /> :
       <DanceReviewPage source={value.source} songLabel={songLabel()} reviewId={route.reviewId} onBack={props.onBack} onTryAgain={props.onTryAgain}
-        onSignIn={props.onSignIn} onAccessLost={props.onAccessLost} />}
+        onSignIn={props.onSignIn} onAccessLost={childAccessLost} />}
   </Show>;
 }
 

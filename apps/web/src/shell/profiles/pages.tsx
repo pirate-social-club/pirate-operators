@@ -39,6 +39,8 @@ import { newestFirst } from "./newest-first.ts";
 import type { CommunitySessionView } from "../../api-contract.ts";
 import { ProfileModeration } from "./moderation.tsx";
 import type { CommunityProfileIntegration } from "./integration.ts";
+import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted } from "../../live/account-restricted.ts";
+import { wordsAttrs } from "../../live-status-locale.ts";
 
 export interface ProfileSettingsServices {
   /** Render only real owner services. No central deletion/Telegram fallback. */
@@ -48,6 +50,8 @@ export interface ProfileSettingsServices {
   telegram?: () => JSX.Element;
   /** For the community's owner: what waits after it came back from a copy. */
   returnRelease?: () => JSX.Element;
+  /** For the community's owner: list of blocked accounts linking to each profile. */
+  blockedAccounts?: () => JSX.Element;
 }
 export interface CommunityAccountProps {
   integration: CommunityProfileIntegration;
@@ -71,7 +75,7 @@ export interface CommunityAccountProps {
   };
   session?: Pick<
     CommunitySessionView,
-    "authenticated" | "authorId" | "mossAddress" | "csrf"
+    "authenticated" | "authorId" | "mossAddress" | "csrf" | "blocked"
   > | null;
   /** Invalidate the public profile and the feed's author projections. */
   onProfileSaved?: () => void;
@@ -239,7 +243,12 @@ export function CommunityProfilePage(
         ? publicState()
         : { kind: "loading" as const }
       : props.integration.state().view;
+  const restrictedOwn = () => !props.authorId && (props.session?.blocked === true || isAccountRestricted());
+  const [signingOut, setSigningOut] = createSignal(false);
+  const settingsHref = () =>
+    fragmentNavigationHref("/#/settings", typeof location === "undefined" ? undefined : new URL(location.href));
   const profile = () => {
+    if (restrictedOwn()) return undefined;
     const current = view();
     return current.kind === "ready"
       ? "profile" in current
@@ -296,7 +305,7 @@ export function CommunityProfilePage(
       when={profile()}
       fallback={
         <Show
-          when={view().kind !== "anonymous"}
+          when={view().kind !== "anonymous" || restrictedOwn()}
           fallback={<CommunityAccountSettings {...props} profile />}
         >
           <main
@@ -312,7 +321,7 @@ export function CommunityProfilePage(
               />
             </Show>
             <Show
-              when={view().kind === "unavailable"}
+              when={restrictedOwn() || (view().kind === "unavailable" && !isCheckingAccountRestricted())}
               fallback={
                 <>
                   {/* The heading stays while loading; the rows below announce it. */}
@@ -327,6 +336,17 @@ export function CommunityProfilePage(
                 </>
               }
             >
+              <Show when={!restrictedOwn()} fallback={
+                <ErrorState
+                  page="whole" tone="calm" headingLevel="h1"
+                  title={accountRestrictedSentence()} {...wordsAttrs(accountRestrictedSentence())}
+                  primaryAction={{ label: "Settings", href: settingsHref() }}
+                  secondaryAction={props.canSignOut ? {
+                    label: signingOut() ? "Signing out…" : "Sign out", disabled: signingOut(),
+                    onClick: () => { if (signingOut()) return; setSigningOut(true); void props.logout().catch(() => {}).finally(() => setSigningOut(false)); },
+                  } : undefined}
+                />
+              }>
               <Show
                 when={!gone()}
                 fallback={
@@ -352,19 +372,15 @@ export function CommunityProfilePage(
                   }}
                 />
               </Show>
+              </Show>
             </Show>
-            <Show when={!props.authorId && props.canSignOut}>
+            <Show when={!props.authorId && props.canSignOut && !restrictedOwn()}>
               <a
                 class={buttonVariants({
                   variant: "outline",
                   class: "w-full rounded-lg bg-transparent",
                 })}
-                href={fragmentNavigationHref(
-                  "/#/settings",
-                  typeof location === "undefined"
-                    ? undefined
-                    : new URL(location.href),
-                )}
+                href={settingsHref()}
               >
                 Settings
               </a>

@@ -8,6 +8,7 @@ import {
   type CommunityAccountProps,
 } from "./pages.tsx";
 import type { ShellIntegrations } from "../interfaces.ts";
+import { isAccountRestricted } from "../../live/account-restricted.ts";
 
 /** Actual App route boundary. Protected entry proposal mounts this export. */
 export function MountedCommunityProfiles(
@@ -46,7 +47,9 @@ export function MountedCommunityProfiles(
                 <Show
                   when={
                     props.view === "account" &&
-                    props.integration.state().view.kind === "ready"
+                    props.integration.state().view.kind === "ready" &&
+                    props.session?.blocked !== true &&
+                    !isAccountRestricted()
                   }
                 >
                   {props.privateDance?.()}
