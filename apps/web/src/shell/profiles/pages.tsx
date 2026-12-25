@@ -48,6 +48,8 @@ export interface ProfileSettingsServices {
   telegram?: () => JSX.Element;
   /** For the community's owner: what waits after it came back from a copy. */
   returnRelease?: () => JSX.Element;
+  /** For the community's owner: list of blocked accounts linking to each profile. */
+  blockedAccounts?: () => JSX.Element;
 }
 export interface CommunityAccountProps {
   integration: CommunityProfileIntegration;
@@ -71,7 +73,7 @@ export interface CommunityAccountProps {
   };
   session?: Pick<
     CommunitySessionView,
-    "authenticated" | "authorId" | "mossAddress" | "csrf"
+    "authenticated" | "authorId" | "mossAddress" | "csrf" | "blocked"
   > | null;
   /** Invalidate the public profile and the feed's author projections. */
   onProfileSaved?: () => void;

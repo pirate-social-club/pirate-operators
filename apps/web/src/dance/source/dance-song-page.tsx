@@ -25,6 +25,8 @@ import {
 import { deviceRunsVerifierApp } from "../../lib/verifier-device.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
 import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../../live/chain-wait.ts";
+import { accountRestrictedSentence, isAccountRestricted } from "../../live/account-restricted.ts";
+import { wordsAttrs } from "../../live-status-locale.ts";
 import { privateAccessLost } from "../client.ts";
 import { DANCE_PAGE, DanceGridSkeleton, DancePageHeader } from "../dance-page.tsx";
 import { PhoneHandoff } from "../phone-handoff.tsx";
@@ -483,8 +485,9 @@ export function DanceSongPage(props: DanceSongPageProps) {
         <ErrorState
           page="whole"
           tone="calm"
-          title="Sign in to do this dance"
-          primaryAction={{ label: "Sign in", onClick: props.onSignIn }}
+          title={isAccountRestricted() ? accountRestrictedSentence() : "Sign in to do this dance"}
+          {...(isAccountRestricted() ? wordsAttrs(accountRestrictedSentence()) : {})}
+          primaryAction={isAccountRestricted() ? undefined : { label: "Sign in", onClick: props.onSignIn }}
         />
       </Show>
       <Show when={phase() === "error"}>

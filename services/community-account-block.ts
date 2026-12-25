@@ -27,6 +27,31 @@ export async function lastPrizeWallets(db: D1Database): Promise<string[]> {
   return value ? JSON.parse(value) : [];
 }
 
+/** The owner lists currently blocked accounts so each profile can be reopened to unblock. */
+export async function blockedAccounts(
+  request: Request,
+  { db, context, freshController }: CommunityProfilePorts,
+) {
+  insist(request.method === "GET", "method_not_allowed", 405);
+  await accountSession(request, db, context);
+  insist(freshController, "fresh_community_authority_required", 503);
+  const controller = (await freshController()).toLowerCase();
+  // Read again: the session may have ended during the authority read.
+  const session = await accountSession(request, db, context);
+  insist(session.wallet.toLowerCase() === controller, "profile_operator_required", 403);
+  const prefix = blockKey(""), end = prefix.slice(0, -1) + ";";
+  const rows = await db
+    .prepare(
+      `SELECT a.author_id AS authorId, p.display_name AS displayName
+      FROM karaoke_state k JOIN community_accounts a ON a.account_id = substr(k.key, ?)
+      LEFT JOIN community_profiles p ON p.account_id = a.account_id AND p.community_id = ?
+      WHERE k.key >= ? AND k.key < ? ORDER BY CAST(k.value AS INTEGER) DESC, a.author_id ASC`,
+    )
+    .bind(prefix.length + 1, context.communityId, prefix, end)
+    .all<{ authorId: string; displayName: string | null }>();
+  return { accounts: rows.results.map(({ authorId, displayName }) => ({ authorId, displayName: displayName ?? null })) };
+}
+
 /** The owner reads whether a member is blocked, blocks one or lets one back in.
  * The owner's own account, the prizes' accounts and the host of the Lives can
  * never be blocked. */

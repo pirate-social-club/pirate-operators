@@ -95,4 +95,8 @@ export const mediaErrorsAr: Translations = {
     "You’ve posted the most videos for one day. Try tomorrow.",
     "بلغت الحد الأقصى من الفيديوهات لليوم. حاول غدًا.",
   ],
+  media_capacity_full_dances_today: [
+    "You’ve sent the most dances for one day. Try tomorrow.",
+    "بلغت الحد الأقصى من الرقصات لليوم. حاول غدًا.",
+  ],
 };

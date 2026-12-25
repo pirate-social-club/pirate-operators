@@ -11,8 +11,11 @@ import {
 } from "../../design-system.ts";
 import type { CommunityAccountProps } from "./pages.tsx";
 import { CommunityProfileEditor } from "./editor.tsx";
+import { ErrorState } from "../../ui/error-state.tsx";
 import { CouldNotLoad, SignedOut } from "../../ui/page-states.tsx";
 import { ListSkeleton } from "../../ui/list-skeleton.tsx";
+import { accountRestrictedSentence, isAccountRestricted } from "../../live/account-restricted.ts";
+import { wordsAttrs } from "../../live-status-locale.ts";
 const publicHref = (id: string) => "/#profile-" + id;
 
 const settingsRowClass =
@@ -139,17 +142,40 @@ export function CommunityAccountSettings(
                 <ListSkeleton label="Checking your account" rows={4} />
               </Show>
               <Show when={props.integration.state().view.kind === "unavailable"}>
-                <CouldNotLoad
-                  thing="your account"
-                  underTitle
-                  busy={pending()}
-                  onRetry={() => void props.integration.controller()?.load()}
-                  onSignOut={
-                    props.canSignOut
-                      ? () => void run(props.logout, "That didn’t work. Try again.", "sign-out")
-                      : undefined
+                <Show
+                  when={props.session?.blocked === true || isAccountRestricted()}
+                  fallback={
+                    <CouldNotLoad
+                      thing="your account"
+                      underTitle
+                      busy={pending()}
+                      onRetry={() => void props.integration.controller()?.load()}
+                      onSignOut={
+                        props.canSignOut
+                          ? () => void run(props.logout, "That didn’t work. Try again.", "sign-out")
+                          : undefined
+                      }
+                    />
                   }
-                />
+                >
+                  <ErrorState
+                    page="whole"
+                    tone="calm"
+                    headingLevel="h2"
+                    title={accountRestrictedSentence()}
+                    {...wordsAttrs(accountRestrictedSentence())}
+                    primaryAction={{ label: "Wallet", onClick: () => props.navigate("/wallet"), disabled: pending() }}
+                    secondaryAction={
+                      props.canSignOut
+                        ? {
+                            label: pending() && pendingAction() === "sign-out" ? "Signing out…" : "Sign out",
+                            onClick: () => void run(props.logout, "That didn’t work. Try again.", "sign-out"),
+                            disabled: pending(),
+                          }
+                        : undefined
+                    }
+                  />
+                </Show>
               </Show>
               <div class="flex flex-wrap items-center gap-3">
                 <Show
@@ -254,6 +280,9 @@ export function CommunityAccountSettings(
                 </button>
                 <Show when={props.services?.returnRelease}>
                   {props.services?.returnRelease?.()}
+                </Show>
+                <Show when={props.services?.blockedAccounts}>
+                  {props.services?.blockedAccounts?.()}
                 </Show>
                 <Show when={props.services?.telegram}>
                   <div class="py-3">{props.services?.telegram?.()}</div>

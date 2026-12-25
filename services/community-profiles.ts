@@ -9,7 +9,7 @@ import {
   insist,
   jsonBody,
 } from "../packages/community/common.ts";
-import { accountBlock } from "./community-account-block.ts";
+import { accountBlock, blockedAccounts } from "./community-account-block.ts";
 import { removeProfileMedia } from "./community-profile-removal.ts";
 import type { MediaRoom } from "../packages/community-media/room.ts";
 import type { PublicSongView } from "../packages/community/application-api.ts";
@@ -102,6 +102,8 @@ export async function communityProfilesApi(
         insist(request.method === "POST", "method_not_allowed", 405);
         return reply(await removeProfileMedia(request, ports));
       }
+      if (url.pathname === "/api/profile/operator/blocked")
+        return reply(await blockedAccounts(request, ports));
       const blockPath = /^\/api\/profile\/operator\/block\/(0x[0-9a-f]{64})$/.exec(
         url.pathname,
       );

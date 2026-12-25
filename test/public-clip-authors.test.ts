@@ -121,6 +121,58 @@ test("a warm page asks once about its authors and hides a blocked one at once", 
     await db.prepare("DELETE FROM community_media WHERE id LIKE 'many-%'").run();
     const clip = await play();
     assert.deepEqual([clip.status, await clip.json()], [410, { error: "media_unavailable" }]);
+
+    // Ways blocked-viewer playback can fail:
+    // 1. A signed-in blocked member gets 403 for another active member's public clip on GET or HEAD.
+    // 2. Treating them as anonymous exposes a blocked author's hidden clip, a private recording, or /api/media.
+    const blockedViewer = await f.login("other");
+    for (const warm of [true, false]) {
+      const savedStore = env.PUBLIC_RESULTS;
+      if (!warm) env.PUBLIC_RESULTS = undefined;
+      try {
+        for (const method of ["GET", "HEAD"] as const) {
+          const watched = await f.application.fetch(`/api/media/${ours[0]}/playback`, {
+            method,
+            headers: { cookie: blockedViewer.cookie },
+          });
+          assert.equal(watched.status, 200, `blocked viewer ${method} warm=${warm}`);
+        }
+        const ownHidden = await f.application.fetch(`/api/media/${theirs[0]}/playback`, {
+          headers: { cookie: blockedViewer.cookie },
+        });
+        assert.deepEqual(
+          [ownHidden.status, await ownHidden.json()],
+          [410, { error: "media_unavailable" }],
+        );
+      } finally {
+        env.PUBLIC_RESULTS = savedStore;
+      }
+    }
+    const privateId = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
+    await db
+      .prepare(
+        `INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body)
+        SELECT ?1,community_id,?2,'private_clip',revision,'ready','private-review',expires_at,ready_at,
+          json_set(json_remove(body,'$.publicationConsent','$.publicSong','$.videoPost'),'$.id',?1,'$.accountId',?2,'$.requestId','private_clip','$.purpose','private-review')
+        FROM community_media WHERE id=?3`,
+      )
+      .bind(privateId, other, ours[0])
+      .run();
+    try {
+      for (const path of [`/api/media/${privateId}/playback`, "/api/media"]) {
+        const refused = await f.application.fetch(path, {
+          headers: { cookie: blockedViewer.cookie },
+        });
+        assert.deepEqual(
+          [refused.status, await refused.json()],
+          [403, { error: "account_blocked" }],
+          path,
+        );
+      }
+    } finally {
+      await db.prepare("DELETE FROM community_media WHERE id=?").bind(privateId).run();
+    }
+
     await block(false);
     assert.deepEqual(await feed(), { ids, chainReads: 0 });
     assert.equal((await play()).status, 200);

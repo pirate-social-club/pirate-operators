@@ -418,7 +418,7 @@ test("forty dances to be judged a day for one member, discarded takes not includ
   await f.repository.save(last, { submissionId: "submission_40" });
   await assert.rejects(
     f.reserve({ requestId: "sent_dance_41" }),
-    (error: MediaError) => error.message === "media_capacity_full_today" && error.status === 429,
+    (error: MediaError) => error.message === "media_capacity_full_dances_today" && error.status === 429,
   );
   await f.reserve({ ...upload, requestId: "posted_video" });
   await f.service.reserve({ accountId: "another-learner" }, { ...f.intent, requestId: "their_dance" });

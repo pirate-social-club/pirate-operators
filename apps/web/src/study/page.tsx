@@ -24,6 +24,7 @@ import {
 } from "../live/study-enrollment.ts";
 import { readableError } from "../ui/readable-error.ts";
 import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../live/chain-wait.ts";
+import { accountRestrictedSentence, isAccountRestricted } from "../live/account-restricted.ts";
 
 export interface StudyPageProps {
   postId: string;
@@ -300,9 +301,9 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
       when={!auth()}
       fallback={
         <StudyAuthRequiredState
-          title="Sign in to study"
-          description={authMessage()}
-          onConnect={props.onConnect}
+          title={isAccountRestricted() ? accountRestrictedSentence() : "Sign in to study"}
+          description={isAccountRestricted() ? undefined : authMessage()}
+          onConnect={isAccountRestricted() ? undefined : props.onConnect}
           onExit={props.onExit}
         />
       }

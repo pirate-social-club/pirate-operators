@@ -26,6 +26,7 @@ import {
   type StudyingRecorder,
 } from "./studying-route-model";
 import { closedLessonWords, lessonIsClosed } from "./closed-lesson.ts";
+import { accountRestrictedSentence, isAccountRestricted } from "../live/account-restricted.ts";
 import { StudyingSurface } from "./presentation/studying-surface.tsx";
 import { ActivityStatusShell } from "../ui/activity-status-shell.tsx";
 import {
@@ -786,10 +787,10 @@ export function StudyingRouteView(props: StudyingRouteViewProps) {
         fallback={
           <StudyAuthRequiredState
             ctaLabel="Sign in"
-            description={authDescription()}
-            onConnect={props.onConnect}
+            description={isAccountRestricted() ? undefined : authDescription()}
+            onConnect={isAccountRestricted() ? undefined : props.onConnect}
             onExit={props.onExit}
-            title="Sign in to study"
+            title={isAccountRestricted() ? accountRestrictedSentence() : "Sign in to study"}
           />
         }
       >

@@ -22,6 +22,8 @@ import { createBrowserDanceRecordingStorage } from "./source/dance-recording-sto
 import { assertCapture, captureTarget, danceScopeKey, type DanceScope, type DanceSourcePorts } from "./source/ports.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../live/chain-wait.ts";
+import { accountRestrictedSentence, isAccountRestricted } from "../live/account-restricted.ts";
+import { wordsAttrs } from "../live-status-locale.ts";
 
 /** What the community's public answer calls a song, if it has the song. */
 export type DanceSongNames = (postId: string) =>
@@ -298,8 +300,13 @@ export function DanceProductionPage(props: {
               primaryAction={{ label: "Try again", onClick: load }} />
           }
         >
-          <ErrorState page="whole" tone="calm" title={problem()}
-            primaryAction={{ label: "Sign in", onClick: props.onSignIn }} />
+          <ErrorState
+            page="whole"
+            tone="calm"
+            title={isAccountRestricted() ? accountRestrictedSentence() : problem()}
+            {...(isAccountRestricted() ? wordsAttrs(accountRestrictedSentence()) : {})}
+            primaryAction={isAccountRestricted() ? undefined : { label: "Sign in", onClick: props.onSignIn }}
+          />
         </Show>
       </DancePage>
     </Show>

@@ -7,7 +7,10 @@ import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
 import { createCommunityProfileIntegration } from "../shell/profiles/integration.ts";
 import { MountedCommunityProfiles } from "../shell/profiles/mounted-routes.tsx";
+import { BlockedAccounts } from "../shell/profiles/blocked-accounts.tsx";
 import { publicProfileAuthor } from "../shell/profiles/pages.tsx";
+import { setAccountRestricted } from "./account-restricted.ts";
+import { RestrictedAccountBanner } from "./restricted-notice.tsx";
 import { render } from "@solidjs/web";
 import {
   createEffect,
@@ -392,12 +395,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   createEffect(
     () => ({ current: session(), config: boot(), pending: settling() }),
     ({ current, config, pending }) => {
+      setAccountRestricted(!pending && current?.blocked === true);
       if (danceAuthority.update(!pending && current && config ? {
         communityId: config.communityId, authorId: current.authorId, csrf: current.csrf,
       } : null)) setDanceRevision(value => value + 1);
     },
   );
-  onCleanup(() => { sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
+  onCleanup(() => { setAccountRestricted(false); sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
   createEffect(
     () => ({ postId: liveWatchPostId(), currentFeed: feed() }),
     ({ postId, currentFeed }) => {
@@ -676,6 +680,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   function danceAccessLost() {
     // The mount filters planned teardown/stale callbacks before this boundary.
+    if (session()?.blocked === true) return;
     sessionRead++;
     invalidateDance();
     composerRuntime.invalidate();
@@ -2630,6 +2635,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           )
         : undefined;
     },
+    get blockedAccounts() {
+      const current = boot() && !settling() ? session() : null;
+      return current?.operator === true
+        ? () => <BlockedAccounts authorityKey={`${boot()?.communityId}:${current.authorId}:${current.csrf}`} />
+        : undefined;
+    },
     get privateHistory() {
       return savedKaraokeHistory.available()
         ? savedKaraokeHistory.download
@@ -2799,6 +2810,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       composing={view() === "publish" && (gate().kind === "signed-out" || canOpenComposer() || Boolean(boot() && !settling() && session()?.liveHost === true))}
       onSignIn={() => void startFreshSignIn()}
     >
+      <RestrictedAccountBanner blocked={!settling() && session()?.blocked === true} />
       <Show when={handleState().mode !== null || chooseHandleLoaded()}>
         <DeferredFeatureBoundary
           feature="Handle picker"

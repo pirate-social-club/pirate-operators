@@ -11,6 +11,8 @@ import {
 import { Button, Type } from "../../design-system.ts";
 import { ErrorState, StatusGlyph, type StatusGlyphKind } from "../../ui/error-state.tsx";
 import { privateAccessLost } from "../client.ts";
+import { accountRestrictedSentence, isAccountRestricted } from "../../live/account-restricted.ts";
+import { wordsAttrs } from "../../live-status-locale.ts";
 import {
   assertCurrent,
   danceScopeKey,
@@ -159,8 +161,9 @@ export function DanceResultPage(props: {
           <div class="flex flex-1 flex-col items-center justify-center py-12">
             <ErrorState
               centered
-              title="Sign in to view your dance result."
-              primaryAction={{ label: "Sign in", onClick: props.onSignIn }}
+              title={isAccountRestricted() ? accountRestrictedSentence() : "Sign in to view your dance result."}
+              {...(isAccountRestricted() ? wordsAttrs(accountRestrictedSentence()) : {})}
+              primaryAction={isAccountRestricted() ? undefined : { label: "Sign in", onClick: props.onSignIn }}
             />
           </div>
         </Show>

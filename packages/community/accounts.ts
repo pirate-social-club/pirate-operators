@@ -27,6 +27,7 @@ export interface AccountSession {
   wallet: Address;
   csrf_token: string;
   expires_at: number;
+  blocked?: true;
 }
 export interface AuthContext {
   communityId: Hex;
@@ -405,7 +406,7 @@ export async function accountSession(
   insist(s, "session_required", 401);
   const { blocked, ...session } = s;
   insist(evenBlocked || !blocked, "account_blocked", 403);
-  return session;
+  return blocked ? { ...session, blocked: true } : session;
 }
 export async function authenticatedWrite(
   request: Request,

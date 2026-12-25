@@ -163,7 +163,7 @@ export function mediaCapacity(record: MediaRecord, quota?: Partial<MediaQuota>) 
   // taken back since. A take that was discarded or has failed is none.
   if (record.purpose === "private-review")
     limits.push({
-      code: "media_capacity_full_today",
+      code: "media_capacity_full_dances_today",
       sql: count(`account_id=? AND purpose='private-review'
         AND json_extract(body,'$.createdAt') > ?
         AND (state NOT IN ('withdrawn','revoked','expired','failed')
