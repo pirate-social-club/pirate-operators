@@ -794,10 +794,18 @@ test("a withdrawn, revoked, blocked or hidden video never comes back onto disk",
         release.resolve();
       }
       const response = await playing;
-      assert.ok(
-        response && (response.status === 404 || response.status === 410),
-        `expected refusal for ${kind}, got ${response?.status}`,
-      );
+      if (kind === "hidden") {
+        assert.equal(response?.status, 503);
+        assert.equal(
+          (JSON.parse(await response!.text()) as { error?: string }).error,
+          "video_post_unavailable",
+        );
+      } else {
+        assert.ok(
+          response && (response.status === 404 || response.status === 410),
+          `expected refusal for ${kind}, got ${response?.status}`,
+        );
+      }
       assert.equal(
         await f.media.head(key),
         null,
