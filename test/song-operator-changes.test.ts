@@ -245,4 +245,8 @@ test("only the operator reads how many active member videos a song withdrawal hi
   assert.deepEqual(await count(), { videos: 1 });
   assert.equal((await send(operator, `/api/profile/operator/block/${memberAccount.author_id}`, { blocked: false })).status, 200);
   assert.deepEqual(await count(), { videos: 2 });
+  assert.equal((await send(operator, `${path}/title`, { title: "Still shown" })).status, 200);
+  assert.deepEqual(await count(), { videos: 2 });
+  assert.equal((await send(operator, `${path}/withdraw`, {})).status, 200);
+  assert.deepEqual(await count(), { videos: 0 });
 });

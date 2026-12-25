@@ -51,7 +51,7 @@ function mount(
     ownerId?: string;
     write?: (url: string, body: unknown) => Response | Promise<Response>;
     blocked?: boolean;
-    blockRead?: () => Response;
+    blockRead?: () => Response | Promise<Response>;
   } = {},
 ) {
   const [session, setSession] = createSignal(options.anonymous ? null : viewer);
@@ -363,4 +363,48 @@ test("a blocked member's avatar and cover can be removed while blocked, without 
   await find("Unblock");
   expect(button("Remove cover")).toBeUndefined();
   expect(button("Remove avatar")).toBeUndefined();
+});
+
+test("confirming after a late block lookup sends the reviewed pair, which the server refuses", async () => {
+  let resolveBlock!: (response: Response) => void;
+  let blockCalls = 0;
+  let lateRead = false;
+  const { find, button, writes, state } = mount({
+    blockRead: () =>
+      blockCalls++ === 0
+        ? new Promise<Response>((resolve) => {
+            resolveBlock = resolve;
+          })
+        : Response.json({ blocked: true, revision: 8, avatarRef: replacement, coverRef: cover }),
+    write: (_url, body) => {
+      const { mediaRef, expectedRevision } = body as { mediaRef: string; expectedRevision: number };
+      return mediaRef === replacement && expectedRevision === 8
+        ? Response.json({ revision: 9 })
+        : new Response(null, { status: 409 });
+    },
+  });
+  (await find("Remove avatar")).click();
+  const confirm = await find("Confirm removal");
+  await vi.waitFor(() => expect(blockCalls).toBe(1));
+
+  // While confirmation is open, the member replaced the avatar and was blocked,
+  // and the mount's block read resolves with the replacement reference.
+  state.profile = { ...member, revision: 0, displayName: null, bio: null, avatarRef: null, coverRef: null };
+  const late = Response.json({ blocked: true, revision: 8, avatarRef: replacement, coverRef: cover });
+  const parse = late.json.bind(late);
+  late.json = async () => {
+    const value = await parse();
+    lateRead = true;
+    return value;
+  };
+  resolveBlock(late);
+  await vi.waitFor(() => expect(lateRead).toBe(true));
+  await new Promise((done) => setTimeout(done, 0));
+
+  confirm.click();
+  await vi.waitFor(() => expect(state.lists).toBe(2));
+  expect(writes).toHaveLength(1);
+  expect(JSON.parse(String(writes[0].body))).toEqual({ mediaRef: avatar, expectedRevision: 7 });
+  expect(button("Confirm removal")).toBeUndefined();
+  await find("Unblock");
 });

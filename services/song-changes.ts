@@ -122,10 +122,12 @@ export async function songChangeApi(
     insist((await accountSession(request, db, context)).wallet.toLowerCase() === config.controller.toLowerCase(), "song_operator_required", 403);
     const info = await db.prepare(
       `SELECT EXISTS(SELECT 1 FROM public_post_revisions WHERE community_id=? AND post_id=? AND quarantined=0) AS known,
+        EXISTS(SELECT 1 FROM karaoke_state WHERE key=? AND json_extract(value,'$.withdrawnAt') IS NOT NULL) AS withdrawn,
         EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='community_media') AS hasMedia`,
-    ).bind(context.communityId, postId).first<{ known: number; hasMedia: number }>();
+    ).bind(context.communityId, postId, prefix(context.communityId) + postId)
+      .first<{ known: number; withdrawn: number; hasMedia: number }>();
     insist(info && info.known, "public_song_not_found", 404);
-    if (!info.hasMedia) return { videos: 0 };
+    if (info.withdrawn || !info.hasMedia) return { videos: 0 };
     const key = songKeyOf({ chainId: config.chainId, posts: config.postsContract, communityId: context.communityId, postId });
     const row = await db.prepare(
       `SELECT COUNT(*) AS videos FROM community_media WHERE community_id=? AND purpose='public-feed' AND state='ready'

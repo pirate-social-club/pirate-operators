@@ -66,7 +66,11 @@ export function ProfileModeration(props: {
 }) {
   const [allowed, setAllowed] = createSignal(false);
   const [pending, setPending] = createSignal(false);
-  const [selection, setSelection] = createSignal<Slot>();
+  const [selection, setSelection] = createSignal<{
+    slot: Slot;
+    mediaRef: string;
+    expectedRevision: number;
+  }>();
   // Unknown until the server has said it, and for an account it never blocks.
   const [blocked, setBlocked] = createSignal<boolean>();
   const [hidden, setHidden] = createSignal<MediaRefs>();
@@ -172,7 +176,7 @@ export function ProfileModeration(props: {
         ref !== target(shown, slot)
       )
         return changed();
-      setSelection(slot);
+      setSelection({ slot, mediaRef: ref, expectedRevision: fresh.revision });
     } catch {
       if (!signal.aborted) toast.error("Couldn’t check this image");
     } finally {
@@ -181,12 +185,9 @@ export function ProfileModeration(props: {
   }
 
   async function remove() {
-    const slot = selection();
-    if (signal.aborted || !allowed() || busy || !slot) return;
-    const shown = subject();
-    const mediaRef = target(shown, slot);
-    if (!mediaRef) return;
-    const expectedRevision = shown.revision;
+    const chosen = selection();
+    if (signal.aborted || !allowed() || busy || !chosen) return;
+    const { slot, mediaRef, expectedRevision } = chosen;
     setBusy(true);
     try {
       const response = await fetch("/api/profile/operator/remove-media", {
@@ -273,7 +274,7 @@ export function ProfileModeration(props: {
           }
         >
           <Type as="p">
-            Remove this member’s {selection()} from this community? This version
+            Remove this member’s {selection()?.slot} from this community? This version
             will no longer be public here.
           </Type>
           <div class="flex flex-wrap gap-3">
