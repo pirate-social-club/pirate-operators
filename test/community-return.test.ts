@@ -23,6 +23,7 @@ import { recordRelease } from "./fixtures/returned-community.ts";
 import { loadMigrationAndSchemaPlan } from "./fixtures/web2-upgrade-installation.ts";
 import { assertStartAllowed } from "../deploy/linux/maintenance-guard.ts";
 import { settleCommunity, settleOperator, settleTelegram } from "../deploy/linux/community-return-settle.ts";
+import { LOST_LIVE } from "../services/return-hold-file.ts";
 
 const NOW = 1_800_000_000_000;
 const migration = (name: string) => readFile(`apps/community-wizard/infra/migrations/${name}`, "utf8");
@@ -90,6 +91,45 @@ test("old broadcasts end, their paid orders stay used, and open payouts wait for
   // A power cut in the middle of a return: it runs again.
   assert.deepEqual(settleCommunity(file, NOW + 1).broadcasts, []);
   assert.deepEqual(read(), after);
+});
+
+// Ways to fail: a paid Live that was preparing or live when the copy was made
+// gets ended first and then excluded from LOST_LIVE, omitting its payer.
+test("paid preparing and live broadcasts stay in the lost-Live notice when settled with another writer", async (t) => {
+  const file = join(await folder(t), "community-lost-live.sqlite");
+  const db = new DatabaseSync(file);
+  db.exec("CREATE TABLE setup_schema(version INTEGER); CREATE TABLE karaoke_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+  for (const name of ["0029_live.sql", "0031_live_paid_orders.sql"]) db.exec(await migration(name));
+  db.exec("PRAGMA foreign_keys=OFF");
+  const broadcast = db.prepare(`INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,
+    admission_state,broadcast_json,created_at_ms,updated_at_ms) VALUES('c',?1,?1,'a',?1,?1,?2,?3,1,1)`);
+  broadcast.run("prep", "preparing", JSON.stringify({ id: "prep", state: "preparing" }));
+  broadcast.run("live", "live", JSON.stringify({ id: "live", state: "live" }));
+  broadcast.run("done", "ended", JSON.stringify({ id: "done", state: "ended", endedAtMs: 5 }));
+  const order = db.prepare(`INSERT INTO live_paid_orders(community_id,setup_id,account_id,host_wallet,owner,payer,nonce,price_per_block,
+    per_chunk,first_block,last_block,expires_ms,tx,height,block_hash,log_index) VALUES('c',?1,'a','0xoldhost','0xoldowner',?2,?1,'1','1',1,2,3,?3,1,'b',1)`);
+  order.run("prep", "0xpayerprep", "t1");
+  order.run("live", "0xpayerlive", "t2");
+  order.run("done", "0xpayerdone", "t3");
+  db.close();
+
+  const live = { paidOwner: "0xnewowner", hostWallet: "0xnewhost", copySha256: "a".repeat(64) };
+  assert.deepEqual(settleCommunity(file, NOW, live).broadcasts.sort(), ["live", "prep"]);
+  const lost = () => rows(file, "SELECT key,value FROM karaoke_state ORDER BY key")
+    .map((row) => [row.key, JSON.parse(String(row.value))]);
+  const expected = [
+    [LOST_LIVE + "live", { copySha256: "a".repeat(64), payer: "0xpayerlive", paid: true, settledAt: NOW, closed: false }],
+    [LOST_LIVE + "prep", { copySha256: "a".repeat(64), payer: "0xpayerprep", paid: true, settledAt: NOW, closed: false }],
+  ];
+  assert.deepEqual(lost(), expected);
+  assert.deepEqual(rows(file, "SELECT broadcast_id,admission_state FROM live_broadcasts ORDER BY broadcast_id"), [
+    { broadcast_id: "done", admission_state: "ended" },
+    { broadcast_id: "live", admission_state: "ended" },
+    { broadcast_id: "prep", admission_state: "ended" },
+  ]);
+  // Re-running after a cut keeps the exact same notice rows.
+  assert.deepEqual(settleCommunity(file, NOW + 1, live).broadcasts, []);
+  assert.deepEqual(lost(), expected);
 });
 
 // Ways to fail: an old message goes out from the new server; a delivered one or a
@@ -341,9 +381,10 @@ test("setup reads the accounts once, needs the old server's address, and permits
     await mkdir(at(path), { recursive: true, mode: 0o700 });
   await chmod(at("setup"), 0o755); // As setup makes it.
   const issuerDir = at("opened/keys/issuer"), issuer = await initWeb2HostIssuer({ issuerDir, keyId: "community-example", excludeRoots: [at("state")] });
-  const signedOriginal = await withIssuerKey(issuerDir, issuer, async (key) => {
+  let signedOriginal: unknown;
+  await withIssuerKey(issuerDir, issuer, async (key) => {
     await put("opened/state/service/service-secrets/backend.json", { bindingPolicy: signRecord({}, issuer.trust, key) });
-    return {
+    signedOriginal = {
       trust: issuer.trust,
       record: signRecord({
         draft: {
