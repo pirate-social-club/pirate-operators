@@ -33,7 +33,7 @@ import type { KaraokeRecognizedWord } from "../packages/scoring/scoring.ts";
 import {
   resultBody,
   INTERNAL_COMPLETION_GRACE_S,
-  SILENT_S,
+  UNHEARD_END_MS,
   type Attempt,
 } from "./karaoke-result.ts";
 import {
@@ -162,15 +162,12 @@ function end(
 const nominalEndOf = (attempt: Attempt, manifest: KaraokeManifest) =>
   attempt.startedAt + Math.ceil(songEndMs(manifest) / 1000);
 
-/** Whether the singer's page went quiet well before the song ended. A phone that
- * loses its network does not close its connection, and a page paused by a call
- * stays open, so the take still looks connected here, or closes long after. */
-function wentSilent(store: Store, attempt: Attempt, manifest: KaraokeManifest) {
-  if (attempt.sendingAt === undefined ||
-    attempt.sendingAt >= nominalEndOf(attempt, manifest) - SILENT_S) return false;
-  const heardMs = store.get<KaraokeRelaySnapshot>(
-    `audioRelay:${attempt.ticketId}`)?.lastAudioEndMs ?? 0;
-  return heardMs < songEndMs(manifest) - SILENT_S * 1000;
+/** Whether the song was heard up to near its end. This alone decides whether a take
+ * that runs out was sung or cut off: by a call, a lost network, a restart or a pause. */
+function heardToEnd(store: Store, attempt: Attempt, manifest: KaraokeManifest) {
+  const relay = store.get<KaraokeRelaySnapshot>(`audioRelay:${attempt.ticketId}`);
+  const heardMs = relay?.lastAudioEndMs ?? relay?.resolvedThroughMs;
+  return heardMs !== undefined && heardMs >= songEndMs(manifest) - UNHEARD_END_MS;
 }
 
 /** A process that ended told nobody that its connections were gone. When the
@@ -190,10 +187,7 @@ export function dropLostConnections(
     if (sockets(attempt.ticketId).some((ws) =>
       (ws.deserializeAttachment() as { generation?: number } | null)?.generation ===
         attempt.generation)) continue;
-    const now = store.now(), nominalEnd = nominalEndOf(attempt, manifest);
-    // One that was sung to the song's end was not cut off.
-    const cutOff = attempt.sendingAt === undefined || wentSilent(store, attempt, manifest);
-    const disconnectedAt = now < nominalEnd ? now : cutOff ? nominalEnd - 1 : nominalEnd;
+    const disconnectedAt = Math.min(store.now(), nominalEndOf(attempt, manifest));
     store.set(key, { ...attempt, connected: false, disconnectedAt });
   }
 }
@@ -229,7 +223,7 @@ export function settle(store: Store, env: Env, ticketId: string) {
     // Frames held up by the network can still arrive during the grace.
     events.push([
       nominalEnd + (internal && stayed ? INTERNAL_COMPLETION_GRACE_S : 0),
-      stayed && !wentSilent(store, attempt, manifest) ? "completed" : "abandoned",
+      (internal ? heardToEnd(store, attempt, manifest) : stayed) ? "completed" : "abandoned",
     ]);
     events.push([
       Math.min(

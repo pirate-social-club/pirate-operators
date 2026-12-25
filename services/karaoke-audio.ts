@@ -137,16 +137,8 @@ export class KaraokeAudioState extends ServiceState {
       attemptId: attempt.attemptId,
     });
     if (decoded.error) throw new Error(decoded.error.code);
-    if (attempt.sendingAt !== this.store.now())
-      this.sending(ticketId);
     await relay.audio(decoded.frame);
     this.tellLimit(ticketId, relay);
-  }
-
-  /** Notes that the singer's page is sending. A pause is silence like any other. */
-  private sending(ticketId: string) {
-    const attempt = this.store.get<Attempt>(`attempt:${ticketId}`)!;
-    this.store.set(`attempt:${ticketId}`, { ...attempt, sendingAt: this.store.now() });
   }
 
   /**
