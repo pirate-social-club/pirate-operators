@@ -569,6 +569,25 @@ export class CommunityMedia {
     const { published } = await this.publishedClip(record);
     return { record, published };
   }
+  /** Fresh chain verification for a published public clip, never using a kept proof. */
+  async verifyFreshPublicClip(id: string) {
+    const record = await this.ports.repository.get(id);
+    requireMedia(
+      record.purpose === "public-feed" &&
+        record.publicationConsent === VIDEO_CONSENT &&
+        !!record.videoPost?.transactionHash,
+      "media_unavailable",
+      410,
+    );
+    const { published } = await this.publishedClip(record, true);
+    return { record, published };
+  }
+  /** Local D1 and active-author recheck without a second chain read. */
+  async verifyLocalPublicClip(id: string) {
+    const record = await this.ports.repository.get(id);
+    await this.presentable(record);
+    return record;
+  }
   /** What the community's own records refuse. Asked before any proof, so a
    * failing proof never hides the reason. */
   private async presentable(record: MediaRecord, activeAuthors?: ReadonlySet<string>) {
@@ -615,7 +634,7 @@ export class CommunityMedia {
     );
     return { record, clip: named(song) };
   }
-  private async publishedClip(record: MediaRecord) {
+  private async publishedClip(record: MediaRecord, fresh = false) {
     await this.presentable(record);
     const video = this.ports.video;
     requireMedia(video, "media_publication_unavailable", 503);
@@ -623,9 +642,12 @@ export class CommunityMedia {
     const refusals = new Set<unknown>();
     const proved: { song?: PublishedMediaSong } = {};
     try {
+      const config = await (fresh && video.freshConfiguration
+        ? video.freshConfiguration()
+        : video.currentConfiguration());
       const { video: published, head: block } = await verifiedVideoAt(
         record,
-        await video.currentConfiguration(),
+        config,
         video.reads,
         async (_key, _revision, head) => {
           try {
