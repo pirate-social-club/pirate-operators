@@ -350,6 +350,16 @@ test("startup falls back immediately on batch-size refusals (bare object or 1-el
       body: [{ jsonrpc: "2.0", id: null, error: { code: -32000, message: "too many requests in batch" } }],
     },
     {
+      name: "bare only 10 requests per batch",
+      status: 200,
+      body: { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Only 10 requests per batch" } },
+    },
+    {
+      name: "1-element list only 10 requests per batch",
+      status: 200,
+      body: [{ jsonrpc: "2.0", id: null, error: { code: -32000, message: "Only 10 requests per batch" } }],
+    },
+    {
       name: "HTTP 400 1-element list -32600 batch size limit exceeded",
       status: 400,
       body: [{ jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } }],
@@ -392,8 +402,10 @@ test("startup falls back immediately on batch-size refusals (bare object or 1-el
   for (const { status: refusalStatus, body } of [
     { status: 200, body: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } } },
     { status: 400, body: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } } },
+    { status: 200, body: { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Only 10 requests per batch" } } },
     { status: 200, body: [{ jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } }] },
     { status: 400, body: [{ jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } }] },
+    { status: 200, body: [{ jsonrpc: "2.0", id: null, error: { code: -32000, message: "Only 10 requests per batch" } }] },
   ]) {
     const requests: boolean[] = [];
     const waits: number[] = [];
@@ -503,8 +515,12 @@ test("startup falls back immediately on batch-size refusals (bare object or 1-el
       method: "POST",
       body: JSON.stringify({ jsonrpc: "2.0", id, method: "eth_getBalance", params: [account(id)] }),
     });
-    const b1 = await Promise.allSettled([ask(1), ask(2)]);
-    assert.deepEqual(b1.map((s) => s.status), ["rejected", "rejected"]);
+    const b1 = await Promise.all([ask(1), ask(2)]);
+    assert.deepEqual(b1.map((r) => r.status), [400, 400]);
+    assert.deepEqual(
+      await Promise.all(b1.map(async (r) => ((await r.json()) as { error?: { code?: number } }).error?.code)),
+      [-32005, -32005],
+    );
     assert.deepEqual(reqs, [true]);
     assert.deepEqual(waits, []);
     const b2 = await Promise.all([ask(3), ask(4)]);
@@ -512,10 +528,11 @@ test("startup falls back immediately on batch-size refusals (bare object or 1-el
     assert.deepEqual(reqs, [true, true]);
   }
 
-  // Addressed 1-element item error or malformed result+error rejects incomplete without disabling batching.
+  // Addressed 1-element item error or malformed result+error (wrapped or bare) rejects incomplete without disabling batching.
   for (const malformedBody of [
     [{ jsonrpc: "2.0", id: 0, error: { code: -32601, message: "Method not found" } }],
     [{ jsonrpc: "2.0", id: null, result: "0x1", error: { code: -32600, message: "batch size limit exceeded" } }],
+    { jsonrpc: "2.0", id: 0, result: "0x1", error: { code: -32601, message: "Method not found" } },
   ]) {
     let corruptFirst = true;
     const partial = openRpc((parsed) => {

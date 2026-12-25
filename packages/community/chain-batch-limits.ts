@@ -112,11 +112,53 @@ export function isWholeBatchRefusalError(text: string, batchSize = 2): boolean {
   return Boolean(error && isBatchRefusalObject(error));
 }
 
+/** True when a bare object carries both `result` and `error` (malformed JSON-RPC
+ * response that must fail strict pairing without triggering batch fallback). */
+function isMalformedBareError(text: string): boolean {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    return (
+      Boolean(parsed) &&
+      typeof parsed === "object" &&
+      !Array.isArray(parsed) &&
+      "result" in parsed &&
+      "error" in parsed
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Extracts a well-formed, ID-less/null-ID singleton list `[{ error }]` so any
+ * unclassified group error wrapped in a 1-element array follows the exact same
+ * bare-object path in chain.ts (e.g. "Only 10 requests per batch" falls back,
+ * while -32603 internal error rejects without disabling batching). */
+function unwrapGroupSingletonError(
+  text: string,
+  batchSize: number,
+): Record<string, unknown> | undefined {
+  if (batchSize <= 1) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (!Array.isArray(parsed) || parsed.length !== 1) return undefined;
+    const item = parsed[0];
+    if (!item || typeof item !== "object" || Array.isArray(item)) return undefined;
+    const record = item as Record<string, unknown>;
+    if ("result" in record) return undefined;
+    if (!record.error || typeof record.error !== "object") return undefined;
+    if (record.id !== undefined && record.id !== null) return undefined;
+    return record;
+  } catch {
+    return undefined;
+  }
+}
+
 /** Enforces the 10 MiB cap on batch replies and normalizes whole-batch HTTP 200
  * throttling to 429 (for retry), non-200 whole-batch throttling to a bare
  * rate-limit error (so chain.ts fails the batch without splitting or disabling
- * batching), and batch-size/form refusals (including 1-element list refusals)
- * to a plain refusal status for immediate single-read fallback. */
+ * batching), batch-size/form refusals (including 1-element list refusals) to a
+ * plain refusal status for immediate single-read fallback, and unclassified
+ * group singleton errors to their bare-object equivalent. */
 export async function normalizeBatchRpcResponse(
   response: Response,
   init?: RequestInit,
@@ -126,6 +168,12 @@ export async function normalizeBatchRpcResponse(
   if (response.status !== 200 && !BATCH_REFUSAL_STATUSES.has(response.status))
     return response;
   const text = await readBoundedRpcText(response);
+  if (response.status === 200 && isMalformedBareError(text)) {
+    return new Response("[]", {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  }
   if (isWholeBatchRateLimitError(text, batchSize)) {
     if (response.status === 200) return new Response(text, { status: 429 });
     const error = wholeBatchError(text, batchSize);
@@ -141,6 +189,14 @@ export async function normalizeBatchRpcResponse(
   if (isWholeBatchRefusalError(text, batchSize)) {
     return new Response("batch refused", {
       status: response.status === 200 ? 400 : response.status,
+    });
+  }
+  const unwrapped = unwrapGroupSingletonError(text, batchSize);
+  if (unwrapped) {
+    return new Response(JSON.stringify(unwrapped), {
+      status: response.status,
+      statusText: response.statusText,
+      headers: { "content-type": "application/json" },
     });
   }
   const type = response.headers.get("content-type");
