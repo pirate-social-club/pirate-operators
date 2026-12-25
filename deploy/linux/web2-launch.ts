@@ -60,7 +60,8 @@ import { verifyWeb2LiveSecretCustody } from "./web2-live-release.ts";
 import { verifyWeb2DrawingKeyCustody } from "./web2-drawing-key.ts";
 import { verifyWeb2PirateNamesSecretCustody } from "./web2-pirate-names-release.ts";
 import { assertStartAllowed } from "./maintenance-guard.ts";
-import { READ_RETRY_DELAYS_MS } from "../../packages/community/chain.ts";
+import { READ_RETRY_DELAYS_MS, RETRYABLE_READ_METHODS, readBatchingFetch } from "../../packages/community/chain.ts";
+import { normalizeBatchRpcResponse } from "../../packages/community/chain-batch-limits.ts";
 import { CommunityError } from "../../packages/community/common.ts";
 import { readBounded } from "../../packages/community/ipfs.ts";
 import {
@@ -357,6 +358,51 @@ async function readAgain(
 const RPC_ATTEMPT_MS = 10_000;
 const CONFIGURATION_BYTES = 65_536;
 
+const retryableRpcBody = (body: unknown): boolean => {
+  try {
+    const parsed: unknown = JSON.parse(String(body));
+    const calls = Array.isArray(parsed) ? parsed : [parsed];
+    return (
+      calls.length > 0 &&
+      calls.every((call) =>
+        RETRYABLE_READ_METHODS.has(String((call as { method?: unknown })?.method)),
+      )
+    );
+  } catch {
+    return false;
+  }
+};
+
+/** Batched read-only RPC fetch for startup: retries only retryable read methods
+ * with a per-attempt deadline, enforces the 10 MiB cap inside each batch
+ * attempt, and normalizes whole-batch throttling and batch-size refusals. */
+export function startupRpcFetch(
+  send: typeof fetch,
+  sleep = defaultStaleSafeSleep,
+): typeof fetch {
+  const once = async (
+    input: Parameters<typeof fetch>[0],
+    init?: RequestInit,
+  ) => {
+    const deadline = AbortSignal.timeout(RPC_ATTEMPT_MS);
+    const response = await send(input, {
+      ...init,
+      signal: init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline,
+    });
+    if (String(init?.body).startsWith("[")) {
+      return normalizeBatchRpcResponse(response, init);
+    }
+    // Read the body here, so a connection lost halfway is also retried.
+    if (!response.ok) return response;
+    return new Response(await response.arrayBuffer(), response);
+  };
+  const retryRead: typeof fetch = (input, init) =>
+    retryableRpcBody(init?.body)
+      ? readAgain(() => once(input, init), sleep, init?.signal)
+      : once(input, init);
+  return readBatchingFetch(retryRead);
+}
+
 /** Startup reads the chain and the configuration many times, so one lost read
  * must not stop it. Callers still verify every answer. This client only reads. */
 export function startupReads(
@@ -370,15 +416,7 @@ export function startupReads(
         // viem would also repeat some JSON-RPC errors, which are answers.
         retryCount: 0,
         timeout: 35_000,
-        fetchFn: (input, init) => readAgain(async () => {
-          const deadline = AbortSignal.timeout(RPC_ATTEMPT_MS);
-          const response = await send(input, {
-            ...init,
-            signal: init?.signal ? AbortSignal.any([init.signal, deadline]) : deadline,
-          });
-          // Read the body here, so a connection lost halfway is also retried.
-          return response.ok ? new Response(await response.arrayBuffer(), response) : response;
-        }, sleep, init?.signal),
+        fetchFn: startupRpcFetch(send, sleep),
       }),
     }),
     content: communityIpfsTransport(deployment, (request) => readAgain(async () => {
