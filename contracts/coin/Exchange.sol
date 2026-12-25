@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20} from "../../node_modules/@openzeppelin/contracts/token/ERC20/IERC20.sol";
 
 // The parts of Kumbaya's exchange used here. It is Uniswap V3: on 25 December
 // 2026 the code running on both MegaETH networks differed from the published

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20} from "../../../node_modules/@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {DailyRewards} from "../../../contracts/coin/DailyRewards.sol";
 import {IRealMarket, WETH} from "./Exchange.sol";
 import {Villain, WithAVillain} from "./Villain.sol";

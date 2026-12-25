@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
-import {Ownable, Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
-import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
-import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {IERC20} from "../../node_modules/@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {SafeERC20} from "../../node_modules/@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Ownable, Ownable2Step} from "../../node_modules/@openzeppelin/contracts/access/Ownable2Step.sol";
+import {EIP712} from "../../node_modules/@openzeppelin/contracts/utils/cryptography/EIP712.sol";
+import {ECDSA} from "../../node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 
 /// Holds one community's reward coins and sends them where members say.
 ///

@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: MIT
 pragma solidity 0.8.30;
 
-import {Test} from "forge-std/Test.sol";
-import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
-import {Ownable} from "@openzeppelin/contracts/access/Ownable.sol";
-import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {Test} from "../../../node_modules/forge-std/src/Test.sol";
+import {IERC20} from "../../../node_modules/@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {Ownable} from "../../../node_modules/@openzeppelin/contracts/access/Ownable.sol";
+import {ECDSA} from "../../../node_modules/@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {Coin} from "../../../contracts/coin/Coin.sol";
 import {DailyRewards} from "../../../contracts/coin/DailyRewards.sol";
 

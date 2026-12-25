@@ -1206,9 +1206,10 @@ test("service restart settles an in-flight open payment before paying again (arr
   assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 2100);
   assert.equal(chain.paid_.size, 2);
 
-  // Case B: earn day 2 (1200), delivery persists n=2 as open and fails BEFORE
-  // reaching the chain. Restart Instance 3 and verify it reuses the exact same
-  // deterministic id2 without creating a duplicate send row.
+  // Case B: settle id1, earn day 2 (1200), delivery persists n=2 as open and
+  // fails BEFORE reaching the chain. Restart Instance 3 and verify it reuses
+  // the exact same deterministic id2 without creating a duplicate send row.
+  chain.now += 20n;
   await host2.post("/v1/completions", {
     communityId: COMMUNITY_ID,
     member: "member-1",
@@ -1425,9 +1426,7 @@ test("bootstrap failure isolation: missing key degrades cleanly without blocking
 
   const { privateKey, publicKey } = generateKeyPairSync("ed25519");
   const trust: TrustAnchor = {
-    schema: "pirate.installed-trust-anchor/1",
     keyId: "test-key",
-    algorithm: "ed25519",
     spki: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
   };
   const policyBody: Web2RuntimeBindingPolicy = {
@@ -1478,7 +1477,11 @@ test("bootstrap failure isolation: missing key degrades cleanly without blocking
     privatePractice: { dance: {} as never } as never,
     nativeRuntimeDirectory: root,
   };
-  const signedPolicy = signRecord(policyBody, trust, privateKey);
+  const signedPolicy = signRecord(
+    policyBody,
+    trust,
+    privateKey.export({ format: "der", type: "pkcs8" }),
+  );
 
   // Create storage then delete the key to simulate lost key custody.
   const created = await ensureCoinStorage({

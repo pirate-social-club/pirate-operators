@@ -1,79 +1,79 @@
 {
   "repository": "pirate-community-coin",
-  "commit": "9fc7cd1ff5ad97d3e2803d98e74ccd5a3c376354",
-  "changes": "Contracts copied verbatim into contracts/coin/. Solidity unit and fork tests moved into test/solidity/coin/ and test/fork/CoinMain.t.sol with relative import paths updated only.",
+  "commit": "9f566d61e80daa9bd3a80a2daa2c39a0b5a5a2c6",
+  "changes": "Contracts and Solidity tests copied from pirate-community-coin with only import paths rewritten to relative repository/node_modules paths so global Foundry remappings stay empty and pinned bytecode hashes of existing contracts (CommunityDirectoryV3, DanceCapturePolicyV2) remain unchanged.",
   "files": [
     {
       "source": "src/Coin.sol",
       "sourceSha256": "3913216d27bc2337f1a3fc3c056cbbef6c1ccf05d2b6e0c012597fd76a20d1a7",
       "destination": "contracts/coin/Coin.sol",
-      "sha256": "3913216d27bc2337f1a3fc3c056cbbef6c1ccf05d2b6e0c012597fd76a20d1a7"
+      "sha256": "de08181b282aa5abbfd09ab7c280ab5ada329d280845c9a5df2f5d18d4ed906e"
     },
     {
       "source": "src/CoinStarter.sol",
       "sourceSha256": "12dc9c36d096fb836f13199161954973503535f648aff05eeb5d995d3d0f8bfe",
       "destination": "contracts/coin/CoinStarter.sol",
-      "sha256": "12dc9c36d096fb836f13199161954973503535f648aff05eeb5d995d3d0f8bfe"
+      "sha256": "a18e91e17502477de622b2b98e913ac793125d2b9b74dc1010328741a1966f40"
     },
     {
       "source": "src/DailyRewards.sol",
       "sourceSha256": "960f30421fb5112d3e46f58180ef38d99db129e51f9da159d5fb23cfaeeb75af",
       "destination": "contracts/coin/DailyRewards.sol",
-      "sha256": "960f30421fb5112d3e46f58180ef38d99db129e51f9da159d5fb23cfaeeb75af"
+      "sha256": "d1084414293bcd5029904dd8c754848db877e9e3c550dd009380f5f977c89237"
     },
     {
       "source": "src/Exchange.sol",
       "sourceSha256": "41554024913bf97ec6034ae8cb7e3655f3380f01ec76b94ded821fa06557503c",
       "destination": "contracts/coin/Exchange.sol",
-      "sha256": "41554024913bf97ec6034ae8cb7e3655f3380f01ec76b94ded821fa06557503c"
+      "sha256": "fef04360ae6adb71675ef620843b4fec92d25df4df65ae13a72b1b70085abedb"
     },
     {
       "source": "test/unit/Exchange.sol",
       "sourceSha256": "f4109fefd9fabaf108bf6c986999ebd40025adfd8976affb7f527210e790ea21",
       "destination": "test/solidity/coin/Exchange.sol",
-      "sha256": "181801b863a82cd77fa6488d8c0c9fafa6db08d6d30054c47f0d748d739b2492"
+      "sha256": "51826fc00a92281376fa0dfb4e42544ddf35e3b50b908081311969a55552d3ac"
     },
     {
       "source": "test/unit/Villain.sol",
       "sourceSha256": "e171abc13dec37da39396030d803b4d1f0c9118f44386a216625a344bf5d4b15",
       "destination": "test/solidity/coin/Villain.sol",
-      "sha256": "9e55a048bfd2a344577d6f1b5991336eb42c5c1f7f07b8db94c9910bdf778c5d"
+      "sha256": "dfc65fb485e1cd0b93e306ab173580ee39abaa978d510e04e5b1ada34155cb3a"
     },
     {
       "source": "test/unit/Numbers.t.sol",
       "sourceSha256": "2c30ec8701b678f69cf608346a4d465638b6308f8afcaa220d35107c9149fc90",
       "destination": "test/solidity/coin/Numbers.t.sol",
-      "sha256": "adf42fb9194fc7ff930beb495f04b949359100832711214a11148e77c6fae4f1"
+      "sha256": "90178c32cf1aabe90f0b0c8f24be33ce63f9d9f32375ff3df4815219c556b65e"
     },
     {
       "source": "test/unit/Rewards.t.sol",
       "sourceSha256": "2aa5f86769616e9120a262a80a34182bf0417c7145392d94c87f2e617fa9f43f",
       "destination": "test/solidity/coin/Rewards.t.sol",
-      "sha256": "803589455a52bf44f6d7bb1d55c78a6b1bcabfbab084fc62921d6c0e9c055617"
+      "sha256": "4b501e67c1d90f1b7f1cb19bda4425204b76e7ddecb9d41c340f88d9e6272a37"
     },
     {
       "source": "test/unit/Starter.t.sol",
       "sourceSha256": "4324e4a2ada8d745299269f06936328cc88ab6678748d88598f91b257d1218d0",
       "destination": "test/solidity/coin/Starter.t.sol",
-      "sha256": "6a59cbc1b5ad3c9ea999f911e0ec7099edc03b9d7f05d991070a12f19da56a03"
+      "sha256": "4163510c1e26a8333f7c721d0fb783b238ad83ccafb31276f7d8cb1edab8fd75"
     },
     {
       "source": "test/unit/Hostile.t.sol",
       "sourceSha256": "20100c73996a581b1d687b63ac9ef1f947234e508f938fd404aa2b673c839ac8",
       "destination": "test/solidity/coin/Hostile.t.sol",
-      "sha256": "2724e01d63d224fcf93af5eb1c5e4696cfdeae8bb1c1b9a345792d827efb2430"
+      "sha256": "29a444153ac6524604cc625d85d1c689d83b27c1c17ae61d0aecc15ed83e1ecd"
     },
     {
       "source": "test/unit/Storm.t.sol",
       "sourceSha256": "99014d7d8c45c8b6eb381a84de59053fa1dfe1389565f506cb20fde269b828d7",
       "destination": "test/solidity/coin/Storm.t.sol",
-      "sha256": "1c5ca4c7d348ccd03966060723a453b0f33df8cbe9da185f6f7e8beed5189241"
+      "sha256": "934786ea45856453d1efcb8a41c3ae2af9ecaf2d71f6c29841cfe16b7400c668"
     },
     {
       "source": "test/fork/Main.t.sol",
       "sourceSha256": "24e165136dd973969aa84cf9cd60eea8d31701bc155f711ea1e590a3a49773e8",
       "destination": "test/fork/CoinMain.t.sol",
-      "sha256": "64c64117f7230a913167de79fdbd852f0381f869e94eb225572462f1929993a9"
+      "sha256": "8d0897762b172eb40632b73c8645117a77e6cfa6c845d49cf9992365c3f82d16"
     }
   ]
 }

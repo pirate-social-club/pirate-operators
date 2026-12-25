@@ -3,8 +3,8 @@ pragma solidity 0.8.30;
 
 // Hostile callers for the tests: reentry from every callback, and a coin that
 // answers and calls whatever it likes.
-import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
-import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {ERC20} from "../../../node_modules/@openzeppelin/contracts/token/ERC20/ERC20.sol";
+import {IERC20} from "../../../node_modules/@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {CoinStarter} from "../../../contracts/coin/CoinStarter.sol";
 import {DailyRewards} from "../../../contracts/coin/DailyRewards.sol";
 import {IMarket, IWETH} from "../../../contracts/coin/Exchange.sol";

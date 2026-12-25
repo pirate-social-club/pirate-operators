@@ -915,7 +915,7 @@ export async function launchWeb2LocalInstallation(
             await step("setup", closeSetup);
             await step("renderer", closeRenderer);
             await step("telegram", () => telegram?.close());
-            await step("coin", () => coin?.close());
+            if (coin) await step("coin", () => coin!.close());
             await step("speech", () => speech?.close());
             await step("storage", () => storage?.close());
             await step("control", () => inputs.closeControl());
