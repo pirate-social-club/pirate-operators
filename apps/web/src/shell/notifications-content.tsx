@@ -169,7 +169,10 @@ export function NotificationsContent(props: { view: NotificationsView }) {
                         <a href={result.href} onClick={(event) => openInPlace(event, result.onOpen)}
                           class={cn(row, "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring")}>
                           <ResultIcon tone={result.tone} />
-                          <span class={cn("min-w-0 flex-1", result.unread ? "font-semibold" : "font-medium")} {...wordsAttrs(result.text)}>
+                          <span
+                            class={cn("min-w-0 flex-1", result.unread ? "font-semibold" : "font-medium")}
+                            {...wordsAttrs(result.text)}
+                          >
                             {result.text}
                           </span>
                           <span class="flex w-9 shrink-0 flex-col items-end gap-1.5">

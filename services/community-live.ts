@@ -63,9 +63,11 @@ async function requireLiveRoom(env: LiveEnv, origin: string) {
   // A writer on this server has its own disk, and a live needs room on both.
   insist(disk.uploads >= LIVE_ROOM && !disk.writerFull, "live_disk_full", 503);
 }
-/** For the operator: the writer on this server does not say that it can take a Live, so nobody can pay for one. */
+/** For the operator: the writer on this server has no room or does not say that it can take a Live, so nobody can pay for one. */
 export async function requireLiveWriter(env: Pick<LiveEnv, "COMMUNITY_PIN_SERVICE">, origin: string) {
-  insist(!(await readMediaDisk(env.COMMUNITY_PIN_SERVICE, origin))?.writerUnknown, "live_storage_not_ready", 503);
+  const disk = await readMediaDisk(env.COMMUNITY_PIN_SERVICE, origin);
+  insist(!disk?.writerUnknown, "live_storage_not_ready", 503);
+  insist(!disk?.writerFull, "live_disk_full", 503);
 }
 /** A paid one needs less, and starts without an answer too. A refusal says how much is missing and how long it can wait. */
 async function requireStartRoom(env: LiveEnv, origin: string, startByMs: number) {

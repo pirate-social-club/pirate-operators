@@ -410,6 +410,21 @@ export class MediaRepository {
       .all<{ id: string; at: number }>();
     return rows.results;
   }
+  /** Earliest time a public video began waiting for publisher ETH, at or before `before`. */
+  async waitingForFunds(before: number): Promise<number | null> {
+    const row = await this.db
+      .prepare(
+        `SELECT MIN(at) AS at FROM (
+           SELECT coalesce(json_extract(body,'$.readyAt'),json_extract(body,'$.sealedAt'),json_extract(body,'$.createdAt')) AS at
+           FROM community_media
+           WHERE community_id=? AND purpose='public-feed' AND state='publishing'
+             AND json_extract(body,'$.error')='publication_publisher_balance_low'
+         ) WHERE at<=?`,
+      )
+      .bind(this.communityId, before)
+      .first<{ at: number | null }>();
+    return typeof row?.at === "number" ? row.at : null;
+  }
   /** Failed ones whose files are to go: all but the newest. */
   async spareFailedFiles(): Promise<MediaRecord[]> {
     const rows = await this.db
