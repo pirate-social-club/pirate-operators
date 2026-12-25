@@ -8,6 +8,7 @@ import {
   onCleanup,
 } from "solid-js";
 import { Button, Card, CardContent, CardHeader, Type } from "../design-system.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs, wordsAttrs } from "../live-status-locale.ts";
 import {
   drawingsData,
   moreReadyRewards,
@@ -40,6 +41,8 @@ export function LiveRewardOperator(props: {
 }) {
   const data = props.data ?? rewardsData(props.csrf),
     drawings = drawingsData(props.csrf);
+  const locale = liveStatusLocale(), ar = locale === "ar";
+  const [audit, setAudit] = createSignal("");
   const [view, setView] = createSignal<RewardOperatorView | null>(null),
     [busy, setBusy] = createSignal(false),
     [notice, setNotice] = createSignal("Loading reward operations…"),
@@ -57,10 +60,11 @@ export function LiveRewardOperator(props: {
     refreshing = false,
     refreshSerial = 0;
   const timer = setInterval(() => {
+    const current = view();
     if (
-      busy() ||
-      refreshing ||
-      !view()?.offers.some((offer) => offer.state === "open")
+      busy() || refreshing || !current ||
+      (current.liabilities.unclaimed === "0" && current.liabilities.held === "0" &&
+        !current.offers.some((offer) => offer.state === "open"))
     )
       return;
     refreshing = true;
@@ -265,7 +269,7 @@ export function LiveRewardOperator(props: {
         </Button>
       </header>
       <Show when={notice()}>
-        <Type as="p" role="status">
+        <Type as="p" role="status" {...wordsAttrs(notice())}>
           {notice()}
         </Type>
       </Show>
@@ -332,12 +336,25 @@ export function LiveRewardOperator(props: {
                   disabled={busy()}
                   onClick={() =>
                     void run(async () => {
-                      await data.operation("/audit", {});
+                      setAudit("");
+                      const { complete, range } = await data.operation<{
+                        complete: boolean; range: { through: string } | null;
+                      }>("/audit", {});
+                      if (!range) setAudit(ar ? "لا توجد إيداعات مسجلة." : "No deposits recorded.");
+                      else if (complete) setAudit(ar
+                        ? `اكتمل التدقيق حتى الكتلة ${range.through}.`
+                        : `Caught up through block ${range.through}.`);
+                      else setAudit(ar
+                        ? `تم الفحص حتى الكتلة ${range.through}. كرّر التدقيق.`
+                        : `Checked through block ${range.through}. Run the audit again.`);
                     })
                   }
                 >
-                  Audit outgoing transfers
+                  <span {...liveStatusLocaleAttrs(locale)}>{ar ? "تدقيق التحويلات الصادرة" : "Audit outgoing transfers"}</span>
                 </Button>
+                <Show when={audit()}>
+                  <Type as="p" role="status" {...liveStatusLocaleAttrs(locale)}>{audit()}</Type>
+                </Show>
               </CardContent>
             </Card>
             <RewardWinnersCard

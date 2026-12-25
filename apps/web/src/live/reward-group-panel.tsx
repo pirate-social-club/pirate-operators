@@ -3,6 +3,7 @@
 // and offers that step only while its last answer is still current.
 import { createSignal, For, onCleanup, onSettled, Show, untrack } from "solid-js";
 import { Button, Card, CardContent, CardHeader, Type } from "../design-system.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs, wordsAttrs } from "../live-status-locale.ts";
 import { CommunityRequestError } from "./api.ts";
 import type {
   DrawingAction,
@@ -341,7 +342,7 @@ export function RewardGroupPanel(props: {
             )}
           </Show>
           <Show when={error()}>
-            <Type as="p" role="alert">
+            <Type as="p" role="alert" {...wordsAttrs(error())}>
               {error()}
             </Type>
           </Show>
@@ -378,38 +379,47 @@ export function RewardGroupPanel(props: {
   );
 }
 
+function drawingTime(ms: number) {
+  const offset = -new Date(ms).getTimezoneOffset();
+  const zone = offset ? (offset > 0 ? "+" : "−") + new Date(Math.abs(offset) * 60000).toISOString().slice(11, 16) : "";
+  return localTime(ms).replace("T", " ") + " UTC" + zone;
+}
+
 function OpenForm(props: {
   songs: RewardOperatorView["songs"];
   ready: boolean;
   onOpen: (terms: Omit<Terms, "offerId">) => void;
 }) {
-  const [song, setSong] = createSignal(""),
+  const locale = liveStatusLocale(), ar = locale === "ar";
+  const [song, setSong] = createSignal(untrack(() => props.songs[0]?.songKey ?? "")),
     [opens, setOpens] = createSignal(localTime(Date.now() + 3600000)),
     [cutoff, setCutoff] = createSignal(localTime(Date.now() + 7200000));
-  const selected = () =>
-    props.songs.some((s) => s.songKey === song())
-      ? song()
-      : (props.songs[0]?.songKey ?? "");
+  const selected = () => props.songs.find((s) => s.songKey === song());
+  const terms = () => ({
+    songKey: song(), opensAt: new Date(opens()).getTime(), cutoffAt: new Date(cutoff()).getTime(),
+  });
   return (
     <form
       class="flex flex-col gap-3"
+      {...liveStatusLocaleAttrs(locale)}
       onSubmit={(event) => {
         event.preventDefault();
-        if (props.ready && selected())
-          props.onOpen({
-            songKey: selected(),
-            opensAt: new Date(opens()).getTime(),
-            cutoffAt: new Date(cutoff()).getTime(),
-          });
+        const fields = new FormData(event.currentTarget);
+        if (props.ready && selected() && fields.get("song") === song() &&
+            fields.get("opens") === opens() && fields.get("cutoff") === cutoff())
+          props.onOpen(terms());
       }}
     >
       <label class="flex flex-col gap-2">
-        Song
-        <select class={field} onChange={(e) => setSong(e.currentTarget.value)}>
+        {ar ? "الأغنية" : "Song"}
+        <select name="song" required class={field} onChange={(e) => setSong(e.currentTarget.value)}>
+          <Show when={!selected()}>
+            <option value="" disabled selected>{ar ? "اختر أغنية" : "Choose a song"}</option>
+          </Show>
           <For each={props.songs}>
             {(s) => (
               // Each refresh rebuilds the options, so each one restates the choice.
-              <option value={s.songKey} selected={s.songKey === selected()}>
+              <option value={s.songKey} selected={s.songKey === song()}>
                 {s.title}
               </option>
             )}
@@ -417,28 +427,40 @@ function OpenForm(props: {
         </select>
       </label>
       <label class="flex flex-col gap-2">
-        Entries open
+        {ar ? "بدء المشاركة" : "Entries open"}
         <input
+          name="opens"
           required
           class={field}
           type="datetime-local"
           value={opens()}
           onInput={(e) => setOpens(e.currentTarget.value)}
+          onChange={(e) => setOpens(e.currentTarget.value)}
         />
       </label>
       <label class="flex flex-col gap-2">
-        Entries close
+        {ar ? "نهاية المشاركة" : "Entries close"}
         <input
+          name="cutoff"
           required
           class={field}
           type="datetime-local"
           value={cutoff()}
           onInput={(e) => setCutoff(e.currentTarget.value)}
+          onChange={(e) => setCutoff(e.currentTarget.value)}
         />
       </label>
-      <Button disabled={!props.ready || !selected()} type="submit">
-        Open drawing
-      </Button>
+      <div class="flex flex-wrap items-center gap-3">
+        <output class="min-w-0 break-words text-sm">
+          <Show when={selected() && opens() && cutoff()}>
+            <bdi>{selected()?.title}</bdi> · {ar ? "من" : "From"} <bdi dir="ltr">{drawingTime(terms().opensAt)}</bdi>
+            {" "}{ar ? "إلى" : "to"} <bdi dir="ltr">{drawingTime(terms().cutoffAt)}</bdi>
+          </Show>
+        </output>
+        <Button disabled={!props.ready || !selected()} type="submit">
+          {ar ? "افتح السحب" : "Open drawing"}
+        </Button>
+      </div>
     </form>
   );
 }

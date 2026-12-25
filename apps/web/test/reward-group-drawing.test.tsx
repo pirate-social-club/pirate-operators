@@ -46,6 +46,7 @@ function server(state: Record<string, unknown>, extra: Record<string, unknown> =
     reads: 0,
     paths: [] as string[],
     writes: [] as any[],
+    audit: { complete: false, range: { through: "124" } } as { complete: boolean; range: { through: string } | null },
     read: null as null | (() => Reply | Promise<Reply>),
     older: (_after: string): Reply => { throw Error("Unexpected older songs"); },
     ready: (_after: string): Reply => { throw Error("Unexpected ready claims"); },
@@ -56,6 +57,7 @@ function server(state: Record<string, unknown>, extra: Record<string, unknown> =
     s.paths.push(path);
     let reply: Reply;
     if (path === "/api/operator/rewards") reply = { body: { ...overview, ...s.extra } };
+    else if (path === "/api/operator/rewards/audit" && init.method === "POST") reply = { body: s.audit };
     else if (path.startsWith("/api/operator/rewards/songs?after=")) reply = s.older(path.split("=")[1]!);
     else if (path.startsWith("/api/operator/rewards/ready?after=")) reply = s.ready(path.split("=")[1]!);
     else if (path.startsWith("/api/operator/rewards/winners")) reply = s.winners(path.split("=")[1]);
@@ -422,6 +424,64 @@ test("an unreadable status offers no action", async () => {
   server({ phase: "open", next: "close" }); // No drawing identity or times.
   const p = await page();
   expect(p.buttons()).toEqual(["Check again"]);
+});
+
+test("the drawing shows the exact window and keeps the first song across an audit", async () => {
+  const s = server({ phase: "idle", next: "open" });
+  const p = await page();
+  const opensAt = start + 45 * minute, cutoffAt = start + 70 * minute;
+  await p.type("Entries open", local(opensAt));
+  await p.type("Entries close", local(cutoffAt));
+  s.extra.songs = [{ songKey: "new", title: "New song" }, ...overview.songs];
+  const audit = [...p.host.querySelectorAll("button")].find(b => b.textContent?.trim() === "Audit outgoing transfers")!;
+  audit.click();
+  await settle();
+  expect(p.field("Song").value).toBe("song_a");
+  const terms = p.panel().querySelector("output")?.textContent;
+  expect(terms).toContain("First song");
+  for (const at of [opensAt, cutoffAt]) expect(terms).toContain(local(at).replace("T", " "));
+  expect(terms).toContain("UTC");
+  p.click("Open drawing");
+  await settle();
+  expect(s.writes).toEqual([expect.objectContaining({ action: "open", songKey: "song_a", opensAt, cutoffAt })]);
+});
+
+test.each(["en", "ar"])("audit shows progress, completion and an empty inventory in %s", async lang => {
+  const before = location.href;
+  history.replaceState(null, "", "?lang=" + lang);
+  try {
+    const s = server({}, {});
+    const { host } = await page();
+    const audit = [...host.querySelectorAll("button")].find(b =>
+      b.textContent?.trim() === (lang === "ar" ? "تدقيق التحويلات الصادرة" : "Audit outgoing transfers"))!;
+    audit.click();
+    await settle();
+    expect(host.textContent).toContain(lang === "ar" ? "124. كرّر التدقيق." : "124. Run the audit again.");
+    s.audit = { complete: true, range: { through: "205" } };
+    audit.click();
+    await settle();
+    expect(host.textContent).toContain(lang === "ar" ? "اكتمل التدقيق حتى الكتلة 205" : "Caught up through block 205");
+    s.audit.range = null;
+    audit.click();
+    await settle();
+    expect(host.textContent).toContain(lang === "ar" ? "لا توجد إيداعات مسجلة." : "No deposits recorded.");
+    expect(host.textContent).not.toContain("205");
+  } finally {
+    history.replaceState(null, "", before);
+  }
+});
+
+test.each(["unclaimed", "held"])("a later %s prize claim appears without another drawing or a click", async state => {
+  const s = server({}, { liabilities: { ...overview.liabilities, [state]: "1000000", total: "1000000" } });
+  const { host } = await page();
+  expect(host.textContent).toContain("No verified claims");
+  s.extra = { ready: [{ account_id: "winner", wallet: "winner_wallet", credit_id: "prize", amount_atomic: "1000000" }] };
+  s.winners = () => winnersPage([won("a1", "ready")]);
+  await settle(15100);
+  expect(host.textContent).toContain("winner_wallet");
+  expect(winnersCard(host).rows()).toEqual([expect.stringContaining("a1$1.00Ready")]);
+  await settle(30000);
+  expect(s.paths.filter(path => path === "/api/operator/rewards")).toHaveLength(2);
 });
 
 test("an overview refresh keeps the song and times the operator chose", async () => {

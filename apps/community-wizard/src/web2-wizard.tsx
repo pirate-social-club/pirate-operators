@@ -488,6 +488,14 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         return false;
       }
       const stopped = stoppedFailureFromError(e);
+      if (new URLSearchParams(location.search).get("lang") === "ar") {
+        if (stopped.code === "web2_activation_readback_pending")
+          stopped.detail = "حُفظت موافقتك. لم يردّ المجتمع بعد. حاول مرة أخرى.";
+        if (stopped.code === "web2_activation_readback_refused")
+          stopped.detail = "تعذّر التحقّق من المجتمع. توقّف واسأل المسؤول.";
+        if (stopped.code === "web2_private_practice_capabilities_inactive")
+          stopped.detail = "حُفظت موافقتك. الأنشطة غير جاهزة بعد. حاول مرة أخرى.";
+      }
       const correction = addressCorrection(stopped.code);
       if (correction) stopped.detail = correction;
       const speechBlocked = stopped.code === "web2_speech_credential_required" || stopped.code === "web2_speech_check_required";
@@ -760,9 +768,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       return next;
     } catch (error) {
       const code = (error as { code?: string } | null)?.code;
-      if (isActivationPendingError(error)) {
+      const readback = isTemporaryReadFailure(error) && code === "web2_activation_readback_pending";
+      if (readback || isActivationPendingError(error)) {
         const fresh = await api.state();
-        if (fresh.view.activation?.transactionHash === activation.transactionHash) {
+        const saved = fresh.view.activation;
+        if (saved?.transactionHash === activation.transactionHash && (!readback ||
+            (saved.requestDigest === activation.requestDigest && saved.confirmedOnChain && (saved.pending || saved.live)))) {
           keepSent(null);
           return fresh;
         }

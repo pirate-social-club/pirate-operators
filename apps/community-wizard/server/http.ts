@@ -96,7 +96,16 @@ export function createWizardServer(
       "Content-Security-Policy",
       `default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'${integrations.web2 || integrations.upgrade ? " https://*.megaeth.com; frame-src https://*.megaeth.com" : ""}; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'`,
     );
+    const started = performance.now();
+    let activationAction: string | undefined;
     const json = (status: number, value: unknown) => {
+      if (activationAction && status >= 400) {
+        const code = (value as { code?: unknown }).code;
+        console.warn({
+          action: activationAction, step: "request", elapsedMs: Math.round(performance.now() - started),
+          httpStatus: status, code: typeof code === "string" && Object.hasOwn(web2Corrections, code) ? code : "unknown",
+        });
+      }
       res
         .writeHead(status, { "Content-Type": "application/json" })
         .end(JSON.stringify(value));
@@ -199,6 +208,7 @@ export function createWizardServer(
           if (!integrations.web2) throw new CommunityError("web2_setup_unavailable", 503);
           await integrations.authorizeWeb2!(req, "write");
           const action = path.slice("/api/web2/".length);
+          if (action === "activation-confirm" || action === "activation-reconcile") activationAction = action;
           const payload = await body(req, 196_608);
           if (typeof integrations.web2.sendWithTime === "function") {
             const { view, serverTimeSeconds } = await integrations.web2.sendWithTime(action, payload);
@@ -439,6 +449,9 @@ const web2Corrections: Record<string,string> = {
   web2_private_practice_template_unavailable:"Study, Karaoke and Dance aren’t set up on this server. Ask the administrator.",
   web2_private_practice_activation_changed:"The saved approval differs from the one on the network. Stop and ask the administrator.",
   web2_private_practice_activation_plan_missing:"The saved installation plan is missing. Stop and ask the administrator.",
+  web2_activation_readback_pending:"Your approval is saved. The community hasn’t answered yet. Try again.",
+  web2_activation_readback_refused:"The community check failed. Stop and ask the administrator.",
+  web2_private_practice_capabilities_inactive:"Your approval is saved. Activities aren’t ready yet. Try again.",
   web2_private_practice_activation_digest_invalid:"The saved approval doesn’t match this step. Stop and ask the administrator.",
   web2_installation_start_timeout:"The community did not answer before the startup wait expired. Your approval is saved; wait for it to finish or try again.",
   original_install_transaction_unavailable:"Couldn’t read your registration on the network. Try again in a minute.",
