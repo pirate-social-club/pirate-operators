@@ -109,20 +109,31 @@ const isChainNotFoundError = (error: unknown): boolean => {
   );
 };
 
-/** Observes transaction receipts read during a live song proof so the anchor
- * step binds to the exact proved blockHash instead of trusting a later D1 read. */
+/** Observes transaction receipts and RPC transport failures during a live song
+ * proof so anchor binding uses the proved blockHash and only genuine RPC
+ * transport outages (never local decode/JSON errors or missing receipts) retain
+ * a kept proof across the 15 s refresh boundary. */
 export function observeProvedReceipts(reads: PublicReadPorts): {
   readonly reads: PublicReadPorts;
   readonly receipts: Map<string, ReceiptEvidence>;
-  readonly receiptTransportFailed: () => boolean;
+  readonly rpcTransportFailed: () => boolean;
+  readonly receiptMissing: () => boolean;
 } {
   const receipts = new Map<string, ReceiptEvidence>();
   let transportFailed = false;
+  let missingReceipt = false;
+  const noteRpcError = (error: unknown, isReceipt: boolean) => {
+    if (isReceipt && isChainNotFoundError(error)) {
+      missingReceipt = true;
+    } else if (!authorityRefused(error) && !isChainNotFoundError(error)) {
+      transportFailed = true;
+    }
+  };
   const client = new Proxy(reads.client, {
     get(target, name, receiver) {
+      const value = Reflect.get(target, name, receiver);
+      if (typeof value !== "function") return value;
       if (name === "getTransactionReceipt") {
-        const read = Reflect.get(target, name, receiver);
-        if (typeof read !== "function") return read;
         return async (...args: unknown[]) => {
           let receipt:
             | {
@@ -134,7 +145,7 @@ export function observeProvedReceipts(reads: PublicReadPorts): {
             | null
             | undefined;
           try {
-            receipt = (await Reflect.apply(read, target, args)) as
+            receipt = (await Reflect.apply(value, target, args)) as
               | {
                   status?: string;
                   transactionHash?: string;
@@ -144,13 +155,12 @@ export function observeProvedReceipts(reads: PublicReadPorts): {
               | null
               | undefined;
           } catch (error) {
-            if (!authorityRefused(error) && !isChainNotFoundError(error)) {
-              transportFailed = true;
-            }
+            noteRpcError(error, true);
             throw error;
           }
-          if (
-            receipt &&
+          if (!receipt) {
+            missingReceipt = true;
+          } else if (
             receipt.status === "success" &&
             typeof receipt.transactionHash === "string" &&
             typeof receipt.blockHash === "string" &&
@@ -164,14 +174,23 @@ export function observeProvedReceipts(reads: PublicReadPorts): {
           return receipt;
         };
       }
-      const value = Reflect.get(target, name, receiver);
-      return typeof value === "function" ? value.bind(target) : value;
+      return (...args: unknown[]) => {
+        const result: unknown = Reflect.apply(value, target, args);
+        if (result instanceof Promise) {
+          return result.catch((error: unknown) => {
+            noteRpcError(error, false);
+            throw error;
+          });
+        }
+        return result;
+      };
     },
   });
   return {
     reads: { ...reads, client },
     receipts,
-    receiptTransportFailed: () => transportFailed,
+    rpcTransportFailed: () => transportFailed,
+    receiptMissing: () => missingReceipt,
   };
 }
 
@@ -560,7 +579,8 @@ export async function publicSongAudio(
         );
       };
       check.guard?.(stillValid);
-      const { reads: observedReads, receipts, receiptTransportFailed } = observeProvedReceipts(attempt.reads);
+      const { reads: observedReads, receipts, rpcTransportFailed, receiptMissing } =
+        observeProvedReceipts(attempt.reads);
       let records: Awaited<ReturnType<typeof publicSongs>>;
       try {
         records = await watched(() =>
@@ -569,22 +589,26 @@ export async function publicSongAudio(
       } catch (error) {
         const outageError =
           error instanceof ChainUnreachable ||
-          (!authorityRefused(error) && !isChainNotFoundError(error)) ||
           (error instanceof CommunityError &&
             (error.code === "posts_not_confirmed" ||
-              error.code === "public_index_catching_up" ||
-              (error.code === "public_post_provenance_unavailable" &&
-                receiptTransportFailed())));
+              error.code === "public_index_catching_up")) ||
+          (rpcTransportFailed() &&
+            ((!authorityRefused(error) && !isChainNotFoundError(error)) ||
+              (error instanceof CommunityError &&
+                error.code === "public_post_provenance_unavailable")));
         if (outageError) {
           throw error instanceof ChainUnreachable
             ? error
             : new ChainUnreachable("chain_unreachable", { cause: error });
         }
-        const transientSongError =
-          error instanceof CommunityError &&
-          (error.code === "public_post_provenance_unavailable" ||
-            error.code === "catalog_pending");
-        if (!provisional && !store.unreachable(error) && authorityRefused(error) && !transientSongError) {
+        const skipSongInvalidation =
+          error instanceof CommunityError && error.code === "catalog_pending";
+        const shouldInvalidate =
+          !provisional &&
+          !store.unreachable(error) &&
+          !skipSongInvalidation &&
+          (authorityRefused(error) || receiptMissing() || !rpcTransportFailed());
+        if (shouldInvalidate) {
           if (stillValid()) {
             if (error instanceof CommunityError && error.status === 404) {
               retireSongAudio(store, communityId, postId, attemptStartedAt, true);

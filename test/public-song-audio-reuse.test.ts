@@ -1523,6 +1523,7 @@ test("chain outage refresh past 15 s retains kept song proof up to 90 s across a
 
   let configError: Error | undefined;
   let receiptError: Error | undefined;
+  let corruptReceiptTopics = false;
   let configCalls = 0;
   let receiptCalls = 0;
   const controlledReads = {
@@ -1530,11 +1531,21 @@ test("chain outage refresh past 15 s retains kept song proof up to 90 s across a
     client: new Proxy(reads.client, {
       get(target, prop, receiver) {
         if (prop === "getTransactionReceipt") {
-          const orig = Reflect.get(target, prop, receiver) as (...args: unknown[]) => Promise<unknown>;
+          const orig = Reflect.get(target, prop, receiver) as (...args: unknown[]) => Promise<{
+            logs?: Array<Record<string, unknown>>;
+            [key: string]: unknown;
+          }>;
           return async (...args: unknown[]) => {
             receiptCalls++;
             if (receiptError) throw receiptError;
-            return orig.apply(target, args);
+            const receipt = await orig.apply(target, args);
+            if (corruptReceiptTopics && receipt && Array.isArray(receipt.logs)) {
+              return {
+                ...receipt,
+                logs: receipt.logs.map((log) => ({ ...log, topics: [] })),
+              };
+            }
+            return receipt;
           };
         }
         const value = Reflect.get(target, prop, receiver);
@@ -1611,10 +1622,12 @@ test("chain outage refresh past 15 s retains kept song proof up to 90 s across a
     (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "community_authority_unavailable",
   );
 
-  // Contrast: a real missing receipt (TransactionReceiptNotFoundError) from a healthy chain
-  // during a 16 s refresh MUST still evict the kept proof.
+  // Contrast 1: a real missing receipt (TransactionReceiptNotFoundError) from a
+  // healthy chain during a 16 s refresh MUST evict the kept proof AND fence an
+  // already-copied proof handle waiting on R2 with 503 public_audio_proof_expired.
   configError = undefined;
   receiptError = undefined;
+  corruptReceiptTopics = false;
   const fresh = await publicSongAudio(input, intent.postId);
   await fresh.revalidate();
   assert.ok(store.peek(key));
@@ -1625,4 +1638,28 @@ test("chain outage refresh past 15 s retains kept song proof up to 90 s across a
   await publicSongAudio(input, intent.postId);
   await flushRefreshes();
   assert.equal(store.peek(key), undefined, "TransactionReceiptNotFoundError must still evict kept proof");
+  await assert.rejects(
+    () => fresh.revalidate(),
+    (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
+  );
+
+  // Contrast 2: a successful receipt whose log has empty topics throws locally
+  // during event decoding (NOT an RPC transport outage); it must NOT be treated
+  // as ChainUnreachable, must evict the kept proof, and must fence in-flight revalidate().
+  receiptError = undefined;
+  corruptReceiptTopics = false;
+  const beforeCorrupt = await publicSongAudio(input, intent.postId);
+  await beforeCorrupt.revalidate();
+  assert.ok(store.peek(key));
+  corruptReceiptTopics = true;
+  now += PUBLIC_RESULT_FRESH_MS + 1_000;
+  const receiptsBeforeCorrupt = receiptCalls;
+  await publicSongAudio(input, intent.postId);
+  await flushRefreshes();
+  assert.ok(receiptCalls > receiptsBeforeCorrupt, "corrupt-topics refresh must reach getTransactionReceipt");
+  assert.equal(store.peek(key), undefined, "invalid receipt event topics must evict kept proof (not count as outage)");
+  await assert.rejects(
+    () => beforeCorrupt.revalidate(),
+    (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
+  );
 });
