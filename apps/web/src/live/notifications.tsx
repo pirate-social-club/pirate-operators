@@ -2,7 +2,6 @@
 // that could not be posted
 // and, for the operator, work of the site that keeps failing.
 import { createSignal, onCleanup } from "solid-js";
-import { formatUnits } from "viem";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../api-contract.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
 import {
@@ -15,6 +14,16 @@ import { danceUrl } from "../shell/routing.ts";
 import { get } from "./api.ts";
 import { isAccountRestricted, restrictedVideoFailedText } from "./account-restricted.ts";
 import { notificationMark as mark, rememberNotifications, unseenNotifications } from "./notifications-seen.ts";
+
+/** Format an atomic integer token amount without pulling viem into the entry chunk. */
+function formatUnits(value: bigint, decimals: number): string {
+  const negative = value < 0n;
+  const digits = (negative ? -value : value).toString().padStart(decimals + 1, "0");
+  if (decimals <= 0) return (negative ? "-" : "") + digits;
+  const integer = digits.slice(0, digits.length - decimals);
+  const fraction = digits.slice(digits.length - decimals).replace(/0+$/, "");
+  return `${negative ? "-" : ""}${integer}${fraction ? `.${fraction}` : ""}`;
+}
 
 /** For the operator only. */
 const jobNames: Partial<Record<MaintenanceJob, string>> = {

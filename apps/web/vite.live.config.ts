@@ -44,7 +44,27 @@ function earlyReads(): Plugin {
           const files = withImports(fileOf(fileURLToPath(new URL(path, import.meta.url))));
           return [`data-code-${name}`, [...files].filter((next) => !own.has(next)).join(" ")];
         }).filter(([, files]) => files));
-        return [{ tag: "script", attrs: { type: "module", async: true, src: `/${file}`, ...code }, injectTo: "head-prepend" }];
+        const coreFont = Object.values(bundle ?? {}).find(
+          (output) =>
+            output.type === "asset" &&
+            /(?:^|\/)InterVariable-core-[^/]+\.woff2$/.test(output.fileName),
+        )?.fileName;
+        return [
+          { tag: "script", attrs: { type: "module", async: true, src: `/${file}`, ...code }, injectTo: "head-prepend" },
+          ...(coreFont
+            ? [{
+                tag: "link",
+                attrs: {
+                  rel: "preload",
+                  as: "font",
+                  type: "font/woff2",
+                  crossorigin: "",
+                  href: `/${coreFont}`,
+                },
+                injectTo: "head" as const,
+              }]
+            : []),
+        ];
       },
     },
   };

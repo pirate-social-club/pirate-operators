@@ -1,9 +1,23 @@
-import { createMemo, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, onCleanup } from "solid-js";
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import { reportContent, shareCommunityLink } from "../shell/reference/community-more-menu.tsx";
 import type { PublicLivePostView, PublicSongView } from "../api-contract.ts";
 import { mediaClient, type MediaFeedItem } from "./client.ts";
-import { postsBySongKey, readSongIdentity, type SongIdentity } from "./feed-song.ts";
+import {
+  readSongIdentity,
+  songIdentityFromSongs,
+  type SongIdentity,
+} from "./feed-song-identity.ts";
+
+let songKeyMapperLoad: Promise<typeof import("./feed-song.ts")["postsBySongKey"]> | undefined;
+function loadPostsBySongKey() {
+  return (songKeyMapperLoad ??= import("./feed-song.ts")
+    .then((mod) => mod.postsBySongKey)
+    .catch((error) => {
+      songKeyMapperLoad = undefined;
+      throw error;
+    }));
+}
 import type { AuthorJoin } from "../shell/decentralized-adapter.ts";
 import type { KeptFeed } from "./kept-feed.ts";
 import { MediaFeed, type FeedActivity } from "./MediaFeed.tsx";
@@ -41,12 +55,23 @@ export function HomeFeed(props: {
   refreshKey?: number;
   transport?: typeof fetch;
 }) {
-  const transport: typeof fetch = (input, init) =>
-    (props.transport ?? fetch)(input, init);
+  const transport: typeof fetch = props.transport
+    ? (input, init) => props.transport!(input, init)
+    : fetch;
   const client = mediaClient(() => "", transport);
-  const [identity, setIdentity] = createSignal<SongIdentity | null>(null);
+  const derivedIdentity = createMemo(() =>
+    songIdentityFromSongs(props.communityId, props.songs),
+  );
+  const [fetchedIdentity, setFetchedIdentity] = createSignal<SongIdentity | null>(null);
+  const identity = () => derivedIdentity() ?? fetchedIdentity();
+  const [songKeyMapper, setSongKeyMapper] = createSignal<
+    typeof import("./feed-song.ts")["postsBySongKey"] | null
+  >(null);
   const [localRefresh, setLocalRefresh] = createSignal(0);
-  const posts = createMemo(() => postsBySongKey(identity(), props.songs));
+  const posts = createMemo<ReadonlyMap<string, string>>(() => {
+    const map = songKeyMapper();
+    return map ? map(identity(), props.songs) : new Map();
+  });
   const moderation = createVideoModeration({
     session: () => props.moderation,
     transport,
@@ -62,23 +87,95 @@ export function HomeFeed(props: {
   let live = true;
   let taps = 0;
   let reading: Promise<SongIdentity | null> | undefined;
+  let mapperRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let mapperRetryAttempts = 0;
+  const MAPPER_RETRY_DELAYS_MS = [1_500, 4_000] as const;
+  const requestSongKeyMapper = () => {
+    if (!live || songKeyMapper() !== null) return;
+    void loadPostsBySongKey()
+      .then((fn) => {
+        if (!live) return;
+        if (mapperRetryTimer !== undefined) {
+          clearTimeout(mapperRetryTimer);
+          mapperRetryTimer = undefined;
+        }
+        mapperRetryAttempts = 0;
+        setSongKeyMapper(() => fn);
+      })
+      .catch(() => {
+        if (!live || songKeyMapper() !== null || mapperRetryTimer !== undefined) return;
+        const delay = MAPPER_RETRY_DELAYS_MS[mapperRetryAttempts];
+        if (delay === undefined) return;
+        mapperRetryAttempts++;
+        mapperRetryTimer = setTimeout(() => {
+          mapperRetryTimer = undefined;
+          requestSongKeyMapper();
+        }, delay);
+      });
+  };
+  const onOnline = () => {
+    if (props.songs.length > 0 && identity() && songKeyMapper() === null) {
+      mapperRetryAttempts = 0;
+      requestSongKeyMapper();
+    }
+  };
+  if (typeof window !== "undefined") window.addEventListener("online", onOnline);
   onCleanup(() => {
     live = false;
+    if (mapperRetryTimer !== undefined) {
+      clearTimeout(mapperRetryTimer);
+      mapperRetryTimer = undefined;
+    }
+    if (typeof window !== "undefined") window.removeEventListener("online", onOnline);
   });
   /** Asked again after a failure, so one lost answer does not unlink every song. */
-  const identify = () =>
-    (reading ??= readSongIdentity(props.communityId, transport).then((found) => {
+  const identify = () => {
+    const known = derivedIdentity();
+    if (known) return Promise.resolve(known);
+    return (reading ??= readSongIdentity(props.communityId, transport).then((found) => {
       reading = undefined;
-      if (live) setIdentity(found);
+      if (live) setFetchedIdentity(found);
       return found;
     }));
-  void identify();
+  };
+  createEffect(
+    () =>
+      [
+        props.songs.length > 0,
+        derivedIdentity(),
+        fetchedIdentity(),
+        songKeyMapper() !== null,
+      ] as const,
+    ([hasSongs, derived, fetched, hasMapper]) => {
+      // Only fall back to /.well-known/pirate-community.json when songs arrived
+      // without inline practice metadata (older server responses).
+      if (hasSongs && !derived && !fetched) {
+        void identify();
+      }
+      // Load the protocol keccak/viem song-key mapper lazily once songs and
+      // identity are ready so viem stays off the first-video-frame bundle.
+      if (hasSongs && (derived || fetched) && !hasMapper) {
+        requestSongKeyMapper();
+      }
+    },
+  );
 
   async function openSong(item: MediaFeedItem) {
     const tap = ++taps;
     const known = posts().get(item.songKey);
+    const [resolvedIdentity, mapSongs] =
+      known !== undefined
+        ? [null, null]
+        : await Promise.all([
+            identify(),
+            loadPostsBySongKey().catch(() => null),
+          ]);
+    if (live && mapSongs && songKeyMapper() === null) {
+      setSongKeyMapper(() => mapSongs);
+    }
     const postId =
-      known ?? postsBySongKey(await identify(), props.songs).get(item.songKey);
+      known ??
+      (mapSongs ? mapSongs(resolvedIdentity, props.songs).get(item.songKey) : undefined);
     // Whoever has left, or tapped something else since, is not sent anywhere.
     if (!live || tap !== taps) return;
     props.navigate(postId ? `/#song-${postId}` : "/#/community");
