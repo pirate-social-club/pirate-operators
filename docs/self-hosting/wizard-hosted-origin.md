@@ -15,7 +15,7 @@ The code has one answer to the question how such a site proves its origin. A ser
 | Keeps checked copies of the ledger elsewhere | `services/hosted-origin-custody.ts` |
 | Finds a reservation again after the server is lost | `services/hosted-origin-recovery.ts` |
 
-Only tests use these parts. No command, setting or page switches them on. Without them, `supportedCommunityAddresses` in the state of the Wizard is empty, and the owner can only choose a web domain.
+Only tests use these parts. No command, setting or page switches them on. Without them, `supportedCommunityAddresses` in the state of the Wizard is empty, and the owner can only choose a web domain. Before anyone switches them on, read the rules for a crash, a restore and a lost copy in `docs/self-hosting/hosted-origin/CUSTODY.md` in Git history at `5f686caf`. They were only rehearsed.
 
 ## How it works
 

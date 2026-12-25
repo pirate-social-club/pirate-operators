@@ -18,8 +18,6 @@ interface OriginalRow {
   binding_json: string;
 }
 
-// UNRUN successor. Contract provenance at exact93eb: telegram-repair1.md,
-// telegram-source-handoff.md and the existing same-bot linking regression.
 // Uses real factory, native webhook, account checks, SQL and signed operator.
 test(
   "same-bot generation requires fresh chat readiness and permits prospective Study without reviving the denied original",
