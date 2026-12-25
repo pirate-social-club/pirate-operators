@@ -113,7 +113,7 @@ def make_room(site, digest, busy):
     from host import Host
     h = Host(site or only_site(SYSTEM), digest)
     try:
-        h.open()
+        h.open(take_over=False)
         return clean(h, busy)
     except Exception as error:
         not_removed(error)
@@ -291,11 +291,13 @@ def after_switch_silent(site, finished=True):
     """Plain-words guidance once the switch crossed the point of no automatic return."""
     lead = ("The new version is installed, but the site does not answer." if finished else
             "The new version is installed, but its service did not finish starting.")
-    return (f"{lead} No data is lost. Read: journalctl -n 100 -u pirate-web2-{site}.service. "
+    logs = (f"journalctl -n 100 -u pirate-web2-{site}.service" if finished else
+            f"journalctl -n 100 -u pirate-web2-{site}.service -u pirate-web2-agent-{site}.service")
+    return (f"{lead} No data is lost. Read: {logs}. "
             f"If the cause is on this server (clock, disk space, or ports 80 and 443), fix it, start pirate-web2-{site}.service if it is stopped, and repeat this command. "
             f"If the cause is in the new release, check that its container stays Up (docker ps --filter name=pirate-web2-{site}-gen-) and install a repaired release with community-upgrade. "
             "Do not restore the pre-upgrade backup: a site with paid Live cannot be put back to that copy once the upgrade has finished; "
-            "if neither works, return the site on a fresh server from an encrypted backup pulled before the upgrade. "
+            "if neither works, return the site on a fresh server from an encrypted backup pulled before the upgrade (everything since that backup is lost). "
             'See the upgrade guide under "If the site does not answer after the upgrade".')
 
 
@@ -313,10 +315,11 @@ def upgrade(folder, digest, flags, site, units=None):
     h, switching = Host(site, digest, command, asked), False
 
     def finish(stage):
+        prior_down = stage == "rolled_back" and bool(h.done.get("priorDown"))
         # The switch is over, so from here on Ctrl-C ends the command again.
         try:
             signal.signal(signal.SIGINT, stop_once)
-            ok = h.site_answers()
+            ok = (h.active(f"pirate-web2-{site}.service") and h.site_up()) if prior_down else h.site_answers()
             signal.signal(signal.SIGINT, signal.SIG_IGN)
         except KeyboardInterrupt:
             print(json.dumps({"error": "interrupted", "stage": stage, "next": f"The {'new' if stage == 'done' else 'old'} version is started, "
@@ -327,10 +330,12 @@ def upgrade(folder, digest, flags, site, units=None):
                 "Some routers never allow that. Open the site from another network.")
         why = h.done.get("refused") if stage == "rolled_back" else None
         back = "The old version is back with its data. A repeat asks the owner for a new approval."
+        back_down = "This upgrade was taken back. The site was down before and still is. Run a corrected release."
         back_silent = (f"The old version is back, but the site does not answer. No data is lost. "
                        f"Read: journalctl -n 100 -u pirate-web2-{site}.service. Check the clock, disk space, and ports 80 and 443, then repeat this command.")
         if stage == "rolled_back":
-            guidance = {"next": " ".join(filter(None, [back, UNFINISHED.get(why)])) if ok else back_silent}
+            text = back if ok else back_down if prior_down else back_silent
+            guidance = {"next": " ".join(filter(None, [text, UNFINISHED.get(why)]))}
         elif not ok:
             guidance = {"next": after_switch_silent(site, finished=True)}
         else:
@@ -346,14 +351,15 @@ def upgrade(folder, digest, flags, site, units=None):
                 signal.signal(signal.SIGINT, signal.SIG_IGN)
             except KeyboardInterrupt:
                 say(status="clean_up_stopped", next="The new version runs. The next run of the command removes the rest.")
-        return 5 if not ok else 0 if stage == "done" else 4
+        return 4 if stage == "rolled_back" and (ok or prior_down) else 5 if not ok else 0
 
     try:
         h.open()
+        stage, h.facts = h.stage(), h.done.get("facts")
+        h.require_current_generation(exact=(stage in ("forward", "done")))
         if "--continue" not in flags:
             # Here and not in `install`, which can be the one of an older release.
             point(OPEN, LIBRARY / digest / "web2-upgrade-host/open.py")
-        stage, h.facts = h.stage(), h.done.get("facts")
         if h.facts:
             h.home = h.facts["stateRoot"]
         h.clear_copies()
@@ -361,7 +367,7 @@ def upgrade(folder, digest, flags, site, units=None):
             h.disarm()
             return finish(stage)
         web = f"pirate-web2-{site}.service"
-        begun = "plan" in h.done and (stage != "ready" or not h.active(web))
+        begun = "plan" in h.done and (stage != "ready" or bool(h.done.get("stopped")))
         if "--continue" in flags and "plan" not in h.done:
             h.disarm()
             return 0
@@ -371,7 +377,8 @@ def upgrade(folder, digest, flags, site, units=None):
         if not begun and "--continue" not in flags:
             if stage == "rolled_back":
                 say(status="last_attempt_went_back", next="This run prepares a new attempt and asks the owner again.")
-                h.done.pop("refused", None)
+                for key in ("refused", "stopped", "priorDown"):
+                    h.done.pop(key, None)
                 h.save("stage", "ready")
             prepare = Approved(h, folder)
             prepare.all("--names" in flags, units)
@@ -388,6 +395,9 @@ def upgrade(folder, digest, flags, site, units=None):
             stop.facts.setdefault("next", f"It goes on by itself. After a reboot, watch it with: journalctl -fu {h.boot_unit()}")
         elif stop.facts.get("stage") == "forward":
             stop.facts.setdefault("next", after_switch_silent(site, finished=False))
+        if stop.reason in ("upgrade_superseded", "upgrade_generation_outdated"):
+            print(json.dumps({"error": stop.reason, **stop.facts}), file=sys.stderr, flush=True)
+            return 1
         if stop.reason == "upgrade_has_begun" or stop.status == 5:
             repeat = shlex.join(["sudo", *command])
         elif stop.reason == "names_already_installed" or "names" in h.done:

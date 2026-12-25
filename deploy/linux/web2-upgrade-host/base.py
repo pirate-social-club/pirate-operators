@@ -30,6 +30,7 @@ TEMPORARY_LEFT = 32 * 1024 ** 2  # The same for a disk that holds only temporary
 SPACE_MARGIN = 512 * 1024 ** 2  # The release checks again after the stop. It must not refuse what was accepted here.
 STEP, STEP_FILES = 64 * 1024 ** 2, 200  # What is deleted before the disk gets time for the site.
 HEX, IMAGE = re.compile("[0-9a-f]{64}"), re.compile("sha256:[0-9a-f]{64}")
+RESTING = ("ready", "done", "rolled_back", "superseded")
 
 
 class Stop(Exception):

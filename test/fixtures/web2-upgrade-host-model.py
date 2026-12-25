@@ -123,6 +123,9 @@ class Server:
     def approval_expired(self): return self.expired
     def owner_approved(self): return "owner" in self.done
     def verify_owner(self): pass
+    def completed_generation(self, binding=None): return self.boot if self.boot > 1 else None
+    require_current_generation = machine.Machine.require_current_generation
+    def site_up(self): return WEB in self.running and self.lock == "service"
     check_rewards = host.Host.check_rewards
     check_live = host.Host.check_live
     post_room = {"left": 100 * 1024 ** 3, "low": False}
@@ -158,7 +161,9 @@ class Server:
         def change():
             self.done["stage"] = stage
             if stage == "rolled_back":
-                self.done.pop("owner"), self.done.pop("plan")
+                self.done.pop("owner", None)
+                self.done.pop("plan", None)
+                self.done.pop("stopped", None)
         self.effect("save " + stage, change)
 
     def systemctl(self, action, unit=None):
@@ -965,6 +970,7 @@ class Upgrade(unittest.TestCase):
         self.assertIn("paid Live", text)
         self.assertIn("cannot be put back", text)
         self.assertIn("fresh server", text)
+        self.assertIn("everything since that backup is lost", text)
         self.assertIn('"If the site does not answer after the upgrade"', text)
 
     def test_a_finished_upgrade_without_an_answer_says_what_to_do_each_time(self):
@@ -1026,12 +1032,19 @@ class Upgrade(unittest.TestCase):
                                (system, 0o755), (plans, 0o700)):
                 path.mkdir(parents=True, mode=mode)
                 path.chmod(mode)
-            unit_path = system / WEB
-            unit_text = (
-                "ExecStart={}/toolchain/node --import {}/toolchain/node_modules/tsx/dist/loader.mjs "
-                "{}/source/deploy/linux/web2-service-boot.ts /srv/service.json\n"
+            unit_path, agent_path = system / WEB, system / AGENT
+            web_tpl = (
+                "ExecStart={0}/toolchain/node --import {0}/toolchain/node_modules/tsx/dist/loader.mjs "
+                "{0}/source/deploy/linux/web2-service-boot.ts /srv/service.json\n"
             )
-            unit_path.write_text(unit_text.format("/srv/gen-2", "/srv/gen-2", "/srv/gen-2"))
+            agent_tpl = (
+                "ExecStart={0}/toolchain/node --import {0}/toolchain/node_modules/tsx/dist/loader.mjs "
+                "{0}/source/deploy/linux/web2-host-agent-cli.ts --action serve --config /srv/agent.json\n"
+            )
+            gen2_web, gen2_agent = web_tpl.format("/srv/gen-2"), agent_tpl.format("/srv/gen-2")
+            unit_path.write_text(gen2_web)
+            agent_path.write_text(gen2_agent)
+            boot_unit = system / "community-upgrade-site.service"
             prior_state = records / "site" / ("a" * 16)
             prior_state.mkdir(mode=0o700)
             prior_state.chmod(0o700)
@@ -1041,16 +1054,21 @@ class Upgrade(unittest.TestCase):
             restore_journal = plans / "web2-restore-journal.json"
             uid = os.geteuid()
 
-            def write_prior(stage, place_root="/srv/gen-2"):
-                prior_steps.write_text(json.dumps({
+            def write_prior(stage, place_root="/srv/gen-2", next_gen=2, new_units=None, stopped=False):
+                row = {
                     "stage": stage, "place": {"root": place_root},
-                    "facts": {"bindingDirectory": str(plans)},
-                }))
+                    "facts": {"bindingDirectory": str(plans), "nextGeneration": next_gen},
+                    "plan": {"new": new_units if new_units is not None else {WEB: gen2_web, AGENT: gen2_agent}},
+                }
+                if stopped:
+                    row["stopped"] = True
+                prior_steps.write_text(json.dumps(row))
 
-            def make_host(active_state):
-                h = host.Host("site", "b" * 64)
+            def make_host(active_state, digest="b" * 64):
+                h = host.Host("site", digest)
                 h.as_service = lambda args, *_, **__: account.files([str(a) for a in args])
                 h.show = lambda unit, name, seconds=None: active_state
+                h.disarm = lambda: boot_unit.unlink(missing_ok=True)
                 return h
 
             with (mock.patch.object(machine, "RECORDS", records), mock.patch.object(machine, "SETUP", setup),
@@ -1070,8 +1088,8 @@ class Upgrade(unittest.TestCase):
                     finally:
                         h.unlock()
 
-                # 2. Prior upgrade in rolled_back or ready still refuses a stopped unit.
-                completed.write_text("{}")
+                # 2. Prior upgrade in rolled_back or ready still refuses a stopped unit; ready+stopped refuses at open().
+                completed.write_text(json.dumps({"generation": 2}))
                 for stage in ("ready", "rolled_back"):
                     write_prior(stage)
                     h = make_host("failed")
@@ -1082,6 +1100,14 @@ class Upgrade(unittest.TestCase):
                         self.assertEqual(caught.exception.reason, "web_service_not_running")
                     finally:
                         h.unlock()
+                write_prior("ready", stopped=True)
+                h = make_host("inactive")
+                try:
+                    with self.assertRaises(base.Stop) as caught:
+                        h.open()
+                    self.assertEqual(caught.exception.reason, "another_upgrade_is_unfinished")
+                finally:
+                    h.unlock()
 
                 # 3. Prior upgrade in held, undo, or back still refuses at open().
                 for stage in ("held", "undo", "back"):
@@ -1094,43 +1120,54 @@ class Upgrade(unittest.TestCase):
                     finally:
                         h.unlock()
 
-                # 4. Prior upgrade in forward still refuses while a journal exists or completed receipt is absent.
+                # 4. Prior upgrade in forward still refuses while a journal exists, completed receipt is absent/wrong gen,
+                #    or either unit file does not yet match A's plan["new"].
                 write_prior("forward")
-                for marker in (upgrade_journal, restore_journal):
-                    marker.write_text("{}")
-                    h = make_host("inactive")
-                    try:
-                        with self.assertRaises(base.Stop) as caught:
-                            h.open()
-                        self.assertEqual(caught.exception.reason, "another_upgrade_is_unfinished")
-                    finally:
-                        h.unlock()
-                        marker.unlink()
-                completed.unlink()
-                h = make_host("inactive")
-                try:
-                    with self.assertRaises(base.Stop) as caught:
-                        h.open()
-                    self.assertEqual(caught.exception.reason, "another_upgrade_is_unfinished")
-                finally:
-                    h.unlock()
-                completed.write_text("{}")
+                boot_unit.write_text("a" * 64)
+                for label, mutate, undo in (
+                    ("upgrade_journal", lambda: upgrade_journal.write_text("{}"), lambda: upgrade_journal.unlink()),
+                    ("restore_journal", lambda: restore_journal.write_text("{}"), lambda: restore_journal.unlink()),
+                    ("missing_completed", lambda: completed.unlink(), lambda: completed.write_text(json.dumps({"generation": 2}))),
+                    ("wrong_generation", lambda: completed.write_text(json.dumps({"generation": 3})),
+                     lambda: completed.write_text(json.dumps({"generation": 2}))),
+                    ("old_web_unit", lambda: unit_path.write_text(web_tpl.format("/srv/gen-1")), lambda: unit_path.write_text(gen2_web)),
+                    ("old_agent_unit", lambda: agent_path.write_text(agent_tpl.format("/srv/gen-1")), lambda: agent_path.write_text(gen2_agent)),
+                ):
+                    with self.subTest(refused_forward=label):
+                        mutate()
+                        h = make_host("inactive")
+                        try:
+                            with self.assertRaises(base.Stop) as caught:
+                                h.open()
+                            self.assertEqual(caught.exception.reason, "another_upgrade_is_unfinished")
+                            self.assertTrue(boot_unit.exists(), "refused takeover must not disarm A")
+                            self.assertEqual(json.loads(prior_steps.read_bytes())["stage"], "forward")
+                        finally:
+                            h.unlock()
+                            undo()
 
-                # 5. Prior upgrade in done or forward past its journal allows failed and inactive units,
-                #    while every other prepare.Copy.look() check still runs.
+                # 5. Prior upgrade in done or forward past its journal allows failed and inactive units;
+                #    taking over forward disarms A and marks it superseded with B's release before B begins,
+                #    and every other prepare.Copy.look() check still runs.
                 for stage in ("done", "forward"):
-                    write_prior(stage)
                     for active_state in ("failed", "inactive"):
                         with self.subTest(stage=stage, active_state=active_state):
+                            write_prior(stage)
+                            boot_unit.write_text("a" * 64)
+                            (records / "site" / ("b" * 16) / "steps.json").unlink(missing_ok=True)
                             h = make_host(active_state)
                             try:
                                 h.open()
+                                if stage == "forward":
+                                    self.assertFalse(boot_unit.exists())
+                                    prior = json.loads(prior_steps.read_bytes())
+                                    self.assertEqual((prior["stage"], prior["supersededBy"]), ("superseded", "b" * 64))
                                 copy = prepare.Copy(h, None)
                                 self.assertEqual(copy.service_file(), "/srv/service.json")
                                 ran = []
                                 h.installed_facts = lambda svc: {
                                     "service": svc, "stateRoot": str(root), "priorRoot": "/srv/gen-2",
-                                    "bindingDirectory": str(plans), "maintenanceDirectory": str(root),
+                                    "bindingDirectory": str(plans), "maintenanceDirectory": str(root), "nextGeneration": 3,
                                 }
                                 h.clear_copies = lambda: None
                                 h.check_docker = lambda: ran.append("docker")
@@ -1152,14 +1189,16 @@ class Upgrade(unittest.TestCase):
                             finally:
                                 h.unlock()
 
-                # 6. Prior done upgrade with a manual restore journal, missing completed receipt,
+                # 6. Prior done upgrade with a manual restore journal, missing/wrong completed receipt,
                 #    or unit reverted to another root still refuses an inactive unit.
                 write_prior("done")
+                (records / "site" / ("b" * 16) / "steps.json").unlink(missing_ok=True)
                 for label, mutate, undo in (
                     ("restore_journal", lambda: restore_journal.write_text("{}"), lambda: restore_journal.unlink()),
-                    ("missing_completed", lambda: completed.unlink(), lambda: completed.write_text("{}")),
-                    ("unit_reverted", lambda: unit_path.write_text(unit_text.format("/srv/gen-1", "/srv/gen-1", "/srv/gen-1")),
-                     lambda: unit_path.write_text(unit_text.format("/srv/gen-2", "/srv/gen-2", "/srv/gen-2"))),
+                    ("missing_completed", lambda: completed.unlink(), lambda: completed.write_text(json.dumps({"generation": 2}))),
+                    ("wrong_completed_gen", lambda: completed.write_text(json.dumps({"generation": 3})),
+                     lambda: completed.write_text(json.dumps({"generation": 2}))),
+                    ("unit_reverted", lambda: unit_path.write_text(web_tpl.format("/srv/gen-1")), lambda: unit_path.write_text(gen2_web)),
                 ):
                     with self.subTest(case=label):
                         mutate()
@@ -1172,6 +1211,451 @@ class Upgrade(unittest.TestCase):
                         finally:
                             h.unlock()
                             undo()
+
+    def test_multi_release_takeover_power_cuts_stale_repeats_and_rollback_to_c(self):
+        """Two and three releases (A, B, C) through real Machine.open, Copy.service_file,
+        Switch, and cli.upgrade on real steps.json, unit files, boot unit, and journals."""
+        web_tpl = (
+            "ExecStart={0}/toolchain/node --import {0}/toolchain/node_modules/tsx/dist/loader.mjs "
+            "{0}/source/deploy/linux/web2-service-boot.ts /srv/service.json\n"
+        )
+        agent_tpl = (
+            "ExecStart={0}/toolchain/node --import {0}/toolchain/node_modules/tsx/dist/loader.mjs "
+            "{0}/source/deploy/linux/web2-host-agent-cli.ts --action serve --config /srv/agent.json\n"
+        )
+
+        class Cluster:
+            def __init__(self, folder):
+                self.root = Path(folder).resolve()
+                self.records, self.setup, self.system, self.plans = (self.root / n for n in ("records", "setup", "system", "plans"))
+                for path, mode in ((self.records, 0o700), (self.records / "site", 0o700), (self.setup, 0o755),
+                                   (self.setup / "site", 0o755), (self.system, 0o755), (self.plans, 0o700)):
+                    path.mkdir(parents=True, mode=mode)
+                    path.chmod(mode)
+                self.boot_unit = self.system / "community-upgrade-site.service"
+                self.boot, self.gen_root = 1, {1: "/srv/gen-1"}
+                w1, a1 = web_tpl.format("/srv/gen-1"), agent_tpl.format("/srv/gen-1")
+                (self.system / WEB).write_text(w1)
+                (self.system / AGENT).write_text(a1)
+                self.loaded, self.running, self.on = {WEB: w1, AGENT: a1}, {WEB: w1, AGENT: a1}, {WEB, AGENT}
+                self.lock, self.journal, self.moving = "service", None, None
+                self.broken, self.broken_verify, self.silent_units = set(), set(), set()
+                self.left, self.expired, self.space_error = [], False, None
+                self.fail_at, self.always, self.count, self.trace, self.cut, self.after = None, False, 0, [], None, False
+
+            def unit_text(self, rel_root, unit):
+                return (web_tpl if unit == WEB else agent_tpl).format(rel_root)
+
+            def armed_for(self):
+                return self.boot_unit.read_text() if self.boot_unit.exists() else None
+
+            def row(self, digest):
+                path = self.records / "site" / digest[:16] / "steps.json"
+                return json.loads(path.read_bytes()) if path.exists() else {}
+
+            def effect(self, name, change):
+                self.count += 1
+                self.trace.append(name)
+                if self.count == self.cut and not self.after:
+                    raise Cut(name)
+                change()
+                web, agent = self.running.get(WEB), self.running.get(AGENT)
+                if web:
+                    cur = self.gen_root[self.boot]
+                    assert web == self.unit_text(cur, WEB) and (agent in (None, self.unit_text(cur, AGENT))), (web, agent, cur)
+                    assert self.journal is None, "the site runs over an open journal"
+                if self.count == self.cut:
+                    raise Cut(name)
+
+            def restart(self):
+                self.loaded = {u: (self.system / u).read_text() for u in (WEB, AGENT)}
+                self.running = {}
+                started = set(self.on) | ({AGENT} if WEB in self.on else set())
+                if WEB in started:
+                    cur = self.gen_root[self.boot]
+                    assert self.loaded[WEB] == self.unit_text(cur, WEB) and self.loaded[AGENT] == self.unit_text(cur, AGENT)
+                    assert self.journal is None
+                for u in started:
+                    if self.loaded[u] not in self.broken:
+                        self.running[u] = self.loaded[u]
+                if WEB in self.running and self.lock != "tool":
+                    self.lock = "service"
+
+            def run_release(self, digest, rel_root, *flags):
+                cluster = self
+                uid = os.geteuid()
+
+                class ClusterHost(host.Host):
+                    updates = updates.Updates(SYSTEM_ROOT)
+                    def as_service(self, args, *_, **__):
+                        return account.files([str(a) for a in args])
+                    def clear_copies(self): pass
+                    def drop_stop_rule(self, unit): pass
+                    def repeat(self): return "the same command"
+                    def active(self, unit): return unit in cluster.running
+                    def enabled(self, unit): return unit in cluster.on
+                    def reload_needed(self, unit): return cluster.loaded[unit] != self.read_unit(unit)
+                    def leftovers(self): return list(cluster.left) or (["control-lock"] if cluster.lock else [])
+                    def agent_leftovers(self): return []
+                    def approval_expired(self): return cluster.expired
+                    def owner_approved(self): return "owner" in self.done
+                    def verify_owner(self): pass
+                    def check_docker(self): pass
+                    def check_writer(self, folder=None): pass
+                    def check_space(self):
+                        if cluster.space_error:
+                            raise base.Stop(cluster.space_error)
+                    def check_live(self): pass
+                    def check_rewards(self): pass
+                    def reachable(self): return False
+                    def site_up(self):
+                        web = cluster.running.get(WEB)
+                        return bool(web) and cluster.lock == "service" and web not in cluster.silent_units
+                    site_answers = site_up
+                    def sync_enablement(self): cluster.effect("sync", lambda: None)
+                    def arm(self): cluster.effect("arm", lambda: cluster.boot_unit.write_text(self.release))
+                    def disarm(self): cluster.effect("disarm", lambda: cluster.boot_unit.unlink(missing_ok=True))
+                    def verify_agent(self):
+                        if self.read_unit(AGENT) in cluster.broken_verify:
+                            raise base.Stop("agent_unit_not_enabled")
+                        assert AGENT in cluster.on
+                    def save(self, name, value):
+                        cluster.effect(f"save {name}", lambda: host.Host.save(self, name, value))
+                    def save_stage(self, stage):
+                        def change():
+                            if stage == "rolled_back":
+                                self.drop("candidate")
+                                self.done.pop("stopped", None)
+                            host.Host.save(self, "stage", stage)
+                        cluster.effect("save " + stage, change)
+                    def write_unit(self, unit, data):
+                        assert not cluster.on and unit not in cluster.running, "unit changed while boot could start it"
+                        cluster.effect("write " + unit, lambda: host.Host.write_unit(self, unit, data))
+                    def systemctl(self, action, unit=None):
+                        def change():
+                            if action == "disable":
+                                cluster.on.discard(unit)
+                            elif action == "enable":
+                                cluster.on.add(unit)
+                            elif action == "daemon-reload":
+                                cluster.loaded = {u: self.read_unit(u) for u in (WEB, AGENT)}
+                            elif action == "start":
+                                assert cluster.loaded[unit] == self.read_unit(unit)
+                                if cluster.loaded[unit] in cluster.broken:
+                                    raise base.Stop("command_failed", command="systemctl")
+                                cluster.running[unit] = cluster.loaded[unit]
+                                if unit == WEB and cluster.lock != "tool":
+                                    cluster.lock = "service"
+                        cluster.effect(f"{action} {unit}", change)
+                    def terminate(self, unit):
+                        def change():
+                            cluster.running.pop(unit, None)
+                            if unit == WEB and cluster.lock == "service":
+                                cluster.lock = None
+                        cluster.effect("terminate " + unit, change)
+                    def status(self):
+                        target = self.facts["nextGeneration"]
+                        state = cluster.moving or (
+                            "in_progress" if cluster.journal not in (None, "completed")
+                            else "completed" if cluster.boot == target else "idle"
+                        )
+                        return {"state": state, "activeGeneration": cluster.boot, "journalPhase": cluster.journal,
+                                "forwardOnlyBoundaryCrossed": cluster.boot == target or cluster.journal == "starting"}
+                    def tool(self, action, *tflags):
+                        if action == "release-control" and cluster.lock != "tool":
+                            return True
+                        assert cluster.lock != "service"
+                        cluster.effect(action + " lock", lambda: setattr(cluster, "lock", "tool"))
+                        ok = True
+                        if action in ("rollback", "restore-backup"):
+                            moving = "rolling_back" if action == "rollback" else "restoring"
+                            if (cluster.boot == self.facts["nextGeneration"] or cluster.moving not in (None, moving)
+                                    or (cluster.journal == "starting") != (action == "restore-backup")):
+                                ok = False
+                            else:
+                                def begin():
+                                    cluster.moving = moving
+                                    if action == "restore-backup":
+                                        (cluster.plans / "web2-restore-journal.json").write_text("{}")
+                                cluster.effect(action + " begins", begin)
+                                def end():
+                                    cluster.moving = cluster.journal = None
+                                    (cluster.plans / "web2-upgrade-journal.json").unlink(missing_ok=True)
+                                    (cluster.plans / "web2-restore-journal.json").unlink(missing_ok=True)
+                                cluster.effect(action + " ends", end)
+                        elif action == "upgrade":
+                            target = self.facts["nextGeneration"]
+                            if cluster.moving:
+                                ok = False
+                            elif cluster.boot < target:
+                                order = ("created", "starting")
+                                for phase in order[order.index(cluster.journal) if cluster.journal in order else 0:]:
+                                    def step(p=phase):
+                                        cluster.journal = p
+                                        (cluster.plans / "web2-upgrade-journal.json").write_text(json.dumps({"phase": p}))
+                                    cluster.effect("phase " + phase, step)
+                                    if phase == cluster.fail_at:
+                                        cluster.fail_at = phase if cluster.always else None
+                                        ok = False
+                                        break
+                            if ok and cluster.boot < target:
+                                def complete():
+                                    cluster.boot = target
+                                    cluster.gen_root[target] = rel_root
+                                    cluster.journal = "completed"
+                                    (cluster.plans / "web2-upgrade-completed.json").write_text(json.dumps({"generation": target}))
+                                cluster.effect("phase completed", complete)
+                            if ok and cluster.journal:
+                                def cleanup():
+                                    cluster.journal = None
+                                    (cluster.plans / "web2-upgrade-journal.json").unlink(missing_ok=True)
+                                cluster.effect("journal removed", cleanup)
+                        cluster.effect(action + " unlock", lambda: setattr(cluster, "lock", None))
+                        return ok
+
+                class ClusterOwner:
+                    def __init__(self, h, folder):
+                        self.h = h
+                    def all(self, ask=False, speech_units=None):
+                        svc = prepare.Copy(self.h, None).service_file()
+                        self.h.facts = {
+                            "service": svc, "stateRoot": str(cluster.root), "priorRoot": cluster.gen_root[cluster.boot],
+                            "bindingDirectory": str(cluster.plans), "generation": cluster.boot,
+                            "nextGeneration": cluster.boot + 1, "origin": "https://site",
+                        }
+                        self.h.done["facts"] = self.h.facts
+                        self.h.done["place"] = {"root": rel_root}
+                        self.h.done["candidate"] = {"restartDeadlineAt": 1234567890123}
+                    def rest(self):
+                        cur_root = cluster.gen_root[cluster.boot]
+                        old = {WEB: cluster.unit_text(cur_root, WEB), AGENT: cluster.unit_text(cur_root, AGENT)}
+                        assert all(self.h.read_unit(u) == old[u] for u in (WEB, AGENT)), "installed units must match priorRoot"
+                        new = {WEB: cluster.unit_text(rel_root, WEB), AGENT: cluster.unit_text(rel_root, AGENT)}
+                        self.h.save("facts", self.h.facts)
+                        self.h.save("place", {"root": rel_root})
+                        self.h.save("candidate", {"restartDeadlineAt": 1234567890123})
+                        self.h.save("owner", True)
+                        self.h.save("plan", {"web": WEB, "agent": AGENT, "old": old, "new": new})
+
+                out = io.StringIO()
+                with (mock.patch.object(machine, "RECORDS", self.records), mock.patch.object(machine, "SETUP", self.setup),
+                      mock.patch.object(host, "SYSTEM", self.system), mock.patch.object(base, "UID", uid),
+                      mock.patch.object(account, "UID", uid), mock.patch.object(host, "Host", ClusterHost),
+                      mock.patch.object(owner, "Approved", ClusterOwner), mock.patch.object(cli.signal, "signal"),
+                      mock.patch.object(clean, "clean", lambda *_: True),
+                      mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+                    code = cli.upgrade(Path("/srv/release"), digest, set(flags), "site")
+                return code, out.getvalue()
+
+        A, B, C = "a" * 64, "b" * 64, "c" * 64
+
+        def make_failed_a(folder, mode="forward_web"):
+            c = Cluster(folder)
+            if mode == "forward_web":
+                c.broken.add(c.unit_text("/srv/rel-a", WEB))
+            elif mode == "forward_agent":
+                c.broken_verify.add(c.unit_text("/srv/rel-a", AGENT))
+            elif mode == "done_silent":
+                c.silent_units.add(c.unit_text("/srv/rel-a", WEB))
+            code, said = c.run_release(A, "/srv/rel-a")
+            self.assertEqual(code, 5, said)
+            if mode == "done_silent":
+                self.assertEqual((c.row(A)["stage"], c.boot, c.armed_for()), ("done", 2, None))
+                c.running.pop(WEB, None)
+                c.lock = None
+            else:
+                self.assertEqual((c.row(A)["stage"], c.boot, c.armed_for()), ("forward", 2, A))
+            return c
+
+        # 1. A fails in forward (web start or verify_agent) or done-silent -> B takes over cleanly -> A repeated changes nothing.
+        for mode in ("forward_web", "forward_agent", "done_silent"):
+            with self.subTest(takeover=mode), tempfile.TemporaryDirectory() as folder:
+                c = make_failed_a(folder, mode)
+                code_b, said_b = c.run_release(B, "/srv/rel-b")
+                self.assertEqual((code_b, c.boot, c.armed_for()), (0, 3, None), said_b)
+                self.assertEqual(c.row(B)["stage"], "done")
+                self.assertEqual(c.row(A)["stage"], "done" if mode == "done_silent" else "superseded")
+                self.assertIn(c.row(A)["stage"], base.RESTING)
+                self.assertTrue(c.running.get(WEB) == c.unit_text("/srv/rel-b", WEB))
+                # Repeat A (plain and --continue): refuses and touches no unit or running site.
+                before_units = {u: (c.system / u).read_text() for u in (WEB, AGENT)}
+                before_running = dict(c.running)
+                for extra in ((), ("--continue",)):
+                    code_a, said_a = c.run_release(A, "/srv/rel-a", *extra)
+                    err = json.loads(said_a.splitlines()[-1])
+                    self.assertEqual(code_a, 1)
+                    self.assertEqual(err["error"], "upgrade_generation_outdated" if mode == "done_silent" else "upgrade_superseded")
+                    self.assertEqual({u: (c.system / u).read_text() for u in (WEB, AGENT)}, before_units)
+                    self.assertEqual(c.running, before_running)
+                    self.assertIsNone(c.armed_for())
+
+        # 2. Power cut at EVERY step of B (including while B's journal is on disk), plus repeating A mid-B.
+        with tempfile.TemporaryDirectory() as ref_folder:
+            ref = make_failed_a(ref_folder, "forward_web")
+            start_count = ref.count
+            self.assertEqual(ref.run_release(B, "/srv/rel-b")[0], 0)
+            b_steps = ref.trace[start_count:]
+        for idx, step_name in enumerate(b_steps, start=1):
+            for after in (False, True):
+                with self.subTest(b_cut=step_name, after=after), tempfile.TemporaryDirectory() as folder:
+                    c = make_failed_a(folder, "forward_web")
+                    c.cut, c.after = c.count + idx, after
+                    with self.assertRaises(Cut):
+                        c.run_release(B, "/srv/rel-b")
+                    c.cut = None
+                    # If B's journal is on disk, A is already superseded and repeating A changes nothing.
+                    if (c.plans / "web2-upgrade-journal.json").exists():
+                        self.assertEqual(c.row(A)["stage"], "superseded")
+                        armed_before = c.armed_for()
+                        code_a, said_a = c.run_release(A, "/srv/rel-a")
+                        self.assertEqual((code_a, json.loads(said_a.splitlines()[-1])["error"], c.armed_for()),
+                                         (1, "upgrade_superseded", armed_before))
+                    c.restart()
+                    if c.armed_for() == B:
+                        for _ in range(6):
+                            if c.run_release(B, "/srv/rel-b", "--continue")[0] == 0:
+                                break
+                    else:
+                        self.assertEqual(c.run_release(B, "/srv/rel-b")[0], 0)
+                    self.assertEqual((c.boot, c.row(B)["stage"], c.row(A)["stage"], c.armed_for()), (3, "done", "superseded", None))
+                    self.assertEqual(c.running.get(WEB), c.unit_text("/srv/rel-b", WEB))
+
+        # 3. B refused BEFORE the stop (check_approval or leftover socket) keeps its own true error and can prepare again.
+        for reason, setup_fault, clear_fault in (
+            ("disk_space_insufficient", lambda c: setattr(c, "space_error", "disk_space_insufficient"), lambda c: setattr(c, "space_error", None)),
+            ("last_moment_to_begin_passed", lambda c: setattr(c, "expired", True), lambda c: setattr(c, "expired", False)),
+            ("old_service_did_not_release", lambda c: c.left.append("community-pin.sock"), lambda c: c.left.clear()),
+        ):
+            with self.subTest(b_refused_before_stop=reason), tempfile.TemporaryDirectory() as folder:
+                c = make_failed_a(folder, "forward_web")
+                setup_fault(c)
+                code_b, said_b = c.run_release(B, "/srv/rel-b")
+                err = json.loads(said_b.splitlines()[-1])
+                self.assertEqual((code_b, err["error"]), (1, reason))
+                self.assertEqual(c.row(B)["stage"], "ready")
+                self.assertFalse(c.row(B).get("stopped"))
+                self.assertIsNone(c.armed_for())
+                clear_fault(c)
+                code_b2, said_b2 = c.run_release(B, "/srv/rel-b")
+                self.assertEqual((code_b2, c.boot, c.row(B)["stage"]), (0, 3, "done"), said_b2)
+
+        # 3b. Power cut in B after disable (stage ready, stopped=True, priorDown=True) + expiry on resume unwinds cleanly and unlocks C.
+        with tempfile.TemporaryDirectory() as folder:
+            c = make_failed_a(folder, "forward_web")
+            c.cut, c.after = c.count + b_steps.index("save held") + 1, False
+            with self.assertRaises(Cut):
+                c.run_release(B, "/srv/rel-b")
+            self.assertEqual((c.row(B)["stage"], c.row(B).get("stopped"), c.on), ("ready", True, set()))
+            c.cut, c.expired = None, True
+            c.restart()
+            code_b, said_b = c.run_release(B, "/srv/rel-b", "--continue")
+            err = json.loads(said_b.splitlines()[-1])
+            self.assertEqual((code_b, err["error"], c.row(B)["stage"], c.row(B).get("stopped"), c.armed_for(), c.on),
+                             (1, "last_moment_to_begin_passed", "ready", False, None, {WEB, AGENT}))
+            c.expired = False
+            self.assertEqual(c.run_release(C, "/srv/rel-c")[0], 0)
+            self.assertEqual((c.boot, c.row(C)["stage"]), (3, "done"))
+
+        # 4. B fails AFTER the stop and goes back to broken A (unit down OR active-but-silent) -> exit 4 -> C recovers,
+        #    and a power cut at any step of B's rollback still lands at rolled_back so C can follow.
+        for mode in ("forward_web", "done_silent_running"):
+            for fail_phase in ("created", "starting"):
+                with self.subTest(b_back_then_c=fail_phase, mode=mode), tempfile.TemporaryDirectory() as folder:
+                    if mode == "done_silent_running":
+                        c = Cluster(folder)
+                        c.silent_units.add(c.unit_text("/srv/rel-a", WEB))
+                        self.assertEqual(c.run_release(A, "/srv/rel-a")[0], 5)
+                        self.assertIn(WEB, c.running)
+                    else:
+                        c = make_failed_a(folder, "forward_web")
+                    c.fail_at, c.always = fail_phase, True
+                    code_b, said_b = c.run_release(B, "/srv/rel-b")
+                    last_b = json.loads(said_b.splitlines()[-1])
+                    self.assertEqual((code_b, last_b["status"], last_b["siteOk"]), (4, "rolled_back", False), said_b)
+                    self.assertIn("This upgrade was taken back. The site was down before and still is. Run a corrected release.", last_b["next"])
+                    self.assertEqual((c.boot, c.row(B)["stage"], c.armed_for()), (2, "rolled_back", None))
+                    self.assertEqual((c.system / WEB).read_text(), c.unit_text("/srv/rel-a", WEB))
+                    self.assertFalse((c.plans / "web2-upgrade-journal.json").exists())
+                    c.fail_at, c.always = None, False
+                    code_c, said_c = c.run_release(C, "/srv/rel-c")
+                    self.assertEqual((code_c, c.boot, c.row(C)["stage"], c.armed_for()), (0, 3, "done", None), said_c)
+                    self.assertEqual(c.running.get(WEB), c.unit_text("/srv/rel-c", WEB))
+                    code_a, said_a = c.run_release(A, "/srv/rel-a")
+                    self.assertEqual((code_a, json.loads(said_a.splitlines()[-1])["error"]),
+                                     (1, "upgrade_generation_outdated" if mode == "done_silent_running" else "upgrade_superseded"))
+                    self.assertEqual(c.running.get(WEB), c.unit_text("/srv/rel-c", WEB))
+        for fail_phase in ("created", "starting"):
+            with tempfile.TemporaryDirectory() as ref_folder:
+                ref = make_failed_a(ref_folder, "forward_web")
+                start_count = ref.count
+                ref.fail_at, ref.always = fail_phase, True
+                self.assertEqual(ref.run_release(B, "/srv/rel-b")[0], 4)
+                back_steps = ref.trace[start_count:]
+            for idx, step_name in enumerate(back_steps, start=1):
+                for after in (False, True):
+                    with self.subTest(b_back_cut=step_name, fail_phase=fail_phase, after=after), tempfile.TemporaryDirectory() as folder:
+                        c = make_failed_a(folder, "forward_web")
+                        c.fail_at, c.always = fail_phase, True
+                        c.cut, c.after = c.count + idx, after
+                        try:
+                            self.assertEqual(c.run_release(B, "/srv/rel-b")[0], 4)
+                            self.assertTrue(after and step_name == "start " + WEB)
+                        except Cut:
+                            c.cut = None
+                            c.restart()
+                            if c.armed_for() == B:
+                                for _ in range(6):
+                                    if c.run_release(B, "/srv/rel-b", "--continue")[0] == 4:
+                                        break
+                            else:
+                                self.assertEqual(c.run_release(B, "/srv/rel-b")[0], 4)
+                        self.assertEqual((c.boot, c.row(B)["stage"], c.armed_for()), (2, "rolled_back", None))
+                        c.fail_at, c.always = None, False
+                        self.assertEqual(c.run_release(C, "/srv/rel-c")[0], 0)
+                        self.assertEqual((c.boot, c.row(C)["stage"]), (3, "done"))
+
+        # 5. Stale A (done, gen 2) repeated while B (gen 3) is stuck in forward must not supersede or disarm B.
+        with tempfile.TemporaryDirectory() as folder:
+            c = make_failed_a(folder, "done_silent")
+            c.broken.add(c.unit_text("/srv/rel-b", WEB))
+            self.assertEqual(c.run_release(B, "/srv/rel-b")[0], 5)
+            self.assertEqual((c.row(B)["stage"], c.boot, c.armed_for()), ("forward", 3, B))
+            code_a, said_a = c.run_release(A, "/srv/rel-a")
+            self.assertEqual((code_a, json.loads(said_a.splitlines()[-1])["error"]), (1, "upgrade_generation_outdated"))
+            self.assertEqual((c.row(B)["stage"], c.armed_for()), ("forward", B))
+
+        # 6. A stuck in forward BEFORE replacing units refuses B until repeating A writes A's units; then B takes over.
+        with tempfile.TemporaryDirectory() as folder:
+            c = Cluster(folder)
+            c.broken.add(c.unit_text("/srv/rel-a", WEB))
+            with tempfile.TemporaryDirectory() as rf:
+                probe = Cluster(rf)
+                probe.broken.add(probe.unit_text("/srv/rel-a", WEB))
+                probe.run_release(A, "/srv/rel-a")
+                cut_at = probe.trace.index("save forward") + 1
+            c.cut, c.after = cut_at, True
+            with self.assertRaises(Cut):
+                c.run_release(A, "/srv/rel-a")
+            c.cut = None
+            self.assertEqual((c.row(A)["stage"], c.boot, c.armed_for()), ("forward", 2, A))
+            self.assertEqual((c.system / WEB).read_text(), c.unit_text("/srv/gen-1", WEB))
+            code_b, said_b = c.run_release(B, "/srv/rel-b")
+            self.assertEqual((code_b, json.loads(said_b.splitlines()[-1])["error"], c.armed_for()),
+                             (1, "another_upgrade_is_unfinished", A))
+            self.assertEqual(c.run_release(A, "/srv/rel-a")[0], 5)
+            self.assertEqual((c.system / WEB).read_text(), c.unit_text("/srv/rel-a", WEB))
+            self.assertEqual(c.run_release(B, "/srv/rel-b")[0], 0)
+            self.assertEqual((c.boot, c.row(A)["stage"], c.row(B)["stage"], c.armed_for()), (3, "superseded", "done", None))
+
+        # 7. Defense in depth: Switch.advance() refuses settle("new") if completed generation already moved on.
+        s = Server()
+        s.done.update(stage="forward", owner=True, plan=PLAN)
+        s.boot = 3
+        before_files = dict(s.files)
+        with self.assertRaises(base.Stop) as caught:
+            switch.Switch(s, PLAN).run()
+        self.assertEqual((caught.exception.reason, caught.exception.status, s.files, s.trace),
+                         ("upgrade_generation_outdated", 1, before_files, []))
 
     def boots(self, s, until):
         """The server restarts and systemd obeys the real unit. `until(clock)` is

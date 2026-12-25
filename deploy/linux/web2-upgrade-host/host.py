@@ -240,6 +240,7 @@ class Host(Machine):
         takes an approval in its folder for done, so each attempt has its own."""
         if stage == "rolled_back":
             self.drop("candidate")
+            self.done.pop("stopped", None)
         self.save("stage", stage)
 
     def drop(self, first):
@@ -473,11 +474,16 @@ class Host(Machine):
     def boot_unit(self):
         return f"community-upgrade-{self.id}.service"
 
+    def site_up(self):
+        """One check, on this server first."""
+        origin = self.facts["origin"]
+        return healthy(origin, "127.0.0.1") or healthy(origin)
+
     def site_answers(self):
         """On this server first: behind some routers a server cannot reach its own
         public address, although visitors can."""
-        origin, deadline = self.facts["origin"], time.monotonic() + SITE_WAIT
-        while not (healthy(origin, "127.0.0.1") or healthy(origin)):
+        deadline = time.monotonic() + SITE_WAIT
+        while not self.site_up():
             if time.monotonic() >= deadline:
                 return False
             time.sleep(3)
