@@ -875,7 +875,7 @@ async function restoreLocalVideo(
     return;
   }
   if (!allowed) return;
-  let stored: R2Object | null;
+  let stored: Awaited<ReturnType<typeof service.ports.bucket.put>>;
   try {
     forgetVerifiedLocalVideo(service.ports.bucket, key);
     stored = await service.ports.bucket.put(key, new Uint8Array(bytes), {
