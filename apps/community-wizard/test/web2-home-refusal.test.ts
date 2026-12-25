@@ -86,7 +86,7 @@ test("the refusals of a return say what to do about the old server", async (t) =
   const post = await wizard(t, () => refusal());
   const said = async (code: string) => {
     const reply = await post();
-    assert.deepEqual([reply.status, reply.code], [409, code]);
+    assert.deepEqual([reply.status, reply.code], [code.endsWith("_unavailable") ? 503 : 409, code]);
     return (JSON.parse(reply.text) as { error: string }).error;
   };
   // The real lookup, whose failure was an ordinary error before.
@@ -103,7 +103,10 @@ test("the refusals of a return say what to do about the old server", async (t) =
   refusal = () => otherSites({ hostname: "community.example", own: [], old: [] });
   assert.match(await said("community_return_address_unread"), /address/);
   for (const [code, text] of [["community_return_too_early", /Wait five minutes/], ["community_return_old_site_answers", /old server still answers/],
-    ["community_return_keys_in_use", /old server is still running.*destroyed/]] as const) {
+    ["community_return_keys_in_use", /old server is still running.*destroyed/],
+    ["owner_authorization_outside_window", /Publishing has expired/],
+    ["media_storage_bucket_gone", /Change the storage key/],
+    ["web2_unknown_future_code", /This step didn’t finish/]] as const) {
     refusal = async () => assert.fail(code);
     assert.match(await said(code), text);
   }

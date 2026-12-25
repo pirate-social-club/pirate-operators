@@ -23,12 +23,13 @@ export type TelegramError =
 export function offersTelegramStep(input: {
   telegram: { state: string; generation: number } | null;
   skipped: boolean;
+  returned?: boolean;
 }): boolean {
-  const { telegram, skipped } = input;
+  const { telegram, skipped, returned } = input;
   return Boolean(
     !skipped &&
       telegram &&
-      telegram.generation === 0 &&
+      (telegram.generation === 0 || returned) &&
       (telegram.state === "disconnected" || telegram.state === "pending"),
   );
 }
@@ -42,13 +43,14 @@ export function opensTelegramFirst(input: {
   /** A save this browser sent is not finished, and the operator has not left
    * it for the finish page. */
   requested: boolean;
+  returned?: boolean;
 }): boolean {
-  const { telegram, skipped, requested } = input;
+  const { telegram, skipped, requested, returned } = input;
   if (!telegram) return false;
   if (requested) return true;
-  if (skipped && telegram.generation === 0) return false;
+  if (skipped && (telegram.generation === 0 || (returned && !telegram.pendingReplacement))) return false;
   return (
-    telegram.state === "pending" || Boolean(telegram.pendingReplacement) || offersTelegramStep({ telegram, skipped })
+    telegram.state === "pending" || Boolean(telegram.pendingReplacement) || offersTelegramStep({ telegram, skipped, returned })
   );
 }
 

@@ -784,8 +784,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
   }
 
   function toView(state: PersistedTelegramState): Web2TelegramBotView {
-    // Only the first bot is asked for.
-    const skipped = state.stepSkipped === true && state.generation === 0 ? { stepSkipped: true as const } : {};
+    const skipped = state.stepSkipped === true && state.state === "disconnected" ? { stepSkipped: true as const } : {};
     if (state.state === "disconnected" && state.pendingCandidate) {
       return {
         state: "pending",
@@ -1336,6 +1335,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         generation: highestGeneration(drained),
         lastAllocatedGeneration: highestGeneration(drained),
         disconnectedAt: now,
+        stepSkipped: true,
         updatedAt: now,
       };
       await saveState(next);

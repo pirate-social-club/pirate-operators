@@ -132,7 +132,7 @@ export async function hostedWizardFixture(
     scriptedApprovalExpiry?: boolean;
     failFirstApply?: boolean;
     /** Reads the public address as the scripted start replies. */
-    observeStart?(communityId: Hex): Promise<"running" | "unavailable">;
+    observeStart?(communityId: Hex): Promise<"running" | "starting" | "unavailable">;
     missingCustody?: boolean;
     /** False only to test fail-closed refusal when no speech vault is configured. */
     speech?: boolean;
@@ -162,6 +162,8 @@ export async function hostedWizardFixture(
     preVerifyDns?: boolean;
     /** The hostname the server was set up for, as the packaged service passes it. */
     serverHostname?: string;
+    /** True when this server came back from a copy of a lost server. */
+    returned?: boolean;
   } = {},
 ) {
   const directory = await mkdtemp(join(tmpdir(), "pw2-wizard-"));
@@ -820,6 +822,7 @@ export async function hostedWizardFixture(
       ...(options.signingPreflightTransport ? {} : { checkSigningOrigin: options.checkSigningOrigin ?? (async () => {}) }),
       notice,
       hostInstallationId:hostInstallationId,
+      ...(options.returned ? { returned: true } : {}),
       ...(signing && options.publishing ? { publishingDelivery: async () => {
         if (await options.publishingDelivery?.() === "waiting") return "waiting" as const;
         const saved = await readFile(join(directory, "web2-wizard-original.json"), "utf8").then(JSON.parse, () => null);

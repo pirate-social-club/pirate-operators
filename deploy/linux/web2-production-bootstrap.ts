@@ -12,6 +12,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { request as httpsRequest } from "node:https";
 import { dirname, isAbsolute, join } from "node:path";
+import { existsSync } from "node:fs";
 import { mkdir, open, readFile, realpath, rename, rm } from "node:fs/promises";
 import { createPublicClient, http, type Hex } from "viem";
 import { readRetryingFetch } from "../../packages/community/chain.ts";
@@ -1061,6 +1062,7 @@ export async function createProductionWeb2BootstrapInputs(
           waitingSongs: (communityId) => songsWaitingToPost(bindingPolicy.graph.stateRoots.database!, communityId),
           postRoom: () => readPostRoom(bindingPolicy),
           backupCopy: () => readBackupCopy(bindingPolicy.target.stateRoot),
+          ...(existsSync(join(bindingPolicy.bindingDirectory, "web2-return.json")) ? { returned: true } : {}),
           // The site runs without it, but Status must not hide that.
           ensMirrorDown: !named && !ensMirror && bindingPolicy.ensMirrorAdmissionSha256 !== undefined,
           ...(named ? {} : { handshake: redirect ? handshakeRecords(redirect, cfg.dns.serverIpv4) : null }),
