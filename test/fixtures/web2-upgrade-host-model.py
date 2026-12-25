@@ -1144,13 +1144,14 @@ class Upgrade(unittest.TestCase):
                     self.ends(s, 1 if flags else 2)
 
                 # 3. Writer on this server: old files on disk refuse before stop (also with --check).
+                release = {"root": "/srv/new", "writerFiles": expected}
                 old = {**files, "bee-proxy.mjs": b"old-proxy"}
                 write_writer(old)
                 write_stamp()
                 for flags in (("--check",), ()):
                     s = Server()
                     s.facts["writer"] = "here"
-                    s.done["release"] = {"writerFiles": expected}
+                    s.done["release"] = release
                     self.assertEqual(run_with(s, *flags), 1)
                     self.assertNotIn("terminate " + WEB, s.trace)
                     err = json.loads(s.said.splitlines()[-1])
@@ -1164,7 +1165,7 @@ class Upgrade(unittest.TestCase):
                 for flags in (("--check",), ()):
                     s = Server()
                     s.facts["writer"] = "here"
-                    s.done["release"] = {"writerFiles": expected}
+                    s.done["release"] = release
                     self.assertEqual(run_with(s, *flags), 1)
                     self.assertNotIn("terminate " + WEB, s.trace)
                     err = json.loads(s.said.splitlines()[-1])
@@ -1172,23 +1173,31 @@ class Upgrade(unittest.TestCase):
                     self.assertIn("--strip-components=4", err["command"])
                     self.ends(s, 1)
 
-                # 5. New files on disk, proxy not active or not listening.
+                # 5. New files on disk, proxy not active or not listening (also caught in Switch.check_approval).
                 write_stamp()
                 for flags in (("--check",), ()):
                     s = Server()
                     s.facts["writer"] = "here"
-                    s.done["release"] = {"writerFiles": expected}
+                    s.done["release"] = release
                     s.writer_ok = False
                     self.assertEqual(run_with(s, *flags), 1)
                     self.assertNotIn("terminate " + WEB, s.trace)
                     err = json.loads(s.said.splitlines()[-1])
                     self.assertEqual(err["error"], "live_writer_not_running")
                     self.ends(s, 1)
+                s = Server()
+                s.facts["writer"] = "here"
+                s.done["release"] = release
+                s.writer_ok = False
+                self.assertEqual(command(s), 1)
+                self.assertNotIn("terminate " + WEB, s.trace)
+                self.assertTrue(s.owner_approved())
+                self.ends(s, 1)
 
                 # 6. Updated on disk, active + listening, stamp matches: passes --check and full upgrade.
                 s = Server()
                 s.facts["writer"] = "here"
-                s.done["release"] = {"writerFiles": expected}
+                s.done["release"] = release
                 self.assertEqual((run_with(s, "--check"), s.trace), (0, []))
                 self.assertEqual(run_with(s), 0)
                 self.ends(s, 2)
