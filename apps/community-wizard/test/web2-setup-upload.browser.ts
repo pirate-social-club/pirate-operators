@@ -1,0 +1,837 @@
+import { test, expect, type Locator, type Page } from "@playwright/test";
+import assert from "node:assert/strict";
+import { generateKeyPairSync, randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  encodeAbiParameters,
+  encodeEventTopics,
+  erc6492SignatureValidatorByteCode,
+  keccak256,
+  stringToHex,
+  zeroAddress,
+  type Address,
+  type Hex,
+  type PublicClient,
+} from "viem";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { createWizardServer } from "../server/http.ts";
+import { createWeb2DnsSetup } from "../server/web2-dns-setup.ts";
+import { createWeb2Setup, type Web2Setup } from "../server/web2-setup.ts";
+import { acquireOperation, privateDirectory, processIdentity } from "../../../deploy/linux/backend-state.ts";
+import { openCommunityMediaVault } from "../../../deploy/linux/community-media-bootstrap.ts";
+import type { CommunitySpeechCredential } from "../../../deploy/linux/community-speech-credential.ts";
+import type { TrustAnchor } from "../../../deploy/linux/installed-records.ts";
+import { createManagedKeyClient, startManagedKeyAgent } from "../../../deploy/linux/managed-key-channel.ts";
+import type {
+  ConfiguredGrantSelection,
+  GrantAttachmentObservation,
+  ManagedOwnerGrantPort,
+  OwnerGrantScope,
+} from "../../../deploy/linux/web2-operator-inputs.ts";
+import type { Web2PrivatePracticePolicySelection } from "../../../deploy/linux/web2-private-practice-release.ts";
+import { configuredGrantSelection } from "../../../deploy/linux/web2-publishing-attachment.ts";
+import { openWeb2ConfigurationPins } from "../../../deploy/linux/web2-configuration-pins.ts";
+import { canonical, hashJson, hashText } from "../../../packages/community/common.ts";
+import { directoryV3Runtime } from "../../../packages/community/generated/directory-v3.ts";
+import { enrollmentTypedData, policyHash } from "../../../packages/community/hosted-enrollment.ts";
+import { preparePin } from "../../../packages/community/ipfs.ts";
+import { ownerAuthorizationTypedData } from "../../../packages/community/owner-authorization-typed-data.ts";
+import { directoryInstanceId } from "../../../packages/community/shared-identity.ts";
+import { directoryV3Abi, directoryV3Build, parseWeb2ProfileDocument } from "../../../packages/community/web2-directory.ts";
+import { prepareWeb2Registration } from "../../../packages/community/web2-registration-chain.ts";
+import type { LinuxWeb2Draft, LinuxWeb2PlanSummary } from "../../../packages/community-setup/linux-web2-profile.ts";
+import { danceSourceHash } from "../../../packages/dance-chain/v2/wire.ts";
+import { DANCE_PRIVATE_MEDIA_POLICY } from "../../../packages/dance/contracts.ts";
+import { digest } from "../../../packages/protocol/index.ts";
+import { ownerGrantDigest, validateOwnerGrant } from "../../../packages/release/owner-grant.ts";
+import { filebasePinLs } from "../../../test/fixtures/filebase-pin-ls.ts";
+import { a, h } from "../../../test/fixtures/web2-directory.ts";
+import { wizardInputs } from "../../../test/fixtures/web2-wizard-inputs.ts";
+
+// Real built Wizard UI + real createWizardServer + real createWeb2Setup + real
+// openWeb2ConfigurationPins + real openCommunityMediaVault. Only Filebase, the
+// chain RPC, the registrar, the installer and the grant service are simulated.
+// Ways this could fail: a refused configuration upload, a lost reply without
+// the file, a lost reply with the file after rotating away from a revoked key,
+// or a full storage followed by a new key leaves Try again stuck forever, or a
+// file already held by storage is sent twice.
+test.describe.configure({ timeout: 90_000 });
+
+const dist = fileURLToPath(new URL("../dist", import.meta.url));
+const NOW = 1_800_000_000;
+const KEY = h("d");
+const COMMUNITY_ID = directoryInstanceId(6343, KEY);
+const PUBLISHER = a("5");
+const LEARNING = a("7");
+const DANCE = a("8");
+const CAPTURE = a("9");
+const SIGNATURE = `0x${"11".repeat(65)}` as Hex;
+const SIGNING_ORIGIN = "https://signing.example";
+const REG_TX = h("2");
+const REG_BLOCK_HASH = h("3");
+const SAFE_BLOCK_HASH = h("a");
+
+type AddFault = "refused" | "lost-before" | "lost-after";
+
+const wire = (value: unknown): unknown =>
+  JSON.parse(JSON.stringify(value, (_k, v) => (typeof v === "bigint" ? String(v) : v)));
+
+function makeFilebase() {
+  const buckets = new Map<string, { pins: Set<string>; full: boolean }>();
+  const published = new Map<string, Uint8Array>();
+  let adds = 0;
+  let nextAddFault: AddFault | undefined;
+  return {
+    get adds() { return adds; },
+    key(token: string, sibling?: string) {
+      buckets.set(token, sibling ? buckets.get(sibling)! : { pins: new Set(), full: false });
+    },
+    revoke(token: string) { assert.ok(buckets.delete(token)); },
+    setFull(token: string, full: boolean) {
+      const bucket = buckets.get(token);
+      assert.ok(bucket);
+      bucket.full = full;
+    },
+    has(token: string, cid: string) { return buckets.get(token)?.pins.has(cid) ?? false; },
+    failNextAdd(fault: AddFault) { nextAddFault = fault; },
+    async send(request: Request) {
+      const url = new URL(request.url);
+      if (url.pathname.startsWith("/ipfs/")) {
+        const bytes = published.get(url.pathname.slice(6));
+        return bytes ? new Response(bytes.slice()) : new Response("missing", { status: 404 });
+      }
+      const token = request.headers.get("authorization")?.slice("Bearer ".length) ?? "";
+      const bucket = buckets.get(token);
+      if (!bucket) return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+      if (url.pathname === "/api/v0/add") {
+        adds++;
+        if (bucket.full)
+          return new Response(JSON.stringify({ error: "storage_quota_exceeded" }), { status: 402 });
+        const fault = nextAddFault;
+        nextAddFault = undefined;
+        if (fault === "refused")
+          return new Response(JSON.stringify({ error: "rate_limited" }), { status: 429 });
+        if (fault === "lost-before")
+          throw new Error("simulated lost add reply before storage");
+        const bytes = new Uint8Array(await ((await request.formData()).get("file") as File).arrayBuffer());
+        const cid = (await preparePin(bytes, "application/json")).uri.slice(7);
+        bucket.pins.add(cid);
+        published.set(cid, bytes);
+        if (fault === "lost-after")
+          throw new Error("simulated lost add reply after storage");
+        return Response.json({ Hash: cid });
+      }
+      assert.equal(url.pathname, "/api/v0/pin/ls");
+      return filebasePinLs(url, bucket.pins);
+    },
+  };
+}
+
+function grantPort(nowSeconds: number): ManagedOwnerGrantPort {
+  let selected: ConfiguredGrantSelection | undefined;
+  let attached = false;
+  const observe = async (selectionDigest: Hex): Promise<GrantAttachmentObservation> => {
+    assert.ok(selected && selected.selectionDigest === selectionDigest);
+    return {
+      selectionDigest,
+      grantDigest: selected.grant.sha256,
+      admissionReference: selected.admissionReference,
+      state: attached ? "attached" : "absent",
+    };
+  };
+  return {
+    async prepare(scope: OwnerGrantScope) {
+      const draftGrant = {
+        schema: "pirate.owner-publishing-grant/1" as const,
+        sha256: "0x" + "00".repeat(32),
+        communityId: scope.communityId,
+        communityOrigin: scope.origin,
+        ownerWallet: scope.ownerWallet,
+        policy: scope.policy,
+        destination: { chainId: scope.chainId, postsContract: scope.postsContract, publisher: scope.publisher },
+        validFrom: nowSeconds - 60,
+        expiresAt: nowSeconds + 7200,
+        limits: {
+          songs: 3,
+          pinAdds: 20,
+          pinBytes: String(128 * 1024 * 1024),
+          recognitionRequests: 12,
+          postFeeWei: "100000000000000",
+        },
+      };
+      const grant = validateOwnerGrant({ ...draftGrant, sha256: ownerGrantDigest(draftGrant) });
+      const body = {
+        schema: "pirate.web2-configured-owner-grant/1" as const,
+        scope,
+        grant,
+        admissionReference: `local-fixture-grant:${grant.sha256.slice(2, 18)}`,
+      };
+      const selection = configuredGrantSelection({ ...body, selectionDigest: hashJson(body) }, scope);
+      selected = selection;
+      return selection;
+    },
+    reconcile: observe,
+    async attach(selectionDigest) {
+      await observe(selectionDigest);
+      attached = true;
+      return observe(selectionDigest);
+    },
+  };
+}
+
+const cleanups: Array<() => unknown> = [];
+test.afterEach(async () => {
+  for (let cleanup = cleanups.pop(); cleanup; cleanup = cleanups.pop()) await cleanup();
+});
+
+async function setupFixture() {
+  const root = await mkdtemp(join(tmpdir(), "web2-setup-upload-"));
+  await privateDirectory(root);
+  for (const name of ["lease", "keys", "handoff", "pins", "wizard", "dns"])
+    await mkdir(join(root, name), { mode: 0o700 });
+  const identity = await processIdentity(process.pid);
+  assert(identity);
+  const installationId = "setup-upload-" + randomBytes(8).toString("hex");
+  const lease = await acquireOperation(join(root, "lease"), "setup-upload", installationId, { disposable: true }, identity.pidNamespace);
+  const pair = generateKeyPairSync("ed25519");
+  const issuer = pair.privateKey.export({ format: "der", type: "pkcs8" });
+  const trust: TrustAnchor = {
+    keyId: "setup-upload-issuer",
+    spki: pair.publicKey.export({ format: "der", type: "spki" }).toString("base64"),
+  };
+  await writeFile(join(root, "keys/host-issuer"), issuer, { mode: 0o600 });
+  const master = randomBytes(32);
+  await writeFile(join(root, "keys/community-media"), master, { mode: 0o600 });
+  master.fill(0);
+  const authenticationKey = randomBytes(32);
+  const agent = await startManagedKeyAgent({
+    socket: join(root, "keys/agent.sock"),
+    directory: join(root, "keys"),
+    installationId,
+    authenticationKey,
+    lease,
+    keys: [{ ref: "community-media", generation: 1, path: join(root, "keys/community-media"), bytes: 32 }],
+    signingKeyFile: join(root, "keys/host-issuer"),
+    trust,
+    permittedProfileDigests: new Set(),
+    capturedRoots: [join(root, "pins")],
+  });
+  const key = await createManagedKeyClient({
+    socket: join(root, "keys/agent.sock"),
+    installationId,
+    authenticationKey,
+    lease,
+    web2SigningDirectory: join(root, "handoff"),
+  });
+  const filebase = makeFilebase();
+  filebase.key("token-1");
+  const vault = await openCommunityMediaVault({
+    stateRoot: join(root, "pins"),
+    lease,
+    channel: key,
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId,
+    send: filebase.send,
+  });
+  const pins = await openWeb2ConfigurationPins({
+    stateRoot: join(root, "pins"),
+    vault,
+    lease,
+    installationId,
+    send: filebase.send,
+  });
+  cleanups.push(async () => {
+    await pins.close();
+    vault.dispose();
+    key.dispose();
+    await agent.close();
+    await rm(root, { recursive: true, force: true });
+  });
+
+  const saved = await vault.checkAndSave({ requestId: "11".repeat(16), token: "token-1", baseGeneration: null });
+  assert.equal(saved.state, "saved");
+
+  let txt = "";
+  const dns = await createWeb2DnsSetup({
+    directory: join(root, "dns"),
+    serverIpv4: "203.0.113.10",
+    resolver: {
+      resolveTxt: async () => [[txt]],
+      resolve4: async () => ["203.0.113.10"],
+      resolve6: async () => [],
+    },
+  });
+  await dns.select({ name: "Upload test", hostname: "community.example.com" });
+  txt = dns.snapshot().challenge!.value;
+  await dns.check();
+
+  const ownerAccount = privateKeyToAccount(generatePrivateKey());
+  const controller = ownerAccount.address.toLowerCase() as Address;
+  const base = await wizardInputs();
+  const directory = base.policy.deployment.directory.toLowerCase() as Address;
+  const dirCodeHash = directoryV3Build.runtimeCodeHash;
+  const deploymentBlock = BigInt(base.policy.deployment.deploymentBlock);
+
+  const template: Web2PrivatePracticePolicySelection = {
+    schema: "pirate.web2-private-practice-policy/1",
+    learning: {
+      study: true,
+      karaoke: true,
+      contract: LEARNING,
+      releaseHash: digest({ release: "setup-upload-test" }),
+      speechAdmission: { keyGeneration: "gen-1", dailyUnits: 50, websiteStudyReservedUnits: 10, telegramTrialUnits: 0 },
+      speechBudget: { service: "operator", className: "SpeechBudget" },
+      karaokeOperator: {
+        service: "operator",
+        stateRoot: "/tmp/operator",
+        address: controller,
+        issuerAddress: PUBLISHER,
+        communityAddress: controller,
+        paymentChainId: 6343,
+        signatureChainId: 6343,
+        paymentToken: "0x00000000000000000000000000000001" as Address,
+        rpcUrl: "https://rpc.example",
+        signerKeyFile: "/tmp/karaoke.key",
+        operatorKeyFile: "/tmp/operator.key",
+        quoteValidFrom: NOW - 3600,
+        quoteValidUntil: NOW + 3600,
+      },
+    },
+    dance: {
+      policy: {
+        version: "pirate.dance-private-policy/2",
+        configurationRevision: 2,
+        rulesEpoch: 0,
+        mediaEpoch: 0,
+        captureTtlMs: 600_000,
+        consent: {
+          version: "private-review-v2",
+          termsHash: hashText("Private practice terms."),
+          publicityPolicyHash: hashText("setup-upload-publicity/2"),
+          text: "Private practice terms.",
+          admission: "admitted",
+        },
+        rulesDocument: "private-rules-v2",
+        rubricText: "Stay on rhythm.",
+        mediaPolicyDocument: canonical(DANCE_PRIVATE_MEDIA_POLICY),
+      },
+      source: (() => {
+        const domain = { chainId: 6343n, verifier: DANCE, communityId: COMMUNITY_ID };
+        const pin = {
+          directory,
+          directoryRuntimeHash: dirCodeHash,
+          learningRecords: LEARNING,
+          learningRecordsRuntimeHash: dirCodeHash,
+          posts: base.deployment.posts.address,
+          postsRuntimeHash: base.deployment.posts.runtimeCodeHash,
+          executionRule: keccak256(stringToHex("directory-current-publisher/1")),
+          deploymentBlock,
+          runtimeCodeHash: dirCodeHash,
+        };
+        return {
+          schema: "pirate.dance-canonical-source/2" as const,
+          domain: { chainId: "6343", verifier: DANCE, communityId: COMMUNITY_ID },
+          pin: { ...pin, deploymentBlock: String(deploymentBlock) },
+          sourceHash: danceSourceHash(domain, pin),
+          capturePolicy: CAPTURE,
+          capturePolicyRuntimeHash: hashText("cp-runtime"),
+        };
+      })(),
+      rendererService: "dance-renderer",
+      rendererStateRoot: "/tmp/dance-renderer",
+      publisherKeyFile: "/tmp/dance-pub.key",
+    },
+  };
+
+  let rev1:
+    | { communityKey: Hex; installationId: Hex; uri: string; sha256: Hex; origin: string }
+    | undefined;
+  let identityPayload: Record<string, unknown> = {};
+  let planSummary: LinuxWeb2PlanSummary | undefined;
+  let pauseFirstPin = false;
+  let lastPin: { operationId: Hex; uri: string } | undefined;
+
+  const makeConfigLog = () => {
+    assert(rev1);
+    const eventAbi = directoryV3Abi.find((item) => item.type === "event" && item.name === "ConfigurationPublished")!;
+    const topics = encodeEventTopics({ abi: directoryV3Abi, eventName: "ConfigurationPublished", args: { communityId: COMMUNITY_ID } });
+    const data = encodeAbiParameters(
+      eventAbi.inputs.filter((item) => !item.indexed),
+      [1n, controller, PUBLISHER, zeroAddress, zeroAddress, rev1.sha256, rev1.uri],
+    );
+    return {
+      address: directory,
+      topics,
+      data,
+      blockNumber: deploymentBlock + 1n,
+      blockHash: REG_BLOCK_HASH,
+      transactionHash: REG_TX,
+      logIndex: 0,
+      removed: false,
+      args: {
+        communityId: COMMUNITY_ID,
+        revision: 1n,
+        controller,
+        publisher: PUBLISHER,
+        operatorPayments: zeroAddress,
+        learningRecords: zeroAddress,
+        sha256Digest: rev1.sha256,
+        uri: rev1.uri,
+      },
+    };
+  };
+  const makeOriginLog = () => {
+    assert(rev1);
+    const eventAbi = directoryV3Abi.find((item) => item.type === "event" && item.name === "OriginConfigured")!;
+    const topics = encodeEventTopics({ abi: directoryV3Abi, eventName: "OriginConfigured", args: { communityId: COMMUNITY_ID } });
+    const data = encodeAbiParameters(
+      eventAbi.inputs.filter((item) => !item.indexed),
+      [1n, { sha256Digest: hashText(rev1.origin), revision: 1n, controllerRevision: 1n }],
+    );
+    return {
+      address: directory,
+      topics,
+      data,
+      blockNumber: deploymentBlock + 1n,
+      blockHash: REG_BLOCK_HASH,
+      transactionHash: REG_TX,
+      logIndex: 1,
+      removed: false,
+    };
+  };
+
+  const mockClient = {
+    getChainId: async () => 6343,
+    getBalance: async () => 10n ** 18n,
+    getGasPrice: async () => 1n,
+    getCode: async () => directoryV3Runtime,
+    call: async ({ data }: { data?: Hex }) => {
+      assert(data?.startsWith(erc6492SignatureValidatorByteCode));
+      return { data: "0x01" as Hex };
+    },
+    getBlock: async ({ blockTag, blockNumber }: { blockTag?: string; blockNumber?: bigint }) => {
+      if (blockTag === "safe" || blockTag === "latest" || blockNumber === deploymentBlock + 10n)
+        return { number: deploymentBlock + 10n, hash: SAFE_BLOCK_HASH, parentHash: h("9"), timestamp: BigInt(NOW - 5), transactions: [] };
+      return { number: deploymentBlock + 1n, hash: REG_BLOCK_HASH, parentHash: h("9"), timestamp: BigInt(NOW - 30), transactions: [] };
+    },
+    getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
+      const regBlock = deploymentBlock + 1n;
+      return rev1 && regBlock >= fromBlock && regBlock <= toBlock ? [makeConfigLog()] : [];
+    },
+    getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
+      assert.equal(hash, REG_TX);
+      return {
+        status: "success",
+        transactionHash: REG_TX,
+        blockNumber: deploymentBlock + 1n,
+        blockHash: REG_BLOCK_HASH,
+        logs: [makeConfigLog(), makeOriginLog()],
+      };
+    },
+    readContract: async ({ address: target, functionName }: { address: Address; functionName: string }) => {
+      const addr = target.toLowerCase();
+      if (addr === directory) {
+        assert(rev1);
+        switch (functionName) {
+          case "getCommunity":
+            return {
+              configurationRevision: 1n,
+              listed: true,
+              listingRevision: 1n,
+              configuration: {
+                controller,
+                publisher: PUBLISHER,
+                operatorPayments: zeroAddress,
+                learningRecords: zeroAddress,
+                sha256Digest: rev1.sha256,
+                uri: rev1.uri,
+              },
+            };
+          case "getBinding":
+            return { communityKey: rev1.communityKey, installationId: rev1.installationId };
+          case "getOrigin":
+            return { sha256Digest: hashText(rev1.origin), revision: 1n, controllerRevision: 1n };
+          case "isDiscoverable":
+          case "isWeb2Verified":
+          case "isHnsVerified":
+            return false;
+          case "getWeb2Verification":
+            return [0n, { originHash: h("0"), observedAt: 0n, validUntil: 0n }] as const;
+          case "getHnsAttachment":
+            return [0n, { nameHash: h("0"), observedAt: 0n, validUntil: 0n }] as const;
+          case "getWeb2ProofAuthority":
+          case "getHnsProofAuthority":
+            return [base.policy.registrar, 3n, 0n] as const;
+          case "getWeb2ProofGeneration":
+          case "getHnsProofGeneration":
+            return 1n;
+        }
+      }
+      if (addr === LEARNING) {
+        if (functionName === "communityId") return COMMUNITY_ID;
+        if (functionName === "isAdmitted") return true;
+      }
+      if (addr === DANCE) {
+        if (functionName === "communityId") return COMMUNITY_ID;
+        if (functionName === "learningRecords") return LEARNING;
+        if (functionName === "isAdmitted") return true;
+      }
+      throw new Error(`unexpected readContract ${target}.${functionName}`);
+    },
+  } as unknown as PublicClient;
+
+  const transport: typeof fetch = async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+    if (path === "/prepare") {
+      const parsed = parseWeb2ProfileDocument(body.profile);
+      const plan = prepareWeb2Registration(
+        parsed,
+        body.config,
+        String(body.uri),
+        base.policy.registrar,
+        BigInt(base.policy.registrarRevision),
+      );
+      rev1 = {
+        communityKey: parsed.communityKey,
+        installationId: parsed.installationId,
+        uri: plan.uri,
+        sha256: hashJson(plan.config),
+        origin: plan.config.app.origin,
+      };
+      const enrollment = {
+        schema: "pirate.hosted-enrollment/1" as const,
+        id: hashText(`hosted-enrollment:${plan.commitment}`),
+        inviteId: null,
+        allowanceId: null,
+        expiresAt: NOW + base.policy.challengeSeconds,
+        policyHash: policyHash(base.policy),
+        noticeSha256: base.policy.noticeSha256,
+        plan,
+      };
+      identityPayload = {
+        enrollmentId: enrollment.id,
+        communityId: plan.profile.communityId,
+        installationId: plan.profile.installationId,
+        profile: body.profile,
+        configurationUri: plan.uri,
+      };
+      return Response.json({
+        schema: enrollment.schema,
+        enrollmentId: enrollment.id,
+        expiresAt: enrollment.expiresAt,
+        typedData: wire(enrollmentTypedData(enrollment)),
+      });
+    }
+    if (path === "/readiness")
+      return Response.json({ schema: "pirate.hosted-enrollment-readiness/1", enrollmentId: body.enrollmentId, registration: "open" });
+    assert(path === "/redeem" || path === "/status", `unexpected hosted path ${path}`);
+    return Response.json({
+      schema: "pirate.hosted-enrollment-status/1",
+      ...identityPayload,
+      operations: [
+        {
+          kind: "registration",
+          state: "consumed",
+          transactionHash: REG_TX,
+          receipt: {
+            transactionHash: REG_TX,
+            blockNumber: String(deploymentBlock + 1n),
+            blockHash: REG_BLOCK_HASH,
+          },
+        },
+      ],
+    });
+  };
+
+  const chainAuthority = {
+    client: mockClient,
+    send: filebase.send,
+    now: () => BigInt(NOW),
+    maxSafeBlockAgeSeconds: 600n,
+    deployment: { ...base.policy.deployment, deploymentBlock: String(deploymentBlock) },
+    registrar: base.policy.registrar,
+    registrarRevision: 3n,
+  };
+  const observed = () => ({
+    planId: planSummary!.planId,
+    planDigest: planSummary!.planDigest,
+    installationId: planSummary!.installationId,
+    state: "running" as const,
+  });
+
+  const setup = await createWeb2Setup(join(root, "wizard"), {
+    ...base,
+    dns,
+    transport,
+    clock: () => NOW,
+    preassignedCommunityKey: KEY,
+    checkCommunityUnregistered: async () => {},
+    signingOrigin: SIGNING_ORIGIN,
+    checkSigningOrigin: async () => {},
+    mediaStorage: vault,
+    speechCredential: {
+      status: async () => ({
+        generation: 1,
+        savedAt: NOW,
+        check: { responseSha256: "a".repeat(64), checkedAt: NOW },
+        observation: { outcome: "ok", checkedAt: NOW },
+        definitiveObservation: { outcome: "ok", checkedAt: NOW },
+      }),
+    } as unknown as CommunitySpeechCredential,
+    publisherProof: {
+      selected: async () => ({ address: PUBLISHER, custodyBindingDigest: h("7") }),
+      signEnrollment: async () => assert.fail("unexpected publisher signature"),
+    },
+    pinConfiguration: async (pin) => {
+      lastPin = { operationId: pin.operationId, uri: pin.uri };
+      if (pauseFirstPin) throw new Error("paused before first configuration upload");
+      await pins.pin(pin);
+    },
+    installation: {
+      stateWriterConflicts: async () => [],
+      async prepare(value) {
+        const draft = value as LinuxWeb2Draft;
+        planSummary = {
+          planId: "plan-1",
+          planDigest: "a".repeat(64),
+          installationId: base.hostInstallationId!,
+          binding: {
+            generation: 1,
+            planId: "plan-1",
+            durableScope: "1".repeat(64),
+            releaseArtifactDigest: h("b"),
+            releaseSourceDigest: h("c"),
+            targetDigest: "d".repeat(64),
+            hostFingerprint: "e".repeat(64),
+          },
+          summary: {
+            communityId: draft.enrollment.communityId,
+            origin: draft.origin,
+            name: draft.name,
+            controller: draft.configuration.controller,
+            publisher: draft.configuration.publisher,
+            registrationTransaction: null,
+            verifiedListing: false,
+            namesEnabled: false,
+            learningEnabled: false,
+            danceEnabled: false,
+          },
+        };
+        return planSummary;
+      },
+      apply: async () => observed(),
+      status: async () => observed(),
+      close: async () => {},
+    },
+    publishing: {
+      chain: { ...chainAuthority, initialSetup: true },
+      grants: grantPort(NOW),
+      authenticateEnrollment: async () => {},
+      activate: async () => {},
+    },
+    activation: {
+      template,
+      chain: chainAuthority,
+      activate: async () => assert.fail("unexpected activation"),
+    },
+  });
+  cleanups.push(() => setup.settled());
+
+  const send = (action: string, body: Record<string, unknown> = {}) =>
+    setup.send(action, { ...body, revision: setup.snapshot().revision });
+  const selection = { controller, publisher: PUBLISHER, noticeAccepted: true };
+
+  return {
+    setup,
+    filebase,
+    pins,
+    send,
+    lastPin: () => lastPin!,
+    /** Saves the rev 1 enrollment request without having touched setup_pins yet,
+     * so loading the Wizard page triggers the first configuration upload. */
+    async stageRev1() {
+      pauseFirstPin = true;
+      await assert.rejects(send("prepare", selection), /paused before first configuration upload/);
+      pauseFirstPin = false;
+      assert.equal(setup.snapshot().enrollmentStep, "prepare");
+      assert.equal(filebase.adds, 0);
+    },
+    /** Completes rev 1, installation, registration and publishing so loading the
+     * Wizard page triggers the rev 2 configuration upload (activation-prepare). */
+    async stageRev2() {
+      await send("prepare", selection);
+      await send("authorize", { signature: SIGNATURE });
+      await send("installation-prepare");
+      await send("install", { planId: "plan-1", planDigest: "a".repeat(64), approved: true, installationSignature: SIGNATURE });
+      const prepared = await send("publishing-prepare", { ownerWallet: controller, rolesReviewed: true });
+      const typed = ownerAuthorizationTypedData(prepared.publishing!.authorization, {
+        schema: "pirate.community-config/4",
+        chainId: 6343,
+        directory,
+        communityId: COMMUNITY_ID,
+      });
+      const sig = await ownerAccount.signTypedData(typed);
+      await send("publishing-authorize", { signature: sig, requestDigest: prepared.publishing!.requestDigest, reviewed: true });
+      await send("publishing-attach");
+      assert.equal(setup.snapshot().publishing?.live, true);
+      assert.equal(setup.snapshot().publishing?.attached, true);
+      assert.equal(setup.snapshot().activation?.prepared, false);
+    },
+  };
+}
+
+async function openWizard(page: Page, setup: Web2Setup) {
+  const server = createWizardServer(
+    undefined,
+    dist,
+    { infisical: false, cloudflare: false },
+    { web2: setup, authorizeWeb2: async () => {} },
+  );
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  cleanups.push(async () => {
+    server.closeAllConnections();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  });
+  await page.context().route(`${SIGNING_ORIGIN}/**`, (route) =>
+    route.fulfill({ contentType: "text/html", body: "<title>Simulated signing site</title>" }),
+  );
+  const posts: string[] = [];
+  page.on("request", (request) => {
+    if (request.method() === "POST")
+      posts.push(new URL(request.url()).pathname.replace("/api/web2/", ""));
+  });
+  const { port } = server.address() as AddressInfo;
+  await page.goto(`http://127.0.0.1:${port}/?setup=linux-web2`);
+  return posts;
+}
+
+const heading = (page: Page, name: string) => page.getByRole("heading", { level: 1, name, exact: true });
+const button = (page: Page, name: string) => page.getByRole("button", { name, exact: true });
+const shown = (locator: Locator) => expect(locator).toBeVisible({ timeout: 20_000 });
+
+const configurations = [
+  {
+    name: "first configuration (rev 1)",
+    stage: (f: Awaited<ReturnType<typeof setupFixture>>) => f.stageRev1(),
+    retryAction: "resume-prepare",
+    nextHeading: "Register your community",
+  },
+  {
+    name: "second configuration (rev 2)",
+    stage: (f: Awaited<ReturnType<typeof setupFixture>>) => f.stageRev2(),
+    retryAction: "activation-prepare",
+    nextHeading: "Turn on Study, Karaoke and Dance",
+  },
+] as const;
+
+for (const cfg of configurations) {
+  test(`${cfg.name}: Try again sends again after a refused upload`, async ({ page }) => {
+    const f = await setupFixture();
+    await cfg.stage(f);
+    const addsBefore = f.filebase.adds;
+    f.filebase.failNextAdd("refused");
+
+    const posts = await openWizard(page, f.setup);
+    await shown(heading(page, "Setup stopped"));
+    expect(f.filebase.adds).toBe(addsBefore + 1);
+    expect((await f.pins.journal(f.lastPin().operationId))?.state).toBe("uncertain");
+
+    await button(page, "Try again").click();
+    await shown(heading(page, cfg.nextHeading));
+    expect(f.filebase.adds).toBe(addsBefore + 2);
+    expect(posts.filter((p) => p === cfg.retryAction)).toHaveLength(2);
+    const journal = await f.pins.journal(f.lastPin().operationId);
+    expect(journal?.state).toBe("confirmed");
+    expect(journal?.generation).toBe(1);
+  });
+
+  test(`${cfg.name}: Try again sends again after a lost reply when storage does not have the file`, async ({ page }) => {
+    const f = await setupFixture();
+    await cfg.stage(f);
+    const addsBefore = f.filebase.adds;
+    f.filebase.failNextAdd("lost-before");
+
+    const posts = await openWizard(page, f.setup);
+    await shown(heading(page, "Setup stopped"));
+    expect(f.filebase.adds).toBe(addsBefore + 1);
+    expect((await f.pins.journal(f.lastPin().operationId))?.providerReceipt).toBeNull();
+
+    await button(page, "Try again").click();
+    await shown(heading(page, cfg.nextHeading));
+    expect(f.filebase.adds).toBe(addsBefore + 2);
+    expect(posts.filter((p) => p === cfg.retryAction)).toHaveLength(2);
+    const journal = await f.pins.journal(f.lastPin().operationId);
+    expect(journal?.state).toBe("confirmed");
+    expect(journal?.generation).toBe(1);
+  });
+
+  test(`${cfg.name}: Try again finds a file already stored after a lost reply without sending twice`, async ({ page }) => {
+    // Same storage key: found and not sent again.
+    const same = await setupFixture();
+    await cfg.stage(same);
+    const sameAdds = same.filebase.adds;
+    same.filebase.failNextAdd("lost-after");
+
+    await openWizard(page, same.setup);
+    await shown(heading(page, "Setup stopped"));
+    expect(same.filebase.adds).toBe(sameAdds + 1);
+
+    await button(page, "Try again").click();
+    await shown(heading(page, cfg.nextHeading));
+    expect(same.filebase.adds).toBe(sameAdds + 1);
+    expect((await same.pins.journal(same.lastPin().operationId))?.state).toBe("confirmed");
+
+    // Rotated key for the same bucket after revoking the original key: still found and not sent again.
+    const rotated = await setupFixture();
+    await cfg.stage(rotated);
+    const rotatedAdds = rotated.filebase.adds;
+    rotated.filebase.failNextAdd("lost-after");
+
+    await openWizard(page, rotated.setup);
+    await shown(heading(page, "Setup stopped"));
+    expect(rotated.filebase.adds).toBe(rotatedAdds + 1);
+
+    rotated.filebase.key("token-1b", "token-1");
+    await rotated.send("storage-save", { requestId: "22".repeat(16), token: "token-1b", baseGeneration: 1 });
+    rotated.filebase.revoke("token-1");
+
+    await button(page, "Try again").click();
+    await shown(heading(page, cfg.nextHeading));
+    expect(rotated.filebase.adds).toBe(rotatedAdds + 1);
+    const journal = await rotated.pins.journal(rotated.lastPin().operationId);
+    expect(journal?.state).toBe("confirmed");
+    expect(journal?.generation).toBe(2);
+  });
+
+  test(`${cfg.name}: Try again sends with a new storage key after a full storage refused the upload`, async ({ page }) => {
+    const f = await setupFixture();
+    await cfg.stage(f);
+    const addsBefore = f.filebase.adds;
+    f.filebase.setFull("token-1", true);
+
+    const posts = await openWizard(page, f.setup);
+    await shown(heading(page, "Setup stopped"));
+    expect(f.filebase.adds).toBe(addsBefore + 1);
+    expect((await f.pins.journal(f.lastPin().operationId))?.providerReceipt?.status).toBe(402);
+
+    // Bucket 1 stays full; the owner enters a new key for a fresh bucket and clicks Try again.
+    f.filebase.key("token-2");
+    await f.send("storage-save", { requestId: "33".repeat(16), token: "token-2", baseGeneration: 1 });
+
+    await button(page, "Try again").click();
+    await shown(heading(page, cfg.nextHeading));
+    expect(f.filebase.adds).toBe(addsBefore + 2);
+    expect(posts.filter((p) => p === cfg.retryAction)).toHaveLength(2);
+    const pin = f.lastPin();
+    const journal = await f.pins.journal(pin.operationId);
+    expect(journal?.state).toBe("confirmed");
+    expect(journal?.generation).toBe(2);
+    expect(f.filebase.has("token-2", pin.uri.slice(7))).toBe(true);
+  });
+}
