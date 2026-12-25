@@ -47,8 +47,8 @@ export function withInstalledPaidLive(
       const [status, writable, quoted] = await Promise.allSettled([
         issuer.status(), requireWritable(), quote(scope),
       ]);
-      const node = settled(status);
       settled(writable);
+      const node = settled(status);
       const terms = settled(quoted);
       if (node.owner !== scope.owner || Math.abs(node.syncedBlock - (terms.first - 1)) > 12)
         throw new Error("live_order_unavailable");

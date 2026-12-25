@@ -810,25 +810,35 @@ test('bee proxy, offline', parallel, async t => {
     }
   })
 
-  it('a full disk refuses new bindings while keeping already-bound streams alive, and retries without restart', async t => {
+  let fullDisk = Promise.resolve()
+  const onFullDisk = work => {
+    const run = fullDisk.then(work, work)
+    fullDisk = run.catch(() => {})
+    return run
+  }
+
+  it('a full disk refuses new bindings while keeping already-bound streams alive, and retries without restart', t => onFullDisk(async () => {
     const dir = mkdtempSync('/tmp/full/bindings-')
     const r = await rig(t, { batchBindingsFile: provision(bound, dir) })
     assert.equal(await r.up(tokens.a, batchA), 201)
     const filler = openSync('/tmp/full/filler', 'w')
-    assert.throws(() => { for (;;) writeSync(filler, Buffer.alloc(4096)) }, { code: 'ENOSPC' })
-    // New binding fails closed with 503 and sends nothing to Bee.
-    await r.refused(503, segment, upload(tokens.b, batchB), 'POST', 'x')
-    // Already-bound active broadcast keeps uploading; another site is still refused 403.
-    assert.equal(await r.up(tokens.a, batchA), 201)
-    await r.refused(403, segment, upload(tokens.b, batchA), 'POST', 'x')
-    assert.deepEqual(boundIn(r.file), JSON.parse(bound).bindings)
-    // Free space returns: next attempt retries the write automatically without a restart.
-    closeSync(filler)
-    rmSync('/tmp/full/filler')
+    try {
+      assert.throws(() => { for (;;) writeSync(filler, Buffer.alloc(4096)) }, { code: 'ENOSPC' })
+      // New binding fails closed with 503 and sends nothing to Bee.
+      await r.refused(503, segment, upload(tokens.b, batchB), 'POST', 'x')
+      // Already-bound active broadcast keeps uploading; another site is still refused 403.
+      assert.equal(await r.up(tokens.a, batchA), 201)
+      await r.refused(403, segment, upload(tokens.b, batchA), 'POST', 'x')
+      assert.deepEqual(boundIn(r.file), JSON.parse(bound).bindings)
+    } finally {
+      // Free space returns: next attempt retries the write automatically without a restart.
+      closeSync(filler)
+      rmSync('/tmp/full/filler', { force: true })
+    }
     assert.equal(await r.up(tokens.a, batchB), 201)
     assert.equal(boundIn(r.file)[batchB].site, siteA.id)
     await r.refused(403, segment, upload(tokens.b, batchB), 'POST', 'x')
-  })
+  }))
 
   // The sync that must not be taken as proof that the store can be written.
   const bareSync = async dir => {
@@ -1047,16 +1057,21 @@ test('bee proxy, offline', parallel, async t => {
     await ro.refused(503, checkPath, writer(tokens.a, { 'content-length': '0' }), 'POST')
 
     // Full disk fails with 503, keeps bound uploads alive, and recovers once space returns.
-    const fullDir = mkdtempSync('/tmp/full/check-')
-    const fullRig = await rig(t, { batchBindingsFile: provision(bound, fullDir) })
-    assert.equal((await checkCall(fullRig, tokens.a)).status, 200)
-    const filler = openSync('/tmp/full/check-filler', 'w')
-    assert.throws(() => { for (;;) writeSync(filler, Buffer.alloc(4096)) }, { code: 'ENOSPC' })
-    await fullRig.refused(503, checkPath, writer(tokens.a, { 'content-length': '0' }), 'POST')
-    assert.equal(await fullRig.up(tokens.a, batchA), 201)
-    closeSync(filler)
-    rmSync('/tmp/full/check-filler')
-    assert.equal((await checkCall(fullRig, tokens.a)).status, 200)
+    await onFullDisk(async () => {
+      const fullDir = mkdtempSync('/tmp/full/check-')
+      const fullRig = await rig(t, { batchBindingsFile: provision(bound, fullDir) })
+      assert.equal((await checkCall(fullRig, tokens.a)).status, 200)
+      const filler = openSync('/tmp/full/check-filler', 'w')
+      try {
+        assert.throws(() => { for (;;) writeSync(filler, Buffer.alloc(4096)) }, { code: 'ENOSPC' })
+        await fullRig.refused(503, checkPath, writer(tokens.a, { 'content-length': '0' }), 'POST')
+        assert.equal(await fullRig.up(tokens.a, batchA), 201)
+      } finally {
+        closeSync(filler)
+        rmSync('/tmp/full/check-filler', { force: true })
+      }
+      assert.equal((await checkCall(fullRig, tokens.a)).status, 200)
+    })
 
     // Store at its 1 MiB limit refuses the check even though the existing file is valid.
     const each = bound.length - empty.length + 1

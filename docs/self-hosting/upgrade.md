@@ -2,6 +2,8 @@
 
 One command brings a server to a downloaded release. The owner approves once. The site is offline for some minutes, and then the new version is there, or the old version is back with all its data.
 
+If the site has paid Live, update its storage writer first while no Live is running, then run `community-upgrade` below; see [What it does not do](#what-it-does-not-do) for the command.
+
 You need the commit of the release and its release digest. Get both from the person who approved the release, never from the page of the download, because somebody who can edit that page could change both. Then run:
 
 ```sh

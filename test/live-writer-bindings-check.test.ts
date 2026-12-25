@@ -163,6 +163,7 @@ for await (const line of rl) {
 interface ProxyControl {
   port: number;
   ctl(req: Record<string, unknown>): Promise<unknown>;
+  stop(): Promise<void>;
   stat(): Promise<{ exists: boolean; ino?: number; text?: string; hasNext: boolean }>;
   raw(path: string, method: string, headers: Record<string, string>, body?: Buffer | string): Promise<{ status: number; body: string }>;
   upload(token: string, batch: string): Promise<number>;
@@ -217,12 +218,23 @@ async function startMountedProxy(
     assert.ok(reply.ok, `proxy control ${String(req.cmd)} failed: ${reply.error ?? ""}`);
     return reply.result;
   };
-  t.after(async () => {
-    if (child.exitCode === null) {
-      try { await ctl({ cmd: "quit" }); } catch { child.kill("SIGKILL"); }
-      await Promise.race([once(child, "exit"), new Promise((resolve) => setTimeout(resolve, 2_000))]);
-      if (child.exitCode === null) child.kill("SIGKILL");
+  const stop = async () => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const exited = once(child, "exit");
+    try { await ctl({ cmd: "quit" }); } catch { child.kill("SIGKILL"); }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([exited, new Promise<void>((resolve) => { timer = setTimeout(resolve, 2_000); })]);
+    } finally {
+      clearTimeout(timer);
     }
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await exited;
+    }
+  };
+  t.after(async () => {
+    await stop();
     await rm(base, { recursive: true, force: true });
   });
   const raw = (path: string, method: string, headers: Record<string, string>, body?: Buffer | string) =>
@@ -240,6 +252,7 @@ async function startMountedProxy(
   return {
     port: started.port,
     ctl,
+    stop,
     stat: () => ctl({ cmd: "stat" }) as Promise<{ exists: boolean; ino?: number; text?: string; hasNext: boolean }>,
     raw,
     upload: async (token, batch) => (await raw(segment, "POST", {
@@ -315,7 +328,7 @@ async function liveHarness(
     ["postageStamp()", "0x45a1502382541cd610cc9068e88727426b696293"], ["paused()", "0"], ["isPaused()", "0"],
     ["expiredBatchesExist()", "0"], ["lastPrice()", pricePerBlock], ["currentPrice()", pricePerBlock],
     ["minimumValidityBlocks()", "17280"], ["minimumInitialBalancePerChunk()", String(17280 * Number(pricePerBlock))],
-    ["minimumBucketDepth()", "16"],
+    ["minimumBucketDepth()", "16"], ["currentTotalOutPayment()", "0"],
   ].map(([sig, val]) => [toFunctionSelector(sig!), val!] as const));
 
   let mined: { order: Order; batch: string; buy: { to: string; data: string }; tx: Hex } | undefined;
@@ -708,4 +721,27 @@ test("corrupt or missing binding file refuses check without repairing it, and co
   assert.deepEqual(results, [200, 201, 200]);
   const finalState = await h.proxy.stat();
   assert.deepEqual(Object.keys(JSON.parse(finalState.text!).bindings).sort(), [batchA, batchB]);
+});
+
+test("writer away: when both status and binding check fail, offer and review refuse with live_disk_unknown while observed payment still takes precedence", { timeout: 60_000 }, async (t) => {
+  const h = await liveHarness(t, boundStore);
+  const first = await h.createInvitation("writer-check-away-01");
+  assert.equal((await h.call(first.reservationPath, h.sponsor, "POST")).status, 200);
+  const { review } = await h.issueLink(first.setup.id);
+
+  // Stop the proxy so both Bee status and the bindings check fail together.
+  await h.proxy.stop();
+  const awayReview = await h.call(review, h.sponsor);
+  assert.deepEqual([awayReview.status, await awayReview.json()], [503, { error: "live_disk_unknown" }]);
+
+  // An observed on-chain payment still takes precedence in canOffer while the writer is away.
+  await h.markLatestPaid();
+  assert.equal((await h.call(review, h.sponsor)).status, 404);
+
+  // A fresh offer while the writer is away also refuses with live_disk_unknown and saves no order.
+  await h.clearOrders();
+  const second = await h.createInvitation("writer-check-away-02");
+  const awayReserve = await h.call(second.reservationPath, h.sponsor, "POST");
+  assert.deepEqual([awayReserve.status, await awayReserve.json()], [503, { error: "live_disk_unknown" }]);
+  assert.deepEqual(await h.orders(), []);
 });
