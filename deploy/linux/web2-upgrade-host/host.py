@@ -230,10 +230,32 @@ class Host(Machine):
         require(code is None, "live_work_unfinished", code=code, **({"until": until} if until else {}),
                 next=UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help."))
 
+    def drawing_container_running(self):
+        """Whether the installed container that runs scheduled drawings is running.
+        If its state cannot be read, assume running so drawing protection stays on."""
+        containers = (self.facts or {}).get("containers")
+        if not isinstance(containers, list) or not containers:
+            return True
+        names = [c.get("name") for c in containers if isinstance(c, dict)]
+        if not names or not all(isinstance(n, str) and n for n in names):
+            return True
+        try:
+            res = self.docker("inspect", "--type", "container", *names, check=False, seconds=15)
+            if res.returncode != 0:
+                return True
+            rows = json.loads(res.stdout)
+            if not isinstance(rows, list) or len(rows) != len(names):
+                return True
+            return any(bool((row.get("State") or {}).get("Running")) for row in rows if isinstance(row, dict))
+        except (Stop, OSError, ValueError, TypeError, AttributeError):
+            return True
+
     def check_rewards(self):
-        web = f"pirate-web2-{self.id}.service"
-        site_down = (not self.done.get("priorActive", True)) if self.done.get("stopped") else (not self.active(web))
-        row = self.helper("reward-payments", service=self.facts["service"], checkDrawings=not site_down)
+        if self.done.get("stopped"):
+            running = self.done.get("priorContainerRunning", True) or self.drawing_container_running()
+        else:
+            running = self.drawing_container_running()
+        row = self.helper("reward-payments", service=self.facts["service"], checkDrawings=running)
         warnings = row.get("warnings") or []
         if warnings:
             say(warning="reward_drawing_time_unknown", drawings=warnings,
