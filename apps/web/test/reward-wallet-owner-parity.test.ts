@@ -346,8 +346,22 @@ test("Activity has a plus for a confirmed payment only, and each drawing once", 
   const credit = (id: string, day: number, claim: RewardCredit["claim"]): RewardCredit => ({
     ...closedCredit, credit_id: id, offer_id: `offer_${id}`, won_at: at(day), song_title: id, claim,
   });
-  const drawing = (offerId: string, day: number, state: "open" | "settled" | "no_prize", qualified: boolean | null, sung?: boolean) =>
-    ({ offerId, drawingId: offerId, cutoffAt: at(day), state, qualified, ...(sung === undefined ? {} : { sung }) });
+  const drawing = (
+    offerId: string,
+    day: number,
+    state: "open" | "settled" | "no_prize",
+    qualified: boolean | null,
+    sung?: boolean,
+    takeDidNotCount?: boolean,
+  ) => ({
+    offerId,
+    drawingId: offerId,
+    cutoffAt: at(day),
+    state,
+    qualified,
+    ...(sung === undefined ? {} : { sung }),
+    ...(takeDidNotCount === undefined ? {} : { takeDidNotCount }),
+  });
   const rows = activityViews([
     credit("paid", 1, { status: "accepted", payout_status: "confirmed" }),
     credit("sending", 2, { status: "accepted", payout_status: "sending" }),
@@ -361,12 +375,16 @@ test("Activity has a plus for a confirmed payment only, and each drawing once", 
     drawing("settled", 7, "settled", true), drawing("none", 8, "no_prize", true),
     drawing("missed", 9, "open", false), drawing("unknown", 10, "open", null, true),
     drawing("not-sung", 11, "open", null, false), drawing("running", 12, "open", true),
+    drawing("cut-off", 13, "open", null, false, true),
   ]);
   assert.deepEqual(rows.map(({ id, state, end, more }) => [id, state, end, more ?? ""]), [
+    ["cut-off", "notEntered", "Not entered", ""],
     ["running", "entered", "Entered", ""], ["unknown", "checking", "Checking", ""], ["missed", "notEntered", "Not entered", ""],
     ["none", "noPrize", "No prize", ""], ["settled", "entered", "Entered", ""],
     ["unconfirmed", "notConfirmed", "$0.03", "The payment may already be on its way."],
     ["waiting", "notPaid", "$0.03", "The community pays each prize by hand."],
     ["sending", "sending", "$0.03", ""], ["paid", "paid", "+$0.03", ""],
   ]);
+  const arabic = activityViews([], [drawing("cut-off", 13, "open", null, false, true)], "ar");
+  assert.equal(arabic[0]?.end, "غير مشارك");
 });
