@@ -31,7 +31,8 @@ import {
   signAdmissionPurchase,
   signSegmentPurchase,
 } from "./community-purchases.ts";
-import { body, call, type Env, signatureChainId } from "./runtime.ts";
+import { body, call, signatureChainId } from "./service-call.ts";
+import type { Env } from "./runtime.ts";
 import type { AsyncStore } from "./storage.ts";
 
 const rewardPolicy = { minRewardScoreBps: 7000, maxUnmeasuredBps: 1000 };
