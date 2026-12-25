@@ -483,6 +483,19 @@ export class CommunitySpeechAdmission {
   get(requestId: string) {
     return this.read(requestId);
   }
+  /** Whether this channel still has room today, without mutating storage. */
+  hasCapacity(channel: SpeechChannel, units = 1): boolean {
+    if (!Number.isSafeInteger(units) || units <= 0 || units > this.limits.dailyUnits) return false;
+    const now = this.now(), day = Math.floor(now / 86400000);
+    const usage = this.storage.sql
+      .exec<{ total: number; other: number; trial: number }>(
+        `SELECT COALESCE(SUM(units),0) total, COALESCE(SUM(CASE WHEN channel!='website-study' THEN units ELSE 0 END),0) other, COALESCE(SUM(CASE WHEN channel='telegram-trial' THEN units ELSE 0 END),0) trial FROM speech_reservations WHERE day=? AND (state IN ('dispatched','succeeded','unknown') OR (state='reserved' AND expires_at>?))`,
+        day, now,
+      ).one();
+    return usage.total + units <= this.limits.dailyUnits &&
+      (channel === "website-study" || usage.other + units <= this.limits.dailyUnits - this.limits.websiteStudyReservedUnits) &&
+      (channel !== "telegram-trial" || usage.trial + units <= this.limits.telegramTrialUnits);
+  }
   dispatch(requestId: string) {
     return this.storage.transactionSync(() => {
       const row = this.read(requestId);
