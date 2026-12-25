@@ -773,13 +773,35 @@ test("Karaoke timing failures reach ScheduledJobs without stopping other jobs an
     new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: member.cookie } }),
     { db, context, rewards: null, dance: true, failing: () => jobs.failing(), controller: async () => owner.wallet, now: () => clock },
   );
+  const ownerLowItems = ((await ownerLowReply.json()) as CommunityNotifications).items;
   assert.deepEqual(
-    ((await ownerLowReply.json()) as CommunityNotifications).items.map((item) =>
+    ownerLowItems.map((item) =>
       item.kind === "site_job_failing" ? { job: item.job, reason: item.reason } : item.kind,
     ),
     [{ job: "media_space", reason: "post_room_low" }],
   );
+  const lowId = ownerLowItems[0]!.id;
+  assert.match(lowId, /^media_space:\d+:post_room_low$/);
   assert.deepEqual(((await memberLowReply.json()) as CommunityNotifications).items, []);
+
+  // Escalating from low room to a full disk keeps since but changes the notice id so the bell lights again.
+  uploads = 0;
+  clock += MINUTE;
+  await communityScheduled(roomEnv, ports, jobs);
+  const ownerFullReply = await communityNotificationsApi(
+    new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: owner.cookie } }),
+    { db, context, rewards: null, dance: true, failing: () => jobs.failing(), controller: async () => owner.wallet, now: () => clock },
+  );
+  const ownerFullItems = ((await ownerFullReply.json()) as CommunityNotifications).items;
+  assert.deepEqual(
+    ownerFullItems.map((item) =>
+      item.kind === "site_job_failing" ? { job: item.job, reason: item.reason } : item.kind,
+    ),
+    [{ job: "media_space", reason: undefined }],
+  );
+  assert.notEqual(ownerFullItems[0]!.id, lowId);
+  assert.equal(ownerFullItems[0]!.at, ownerLowItems[0]!.at);
+
   uploads = POST_ROOM_LOW;
   clock += MINUTE;
   await communityScheduled(roomEnv, ports, jobs);

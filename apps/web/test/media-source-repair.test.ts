@@ -1689,7 +1689,7 @@ test(
 
 test(
   "composer control calls time out and retry once idempotently while file upload gets no short limit",
-  { timeout: 2000 },
+  { timeout: 5000 },
   async () => {
     const hangUntilAbort = (signal?: AbortSignal | null) =>
       new Promise<Response>((_resolve, reject) => {
@@ -1718,9 +1718,9 @@ test(
           return hangUntilAbort(init?.signal);
         }
         if (method === "PUT" && path === "/api/media/media-fixture/upload") {
-          // Longer than 3x timeoutMs: must NOT be aborted by the control timeout.
+          // Longer than 2x timeoutMs: must NOT be aborted by the control timeout.
           await new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(resolve, 75);
+            const timer = setTimeout(resolve, 250);
             init?.signal?.addEventListener("abort", () => {
               clearTimeout(timer);
               reject(init.signal?.reason);
@@ -1734,7 +1734,7 @@ test(
         }
         throw new Error(`Unexpected ${method} ${path}`);
       },
-      { timeoutMs: 20 },
+      { timeoutMs: 100 },
     );
 
     const reserved = await client.reserve(record.intent, record.accountId);

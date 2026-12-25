@@ -293,12 +293,14 @@ export async function switchDanceForSong(
     },
     body: JSON.stringify({ enabled }),
   });
-  if (response.status === 401)
+  if (response.status === 401) {
+    void recheckSessionOn401();
     throw new CommunityRequestError(
       "Sign in to continue.",
       401,
       "session_required",
     );
+  }
   const value = (await response
     .json()
     .catch(() => ({}))) as Partial<DanceSongSwitchView> & { error?: string };

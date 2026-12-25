@@ -4,6 +4,7 @@ import { render } from "@solidjs/web";
 import { createRoot, flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import { setSessionRecheck } from "../src/live/session-recheck.ts";
+import { switchDanceForSong } from "../src/live/api.ts";
 import { LiveNotifications } from "../src/live/notifications.tsx";
 import { createUnreadNotifications } from "../src/live/notifications-seen.ts";
 import { ReturnRelease } from "../src/live/return-release.tsx";
@@ -14,6 +15,7 @@ import { BlockedAccounts } from "../src/shell/profiles/blocked-accounts.tsx";
 import { OwnerVideos } from "../src/media/owner-videos.tsx";
 import { createProfileClient } from "../src/shell/profiles/client.ts";
 import { createProfileController } from "../src/shell/profiles/controller.ts";
+import { ProfileModeration } from "../src/shell/profiles/moderation.tsx";
 import { createPirateNamesHttp } from "../src/shell/pirate-names.ts";
 import { LiveBroadcastFlow, type LiveBroadcastPorts } from "../src/media/live-broadcast.tsx";
 
@@ -203,4 +205,72 @@ test("LiveBroadcastFlow setup 401 triggers session recheck and prompts Sign in i
     expect([...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Sign in")).toBeTruthy();
   });
   expect(host.textContent).not.toContain("Try again in a moment.");
+});
+
+test("public-page operator buttons (switchDanceForSong and ProfileModeration) trigger session recheck on 401", async () => {
+  const recheck = vi.fn(async () => {});
+  setSessionRecheck(recheck);
+  vi.stubGlobal("fetch", vi.fn(async () => unauthorized()));
+  await expect(switchDanceForSong("0x" + "1".repeat(64), true, "fixture-csrf")).rejects.toThrow();
+  expect(recheck).toHaveBeenCalledTimes(1);
+
+  recheck.mockClear();
+  const controller = "0x" + "a".repeat(40);
+  const avatarRef = `/api/public/authors/${authorId}/media/avatar/${"a".repeat(64)}.png`;
+  const member = {
+    schema: "pirate.community-profile/1" as const,
+    communityId,
+    authorId,
+    revision: 1,
+    displayName: "Member",
+    bio: null,
+    avatarRef,
+    coverRef: null,
+  };
+  const fetcher: typeof fetch = async (input) => {
+    const url = String(input);
+    if (url === "/.well-known/pirate-community.json") {
+      return Response.json({
+        schema: "pirate.community-config/4",
+        communityId,
+        app: { origin: location.origin },
+        controller,
+      });
+    }
+    if (url === `/api/public/authors/${authorId}`) return Response.json(member);
+    if (url === `/api/profile/operator/block/${authorId}`) return unauthorized();
+    if (url === "/api/profile/operator/remove-media") return unauthorized();
+    throw new Error("unexpected " + url);
+  };
+  vi.stubGlobal("fetch", fetcher);
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(
+    () => (
+      <ProfileModeration
+        session={{ mossAddress: controller, csrf: "fixture-csrf" }}
+        member={member}
+        client={createProfileClient(communityId, fetcher)}
+        refresh={() => {}}
+      />
+    ),
+    host,
+  );
+  await vi.waitFor(() => expect(recheck).toHaveBeenCalledTimes(1));
+
+  recheck.mockClear();
+  const removeButton = await vi.waitFor(() => {
+    flush();
+    const btn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Remove avatar");
+    expect(btn).toBeTruthy();
+    return btn!;
+  });
+  removeButton.click();
+  const confirmButton = await vi.waitFor(() => {
+    flush();
+    const btn = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Confirm removal");
+    expect(btn).toBeTruthy();
+    return btn!;
+  });
+  confirmButton.click();
+  await vi.waitFor(() => expect(recheck).toHaveBeenCalledTimes(1));
 });
