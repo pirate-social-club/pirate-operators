@@ -219,6 +219,48 @@ test("a full take with late sound over a connection that stays completes", async
   }
 });
 
+test("first words that settle after the song-end deadline still record lastAudioAt bounded by performanceEndedAt", async () => {
+  const c = await internal("late-first-commit", [
+    {
+      words: sungAudioWords(AUDIO_MANIFEST, ["line-01"]),
+      holdCommits: true,
+    },
+  ]);
+  try {
+    const a = await c.attempt();
+    const nominal = nominalOf(a);
+    await c.at(nominal + INTERNAL_COMPLETION_GRACE_S - 1);
+    await c.sing(a.socket, a, 0, 2000);
+    for (let i = 0; i < 100; i++) {
+      const stream = (await c.simulator()).streams[0];
+      if ((stream?.heldCommits ?? 0) >= 1) break;
+      await new Promise((r) => setTimeout(r, 20));
+      if (i === 99) assert.fail(await c.deliveryDiagnostics(a));
+    }
+    assert.deepEqual(await storedAudioWords(c, a), []);
+    await c.at(nominal + INTERNAL_COMPLETION_GRACE_S);
+    const before = (await c.state(`attempt:${a.ticket.body.ticketId}`))[0]
+      .value as StoredAttempt;
+    assert.equal(before.ended?.status, "completed");
+    assert.equal(before.ended?.performanceEndedAt, nominal);
+    assert.equal(before.lastAudioAt, null);
+    assert.equal((await c.releaseProviderCommits()).released, 1);
+    await resolved(c, a, 2000);
+    for (let i = 0; i < 100; i++) {
+      if ((await storedAudioWords(c, a)).length > 0) break;
+      await new Promise((r) => setTimeout(r, 20));
+      if (i === 99) assert.fail("late_words_not_stored");
+    }
+    const r = await terminal(c, a);
+    assert.equal(r.status, "completed");
+    assert.equal(r.performanceEndedAt, nominal);
+    assert.equal(r.lines[0].status, "assessed");
+    assert.equal(r.lastAudioAt, nominal);
+  } finally {
+    await c.dispose();
+  }
+});
+
 test("a connection lost before the end that comes back in time completes with late sound", async () => {
   const c = await internal("lost-connection-returns", prefix());
   try {
