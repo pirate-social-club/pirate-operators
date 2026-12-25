@@ -20,6 +20,8 @@ export interface Web2MediaStorageView {
   };
   /** True when the active storage does not yet hold every community configuration file. */
   configurationMissing?: boolean;
+  /** True on a returned site before the first storage key has been saved. */
+  returning?: true;
 }
 
 /** The typed result of a storage action, part of the public view contract.
@@ -41,7 +43,7 @@ export function createWeb2StorageSetup(input: {
   async function read(): Promise<Web2MediaStorageView | null> {
     if (!input.storage) return null;
     const status = await input.storage.status();
-    if (!status) return { state: "empty" };
+    if (!status) return input.storage.isReturning() ? { state: "empty", returning: true } : { state: "empty" };
     return {
       state: "saved",
       generation: status.generation,

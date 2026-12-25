@@ -305,8 +305,9 @@ export async function createCommunityMediaStorage(
         } catch {
           return { state: "unavailable", unreadable: true };
         }
-        if (stored && currentBucket !== undefined && bucketOf(token) !== currentBucket) {
-          return { state: "other-bucket", bucket: currentBucket };
+        if (stored) {
+          if (currentBucket === undefined) return { state: "unavailable", unreadable: true };
+          if (bucketOf(token) !== currentBucket) return { state: "other-bucket", bucket: currentBucket };
         }
       }
       // The first token after a return stands in for the lost ones for good. One
@@ -397,6 +398,11 @@ export async function createCommunityMediaStorage(
       const first = (await generations())[0];
       if (first === undefined) return 0;
       return (gone = (await load(first)).oldBucketGone ? first - 1 : 0);
+    },
+    /** True when this server came back from a daily copy (`returned-tokens.json`). */
+    isReturning(): boolean {
+      assert(!disposed);
+      return returned !== undefined;
     },
     /** The token that removes a file stored with an older one. Filebase can end that
      * one when it is replaced, so it is the newest that names the same bucket. The

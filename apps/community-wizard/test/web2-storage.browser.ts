@@ -178,6 +178,8 @@ for (const gone of [false, true]) test(`after a return a key of another bucket i
     await page.goto(f.origin + "/?setup=linux-web2");
     await page.getByLabel("Community name").fill(f.communityName);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(page.getByText("Copy a key for your community’s bucket from", { exact: false })).toBeVisible();
+    await expect(page.getByText("Create a bucket in", { exact: false })).toHaveCount(0);
     const field = page.getByLabel("Filebase key");
     f.filebase.accepted.set("token-other", 0).set("token-same", 3);
     await field.fill("token-other");

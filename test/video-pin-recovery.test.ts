@@ -282,8 +282,12 @@ const save = (vault: Awaited<ReturnType<typeof setup>>["vault"], token: string, 
 // is saved as the first one, or found right by a file that the lost site had removed.
 for (const replaced of [true, false])
   test(`after a return ${replaced ? "the first new token stands in for the replaced ones of" : "the only token has the same number as on"} the lost server`, async (t) => {
-    const f = await setup(t);
-    if (replaced) await save(f.vault, "offline-fixture", 1);
+    const key = (pair: string, bucket: string) => Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
+    const firstKey = key("FIRST", "community-files");
+    const secondKey = key("SECOND", "community-files");
+    const otherBucketKey = key("OTHER", "other-files");
+    const f = await setup(t, bytes, firstKey);
+    if (replaced) await save(f.vault, firstKey, 1);
     f.provider.loseAdd = true;
     assert.equal((await f.run()).status, 202);
 
@@ -292,10 +296,11 @@ for (const replaced of [true, false])
     if (replaced) await assert.rejects(run(), /media_storage_credential_missing/);
     assert.deepEqual(await save(vault, "wrong-bucket", null), { state: "other-bucket" });
     assert.equal(await vault.activeGeneration(), null);
-    assert.deepEqual(await save(vault, "offline-fixture", null), { state: "saved", generation: first, recovered: false });
-    // The provider refuses this one for the files of the community.
-    assert.deepEqual(await save(vault, "another-bucket", first), { state: "saved", generation: first + 1, recovered: false });
+    assert.deepEqual(await save(vault, firstKey, null), { state: "saved", generation: first, recovered: false });
+    assert.deepEqual(await save(vault, otherBucketKey, first), { state: "other-bucket", bucket: "community-files" });
+    assert.deepEqual(await save(vault, secondKey, first), { state: "saved", generation: first + 1, recovered: false });
     assert.equal((await run()).status, 200);
+    f.provider.accepted = secondKey;
     assert.deepEqual(await (await run(true)).json(), { removed: true });
     assert.deepEqual([f.provider.adds, f.provider.removals, f.provider.retained], [1, 1, false]);
   });
@@ -431,6 +436,13 @@ test("a running site with stored files refuses another bucket with nothing writt
   assert.equal((await save(ret.vault, sameBucketKey, null)).state, "saved");
   f.provider.retained = false;
   assert.deepEqual(await (await ret.run(true)).json(), { removed: true });
+
+  // When the saved key itself has an unreadable shape on a site with stored files, replacing refuses with unreadable ("try again").
+  const opaque = await setup(t, bytes, "offline-fixture");
+  assert.equal((await opaque.run()).status, 200);
+  assert.deepEqual(await save(opaque.vault, otherBucketKey, 1), { state: "unavailable", unreadable: true });
+  assert.deepEqual(await save(opaque.vault, sameBucketKey, 1), { state: "unavailable", unreadable: true });
+  assert.equal(await opaque.vault.activeGeneration(), 1);
 });
 
 test("the word of the owner does not count if the token sees the files of the lost site", async (t) => {
@@ -1030,7 +1042,10 @@ test("whether the storage has a video is answered while a removal is under way",
   const removal = f.run(post, true);
   t.after(async () => {
     finish.resolve(Response.json({ Pins: [cid] }));
-    await removal.catch(() => {});
+    await Promise.race([
+      removal.catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, 10_000).unref()),
+    ]);
   });
   await Promise.race([
     begun.promise,
@@ -1271,7 +1286,10 @@ test("operator reconciles one mounted 202 across restart without another buy", a
   const { listenCommunityRelease } = await import("../deploy/linux/community-release-socket.ts");
   const { communityPinSocket } = await import("../deploy/linux/community-release-path.ts");
   const { socketFetch } = await import("./fixtures/community-pin-socket.ts");
-  const f = await setup(t);
+  const fbKey = (pair: string, bucket: string) => Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
+  const firstKey = fbKey("FIRST", "community-files");
+  const nextKey = fbKey("NEXT", "community-files");
+  const f = await setup(t, bytes, firstKey);
   const { service, attachment, deployment } = await mountedRelease(f, true);
   const root = dirname(dirname(f.journalPath));
   const key = join(root, "readback");
@@ -1295,7 +1313,7 @@ test("operator reconciles one mounted 202 across restart without another buy", a
   const pending = f.reservations();
   const rotated = await f.vault.checkAndSave({
     requestId: crypto.randomUUID().replaceAll("-", ""),
-    token: "next-offline-fixture",
+    token: nextKey,
     baseGeneration: 1,
   });
   assert.equal(rotated.state, "saved");

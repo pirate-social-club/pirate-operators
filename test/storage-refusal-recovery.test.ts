@@ -142,7 +142,8 @@ async function videoPinHost(t: TestContext) {
   const grant = videoGrant(nowSec - 60, nowSec + 7200);
   let clockOffsetMs = 0;
   const pins = new Map<string, Uint8Array>();
-  let activeToken = "video-token-1";
+  const videoToken = (n: number) => Buffer.from(`video-${n}:secret-${n}:community-bucket`).toString("base64");
+  let activeToken = videoToken(1);
   const acceptedTokens = new Set<string>([activeToken]);
   let addCount = 0;
   let storageCalls = 0;
@@ -265,7 +266,7 @@ async function videoPinHost(t: TestContext) {
     },
     async rotateKey() {
       const baseGeneration = await vault.activeGeneration();
-      activeToken = `video-token-${(baseGeneration ?? 0) + 1}`;
+      activeToken = videoToken((baseGeneration ?? 0) + 1);
       acceptedTokens.add(activeToken);
       const saved = await vault.checkAndSave({
         requestId: crypto.randomUUID().replaceAll("-", ""),

@@ -292,6 +292,8 @@ export function StoragePage(
     bucket?: string;
     /** True when replacing an existing key on a site that already has storage. */
     replacing?: boolean;
+    /** True on a returned site before its first storage key has been saved. */
+    returning?: boolean;
     filebaseUrl?: string;
     onBack?: () => void;
     /** The second choice after "other-bucket". */
@@ -335,7 +337,7 @@ export function StoragePage(
             }
             label="Filebase key"
             line={
-              props.replacing
+              props.replacing || props.returning
                 ? {
                     before: "Copy a key for your community’s bucket from ",
                     link: { label: "Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" },

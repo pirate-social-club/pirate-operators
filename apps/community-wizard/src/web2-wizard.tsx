@@ -1127,8 +1127,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const retryRecovery: Recovery = {
       action: "storage-save",
       retry: () => {
-        const currentGeneration = media()?.state === "saved" ? (media()?.generation ?? null) : null;
-        void saveStorage(oldStorageGone, { token: entered, requestId, baseGeneration: currentGeneration });
+        const retryBaseGeneration = oldStorageGone
+          ? null
+          : media()?.state === "saved"
+            ? (media()?.generation ?? null)
+            : null;
+        void saveStorage(oldStorageGone, { token: entered, requestId, baseGeneration: retryBaseGeneration });
       },
     };
     const saved = await perform(
@@ -2498,6 +2502,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                     setStorageError(undefined);
                   }}
                   replacing={media()?.state === "saved"}
+                  returning={media()?.state === "empty" && Boolean(media()?.returning)}
                   value={token()}
                 />
               </Match>
