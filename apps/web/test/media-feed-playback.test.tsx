@@ -1289,9 +1289,6 @@ test("adopted early video that already errored shows tap-to-retry without auto-r
   const item1 = makeItem(1);
   const item2 = makeItem(2);
   let currentError: MediaError | null = { code: 4, message: "decode failed" } as MediaError;
-  const early = installEarlyVideo({
-    url: item1.playbackUrl,
-    readyState: 0,
   let netState: number = HTMLMediaElement.NETWORK_NO_SOURCE;
   const early = installEarlyVideo({
     url: item1.playbackUrl,
