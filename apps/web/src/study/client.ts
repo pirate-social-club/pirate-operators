@@ -1,3 +1,4 @@
+import { STUDY_SPEECH_BUSY_MESSAGE } from "./studying-recording-policy.ts";
 import { practiceReadSignal } from "../live/practice-read.ts";
 import { chainWaitCode, chainWaitWords } from "../live/chain-wait.ts";
 import { lessonIsClosed } from "./closed-lesson.ts";
@@ -179,7 +180,7 @@ export function createStudyClient(
               : body.error === "study_recording_unavailable"
                 ? "Recording isn’t possible right now. Your lesson is kept. Try again."
               : body.error === "study_speech_retry_later"
-                ? "Speech is busy. Try again in a minute."
+                ? STUDY_SPEECH_BUSY_MESSAGE
                 : body.error === "study_recording_too_short"
                   ? "Record at least one second."
                   : chainWaitCode(body.error)
