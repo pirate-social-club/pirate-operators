@@ -4,6 +4,7 @@ import {
   startLegacyThroughRoutes,
 } from "./study-close-bound-fixture.ts";
 import assert from "node:assert/strict";
+import { communityScheduled } from "../services/community-application.ts";
 import { studyCommunityFixture } from "./study-community-fixture.ts";
 import { firstSongFixture } from "../harness/karaoke-live.ts";
 import { firstSong } from "../services/first-song-profile.ts";
@@ -76,6 +77,11 @@ test(
   async () => {
     const f = await studyCommunityFixture(19861);
     try {
+      f.sourceDown(true);
+      assert.deepEqual((await json<{ posts: unknown[] }>(await f.call("/api/feed"))).posts, []);
+      f.sourceDown(false);
+      await communityScheduled(f.env, f.ports);
+      assert.equal((await json<{ posts: unknown[] }>(await f.call("/api/feed"))).posts.length, 1);
       assert.equal(
         (
           await f.db

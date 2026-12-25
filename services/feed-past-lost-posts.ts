@@ -1,7 +1,7 @@
 import { insist } from "../packages/community/common.ts";
-import { filesLostGuard, indexStoppedGuard } from "../packages/community/lost-files.ts";
+import { filesLostGuard, indexStoppedGuard, unresolvedKey } from "../packages/community/lost-files.ts";
 import { together, verifiedPostsHead } from "../packages/community/post-chain.ts";
-import { eventFor, readSongManifest, UNRESOLVED, type IndexedPost } from "../packages/community/post-index.ts";
+import { eventFor, readSongManifest, revealSongs, UNRESOLVED, type IndexedPost } from "../packages/community/post-index.ts";
 import { quarantined } from "../packages/community/post-manifest.ts";
 import type { PostingPorts } from "../packages/community/publication-posting.ts";
 import { STORAGE_REPLACED } from "../packages/community/publication.ts";
@@ -31,7 +31,7 @@ export async function passLostPosts(
     stopped = indexStoppedGuard(communityId), // A stop saved by the previous release.
     pending = primary.prepare(`SELECT * FROM public_post_revisions p WHERE community_id=? AND manifest_json=?
       AND NOT EXISTS(SELECT 1 FROM transaction_guards WHERE guard_id=?||p.post_id) ORDER BY random() LIMIT ${READS}`)
-      .bind(communityId, UNRESOLVED, filesLostGuard(communityId, ""));
+      .bind(unresolvedKey(communityId), UNRESOLVED, filesLostGuard(communityId, ""));
   const legacy = await primary.prepare("SELECT 1 FROM transaction_guards WHERE guard_id=?").bind(stopped).first();
   if (!legacy && !(await pending.first())) return;
   // Reconcile a replaced checkpoint before trusting any saved event.
@@ -39,7 +39,7 @@ export async function passLostPosts(
   if (legacy) await db.prepare("DELETE FROM transaction_guards WHERE guard_id=?").bind(stopped).run();
   const { results } = await pending.all<IndexedPost>();
   await together(results.map(async (row) => {
-    const event = eventFor(row, reads.profile), { postId } = event, blockNumber = BigInt(row.block_number);
+    const event = eventFor({ ...row, community_id: communityId }, reads.profile), { postId } = event, blockNumber = BigInt(row.block_number);
     if (blockNumber > head || quarantined(event, blockNumber, history, config)) return;
     const issued = history.find(c => c.configurationRevision === event.configurationRevision)!;
     const manifest = await readSongManifest(event, issued, reads.transport);
@@ -48,18 +48,18 @@ export async function passLostPosts(
     const job = await jobOf(primary, postId), song = { communityId, postId, jobId: job?.job_id };
     if (manifest !== undefined) {
       await filesGone(db, song, true, clock());
-      if (manifest !== UNRESOLVED) await db.prepare(
+      if (manifest !== UNRESOLVED) await db.batch([db.prepare(
         `UPDATE public_post_revisions SET manifest_json=?,quarantined=0 WHERE community_id=? AND post_id=?
          AND revision=? AND block_hash=? AND transaction_hash=? AND manifest_json=?
          AND NOT EXISTS(SELECT 1 FROM transaction_guards WHERE guard_id=?)`,
-      ).bind(manifest, communityId, postId, row.revision, row.block_hash, row.transaction_hash,
-        UNRESOLVED, filesLostGuard(communityId, postId)).run();
+      ).bind(manifest, unresolvedKey(communityId), postId, row.revision, row.block_hash, row.transaction_hash,
+        UNRESOLVED, filesLostGuard(communityId, postId)), revealSongs(db, communityId)]);
       return;
     }
     if (!loss || await lookedJustNow(db, communityId, postId, clock())) return;
     // The loss mark covers a whole post. An older revision must not end it.
-    if (await primary.prepare("SELECT 1 FROM public_post_revisions WHERE community_id=? AND post_id=? AND revision>?")
-      .bind(communityId, postId, row.revision).first()) return;
+    if (await primary.prepare("SELECT 1 FROM public_post_revisions WHERE community_id IN (?,?) AND post_id=? AND revision>?")
+      .bind(communityId, unresolvedKey(communityId), postId, row.revision).first()) return;
     const stillLost = () => loss.manifestLost(event.manifestURI, Number(block.timestamp));
     if (!(await stillLost()) || !(await filesGone(db, song, false, clock()))) return;
     // The site's own run may have stored the file again during the second look.

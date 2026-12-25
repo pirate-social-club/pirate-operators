@@ -286,6 +286,7 @@ test(
         communityId,
         postId: study.source.postId,
       } as never);
+      let unavailable = false;
       const sourcesFor = (p: RewardsProfile) =>
         liveRewardSources({
           db: dbs.get(p.programId)!.db,
@@ -295,7 +296,10 @@ test(
           config: { communityId, learningRecords: v4 } as never,
           reads: { client: evm.publicClient as never, profile: {} as never },
           sourcePorts: {
-            studyManifest: async () => study.source,
+            studyManifest: async () => {
+              if (unavailable) throw new CommunityError("public_ipfs_unavailable", 503);
+              return study.source;
+            },
             authenticateStudy: async (s) => digest(s) === digest(study.source),
           },
         });
@@ -474,6 +478,10 @@ test(
       await evm.rpc("anvil_mine", ["0x50", "0x1"]);
       now = cutoffAt + 20_000;
 
+      unavailable = true;
+      const refused = await call(profile, "operator", `/api/operator/rewards/offers/${offerFor(profile).offerId}/close`, {});
+      assert.deepEqual(refused, { status: 503, body: { error: "reward_song_unresolved" } });
+      unavailable = false;
       const closed = await call(
         profile,
         "operator",

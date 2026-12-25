@@ -537,6 +537,15 @@ readyHandler = (req, res) => {
         res.end();
         return;
       }
+      // Simulate the predecessor's two blocked song routes at the TLS boundary.
+      if (!upgradeRaw && ["/api/feed", "/api/public/community", "/.well-known/pirate-community.json"].includes(req.url ?? "")) {
+        const fault = await readFile(join(dirname(configRoot), "old-feed-error"), "utf8").catch(() => "");
+        if (fault && req.url !== "/.well-known/pirate-community.json") {
+          res.writeHead(503).end(JSON.stringify({ error: fault === "wrong-site" ? "public_ipfs_unavailable" : fault }));
+          return;
+        }
+        if (fault === "wrong-site") { res.writeHead(200).end("{}"); return; }
+      }
       const webRes = await linuxApplication.fetch(webReq, env);
       res.statusCode = webRes.status;
       const setCookies =

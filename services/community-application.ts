@@ -93,6 +93,7 @@ import {
 } from "../packages/community/web2-installation-readback.ts";
 import { includedWeb2Configuration, notYetSafe } from "./community-included-configuration.ts";
 import { postGone, restoreReplacedPosts } from "./replaced-posts.ts";
+import { unresolvedKey } from "../packages/community/lost-files.ts";
 import { passLostPosts } from "./feed-past-lost-posts.ts";
 import { endUnsentPosts } from "./unsent-posts.ts";
 import { recoverableWeb2Registration } from "../packages/community-setup/linux-web2-profile.ts";
@@ -4216,6 +4217,18 @@ export async function communityScheduled(
     failures.push(error);
   }
   let ports: CommunityDependencies | undefined;
+  try {
+    const { communityId } = deployment.directoryProfile;
+    if (await env.DB.prepare("SELECT 1 FROM public_post_revisions WHERE community_id=? LIMIT 1")
+      .bind(unresolvedKey(communityId)).first()) {
+      ports = provided ?? dependencies(env);
+      const config = await ports.configuration();
+      insist(config.communityId === communityId && config.app.origin === deployment.origin, "community_configuration_changed", 503);
+      if (ports.publicReads) await passLostPosts({ db: env.DB, config }, ports.publicReads);
+    }
+  } catch (error) {
+    failures.push(error);
+  }
   if (env.STUDY_RESULTS_V4_CONTRACT) {
     try {
       ports ??= provided ?? dependencies(env);

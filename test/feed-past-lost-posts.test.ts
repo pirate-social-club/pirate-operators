@@ -28,13 +28,18 @@ import { postNewer } from "./fixtures/newer-songs.ts";
 import { web2Publisher } from "./fixtures/web2-first-song-chain.ts";
 import { FILES_LOST_PATH } from "../packages/community/lost-files.ts";
 import { loadJob } from "../packages/community/publication-store.ts";
-import { communityQueue, communityScheduled } from "../services/community-application.ts";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { Miniflare } from "miniflare";
+import { indexedPublicPosts } from "../packages/community/post-index.ts";
+import { publicPostsProfile } from "../services/first-song-runtime.ts";
+import { communityFetch, communityQueue, communityScheduled } from "../services/community-application.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
 type Row = Record<string, unknown>;
 
-async function site(t: TestContext) {
-  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+async function site(t: TestContext, runtime?: Miniflare) {
+  const f = await web2FirstSongFixture({ runtime, http: true, authorizationVersion: 2, localStorage: true });
   t.after(f.close);
   const said: string[] = [];
   for (const level of ["warn", "error"] as const) t.mock.method(console, level, (line: unknown) => { said.push(String(line)); });
@@ -125,56 +130,84 @@ const hidden = async (s: Site) => {
   assert.ok(await s.db.prepare("SELECT 1 FROM public_post_revisions WHERE quarantined=1").first());
 };
 
+async function revise({ chain: { client, contents, rpc } }: Site, post: PostManifest, revision: number) {
+  const wallet = createWalletClient({ account: web2Publisher, chain: client.chain, transport: http(client.chain!.rpcUrls.default.http[0]) });
+  const bytes = new TextEncoder().encode(canonical({ ...post, revision })), pin = await preparePin(bytes, "application/json");
+  const hash = await wallet.writeContract({
+    address: post.postsContract as Hex, abi: postsAbi, functionName: "publishRevision",
+    args: [post.communityId as Hex, post.postId as Hex, BigInt(revision - 1), BigInt(post.configurationRevision),
+    post.authorId as Hex, 0, pin.sha256, pin.uri], gas: 1_000_000n, gasPrice: 1_000_000n,
+  });
+  const receipt = await client.waitForTransactionReceipt({ hash });
+  assert.equal(receipt.status, "success");
+  await rpc("evm_mine");
+  return { restore: () => contents.set(pin.uri.slice(7), bytes), block: Number(receipt.blockNumber) };
+}
+
 test("an unreadable revision hides only its song across restart, recovery and chain rewind", { timeout: 300_000 }, async (t) => {
-  const s = await site(t), { client, contents, rpc } = s.chain, older = await s.publish(), changed = await s.publish();
+  const dir = await mkdtemp(tmpdir() + "/song-index-");
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const open = () => new Miniflare({ modules: true, script: "export default {}", compatibilityDate: "2026-08-06",
+    d1Databases: ["DB"], r2Buckets: ["MEDIA"], d1Persist: dir + "/db", r2Persist: dir + "/media" });
+  let runtime = open();
+  const s = await site(t, runtime), { client, rpc } = s.chain, older = await s.publish(), changed = await s.publish();
+  const { deployment, configuration } = s.f.application, config = configuration();
+  let env = s.f.application.env;
+  const reopen = async () => {
+    await runtime.dispose();
+    runtime = open();
+    env = { ...env, DB: await runtime.getD1Database("DB"), MEDIA: await runtime.getR2Bucket("MEDIA") as unknown as R2Bucket };
+  };
+  t.after(() => runtime.dispose());
   const list = async () => {
-    const { status, text } = await s.feed();
-    assert.equal(status, 200, text);
+    const response = await communityFetch(new Request(deployment.origin + "/api/feed"), env);
+    const text = await response.text();
+    assert.equal(response.status, 200, text);
     return (JSON.parse(text).posts as { manifest: { postId: string } }[]).map(p => p.manifest.postId);
   };
   assert.deepEqual(await list(), [changed.postId, older.postId]);
   const post: PostManifest = JSON.parse((await s.db.prepare("SELECT manifest_json FROM public_post_revisions WHERE post_id=?")
     .bind(changed.postId).first<string>("manifest_json"))!);
-  const wallet = createWalletClient({ account: web2Publisher, chain: client.chain, transport: http(client.chain!.rpcUrls.default.http[0]) });
-  const revise = async (revision: number) => {
-    const bytes = new TextEncoder().encode(canonical({ ...post, revision })), pin = await preparePin(bytes, "application/json");
-    const hash = await wallet.writeContract({
-      address: post.postsContract as Hex, abi: postsAbi, functionName: "publishRevision",
-      args: [post.communityId as Hex, post.postId as Hex, BigInt(revision - 1), BigInt(post.configurationRevision),
-        post.authorId as Hex, 0, pin.sha256, pin.uri], gas: 1_000_000n, gasPrice: 1_000_000n,
-    });
-    const receipt = await client.waitForTransactionReceipt({ hash });
-    assert.equal(receipt.status, "success");
-    await rpc("evm_mine");
-    return { restore: () => contents.set(pin.uri.slice(7), bytes), block: Number(receipt.blockNumber) };
-  };
-  const missing = await revise(2);
+  const missing = await revise(s, post, 2);
   await postNewer(s.f, post, 1, s.db);
   const [later, ...rest] = await list();
   assert.ok(later && later !== changed.postId);
   assert.deepEqual(rest, [older.postId]);
-  const restart = await s.copy();
-  await restart();
+  // Reopen the database with batch 30's unchanged reader. A marker or an
+  // older revision in its view makes this proof fail even after the file returns.
+  await reopen();
+  const rollback = async () => (await indexedPublicPosts(env.DB, client, publicPostsProfile(deployment),
+    [config], config, await client.getBlockNumber() - 1n)).map(({ post }) => post.postId);
+  assert.deepEqual(await rollback(), [later, older.postId]);
   missing.restore();
-  await s.tick(false, 0);
+  assert.deepEqual(await rollback(), [later, older.postId]);
+  await reopen();
+  await communityScheduled(env);
+  assert.deepEqual(await rollback(), [later, changed.postId, older.postId]);
   assert.deepEqual(await list(), [later, changed.postId, older.postId]);
-  const replaced = await revise(3);
+  const replaced = await revise(s, post, 3);
   assert.deepEqual(await list(), [later, older.postId]);
   await rpc("anvil_reorg", [Number(await rpc("eth_blockNumber")) - replaced.block + 1, []]);
   replaced.restore();
-  await s.tick(false, 0);
+  await communityScheduled(env);
   assert.deepEqual(await list(), [later, changed.postId, older.postId]);
-  assert.equal(await s.db.prepare("SELECT MAX(revision) AS r FROM public_post_revisions WHERE post_id=?").bind(changed.postId).first("r"), 2);
+  assert.equal(await env.DB.prepare("SELECT MAX(revision) AS r FROM public_post_revisions WHERE post_id=?").bind(changed.postId).first("r"), 2);
 });
 
 test("the feed goes on past a song that was posted after the copy", { timeout: 300_000 }, async (t) => {
   const s = await site(t), back = await s.copy(), { postId } = await s.publish();
+  await s.feed();
+  const post = JSON.parse((await s.db.prepare("SELECT manifest_json FROM public_post_revisions WHERE post_id=?")
+    .bind(postId).first<string>("manifest_json"))!);
   await back();
   await s.f.replaceStorage();
   await hidden(s);
   await s.settle("the lost post", async () => (await s.passed()).includes(postId));
   assert.deepEqual(await s.passed(), [postId]);
   await s.goesOn(postId);
+  const before = await s.feed();
+  (await revise(s, post, 2)).restore();
+  assert.deepEqual(await s.feed(), before, "a later event for the lost post leaves the other song visible");
 });
 
 test("one failed look at a lost bucket's files decides nothing, and an answer starts from zero", { timeout: 300_000 }, async (t) => {

@@ -213,7 +213,7 @@ export interface Web2UpgradePredecessorBaseline {
   schema: "pirate.web2-upgrade-baseline/1";
   communityId: string;
   canonicalOrigin: string;
-  emptyFeed: boolean;
+  emptyFeed: boolean | "public_ipfs_unavailable";
   samplePost?: {
     postId: Hex;
     proofSha256: string;
@@ -1107,7 +1107,7 @@ export function validatePredecessorBaseline(
     b.schema === "pirate.web2-upgrade-baseline/1" &&
       b.communityId === expectedCommunityId &&
       b.canonicalOrigin === expectedOrigin &&
-      typeof b.emptyFeed === "boolean",
+      (typeof b.emptyFeed === "boolean" || b.emptyFeed === "public_ipfs_unavailable"),
     "web2_upgrade_baseline_invalid",
     409,
   );
@@ -1136,6 +1136,7 @@ export function validatePredecessorBaseline(
 }
 
 async function capturePredecessorBaseline(input: {
+  installationId: string;
   ingress: PublicIngress;
   expectedOrigin: string;
   expectedCommunityId: Hex;
@@ -1238,38 +1239,26 @@ async function capturePredecessorBaseline(input: {
           503,
         );
 
-        const communityRes = await fetchUpstreamHttps(
-          input.ingress,
-          ca,
-          "/api/public/community",
-          { origin: externalOrigin },
-        );
+        // Both routes read the same index. Allow time for all three gateway
+        // attempts, and accept only the predecessor's exact missing-file error.
+        const read = (path: string) => fetchUpstreamHttps(input.ingress, ca, path, { origin: externalOrigin },
+          Math.max(1, Math.min(45_000, deadline - Date.now())));
+        const [communityRes, feedRes] = await Promise.all([read("/api/public/community"), read("/api/feed")]);
+        const missing = (response: UpstreamHttpResponse) => response.status === 503 &&
+          response.body.toString("utf8") === '{"error":"public_ipfs_unavailable"}';
+        const blocked = input.expectedPostId === undefined && missing(communityRes) && missing(feedRes);
+        const identity = blocked ? await read("/.well-known/pirate-community.json") : communityRes;
+        insist(identity.status === 200, "web2_upgrade_baseline_community_unavailable", 503);
+        const communityJson = JSON.parse(identity.body.toString("utf8"));
         insist(
-          communityRes.status === 200,
-          "web2_upgrade_baseline_community_unavailable",
-          503,
-        );
-        const communityJson = JSON.parse(
-          communityRes.body.toString("utf8"),
-        ) as { communityId?: string };
-        insist(
-          communityJson.communityId === input.expectedCommunityId,
+          communityJson.communityId === input.expectedCommunityId &&
+            (!blocked || (communityJson.schema === "pirate.community-config/4" && communityJson.chainId === 6343 &&
+              communityJson.installationId === input.installationId && communityJson.app?.origin === input.expectedOrigin)),
           "web2_upgrade_baseline_community_mismatch",
           503,
         );
-
-        const feedRes = await fetchUpstreamHttps(
-          input.ingress,
-          ca,
-          "/api/feed",
-          { origin: externalOrigin },
-        );
-        insist(
-          feedRes.status === 200,
-          "web2_upgrade_baseline_feed_unavailable",
-          503,
-        );
-        const feedJson = JSON.parse(feedRes.body.toString("utf8")) as {
+        insist(blocked || feedRes.status === 200, "web2_upgrade_baseline_feed_unavailable", 503);
+        const feedJson = (blocked ? { posts: [] } : JSON.parse(feedRes.body.toString("utf8"))) as {
           posts?: Array<{ manifest?: { postId?: string } }>;
         };
         insist(
@@ -1421,7 +1410,7 @@ async function capturePredecessorBaseline(input: {
             schema: "pirate.web2-upgrade-baseline/1",
             communityId: input.expectedCommunityId,
             canonicalOrigin: input.expectedOrigin,
-            emptyFeed: samplePost === undefined,
+            emptyFeed: blocked ? "public_ipfs_unavailable" : samplePost === undefined,
             ...(samplePost ? { samplePost } : {}),
           },
           input.expectedCommunityId,
@@ -3951,6 +3940,7 @@ async function runWeb2StatePreservingUpgrade(
       await preflightController.dispose();
     }
     predecessorBaseline = await capturePredecessorBaseline({
+      installationId: originalPlan.draft.enrollment.installationId,
       ingress: publicIngressFrom(priorPolicy.ingress),
       expectedOrigin: priorPolicy.origin,
       expectedCommunityId: originalPlan.draft.enrollment.communityId,

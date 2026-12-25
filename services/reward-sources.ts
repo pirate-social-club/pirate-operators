@@ -10,6 +10,7 @@ import {
   type PublicResultV3,
   type V3SourcePorts,
 } from "../packages/records/results-v3.ts";
+import { unresolvedKey } from "../packages/community/lost-files.ts";
 import { UNRESOLVED } from "../packages/community/post-index.ts";
 import { sourceAuthenticator } from "../packages/records/source-authentication.ts";
 import {
@@ -236,10 +237,12 @@ function inRewardOffer(
   offer: RewardOfferInput,
   source: AnyRewardResultSource,
 ): boolean {
+  return e.verified && matchesOffer(e, offer, source);
+}
+function matchesOffer(e: PublicResultV3, offer: RewardOfferInput, source: AnyRewardResultSource) {
   const r = e.result,
     completed = Number(r.completedAt) * 1000;
   return (
-    e.verified &&
     r.grader.toLowerCase() === source.grader &&
     completed >= offer.opensAt &&
     completed < offer.cutoffAt &&
@@ -648,15 +651,17 @@ function composeRewardSources(
           }),
         },
       );
-      // A failed historical proof normally becomes an unverified result.
-      // Never close with a partial list for this song at this cutoff.
-      const match = results.find(({ result: { song } }) =>
-        songKeyOf({ ...song, chainId: Number(song.chainId) }) === offer.songKey);
-      if (match) insist(!await scoredInput.db.prepare(
+      // Historical readers fetch the files again, even for an indexed song.
+      // Once outcomes decoded, a thrown source read cannot mean no entry.
+      const matching = results.filter(e => e.result.status !== 5 && matchesOffer(e, offer, scored));
+      for (const e of matching) insist(!e.problems.includes("manifest_unavailable") &&
+        !(e.assessment && e.problems.includes("invalid_outcomes_or_source")), "reward_song_unresolved", 503);
+      const song = matching[0]?.result.song;
+      if (song) insist(!(await scoredInput.db.prepare(
         `SELECT 1 FROM public_post_revisions WHERE community_id=? AND post_id=?
          AND manifest_json=? AND CAST(block_number AS INTEGER)<=CAST(? AS INTEGER)`,
-      ).bind(match.result.song.communityId, match.result.song.postId, UNRESOLVED, head.number.toString()).first(),
-      "reward_song_unresolved", 503);
+      ).bind(unresolvedKey(song.communityId), song.postId, UNRESOLVED, head.number.toString()).first()),
+        "reward_song_unresolved", 503);
       const study = results.some((e) => needsStudyPolicy(e, offer, scored))
         ? {
             policy: await rewardStudyPolicy(scored, scoredInput.reads),

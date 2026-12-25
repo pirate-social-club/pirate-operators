@@ -1,5 +1,6 @@
 import { decodeEventLog, type Hex, type PublicClient } from "viem";
 import { canonical, CommunityError, insist, token } from "./common.ts";
+import { postsWithoutFiles, unresolvedKey } from "./lost-files.ts";
 import { proofsAtOnce } from "./chain.ts";
 import type { CommunityConfig } from "./config-manifest.ts";
 import { fetchPublicIpfs, type IpfsTransport } from "./ipfs.ts";
@@ -118,10 +119,10 @@ async function placeOnChain(
   for (let attempt = 0; cursor && attempt < 4; attempt++) {
     const { results } = await db
       .prepare(
-        `SELECT DISTINCT CAST(block_number AS INTEGER) AS block,block_hash AS hash FROM public_post_revisions WHERE community_id=? AND CAST(block_number AS INTEGER)<CAST(? AS INTEGER)
+        `SELECT DISTINCT CAST(block_number AS INTEGER) AS block,block_hash AS hash FROM public_post_revisions WHERE community_id IN (?,?) AND CAST(block_number AS INTEGER)<CAST(? AS INTEGER)
          UNION SELECT CAST(next_block AS INTEGER)-1,checkpoint_hash FROM chain_scan_state WHERE chain_id=? AND contract_address=? ORDER BY 1`,
       )
-      .bind(communityId, cursor.next_block, ...earlierKey(profile))
+      .bind(communityId, unresolvedKey(communityId), cursor.next_block, ...earlierKey(profile))
       .all<{ block: number; hash: string }>();
     // A block that is on the chain has all earlier ones below it.
     let good = 0;
@@ -183,6 +184,14 @@ export const eventFor = (
 // Hidden like a revoked revision, but distinguishable from its JSON null.
 // Keep the whole event so historical readers and the next retry can find it.
 export const UNRESOLVED = '{"unresolved":true}';
+
+/** After a recovery or rewind, restore each revision no longer hidden by
+ * a later unreadable one. This runs in the transaction that removed the gap. */
+export const revealSongs = (db: D1Database, communityId: string) =>
+  db.prepare(`UPDATE public_post_revisions AS r SET community_id=?1 WHERE community_id=?2
+    AND manifest_json<>?3 AND NOT EXISTS(SELECT 1 FROM public_post_revisions p
+    WHERE p.community_id=?2 AND p.post_id=r.post_id AND p.revision>r.revision AND p.manifest_json=?3)`)
+    .bind(communityId, unresolvedKey(communityId), UNRESOLVED);
 
 /** Missing bytes can belong to a lost bucket. A readable but invalid file
  * cannot establish a bucket loss, and must never become a public post. */
@@ -265,10 +274,11 @@ export async function syncPublicPosts(
     writes.push(
       db
         .prepare(
-          "DELETE FROM public_post_revisions WHERE community_id=? AND CAST(block_number AS INTEGER) BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)",
+          "DELETE FROM public_post_revisions WHERE community_id IN (?,?) AND CAST(block_number AS INTEGER) BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)",
         )
-        .bind(current.communityId, from.toString(), to.toString()),
+        .bind(current.communityId, unresolvedKey(current.communityId), from.toString(), to.toString()),
     );
+    const lost = songs.length ? await postsWithoutFiles(db, current.communityId) : undefined;
     for (const log of songs) {
       const publication = publicationEvent(log.args, profile),
         config = history.find(
@@ -283,7 +293,8 @@ export async function syncPublicPosts(
         history,
         current,
       );
-      const manifest = revoked ? "null" : await readSongManifest(publication, config, transport) ?? UNRESOLVED;
+      const manifest = lost?.has(publication.postId) ? UNRESOLVED
+        : revoked ? "null" : await readSongManifest(publication, config, transport) ?? UNRESOLVED;
       writes.push(
         db
           .prepare(
@@ -306,7 +317,11 @@ export async function syncPublicPosts(
             revoked || manifest === UNRESOLVED ? 1 : 0,
           ),
       );
+      if (manifest === UNRESOLVED) writes.push(db.prepare(
+        "UPDATE public_post_revisions SET community_id=? WHERE community_id=? AND post_id=? AND revision<=?",
+      ).bind(unresolvedKey(current.communityId), current.communityId, publication.postId, publication.revision));
     }
+    writes.push(revealSongs(db, current.communityId));
     insist(
       checkpoint.hash && newest.hash,
       "public_index_block_unavailable",
@@ -455,8 +470,6 @@ export async function indexedPublicPosts(
       (c) => c.configurationRevision === row.configuration_revision,
     );
     insist(config, "publication_configuration_missing", 503);
-    // The latest revision still wins even while its manifest is unavailable.
-    if (row.manifest_json === UNRESOLVED) return [];
     return [{
       post: validatePostForEvent(JSON.parse(row.manifest_json), event, config),
       transactionHash: row.transaction_hash,

@@ -22,3 +22,7 @@ export async function postsWithoutFiles(db: D1Database, communityId: string): Pr
       .all<{ guard_id: string }>();
   return new Set(results.map(({ guard_id }) => guard_id.slice(start.length)));
 }
+
+/** This key cannot be a chain community ID. Older readers see neither the
+ * missing revision nor any earlier version of the same song. */
+export const unresolvedKey = (communityId: string) => "unresolved:" + communityId;
