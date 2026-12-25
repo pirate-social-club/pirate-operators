@@ -854,9 +854,10 @@ async function restoreLocalVideo(
     return;
   }
   if (!allowed) return;
+  let stored: Awaited<ReturnType<typeof service.ports.bucket.put>>;
   try {
     forgetVerifiedLocalVideo(service.ports.bucket, key);
-    await service.ports.bucket.put(key, new Uint8Array(bytes), {
+    stored = await service.ports.bucket.put(key, new Uint8Array(bytes), {
       sha256: hexToBytes(intent.sha256),
       httpMetadata: { contentType: "video/mp4" },
     });
@@ -891,6 +892,16 @@ async function restoreLocalVideo(
     if (refusal) throw refusal;
     return;
   }
+  if (stored?.etag && stored.size === intent.byteLength) {
+    rememberVerifiedLocalVideo(service.ports.bucket, key, {
+      etag: stored.etag,
+      version: stored.version,
+      uri: intent.uri,
+      sha256: intent.sha256,
+      byteLength: intent.byteLength,
+      verifiedAt: service.ports.now(),
+    });
+  }
   await clearMediaCacheRefusal(
     service.ports.repository.db,
     record.communityId,
@@ -914,7 +925,10 @@ async function resolvedVideoBytes(
   const key = record.renditionKey;
   requireMedia(key, "media_not_ready", 409);
   const bucket = service.ports.bucket;
-  return shareBucketDownload({
+  const resolved = await shareBucketDownload<{
+    readonly bytes: Uint8Array<ArrayBuffer>;
+    readonly remote: boolean;
+  }>({
     bucket,
     key: `video:${key}\n${intent.uri}\n${intent.sha256}\n${intent.byteLength}`,
     budgetMs: DOWNLOAD_SHARE_BUDGET_MS,
@@ -932,7 +946,7 @@ async function resolvedVideoBytes(
             verifiedAt: service.ports.now(),
           });
         }
-        return local.bytes;
+        return { bytes: local.bytes, remote: false };
       }
       const { bytes } = await fetchPublicIpfs(
         intent.uri,
@@ -947,10 +961,15 @@ async function resolvedVideoBytes(
         "media_rendition_mismatch",
         503,
       );
-      await restoreLocalVideo(service, record, intent, key, bytes);
-      return bytes;
+      return { bytes, remote: true };
+    },
+    after: async (result) => {
+      if (result.remote) {
+        await restoreLocalVideo(service, record, intent, key, result.bytes);
+      }
     },
   });
+  return resolved.bytes;
 }
 
 export type PublicVideoRangeResult =
@@ -1029,14 +1048,6 @@ export async function publicVideoRange(
   }
   const bytes = await resolvedVideoBytes(service, record, intent);
   return method === "HEAD" ? { kind: "head" } : { kind: "bytes", bytes };
-}
-
-export async function publicVideoBytes(
-  service: CommunityMedia,
-  record: MediaRecord,
-  intent: Awaited<ReturnType<typeof verifiedVideo>>,
-) {
-  return resolvedVideoBytes(service, record, intent);
 }
 
 /** The create transaction may have reached the chain. Until its retry deadline

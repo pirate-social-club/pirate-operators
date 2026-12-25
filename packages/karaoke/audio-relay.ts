@@ -17,6 +17,10 @@ export const COMMIT_ACK_TIMEOUT_MS = 2_000;
 /** A seek drops recognized words ending after this much before the seek point. */
 export const SEEK_WORD_TOLERANCE_MS = 300;
 export const MAX_RETAINED_WORDS = 2_000;
+/** Extra PCM audio allowed beyond the song length for completion grace. */
+export const KARAOKE_MAX_AUDIO_OVERAGE_MS = 5_000;
+/** Reserve over elapsed take time for slow lines, buffering and reconnects. */
+export const KARAOKE_AUDIO_RATE_RESERVE_MS = 10_000;
 
 export const reconnectBackoffMs = (attempt: number) =>
   Math.min(
@@ -40,8 +44,15 @@ export interface KaraokeRelaySnapshot {
   /** Resolved provider frontier; failed intervals remain in failedLineIds.
    * Absent in older snapshots, whose measurement coverage is unknown. */
   resolvedThroughMs?: number;
+  /** Cumulative accepted PCM audio duration across this take, in ms. */
+  sentAudioMs?: number;
   sttSequence: number;
   terminal: string | null;
+}
+export interface KaraokeAudioRateLimit {
+  startedAtMs: number;
+  nowMs: () => number;
+  reserveMs?: number;
 }
 export interface KaraokeAudioRelayOptions {
   sessionId: string;
@@ -54,6 +65,10 @@ export interface KaraokeAudioRelayOptions {
   delay?: (ms: number) => Promise<void>;
   setTimer?: (callback: () => void, ms: number) => unknown;
   clearTimer?: (handle: unknown) => void;
+  /** Maximum cumulative PCM audio duration accepted for this take, in ms. */
+  maxAudioMs?: number;
+  /** Real-time pacing envelope relative to the take's start clock. */
+  rateLimit?: KaraokeAudioRateLimit;
 }
 export class KaraokeAudioError extends Error {
   readonly code: string;
@@ -89,10 +104,28 @@ export class KaraokeAudioRelay {
   private readonly delay: (ms: number) => Promise<void>;
   private readonly setTimer: (callback: () => void, ms: number) => unknown;
   private readonly clearTimer: (handle: unknown) => void;
+  private readonly maxAudioMs: number | undefined;
+  private readonly rateLimit:
+    | { startedAtMs: number; nowMs: () => number; reserveMs: number }
+    | undefined;
 
   constructor(options: KaraokeAudioRelayOptions) {
     this.options = options;
     this.lines = [...options.lines].sort((a, b) => a.endMs - b.endMs);
+    this.maxAudioMs =
+      options.maxAudioMs ??
+      (this.lines.length > 0
+        ? this.lines[this.lines.length - 1]!.endMs +
+          KARAOKE_MAX_AUDIO_OVERAGE_MS
+        : undefined);
+    this.rateLimit = options.rateLimit
+      ? {
+          startedAtMs: options.rateLimit.startedAtMs,
+          nowMs: options.rateLimit.nowMs,
+          reserveMs:
+            options.rateLimit.reserveMs ?? KARAOKE_AUDIO_RATE_RESERVE_MS,
+        }
+      : undefined;
     this.state = structuredClone(
       options.restore ?? {
         words: [],
@@ -135,12 +168,25 @@ export class KaraokeAudioRelay {
       frame.sequence <= this.state.lastSequence
     )
       throw new KaraokeAudioError("sequence_out_of_order");
+    const frameAudioMs = (frame.pcm16.byteLength / 2 / frame.sampleRate) * 1_000;
+    const nextSentAudioMs = (this.state.sentAudioMs ?? 0) + frameAudioMs;
+    if (this.maxAudioMs !== undefined && nextSentAudioMs > this.maxAudioMs)
+      throw new KaraokeAudioError("audio_duration_exceeded");
+    if (this.rateLimit !== undefined) {
+      const elapsedMs = Math.max(
+        0,
+        this.rateLimit.nowMs() - this.rateLimit.startedAtMs,
+      );
+      if (nextSentAudioMs > elapsedMs + this.rateLimit.reserveMs)
+        throw new KaraokeAudioError("audio_rate_exceeded");
+    }
     // With no received boundary, only the durable resolution frontier can be
     // trusted. A fresh stream must not turn an unknown legacy prefix into
     // measured audio merely by acknowledging later frames.
     const previousEnd = this.state.lastAudioEndMs ?? this.coveredMs;
     this.state.lastSequence = frame.sequence;
     this.state.lastAudioEndMs = frame.songEndMs;
+    this.state.sentAudioMs = nextSentAudioMs;
     if (frame.songStartMs > previousEnd) {
       // A replacement socket can lose queued audio from its predecessor. A
       // later provider acknowledgement cannot measure that missing interval.
