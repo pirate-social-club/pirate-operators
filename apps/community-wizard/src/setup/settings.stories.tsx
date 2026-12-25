@@ -109,6 +109,36 @@ export const FeesAndFull: Story = {
   }),
 };
 
+const settingsWithCoin = (coinText: "Not set up" | "Not finished") => () => (
+  <SettingsPage onBack={act}>
+    <SettingsGroup label="Addresses">
+      <SettingsRow kind="Handshake" name="club.example-name" onOpen={act} value={handshakeValue({ redirectRunning: true })} />
+      <SettingsRow kind="ENS" name="example-club-name.eth" onOpen={act} value={ensValue(settled.ens)} />
+    </SettingsGroup>
+    <SettingsGroup label="Connections">
+      <SettingsRow name="ElevenLabs" onOpen={act} value={speechValue("saved", true)} />
+      <SettingsRow name="Storage" onOpen={act} value={storageValue(settled.storage)} />
+      <SettingsRow name="Telegram" onOpen={act} value={telegramValue(settled.telegram)} />
+    </SettingsGroup>
+    <SettingsGroup label="Rewards">
+      <SettingsRow name="Coin" onOpen={act} value={{ text: coinText }} />
+    </SettingsGroup>
+    <SettingsGroup label="Server">
+      <SettingsRow name="Posting wallet" onOpen={act} value={walletValue(settled.wallet)} />
+      <SettingsRow name="Room for new posts" onOpen={act} value={roomValue(settled.room)} />
+    </SettingsGroup>
+  </SettingsPage>
+);
+
+export const CoinNotSetUp: Story = {
+  name: "Coin not set up (planned)",
+  render: settingsWithCoin("Not set up"),
+};
+export const CoinNotFinished: Story = {
+  name: "Coin not finished (planned)",
+  render: settingsWithCoin("Not finished"),
+};
+
 const walletPage = (view: Web2PostingWalletView) => () => <PostingWalletPage onBack={act} wallet={view} />;
 export const Wallet: Story = { name: "settings-wallet", render: walletPage(wallet({ posts: 25_252, low: false })) };
 export const WalletLow: Story = {

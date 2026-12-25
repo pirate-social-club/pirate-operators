@@ -4,6 +4,7 @@
  * journal, media status and review read pointed at that capture. Display
  * only: no provider, chain, upload or submission. Production never imports
  * this module. */
+import type { JSX } from "@solidjs/web";
 import { DanceResultPage } from "../src/dance/source/dance-result-page.tsx";
 import { DanceReviewPage } from "../src/dance/source/dance-review-page.tsx";
 import { emptyJourney } from "../src/dance/source/journey-store.ts";
@@ -121,7 +122,11 @@ export function PrivateDanceReviewStory() {
 }
 
 /** The dancer's result for a settled private v2 take. */
-export function PrivateDanceResultStory(props: { outcome: PrivateDanceOutcome }) {
+export function PrivateDanceResultStory(props: {
+  outcome: PrivateDanceOutcome;
+  onBack?: () => void;
+  participation?: JSX.Element;
+}) {
   const settled = privateV2SettledReview(outcomes[props.outcome]);
   if (props.outcome === "not_reviewed")
     Object.assign(settled.review, {
@@ -135,11 +140,12 @@ export function PrivateDanceResultStory(props: { outcome: PrivateDanceOutcome })
       source={source}
       songLabel="Fixture song"
       reviewId={settled.review.reviewId}
-      onBack={() => {}}
+      onBack={props.onBack ?? (() => {})}
       onManage={() => {}}
       onTryAgain={() => {}}
       onSignIn={() => {}}
       onAccessLost={() => {}}
+      participation={props.participation}
     />
   );
 }

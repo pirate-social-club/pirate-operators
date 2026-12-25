@@ -2,7 +2,9 @@
 export { Button, buttonVariants } from "@/components/actions/button/button";
 export { IconButton } from "@/components/actions/icon-button/icon-button";
 export { Type } from "@/components/data-display/type/type";
+export { Skeleton } from "@/components/feedback/skeleton/skeleton";
 export { Spinner } from "@/components/feedback/spinner/spinner";
+export { Switch } from "@/components/forms/switch/switch";
 export {
   TextField,
   TextFieldErrorMessage,
@@ -11,6 +13,7 @@ export {
 } from "@/components/forms/text-field/text-field";
 export {
   IconArrowLeft,
+  IconCamera,
   IconCaretRight,
   IconCheck,
   IconCheckCircle,

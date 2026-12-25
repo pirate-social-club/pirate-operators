@@ -48,6 +48,8 @@ export interface KaraokePracticeSurfaceProps {
   lines: readonly KaraokeStageLine[];
   rewardLabel?: string;
   rewardSlot?: JSX.Element;
+  /** Optional note shown under the results summary when the take has no caveat of its own. */
+  resultNote?: string;
   rating?: KaraokeLineRating | null;
   /** Seeds an offline/story render at a known point in the lyric timeline. */
   initialTimeMs?: number;
@@ -339,7 +341,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
               <div class="flex min-h-full flex-1 flex-col">
                 <ActivityResults
                   heading={view().heading}
-                  note={view().note}
+                  note={props.resultNote ?? view().note}
                   scoreDetail={view().scoreDetail}
                   scoreLabel="Score"
                   scorePercent={view().scorePercent}

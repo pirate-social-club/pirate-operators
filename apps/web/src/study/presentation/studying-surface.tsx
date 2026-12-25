@@ -46,6 +46,8 @@ export interface StudyingSurfaceProps {
   onStudyAgain?: () => void;
   /** Overrides the completion CTA for a static state story or host surface. */
   completeActionLabel?: string;
+  /** Optional note shown under the completion results. */
+  completeNote?: string;
   /** Reward pill rendered into the header progress capsule. */
   rewardLabel?: string;
   /** Rich reward content shown below the header on the completion state. */
@@ -358,6 +360,7 @@ function WeekStrip(props: { days: readonly boolean[] }) {
 }
 
 function CompleteState(props: {
+  completeNote?: string;
   rewardSlot?: JSX.Element;
   state: Extract<StudyingSurfaceState, { kind: "complete" }>;
 }) {
@@ -374,6 +377,7 @@ function CompleteState(props: {
         <>
           <ActivityResults
             heading={resultHeadline(score(), "Lesson complete!")}
+            note={props.completeNote}
             scoreLabel="Accuracy"
             scorePercent={score()}
             stats={[
@@ -425,6 +429,7 @@ function completeStateOf(state: StudyingSurfaceState) {
 }
 
 function Body(props: {
+  completeNote?: string;
   onOptionSelect?: (optionId: string) => void;
   rewardSlot?: JSX.Element;
   state: StudyingSurfaceState;
@@ -446,7 +451,13 @@ function Body(props: {
         )}
       </Show>
       <Show when={completeStateOf(props.state)}>
-        {(state) => <CompleteState rewardSlot={props.rewardSlot} state={state()} />}
+        {(state) => (
+          <CompleteState
+            completeNote={props.completeNote}
+            rewardSlot={props.rewardSlot}
+            state={state()}
+          />
+        )}
       </Show>
     </>
   );
@@ -537,7 +548,12 @@ export function StudyingSurface(props: StudyingSurfaceProps) {
         />
       ) : undefined}
     >
-      <Body onOptionSelect={props.onOptionSelect} rewardSlot={props.rewardSlot} state={props.state} />
+      <Body
+        completeNote={props.completeNote}
+        onOptionSelect={props.onOptionSelect}
+        rewardSlot={props.rewardSlot}
+        state={props.state}
+      />
     </LearningActivityFrame>
   );
 }
