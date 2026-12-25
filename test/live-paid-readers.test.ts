@@ -92,19 +92,28 @@ test("workerd reads Bee and both quote providers without following redirects or 
           const { quote } = livePaidReaders({ endpoints: ${JSON.stringify([left, right])},
             getIssuer: issuer.getIssuer, now: () => ${start + 5000} });
           try {
-            if (new URL(req.url).pathname === "/quote")
+            const path = new URL(req.url).pathname;
+            if (path === "/quote")
               return Response.json(await quote(${JSON.stringify(scope)}));
+            if (path === "/bindings") {
+              await issuer.bindingsReady();
+              return Response.json({ ok: true });
+            }
             return Response.json(await issuer.getIssuer("${batch.slice(2)}"));
-          } catch { return new Response(null, { status: 503 }); }
+          } catch (error) {
+            return Response.json({ error: error instanceof Error ? error.message : "failed" }, { status: 503 });
+          }
         } };
       `,
     },
     bundle: true, write: false, platform: "browser", format: "esm", target: "es2024", external: ["node:*"],
   });
+  const checkPath = "/pirate-writer/bindings-check";
   const bee: Record<string, unknown> = {
     "/health": { status: "ok" }, "/readiness": { status: "ready", version: "2.8.5-e7eff185", apiVersion: "9.3.0" },
     "/addresses": { ethereum: order.owner }, "/chainstate": { block: 30, chainTip: 31 },
     "/peers": { peers: [{}, {}] }, ["/stamps/" + batch.slice(2)]: healthy().stamp,
+    [checkPath]: { schema: "pirate.bee-proxy-bindings-check/1", writable: true },
   };
   let redirect = "";
   const calls: string[] = [], unsafe: string[] = [];
@@ -116,7 +125,8 @@ test("workerd reads Bee and both quote providers without following redirects or 
       calls.push(req.url);
       const auth = req.headers.get("authorization");
       if (origin === nodeUrl && Object.hasOwn(bee, pathname)) {
-        if (auth !== "Bearer " + token || req.method !== "GET") unsafe.push("writer");
+        const expectedMethod = pathname === checkPath ? "POST" : "GET";
+        if (auth !== "Bearer " + token || req.method !== expectedMethod) unsafe.push("writer");
       } else if (req.url === left || req.url === right) {
         if (auth || req.method !== "POST") unsafe.push("rpc");
       } else {
@@ -124,7 +134,10 @@ test("workerd reads Bee and both quote providers without following redirects or 
         return new Response(null, { status: 404 });
       }
       if (req.url === redirect) return Response.redirect("https://unexpected.invalid/", 307);
-      if (origin === nodeUrl) return Response.json(bee[pathname]);
+      if (origin === nodeUrl) {
+        const reply = bee[pathname];
+        return typeof reply === "function" ? (reply as () => Response)() : Response.json(reply);
+      }
       const call = await req.json() as Call;
       return Response.json({ jsonrpc: "2.0", id: call.id, result: answer(call) });
     },
@@ -155,6 +168,20 @@ test("workerd reads Bee and both quote providers without following redirects or 
     assert.equal((await get("issuer")).status, 200);
     bee["/health"] = { status: "ready" };
     assert.equal((await get("issuer")).status, 503);
+    assert.equal((await get("bindings")).status, 200);
+    for (const bad of [
+      () => new Response(null, { status: 403 }),
+      () => new Response(null, { status: 404 }),
+      () => new Response(null, { status: 503 }),
+      () => Response.redirect("https://unexpected.invalid/", 307),
+      { schema: "pirate.bee-proxy-bindings-check/1", writable: false },
+      { schema: "other", writable: true },
+      { schema: "pirate.bee-proxy-bindings-check/1", writable: true, extra: 1 },
+    ]) {
+      bee[checkPath] = bad;
+      const refused = await get("bindings");
+      assert.deepEqual([refused.status, JSON.parse(refused.body)], [503, { error: "live_disk_unknown" }]);
+    }
     assert.deepEqual(unsafe, []);
   } finally {
     await mf.dispose();

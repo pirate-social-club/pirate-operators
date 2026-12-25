@@ -171,10 +171,12 @@ function remoteCheckout(
     }
   }
   const stampPath = "/stamps/" + batch.slice(2);
+  const checkPath = "/pirate-writer/bindings-check";
   const good: Record<string, unknown> = {
     "/health": { status: "ok", version: "2.8.5" }, "/readiness": { status: "ready" },
     "/addresses": { ethereum: owner }, "/peers": { peers: [{}] },
     "/chainstate": { block: 30, chainTip: 30 },
+    [checkPath]: { schema: "pirate.bee-proxy-bindings-check/1", writable: true },
     [stampPath]: { ...v.bee.stamp, blockNumber: 20 },
   };
   async function wire(url: string, init: RequestInit) {
@@ -184,7 +186,8 @@ function remoteCheckout(
     if (init.redirect !== "manual" || init.credentials !== "omit" || init.cache !== "no-store" || !init.signal)
       unsafe.push("request_policy");
     if (origin === site) {
-      if (init.method !== "GET" || init.body || auth !== "Bearer " + token || !Object.hasOwn(good, pathname))
+      const expectedMethod = pathname === checkPath ? "POST" : "GET";
+      if (init.method !== expectedMethod || init.body || auth !== "Bearer " + token || !Object.hasOwn(good, pathname))
         unsafe.push("writer_scope");
       if (pathname === stampPath) stamps++;
       const body = faults.has(pathname) ? faults.get(pathname) : good[pathname];
@@ -229,6 +232,15 @@ function remoteCheckout(
       settle(backlog);
       faults.set("/health", { status: "error" });
       assert.deepEqual(await refusal(), unavailable, "a wait never hides an unhealthy writer");
+      faults.clear();
+      for (const badCheck of [
+        () => new Response(null, { status: 503 }),
+        () => new Response(null, { status: 403 }),
+        { schema: "pirate.bee-proxy-bindings-check/1", writable: false },
+      ]) {
+        faults.set(checkPath, badCheck);
+        assert.deepEqual(await refusal(), [503, { error: "live_disk_unknown" }], "a wait never hides an unwritable binding store");
+      }
       faults.clear();
       settle({ ...moved, ...backlog });
       const reserved = await call(invite, sponsor, "POST");
@@ -385,6 +397,20 @@ function remoteCheckout(
         assert.deepEqual(await held.json(), { error: "live_payment_unavailable" });
         faults.clear();
       }
+      for (const badCheck of [
+        () => new Response(null, { status: 503 }),
+        () => new Response(null, { status: 403 }),
+        () => new Response(null, { status: 404 }),
+        () => Response.redirect("https://unexpected.invalid/"),
+        { schema: "pirate.bee-proxy-bindings-check/1", writable: false },
+        { schema: "other", writable: true },
+        { schema: "pirate.bee-proxy-bindings-check/1", writable: true, extra: 1 },
+      ]) {
+        faults.set(checkPath, badCheck);
+        const held = await call(review, sponsor);
+        assert.deepEqual([held.status, await held.json()], [503, { error: "live_disk_unknown" }]);
+        faults.clear();
+      }
       priceMoved = true;
       assert.equal((await call(review, sponsor)).status, 503);
       priceMoved = false;
@@ -455,8 +481,11 @@ function remoteCheckout(
         return (await response.json() as { phase: string }).phase;
       };
       const before = stamps;
+      // Confirming an already-paid order never requires a fresh binding-file write.
+      faults.set(checkPath, () => new Response(null, { status: 503 }));
       assert.equal(await state(), "ready");
       assert.equal(stamps, before + 2);
+      faults.clear();
       for (const bad of [{ batchID: hash("a") }, { usable: false }, { exists: false }, { utilization: 31 },
         { batchTTL: -1 }, { immutableFlag: false }, { utilizationRatio: 0.1 }]) {
         faults.set(stampPath, { ...v.bee.stamp, ...bad });

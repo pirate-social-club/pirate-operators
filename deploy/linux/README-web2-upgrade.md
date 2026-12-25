@@ -42,10 +42,20 @@ checks the installed signed release, so a matching digest alone is not enough.
 Paid Live cannot be turned on, turned off or exchanged for a fixed batch by an
 upgrade, and it cannot be combined with the staged Bee client.
 
-An upgrade does not touch the storage writer on the same server. The writer gets
-the new check that it can write its records only when its installer is run again:
-[unpack it from the new release and run it](../../docs/BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer)
-with the same `writer.json`, but not during a Live.
+An upgrade does not touch the storage writer on the same server. Update the
+storage writer first, before running `community-upgrade`, when no Live is
+running: unpack `release/source/deploy/bee-writer` from the new release's
+`release-primary.tar` and run
+`sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json "$PWD"`
+(or pass the original `writer.json`, as in
+[the guide](../../docs/BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer);
+on a writer's own server, pass its `choices.json`). Because `bee`, `node` and
+`viewer-pieces.mjs` keep the same digests, the installer replaces only
+`bee-proxy.mjs` (and its own scripts beside the site) and restarts only
+`pirate-writer-proxy.service`. The older site keeps working against the updated
+writer until `community-upgrade` finishes. If the site is upgraded first,
+already-paid Lives and replays still work, while new paid Live offers refuse
+with “Storage isn’t ready” until the writer is updated.
 
 The upgrade checks the paid state before it stops the writer and again after the
 stop, before the backup. It copies each database and its write-ahead log to a

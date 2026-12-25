@@ -2,6 +2,8 @@
 
 One command brings a server to a downloaded release. The owner approves once. The site is offline for some minutes, and then the new version is there, or the old version is back with all its data.
 
+If the site has paid Live, update its storage writer first while no Live is running, then run `community-upgrade` below; see [What it does not do](#what-it-does-not-do) for the command.
+
 You need the commit of the release and its release digest. Get both from the person who approved the release, never from the page of the download, because somebody who can edit that page could change both. Then run:
 
 ```sh
@@ -222,4 +224,4 @@ If the reason is in the release, ask the people who gave it to you for a repaire
 
 ## What it does not do
 
-It does not touch the Workers at Cloudflare, see [above](#bring-the-workers-at-cloudflare-up-to-date). It changes only the version, and adds the names that the owner chose with `--names`, and raises the speech units that the command names. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.
+It does not touch the Workers at Cloudflare, see [above](#bring-the-workers-at-cloudflare-up-to-date), and it does not touch the storage writer for paid Live. On a site with paid Live, update the storage writer first when no Live is running, then run `sudo community-upgrade COMMIT RELEASE_DIGEST`. Unpack `release/source/deploy/bee-writer` from `release-primary.tar` into an empty folder and run `sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json "$PWD"` beside the site (or `sudo /usr/bin/python3 -I -B install-writer.py choices.json "$PWD"` on a writer's own server). That replaces only `bee-proxy.mjs` and restarts only `pirate-writer-proxy.service`, leaving Bee running and synced; the older site keeps working with it until `community-upgrade` finishes. If you upgrade the site first, already-paid Lives and replays still work, while new paid Live offers refuse with “Storage isn’t ready” until the writer is updated. It changes only the version, and adds the names that the owner chose with `--names`, and raises the speech units that the command names. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.

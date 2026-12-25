@@ -26,6 +26,8 @@ const methods = new Set([
   "eth_getLogs", "eth_getTransactionByHash", "eth_getTransactionReceipt",
 ]);
 const unavailable = "live_order_unavailable";
+const writerBindingsCheckPath = "/pirate-writer/bindings-check";
+const writerBindingsCheckSchema = "pirate.bee-proxy-bindings-check/1";
 
 function check(ok: unknown): asserts ok {
   if (!ok) throw new Error(unavailable);
@@ -114,9 +116,9 @@ export function paidLiveIssuer(target: WriterTarget, fetchImpl: NonNullable<Live
   check(endpoint.protocol === "https:" && !endpoint.username && !endpoint.password &&
     !endpoint.search && !endpoint.hash && !endpoint.hostname.endsWith("."));
   const root = endpoint.href.replace(/\/+$/, "");
-  function read(signal: AbortSignal, path: string) {
+  function read(signal: AbortSignal, path: string, method: "GET" | "POST" = "GET") {
     return fetchImpl(root + path, {
-      method: "GET", redirect: "manual", credentials: "omit", cache: "no-store",
+      method, redirect: "manual", credentials: "omit", cache: "no-store",
       referrerPolicy: "no-referrer", signal,
       headers: nodeAuthToken ? { authorization: "Bearer " + nodeAuthToken } : {},
     }).then(r => jsonRecord(r, signal));
@@ -138,6 +140,13 @@ export function paidLiveIssuer(target: WriterTarget, fetchImpl: NonNullable<Live
   }
   return {
     status: () => bounded(status),
+    // Proves the proxy's binding file is valid, can fit one more batch for this
+    // site, and survives a real durable rewrite before any payment is offered.
+    bindingsReady: () => bounded(async (signal) => {
+      const reply = await read(signal, writerBindingsCheckPath, "POST");
+      check(Object.keys(reply).length === 2 &&
+        reply.schema === writerBindingsCheckSchema && reply.writable === true);
+    }, "live_disk_unknown"),
     getIssuer(batch: string) {
       return bounded(async (signal): Promise<LiveIssuer> => {
         check(/^[0-9a-f]{64}$/.test(batch));
