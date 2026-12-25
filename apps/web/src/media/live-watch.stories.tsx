@@ -47,7 +47,6 @@ function phonePlayer(position = 60, edge = 72, options: { refuse?: boolean; wide
         this.dispatchEvent(new Event("pause"));
       },
     },
-    ...(options.wide ? { videoWidth: { get: () => 1280 }, videoHeight: { get: () => 720 } } : {}),
   };
   const held: [object, string, PropertyDescriptor | undefined][] = [];
   const replace = (target: object, key: string, next: PropertyDescriptor) => {
@@ -55,6 +54,10 @@ function phonePlayer(position = 60, edge = 72, options: { refuse?: boolean; wide
     Object.defineProperty(target, key, { configurable: true, ...next });
   };
   for (const [key, next] of Object.entries(stand)) replace(video, key, next);
+  if (options.wide) {
+    replace(HTMLVideoElement.prototype, "videoWidth", { get: () => 1280 });
+    replace(HTMLVideoElement.prototype, "videoHeight", { get: () => 720 });
+  }
   for (const key of ["MediaSource", "ManagedMediaSource", "WebKitMediaSource"])
     replace(window, key, { value: undefined });
   // A browser fills the screen only for a real press, so the picture fills the page here.
@@ -307,7 +310,10 @@ export const FullScreen: Story = {
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
     await canvas.findByRole("slider", { name: "Position" }, { timeout: 5_000 });
-    await userEvent.click(canvas.getByRole("button", { name: "Full screen" }));
+    await userEvent.hover(canvasElement.querySelector("video")!);
+    const fill = canvas.getByRole("button", { name: "Full screen" });
+    await waitFor(() => expect(getComputedStyle(fill).pointerEvents).toBe("auto"));
+    await userEvent.click(fill);
     await expect(await canvas.findByRole("button", { name: "Exit full screen" })).toBeInTheDocument();
   },
 };
