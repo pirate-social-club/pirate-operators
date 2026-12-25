@@ -51,6 +51,8 @@ function replayOf(ended: LiveBroadcastView, uploaded: readonly string[]): Replay
   if (ended.mediaTransport !== "swarm") return uploaded.includes("live.m3u8") ? "saved" : "none";
   // The answer to a repeated End does not say what was published.
   if (!ended.publication) return "unknown";
+  // A dropped live may not be closed yet, or its replay still be prepared.
+  if (ended.state !== "ended" || ended.replayPending) return "unknown";
   return ended.publication.finalConfirmedAtMs === undefined ? "none" : "saved";
 }
 
