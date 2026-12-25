@@ -17,6 +17,8 @@ export interface PublicCheck {
   readonly startedAt: number;
   /** What this check returns is for its own request only. */
   incomplete(): void;
+  /** Optional synchronous last-instant guard run right before keeping the answer. */
+  guard?(allow: () => boolean): void;
 }
 
 /** A check that has not ended by now belongs to a request that went away, and
@@ -267,19 +269,23 @@ export class PublicResultStore {
     this.running.set(key, runs.add(run));
     const current = () => this.running.get(key)?.has(run) === true;
     let complete = true;
+    let allowed: (() => boolean) | undefined;
     try {
       const value = await verify({
         startedAt: run.startedAt,
         incomplete: () => {
           complete = false;
         },
+        guard: (allow) => {
+          allowed = allow;
+        },
       });
-      // Dropped while this ran: what it read may predate the reason.
-      if (complete && current())
+      // Dropped or superseded while this ran: what it read may predate the reason.
+      if (complete && current() && (!allowed || allowed()))
         this.keep(key, { value, verifiedAt: run.startedAt });
       return value;
     } catch (error) {
-      if (current() && !this.unreachable(error)) this.refuse(key, run.startedAt);
+      if (complete && current() && !this.unreachable(error)) this.refuse(key, run.startedAt);
       throw error;
     } finally {
       runs.delete(run);
