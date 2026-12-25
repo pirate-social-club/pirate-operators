@@ -358,6 +358,41 @@ test("twenty videos a day for one member, removed ones included and failed ones 
   assert.equal((await f.reserve(next)).state, "uploading");
 });
 
+// Ways the limit for dances can go wrong:
+// 1. A member who throws takes away before sending one uses the day up.
+// 2. Taking a sent dance back gives its place back, and the owner's list still fills.
+// 3. Dances use up the day's videos, or one member's dances another's.
+test("forty dances to be judged a day for one member, discarded takes not included", async (t) => {
+  const f = await videos(t);
+  const sent = await f.ready({ requestId: "sent_dance_1" });
+  await f.repository.save(sent, { submissionId: "submission_1", expiresAt: f.now() + 7 * 86_400_000 });
+  await f.db
+    .prepare(
+      `WITH RECURSIVE n(i) AS (SELECT 2 UNION ALL SELECT i+1 FROM n WHERE i<38)
+      INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body)
+      SELECT 'copy_'||i,community_id,account_id,'sent_dance_'||i,revision,state,purpose,expires_at,ready_at,
+        json_set(body,'$.id','copy_'||i,'$.requestId','sent_dance_'||i,'$.submissionId','submission_'||i)
+      FROM community_media,n WHERE id=?`,
+    )
+    .bind(sent.id)
+    .run();
+  const discarded = await f.ready({ requestId: "discarded_take" });
+  await f.service.withdraw(discarded.id, actor, "unsent");
+  const back = await f.ready({ requestId: "sent_dance_39" });
+  await f.repository.save(back, { submissionId: "submission_39" });
+  await f.service.withdraw(back.id, actor);
+  const last = await f.ready({ requestId: "sent_dance_40" });
+  await f.repository.save(last, { submissionId: "submission_40" });
+  await assert.rejects(
+    f.reserve({ requestId: "sent_dance_41" }),
+    (error: MediaError) => error.message === "media_capacity_full_today" && error.status === 429,
+  );
+  await f.reserve({ ...upload, requestId: "a_video" });
+  await f.service.reserve({ accountId: "another-learner" }, { ...f.intent, requestId: "their_dance" });
+  f.setNow(f.now() + 86_400_000);
+  assert.equal((await f.reserve({ requestId: "sent_dance_41" })).state, "uploading");
+});
+
 // Ways a day's number of videos can go wrong:
 // 1. A video over it is refused or lost, or never goes.
 // 2. A later one goes first, so the oldest waits for ever.
