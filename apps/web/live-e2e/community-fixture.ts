@@ -506,6 +506,13 @@ export async function serveCommunity(
         capabilities: { metadata: true, handles: false, publicMedia: false },
       });
     }
+    if (path === "/api/profile/operator/blocked") {
+      if (method !== "GET") return json({ error: "method_not_allowed" }, 405);
+      if (!authenticated) return json({ error: "session_required" }, 401);
+      if (!options.operator)
+        return json({ error: "profile_operator_required" }, 403);
+      return json({ accounts: [] });
+    }
     const profileReceipt =
       /^\/api\/profile\/owner\/mutations\/([0-9a-f-]{36})$/.exec(path);
     if (profileReceipt) {
