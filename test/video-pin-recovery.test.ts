@@ -364,48 +364,72 @@ for (const retained of [true, false])
     assert.equal(journal.prepare("SELECT count(*) AS n FROM pin_removals_impossible").get()!.n, 1);
   });
 
-test("after a multi-storage return, removing an older file absent from the connected bucket stays pending instead of reporting success", async (t) => {
-  const f = await setup(t);
-  // Pin in bucket A (gen 1), then switch to bucket B (gen 2) so last > 1 in the copy.
+test("a running site with stored files refuses another bucket with nothing written, accepts the same bucket, and says try again if the key agent is silent", async (t) => {
+  const key = (pair: string, bucket: string) => Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
+  const firstKey = key("FIRST", "community-files");
+  const sameBucketKey = key("SECOND", "community-files");
+  const otherBucketKey = key("THIRD", "other-files");
+  const f = await setup(t, bytes, firstKey);
   assert.equal((await f.run()).status, 200);
-  await save(f.vault, "offline-fixture", 1);
-  // Record an unattempted pending removal (completed=0, no attempt row) for a gen-2 file in bucket B
-  // so placeCommunityReturn keeps unattempted pending removals as bucket evidence.
-  const pending = await preparePin(new TextEncoder().encode("pending-removal-file"), "application/json");
-  const preCopy = new DatabaseSync(f.journalPath);
-  preCopy.prepare("INSERT INTO funded_pins VALUES('pending-rm','r','g',?,'confirmed',NULL,NULL,?)").run(JSON.stringify(pending), Date.now() + 10_000);
-  preCopy.prepare("INSERT INTO pin_credentials VALUES('pending-rm',2)").run();
-  preCopy.prepare("INSERT INTO video_pin_removals VALUES('pending-rm',0)").run();
-  preCopy.close();
+  const vaultDir = join(dirname(dirname(f.journalPath)), "community-media-vault");
+  const beforeFiles = (await readdir(vaultDir)).sort();
 
-  // Bucket B holds its own file (`pending`) and does NOT hold the gen-1 post (`retained=false`).
-  const ret = await comeBack(t, f, true);
-  f.provider.kept.push(pending.uri.slice(7));
-  const returnedTokens = JSON.parse(
-    await readFile(join(ret.stateRoot, "community-media-vault/returned-tokens.json"), "utf8"),
-  ) as { last: number; roots?: string[] };
-  assert.ok(returnedTokens.last > 1, "multi-generation site must record last > 1");
-  assert.ok(
-    returnedTokens.roots?.includes(pending.uri.slice(7)),
-    "unattempted pending removal must remain eligible as bucket evidence",
+  // Another bucket and an unparseable key are refused before beforeCommit or any disk write.
+  let staged = 0;
+  const checkRefused = async (candidate: string) => {
+    const out = await f.vault.checkAndSave({
+      requestId: crypto.randomUUID().replaceAll("-", ""),
+      token: candidate,
+      baseGeneration: 1,
+      beforeCommit: async () => { staged++; },
+    });
+    assert.deepEqual(out, { state: "other-bucket", bucket: "community-files" });
+  };
+  await checkRefused(otherBucketKey);
+  await checkRefused("a-key-of-another-shape");
+  assert.equal(staged, 0, "beforeCommit must not run when another bucket is refused");
+  assert.equal(await f.vault.activeGeneration(), 1);
+  assert.deepEqual((await readdir(vaultDir)).sort(), beforeFiles, "nothing may be written to the vault");
+  // oldStorageGone is refused on a running site.
+  await assert.rejects(
+    save(f.vault, otherBucketKey, 1, true),
+    /media_storage_input_invalid/,
   );
-  f.provider.retained = false;
-  assert.equal((await save(ret.vault, "offline-fixture", null)).state, "saved");
 
-  // With the file absent from the connected bucket, removal MUST NOT report success!
-  await assert.rejects(ret.run(true), /video_pin_outcome_unknown/);
-  const db = new DatabaseSync(join(ret.stateRoot, "community-pin-journal/pin-journal.sqlite"), { readOnly: true });
-  try {
-    assert.equal(
-      db.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").get(hashJson(videoPinScope(config, post, "video")))?.completed,
-      0,
+  // When the key agent is silent, checking the active bucket returns unavailable ("try again"), not other-bucket.
+  const silentVault = await openCommunityMediaVault({
+    stateRoot: dirname(dirname(f.journalPath)),
+    lease: f.lease,
+    channel: { ...f.channel, withKey: async () => { throw new Error("key_agent_silent"); } },
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId,
+    send: f.send,
+  });
+  t.after(() => silentVault.dispose());
+  for (const candidate of [otherBucketKey, sameBucketKey]) {
+    assert.deepEqual(
+      await silentVault.checkAndSave({
+        requestId: crypto.randomUUID().replaceAll("-", ""),
+        token: candidate,
+        baseGeneration: 1,
+        beforeCommit: async () => { staged++; },
+      }),
+      { state: "unavailable", unreadable: true },
     );
-  } finally {
-    db.close();
   }
+  assert.equal(staged, 0);
+  assert.equal(await f.vault.activeGeneration(), 1);
+  assert.deepEqual((await readdir(vaultDir)).sort(), beforeFiles);
 
-  // Only once the file is actually found in the connected bucket does removal succeed.
-  f.provider.retained = true;
+  // A new key of the same bucket is accepted, and after a return "not found" from it ends a removal as on launch.
+  assert.deepEqual(await save(f.vault, sameBucketKey, 1), { state: "saved", generation: 2, recovered: false });
+  assert.equal(await f.vault.activeGeneration(), 2);
+  const ret = await comeBack(t, f, true);
+  assert.deepEqual(await save(ret.vault, "wrong-bucket", null), { state: "other-bucket" });
+  f.provider.accepted = sameBucketKey;
+  assert.equal((await save(ret.vault, sameBucketKey, null)).state, "saved");
+  f.provider.retained = false;
   assert.deepEqual(await (await ret.run(true)).json(), { removed: true });
 });
 
@@ -422,24 +446,22 @@ test("the word of the owner does not count if the token sees the files of the lo
 // place of the member; a key of another bucket is asked, and its "not pinned" ends the
 // removal or its own file with the same content is removed; a key whose bucket cannot be
 // read counts as one of the same bucket; a lost answer to the new key leaves it open.
-test("a removal goes through the key that replaced an ended one, and never through one of another bucket", async (t) => {
+test("a removal goes through the key that replaced an ended one, and another bucket is refused", async (t) => {
   const key = (pair: string, bucket: string) => Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
   const old = key("FIRST", "community-files"), other = key("SECOND", "other-files"), next = key("THIRD", "community-files");
   const f = await setup(t, bytes, old);
   assert.equal((await f.run()).status, 200);
-  // The account's pair was rotated, and every bucket now answers only to its new key.
-  await save(f.vault, other, 1);
+  // Another bucket and an unreadable shape are refused before saving.
+  assert.deepEqual(await save(f.vault, other, 1), { state: "other-bucket", bucket: "community-files" });
+  assert.deepEqual(await save(f.vault, "a-key-of-another-shape", 1), { state: "other-bucket", bucket: "community-files" });
   f.provider.asked = [];
   for (const retained of [true, false]) {
     Object.assign(f.provider, { accepted: other, retained });
     await assert.rejects(f.run(post, true));
   }
-  await save(f.vault, "a-key-of-another-shape", 2);
-  f.provider.accepted = "a-key-of-another-shape";
-  await assert.rejects(f.run(post, true));
   assert.deepEqual([new Set(f.provider.asked), f.provider.removals], [new Set([old]), 0]);
 
-  await save(f.vault, next, 3);
+  assert.deepEqual(await save(f.vault, next, 1), { state: "saved", generation: 2, recovered: false });
   Object.assign(f.provider, { accepted: next, retained: true, loseRemove: true });
   await assert.rejects(f.run(post, true), /lost remove/);
   await f.restart();
@@ -447,15 +469,14 @@ test("a removal goes through the key that replaced an ended one, and never throu
   assert.deepEqual([f.provider.removals, f.provider.retained], [1, false]);
 });
 
-// Ways to fail: only the newest key is compared, so the one between it and the ended key,
-// which still opens the bucket, is passed over.
-test("a removal uses the newest key of its own bucket, also when a later key names another", async (t) => {
+// Ways to fail: a rotated key of the same bucket is ignored, or another bucket is saved after it.
+test("a removal uses the newest key of its own bucket, and a later key for another bucket is refused", async (t) => {
   const key = (pair: string, bucket: string) => Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
   const old = key("FIRST", "community-files"), next = key("SECOND", "community-files"), other = key("THIRD", "other-files");
   const f = await setup(t, bytes, old);
   assert.equal((await f.run()).status, 200);
-  await save(f.vault, next, 1);
-  await save(f.vault, other, 2);
+  assert.deepEqual(await save(f.vault, next, 1), { state: "saved", generation: 2, recovered: false });
+  assert.deepEqual(await save(f.vault, other, 2), { state: "other-bucket", bucket: "community-files" });
   f.provider.asked = [];
   Object.assign(f.provider, { accepted: next, retained: true });
   assert.deepEqual(await (await f.run(post, true)).json(), { removed: true });
@@ -1000,14 +1021,21 @@ test("the service checks closing configuration even for a signed no-cost removal
 
 // Ways to fail: the question waits behind a slow removal, or a removal behind the
 // question; the installed service does not know the question; it adds or removes.
-test("whether the storage has a video is answered while a removal is under way", async (t) => {
+test("whether the storage has a video is answered while a removal is under way", { timeout: 60_000 }, async (t) => {
   const f = await setup(t), { provider } = f;
   await f.run();
   const { service } = await mountedRelease(f, true);
   const begun = Promise.withResolvers<void>(), finish = Promise.withResolvers<Response>();
   provider.remove = () => (begun.resolve(), finish.promise);
   const removal = f.run(post, true);
-  await begun.promise;
+  t.after(async () => {
+    finish.resolve(Response.json({ Pins: [cid] }));
+    await removal.catch(() => {});
+  });
+  await Promise.race([
+    begun.promise,
+    new Promise<never>((_, reject) => setTimeout(() => reject(Error("removal did not begin in time")), 10_000).unref()),
+  ]);
   const held = await service(await videoPinRequest(config, publisher, post, "video", intent, undefined, "held"));
   assert.deepEqual([held.status, await held.json()], [200, { storage: "held" }]);
   provider.retained = false;

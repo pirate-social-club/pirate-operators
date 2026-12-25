@@ -45,7 +45,6 @@ async function runner(
     recheckActive: unused,
     useToken: unused,
     goneThrough: async () => 0,
-    returnedMultiGeneration: () => false,
     removalGeneration: unused,
     dispose() {},
   };

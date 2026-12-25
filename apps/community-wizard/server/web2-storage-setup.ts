@@ -27,8 +27,8 @@ export interface Web2MediaStorageView {
 export type Web2StorageOutcome =
   | { action: "storage-save"; state: "saved"; generation: number; recovered: boolean; notRemoved?: string[] }
   | { action: "storage-save"; state: "declined" }
-  | { action: "storage-save"; state: "unavailable" }
-  | { action: "storage-save"; state: "other-bucket" }
+  | { action: "storage-save"; state: "unavailable"; unreadable?: true }
+  | { action: "storage-save"; state: "other-bucket"; bucket?: string }
   | { action: "storage-reconcile"; state: "saved"; generation: number; notRemoved?: string[] }
   | { action: "storage-reconcile"; state: "not-saved" }
   | { action: "storage-check"; state: "ok"; pinCount?: number }
@@ -67,7 +67,7 @@ export function createWeb2StorageSetup(input: {
         // Only the second choice after a refusal carries the last field.
         exact(body, ["token", "requestId", "baseGeneration", ...("oldStorageGone" in body ? ["oldStorageGone"] : [])]);
         insist(
-          (!("oldStorageGone" in body) || body.oldStorageGone === true) &&
+          (!("oldStorageGone" in body) || (body.oldStorageGone === true && body.baseGeneration === null)) &&
           typeof body.token === "string" &&
             typeof body.requestId === "string" &&
             (body.baseGeneration === null ||

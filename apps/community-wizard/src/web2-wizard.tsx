@@ -228,7 +228,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [token, setToken] = createSignal("");
   const [addressDraft, setAddressDraft] = createSignal<CommunityAddress>();
   const [addressError, setAddressError] = createSignal<string>();
-  const [storageError, setStorageError] = createSignal<"empty" | "not-saved" | "rejected" | "other-bucket" | "unreachable">();
+  const [storageError, setStorageError] = createSignal<"empty" | "not-saved" | "rejected" | "other-bucket" | "unreachable" | "unreadable">();
   /** Files left in a storage that was given up, until the owner has read it. */
   const [storageLeft, setStorageLeft] = createSignal<readonly string[]>();
   const [pending, setPending] = createSignal(pendingRequest());
@@ -1165,7 +1165,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     else {
       // Nothing was saved. The key stays, to correct it or to try again.
       setToken(entered);
-      setStorageError(outcome?.state === "declined" ? "rejected" : outcome?.state === "other-bucket" ? "other-bucket" : "unreachable");
+      setStorageError(
+        outcome?.state === "declined"
+          ? "rejected"
+          : outcome?.state === "other-bucket"
+            ? "other-bucket"
+            : outcome?.state === "unavailable" && outcome.unreadable
+              ? "unreadable"
+              : "unreachable",
+      );
     }
   }
   /** Settles a save whose reply was lost, by its retained request id. */
@@ -1561,6 +1569,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       void reconcileStorage(lostSave!);
     },
   );
+  const storageExpectedBucket = () => {
+    const outcome = storageOutcome();
+    return outcome?.action === "storage-save" && outcome.state === "other-bucket" ? outcome.bucket : undefined;
+  };
   const storagePageError = () =>
     storageError() ??
     (media()?.observation?.outcome === "declined"
@@ -2467,6 +2479,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             <Switch>
               <Match when={storageDetour() || view()?.approvalBlock === "web2_storage_check_required" || (!speechDetour() && !speechNeedsRepair() && activeScreen() === "storage")}>
                 <StoragePage
+                  bucket={storageExpectedBucket()}
                   busy={busy() || Boolean(view()?.busy)}
                   error={storagePageError()}
                   onBack={view()?.approvalBlock === "web2_storage_check_required" ? undefined : () => {
@@ -2479,11 +2492,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                     }
                   }}
                   onContinue={() => void saveStorage()}
-                  onOldStorageGone={() => void saveStorage(true)}
+                  onOldStorageGone={media()?.state === "saved" ? undefined : () => void saveStorage(true)}
                   onInput={(value) => {
                     setToken(value);
                     setStorageError(undefined);
                   }}
+                  replacing={media()?.state === "saved"}
                   value={token()}
                 />
               </Match>

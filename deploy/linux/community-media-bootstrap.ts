@@ -7,6 +7,7 @@ import {
   type CommunityMediaStorage,
 } from "./community-media-storage.ts";
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
+import { pinRefusalStatus } from "./pin-refusal.ts";
 import type { createManagedKeyClient } from "./managed-key-channel.ts";
 import type { IpfsTransport } from "../../packages/community/ipfs.ts";
 
@@ -20,6 +21,32 @@ function openRemovals(root: string) {
     return db.prepare(`SELECT DISTINCT json_extract(f.intent_json,'$.uri') AS uri FROM video_pin_removals r
       JOIN funded_pins f ON f.operation_id=r.operation_id WHERE r.completed=0 AND f.state<>'prepared' LIMIT 100`).all().map((row) => String(row.uri));
   } finally { db.close(); }
+}
+
+/** Whether this server has stored (or may have stored) any community media or
+ * configuration file. Definite 4xx refusals never stored anything, so a full
+ * first bucket during setup can still be replaced. */
+function hasStoredFiles(root: string): boolean {
+  for (const [rel, table] of [
+    ["community-pin-journal/pin-journal.sqlite", "funded_pins"],
+    ["web2-configuration-pins/configuration-pins.sqlite", "setup_pins"],
+  ] as const) {
+    const file = join(root, rel);
+    if (!existsSync(file)) continue;
+    const db = new DatabaseSync(file, { readOnly: true });
+    try {
+      if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table)) continue;
+      const cols = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name));
+      const receipt = cols.has("provider_receipt_json") ? "provider_receipt_json" : "NULL";
+      const result = cols.has("result_json") ? "result_json" : "NULL";
+      const rows = db
+        .prepare(`SELECT ${receipt} AS provider_receipt_json, ${result} AS result_json FROM ${table} WHERE state<>'prepared'`)
+        .all() as Array<{ provider_receipt_json: string | null; result_json: string | null }>;
+      if (rows.some((r) => r.result_json !== null || pinRefusalStatus(r.provider_receipt_json) === null))
+        return true;
+    } finally { db.close(); }
+  }
+  return false;
 }
 
 /** Packaged construction of the community media credential vault for the
@@ -57,6 +84,7 @@ export async function openCommunityMediaVault(input: {
     keyGeneration: input.keyGeneration,
     installationId: input.installationId,
     openRemovals: () => openRemovals(root),
+    hasStoredFiles: () => hasStoredFiles(root),
     ...(input.send ? { send: input.send } : {}),
   });
 }
