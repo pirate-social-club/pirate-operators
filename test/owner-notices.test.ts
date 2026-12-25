@@ -42,6 +42,11 @@ import {
   CATALOG_OWNER_POLICY_VERSION,
 } from "../packages/community/owner-policy.ts";
 import { parseWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
+import { directoryInstanceId } from "../packages/community/shared-identity.ts";
+import {
+  directoryV3Build,
+  web2ProfileDocument,
+} from "../packages/community/web2-directory.ts";
 import {
   communityFetch,
   communityQueue,
@@ -49,6 +54,10 @@ import {
   type CommunityDependencies,
   type CommunityEnv,
 } from "../services/community-application.ts";
+import {
+  isWeb2Deployment,
+  validateCommunityDeploymentProfile,
+} from "../services/community-deployment-profile.ts";
 import { communityNotificationsApi } from "../services/community-notifications.ts";
 import type { CommunityPrivateDance } from "../services/community-private-dance.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
@@ -58,7 +67,8 @@ import { communityRuntime } from "./community-runtime.ts";
 const h = (value: string) => keccak256(stringToHex(value));
 const MINUTE = 60_000;
 const ORIGIN = "https://owner-notices.test";
-const COMMUNITY_ID = h("owner-notices-community");
+const COMMUNITY_KEY = h("owner-notices-community");
+const COMMUNITY_ID = directoryInstanceId(6343, COMMUNITY_KEY);
 const OTHER_COMMUNITY = h("other-community");
 const controllerAccount = privateKeyToAccount(h("owner-notices-controller"));
 const memberAccount = privateKeyToAccount(h("owner-notices-member"));
@@ -75,7 +85,7 @@ async function signIn(
   const verified = await loginVerify(
     db,
     context,
-    challenge.challengeId,
+    challenge.id,
     signature,
     verifyLoginOffline,
     now,
@@ -504,27 +514,35 @@ test("Karaoke timing failures reach ScheduledJobs and the owner bell without sto
   const runtime = await communityRuntime({ installed: true });
   t.after(() => runtime.dispose());
   const { db, media } = runtime;
-  const deployment = {
-    schema: "pirate.community-deployment-profile/2" as const,
-    planId: h("plan"),
+  const deployment = validateCommunityDeploymentProfile({
+    schema: "pirate.community-deployment/2",
+    name: "Karaoke notice test",
+    planId: "a".repeat(64),
+    postingPeriod: "2026-12",
     origin: ORIGIN,
+    managedOrigin: "https://managed.example",
     rpcUrl: "http://127.0.0.1:8545",
-    directoryProfile: {
-      schema: "pirate.directory-profile/2" as const,
-      chainId: 6343 as const,
+    directoryProfile: web2ProfileDocument({
+      schema: "pirate.web2-directory/3",
+      chainId: 6343,
       directory: "0x0000000000000000000000000000000000000010" as Address,
-      communityKey: h("key"),
+      directoryCodeHash: directoryV3Build.runtimeCodeHash,
+      directoryAbiSha256: directoryV3Build.abiSha256,
+      sourceCommit: "b".repeat(40),
+      deploymentBlock: 1n,
+      communityKey: COMMUNITY_KEY,
       communityId: COMMUNITY_ID,
       installationId: h("install"),
-    },
+    }),
     posts: {
       address: "0x0000000000000000000000000000000000000011" as Address,
       runtimeCodeHash: h("posts-code"),
       deploymentBlock: "1",
     },
-    freshness: { maxSafeBlockAgeSeconds: 300 },
-    ipfsGateways: ["https://ipfs.example/ipfs/"],
-  };
+    freshness: { maxSafeBlockAgeSeconds: "300" },
+    ipfsGateways: ["https://ipfs.example"],
+  });
+  assert(isWeb2Deployment(deployment));
   const recognition = {
     schema: "pirate.recognition-profile/1" as const,
     namespace: h("ns"),
