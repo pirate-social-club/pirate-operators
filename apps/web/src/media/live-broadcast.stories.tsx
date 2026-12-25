@@ -413,7 +413,7 @@ export const NoCamera: Story = {
 };
 export const CameraBusy: Story = {
   name: "Camera in use", globals: { viewport: { value: "livePhone" } }, args: { failure: "camera-busy" },
-  play: ending("camera-busy", "Your camera is in use by another app", "Close it there, then try again.", "Try again"),
+  play: ending("camera-busy", "Couldn’t start the camera", "Close other apps using it.", "Try again"),
 };
 export const CouldNotStart: Story = {
   name: "Couldn’t go live", globals: { viewport: { value: "livePhone" } }, args: { failure: "start" },

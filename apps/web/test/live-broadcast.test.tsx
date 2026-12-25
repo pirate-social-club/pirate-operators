@@ -2036,7 +2036,7 @@ test("a camera that is missing or in use is not taken for a refusal", async () =
     ["NotAllowedError", "Camera is off"],
     ["NotFoundError", "No camera found"],
     ["OverconstrainedError", "No camera found"],
-    ["NotReadableError", "Your camera is in use by another app"],
+    ["NotReadableError", "Couldn’t start the camera"],
   ] as const) {
     const host = document.body.appendChild(document.createElement("div"));
     const failing: LiveBroadcastPorts = {
