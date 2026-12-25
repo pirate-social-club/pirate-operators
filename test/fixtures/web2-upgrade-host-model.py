@@ -70,7 +70,8 @@ class Server:
         self.done["facts"] = self.facts
         self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
         self.expired, self.refuse, self.lost_container, self.left = False, set(), False, []
-        self.live, self.payment, self.why, self.said, self.copies, self.late = None, None, None, "", 0, None
+        self.live, self.payment, self.until, self.drawing_warnings, self.why, self.said, self.copies, self.late = None, None, None, [], None, "", 0, None
+        self.container_running, self.last_check_drawings, self.last_upgrade_flags = True, None, None
 
     def effect(self, name, change):
         self.count += 1
@@ -115,6 +116,7 @@ class Server:
     def boot_unit(self): return "boot.service"
     def stage(self): return self.done.get("stage", "ready")
     def active(self, unit): return unit in self.running
+    def drawing_container_running(self): return self.container_running
     def enabled(self, unit): return unit in self.on
     def reload_needed(self, unit): return self.loaded[unit] != self.files[unit]
     def read_unit(self, unit): return self.files[unit]
@@ -131,13 +133,22 @@ class Server:
     check_rewards = host.Host.check_rewards
     check_live = host.Host.check_live
     post_room = {"left": 100 * 1024 ** 3, "low": False}
-    def helper(self, action, **_):
+    def helper(self, action, **kwargs):
         if action == "post-room":  # This one copies nothing.
             if isinstance(self.post_room, Exception):
                 raise self.post_room
             return self.post_room
         self.copies += 1  # Each of these questions copies the database to /tmp.
-        return {"code": {"reward-payments": self.payment, "live-work": self.live}[action], **({"why": self.why} if self.why else {})}
+        if action == "reward-payments":
+            self.last_check_drawings = kwargs.get("checkDrawings", True)
+            code = self.payment
+            if code and code.startswith("web2_upgrade_reward_drawing_") and not self.last_check_drawings:
+                code = None
+            return {"code": code,
+                    **({"until": self.until} if code and self.until else {}),
+                    **({"warnings": list(self.drawing_warnings)} if self.drawing_warnings and self.last_check_drawings else {}),
+                    **({"why": self.why} if self.why else {})}
+        return {"code": self.live, **({"why": self.why} if self.why else {})}
     def check_docker(self): pass
     check_writer = host.Host.check_writer
     writer_noted = False
@@ -235,7 +246,10 @@ class Server:
             self.effect(action + " ends", finish)
             return True
         assert self.boot == 2 or self.running.get(AGENT) == "agent-2", "only the new agent can sign"
-        assert flags == ("--wait-for-chain-until", "1234567890123", "--start-stopped-predecessor"), "the site would stay closed past the signed moment"
+        self.last_upgrade_flags = flags
+        expected = ("--wait-for-chain-until", "1234567890123", "--start-stopped-predecessor",
+                    *(("--allow-drawing-interruption",) if self.done.get("priorContainerRunning") is False else ()))
+        assert flags == expected, ("the site would stay closed past the signed moment", flags, expected)
         if self.moving:
             return False
         order = [*self.phases, "starting"]
@@ -490,6 +504,133 @@ class Upgrade(unittest.TestCase):
         s.payment = None
         self.assertEqual(command(s), 0)
         self.ends(s, 2)
+
+    def test_an_active_prize_drawing_refuses_before_stop_with_wait_time(self):
+        for code, phrase in (
+            ("web2_upgrade_reward_drawing_opening", "being opened"),
+            ("web2_upgrade_reward_drawing_closing_soon", "closes within 60 minutes"),
+            ("web2_upgrade_reward_drawing_sealing", "closing or being sealed"),
+            ("web2_upgrade_reward_drawing_awaiting_draw", "waiting to be drawn"),
+            ("web2_upgrade_reward_drawing_overdue", "passed its deadline"),
+        ):
+            with self.subTest(code=code):
+                s = Server()
+                s.payment, s.until = code, "2026-12-26T02:30:00.000Z"
+                self.assertEqual(command(s), 1)
+                self.assertNotIn("terminate " + WEB, s.trace)
+                self.assertTrue(s.owner_approved())
+                self.assertIn(phrase, s.said)
+                self.assertIn("Look again at 2026-12-26 02:30:00 UTC.", s.said)
+                self.assertNotIn("Wait until", s.said)
+                self.assertIn('"until": "2026-12-26T02:30:00.000Z"', s.said)
+                self.ends(s, 1)
+                s.payment = s.until = None
+                self.assertEqual(command(s), 0)
+                self.ends(s, 2)
+
+        # Uncomputable drawing time warns without blocking.
+        s_warn = Server()
+        s_warn.drawing_warnings = ["reward_anchor_slots:manual_01"]
+        self.assertEqual(command(s_warn), 0)
+        self.assertIn('"warning": "reward_drawing_time_unknown"', s_warn.said)
+        self.assertIn("reward_anchor_slots:manual_01", s_warn.said)
+        self.ends(s_warn, 2)
+
+        # Host.drawing_container_running reads container state from Docker and fails closed (True) if unreadable.
+        h_ctr = host.Host("site", "0" * 64)
+        self.assertIs(h_ctr.drawing_container_running(), True)  # No facts yet -> assume running.
+        h_ctr.facts = {"containers": [{"name": "pirate-web2-site-gen-2"}]}
+        for label, rc, stdout, expected in (
+            ("running", 0, b'[{"State":{"Running":true}}]', True),
+            ("stopped", 0, b'[{"State":{"Running":false}}]', False),
+            ("missing_state", 0, b"[{}]", True),
+            ("missing_running", 0, b'[{"State":{}}]', True),
+            ("non_bool_running_zero", 0, b'[{"State":{"Running":0}}]', True),
+            ("non_bool_running_str", 0, b'[{"State":{"Running":"false"}}]', True),
+            ("non_object_row", 0, b"[null]", True),
+            ("docker_error", 1, b"", True),
+            ("bad_json", 0, b"not-json", True),
+            ("missing_row", 0, b"[]", True),
+        ):
+            with self.subTest(container_inspect=label):
+                h_ctr.docker = lambda *args, **kw: subprocess.CompletedProcess(args, rc, stdout, b"")
+                self.assertIs(h_ctr.drawing_container_running(), expected)
+
+        # Web unit stopped vs container stopped:
+        # a stopped web unit does NOT stop the drawing container; only a stopped container bypasses drawings.
+        class DownOwner(Owner):
+            def all(self, ask=False, speech_units=None):
+                self.h.check_rewards()
+        def run_down(server):
+            out = io.StringIO()
+            with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", DownOwner),
+                  mock.patch.object(cli.signal, "signal"), mock.patch.object(clean, "clean", lambda *_: True),
+                  mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+                code = cli.upgrade(Path("/srv/release"), "0" * 64, set(), "site")
+            server.said = out.getvalue()
+            return code
+
+        # 1. Web unit stopped + container STILL running + drawing in 30 minutes -> REFUSES!
+        s_unit_down = Server()
+        s_unit_down.running.pop(WEB, None)
+        s_unit_down.lock = None
+        s_unit_down.container_running = True
+        s_unit_down.payment, s_unit_down.until = "web2_upgrade_reward_drawing_closing_soon", "2026-12-26T02:30:00.000Z"
+        self.assertEqual(run_down(s_unit_down), 1)
+        self.assertIs(s_unit_down.last_check_drawings, True)
+        self.assertIn("web2_upgrade_reward_drawing_closing_soon", s_unit_down.said)
+        # Once the drawing clears, upgrade proceeds WITHOUT --allow-drawing-interruption (priorContainerRunning=True).
+        s_unit_down.payment = s_unit_down.until = None
+        self.assertEqual(run_down(s_unit_down), 0)
+        self.assertIs(s_unit_down.done.get("priorContainerRunning"), True)
+        self.assertNotIn("--allow-drawing-interruption", s_unit_down.last_upgrade_flags)
+        self.ends(s_unit_down, 2)
+
+        # 2. Container stopped + drawing in 30 minutes -> LETS THROUGH with --allow-drawing-interruption.
+        s_ctr_down = Server()
+        s_ctr_down.running.pop(WEB, None)
+        s_ctr_down.lock = None
+        s_ctr_down.container_running = False
+        s_ctr_down.payment, s_ctr_down.until = "web2_upgrade_reward_drawing_closing_soon", "2026-12-26T02:30:00.000Z"
+        self.assertEqual(run_down(s_ctr_down), 0)
+        self.assertIs(s_ctr_down.last_check_drawings, False)
+        self.assertIs(s_ctr_down.done.get("priorContainerRunning"), False)
+        self.assertIn("--allow-drawing-interruption", s_ctr_down.last_upgrade_flags)
+        self.ends(s_ctr_down, 2)
+
+        # 3. Old IN_FLIGHT payment STILL refuses both when web unit is stopped (container running) and when container is stopped.
+        for ctr_up in (True, False):
+            with self.subTest(in_flight_container_running=ctr_up):
+                s_pay = Server()
+                s_pay.running.pop(WEB, None)
+                s_pay.lock = None
+                s_pay.container_running = ctr_up
+                s_pay.payment = "web2_upgrade_old_reward_payment_in_flight"
+                self.assertEqual(run_down(s_pay), 1)
+                self.assertIs(s_pay.last_check_drawings, ctr_up)
+                self.assertIn("web2_upgrade_old_reward_payment_in_flight", s_pay.said)
+
+        # 4. Cut after "stopped" saved with stopped container; on repeat the container runs again while web unit stays down:
+        #    hold() must save priorContainerRunning=True before going on, and upgrade() must NOT pass --allow-drawing-interruption.
+        probe = Server()
+        probe.running.pop(WEB, None)
+        probe.lock = None
+        probe.container_running = False
+        self.assertEqual(run_down(probe), 0)
+        stop_idx = probe.trace.index("save stopped") + 1
+        s_cut = Server(cut=stop_idx, after=True)
+        s_cut.running.pop(WEB, None)
+        s_cut.lock = None
+        s_cut.container_running = False
+        with self.assertRaises(Cut):
+            run_down(s_cut)
+        self.assertEqual((s_cut.done.get("stopped"), s_cut.done.get("priorContainerRunning"), s_cut.active(WEB)), (True, False, False))
+        s_cut.cut = None
+        s_cut.container_running = True  # Container runs again while web unit stays down.
+        self.assertEqual(run_down(s_cut), 0)
+        self.assertIs(s_cut.done.get("priorContainerRunning"), True)
+        self.assertNotIn("--allow-drawing-interruption", s_cut.last_upgrade_flags)
+        self.ends(s_cut, 2)
 
     def test_a_state_that_cannot_be_read_costs_no_outage_and_no_approval(self):
         for name, code in (("live", "web2_live_paid_state_unavailable"), ("live", "web2_live_state_unavailable"),
@@ -1318,6 +1459,8 @@ class Upgrade(unittest.TestCase):
                     def drop_stop_rule(self, unit): pass
                     def repeat(self): return f"sudo community-upgrade {rel_root} {self.release}"
                     def active(self, unit): return unit in cluster.running
+                    def drawing_container_running(self):
+                        return bool((cluster.containers.get(cluster.boot) or {}).get("running", True))
                     def enabled(self, unit): return unit in cluster.on
                     def reload_needed(self, unit): return cluster.loaded[unit] != self.read_unit(unit)
                     def leftovers(self): return list(cluster.left) or (["control-lock"] if cluster.lock else [])
