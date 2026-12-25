@@ -803,6 +803,7 @@ test("the list says once, where the newest one is missing, that songs were left 
     await page.goto("about:blank");
     await page.goto(`${harness.mirrorOrigin}/`);
     await expect(page.getByText("Loading community…")).toHaveCount(0);
+    await expect(page.locator("main [data-community-post], main a[data-action='open-canonical-home']").first()).toBeVisible();
     await expect(async () => {
       await page.evaluate(() => scrollTo(0, document.body.scrollHeight));
       await expect(page.locator("[data-list-end]")).toHaveCount(0, { timeout: 500 });
