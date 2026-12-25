@@ -106,8 +106,8 @@ class Machine:
         return pwd.getpwuid(UID).pw_name
 
     def repeat(self):
-        """The exact command for the next run."""
-        return shlex.join(self.repeat_command)
+        """The exact command for a person's next run."""
+        return shlex.join(["sudo", *self.repeat_command]) if self.repeat_command else ""
 
     def lock(self, path, reason, kept):
         """A tool that inherits the lock cannot write to its file. It could still

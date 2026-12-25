@@ -42,13 +42,17 @@ checks the installed signed release, so a matching digest alone is not enough.
 Paid Live cannot be turned on, turned off or exchanged for a fixed batch by an
 upgrade, and it cannot be combined with the staged Bee client.
 
-An upgrade does not touch the storage writer on the same server. Update the
-storage writer first, before running `community-upgrade`, when no Live is
-running and no replay is still being prepared: in an empty folder run
-`tar -xf /path/to/release-primary.tar --strip-components=4 release/source/deploy/bee-writer`
-(using the full path to the new release's `release-primary.tar`, such as
+An upgrade does not touch the storage writer on the same server. First fetch
+and verify the new release ([the upgrade guide](../../docs/self-hosting/upgrade.md#download-a-release),
+or a verified private release folder), then update the storage writer before
+upgrading the site (using [The first time](../../docs/self-hosting/upgrade.md#the-first-time)
+on a site's first upgrade, or `community-upgrade` afterwards), when no Live is
+running and no replay is still being prepared: in a separate empty folder (not
+the private release folder) run
+`sudo tar -xf /path/to/release-primary.tar --strip-components=4 release/source/deploy/bee-writer`
+(using the full path to the verified release's `release-primary.tar`, such as
 `/srv/pirate-downloads/COMMIT/release-primary.tar`) and then
-`sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json "$PWD"`
+`sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json .`
 (or pass the full path to the original `writer.json`, as in
 [the guide](../../docs/BARE-SERVER-GUIDE.md#for-live-only-install-the-storage-writer);
 on a writer's own server, pass the full path `/path/to/choices.json` where its

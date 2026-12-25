@@ -1060,17 +1060,28 @@ class BesideSite(Case):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(run_cmd("--status"), 0)
 
-        # Losing sites.json after admission must not look ready.
+        # Losing sites.json after admission must not look ready, whether the proxy runs or not.
         saved_sites = (host.etc / osv.SITES).read_bytes()
         (host.etc / osv.SITES).unlink()
-        self.assertEqual((osv.watch(host, run)["status"], room()["proxy"]), ("proxy_outdated", False))
+        seen_missing = osv.watch(host, run)
+        self.assertEqual((seen_missing["status"], room()["proxy"]), ("proxy_outdated", False))
+        self.assertIn(f"--site /var/lib/pirate-web2-setup/{self.SITE.replace('.', '-')}/requests/writer-site.json", seen_missing["say"])
+        self.assertIn("no Live is running and no replay is still being prepared", seen_missing["say"])
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual((run_cmd("--status"), run_cmd("--watch")), (3, 3))
+        host.active.discard(iw.PROXY)
+        seen_missing_down = osv.watch(host, run)
+        self.assertEqual((seen_missing_down["status"], room()["proxy"]), ("proxy_not_running", False))
+        self.assertIn(f"--site /var/lib/pirate-web2-setup/{self.SITE.replace('.', '-')}/requests/writer-site.json", seen_missing_down["say"])
+        self.assertIn("no Live is running and no replay is still being prepared", seen_missing_down["say"])
+        host.active.add(iw.PROXY)
         (host.etc / osv.SITES).write_bytes(saved_sites)
 
         # Inactive proxy unit, port not listening, or systemd timeout reports proxy_not_running.
         host.active.discard(iw.PROXY)
-        self.assertEqual((osv.watch(host, run)["status"], room()["proxy"]), ("proxy_not_running", False))
+        seen_down = osv.watch(host, run)
+        self.assertEqual((seen_down["status"], room()["proxy"]), ("proxy_not_running", False))
+        self.assertIn("no Live is running and no replay is still being prepared", seen_down["say"])
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual((run_cmd("--status"), run_cmd("--watch")), (3, 3))
         host.active.add(iw.PROXY)

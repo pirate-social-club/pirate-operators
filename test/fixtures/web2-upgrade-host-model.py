@@ -1139,8 +1139,8 @@ class Upgrade(unittest.TestCase):
                     self.assertEqual(run_with(s, *flags), 0)
                     warnings = [json.loads(line) for line in s.said.splitlines() if "live_writer_on_another_server" in line]
                     self.assertEqual(len(warnings), 1)
-                    self.assertIn("/path/to/release-primary.tar --strip-components=4", warnings[0]["next"])
-                    self.assertIn("install-writer.py /path/to/choices.json", warnings[0]["next"])
+                    self.assertIn("sudo tar -xf /path/to/release-primary.tar --strip-components=4 release/source/deploy/bee-writer && "
+                                  "sudo /usr/bin/python3 -I -B install-writer.py /path/to/choices.json .", warnings[0]["next"])
                     self.assertIn("no replay is still being prepared", warnings[0]["next"])
                     self.ends(s, 1 if flags else 2)
 
@@ -1157,8 +1157,10 @@ class Upgrade(unittest.TestCase):
                     self.assertNotIn("terminate " + WEB, s.trace)
                     err = json.loads(s.said.splitlines()[-1])
                     self.assertEqual((err["error"], err["cause"]), ("live_writer_outdated", "files_differ"))
-                    self.assertIn("sudo tar -xf /srv/release/release-primary.tar --strip-components=4 release/source/deploy/bee-writer", err["command"])
-                    self.assertIn("install-writer.py /etc/pirate-writer/choices.json", err["command"])
+                    self.assertEqual(err["command"],
+                                     "sudo tar -xf /srv/release/release-primary.tar --strip-components=4 release/source/deploy/bee-writer && "
+                                     "sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json .")
+                    self.assertNotIn('"', err["command"])
                     self.assertIn('"status": "installed"', err["next"])
                     self.assertIn("no replay is still being prepared", err["next"])
                     self.ends(s, 1)
@@ -1173,7 +1175,10 @@ class Upgrade(unittest.TestCase):
                     self.assertNotIn("terminate " + WEB, s.trace)
                     err = json.loads(s.said.splitlines()[-1])
                     self.assertEqual((err["error"], err["cause"]), ("live_writer_outdated", "proxy_outdated"))
-                    self.assertIn("sudo tar -xf /srv/release/release-primary.tar --strip-components=4 release/source/deploy/bee-writer", err["command"])
+                    self.assertEqual(err["command"],
+                                     "sudo tar -xf /srv/release/release-primary.tar --strip-components=4 release/source/deploy/bee-writer && "
+                                     "sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json .")
+                    self.assertNotIn('"', err["command"])
                     self.assertIn('"status": "installed"', err["next"])
                     self.assertIn("no replay is still being prepared", err["next"])
                     self.ends(s, 1)
@@ -1255,15 +1260,32 @@ class Upgrade(unittest.TestCase):
             code = cli.upgrade(Path("/srv/release"), "0" * 64, {"--check", "--names"}, "site", {"speechDailyUnits": 900})
         self.assertEqual(code, 1)
         err = json.loads(out.getvalue().splitlines()[-1])
+        self.assertTrue(err["repeat"].startswith("sudo "))
         self.assertIn("--check", err["repeat"])
         self.assertIn("--names", err["repeat"])
         self.assertIn("--speech-units 900", err["repeat"])
-        # The boot recovery command omits interactive and check-only flags.
+        # The boot recovery command omits sudo and interactive/check-only flags.
+        self.assertNotEqual(captured[0][0][0], "sudo")
         self.assertNotIn("--check", captured[0][0])
         self.assertNotIn("--names", captured[0][0])
         self.assertNotIn("--speech-units", captured[0][0])
 
-        # Once the switch has begun, upgrade_has_begun tells the operator to repeat plainly.
+        # names_already_installed drops --names from the printed repeat while keeping sudo and other options.
+        out_names = io.StringIO()
+        class NamesInstalledOwner(Owner):
+            def all(self, ask=False, speech_units=None):
+                raise base.Stop("names_already_installed", next="The site has both names. Repeat without --names.")
+        with (mock.patch.object(host, "Host", RefusingHost), mock.patch.object(owner, "Approved", NamesInstalledOwner),
+              mock.patch.object(cli.signal, "signal"), mock.patch("sys.stdout", out_names), mock.patch("sys.stderr", out_names)):
+            code_names = cli.upgrade(Path("/srv/release"), "0" * 64, {"--check", "--names"}, "site", {"speechDailyUnits": 900})
+        self.assertEqual(code_names, 1)
+        err_names = json.loads(out_names.getvalue().splitlines()[-1])
+        self.assertTrue(err_names["repeat"].startswith("sudo "))
+        self.assertNotIn("--names", err_names["repeat"])
+        self.assertIn("--check", err_names["repeat"])
+        self.assertIn("--speech-units 900", err_names["repeat"])
+
+        # Once the switch has begun, upgrade_has_begun tells the operator to repeat plainly with sudo.
         out2 = io.StringIO()
         class BegunHost(RefusingHost):
             def __init__(self, *args):
@@ -1275,6 +1297,8 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(code2, 5)
         err2 = json.loads(out2.getvalue().splitlines()[-1])
         self.assertEqual(err2["error"], "upgrade_has_begun")
+        self.assertTrue(err2["repeat"].startswith("sudo "))
+        self.assertIn("Repeat it plainly: sudo ", err2["next"])
         self.assertNotIn("--check", err2["repeat"])
 
     def test_the_model_notices_a_missing_guard(self):

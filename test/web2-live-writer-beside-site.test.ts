@@ -340,7 +340,7 @@ def probe(label):
                          osv.command(["--watch"], host, iw.Setup, iw.load_choices)]
         finally:
             osv.watch = real_watch
-    return {"label": label, "status": seen["status"], "room": room, "codes": codes}
+    return {"label": label, "status": seen["status"], "say": seen["say"], "room": room, "codes": codes}
 
 out = [probe("before_admit")]
 entry = root / "entry.json"
@@ -356,10 +356,13 @@ with contextlib.redirect_stdout(io.StringIO()):
     assert osv.command(["--site", str(entry)], host, iw.Setup, iw.load_choices) == 0
 out.append(probe("after_admit"))
 
-# Lost sites.json after admission must not report ready.
+# Lost sites.json after admission must not report ready, whether the proxy runs or not.
 saved_sites = (host.etc / osv.SITES).read_bytes()
 (host.etc / osv.SITES).unlink()
 out.append(probe("sites_missing"))
+host.active.discard(iw.PROXY)
+out.append(probe("sites_missing_and_inactive"))
+host.active.add(iw.PROXY)
 (host.etc / osv.SITES).write_bytes(saved_sites)
 
 host.active.discard(iw.PROXY)
@@ -389,7 +392,7 @@ test("writer --status and --watch check the running proxy after admission and re
   const { pins, timeouts, steps } = JSON.parse(stdout) as {
     pins: Record<string, string>;
     timeouts: number[];
-    steps: { label: string; status: string; room: Record<string, unknown>; codes: [number, number] | null }[];
+    steps: { label: string; status: string; say: string; room: Record<string, unknown>; codes: [number, number] | null }[];
   };
   // Verify install-writer.py pins match the shipped JS files and status/watch use the 5s systemd timeout.
   for (const name of ["bee-proxy.mjs", "viewer-pieces.mjs"]) {
@@ -403,16 +406,24 @@ test("writer --status and --watch check the running proxy after admission and re
   assert.deepEqual([byLabel.interrupted_first_admit!.status, byLabel.interrupted_first_admit!.room.proxy], ["ready", true]);
   assert.deepEqual([byLabel.after_admit!.status, byLabel.after_admit!.room.proxy], ["ready", true]);
   assert.deepEqual([byLabel.sites_missing!.status, byLabel.sites_missing!.room.proxy], ["proxy_outdated", false]);
+  assert(byLabel.sites_missing!.say.includes("--site /var/lib/pirate-web2-setup/a-example/requests/writer-site.json"));
+  assert(byLabel.sites_missing!.say.includes("no Live is running and no replay is still being prepared"));
+  assert.deepEqual([byLabel.sites_missing_and_inactive!.status, byLabel.sites_missing_and_inactive!.room.proxy], ["proxy_not_running", false]);
+  assert(byLabel.sites_missing_and_inactive!.say.includes("--site /var/lib/pirate-web2-setup/a-example/requests/writer-site.json"));
+  assert(byLabel.sites_missing_and_inactive!.say.includes("no Live is running and no replay is still being prepared"));
   assert.deepEqual([byLabel.inactive!.status, byLabel.inactive!.room.proxy], ["proxy_not_running", false]);
+  assert(byLabel.inactive!.say.includes("no Live is running and no replay is still being prepared"));
   assert.deepEqual([byLabel.port_closed!.status, byLabel.port_closed!.room.proxy], ["proxy_not_running", false]);
   assert.deepEqual([byLabel.systemd_timeout!.status, byLabel.systemd_timeout!.room.proxy], ["proxy_not_running", false]);
   assert.deepEqual([byLabel.outdated_file!.status, byLabel.outdated_file!.room.proxy], ["proxy_outdated", false]);
+  assert(byLabel.outdated_file!.say.includes("no Live is running and no replay is still being prepared"));
   assert.deepEqual([byLabel.restarted!.status, byLabel.restarted!.room.proxy], ["ready", true]);
   if (process.getuid!() === 0) {
     assert.deepEqual(byLabel.before_admit!.codes, [0, 0]);
     assert.deepEqual(byLabel.interrupted_first_admit!.codes, [0, 0]);
     assert.deepEqual(byLabel.after_admit!.codes, [0, 0]);
     assert.deepEqual(byLabel.sites_missing!.codes, [3, 3]);
+    assert.deepEqual(byLabel.sites_missing_and_inactive!.codes, [3, 3]);
     assert.deepEqual(byLabel.inactive!.codes, [3, 3]);
     assert.deepEqual(byLabel.port_closed!.codes, [3, 3]);
     assert.deepEqual(byLabel.systemd_timeout!.codes, [3, 3]);

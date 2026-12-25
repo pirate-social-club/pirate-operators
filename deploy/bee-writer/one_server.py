@@ -346,21 +346,28 @@ def status(host):
     has_sites = os.path.lexists(host.etc / SITES)
     started_once = os.path.lexists(host.state / f"started-{PROXY}.json")
     other_admitted = started_once or any(os.path.lexists(p) for p in (host.etc / "public.json", host.system / (PROXY + ".service")))
-    site_unit = os.path.lexists(host.system / f"pirate-web2-{kept['site'].replace('.', '-')}.service")
+    site_id = kept["site"].replace(".", "-")
+    site_unit = os.path.lexists(host.system / f"pirate-web2-{site_id}.service")
+    site_entry = f"/var/lib/pirate-web2-setup/{site_id}/requests/writer-site.json"
+    readmit = f"sudo /usr/bin/python3 -I -B {host.library / 'install-writer.py'} --site {site_entry}"
+    reinstall = f"sudo /usr/bin/python3 -I -B {host.library / 'install-writer.py'} {host.etc / CHOICES} {host.library}"
     if not has_sites and other_admitted:
         if proxy_problem(host) == "proxy_not_running":
-            return {**row, "status": "proxy_not_running", "say": "The writer proxy is not running or not listening on port 17633. "
-                    "Check journalctl -u pirate-writer-proxy or run install-writer.py again."}
+            return {**row, "status": "proxy_not_running", "say": "The writer's list of admitted sites is missing and the writer proxy is not running or not listening on port 17633. "
+                    f"Check journalctl -u pirate-writer-proxy, then when no Live is running and no replay is still being prepared restore {host.etc / SITES} or run "
+                    f"{readmit} (using the site's verified writer-site.json file)."}
         return {**row, "status": "proxy_outdated", "say": "The writer's list of admitted sites is missing, so its proxy state cannot be trusted. "
-                "Restore sites.json or run install-writer.py --site again when no Live is running and no replay is still being prepared."}
+                f"When no Live is running and no replay is still being prepared, restore {host.etc / SITES} or run "
+                f"{readmit} (using the site's verified writer-site.json file)."}
     if has_sites and (started_once or site_unit):
         problem = proxy_problem(host)
         if problem == "proxy_not_running":
             return {**row, "status": problem, "say": "The writer proxy is not running or not listening on port 17633. "
-                    "Check journalctl -u pirate-writer-proxy or run install-writer.py again."}
+                    "Check journalctl -u pirate-writer-proxy, or when no Live is running and no replay is still being prepared run "
+                    f"{reinstall}."}
         if problem == "proxy_outdated":
             return {**row, "status": problem, "say": "The running writer proxy does not match the files on disk. "
-                    "Run install-writer.py again when no Live is running and no replay is still being prepared."}
+                    f"When no Live is running and no replay is still being prepared, run {reinstall}."}
     ready, chain, peers = host.ask("/readiness"), host.ask("/chainstate"), host.ask("/peers")
     chain = chain if type(chain) is dict else {}
     block, tip = chain.get("block"), chain.get("chainTip")

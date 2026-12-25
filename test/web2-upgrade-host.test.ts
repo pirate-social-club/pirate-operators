@@ -485,3 +485,143 @@ real.show = lambda unit, name, seconds=None: "active"
 print(json.dumps({"listening": host.local_listening(port), "activeClosed": real.writer_running()}))`, parts, String(port)]);
   assert.deepEqual(JSON.parse(afterClose), { listening: false, activeClosed: false });
 });
+
+test("printed writer update and repeat commands run literally against a private release folder", async t => {
+  const base = await folder(t);
+  const privateRelease = join(base, "private-release");
+  const tree = join(base, "tree/release/source/deploy/bee-writer");
+  const unpackDir = join(base, "empty-unpack");
+  const fakeBin = join(base, "bin");
+  const sudoLog = join(base, "sudo.jsonl");
+  const writerTrace = join(base, "writer-trace.json");
+  await mkdir(privateRelease, { mode: 0o700 });
+  await mkdir(tree, { recursive: true });
+  await mkdir(unpackDir, { mode: 0o700 });
+  await mkdir(fakeBin, { mode: 0o755 });
+
+  const standInInstaller = [
+    "import json, os, sys",
+    "from pathlib import Path",
+    'assert os.environ.get("FAKE_SUDO") == "1", "installer must run under sudo"',
+    'assert len(sys.argv) == 3 and sys.argv[1] == "/etc/pirate-writer/choices.json", sys.argv',
+    "payload = Path(sys.argv[2])",
+    'assert payload.is_dir(), f"bad payload: {sys.argv[2]!r}"',
+    'files = sorted(p.name for p in payload.iterdir() if p.is_file())',
+    'expected = ["bee-proxy.mjs", "install-writer.py", "one_server.py", "viewer-pieces.mjs", "writer_binding.py"]',
+    "assert files == expected, (files, expected)",
+    'Path(os.environ["WRITER_TRACE"]).write_text(json.dumps({"argv": sys.argv, "cwd": os.getcwd(), "files": files}))',
+    'print(json.dumps({"status": "installed", "public": {}}))',
+    "",
+  ].join("\n");
+  const writerContents: Record<string, string> = {
+    "bee-proxy.mjs": "// new proxy\n",
+    "viewer-pieces.mjs": "// new viewer\n",
+    "install-writer.py": standInInstaller,
+    "one_server.py": "# one server\n",
+    "writer_binding.py": "# binding\n",
+  };
+  for (const [name, content] of Object.entries(writerContents)) {
+    const filePath = join(tree, name);
+    await writeFile(filePath, content);
+    await chmod(filePath, 0o444);
+  }
+  await run("tar", ["-C", join(base, "tree"), "-cf", join(privateRelease, "release-primary.tar"), "release"]);
+  await chmod(join(privateRelease, "release-primary.tar"), 0o600);
+  await chmod(privateRelease, 0o700);
+  const expectedDigests = Object.fromEntries(Object.entries(writerContents).map(([name, content]) => [name, sha256(content)]));
+
+  // Stand-in sudo and tar: plain tar fails with Permission denied against the private 0700/0600 folder;
+  // only commands invoked via sudo may unpack the archive, run the unpacked installer, or repeat the upgrade CLI.
+  const realTar = (await run("/bin/sh", ["-c", "command -v tar"])).stdout.trim();
+  await writeFile(join(fakeBin, "tar"), [
+    "#!/usr/bin/python3",
+    "import os, sys",
+    'if os.environ.get("FAKE_SUDO") != "1":',
+    '    sys.stderr.write("tar: Permission denied\\n")',
+    "    sys.exit(2)",
+    'os.execv(os.environ["REAL_TAR"], ["tar", *sys.argv[1:]])',
+    "",
+  ].join("\n"), { mode: 0o755 });
+  await writeFile(join(fakeBin, "sudo"), [
+    "#!/usr/bin/python3",
+    "import json, os, sys",
+    "args = sys.argv[1:]",
+    'with open(os.environ["SUDO_LOG"], "a") as f:',
+    '    f.write(json.dumps(args) + "\\n")',
+    'env = {**os.environ, "FAKE_SUDO": "1"}',
+    'if args and args[0] == "tar":',
+    '    os.execve(os.environ["REAL_TAR"], ["tar", *args[1:]], env)',
+    'if len(args) >= 4 and args[0] == "/usr/bin/python3" and args[3] == "install-writer.py":',
+    "    os.execve(args[0], args, env)",
+    'if len(args) >= 4 and args[0] == "/usr/bin/python3" and args[3].endswith("web2-upgrade-host-cli.py"):',
+    "    sys.exit(0)",
+    'sys.stderr.write(f"unexpected sudo command: {args!r}\\n")',
+    "sys.exit(99)",
+    "",
+  ].join("\n"), { mode: 0o755 });
+
+  // Trigger the real refusal JSON printed by web2-upgrade-host-cli.py + host.py + machine.py.
+  const digest = "0".repeat(64);
+  const emitted = await run(python, ["-I", "-B", "-c", `
+import importlib.util, io, json, sys
+from pathlib import Path
+from unittest import mock
+spec = importlib.util.spec_from_file_location("cli", sys.argv[1])
+cli = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cli)
+sys.path.insert(0, str(Path(sys.argv[1]).parent / "web2-upgrade-host"))
+import host, owner
+release_dir, digest, expected, empty_lib = Path(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), Path(sys.argv[5])
+class StubHost(host.Host):
+    def open(self): self.done = {"facts": {"stateRoot": "/", "writer": "here"}, "release": {"root": "/srv/new", "writerFiles": expected}}
+    def unlock(self): pass
+    def clear_copies(self): pass
+    def hold_updates(self, begun=False): pass
+    def active(self, unit): return True
+    def stage(self): return "ready"
+class StubOwner:
+    def __init__(self, h, folder): self.h, self.folder = h, folder
+    def all(self, ask=False, speech_units=None): self.h.check_writer(self.folder)
+err_out = io.StringIO()
+with (mock.patch.object(host, "Host", StubHost), mock.patch.object(owner, "Approved", StubOwner),
+      mock.patch.object(host, "WRITER_LIB", empty_lib), mock.patch.object(cli, "point"),
+      mock.patch.object(cli.signal, "signal"), mock.patch("sys.stderr", err_out)):
+    code = cli.upgrade(release_dir, digest, {"--check"}, "site")
+assert code == 1, code
+sys.stdout.write(err_out.getvalue())`, join(linux, "web2-upgrade-host-cli.py"), privateRelease, digest, JSON.stringify(expectedDigests), join(base, "missing-lib")]);
+
+  // Extract the printed commands verbatim from the raw JSON line as a person copies them (no JSON unescaping).
+  const rawLine = emitted.stdout.trim();
+  const parsed = JSON.parse(rawLine) as { error: string; command: string; repeat: string; next: string };
+  assert.equal(parsed.error, "live_writer_outdated");
+  const rawCommand = rawLine.match(/"command": "((?:[^"\\]|\\.)*)"/)?.[1];
+  const rawRepeat = rawLine.match(/"repeat": "((?:[^"\\]|\\.)*)"/)?.[1];
+  assert.equal(rawCommand, parsed.command, "printed command must contain no JSON-escaped quotes");
+  assert.equal(rawRepeat, parsed.repeat, "printed repeat must contain no JSON-escaped quotes");
+  assert(rawCommand && !rawCommand.includes('"'), "printed command has no quotation marks inside");
+  assert(rawRepeat && rawRepeat.startsWith("sudo "), "printed repeat starts with sudo");
+
+  const env = { PATH: `${fakeBin}:${process.env.PATH}`, REAL_TAR: realTar, SUDO_LOG: sudoLog, WRITER_TRACE: writerTrace };
+  // Plain tar without sudo fails on the private folder; the raw printed update command runs verbatim in the separate empty folder.
+  await assert.rejects(run("/bin/sh", ["-c", rawCommand.replace("sudo tar ", "tar ")], { cwd: unpackDir, env }), /Permission denied/);
+  const updateOut = await run("/bin/sh", ["-c", rawCommand], { cwd: unpackDir, env });
+  assert(updateOut.stdout.includes('"status": "installed"'));
+  assert(parsed.next.includes('"status": "installed"'));
+  const trace = JSON.parse(await readFile(writerTrace, "utf8")) as { argv: string[]; cwd: string; files: string[] };
+  assert.deepEqual(trace.argv, ["install-writer.py", "/etc/pirate-writer/choices.json", "."]);
+  assert.equal(trace.cwd, unpackDir);
+  assert.deepEqual(await readdir(privateRelease), ["release-primary.tar"], "private release folder stays untouched");
+  assert.equal((await stat(privateRelease)).mode & 0o777, 0o700);
+  assert.equal((await stat(join(privateRelease, "release-primary.tar"))).mode & 0o777, 0o600);
+
+  // Running the raw printed repeat command verbatim uses sudo with the preserved --check option.
+  await run("/bin/sh", ["-c", rawRepeat], { cwd: unpackDir, env });
+  const sudoCalls = (await readFile(sudoLog, "utf8")).trim().split("\n").map(line => JSON.parse(line) as string[]);
+  assert.equal(sudoCalls.length, 3);
+  assert.equal(sudoCalls[0]![0], "tar");
+  assert.equal(sudoCalls[1]![3], "install-writer.py");
+  assert.equal(sudoCalls[1]![5], ".");
+  assert(sudoCalls[2]![3]!.endsWith("web2-upgrade-host-cli.py"));
+  assert(sudoCalls[2]!.includes("--check"));
+  assert(sudoCalls[2]!.includes("--site"));
+});
