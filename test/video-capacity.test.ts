@@ -387,7 +387,7 @@ test("forty dances to be judged a day for one member, discarded takes not includ
     f.reserve({ requestId: "sent_dance_41" }),
     (error: MediaError) => error.message === "media_capacity_full_today" && error.status === 429,
   );
-  await f.reserve({ ...upload, requestId: "a_video" });
+  await f.reserve({ ...upload, requestId: "posted_video" });
   await f.service.reserve({ accountId: "another-learner" }, { ...f.intent, requestId: "their_dance" });
   f.setNow(f.now() + 86_400_000);
   assert.equal((await f.reserve({ requestId: "sent_dance_41" })).state, "uploading");
