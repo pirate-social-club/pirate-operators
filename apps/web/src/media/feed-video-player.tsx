@@ -49,27 +49,29 @@ export function FeedVideoPlayer(props: Props) {
   let ready = false; // DOM events can run before the loading signal has flushed.
   let inUserGesture = false;
   let autoRetried = false;
-  let adoptedSuspendRetriedUrl: string | undefined;
+  let adoptedPending = adopted;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   const onLoadedMetadata = () => {
+    adoptedPending = false;
     ready = true;
     autoRetried = false;
     setLoading(false);
     if (untrack(() => props.isPlaying)) void play();
   };
   const onError = () => {
+    adoptedPending = false;
     ready = false;
     cancel();
     setFailed(true);
     setLoading(false);
   };
-  const onSuspend = () => {
-    if (disposed || !adopted || ready || untrack(failed)) return;
-    const url = untrack(() => props.videoUrl);
+  function recoverAdoptedIdle() {
     if (
-      url !== initialUrl ||
-      adoptedSuspendRetriedUrl === url ||
+      disposed ||
+      !adoptedPending ||
+      ready ||
+      untrack(failed) ||
       !video.isConnected ||
       !untrack(() => props.isPlaying) ||
       document.visibilityState === "hidden" ||
@@ -77,10 +79,20 @@ export function FeedVideoPlayer(props: Props) {
       video.readyState !== 0 ||
       video.networkState !== HTMLMediaElement.NETWORK_IDLE
     ) {
-      return;
+      return false;
     }
-    adoptedSuspendRetriedUrl = url;
+    const url = untrack(() => props.videoUrl);
+    if (url !== initialUrl) {
+      adoptedPending = false;
+      return false;
+    }
+    adoptedPending = false;
+    autoRetried = false;
     loadVideo(url);
+    return true;
+  }
+  const onSuspend = () => {
+    recoverAdoptedIdle();
   };
   video.addEventListener("loadedmetadata", onLoadedMetadata);
   video.addEventListener("error", onError);
@@ -96,6 +108,7 @@ export function FeedVideoPlayer(props: Props) {
     pending = false;
   }
   function loadVideo(url: string) {
+    adoptedPending = false;
     cancel();
     ready = false;
     setLoading(true);
@@ -111,15 +124,20 @@ export function FeedVideoPlayer(props: Props) {
     loadVideo(untrack(() => props.videoUrl));
   }
   const onVisible = () => {
-    if (document.visibilityState === "visible") autoRetry();
+    if (document.visibilityState !== "visible") return;
+    if (!recoverAdoptedIdle()) autoRetry();
+  };
+  const onPageShow = (event: PageTransitionEvent) => {
+    if (!event.persisted) return;
+    if (!recoverAdoptedIdle()) autoRetry();
   };
   window.addEventListener("online", autoRetry);
-  window.addEventListener("pageshow", autoRetry);
+  window.addEventListener("pageshow", onPageShow);
   document.addEventListener("visibilitychange", onVisible);
   onCleanup(() => {
     disposed = true;
     window.removeEventListener("online", autoRetry);
-    window.removeEventListener("pageshow", autoRetry);
+    window.removeEventListener("pageshow", onPageShow);
     document.removeEventListener("visibilitychange", onVisible);
     video.removeEventListener("loadedmetadata", onLoadedMetadata);
     video.removeEventListener("error", onError);
@@ -205,6 +223,7 @@ export function FeedVideoPlayer(props: Props) {
         return;
       }
       if (video.readyState >= 1) {
+        adoptedPending = false;
         ready = true;
         autoRetried = false;
         setLoading(false);
@@ -225,9 +244,7 @@ export function FeedVideoPlayer(props: Props) {
         return;
       }
       if (video.networkState === HTMLMediaElement.NETWORK_IDLE) {
-        adoptedSuspendRetriedUrl = url;
-        autoRetried = false;
-        loadVideo(url);
+        recoverAdoptedIdle();
       }
       return;
     }
@@ -241,6 +258,7 @@ export function FeedVideoPlayer(props: Props) {
     if (!playing) cancel();
     else if (before !== undefined && untrack(failed)) autoRetry();
     else if (untrack(failed)) return;
+    else if (before !== undefined && !inUserGesture && recoverAdoptedIdle()) return;
     else void play();
   });
 

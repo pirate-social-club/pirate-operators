@@ -50,7 +50,7 @@ export function claimEarlyVideo(url: string): HTMLVideoElement | undefined {
   const early = page.pirateEarlyVideo;
   page.pirateEarlyVideo = undefined;
   if (!early) return undefined;
-  if (performance.now() - early.at > 30_000 || early.url !== url) {
+  if (performance.now() - early.at >= 30_000 || early.url !== url) {
     early.cancel();
     return undefined;
   }

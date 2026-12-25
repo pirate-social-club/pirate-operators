@@ -990,6 +990,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       stampNavState(navDepth, true);
     }
     lastLocation = location.href;
+    if (
+      location.pathname !== "/" ||
+      location.search !== "" ||
+      (location.hash !== "" && location.hash !== "#/")
+    ) {
+      disposeEarlyVideo();
+    }
     const nextView = appView(location.hash);
     if (view() === "publish" && nextView !== "publish") {
       setComposerInitialVideo(undefined);

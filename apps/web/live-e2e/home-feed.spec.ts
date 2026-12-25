@@ -527,9 +527,13 @@ for (const [screen, viewport] of Object.entries(screens)) {
         if (failFirst) {
           await expect(post(page, 1).getByRole("alert")).toContainText("Tap to try again");
           await expect.poll(askedAll).toEqual([path(1), path(2), path(3)]);
-          // Initial mount must not auto-retry an adopted error.
+          // Initial mount and ordinary non-persisted pageshow must not auto-retry an adopted error.
+          await page.evaluate(() =>
+            window.dispatchEvent(new PageTransitionEvent("pageshow", { persisted: false })),
+          );
+          await page.waitForTimeout(100);
           expect(askedFirst()).toBe(1);
-          // Tapping recovers playback cleanly.
+          // Tapping recovers playback cleanly in one explicit request.
           down!.delete(path(1));
           await post(page, 1).getByRole("button", { name: "Tap to try again" }).click();
           await plays(page, 1).toBe(true);
@@ -543,6 +547,44 @@ for (const [screen, viewport] of Object.entries(screens)) {
           site.requests.filter((p) => p === "/api/media/feed"),
         ).toHaveLength(1);
         await page.unroute(/\/app\/assets\/index-[^/]*\.js$/);
+      }
+    });
+    test("leaving Home via pushState before adoption disposes an unclaimed early video", async ({
+      page,
+    }) => {
+      const path = `/api/media/${VIDEOS[0]!.id}/playback`;
+      let releasePlayback!: () => void;
+      await using site = await home({
+        pages: [VIDEOS],
+        hold: {
+          path,
+          until: new Promise<void>((done) => {
+            releasePlayback = done;
+          }),
+        },
+      });
+      await page.route(/\/app\/assets\/home-feed-[^/]*\.js$/, (route) => route.abort());
+      try {
+        await page.goto(site.origin);
+        await expect.poll(() => site.requests.includes(path)).toBe(true);
+        await page.waitForFunction(
+          () => Boolean((globalThis as { pirateEarlyVideo?: unknown }).pirateEarlyVideo),
+          undefined,
+          { timeout: 10_000 },
+        );
+        await page.getByRole("button", { name: "Browse songs" }).click();
+        await expect(page).toHaveURL(`${site.origin}/#/community`);
+        const disposed = await page.evaluate(() => {
+          const g = globalThis as {
+            pirateEarlyVideo?: unknown;
+            pirateEarlyCancelled?: boolean;
+          };
+          return g.pirateEarlyVideo === undefined && g.pirateEarlyCancelled === true;
+        });
+        expect(disposed).toBe(true);
+      } finally {
+        releasePlayback();
+        await page.unroute(/\/app\/assets\/home-feed-[^/]*\.js$/);
       }
     });
     test("early video prewarm stays off when navigator.connection is missing, saveData is true, or effectiveType is not 4g", async ({
