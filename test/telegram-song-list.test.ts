@@ -16,7 +16,7 @@ import { test, type TestContext } from "node:test";
 import { telegramApi } from "../services/telegram-api.ts";
 import { TelegramBot } from "../services/telegram-bot.ts";
 import { TelegramOutbox } from "../services/telegram-outbox.ts";
-import { botFixture } from "./telegram-bot-fixture.ts";
+import { botFixture, voiceBytes } from "./telegram-bot-fixture.ts";
 import { actor } from "./telegram-fixture.ts";
 
 interface Shown {
@@ -46,7 +46,7 @@ async function chat(t: TestContext, songs = 1) {
   const transport = (async (url, init) => {
     const method = String(url).split("/").at(-1)!;
     if (String(url).startsWith("https://community.example/"))
-      return new Response(new Uint8Array([79, 103, 103, 83, 0, 0, 0, 0, 0, 0, 0, 1]));
+      return new Response(voiceBytes);
     calls.push(method);
     if (blocked) return refuse(403, "Forbidden: bot was blocked by the user");
     const refusal = refusals.get(method);
