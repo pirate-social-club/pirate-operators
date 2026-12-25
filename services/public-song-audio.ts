@@ -592,6 +592,11 @@ export async function publicSongAudio(
       const invalidateMissingReceipt = () => {
         if (missingInvalidated || provisional) return;
         missingInvalidated = true;
+        const current = store.peek<KeptAudioSong>(key);
+        if (current && current.verifiedAt > attemptStartedAt) {
+          check.incomplete();
+          return;
+        }
         if (stillValid()) {
           invalidateSongAudio(store, communityId, postId, proofActive);
         } else {

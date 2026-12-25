@@ -1524,10 +1524,11 @@ test("chain outage refresh past 15 s retains kept song proof up to 90 s across a
   let configError: Error | undefined;
   let receiptError: Error | undefined;
   let receiptDeferred: PromiseWithResolvers<never> | undefined;
-  let readContractError: Error | undefined;
+  let getPostError: Error | undefined;
   let corruptReceiptTopics = false;
   let configCalls = 0;
   let receiptCalls = 0;
+  let getPostFaults = 0;
   const controlledReads = {
     ...reads,
     client: new Proxy(reads.client, {
@@ -1535,7 +1536,11 @@ test("chain outage refresh past 15 s retains kept song proof up to 90 s across a
         if (prop === "readContract") {
           const orig = Reflect.get(target, prop, receiver) as (...args: unknown[]) => Promise<unknown>;
           return async (...args: unknown[]) => {
-            if (readContractError) throw readContractError;
+            const params = args[0] as { functionName?: string } | undefined;
+            if (getPostError && params?.functionName === "getPost") {
+              getPostFaults++;
+              throw getPostError;
+            }
             return orig.apply(target, args);
           };
         }
@@ -1673,23 +1678,27 @@ test("chain outage refresh past 15 s retains kept song proof up to 90 s across a
     (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
   );
 
-  // Contrast 3 (simultaneous): readContract rejects with an outage ("Network connection lost.")
+  // Contrast 3 (simultaneous): readContract(getPost) rejects with an outage ("Network connection lost.")
   // in the same turn that getTransactionReceipt rejects with TransactionReceiptNotFoundError.
   // Definite receipt absence MUST take priority over outageError and store.unreachable.
   corruptReceiptTopics = false;
   receiptError = undefined;
-  readContractError = undefined;
+  getPostError = undefined;
   receiptDeferred = undefined;
   const beforeSimul = await publicSongAudio(input, intent.postId);
   await beforeSimul.revalidate();
   assert.ok(store.peek(key));
-  readContractError = new Error("Network connection lost.");
+  getPostError = new Error("Network connection lost.");
   receiptError = Object.assign(new Error("Transaction receipt could not be found."), {
     name: "TransactionReceiptNotFoundError",
   });
+  const faultsBeforeSimul = getPostFaults;
+  const receiptsBeforeSimul = receiptCalls;
   now += PUBLIC_RESULT_FRESH_MS + 1_000;
   await publicSongAudio(input, intent.postId);
   await flushRefreshes();
+  assert.ok(getPostFaults > faultsBeforeSimul, "simultaneous refresh must inject getPost disconnect");
+  assert.ok(receiptCalls > receiptsBeforeSimul, "simultaneous refresh must reach getTransactionReceipt");
   assert.equal(store.peek(key), undefined, "simultaneous missing receipt must evict even beside an RPC disconnect");
   await assert.rejects(
     () => beforeSimul.revalidate(),
@@ -1697,43 +1706,50 @@ test("chain outage refresh past 15 s retains kept song proof up to 90 s across a
   );
 
   // Contrast 3b (simultaneous store.unreachable): same race with an explicit
-  // store.unreachable() error (ECONNRESET) on readContract.
+  // store.unreachable() error (ECONNRESET) on readContract(getPost).
   receiptError = undefined;
-  readContractError = undefined;
+  getPostError = undefined;
   const beforeSimulUnreachable = await publicSongAudio(input, intent.postId);
   await beforeSimulUnreachable.revalidate();
   assert.ok(store.peek(key));
-  readContractError = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
-  assert.equal(chainUnreachable(readContractError), true);
+  getPostError = Object.assign(new Error("socket hang up"), { code: "ECONNRESET" });
+  assert.equal(chainUnreachable(getPostError), true);
   receiptError = Object.assign(new Error("Transaction receipt could not be found."), {
     name: "TransactionReceiptNotFoundError",
   });
+  const faultsBeforeSimulUnreachable = getPostFaults;
+  const receiptsBeforeSimulUnreachable = receiptCalls;
   now += PUBLIC_RESULT_FRESH_MS + 1_000;
   await publicSongAudio(input, intent.postId);
   await flushRefreshes();
+  assert.ok(getPostFaults > faultsBeforeSimulUnreachable, "store.unreachable refresh must inject getPost fault");
+  assert.ok(receiptCalls > receiptsBeforeSimulUnreachable, "store.unreachable refresh must reach getTransactionReceipt");
   assert.equal(store.peek(key), undefined, "simultaneous missing receipt must evict even beside store.unreachable");
   await assert.rejects(
     () => beforeSimulUnreachable.revalidate(),
     (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
   );
 
-  // Contrast 4 (delayed): readContract rejects early with an outage so Promise.all
+  // Contrast 4 (delayed): readContract(getPost) rejects early with an outage so Promise.all
   // exits via ChainUnreachable, then the in-flight getTransactionReceipt settles late
-  // with TransactionReceiptNotFoundError. Late definite absence MUST still evict and fence.
+  // with TransactionReceiptNotFoundError. Late definite absence MUST still evict and fence
+  // an unreplaced proof.
   receiptError = undefined;
-  readContractError = undefined;
+  getPostError = undefined;
   receiptDeferred = undefined;
   const beforeDelayed = await publicSongAudio(input, intent.postId);
   await beforeDelayed.revalidate();
   assert.ok(store.peek(key));
-  readContractError = new Error("Network connection lost.");
+  getPostError = new Error("Network connection lost.");
   receiptDeferred = Promise.withResolvers<never>();
+  const faultsBeforeDelayed = getPostFaults;
   const receiptsBeforeDelayed = receiptCalls;
   now += PUBLIC_RESULT_FRESH_MS + 1_000;
   await publicSongAudio(input, intent.postId);
   await flushRefreshes();
+  assert.ok(getPostFaults > faultsBeforeDelayed, "delayed-absence refresh must inject getPost disconnect");
   assert.ok(receiptCalls > receiptsBeforeDelayed, "delayed-absence refresh must start getTransactionReceipt");
-  // Before the delayed receipt settles, the early readContract disconnect kept the entry.
+  // Before the delayed receipt settles, the early getPost disconnect kept the entry.
   assert.ok(store.peek(key));
   // Now the in-flight receipt settles late with TransactionReceiptNotFoundError.
   receiptDeferred.reject(
@@ -1747,4 +1763,54 @@ test("chain outage refresh past 15 s retains kept song proof up to 90 s across a
     () => beforeDelayed.revalidate(),
     (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
   );
+
+  // Contrast 4b (delayed after newer success): if a newer refresh succeeds under
+  // the same settled configuration before the older attempt's deferred receipt
+  // rejects, the late callback MUST NOT evict the replacement entry or cause a
+  // spurious 503 on its copied handle.
+  receiptError = undefined;
+  getPostError = undefined;
+  receiptDeferred = undefined;
+  const seeded = await publicSongAudio(input, intent.postId);
+  await seeded.revalidate();
+  assert.ok(store.peek(key));
+  getPostError = new Error("Network connection lost.");
+  const staleReceipt = Promise.withResolvers<never>();
+  receiptDeferred = staleReceipt;
+  const faultsBeforeSuperseded = getPostFaults;
+  const receiptsBeforeSuperseded = receiptCalls;
+  now += PUBLIC_RESULT_FRESH_MS + 1_000;
+  await publicSongAudio(input, intent.postId);
+  await flushRefreshes();
+  assert.ok(getPostFaults > faultsBeforeSuperseded, "superseded delayed refresh must inject getPost disconnect");
+  assert.ok(receiptCalls > receiptsBeforeSuperseded, "superseded delayed refresh must start getTransactionReceipt");
+  assert.ok(store.peek(key));
+
+  // Restore both calls at +1 s and let a strictly newer refresh succeed.
+  getPostError = undefined;
+  receiptDeferred = undefined;
+  now += 1_000;
+  const receiptsBeforeRecovery = receiptCalls;
+  await publicSongAudio(input, intent.postId);
+  await flushRefreshes();
+  assert.ok(receiptCalls > receiptsBeforeRecovery, "recovery refresh must fetch receipt and replace kept proof");
+  const replacement = await publicSongAudio(input, intent.postId);
+  await replacement.revalidate();
+  const replacementEntry = store.peek<{ verifiedAt: number }>(key);
+  assert.equal(replacementEntry?.verifiedAt, now, "recovery refresh must store a strictly newer verifiedAt");
+
+  // At +2 s the older attempt's deferred receipt rejects late.
+  now += 1_000;
+  staleReceipt.reject(
+    Object.assign(new Error("Transaction receipt could not be found."), {
+      name: "TransactionReceiptNotFoundError",
+    }),
+  );
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(
+    store.peek<{ verifiedAt: number }>(key)?.verifiedAt,
+    replacementEntry?.verifiedAt,
+    "delayed missing receipt from an older attempt must not evict a newer successful proof",
+  );
+  await replacement.revalidate();
 });
