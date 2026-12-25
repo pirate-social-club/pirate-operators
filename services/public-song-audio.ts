@@ -2,7 +2,7 @@ import { CommunityError, hashJson, insist } from "../packages/community/common.t
 import { awaitingCatalog } from "../packages/community/confirmed-post.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { publicSongs, type PublicReadPorts } from "./community-public.ts";
-import { reported, watched } from "./public-chain-watch.ts";
+import { authorityRefused, reported, watched } from "./public-chain-watch.ts";
 import {
   authorityCurrent,
   authorityGeneration,
@@ -470,7 +470,13 @@ export async function publicSongAudio(
           publicSongs(db, config, observedReads, postId, undefined, "posted"),
         );
       } catch (error) {
-        if (!store.unreachable(error)) {
+        const transientSongError =
+          error instanceof CommunityError &&
+          (error.code === "public_post_provenance_unavailable" ||
+            error.code === "catalog_pending" ||
+            error.code === "posts_not_confirmed" ||
+            error.code === "public_index_catching_up");
+        if (!store.unreachable(error) && authorityRefused(error) && !transientSongError) {
           if (stillValid()) {
             retireSongAudio(store, communityId, postId, attemptStartedAt, true);
           } else {

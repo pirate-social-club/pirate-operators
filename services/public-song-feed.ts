@@ -5,7 +5,7 @@ import type { VideoHead } from "../packages/community-media/video-post.ts";
 import { keepSongs } from "./kept-song-proof.ts";
 import { keepAudioSongs, observeProvedReceipts } from "./public-song-audio.ts";
 import { newestSongsEnd, publicSongViewsAt, type publicSongViews, type PublicReadPorts } from "./community-public.ts";
-import { chainUnreachable, reported, watched } from "./public-chain-watch.ts";
+import { authorityRefused, chainUnreachable, reported, watched } from "./public-chain-watch.ts";
 import { OPENED_AGE_MS, PublicResultStore, type PublicCheck } from "./public-result-store.ts";
 import {
   authorityCurrent,
@@ -79,13 +79,7 @@ async function openingConfiguration(input: ConfigurationInput, check: PublicChec
   } catch (error) {
     if (!store.unreachable(error)) {
       store.refuse(key, check.startedAt);
-      if (
-        !(
-          error instanceof CommunityError &&
-          (error.code === "community_authority_unavailable" ||
-            error.code === "community_registration_confirming")
-        )
-      ) {
+      if (authorityRefused(error)) {
         retireCommunity(store, input.communityId, check.startedAt);
       }
     }

@@ -1,7 +1,7 @@
 import { BaseError, ContractFunctionRevertedError, ExecutionRevertedError } from "viem";
 import { CommunityError } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
-import { ChainUnreachable, reported } from "./public-chain-watch.ts";
+import { authorityRefused, ChainUnreachable, reported } from "./public-chain-watch.ts";
 import {
   authorityGeneration,
   retireCommunity,
@@ -104,13 +104,7 @@ export async function reusedAuthority<T extends Authority>(
   } catch (error) {
     if (!store.unreachable(error)) {
       store.refuse(key, startedAt);
-      if (
-        !(
-          error instanceof CommunityError &&
-          (error.code === "community_authority_unavailable" ||
-            error.code === "community_registration_confirming")
-        )
-      ) {
+      if (authorityRefused(error)) {
         retireCommunity(store, communityId, startedAt);
       }
     }
