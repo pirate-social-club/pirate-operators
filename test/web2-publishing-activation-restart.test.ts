@@ -1382,6 +1382,9 @@ export async function createInstallationHarness(
   const probes: Array<{ path: string; status: number; body: string }> = [];
   /** How each question for the capabilities named itself. */
   const setupNonces: Array<string | string[] | undefined> = [];
+  const finalReads: string[] = [];
+  const finalFaults: ("boot" | "refuse" | "wrong")[] = [];
+  let afterHealth = false;
   let applicationFetch: ((request: Request) => Promise<Response>) | undefined;
   let applicationTick: (() => Promise<void>) | undefined;
   upstreamServer.removeAllListeners("request");
@@ -1408,6 +1411,7 @@ export async function createInstallationHarness(
         return;
       }
       if (options.practice && req.url === "/health") {
+        afterHealth = finalFaults.length > 0;
         res
           .writeHead(200, { "content-type": "application/json" })
           .end(JSON.stringify({
@@ -1420,7 +1424,15 @@ export async function createInstallationHarness(
         offline &&
         req.url?.startsWith("/.well-known/pirate-community.json?")
       ) {
+        const fault = afterHealth ? finalFaults.shift() : undefined;
+        if (afterHealth) finalReads.push(new URL(req.url, realOriginUrl).searchParams.get("nonce")!);
+        afterHealth = fault === "boot" && finalReads.length === 1;
+        if (fault === "boot" || fault === "refuse") {
+          res.writeHead(503).end(fault === "boot" ? "" : '{"error":"community_authority_unavailable"}');
+          return;
+        }
         const response = await offline.readback(req.url, prepared.binding);
+        if (fault === "wrong") response.proof.nonce = `0x${"0".repeat(64)}`;
         res
           .writeHead(200, { "content-type": "application/json" })
           .end(JSON.stringify(response));
@@ -1689,7 +1701,7 @@ export async function createInstallationHarness(
     root,
     planDir,
     issue,
-    probes, setupNonces, runtime, applicationFetch, applicationTick, ingress,
+    probes, setupNonces, finalFaults, finalReads, runtime, applicationFetch, applicationTick, ingress,
     activationFile,
     installationId,
     selection,
@@ -3301,6 +3313,41 @@ test(
     assert.equal(offline.providerCalls, 0);
   },
 );
+
+test("approval 4 retries only a booting final read, once, with a fresh proof challenge", { timeout: 365_000 }, async t => {
+  const offline = await renewalInstallation();
+  const h = await createInstallationHarness(t, { offline, practice: renewalPractice(offline.draft, tmpdir()) });
+  t.after(() => h.firstService.shutdownService().catch(() => {}));
+  offline.register();
+  await offline.retainFirst(join(h.planDir, "wizard"));
+  await h.writeSignedActivation(1, offline.first);
+  const study = await h.activatePractice();
+  const activate = () => h.firstService.activatePrivatePractice!(h.selection, study);
+  const before = await h.docker.readState();
+  const logs: unknown[][] = [];
+  t.mock.method(console, "warn", (...args: unknown[]) => logs.push(args));
+  h.finalFaults.push("boot", "boot");
+  await assert.rejects(activate, { code: "web2_activation_readback_pending", status: 503 });
+  assert.equal(h.finalReads.length, 2);
+  assert.equal(new Set(h.finalReads).size, 2);
+  const failures = logs.flat().filter((row: any) => row?.step === "proof");
+  assert.equal(failures.length, 2);
+  for (const entry of failures as { elapsedMs: number }[]) {
+    assert.ok(entry.elapsedMs >= 0);
+    assert.deepEqual(entry, { step: "proof", elapsedMs: entry.elapsedMs, httpStatus: 503, code: "application_boot_pending" });
+  }
+  for (const fault of ["wrong", "refuse"] as const) {
+    h.finalReads.length = 0;
+    h.finalFaults.push(fault);
+    await assert.rejects(activate, { code: "web2_activation_readback_refused", status: 409 });
+    assert.equal(h.finalReads.length, 1);
+  }
+  h.finalReads.length = 0;
+  h.finalFaults.push("boot");
+  await activate();
+  assert.equal(new Set(h.finalReads).size, 2);
+  assert.equal((await h.docker.readState()).startCount, before.startCount + 1);
+});
 
 // The service stops after approval 4 is signed and before the restart record.
 // Ways the next start can fail:

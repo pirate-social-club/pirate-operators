@@ -68,6 +68,7 @@ import {
   IngressStartupFailure,
   PUBLISHING_CAPABILITY_PROBE_BUDGET_MS,
   REGISTERED_INDEX_CATCHUP_WAIT_MS,
+  ingressAttemptClass,
   inspectCommunityIngress,
   publicIngressFrom,
   retainPublicIngress,
@@ -1241,7 +1242,12 @@ export async function createWeb2Installation(
     selection: LinuxWeb2PlanSelection,
     verificationScope = createInstalledArtifactVerificationScope(),
     checked?: HostCheck,
+    finalActivation = false,
   ): Promise<LinuxWeb2Observation> {
+    const started = performance.now();
+    let step = "host";
+    const report = (code: string, httpStatus: number | null) =>
+      console.warn({ step, elapsedMs: Math.round(performance.now() - started), httpStatus, code });
     const { body, originalBody, selectedBody } = await load(structuredClone(selection));
     const base = { ...selectionFor(selectedBody), installationId: body.installationId };
     try {
@@ -1259,12 +1265,14 @@ export async function createWeb2Installation(
           return { ...base, state: "prepared" };
         }
       }
-      if (!state.resources.every((r) => r.actual?.State.Running))
+      if (!state.resources.every((r) => r.actual?.State.Running)) {
+        if (finalActivation) report("original_resources_not_running", null);
         return {
           ...base,
           state: "unavailable",
           reason: "original_resources_not_running",
         };
+      }
       assert(
         edge &&
           sameProcess(
@@ -1273,14 +1281,27 @@ export async function createWeb2Installation(
           ),
         "original_ingress_not_running",
       );
-      await inspectCommunityIngress(
-        ingress,
-        body.draft.enrollment.communityId,
-        true,
-        undefined,
-        await installationProbe(body, originalBody),
-      );
+      step = "expectation";
+      const probe = await installationProbe(body, originalBody);
+      step = "proof";
+      for (let pass = 0; ; pass++) {
+        const attempt = { tlsEstablished: false, httpStatus: null, socketTimeoutObserved: false, emptyBootResponse: false };
+        try {
+          await inspectCommunityIngress(ingress, body.draft.enrollment.communityId, true, undefined, probe, attempt);
+          break;
+        } catch (error) {
+          if (!finalActivation) throw error;
+          const code = ingressAttemptClass(error, attempt);
+          const transient = attempt.emptyBootResponse || (attempt.httpStatus === null &&
+            (attempt.socketTimeoutObserved || ["connection_refused", "connection_reset", "pipe"].includes(code)));
+          report(transient ? code : "proof_refused", attempt.httpStatus);
+          if (!transient || !probe) throw error;
+          if (pass > 0) throw new CommunityError("web2_activation_readback_pending", 503);
+        }
+      }
+      step = "authority";
       await authorize(body.draft, body.planId, body.generation, false, verificationScope);
+      step = "ingress";
       assert(
         sameProcess(
           edge.identity,
@@ -1289,7 +1310,13 @@ export async function createWeb2Installation(
         "original_ingress_not_running",
       );
       return { ...base, state: "running" };
-    } catch {
+    } catch (error) {
+      if (finalActivation) {
+        if (step === "proof" && error instanceof CommunityError && error.code === "web2_activation_readback_pending")
+          throw error;
+        if (step !== "proof") report("check_refused", null);
+        throw new CommunityError("web2_activation_readback_refused", 409);
+      }
       return {
         ...base,
         state: "unavailable",
@@ -2331,12 +2358,8 @@ export async function createWeb2Installation(
             );
           }
         }
-        const result = await observation(owned, scope, after);
-        insist(
-          result.state === "running",
-          "web2_private_practice_capabilities_inactive",
-          503,
-        );
+        const result = await observation(owned, scope, after, true);
+        insist(result.state === "running", "web2_activation_readback_refused", 409);
         const appliedReceipt: PrivatePracticeActivationAppliedReceipt = {
           schema: "pirate.web2-private-practice-activation-applied/1",
           planId: body.planId,
