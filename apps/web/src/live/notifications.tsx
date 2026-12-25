@@ -5,6 +5,7 @@ import { createSignal, onCleanup } from "solid-js";
 import { formatUnits } from "viem";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../api-contract.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
+import type { LocaleCode, MessageCatalog } from "../locale.ts";
 import {
   NotificationsContent,
   type NotificationResult,
@@ -19,7 +20,7 @@ import { notificationMark as mark, rememberNotifications, unseenNotifications } 
 import { recheckSessionOn401 } from "./session-recheck.ts";
 
 /** For the operator only. */
-const jobNames: Partial<Record<MaintenanceJob, string>> = {
+const jobNamesEn = {
   authority: "Reading the community from the chain",
   drawing: "The prize drawing",
   lost_posts: "Finishing posts",
@@ -35,7 +36,98 @@ const jobNames: Partial<Record<MaintenanceJob, string>> = {
   study: "Study",
   karaoke: "Karaoke timing",
   rewards: "Checking prize payments",
+} as const satisfies Partial<Record<MaintenanceJob, string>>;
+type JobNameKey = keyof typeof jobNamesEn;
+const jobNamesAr: MessageCatalog<JobNameKey> = {
+  authority: "قراءة المجتمع من السلسلة",
+  drawing: "سحب الجوائز",
+  lost_posts: "إنهاء المنشورات",
+  song_manifests: "استعادة الأغاني",
+  media: "إنهاء مقاطع الفيديو",
+  posts: "إنهاء المنشورات",
+  live_posts: "حفظ مقاطع البث المباشر",
+  replay_cleanup: "تنظيف التخزين",
+  upload_cleanup: "تنظيف التخزين",
+  sign_in_cleanup: "تنظيف التخزين",
+  practice_cleanup: "مسح سجل التمرين القديم",
+  study_history: "مسح سجل التعلّم القديم",
+  study: "التعلّم",
+  karaoke: "توقيت الكاريوكي",
+  rewards: "التحقّق من مدفوعات الجوائز",
 };
+const jobNames: Record<LocaleCode, Partial<Record<MaintenanceJob, string>>> = {
+  en: jobNamesEn,
+  ar: jobNamesAr,
+};
+
+/** Short words for the site's known job failure codes; unknown codes stay as sent. */
+const jobReasonsEn = {
+  practice_cleanup_unfinished_take_incomplete:
+    "An unfinished take is missing its ticket or song.",
+  practice_cleanup_unfinished_history_retention_unconfigured:
+    "The history retention setting is missing.",
+  practice_cleanup_unfinished_closure_reverted:
+    "Closing an unfinished take was refused on chain.",
+  practice_cleanup_unfinished_unknown:
+    "An unfinished take couldn’t be finished.",
+  history_retention_unconfigured:
+    "The history retention setting is missing.",
+  community_authority_unavailable:
+    "Couldn’t reach the chain.",
+  community_configuration_changed:
+    "The community configuration changed.",
+  media_capacity_full:
+    "The server’s disk is full.",
+  backup_copy_overdue:
+    "The backup is overdue.",
+  live_storage_not_ready:
+    "Live storage isn’t ready.",
+} as const;
+type JobReasonKey = keyof typeof jobReasonsEn;
+const jobReasonsAr: MessageCatalog<JobReasonKey> = {
+  practice_cleanup_unfinished_take_incomplete:
+    "محاولة غير مكتملة تفتقد تذكرتها أو أغنيتها.",
+  practice_cleanup_unfinished_history_retention_unconfigured:
+    "مدة الاحتفاظ بالسجل غير مضبوطة.",
+  practice_cleanup_unfinished_closure_reverted:
+    "رُفض إغلاق محاولة غير مكتملة على السلسلة.",
+  practice_cleanup_unfinished_unknown:
+    "تعذّر إنهاء محاولة غير مكتملة.",
+  history_retention_unconfigured:
+    "مدة الاحتفاظ بالسجل غير مضبوطة.",
+  community_authority_unavailable:
+    "تعذّر الوصول إلى السلسلة.",
+  community_configuration_changed:
+    "تغيّر إعداد المجتمع.",
+  media_capacity_full:
+    "قرص الخادم ممتلئ.",
+  backup_copy_overdue:
+    "النسخة الاحتياطية متأخرة.",
+  live_storage_not_ready:
+    "تخزين البث غير جاهز.",
+};
+const jobReasons: Record<LocaleCode, MessageCatalog<JobReasonKey>> = {
+  en: jobReasonsEn,
+  ar: jobReasonsAr,
+};
+
+const siteJobNotice = (locale: LocaleCode, job: MaintenanceJob, reason?: string) => {
+  const known =
+    reason && Object.hasOwn(jobReasons[locale], reason)
+      ? jobReasons[locale][reason as JobReasonKey]
+      : undefined;
+  if (locale === "ar") {
+    const name = jobNames.ar[job] ?? "العمل في الخلفية";
+    const detail = reason ? ` ${known ?? `السبب: ${reason}.`}` : "";
+    return `${name} لا يعمل. يواصل الموقع المحاولة.${detail}`;
+  }
+  const name = jobNames.en[job] ?? "Background work";
+  const detail = reason ? ` ${known ?? `Reason: ${reason}.`}` : "";
+  return `${name} isn’t working. The site keeps trying.${detail}`;
+};
+
+/** While this page stays open. */
+const REFRESH_EVERY_MS = 5 * 60_000;
 
 /** What the author can do about a video that could not be posted. */
 const videoAdvice = (reason?: string) => {
@@ -95,10 +187,12 @@ export function LiveNotifications(props: {
   /** Opens a dance page in place. Without it the row is an ordinary link. */
   openDance?: (href: string) => void;
 }) {
-  const notices = ownerNotices[liveStatusLocale()];
+  const locale = liveStatusLocale();
+  const notices = ownerNotices[locale];
   const [view, setView] = createSignal<NotificationsView>({ status: "loading" }, { ownedWrite: true });
-  const left = new AbortController();
-  onCleanup(() => left.abort());
+  let current = 0;
+  let active: AbortController | undefined;
+  let disposed = false;
   const row = (item: CommunityNotification, unread: boolean): NotificationResult | null => {
     const shared = {
       id: mark(item),
@@ -128,7 +222,7 @@ export function LiveNotifications(props: {
     if (item.kind === "site_job_failing" && item.job === "live_storage")
       return { ...shared, tone: "problem", text: "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server." };
     if (item.kind === "site_job_failing")
-      return { ...shared, tone: "problem", text: `${jobNames[item.job] ?? "Background work"} isn’t working. The site keeps trying.${item.reason ? ` Reason: ${item.reason}.` : ""}` };
+      return { ...shared, tone: "problem", text: siteJobNotice(locale, item.job, item.reason) };
     if (item.kind === "posting_funds_low")
       return { ...shared, tone: "problem", text: notices.posting_funds_low };
     if (item.kind === "speech_refused")
@@ -172,14 +266,18 @@ export function LiveNotifications(props: {
     }
     return null;
   };
-  const load = async () => {
-    setView({ status: "loading" });
+  const load = async (quiet = false) => {
+    const mine = ++current;
+    active?.abort();
+    const controller = new AbortController();
+    active = controller;
+    if (!quiet) setView({ status: "loading" });
     try {
       const { items } = await get<CommunityNotifications>("/api/notifications", {
         timeoutMs: 15_000,
-        signal: left.signal,
+        signal: controller.signal,
       });
-      if (left.signal.aborted) return;
+      if (disposed || mine !== current || controller.signal.aborted) return;
       const fresh = unseenNotifications(props.communityId, props.authorId, items);
       rememberNotifications(props.communityId, props.authorId, items);
       setView({
@@ -191,13 +289,32 @@ export function LiveNotifications(props: {
         }),
       });
     } catch (error) {
+      if (disposed || mine !== current || controller.signal.aborted) return;
       if (error instanceof CommunityRequestError && error.status === 401) {
         await recheckSessionOn401();
-        if (left.signal.aborted) return;
+        if (disposed || mine !== current) return;
       }
-      if (!left.signal.aborted) setView({ status: "failed", onRetry: () => void load() });
+      if (!quiet || view().status !== "ready") {
+        setView({ status: "failed", onRetry: () => void load() });
+      }
     }
   };
+  const refresh = () => {
+    if (disposed || document.visibilityState === "hidden") return;
+    void load(view().status === "ready");
+  };
+  const onVisible = () => {
+    if (document.visibilityState === "visible") refresh();
+  };
+  document.addEventListener("visibilitychange", onVisible);
+  const timer = setInterval(refresh, REFRESH_EVERY_MS);
+  onCleanup(() => {
+    disposed = true;
+    current++;
+    clearInterval(timer);
+    document.removeEventListener("visibilitychange", onVisible);
+    active?.abort();
+  });
   void load();
   return <NotificationsContent view={view()} />;
 }

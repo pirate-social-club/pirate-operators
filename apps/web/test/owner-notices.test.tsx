@@ -4,6 +4,7 @@
 //    or breaks into multiple sentences, or drops Arabic RTL rendering.
 // 3. The speech notice fails to mention ElevenLabs credits or limit before asking the server operator.
 import { render } from "@solidjs/web";
+import { flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import { LiveNotifications } from "../src/live/notifications.tsx";
 
@@ -15,9 +16,11 @@ let dispose: (() => void) | undefined;
 afterEach(() => {
   dispose?.();
   dispose = undefined;
+  delete (document as unknown as { visibilityState?: unknown }).visibilityState;
   localStorage.clear();
   document.body.replaceChildren();
   history.replaceState(null, "", originalUrl);
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -103,4 +106,132 @@ test("owner notices also render in one Arabic RTL sentence each without Settings
   }
   const speech = texts[1]!;
   expect(speech.indexOf("ElevenLabs")).toBeLessThan(speech.indexOf("اطلب من مشغّل الخادم"));
+});
+
+test("owner bell shows words for known job failure reasons and keeps raw code for unknown ones in English and Arabic", async () => {
+  const reasonItems = () => [
+    {
+      kind: "site_job_failing",
+      id: "practice_cleanup:1",
+      at: Date.now() - 60_000,
+      job: "practice_cleanup",
+      reason: "practice_cleanup_unfinished_take_incomplete",
+    },
+    {
+      kind: "site_job_failing",
+      id: "practice_cleanup:2",
+      at: Date.now() - 120_000,
+      job: "practice_cleanup",
+      reason: "practice_cleanup_unfinished_history_retention_unconfigured",
+    },
+    {
+      kind: "site_job_failing",
+      id: "practice_cleanup:3",
+      at: Date.now() - 180_000,
+      job: "practice_cleanup",
+      reason: "practice_cleanup_unfinished_unknown",
+    },
+    {
+      kind: "site_job_failing",
+      id: "practice_cleanup:4",
+      at: Date.now() - 240_000,
+      job: "practice_cleanup",
+      reason: "future_unmapped_code",
+    },
+  ];
+  vi.stubGlobal("fetch", async () => Response.json({ items: reasonItems() }));
+
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(4));
+  const enTexts = Array.from(host.querySelectorAll("li"), (li) =>
+    li.querySelector("span.flex-1")!.textContent!.trim(),
+  );
+  expect(enTexts).toEqual([
+    "Removing old practice history isn’t working. The site keeps trying. An unfinished take is missing its ticket or song.",
+    "Removing old practice history isn’t working. The site keeps trying. The history retention setting is missing.",
+    "Removing old practice history isn’t working. The site keeps trying. An unfinished take couldn’t be finished.",
+    "Removing old practice history isn’t working. The site keeps trying. Reason: future_unmapped_code.",
+  ]);
+  for (const text of enTexts.slice(0, 3)) {
+    expect(text).not.toContain("practice_cleanup_");
+    expect(text).not.toContain("Reason:");
+  }
+
+  dispose();
+  dispose = undefined;
+  host.replaceChildren();
+  history.replaceState(null, "", "/?lang=ar");
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(4));
+  const arLabels = Array.from(host.querySelectorAll('li span[lang="ar"][dir="rtl"]'));
+  expect(arLabels.length).toBe(4);
+  const arTexts = arLabels.map((el) => el.textContent!.trim());
+  expect(arTexts).toEqual([
+    "مسح سجل التمرين القديم لا يعمل. يواصل الموقع المحاولة. محاولة غير مكتملة تفتقد تذكرتها أو أغنيتها.",
+    "مسح سجل التمرين القديم لا يعمل. يواصل الموقع المحاولة. مدة الاحتفاظ بالسجل غير مضبوطة.",
+    "مسح سجل التمرين القديم لا يعمل. يواصل الموقع المحاولة. تعذّر إنهاء محاولة غير مكتملة.",
+    "مسح سجل التمرين القديم لا يعمل. يواصل الموقع المحاولة. السبب: future_unmapped_code.",
+  ]);
+  for (const text of arTexts.slice(0, 3)) {
+    expect(text).not.toContain("practice_cleanup_");
+    expect(text).not.toContain("السبب:");
+  }
+});
+
+test("Notifications refreshes when seen again and every five minutes while open", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+  let visibility: DocumentVisibilityState = "visible";
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => visibility,
+  });
+
+  let serverItems: unknown[] = [];
+  let reads = 0;
+  vi.stubGlobal("fetch", async () => {
+    reads++;
+    return Response.json({ items: serverItems });
+  });
+
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.advanceTimersByTimeAsync(0);
+  flush();
+  expect(reads).toBe(1);
+  expect(host.textContent).toContain("Nothing yet");
+
+  // Hiding the tab does not read; returning to it reads again and shows the new prize.
+  serverItems = [
+    { kind: "claim_ready", id: "credit_1", at: Date.now(), amountAtomic: "5000000", tokenDecimals: 6 },
+  ];
+  visibility = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.advanceTimersByTimeAsync(5 * 60_000);
+  flush();
+  expect(reads).toBe(1);
+
+  visibility = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.advanceTimersByTimeAsync(0);
+  flush();
+  expect(reads).toBe(2);
+  expect(host.textContent).toContain("You won 5 test USDm");
+
+  // Staying open reads again after five minutes and updates the list.
+  serverItems = [
+    { kind: "claim_ready", id: "credit_2", at: Date.now() + 1_000, amountAtomic: "7500000", tokenDecimals: 6 },
+    ...serverItems,
+  ];
+  await vi.advanceTimersByTimeAsync(5 * 60_000);
+  flush();
+  expect(reads).toBe(3);
+  expect(host.textContent).toContain("You won 7.5 test USDm");
+
+  // Leaving the page stops polling and visibility refreshes.
+  dispose();
+  dispose = undefined;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.advanceTimersByTimeAsync(10 * 60_000);
+  expect(reads).toBe(3);
 });
