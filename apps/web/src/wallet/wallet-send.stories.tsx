@@ -245,7 +245,17 @@ export const InWallet: Story = {
   },
 };
 export const InWalletSent = answered("hosted-sent", "Sent", ["Done"]);
-export const InWalletFailed = answered("hosted-failed", "Send failed", ["Try again", "Cancel"]);
+const failedInWallet = answered("hosted-failed", "Send failed", ["Try again", "Cancel"]);
+export const InWalletFailed: Story = {
+  ...failedInWallet,
+  play: async (context) => {
+    await failedInWallet.play!(context);
+    const sheet = within(document.body);
+    await expect(sheet.getByText(/Your test USDm didn’t move/)).toBeVisible();
+    await expect(sheet.getByRole("link", { name: "View transaction" })).toBeVisible();
+    await expect(sheet.queryByText("View transaction")).toBeNull();
+  },
+};
 export const InWalletUnknown = answered("hosted-unknown", "Couldn’t confirm the send", ["Open wallet history"]);
 
 export const AuthorizationExpired: Story = {
