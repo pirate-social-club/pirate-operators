@@ -1,5 +1,5 @@
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
-import { createUnreadNotifications } from "./notifications-seen.ts";
+import { clearCachedNotifications, createUnreadNotifications } from "./notifications-seen.ts";
 import { createDancesToReview } from "./dances-to-review.ts";
 import { createOpenDraws, LOTTERY } from "../shell/open-draws.ts";
 import { FeedWithLivestream } from "../shell/your-livestream.tsx";
@@ -1300,7 +1300,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       songsShownAt = performance.now();
       feedDueAt = songsShownAt + FEED_FRESH_MS;
     }
-    if (live) liveShown = read;
+    if (live) {
+      liveShown = read;
+      if (next.livePosts) {
+        // The feed just brought broadcasts; avoid polling /api/live/posts 1s later.
+        liveDueAt = Math.max(liveDueAt, performance.now() + 2_500);
+      }
+    }
     const { livePosts, ...rest } = next;
     const broadcasts = live ? livePosts : before?.livePosts;
     if (songs) olderSongs.list(next);
@@ -3052,17 +3058,19 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       <Show when={(error() || (feedMisses() > 1 && (["community", "songs"].includes(view()) || (view() === "home" && !videoHome())))) && boot() && !practiceOpen()}>
         <CouldNotRefresh busy={publicRefreshing() || busy()} onRetry={() => void refresh()} />
       </Show>
-      <Show when={!walletPage && !practiceOpen() && !paymentPage() && showsPage()}>
+      <Show when={!walletPage && !paymentPage() && showsPage()}>
         <Show when={!routeNotice()} fallback={
-          <main class="mx-auto w-full max-w-[560px] px-4">
-            <ErrorState
-              page="whole"
-              tone="calm"
-              headingLevel="h1"
-              title={routeNotice()}
-              primaryAction={{ label: "Browse songs", onClick: () => { closeStudy(); navigateInApp("/#/songs"); } }}
-            />
-          </main>
+          <Show when={!practiceOpen()}>
+            <main class="mx-auto w-full max-w-[560px] px-4">
+              <ErrorState
+                page="whole"
+                tone="calm"
+                headingLevel="h1"
+                title={routeNotice()}
+                primaryAction={{ label: "Browse songs", onClick: () => { closeStudy(); navigateInApp("/#/songs"); } }}
+              />
+            </main>
+          </Show>
         }>
         <MountedCommunityProfiles
           integration={profileIntegration}
@@ -3071,6 +3079,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           hash={fragment()}
           communityId={boot()?.communityId ?? ""}
           communityName={name()}
+          hidden={practiceOpen()}
           authorityKey={
             authorProfileRefresh() > 0
               ? `${session()?.csrf ?? "anonymous"}:${authorProfileRefresh()}`
@@ -3185,6 +3194,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   toast.clear();
                   forgetSignIn();
                   forgetEarlyReads();
+                  clearCachedNotifications();
                   await post("/api/logout", {}, current.csrf);
                   setSession(null);
                   actionOwner.clear();
