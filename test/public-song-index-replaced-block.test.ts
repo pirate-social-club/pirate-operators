@@ -169,3 +169,43 @@ test("the feed recovers by itself when the chain replaces the index's saved bloc
     assert.equal((await place()).checkpoint_hash, await hashAt(head - 1));
   });
 });
+
+test("a hidden song can move to an earlier page of the same scan", { timeout: 300_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, historyLimit: 20_000 });
+  t.after(f.close);
+  const { db } = f.application, { communityId } = f.application.configuration(), { rpc } = f.chain, owner = await f.login();
+  const feed = async () => {
+    const response = await f.application.fetch("/api/feed"),
+      body = (await response.json()) as { error?: string; posts?: { manifest: { postId: string } }[] };
+    return [response.status, body.error ?? body.posts!.map((post) => post.manifest.postId)];
+  };
+  const row = (postId: string) =>
+    db.prepare("SELECT community_id,block_number,transaction_hash,manifest_uri FROM public_post_revisions WHERE post_id=?")
+      .bind(postId).first<{ community_id: string; block_number: string; transaction_hash: Hex; manifest_uri: string }>();
+  const { submissionId } = await f.publish(owner),
+    postId = (await db.prepare("SELECT post_id FROM media_submissions WHERE submission_id=?").bind(submissionId)
+      .first<{ post_id: string }>())!.post_id;
+  assert.deepEqual(await feed(), [200, [postId]]);
+  const { block_number, transaction_hash, manifest_uri } = (await row(postId))!,
+    signed = f.chain.broadcastTransactions.find((raw) => keccak256(raw) === transaction_hash)!;
+  const publishAgain = async () => {
+    await rpc("eth_sendRawTransaction", [signed]);
+    await f.chain.client.waitForTransactionReceipt({ hash: transaction_hash });
+    await rpc("evm_mine");
+  };
+  await rpc("anvil_reorg", [Number(await rpc("eth_blockNumber")) - Number(block_number) + 1, []]);
+  assert.deepEqual(await feed(), [200, []]);
+  f.chain.contents.delete(manifest_uri.slice(7));
+  const snapshot = await rpc("evm_snapshot");
+  await rpc("anvil_mine", ["0x271a", "0x0"]);
+  await publishAgain();
+  assert.deepEqual(await feed(), [200, []]);
+  const original = Number((await row(postId))!.block_number);
+  await rpc("evm_revert", [snapshot]);
+  await publishAgain();
+  await rpc("anvil_mine", ["0x271a", "0x0"]);
+  assert.deepEqual(await feed(), [200, []]);
+  const moved = (await row(postId))!;
+  assert.equal(Number(moved.block_number), original - 10_010);
+  assert.equal(moved.community_id, `unresolved:${communityId}`);
+});

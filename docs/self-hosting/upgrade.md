@@ -2,6 +2,8 @@
 
 One command brings a server to a downloaded release. The owner approves once. The site is offline for some minutes, and then the new version is there, or the old version is back with all its data.
 
+If a missing song file has already stopped the feed, the upgrade will refuse to start, so restore the file first or ask for help.
+
 You need the commit of the release and its release digest. Get both from the person who approved the release, never from the page of the download, because somebody who can edit that page could change both. Then run:
 
 ```sh

@@ -11,6 +11,8 @@ const MINUTE_MS = 60_000;
 const EARLY_MS = 5_000;
 /** Shorter trouble ends by itself and is only in the log. */
 const NOTICE_MS = MINUTE_MS;
+/** A run that has not come back after this long no longer blocks the next one. */
+const RUNNING_LIMIT_MS = 10 * MINUTE_MS;
 
 export interface JobPause {
   /** So many failures in a row are tried again at once, by failing the tick. */
@@ -25,6 +27,7 @@ export const urgent: JobPause = { quick: 60, longestMs: MINUTE_MS };
 interface JobState {
   startedAt: number;
   dueAt: number;
+  running: symbol | null;
   failures: number;
   /** When the failures in a row began. */
   since: number;
@@ -72,13 +75,20 @@ export class ScheduledJobs {
     const startedAt = this.now(),
       before = this.states.get(job);
     // A clock that went back must not hold anything up.
-    if (before && startedAt >= before.startedAt && startedAt < before.dueAt) return [];
-    const state = before ?? { startedAt, dueAt: 0, failures: 0, since: startedAt, codes: new Set() };
+    if (before && startedAt >= before.startedAt && (
+      before.running !== null && startedAt - before.startedAt < RUNNING_LIMIT_MS ||
+      startedAt < before.dueAt
+    )) return [];
+    const current = Symbol(),
+      state = before ?? { startedAt, dueAt: 0, running: null, failures: 0, since: startedAt, codes: new Set() };
     this.states.set(job, state);
     state.startedAt = startedAt;
+    state.running = current;
     try {
       await work();
     } catch (error) {
+      if (state.running !== current) return [];
+      state.running = null;
       const code = failureCode(error),
         { quick, longestMs } = pause(code),
         now = this.now();
@@ -93,6 +103,8 @@ export class ScheduledJobs {
       }
       return repeat ? [error] : [];
     }
+    if (state.running !== current) return [];
+    state.running = null;
     if (state.failures)
       this.log(JSON.stringify({ level: "info", event: "scheduled_job_recovered", job,
         failures: state.failures, seconds: Math.round((this.now() - state.since) / 1000) }));

@@ -1,4 +1,5 @@
 import type { Hex } from "viem";
+import { unresolvedKey } from "./lost-files.ts";
 import type { PostsProfile } from "./post-chain.ts";
 
 // Not in post-index.ts: the hosted recognition Worker contains that file, and
@@ -25,9 +26,9 @@ export async function songLogRanges(
   if (db && cursor) {
     const { results } = await db
       .prepare(
-        "SELECT DISTINCT block_number FROM public_post_revisions WHERE community_id=? AND post_id=?",
+        "SELECT DISTINCT block_number FROM public_post_revisions WHERE community_id IN (?,?) AND post_id=?",
       )
-      .bind(song.communityId.toLowerCase(), song.postId.toLowerCase())
+      .bind(song.communityId.toLowerCase(), unresolvedKey(song.communityId.toLowerCase()), song.postId.toLowerCase())
       .all<{ block_number: string }>();
     const next = BigInt(cursor.next_block);
     if (next > from) from = next;
