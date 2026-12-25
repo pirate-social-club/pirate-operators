@@ -1152,3 +1152,112 @@ test("missing-ID retireSongAudio probes retain zero heap entries and overflow ro
   );
   assert.ok(songAudioGeneration(store, communityId, targetId) >= counts.songFloor);
 });
+
+test(
+  "a dropped or replaced local song file ends reuse of the kept proof and re-verifies on-chain before restoring or refusing",
+  { timeout: 240_000 },
+  async (t) => {
+    const { f } = await publishedClips(1);
+    t.after(f.close);
+    const { env } = f.application;
+    const config = f.application.configuration();
+    let now = Date.now();
+    let refreshes: Promise<unknown>[] = [];
+
+    const ask = async (
+      path: string,
+      init: { method?: string; headers?: Record<string, string> } = {},
+    ) => {
+      const start = f.chain.rpcMethods.length;
+      const response = await f.application.fetch(path, init);
+      const bytes = new Uint8Array(await response.arrayBuffer());
+      return {
+        status: response.status,
+        bytes,
+        text: new TextDecoder().decode(bytes),
+        chainReads: f.chain.rpcMethods.length - start,
+      };
+    };
+
+    const communityCold = await ask("/api/public/community");
+    assert.equal(communityCold.status, 200);
+    const post = (
+      JSON.parse(communityCold.text) as {
+        posts: Array<{ manifest: { postId: string }; audioUrl: string }>;
+      }
+    ).posts[0]!;
+    const postId = post.manifest.postId;
+    const audioPath = post.audioUrl;
+    const audioStoreKey = `songaudio:${config.communityId}:${postId}`;
+
+    const proofCold = await ask(`/api/public/posts/${postId}/proof`);
+    const proofAudio = (
+      JSON.parse(proofCold.text) as {
+        post: { media: Array<{ role: string; uri: string; sha256: `0x${string}`; byteLength: number }> };
+      }
+    ).post.media.find((m) => m.role === "audio")!;
+    const audioCacheKey = publicIpfsCacheKey(proofAudio.uri, proofAudio.sha256);
+
+    // Warm R2 cache + #702 entry, then enable PUBLIC_RESULTS and warm #709 proof.
+    const fullAudio = (await ask(audioPath)).bytes;
+    assert.equal(fullAudio.byteLength, proofAudio.byteLength);
+    assert.equal((await ask(audioPath, { headers: { range: "bytes=0-63" } })).status, 206);
+
+    const store = new PublicResultStore({
+      now: () => now,
+      unreachable: chainUnreachable,
+      places: { playback: 8, clips: 2, song: 8, songaudio: 8 },
+    });
+    env.PUBLIC_RESULTS = store;
+    env.LIVE_WAIT_UNTIL = (work) => {
+      refreshes.push(work);
+    };
+
+    assert.equal((await ask(audioPath, { headers: { range: "bytes=0-63" } })).status, 206);
+    await Promise.all(refreshes);
+    refreshes = [];
+    const warm = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+    assert.deepEqual([warm.status, warm.chainReads], [206, 0]);
+    assert.ok(store.peek(audioStoreKey), "kept proof is warm");
+
+    // 1. Replacing the local R2 object with different bytes ends the kept proof's
+    // use inside the 15 s fresh window, verifies freshly on-chain, and restores.
+    await env.MEDIA.put(audioCacheKey, new Uint8Array(fullAudio.byteLength).fill(0xee));
+    const afterReplace = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+    assert.equal(afterReplace.status, 206);
+    assert.ok(afterReplace.chainReads > 0, "replaced local file must trigger fresh chain verification");
+    assert.equal(store.peek(audioStoreKey), undefined, "kept proof must be dropped on replaced file");
+    assert.deepEqual(afterReplace.bytes, fullAudio.slice(0, 64));
+    assert.deepEqual(
+      new Uint8Array(await (await env.MEDIA.get(audioCacheKey))!.arrayBuffer()),
+      fullAudio,
+    );
+
+    // 2. Re-warm the kept proof, then drop the local file AND revoke the publisher
+    // on-chain inside the 15 s fresh window: must refuse 404 and write nothing back.
+    assert.equal((await ask(audioPath, { headers: { range: "bytes=0-63" } })).status, 206);
+    await Promise.all(refreshes);
+    refreshes = [];
+    assert.ok(store.peek(audioStoreKey), "kept proof re-warmed");
+
+    await env.MEDIA.delete(audioCacheKey);
+    const current = f.application.configuration();
+    await f.chain.nextRevision({
+      publisher: web2Other.address.toLowerCase() as typeof current.publisher,
+      publisherRevocations: [
+        {
+          postsContract: current.postsContract,
+          publisher: current.publisher,
+          fromBlock: "0",
+        },
+      ],
+    });
+
+    const afterDrop = await ask(audioPath, { headers: { range: "bytes=0-63" } });
+    assert.equal(afterDrop.status, 404);
+    assert.deepEqual(JSON.parse(afterDrop.text), { error: "public_song_not_found" });
+    assert.ok(afterDrop.chainReads > 0, "dropped file must verify freshly on-chain");
+    assert.equal(store.peek(audioStoreKey), undefined, "kept proof must be retired");
+    assert.equal(await env.MEDIA.head(audioCacheKey), null, "revoked song must never be written back");
+  },
+);

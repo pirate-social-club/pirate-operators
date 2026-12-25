@@ -177,7 +177,7 @@ export function createCommunityMediaReferenceAccess(input: {
       expiresAt,
       renewAt,
       fence: {
-        sql: `EXISTS(SELECT 1 FROM community_media WHERE id=? AND community_id=? AND revision=? AND state='ready' AND purpose='public-feed' AND expires_at=? AND body=? AND expires_at>${DANCE_DB_NOW})`,
+        sql: `EXISTS(SELECT 1 FROM community_media WHERE id=? AND community_id=? AND revision=? AND state='ready' AND purpose='public-feed' AND expires_at=? AND json_remove(body,'$.renditionTrimmed')=json_remove(?,'$.renditionTrimmed') AND expires_at>${DANCE_DB_NOW})`,
         values: [
           resourceId,
           communityId,
