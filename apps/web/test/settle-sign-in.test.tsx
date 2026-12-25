@@ -31,6 +31,7 @@ type SessionReply =
       readonly csrf?: string;
       readonly publicResults?: "on" | "pending" | "off" | "unavailable";
       readonly publisher?: boolean;
+      readonly gate?: Promise<void>;
     };
 
 type CapabilitiesReply =
@@ -168,6 +169,7 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
     if (typeof reply === "number") {
       return Response.json({ error: "session_error" }, { status: reply });
     }
+    if (reply.gate) await reply.gate;
     return Response.json({
       authenticated: true,
       ...(reply.communityId === null
@@ -518,6 +520,49 @@ test("slow-chain waiting state falls back to full refresh so an owner regains Po
   expect(times("/api/session")).toBe(3);
 });
 
+test("slow-chain recovery while post-verify /api/session is in flight still refreshes so an owner regains Post", async () => {
+  let releaseStaleSession!: () => void;
+  await open(
+    {
+      capabilitiesQueue: [{ waiting: true }, {}],
+      defaultCapabilities: {},
+      sessionQueue: [
+        401,
+        // Stale slow-chain session held while the 15 s chain timer clears waiting.
+        {
+          communityId: COMMUNITY_A,
+          mossAddress: WALLET_A,
+          publisher: false,
+          gate: new Promise<void>((resolve) => {
+            releaseStaleSession = resolve;
+          }),
+        },
+        // Follow-up refresh restores publisher: true after chain recovery.
+        { communityId: COMMUNITY_A, mossAddress: WALLET_A, publisher: true },
+      ],
+      defaultSession: { communityId: COMMUNITY_A, mossAddress: WALLET_A, publisher: true },
+    },
+    "/#/publish",
+  );
+  const signIn = await until(() => button("Sign in"));
+  await until(() => times("/api/capabilities") === 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  signIn.click();
+  // Post-verify session is now held in flight while settling() is true.
+  await until(() => times("/api/session") === 2);
+  // Wait for the 15 s chainTimer to fetch recovered capabilities and clear waiting.
+  await until(() => times("/api/capabilities") === 2);
+  await new Promise((resolve) => setTimeout(resolve, 100));
+
+  // Release the stale publisher:false reply after chainWaiting() is already false.
+  releaseStaleSession();
+  await until(() => bodyText().includes("Signed in") && Boolean(document.querySelector("#song-track-title")));
+  expect(times(CONFIG)).toBe(2);
+  expect(times("/api/public/community")).toBe(2);
+  expect(times("/api/session")).toBe(3);
+});
+
 test("failed initial /api/capabilities retries non-blockingly on fast-path sign-in", async () => {
   let releaseRetry!: () => void;
   await open({
@@ -572,11 +617,15 @@ test("wallet page sign-in completes with held capabilities retry without repeati
   signIn.click();
   await until(() => bodyText().includes("Signed in") && !button("Sign in"));
   await until(() => times("/api/capabilities") === 2);
+  expect(document.querySelector("[data-member-wallet]")).toBeNull();
   expect(times(CONFIG)).toBe(1);
   expect(times("/api/public/community")).toBe(1);
   expect(times("/api/session")).toBe(2);
 
   releaseRetry();
-  await new Promise((resolve) => setTimeout(resolve, 50));
+  await until(() =>
+    Boolean(document.querySelector("[data-member-wallet]")) &&
+    bodyText().includes("MegaETH testnet"),
+  );
   expect(times("/api/capabilities")).toBe(2);
 });

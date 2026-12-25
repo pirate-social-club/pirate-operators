@@ -1382,6 +1382,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   /** The chain confirms slowly, or has not confirmed a change yet. */
   const [chainWaiting, setChainWaiting] = createSignal(false);
+  /** Incremented whenever a slow-chain wait clears, so an in-flight sign-in
+   * session check cannot miss a recovery that happened while settling. */
+  let chainRecoveries = 0;
+  function updateChainWaiting(waiting: boolean) {
+    if (chainWaiting() && !waiting) chainRecoveries++;
+    setChainWaiting(waiting);
+  }
   // What waits goes on without anybody asking: the page that could not load,
   // else what the page offers, and with it who may post.
   const chainTimer = setInterval(() => {
@@ -1407,11 +1414,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         caps.schema === "pirate.community-capabilities/1"
           ? caps
           : null;
-      setChainWaiting(resolved?.waiting === true);
+      updateChainWaiting(resolved?.waiting === true);
     } catch (failure) {
       if (request !== capabilitiesRead || gen !== bootGeneration) return;
       if (waitsForChain(failure)) {
-        setChainWaiting(true);
+        updateChainWaiting(true);
         // The page stays as it is, or goes on loading, until the next answer.
         if (!error()) return;
       }
@@ -1572,7 +1579,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         setNotOpen(true);
       } else if (gen === bootGeneration) {
         const waits = waitsForChain(failure);
-        if (waits) setChainWaiting(true);
+        if (waits) updateChainWaiting(true);
         const capabilitiesAnswered = waits || (stagedCapabilities?.gen === gen && stagedCapabilities.ready);
         setNotOpen(false);
         setOffline(failure instanceof TypeError || (failure instanceof DOMException && failure.name === "TimeoutError"));
@@ -1714,11 +1721,18 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // Only the session here: the page (and any Study link) opens once, after
     // the permission below is settled.
     const minAppliedRead = sessionRead + 1;
+    const chainWaitingAtRead = chainWaiting();
+    const chainRecoveriesAtRead = chainRecoveries;
     await refreshSession({ keep: false });
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     if (!session()) throw new Error("Couldn’t sign in. Try again.");
     rememberSignIn(account.address);
-    return { address: account.address, minAppliedRead };
+    return {
+      address: account.address,
+      minAppliedRead,
+      chainWaitingAtRead,
+      chainRecoveriesAtRead,
+    };
   }
   function openPendingSignInLearning() {
     const target = pendingSignInLearning;
@@ -1844,6 +1858,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       !opening() &&
       !notOpen() &&
       !error() &&
+      !firstAttempt.chainWaitingAtRead &&
+      firstAttempt.chainRecoveriesAtRead === chainRecoveries &&
       !chainWaiting() &&
       !accountInDoubt() &&
       sessionStatus() === "ready";
