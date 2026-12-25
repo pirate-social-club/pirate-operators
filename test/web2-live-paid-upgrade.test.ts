@@ -245,9 +245,9 @@ test("settled paid history does not block an upgrade", async t => {
   // Rows are never deleted, so an abandoned quote must not hold upgrades forever.
   f.order("abandoned");
   // Nothing resumes a cancelled broadcast, whatever its last upload was doing.
-  f.order("cancelled", { tx: "0x" + "02".repeat(32) });
-  f.broadcast("cancelled", "unpublished", {}, null);
-  f.event("cancelled", "uploading");
+  // Its paid storage is retired when a later broadcast uses it.
+  f.broadcast("sung:retired:1", "unpublished", {}, null);
+  f.event("sung:retired:1", "uploading");
   await f.check();
   // A returned site keeps the finished and expired orders of its former writer.
   const former = { owner: "0x" + "88".repeat(20) };
@@ -271,6 +271,9 @@ test("an upgrade refuses a capture, upload, open quote or unconsumed purchase", 
     ["upload in flight", /web2_live_paid_replay_unsettled/, f => { f.broadcast("x", "ended", {}, null); f.event("x", "uploading"); }],
     ["open quote", /web2_live_paid_quote_open/, f => f.order("x", { expires: now + 1 })],
     ["unconsumed purchase", /web2_live_paid_purchase_outstanding/, f => f.order("x", { tx: "0x" + "01".repeat(32) })],
+    ["purchase after unpublished start", /web2_live_paid_purchase_outstanding/, f => {
+      f.order("x", { tx: "0x" + "01".repeat(32) }); f.broadcast("x", "unpublished", {}, null); f.event("x", "uploading");
+    }],
     ["order for another owner", /web2_live_paid_state_mismatch/, f => f.order("x", { owner: "0x" + "88".repeat(20), expires: now + 1 })],
     ["purchase for another owner", /web2_live_paid_state_mismatch/, f => f.order("x", { owner: "0x" + "88".repeat(20), tx: "0x" + "01".repeat(32) })],
     ["cancelled start for another owner", /web2_live_paid_state_mismatch/, f => {
@@ -510,6 +513,7 @@ async function store(f: Awaited<ReturnType<typeof database>>, objects: Record<st
 test("a purchase released by its own verified record stops blocking an upgrade", async t => {
   const f = await database(t);
   f.order("short", { tx });
+  f.broadcast("short", "unpublished", {}, null);
   await assert.rejects(f.check(), /web2_live_paid_purchase_outstanding/);
   await store(f, { [releaseKey]: JSON.stringify(release) });
   await f.check();

@@ -4,16 +4,18 @@ Bee gets a disk, memory, processor time and network rate of its own, cannot read
 the site's keys, and starts after the site. The site's own Caddy hands the two
 names on, so nothing here listens on port 80 or 443.
 """
+import hashlib
 import http.client
 import json
 import os
 from pathlib import Path
 import re
 import runpy
+import stat
 import subprocess
 import time
 
-from writer_binding import BindingFile, Stop, compact, require, strict_json
+from writer_binding import READ, BindingFile, Files, Stop, compact, require, strict_json
 
 GIB = 1024 ** 3
 DISK = 8 * GIB  # Bee's own disk. Its cache is limited to about 2 GB of this.
@@ -26,6 +28,7 @@ SITE_FILE, SITES, CHOICES, DISK_FOLDER = "site.json", "sites.json", "choices.jso
 # Without a dash. systemd puts `a-b.slice` inside `a.slice`, where a weight does not count against the site.
 SLICE = "piratewriter.slice"
 WATCH, MARK = "pirate-writer-watch", 0x40000000
+PROXY, PROXY_PORT = "pirate-writer-proxy", 17633
 OWN_FILES = ("install-writer.py", "writer_binding.py", "one_server.py")
 SITE_KEYS = ("site", "serviceIP", "serviceHash", "feedOwner", "origin")
 LONG = "The first synchronization can take 20 minutes."
@@ -292,6 +295,37 @@ ExecStart=/usr/bin/python3 -I -B {self.h.library / 'install-writer.py'} --watch
         self.put_file(self.h.etc, SITES, compact([entry]))
 
 
+def proxy_problem(host):
+    """None when the proxy is active, listens on its port, and started from the files on disk."""
+    try:
+        if host.systemctl("is-active", PROXY + ".service", allow=(0, 3, 4), seconds=5) != "active" or not host.listening(PROXY_PORT):
+            return "proxy_not_running"
+    except (Stop, OSError, subprocess.TimeoutExpired):
+        return "proxy_not_running"
+    wanted = hashlib.sha256()
+    for path in (host.system / (PROXY + ".service"), host.library / "bee-proxy.mjs",
+                 host.library / "viewer-pieces.mjs", host.etc / "public.json", host.library / "node"):
+        try:
+            fd = os.open(path, READ)
+            with open(fd, "rb") as f:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return "proxy_outdated"
+                wanted.update(hashlib.file_digest(f, "sha256").hexdigest().encode())
+        except OSError:
+            return "proxy_outdated"
+    try:
+        at = os.open(host.state, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError:
+        return "proxy_outdated"
+    try:
+        info = os.fstat(at)
+        ok = ((info.st_uid, info.st_gid) == (os.geteuid(), os.getegid()) and stat.S_IMODE(info.st_mode) == 0o700
+              and Files().read(at, f"started-{PROXY}.json", (os.geteuid(), os.getegid()), 0o600) == compact(wanted.hexdigest()).encode())
+    finally:
+        os.close(at)
+    return None if ok else "proxy_outdated"
+
+
 def status(host):
     """Whether the site can sell a Live now, and a sentence for the operator."""
     try:
@@ -309,6 +343,31 @@ def status(host):
     if not host.records_take():
         return {**row, "status": "records_not_writable", "say": f"The writer cannot write its record of paid storage in {host.bindings}, so "
                 "nobody can pay for a new Live. Check that the server's disk has room and is not read-only."}
+    has_sites = os.path.lexists(host.etc / SITES)
+    started_once = os.path.lexists(host.state / f"started-{PROXY}.json")
+    other_admitted = started_once or any(os.path.lexists(p) for p in (host.etc / "public.json", host.system / (PROXY + ".service")))
+    site_id = kept["site"].replace(".", "-")
+    site_unit = os.path.lexists(host.system / f"pirate-web2-{site_id}.service")
+    site_entry = f"/var/lib/pirate-web2-setup/{site_id}/requests/writer-site.json"
+    readmit = f"sudo /usr/bin/python3 -I -B {host.library / 'install-writer.py'} --site {site_entry}"
+    reinstall = f"sudo /usr/bin/python3 -I -B {host.library / 'install-writer.py'} {host.etc / CHOICES} {host.library}"
+    if not has_sites and other_admitted:
+        if proxy_problem(host) == "proxy_not_running":
+            return {**row, "status": "proxy_not_running", "say": "The writer's list of admitted sites is missing and the writer proxy is not running or not listening on port 17633. "
+                    f"Check journalctl -u pirate-writer-proxy, then when no Live is running and no replay is still being prepared restore {host.etc / SITES} or run "
+                    f"{readmit} (using the site's verified writer-site.json file)."}
+        return {**row, "status": "proxy_outdated", "say": "The writer's list of admitted sites is missing, so its proxy state cannot be trusted. "
+                f"When no Live is running and no replay is still being prepared, restore {host.etc / SITES} or run "
+                f"{readmit} (using the site's verified writer-site.json file)."}
+    if has_sites and (started_once or site_unit):
+        problem = proxy_problem(host)
+        if problem == "proxy_not_running":
+            return {**row, "status": problem, "say": "The writer proxy is not running or not listening on port 17633. "
+                    "Check journalctl -u pirate-writer-proxy, or when no Live is running and no replay is still being prepared run "
+                    f"{reinstall}."}
+        if problem == "proxy_outdated":
+            return {**row, "status": problem, "say": "The running writer proxy does not match the files on disk. "
+                    f"When no Live is running and no replay is still being prepared, run {reinstall}."}
     ready, chain, peers = host.ask("/readiness"), host.ask("/chainstate"), host.ask("/peers")
     chain = chain if type(chain) is dict else {}
     block, tip = chain.get("block"), chain.get("chainTip")
@@ -341,7 +400,8 @@ def watch(host, run=Path("/run/pirate-writer"), now=time.time):
     full = seen["status"] == "disk_missing" or seen.get("freeMiB", 0) * 1024 ** 2 < DISK_LOW
     new = run / "room.json.new"
     new.write_text(compact({"schema": "pirate.writer-room/1", "site": seen["site"], "full": full,
-                            "records": seen["status"] not in ("records_damaged", "records_not_writable"), "at": int(now() * 1000)}))
+                            "records": seen["status"] not in ("records_damaged", "records_not_writable"),
+                            "proxy": seen["status"] not in ("proxy_not_running", "proxy_outdated"), "at": int(now() * 1000)}))
     new.chmod(0o644)
     os.replace(new, run / "room.json")
     if not host.limited():  # Another program emptied the firewall.

@@ -73,6 +73,7 @@ class Switch:
             require(self.h.owner_approved(), "owner_approval_needed_again")
             require(not self.h.approval_expired(), "last_moment_to_begin_passed")
             self.h.verify_owner()
+            self.h.check_writer()
             self.h.check_space()  # First, because the next ones copy the database.
             self.h.check_rewards()
             self.h.check_space()

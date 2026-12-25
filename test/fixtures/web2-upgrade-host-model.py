@@ -134,6 +134,10 @@ class Server:
         self.copies += 1  # Each of these questions copies the database to /tmp.
         return {"code": {"reward-payments": self.payment, "live-work": self.live}[action], **({"why": self.why} if self.why else {})}
     def check_docker(self): pass
+    check_writer = host.Host.check_writer
+    writer_noted = False
+    writer_ok = True
+    def writer_running(self): return self.writer_ok
     def check_space(self): pass
     real_check_space = host.Host.check_space
     tell_post_room = host.Host.tell_post_room
@@ -1078,6 +1082,260 @@ class Upgrade(unittest.TestCase):
     def test_check_never_stops_the_site(self):
         s = Server()
         self.assertEqual((command(s, "--check"), s.trace), (0, []))
+
+    def test_paid_live_writer_is_checked_before_stopping_the_site(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            system, lib, etc, state = (root / name for name in ("system", "lib", "etc", "state"))
+            for p in (system, lib, etc, state):
+                p.mkdir(mode=0o700)
+            files = {name: f"new-{name}".encode() for name in host.WRITER_FILES}
+            expected = {name: base.digest(data) for name, data in files.items()}
+            extra = {system / host.WRITER_UNIT: b"[Service]\n", etc / "public.json": b"{}", lib / "node": b"node-bin"}
+            for path, data in extra.items():
+                path.write_bytes(data)
+
+            def write_writer(content):
+                for name, data in content.items():
+                    (lib / name).write_bytes(data)
+
+            def write_stamp():
+                parts = [host.writer_digest(p) for p in (
+                    system / host.WRITER_UNIT, lib / "bee-proxy.mjs", lib / "viewer-pieces.mjs", etc / "public.json", lib / "node")]
+                stamp = state / "started-pirate-writer-proxy.json"
+                stamp.write_bytes(json.dumps(base.digest("".join(parts)), separators=(",", ":")).encode())
+                stamp.chmod(0o600)
+
+            class CheckingOwner(Owner):
+                def all(self, ask=False, speech_units=None):
+                    super().all(ask, speech_units)
+                    self.h.check_writer(Path("/srv/release"))
+
+            def run_with(server, *flags):
+                out = io.StringIO()
+                with (mock.patch.object(host, "Host", lambda *_: server), mock.patch.object(owner, "Approved", CheckingOwner),
+                      mock.patch.object(cli.signal, "signal"), mock.patch.object(clean, "clean", lambda *_: True),
+                      mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+                    code = cli.upgrade(Path("/srv/release"), "0" * 64, set(flags), "site")
+                server.said = out.getvalue()
+                return code
+
+            with (mock.patch.object(host, "SYSTEM", system), mock.patch.object(host, "WRITER_LIB", lib),
+                  mock.patch.object(host, "WRITER_ETC", etc), mock.patch.object(host, "WRITER_STATE", state)):
+                # 1. Site without paid Live notices nothing even when no writer is present.
+                s = Server()
+                s.facts["writer"] = None
+                s.writer_ok = False
+                self.assertEqual((run_with(s, "--check"), s.trace), (0, []))
+                self.assertNotIn("writer", s.said)
+                self.assertEqual(run_with(s), 0)
+                self.ends(s, 2)
+
+                # 2. Writer on another server warns once and does not refuse (--check or full).
+                for flags in (("--check",), ()):
+                    s = Server()
+                    s.facts["writer"] = "elsewhere"
+                    s.writer_ok = False
+                    self.assertEqual(run_with(s, *flags), 0)
+                    warnings = [json.loads(line) for line in s.said.splitlines() if "live_writer_on_another_server" in line]
+                    self.assertEqual(len(warnings), 1)
+                    self.assertIn("sudo tar -xf /path/to/release-primary.tar --strip-components=4 release/source/deploy/bee-writer && "
+                                  "sudo /usr/bin/python3 -I -B install-writer.py /path/to/choices.json .", warnings[0]["next"])
+                    self.assertIn("no replay is still being prepared", warnings[0]["next"])
+                    self.ends(s, 1 if flags else 2)
+
+                # 3. Writer on this server: old files on disk refuse before stop (also with --check).
+                release = {"root": "/srv/new", "writerFiles": expected}
+                old = {**files, "bee-proxy.mjs": b"old-proxy"}
+                write_writer(old)
+                write_stamp()
+                for flags in (("--check",), ()):
+                    s = Server()
+                    s.facts["writer"] = "here"
+                    s.done["release"] = release
+                    self.assertEqual(run_with(s, *flags), 1)
+                    self.assertNotIn("terminate " + WEB, s.trace)
+                    err = json.loads(s.said.splitlines()[-1])
+                    self.assertEqual((err["error"], err["cause"]), ("live_writer_outdated", "files_differ"))
+                    self.assertEqual(err["command"],
+                                     "sudo tar -xf /srv/release/release-primary.tar --strip-components=4 release/source/deploy/bee-writer && "
+                                     "sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json .")
+                    self.assertNotIn('"', err["command"])
+                    self.assertIn('"status": "installed"', err["next"])
+                    self.assertIn("no replay is still being prepared", err["next"])
+                    self.ends(s, 1)
+
+                # 4. New files on disk, but running proxy stamp is still old (interrupted update).
+                write_writer(files)
+                for flags in (("--check",), ()):
+                    s = Server()
+                    s.facts["writer"] = "here"
+                    s.done["release"] = release
+                    self.assertEqual(run_with(s, *flags), 1)
+                    self.assertNotIn("terminate " + WEB, s.trace)
+                    err = json.loads(s.said.splitlines()[-1])
+                    self.assertEqual((err["error"], err["cause"]), ("live_writer_outdated", "proxy_outdated"))
+                    self.assertEqual(err["command"],
+                                     "sudo tar -xf /srv/release/release-primary.tar --strip-components=4 release/source/deploy/bee-writer && "
+                                     "sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json .")
+                    self.assertNotIn('"', err["command"])
+                    self.assertIn('"status": "installed"', err["next"])
+                    self.assertIn("no replay is still being prepared", err["next"])
+                    self.ends(s, 1)
+
+                # 5. New files on disk, proxy not active or not listening (also caught in Switch.check_approval).
+                write_stamp()
+                for flags in (("--check",), ()):
+                    s = Server()
+                    s.facts["writer"] = "here"
+                    s.done["release"] = release
+                    s.writer_ok = False
+                    self.assertEqual(run_with(s, *flags), 1)
+                    self.assertNotIn("terminate " + WEB, s.trace)
+                    err = json.loads(s.said.splitlines()[-1])
+                    self.assertEqual(err["error"], "live_writer_not_running")
+                    self.assertIn("no replay is still being prepared", err["next"])
+                    self.ends(s, 1)
+                s = Server()
+                s.facts["writer"] = "here"
+                s.done["release"] = release
+                s.writer_ok = False
+                s.command = ["/usr/bin/python3", "-I", "-B", "/usr/local/lib/community-upgrade/d/web2-upgrade-host-cli.py",
+                             "/srv/manual-release", "0" * 64, "--site", "site"]
+                self.assertEqual(command(s), 1)
+                self.assertNotIn("terminate " + WEB, s.trace)
+                self.assertTrue(s.owner_approved())
+                err = json.loads(s.said.splitlines()[-1])
+                self.assertEqual(err["error"], "live_writer_not_running")
+                self.assertIn("sudo tar -xf /srv/manual-release/release-primary.tar --strip-components=4 release/source/deploy/bee-writer", err["command"])
+                self.ends(s, 1)
+
+                # 5b. A stalled systemd query times out at 5 seconds and refuses clearly instead of waiting.
+                stalled, seen_seconds = host.Host("site", "b" * 64), []
+                stalled.facts = {"writer": "here"}
+                stalled.done["release"] = release
+                def slow_show(unit, name, seconds=None):
+                    seen_seconds.append(seconds)
+                    raise base.Stop("command_timed_out", command="systemctl", seconds=seconds)
+                stalled.show = slow_show
+                with self.assertRaises(base.Stop) as caught:
+                    stalled.check_writer(Path("/srv/release"))
+                self.assertEqual((seen_seconds, caught.exception.reason), ([5], "live_writer_not_running"))
+
+                # 6. Updated on disk, active + listening, stamp matches: passes --check and full upgrade.
+                s = Server()
+                s.facts["writer"] = "here"
+                s.done["release"] = release
+                self.assertEqual((run_with(s, "--check"), s.trace), (0, []))
+                self.assertEqual(run_with(s), 0)
+                self.ends(s, 2)
+
+                # 7. Also caught by Copy.look() directly during prepare.
+                h = host.Host("site", "b" * 64)
+                h.save = lambda name, value: h.done.__setitem__(name, value)
+                h.installed_facts = lambda _: {"stateRoot": "/state", "priorRoot": "/srv/old", "bindingDirectory": "/binding",
+                                               "maintenanceDirectory": folder, "writer": "here"}
+                h.clear_copies = h.check_docker = h.check_space = h.check_live = h.check_rewards = lambda: None
+                h.done["release"] = {"root": "/srv/new", "planDirectory": "/binding", "writerFiles": expected}
+                copy = prepare.Copy(h, Path("/srv/release"))
+                copy.service_file = lambda: "/service.json"
+                (lib / "bee-proxy.mjs").write_bytes(b"old-proxy")
+                with self.assertRaises(base.Stop) as caught:
+                    copy.look()
+                self.assertEqual(caught.exception.reason, "live_writer_outdated")
+
+    def test_repeat_keeps_check_and_options_while_boot_unit_stays_plain(self):
+        captured, out = [], io.StringIO()
+        class RefusingHost(Server):
+            def __init__(self, site, digest, cmd=(), rep=None):
+                super().__init__()
+                self.command, self.repeat_command = cmd, cmd if rep is None else rep
+                captured.append((list(cmd), list(self.repeat_command)))
+            repeat = host.Host.repeat
+        # State 1: before anything is saved, repeat keeps sudo and all caller options.
+        class RefusingOwner(Owner):
+            def all(self, ask=False, speech_units=None):
+                raise base.Stop("live_writer_outdated")
+        with (mock.patch.object(host, "Host", RefusingHost), mock.patch.object(owner, "Approved", RefusingOwner),
+              mock.patch.object(cli.signal, "signal"), mock.patch("sys.stdout", out), mock.patch("sys.stderr", out)):
+            code = cli.upgrade(Path("/srv/release"), "0" * 64, {"--check", "--names"}, "site", {"speechDailyUnits": 900})
+        self.assertEqual(code, 1)
+        err = json.loads(out.getvalue().splitlines()[-1])
+        self.assertTrue(err["repeat"].startswith("sudo "))
+        self.assertIn("--check", err["repeat"])
+        self.assertIn("--names", err["repeat"])
+        self.assertIn("--speech-units 900", err["repeat"])
+        # The boot recovery command omits sudo and interactive/check-only flags.
+        self.assertNotEqual(captured[0][0][0], "sudo")
+        self.assertNotIn("--check", captured[0][0])
+        self.assertNotIn("--names", captured[0][0])
+        self.assertNotIn("--speech-units", captured[0][0])
+
+        # State 2: once names are saved (or names_already_installed), repeat drops --names while keeping sudo, --check and other options.
+        for label, flags, stop_in, err_code, status in (
+            ("ports_after_saved_names", {"--check", "--names"}, "all", "hns_unprivileged_ports_required", 1),
+            ("awaiting_owner_after_saved_names", {"--names"}, "rest", "awaiting_owner_approval", 3),
+            ("names_already_installed", {"--check", "--names"}, "already", "names_already_installed", 1),
+        ):
+            with self.subTest(state2=label):
+                out_saved = io.StringIO()
+                class SavedNamesOwner(Owner):
+                    def all(self, ask=False, speech_units=None):
+                        if stop_in == "already":
+                            raise base.Stop(err_code, status)
+                        self.h.done["names"] = {"hns": "site.hns", "ens": None}
+                        if stop_in == "all":
+                            raise base.Stop(err_code, status)
+                    def rest(self):
+                        if stop_in == "rest":
+                            raise base.Stop(err_code, status)
+                        super().rest()
+                with (mock.patch.object(host, "Host", RefusingHost), mock.patch.object(owner, "Approved", SavedNamesOwner),
+                      mock.patch.object(cli.signal, "signal"), mock.patch("sys.stdout", out_saved), mock.patch("sys.stderr", out_saved)):
+                    code_saved = cli.upgrade(Path("/srv/release"), "0" * 64, flags, "site", {"speechDailyUnits": 900})
+                self.assertEqual(code_saved, status)
+                err_saved = json.loads(out_saved.getvalue().splitlines()[-1])
+                self.assertTrue(err_saved["repeat"].startswith("sudo "))
+                self.assertNotIn("--names", err_saved["repeat"])
+                self.assertIn("--speech-units 900", err_saved["repeat"])
+                if "--check" in flags:
+                    self.assertIn("--check", err_saved["repeat"])
+                else:
+                    self.assertNotIn("--check", err_saved["repeat"])
+
+        # State 3: once the switch has begun (status-5 switch stop or upgrade_has_begun), repeat drops every option refused there.
+        out_switch = io.StringIO()
+        class SwitchFailHost(RefusingHost):
+            def __init__(self, site, digest, cmd=(), rep=None):
+                Server.__init__(self, fail_at="created", always=True)
+                self.refuse.add("rollback")
+                self.command, self.repeat_command = cmd, cmd if rep is None else rep
+        with (mock.patch.object(host, "Host", SwitchFailHost), mock.patch.object(owner, "Approved", Owner),
+              mock.patch.object(cli.signal, "signal"), mock.patch("sys.stdout", out_switch), mock.patch("sys.stderr", out_switch)):
+            code_switch = cli.upgrade(Path("/srv/release"), "0" * 64, {"--names"}, "site", {"speechDailyUnits": 900})
+        self.assertEqual(code_switch, 5)
+        err_switch = json.loads(out_switch.getvalue().splitlines()[-1])
+        self.assertTrue(err_switch["repeat"].startswith("sudo "))
+        self.assertNotIn("--names", err_switch["repeat"])
+        self.assertNotIn("--speech-units", err_switch["repeat"])
+        self.assertNotIn("--check", err_switch["repeat"])
+
+        out2 = io.StringIO()
+        class BegunHost(RefusingHost):
+            def __init__(self, *args):
+                super().__init__(*args)
+                self.done.update(plan=PLAN, stage="held")
+        with (mock.patch.object(host, "Host", BegunHost), mock.patch.object(cli.signal, "signal"),
+              mock.patch("sys.stdout", out2), mock.patch("sys.stderr", out2)):
+            code2 = cli.upgrade(Path("/srv/release"), "0" * 64, {"--check", "--names"}, "site", {"speechDailyUnits": 900})
+        self.assertEqual(code2, 5)
+        err2 = json.loads(out2.getvalue().splitlines()[-1])
+        self.assertEqual(err2["error"], "upgrade_has_begun")
+        self.assertTrue(err2["repeat"].startswith("sudo "))
+        self.assertIn("Repeat it plainly: sudo ", err2["next"])
+        self.assertNotIn("--check", err2["repeat"])
+        self.assertNotIn("--names", err2["repeat"])
+        self.assertNotIn("--speech-units", err2["repeat"])
 
     def test_the_model_notices_a_missing_guard(self):
         """Without this, a model that accepts everything would pass too."""

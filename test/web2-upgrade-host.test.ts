@@ -30,16 +30,17 @@
 //     piece at once; or turns a finished upgrade into a failure.
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { createHash } from "node:crypto";
+import { createHash, generateKeyPairSync } from "node:crypto";
 import { once } from "node:events";
 import { chmod, chown, copyFile, mkdir, mkdtemp, readdir, readFile, readlink, realpath, rm, stat, symlink, utimes, writeFile } from "node:fs/promises";
 import { createServer } from "node:https";
-import type { AddressInfo } from "node:net";
+import { createServer as createTcpServer, type AddressInfo } from "node:net";
 import { tmpdir, uptime } from "node:os";
 import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { signRecord } from "../deploy/linux/installed-records.ts";
 import { sshForwardingHint } from "../deploy/linux/operator-forwarding.ts";
 import { uploadsLeave } from "../packages/community-media/room.ts";
 import { checkoutAccount } from "./fixtures/web2-shipment-root.ts";
@@ -314,4 +315,313 @@ test("the service account's helper replaces whole files and follows no link", as
   assert.deepEqual((await readdir(home)).filter(name => name.startsWith("pirate-")).sort(),
     [`${process.pid}-abc123`, `${dead}-link00`, "def456"].map(name => "pirate-web2-inspect-" + name).sort());
   assert.equal(await readFile(outside, "utf8"), "kept");
+});
+
+test("facts reports paid Live writer placement and Copy.release captures writer digests", async t => {
+  const base = await folder(t);
+  await chmod(base, 0o700);
+  const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+  const trust = { keyId: "site", spki: publicKey.export({ format: "der", type: "spki" }).toString("base64") };
+  const signed = (body: object) => signRecord(body, trust, privateKey.export({ format: "der", type: "pkcs8" }));
+  const service = join(base, "service.json"), profile = join(base, "profile.json");
+  const admission = join(base, "admission.json"), original = join(base, "web2-original.json");
+  await mkdir(join(base, "service-secrets"), { mode: 0o700 });
+  await writeFile(profile, JSON.stringify({ frontPort: 4100, innerPort: 4101 }), { mode: 0o600 });
+  await writeFile(service, JSON.stringify({ trust, release: signed({ root: "/srv/old" }), runtimeProfileFile: profile }), { mode: 0o600 });
+  await writeFile(admission, JSON.stringify(signed({ expiresAt: 1_900_000_000_000 })), { mode: 0o600 });
+  await writeFile(original, JSON.stringify(signed({ draft: { enrollment: { communityId: "0x" + "aa".repeat(32) } } })), { mode: 0o600 });
+
+  const paid = {
+    schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: "0x" + "11".repeat(20),
+    swarmNodeUrl: "https://writer.example", swarmGatewayUrl: "https://gateway.example",
+    feedKeyFile: "/run/live/feed", paidOwner: "0x" + "22".repeat(20), gnosisRpcUrls: ["https://a.example", "https://b.example"],
+  };
+  const fixed = {
+    schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: "0x" + "11".repeat(20),
+    swarmNodeUrl: "https://writer.example", swarmGatewayUrl: "https://gateway.example",
+    feedKeyFile: "/run/live/feed", postageBatchId: "55".repeat(32),
+  };
+  const askFacts = async (live?: object, writerBeside = false) => {
+    await writeFile(join(base, "service-secrets/backend.json"), JSON.stringify({
+      wizardDirectory: join(base, "wizard"),
+      controlDirectory: join(base, "control"),
+      dns: { serverIpv4: "203.0.113.10" },
+      bindingPolicy: signed({
+        installationId: "site-1", origin: "https://community.example", generation: 1, expiresAt: 1_900_000_000_000,
+        bindingDirectory: base, currentAdmissionFile: admission,
+        graph: { releaseRoot: "/srv/old", readbackKeyFile: join(base, "sockets/readback"), stateRoots: { database: join(base, "db") } },
+        target: {
+          resourceDirectory: join(base, "res"), stateRoot: join(base, "state"), maintenanceDirectory: join(base, "maint"),
+          docker: "/usr/bin/docker", dockerSha256: "d".repeat(64),
+          containers: [{ key: "app", name: "app", user: "1000:1000", argv: ["/bin/app"], network: "net", ports: [{ ip: "127.0.0.1", host: 8080, container: 8080 }] }],
+        },
+        ingress: writerBeside ? { writer: { writerHost: "writer.example", gatewayHost: "gateway.example", siteNetwork: "172.18.0.0/16", siteIpv4: "203.0.113.10" } } : {},
+        ...(live ? { live } : {}),
+      }),
+    }), { mode: 0o600 });
+    const going = run(process.execPath, [join(linux, "web2-upgrade-host-facts.ts"), "facts"]);
+    going.child.stdin!.end(JSON.stringify({ current: service }));
+    return JSON.parse((await going).stdout) as Record<string, unknown>;
+  };
+
+  const cases: [string, object | undefined, boolean, string | null][] = [
+    ["no live", undefined, false, null],
+    ["fixed live", fixed, false, null],
+    ["paid writer here", paid, true, "here"],
+    ["paid writer elsewhere", paid, false, "elsewhere"],
+  ];
+  for (const [label, live, beside, expected] of cases) {
+    const facts = await askFacts(live, beside);
+    assert.equal(facts.writer, expected, label);
+    // Host.installed_facts validates the exact facts payload.
+    const { stdout } = await run(python, ["-I", "-B", "-c", `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import host
+h = host.Host("site-1", "0" * 64)
+raw = json.loads(sys.argv[2])
+h.helper = lambda action, **_: raw
+print(json.dumps(h.installed_facts("/service.json")["writer"]))`, parts, JSON.stringify(facts)]);
+    assert.equal(JSON.parse(stdout), expected, label);
+  }
+
+  // Host.installed_facts rejects damaged or missing writer placement values.
+  const paidFacts = await askFacts(paid, true);
+  const { stdout: rejectedWriter } = await run(python, ["-I", "-B", "-c", `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import base, host
+h = host.Host("site-1", "0" * 64)
+valid = json.loads(sys.argv[2])
+bad = [{**valid, "writer": "other"}, {**valid, "writer": True}, {k: v for k, v in valid.items() if k != "writer"}]
+reasons = []
+for row in bad:
+    h.helper = lambda action, _row=row, **_: _row
+    try:
+        h.installed_facts("/service.json")
+        reasons.append("accepted")
+    except base.Stop as stop:
+        reasons.append(stop.reason)
+print(json.dumps(reasons))`, parts, JSON.stringify(paidFacts)]);
+  assert.deepEqual(JSON.parse(rejectedWriter), ["installed_facts_unexpected", "installed_facts_unexpected", "installed_facts_unexpected"]);
+
+  // Copy.release records the five writer source digests from bootstrap-body.json, and Host.writer_running checks unit state and loopback TCP.
+  const rel = join(base, "shipment");
+  await mkdir(rel);
+  const writerDigests = Object.fromEntries(
+    ["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py"]
+      .map(name => ["source/deploy/bee-writer/" + name, sha256(name)]),
+  );
+  const body = JSON.stringify({ files: { "source/deploy/linux/web2-upgrade-approval-cli.ts": sha256("page"), ...writerDigests } });
+  const manifest = JSON.stringify({ oci: { installedReleasePath: "/srv/new", imageId: "sha256:" + "1".repeat(64), planDirectory: "/plans" }, sourceHead: "a".repeat(40) });
+  await writeFile(join(rel, "bootstrap-body.json"), body);
+  await writeFile(join(rel, "release-build-manifest.json"), manifest);
+  const shipment = JSON.stringify({
+    files: {
+      "bootstrap-body.json": { sha256: sha256(body), size: Buffer.byteLength(body) },
+      "release-build-manifest.json": { sha256: sha256(manifest), size: Buffer.byteLength(manifest) },
+    },
+  });
+  await writeFile(join(rel, "shipment.json"), shipment);
+  const tcp = createTcpServer().listen(0, "127.0.0.1");
+  await once(tcp, "listening");
+  const { port } = tcp.address() as AddressInfo;
+  try {
+    const { stdout } = await run(python, ["-I", "-B", "-c", `
+import json, sys
+from pathlib import Path
+from types import SimpleNamespace
+sys.path.insert(0, sys.argv[1])
+import base, host, prepare
+h = SimpleNamespace(work=None, release=sys.argv[3])
+rel = prepare.Copy(h, Path(sys.argv[2])).release()
+port = int(sys.argv[4])
+host.WRITER_PORT = port
+real, calls = host.Host("site-1", "0" * 64), []
+def active(unit, name, seconds=None):
+    calls.append([unit, name, seconds])
+    return "active"
+real.show = active
+when_active = real.writer_running()
+real.show = lambda unit, name, seconds=None: "inactive"
+when_inactive = real.writer_running()
+def timed_out(unit, name, seconds=None):
+    raise base.Stop("command_timed_out", seconds=seconds)
+real.show = timed_out
+when_stop = real.writer_running()
+def broken(unit, name, seconds=None):
+    raise OSError("systemctl failed")
+real.show = broken
+when_oserror = real.writer_running()
+print(json.dumps({
+    "writerFiles": rel["writerFiles"],
+    "listening": host.local_listening(port),
+    "calls": calls,
+    "active": when_active,
+    "inactive": when_inactive,
+    "stop": when_stop,
+    "oserror": when_oserror,
+}))`, parts, rel, sha256(shipment), String(port)]);
+    const seen = JSON.parse(stdout);
+    assert.deepEqual(seen.writerFiles, Object.fromEntries(
+      ["bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py"].map(name => [name, sha256(name)])));
+    assert.equal(seen.listening, true);
+    assert.deepEqual(seen.calls, [["pirate-writer-proxy.service", "ActiveState", 5]]);
+    assert.equal(seen.active, true);
+    assert.equal(seen.inactive, false);
+    assert.equal(seen.stop, false);
+    assert.equal(seen.oserror, false);
+  } finally {
+    await new Promise<void>(resolve => tcp.close(() => resolve()));
+  }
+  const { stdout: afterClose } = await run(python, ["-I", "-B", "-c", `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import host
+port = int(sys.argv[2])
+host.WRITER_PORT = port
+real = host.Host("site-1", "0" * 64)
+real.show = lambda unit, name, seconds=None: "active"
+print(json.dumps({"listening": host.local_listening(port), "activeClosed": real.writer_running()}))`, parts, String(port)]);
+  assert.deepEqual(JSON.parse(afterClose), { listening: false, activeClosed: false });
+});
+
+test("printed writer update and repeat commands run literally against a private release folder", async t => {
+  const base = await folder(t);
+  const privateRelease = join(base, "private-release");
+  const tree = join(base, "tree/release/source/deploy/bee-writer");
+  const unpackDir = join(base, "empty-unpack");
+  const fakeBin = join(base, "bin");
+  const sudoLog = join(base, "sudo.jsonl");
+  const writerTrace = join(base, "writer-trace.json");
+  await mkdir(privateRelease, { mode: 0o700 });
+  await mkdir(tree, { recursive: true });
+  await mkdir(unpackDir, { mode: 0o700 });
+  await mkdir(fakeBin, { mode: 0o755 });
+
+  const standInInstaller = [
+    "import json, os, sys",
+    "from pathlib import Path",
+    'assert os.environ.get("FAKE_SUDO") == "1", "installer must run under sudo"',
+    'assert len(sys.argv) == 3 and sys.argv[1] == "/etc/pirate-writer/choices.json", sys.argv',
+    "payload = Path(sys.argv[2])",
+    'assert payload.is_dir(), f"bad payload: {sys.argv[2]!r}"',
+    'files = sorted(p.name for p in payload.iterdir() if p.is_file())',
+    'expected = ["bee-proxy.mjs", "install-writer.py", "one_server.py", "viewer-pieces.mjs", "writer_binding.py"]',
+    "assert files == expected, (files, expected)",
+    'Path(os.environ["WRITER_TRACE"]).write_text(json.dumps({"argv": sys.argv, "cwd": os.getcwd(), "files": files}))',
+    'print(json.dumps({"status": "installed", "public": {}}))',
+    "",
+  ].join("\n");
+  const writerContents: Record<string, string> = {
+    "bee-proxy.mjs": "// new proxy\n",
+    "viewer-pieces.mjs": "// new viewer\n",
+    "install-writer.py": standInInstaller,
+    "one_server.py": "# one server\n",
+    "writer_binding.py": "# binding\n",
+  };
+  for (const [name, content] of Object.entries(writerContents)) {
+    const filePath = join(tree, name);
+    await writeFile(filePath, content);
+    await chmod(filePath, 0o444);
+  }
+  await run("tar", ["-C", join(base, "tree"), "-cf", join(privateRelease, "release-primary.tar"), "release"]);
+  await chmod(join(privateRelease, "release-primary.tar"), 0o600);
+  await chmod(privateRelease, 0o700);
+  const expectedDigests = Object.fromEntries(Object.entries(writerContents).map(([name, content]) => [name, sha256(content)]));
+
+  // Stand-in sudo and tar: plain tar fails with Permission denied against the private 0700/0600 folder;
+  // only commands invoked via sudo may unpack the archive, run the unpacked installer, or repeat the upgrade CLI.
+  const realTar = (await run("/bin/sh", ["-c", "command -v tar"])).stdout.trim();
+  await writeFile(join(fakeBin, "tar"), [
+    "#!/usr/bin/python3",
+    "import os, sys",
+    'if os.environ.get("FAKE_SUDO") != "1":',
+    '    sys.stderr.write("tar: Permission denied\\n")',
+    "    sys.exit(2)",
+    'os.execv(os.environ["REAL_TAR"], ["tar", *sys.argv[1:]])',
+    "",
+  ].join("\n"), { mode: 0o755 });
+  await writeFile(join(fakeBin, "sudo"), [
+    "#!/usr/bin/python3",
+    "import json, os, sys",
+    "args = sys.argv[1:]",
+    'with open(os.environ["SUDO_LOG"], "a") as f:',
+    '    f.write(json.dumps(args) + "\\n")',
+    'env = {**os.environ, "FAKE_SUDO": "1"}',
+    'if args and args[0] == "tar":',
+    '    os.execve(os.environ["REAL_TAR"], ["tar", *args[1:]], env)',
+    'if len(args) >= 4 and args[0] == "/usr/bin/python3" and args[3] == "install-writer.py":',
+    "    os.execve(args[0], args, env)",
+    'if len(args) >= 4 and args[0] == "/usr/bin/python3" and args[3].endswith("web2-upgrade-host-cli.py"):',
+    "    sys.exit(0)",
+    'sys.stderr.write(f"unexpected sudo command: {args!r}\\n")',
+    "sys.exit(99)",
+    "",
+  ].join("\n"), { mode: 0o755 });
+
+  // Trigger the real refusal JSON printed by web2-upgrade-host-cli.py + host.py + machine.py.
+  const digest = "0".repeat(64);
+  const emitted = await run(python, ["-I", "-B", "-c", `
+import importlib.util, io, json, sys
+from pathlib import Path
+from unittest import mock
+spec = importlib.util.spec_from_file_location("cli", sys.argv[1])
+cli = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(cli)
+sys.path.insert(0, str(Path(sys.argv[1]).parent / "web2-upgrade-host"))
+import host, owner
+release_dir, digest, expected, empty_lib = Path(sys.argv[2]), sys.argv[3], json.loads(sys.argv[4]), Path(sys.argv[5])
+class StubHost(host.Host):
+    def open(self): self.done = {"facts": {"stateRoot": "/", "writer": "here"}, "release": {"root": "/srv/new", "writerFiles": expected}}
+    def unlock(self): pass
+    def clear_copies(self): pass
+    def hold_updates(self, begun=False): pass
+    def active(self, unit): return True
+    def stage(self): return "ready"
+class StubOwner:
+    def __init__(self, h, folder): self.h, self.folder = h, folder
+    def all(self, ask=False, speech_units=None): self.h.check_writer(self.folder)
+err_out = io.StringIO()
+with (mock.patch.object(host, "Host", StubHost), mock.patch.object(owner, "Approved", StubOwner),
+      mock.patch.object(host, "WRITER_LIB", empty_lib), mock.patch.object(cli, "point"),
+      mock.patch.object(cli.signal, "signal"), mock.patch("sys.stderr", err_out)):
+    code = cli.upgrade(release_dir, digest, {"--check"}, "site")
+assert code == 1, code
+sys.stdout.write(err_out.getvalue())`, join(linux, "web2-upgrade-host-cli.py"), privateRelease, digest, JSON.stringify(expectedDigests), join(base, "missing-lib")]);
+
+  // Extract the printed commands verbatim from the raw JSON line as a person copies them (no JSON unescaping).
+  const rawLine = emitted.stdout.trim();
+  const parsed = JSON.parse(rawLine) as { error: string; command: string; repeat: string; next: string };
+  assert.equal(parsed.error, "live_writer_outdated");
+  const rawCommand = rawLine.match(/"command": "((?:[^"\\]|\\.)*)"/)?.[1];
+  const rawRepeat = rawLine.match(/"repeat": "((?:[^"\\]|\\.)*)"/)?.[1];
+  assert.equal(rawCommand, parsed.command, "printed command must contain no JSON-escaped quotes");
+  assert.equal(rawRepeat, parsed.repeat, "printed repeat must contain no JSON-escaped quotes");
+  assert(rawCommand && !rawCommand.includes('"'), "printed command has no quotation marks inside");
+  assert(rawRepeat && rawRepeat.startsWith("sudo "), "printed repeat starts with sudo");
+
+  const env = { PATH: `${fakeBin}:${process.env.PATH}`, REAL_TAR: realTar, SUDO_LOG: sudoLog, WRITER_TRACE: writerTrace };
+  // Plain tar without sudo fails on the private folder; the raw printed update command runs verbatim in the separate empty folder.
+  await assert.rejects(run("/bin/sh", ["-c", rawCommand.replace("sudo tar ", "tar ")], { cwd: unpackDir, env }), /Permission denied/);
+  const updateOut = await run("/bin/sh", ["-c", rawCommand], { cwd: unpackDir, env });
+  assert(updateOut.stdout.includes('"status": "installed"'));
+  assert(parsed.next.includes('"status": "installed"'));
+  const trace = JSON.parse(await readFile(writerTrace, "utf8")) as { argv: string[]; cwd: string; files: string[] };
+  assert.deepEqual(trace.argv, ["install-writer.py", "/etc/pirate-writer/choices.json", "."]);
+  assert.equal(trace.cwd, unpackDir);
+  assert.deepEqual(await readdir(privateRelease), ["release-primary.tar"], "private release folder stays untouched");
+  assert.equal((await stat(privateRelease)).mode & 0o777, 0o700);
+  assert.equal((await stat(join(privateRelease, "release-primary.tar"))).mode & 0o777, 0o600);
+
+  // Running the raw printed repeat command verbatim uses sudo with the preserved --check option.
+  await run("/bin/sh", ["-c", rawRepeat], { cwd: unpackDir, env });
+  const sudoCalls = (await readFile(sudoLog, "utf8")).trim().split("\n").map(line => JSON.parse(line) as string[]);
+  assert.equal(sudoCalls.length, 3);
+  assert.equal(sudoCalls[0]![0], "tar");
+  assert.equal(sudoCalls[1]![3], "install-writer.py");
+  assert.equal(sudoCalls[1]![5], ".");
+  assert(sudoCalls[2]![3]!.endsWith("web2-upgrade-host-cli.py"));
+  assert(sudoCalls[2]!.includes("--check"));
+  assert(sudoCalls[2]!.includes("--site"));
 });

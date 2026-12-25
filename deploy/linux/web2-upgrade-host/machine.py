@@ -24,9 +24,10 @@ LOGS = 3  # Of each action.
 class Machine:
     updates = Updates()
 
-    def __init__(self, site, release, command=()):
-        """`release` is the digest of its shipment. `command` repeats this run."""
+    def __init__(self, site, release, command=(), repeat=None):
+        """`release` is the digest of its shipment. `command` repeats the boot unit; `repeat` keeps the caller's options."""
         self.id, self.release, self.command = site, release, command
+        self.repeat_command = command if repeat is None else repeat
         self.state = RECORDS / site / release[:16]
         self.work = SETUP / site / "upgrades" / release[:16]
         self.done, self.home, self.facts, self.locks, self.private = {}, "/", None, [], []
@@ -105,8 +106,8 @@ class Machine:
         return pwd.getpwuid(UID).pw_name
 
     def repeat(self):
-        """The exact command for the next run."""
-        return shlex.join(self.command)
+        """The exact command for a person's next run."""
+        return shlex.join(["sudo", *self.repeat_command]) if self.repeat_command else ""
 
     def lock(self, path, reason, kept):
         """A tool that inherits the lock cannot write to its file. It could still

@@ -2,7 +2,9 @@
 
 One command brings a server to a downloaded release. The owner approves once. The site is offline for some minutes, and then the new version is there, or the old version is back with all its data.
 
-If the site has paid Live, update its storage writer first while no Live is running, then run `community-upgrade` below; see [What it does not do](#what-it-does-not-do) for the command.
+If the site has paid Live, first fetch and verify the new release ([Download a release](#download-a-release), or copy and verify a private release folder as in [the server guide](../BARE-SERVER-GUIDE.md#step-3-prepare-the-server) and give it to root below), then update its storage writer while no Live is running and no replay is still being prepared (see [What it does not do](#what-it-does-not-do)), and only then run the upgrade below.
+
+On a site's first upgrade, follow [The first time](#the-first-time), because `community-upgrade` is installed by that first upgrade.
 
 If a missing song file has already stopped the feed, the upgrade will refuse to start, so restore the file first or ask for help.
 
@@ -80,15 +82,15 @@ If the command answers `usage` to `--member-speech-units` or `--guest-speech-uni
 
 ## The first time
 
-A server has the command after its first upgrade. For that one, [download the release](#download-a-release) and take the command from it. The two checks are for a folder that came another way:
+A server has the command after its first upgrade. For that one, [download the release](#download-a-release) (or copy a private release folder and give it to root as above), and if the site has paid Live update its storage writer first as in [What it does not do](#what-it-does-not-do). The two checks are for a folder that came another way, and `sudo` lets them read a private root-owned folder:
 
 ```sh
-cd /srv/pirate-downloads/COMMIT
-echo "RELEASE_DIGEST  shipment.json" | sha256sum --check - &&
-python3 -I -c 'import json; print(json.load(open("shipment.json"))["files"]["release-primary.tar"]["sha256"], "", "release-primary.tar")' |
-  sha256sum --check - &&
-tar -xOf release-primary.tar release/source/deploy/linux/web2-upgrade-host-cli.py | sudo tee /root/community-upgrade.py >/dev/null
-sudo /usr/bin/python3 -I -B /root/community-upgrade.py "$PWD" RELEASE_DIGEST
+RELEASE=/srv/pirate-downloads/COMMIT  # or /srv/release-folder
+echo "RELEASE_DIGEST  $RELEASE/shipment.json" | sudo sha256sum --check - &&
+sudo python3 -I -c 'import json, sys; d = sys.argv[1]; print(json.load(open(d + "/shipment.json"))["files"]["release-primary.tar"]["sha256"], "", d + "/release-primary.tar")' "$RELEASE" |
+  sudo sha256sum --check - &&
+sudo tar -xOf "$RELEASE/release-primary.tar" release/source/deploy/linux/web2-upgrade-host-cli.py | sudo tee /root/community-upgrade.py >/dev/null
+sudo /usr/bin/python3 -I -B /root/community-upgrade.py "$RELEASE" RELEASE_DIGEST
 ```
 
 Whatever copy starts, it takes the program for this upgrade from the release with that digest.
@@ -226,4 +228,4 @@ If the reason is in the release, ask the people who gave it to you for a repaire
 
 ## What it does not do
 
-It does not touch the Workers at Cloudflare, see [above](#bring-the-workers-at-cloudflare-up-to-date), and it does not touch the storage writer for paid Live. On a site with paid Live, update the storage writer first when no Live is running, then run `sudo community-upgrade COMMIT RELEASE_DIGEST`. Unpack `release/source/deploy/bee-writer` from `release-primary.tar` into an empty folder and run `sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json "$PWD"` beside the site (or `sudo /usr/bin/python3 -I -B install-writer.py choices.json "$PWD"` on a writer's own server). That replaces only `bee-proxy.mjs` and restarts only `pirate-writer-proxy.service`, leaving Bee running and synced; the older site keeps working with it until `community-upgrade` finishes. If you upgrade the site first, already-paid Lives and replays still work, while new paid Live offers refuse with “Storage isn’t ready” until the writer is updated. It changes only the version, and adds the names that the owner chose with `--names`, and raises the speech units that the command names. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.
+It does not touch the Workers at Cloudflare, see [above](#bring-the-workers-at-cloudflare-up-to-date), and it does not touch the storage writer for paid Live. On a site with paid Live, first fetch and verify the new release ([Download a release](#download-a-release), or copy and verify a private release folder and give it to root as above). Next, when no Live is running and no replay is still being prepared, in a separate empty folder (not the private release folder) run `sudo tar -xf /srv/pirate-downloads/COMMIT/release-primary.tar --strip-components=4 release/source/deploy/bee-writer` (using the full path to `release-primary.tar` in your verified release folder) and then `sudo /usr/bin/python3 -I -B install-writer.py /etc/pirate-writer/choices.json .` beside the site (or `sudo /usr/bin/python3 -I -B install-writer.py /path/to/choices.json .` on a writer's own server, using the full path where its choices file lies). Only then upgrade the site: follow [The first time](#the-first-time) on a site's first upgrade, or run `sudo community-upgrade COMMIT RELEASE_DIGEST` (or name the verified release folder in place of `COMMIT`) afterwards. That replaces only `bee-proxy.mjs` (and the writer's own scripts beside the site) and restarts only `pirate-writer-proxy.service`, leaving Bee running and synced; the older site keeps working with it until the site upgrade finishes. Beside the site, `community-upgrade` refuses before stopping anything until the writer matches the new release and is running; on a writer's own server it cannot check the writer and prints a reminder instead, and upgrading the site first leaves already-paid Lives and replays working while new paid Live offers refuse with “Storage isn’t ready” until the writer is updated. It changes only the version, and adds the names that the owner chose with `--names`, and raises the speech units that the command names. A new Docker program, a new bot or turning on paid Live need their own steps. A site that already has paid Live keeps its Live settings. An approval is good for seven days.
