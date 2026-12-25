@@ -145,7 +145,8 @@ test("ProfileController save 401 invokes onUnauthorized", async () => {
   const onUnauthorized = vi.fn();
   const client = createProfileClient(communityId, (async (url, init) => {
     if (init?.method === "PUT") return unauthorized();
-    if (String(url).includes("/mutations/")) return Response.json({ error: "not_found" }, { status: 404 });
+    if (String(url).includes("/mutations/"))
+      return Response.json({ schema: "pirate.community-profile-receipt-read/1", receipt: null });
     return Response.json(owner);
   }) as typeof fetch);
   const controller = createProfileController({
@@ -155,6 +156,7 @@ test("ProfileController save 401 invokes onUnauthorized", async () => {
     onUnauthorized,
   });
   await controller.load();
+  expect(controller.state.view.kind).toBe("ready");
   await controller.save({ displayName: "Updated", bio: null, avatarRef: null, coverRef: null });
   expect(onUnauthorized).toHaveBeenCalledTimes(1);
   controller.dispose();
