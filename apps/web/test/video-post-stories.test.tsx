@@ -28,6 +28,7 @@ const HEADINGS: Record<string, string> = {
   TooManyUnfinished: "Video",
   NoRoomTriedAgain: "Video",
   UploadedThenLeaves: "Video",
+  Uploaded: "Video",
   NextAfterUpload: "Song",
   SongTakesNoVideos: "Video",
   UploadRanOut: "Video",
