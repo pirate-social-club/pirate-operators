@@ -17,7 +17,7 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import http, { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -95,11 +95,11 @@ import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readFileSync, rm
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
-const [proxyHref, mountDir, beePortRaw, initialText, sitesJson] = process.argv.slice(1);
+const [proxyHref, mountDir, beePortRaw, initFile, sitesJson] = process.argv.slice(1);
 const bindingsDir = join(mountDir, "bindings");
 const file = join(bindingsDir, "batch-bindings.json");
 mkdirSync(bindingsDir, { mode: 0o700 });
-writeFileSync(file, initialText, { mode: 0o600, flag: "wx" });
+writeFileSync(file, readFileSync(initFile, "utf8"), { mode: 0o600, flag: "wx" });
 
 const { startProxy } = await import(proxyHref);
 const server = startProxy({
@@ -174,7 +174,11 @@ async function startMountedProxy(
   initialText: string,
   { mountSize = "4m", sites = [siteA] }: { mountSize?: string; sites?: (typeof siteA)[] } = {},
 ): Promise<ProxyControl> {
-  const mountDir = await realpath(await mkdtemp(join(tmpdir(), "live-writer-mount-")));
+  const base = await realpath(await mkdtemp(join(tmpdir(), "live-writer-mount-")));
+  const mountDir = join(base, "mount");
+  const initFile = join(base, "initial.json");
+  await mkdir(mountDir, { mode: 0o700 });
+  await writeFile(initFile, initialText, "utf8");
   const proxyHref = new URL("../deploy/bee-writer/bee-proxy.mjs", import.meta.url).href;
   const root = process.getuid!() === 0;
   const child = spawn(
@@ -193,7 +197,7 @@ async function startMountedProxy(
       proxyHref,
       mountDir,
       String(beePort),
-      initialText,
+      initFile,
       JSON.stringify(sites),
     ],
     { stdio: ["pipe", "pipe", "pipe"] },
@@ -219,7 +223,7 @@ async function startMountedProxy(
       await Promise.race([once(child, "exit"), new Promise((resolve) => setTimeout(resolve, 2_000))]);
       if (child.exitCode === null) child.kill("SIGKILL");
     }
-    await rm(mountDir, { recursive: true, force: true });
+    await rm(base, { recursive: true, force: true });
   });
   const raw = (path: string, method: string, headers: Record<string, string>, body?: Buffer | string) =>
     new Promise<{ status: number; body: string }>((resolve, reject) => {
@@ -314,7 +318,7 @@ async function liveHarness(
     ["minimumBucketDepth()", "16"],
   ].map(([sig, val]) => [toFunctionSelector(sig!), val!] as const));
 
-  let mined: { order: Order; batch: Hex; buy: { to: Hex; data: Hex }; tx: Hex } | undefined;
+  let mined: { order: Order; batch: string; buy: { to: string; data: string }; tx: Hex } | undefined;
   function rpcResult(method: string, params: unknown[]) {
     const latest = mined ? 32 : 29;
     const finalized = mined ? 31 : 28;
@@ -460,8 +464,9 @@ async function liveHarness(
     const { batch, buy } = request(saved);
     stamps.set(batch.slice(2), {});
     beeChainBlock = 31;
-    mined = { order: saved, batch, buy, tx: hex("6") };
-    return { batch, tx: mined.tx };
+    const tx = hex("6");
+    mined = { order: saved, batch, buy, tx };
+    return { batch, tx };
   };
 
   return {

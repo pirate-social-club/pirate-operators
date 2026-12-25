@@ -73,9 +73,9 @@ test("only the site's own container network is the site, and only on the writer'
   const edge = await startPublicIngress({ ...f.ingress, writer }, f.lease, () => f.lease.assertHeld());
   try {
     await f.ready();
-    const ask = (host: string, localAddress: string, headers: Record<string, string> = {}) =>
+    const ask = (host: string, localAddress: string, headers: Record<string, string> = {}, method = "GET", path = "/health") =>
       new Promise<number>((resolve, reject) => {
-        const req = request({ host: "127.0.0.1", port: f.ingress.httpsPort, servername: host, localAddress, path: "/health",
+        const req = request({ host: "127.0.0.1", port: f.ingress.httpsPort, servername: host, localAddress, method, path,
           rejectUnauthorized: false, agent: false, headers: { host, ...headers } }, res => { res.resume(); resolve(res.statusCode!); });
         req.on("error", reject).end();
       });
@@ -89,6 +89,11 @@ test("only the site's own container network is the site, and only on the writer'
     const authorization = "Bearer " + token;
     assert.equal(await patient(writer.writerHost, inside, { authorization }), 200);
     assert.deepEqual(bee.splice(0), ["/health"]);
+    // Authenticated binding-file write check succeeds through Caddy and never contacts Bee.
+    assert.equal(await ask(writer.writerHost, inside, { authorization, "content-length": "0" }, "POST", "/pirate-writer/bindings-check"), 200);
+    assert.equal(await ask(writer.writerHost, "127.0.0.2", { authorization, "content-length": "0" }, "POST", "/pirate-writer/bindings-check"), 403);
+    assert.equal(await patient(writer.gatewayHost, inside, { authorization, "content-length": "0" }, "POST", "/pirate-writer/bindings-check"), 403);
+    assert.deepEqual(bee, []);
 
     // Even with the right token, no header makes a stranger the site.
     for (const claimed of [siteIpv4, inside])
