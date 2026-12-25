@@ -87,8 +87,46 @@ export function HomeFeed(props: {
   let live = true;
   let taps = 0;
   let reading: Promise<SongIdentity | null> | undefined;
+  let mapperRetryTimer: ReturnType<typeof setTimeout> | undefined;
+  let mapperRetryAttempts = 0;
+  const MAPPER_RETRY_DELAYS_MS = [1_500, 4_000] as const;
+  const requestSongKeyMapper = () => {
+    if (!live || songKeyMapper() !== null) return;
+    void loadPostsBySongKey()
+      .then((fn) => {
+        if (!live) return;
+        if (mapperRetryTimer !== undefined) {
+          clearTimeout(mapperRetryTimer);
+          mapperRetryTimer = undefined;
+        }
+        mapperRetryAttempts = 0;
+        setSongKeyMapper(() => fn);
+      })
+      .catch(() => {
+        if (!live || songKeyMapper() !== null || mapperRetryTimer !== undefined) return;
+        const delay = MAPPER_RETRY_DELAYS_MS[mapperRetryAttempts];
+        if (delay === undefined) return;
+        mapperRetryAttempts++;
+        mapperRetryTimer = setTimeout(() => {
+          mapperRetryTimer = undefined;
+          requestSongKeyMapper();
+        }, delay);
+      });
+  };
+  const onOnline = () => {
+    if (props.songs.length > 0 && identity() && songKeyMapper() === null) {
+      mapperRetryAttempts = 0;
+      requestSongKeyMapper();
+    }
+  };
+  if (typeof window !== "undefined") window.addEventListener("online", onOnline);
   onCleanup(() => {
     live = false;
+    if (mapperRetryTimer !== undefined) {
+      clearTimeout(mapperRetryTimer);
+      mapperRetryTimer = undefined;
+    }
+    if (typeof window !== "undefined") window.removeEventListener("online", onOnline);
   });
   /** Asked again after a failure, so one lost answer does not unlink every song. */
   const identify = () => {
@@ -117,11 +155,7 @@ export function HomeFeed(props: {
       // Load the protocol keccak/viem song-key mapper lazily once songs and
       // identity are ready so viem stays off the first-video-frame bundle.
       if (hasSongs && (derived || fetched) && !hasMapper) {
-        void loadPostsBySongKey()
-          .then((fn) => {
-            if (live) setSongKeyMapper(() => fn);
-          })
-          .catch(() => undefined);
+        requestSongKeyMapper();
       }
     },
   );
@@ -136,6 +170,9 @@ export function HomeFeed(props: {
             identify(),
             loadPostsBySongKey().catch(() => null),
           ]);
+    if (live && mapSongs && songKeyMapper() === null) {
+      setSongKeyMapper(() => mapSongs);
+    }
     const postId =
       known ??
       (mapSongs ? mapSongs(resolvedIdentity, props.songs).get(item.songKey) : undefined);

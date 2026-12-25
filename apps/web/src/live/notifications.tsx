@@ -13,13 +13,7 @@ import { compactRelativeTime } from "../shell/reference/relative-time.ts";
 import { danceUrl } from "../shell/routing.ts";
 import { get } from "./api.ts";
 import { isAccountRestricted, restrictedVideoFailedText } from "./account-restricted.ts";
-import {
-  cacheNotifications,
-  notificationMark as mark,
-  peekCachedNotifications,
-  rememberNotifications,
-  unseenNotifications,
-} from "./notifications-seen.ts";
+import { notificationMark as mark, rememberNotifications, unseenNotifications } from "./notifications-seen.ts";
 
 /** Format an atomic integer token amount without pulling viem into the entry chunk. */
 function formatUnits(value: bigint, decimals: number): string {
@@ -162,42 +156,28 @@ export function LiveNotifications(props: {
     }
     return null;
   };
-  // Capture one unseen baseline for this opening so background revalidation
-  // never clears highlights on items that were new when the panel opened.
-  let baseline: Set<string> | undefined;
-  const present = (items: readonly CommunityNotification[], persist: boolean) => {
-    const unseen = unseenNotifications(props.communityId, props.authorId, items);
-    if (!baseline) {
-      baseline = new Set(unseen);
-    } else {
-      for (const entry of unseen) baseline.add(entry);
-    }
-    if (persist) rememberNotifications(props.communityId, props.authorId, items);
-    setView({
-      status: "ready",
-      todos: [],
-      results: items.flatMap((item) => {
-        const built = row(item, baseline!.has(mark(item)));
-        return built ? [built] : [];
-      }),
-    });
-  };
-  const cached = peekCachedNotifications(props.communityId, props.authorId);
-  if (cached) present(cached, false);
-  const load = async (silent = false) => {
-    if (!silent) setView({ status: "loading" });
+  const load = async () => {
+    setView({ status: "loading" });
     try {
       const { items } = await get<CommunityNotifications>("/api/notifications", {
         timeoutMs: 15_000,
         signal: left.signal,
       });
       if (left.signal.aborted) return;
-      cacheNotifications(props.communityId, props.authorId, items);
-      present(items, true);
+      const fresh = unseenNotifications(props.communityId, props.authorId, items);
+      rememberNotifications(props.communityId, props.authorId, items);
+      setView({
+        status: "ready",
+        todos: [],
+        results: items.flatMap((item) => {
+          const built = row(item, fresh.has(mark(item)));
+          return built ? [built] : [];
+        }),
+      });
     } catch {
-      if (!left.signal.aborted && !silent) setView({ status: "failed", onRetry: () => void load() });
+      if (!left.signal.aborted) setView({ status: "failed", onRetry: () => void load() });
     }
   };
-  void load(Boolean(cached));
+  void load();
   return <NotificationsContent view={view()} />;
 }
