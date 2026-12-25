@@ -52,14 +52,14 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
   for(const key of ["database","objects","jobs","scheduler"])assert(g.stateRoots[key]?.startsWith("/"),"native_durable_root_required");
   const module=(file:string)=>{assert(/^[A-Za-z0-9_.-]+$/.test(file));return g.releaseRoot+"/"+file;};
   const disk=(name:string,path:string)=>`(name=${q(name)},disk=(path=${q(path)},writable=true,allowDotfiles=true))`;
-  const worker=(name:string,file:string,bindings:string,namespaces="",storage?:string,outbound="deny",experimental=false)=>
+  const worker=(name:string,file:string,bindings:string,namespaces="",storage?:string,outbound="deny",experimental=false,nodejsCompat=true)=>
     `(name=${q(name)},worker=(modules=[(name="entry.mjs",esModule=embed ${q(module(file))})],compatibilityDate="2026-08-06",
-       compatibilityFlags=${JSON.stringify(["nodejs_compat","service_binding_extra_handlers",...(experimental?["experimental"]:[])])},bindings=[${bindings}],
+       compatibilityFlags=${JSON.stringify([...(nodejsCompat?["nodejs_compat"]:[]),"service_binding_extra_handlers",...(experimental?["experimental"]:[])])},bindings=[${bindings}],
        ${namespaces?"durableObjectNamespaces=["+namespaces+"],":""}${storage?"durableObjectStorage=(localDisk="+q(storage)+"),":""}globalOutbound=${q(outbound)}))`;
   const ns=(service:string,cls:string,key:string)=>`(className=${q(cls)},uniqueKey=${q(key)},enableSql=true)`;
   const doBinding=(name:string,service:string,cls:string)=>`(name=${q(name)},durableObjectNamespace=(serviceName=${q(service)},className=${q(cls)}))`;
   const objectEntry=(name:string,service:string,cls:string,namespace:string)=>worker(name,"object-entry.worker.js",
-    `(name="MINIFLARE_NAMESPACE",text=${q(namespace)}),${doBinding("MINIFLARE_OBJECT",service,cls)}`);
+    `(name="MINIFLARE_NAMESPACE",text=${q(namespace)}),${doBinding("MINIFLARE_OBJECT",service,cls)}`,"",undefined,"deny",false,false);
   const fixture=g.fixtureTransport;
   if(fixture){
     assert(fixture.schema==="pirate.linux-local-fixture-transport/1" && fixture.routes.length>0 && fixture.routes.length<=16);
@@ -88,22 +88,22 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
       ns("media-backend","R2BucketObject","objects-v1-"+scope),"object-storage","deny",true),
     worker("queue","queue.mjs",doBinding("QUEUE_STATE","queue","PersistentQueue")+
       ',(name="CONSUMER",service="application"),(name="QUEUE_CONFIGURATION",text='+[q(JSON.stringify(g.queueConfiguration))+')',...hold].join(","),
-      ns("queue","PersistentQueue","queue-v1-"+scope),"queue-storage"),
+      ns("queue","PersistentQueue","queue-v1-"+scope),"queue-storage","deny",false,false),
     worker("scheduler","maintenance.mjs",doBinding("MAINTENANCE_STATE","scheduler","PersistentMaintenance")+
       ',(name="CONSUMER",service="application"),(name="MAINTENANCE_CONFIGURATION",text='+q(JSON.stringify(g.maintenanceConfiguration))+')'+
       (g.maintenancePredecessorConfiguration === undefined ? "" :
         ',(name="MAINTENANCE_PREDECESSOR_CONFIGURATION",text='+q(JSON.stringify(g.maintenancePredecessorConfiguration))+')')+hold.map(x=>","+x).join(""),
-      ns("scheduler","PersistentMaintenance","maintenance-v1-"+scope),"scheduler-storage"),
+      ns("scheduler","PersistentMaintenance","maintenance-v1-"+scope),"scheduler-storage","deny",false,false),
     disk("database-storage",g.stateRoots.database!),disk("object-storage",g.stateRoots.objects!),
     disk("queue-storage",g.stateRoots.jobs!),disk("scheduler-storage",g.stateRoots.scheduler!),
     '(name="asset-files",disk=(path='+q(g.releaseRoot+"/assets")+',writable=false))',
-    worker("assets","assets.worker.mjs",'(name="FILES",service="asset-files"),(name="ASSET_INDEX_JSON",text=embed '+q(g.releaseRoot+"/asset-index.json")+')'),
+    worker("assets","assets.worker.mjs",'(name="FILES",service="asset-files"),(name="ASSET_INDEX_JSON",text=embed '+q(g.releaseRoot+"/asset-index.json")+')',"",undefined,"deny",false,false),
     worker("egress",fixture?"web2-fixture-egress.worker.mjs":"egress-policy.worker.mjs",
       fixture?'(name="FIXTURE_ROUTES_JSON",text='+q(JSON.stringify(fixture.routes))+')':
-        '(name="ALLOWED_ORIGINS",text='+q(JSON.stringify(g.allowedOrigins))+')',"",undefined,fixture?"fixture-peer":"internet"),
+        '(name="ALLOWED_ORIGINS",text='+q(JSON.stringify(g.allowedOrigins))+')',"",undefined,fixture?"fixture-peer":"internet",false,false),
     ...(fixture?['(name="fixture-peer",network=(allow=['+q(fixture.peer+"/32")+']))']:[]),
     '(name="internet",network=(allow=["public"],tlsOptions=(trustBrowserCas=true)))',
-    worker("deny","deny.worker.mjs",""),
+    worker("deny","deny.worker.mjs","","",undefined,"deny",false,false),
   ];
   assert(communitySpeech || !g.actors.some(a=>a.bindings.some(b=>b.service==="community-speech")),"community_speech_service_required");
   assert(communityDanceRenderer || !g.actors.some(a=>a.bindings.some(b=>b.service==="community-dance-renderer")),"community_dance_renderer_service_required");
@@ -151,12 +151,12 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
   services.push(worker("readiness","selected-handler-observer.worker.mjs",
     '(name="APPLICATION",service="application"),'+doBinding("AUDIT","readiness","HandlerReadbackAudit")
     +',(name="PROBE_PLAN_JSON",text=embed '+q(g.probePlanFile)+')',
-    ns("readiness","HandlerReadbackAudit","readback-v1-"+scope),"readback-storage"));
+    ns("readiness","HandlerReadbackAudit","readback-v1-"+scope),"readback-storage","deny",false,false));
   services.push(worker("startup","full-startup.worker.mjs",
     '(name="QUEUE",service="queue"),(name="SCHEDULER",service="scheduler"),(name="BOOT_ID",text='+q(bootId??"")+'),'
-    +doBinding("BOOT_STATE","startup","BootAdmission"),ns("startup","BootAdmission","boot-admission-v1-"+scope),"readback-storage"));
+    +doBinding("BOOT_STATE","startup","BootAdmission"),ns("startup","BootAdmission","boot-admission-v1-"+scope),"readback-storage","deny",false,false));
   services.push(worker("gateway","full-gateway.worker.mjs",'(name="APPLICATION",service="application"),(name="STARTUP",service="startup"),(name="OBSERVER",service="readiness"),'
-    +'(name="READBACK_KEY",text=embed '+q(g.readbackKeyFile)+')'));
+    +'(name="READBACK_KEY",text=embed '+q(g.readbackKeyFile)+')',"",undefined,"deny",false,false));
   if(initialize)services.push(worker("initialize","maintenance.bootstrap.mjs",
     '(name="DB",wrapped=(moduleName="cloudflare-internal:d1-api",innerBindings=[(name="fetcher",service="d1-entry")])),(name="MEDIA",r2Bucket="media-entry"),'
     +'(name="MIGRATION_PLAN_JSON",text=embed '+q(g.migrationPlanFile)+')'
@@ -175,7 +175,7 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
   // No queue/scheduler/selected application namespaces are registered during
   // cold reconciliation: restored alarms cannot run before domain admission.
   assert(g.schemaPath===g.releaseRoot+"/workerd.capnp","exact_installed_workerd_schema_required");
-  return 'using Workerd=import '+q(g.schemaPath)+';\nconst config :Workerd.Config=(extensions=[(modules=['
+  return 'using Workerd=import '+q(g.schemaPath)+';\nconst config :Workerd.Config=(v8Flags=["--optimize-for-size","--max-semi-space-size=2"],extensions=[(modules=['
     +'(name="miniflare:shared",esModule=embed '+q(module("shared.worker.js"))+'),'
     +'(name="miniflare:zod",esModule=embed '+q(module("zod.worker.js"))+')])],services=['+selectedServices.join(",\n")
     +'],sockets=['+(initialize?'(name="initialize",address='+q("unix:"+runtimeSocket)+',http=(),service='+q(mode==="cold-reconcile"?"cold-reconcile":"initialize")+')':

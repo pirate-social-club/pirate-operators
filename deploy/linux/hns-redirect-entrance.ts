@@ -19,6 +19,7 @@ import {
   privateFile,
   processIdentity,
   rawDigest,
+  streamFileSha256,
   syncDirectory,
   type OperationLease,
 } from "./backend-state.ts";
@@ -450,7 +451,7 @@ export async function startHnsRedirectEntrance(
   const retained = await retainHnsRedirectEntrance(p, lease);
   assert(
     (await realpath(p.executable)) === p.executable &&
-      hash(await readFile(p.executable)) === p.executableSha256,
+      (await streamFileSha256(p.executable)) === p.executableSha256,
     "hns_entrance_binary_changed",
   );
   await assertCurrent();

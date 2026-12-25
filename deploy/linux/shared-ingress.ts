@@ -9,7 +9,7 @@ import {
   parseEntranceHostname,
   validateEntranceLeafCertificate,
 } from "../../packages/community-names/hns-entrance-records.ts";
-import { hash, privateDirectory, privateFile } from "./backend-state.ts";
+import { hash, privateDirectory, privateFile, streamHandleSha256 } from "./backend-state.ts";
 import {
   hnsRedirectTlsFrom, openRegularNoSymlinkFile, probeEntranceHttps, validateHnsHostname, type HnsRedirectTls,
 } from "./hns-redirect-entrance.ts";
@@ -277,7 +277,7 @@ export async function openSharedIngressFiles(p: PublicIngress, configuration: st
     assert((await config.readFile()).equals(Buffer.from(configuration)), "original_ingress_configuration_changed");
     const binary = await openRegularNoSymlinkFile(p.executable, 256 * 2 ** 20, "ingress_binary_changed");
     files.push(binary);
-    assert.equal(hash(await binary.readFile()), p.executableSha256, "ingress_binary_changed");
+    assert.equal(await streamHandleSha256(binary), p.executableSha256, "ingress_binary_changed");
     return { files, peerCertSha256 };
   } catch (error) {
     await Promise.all(files.map(file => file.close()));

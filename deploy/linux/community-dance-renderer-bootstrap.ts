@@ -283,9 +283,11 @@ export async function superviseCommunityDanceRenderer(options: {
   let readyPromise: Promise<PinnedFfmpegObservation>;
 
   const spawnChild = () => {
+    // Node 24 executes TypeScript natively without tsx, avoiding a dedicated
+    // esbuild daemon and tsx loader memory footprint in the renderer child.
     const proc = spawn(
       process.execPath,
-      [...process.execArgv, MAIN_ENTRYPOINT, configPath],
+      [MAIN_ENTRYPOINT, configPath],
       {
         env: {
           PATH: process.env.PATH ?? "/usr/bin:/bin",

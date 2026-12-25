@@ -1,13 +1,35 @@
 import assert from "node:assert/strict";
 import { constants } from "node:fs";
 import { createHash, randomUUID } from "node:crypto";
-import { link, lstat, open, readdir, realpath, rename, unlink } from "node:fs/promises";
+import { link, lstat, open, readdir, realpath, rename, unlink, type FileHandle } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { installationReference } from "../../packages/community/installation-reference.ts";
 
 export { installationReference };
 
 export const hash = (data: Uint8Array | string) => createHash("sha256").update(data).digest("hex");
+/** Hash an open file handle without loading large binaries into a single Buffer. */
+export async function streamHandleSha256(handle: FileHandle): Promise<string> {
+  const digest = createHash("sha256");
+  const buffer = Buffer.allocUnsafe(1024 * 1024);
+  let position = 0;
+  for (;;) {
+    const { bytesRead } = await handle.read(buffer, 0, buffer.byteLength, position);
+    if (bytesRead === 0) break;
+    digest.update(buffer.subarray(0, bytesRead));
+    position += bytesRead;
+  }
+  return digest.digest("hex");
+}
+/** Hash a regular file on disk using a 1 MiB streaming buffer. */
+export async function streamFileSha256(path: string): Promise<string> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    return await streamHandleSha256(handle);
+  } finally {
+    await handle.close();
+  }
+}
 export const safeId = (value: string) => value.length > 0 && value.length <= 128 && !/[^a-zA-Z0-9_-]/.test(value);
 export const rawDigest = (value: string) => value.length === 64 && !/[^a-f0-9]/.test(value);
 export async function privateDirectory(path: string) {

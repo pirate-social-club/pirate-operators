@@ -11,7 +11,7 @@ import {performance} from "node:perf_hooks";
 import {createHash,randomBytes} from "node:crypto";
 import {verifyInstalledRelease,type FullRelease} from "./installed-release.ts";
 import {readPrivateJSON,type SignedRecord,type TrustAnchor} from "./installed-records.ts";
-import {processIdentity,sameProcess,privateDirectory,syncDirectory} from "./backend-state.ts";
+import {processIdentity,sameProcess,privateDirectory,streamFileSha256,syncDirectory} from "./backend-state.ts";
 import {renderFullNativeConfig} from "./full-native-config.ts";
 import {createBootDirectory} from "./local-installation.ts";
 import {assertStartAllowed} from "./maintenance-guard.ts";
@@ -44,7 +44,7 @@ for(const root of Object.values(graph.stateRoots)){
   catch(error){if((error as NodeJS.ErrnoException).code!=="ENOENT")throw error;}
 }
 assert(config.workerd===join(release.root,"workerd") && config.workerdSha256===release.files.workerd,"installed_native_binary_required");
-const native=await readFile(config.workerd);assert.equal(createHash("sha256").update(native).digest("hex"),config.workerdSha256);
+assert.equal(await streamFileSha256(config.workerd),config.workerdSha256);
 const target=join(runtimeDirectory,"full-native.capnp");
 const bootId=randomBytes(32).toString("hex");
 let nativeOriginalFile:string|undefined;

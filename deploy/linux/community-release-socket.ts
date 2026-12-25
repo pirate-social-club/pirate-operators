@@ -37,6 +37,8 @@ export async function listenCommunityRelease(
   // server.close() finishes. Keep the journal and vault alive until it settles.
   const pending = new Set<Promise<Response>>();
   let closing: Promise<void> | undefined;
+  let cachedDisk: { value: Awaited<ReturnType<typeof readPostDisk>>; at: number } | undefined;
+  const DISK_CACHE_MS = 10_000;
   const server = createServer(
     { requestTimeout: 30_000, headersTimeout: 10_000 },
     async (req, res) => {
@@ -47,7 +49,11 @@ export async function listenCommunityRelease(
           req.headers.host === origin.host &&
           req.url === MEDIA_ROOM_PATH
         ) {
-          const disk = await readPostDisk(mediaFolder, state);
+          const now = Date.now();
+          const disk =
+            cachedDisk && now - cachedDisk.at < DISK_CACHE_MS
+              ? cachedDisk.value
+              : (cachedDisk = { value: await readPostDisk(mediaFolder, state), at: now }).value;
           const writer = await writerRoom(origin.hostname, writerRoomFile);
           res
             .writeHead(200, { "content-type": "application/json", "cache-control": "no-store" })
@@ -65,6 +71,7 @@ export async function listenCommunityRelease(
           res.writeHead(404).end();
           return;
         }
+        cachedDisk = undefined;
         const chunks: Buffer[] = [];
         let size = 0;
         for await (const part of req) {

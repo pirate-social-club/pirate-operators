@@ -1,7 +1,15 @@
+// Once this workerd process's immutable BOOT_ID passes BootAdmission,
+// readiness never transitions back to uninitialized. Caching avoids a
+// serialized Durable Object SQLite read on every HTTP request.
+let admitted=false;
 export default {
  async fetch(request,env){
-  const initialized=await env.STARTUP.fetch("http://private/ready");
-  if(initialized.status!==200)return new Response(null,{status:503});
+  if(!admitted){
+   const initialized=await env.STARTUP.fetch("http://private/ready");
+   await initialized.body?.cancel().catch(()=>{});
+   if(initialized.status!==200)return new Response(null,{status:503});
+   admitted=true;
+  }
   const path=new URL(request.url).pathname;
   if(path.startsWith("/_operator/readback/")){
    const key=request.headers.get("X-Pirate-Readback-Key");

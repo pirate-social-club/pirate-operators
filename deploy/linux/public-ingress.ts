@@ -29,6 +29,7 @@ import {
   privateDirectory,
   processIdentity,
   sameProcess,
+  streamFileSha256,
   syncDirectory,
   writePrivateFileOnce,
   type OperationLease,
@@ -372,7 +373,7 @@ async function launchPublicIngress(
   if (!p.hnsRedirect) {
     assert(
       (await realpath(p.executable)) === p.executable &&
-        hash(await readFile(p.executable)) === p.executableSha256,
+        (await streamFileSha256(p.executable)) === p.executableSha256,
       "ingress_binary_changed",
     );
   }
@@ -402,6 +403,8 @@ async function launchPublicIngress(
         XDG_DATA_HOME: p.dataDirectory,
         XDG_CONFIG_HOME: p.dataDirectory,
         TZ: "UTC",
+        GOMEMLIMIT: "32MiB",
+        GOGC: "50",
       },
       stdio: ["ignore", "inherit", "inherit", ...files.map(file => file.fd)],
     },
@@ -838,27 +841,33 @@ async function waitForIngressAnswer(
     error && typeof error === "object" && "code" in error && typeof (error as { code?: unknown }).code === "string"
       ? (error as { code: string }).code
       : undefined;
+  let lastHostCheckAt = 0;
+  const HOST_CHECK_INTERVAL_MS = 1_500;
   for (;;) {
     if (remainingMs() <= 0) {
       failExpired();
     }
-    try {
-      await checkCurrent(false);
-    } catch (error) {
-      if (!isTransientStaleSafeIngressError(error)) {
-        finish(remainingMs() <= 0 ? "deadline_exceeded" : "error");
-        throw error;
+    const nowCheck = Date.now();
+    if (lastHostCheckAt === 0 || nowCheck - lastHostCheckAt >= HOST_CHECK_INTERVAL_MS) {
+      try {
+        await checkCurrent(false);
+        lastHostCheckAt = Date.now();
+      } catch (error) {
+        if (!isTransientStaleSafeIngressError(error)) {
+          finish(remainingMs() <= 0 ? "deadline_exceeded" : "error");
+          throw error;
+        }
+        observation.last = {
+          class: "safe_block_stale",
+          errorName: error instanceof Error ? error.name : undefined,
+          errorCode: staleSafeErrorCode(error),
+          tlsEstablished: false,
+          httpStatus: null,
+          socketTimeoutObserved: false,
+        };
+        await sleepBounded(250);
+        continue;
       }
-      observation.last = {
-        class: "safe_block_stale",
-        errorName: error instanceof Error ? error.name : undefined,
-        errorCode: staleSafeErrorCode(error),
-        tlsEstablished: false,
-        httpStatus: null,
-        socketTimeoutObserved: false,
-      };
-      await sleepBounded(250);
-      continue;
     }
     const attemptRemaining = remainingMs();
     if (attemptRemaining <= 0) {

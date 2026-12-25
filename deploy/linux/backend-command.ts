@@ -5,7 +5,13 @@ import { open, readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { createHash } from "node:crypto";
 import type { Writable } from "node:stream";
-import { createJSON, privateDirectory, privateFile, processIdentity, sameProcess, safeId, type OperationLease } from "./backend-state.ts";
+import { createJSON, privateDirectory, privateFile, processIdentity, sameProcess, safeId, streamHandleSha256, type OperationLease } from "./backend-state.ts";
+
+/** Bounded cache of verified executable SHA-256 digests keyed by canonical path
+ * and full kernel stat identity (dev, ino, size, mode, nlink, mtimeNs, ctimeNs).
+ * Any write, rename, chmod, or link advances ctimeNs and forces a fresh stream hash. */
+const verifiedExecutableDigests = new Map<string, string>();
+const VERIFIED_EXECUTABLE_CACHE_LIMIT = 64;
 
 /** Actual bounded command runner. Raw output stays private. No shell or
  * detached Promise.race: timeout/cancel must await actual owned-child exit. */
@@ -81,8 +87,19 @@ async function runBoundedCommand(input:OwnedCommandInput,wait:{what:"answer"|"di
   assert(before.isFile() && !before.isSymbolicLink() && before.size <= 256 * 1024 * 1024 && (before.mode & 0o111));
   const executable = await open(input.executable, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
   try {
-    const current = await executable.stat(); assert(current.ino === before.ino && current.dev === before.dev && current.isFile());
-    assert.equal(createHash("sha256").update(await executable.readFile()).digest("hex"), input.executableSha256);
+    const current = await executable.stat({ bigint: true });
+    assert(current.ino === BigInt(before.ino) && current.dev === BigInt(before.dev) && current.isFile());
+    const statKey = `${input.executable}\0${current.dev}:${current.ino}:${current.size}:${current.mode}:${current.nlink}:${current.mtimeNs}:${current.ctimeNs}`;
+    let actualSha = verifiedExecutableDigests.get(statKey);
+    if (actualSha === undefined) {
+      actualSha = await streamHandleSha256(executable);
+      if (verifiedExecutableDigests.size >= VERIFIED_EXECUTABLE_CACHE_LIMIT) {
+        const oldest = verifiedExecutableDigests.keys().next().value;
+        if (oldest !== undefined) verifiedExecutableDigests.delete(oldest);
+      }
+      verifiedExecutableDigests.set(statKey, actualSha);
+    }
+    assert.equal(actualSha, input.executableSha256);
   }
   finally { await executable.close(); }
   const stdoutPath = join(input.outputDirectory, input.name + ".stdout"), stderrPath = join(input.outputDirectory, input.name + ".stderr");
