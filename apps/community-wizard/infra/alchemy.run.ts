@@ -1,4 +1,3 @@
-// Stack/provider pattern follows creator-spike a9810cc; this stack owns its resources independently.
 import * as Alchemy from "alchemy";
 import { encryptedLocalState } from "./encrypted-state.ts";
 import * as Cloudflare from "@alchemy.run/cloudflare";

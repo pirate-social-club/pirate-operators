@@ -146,27 +146,3 @@ export interface CreatorConnectionBody {
   state: string;
   verifierHash: string;
 }
-export function creatorConnectionBody(input: unknown): CreatorConnectionBody {
-  const value = object(input);
-  exact(value, ["connectionId", "accountRef", "state", "verifierHash"]);
-  insist(
-    typeof value.connectionId === "string" &&
-      /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(
-        value.connectionId,
-      ),
-    "invalid_creator_connection",
-  );
-  insist(
-    typeof value.state === "string" &&
-      /^[A-Za-z0-9_-]{43}$/.test(value.state) &&
-      typeof value.verifierHash === "string" &&
-      /^[A-Za-z0-9_-]{43}$/.test(value.verifierHash),
-    "invalid_creator_connection",
-  );
-  return {
-    connectionId: value.connectionId,
-    accountRef: bytes32(value.accountRef),
-    state: value.state,
-    verifierHash: value.verifierHash,
-  };
-}

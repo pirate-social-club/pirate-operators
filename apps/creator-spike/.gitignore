@@ -1,7 +1,0 @@
-node_modules/
-dist/
-.alchemy
-.env*
-!.env.example
-.mf/
-test-artifacts/
