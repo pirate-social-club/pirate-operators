@@ -75,7 +75,7 @@ export function ConnectTelegramPage(props: ConnectTelegramPageProps) {
         title="Connect Telegram"
         value={props.value}
       />
-      <Show when={otherWebhook() && props.onTakeOver}>
+      <Show when={otherWebhook() ? props.onTakeOver : undefined}>
         {(takeOver) => (
           <div class="flex flex-wrap items-center justify-end gap-3" dir={ar() ? "rtl" : undefined} lang={ar() ? "ar" : undefined}>
             <span class="text-sm text-muted-foreground">{ar() ? "هل توقّف الموقع القديم؟" : "Is the old site gone?"}</span>
