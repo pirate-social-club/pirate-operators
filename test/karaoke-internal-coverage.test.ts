@@ -234,20 +234,33 @@ test("a take that is paused and left open breaks off at the song's end", async (
   }
 });
 
-test("a singer who goes on after a pause completes the take", async () => {
+// After a pause the page goes on where it stopped, so the song's end is reached late.
+const resumedTo = async (c: C, endMs: number) => {
+  const a = await pausedAt3(c);
+  await c.at(nominalOf(a) - 1);
+  await c.sing(a.socket, a, 900, endMs);
+  for (let i = 0; i < 100; i++) {
+    const relay = (await c.state(`audioRelay:${a.ticket.body.ticketId}`))[0]
+      ?.value as KaraokeRelaySnapshot | undefined;
+    if (relay?.lastAudioEndMs === endMs) return a;
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw Error("frames_after_pause_not_processed");
+};
+
+test("a singer who goes on after a short pause completes the take", async () => {
   const c = await internal("paused-and-resumed", [firstWord, { words: [] }]);
   try {
-    const a = await pausedAt3(c);
-    const back = nominalOf(a) - 5;
-    await c.at(back);
-    await c.sing(a.socket, a, 900, 1900);
-    for (let i = 0; i < 100; i++) {
-      const row = (await c.state(`attempt:${a.ticket.body.ticketId}`))[0].value as StoredAttempt;
-      if (row.sendingAt === back) break;
-      await new Promise((r) => setTimeout(r, 20));
-      if (i === 99) assert.fail("frames_after_pause_not_processed");
-    }
-    assert.equal(await statusOf(c, a), "completed");
+    assert.equal(await statusOf(c, await resumedTo(c, 13_000)), "completed");
+  } finally {
+    await c.dispose();
+  }
+});
+
+test("a singer who goes on after a long pause and is far from the end does not", async () => {
+  const c = await internal("resumed-too-late", [firstWord, { words: [] }]);
+  try {
+    assert.equal(await statusOf(c, await resumedTo(c, 1_900)), "abandoned");
   } finally {
     await c.dispose();
   }
@@ -265,25 +278,26 @@ test("a new connection alone near the song's end is no singing", async () => {
   }
 });
 
-test("a take sung to its end stays completed when the server restarts right after", async () => {
-  const c = await internal("restart-after-singing", [
-    { words: sungAudioWords(AUDIO_MANIFEST, AUDIO_MANIFEST.lines.map((l) => l.lineId)) },
-  ]);
-  try {
-    const a = await c.attempt();
-    const duration = songEndMs(a.manifest), nominal = nominalOf(a);
-    await c.at(nominal - 1);
-    await c.sing(a.socket, a, 0, duration);
-    await resolved(c, a, duration);
-    await c.at(nominal + 1);
-    await c.restart();
-    const r = await terminal(c, a);
-    assert.equal(r.status, "completed");
-    assert.equal(r.performanceEndedAt, nominal);
-  } finally {
-    await c.dispose();
-  }
-});
+for (const [when, back] of [["right after", 1], ["just before", -1]] as const)
+  test(`a take sung to its end stays completed when the server restarts ${when}`, async () => {
+    const c = await internal(`restart-after-singing${back}`, [
+      { words: sungAudioWords(AUDIO_MANIFEST, AUDIO_MANIFEST.lines.map((l) => l.lineId)) },
+    ]);
+    try {
+      const a = await c.attempt();
+      const duration = songEndMs(a.manifest), nominal = nominalOf(a);
+      await c.at(nominal - 1);
+      await c.sing(a.socket, a, 0, duration);
+      await resolved(c, a, duration);
+      await c.at(nominal + back);
+      await c.restart();
+      const r = await terminal(c, a);
+      assert.equal(r.status, "completed");
+      assert.equal(r.performanceEndedAt, Math.min(nominal, nominal + back));
+    } finally {
+      await c.dispose();
+    }
+  });
 
 test("abandonment preserves a covered line and separates missing measurement from unreached lines", async () => {
   const c = await internal("abandoned-prefix", [
@@ -382,7 +396,7 @@ test("the completion decision grace is finite and does not invent missing measur
       (await c.state(`attempt:${a.ticket.body.ticketId}`))[0]
         .value as StoredAttempt
     ).ended!;
-    assert.equal(ended.status, "completed");
+    assert.equal(ended.status, "abandoned");
     assert.equal(ended.performanceEndedAt, nominal);
     assert.equal(ended.endedAt, nominal + INTERNAL_COMPLETION_GRACE_S);
     assert.equal(ended.paymentDeadline, nominal + PAYMENT_GRACE_S);

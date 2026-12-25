@@ -162,11 +162,11 @@ function end(
 const nominalEndOf = (attempt: Attempt, manifest: KaraokeManifest) =>
   attempt.startedAt + Math.ceil(songEndMs(manifest) / 1000);
 
-/** Whether the singer's page went quiet well before the song ended, without a
- * pause. A phone that loses its network does not close its connection, so the
- * take still looks connected here, or closes long after. */
+/** Whether the singer's page went quiet well before the song ended. A phone that
+ * loses its network does not close its connection, and a page paused by a call
+ * stays open, so the take still looks connected here, or closes long after. */
 function wentSilent(store: Store, attempt: Attempt, manifest: KaraokeManifest) {
-  if (attempt.sendingAt == null ||
+  if (attempt.sendingAt === undefined ||
     attempt.sendingAt >= nominalEndOf(attempt, manifest) - SILENT_S) return false;
   const heardMs = store.get<KaraokeRelaySnapshot>(
     `audioRelay:${attempt.ticketId}`)?.lastAudioEndMs ?? 0;
@@ -191,9 +191,9 @@ export function dropLostConnections(
       (ws.deserializeAttachment() as { generation?: number } | null)?.generation ===
         attempt.generation)) continue;
     const now = store.now(), nominalEnd = nominalEndOf(attempt, manifest);
-    // One that was still sending when the song ended was not cut off.
-    const disconnectedAt = now < nominalEnd ? now
-      : Math.max(nominalEnd - 1, attempt.sendingAt ?? 0);
+    // One that was sung to the song's end was not cut off.
+    const cutOff = attempt.sendingAt === undefined || wentSilent(store, attempt, manifest);
+    const disconnectedAt = now < nominalEnd ? now : cutOff ? nominalEnd - 1 : nominalEnd;
     store.set(key, { ...attempt, connected: false, disconnectedAt });
   }
 }
@@ -753,9 +753,7 @@ export async function karaokeRoute(
   const generation = (attempt?.generation ?? 0) + 1;
   for (const old of ctx.getWebSockets(ticketId)) old.close(4409, "superseded");
   const next: Attempt = attempt
-    ? { ...attempt, connected: true, disconnectedAt: null, generation,
-        // The new connection counts as heard, unless the singer had paused.
-        ...(attempt.sendingAt == null ? {} : { sendingAt: store.now() }) }
+    ? { ...attempt, connected: true, disconnectedAt: null, generation }
     : {
         ticketId: ticket.ticketId,
         attemptId: digest(ticket.ticketId),
