@@ -320,8 +320,8 @@ async function liveHarness(
 
   let mined: { order: Order; batch: string; buy: { to: string; data: string }; tx: Hex } | undefined;
   function rpcResult(method: string, params: unknown[]) {
-    const latest = mined ? 32 : 29;
-    const finalized = mined ? 31 : 28;
+    const latest = mined ? 41 : 29;
+    const finalized = mined ? 40 : 28;
     const where = { blockNumber: "0x1e", blockHash: hex("7"), transactionIndex: "0x0" };
     const event = mined && {
       ...where, transactionHash: mined.tx, address: mined.buy.to, topics: [batchCreatedTopic, mined.batch],
@@ -463,7 +463,7 @@ async function liveHarness(
     };
     const { batch, buy } = request(saved);
     stamps.set(batch.slice(2), {});
-    beeChainBlock = 31;
+    beeChainBlock = 40;
     const tx = hex("6");
     mined = { order: saved, batch, buy, tx };
     return { batch, tx };
