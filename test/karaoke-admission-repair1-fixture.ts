@@ -103,6 +103,9 @@ export function speechRepairFixture(
         return {
           reserve: async (...input: Parameters<typeof admission.reserve>) =>
             admission.reserve(...input),
+          hasCapacity: async (
+            ...input: Parameters<typeof admission.hasCapacity>
+          ) => admission.hasCapacity(...input),
           dispatch: async (...input: Parameters<typeof admission.dispatch>) =>
             admission.dispatch(...input),
           resolve: async (...input: Parameters<typeof admission.resolve>) => {

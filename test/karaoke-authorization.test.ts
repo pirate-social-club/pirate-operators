@@ -205,7 +205,14 @@ async function sing(ticketId: Hex, proof: Hex, stopEarly = false) {
     return socket;
   }
   const end = songEndMs(timed);
+  const startedAt = socket.ready.attemptStart!.body.startedAt;
+  const nominalEnd = startedAt + Math.ceil(end / 1000);
   for (let ms = 0, sequence = 1; ms < end; ms += 100, sequence++) {
+    const target = Math.min(
+      nominalEnd - 1,
+      startedAt + Math.floor(ms / 1000),
+    );
+    if (target - live.now() >= 5) await live.at(target);
     socket.ws.send(encodeKaraokeBinaryFrame({
       protocolVersion: 1, sessionId: ticketId, attemptId: String(socket.ready.attemptId), sequence,
       type: "audio_chunk", chunkId: sequence, pcm16: new ArrayBuffer(3200), sampleRate: 16000,

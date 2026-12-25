@@ -521,8 +521,9 @@ async function readAttempt(
     store = new KaraokeStore(ports.db, ports.now ?? Date.now),
     wallet = learner.wallet as Address,
     state = await store.get<WalletState>(`wallet:${wallet}`),
-    last = await store.get<Hex>(`lastTicket:${wallet}:${postId}`),
-    manifest = await publishedKaraoke(
+    last = await store.get<Hex>(`lastTicket:${wallet}:${postId}`);
+  if (!state?.open && !last) return { state: "none" as const };
+  const manifest = await publishedKaraoke(
       ports.db,
       ports.config,
       ports.reads,

@@ -39,7 +39,11 @@ import {
   handleInitial,
   safeAccountHandle,
 } from "./reference/profile-avatar.tsx";
-import { createPostProjector, songLibrary } from "./decentralized-adapter.ts";
+import {
+  createPostProjector,
+  songLibrary,
+  songOffersStudy,
+} from "./decentralized-adapter.ts";
 import type { ShellFeatureContext, ShellIntegrations } from "./interfaces.ts";
 import type { AppView } from "./routing.ts";
 import { LoadAtEnd } from "./load-at-end.tsx";
@@ -284,6 +288,11 @@ export function CommunityPages(props: CommunityPagesProps) {
       </Show>
     );
   };
+  const offersStudy = (songId: string) =>
+    props.study &&
+    songOffersStudy(
+      props.feed?.posts.find((song) => song.manifest.postId === songId),
+    );
   const offersKaraoke = (songId: string) =>
     props.karaoke !== false && !props.songsWithoutKaraoke?.includes(songId);
   /** Told only to whoever posted the song. */
@@ -303,7 +312,7 @@ export function CommunityPages(props: CommunityPagesProps) {
           account: props.session?.mossAddress,
           progress: props.integrations?.songProgress,
           currentUrl: new URL(location.href),
-          study: props.study,
+          study: offersStudy,
           karaoke: offersKaraoke,
           danceHref: (postId) => {
             const dance = props.integrations?.danceNavigation;
@@ -324,7 +333,7 @@ export function CommunityPages(props: CommunityPagesProps) {
   };
   const goBack = () => (props.onBack ? props.onBack() : back());
   const detailActivities = (songId: string): SongDetailActivity[] => [
-    ...(props.study
+    ...(offersStudy(songId)
       ? [
           {
             id: "study" as const,

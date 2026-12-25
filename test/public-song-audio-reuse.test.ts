@@ -30,11 +30,16 @@ import { publicSongs } from "../services/community-public.ts";
 import { keptSongProofs } from "../services/kept-song-proof.ts";
 import { chainUnreachable } from "../services/public-chain-watch.ts";
 import {
+  authorityGeneration,
   clearSongAudioRefusal,
+  invalidateSongAudio,
+  observeConfiguration,
+  retireCommunity,
   retireSongAudio,
   snapshotSongGenerations,
   songAudioCurrent,
   songAudioGeneration,
+  songAudioRefused,
   songAudioTrackingCounts,
   songGenerationFromSnapshot,
 } from "../services/public-result-local.ts";
@@ -44,7 +49,12 @@ import {
   PUBLIC_RESULT_MAX_MS,
   PublicResultStore,
 } from "../services/public-result-store.ts";
-import { publicSongAudio } from "../services/public-song-audio.ts";
+import {
+  keepAudioSongs,
+  observeProvedReceipts,
+  publicSongAudio,
+} from "../services/public-song-audio.ts";
+import { publicConfiguration } from "../services/public-song-feed.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
 import { web2Other } from "./fixtures/web2-first-song-chain.ts";
 import { reservationFixture } from "./recognition-reservation-fixture.ts";
@@ -408,7 +418,8 @@ test(
             .bind(`0x${"ff".repeat(32)}`, config.communityId, postId)
             .run();
         });
-        assert.equal(response.status, 404);
+        assert.equal(response.status, 503);
+        assert.deepEqual(JSON.parse(response.text), { error: "public_audio_proof_expired" });
         assert.equal(streamCancelled, true, "block-hash mismatch during open must cancel warm R2 stream");
       } finally {
         await db
@@ -1220,26 +1231,26 @@ test(
     assert.deepEqual([warm.status, warm.chainReads], [206, 0]);
     assert.ok(store.peek(audioStoreKey), "kept proof is warm");
 
-    // 1. Replacing the local R2 object with different bytes ends the kept proof's
-    // use inside the 15 s fresh window, verifies freshly on-chain, and restores.
+    // 1. Replacing the local R2 object with different bytes triggers one fresh
+    // chain check inside the 15 s window, restores R2, and keeps the fresh proof
+    // so the very next seek takes zero chain reads (B8).
     await env.MEDIA.put(audioCacheKey, new Uint8Array(fullAudio.byteLength).fill(0xee));
     const afterReplace = await ask(audioPath, { headers: { range: "bytes=0-63" } });
     assert.equal(afterReplace.status, 206);
     assert.ok(afterReplace.chainReads > 0, "replaced local file must trigger fresh chain verification");
-    assert.equal(store.peek(audioStoreKey), undefined, "kept proof must be dropped on replaced file");
+    assert.ok(store.peek(audioStoreKey), "fresh restoration proof must be kept in store");
     assert.deepEqual(afterReplace.bytes, fullAudio.slice(0, 64));
     assert.deepEqual(
       new Uint8Array(await (await env.MEDIA.get(audioCacheKey))!.arrayBuffer()),
       fullAudio,
     );
 
-    // 2. Re-warm the kept proof, then drop the local file AND revoke the publisher
-    // on-chain inside the 15 s fresh window: must refuse 404 and write nothing back.
-    assert.equal((await ask(audioPath, { headers: { range: "bytes=0-63" } })).status, 206);
-    await Promise.all(refreshes);
-    refreshes = [];
-    assert.ok(store.peek(audioStoreKey), "kept proof re-warmed");
+    const nextSeek = await ask(audioPath, { headers: { range: "bytes=64-127" } });
+    assert.deepEqual([nextSeek.status, nextSeek.chainReads], [206, 0]);
+    assert.deepEqual(nextSeek.bytes, fullAudio.slice(64, 128));
 
+    // 2. With the kept restoration proof warm, drop the local file AND revoke
+    // the publisher on-chain inside the 15 s window: must refuse 404 and write nothing back.
     await env.MEDIA.delete(audioCacheKey);
     const current = f.application.configuration();
     await f.chain.nextRevision({
@@ -1259,5 +1270,697 @@ test(
     assert.ok(afterDrop.chainReads > 0, "dropped file must verify freshly on-chain");
     assert.equal(store.peek(audioStoreKey), undefined, "kept proof must be retired");
     assert.equal(await env.MEDIA.head(audioCacheKey), null, "revoked song must never be written back");
+  },
+);
+
+async function postedV4Fixture(t: test.TestContext) {
+  const f = await reservationFixture();
+  t.after(() => f.dispose());
+  const { app, jobId, intent } = await submit(f);
+  const {
+    community: { db },
+    posts,
+    configuration,
+  } = app.f;
+  const reads = app.ports.publicReads!;
+  for (let round = 0; round < 40 && !posts.broadcasts(); round++) {
+    await f.recoverShared();
+    for (let n = 0; n < 6 && f.wakes.length; n++) await f.deliverShared();
+    await app.deliver(jobId);
+  }
+  assert.equal(posts.broadcasts(), 1);
+  for (let round = 0; round < 6 && (await loadJob(db, jobId)).phase !== "catalog_confirm"; round++) {
+    posts.mine();
+    await app.deliver(jobId);
+  }
+  assert.equal((await loadJob(db, jobId)).phase, "catalog_confirm");
+  await db
+    .prepare(
+      "UPDATE publication_catalog_obligations SET state='complete',promotion_receipt_json='{\"txHash\":\"0x1\"}' WHERE job_id=?",
+    )
+    .bind(jobId)
+    .run();
+  await db
+    .prepare("UPDATE publication_jobs SET phase='published' WHERE job_id=?")
+    .bind(jobId)
+    .run();
+  return { db, configuration, reads, jobId, intent };
+}
+
+test(
+  "provisional configuration reads never latch a higher revision ahead of settled fallback",
+  { timeout: 60_000 },
+  async (t) => {
+    const { db, configuration, reads, intent } = await postedV4Fixture(t);
+    let now = 10_000;
+    const store = new PublicResultStore({ now: () => now, unreachable: chainUnreachable });
+    const rev1 = configuration;
+    const rev2 = { ...configuration, configurationRevision: configuration.configurationRevision + 1 };
+
+    const provReads = {
+      ...reads,
+      configurationHistory: async () => [rev1, rev2],
+      configurationProvisional: async () => true,
+    };
+    const provConfig = await publicConfiguration({
+      store,
+      communityId: rev1.communityId,
+      configuration: async () => rev2,
+      reads: provReads,
+      background: () => {},
+    });
+    assert.equal(provConfig.configurationRevision, rev2.configurationRevision);
+    assert.equal(store.peek(`configuration:${rev1.communityId}`), undefined);
+
+    const provAudio = await publicSongAudio(
+      {
+        store,
+        db,
+        communityId: rev1.communityId,
+        configuration: async () => rev2,
+        reads: provReads,
+        background: () => {},
+      },
+      intent.postId,
+    );
+    assert.equal(provAudio.config.configurationRevision, rev2.configurationRevision);
+    await provAudio.revalidate();
+    assert.equal(store.peek(`songaudio:${rev1.communityId}:${intent.postId}`), undefined);
+
+    // Settled rev 1 after provisional rev 2 must succeed, advance authorityGeneration,
+    // fence the held provisional handle, and cache settled rev 1.
+    const authGenBeforeSettle = authorityGeneration(store, rev1.communityId);
+    const settledReads = { ...reads, configurationProvisional: async () => false };
+    const settledConfig = await publicConfiguration({
+      store,
+      communityId: rev1.communityId,
+      configuration: async () => rev1,
+      reads: settledReads,
+      background: () => {},
+    });
+    assert.equal(settledConfig.configurationRevision, rev1.configurationRevision);
+    assert.ok(authorityGeneration(store, rev1.communityId) > authGenBeforeSettle);
+    await assert.rejects(
+      () => provAudio.revalidate(),
+      (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
+    );
+    assert.ok(store.peek(`configuration:${rev1.communityId}`));
+
+    const settledAudio = await publicSongAudio(
+      {
+        store,
+        db,
+        communityId: rev1.communityId,
+        configuration: async () => rev1,
+        reads: settledReads,
+        background: () => {},
+      },
+      intent.postId,
+    );
+    assert.equal(settledAudio.config.configurationRevision, rev1.configurationRevision);
+    await settledAudio.revalidate();
+    assert.ok(store.peek(`songaudio:${rev1.communityId}:${intent.postId}`));
+  },
+);
+
+test(
+  "backward clock step does not block same-revision recovery while revalidation fails closed",
+  { timeout: 60_000 },
+  async (t) => {
+    const { db, configuration, reads, intent } = await postedV4Fixture(t);
+    let now = 100_000;
+    const store = new PublicResultStore({ now: () => now, unreachable: chainUnreachable });
+
+    const proved = await publicSongAudio(
+      {
+        store,
+        db,
+        communityId: configuration.communityId,
+        configuration: async () => configuration,
+        reads,
+        background: () => {},
+      },
+      intent.postId,
+    );
+    await proved.revalidate();
+
+    retireCommunity(store, configuration.communityId, now);
+    const genAfterRefusal = authorityGeneration(store, configuration.communityId);
+
+    // Clock steps backwards by 5 minutes: earlier handle must fail closed on negative age,
+    // while a fresh same-revision observation must still be accepted to recover authority.
+    now -= 300_000;
+    await assert.rejects(
+      () => proved.revalidate(),
+      (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
+    );
+    const recovered = observeConfiguration(store, configuration, now, genAfterRefusal);
+    assert.equal(recovered.accepted, true);
+    assert.ok(recovered.generation > genAfterRefusal);
+  },
+);
+
+test(
+  "generation-only invalidation returns retryable 503 while confirmed refusal returns 404",
+  { timeout: 60_000 },
+  async (t) => {
+    const { db, configuration, reads, intent } = await postedV4Fixture(t);
+    let now = 50_000;
+    const store = new PublicResultStore({ now: () => now, unreachable: chainUnreachable });
+
+    const first = await publicSongAudio(
+      {
+        store,
+        db,
+        communityId: configuration.communityId,
+        configuration: async () => configuration,
+        reads,
+        background: () => {},
+      },
+      intent.postId,
+    );
+    invalidateSongAudio(store, configuration.communityId, intent.postId);
+    assert.equal(songAudioRefused(store, configuration.communityId, intent.postId), false);
+    assert.equal(store.peek(`songaudio:${configuration.communityId}:${intent.postId}`), undefined);
+    await assert.rejects(
+      () => first.revalidate(),
+      (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
+    );
+
+    const second = await publicSongAudio(
+      {
+        store,
+        db,
+        communityId: configuration.communityId,
+        configuration: async () => configuration,
+        reads,
+        background: () => {},
+      },
+      intent.postId,
+    );
+    retireSongAudio(store, configuration.communityId, intent.postId, now);
+    assert.equal(songAudioRefused(store, configuration.communityId, intent.postId), true);
+    await assert.rejects(
+      () => second.revalidate(),
+      (err: unknown) => err instanceof CommunityError && err.status === 404 && err.code === "public_song_not_found",
+    );
+  },
+);
+
+test(
+  "chain outage during 15 s background refresh keeps song audio proof up to 90 s while missing receipt and decode errors still evict",
+  { timeout: 60_000 },
+  async (t) => {
+    const { db, configuration, reads, intent } = await postedV4Fixture(t);
+    let now = 200_000;
+    const key = `songaudio:${configuration.communityId}:${intent.postId}`;
+    const store = new PublicResultStore({ now: () => now, unreachable: chainUnreachable });
+    let refreshes: Promise<unknown>[] = [];
+    const flushRefreshes = async () => {
+      const pending = refreshes;
+      refreshes = [];
+      await Promise.all(pending);
+    };
+
+    let configError: Error | undefined;
+    let receiptError: Error | undefined;
+    let corruptReceiptTopics = false;
+    let configCalls = 0;
+    let receiptCalls = 0;
+    const controlledReads = {
+      ...reads,
+      client: new Proxy(reads.client, {
+        get(target, prop, receiver) {
+          if (prop === "getTransactionReceipt") {
+            const orig = Reflect.get(target, prop, receiver) as (...args: unknown[]) => Promise<{
+              logs?: Array<Record<string, unknown>>;
+              [key: string]: unknown;
+            }>;
+            return async (...args: unknown[]) => {
+              receiptCalls++;
+              if (receiptError) throw receiptError;
+              const receipt = await orig.apply(target, args);
+              if (corruptReceiptTopics && receipt && Array.isArray(receipt.logs)) {
+                return {
+                  ...receipt,
+                  logs: receipt.logs.map((log) => ({ ...log, topics: [] })),
+                };
+              }
+              return receipt;
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }),
+    };
+    const input = {
+      store,
+      db,
+      communityId: configuration.communityId,
+      configuration: async () => {
+        configCalls++;
+        if (configError) throw configError;
+        return configuration;
+      },
+      reads: controlledReads,
+      attempt: () => ({
+        configuration: async () => {
+          configCalls++;
+          if (configError) throw configError;
+          return configuration;
+        },
+        reads: controlledReads,
+      }),
+      background: (work: Promise<unknown>) => {
+        refreshes.push(work);
+      },
+    };
+
+    const initial = await publicSongAudio(input, intent.postId);
+    await initial.revalidate();
+    assert.ok(store.peek(key));
+
+    // t = 16 s: community_authority_unavailable keeps the cached proof.
+    configError = new CommunityError("community_authority_unavailable", 503);
+    now += PUBLIC_RESULT_FRESH_MS + 1_000;
+    const calls16 = configCalls;
+    await (await publicSongAudio(input, intent.postId)).revalidate();
+    await flushRefreshes();
+    assert.ok(configCalls > calls16);
+    assert.ok(store.peek(key));
+
+    // t = 35 s: unmatched workerd disconnect on configuration() keeps the cached proof.
+    configError = new Error("Network connection lost.");
+    now += 19_000;
+    const calls35 = configCalls;
+    await (await publicSongAudio(input, intent.postId)).revalidate();
+    await flushRefreshes();
+    assert.ok(configCalls > calls35);
+    assert.ok(store.peek(key));
+
+    // t = 55 s: masked workerd disconnect on getTransactionReceipt keeps the cached proof.
+    configError = undefined;
+    receiptError = new Error("Network connection lost.");
+    now += 20_000;
+    const receipts55 = receiptCalls;
+    await (await publicSongAudio(input, intent.postId)).revalidate();
+    await flushRefreshes();
+    assert.ok(receiptCalls > receipts55);
+    assert.ok(store.peek(key));
+
+    // t = 89 s: still served up to 90 s.
+    now = 200_000 + PUBLIC_RESULT_MAX_MS - 1_000;
+    await (await publicSongAudio(input, intent.postId)).revalidate();
+    await flushRefreshes();
+
+    // t = 91 s: past 90 s hard-stops and cold request reports original 503 error.
+    configError = new CommunityError("community_authority_unavailable", 503);
+    receiptError = undefined;
+    now = 200_000 + PUBLIC_RESULT_MAX_MS + 1_000;
+    await assert.rejects(
+      () => publicSongAudio(input, intent.postId),
+      (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "community_authority_unavailable",
+    );
+
+    // Contrast 1: real missing receipt (TransactionReceiptNotFoundError) must evict.
+    configError = undefined;
+    now = 400_000;
+    const warm1 = await publicSongAudio(input, intent.postId);
+    await warm1.revalidate();
+    receiptError = Object.assign(new Error("Receipt not found"), { name: "TransactionReceiptNotFoundError" });
+    now += PUBLIC_RESULT_FRESH_MS + 1_000;
+    await (await publicSongAudio(input, intent.postId)).revalidate();
+    await flushRefreshes();
+    assert.equal(store.peek(key), undefined, "TransactionReceiptNotFoundError must evict kept proof");
+    await assert.rejects(
+      () => warm1.revalidate(),
+      (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
+    );
+
+    // Contrast 2: local decode error on empty receipt topics (RPC succeeded) must evict.
+    receiptError = undefined;
+    now = 500_000;
+    const warm2 = await publicSongAudio(input, intent.postId);
+    await warm2.revalidate();
+    corruptReceiptTopics = true;
+    now += PUBLIC_RESULT_FRESH_MS + 1_000;
+    await (await publicSongAudio(input, intent.postId)).revalidate();
+    await flushRefreshes();
+    assert.equal(store.peek(key), undefined, "empty receipt topics decode failure must evict kept proof");
+    await assert.rejects(
+      () => warm2.revalidate(),
+      (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
+    );
+  },
+);
+
+test(
+  "B8: concurrent and staggered missing-file repairs share one proof, resist detached 15 s refresh and old drop(), and fast-404 on refusal",
+  { timeout: 30_000 },
+  async (t) => {
+    const { db, configuration, reads, intent } = await postedV4Fixture(t);
+    let now = 300_000;
+    const key = `songaudio:${configuration.communityId}:${intent.postId}`;
+    const store = new PublicResultStore({
+      now: () => now,
+      unreachable: chainUnreachable,
+      wait: () => new Promise((resolve) => setTimeout(resolve, 2)),
+    });
+    let refreshes: Promise<unknown>[] = [];
+    const flushRefreshes = async () => {
+      const pending = refreshes;
+      refreshes = [];
+      await Promise.all(pending);
+    };
+
+    const revokedConfig = {
+      ...configuration,
+      configurationRevision: configuration.configurationRevision + 1,
+      publisherRevocations: [
+        {
+          postsContract: configuration.postsContract,
+          publisher: configuration.publisher,
+          fromBlock: "0",
+        },
+      ],
+    };
+    let revoked = false;
+    let configCalls = 0;
+    let receiptCalls = 0;
+    let nextConfigHook: (() => Promise<void>) | undefined;
+    let nextReceiptHook:
+      | ((orig: () => Promise<Record<string, unknown>>) => Promise<unknown>)
+      | undefined;
+    const activeReleases: Array<() => void> = [];
+
+    const gatedReads = {
+      ...reads,
+      configurationHistory: async () =>
+        revoked ? [configuration, revokedConfig] : [configuration],
+      client: new Proxy(reads.client, {
+        get(target, prop, receiver) {
+          if (prop === "getTransactionReceipt") {
+            const orig = Reflect.get(target, prop, receiver) as (
+              ...args: unknown[]
+            ) => Promise<Record<string, unknown>>;
+            return async (...args: unknown[]) => {
+              receiptCalls++;
+              const hook = nextReceiptHook;
+              nextReceiptHook = undefined;
+              if (hook) return hook(() => orig.apply(target, args));
+              return orig.apply(target, args);
+            };
+          }
+          const value = Reflect.get(target, prop, receiver);
+          return typeof value === "function" ? value.bind(target) : value;
+        },
+      }),
+    };
+    const readConfig = async () => {
+      configCalls++;
+      const hook = nextConfigHook;
+      nextConfigHook = undefined;
+      if (hook) await hook();
+      return revoked ? revokedConfig : configuration;
+    };
+    const input = {
+      store,
+      db,
+      communityId: configuration.communityId,
+      configuration: readConfig,
+      reads: gatedReads,
+      attempt: () => ({ configuration: readConfig, reads: gatedReads }),
+      background: (work: Promise<unknown>) => {
+        refreshes.push(work);
+      },
+    };
+
+    try {
+      const observed = observeProvedReceipts(reads);
+      const feedRecords = await publicSongs(
+        db,
+        configuration,
+        observed.reads,
+        intent.postId,
+        undefined,
+        "posted",
+      );
+
+      // 1. Concurrent warm listener, staggered cold listener, AND warm-entry
+      // listener paused in verifyLocalAudioSong (hitting the post-await drop
+      // branch when held ages out) share ONE chain check; delayed keepAudioSongs
+      // is skipped; joined listeners omit verifyFresh so gated R2 writeback does
+      // not repeat RPCs.
+      await publicSongAudio(input, intent.postId);
+      const listenerA = await publicSongAudio(input, intent.postId);
+      const listenerWarmB = await publicSongAudio(input, intent.postId);
+      assert.ok(listenerA.verifyFresh && listenerWarmB.verifyFresh);
+
+      now += PUBLIC_RESULT_MAX_MS - 1_000;
+      const dbBox1 = { DB: db };
+      const b1InD1 = Promise.withResolvers<void>();
+      const b1ResumeD1 = Promise.withResolvers<void>();
+      activeReleases.push(() => b1ResumeD1.resolve());
+      let restoreDb1: (() => void) | undefined = interceptPrimaryBatches(dbBox1, async (sqls, run) => {
+        if (restoreDb1 && sqls.some((s) => s.includes("public_post_revisions"))) {
+          restoreDb1?.();
+          restoreDb1 = undefined;
+          b1InD1.resolve();
+          await b1ResumeD1.promise;
+        }
+        return run();
+      });
+      const overlappedB = publicSongAudio({ ...input, db: dbBox1.DB }, intent.postId);
+      await Promise.race([
+        b1InD1.promise,
+        overlappedB.then(() => {
+          throw new Error("overlappedB settled before pausing in verifyLocalAudioSong");
+        }),
+      ]);
+
+      // Age held past 90 s so overlappedB enters the post-await drop branch when resumed.
+      now += 2_000;
+      const callsBefore = receiptCalls;
+      const receiptEntered = Promise.withResolvers<void>();
+      const receiptRelease = Promise.withResolvers<void>();
+      activeReleases.push(() => receiptRelease.resolve());
+      nextReceiptHook = async (orig) => {
+        receiptEntered.resolve();
+        await receiptRelease.promise;
+        return orig();
+      };
+      const restoreA = listenerA.verifyFresh();
+      await Promise.race([
+        receiptEntered.promise,
+        restoreA.then(() => {
+          throw new Error("restoreA settled before entering getTransactionReceipt");
+        }),
+      ]);
+      b1ResumeD1.resolve();
+      const restoreWarmB = listenerWarmB.verifyFresh();
+      const staggeredB = publicSongAudio(input, intent.postId);
+      await keepAudioSongs(
+        store,
+        db,
+        configuration,
+        feedRecords,
+        now,
+        authorityGeneration(store, configuration.communityId),
+        observed.receipts,
+        snapshotSongGenerations(store, configuration.communityId),
+      );
+      assert.equal(store.peek(key), undefined, "delayed feed prewarm must skip active repair");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      receiptRelease.resolve();
+
+      const [freshA, freshWarmB, freshStaggeredB, freshOverlappedB] = await Promise.all([
+        restoreA,
+        restoreWarmB,
+        staggeredB,
+        overlappedB,
+      ]);
+      await flushRefreshes();
+      await freshA.revalidate();
+      await freshWarmB.revalidate();
+      await freshStaggeredB.revalidate();
+      await freshOverlappedB.revalidate();
+      assert.equal(
+        freshStaggeredB.verifyFresh,
+        undefined,
+        "staggered listener joining active repair must not re-drop and repeat RPCs before writeback",
+      );
+      assert.equal(
+        freshOverlappedB.verifyFresh,
+        undefined,
+        "warm-entry listener resuming mid-repair must join without verifyFresh or detaching repair",
+      );
+      assert.equal(
+        receiptCalls - callsBefore,
+        1,
+        "concurrent warm, staggered, and D1-overlapped listeners must share one fresh chain check",
+      );
+      assert.ok(store.peek(key), "restored fresh proof must remain kept in store");
+
+      const callsBeforeSeek = receiptCalls;
+      await (await publicSongAudio(input, intent.postId)).revalidate();
+      assert.equal(receiptCalls, callsBeforeSeek, "next seek after repair must take zero chain reads");
+
+      // 2. Third listener arriving AFTER proof completed (before R2 writeback)
+      // must still verify freshly, keep its proof, and leave freshA valid.
+      const listenerC = await publicSongAudio(input, intent.postId);
+      assert.ok(listenerC.verifyFresh);
+      const callsBeforeC = receiptCalls;
+      const freshC = await listenerC.verifyFresh();
+      await freshC.revalidate();
+      await freshA.revalidate();
+      assert.equal(receiptCalls - callsBeforeC, 1, "post-proof pre-writeback arrival must verify freshly");
+      assert.ok(store.peek(key));
+      const callsAfterC = receiptCalls;
+      await (await publicSongAudio(input, intent.postId)).revalidate();
+      assert.equal(receiptCalls, callsAfterC);
+
+      // 3. Detached 15 s pre-miss background refresh throwing a late local decode
+      // error must NOT invalidate a newer successful repair or its writeback.
+      const beforeRefresh = store.peek(key);
+      const oldShortStream = await publicSongAudio(input, intent.postId);
+      assert.ok(oldShortStream.drop && oldShortStream.verifyFresh);
+      now += PUBLIC_RESULT_FRESH_MS + 1_000;
+      const bgEntered = Promise.withResolvers<void>();
+      const bgRelease = Promise.withResolvers<void>();
+      activeReleases.push(() => bgRelease.resolve());
+      nextReceiptHook = async (orig) => {
+        const real = await orig();
+        bgEntered.resolve();
+        await bgRelease.promise;
+        return {
+          ...real,
+          logs: Array.isArray(real.logs)
+            ? real.logs.map((log: Record<string, unknown>) => ({ ...log, topics: [] }))
+            : [],
+        };
+      };
+      await (await publicSongAudio(input, intent.postId)).revalidate();
+      await Promise.race([
+        bgEntered.promise,
+        Promise.all(refreshes).then(() => {
+          throw new Error("background refresh settled before pausing at receipt");
+        }),
+      ]);
+      // Repair drops the old entry (detaching the 15 s refresh) and proves cleanly.
+      const repaired = await oldShortStream.verifyFresh();
+      const repairedEntry = store.peek(key);
+      assert.ok(repairedEntry && repairedEntry !== beforeRefresh);
+      // Release the detached pre-miss refresh with corrupted receipt topics.
+      bgRelease.resolve();
+      await flushRefreshes();
+      assert.equal(
+        store.peek(key),
+        repairedEntry,
+        "detached pre-miss refresh decode failure must not evict successful repair",
+      );
+      await repaired.revalidate();
+
+      // 4. Old short stream calling drop() must NOT drop the newer repaired proof,
+      // while drop() on the current handle does drop it.
+      oldShortStream.drop();
+      assert.equal(store.peek(key), repairedEntry, "old handle drop() must not drop a newer proof");
+      const currentHandle = await publicSongAudio(input, intent.postId);
+      currentHandle.drop!();
+      assert.equal(store.peek(key), undefined, "current handle drop() must drop its own proof");
+      await publicSongAudio(input, intent.postId);
+
+      // 5. Same-ms pre-miss feed replacement (proofB !== proofA, verifiedAt === now)
+      // + staggered listener entering during revoked repair: drops proofB, both
+      // reject 404 with ONE chain check, and pre-writeback freshC.revalidate() fails 404.
+      const proofA = store.peek(key);
+      const listenerPre = await publicSongAudio(input, intent.postId);
+      assert.ok(listenerPre.verifyFresh);
+      await keepAudioSongs(
+        store,
+        db,
+        configuration,
+        feedRecords,
+        now,
+        authorityGeneration(store, configuration.communityId),
+        observed.receipts,
+        snapshotSongGenerations(store, configuration.communityId),
+      );
+      const proofB = store.peek(key);
+      assert.ok(proofB && proofB !== proofA, "feed prewarm replaced kept entry at same timestamp");
+
+      revoked = true;
+      const dbBox5 = { DB: db };
+      const b5InD1 = Promise.withResolvers<void>();
+      const b5ResumeD1 = Promise.withResolvers<void>();
+      activeReleases.push(() => b5ResumeD1.resolve());
+      let restoreDb5: (() => void) | undefined = interceptPrimaryBatches(dbBox5, async (sqls, run) => {
+        if (restoreDb5 && sqls.some((s) => s.includes("public_post_revisions"))) {
+          restoreDb5?.();
+          restoreDb5 = undefined;
+          b5InD1.resolve();
+          await b5ResumeD1.promise;
+        }
+        return run();
+      });
+      const revOverlappedB = publicSongAudio({ ...input, db: dbBox5.DB }, intent.postId);
+      await Promise.race([
+        b5InD1.promise,
+        revOverlappedB.then(
+          () => {
+            throw new Error("revOverlappedB resolved before pausing in verifyLocalAudioSong");
+          },
+          (err) => {
+            throw err;
+          },
+        ),
+      ]);
+
+      const revEntered = Promise.withResolvers<void>();
+      const revRelease = Promise.withResolvers<void>();
+      activeReleases.push(() => revRelease.resolve());
+      const configsBeforeRev = configCalls;
+      nextConfigHook = async () => {
+        revEntered.resolve();
+        await revRelease.promise;
+      };
+      const revA = listenerPre.verifyFresh();
+      await Promise.race([
+        revEntered.promise,
+        revA.then(
+          () => {
+            throw new Error("revA resolved unexpectedly");
+          },
+          (err) => {
+            throw err;
+          },
+        ),
+      ]);
+      b5ResumeD1.resolve();
+      const is404 = (err: unknown) =>
+        err instanceof CommunityError && err.status === 404 && err.code === "public_song_not_found";
+      const revStaggeredB = publicSongAudio(input, intent.postId);
+      const revRejections = Promise.all([
+        assert.rejects(() => revA, is404),
+        assert.rejects(() => revOverlappedB, is404),
+        assert.rejects(() => revStaggeredB, is404),
+      ]);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      revRelease.resolve();
+      await revRejections;
+      assert.equal(
+        configCalls - configsBeforeRev,
+        1,
+        "staggered and D1-overlapped listeners during revoked repair must fast-404 with zero second RPC",
+      );
+      assert.equal(store.peek(key), undefined, "revoked repair must retire kept proof");
+      await assert.rejects(
+        () => freshC.revalidate(),
+        (err: unknown) => err instanceof CommunityError && err.status === 404 && err.code === "public_song_not_found",
+      );
+    } finally {
+      for (const release of activeReleases) release();
+      await flushRefreshes();
+    }
   },
 );

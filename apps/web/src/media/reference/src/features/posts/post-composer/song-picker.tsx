@@ -1,7 +1,6 @@
 // Song picker for a video's soundtrack: the community's published songs,
 // loaded a feed page at a time and filtered as the author types. Tapping a
-// song plays a preview; "Use" commits it. Pasting a song link in the same
-// field loads that song instead, so there is no separate "paste a link" step.
+// song plays a preview; "Use" commits it.
 // The search field filters only loaded rows, so while a search is typed and
 // more pages remain the list says so rather than implying a community-wide
 // search.
@@ -18,7 +17,6 @@ import {
 import {
   Button,
   IconButton,
-  IconLink,
   IconMagnifyingGlass,
   IconPause,
   IconPlay,
@@ -27,7 +25,8 @@ import {
   Spinner,
   Type,
 } from "../../../../../../design-system.ts";
-import { looksLikeSongLink } from "./song-excerpt-link.ts";
+import { wordsAttrs } from "../../../../../../live-status-locale.ts";
+import { videoPostText } from "../../../../../video-post-locale.ts";
 import { LoadAtEnd } from "../../../../../../shell/load-at-end.tsx";
 
 export interface SongPickerItem {
@@ -93,7 +92,7 @@ export function SongPicker(props: {
   source: SongPickerSource;
   preview?: SongPreviewSource;
   onPick: (postId: string) => void;
-  onLink: (value: string) => void;
+  onLink?: (value: string) => void;
   onClose?: () => void;
   linkProblem?: string;
 }) {
@@ -253,15 +252,33 @@ export function SongPicker(props: {
     props.onPick(postId);
   };
 
-  const isLink = () => looksLikeSongLink(query());
   const searching = () => query().trim() !== "";
   const matches = createMemo(() => {
     const needle = query().trim().toLowerCase();
-    if (needle === "" || isLink()) return songs();
+    if (needle === "") return songs();
     return songs().filter((song) =>
       `${song.title} ${song.artist}`.toLowerCase().includes(needle),
     );
   });
+  const searchLabel = () => videoPostText("searchSongs");
+  const emptyText = () =>
+    songs().length === 0
+      ? nextCursor() !== null
+        ? videoPostText("noSongsLoadedYet")
+        : videoPostText("noSongsYet")
+      : nextCursor() !== null
+        ? videoPostText("noSongsMatchYet")
+        : videoPostText("noSongsMatch");
+  const moreNotice = () =>
+    moreState() === "failed"
+      ? videoPostText("moreSongsCouldNotLoad")
+      : videoPostText("searchLoadedSoFar");
+  const loadMoreLabel = () =>
+    moreState() === "loading"
+      ? videoPostText("loading")
+      : moreState() === "failed"
+        ? videoPostText("tryAgainLabel")
+        : videoPostText("loadMoreSongs");
 
   return (
     <div class="grid gap-3">
@@ -292,84 +309,65 @@ export function SongPicker(props: {
             </IconButton>
           )}
         </Show>
-        <div class="relative min-w-0 flex-1">
+        <div
+          class="relative min-w-0 flex-1"
+          {...wordsAttrs(searchLabel())}
+        >
           <IconMagnifyingGlass
             aria-hidden="true"
             class="pointer-events-none absolute start-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground"
           />
           <Input
-            aria-label="Search songs or paste a link"
+            aria-label={searchLabel()}
             class="ps-9"
             onInput={(event) => setQuery(event.currentTarget.value)}
-            placeholder="Search songs or paste a link"
+            placeholder={searchLabel()}
             type="search"
             value={query()}
+            {...wordsAttrs(searchLabel())}
           />
         </div>
       </div>
 
-      <Show when={isLink()}>
-        <button
-          class="flex min-h-14 items-center gap-3 rounded-[var(--radius-lg)] px-2 text-start transition-colors hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
-          onClick={() => {
-            stopPreview();
-            props.onLink(query());
-          }}
-          type="button"
-        >
-          <span class="grid size-12 shrink-0 place-items-center rounded-[var(--radius-md)] bg-muted text-muted-foreground">
-            <IconLink class="size-5" />
-          </span>
-          <Type as="span" variant="body-strong">
-            Use the song at this link
-          </Type>
-        </button>
-      </Show>
-      <Show when={props.linkProblem}>
-        {(problem) => (
-          <Type as="p" variant="caption" role="alert">
-            {problem()}
-          </Type>
-        )}
-      </Show>
-
-      <Show when={state() === "loading" && !isLink()}>
+      <Show when={state() === "loading"}>
         <div class="grid min-h-48 place-items-center">
           <Spinner label="Loading songs" />
         </div>
       </Show>
-      <Show when={state() === "choose_profile" && !isLink()}>
+      <Show when={state() === "choose_profile"}>
         <Type
           as="p"
           variant="caption"
           class="px-2 text-muted-foreground"
           role="status"
+          {...wordsAttrs(videoPostText("chooseProfileForSongs"))}
         >
-          Songs you can use appear here once a posting profile is chosen for
-          this community.
+          {videoPostText("chooseProfileForSongs")}
         </Type>
       </Show>
-      <Show when={state() === "failed" && !isLink()}>
+      <Show when={state() === "failed"}>
         <div class="flex items-center justify-between gap-3 px-2">
           <Type
             as="p"
             variant="caption"
             class="text-muted-foreground"
             role="alert"
+            {...wordsAttrs(videoPostText("songsCouldNotLoad"))}
           >
-            Songs couldn’t load.
+            {videoPostText("songsCouldNotLoad")}
           </Type>
           <Button
             onClick={() => load(props.communityId, props.personaId)}
             size="sm"
             type="button"
             variant="secondary"
+            {...wordsAttrs(videoPostText("tryAgainLabel"))}
           >
-            Try again
+            {videoPostText("tryAgainLabel")}
           </Button>
         </div>
       </Show>
-      <Show when={state() === "ready" && !isLink()}>
+      <Show when={state() === "ready"}>
         <Show
           when={matches().length > 0}
           fallback={
@@ -378,14 +376,9 @@ export function SongPicker(props: {
               variant="caption"
               class="px-2 text-muted-foreground"
               role="status"
+              {...wordsAttrs(emptyText())}
             >
-              {songs().length === 0
-                ? nextCursor() !== null
-                  ? "None of the songs loaded so far can be used in a video yet. Load more, or paste a song link."
-                  : "No songs here can be used in a video yet. Paste a song link to use one from elsewhere."
-                : nextCursor() !== null
-                  ? "No songs match yet. Load more, or paste a song link."
-                  : "No songs match."}
+              {emptyText()}
             </Type>
           }
         >
@@ -445,9 +438,12 @@ export function SongPicker(props: {
                           as="span"
                           class="block truncate text-muted-foreground"
                           variant="caption"
+                          {...(status() === "unavailable"
+                            ? wordsAttrs(videoPostText("previewUnavailable"))
+                            : {})}
                         >
                           {status() === "unavailable"
-                            ? "Preview unavailable"
+                            ? videoPostText("previewUnavailable")
                             : song.artist}
                         </Type>
                       </span>
@@ -487,10 +483,9 @@ export function SongPicker(props: {
                 variant="caption"
                 class="text-muted-foreground"
                 role={moreState() === "failed" ? "alert" : undefined}
+                {...wordsAttrs(moreNotice())}
               >
-                {moreState() === "failed"
-                  ? "More songs couldn’t load."
-                  : "Search covers the songs loaded so far."}
+                {moreNotice()}
               </Type>
             </Show>
             <Button
@@ -499,12 +494,9 @@ export function SongPicker(props: {
               size="sm"
               type="button"
               variant="secondary"
+              {...wordsAttrs(loadMoreLabel())}
             >
-              {moreState() === "loading"
-                ? "Loading…"
-                : moreState() === "failed"
-                  ? "Try again"
-                  : "Load more songs"}
+              {loadMoreLabel()}
             </Button>
           </div>
         </Show>

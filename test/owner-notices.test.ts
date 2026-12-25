@@ -785,7 +785,9 @@ test("Karaoke timing failures reach ScheduledJobs without stopping other jobs an
   await communityScheduled(roomEnv, ports, jobs);
   assert.deepEqual(jobs.failing(), []);
 
-  // Sweep-level failures in alignUntimedSongs surface instead of being swallowed.
+  // On an empty database alignUntimedSongs skips chain reads; with a published
+  // vocal song waiting in D1, sweep-level failures still surface instead of
+  // being swallowed.
   const leakedText = "https://secret.rpc.example/key=secret provider-body-leak";
   const brokenClient = new Proxy(
     {},
@@ -797,6 +799,64 @@ test("Karaoke timing failures reach ScheduledJobs without stopping other jobs an
       },
     },
   ) as NonNullable<CommunityDependencies["publicReads"]>["client"];
+  assert.deepEqual(
+    await alignUntimedSongs({
+      env: {
+        COMMUNITY_SPEECH_SERVICE: { fetch: async () => Response.json({ ready: true }) },
+      },
+      db,
+      media,
+      config,
+      reads: {
+        client: brokenClient,
+        profile: ports.publicReads!.profile,
+      },
+      now: () => clock,
+    }),
+    [],
+  );
+  await db
+    .prepare(
+      `INSERT INTO media_submissions(
+        submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+        metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
+        object_key,upload_state,created_at,sealed_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    )
+    .bind(
+      "sub-q1",
+      member.accountId,
+      publicId(),
+      h("post-q1"),
+      "idem-q1",
+      h("req-q1"),
+      "{}",
+      member.wallet,
+      "{}",
+      h("audio-q1"),
+      1024,
+      "uploads/q1.mp3",
+      "sealed",
+      clock,
+      clock,
+    )
+    .run();
+  await db
+    .prepare(
+      `INSERT INTO publication_jobs(
+        job_id,submission_id,input_hash,authority_json,phase,due_at,created_at,updated_at
+      ) VALUES('job-q1','sub-q1',?,?, 'published', ?, ?, ?)`,
+    )
+    .bind(h("in-q1"), JSON.stringify({ communityId: COMMUNITY_ID }), clock, clock, clock)
+    .run();
+  await db
+    .prepare(
+      `INSERT INTO media_stems(
+        submission_id,slot,sha256,byte_length,state,object_key,created_at,sealed_at
+      ) VALUES('sub-q1','vocals',?,1024,'sealed','uploads/q1-vocals.mp3',?,?)`,
+    )
+    .bind(h("vocals-q1"), clock, clock)
+    .run();
   await assert.rejects(
     alignUntimedSongs({
       env: {
@@ -862,40 +922,6 @@ test("Karaoke timing failures reach ScheduledJobs without stopping other jobs an
 
   // communityQueue still finishes cleanly when Karaoke alignment fails after a
   // song publishes, and logs a bounded failure code rather than provider text.
-  await db
-    .prepare(
-      `INSERT INTO media_submissions(
-        submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
-        metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
-        object_key,upload_state,created_at,sealed_at
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-    )
-    .bind(
-      "sub-q1",
-      member.accountId,
-      publicId(),
-      h("post-q1"),
-      "idem-q1",
-      h("req-q1"),
-      "{}",
-      member.wallet,
-      "{}",
-      h("audio-q1"),
-      1024,
-      "uploads/q1.mp3",
-      "sealed",
-      clock,
-      clock,
-    )
-    .run();
-  await db
-    .prepare(
-      `INSERT INTO publication_jobs(
-        job_id,submission_id,input_hash,authority_json,phase,due_at,created_at,updated_at
-      ) VALUES('job-q1','sub-q1',?,?, 'published', ?, ?, ?)`,
-    )
-    .bind(h("in-q1"), JSON.stringify({ communityId: COMMUNITY_ID }), clock, clock, clock)
-    .run();
   const speechPolicy = {
     communityId: COMMUNITY_ID,
     keyGeneration: "gen-1",

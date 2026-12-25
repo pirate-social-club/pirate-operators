@@ -174,11 +174,13 @@ export interface PublicSongView {
   transactionHash: string;
   lyricsText?: string;
   /** What names this song in Study and Dance, from its published manifest.
-   * `lyricRevision` is there when Study can open it. */
+   * `lyricRevision` is there when Study can open it; `study: false` when its
+   * lyrics have fewer than four Study lines. */
   practice?: {
     readonly chainId: number;
     readonly postsContract: string;
     readonly lyricRevision?: number;
+    readonly study?: false;
   };
 }
 export interface PublicLivePostView {

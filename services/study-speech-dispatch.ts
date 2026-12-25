@@ -3,6 +3,7 @@ import { check } from "../packages/protocol/index.ts";
 import { logUnnamedError } from "../packages/community/unnamed-error-log.ts";
 import {
   reportStudySpeechRefusal,
+  STUDY_SPEECH_OVERLONG_MS,
   StudySpeechError,
   type StudyTranscriber,
 } from "../packages/study/speech-transcriber.ts";
@@ -41,6 +42,7 @@ export async function dispatchStudySpeech(options: {
   const { store, parameters } = options;
   let receipt: StudySpeechReceipt;
   let dispatched = false;
+  let overlong = false;
   let reservation:
     | Awaited<ReturnType<typeof reserveCommunitySpeech>>
     | undefined;
@@ -59,11 +61,15 @@ export async function dispatchStudySpeech(options: {
       "study_lesson_expired",
     );
     dispatched = true;
-    const transcript = await options.provider.transcribe(
-      options.audio,
-      options.contentType,
-      options.language,
-    );
+    const { observedDurationMs, ...transcript } =
+      await options.provider.transcribe(
+        options.audio,
+        options.contentType,
+        options.language,
+      );
+    overlong =
+      observedDurationMs !== undefined &&
+      observedDurationMs > STUDY_SPEECH_OVERLONG_MS;
     receipt = { state: "assessed", transcript };
   } catch (error) {
     reportStudySpeechRefusal(error);
@@ -102,8 +108,8 @@ export async function dispatchStudySpeech(options: {
           : "unknown";
     await (
       completed?.completionEvidence
-        ? reservation.resolveDigest(state, completed.completionEvidence)
-        : reservation.resolve(state, resolved)
+        ? reservation.resolveDigest(state, completed.completionEvidence, overlong)
+        : reservation.resolve(state, resolved, overlong)
     ).catch(() => undefined);
   }
   return (

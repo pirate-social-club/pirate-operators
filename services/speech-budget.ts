@@ -3,6 +3,7 @@ import { check } from "../packages/protocol/index.ts";
 import {
   CommunitySpeechAdmission,
   parseSpeechAdmissionPolicy,
+  type SpeechChannel,
   type SpeechReservationInput,
 } from "./study-speech-admission.ts";
 
@@ -47,12 +48,18 @@ export class SpeechBudget extends DurableObject<{
   async reservation(requestId: string) {
     return this.admission().get(requestId);
   }
+  async hasCapacity(channel: SpeechChannel = "website-karaoke", units = 1) {
+    return this.env.SPEECH_ADMISSION_CONFIG
+      ? this.admission().hasCapacity(channel, units)
+      : true;
+  }
   async resolve(
     requestId: string,
     state: "succeeded" | "refused" | "unknown",
     evidenceDigest: string,
+    exhaustMemberDay = false,
   ) {
-    return this.admission().resolve(requestId, state, evidenceDigest);
+    return this.admission().resolve(requestId, state, evidenceDigest, exhaustMemberDay);
   }
   async claim() {
     check(!this.env.SPEECH_ADMISSION_CONFIG, "speech_admission_required");

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { FINAL_GATEWAY_TIMEOUT_MS, PRIMARY_GATEWAY_TIMEOUT_MS } from "../packages/community/ipfs.ts";
 import { web2RequestTimeoutMs } from "../packages/community-setup/web2-request-timeout.ts";
 
 test("paired publishing and native planning have action-specific POST deadlines", () => {
@@ -15,6 +16,9 @@ test("paired publishing and native planning have action-specific POST deadlines"
     install: 360_000,
     "ens-check": 180_000,
     "ens-publish": 600_000,
+    "storage-save": 180_000,
+    "storage-reconcile": 180_000,
+    "storage-check": 180_000,
     prepare: 60_000,
     "resume-prepare": 60_000,
     authorize: 60_000,
@@ -31,5 +35,13 @@ test("paired publishing and native planning have action-specific POST deadlines"
     const path = "/api/web2/" + action;
     assert.equal(web2RequestTimeoutMs("POST", path), timeout, action);
     assert.equal(web2RequestTimeoutMs("GET", path), 30_000, action);
+  }
+  // Storage actions must outlast two full public-gateway readback cycles.
+  const longestTwoGatewayLooks = 2 * (2 * PRIMARY_GATEWAY_TIMEOUT_MS + FINAL_GATEWAY_TIMEOUT_MS);
+  for (const action of ["storage-save", "storage-reconcile", "storage-check"]) {
+    assert.ok(
+      web2RequestTimeoutMs("POST", "/api/web2/" + action) > longestTwoGatewayLooks,
+      `${action} timeout must exceed two gateway cycles (${longestTwoGatewayLooks} ms)`,
+    );
   }
 });
