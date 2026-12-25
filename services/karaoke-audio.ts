@@ -67,10 +67,7 @@ export class KaraokeAudioState extends ServiceState {
           const songMs = Number(frame.songMs);
           relay.seek(songMs);
           this.reopen(ticketId, songMs);
-        } else {
-          this.sending(ticketId, null);
-          await relay.pause();
-        }
+        } else await relay.pause();
         return;
       }
       if (frame.type === "finish") {
@@ -141,15 +138,15 @@ export class KaraokeAudioState extends ServiceState {
     });
     if (decoded.error) throw new Error(decoded.error.code);
     if (attempt.sendingAt !== this.store.now())
-      this.sending(ticketId, this.store.now());
+      this.sending(ticketId);
     await relay.audio(decoded.frame);
     this.tellLimit(ticketId, relay);
   }
 
-  /** Notes that the singer's page is sending, or with null that it paused. */
-  private sending(ticketId: string, at: number | null) {
+  /** Notes that the singer's page is sending. A pause is silence like any other. */
+  private sending(ticketId: string) {
     const attempt = this.store.get<Attempt>(`attempt:${ticketId}`)!;
-    this.store.set(`attempt:${ticketId}`, { ...attempt, sendingAt: at });
+    this.store.set(`attempt:${ticketId}`, { ...attempt, sendingAt: this.store.now() });
   }
 
   /**

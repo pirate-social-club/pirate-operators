@@ -163,7 +163,9 @@ test("resolved coverage and words survive an actual Worker restart", async () =>
 
 // Ways a take that was cut off can still count as finished: the server restarts and
 // the singer never returns, before or after the song's end; a phone loses its network
-// and its connection stays open. A pause until the end is no lost connection.
+// and its connection stays open; a call pauses the page and nobody goes on; a page only
+// connects again near the end. The rules must not break off a take that went on after a
+// pause, or that was sung to its end just before a restart.
 const statusOf = async (c: C, a: A) => (await terminal(c, a)).status;
 const sungFrom = async (c: C, at = 3) => {
   const a = await c.attempt();
@@ -210,18 +212,74 @@ test("a phone that goes silent without closing its connection breaks the take of
   }
 });
 
-test("a singer who paused is still there at the song's end", async () => {
-  const c = await internal("paused-to-end", prefix());
+// The provider's answer for 900 ms comes only with the pause, so it was handled.
+const pausedAt3 = async (c: C) => {
+  const a = await c.attempt();
+  await c.at(a.start.body.startedAt + 3);
+  await c.sing(a.socket, a, 0, 900);
+  await c.waitForProviderChunks(9);
+  a.socket.send({ type: "audio_pause" });
+  await resolved(c, a, 900);
+  return a;
+};
+const nominalOf = (a: A) => a.start.body.startedAt + Math.ceil(songEndMs(a.manifest) / 1000);
+const firstWord = { words: [{ text: "sing", start: 0.2, end: 0.8 }] };
+
+test("a take that is paused and left open breaks off at the song's end", async () => {
+  const c = await internal("paused-to-end", [firstWord]);
   try {
-    const a = await sungFrom(c);
-    a.socket.send({ type: "audio_pause" });
+    assert.equal(await statusOf(c, await pausedAt3(c)), "abandoned");
+  } finally {
+    await c.dispose();
+  }
+});
+
+test("a singer who goes on after a pause completes the take", async () => {
+  const c = await internal("paused-and-resumed", [firstWord, { words: [] }]);
+  try {
+    const a = await pausedAt3(c);
+    const back = nominalOf(a) - 5;
+    await c.at(back);
+    await c.sing(a.socket, a, 900, 1900);
     for (let i = 0; i < 100; i++) {
       const row = (await c.state(`attempt:${a.ticket.body.ticketId}`))[0].value as StoredAttempt;
-      if (row.sendingAt === null) break;
+      if (row.sendingAt === back) break;
       await new Promise((r) => setTimeout(r, 20));
-      if (i === 99) assert.fail("pause_not_processed");
+      if (i === 99) assert.fail("frames_after_pause_not_processed");
     }
     assert.equal(await statusOf(c, a), "completed");
+  } finally {
+    await c.dispose();
+  }
+});
+
+test("a new connection alone near the song's end is no singing", async () => {
+  const c = await internal("silent-reconnect", prefix());
+  try {
+    const a = await sungFrom(c);
+    await c.at(nominalOf(a) - 5);
+    assert.equal((await c.reconnect(a)).ready.resumed, true);
+    assert.equal(await statusOf(c, a), "abandoned");
+  } finally {
+    await c.dispose();
+  }
+});
+
+test("a take sung to its end stays completed when the server restarts right after", async () => {
+  const c = await internal("restart-after-singing", [
+    { words: sungAudioWords(AUDIO_MANIFEST, AUDIO_MANIFEST.lines.map((l) => l.lineId)) },
+  ]);
+  try {
+    const a = await c.attempt();
+    const duration = songEndMs(a.manifest), nominal = nominalOf(a);
+    await c.at(nominal - 1);
+    await c.sing(a.socket, a, 0, duration);
+    await resolved(c, a, duration);
+    await c.at(nominal + 1);
+    await c.restart();
+    const r = await terminal(c, a);
+    assert.equal(r.status, "completed");
+    assert.equal(r.performanceEndedAt, nominal);
   } finally {
     await c.dispose();
   }
