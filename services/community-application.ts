@@ -302,7 +302,7 @@ import {
   type CommunityQueueJob,
 } from "./community-private-dance.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
-import { mediaRoom, readMediaDisk, settledMediaRoom } from "../packages/community-media/room.ts";
+import { hasMediaRoom, mediaRoom, POST_ROOM_LOW, readMediaDisk, settledMediaRoom } from "../packages/community-media/room.ts";
 import { isBlocked } from "../packages/community/blocks.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
@@ -2575,6 +2575,7 @@ async function communityFetchBusiness(
         authorId: session.author_id,
         mossAddress: session.wallet,
         csrf: session.csrf_token,
+        expiresAt: session.expires_at,
         creator: creator
           ? { evmAddress: creator.evm_address, verifiedAt: creator.verified_at }
           : null,
@@ -4195,11 +4196,13 @@ async function maintainWeb2Community(
     // Not work of its own: it fails while uploads are refused for want of space,
     // so the operator hears of it as of any other fault.
     run("media_space", async () => {
+      const room = await settledMediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin);
       // Songs need room on every site, also on one without Dance.
-      await requireSongRoom(() => settledMediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin));
+      await requireSongRoom(async () => room);
       // Why there is no runtime is told by the job above, not as a full disk.
       const runtime = await web2DanceRuntime(env, deployment, ports, config, provided).catch(() => null);
       await runtime?.requireSpace();
+      insist(await hasMediaRoom(async () => room, POST_ROOM_LOW), "post_room_low", 503);
     }, () => ({ quick: 0, longestMs: 60_000 })),
     run("live_storage", () => requireLiveWriter(env, deployment.origin), () => ({ quick: 0, longestMs: 60_000 })),
     // The host renews the page at the .eth name and says when that has failed for two days.

@@ -1,4 +1,5 @@
 import { liveStatusLocale } from "../live-status-locale.ts";
+import { recheckSessionOn401 } from "../live/session-recheck.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import type {
   MediaCapability,
@@ -19,18 +20,19 @@ export interface MediaClient {
   capability(
     songKey: string,
     songRevision: number,
+    signal?: AbortSignal,
   ): Promise<{
     publicPosting: MediaCapability;
     privateReview: MediaCapability;
   }>;
   // `account` is whose video it is. The host refuses when another is signed in.
-  reserve(intent: MediaIntent, account?: string): Promise<MediaStatus>;
+  reserve(intent: MediaIntent, account?: string, signal?: AbortSignal): Promise<MediaStatus>;
   upload(id: string, file: File, signal?: AbortSignal, account?: string): Promise<MediaStatus>;
-  status(id: string, account?: string): Promise<MediaStatus>;
-  retry(id: string, account?: string): Promise<MediaStatus>;
+  status(id: string, account?: string, signal?: AbortSignal): Promise<MediaStatus>;
+  retry(id: string, account?: string, signal?: AbortSignal): Promise<MediaStatus>;
   withdraw(id: string, signal?: AbortSignal, account?: string): Promise<MediaStatus>;
   /** Withdraws an unfinished upload. Refused once the host has the whole video. */
-  abandon(id: string, account?: string): Promise<MediaStatus>;
+  abandon(id: string, account?: string, signal?: AbortSignal): Promise<MediaStatus>;
   revoke?(id: string, signal?: AbortSignal): Promise<void>;
 }
 /** A parsed HTTP refusal is distinct from a lost or malformed acknowledgement. */
@@ -117,15 +119,20 @@ export function mediaReason(code?: string): string | undefined {
     ? words(code)
     : undefined;
 }
+const CONTROL_TIMEOUT_MS = 15_000;
 /** Same-origin session/CSRF transport, supplied a fresh session CSRF getter. */
 export function mediaClient(
   csrf: () => string,
   transport: typeof fetch = fetch,
+  options?: { readonly signal?: AbortSignal; readonly timeoutMs?: number },
 ): MediaClient & {
   videos(accountId: string, cursor?: string, signal?: AbortSignal): Promise<OwnerVideoPage>;
   revoke(id: string, signal?: AbortSignal): Promise<void>;
 } {
-  async function call<T>(
+  const timeoutMs = options?.timeoutMs ?? CONTROL_TIMEOUT_MS;
+  const bound = (signal?: AbortSignal) =>
+    options?.signal && signal ? AbortSignal.any([options.signal, signal]) : (signal ?? options?.signal);
+  async function send<T>(
     path: string,
     init: RequestInit = {},
     credentials: RequestCredentials = "same-origin",
@@ -138,6 +145,7 @@ export function mediaClient(
       headers,
       credentials,
     });
+    if (response.status === 401 && credentials === "same-origin") void recheckSessionOn401();
     // Retain the HTTP authentication status independently of body decoding.
     // Structured policy refusals keep their original code. Intermediary HTML,
     // empty bodies and rejected/malformed JSON must still produce an auth hold.
@@ -176,6 +184,31 @@ export function mediaClient(
       );
     return body as T;
   }
+  /** Bound control calls and retry once on timeout; file uploads get no short limit. */
+  async function call<T>(
+    path: string,
+    init: RequestInit = {},
+    credentials: RequestCredentials = "same-origin",
+    retryPath?: string,
+  ): Promise<T> {
+    const outer = bound(init.signal ?? undefined);
+    if (credentials !== "same-origin" || init.method === "PUT")
+      return send(path, { ...init, signal: outer }, credentials);
+    let timedOut = false;
+    const once = async (target: string, req: RequestInit) => {
+      const limit = new AbortController();
+      const timer = setTimeout(() => limit.abort(new DOMException("media_request_timeout", "TimeoutError")), timeoutMs);
+      try { return await send<T>(target, { ...req, signal: outer ? AbortSignal.any([outer, limit.signal]) : limit.signal }, credentials); }
+      catch (error) { timedOut = limit.signal.aborted; throw error; }
+      finally { clearTimeout(timer); }
+    };
+    try { return await once(path, init); }
+    catch (error) {
+      if (timedOut && !outer?.aborted)
+        return once(retryPath ?? path, retryPath ? { headers: init.headers } : init);
+      throw error;
+    }
+  }
   const of = (account?: string): Record<string, string> =>
     account ? { "x-media-account": account } : {};
   return {
@@ -193,22 +226,22 @@ export function mediaClient(
         "omit",
       ),
     linked: (id) => call(`/api/media/feed?video=${encodeURIComponent(id)}`, { cache: "no-store" }, "omit"),
-    capability: (songKey, songRevision) =>
-      call(
-        `/api/media/capability?songKey=${encodeURIComponent(songKey)}&songRevision=${songRevision}`,
-      ),
-    reserve: (intent, account) =>
+    capability: (songKey, songRevision, signal) =>
+      call(`/api/media/capability?songKey=${encodeURIComponent(songKey)}&songRevision=${songRevision}`, { signal }),
+    reserve: (intent, account, signal) =>
       call("/api/media", {
         method: "POST",
         headers: { "content-type": "application/json", ...of(account) },
         body: JSON.stringify(intent),
+        signal,
       }),
     upload: (id, file, signal, account) =>
       call(`/api/media/${id}/upload`, { method: "PUT", body: file, signal, headers: of(account) }),
-    status: (id, account) => call(`/api/media/${id}`, { headers: of(account) }),
-    retry: (id, account) => call(`/api/media/${id}/retry`, { method: "POST", headers: of(account) }),
-    abandon: (id, account) =>
-      call(`/api/media/${id}?unless=held`, { method: "DELETE", headers: of(account) }),
+    status: (id, account, signal) => call(`/api/media/${id}`, { headers: of(account), signal }),
+    retry: (id, account, signal) =>
+      call(`/api/media/${id}/retry`, { method: "POST", headers: of(account), signal }, "same-origin", `/api/media/${id}`),
+    abandon: (id, account, signal) =>
+      call(`/api/media/${id}?unless=held`, { method: "DELETE", headers: of(account), signal }),
     withdraw: (id, signal, account) =>
       call(`/api/media/${id}`, { method: "DELETE", signal, headers: of(account) }),
     revoke: async (id, signal) => {

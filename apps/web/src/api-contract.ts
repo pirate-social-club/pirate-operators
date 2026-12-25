@@ -52,6 +52,8 @@ export interface CommunitySessionView {
   authorId: string;
   mossAddress: string;
   csrf: string;
+  /** Session expiry time in Unix milliseconds. */
+  expiresAt?: number;
   /** Preserved for the deferred creator connection; the launch client ignores it. */
   creator: { evmAddress: string; verifiedAt: number } | null;
   /** Preserved for the deferred creator connection; the launch client ignores it. */

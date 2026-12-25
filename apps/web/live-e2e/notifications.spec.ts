@@ -11,6 +11,7 @@
 //  8. A page that stays open never hears of anything new.
 //  9. Dances already shown count as new because a newer one was judged.
 import { expect, test } from "@playwright/test";
+import { serveAccounts } from "./account-fixture.ts";
 import { communityId, origin, serveCommunity as serve } from "./community-fixture.ts";
 
 const passed = "0x" + "a".repeat(64);
@@ -257,4 +258,55 @@ test("an unknown kind of notice shows nothing instead of Your dance didn't pass"
   await page.goto(origin + "/#/notifications");
   await expect(page.getByText("Nothing yet", { exact: true })).toBeVisible();
   await expect(page.getByText("Your dance didn't pass")).toHaveCount(0);
+});
+
+test("low post room (< 5 GiB) warns the owner in English and Arabic", async ({ page }) => {
+  await serve(page, true, false, true, "strict-origin", {
+    ...options(),
+    notifications: [{ kind: "site_job_failing", id: "media_space:1", at: Date.now() - hour, job: "media_space", reason: "post_room_low" }],
+  });
+  await page.goto(origin + "/#/notifications");
+  const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
+  await expect(rows).toHaveText([
+    "Less than 5 GiB is left for new posts. Free some disk space or use a larger disk before posting stops.1hNew",
+  ]);
+  await page.goto(origin + "/?lang=ar#/notifications");
+  await expect(rows).toHaveText([
+    "بقي أقل من 5 GiB للمنشورات الجديدة. أفرغ مساحة على القرص أو استخدم قرصًا أكبر قبل أن يتوقّف النشر.1hNew",
+  ]);
+  await expect(rows.first().locator('[lang="ar"][dir="rtl"]')).toHaveCount(1);
+});
+
+test("notifications after sign-in ended asks to sign in again instead of Couldn't load notifications and loads after signing in", async ({ page }) => {
+  const app = await serveAccounts(page);
+  app.signedInAs("first");
+  let signedIn = true;
+  await page.route(`${origin}/api/auth/verify`, async (route) => {
+    signedIn = true;
+    await route.fallback();
+  });
+  await page.route(`${origin}/api/notifications`, (route) =>
+    signedIn
+      ? route.fulfill({
+          json: {
+            schema: "pirate.community-notifications/1",
+            communityId,
+            items: [items()[0]!],
+          },
+        })
+      : route.fulfill({ status: 401, contentType: "application/json", body: '{"error":"session_required"}' }),
+  );
+  await page.goto(origin + "/#/songs");
+  await expect(page.getByRole("link", { name: "Notifications" })).toBeVisible();
+  // Session expires on the server while the tab is still open.
+  signedIn = false;
+  app.signedInAs(null);
+  await page.getByRole("link", { name: "Notifications" }).click();
+  await expect(page.getByText("You were signed out", { exact: true })).toBeVisible();
+  await expect(page.getByText("Couldn’t load notifications")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Try again" })).toHaveCount(0);
+  await page.getByRole("main").getByRole("button", { name: "Sign in", exact: true }).click();
+  await expect(page.getByRole("list", { name: "Activity" }).getByRole("listitem")).toHaveText([
+    "You won 12.5 test USDm1hNew",
+  ]);
 });

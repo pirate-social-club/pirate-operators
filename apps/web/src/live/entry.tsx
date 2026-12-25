@@ -10,6 +10,7 @@ import { MountedCommunityProfiles } from "../shell/profiles/mounted-routes.tsx";
 import { BlockedAccounts } from "../shell/profiles/blocked-accounts.tsx";
 import { publicProfileAuthor } from "../shell/profiles/pages.tsx";
 import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, setAccountRestricted, setRestrictedSessionCheck } from "./account-restricted.ts";
+import { setSessionRecheck } from "./session-recheck.ts";
 import { render } from "@solidjs/web";
 import {
   createEffect,
@@ -406,7 +407,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setAccountRestricted(blocked);
     return blocked;
   });
-  onCleanup(() => { setRestrictedSessionCheck(null); setAccountRestricted(false); sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
+  setSessionRecheck(async () => {
+    if (!session() || settling()) return;
+    await refreshSession({ keep: true });
+  });
+  onCleanup(() => { setRestrictedSessionCheck(null); setSessionRecheck(null); setAccountRestricted(false); sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
   createEffect(
     () => ({ postId: liveWatchPostId(), currentFeed: feed() }),
     ({ postId, currentFeed }) => {
