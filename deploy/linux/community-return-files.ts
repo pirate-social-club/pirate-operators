@@ -146,8 +146,12 @@ export const CHANGED: Record<string, (raw: string) => object> = {
 export async function copiedRelease(opened: string) {
   const text = await readOr(join(opened, "state/service/web2-local-installation.json"));
   if (text === undefined) return null;
-  const { release } = JSON.parse(text) as { release?: { body?: { sourceHead?: unknown } } }, commit = release?.body?.sourceHead;
-  return typeof commit === "string" && /^[a-f0-9]{40}$/.test(commit) ? commit : null;
+  try {
+    const { release } = JSON.parse(text) as { release?: { body?: { sourceHead?: unknown } } }, commit = release?.body?.sourceHead;
+    return typeof commit === "string" && /^[a-f0-9]{40}$/.test(commit) ? commit : null;
+  } catch {
+    return null;
+  }
 }
 
 async function files(root: string, folder = root): Promise<string[]> {

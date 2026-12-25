@@ -169,7 +169,7 @@ test("a returned community completes setup on the page alone from speech through
     expect(boot.installPlan).toBeNull();
     expect(boot.observation).toBeNull();
     expect(boot.publishing).toMatchObject({ authorized: true, grantAttached: true, attached: false, pending: true, activationPending: true });
-    expect(boot.telegram).toMatchObject({ state: "connected", generation: 1 });
+    expect(boot.telegram).toMatchObject({ state: "disconnected", generation: 1 });
 
     returningApply = true;
     await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);

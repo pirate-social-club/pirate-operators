@@ -1544,11 +1544,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setTelegramError(undefined);
     setTelegramDisconnectFailed(false);
     const outcome = await telegramAct("telegram-disconnect", { baseGeneration: tg.generation });
-    if (!outcome || outcome.state === "unconfirmed") {
-      setTelegramDisconnectFailed(true);
-      return;
-    }
-    if (outcome.state === "disconnected") {
+    if (outcome?.state === "disconnected" || telegram()?.state === "disconnected") {
       clearPendingTelegramRequest();
       setPendingTelegram(null);
       setTelegramReplacing(false);
@@ -1557,6 +1553,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       setTelegramDisconnectFailed(false);
       setTelegramScreen("live");
       setSettingsOpen(true);
+      return;
+    }
+    if (!outcome || outcome.state === "unconfirmed") {
+      setTelegramDisconnectFailed(true);
+      return;
     }
   }
   // Saves made on this page settle in saveStorage instead.

@@ -328,6 +328,24 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     await syncDirectory(input.directory);
   }
 
+  async function hasActiveSecrets(
+    state: PersistedTelegramState,
+  ): Promise<boolean> {
+    if (state.state !== "connected" || state.generation <= 0) return false;
+    const genToken = await readOptionalSecret(
+      generationTokenPath(state.generation),
+    );
+    const genSecret = await readOptionalSecret(
+      generationSecretPath(state.generation),
+    );
+    try {
+      return Boolean(genToken && genSecret);
+    } finally {
+      genToken?.fill(0);
+      genSecret?.fill(0);
+    }
+  }
+
   /** Reconciles the active runtime delivery files (`bot-token.secret` and
    * `webhook-secret.secret`) strictly from `state.json`. Only state `connected`
    * exposes active delivery files; `disconnecting` and `disconnected` remove
@@ -355,12 +373,12 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
             "webhook-secret.secret",
             genSecret.toString("utf8") + "\n",
           );
+          return;
         }
       } finally {
         genToken?.fill(0);
         genSecret?.fill(0);
       }
-      return;
     }
     await rm(tokenPath, { force: true });
     await rm(secretPath, { force: true });
@@ -730,7 +748,14 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         ].filter((g) => g !== candidate.generation);
         if (current.botId !== candidate.botId) {
           for (const gen of priorGens) {
-            nextCleanups.push({ generation: gen, botId: current.botId });
+            const priorToken = await readOptionalSecret(generationTokenPath(gen));
+            const hasToken = Boolean(priorToken);
+            priorToken?.fill(0);
+            if (hasToken) {
+              nextCleanups.push({ generation: gen, botId: current.botId });
+            } else {
+              unlinkImmediately.push(gen);
+            }
           }
         } else {
           unlinkImmediately.push(...priorGens);
@@ -822,7 +847,21 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
   }
 
   async function read(): Promise<Web2TelegramBotView> {
-    return toView(await loadState());
+    const state = await loadState();
+    if (state.state === "connected" && !(await hasActiveSecrets(state))) {
+      return toView({
+        schema: state.schema,
+        state: "disconnected",
+        generation: state.generation,
+        lastAllocatedGeneration: highestGeneration(state),
+        ...(state.pendingCandidate ? { pendingCandidate: state.pendingCandidate } : {}),
+        ...(state.pendingCleanups?.length ? { pendingCleanups: state.pendingCleanups } : {}),
+        ...(state.disconnectedAt !== undefined ? { disconnectedAt: state.disconnectedAt } : {}),
+        ...(state.stepSkipped ? { stepSkipped: true as const } : {}),
+        updatedAt: state.updatedAt,
+      });
+    }
+    return toView(state);
   }
 
   async function act(
@@ -872,7 +911,8 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         current.state === "connected" &&
         current.requestId === requestId &&
         current.botId &&
-        current.username
+        current.username &&
+        (await hasActiveSecrets(current))
       ) {
         current = await drainPendingCleanups(current, new Set([current.botId]), webhookUrl);
         return {
@@ -947,7 +987,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
       //   and drain it before staging C.
       let unlinkAfterStage: number | null = null;
       const activeBotId =
-        current.state === "connected" ? current.botId : undefined;
+        (await hasActiveSecrets(current)) ? current.botId : undefined;
       if (current.pendingCandidate) {
         const stagedPrev = current.pendingCandidate;
         if (stagedPrev.botId === verified.botId) {
@@ -1139,7 +1179,8 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
       if (
         current.state !== "connected" ||
         !current.botId ||
-        !current.username
+        !current.username ||
+        !(await hasActiveSecrets(current))
       ) {
         if (current.pendingCleanups && current.pendingCleanups.length > 0) {
           current = await drainPendingCleanups(current, undefined, originWebhook);
@@ -1266,7 +1307,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         if (sawOk) {
           activeDeleted = true;
           activeRevoked = false;
-        } else if (sawSkipped || (!sawUnavailable && sawDeclined)) {
+        } else if (sawSkipped || (!sawUnavailable && sawDeclined) || !foundAnyToken) {
           activeDeleted = true;
           activeRevoked = true;
         }
@@ -1286,18 +1327,6 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
             await removeGenerationFiles(gen);
           }
           drained = updated;
-        } else if (!foundAnyToken) {
-          // Local token custody is missing: keep local delivery disabled under
-          // state "disconnecting" and report unresolved remote webhook cleanup.
-          if (!drained.activeCustodyMissing) {
-            const missing: PersistedTelegramState = {
-              ...drained,
-              activeCustodyMissing: true,
-              updatedAt: clock(),
-            };
-            await saveState(missing);
-            drained = missing;
-          }
         } else if (drained.activeCustodyMissing) {
           const restored: PersistedTelegramState = {
             ...drained,

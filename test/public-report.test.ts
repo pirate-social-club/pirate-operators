@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
+import { chmod, mkdtemp, realpath, rm, unlink, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { keccak256 } from "viem";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { communityFetch } from "../services/community-application.ts";
@@ -135,53 +138,81 @@ test("public report metadata is opt-in for community, post and slug reads", asyn
       assert.equal(JSON.stringify(payload), baseline);
     }
     // The same page names the connected bot, through the real host service.
-    type BotView = Awaited<ReturnType<Parameters<typeof communityTelegramService>[0]["setup"]["read"]>>;
-    let bot: BotView | undefined;
-    const host = communityTelegramService({
-      setup: {
-        async read() {
-          if (!bot) throw new Error("fixture_host_unreadable");
-          return bot;
+    const secretDir = await realpath(await mkdtemp(join(tmpdir(), "public-report-tg-")));
+    await chmod(secretDir, 0o700);
+    try {
+      const tokenPath = (gen: number) => join(secretDir, `bot-token-g${gen}.secret`);
+      const secretPath = (gen: number) => join(secretDir, `webhook-secret-g${gen}.secret`);
+      await writeFile(tokenPath(7), "9121969577:PublicReportFixtureToken_0123456789\n", { mode: 0o600 });
+      await chmod(tokenPath(7), 0o600);
+      await writeFile(secretPath(7), "PublicReportWebhookSecret_0123456789abcdef0\n", { mode: 0o600 });
+      await chmod(secretPath(7), 0o600);
+      await writeFile(tokenPath(8), "9121969577:PublicReportFixtureToken_0123456789\n", { mode: 0o600 });
+      await chmod(tokenPath(8), 0o600);
+      await writeFile(secretPath(8), "PublicReportWebhookSecret_0123456789abcdef1\n", { mode: 0o600 });
+      await chmod(secretPath(8), 0o600);
+      type BotView = Awaited<ReturnType<Parameters<typeof communityTelegramService>[0]["setup"]["read"]>>;
+      let bot: BotView | undefined;
+      const host = communityTelegramService({
+        setup: {
+          async read() {
+            if (!bot) throw new Error("fixture_host_unreadable");
+            return bot;
+          },
+          generationTokenPath: tokenPath,
+          generationSecretPath: secretPath,
         },
-        generationTokenPath: () => "/nonexistent/token",
-        generationSecretPath: () => "/nonexistent/secret",
-      },
-    });
-    const community = async (extra: object) => {
-      const response = await communityFetch(
-        new Request(origin + "/api/public/community"),
-        { DB, COMMUNITY_NAME: "Community", ...extra } as unknown as CommunityEnv,
-        ports as unknown as CommunityDependencies,
-      );
-      assert.equal(response.status, 200);
-      return response.text();
-    };
-    const telegram = { TELEGRAM_SIGNUP_FREE: {}, COMMUNITY_TELEGRAM_SERVICE: { fetch: host } };
-    const plain = await community({});
-    assert.equal(await community(telegram), plain, "an unreadable host only leaves the link out");
-    bot = { state: "connected", botId: "9121969577", generation: 7, username: "@harborlightsbot" };
-    const named = JSON.parse(await community(telegram));
-    assert.equal(named.telegramBot, "@harborlightsbot");
-    delete named.telegramBot;
-    assert.equal(JSON.stringify(named), plain, "only the name is published");
-    // An open page learns it from the feed it reads anyway.
-    const feedBot = async () => {
-      const response = await communityFetch(
-        new Request(origin + "/api/feed"),
-        { DB, MEDIA: { list: async () => ({ objects: [], delimitedPrefixes: [], truncated: false }) }, COMMUNITY_NAME: "Community", ...telegram } as unknown as CommunityEnv,
-        ports as unknown as CommunityDependencies,
-      );
-      assert.equal(response.status, 200, await response.clone().text());
-      return ((await response.json()) as { telegramBot?: string }).telegramBot;
-    };
-    assert.equal(await feedBot(), "@harborlightsbot");
-    bot = { ...bot, state: "disconnecting" };
-    assert.equal(await community(telegram), plain);
-    bot = { state: "disconnected", generation: 7 };
-    assert.equal(await community(telegram), plain, "the next read has no bot");
-    assert.equal(await feedBot(), undefined);
-    bot = { state: "connected", botId: "9121969577", generation: 8, username: "@bad/name" };
-    assert.equal(await community(telegram), plain);
+      });
+      const community = async (extra: object) => {
+        const response = await communityFetch(
+          new Request(origin + "/api/public/community"),
+          { DB, COMMUNITY_NAME: "Community", ...extra } as unknown as CommunityEnv,
+          ports as unknown as CommunityDependencies,
+        );
+        assert.equal(response.status, 200);
+        return response.text();
+      };
+      const telegram = { TELEGRAM_SIGNUP_FREE: {}, COMMUNITY_TELEGRAM_SERVICE: { fetch: host } };
+      const plain = await community({});
+      assert.equal(await community(telegram), plain, "an unreadable host only leaves the link out");
+      bot = { state: "connected", botId: "9121969577", generation: 7, username: "@harborlightsbot" };
+      const named = JSON.parse(await community(telegram));
+      assert.equal(named.telegramBot, "@harborlightsbot");
+      delete named.telegramBot;
+      assert.equal(JSON.stringify(named), plain, "only the name is published");
+      // An open page learns it from the feed it reads anyway.
+      const feedBot = async () => {
+        const response = await communityFetch(
+          new Request(origin + "/api/feed"),
+          { DB, MEDIA: { list: async () => ({ objects: [], delimitedPrefixes: [], truncated: false }) }, COMMUNITY_NAME: "Community", ...telegram } as unknown as CommunityEnv,
+          ports as unknown as CommunityDependencies,
+        );
+        assert.equal(response.status, 200, await response.clone().text());
+        return ((await response.json()) as { telegramBot?: string }).telegramBot;
+      };
+      assert.equal(await feedBot(), "@harborlightsbot");
+      // If state.json says connected while either secret file is missing, /v1/active
+      // returns 404 and the site hides the bot everywhere.
+      await unlink(secretPath(7));
+      assert.equal((await host(new Request("https://telegram.internal/v1/active"))).status, 404);
+      assert.equal(await community(telegram), plain);
+      assert.equal(await feedBot(), undefined);
+      await writeFile(secretPath(7), "PublicReportWebhookSecret_0123456789abcdef0\n", { mode: 0o600 });
+      await chmod(secretPath(7), 0o600);
+      await unlink(tokenPath(7));
+      assert.equal((await host(new Request("https://telegram.internal/v1/active"))).status, 404);
+      assert.equal(await community(telegram), plain);
+      assert.equal(await feedBot(), undefined);
+      bot = { ...bot, state: "disconnecting" };
+      assert.equal(await community(telegram), plain);
+      bot = { state: "disconnected", generation: 7 };
+      assert.equal(await community(telegram), plain, "the next read has no bot");
+      assert.equal(await feedBot(), undefined);
+      bot = { state: "connected", botId: "9121969577", generation: 8, username: "@bad/name" };
+      assert.equal(await community(telegram), plain);
+    } finally {
+      await rm(secretDir, { recursive: true, force: true });
+    }
   } finally {
     DB.close();
   }

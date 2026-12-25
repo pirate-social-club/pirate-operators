@@ -95,8 +95,11 @@ def load_choices(path):
     if "serviceUser" in c:
         service_user(c["serviceUser"])
     if "returning" in c:
-        absolute(closed(c["returning"], ("directory", "copySha256"))["directory"])
-        pinned(c["returning"]["copySha256"])
+        ret = closed(c["returning"], ("directory", "copySha256"), ("rpcUrl",))
+        absolute(ret["directory"])
+        pinned(ret["copySha256"])
+        if "rpcUrl" in ret:
+            https(ret["rpcUrl"])
     if "caddy" in c:
         absolute(c["caddy"])
     if "ensMirrorAdmissionFile" in c:

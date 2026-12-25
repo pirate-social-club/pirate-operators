@@ -86,9 +86,33 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
         view.state !== "connected" ||
         !view.botId ||
         !view.username ||
+        !Number.isSafeInteger(view.generation) ||
         view.generation <= 0
       ) {
         return localRefusal("telegram_not_connected", 404);
+      }
+      let tokenBuf: Buffer | null = null;
+      let secretBuf: Buffer | null = null;
+      try {
+        try {
+          tokenBuf = await readPrivateSecret(
+            input.setup.generationTokenPath(view.generation),
+          );
+          secretBuf = await readPrivateSecret(
+            input.setup.generationSecretPath(view.generation),
+          );
+        } catch {
+          return localRefusal("telegram_proxy_unavailable", 503);
+        }
+        if (!tokenBuf || !secretBuf) {
+          return localRefusal("telegram_not_connected", 404);
+        }
+        if (!tokenBuf.toString("utf8").startsWith(`${view.botId}:`)) {
+          return localRefusal("telegram_proxy_unavailable", 503);
+        }
+      } finally {
+        tokenBuf?.fill(0);
+        secretBuf?.fill(0);
       }
       return Response.json(
         {

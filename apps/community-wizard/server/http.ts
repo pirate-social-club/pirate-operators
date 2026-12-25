@@ -165,6 +165,7 @@ export function createWizardServer(
         await integrations.web2.refreshPostingWallet?.();
         await integrations.web2.refreshPostRoom?.();
         await integrations.web2.refreshBackupCopy?.();
+        await integrations.web2.refreshTelegram?.();
         if (typeof integrations.web2.snapshotWithTime === "function") {
           const { view, serverTimeSeconds } = integrations.web2.snapshotWithTime();
           res.setHeader("X-Pirate-Server-Time-Seconds", String(serverTimeSeconds));
@@ -498,6 +499,7 @@ const web2Corrections: Record<string,string> = {
   speech_credential_generation_changed: "The key was changed in another tab. Enter it again.",
   web2_telegram_unavailable: "Telegram is not available on this server.",
   web2_telegram_origin_required: "Your community must be live first.",
+  web2_telegram_not_connected: "No Telegram bot is connected.",
   web2_telegram_generation_changed: "The bot was changed in another tab. Reload and try again.",
   web2_telegram_disconnect_pending: "Finish disconnecting the current bot first.",
   web2_telegram_state_corrupt: "The saved Telegram setup can’t be read. Ask the administrator.",

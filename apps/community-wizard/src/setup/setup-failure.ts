@@ -209,6 +209,7 @@ const AR_OWNER_STOPPED: Record<string, string> = {
   community_return_keys_in_use: "لا يزال الخادم القديم يعمل ويرسل معاملات بمفاتيح المجتمع. لا تحاول قبل أن يتلفه المسؤول، ثم انتظر خمس دقائق.",
   community_return_address_unread: "تعذّر البحث عن عنوان المجتمع. حاول مرة أخرى بعد دقيقة.",
   community_return_other_release: "يعمل هذا الخادم بإصدار مختلف عن الخادم المفقود. لم يتغيّر شيء. توقّف واسأل المسؤول.",
+  web2_telegram_not_connected: "لا يوجد بوت تيليجرام متّصل.",
   pilot_notice_required: "اقبل الإشعار أولاً.",
   invalid_invite: "أدخل رمز الدعوة كاملاً.",
   hosted_invitation_refused: "لم يعمل رمز الدعوة. تحقّق منه وأدخله مرة أخرى.",

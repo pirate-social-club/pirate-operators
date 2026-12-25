@@ -1254,6 +1254,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
       [{ permit: makeTestIssuer().sign(permit) }, /./],
       [{ plan: newOriginal("fp-2", issuer.sign({ ...otherPlan, enrollment: { ...otherPlan.enrollment, transactionHash: ("0x" + "13".repeat(32)) as Hex } } as Web2InstallPlan)) }, /./],
       [{ migrationPlan: { ...returnedPlan, migrations: returnedPlan.migrations.slice(0, -1) } }, /community_return_other_release/],
+      [{ copyRelease: "4".repeat(40), thisRelease: "5".repeat(40) }, /community_return_other_release/],
       [{ assertStopped: async () => { throw Error("still running"); } }, /still running/],
       [{ assertApproved: async () => { throw Error("not signed"); } }, /not signed/],
     ] as [Parameters<typeof bringBack>[0], RegExp][]) {
@@ -1333,6 +1334,14 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
       await keep("returned/site.json", site);
     }
     // Cut after settling, before the plan.
+    // Same tables, different recorded release commit in state/returned: refused before settling or changing Telegram.
+    await mkdir(join(state, "returned/state/service"), { recursive: true, mode: 0o700 });
+    await keep("returned/state/service/web2-local-installation.json", { release: { body: { sourceHead: "4".repeat(40) } } });
+    await assert.rejects(finish({ sourceHead: "5".repeat(40) }), /community_return_other_release/);
+    assert.deepEqual(digests(), oldDigests);
+    assert.equal(await readFile(botFile, "utf8"), bot);
+    await blocked();
+    await rm(join(state, "returned/state/service/web2-local-installation.json"));
     let approvals = 0;
     await assert.rejects(finish({ assertApproved: async () => { if (++approvals === 2) throw Error("cut"); } }), /cut/);
     assert.deepEqual(digests(), oldDigests);
@@ -1356,7 +1365,15 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     assert.equal(await finish(), null, "it never runs twice");
 
     asked.length = 0;
-    assert.deepEqual(await bringBack({ plan: firstPlan }), { digest: nativeDigest(JSON.parse(firstPlan)), replaced: true });
+    const replacedWithWarn = await bringBack({ plan: firstPlan, copyRelease: null, thisRelease: "5".repeat(40) });
+    assert.equal(replacedWithWarn.digest, nativeDigest(JSON.parse(firstPlan)));
+    assert.equal(replacedWithWarn.replaced, true);
+    assert.deepEqual(replacedWithWarn.releaseWarning, {
+      copyRelease: "unknown",
+      thisRelease: "5".repeat(40),
+      copyReleaseSha256: livePlan.releaseSha256,
+      thisReleaseSha256: returnedPlan.releaseSha256,
+    });
     assert.deepEqual(asked, ["stopped", "approved"]);
     assert.deepEqual(await bringBack({ plan: firstPlan }), { digest: nativeDigest(JSON.parse(firstPlan)), replaced: false });
     await assert.rejects(bringBack({ plan: newOriginal("fp-2", issuer.sign({ ...otherPlan, generation: 2 })) }), /community_return_plan_changed/);

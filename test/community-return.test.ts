@@ -9,6 +9,7 @@ import test from "node:test";
 import { createServer } from "node:tls";
 import { createServer as createHttp } from "node:http";
 import { createWriteStream } from "node:fs";
+import { keccak256 } from "viem";
 import { copyWriter, readPublicKey, REPORT } from "../deploy/linux/community-copy-format.ts";
 import { createKey } from "../harness/community-copy.ts";
 import { sendReturn } from "../harness/community-return.ts";
@@ -307,6 +308,25 @@ test("setup reads the accounts once, needs the old server's address, and permits
   });
   await new Promise<void>((done) => rpc.listen(0, "127.0.0.1", done));
   t.after(() => new Promise<void>((done) => { rpc.close(() => done()); rpc.closeAllConnections(); }));
+  const directoryAddr = "0x" + "1".repeat(40), postsAddr = "0x" + "2".repeat(40);
+  const directoryCode = "0x6001600155" as const, postsCode = "0x6002600255" as const;
+  let altChain = 6343, altCount = 9;
+  const altCodes = new Map<string, string>([[directoryAddr, directoryCode], [postsAddr, postsCode]]);
+  const altRpc = createHttp(async (request, response) => {
+    let text = "";
+    for await (const part of request) text += part;
+    const { id, method, params } = JSON.parse(text) as { id: number; method: string; params?: string[] };
+    response.setHeader("content-type", "application/json");
+    const result = method === "eth_chainId"
+      ? "0x" + altChain.toString(16)
+      : method === "eth_getCode"
+        ? (altCodes.get((params?.[0] ?? "").toLowerCase()) ?? "0x")
+        : "0x" + altCount.toString(16);
+    response.end(JSON.stringify({ jsonrpc: "2.0", id, result }));
+  });
+  await new Promise<void>((done) => altRpc.listen(0, "127.0.0.1", done));
+  t.after(() => new Promise<void>((done) => { altRpc.close(() => done()); altRpc.closeAllConnections(); }));
+  const altRpcUrl = `http://127.0.0.1:${(altRpc.address() as { port: number }).port}`;
   const addresses = Object.fromEntries(["publisher", "operator", "live-feed"].map((name, i) => [name, "0x" + String(i + 1).repeat(40)]));
   const communityId = "0x" + "c".repeat(64), hostname = "community.example";
   await put("opened/setup/public/identities.json", { hostname, addresses });
@@ -317,38 +337,80 @@ test("setup reads the accounts once, needs the old server's address, and permits
   await put("opened/state/data/db/x/metadata.sqlite", "");
   await put("opened/keys/roles/channel.bin", "channel");
   await put("opened/copy-sha256", "a".repeat(64) + "\n");
+  for (const path of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
+    await mkdir(at(path), { recursive: true, mode: 0o700 });
+  await chmod(at("setup"), 0o755); // As setup makes it.
+  const issuerDir = at("opened/keys/issuer"), issuer = await initWeb2HostIssuer({ issuerDir, keyId: "community-example", excludeRoots: [at("state")] });
+  const signedOriginal = await withIssuerKey(issuerDir, issuer, async (key) => {
+    await put("opened/state/service/service-secrets/backend.json", { bindingPolicy: signRecord({}, issuer.trust, key) });
+    return {
+      trust: issuer.trust,
+      record: signRecord({
+        draft: {
+          enrollment: { communityId },
+          deployment: {
+            directoryProfile: { chainId: 6343, directory: directoryAddr, directoryCodeHash: keccak256(directoryCode) },
+            posts: { address: postsAddr, runtimeCodeHash: keccak256(postsCode) },
+          },
+        },
+      }, issuer.trust, key),
+    };
+  });
   const file = at("opened/state/data/db/x/community.sqlite"), db = new DatabaseSync(file);
   db.exec("CREATE TABLE application_identity(id INTEGER); CREATE TABLE native_application_original(singleton INTEGER,original_digest TEXT,original_json TEXT)");
-  db.prepare("INSERT INTO native_application_original VALUES(1,?,?)").run("d".repeat(64),
-    JSON.stringify({ record: { body: { draft: { enrollment: { communityId } } } } }));
+  db.prepare("INSERT INTO native_application_original VALUES(1,?,?)").run("d".repeat(64), JSON.stringify(signedOriginal));
   const plan = await loadMigrationAndSchemaPlan("f".repeat(64), { privateDance: true });
   await recordRelease(db, plan);
   db.close();
   await put("opened/state/service/web2-local-installation.json", { release: { body: { sourceHead: "4".repeat(40) } } });
   await put("plan.json", plan);
   await put("older.json", { ...plan, migrations: plan.migrations.slice(0, -1) });
-  for (const path of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
-    await mkdir(at(path), { recursive: true, mode: 0o700 });
-  await chmod(at("setup"), 0o755); // As setup makes it.
-  const issuerDir = at("opened/keys/issuer"), issuer = await initWeb2HostIssuer({ issuerDir, keyId: "community-example", excludeRoots: [at("state")] });
-  await withIssuerKey(issuerDir, issuer, (key) => put("opened/state/service/service-secrets/backend.json", { bindingPolicy: signRecord({}, issuer.trust, key) }));
   const input = { opened: at("opened"), copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup"),
     hostname, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4", migrationPlan: at("plan.json") };
-  const place = (changed: Partial<typeof input> = {}) =>
+  const place = (changed: Partial<typeof input & { sourceHead?: string; rpcUrl?: string }> = {}) =>
     placeHostReturn({ ...input, ...changed }, { addresses: async () => [], port: 1, timeoutMs: 1000 });
   for (const oldServer of ["", "yes", "127.0.0.9"]) await assert.rejects(place({ oldServer }), /community_return_old_server_not_confirmed/);
   await assert.rejects(place({ copySha256: "b".repeat(64) }), /community_return_other_copy/, "a choices file of an earlier return");
   await assert.rejects(place({ hostname: "other.example" }), /community_return_other_hostname/);
   assert.deepEqual(await place({ migrationPlan: at("older.json") }), { otherRelease: { copy: "4".repeat(40) } });
+  // Same tables, different recorded release commit: refused before anything is placed.
+  assert.deepEqual(await place({ sourceHead: "5".repeat(40) }), { otherRelease: { copy: "4".repeat(40) } });
+  await assert.rejects(stat(at("state/maintenance/maintenance-guard.json")), { code: "ENOENT" }, "nothing is placed on commit mismatch");
+  // Alternate chain provider: validated for URL, chain ID and signed contracts before anything is placed.
+  await assert.rejects(place({ sourceHead: "4".repeat(40), rpcUrl: "http://rpc.example" }), /community_return_rpc_invalid/);
+  altChain = 1;
+  await assert.rejects(place({ sourceHead: "4".repeat(40), rpcUrl: altRpcUrl }), /community_return_chain_unreadable/);
+  altChain = 6343;
+  altCodes.set(postsAddr, "0x60ff");
+  await assert.rejects(place({ sourceHead: "4".repeat(40), rpcUrl: altRpcUrl }), /community_return_chain_contracts_mismatch/);
+  await assert.rejects(stat(at("state/maintenance/maintenance-guard.json")), { code: "ENOENT" }, "nothing is placed on contract mismatch");
+  altCodes.set(postsAddr, postsCode);
   chain = 1;
-  await assert.rejects(place(), /community_return_chain_unreadable/);
+  await assert.rejects(place({ sourceHead: "4".repeat(40) }), /community_return_chain_unreadable/);
   await assert.rejects(stat(at("state/maintenance/maintenance-guard.json")), { code: "ENOENT" }, "nothing is placed yet");
+  // With the old provider broken (chain=1), a verified alternate provider succeeds.
+  const freshTarget = async (label: string) => {
+    for (const path of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
+      await mkdir(at(label, path), { recursive: true, mode: 0o700 });
+    await chmod(at(label, "setup"), 0o755);
+    return { state: at(label, "state"), keys: at(label, "keys"), setup: at(label, "setup") };
+  };
+  const viaAlt = await place({ ...(await freshTarget("alt")), sourceHead: "4".repeat(40), rpcUrl: altRpcUrl });
+  assert("accounts" in viaAlt);
+  assert.deepEqual(viaAlt.accounts, Object.fromEntries(Object.entries(addresses).map(([name, address]) => [name, { address, transactions: 9 }])));
+  assert.equal("releaseWarning" in viaAlt, false);
+  // A copy made before this change without web2-local-installation.json warns and names both releases instead of refusing.
+  await rm(at("opened/state/service/web2-local-installation.json"));
   chain = 6343;
-  const first = await place();
+  const warned = await place({ ...(await freshTarget("oldcopy")), sourceHead: "5".repeat(40) });
+  assert("releaseWarning" in warned);
+  assert.deepEqual(warned.releaseWarning, { copyRelease: "unknown", thisRelease: "5".repeat(40) });
+  await put("opened/state/service/web2-local-installation.json", { release: { body: { sourceHead: "4".repeat(40) } } });
+  const first = await place({ sourceHead: "4".repeat(40) });
   assert("accounts" in first);
   assert.deepEqual(first.accounts, Object.fromEntries(Object.entries(addresses).map(([name, address]) => [name, { address, transactions: 5 }])));
   count = 6;
-  assert.deepEqual(await place(), first, "a later run keeps the first reading");
+  assert.deepEqual(await place({ sourceHead: "4".repeat(40) }), first, "a later run keeps the first reading");
 
   assert.deepEqual(first.names, { hns: null, ens: null });
   const provision = (hostFingerprint: string) => put("provision.json",

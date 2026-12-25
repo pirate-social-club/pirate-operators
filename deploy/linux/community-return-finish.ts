@@ -8,8 +8,9 @@ import type { D1Database } from "@cloudflare/workers-types";
 import { web2NativeOriginal, type Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
 import { createJSON, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { RETURN_HOLD, type ReturnHold } from "../../services/return-hold-file.ts";
+import { copiedRelease } from "./community-return-files.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
-import { readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan } from "./community-return-plan.ts";
+import { checkReturnRelease, readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan, type ReturnReleaseWarning } from "./community-return-plan.ts";
 import { closedPaidOrders } from "./web2-live-paid-release.ts";
 import { settleCommunity, settleOperator, settlePinJournal, settleTelegram } from "./community-return-settle.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
@@ -59,11 +60,32 @@ async function replacePrivate(file: string, value: object) {
  * and the next connection takes over the members' chats. */
 async function disconnectBot(state: string, now: number) {
   const file = join(state, "wizard/telegram-bot/state.json");
-  const bot = await optional(readPrivateJSON<{ schema: string; state: string; generation: number; lastAllocatedGeneration?: number; botId?: string }>(file, 65536));
-  if (!bot || bot.state === "disconnected") return false;
+  const bot = await optional(readPrivateJSON<{
+    schema: string;
+    state: string;
+    generation: number;
+    lastAllocatedGeneration?: number;
+    botId?: string;
+    pendingCandidate?: { generation?: number };
+    sameBotBackupGenerations?: number[];
+    pendingCleanup?: { generation?: number };
+    pendingCleanups?: { generation?: number }[];
+  }>(file, 65536));
+  if (!bot) return false;
+  const hasUnsettled = Boolean(bot.pendingCandidate || bot.pendingCleanup || bot.pendingCleanups?.length);
+  if (bot.state === "disconnected" && !hasUnsettled) return false;
   assert(bot.schema === "pirate.web2-telegram-setup/1" && Number.isSafeInteger(bot.generation), "community_return_telegram_invalid");
+  const highest = Math.max(
+    bot.generation,
+    bot.lastAllocatedGeneration ?? 0,
+    bot.pendingCandidate?.generation ?? 0,
+    ...(bot.sameBotBackupGenerations ?? []),
+    bot.pendingCleanup?.generation ?? 0,
+    ...(bot.pendingCleanups?.map((entry) => entry.generation ?? 0) ?? []),
+  );
+  const at = Math.floor(now / 1000);
   await replacePrivate(file, { schema: bot.schema, state: "disconnected", generation: bot.generation,
-    lastAllocatedGeneration: Math.max(bot.generation, bot.lastAllocatedGeneration ?? 0), disconnectedAt: now, updatedAt: now });
+    lastAllocatedGeneration: highest, disconnectedAt: at, updatedAt: at });
   return true;
 }
 
@@ -80,6 +102,8 @@ export async function finishCommunityReturn(input: {
   live?: { paidOwner: string; hostWallet: string };
   /** Read only for a return. */
   migrationPlan(): Promise<ReturnMigrationPlan>;
+  /** The commit of this server's release. */
+  sourceHead?: string;
   /** How many transactions the account has sent, from the chain. */
   transactions(address: string): Promise<number>;
   assertStopped(): Promise<void>;
@@ -104,11 +128,13 @@ export async function finishCommunityReturn(input: {
   assert(now - site.readAt >= APART, "community_return_too_early");
   await input.assertStopped();
   const migrationPlan = await input.migrationPlan();
+  const copyRelease = await copiedRelease(returned);
 
   const own = await returnedDatabase(input.stores.database), db = openSqliteD1(own);
   try {
     // Kept before anything changes, and never written again.
     const d1 = db as unknown as D1Database, keptFile = join(returned, "plan.json");
+    assert((await checkReturnRelease(d1, migrationPlan, { copyRelease, thisRelease: input.sourceHead })).ok, "community_return_other_release");
     if (!await optional(readFile(keptFile))) await createJSON(returned, "plan", await readReturnedPlan(d1));
     const kept = JSON.parse(await readPrivateText(keptFile, 16 * 1024 ** 2)) as { digest: string; original: string };
     const checked = async () => {
@@ -134,7 +160,8 @@ export async function finishCommunityReturn(input: {
     const pinJournal = join(state, "wizard/community-pin-journal/pin-journal.sqlite");
     if (existsSync(pinJournal)) settlePinJournal(pinJournal);
     const botDisconnected = await disconnectBot(state, now);
-    const { replaced } = await replaceReturnedPlan({ db: d1, permit, plan: input.plan, migrationPlan,
+    const { replaced, releaseWarning } = await replaceReturnedPlan({ db: d1, permit, plan: input.plan, migrationPlan,
+      copyRelease, thisRelease: input.sourceHead,
       hostFingerprint: input.hostFingerprint, kept, assertStopped: input.assertStopped,
       assertApproved: async (plan) => { await input.assertApproved(plan); await checked(); } });
     const hold: ReturnHold = { schema: "pirate.community-return-hold/1", copySha256: guard.copySha256,
@@ -143,6 +170,15 @@ export async function finishCommunityReturn(input: {
     if (!await optional(readFile(join(input.plans, RETURN_HOLD)))) await createJSON(input.plans, RETURN_HOLD.slice(0, -5), hold);
     await rm(guardFile);
     await syncDirectory(maintenance);
-    return { replaced, ...community, telegram, botDisconnected };
+    const result: {
+      replaced: boolean;
+      releaseWarning?: ReturnReleaseWarning;
+      broadcasts: string[];
+      paidWithoutBroadcast: string[];
+      payouts: string[];
+      telegram: { messages: number; updates: number; recordings: number }[];
+      botDisconnected: boolean;
+    } = { replaced, ...(releaseWarning ? { releaseWarning } : {}), ...community, telegram, botDisconnected };
+    return result;
   } finally { db.close(); }
 }

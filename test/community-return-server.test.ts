@@ -136,6 +136,13 @@ exec unshare --mount bash -ec '
   assert.match(String(remedy), /every key of the community in the clear, is still on this server/);
   assert.deepEqual([await readdir(join(next.state, "maintenance")), await readdir(join(next.root, "public")), await readdir(join(next.keys, "roles"))], [[], [], []]);
   await writeFile(join(next.lib, "migration-plan.json"), JSON.stringify(plan));
+  // Identical database tables, different release commit: still refused before anything is placed.
+  const { remedy: sameTablesRemedy, ...sameTablesOther } = await next.setup(choices, OLD);
+  assert.deepEqual(sameTablesOther, { error: "return_other_release", copyRelease: "4".repeat(40), thisRelease: "5".repeat(40),
+    deleteCopy: `sudo rm -rf -- /var/lib/pirate-web2-return/${SITE}` });
+  assert.match(String(sameTablesRemedy), /every key of the community in the clear, is still on this server/);
+  assert.deepEqual([await readdir(join(next.state, "maintenance")), await readdir(join(next.root, "public")), await readdir(join(next.keys, "roles"))], [[], [], []]);
+  await put(join(next.root, "inbox/release-build-manifest.json"), { sourceHead: "4".repeat(40) });
   const named = await next.setup({ ...choices, hnsHostname: "other.18p" }, OLD);
   assert.deepEqual([named.error, named.old, named.chosen], ["return_other_name", "club.18p", "other.18p"]);
   assert.deepEqual(await next.setup(choices, "203.0.113.6"),

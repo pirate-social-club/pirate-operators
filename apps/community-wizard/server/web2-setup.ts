@@ -969,6 +969,10 @@ export async function createWeb2Setup(
   async function refreshBackupCopy() {
     if (publishing.snapshot()?.live) backupCopy = await input.backupCopy?.();
   }
+  async function refreshTelegram() {
+    if (input.telegram)
+      telegramCache = await input.telegram.read().catch(() => telegramCache);
+  }
   const snapshotTimes = new WeakMap<Web2WizardView, number>();
   function snapshot(nowSeconds = clock()): Web2WizardView {
     const e = journal.prepared
@@ -2000,6 +2004,7 @@ export async function createWeb2Setup(
     delete body.revision;
     busy = true;
     let outcome: Web2TelegramOutcome;
+    let refreshed = false;
     try {
       if (action === "telegram-connect" || action === "telegram-check") {
         const liveOrigin =
@@ -2016,7 +2021,10 @@ export async function createWeb2Setup(
         });
       }
       telegramCache = await telegram.read();
+      refreshed = true;
     } finally {
+      if (!refreshed)
+        telegramCache = await telegram.read().catch(() => telegramCache);
       busy = false;
     }
     const view: Web2ActionView = Object.assign(snapshot(), { outcome });
@@ -2203,6 +2211,7 @@ export async function createWeb2Setup(
     refreshPostingWallet,
     refreshPostRoom,
     refreshBackupCopy,
+    refreshTelegram,
     snapshotWithTime() {
       const serverTimeSeconds = clock();
       return { view: snapshot(serverTimeSeconds), serverTimeSeconds };
