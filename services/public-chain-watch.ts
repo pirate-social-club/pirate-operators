@@ -1,5 +1,10 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import type { PublicClient } from "viem";
+import {
+  BaseError,
+  ContractFunctionRevertedError,
+  ExecutionRevertedError,
+  type PublicClient,
+} from "viem";
 import { CommunityError } from "../packages/community/common.ts";
 import { isRegistrationAnchorFallbackAllowed } from "./community-registration-block.ts";
 
@@ -8,6 +13,20 @@ import { isRegistrationAnchorFallbackAllowed } from "./community-registration-bl
 export class ChainUnreachable extends Error {}
 export const chainUnreachable = (error: unknown) =>
   error instanceof ChainUnreachable || isRegistrationAnchorFallbackAllowed(error);
+
+/** Whether the chain or verified reader explicitly refused authority (as opposed
+ * to a transport/runtime outage whose wording no list knows, such as workerd's
+ * dropped-connection errors). */
+export const authorityRefused = (error: unknown) =>
+  error instanceof CommunityError
+    ? error.code !== "community_authority_unavailable" &&
+      error.code !== "community_registration_confirming"
+    : error instanceof BaseError &&
+      !!error.walk(
+        (part) =>
+          part instanceof ContractFunctionRevertedError ||
+          part instanceof ExecutionRevertedError,
+      );
 
 /** The proof a read belongs to. Several run at a time on one client, and one
  * proof's network failure must not excuse another one's refusal. */
