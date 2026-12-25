@@ -61,6 +61,7 @@ const CSRF = "fixture-csrf";
 
 const disposers: Array<() => void> = [];
 let visibilityOverride: "visible" | "hidden" | null = null;
+let onlineOverride: boolean | null = null;
 
 function setDocumentVisibility(state: "visible" | "hidden") {
   visibilityOverride = state;
@@ -71,12 +72,26 @@ function setDocumentVisibility(state: "visible" | "hidden") {
   document.dispatchEvent(new Event("visibilitychange"));
 }
 
+function setNavigatorOnline(online: boolean) {
+  onlineOverride = online;
+  Object.defineProperty(navigator, "onLine", {
+    configurable: true,
+    get: () => onlineOverride ?? true,
+  });
+  window.dispatchEvent(new Event(online ? "online" : "offline"));
+}
+
 afterEach(() => {
   disposers.splice(0).reverse().forEach((stop) => stop());
   visibilityOverride = null;
   Object.defineProperty(document, "visibilityState", {
     configurable: true,
     get: () => "visible",
+  });
+  onlineOverride = null;
+  Object.defineProperty(navigator, "onLine", {
+    configurable: true,
+    get: () => true,
   });
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -1277,4 +1292,331 @@ test("Use this song ends in Try again on a connection drop or server error befor
       (b) => b.textContent?.trim() === "Try again",
     ),
   ).toBe(true);
+});
+
+test("going really offline across a timer tick pauses waiting and recovers on online across Karaoke, Study, and Use this song", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+
+  // 1. Karaoke: offline across the 5 s tick -> zero calls -> online asks once and continues backoff -> opens.
+  let karaokeReady = false;
+  const karaokeSong = vi.fn(async () => {
+    if (karaokeReady) return readyKaraokeSong();
+    throw new LearningServiceError(404, "karaoke_preparing", "preparing");
+  });
+  const karaokeHost = document.body.appendChild(document.createElement("div"));
+  const stopKaraoke = render(
+    () => (
+      <KaraokePage
+        postId={POST_ID}
+        title="Harbor Lights"
+        account={ACCOUNT}
+        csrf={CSRF}
+        serviceMode="internal"
+        signInPermission
+        port={{
+          playbackUrl: () => undefined,
+          song: karaokeSong,
+          attempt: vi.fn(async () => ({ state: "none" as const })),
+          ticket: vi.fn(async () => {
+            throw new Error("unused");
+          }),
+          request: async () => {
+            throw new Error("unused");
+          },
+          dispose: vi.fn(),
+        }}
+        createCapture={idleCapture}
+        onExit={() => {}}
+      />
+    ),
+    karaokeHost,
+  );
+  disposers.push(stopKaraoke);
+  await waitUntil(() => {
+    expect(karaokeHost.querySelector("h1")?.textContent?.trim()).toBe("Getting Karaoke ready");
+  });
+  expect(karaokeSong).toHaveBeenCalledTimes(1);
+
+  await vi.advanceTimersByTimeAsync(2_000);
+  setNavigatorOnline(false);
+  await vi.advanceTimersByTimeAsync(15_000);
+  await flushMicrotasks();
+  expect(karaokeSong).toHaveBeenCalledTimes(1);
+  expect(karaokeHost.querySelector("h1")?.textContent?.trim()).toBe("Getting Karaoke ready");
+  expect(karaokeHost.querySelector('[role="alert"]')).toBeNull();
+
+  // Reconnecting asks once; still preparing continues normal backoff, then opens on next tick.
+  setNavigatorOnline(true);
+  await flushMicrotasks();
+  expect(karaokeSong).toHaveBeenCalledTimes(2);
+  expect(karaokeHost.querySelector("h1")?.textContent?.trim()).toBe("Getting Karaoke ready");
+  karaokeReady = true;
+  await vi.advanceTimersByTimeAsync(SONG_PREPARE_DELAYS_MS[1]);
+  await flushMicrotasks();
+  await waitUntil(() => {
+    expect(karaokeHost.textContent).toContain("Meet me by the old harbor");
+  });
+  stopKaraoke();
+  disposers.pop();
+  karaokeHost.remove();
+
+  // 2. Study: offline across the 5 s tick -> zero calls -> online asks once and opens.
+  let studyPending = true;
+  let studyCalls = 0;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), location.href).pathname;
+    if (path === "/api/session")
+      return Response.json({
+        authenticated: true,
+        mossAddress: ACCOUNT,
+        authorId: AUTHOR,
+        csrf: CSRF,
+      });
+    if (path === "/api/study/song") {
+      studyCalls++;
+      if (studyPending)
+        return Response.json({ error: "catalog_pending" }, { status: 503 });
+      return Response.json(studySongFixture());
+    }
+    if (path === "/api/study/lessons")
+      return Response.json(activeLessonFixture());
+    throw new Error(`unexpected fetch ${path}`);
+  });
+  const studyHost = document.body.appendChild(document.createElement("div"));
+  const stopStudy = render(
+    () => (
+      <StudyPage
+        account={ACCOUNT}
+        postId={POST_ID}
+        title="Harbor Lights"
+        csrf={CSRF}
+        studyRuntime="private-v5"
+        onExit={() => {}}
+      />
+    ),
+    studyHost,
+  );
+  disposers.push(stopStudy);
+  await waitUntil(() => {
+    expect(studyHost.querySelector("h1")?.textContent?.trim()).toBe("Getting Study ready");
+  });
+  expect(studyCalls).toBe(1);
+
+  await vi.advanceTimersByTimeAsync(2_000);
+  setNavigatorOnline(false);
+  await vi.advanceTimersByTimeAsync(15_000);
+  await flushMicrotasks();
+  expect(studyCalls).toBe(1);
+  expect(studyHost.querySelector("h1")?.textContent?.trim()).toBe("Getting Study ready");
+
+  studyPending = false;
+  setNavigatorOnline(true);
+  await waitUntil(() => {
+    expect(studyHost.textContent).toContain("Hold me close by the pier");
+  });
+  expect(studyCalls).toBe(2);
+  stopStudy();
+  disposers.pop();
+  studyHost.remove();
+
+  // 3. Use this song: offline across the 5 s tick -> zero calls -> online asks once and reaches ready.
+  const samples = 20 * 48_000;
+  let mediaMeasuring = true;
+  let preflightCalls = 0;
+  const videoHost = document.body.appendChild(document.createElement("div"));
+  disposers.push(
+    render(
+      () => (
+        <SongExcerptComposer
+          communityId={COMMUNITY}
+          personaId="member"
+          initialSong={{ postId: POST_ID, communityId: COMMUNITY }}
+          read={async () => ({
+            postId: POST_ID,
+            title: "Harbor Lights",
+            audioUrl: "blob:song",
+          })}
+          songs={async () => ({ songs: [], nextCursor: null })}
+          preflight={async () => {
+            preflightCalls++;
+            return mediaMeasuring
+              ? { state: "measuring", song_post_id: POST_ID, retry_after_ms: 5_000 }
+              : {
+                  state: "ready",
+                  song_post_id: POST_ID,
+                  audio_revision: 1,
+                  canonical_duration_samples: samples,
+                  interval_policy: {
+                    min_clip_duration_samples: 3 * 48_000,
+                    max_clip_duration_samples: 15 * 48_000,
+                    policy_revision: 1,
+                    sample_rate_hz: 48_000,
+                  },
+                  interval: { accepted: true },
+                };
+          }}
+          store={createMemoryExcerptDraftStore()}
+        />
+      ),
+      videoHost,
+    ),
+  );
+  await waitUntil(() => {
+    expect(videoHost.querySelector("audio")).not.toBeNull();
+    expect(videoHost.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("measuring");
+  });
+  const audio = videoHost.querySelector("audio")!;
+  Object.defineProperty(audio, "duration", { configurable: true, value: 20 });
+  audio.dispatchEvent(new Event("loadedmetadata"));
+  await vi.advanceTimersByTimeAsync(2_000);
+  expect(preflightCalls).toBe(1);
+
+  setNavigatorOnline(false);
+  await vi.advanceTimersByTimeAsync(15_000);
+  await flushMicrotasks();
+  expect(preflightCalls).toBe(1);
+  expect(videoHost.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("measuring");
+
+  mediaMeasuring = false;
+  setNavigatorOnline(true);
+  await waitUntil(() => {
+    expect(videoHost.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("ready");
+  });
+  expect(preflightCalls).toBe(2);
+});
+
+test("a phone that wakes after six minutes without a connection stays waiting until online, then asks once before checking the five-minute cap", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+
+  const mountKaraoke = (isReady: () => boolean) => {
+    const song = vi.fn(async () => {
+      if (isReady()) return readyKaraokeSong();
+      throw new LearningServiceError(404, "karaoke_preparing", "preparing");
+    });
+    const host = document.body.appendChild(document.createElement("div"));
+    const stop = render(
+      () => (
+        <KaraokePage
+          postId={POST_ID}
+          title="Harbor Lights"
+          account={ACCOUNT}
+          csrf={CSRF}
+          serviceMode="internal"
+          signInPermission
+          port={{
+            playbackUrl: () => undefined,
+            song,
+            attempt: vi.fn(async () => ({ state: "none" as const })),
+            ticket: vi.fn(async () => {
+              throw new Error("unused");
+            }),
+            request: async () => {
+              throw new Error("unused");
+            },
+            dispose: vi.fn(),
+          }}
+          createCapture={idleCapture}
+          onExit={() => {}}
+        />
+      ),
+      host,
+    );
+    disposers.push(stop);
+    return {
+      host,
+      song,
+      unmount: () => {
+        stop();
+        disposers.pop();
+        host.remove();
+      },
+    };
+  };
+
+  // Case 1: wakes after 6 minutes still offline, keeps waiting with exit available, then opens when online arrives.
+  let ready = false;
+  const first = mountKaraoke(() => ready);
+  await waitUntil(() => {
+    expect(first.host.querySelector("h1")?.textContent?.trim()).toBe("Getting Karaoke ready");
+  });
+  expect(first.song).toHaveBeenCalledTimes(1);
+
+  setDocumentVisibility("hidden");
+  setNavigatorOnline(false);
+  await vi.advanceTimersByTimeAsync(6 * 60_000);
+  await flushMicrotasks();
+  expect(first.song).toHaveBeenCalledTimes(1);
+
+  // Waking still offline sends nothing and does not end the wait.
+  setDocumentVisibility("visible");
+  await vi.advanceTimersByTimeAsync(30_000);
+  await flushMicrotasks();
+  expect(first.song).toHaveBeenCalledTimes(1);
+  expect(first.host.querySelector("h1")?.textContent?.trim()).toBe("Getting Karaoke ready");
+  expect(first.host.textContent).toContain("It opens by itself.");
+  expect(first.host.querySelector('button[aria-label="Back"]')).not.toBeNull();
+  expect([...first.host.querySelectorAll("button")].map((b) => b.textContent?.trim())).not.toContain("Try again");
+
+  // Reconnecting asks once immediately and opens the finished song.
+  ready = true;
+  setNavigatorOnline(true);
+  await waitUntil(() => {
+    expect(first.host.textContent).toContain("Meet me by the old harbor");
+  });
+  expect(first.song).toHaveBeenCalledTimes(2);
+  first.unmount();
+
+  // Case 2: wakes after 6 minutes still offline, reconnects while still preparing -> asks once, then ends in Try again.
+  const second = mountKaraoke(() => false);
+  await waitUntil(() => {
+    expect(second.host.querySelector("h1")?.textContent?.trim()).toBe("Getting Karaoke ready");
+  });
+  expect(second.song).toHaveBeenCalledTimes(1);
+
+  setDocumentVisibility("hidden");
+  setNavigatorOnline(false);
+  await vi.advanceTimersByTimeAsync(6 * 60_000);
+  setDocumentVisibility("visible");
+  await vi.advanceTimersByTimeAsync(30_000);
+  await flushMicrotasks();
+  expect(second.song).toHaveBeenCalledTimes(1);
+  expect(second.host.querySelector("h1")?.textContent?.trim()).toBe("Getting Karaoke ready");
+
+  setNavigatorOnline(true);
+  await flushMicrotasks();
+  expect(second.song).toHaveBeenCalledTimes(2);
+  await waitUntil(() => {
+    expect(second.host.querySelector("h1")?.textContent?.trim()).toBe("This takes longer than usual");
+  });
+  expect(
+    [...second.host.querySelectorAll("button")].some(
+      (b) => b.textContent?.trim() === "Try again",
+    ),
+  ).toBe(true);
+  await vi.advanceTimersByTimeAsync(60_000);
+  await flushMicrotasks();
+  expect(second.song).toHaveBeenCalledTimes(2);
+  second.unmount();
+
+  // Case 3: online returns first while still hidden after 6 minutes; showing the page comes last and asks once.
+  let thirdReady = false;
+  const third = mountKaraoke(() => thirdReady);
+  await waitUntil(() => {
+    expect(third.host.querySelector("h1")?.textContent?.trim()).toBe("Getting Karaoke ready");
+  });
+  setDocumentVisibility("hidden");
+  setNavigatorOnline(false);
+  await vi.advanceTimersByTimeAsync(6 * 60_000);
+  setNavigatorOnline(true);
+  await vi.advanceTimersByTimeAsync(30_000);
+  await flushMicrotasks();
+  expect(third.song).toHaveBeenCalledTimes(1);
+
+  thirdReady = true;
+  setDocumentVisibility("visible");
+  await waitUntil(() => {
+    expect(third.host.textContent).toContain("Meet me by the old harbor");
+  });
+  expect(third.song).toHaveBeenCalledTimes(2);
+  third.unmount();
 });

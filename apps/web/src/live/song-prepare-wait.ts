@@ -29,10 +29,9 @@ export function createPreparePoller(options: {
   let waiting = false;
   let disposed = false;
 
-  const isHidden = () =>
-    typeof document !== "undefined" && document.visibilityState === "hidden";
-  const isOffline = () =>
-    typeof navigator !== "undefined" && navigator.onLine === false;
+  const isPaused = () =>
+    (typeof document !== "undefined" && document.visibilityState === "hidden") ||
+    (typeof navigator !== "undefined" && navigator.onLine === false);
 
   const clearTimer = () => {
     if (timer !== undefined) clearTimeout(timer);
@@ -40,7 +39,7 @@ export function createPreparePoller(options: {
   };
 
   const arm = () => {
-    if (disposed || !waiting || isHidden()) return;
+    if (disposed || !waiting || isPaused()) return;
     const now = Date.now();
     const elapsed = startedAt === null ? 0 : Math.max(0, now - startedAt);
     if (elapsed >= maxMs) {
@@ -54,18 +53,16 @@ export function createPreparePoller(options: {
     clearTimer();
     timer = setTimeout(() => {
       timer = undefined;
-      if (disposed || !waiting || isHidden()) return;
+      if (disposed || !waiting || isPaused()) return;
       waiting = false;
       options.onRetry();
     }, delay);
   };
 
-  const onVisibility = () => {
+  const onAvailability = () => {
     if (disposed || !waiting) return;
-    if (isHidden()) {
+    if (isPaused()) {
       clearTimer();
-    } else if (isOffline()) {
-      arm();
     } else {
       clearTimer();
       waiting = false;
@@ -73,18 +70,12 @@ export function createPreparePoller(options: {
     }
   };
 
-  const onOnline = () => {
-    if (disposed || !waiting || isHidden()) return;
-    clearTimer();
-    waiting = false;
-    options.onRetry();
-  };
-
   if (typeof document !== "undefined") {
-    document.addEventListener("visibilitychange", onVisibility);
+    document.addEventListener("visibilitychange", onAvailability);
   }
   if (typeof window !== "undefined") {
-    window.addEventListener("online", onOnline);
+    window.addEventListener("online", onAvailability);
+    window.addEventListener("offline", onAvailability);
   }
 
   return {
@@ -92,6 +83,11 @@ export function createPreparePoller(options: {
       if (disposed) return;
       const now = Date.now();
       if (startedAt === null) startedAt = now;
+      if (isPaused()) {
+        clearTimer();
+        waiting = true;
+        return;
+      }
       if (now - startedAt >= maxMs) {
         clearTimer();
         waiting = false;
@@ -99,8 +95,7 @@ export function createPreparePoller(options: {
         return;
       }
       waiting = true;
-      if (!isHidden()) arm();
-      else clearTimer();
+      arm();
     },
     cancel() {
       clearTimer();
@@ -117,10 +112,11 @@ export function createPreparePoller(options: {
       clearTimer();
       waiting = false;
       if (typeof document !== "undefined") {
-        document.removeEventListener("visibilitychange", onVisibility);
+        document.removeEventListener("visibilitychange", onAvailability);
       }
       if (typeof window !== "undefined") {
-        window.removeEventListener("online", onOnline);
+        window.removeEventListener("online", onAvailability);
+        window.removeEventListener("offline", onAvailability);
       }
     },
   };
