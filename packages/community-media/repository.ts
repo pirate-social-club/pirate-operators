@@ -21,6 +21,7 @@ const defaultQuota = {
   perAccount: 5,
   perCommunity: 100,
   perAccountDaily: 20,
+  perAccountDailyDances: 40,
   perCommunityDaily: 200,
   bytesPerCommunity: 4 * 1024 * 1024 * 1024,
 };
@@ -115,11 +116,11 @@ function spaceLimit(
  * the statement that records it. Itself it does not count. Each names its own
  * refusal. None looks at a member's posted videos beyond today's, and a community that is over a limit keeps all it has. */
 export function mediaCapacity(record: MediaRecord, quota?: Partial<MediaQuota>) {
-  const { perAccount, perCommunity, perAccountDaily, bytesPerCommunity } = {
+  const { perAccount, perCommunity, perAccountDaily, perAccountDailyDances, bytesPerCommunity } = {
     ...defaultQuota,
     ...quota,
   };
-  for (const value of [perAccount, perCommunity, perAccountDaily, bytesPerCommunity])
+  for (const value of [perAccount, perCommunity, perAccountDaily, perAccountDailyDances, bytesPerCommunity])
     requireMedia(
       Number.isSafeInteger(value) && value > 0,
       "media_quota_unconfigured",
@@ -156,6 +157,17 @@ export function mediaCapacity(record: MediaRecord, quota?: Partial<MediaQuota>) 
         AND (state NOT IN ('withdrawn','revoked','expired','failed')
           OR json_extract(body,'$.videoPost') IS NOT NULL)`),
       values: [communityId, id, accountId, createdAt - DAY_MS, perAccountDaily],
+    });
+  // Each dance that was sent to be judged is work for the owner, also one that was
+  // taken back since. A take that was discarded or has failed is none.
+  if (record.purpose === "private-review")
+    limits.push({
+      code: "media_capacity_full_today",
+      sql: count(`account_id=? AND purpose='private-review'
+        AND json_extract(body,'$.createdAt') > ?
+        AND (state NOT IN ('withdrawn','revoked','expired','failed')
+          OR json_extract(body,'$.submissionId') IS NOT NULL)`),
+      values: [communityId, id, accountId, createdAt - DAY_MS, perAccountDailyDances],
     });
   return {
     sql: limits.map((limit) => limit.sql).join(" AND "),

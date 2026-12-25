@@ -33,7 +33,8 @@ export async function communityNotificationsApi(
   insist(request.method === "GET", "method_not_allowed", 405);
   insist(!new URL(request.url).search, "invalid_request", 400);
   const { db, context } = ports,
-    session = await accountSession(request, db, context),
+    // A winner has 30 days for the claim, also while the account is blocked.
+    session = await accountSession(request, db, context, undefined, { evenBlocked: true }),
     wallet = session.wallet.toLowerCase(),
     now = (ports.now ?? Date.now)();
   const [prizes, dances, videos, removals, waiting] = await Promise.all([

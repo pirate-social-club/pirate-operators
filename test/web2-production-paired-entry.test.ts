@@ -930,7 +930,7 @@ test("production paired wizard drives consumed registration through managed atta
           db.prepare("CREATE TABLE native_application_original(singleton INTEGER PRIMARY KEY, original_digest TEXT NOT NULL, original_json TEXT NOT NULL)"),
           db.prepare("CREATE TABLE native_binding_guards(id TEXT PRIMARY KEY, valid INTEGER NOT NULL CHECK(valid=1))"),
         ]);
-        for (const name of ["0001_setup.sql", "0002_first_song.sql"]) {
+        for (const name of ["0001_setup.sql", "0002_first_song.sql", "0008_karaoke.sql"]) {
           const migration = await readFile("apps/community-wizard/infra/migrations/" + name, "utf8");
           await db.batch(migration.split(";").map(sql => sql.trim()).filter(Boolean).map(sql => db.prepare(sql)));
         }

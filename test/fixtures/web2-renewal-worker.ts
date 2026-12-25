@@ -227,7 +227,7 @@ export async function checkRenewedWorker(
           "CREATE TABLE native_binding_guards(id TEXT PRIMARY KEY, valid INTEGER NOT NULL CHECK(valid=1))",
         ])
           await db.prepare(sql).run();
-        for (const file of ["0001_setup.sql", "0002_first_song.sql"]) {
+        for (const file of ["0001_setup.sql", "0002_first_song.sql", "0008_karaoke.sql"]) {
           const lines = (
             await readFile(
               "apps/community-wizard/infra/migrations/" + file,

@@ -3,6 +3,7 @@
  * leases that recheck the exact ready routine resource and canonical song on
  * every grant. */
 import type { PublicClient } from "viem";
+import { isBlocked } from "../packages/community/blocks.ts";
 import { bytes32, CommunityError, insist, integer } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { isVideoPostUnavailable, verifiedVideo } from "../packages/community-media/video-post.ts";
@@ -75,8 +76,8 @@ export function createCommunityMediaReferenceAccess(input: {
 
     const row = await input.db
       .prepare(
-        `SELECT revision,state,purpose,expires_at,body FROM community_media
-        WHERE id=? AND community_id=?`,
+        `SELECT revision,state,purpose,expires_at,body,${isBlocked("account_id")} AS blocked
+        FROM community_media WHERE id=? AND community_id=?`,
       )
       .bind(resourceId, communityId)
       .first<{
@@ -85,8 +86,11 @@ export function createCommunityMediaReferenceAccess(input: {
         purpose: string;
         expires_at: number;
         body: string;
+        blocked: number;
       }>();
     insist(row, "dance_reference_unavailable", 404);
+    // The list of dances passes over it, and its video would not play.
+    insist(!row.blocked, "dance_public_reference_unavailable", 410);
 
     const record = JSON.parse(row.body) as MediaRecord;
     insist(

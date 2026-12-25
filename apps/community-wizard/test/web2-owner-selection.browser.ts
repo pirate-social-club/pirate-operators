@@ -1117,7 +1117,8 @@ for (const scenario of ["slow", "denied", "changed", "driver denied", "driver dr
       expect(signed).toHaveLength(reached ? 1 : 0);
       expect(events.filter(event => event.event === "waiting").map(event => event.gate))
         .toEqual(reached ? ["enable_publishing"] : []);
-      expect(posts).toEqual(scenario === "slow" ? ["publishing-authorize", "publishing-attach"] : []);
+      // Once the community is live, the driver presses Skip on the Telegram step.
+      expect(posts).toEqual(scenario === "slow" ? ["publishing-authorize", "publishing-attach", "telegram-skip"] : []);
       expect(f.attachmentEffects()).toBe(scenario === "slow" ? 1 : 0);
       expect((await f.state()).publishing).toMatchObject({
         typedData: original.publishing!.typedData, selection: original.publishing!.selection,

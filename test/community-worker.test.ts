@@ -52,6 +52,7 @@ test("compiled community Worker reaches its native health adapter in workerd and
       "0002_first_song.sql",
       "0003_publication_journal.sql",
       "0004_creator_connection.sql",
+      "0008_karaoke.sql",
     ]) {
       const sql = await readFile(
         `apps/community-wizard/infra/migrations/${name}`,

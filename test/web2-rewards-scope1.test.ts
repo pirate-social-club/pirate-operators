@@ -76,6 +76,7 @@ import {
 } from "../packages/study/private-v5.ts";
 import type { CommunityNotifications } from "../apps/web/src/api-contract.ts";
 import { communityMigrations } from "../harness/package-migrations.ts";
+import { blockKey } from "../packages/community/blocks.ts";
 import { probeWeb2RewardsScope1 } from "../harness/probe-web2-rewards-scope1.ts";
 import {
   initializeWeb2Schema,
@@ -2430,6 +2431,11 @@ test(
       const [otherPrize] = await notices(karaokeLearner);
       assert.notEqual(otherPrize!.id, prize.id);
       assert.deepEqual(await notices(operator), []);
+      // A blocked winner is still told, because the days for the claim go on.
+      const blocked = blockKey(studyLearner.accountId);
+      await env.DB.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'1')").bind(blocked).run();
+      assert.deepEqual(await notices(studyLearner), [prize]);
+      await env.DB.prepare("DELETE FROM karaoke_state WHERE key=?").bind(blocked).run();
 
       // Only the wallet that pays is told so, and only while Rewards is chosen.
       const paysPrizes = async (user: typeof studyLearner, customEnv = env) => {

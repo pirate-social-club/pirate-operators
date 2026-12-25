@@ -41,6 +41,7 @@ const scenarios = {
   prepared: "an acknowledged ticket without a socket closes empty",
   reservation: "Rewards off recovers a private reservation before owner insertion",
   owner: "Rewards off recovers a private reservation after owner insertion",
+  blocked: "a blocked singer gets no ticket, no reload and no new socket",
   withdrawn: "a take left on a withdrawn song never blocks another song",
 } as const;
 for (const scenario of Object.keys(scenarios) as (keyof typeof scenarios)[])
@@ -148,6 +149,34 @@ async function mounted(t: import("node:test").TestContext, scenario?: keyof type
       };
     };
     const first = singer(owner), second = singer(other);
+    if (scenario === "blocked") {
+      const controller = await f.login("controller"),
+        block = async (blocked: boolean) => {
+          const { authorId } = other.session as typeof other.session & { authorId: string };
+          const answer = await controller.write("/api/profile/operator/block/" + authorId, "POST",
+            JSON.stringify({ blocked }), { "content-type": "application/json" });
+          assert.equal(answer.status, 200, await answer.clone().text());
+        };
+      assert.equal((await second.create()).status, 200);
+      const { ticketId } = (await second.held())!.open!;
+      // The proof is wrong on purpose: what the operator says shows that it was asked.
+      const connect = async () => {
+        const answer = await app.fetch(`/attempt?ticketId=${ticketId}&proof=0x${"1".repeat(130)}`,
+          { headers: { upgrade: "websocket" } });
+        return [answer.status, (await answer.json() as { error: string }).error];
+      };
+      const open = await connect();
+      assert.equal(open[0], 409);
+      await block(true);
+      // As for an old ticket: its id is public, and nobody else learns of the block.
+      assert.deepEqual(await connect(), [400, "expired_ticket"]);
+      for (const answer of [await second.create(), await second.reload()])
+        assert.deepEqual([answer.status, await answer.json()], [403, { error: "account_blocked" }]);
+      await block(false);
+      assert.deepEqual(await connect(), open);
+      assert.equal((await second.reload()).status, 200);
+      return;
+    }
     if (scenario === "withdrawn") {
       operator.HISTORY_RETENTION_DAYS = "30"; // The operator needs it to close a take.
       await f.publish(owner);

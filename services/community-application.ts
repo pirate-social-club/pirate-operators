@@ -55,6 +55,7 @@ import { canonicalPath, communityPinSourcePath } from "../packages/recognition/c
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityInstallFile } from "./community-install-files.ts";
 import { communityNotificationsApi } from "./community-notifications.ts";
+import { lastPrizeWallets, prizeWallets, rememberPrizeWallets } from "./community-account-block.ts";
 import { removeEarlyPins } from "./early-pin-removal.ts";
 import { cancelEndedSongs } from "./ended-song-cancel.ts";
 import { ScheduledJobs, urgent, usual } from "./scheduled-jobs.ts";
@@ -275,7 +276,7 @@ import {
   rewardsCommunityApi,
   type RewardsApiPorts,
 } from "./rewards-community-api.ts";
-import { rewardProfile } from "../packages/rewards/validation.ts";
+import { rewardProfile, web2RewardProfile } from "../packages/rewards/validation.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { quicknetRewards, settledQuicknetRewards } from "./quicknet-rewards.ts";
 import { quicknetKaraokeReads } from "./quicknet-karaoke.ts";
@@ -300,6 +301,7 @@ import {
 } from "./community-private-dance.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { mediaRoom, readMediaDisk, settledMediaRoom } from "../packages/community-media/room.ts";
+import { isBlocked } from "../packages/community/blocks.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
@@ -2404,6 +2406,12 @@ async function communityFetchBusiness(
       context,
       freshController: async () =>
         checkedConfiguration(await freshAuthority(ports, deployment)()).controller,
+      unblockable: async () => [
+        ...(env.REWARDS_PROFILE_JSON
+          ? prizeWallets(web2RewardProfile(env.REWARDS_PROFILE_JSON))
+          : await lastPrizeWallets(env.DB)),
+        liveHostWallet(env) ?? "",
+      ].filter(Boolean),
       publicPosts: async (authorId, page) => {
         const current = await configuration();
         return {
@@ -2413,6 +2421,7 @@ async function communityFetchBusiness(
       },
       now: ports.now,
       media: env.MEDIA,
+      room: () => mediaRoom(env.COMMUNITY_PIN_SERVICE, context.origin),
     });
     if (profileResponse) {
       for (const [name, value] of security)
@@ -2473,7 +2482,8 @@ async function communityFetchBusiness(
       insist(false, "not_found", 404);
     }
     if (request.method === "GET" && url.pathname === "/api/session") {
-      const session = await timing.measure("account", () => accountSession(request, env.DB, context)),
+      const session = await timing.measure("account", () =>
+          accountSession(request, env.DB, context, undefined, { evenBlocked: true })),
         // None of these needs another one.
         [[creator, pendingConnection], sessionConfig] = await Promise.all([
           timing.measure("member_rows", () => Promise.all([
@@ -2547,7 +2557,7 @@ async function communityFetchBusiness(
     }
     if (url.pathname === "/api/logout") {
       insist(request.method === "POST", "method_not_allowed", 405);
-      const session = await authenticatedWrite(request, env.DB, context);
+      const session = await authenticatedWrite(request, env.DB, context, { evenBlocked: true });
       await env.DB.prepare(
         "DELETE FROM community_sessions WHERE session_hash=?",
       )
@@ -3124,6 +3134,14 @@ async function communityFetchBusiness(
         400,
       );
       insist(env.KARAOKE_OPERATOR, "karaoke_unavailable", 503);
+      // The socket has its ticket's key and no session, so its owner is asked here.
+      const owner = await env.DB.prepare(
+        `SELECT ${isBlocked("json_extract(owner.value,'$.accountId')")} AS blocked FROM karaoke_state owner WHERE owner.key=?`,
+      )
+        .bind("karaokeTicketOwner:" + url.searchParams.get("ticketId"))
+        .first<{ blocked: number }>();
+      // Ticket ids are public, so this is the operator's answer for an old ticket.
+      insist(!owner?.blocked, "expired_ticket", 400);
       return env.KARAOKE_OPERATOR.fetch(
         new Request(`http://operator/attempt${url.search}`, request),
       );
@@ -3957,6 +3975,7 @@ async function maintainWeb2Rewards(
   if (!privatePractice?.activities.rewards) return;
   const profile = requirePrivateRewards(env, privatePractice);
   validateWeb2RewardsPolicy(env, profile);
+  await rememberPrizeWallets(env.DB, profile);
   if (profile.mode === "quicknet-6343") {
     if (!await quicknetProgramStarted(env, profile)) return;
     try {

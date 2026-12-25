@@ -95,9 +95,28 @@ test("a warm page asks once about its authors and hides a blocked one at once", 
     await giveTo(third);
     assert.deepEqual(await feed(), { ids: ours, chainReads: 0 });
     const clip = await f.application.fetch(`/api/media/${theirs[0]}/playback`, { headers: { cookie: owner.cookie } });
-    assert.deepEqual([clip.status, await clip.json()], [403, { error: "media_account_inactive" }]);
+    assert.deepEqual([clip.status, await clip.json()], [410, { error: "media_unavailable" }]);
     await giveTo(other);
     assert.deepEqual(await feed(), { ids, chainReads: 0 });
+  });
+
+  await t.test("the owner's block hides all videos of the account, and its end brings them back", async () => {
+    const controller = await f.login("controller"),
+      author = (await db.prepare("SELECT author_id FROM community_accounts WHERE account_id=?")
+        .bind(other).first<string>("author_id"))!,
+      block = async (blocked: boolean) => {
+        const answer = await controller.write("/api/profile/operator/block/" + author, "POST",
+          JSON.stringify({ blocked }), { "content-type": "application/json" });
+        assert.deepEqual([answer.status, await answer.json()], [200, { blocked }]);
+      },
+      play = () => f.application.fetch(`/api/media/${theirs[0]}/playback`);
+    await block(true);
+    assert.deepEqual(await feed(), { ids: ours, chainReads: 0 });
+    const clip = await play();
+    assert.deepEqual([clip.status, await clip.json()], [410, { error: "media_unavailable" }]);
+    await block(false);
+    assert.deepEqual(await feed(), { ids, chainReads: 0 });
+    assert.equal((await play()).status, 200);
   });
 
   await t.test("the answer for many accounts is the one each of them gets alone", async () => {
