@@ -45,6 +45,8 @@ async function readBody(req: http.IncomingMessage): Promise<Buffer> {
 interface FixtureState {
   signedIn: boolean;
   publicResults?: "on" | "off" | "unavailable";
+  sessionCommunityId?: string;
+  omitSessionCommunityId?: boolean;
   sessionReturns401EvenWhenSignedIn?: boolean;
   capabilitiesGate?: Promise<void> | null;
   sessionGate?: Promise<void> | null;
@@ -52,6 +54,7 @@ interface FixtureState {
   challengeAddresses?: string[];
   verifiedChallengeIds: string[];
   publicResultsOnCalls: number;
+  requestedPaths?: string[];
   /** How often a sign-in is refused because the chain has not confirmed. */
   waits?: number;
 }
@@ -64,6 +67,7 @@ async function startLiveFixture(state: FixtureState) {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const p = url.pathname;
     const m = req.method ?? "GET";
+    state.requestedPaths?.push(p);
 
     if (p === "/.well-known/pirate-client.json") {
       return json(res, 200, {
@@ -111,6 +115,9 @@ async function startLiveFixture(state: FixtureState) {
         return json(res, 401, { error: "session_required" });
       return json(res, 200, {
         authenticated: true,
+        ...(state.omitSessionCommunityId
+          ? {}
+          : { communityId: state.sessionCommunityId ?? COMMUNITY_ID }),
         authorId: AUTHOR_ID,
         mossAddress: WALLET_ADDRESS,
         csrf: "fixture-csrf",
@@ -383,6 +390,7 @@ test("desktop sign-in clicking inside real MOSS iframe completes on first click 
     challengeIds: [],
     verifiedChallengeIds: [],
     publicResultsOnCalls: 0,
+    requestedPaths: [],
   };
   const srv = await startLiveFixture(state);
   await routeInteractiveMoss(page);
@@ -411,6 +419,12 @@ test("desktop sign-in clicking inside real MOSS iframe completes on first click 
     await expect(
       page.getByRole("button", { name: "Sign in", exact: true }),
     ).toHaveCount(0);
+    const count = (path: string) =>
+      state.requestedPaths!.filter((entry) => entry === path).length;
+    expect(count("/.well-known/pirate-client.json")).toBe(1);
+    expect(count("/api/public/community")).toBe(1);
+    expect(count("/api/capabilities")).toBe(1);
+    expect(count("/api/session")).toBe(2);
   } finally {
     await srv.close();
   }
@@ -783,6 +797,7 @@ test("sign-in works while /api/capabilities is still pending without showing una
     challengeIds: [],
     verifiedChallengeIds: [],
     publicResultsOnCalls: 0,
+    requestedPaths: [],
   };
   const srv = await startLiveFixture(state);
   await routeInteractiveMoss(page);
@@ -809,6 +824,12 @@ test("sign-in works while /api/capabilities is still pending without showing una
         .filter({ hasText: "Signed in" }),
     ).toBeVisible({ timeout: 5000 });
     expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
+    const count = (path: string) =>
+      state.requestedPaths!.filter((entry) => entry === path).length;
+    expect(count("/.well-known/pirate-client.json")).toBe(1);
+    expect(count("/api/public/community")).toBe(1);
+    expect(count("/api/capabilities")).toBe(1);
+    expect(count("/api/session")).toBe(2);
   } finally {
     releaseCapabilities();
     await srv.close();

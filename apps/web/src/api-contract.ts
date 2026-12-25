@@ -49,6 +49,10 @@ export interface CreatorConnectionView {
 }
 export interface CommunitySessionView {
   authenticated: true;
+  /** Present when the server verified full community configuration for this
+   * session; omitted on slow-chain/degraded or older servers so sign-in falls
+   * back to a full refresh. */
+  communityId?: string;
   authorId: string;
   mossAddress: string;
   csrf: string;

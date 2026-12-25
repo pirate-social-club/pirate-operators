@@ -1935,7 +1935,7 @@ async function communityFetchBusiness(
       return { config, ports: runtime };
     };
     const ready = () => checkReleaseReady();
-    const resolveDanceRuntime = async (knownConfig: CommunityConfig) => {
+    const resolveDanceRuntime = async (knownConfig: CommunityConfig, onDegraded?: () => void) => {
       if (
         !ports.privateDance ||
         (web2 &&
@@ -1961,6 +1961,7 @@ async function communityFetchBusiness(
         }
         return runtime;
       } catch {
+        onDegraded?.();
         return null;
       }
     };
@@ -1970,6 +1971,7 @@ async function communityFetchBusiness(
       accountId: string,
       wallet: string,
       knownConfig?: CommunityConfig | null,
+      onDegraded?: () => void,
     ) => {
       try {
         const config =
@@ -1992,7 +1994,12 @@ async function communityFetchBusiness(
         )
           .bind(accountId)
           .first());
-      } catch {
+      } catch (error) {
+        if (!(error instanceof CommunityError && (
+          error.code === "owner_publication_only" ||
+          error.code === "owner_runtime_unconfigured" ||
+          error.code === "owner_authorization_outside_window"
+        ))) onDegraded?.();
         return false;
       }
     };
@@ -2002,6 +2009,7 @@ async function communityFetchBusiness(
     const sessionDanceBootstrap = async (
       wallet: string,
       knownConfig?: CommunityConfig | null,
+      onDegraded?: () => void,
     ) => {
       try {
         const config =
@@ -2018,9 +2026,10 @@ async function communityFetchBusiness(
             env.DANCE_PRODUCTION_INPUTS !== undefined)
         )
           return false;
-        const runtime = await resolveDanceRuntime(config);
+        const runtime = await resolveDanceRuntime(config, onDegraded);
         return Boolean(runtime?.privateV2);
       } catch {
+        onDegraded?.();
         return false;
       }
     };
@@ -2579,11 +2588,13 @@ async function communityFetchBusiness(
           ])),
           timing.measure("configuration", () => configuration(true)).catch(() => null),
         ]);
+      let sessionDegraded = false;
+      const onDegraded = () => { sessionDegraded = true; };
       const [publisher, danceBootstrap] = ports.onlySlow?.()
         ? [false, false]
         : await Promise.all([
-            sessionPublisher(session.account_id, session.wallet, sessionConfig),
-            sessionDanceBootstrap(session.wallet, sessionConfig),
+            sessionPublisher(session.account_id, session.wallet, sessionConfig, onDegraded),
+            sessionDanceBootstrap(session.wallet, sessionConfig, onDegraded),
           ]);
       const hostAvailable = () => {
         if (!livePaymentSelected(env, ports)) return isLiveHost(env, session.wallet);
@@ -2604,6 +2615,9 @@ async function communityFetchBusiness(
       const liveHost = hostAvailable();
       const view: CommunitySessionView = {
         authenticated: true,
+        ...(sessionConfig && !ports.onlySlow?.() && !sessionDegraded
+          ? { communityId: context.communityId }
+          : {}),
         authorId: session.author_id,
         mossAddress: session.wallet,
         csrf: session.csrf_token,
