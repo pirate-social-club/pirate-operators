@@ -67,6 +67,9 @@ interface CommunityAuthorityState {
   /** Monotonic invalidation counter: increments whenever the community's
    * authority changes to a newer/different configuration or is retired/refused. */
   generation: number;
+  /** Monotonic count of accepted settled configuration observations, used to
+   * fence earlier provisional proofs even when the same settled revision repeats. */
+  settledEpoch: number;
   /** Highest configurationRevision accepted so far (-1 before any observation). */
   revision: number;
   /** Canonical JSON of the currently active configuration, or undefined after retirement. */
@@ -107,6 +110,7 @@ function communityAuthorityState(
   if (!state) {
     state = {
       generation: 0,
+      settledEpoch: 0,
       revision: -1,
       canonical: undefined,
       observedAt: -Infinity,
@@ -128,6 +132,11 @@ function communityAuthorityState(
 /** Current authority generation for this community in the shared store. */
 export function authorityGeneration(store: PublicResultStore, communityId: string): number {
   return communityAuthorityState(store, communityId).generation;
+}
+
+/** Monotonic count of accepted settled configuration observations for this community. */
+export function authoritySettledEpoch(store: PublicResultStore, communityId: string): number {
+  return communityAuthorityState(store, communityId).settledEpoch;
 }
 
 /** Whether a configuration and captured generation are still the store's active authority. */
@@ -167,6 +176,7 @@ export function observeConfiguration(
     ) {
       return { accepted: false, generation: state.generation };
     }
+    state.settledEpoch++;
     return { accepted: true, generation: state.generation };
   }
 
@@ -174,6 +184,7 @@ export function observeConfiguration(
   // the first settled observation, so earlier provisional proofs are fenced).
   if (nextRevision > state.revision) {
     state.generation++;
+    state.settledEpoch++;
     state.revision = nextRevision;
     state.canonical = nextCanonical;
     state.observedAt = since;
@@ -197,6 +208,7 @@ export function observeConfiguration(
     return { accepted: false, generation: state.generation };
   }
   state.generation++;
+  state.settledEpoch++;
   state.canonical = nextCanonical;
   state.observedAt = since;
   store.retire((value) => {
@@ -391,6 +403,15 @@ export function retireSongAudio(
   if (!state) return;
   lruAdd(state.refusedSongs, postId);
   store.refuse(`songaudio:${communityId}:${postId}`, since);
+}
+
+/** Whether `postId` is currently tracked in the community's bounded known-song LRU. */
+export function songAudioKnown(
+  store: PublicResultStore,
+  communityId: string,
+  postId: string,
+): boolean {
+  return communityAuthorityState(store, communityId).knownSongs.has(postId);
 }
 
 /** Records a song as tracked in the bounded LRU without clearing refusal

@@ -42,6 +42,7 @@ import {
   songAudioRefused,
   songAudioTrackingCounts,
   songGenerationFromSnapshot,
+  trackKnownSongAudio,
 } from "../services/public-result-local.ts";
 import { publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
 import {
@@ -1204,7 +1205,11 @@ test("provisional configuration reads never latch a higher revision ahead of set
 
   // 1. Provisional rev 2 on `latest` before `safe` must succeed live without
   // caching or latching state.revision = rev2.
-  const provReads = { ...reads, configurationProvisional: async () => true };
+  const provReads = {
+    ...reads,
+    configurationHistory: async () => [rev1, rev2],
+    configurationProvisional: async () => true,
+  };
   const provConfig = await publicConfiguration({
     store,
     communityId: rev1.communityId,
@@ -1291,6 +1296,71 @@ test("provisional configuration reads never latch a higher revision ahead of set
   assert.equal(settledAudio.config.configurationRevision, rev1.configurationRevision);
   await settledAudio.revalidate();
   assert.ok(store.peek(`songaudio:${rev1.communityId}:${intent.postId}`));
+
+  // 3. Settled rev 1 -> provisional rev 2 held -> same settled rev 1 repeats:
+  // settledEpoch fences the delayed provisional handle without disturbing settled rev 1.
+  const repeatStore = new PublicResultStore({ now: () => now, unreachable: chainUnreachable });
+  const initialSettled = await publicSongAudio(
+    {
+      store: repeatStore,
+      db,
+      communityId: rev1.communityId,
+      configuration: async () => rev1,
+      reads: settledReads,
+      background: () => {},
+    },
+    intent.postId,
+  );
+  // Drop cached song entry so provisional read runs live while settled rev 1 remains canonical.
+  repeatStore.drop(`songaudio:${rev1.communityId}:${intent.postId}`);
+  const provAfterSettled = await publicSongAudio(
+    {
+      store: repeatStore,
+      db,
+      communityId: rev1.communityId,
+      configuration: async () => rev2,
+      reads: provReads,
+      background: () => {},
+    },
+    intent.postId,
+  );
+  // Fresh settled rev 1 observation (same canonical config, unchanged authorityGeneration)
+  // still bumps settledEpoch and fences provAfterSettled while initialSettled stays valid.
+  await publicConfiguration({
+    store: repeatStore,
+    communityId: rev1.communityId,
+    configuration: async () => rev1,
+    reads: settledReads,
+    renew: true,
+    background: () => {},
+  });
+  await assert.rejects(
+    () => provAfterSettled.revalidate(),
+    (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
+  );
+  await initialSettled.revalidate();
+
+  // 4. Evicting an uncached provisional handle from knownSongs via 1,024 other
+  // songs fails closed with 503 instead of letting a later /proof retire no-op.
+  const evictStore = new PublicResultStore({ now: () => now, unreachable: chainUnreachable });
+  const provBeforeEvict = await publicSongAudio(
+    {
+      store: evictStore,
+      db,
+      communityId: rev1.communityId,
+      configuration: async () => rev2,
+      reads: provReads,
+      background: () => {},
+    },
+    intent.postId,
+  );
+  for (let i = 0; i < 1_024; i++) {
+    trackKnownSongAudio(evictStore, rev1.communityId, `0x${(i + 1).toString(16).padStart(64, "0")}`);
+  }
+  await assert.rejects(
+    () => provBeforeEvict.revalidate(),
+    (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
+  );
 });
 
 test("NTP backward clock step after retireCommunity does not reject fresh same-revision reads", () => {
