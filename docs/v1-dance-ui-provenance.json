@@ -40,16 +40,6 @@
   "producer": [
     {
       "commit": "7949d9cf80a63c7e3a4e2c4220c1c1fb2b171ac7",
-      "path": "apps/web/src/media/reference-capture.tsx",
-      "sha256": "c2e675de6efca6eb78f45da137ac9792210d09ed45efb6f6ada78ec34dd6a607"
-    },
-    {
-      "commit": "7949d9cf80a63c7e3a4e2c4220c1c1fb2b171ac7",
-      "path": "apps/web/src/media/dance-review-surface.tsx",
-      "sha256": "80dfa4c1933253ae2fdb553c06fcf0786f82b4a838679cac8f533378b3bb8b27"
-    },
-    {
-      "commit": "7949d9cf80a63c7e3a4e2c4220c1c1fb2b171ac7",
       "path": "packages/community-media/dance-projection.ts",
       "sha256": "10ec6556355d9e575f4b38d9080134f4157d692bb552335da3e409c144366d58"
     },
