@@ -306,7 +306,7 @@ export const NoReplay: Story = {
     await userEvent.click(start);
     await canvas.findByText("You are live");
     await endLive(canvas);
-    await canvas.findByText("No replay was saved. You can use your storage again.");
+    await canvas.findByText("No replay was saved.");
     await expect(canvas.getByRole("button", { name: "Start again" })).toBeEnabled();
     await expect(canvas.queryByRole("link", { name: "View post" })).toBeNull();
   },

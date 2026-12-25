@@ -1292,7 +1292,8 @@ test("a paid stream that was never published starts again with the same storage"
   await ui.end();
   await advance();
   expect(ending(ui.host)).toMatchObject({ success: false, post: null });
-  expect(ending(ui.host).text).toContain("You can use your storage again.");
+  expect(ending(ui.host).text).toContain("No replay was saved.");
+  expect(ending(ui.host).text).not.toContain("storage");
   const button = (label: string) => [...ui.host.querySelectorAll("button")].find(b => b.textContent?.trim() === label);
   button("Start again")!.click();
   await advance();

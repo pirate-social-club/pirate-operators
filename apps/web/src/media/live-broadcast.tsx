@@ -1244,7 +1244,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
                 <Match when={state().replay === "none"}>
                   <LiveEnding
                     action={props.initialSetup ? words.startAgain : words.close}
-                    line={words.noReplay + (props.initialSetup ? ` ${words.storageAgain}` : "")}
+                    line={words.noReplay}
                     onAction={props.initialSetup ? startAgain : props.onClose}
                     onClose={props.onClose}
                     phase={phase()}
