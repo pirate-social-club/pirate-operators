@@ -19,6 +19,7 @@ const jobNames: Partial<Record<MaintenanceJob, string>> = {
   authority: "Reading the community from the chain",
   drawing: "The prize drawing",
   lost_posts: "Finishing posts",
+  song_manifests: "Recovering songs",
   media: "Finishing videos",
   posts: "Finishing posts",
   live_posts: "Saving live videos",

@@ -4,6 +4,8 @@ One command brings a server to a downloaded release. The owner approves once. Th
 
 If the site has paid Live, update its storage writer first while no Live is running, then run `community-upgrade` below; see [What it does not do](#what-it-does-not-do) for the command.
 
+If a missing song file has already stopped the feed, the upgrade will refuse to start, so restore the file first or ask for help.
+
 You need the commit of the release and its release digest. Get both from the person who approved the release, never from the page of the download, because somebody who can edit that page could change both. Then run:
 
 ```sh

@@ -1,5 +1,6 @@
 import { decodeEventLog, type Hex, type PublicClient } from "viem";
-import { canonical, insist, token } from "./common.ts";
+import { canonical, CommunityError, insist, token } from "./common.ts";
+import { filesLostGuard, postsWithoutFiles, unreadPrefix, unresolvedKey } from "./lost-files.ts";
 import { proofsAtOnce } from "./chain.ts";
 import type { CommunityConfig } from "./config-manifest.ts";
 import { fetchPublicIpfs, type IpfsTransport } from "./ipfs.ts";
@@ -118,10 +119,10 @@ async function placeOnChain(
   for (let attempt = 0; cursor && attempt < 4; attempt++) {
     const { results } = await db
       .prepare(
-        `SELECT DISTINCT CAST(block_number AS INTEGER) AS block,block_hash AS hash FROM public_post_revisions WHERE community_id=? AND CAST(block_number AS INTEGER)<CAST(? AS INTEGER)
+        `SELECT DISTINCT CAST(block_number AS INTEGER) AS block,block_hash AS hash FROM public_post_revisions WHERE community_id IN (?,?) AND CAST(block_number AS INTEGER)<CAST(? AS INTEGER)
          UNION SELECT CAST(next_block AS INTEGER)-1,checkpoint_hash FROM chain_scan_state WHERE chain_id=? AND contract_address=? ORDER BY 1`,
       )
-      .bind(communityId, cursor.next_block, ...earlierKey(profile))
+      .bind(communityId, unresolvedKey(communityId), cursor.next_block, ...earlierKey(profile))
       .all<{ block: number; hash: string }>();
     // A block that is on the chain has all earlier ones below it.
     let good = 0;
@@ -164,7 +165,7 @@ async function placeOnChain(
   insist(!cursor, "public_index_progress_changed", 503);
   return null;
 }
-const eventFor = (
+export const eventFor = (
   row: IndexedPost,
   profile: PostsProfile,
 ): PublicationEvent => ({
@@ -180,10 +181,49 @@ const eventFor = (
   manifestSha256: row.manifest_sha256,
 });
 
+// Hidden like a revoked revision, but distinguishable from its JSON null.
+// Keep the whole event so historical readers and the next retry can find it.
+export const UNRESOLVED = '{"unresolved":true}';
+
+/** Only the current revision can return to the feed. Loss guards belong
+ * to the original publication job, never to later revisions. */
+export const pendingSongs = (db: D1Database, id: string, retryBefore?: number) =>
+  db.withSession("first-primary").prepare(`SELECT ${retryBefore === undefined ? "1" : "p.*"} FROM public_post_revisions p
+    WHERE community_id=?1 AND manifest_json=?2 AND (revision>1 OR NOT EXISTS(
+      SELECT 1 FROM transaction_guards WHERE guard_id=?3||p.post_id))
+    AND NOT EXISTS(SELECT 1 FROM public_post_revisions r WHERE r.community_id IN (?1,?4)
+      AND r.post_id=p.post_id AND r.revision>p.revision)
+    ${retryBefore === undefined ? "LIMIT 1" : `AND (revision>1 OR NOT EXISTS(
+      SELECT 1 FROM transaction_guards WHERE guard_id>=?5||p.post_id||':' AND guard_id<?5||p.post_id||';'
+      AND CAST(substr(guard_id,length(?5||p.post_id)+2) AS INTEGER)>?6))
+      ORDER BY random() LIMIT 8`}`)
+    .bind(unresolvedKey(id), UNRESOLVED, filesLostGuard(id, ""), id,
+      ...(retryBefore === undefined ? [] : [unreadPrefix(id), retryBefore]));
+
+/** After a recovery or rewind, restore each revision no longer hidden by
+ * a later unreadable one. This runs in the transaction that removed the gap. */
+export const revealSongs = (db: D1Database, communityId: string) =>
+  db.prepare(`UPDATE public_post_revisions AS r SET community_id=?1 WHERE community_id=?2
+    AND manifest_json<>?3 AND NOT EXISTS(SELECT 1 FROM public_post_revisions p
+    WHERE p.community_id=?2 AND p.post_id=r.post_id AND p.revision>r.revision AND p.manifest_json=?3)`)
+    .bind(communityId, unresolvedKey(communityId), UNRESOLVED);
+
+/** Only scans shorten gateway waits. A retry gets the entire sequence. */
+export async function readSongManifest(event: PublicationEvent, config: CommunityConfig,
+  transport?: IpfsTransport, deadline?: number) {
+  const document = await fetchPublicIpfs(event.manifestURI, event.manifestSha256, 1024 * 1024, transport, undefined, deadline)
+    .catch((error: unknown) => {
+      if (!(error instanceof CommunityError && error.code === "public_ipfs_unavailable")) throw error;
+    });
+  if (!document) return undefined;
+  const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(document.bytes));
+  return canonical(validatePostForEvent(value, event, config));
+}
+
 /** Songs saved in one step, unless a single block holds more. */
 const SONGS_AT_ONCE = 100;
 /** Bounded, restartable public index. A cursor moves atomically with validated
- * content. When the chain has replaced the block it names, the index goes back to
+ * content or a hidden event. If the saved block was replaced, the index returns to
  * a place that is still there. `restarted` says that none was: the saved cursor
  * is gone, and the caller begins again from the first block it needs. */
 export async function syncPublicPosts(
@@ -213,7 +253,9 @@ export async function syncPublicPosts(
     if (!cursor) return restarted;
   }
   let from = cursor ? BigInt(cursor.next_block) : profile.deploymentBlock;
-  for (let page = 0; page < 8 && from <= head; page++) {
+  let deadline = Infinity;
+  scan: for (let page = 0; page < 8 && from <= head; page++) {
+    if (Date.now() >= deadline) break;
     newest ??= await client.getBlock({ blockNumber: head });
     let to = from + 9999n < head ? from + 9999n : head;
     let [logs, checkpoint] = await together([
@@ -238,15 +280,17 @@ export async function syncPublicPosts(
       checkpoint = await client.getBlock({ blockNumber: to });
     }
     const writes: D1PreparedStatement[] = [];
-    // What an earlier read found in these blocks before they were replaced.
-    writes.push(
-      db
-        .prepare(
-          "DELETE FROM public_post_revisions WHERE community_id=? AND CAST(block_number AS INTEGER) BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)",
-        )
-        .bind(current.communityId, from.toString(), to.toString()),
-    );
+    const lost = songs.length ? await postsWithoutFiles(db, current.communityId) : undefined;
+    let lastBlock: bigint | undefined;
     for (const log of songs) {
+      // Finish a block once started. Leave untried blocks for the next scan.
+      if (log.blockNumber !== lastBlock && Date.now() >= deadline) {
+        if (log.blockNumber === from) break scan;
+        to = log.blockNumber - 1n;
+        checkpoint = await client.getBlock({ blockNumber: to });
+        break;
+      }
+      lastBlock = log.blockNumber;
       const publication = publicationEvent(log.args, profile),
         config = history.find(
           (c) => c.configurationRevision === publication.configurationRevision,
@@ -260,23 +304,12 @@ export async function syncPublicPosts(
         history,
         current,
       );
-      let manifest = "null";
-      if (!revoked) {
-        const { bytes } = await fetchPublicIpfs(
-          publication.manifestURI,
-          publication.manifestSha256,
-          1024 * 1024,
-          transport,
-        );
-        manifest = canonical(
-          validatePostForEvent(
-            JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
-            publication,
-            config,
-          ),
-        );
-      }
-      writes.push(
+      if (deadline === Infinity) deadline = Date.now() + 12_000;
+      const manifest = publication.revision === 1 && lost?.has(publication.postId) ? UNRESOLVED
+        : revoked ? "null" : await readSongManifest(publication, config, transport, Date.now() + 5_000) ?? UNRESOLVED;
+      // The old fork may have this revision on a later page under the other key.
+      writes.push(db.prepare("DELETE FROM public_post_revisions WHERE community_id=? AND post_id=? AND revision=?")
+        .bind(unresolvedKey(current.communityId), publication.postId, publication.revision),
         db
           .prepare(
             `INSERT INTO public_post_revisions(community_id,post_id,revision,author_id,configuration_revision,manifest_uri,manifest_sha256,manifest_json,block_number,block_hash,transaction_hash,log_index,quarantined)
@@ -295,10 +328,17 @@ export async function syncPublicPosts(
             log.blockHash,
             log.transactionHash,
             log.logIndex,
-            revoked ? 1 : 0,
+            revoked || manifest === UNRESOLVED ? 1 : 0,
           ),
       );
+      if (manifest === UNRESOLVED) writes.push(db.prepare(
+        "UPDATE public_post_revisions SET community_id=? WHERE community_id=? AND post_id=? AND revision<=?",
+      ).bind(unresolvedKey(current.communityId), current.communityId, publication.postId, publication.revision));
     }
+    writes.unshift(db.prepare(`DELETE FROM public_post_revisions WHERE community_id IN (?,?)
+      AND CAST(block_number AS INTEGER) BETWEEN CAST(? AS INTEGER) AND CAST(? AS INTEGER)`)
+      .bind(current.communityId, unresolvedKey(current.communityId), from.toString(), to.toString()));
+    writes.push(revealSongs(db, current.communityId));
     insist(
       checkpoint.hash && newest.hash,
       "public_index_block_unavailable",
