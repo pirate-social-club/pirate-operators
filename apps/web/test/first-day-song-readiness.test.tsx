@@ -86,8 +86,26 @@ afterEach(() => {
 });
 
 const flushMicrotasks = async () => {
-  for (let i = 0; i < 6; i++) await Promise.resolve();
+  for (let i = 0; i < 8; i++) {
+    flush();
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  }
   flush();
+};
+
+/** Wait for microtasks and real I/O without advancing Vitest fake timers. */
+const waitUntil = async (assertion: () => void) => {
+  for (let i = 0; i < 40; i++) {
+    flush();
+    try {
+      assertion();
+      return;
+    } catch {
+      await new Promise<void>((resolve) => setImmediate(resolve));
+    }
+  }
+  flush();
+  assertion();
 };
 
 function idleCapture(
@@ -231,7 +249,7 @@ test("Karaoke backs off 5/10/20/30 s, skips /attempt on retries, announces once 
     ),
   );
 
-  await vi.waitFor(() => {
+  await waitUntil(() => {
     expect(host.querySelector("h1")?.textContent?.trim()).toBe("Getting Karaoke ready");
   });
   expect(host.textContent).toContain("It opens by itself.");
@@ -255,9 +273,10 @@ test("Karaoke backs off 5/10/20/30 s, skips /attempt on retries, announces once 
     }
   }
 
-  await vi.waitFor(() => {
+  await waitUntil(() => {
     expect(host.textContent).toContain("Meet me by the old harbor");
   });
+  await flushMicrotasks();
   expect(attempt).toHaveBeenCalledTimes(2);
   expect(host.textContent).not.toContain("Getting Karaoke ready");
   const live = [...host.querySelectorAll<HTMLElement>('[role="status"]')].find(
@@ -307,7 +326,7 @@ test("Karaoke pauses while hidden, checks at once when visible, stops at 5 minut
   );
   disposers.push(stop);
 
-  await vi.waitFor(() => {
+  await waitUntil(() => {
     expect(host.querySelector("h1")?.textContent?.trim()).toBe("جارٍ تجهيز الكاريوكي");
   });
   const status = host.querySelector<HTMLElement>('[role="status"]');
@@ -329,7 +348,7 @@ test("Karaoke pauses while hidden, checks at once when visible, stops at 5 minut
   // Reaching 5 minutes stops polling and shows "This takes longer than usual" + "Try again".
   await vi.advanceTimersByTimeAsync(SONG_PREPARE_MAX_MS);
   await flushMicrotasks();
-  await vi.waitFor(() => {
+  await waitUntil(() => {
     expect(host.querySelector("h1")?.textContent?.trim()).toBe("يستغرق هذا وقتًا أطول من المعتاد");
   });
   const tryAgain = [...host.querySelectorAll("button")].find(
@@ -346,9 +365,10 @@ test("Karaoke pauses while hidden, checks at once when visible, stops at 5 minut
   ready = true;
   tryAgain!.click();
   await flushMicrotasks();
-  await vi.waitFor(() => {
+  await waitUntil(() => {
     expect(host.textContent).toContain("Meet me by the old harbor");
   });
+  await flushMicrotasks();
   const live = [...host.querySelectorAll<HTMLElement>('[role="status"]')].find(
     (node) => node.textContent?.trim() === "الكاريوكي جاهز",
   );
@@ -402,7 +422,7 @@ test("Karaoke shows calm non-polling pages for coming tomorrow and unavailable, 
     );
     disposers.push(stop);
 
-    await vi.waitFor(() => {
+    await waitUntil(() => {
       expect(host.querySelector("h1")?.textContent?.trim()).toBe(expectedTitle);
     });
     expect(host.querySelector('[data-status-glyph="calm"]')).not.toBeNull();
@@ -463,7 +483,7 @@ test("Study backs off 5/10 s, pauses while hidden, times out at 5 minutes, and a
     ),
   );
 
-  await vi.waitFor(() => {
+  await waitUntil(() => {
     expect(host.querySelector("h1")?.textContent?.trim()).toBe("Getting Study ready");
   });
   expect(host.textContent).toContain("It opens by itself.");
@@ -490,7 +510,7 @@ test("Study backs off 5/10 s, pauses while hidden, times out at 5 minutes, and a
   // 5-minute timeout shows "This takes longer than usual" + "Try again".
   await vi.advanceTimersByTimeAsync(SONG_PREPARE_MAX_MS);
   await flushMicrotasks();
-  await vi.waitFor(() => {
+  await waitUntil(() => {
     expect(host.querySelector("h1")?.textContent?.trim()).toBe("This takes longer than usual");
   });
   const tryAgain = [...host.querySelectorAll("button")].find(
@@ -505,9 +525,10 @@ test("Study backs off 5/10 s, pauses while hidden, times out at 5 minutes, and a
   pending = false;
   tryAgain!.click();
   await flushMicrotasks();
-  await vi.waitFor(() => {
+  await waitUntil(() => {
     expect(host.textContent).toContain("Hold me close by the pier");
   });
+  await flushMicrotasks();
   const live = [...host.querySelectorAll<HTMLElement>('[role="status"]')].find(
     (node) => node.textContent?.trim() === "Study is ready",
   );
@@ -547,7 +568,7 @@ test("Study preparing state renders short Arabic RTL, and insufficient_study_lin
     ),
   );
 
-  await vi.waitFor(() => {
+  await waitUntil(() => {
     expect(host.querySelector("h1")?.textContent?.trim()).toBe("جارٍ تجهيز Study");
   });
   const live = host.querySelector<HTMLElement>('[role="status"]');
@@ -558,7 +579,7 @@ test("Study preparing state renders short Arabic RTL, and insufficient_study_lin
   status = 409;
   await vi.advanceTimersByTimeAsync(SONG_PREPARE_DELAYS_MS[0]);
   await flushMicrotasks();
-  await vi.waitFor(() => {
+  await waitUntil(() => {
     expect(host.textContent).toContain("Couldn’t load this lesson");
   });
   expect(calls).toBe(2);
@@ -876,7 +897,10 @@ test("Use this song runs one loop, skips /proof while catalog_pending, times out
     ),
   );
 
-  await vi.waitFor(() => expect(host.querySelector("audio")).not.toBeNull());
+  await waitUntil(() => {
+    expect(host.querySelector("audio")).not.toBeNull();
+    expect(host.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("measuring");
+  });
   const audio = host.querySelector("audio")!;
   Object.defineProperty(audio, "duration", { configurable: true, value: 20 });
   audio.dispatchEvent(new Event("loadedmetadata"));
@@ -884,9 +908,7 @@ test("Use this song runs one loop, skips /proof while catalog_pending, times out
   await vi.advanceTimersByTimeAsync(400);
   await flushMicrotasks();
 
-  await vi.waitFor(() => {
-    expect(host.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("measuring");
-  });
+  expect(host.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("measuring");
   // Exactly one request so far (single loop), and only the initial songReader proof.
   expect(mediaSongCalls).toBe(1);
   expect(proofCalls).toBe(1);
@@ -916,7 +938,7 @@ test("Use this song runs one loop, skips /proof while catalog_pending, times out
   // Reaching 5 minutes ends with failed (clearing Next spinner) + "This takes longer than usual" + "Try again".
   await vi.advanceTimersByTimeAsync(SONG_PREPARE_MAX_MS);
   await flushMicrotasks();
-  await vi.waitFor(() => {
+  await waitUntil(() => {
     expect(host.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("failed");
   });
   expect(plans.at(-1)).toEqual({ kind: "failed", retryable: true, timedOut: true });
@@ -934,7 +956,7 @@ test("Use this song runs one loop, skips /proof while catalog_pending, times out
   pending = false;
   tryAgain!.click();
   await flushMicrotasks();
-  await vi.waitFor(() => {
+  await waitUntil(() => {
     expect(host.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("ready");
   });
   expect(proofCalls).toBe(2);
@@ -980,19 +1002,20 @@ test("Use this song runs one loop, skips /proof while catalog_pending, times out
       host2,
     ),
   );
-  await vi.waitFor(() => expect(host2.querySelector("audio")).not.toBeNull());
+  await waitUntil(() => {
+    expect(host2.querySelector("audio")).not.toBeNull();
+    expect(host2.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("measuring");
+  });
   const audio2 = host2.querySelector("audio")!;
   Object.defineProperty(audio2, "duration", { configurable: true, value: 20 });
   audio2.dispatchEvent(new Event("loadedmetadata"));
   await vi.advanceTimersByTimeAsync(400);
   await flushMicrotasks();
-  await vi.waitFor(() => {
-    expect(host2.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("measuring");
-  });
+  expect(host2.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("measuring");
   measuring = false;
   await vi.advanceTimersByTimeAsync(4_600);
   await flushMicrotasks();
-  await vi.waitFor(() => {
+  await waitUntil(() => {
     expect(host2.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("ready");
   });
   const readyLive = [...host2.querySelectorAll<HTMLElement>('[role="status"]')].find(
@@ -1042,7 +1065,10 @@ test("Use this song preparing and timeout messages render Arabic RTL under ?lang
     ),
   );
 
-  await vi.waitFor(() => expect(host.querySelector("audio")).not.toBeNull());
+  await waitUntil(() => {
+    expect(host.querySelector("audio")).not.toBeNull();
+    expect(host.querySelector("[data-song-plan]")?.getAttribute("data-song-plan")).toBe("measuring");
+  });
   const audio = host.querySelector("audio")!;
   Object.defineProperty(audio, "duration", { configurable: true, value: 20 });
   audio.dispatchEvent(new Event("loadedmetadata"));
@@ -1050,7 +1076,7 @@ test("Use this song preparing and timeout messages render Arabic RTL under ?lang
   await vi.advanceTimersByTimeAsync(400);
   await flushMicrotasks();
 
-  await vi.waitFor(() => {
+  await waitUntil(() => {
     const status = host.querySelector<HTMLElement>('[role="status"]');
     expect(status?.textContent?.trim()).toBe("جارٍ تجهيز هذه الأغنية");
     expect([status?.lang, status?.dir]).toEqual(["ar", "rtl"]);
@@ -1058,7 +1084,7 @@ test("Use this song preparing and timeout messages render Arabic RTL under ?lang
 
   await vi.advanceTimersByTimeAsync(SONG_PREPARE_MAX_MS);
   await flushMicrotasks();
-  await vi.waitFor(() => {
+  await waitUntil(() => {
     const status = host.querySelector<HTMLElement>('[role="status"]');
     expect(status?.textContent?.trim()).toBe("يستغرق هذا وقتًا أطول من المعتاد");
     expect([status?.lang, status?.dir]).toEqual(["ar", "rtl"]);
