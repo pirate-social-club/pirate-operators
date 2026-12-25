@@ -2,7 +2,7 @@
 // errors by kind; the copy lives here so Storybook and the Wizard agree.
 // Reference: Paper "Proposed · Simple setup", flow and recovery rows.
 import { For, Show, createEffect, createSignal } from "solid-js";
-import { Button, IconCheckCircle, IconGlobe, Spinner, cn } from "../design-system.ts";
+import { Button, IconCaretRight, IconCheckCircle, IconGlobe, Spinner, cn } from "../design-system.ts";
 import { HandshakeLogo } from "./setup-marks.tsx";
 import {
   CopyButton,
@@ -12,6 +12,7 @@ import {
   SetupKeyForm,
   SetupRow,
   SetupShell,
+  isArabic,
 } from "./setup-shell.tsx";
 
 interface FieldPageProps {
@@ -66,6 +67,10 @@ export interface AddressesPageProps {
   domainStatus?: DomainStatus;
   /** The Handshake name chosen in host setup, if there is one. */
   handshakeName?: string;
+  /** Public-zone check status for the Handshake name. Omit until checked. */
+  handshakeStatus?: "matched" | "wrong";
+  /** Open the Handshake records page. Omit for read-only display. */
+  onOpenHandshake?: () => void;
   onAdd?: () => void;
   /** Change a connected domain; the domain name becomes a button. */
   onEdit?: () => void;
@@ -97,7 +102,54 @@ export function AddressesPage(props: AddressesPageProps) {
             <span aria-hidden="true" class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-secondary">
               <HandshakeLogo class="size-5" />
             </span>
-            <p class="min-w-0 flex-1 text-base font-semibold leading-6 [overflow-wrap:anywhere]">{name()}</p>
+            <Show
+              when={props.onOpenHandshake}
+              fallback={
+                <p class="min-w-0 flex-1 text-base font-semibold leading-6 [overflow-wrap:anywhere]">{name()}</p>
+              }
+            >
+              {(open) => (
+                <>
+                  <button
+                    aria-label={
+                      isArabic()
+                        ? `افتح سجلات Handshake للاسم ${name()}`
+                        : `Open Handshake records for ${name()}`
+                    }
+                    class="min-w-0 flex-1 cursor-pointer text-start text-base font-semibold leading-6 underline-offset-4 hover:underline [overflow-wrap:anywhere]"
+                    onClick={open()}
+                    type="button"
+                  >
+                    {name()}
+                  </button>
+                  <Show
+                    when={props.handshakeStatus === "matched"}
+                    fallback={
+                      <Show
+                        when={props.handshakeStatus === "wrong"}
+                        fallback={
+                          <IconCaretRight
+                            aria-hidden="true"
+                            class="size-5 shrink-0 text-muted-foreground rtl:rotate-180"
+                          />
+                        }
+                      >
+                        <span class="shrink-0 text-sm font-medium text-destructive-text">
+                          {isArabic() ? "غير مطابق" : "Doesn’t match"}
+                        </span>
+                      </Show>
+                    }
+                  >
+                    <IconCheckCircle
+                      aria-hidden="false"
+                      aria-label={isArabic() ? "مطابق" : "Matches"}
+                      class="size-6 shrink-0 text-success"
+                      role="img"
+                    />
+                  </Show>
+                </>
+              )}
+            </Show>
           </section>
         )}
       </Show>
