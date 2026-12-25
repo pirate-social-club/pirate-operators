@@ -144,7 +144,26 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
   const answers: Promise<{ kind: string; status: number; ms: number; text: string; second: number }>[] = [],
     ask = (second: number, kind: string, request: () => Promise<Response>) =>
       answers.push(timed(kind, request).then((result) => ({ ...result, second }))),
+    taken = new Set<number>(),
     began = performance.now();
+  let through = 0, sentPlaylist = 0, waitingPlaylist = 0, playlistInFlight = false;
+  // As live-capture.ts does it: at most one live.m3u8 is in flight, and a newer
+  // contiguous prefix replaces a waiting playlist before it starts.
+  const sendPlaylist = () => {
+    if (playlistInFlight || waitingPlaylist <= sentPlaylist) return;
+    const next = waitingPlaylist;
+    sentPlaylist = next;
+    waitingPlaylist = 0;
+    playlistInFlight = true;
+    ask(next, "playlist", async () => {
+      try {
+        return await put("live.m3u8", playlist(next));
+      } finally {
+        playlistInFlight = false;
+        sendPlaylist();
+      }
+    });
+  };
   for (let second = 1; second <= PIECES; second++) {
     await pause(Math.max(0, began + second * 1_000 - performance.now()));
     if (second === 11) chain.unavailable(true);
@@ -154,16 +173,22 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
       connection = "";
       chain.unavailable(false);
     }
-    // As the page does it: a playlist goes once its piece has been taken.
     ask(second, "piece", async () => {
       const piece = await put(`segment-${second}.m4s`, `piece ${second}`);
-      if (piece.status === 201) ask(second, "playlist", () => put("live.m3u8", playlist(second)));
+      if (piece.status === 201) {
+        taken.add(second);
+        while (taken.has(through + 1)) through++;
+        if (through > waitingPlaylist && through > sentPlaylist) {
+          waitingPlaylist = through;
+          sendPlaylist();
+        }
+      }
       return piece;
     });
     if (second % 3 === 0) ask(second, "pulse", pulse);
     if (second > 5 && second % 2 === 0) ask(second, "viewer", watch);
   }
-  // A piece adds its playlist to the list while this waits.
+  // Pieces and finishing playlists may add the next playlist while this waits.
   const results: Awaited<(typeof answers)[number]>[] = [];
   for (let index = 0; index < answers.length; index++) results.push(await answers[index]!);
   const during = readings,
@@ -180,7 +205,10 @@ test("a running Live keeps up with a slow and with a failing chain", { timeout: 
     results: results.map(({ text: _text, ...result }) => result) }, null, 1));
   assert.deepEqual(results.filter(({ kind, status }) => status !== (kind === "piece" || kind === "playlist" ? 201 : 200))
     .map(({ kind, second, status, text }) => ({ kind, second, status, text: text.slice(0, 80) })), []);
-  assert.equal(results.filter(({ kind }) => kind === "playlist").length, PIECES);
+  const playlists = results.filter(({ kind }) => kind === "playlist");
+  assert.equal(results.filter(({ kind }) => kind === "piece").length, PIECES);
+  assert.ok(playlists.length > 0 && playlists.length <= PIECES);
+  assert.equal(playlists.at(-1)?.second, PIECES);
   // The page gives a pulse up after 4 s. One chain reply alone takes 3 s here.
   assert.ok(slowest("pulse") < Math.min(PULSE_LIMIT_MS, 2_000), "a pulse waited");
   assert.ok(slowest("piece") < 2_000, "a piece waited");
