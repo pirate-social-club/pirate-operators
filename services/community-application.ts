@@ -3738,6 +3738,8 @@ async function communityFetchBusiness(
   } catch (error) {
     if (!(error instanceof CommunityError || error instanceof StudyError))
       logUnnamedError(request, error);
+    if (error instanceof CommunityError && error.code === "public_result_busy")
+      security.set("retry-after", "5");
     return reply(
       {
         ...(error instanceof CommunityError && error.details

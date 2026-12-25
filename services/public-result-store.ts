@@ -265,9 +265,13 @@ export class PublicResultStore {
   }
 
   private forget(key: string, since: number) {
-    const entry = this.entries.get(key);
+    const entry = this.entries.get(key),
+      entryTime = entry?.opened
+        ? entry.provedAt ?? entry.verifiedAt
+        : entry?.verifiedAt;
     // A newer check knows better than one that began before it.
-    if (entry && entry.verifiedAt > since) return false;
+    if (entryTime !== undefined && entryTime <= this.now() && entryTime > since)
+      return false;
     this.entries.delete(key);
     for (const [other, floor] of this.floors)
       if (this.now() - floor > PUBLIC_RESULT_MAX_MS + LOST_MS) this.floors.delete(other);
