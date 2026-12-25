@@ -17,7 +17,7 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -56,7 +56,10 @@ import type { Web2PrivatePracticePolicySelection } from "../deploy/linux/web2-pr
 import type { Web2InstallPlan } from "../deploy/linux/web2-profile-authority.ts";
 import { configuredGrantSelection } from "../deploy/linux/web2-publishing-attachment.ts";
 import type { Web2LocalInstallationConfiguration } from "../deploy/linux/web2-service.ts";
-import type { Web2UpgradeOperationConfiguration } from "../deploy/linux/web2-upgrade-cli.ts";
+import {
+  runWeb2UpgradeOperation,
+  type Web2UpgradeOperationConfiguration,
+} from "../deploy/linux/web2-upgrade-cli.ts";
 import type { InstalledWeb2ManagedServiceInputs } from "../deploy/linux/web2-managed-service-inputs.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import { directoryV3Runtime } from "../packages/community/generated/directory-v3.ts";
@@ -78,7 +81,6 @@ import { a, h } from "./fixtures/web2-directory.ts";
 import {
   createDisposableInstallationFixture,
   reserveDistinctLoopbackPorts,
-  runOperatorCli,
 } from "./fixtures/web2-upgrade-installation.ts";
 import { wizardInputs } from "./fixtures/web2-wizard-inputs.ts";
 
@@ -781,7 +783,7 @@ test("Point 1: saving a new storage key during setup, on a running site, and on 
 
   const bucket2 = f.filebase.key("token-2");
   const midSave = await f.send("storage-save", { token: "token-2", requestId: "22".repeat(16), baseGeneration: 1 });
-  assert.equal(midSave.outcome?.state, "saved");
+  assert.equal("outcome" in midSave ? midSave.outcome?.state : undefined, "saved");
   assert.equal(f.filebase.has("token-2", rev1Cid), true, "mid-setup key change must put rev 1 in bucket 2");
   assert.equal(f.filebase.bucketHas(f.bucket1, rev1Cid), true, "nothing deleted from bucket 1");
   assert.equal(f.filebase.adds, 2);
@@ -804,7 +806,7 @@ test("Point 1: saving a new storage key during setup, on a running site, and on 
   // Running site: switching to a fresh bucket 2 puts BOTH rev 1 and rev 2 into bucket 2.
   running.filebase.key("token-2");
   const liveSave = await running.send("storage-save", { token: "token-2", requestId: "33".repeat(16), baseGeneration: 1 });
-  assert.equal(liveSave.outcome?.state, "saved");
+  assert.equal("outcome" in liveSave ? liveSave.outcome?.state : undefined, "saved");
   assert.equal(running.filebase.has("token-2", r1Cid), true, "running-site key change must put rev 1 in active bucket");
   assert.equal(running.filebase.has("token-2", r2Cid), true, "running-site key change must put rev 2 in active bucket");
   assert.equal(running.filebase.bucketHas(running.bucket1, r1Cid), true, "nothing deleted from bucket 1");
@@ -840,7 +842,7 @@ test("Point 1: saving a new storage key during setup, on a running site, and on 
   returned.filebase.seed("token-returned-bucket2", postCid, new TextEncoder().encode("post-in-bucket-2"));
   const addsBeforeReturn = returned.filebase.adds;
   const retSave = await returned.send("storage-save", { token: "token-returned-bucket2", requestId: "44".repeat(16), baseGeneration: null });
-  assert.equal(retSave.outcome?.state, "saved");
+  assert.equal("outcome" in retSave ? retSave.outcome?.state : undefined, "saved");
   assert.equal(await returned.vault.goneThrough(), 0, "seen post keeps goneThrough at 0");
   assert.equal(returned.filebase.has("token-returned-bucket2", retRev1Cid), true, "returned site must put rev 1 in active bucket even when goneThrough is 0");
   assert.equal(returned.filebase.has("token-returned-bucket2", retRev2Cid), true, "returned site must put rev 2 in active bucket even when goneThrough is 0");
@@ -1098,21 +1100,19 @@ test("Point 4 (service startup): a site moved to another bucket with the launch 
     const backend = join(svcRoot, "backend.mjs");
     const releaseShim = join(svcRoot, "release.mjs");
     const binderShim = join(svcRoot, "binder.mjs");
+    const installShim = join(svcRoot, "install.mjs");
     const storageShim = join(svcRoot, "storage.mjs");
     await writeFile(backend, `export const createWeb2BootstrapInputs = async () => ${entry}.open();\n`);
     await writeFile(releaseShim, `export const verifyWeb2BootstrapRelease = async () => (${JSON.stringify({ root: join(svcRoot, "release"), execution: { nodeVersion: process.version } })});
 export const installedExecutionPaths = () => (${JSON.stringify({ backend, node: await realpath(process.execPath), loader: "fixture-loader", wizardDist: svcRoot })});\n`);
     await writeFile(binderShim, `export * from ${JSON.stringify(new URL("../deploy/linux/web2-runtime-binding.ts", import.meta.url).href)};
 export const createWeb2RuntimeBinder = async () => ({
-  retained: async () => ({
-    planId: "plan-1",
-    planDigest: "a".repeat(64),
-    installationId: ${JSON.stringify(f.installationId)},
-    apply: async () => {
-      await ${entry}.onResume();
-      return { planId: "plan-1", planDigest: "a".repeat(64), installationId: ${JSON.stringify(f.installationId)}, state: "running" };
-    },
-  }),
+  retained: async () => ({ planDirectory: ${JSON.stringify(join(f.root, "plans"))} }),
+});\n`);
+    await writeFile(installShim, `export const createWeb2Installation = async () => ({
+  resumeOriginal: async () => { await ${entry}.onResume(); },
+  close: async () => {},
+  shutdownService: async () => {},
 });\n`);
     await writeFile(storageShim, `import { openCommunityMediaVault } from ${JSON.stringify(new URL("../deploy/linux/community-media-bootstrap.ts", import.meta.url).href)};
 export async function openInstalledCommunityStorage(wizardDirectory, binding, storage) {
@@ -1150,6 +1150,7 @@ export async function openInstalledCommunityStorage(wizardDirectory, binding, st
     const shims = new Map([
       ["./installed-release.ts", pathToFileURL(releaseShim).href],
       ["./web2-runtime-binding.ts", pathToFileURL(binderShim).href],
+      ["./web2-local-installation.ts", pathToFileURL(installShim).href],
       ["./community-release-bootstrap.ts", pathToFileURL(storageShim).href],
     ]);
     const hooks = registerHooks({
@@ -1256,63 +1257,32 @@ export async function openInstalledCommunityStorage(wizardDirectory, binding, st
 });
 
 test("Point 4 (upgrade CLI): upgrading a launch-version site moved to another bucket repairs missing configuration into the active bucket before authentication even when bucket 1 is closed", { timeout: 180_000 }, async (t) => {
-  // Local HTTP Filebase RPC stand-in routed via fixtureTransport for https://rpc.filebase.io.
   const buckets = new Map<string, Map<string, Uint8Array>>();
   buckets.set("token-old", new Map());
   buckets.set("token-new", new Map());
   let adds = 0;
   let onAdd: ((cid: string, bytes: Uint8Array) => void) | undefined;
 
-  const filebaseServer = createServer(async (req, res) => {
-    const url = new URL(req.url ?? "/", "http://127.0.0.1");
-    const token = req.headers.authorization?.slice("Bearer ".length) ?? "";
+  const handleFilebaseRpc = async (request: Request): Promise<Response> => {
+    const url = new URL(request.url);
+    const token = request.headers.get("authorization")?.slice("Bearer ".length) ?? "";
     const bucket = buckets.get(token);
-    if (!bucket) {
-      res.writeHead(401, { "content-type": "application/json" });
-      res.end(JSON.stringify({ error: "unauthorized" }));
-      return;
-    }
-    if (url.pathname === "/api/v0/pin/ls") {
-      const reply = filebasePinLs(url, bucket.keys());
-      res.writeHead(reply.status, { "content-type": "application/json" });
-      res.end(await reply.text());
-      return;
-    }
+    if (!bucket) return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+    if (url.pathname === "/api/v0/pin/ls") return filebasePinLs(url, bucket.keys());
     if (url.pathname === "/api/v0/add") {
       adds++;
-      const chunks: Buffer[] = [];
-      for await (const chunk of req) chunks.push(Buffer.from(chunk));
-      const body = Buffer.concat(chunks);
-      const parsedReq = new Request("http://127.0.0.1/api/v0/add", {
-        method: "POST",
-        headers: { "content-type": req.headers["content-type"] ?? "" },
-        body,
-      });
-      const file = (await parsedReq.formData()).get("file");
+      const file = (await request.formData()).get("file");
       assert(file instanceof File);
       const bytes = new Uint8Array(await file.arrayBuffer());
       const cid = (await preparePin(bytes, "application/json")).uri.slice(7);
       bucket.set(cid, bytes);
       onAdd?.(cid, bytes);
-      res.writeHead(200, { "content-type": "application/json" });
-      res.end(JSON.stringify({ Hash: cid }));
-      return;
+      return Response.json({ Hash: cid });
     }
-    res.writeHead(404).end();
-  });
-  filebaseServer.listen(0, "127.0.0.1");
-  await once(filebaseServer, "listening");
-  t.after(() => new Promise<void>((resolve) => {
-    filebaseServer.closeAllConnections();
-    filebaseServer.close(() => resolve());
-  }));
-  const filebaseOrigin = `http://127.0.0.1:${(filebaseServer.address() as AddressInfo).port}`;
+    return new Response("not found", { status: 404 });
+  };
 
-  const f = await createDisposableInstallationFixture(t, {
-    fixtureTransport: {
-      routes: [{ origin: "https://rpc.filebase.io", upstream: filebaseOrigin }],
-    },
-  });
+  const f = await createDisposableInstallationFixture(t);
   // When Filebase receives an upload into bucket 2, public IPFS serves it again.
   onAdd = (cid, bytes) => {
     f.hosted.pins.set(`ipfs://${cid}`, bytes);
@@ -1456,14 +1426,7 @@ test("Point 4 (upgrade CLI): upgrading a launch-version site moved to another bu
   });
   const localSend = async (request: Request) => {
     const url = new URL(request.url);
-    if (url.origin === "https://rpc.filebase.io") {
-      const body = request.body ? await request.arrayBuffer() : undefined;
-      return fetch(new Request(filebaseOrigin + url.pathname + url.search, {
-        method: request.method,
-        headers: request.headers,
-        ...(body ? { body } : {}),
-      }));
-    }
+    if (url.origin === "https://rpc.filebase.io") return handleFilebaseRpc(request);
     const cid = url.pathname.slice(6);
     const bytes = f.hosted.pins.get(`ipfs://${cid}`);
     return bytes ? new Response(bytes.slice()) : new Response("missing", { status: 404 });
@@ -1574,13 +1537,21 @@ test("Point 4 (upgrade CLI): upgrading a launch-version site moved to another bu
     cfgPath,
   );
 
-  // Run the real installed upgrade CLI without any click: MUST repair rev 1 into bucket 2 and succeed!
-  const result = await runOperatorCli(cfgPath, "upgrade");
-  assert.equal(
-    result.exitCode,
-    0,
-    `upgrade CLI should repair missing rev 1 before authentication: stderr=${result.stderr} containerLog=${await readFile(f.containerLogFile, "utf8").catch(() => "")}`,
-  );
+  // Run the real installed upgrade operation in-process (routing only Filebase RPC to the local buckets) without any click:
+  // MUST repair rev 1 into bucket 2 before authenticateWeb2InstallEnrollment and complete the upgrade!
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+    const urlStr = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (new URL(urlStr).origin === "https://rpc.filebase.io")
+      return handleFilebaseRpc(input instanceof Request ? input : new Request(input, init));
+    return originalFetch(input, init);
+  }) as typeof fetch;
+  try {
+    const outcome = await runWeb2UpgradeOperation(cfgPath, "upgrade");
+    assert.ok("generation" in outcome && outcome.generation === 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
   assert.equal(buckets.get("token-new")!.has(rev1Cid), true, "upgrade must put rev 1 in bucket 2");
   assert.equal(adds, 2, "exactly one repair upload into bucket 2");
 });
