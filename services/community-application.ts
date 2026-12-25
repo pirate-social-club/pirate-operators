@@ -4527,7 +4527,8 @@ export class TelegramSignupFreeStateImplementation {
     trustProxyErrorHeader?: boolean;
   }) {
     const env = this.env,
-      ports = dependencies(env),
+      // A lesson is private practice, so it goes on while the chain is only slow to confirm.
+      ports = dependencies(env, undefined, "settled", async () => true),
       config = await ports.configuration(),
       deployment = ports.deployment ?? deploymentProfile(env),
       origin = deployment.origin,
