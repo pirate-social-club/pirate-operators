@@ -21,6 +21,7 @@ import { SongReviewPreview } from "./song-review-preview.tsx";
 import { UnreadableVideo } from "../../../../../unreadable-video.tsx";
 import { videoPostText } from "../../../../../video-post-locale.ts";
 import { wordsAttrs } from "../../../../../../live-status-locale.ts";
+import { ErrorState } from "../../../../../../ui/error-state.tsx";
 import type { VideoComposerSurfaceProps } from "../../../../../video-flow.ts";
 import { VideoPostPage } from "../../../../../post-page.tsx";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
@@ -77,6 +78,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
     uploading,
     canStartOver,
     stopUpload,
+    statusPage,
     statusText,
     posted,
     dropFile,
@@ -472,7 +474,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
       <Show when={record() && !reviewVisible()}>
         <ActionFooterShell
           class="bg-background text-foreground"
-          bodyClass={uploading() ? "flex flex-col" : undefined}
+          bodyClass={uploading() || statusPage() ? "flex flex-col" : undefined}
           fullViewport
           header={
             <MobilePageHeader
@@ -535,16 +537,36 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
           <Show
             when={uploading()}
             fallback={
-              <div class="mx-auto grid w-full max-w-md gap-4 p-4">
-                <Show when={busy()}>
-                  <Spinner label="Checking your video" />
-                </Show>
-                <Show when={!busy()}>
-                  <p role={record()?.rejection ? "alert" : "status"} {...wordsAttrs(statusText())}>
-                    {statusText()}
-                  </p>
-                </Show>
-              </div>
+              <Show
+                when={statusPage()}
+                fallback={
+                  <div class="mx-auto grid w-full max-w-md gap-4 p-4">
+                    <Show when={busy()}>
+                      <Spinner label="Checking your video" />
+                    </Show>
+                    <Show when={!busy()}>
+                      <p role={record()?.rejection ? "alert" : "status"} {...wordsAttrs(statusText())}>
+                        {statusText()}
+                      </p>
+                    </Show>
+                  </div>
+                }
+              >
+                {(page) => {
+                  const title = () => videoPostText(page() === "stopped" ? "stoppedTitle" : "uploadedTitle");
+                  return (
+                    <div class="flex flex-1 flex-col justify-center">
+                      <ErrorState
+                        page
+                        tone={page() === "stopped" ? "recoverable" : "done"}
+                        title={title()}
+                        description={page() === "stopped" ? statusText() : undefined}
+                        {...wordsAttrs(title())}
+                      />
+                    </div>
+                  );
+                }}
+              </Show>
             }
           >
             <div
