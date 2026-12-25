@@ -602,7 +602,12 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
   );
   createEffect(
     () => capture.state()?.status === "active",
-    (active) => { if (active) sung = true; },
+    (active) => {
+      if (active) {
+        sung = true;
+        setResumedTake(null);
+      }
+    },
   );
   function refusedTake() {
     const ticketId = resumedTake();
@@ -790,6 +795,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     setStartPhase("idle");
     try {
       let currentTake = take();
+      let reused = currentTake !== null;
       if (currentTake && capture.state()?.status === "error") {
         const current = await attemptView();
         if (!isCurrentOwner()) return;
@@ -820,6 +826,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
           }
           setTake(null);
           currentTake = null;
+          reused = false;
           setFinished(null);
           setFeedback(null);
           setResume(null);
@@ -877,7 +884,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         };
         setTake(currentTake);
       }
-      setResumedTake(resume() ? currentTake.ticketId : null);
+      setResumedTake(reused || resume() ? currentTake.ticketId : null);
       await openCapture(currentTake.ticketId, fromMs);
     } catch (failure) {
       if (!isCurrentOwner()) return;

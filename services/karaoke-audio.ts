@@ -109,7 +109,16 @@ export class KaraokeAudioState extends ServiceState {
     if (ticketId && attempt?.generation === generation) {
       // Words heard so far reach the scorer even if the learner never returns.
       if (!relay) this.forwardStored(ticketId);
-      else {
+      else if (relay.terminal === "stt_reconnect_failed") {
+        clearTimeout(this.idle.get(ticketId));
+        this.idle.delete(ticketId);
+        this.relays.delete(ticketId);
+        this.forward(ticketId, relay);
+        void relay
+          .finish()
+          .catch(() => relay.close())
+          .then(() => this.forward(ticketId, relay));
+      } else {
         this.forward(ticketId, relay);
         this.idle.set(
           ticketId,

@@ -222,6 +222,10 @@ export const makeElevenLabsKaraokeSocketConnect = (
     const upDeadline = performance.now() + upgradeTimeoutMs;
     let upTimer: ReturnType<typeof setTimeout> | undefined;
     type UpgradeResponse = Response & { readonly webSocket?: (WebSocket & { accept(): void }) | null };
+    const discard = (res: UpgradeResponse) => {
+      try { void res.body?.cancel().catch(() => undefined); } catch {}
+      try { res.webSocket?.close?.(); } catch {}
+    };
     let response: UpgradeResponse;
     try {
       const expiredUpgrade = new Promise<never>((_, reject) => {
@@ -230,14 +234,16 @@ export const makeElevenLabsKaraokeSocketConnect = (
       const attempt = fetchRequest(websocketUrl, { headers: { Upgrade: "websocket" }, signal: up.signal }).then((res) => {
         const upgraded = res as UpgradeResponse;
         if (up.signal.aborted) {
-          try { void upgraded.body?.cancel().catch(() => undefined); } catch {}
-          try { upgraded.webSocket?.close?.(); } catch {}
+          discard(upgraded);
           throw upTimeout;
         }
         return upgraded;
       });
       response = await Promise.race([attempt, expiredUpgrade]);
-      if (up.signal.aborted || performance.now() >= upDeadline) throw upTimeout;
+      if (up.signal.aborted || performance.now() >= upDeadline) {
+        discard(response);
+        throw upTimeout;
+      }
     } catch (error) {
       up.abort();
       throw error;

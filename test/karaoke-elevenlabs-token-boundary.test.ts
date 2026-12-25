@@ -406,3 +406,42 @@ test("upgrade timeout aborts at 20s and a late 101 never accepts", bounded, asyn
   assert.equal(accepts, 0);
   assert.equal(closes, 1);
 });
+
+test("upgrade 101 arriving at the deadline closes its socket without accepting", bounded, async (t) => {
+  let now = 1_000;
+  t.mock.method(performance, "now", () => now);
+  let accepts = 0;
+  let closes = 0;
+  const request = (async (_url, init) => {
+    if (new Headers(init?.headers).get("upgrade") === "websocket") {
+      now += 20_000;
+      assert.equal(init?.signal?.aborted, false);
+      return {
+        status: 101,
+        webSocket: {
+          accept() {
+            accepts++;
+          },
+          close() {
+            closes++;
+          },
+        },
+      } as unknown as Response;
+    }
+    return Response.json({ token: "single-use" });
+  }) as typeof fetch;
+  const error = await within(
+    makeElevenLabsKaraokeSocketConnect(request)({
+      url: "ws://127.0.0.1/realtime",
+      apiKey: "fixture",
+    }).then(
+      () => null,
+      (cause) => cause,
+    ),
+  );
+  assert.ok(error instanceof Error);
+  assert.match(error.message, /upgrade_timeout/);
+  assert.ok(!(error instanceof KaraokeTokenRefusal));
+  assert.equal(accepts, 0);
+  assert.equal(closes, 1);
+});

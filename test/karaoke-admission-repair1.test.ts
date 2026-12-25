@@ -622,7 +622,7 @@ test("first connection backs off, caps at reconnect attempts, and ends at once o
   }
 });
 
-test("refused upgrade costs no unit while timed-out upgrade stays unknown and charged", async (t) => {
+test("refused upgrade costs no unit while timed-out upgrade stays unknown and charged", { timeout: 5_000 }, async (t) => {
   for (const status of [401, 403, 429]) {
     const f = speechRepairFixture({
       dailyUnits: 2,
