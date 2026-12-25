@@ -1,3 +1,5 @@
+import { unreadPrefix } from "../packages/community/lost-files.ts";
+
 // A song of a bucket that the owner has given up ends if nobody can read its
 // manifest any more. The bucket may still serve it, and one failed look says
 // little: every gateway can fail in the same minute. So it takes two failed looks,
@@ -8,7 +10,7 @@
 export const SECOND_LOOK_MS = 5 * 60_000;
 
 const range = (communityId: string, postId: string) => {
-  const prefix = `files-unread:${communityId}:${postId}:`;
+  const prefix = unreadPrefix(communityId) + postId + ":";
   return [prefix, prefix.slice(0, -1) + ";"] as const;
 };
 /** The lease that keeps a song's own run from sending or finishing it meanwhile. */
@@ -20,12 +22,6 @@ const firstLook = async (db: D1Database, communityId: string, postId: string) =>
     .bind(prefix, end).first<string>("id");
   return id ? Number(id.slice(prefix.length)) : null;
 };
-
-/** Whether the first look has failed and it is too early for the second. */
-export async function lookedJustNow(db: D1Database, communityId: string, postId: string, now: number) {
-  const first = await firstLook(db, communityId, postId);
-  return first !== null && now - first < SECOND_LOOK_MS;
-}
 
 /** Notes one look at the manifest of a post whose bucket is given up. True once it
  * has failed twice. An answer starts from zero and lets the song's run go on. */

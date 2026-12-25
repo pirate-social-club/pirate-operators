@@ -47,6 +47,7 @@ export function studySourceReader(input: StudySourceContext) {
     if (!code || keccak256(code) !== input.posts.runtimeCodeHash)
       return undefined;
     let matched: LyricManifest | undefined;
+    let unavailable: unknown;
     for (const { from, to } of await songLogRanges(input.db, input.posts, song, input.head)) {
       if (matched) break;
       const logs = await input.client.getLogs({
@@ -76,7 +77,8 @@ export function studySourceReader(input: StudySourceContext) {
           event.manifestSha256,
           1024 * 1024,
           input.transport,
-        );
+        ).catch((error: unknown) => { unavailable = error; });
+        if (!document) continue; // A later revision may prove these exact lyrics.
         const post = validatePostForEvent(
           JSON.parse(
             new TextDecoder("utf-8", { fatal: true }).decode(document.bytes),
@@ -111,6 +113,7 @@ export function studySourceReader(input: StudySourceContext) {
         }
       }
     }
+    if (!matched && unavailable) throw unavailable;
     const after = await input.client.getBlock({ blockNumber: input.head });
     return before.hash === after.hash ? matched : undefined;
   };

@@ -4,6 +4,7 @@ import { balanced } from "ipfs-unixfs-importer/layout";
 import { sha256, type Hex } from "viem";
 import {
   canonical,
+  CommunityError,
   hashText,
   insist,
   MAX_AUDIO_BYTES,
@@ -154,6 +155,7 @@ export async function fetchPublicIpfs(
   maximum: number,
   send: IpfsTransport = transport,
   cache?: PublicIpfsCache,
+  deadline = Infinity,
 ) {
   const cid = ipfsUri(uri).slice(7);
   const verify = async (bytes: Uint8Array) => {
@@ -180,10 +182,12 @@ export async function fetchPublicIpfs(
     [publicGateways[1], FINAL_GATEWAY_TIMEOUT_MS],
   ] as const;
   for (const [gateway, timeoutMs] of looks) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
     try {
       const response = await send(
         new Request(`${gateway}/ipfs/${cid}`, {
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: AbortSignal.timeout(Math.min(timeoutMs, remaining)),
           redirect: "manual",
           headers: { "cache-control": "no-cache" },
         }),
@@ -198,7 +202,8 @@ export async function fetchPublicIpfs(
         }
       }
       return { bytes, gateway };
-    } catch {
+    } catch (error) {
+      if (error instanceof CommunityError && error.code === "unconfigured_public_content_endpoint") throw error;
       /* An unavailable or mismatching response never becomes valid content. */
     }
   }

@@ -14,6 +14,7 @@ import {
   type LyricManifest,
 } from "../packages/community/lyric-manifest.ts";
 import {
+  pendingSongs,
   syncPublicPosts,
   indexedPublicPosts,
 } from "../packages/community/post-index.ts";
@@ -635,7 +636,7 @@ export async function checkFirstSongPublic(
   try {
     // A withdrawn song still proves that publishing works.
     const songs = await publishedSongs(db, config, ports);
-    if (!songs.length) return "empty";
+    if (!songs.length) return await pendingSongs(db, config.communityId).first() ? "unavailable" : "empty";
     for (const { post } of songs)
       await publicLyricManifest(post, ports.transport, ports.contentCache);
     const audio = songs[0]!.post.media.find((m) => m.role === "audio")!;

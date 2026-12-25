@@ -79,6 +79,8 @@ test(
     try {
       f.sourceDown(true);
       assert.deepEqual((await json<{ posts: unknown[] }>(await f.call("/api/feed"))).posts, []);
+      await assert.rejects(communityScheduled(f.env, f.ports), (e: unknown) =>
+        e instanceof AggregateError && e.errors.some(cause => cause.message === "public_ipfs_unavailable"));
       f.sourceDown(false);
       await communityScheduled(f.env, f.ports);
       assert.equal((await json<{ posts: unknown[] }>(await f.call("/api/feed"))).posts.length, 1);

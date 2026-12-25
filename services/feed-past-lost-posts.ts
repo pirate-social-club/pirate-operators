@@ -1,7 +1,7 @@
 import { insist } from "../packages/community/common.ts";
 import { filesLostGuard, indexStoppedGuard, unresolvedKey } from "../packages/community/lost-files.ts";
 import { together, verifiedPostsHead } from "../packages/community/post-chain.ts";
-import { eventFor, readSongManifest, revealSongs, UNRESOLVED, type IndexedPost } from "../packages/community/post-index.ts";
+import { eventFor, pendingSongs, readSongManifest, revealSongs, UNRESOLVED, type IndexedPost } from "../packages/community/post-index.ts";
 import { quarantined } from "../packages/community/post-manifest.ts";
 import type { PostingPorts } from "../packages/community/publication-posting.ts";
 import { STORAGE_REPLACED } from "../packages/community/publication.ts";
@@ -9,15 +9,13 @@ import type { ExternalOperation } from "../packages/community/publication-store.
 import { syncPublicSongs, type PublicReadPorts } from "./community-public.ts";
 import { outcome, settle, stored, type StoredPost } from "./outdated-publisher-nonce.ts";
 import { loseFiles } from "./replaced-posts.ts";
-import { filesGone, lookedJustNow } from "./unread-files.ts";
+import { filesGone, SECOND_LOOK_MS } from "./unread-files.ts";
 
 /** Whether a manifest is in no present bucket and was in one that the owner has
  * recorded as gone. Only the site's own pin service can tell. */
 export type ManifestLost = (uri: string, postedAt: number) => Promise<boolean>;
 
 const ENDED = new Set(["published", "failed"]);
-/** Manifests read at a time. */
-const READS = 8;
 
 /** Retry a bounded sample, so a permanently missing file cannot starve the
  * others. Only the owner-authorized pass may decide that a bucket is gone. */
@@ -28,40 +26,40 @@ export async function passLostPosts(
   clock = Date.now,
 ) {
   const { communityId } = config, primary = db.withSession("first-primary"),
-    stopped = indexStoppedGuard(communityId), // A stop saved by the previous release.
-    pending = primary.prepare(`SELECT * FROM public_post_revisions p WHERE community_id=? AND manifest_json=?
-      AND NOT EXISTS(SELECT 1 FROM transaction_guards WHERE guard_id=?||p.post_id) ORDER BY random() LIMIT ${READS}`)
-      .bind(unresolvedKey(communityId), UNRESOLVED, filesLostGuard(communityId, ""));
+    stopped = indexStoppedGuard(communityId);
   const legacy = await primary.prepare("SELECT 1 FROM transaction_guards WHERE guard_id=?").bind(stopped).first();
-  if (!legacy && !(await pending.first())) return;
+  if (!legacy && !(await pendingSongs(db, communityId).first())) return;
   // Reconcile a replaced checkpoint before trusting any saved event.
   const { history, head } = await syncPublicSongs(db, config, reads);
   if (legacy) await db.prepare("DELETE FROM transaction_guards WHERE guard_id=?").bind(stopped).run();
-  const { results } = await pending.all<IndexedPost>();
+  const { results } = await pendingSongs(db, communityId, clock() - SECOND_LOOK_MS).all<IndexedPost>();
   await together(results.map(async (row) => {
     const event = eventFor({ ...row, community_id: communityId }, reads.profile), { postId } = event, blockNumber = BigInt(row.block_number);
-    if (blockNumber > head || quarantined(event, blockNumber, history, config)) return;
+    if (blockNumber > head) return;
+    const revoked = quarantined(event, blockNumber, history, config);
     const issued = history.find(c => c.configurationRevision === event.configurationRevision)!;
-    const manifest = await readSongManifest(event, issued, reads.transport);
+    const manifest = revoked ? "null" : await readSongManifest(event, issued, reads.transport);
     const block = await reads.client.getBlock({ blockNumber });
     insist(block.hash === row.block_hash, "public_post_block_changed", 503);
-    const job = await jobOf(primary, postId), song = { communityId, postId, jobId: job?.job_id };
+    const job = row.revision === 1 ? await jobOf(primary, postId) : null, song = { communityId, postId, jobId: job?.job_id };
     if (manifest !== undefined) {
-      await filesGone(db, song, true, clock());
-      if (manifest !== UNRESOLVED) await db.batch([db.prepare(
-        `UPDATE public_post_revisions SET manifest_json=?,quarantined=0 WHERE community_id=? AND post_id=?
+      if (row.revision === 1) await filesGone(db, song, true, clock());
+      await db.batch([db.prepare(
+        `UPDATE public_post_revisions SET manifest_json=?,quarantined=? WHERE community_id=? AND post_id=?
          AND revision=? AND block_hash=? AND transaction_hash=? AND manifest_json=?
-         AND NOT EXISTS(SELECT 1 FROM transaction_guards WHERE guard_id=?)`,
-      ).bind(manifest, unresolvedKey(communityId), postId, row.revision, row.block_hash, row.transaction_hash,
+         AND (revision>1 OR NOT EXISTS(SELECT 1 FROM transaction_guards WHERE guard_id=?))`,
+      ).bind(manifest, revoked ? 1 : 0, unresolvedKey(communityId), postId, row.revision, row.block_hash, row.transaction_hash,
         UNRESOLVED, filesLostGuard(communityId, postId)), revealSongs(db, communityId)]);
       return;
     }
-    if (!loss || await lookedJustNow(db, communityId, postId, clock())) return;
-    // The loss mark covers a whole post. An older revision must not end it.
+    // Report repeated outages to the scheduler for backoff and an operator notice.
+    insist(loss && row.revision === 1, "public_ipfs_unavailable", 503);
+    // Do not settle a superseded publication while its successor is present.
     if (await primary.prepare("SELECT 1 FROM public_post_revisions WHERE community_id IN (?,?) AND post_id=? AND revision>?")
       .bind(communityId, unresolvedKey(communityId), postId, row.revision).first()) return;
     const stillLost = () => loss.manifestLost(event.manifestURI, Number(block.timestamp));
-    if (!(await stillLost()) || !(await filesGone(db, song, false, clock()))) return;
+    insist(await stillLost(), "public_ipfs_unavailable", 503);
+    if (!(await filesGone(db, song, false, clock()))) return;
     // The site's own run may have stored the file again during the second look.
     if (await stillLost()) await pass({ event, transactionHash: row.transaction_hash, job }, loss.posting, clock);
     else await filesGone(db, song, true, clock());

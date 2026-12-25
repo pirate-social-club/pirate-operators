@@ -10,6 +10,8 @@ const MARK = "files-lost:";
 const prefix = (communityId: string) => `${MARK}${communityId}:`;
 export const filesLostGuard = (communityId: string, postId: string) => prefix(communityId) + postId;
 
+export const unreadPrefix = (communityId: string) => `files-unread:${communityId}:`;
+
 /** Older installations left this mark instead of saving an unreadable event. */
 export const indexStoppedGuard = (communityId: string) => `song-index-stopped:${communityId}`;
 

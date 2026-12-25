@@ -136,7 +136,7 @@ async function revise({ chain: { client, contents, rpc } }: Site, post: PostMani
   const hash = await wallet.writeContract({
     address: post.postsContract as Hex, abi: postsAbi, functionName: "publishRevision",
     args: [post.communityId as Hex, post.postId as Hex, BigInt(revision - 1), BigInt(post.configurationRevision),
-    post.authorId as Hex, 0, pin.sha256, pin.uri], gas: 1_000_000n, gasPrice: 1_000_000n,
+      post.authorId as Hex, 0, pin.sha256, pin.uri], gas: 1_000_000n, gasPrice: 1_000_000n,
   });
   const receipt = await client.waitForTransactionReceipt({ hash });
   assert.equal(receipt.status, "success");
@@ -208,6 +208,8 @@ test("the feed goes on past a song that was posted after the copy", { timeout: 3
   const before = await s.feed();
   (await revise(s, post, 2)).restore();
   assert.deepEqual(await s.feed(), before, "a later event for the lost post leaves the other song visible");
+  assert.equal(await s.db.prepare("SELECT revision FROM public_post_revisions WHERE community_id=? AND post_id=?")
+    .bind(post.communityId, postId).first("revision"), 2, "the later manifest was indexed even without its catalogue entry");
 });
 
 test("one failed look at a lost bucket's files decides nothing, and an answer starts from zero", { timeout: 300_000 }, async (t) => {

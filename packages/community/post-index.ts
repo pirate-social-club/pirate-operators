@@ -1,6 +1,6 @@
 import { decodeEventLog, type Hex, type PublicClient } from "viem";
 import { canonical, CommunityError, insist, token } from "./common.ts";
-import { postsWithoutFiles, unresolvedKey } from "./lost-files.ts";
+import { filesLostGuard, postsWithoutFiles, unreadPrefix, unresolvedKey } from "./lost-files.ts";
 import { proofsAtOnce } from "./chain.ts";
 import type { CommunityConfig } from "./config-manifest.ts";
 import { fetchPublicIpfs, type IpfsTransport } from "./ipfs.ts";
@@ -185,6 +185,21 @@ export const eventFor = (
 // Keep the whole event so historical readers and the next retry can find it.
 export const UNRESOLVED = '{"unresolved":true}';
 
+/** Only the current revision can return to the feed. Loss guards belong
+ * to the original publication job, never to later revisions. */
+export const pendingSongs = (db: D1Database, id: string, retryBefore?: number) =>
+  db.withSession("first-primary").prepare(`SELECT ${retryBefore === undefined ? "1" : "p.*"} FROM public_post_revisions p
+    WHERE community_id=?1 AND manifest_json=?2 AND (revision>1 OR NOT EXISTS(
+      SELECT 1 FROM transaction_guards WHERE guard_id=?3||p.post_id))
+    AND NOT EXISTS(SELECT 1 FROM public_post_revisions r WHERE r.community_id IN (?1,?4)
+      AND r.post_id=p.post_id AND r.revision>p.revision)
+    ${retryBefore === undefined ? "LIMIT 1" : `AND (revision>1 OR NOT EXISTS(
+      SELECT 1 FROM transaction_guards WHERE guard_id>=?5||p.post_id||':' AND guard_id<?5||p.post_id||';'
+      AND CAST(substr(guard_id,length(?5||p.post_id)+2) AS INTEGER)>?6))
+      ORDER BY random() LIMIT 8`}`)
+    .bind(unresolvedKey(id), UNRESOLVED, filesLostGuard(id, ""), id,
+      ...(retryBefore === undefined ? [] : [unreadPrefix(id), retryBefore]));
+
 /** After a recovery or rewind, restore each revision no longer hidden by
  * a later unreadable one. This runs in the transaction that removed the gap. */
 export const revealSongs = (db: D1Database, communityId: string) =>
@@ -193,23 +208,20 @@ export const revealSongs = (db: D1Database, communityId: string) =>
     WHERE p.community_id=?2 AND p.post_id=r.post_id AND p.revision>r.revision AND p.manifest_json=?3)`)
     .bind(communityId, unresolvedKey(communityId), UNRESOLVED);
 
-/** Missing bytes can belong to a lost bucket. A readable but invalid file
- * cannot establish a bucket loss, and must never become a public post. */
-export async function readSongManifest(event: PublicationEvent, config: CommunityConfig, transport?: IpfsTransport) {
-  let decoded = false;
-  try {
-    const { bytes } = await fetchPublicIpfs(event.manifestURI, event.manifestSha256, 1024 * 1024, transport);
-    const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
-    decoded = true;
-    return canonical(validatePostForEvent(value, event, config));
-  } catch (error) {
-    if (error instanceof CommunityError) {
-      if (error.code === "public_ipfs_unavailable") return undefined;
-      if (error.code === "post_configuration_mismatch" || error.code === "post_admission_policy_mismatch") throw error;
-    } else if (decoded || !(error instanceof SyntaxError || error instanceof TypeError)) throw error;
-    console.warn(JSON.stringify({ event: "public_song_manifest_invalid", postId: event.postId, revision: event.revision }));
-    return UNRESOLVED;
-  }
+/** One deadline for a whole scan, or one retry. Never use a shortened
+ * retry as evidence of permanent loss. Protocol and policy errors propagate. */
+export async function readSongManifest(event: PublicationEvent, config: CommunityConfig,
+  transport?: IpfsTransport, scanDeadline?: number) {
+  const deadline = Math.min(scanDeadline ?? Infinity, Date.now() + (scanDeadline ? 5_000 : 8_000));
+  if (deadline <= Date.now()) return undefined;
+  const document = await fetchPublicIpfs(event.manifestURI, event.manifestSha256, 1024 * 1024, transport, undefined, deadline)
+    .catch((error: unknown) => {
+      if (!(error instanceof CommunityError && error.code === "public_ipfs_unavailable") ||
+        (!scanDeadline && Date.now() >= deadline)) throw error;
+    });
+  if (!document) return undefined;
+  const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(document.bytes));
+  return canonical(validatePostForEvent(value, event, config));
 }
 
 /** Songs saved in one step, unless a single block holds more. */
@@ -245,6 +257,7 @@ export async function syncPublicPosts(
     if (!cursor) return restarted;
   }
   let from = cursor ? BigInt(cursor.next_block) : profile.deploymentBlock;
+  let deadline: number | undefined;
   for (let page = 0; page < 8 && from <= head; page++) {
     newest ??= await client.getBlock({ blockNumber: head });
     let to = from + 9999n < head ? from + 9999n : head;
@@ -293,8 +306,8 @@ export async function syncPublicPosts(
         history,
         current,
       );
-      const manifest = lost?.has(publication.postId) ? UNRESOLVED
-        : revoked ? "null" : await readSongManifest(publication, config, transport) ?? UNRESOLVED;
+      const manifest = publication.revision === 1 && lost?.has(publication.postId) ? UNRESOLVED
+        : revoked ? "null" : await readSongManifest(publication, config, transport, deadline ??= Date.now() + 12_000) ?? UNRESOLVED;
       writes.push(
         db
           .prepare(

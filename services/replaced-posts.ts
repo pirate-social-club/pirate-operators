@@ -20,7 +20,7 @@ import {
   type PublicClient,
   type TransactionSerializedLegacy,
 } from "viem";
-import { amount, canonical, insist, object, token } from "../packages/community/common.ts";
+import { amount, canonical, CommunityError, insist, object, token } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { fetchPublicIpfs, type IpfsTransport, type PinIntent } from "../packages/community/ipfs.ts";
 import { filesLostGuard, postsWithoutFiles } from "../packages/community/lost-files.ts";
@@ -280,14 +280,16 @@ const say = (event: string, post: StoredPost, transactionHash: Hex, nonce: numbe
 
 /** Whether the song index will be able to read the post. The song itself may be
  * slow to load, or missing for a while: that holds up only its own page. */
-export async function manifestReadable(db: D1Database, jobId: string, transport: IpfsTransport = fetch) {
+export async function manifestReadable(db: D1Database, jobId: string, transport: IpfsTransport = fetch, deadline = Infinity) {
   const progress = object(JSON.parse((await db.withSession("first-primary")
       .prepare("SELECT progress_json FROM publication_jobs WHERE job_id=?").bind(jobId).first<string>("progress_json"))!)),
     { uri, sha256, byteLength } = object(object(progress.pin_manifest).pin) as unknown as PinIntent;
   try {
-    await fetchPublicIpfs(uri, sha256, byteLength, transport);
+    await fetchPublicIpfs(uri, sha256, byteLength, transport, undefined, deadline);
     return true;
-  } catch {
+  } catch (error) {
+    // A shortened look is never evidence of permanent loss.
+    if (Date.now() >= deadline || !(error instanceof CommunityError && error.code === "public_ipfs_unavailable")) throw error;
     return false;
   }
 }
@@ -384,7 +386,7 @@ export async function restoreReplacedPosts(
     // The index has no readable manifest yet. Another gateway may still have it.
     if ("song" in found && !ended && !refused && !(await indexed(found.song)) &&
       (await stored(post, ports)).revision === BigInt(ports.config.configurationRevision) && await filesLost(post.id)) {
-      const readable = await manifestReadable(db, post.id, transport);
+      const readable = await manifestReadable(db, post.id, transport, deadline);
       if (await gone(found.song, readable)) await loseFiles(post, ports, hash, nonce, clock());
       if (!readable) return false;
     }
@@ -427,6 +429,7 @@ export async function restoreReplacedPosts(
     // A node that lags behind may not have it a moment later.
     return !renewed || closeSong(post, tx, ports, result, clock(), [...await history(), ports.config]);
   };
+  const deadline = Date.now() + 8_000;
   let done = settled, unbroken = true;
   for (let nonce = settled; nonce < Math.min(open, settled + POSTS_PER_RUN); nonce++) {
     const final = nonce < safe, over = await record(nonce, final).catch((error: unknown) => {
@@ -456,7 +459,7 @@ export async function restoreReplacedPosts(
       // One of an earlier configuration is refused, so it never reaches the index.
       let ready = true;
       if (decision.kind === "send" && "song" in found && tx.revision === present && !(await marked(found.song))) {
-        ready = await manifestReadable(db, found.post.id, transport);
+        ready = await manifestReadable(db, found.post.id, transport, deadline);
         const given = !ready && await filesLost(found.post.id);
         if ((ready || given) && await gone(found.song, ready)) {
           await loseFiles(found.post, ports, hash, open, clock());

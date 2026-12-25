@@ -479,7 +479,7 @@ export function firstSongDriver(
           throw error;
         }
         await ownerForPlanning();
-        return preparePosting(operation, plannedPosting());
+        return preparePosting(operation, { ...plannedPosting(), transport: ports.release.ipfs });
       }
       return {
         replay: {

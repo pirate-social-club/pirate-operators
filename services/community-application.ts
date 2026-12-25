@@ -93,7 +93,7 @@ import {
 } from "../packages/community/web2-installation-readback.ts";
 import { includedWeb2Configuration, notYetSafe } from "./community-included-configuration.ts";
 import { postGone, restoreReplacedPosts } from "./replaced-posts.ts";
-import { unresolvedKey } from "../packages/community/lost-files.ts";
+import { pendingSongs } from "../packages/community/post-index.ts";
 import { passLostPosts } from "./feed-past-lost-posts.ts";
 import { endUnsentPosts } from "./unsent-posts.ts";
 import { recoverableWeb2Registration } from "../packages/community-setup/linux-web2-profile.ts";
@@ -4058,13 +4058,13 @@ async function maintainWeb2Community(
   // holds up nothing else.
   const nonces =
     env.OWNER_GRANT_JSON && env.OWNER_AUTHORIZATION_JSON
-      ? await run("lost_posts", async () => {
+      ? run("lost_posts", async () => {
           const { posting, release } = firstSongRuntime(env, config, freshAuthority(ports, deployment), deployment),
             // Without an answer nothing is decided, and the next tick asks again.
             filesLost = async (jobId: string) => !!release.communityStorage && !!release.ownerGrant &&
-              (await managedRequest(release.client, FILES_LOST_PATH, "release_files_lost", { jobId })).body.lost === true,
+              (await managedRequest({ ...release.client, timeoutMs: 3000 }, FILES_LOST_PATH, "release_files_lost", { jobId })).body.lost === true,
             manifestLost = async (manifestUri: string, postedAt: number) => !!release.communityStorage && !!release.ownerGrant &&
-              (await managedRequest(release.client, FILES_LOST_PATH, "release_files_lost", { manifestUri, postedAt })).body.lost === true,
+              (await managedRequest({ ...release.client, timeoutMs: 3000 }, FILES_LOST_PATH, "release_files_lost", { manifestUri, postedAt })).body.lost === true,
             clock = env.CLOCK_NOW ?? ports.now,
             history = ports.publicReads?.configurationHistory,
             danceVerifier = env.DANCE_PRIVATE_V2_SOURCE_JSON
@@ -4081,7 +4081,7 @@ async function maintainWeb2Community(
           if (errors.length > 1) throw new AggregateError(errors, "lost_posts_failed");
           if (errors.length) throw errors[0];
         })
-      : await run("lost_posts", async () => ports.publicReads && passLostPosts({ db: env.DB, config }, ports.publicReads));
+      : run("lost_posts", async () => ports.publicReads && passLostPosts({ db: env.DB, config }, ports.publicReads));
   // Start media only after checking fresh community authority. Await every
   // part before reporting failures to the persistent scheduler.
   const parts = await Promise.all([
@@ -4101,6 +4101,7 @@ async function maintainWeb2Community(
       insist(!(await readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin))?.ensOverdue, "ens_page_not_renewed", 503),
       () => ({ quick: 0, longestMs: 60_000 })),
     (async () => [
+      ...await nonces, // Later sends and removals must wait for nonce reconciliation.
       ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(
         env.OWNER_GRANT_JSON, env.OWNER_AUTHORIZATION_JSON, ports.now?.() ?? Date.now()))),
       ...await run("live_posts", () => recoverLivePublications(env)),
@@ -4121,7 +4122,6 @@ async function maintainWeb2Community(
   ]);
   report([
     ...parts.flat(),
-    ...nonces,
     // Read-only payment reconciliation, claim expiry, and treasury audit run
     // last so a slow or failing reward RPC cannot hold media, job recovery,
     // Study retention, or Study/Karaoke maintenance. Failures remain isolated
@@ -4219,8 +4219,7 @@ export async function communityScheduled(
   let ports: CommunityDependencies | undefined;
   try {
     const { communityId } = deployment.directoryProfile;
-    if (await env.DB.prepare("SELECT 1 FROM public_post_revisions WHERE community_id=? LIMIT 1")
-      .bind(unresolvedKey(communityId)).first()) {
+    if (await pendingSongs(env.DB, communityId).first()) {
       ports = provided ?? dependencies(env);
       const config = await ports.configuration();
       insist(config.communityId === communityId && config.app.origin === deployment.origin, "community_configuration_changed", 503);
