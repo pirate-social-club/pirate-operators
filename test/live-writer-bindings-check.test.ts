@@ -264,7 +264,7 @@ async function liveHarness(
     [batchB, {}],
   ]);
   const stampBody = (id: string, extra: Record<string, unknown>) => ({
-    batchID: id, utilization: 0, usable: true, label: "fixture",
+    batchID: id, utilization: 16, usable: true, label: "fixture",
     depth: 21, bucketDepth: 16, immutableFlag: true, exists: true,
     batchTTL: 345_600, utilizationRatio: 0.5, ...extra,
   });
