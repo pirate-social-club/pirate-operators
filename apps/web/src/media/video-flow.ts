@@ -562,6 +562,15 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     // The stop is saved before the status read, so a failed read changes nothing.
     stopUpload: () => void controller.stop().catch(() => {}),
     completedUpload,
+    /** A stopped or finished upload is a page of its own, with a heading. */
+    statusPage: (): "stopped" | "uploaded" | undefined =>
+      busy() || record()?.authenticationHold || record()?.pending === "withdraw"
+        ? undefined
+        : stopped()
+          ? "stopped"
+          : completedUpload() && !failed() && !record()?.rejection
+            ? "uploaded"
+            : undefined,
     statusText: () =>
       record()?.authenticationHold
         ? videoPostText("reconnect")

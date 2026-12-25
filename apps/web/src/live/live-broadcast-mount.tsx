@@ -7,7 +7,7 @@ import { LiveEnding } from "../media/live-broadcast-ending.tsx";
 import { LiveTitle } from "../media/live-title.tsx";
 import { PostKindsContext, type PostKinds } from "../media/post-page.tsx";
 import { createPhoneLayout } from "../media/reference/src/features/shell/composing-surface.tsx";
-import { TransactionLink } from "../media/live-storage-payment.tsx";
+import { transactionHref } from "../media/live-storage-payment.tsx";
 import { browserLivePorts } from "../media/live-host-ports.ts";
 import { CheckoutUnavailable, diskFull, diskUnknown, liveCheckout, liveHeld, networkUnconfirmed, networkWait, waitOver } from "./live-checkout.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
@@ -238,7 +238,7 @@ function PaidLiveHost(props: HostProps) {
     // for this setup even if the preview has been open for several minutes.
     const setup = "setup" in allowed ? allowed.setup : undefined;
     return <LiveBroadcastFlow onClose={props.onClose} initialSetup={setup}
-      purchaseLink={"setup" in allowed ? () => <TransactionLink label="Purchase" hash={allowed.tx} /> : undefined}
+      paymentHref={"setup" in allowed ? transactionHref(allowed.tx) : undefined}
       resumeHost={"active" in allowed ? allowed.active : undefined}
       ports={{
         ...ports,

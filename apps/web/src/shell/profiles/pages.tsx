@@ -21,6 +21,7 @@ import {
   buttonVariants,
 } from "../../design-system.ts";
 import { ErrorState } from "../../ui/error-state.tsx";
+import { CouldNotLoad } from "../../ui/page-states.tsx";
 import { ListSkeleton } from "../../ui/list-skeleton.tsx";
 import { shareCommunityLink } from "../reference/community-more-menu.tsx";
 import {
@@ -338,36 +339,23 @@ export function CommunityProfilePage(
                   />
                 }
               >
-                <ErrorState
-                  title="Couldn’t load this profile"
-                  tone="retryable"
-                  error
-                  headingLevel="h1"
-                  primaryAction={{
-                    label: "Try again",
-                    onClick: () =>
-                      props.authorId
-                        ? setRetry((value) => value + 1)
-                        : void props.integration.controller()?.load(),
-                  }}
+                <CouldNotLoad
+                  thing="this profile"
+                  onRetry={() =>
+                    props.authorId
+                      ? setRetry((value) => value + 1)
+                      : void props.integration.controller()?.load()
+                  }
+                  onSignOut={
+                    !props.authorId && props.canSignOut
+                      ? () =>
+                          void props.logout().catch(() => {
+                            toast.error("That didn’t work. Try again.");
+                          })
+                      : undefined
+                  }
                 />
               </Show>
-            </Show>
-            <Show when={!props.authorId && props.canSignOut}>
-              <a
-                class={buttonVariants({
-                  variant: "outline",
-                  class: "w-full rounded-lg bg-transparent",
-                })}
-                href={fragmentNavigationHref(
-                  "/#/settings",
-                  typeof location === "undefined"
-                    ? undefined
-                    : new URL(location.href),
-                )}
-              >
-                Settings
-              </a>
             </Show>
           </main>
         </Show>

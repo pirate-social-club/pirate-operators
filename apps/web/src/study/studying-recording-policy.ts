@@ -5,6 +5,8 @@ import type { StudyingAttemptRejection } from "./studying-route-model.ts";
 export const STUDY_MIN_RECORDING_DURATION_MS = 1_000;
 export const STUDY_SHORT_RECORDING_MESSAGE =
   "Record at least one second.";
+/** The service is busy. Nothing was wrong with the answer, and it does not count. */
+export const STUDY_SPEECH_BUSY_MESSAGE = "Speech is busy. Try again in a minute.";
 export const STUDY_PROVIDER_REVIEW_MESSAGE =
   "This lesson ended. Start a new one.";
 

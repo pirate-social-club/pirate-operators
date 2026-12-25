@@ -1,3 +1,4 @@
+import { STUDY_SPEECH_BUSY_MESSAGE } from "./studying-recording-policy.ts";
 import type { StudyAttempt } from "../../../../packages/study/contracts.ts";
 import type {
   StudyLesson,
@@ -99,7 +100,7 @@ export function operatorStudyResult(
         attempt.failure === "speech_budget_exhausted"
         ? "Practice is used up today. Try again tomorrow."
         : lesson.speechRetryAfter
-        ? "Speech is busy. Not counted. Try again in a minute."
+        ? STUDY_SPEECH_BUSY_MESSAGE
         : "Couldn’t check that. Record it again.",
     );
   // The server reads an upload body before claiming assessing. A ready
@@ -406,10 +407,9 @@ export function createOperatorStudyingClient(
             throw error;
           // The service says so before it reserves anything, and no audio was
           // sent: the card stays as it was, with these words on it.
-          if (!opened && (error as { code?: string }).code === "study_recording_unavailable")
-            throw Object.assign(new Error((error as Error).message), {
-              code: "study_recording_unavailable",
-            });
+          const refusal = (error as { code?: string }).code;
+          if (!opened && (refusal === "study_recording_unavailable" || refusal === "study_speech_retry_later"))
+            throw Object.assign(new Error((error as Error).message), { code: refusal });
           return reconcile(
             opened?.attemptId,
             revision,
