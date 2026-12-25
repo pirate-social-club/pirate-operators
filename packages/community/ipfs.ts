@@ -215,9 +215,10 @@ function rpc(token: string, path: string, body?: BodyInit) {
   });
 }
 /** An add is sent by the outer publication journal. On the Linux pin executor,
- * a complete 4xx refusal with a body (other than 408) proves nothing was stored
- * and returns the operation to prepared; any other failure is reconciled by the
- * expected root, and only retries after LATE_ADD_MS with an explicit
+ * a complete 4xx refusal with a non-empty body (other than 408) proves nothing
+ * was stored and returns the operation to prepared after ten minutes for a
+ * later wake; any other failure is reconciled by the expected root, and only
+ * returns to prepared after LATE_ADD_MS plus ten minutes with an explicit
  * missing-pin reply for that root. Public availability and retained pin status
  * are both required. */
 export async function addPin(

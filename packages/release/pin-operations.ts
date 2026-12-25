@@ -35,11 +35,11 @@ export type PinStatus =
   | { state: "lost" };
 /** Bounded pin operation backed by one quota reservation. Unknown responses
  * keep their quota reservation and reconcile by the expected root. On the
- * Linux pin executor, a complete 4xx refusal with a body (other than 408)
- * returns the operation to prepared with its receipt kept, and an in-doubt
- * operation only retries after LATE_ADD_MS when the provider explicitly
- * reports that root missing and no removal, bucket loss or key rotation
- * intervened. */
+ * Linux pin executor, a complete 4xx refusal with a non-empty body (other than
+ * 408) returns the operation to prepared after ten minutes with its receipt
+ * kept for a later wake, and an in-doubt operation only returns to prepared
+ * after LATE_ADD_MS plus ten minutes when the provider explicitly reports that
+ * root missing and no removal, bucket loss or key rotation intervened. */
 export async function fundedPin(
   db: D1Database,
   id: string,

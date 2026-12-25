@@ -103,3 +103,12 @@ export function settleOperator(file: string, chainNonce: number) {
       .run({ next: String(chainNonce), nonce: chainNonce })) > 0;
   });
 }
+
+/** Stored pin send times from the lost server do not count after a return from a copy:
+ * the wait begins anew on the new server. */
+export function settlePinJournal(file: string) {
+  return change(file, (db) => {
+    if (!has(db, "pin_adds_sent")) return 0;
+    return count(db.prepare("DELETE FROM pin_adds_sent").run());
+  });
+}

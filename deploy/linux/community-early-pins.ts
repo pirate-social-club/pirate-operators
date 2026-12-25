@@ -9,7 +9,6 @@ import { ownerReleaseKey, ownerReleaseRoles } from "../../packages/release/owner
 import type { CommunityPinExecutorInputs } from "./community-publication-pins.ts";
 import {
   bucketsGone,
-  freeRefusedPin,
   LATE_ADD_MS,
   removalImpossible,
   removeRoot,
@@ -112,12 +111,15 @@ export async function removeSongPin(
   await db.prepare("INSERT INTO video_pin_removals(operation_id) VALUES(?) ON CONFLICT DO NOTHING").bind(id).run();
   const done = await db.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").bind(id)
     .first<number>("completed");
-  if (!done) await freeRefusedPin(db, id);
   const row = await db.prepare(
-    `SELECT f.state,json_extract(f.intent_json,'$.uri') AS uri,c.generation FROM funded_pins f
+    `SELECT f.state,f.provider_receipt_json,f.result_json,json_extract(f.intent_json,'$.uri') AS uri,c.generation FROM funded_pins f
      LEFT JOIN pin_credentials c ON c.operation_id=f.operation_id WHERE f.operation_id=?`,
-  ).bind(id).first<{ state: string; uri: string; generation: number | null }>();
-  if (!done && row && row.state !== "prepared") {
+  ).bind(id).first<{ state: string; provider_receipt_json: string | null; result_json: string | null; uri: string; generation: number | null }>();
+  const definitelyUnstored =
+    row !== null &&
+    row.result_json === null &&
+    pinRefusalStatus(row.provider_receipt_json) !== null;
+  if (!done && row && row.state !== "prepared" && !definitelyUnstored) {
     const uri = ipfsUri(row.uri);
     // The same recording may belong to another song or video that stays.
     const { results: others } = await db.prepare(

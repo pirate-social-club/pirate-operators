@@ -2,8 +2,9 @@ import type { VideoRole } from "../../packages/community-media/video-pin.ts";
 import { openRemoval, removeSongPin, songFilesLost, type EarlyPinAuthority } from "./community-early-pins.ts";
 import {
   bucketsGone,
+  DOUBT_WAIT_MS,
   freeRefusedPin,
-  LATE_ADD_MS,
+  REFUSAL_PAUSE_MS,
   videoHeld,
   videoPins,
   videoPinSchema,
@@ -38,13 +39,15 @@ import { canonical, hashJson, insist } from "../../packages/community/common.ts"
  * scope it spends against, the exact content intent and the approved bytes —
  * and executes it through the shared funded-pin journal with the credential
  * resolved from the community media vault. The operation is journaled before
- * any provider submission. A complete 4xx refusal with a body (other than 408)
- * returns the operation to prepared with its receipt kept for retry. A lost
- * reply, empty-body refusal or other uncertain outcome reconciles by its
- * expected root, and only returns to prepared after LATE_ADD_MS when Filebase
- * explicitly reports that root missing and no removal, bucket loss or key
- * rotation intervened. Confirmation requires both the retained pin and
- * independent public retrieval of the exact bytes.
+ * any provider submission. A complete 4xx refusal with a non-empty body (other
+ * than 408) returns to prepared after REFUSAL_PAUSE_MS (ten minutes) with its
+ * receipt kept so a later wake may resend with the active key. A lost reply,
+ * empty-body refusal or other uncertain outcome reconciles by its expected
+ * root, and only returns to prepared after DOUBT_WAIT_MS (LATE_ADD_MS plus ten
+ * minutes) when Filebase explicitly reports that root missing and no removal,
+ * bucket loss or key rotation intervened; a later wake sends it into that same
+ * active key. Confirmation requires both the retained pin and independent
+ * public retrieval of the exact bytes.
  *
  * The token plaintext exists only inside the vault's useToken callback scope.
  * Nothing here writes it to the journal, a log or an evidence record, and the
@@ -250,12 +253,6 @@ export async function openCommunityPinExecutor(
       assert(!closed, "community_pin_executor_closed");
       assert(bytes.length > 0, "community_pin_bytes_required");
       const requestHash = hashJson({ grant, intent });
-      await freeRefusedPin(
-        d1,
-        operationId,
-        requestHash,
-        !inFlight.has(operationId),
-      );
       // A song with a file in a bucket that is gone can never be posted whole.
       // The grant names the song, so this also finds its other files.
       const goneThrough = (await bucketsGone(d1, input)).through;
@@ -298,6 +295,53 @@ export async function openCommunityPinExecutor(
           provider_receipt_json: string | null;
           result_json: string | null;
         }>();
+      const recordFirstLook = async () => {
+        await db
+          .prepare(
+            "INSERT INTO pin_adds_sent(operation_id,sent_at) VALUES(?,?) ON CONFLICT DO NOTHING",
+          )
+          .bind(operationId, nowMs())
+          .run();
+        return db
+          .prepare("SELECT sent_at FROM pin_adds_sent WHERE operation_id=?")
+          .bind(operationId)
+          .first<number>("sent_at");
+      };
+      const priorMatches =
+        prior !== null &&
+        prior.request_hash === requestHash &&
+        prior.grant_hash === grant.sha256 &&
+        prior.intent_json === canonical(intent);
+      // A definite 4xx refusal (non-empty body, not 408) stored nothing. After
+      // REFUSAL_PAUSE_MS it returns to prepared and drops its old credential
+      // binding so a later wake may send with the site's active key.
+      if (
+        priorMatches &&
+        prior.result_json === null &&
+        pinRefusalStatus(prior.provider_receipt_json) !== null &&
+        (prior.state === "uncertain" ||
+          (!inFlight.has(operationId) && prior.state === "running"))
+      ) {
+        const sentAt = await recordFirstLook();
+        if (
+          allowLateReset &&
+          sentAt !== null &&
+          nowMs() - sentAt >= REFUSAL_PAUSE_MS
+        ) {
+          const freed = await freeRefusedPin(
+            d1,
+            operationId,
+            requestHash,
+            sentAt,
+            !inFlight.has(operationId),
+          );
+          if (freed)
+            return mode === "reconcile"
+              ? { state: "absent" }
+              : { state: "prepared" };
+        }
+        return { state: "uncertain" };
+      }
       const hadPriorDispatch = prior !== null && prior.state !== "prepared";
       const active = await input.vault.status();
       // An in-doubt row freed after LATE_ADD_MS keeps its original generation
@@ -354,34 +398,19 @@ export async function openCommunityPinExecutor(
       };
       if (prior && prior.state !== "prepared" && storedGeneration === null)
         await capture();
-      const recordFirstLook = async () => {
-        await db
-          .prepare(
-            "INSERT INTO pin_adds_sent(operation_id,sent_at) VALUES(?,?) ON CONFLICT DO NOTHING",
-          )
-          .bind(operationId, nowMs())
-          .run();
-        return db
-          .prepare("SELECT sent_at FROM pin_adds_sent WHERE operation_id=?")
-          .bind(operationId)
-          .first<number>("sent_at");
-      };
-      return input.vault.useToken(async (token) => {
+      return input.vault.useToken(async (token): Promise<PinStatus> => {
         if (
-          prior &&
+          priorMatches &&
           (prior.state === "uncertain" ||
             (!inFlight.has(operationId) && prior.state === "running")) &&
           prior.result_json === null &&
-          prior.request_hash === requestHash &&
-          prior.grant_hash === grant.sha256 &&
-          prior.intent_json === canonical(intent) &&
           pinRefusalStatus(prior.provider_receipt_json) === null
         ) {
           const sentAt = await recordFirstLook();
           if (
             allowLateReset &&
             sentAt !== null &&
-            nowMs() - sentAt >= LATE_ADD_MS &&
+            nowMs() - sentAt >= DOUBT_WAIT_MS &&
             !(goneThrough > 0 && generation <= goneThrough)
           ) {
             const live = await input.vault.status();
@@ -404,16 +433,28 @@ export async function openCommunityPinExecutor(
                 const states = inFlight.has(operationId)
                   ? "('uncertain')"
                   : "('running','uncertain')";
-                const reset = await db
-                  .prepare(
-                    `UPDATE funded_pins SET state='prepared',provider_receipt_json=NULL
-                     WHERE operation_id=? AND request_hash=? AND state IN ${states} AND result_json IS NULL
-                       AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id)`,
-                  )
-                  .bind(operationId, requestHash)
-                  .run();
-                if (reset.meta.changes === 1 && mode === "reconcile")
-                  return { state: "absent" };
+                const reset = await db.batch([
+                  db
+                    .prepare(
+                      `UPDATE funded_pins SET state='prepared',provider_receipt_json=NULL
+                       WHERE operation_id=? AND request_hash=? AND state IN ${states} AND result_json IS NULL
+                         AND EXISTS(SELECT 1 FROM pin_adds_sent s WHERE s.operation_id=funded_pins.operation_id AND s.sent_at=?)
+                         AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id)`,
+                    )
+                    .bind(operationId, requestHash, sentAt),
+                  db
+                    .prepare(
+                      `DELETE FROM pin_adds_sent
+                       WHERE operation_id=? AND sent_at=?
+                         AND EXISTS(SELECT 1 FROM funded_pins f WHERE f.operation_id=? AND f.state='prepared' AND f.provider_receipt_json IS NULL AND f.result_json IS NULL)`,
+                    )
+                    .bind(operationId, sentAt, operationId),
+                ]);
+                if (reset[0]!.meta.changes === 1)
+                  return mode === "reconcile"
+                    ? { state: "absent" }
+                    : { state: "prepared" };
+                return { state: "uncertain" };
               }
             }
           }
@@ -432,15 +473,19 @@ export async function openCommunityPinExecutor(
             async (request) => {
               if (new URL(request.url).pathname === "/api/v0/add") {
                 try {
-                  await input.lease.assertHeld();
-                  const live = await input.vault.status();
-                  insist(
-                    live?.generation === generation &&
-                      live.observation.outcome === "ok",
-                    "community_storage_access_unconfirmed",
-                    503,
-                  );
+                  const checkGeneration = async () => {
+                    await input.lease.assertHeld();
+                    const live = await input.vault.status();
+                    insist(
+                      live?.generation === generation &&
+                        live.observation.outcome === "ok",
+                      "community_storage_access_unconfirmed",
+                      503,
+                    );
+                  };
+                  await checkGeneration();
                   await beforeAdd?.();
+                  await checkGeneration();
                 } catch (error) {
                   refusal = { error };
                   throw error;
@@ -510,11 +555,11 @@ export async function openCommunityPinExecutor(
           // This caller owned the claim and never invoked the provider transport.
           const restore = `UPDATE funded_pins SET state='prepared' WHERE operation_id=?
             AND state='uncertain' AND provider_receipt_json IS NULL`;
+          const restored =
+            "EXISTS(SELECT 1 FROM funded_pins WHERE operation_id=? AND state='prepared' AND provider_receipt_json IS NULL AND result_json IS NULL)";
           if (storedGeneration === null && !hadPriorDispatch) {
             // Only release this call's new credential and send time if the
             // preceding update restored the unsent add in this same transaction.
-            const restored =
-              "EXISTS(SELECT 1 FROM funded_pins WHERE operation_id=? AND state='prepared' AND provider_receipt_json IS NULL AND result_json IS NULL)";
             await db.batch([
               db.prepare(restore + " AND result_json IS NULL").bind(operationId),
               db
@@ -528,36 +573,32 @@ export async function openCommunityPinExecutor(
                 )
                 .bind(operationId, operationId),
             ]);
-          } else await db.prepare(restore).bind(operationId).run();
+          } else {
+            await db.batch([
+              db.prepare(restore + " AND result_json IS NULL").bind(operationId),
+              db
+                .prepare(
+                  `DELETE FROM pin_adds_sent WHERE operation_id=? AND ${restored}`,
+                )
+                .bind(operationId, operationId),
+            ]);
+          }
           throw refusal.error;
         }
         if (result.state === "uncertain") {
-          if (
-            await freeRefusedPin(
-              d1,
-              operationId,
-              requestHash,
-              !inFlight.has(operationId),
-            )
-          )
-            return mode === "reconcile"
-              ? { state: "absent" }
-              : { state: "prepared" };
           const current = await db
             .prepare(
-              "SELECT state,provider_receipt_json,result_json FROM funded_pins WHERE operation_id=?",
+              "SELECT state,result_json FROM funded_pins WHERE operation_id=?",
             )
             .bind(operationId)
             .first<{
               state: string;
-              provider_receipt_json: string | null;
               result_json: string | null;
             }>();
           if (
             current &&
             (current.state === "uncertain" || current.state === "running") &&
-            current.result_json === null &&
-            pinRefusalStatus(current.provider_receipt_json) === null
+            current.result_json === null
           )
             await recordFirstLook();
         }

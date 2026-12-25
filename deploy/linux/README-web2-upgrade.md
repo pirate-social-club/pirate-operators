@@ -216,7 +216,7 @@ Phone-host configuration requirements:
 
 ## Inspect local pin purchases
 
-With the installation stopped, run the existing `--action status` command using the private operation file that includes `serviceConfigurationFile`. The `pinJournalState` field reports local Song and video purchases in four states. A prepared purchase has no recorded dispatch. A running or uncertain purchase may already have reached storage. A confirmed purchase has a locally recorded result. The check never contacts storage, so `providerPresenceChecked` is always false.
+With the installation stopped, run the existing `--action status` command using the private operation file that includes `serviceConfigurationFile`. The `pinJournalState` field reports local Song and video purchases in four states. A prepared purchase has no uncertain dispatch to settle; it was never sent, was returned after a definite 4xx refusal with its receipt kept, or was returned after an explicit missing-pin answer once the wait elapsed. A running or uncertain purchase may already have reached storage. A confirmed purchase has a locally recorded result. The check never contacts storage, so `providerPresenceChecked` is always false.
 
 Pending removals can overlap those counts. Completed removals are excluded from active purchases. The separate `reservedHolds` count measures outstanding budget rows. One purchase can reserve multiple rows and holds may remain after a removal.
 

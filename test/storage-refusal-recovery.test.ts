@@ -1,18 +1,18 @@
 // Storage refusal and in-doubt pin recovery on the Linux pin executor, songs and videos.
 //
 // Ways this can fail:
-// - a definite 4xx refusal with a body (402, 403, 429) leaves the pin stuck
-//   in uncertain instead of returning to prepared with its receipt kept;
-// - 408, 5xx, lost connection, empty-body refusal, broken body or wrong 2xx
-//   returns to prepared immediately and sends a second upload within LATE_ADD_MS;
-// - a stale 4xx receipt from an earlier refusal leaks onto a later lost
-//   connection and authorizes a duplicate upload;
-// - a hanging batch-30 row with a 4xx receipt is not freed immediately, or one
-//   without a 4xx receipt is freed immediately;
-// - an in-doubt upload is resent before LATE_ADD_MS (59 minutes), resent when
-//   pin/ls is unavailable/cut/empty-list, resent when found late, resent after
-//   withdrawal, or resent after key rotation / bucket loss;
-// - a restart in the middle loses the send time;
+// - a definite 4xx refusal with a non-empty body (402, 403, 429) leaves the pin
+//   stuck in uncertain forever, resends before the 10-minute pause, or fails to
+//   use the site's active key after key rotation;
+// - 408, 5xx, lost connection, empty-body 403 (null body OR zero-length stream),
+//   broken body or wrong 2xx returns to prepared before DOUBT_WAIT_MS (70 minutes);
+// - asking the storage and sending the upload happen in the same call instead of
+//   two separate calls, letting a withdrawal during the lookup be bypassed;
+// - two overlapping missing-pin lookups let an old negative reset a newer send;
+// - a stale 4xx receipt from an earlier refusal leaks onto a later lost connection;
+// - stored send times survive a return from a copy instead of starting anew;
+// - a launch-release (batch 30) hanging row without a receipt fails to reach a
+//   public post for a song or a video;
 // - repeated refusals or an in-doubt retry count any budget twice.
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
@@ -24,7 +24,6 @@ import { sha256 } from "viem";
 import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
 import { openCommunityPinExecutor } from "../deploy/linux/community-publication-pins.ts";
 import { LATE_ADD_MS } from "../deploy/linux/community-video-pins.ts";
-import { pinRefusalStatus } from "../deploy/linux/pin-refusal.ts";
 import { inspectPinJournal } from "../deploy/linux/web2-pin-status.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { videoPinRequest, videoPinScope } from "../packages/community-media/video-pin.ts";
@@ -36,17 +35,47 @@ import {
 } from "../packages/community/owner-policy.ts";
 import { loadJob } from "../packages/community/publication-store.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
+import { pinOperationId } from "../packages/release/artifacts.ts";
 import {
+  ownerBudgetCeiling,
+  ownerBudgetKey,
   ownerGrantDigest,
+  ownerLimitsDigest,
+  type OwnerBudgetAsset,
   type OwnerBudgetGrant,
 } from "../packages/release/owner-grant.ts";
+import { ownerReleaseKey } from "../packages/release/owner-release.ts";
 import { communityQueue } from "../services/community-application.ts";
+import { publishVideo, removeVideo } from "../services/community-video-publication.ts";
 import { actor, fixture } from "./community-media-fixture.ts";
 import { communityStorageHost } from "./fixtures/community-storage-host.ts";
 import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import { ownerSongFixture } from "./fixtures/owner-song-job.ts";
 import { configuration, evaluator, publisher } from "./fixtures/release-admission.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
+
+const REFUSAL_PAUSE_MIN = 10;
+const DOUBT_WAIT_MIN = 70;
+const EMPTY_BODY_SHA256 =
+  "0xe3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+const OWNER_ASSETS: readonly OwnerBudgetAsset[] = [
+  "songs",
+  "pin_adds",
+  "pin_bytes",
+  "recognition_requests",
+  "post_fee_wei",
+];
+
+function emptyStreamResponse(status: number) {
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.close();
+      },
+    }),
+    { status },
+  );
+}
 
 const policy = {
   version: CATALOG_OWNER_POLICY_VERSION,
@@ -209,6 +238,25 @@ async function videoPinHost(t: TestContext) {
         db.close();
       }
     },
+    reservations(asset: string) {
+      const db = new DatabaseSync(journalPath, { readOnly: true });
+      try {
+        return (
+          db
+            .prepare(
+              "SELECT reservation_id,status,amount,actual FROM spending_reservations WHERE asset=? ORDER BY reservation_id",
+            )
+            .all(asset) as Array<{
+              reservation_id: string;
+              status: string;
+              amount: string;
+              actual: string | null;
+            }>
+        ).map((row) => ({ ...row }));
+      } finally {
+        db.close();
+      }
+    },
     async readOfflineStatus() {
       const root = dirname(dirname(journalPath));
       const keys = generateKeyPairSync("ed25519");
@@ -239,7 +287,7 @@ async function videoPinHost(t: TestContext) {
   };
 }
 
-test("Linux pin executor returns definite 4xx refusals to prepared, keeps in-doubt outcomes uncertain until LATE_ADD_MS, and frees batch-30 rows", async (t) => {
+test("Linux pin executor pauses refusals 10m, keeps in-doubt and empty 403s uncertain 70m, separates ask from send, guards sent_at, and resets times on return", async (t) => {
   const h = await videoPinHost(t);
   const sample = async (text: string) => {
     const bytes = new TextEncoder().encode(text);
@@ -256,19 +304,23 @@ test("Linux pin executor returns definite 4xx refusals to prepared, keeps in-dou
       db.close();
     }
   };
-  const hasMeta = (op: string) => {
+  const readMeta = (op: string) => {
     const db = new DatabaseSync(h.journalPath, { readOnly: true });
     try {
-      return {
-        cred: !!db.prepare("SELECT 1 FROM pin_credentials WHERE operation_id=?").get(op),
-        sent: !!db.prepare("SELECT 1 FROM pin_adds_sent WHERE operation_id=?").get(op),
-      };
+      const cred = db.prepare("SELECT generation FROM pin_credentials WHERE operation_id=?").get(op) as
+        | { generation: number }
+        | undefined;
+      const sent = db.prepare("SELECT sent_at FROM pin_adds_sent WHERE operation_id=?").get(op) as
+        | { sent_at: number }
+        | undefined;
+      return { generation: cred?.generation ?? null, sentAt: sent?.sent_at ?? null };
     } finally {
       db.close();
     }
   };
 
-  // Three definite 4xx refusals with bodies (402, 403, 429) then 200 OK.
+  // 1. Three definite 4xx refusals with non-empty bodies (402, 403, 429):
+  //    each pauses 10 minutes before returning to prepared in one call and sending in the next.
   const s1 = await sample("storage refusal unit fixture 1");
   const op1 = `0x${"1".repeat(64)}`;
   const grant = { sha256: `0x${"2".repeat(64)}`, period: "refusal-v1", maximumAdds: 1 };
@@ -278,44 +330,67 @@ test("Linux pin executor returns definite 4xx refusals to prepared, keeps in-dou
     () => new Response("rate limited", { status: 429 }),
   ];
   h.setAdd(() => replies.shift()!());
-  for (const expectedStatus of [402, 403, 429]) {
+  for (const [index, expectedStatus] of ([402, 403, 429] as const).entries()) {
     assert.deepEqual(
       await h.executor.pin(op1, grant, s1.intent, s1.bytes, "execute"),
-      { state: "prepared" },
+      { state: "uncertain" },
     );
-    const view = await h.executor.journal(op1);
-    assert.equal(view?.state, "prepared");
-    assert.equal(
-      pinRefusalStatus(view?.providerReceipt ? canonical(view.providerReceipt) : null),
-      expectedStatus,
+    assert.equal(h.addCount, index + 1);
+    const viewMid = await h.executor.journal(op1);
+    assert.equal(viewMid?.state, "uncertain");
+    assert.equal((viewMid?.providerReceipt as { status?: number })?.status, expectedStatus);
+    assert.notEqual(readMeta(op1).sentAt, null);
+
+    // 9 minutes and a restart: still uncertain, sends nothing.
+    h.advanceMinutes(REFUSAL_PAUSE_MIN - 1);
+    await h.restart();
+    assert.deepEqual(
+      await h.executor.pin(op1, grant, s1.intent, s1.bytes, "reconcile"),
+      { state: "uncertain" },
     );
-    assert.deepEqual(hasMeta(op1), { cred: false, sent: false });
+    assert.deepEqual(
+      await h.executor.pin(op1, grant, s1.intent, s1.bytes, "execute"),
+      { state: "uncertain" },
+    );
+    assert.equal(h.addCount, index + 1, "before 10m refusal pause: nothing sent");
+
+    // 10 minutes: Call 1 puts row back to prepared (no send!), dropping old credential and sent_at.
+    h.advanceMinutes(1);
     assert.deepEqual(
       await h.executor.pin(op1, grant, s1.intent, s1.bytes, "reconcile"),
       { state: "absent" },
     );
+    assert.equal(h.addCount, index + 1, "ask call never sends");
+    const freedView = await h.executor.journal(op1);
+    assert.equal(freedView?.state, "prepared");
+    assert.equal((freedView?.providerReceipt as { status?: number })?.status, expectedStatus);
+    assert.deepEqual(readMeta(op1), { generation: null, sentAt: null });
     assert.deepEqual(readBudget(`release:pins:${grant.sha256}`), {
       reserved: "1",
       spent: "0",
     });
   }
-  assert.equal(h.addCount, 3);
+  // Definite refusal may send with the site's new active key after rotation.
+  assert.equal(await h.rotateKey(), 2);
   h.setAdd(undefined);
   const confirmed = await h.executor.pin(op1, grant, s1.intent, s1.bytes, "execute");
   assert.equal(confirmed.state, "confirmed");
   assert.equal(h.addCount, 4);
+  assert.equal(readMeta(op1).generation, 2);
   assert.deepEqual(readBudget(`release:pins:${grant.sha256}`), {
     reserved: "0",
     spent: "1",
   });
 
-  // 408, 5xx, lost connection, empty-body 403, broken UTF-8 403 and wrong 2xx all stay uncertain.
+  // 2. 408, 5xx, lost connection, BOTH empty-body 403 forms (null body and zero-length stream),
+  //    broken UTF-8 403, and wrong 2xx all stay uncertain at 0m, 10m, and 69m.
   const grant2 = { sha256: `0x${"4".repeat(64)}`, period: "doubt-v1", maximumAdds: 10 };
   const uncertainCases: Array<[string, () => Response | Promise<Response>]> = [
     ["408", () => new Response("timeout", { status: 408 })],
     ["503", () => new Response("overloaded", { status: 503 })],
     ["lost", () => { throw new Error("connection lost"); }],
-    ["empty-403", () => new Response(null, { status: 403 })],
+    ["empty-null-403", () => new Response(null, { status: 403 })],
+    ["empty-stream-403", () => emptyStreamResponse(403)],
     ["broken-utf8", () => new Response(new Uint8Array([0xff, 0xfe]), { status: 403 })],
     ["wrong-2xx", () => Response.json({ Hash: "bafywrong" })],
   ];
@@ -331,60 +406,92 @@ test("Linux pin executor returns definite 4xx refusals to prepared, keeps in-dou
       { state: "uncertain" },
       label,
     );
-    assert.deepEqual(
-      await h.executor.pin(op, grant2, s.intent, s.bytes, "reconcile"),
-      { state: "uncertain" },
-      label,
-    );
-    assert.deepEqual(
-      await h.executor.pin(op, grant2, s.intent, s.bytes, "execute"),
-      { state: "uncertain" },
-      label,
-    );
-    assert.equal(h.addCount, before + 1, `${label} must never trigger a second add within LATE_ADD_MS`);
+    assert.equal(h.addCount, before + 1);
+  }
+  // Confirm zero-length stream 403 saved EMPTY_BODY_SHA256 and null-body 403 saved null.
+  assert.deepEqual((await h.executor.journal(savedOps.get("empty-stream-403")!.op))?.providerReceipt, {
+    bodySha256: EMPTY_BODY_SHA256,
+    status: 403,
+  });
+  assert.equal((await h.executor.journal(savedOps.get("empty-null-403")!.op))?.providerReceipt, null);
+
+  // At +10m and +69m (past LATE_ADD_MS=60m, still under DOUBT_WAIT_MS=70m): NONE of them reset or send.
+  for (const delta of [REFUSAL_PAUSE_MIN, DOUBT_WAIT_MIN - REFUSAL_PAUSE_MIN - 1]) {
+    h.advanceMinutes(delta);
+    await h.restart();
+    h.setAdd(undefined);
+    const beforeCheck: number = h.addCount;
+    for (const [label, item] of savedOps) {
+      assert.deepEqual(
+        await h.executor.pin(item.op, grant2, item.intent, item.bytes, "reconcile"),
+        { state: "uncertain" },
+        `${label} reconcile before 70m`,
+      );
+      assert.deepEqual(
+        await h.executor.pin(item.op, grant2, item.intent, item.bytes, "execute"),
+        { state: "uncertain" },
+        `${label} execute before 70m`,
+      );
+    }
+    assert.equal(h.addCount, beforeCheck, "nothing sent before DOUBT_WAIT_MS (70m)");
   }
 
-  // Empty-body 403 left no receipt and recovers after LATE_ADD_MS + pinMissing;
-  // a second 503 on retry resets sent_at and waits a full new hour.
-  const empty403 = savedOps.get("empty-403")!;
-  const case503 = savedOps.get("503")!;
-  h.advanceMinutes(61);
-  await h.restart();
-  h.setAdd(undefined);
-  const addsBeforeEmpty = h.addCount;
-  assert.equal(
-    (await h.executor.pin(empty403.op, grant2, empty403.intent, empty403.bytes, "execute")).state,
-    "confirmed",
-  );
-  assert.equal(h.addCount, addsBeforeEmpty + 1);
-  h.setAdd(() => new Response("still down", { status: 503 }));
-  const addsBefore503Retry = h.addCount;
-  assert.deepEqual(
-    await h.executor.pin(case503.op, grant2, case503.intent, case503.bytes, "execute"),
-    { state: "uncertain" },
-  );
-  assert.equal(h.addCount, addsBefore503Retry + 1);
-  h.setAdd(undefined);
-  assert.deepEqual(
-    await h.executor.pin(case503.op, grant2, case503.intent, case503.bytes, "execute"),
-    { state: "uncertain" },
-  );
-  assert.equal(h.addCount, addsBefore503Retry + 1, "immediate second call after 503 retry sends nothing");
-  h.advanceMinutes(59);
-  await h.restart();
-  assert.deepEqual(
-    await h.executor.pin(case503.op, grant2, case503.intent, case503.bytes, "execute"),
-    { state: "uncertain" },
-  );
-  assert.equal(h.addCount, addsBefore503Retry + 1, "59m after 503 retry sends nothing");
+  // At +71m: both empty-body 403 forms reset in Call 1 (no send!) and confirm in Call 2.
   h.advanceMinutes(2);
+  await h.restart();
+  h.setAdd(undefined);
+  for (const label of ["empty-null-403", "empty-stream-403"] as const) {
+    const item = savedOps.get(label)!;
+    const beforeAsk: number = h.addCount;
+    assert.deepEqual(
+      await h.executor.pin(item.op, grant2, item.intent, item.bytes, "execute"),
+      { state: "prepared" },
+      `${label} ask call only resets to prepared`,
+    );
+    assert.equal(h.addCount, beforeAsk, `${label} ask call must not send`);
+    assert.equal(
+      (await h.executor.pin(item.op, grant2, item.intent, item.bytes, "execute")).state,
+      "confirmed",
+      `${label} second call sends and confirms`,
+    );
+    assert.equal(h.addCount, beforeAsk + 1);
+  }
+
+  // Second 503 on retry sets a fresh sent_at and waits a full new 70m.
+  const case503 = savedOps.get("503")!;
+  const before503Ask = h.addCount;
+  assert.deepEqual(
+    await h.executor.pin(case503.op, grant2, case503.intent, case503.bytes, "reconcile"),
+    { state: "absent" },
+  );
+  assert.equal(h.addCount, before503Ask, "503 ask call sends nothing");
+  h.setAdd(() => new Response("still down", { status: 503 }));
+  assert.deepEqual(
+    await h.executor.pin(case503.op, grant2, case503.intent, case503.bytes, "execute"),
+    { state: "uncertain" },
+  );
+  assert.equal(h.addCount, before503Ask + 1);
+  h.setAdd(undefined);
+  h.advanceMinutes(DOUBT_WAIT_MIN - 1);
+  await h.restart();
+  assert.deepEqual(
+    await h.executor.pin(case503.op, grant2, case503.intent, case503.bytes, "execute"),
+    { state: "uncertain" },
+  );
+  assert.equal(h.addCount, before503Ask + 1, "69m after second 503 sends nothing");
+  h.advanceMinutes(2);
+  assert.deepEqual(
+    await h.executor.pin(case503.op, grant2, case503.intent, case503.bytes, "reconcile"),
+    { state: "absent" },
+  );
+  assert.equal(h.addCount, before503Ask + 1, "second ask call sends nothing");
   assert.equal(
     (await h.executor.pin(case503.op, grant2, case503.intent, case503.bytes, "execute")).state,
     "confirmed",
   );
-  assert.equal(h.addCount, addsBefore503Retry + 2);
+  assert.equal(h.addCount, before503Ask + 2);
 
-  // A 4xx refusal followed by a lost connection must NOT leak the stale 4xx receipt.
+  // 3. Stale 402 receipt cleared on claim: 402 -> 10m -> freed -> lost connection leaves receipt null.
   const opLeak = `0x${"a".repeat(64)}`;
   const sLeak = await sample("stale 402 receipt must not leak");
   const addsBeforeLeak = h.addCount;
@@ -396,7 +503,12 @@ test("Linux pin executor returns definite 4xx refusals to prepared, keeps in-dou
   });
   assert.deepEqual(
     await h.executor.pin(opLeak, grant2, sLeak.intent, sLeak.bytes, "execute"),
-    { state: "prepared" },
+    { state: "uncertain" },
+  );
+  h.advanceMinutes(REFUSAL_PAUSE_MIN);
+  assert.deepEqual(
+    await h.executor.pin(opLeak, grant2, sLeak.intent, sLeak.bytes, "reconcile"),
+    { state: "absent" },
   );
   assert.deepEqual(
     await h.executor.pin(opLeak, grant2, sLeak.intent, sLeak.bytes, "execute"),
@@ -405,52 +517,93 @@ test("Linux pin executor returns definite 4xx refusals to prepared, keeps in-dou
   const leakedView = await h.executor.journal(opLeak);
   assert.equal(leakedView?.state, "uncertain");
   assert.equal(leakedView?.providerReceipt, null);
+  h.advanceMinutes(REFUSAL_PAUSE_MIN);
   assert.deepEqual(
     await h.executor.pin(opLeak, grant2, sLeak.intent, sLeak.bytes, "reconcile"),
     { state: "uncertain" },
   );
-  assert.deepEqual(
-    await h.executor.pin(opLeak, grant2, sLeak.intent, sLeak.bytes, "execute"),
-    { state: "uncertain" },
-  );
   assert.equal(h.addCount, addsBeforeLeak + 2, "stale 402 receipt must not authorize a third add");
 
-  // Hanging batch-30 rows (no pin_adds_sent table): freed immediately with 4xx receipt, not without.
-  const b30With4xx = `0x${"b".repeat(64)}`, b30Without = `0x${"c".repeat(64)}`;
-  const sWith4xx = await sample("batch30 unit 402"), sWithout = await sample("batch30 unit 503");
-  await h.executor.close();
-  const db = new DatabaseSync(h.journalPath);
-  try {
-    for (const [op, s, receipt] of [
-      [b30With4xx, sWith4xx, canonical({ status: 402, bodySha256: hashText("quota") })],
-      [b30Without, sWithout, canonical({ status: 503, bodySha256: hashText("down") })],
-    ] as const) {
-      const reqHash = hashJson({ grant: grant2, intent: s.intent });
-      db.prepare(
-        "INSERT INTO funded_pins(operation_id,request_hash,grant_hash,intent_json,state,provider_receipt_json,result_json,created_at) VALUES(?,?,?,?,'uncertain',?,NULL,?)",
-      ).run(op, reqHash, grant2.sha256, canonical(s.intent), receipt, Date.now());
-      db.prepare("INSERT OR REPLACE INTO pin_credentials(operation_id,generation) VALUES(?,1)").run(op);
-    }
-    db.exec("DROP TABLE pin_adds_sent");
-  } finally {
-    db.close();
-  }
-  await h.restart();
-  h.setAdd(undefined);
+  // 4. Finding #5: two overlapping missing-pin lookups cannot let the older negative reset a newer send.
+  const opRace = `0x${"d".repeat(64)}`;
+  const sRace = await sample("overlapping missing-pin lookups");
+  h.setAdd(() => { throw new Error("first send lost"); });
   assert.deepEqual(
-    await h.executor.pin(b30With4xx, grant2, sWith4xx.intent, sWith4xx.bytes, "reconcile"),
-    { state: "absent" },
-  );
-  assert.equal((await h.executor.journal(b30With4xx))?.state, "prepared");
-  assert.deepEqual(hasMeta(b30With4xx), { cred: false, sent: false });
-  assert.deepEqual(
-    await h.executor.pin(b30Without, grant2, sWithout.intent, sWithout.bytes, "reconcile"),
+    await h.executor.pin(opRace, grant2, sRace.intent, sRace.bytes, "execute"),
     { state: "uncertain" },
   );
-  assert.equal((await h.executor.journal(b30Without))?.state, "uncertain");
+  h.advanceMinutes(DOUBT_WAIT_MIN + 1);
+  let lsCalls = 0;
+  let releaseSecondLs!: () => void;
+  let secondLsEntered!: () => void;
+  const secondEntered = new Promise<void>((r) => { secondLsEntered = r; });
+  const secondHold = new Promise<void>((r) => { releaseSecondLs = r; });
+  h.setLs(async (url) => {
+    lsCalls++;
+    const call = lsCalls;
+    if (call === 2) {
+      secondLsEntered();
+      await secondHold;
+    }
+    return filebasePinLs(url, []);
+  });
+  const firstLookup = h.executor.pin(opRace, grant2, sRace.intent, sRace.bytes, "reconcile");
+  const secondLookup = h.executor.pin(opRace, grant2, sRace.intent, sRace.bytes, "reconcile");
+  await secondEntered;
+  assert.deepEqual(await firstLookup, { state: "absent" });
+  assert.equal((await h.executor.journal(opRace))?.state, "prepared");
+  // Next wake sends a second attempt that loses its connection and writes a newer sent_at.
+  h.advanceMinutes(1);
+  h.setLs(undefined);
+  h.setAdd(() => { throw new Error("second send lost"); });
+  const addsBeforeSecond = h.addCount;
+  assert.deepEqual(
+    await h.executor.pin(opRace, grant2, sRace.intent, sRace.bytes, "execute"),
+    { state: "uncertain" },
+  );
+  assert.equal(h.addCount, addsBeforeSecond + 1);
+  const newerSentAt = readMeta(opRace).sentAt;
+  assert.notEqual(newerSentAt, null);
+  // Now the older overlapping lookup finishes with its stale missing-pin answer.
+  releaseSecondLs();
+  assert.deepEqual(await secondLookup, { state: "uncertain" });
+  assert.equal((await h.executor.journal(opRace))?.state, "uncertain");
+  assert.equal(readMeta(opRace).sentAt, newerSentAt, "stale negative must leave newer send untouched");
+  assert.equal(h.addCount, addsBeforeSecond + 1);
+
+  // 5. Finding #3: after return from a copy (settlePinJournal), old send times do not count.
+  const { settlePinJournal } = await import("../deploy/linux/community-return-settle.ts");
+  h.advanceMinutes(DOUBT_WAIT_MIN + 5);
+  await h.executor.close();
+  assert.ok(settlePinJournal(h.journalPath) >= 1);
+  await h.restart();
+  h.setAdd(undefined);
+  const addsBeforeReturn = h.addCount;
+  // First look after return records a fresh sent_at and does not reset yet.
+  assert.deepEqual(
+    await h.executor.pin(opRace, grant2, sRace.intent, sRace.bytes, "reconcile"),
+    { state: "uncertain" },
+  );
+  assert.equal(h.addCount, addsBeforeReturn);
+  h.advanceMinutes(DOUBT_WAIT_MIN - 1);
+  assert.deepEqual(
+    await h.executor.pin(opRace, grant2, sRace.intent, sRace.bytes, "reconcile"),
+    { state: "uncertain" },
+  );
+  h.advanceMinutes(2);
+  assert.deepEqual(
+    await h.executor.pin(opRace, grant2, sRace.intent, sRace.bytes, "reconcile"),
+    { state: "absent" },
+  );
+  assert.equal(h.addCount, addsBeforeReturn);
+  assert.equal(
+    (await h.executor.pin(opRace, grant2, sRace.intent, sRace.bytes, "execute")).state,
+    "confirmed",
+  );
+  assert.equal(h.addCount, addsBeforeReturn + 1);
 });
 
-test("video 4xx refusals recover when room returns, keep budgets exact after three refusals, and work with offline status", async (t) => {
+test("video 4xx refusals pause 10m, allow key rotation, recover to public with exact single-counted budgets, and work with offline status", async (t) => {
   const owner = await ownerSongFixture();
   t.after(owner.dispose);
   const { configuration: cfg, posts, ports } = owner;
@@ -497,7 +650,7 @@ test("video 4xx refusals recover when room returns, keep budgets exact after thr
     pin: (req) => host.executor.video(req, cfg, owner.grant, async () => {}),
   };
 
-  // Three definite 4xx refusals (402, 403, 429) on the video upload.
+  // Three definite 4xx refusals with non-empty bodies (402, 403, 429) on the video upload.
   const refusals = [
     () => new Response("storage plan full", { status: 402 }),
     () => new Response("write denied", { status: 403 }),
@@ -513,39 +666,73 @@ test("video 4xx refusals recover when room returns, keep budgets exact after thr
   });
   assert.equal(rec.state, "publishing");
   assert.equal(rec.storedAt, undefined, "refused video releases daily storage turn");
-  for (let i = 0; i < 2; i++) await media.service.process(rec.id);
+  assert.equal(host.addCount, 1);
+
+  // Refusal 1 (402): 9m sends nothing; 10m Call 1 puts back to prepared (no send); Call 2 gets 403.
+  host.advanceMinutes(REFUSAL_PAUSE_MIN - 1);
+  await media.service.process(rec.id);
+  assert.equal(host.addCount, 1, "9m after 402: nothing sent");
+  host.advanceMinutes(1);
+  await media.service.process(rec.id);
+  assert.equal(host.addCount, 1, "10m ask call only frees to prepared");
+  await media.service.process(rec.id);
+  assert.equal(host.addCount, 2, "next wake sends attempt 2 (403)");
+
+  // Refusal 2 (403): owner rotates to a writable key; 10m Call 1 frees; Call 2 gets 429.
+  assert.equal(await host.rotateKey(), 2);
+  host.advanceMinutes(REFUSAL_PAUSE_MIN);
+  await media.service.process(rec.id);
+  assert.equal(host.addCount, 2);
+  await media.service.process(rec.id);
+  assert.equal(host.addCount, 3, "attempt 3 (429) sent with rotated key");
+
+  // Refusal 3 (429): 10m Call 1 puts back to prepared keeping the 429 receipt.
+  host.advanceMinutes(REFUSAL_PAUSE_MIN);
+  await media.service.process(rec.id);
   assert.equal(host.addCount, 3);
-  const videoOpId = hashJson(
-    videoPinScope(cfg, (await media.repository.get(rec.id)).videoPost!.postId, "video"),
-  );
+  const videoPostId = (await media.repository.get(rec.id)).videoPost!.postId;
+  const videoOpId = hashJson(videoPinScope(cfg, videoPostId, "video"));
+  const manifestOpId = hashJson(videoPinScope(cfg, videoPostId, "manifest"));
   const journalMid = await host.executor.journal(videoOpId);
   assert.equal(journalMid?.state, "prepared");
   assert.equal((journalMid?.providerReceipt as { status?: number })?.status, 429);
 
-  // Offline status accepts prepared with a 4xx receipt, and rejects prepared with a 5xx receipt.
+  // Offline status accepts prepared with a non-empty 4xx receipt,
+  // and rejects prepared with a 5xx receipt or an empty-body 403 receipt.
   await host.executor.close();
   const statusOk = await host.readOfflineStatus();
   assert.equal(statusOk.available, true);
   if (statusOk.available) assert.equal(statusOk.prepared, 1);
-  const badDb = new DatabaseSync(host.journalPath);
-  const savedReceipt = (
-    badDb.prepare("SELECT provider_receipt_json FROM funded_pins WHERE operation_id=?").get(videoOpId) as {
-      provider_receipt_json: string;
+  const savedReceipt = (() => {
+    const db = new DatabaseSync(host.journalPath, { readOnly: true });
+    try {
+      return (
+        db.prepare("SELECT provider_receipt_json FROM funded_pins WHERE operation_id=?").get(videoOpId) as {
+          provider_receipt_json: string;
+        }
+      ).provider_receipt_json;
+    } finally {
+      db.close();
     }
-  ).provider_receipt_json;
-  try {
-    badDb
-      .prepare("UPDATE funded_pins SET provider_receipt_json=? WHERE operation_id=?")
-      .run(canonical({ status: 503, bodySha256: hashText("down") }), videoOpId);
-  } finally {
-    badDb.close();
+  })();
+  for (const badReceipt of [
+    canonical({ status: 503, bodySha256: hashText("down") }),
+    canonical({ status: 403, bodySha256: EMPTY_BODY_SHA256 }),
+  ]) {
+    const badDb = new DatabaseSync(host.journalPath);
+    try {
+      badDb
+        .prepare("UPDATE funded_pins SET provider_receipt_json=? WHERE operation_id=?")
+        .run(badReceipt, videoOpId);
+    } finally {
+      badDb.close();
+    }
+    assert.deepEqual(await host.readOfflineStatus(), {
+      available: false,
+      providerPresenceChecked: false,
+      reason: "journal_unavailable",
+    });
   }
-  const statusBad = await host.readOfflineStatus();
-  assert.deepEqual(statusBad, {
-    available: false,
-    providerPresenceChecked: false,
-    reason: "journal_unavailable",
-  });
   const restoreDb = new DatabaseSync(host.journalPath);
   try {
     restoreDb
@@ -568,102 +755,358 @@ test("video 4xx refusals recover when room returns, keep budgets exact after thr
   // 3 refused video adds + 1 confirmed video add + 1 confirmed manifest add = 5 adds total.
   assert.equal(host.addCount, 5);
   // Budgets count only the 2 confirmed pins (video + manifest), zero reserved.
+  // Both video roles share one video-post ipfs_add_attempts budget row with spent='2'.
   const budgets = host.budgets();
-  const addBudgets = budgets.filter((b) => b.asset === "pin_adds");
-  const byteBudgets = budgets.filter((b) => b.asset === "pin_bytes");
-  const attemptBudgets = budgets.filter((b) => b.asset === "ipfs_add_attempts");
-  assert.deepEqual(addBudgets, [{ asset: "pin_adds", reserved: "0", spent: "2" }]);
-  assert.equal(
-    byteBudgets[0]!.spent,
-    String(published.videoPost!.video.byteLength + published.videoPost!.manifest.byteLength),
-  );
-  assert.equal(byteBudgets[0]!.reserved, "0");
   assert.deepEqual(
-    attemptBudgets,
+    budgets.filter((b) => b.asset === "pin_adds"),
+    [{ asset: "pin_adds", reserved: "0", spent: "2" }],
+  );
+  assert.deepEqual(
+    budgets.filter((b) => b.asset === "pin_bytes"),
     [
-      { asset: "ipfs_add_attempts", reserved: "0", spent: "1" },
-      { asset: "ipfs_add_attempts", reserved: "0", spent: "1" },
+      {
+        asset: "pin_bytes",
+        reserved: "0",
+        spent: String(published.videoPost!.video.byteLength + published.videoPost!.manifest.byteLength),
+      },
     ],
   );
+  assert.deepEqual(
+    budgets.filter((b) => b.asset === "ipfs_add_attempts"),
+    [{ asset: "ipfs_add_attempts", reserved: "0", spent: "2" }],
+  );
+  assert.deepEqual(
+    host.reservations("ipfs_add_attempts"),
+    [videoOpId, manifestOpId].sort().map((reservation_id) => ({
+      reservation_id,
+      status: "settled",
+      amount: "1",
+      actual: "1",
+    })),
+  );
+});
 
-  // Batch-30 hanging video row without a receipt (no pin_adds_sent table)
-  // recovers after LATE_ADD_MS from the first look and reaches the public feed.
-  const processed2 = new TextEncoder().encode("batch30 hanging video bytes");
+test("launch-release (batch 30) hanging video row without a receipt recovers after DOUBT_WAIT_MS across restart to the public feed", async (t) => {
+  const owner = await ownerSongFixture();
+  t.after(owner.dispose);
+  const { configuration: cfg, posts, ports } = owner;
+  const postId = `0x${"23".repeat(32)}` as const;
+  const media = await fixture(t, {
+    communityId: cfg.communityId,
+    songKey: songKeyOf({
+      communityId: cfg.communityId,
+      chainId: 6343,
+      posts: cfg.postsContract,
+      postId,
+    }),
+    publication: { postId, manifestSha256: "0x" + "45".repeat(32) },
+  });
+  await media.db
+    .prepare("INSERT INTO community_accounts VALUES(?,?,?)")
+    .bind(actor.accountId, owner.session.author_id, Date.now())
+    .run();
+  media.allowPublic();
+
+  const host = await videoPinHost(t);
+  const processed = new TextEncoder().encode("launch release hanging video bytes");
+  const baseRender = media.ports.processor!;
   media.ports.processor = {
     async render(...args) {
       const { facts } = await baseRender.render(...args);
       return {
-        bytes: processed2,
-        facts: { ...facts, sha256: sha256(processed2).slice(2), bytes: processed2.length },
+        bytes: processed,
+        facts: { ...facts, sha256: sha256(processed).slice(2), bytes: processed.length },
       };
     },
   };
-  host.setAdd(() => { throw new Error("connection lost in batch 30"); });
+  // Leave the video in publishing WITHOUT ever invoking the new pin executor.
+  media.service.ports.video = {
+    currentConfiguration: ports.posting.currentConfiguration,
+    posting: () => ports.posting,
+    reads: {
+      client: posts.client,
+      profile: posts.profile,
+      transport: async (req) => {
+        const bytes = host.pins.get(new URL(req.url).pathname.slice(6));
+        return bytes ? new Response(Uint8Array.from(bytes)) : new Response(null, { status: 404 });
+      },
+    },
+    pin: async () => Response.json({ state: "uncertain" }, { status: 202 }),
+  };
+
   const b30 = await media.ready({
     purpose: "public-feed",
     publicConsent: true,
     publicationConsent: VIDEO_CONSENT,
-    requestId: "video_batch30_no_receipt",
+    requestId: "launch_video_no_receipt",
   });
   assert.equal(b30.state, "publishing");
-  const addsAfterB30 = host.addCount;
-  // Simulate upgrading a batch-30 journal: no pin_adds_sent table, uncertain row with NULL receipt.
+  assert.equal(host.addCount, 0);
+
+  // Hand-write batch 30's exact on-disk state into pin-journal.sqlite (no pin_adds_sent table).
+  const videoPost = b30.videoPost!;
+  const scope = videoPinScope(cfg, videoPost.postId, "video");
+  const videoOpId = hashJson(scope);
+  const manifestOpId = hashJson(videoPinScope(cfg, videoPost.postId, "manifest"));
+  const ownerKey = ownerBudgetKey(owner.grant, "pin_adds");
+  const pinGrant = {
+    sha256: hashJson({ ...scope, role: "video-post" }),
+    period: ownerKey.period,
+    maximumAdds: 3,
+  };
+  const reservation = hashJson({ scope, intent: videoPost.video });
+  const reqHash = hashJson({ grant: pinGrant, intent: videoPost.video });
   await host.executor.close();
-  const b30Db = new DatabaseSync(host.journalPath);
+  const db = new DatabaseSync(host.journalPath);
   try {
-    const b30OpId = hashJson(videoPinScope(cfg, b30.videoPost!.postId, "video"));
-    const b30Row = b30Db
-      .prepare("SELECT state,provider_receipt_json,result_json FROM funded_pins WHERE operation_id=?")
-      .get(b30OpId) as { state: string; provider_receipt_json: string | null; result_json: string | null };
-    assert.deepEqual({ ...b30Row }, { state: "uncertain", provider_receipt_json: null, result_json: null });
-    assert.deepEqual(
-      { ...(b30Db.prepare("SELECT generation FROM pin_credentials WHERE operation_id=?").get(b30OpId) as { generation: number }) },
-      { generation: 1 },
+    db.exec("DROP TABLE IF EXISTS pin_adds_sent");
+    db.prepare(
+      "INSERT INTO owner_budget_windows(scope,valid_from,expires_at,limits_sha256) VALUES(?,?,?,?)",
+    ).run(ownerKey.scope, owner.grant.validFrom, owner.grant.expiresAt, ownerLimitsDigest(owner.grant));
+    for (const asset of OWNER_ASSETS) {
+      const reserved =
+        asset === "pin_adds"
+          ? "1"
+          : asset === "pin_bytes"
+            ? String(videoPost.video.byteLength)
+            : "0";
+      db.prepare(
+        "INSERT INTO spending_budgets(scope,period,asset,ceiling,reserved,spent,version) VALUES(?,?,?,?,?,'0',1)",
+      ).run(ownerKey.scope, ownerKey.period, asset, ownerBudgetCeiling(owner.grant, asset), reserved);
+    }
+    db.prepare(
+      "INSERT INTO spending_budgets(scope,period,asset,ceiling,reserved,spent,version) VALUES(?,?,?,'3','1','0',1)",
+    ).run(`release:pins:${pinGrant.sha256}`, ownerKey.period, "ipfs_add_attempts");
+    db.prepare(
+      "INSERT INTO spending_reservations(reservation_id,scope,period,asset,request_hash,amount,actual,status) VALUES(?,?,?,?,?,?,NULL,'reserved')",
+    ).run(`${videoOpId}:adds`, ownerKey.scope, ownerKey.period, "pin_adds", reservation, "1");
+    db.prepare(
+      "INSERT INTO spending_reservations(reservation_id,scope,period,asset,request_hash,amount,actual,status) VALUES(?,?,?,?,?,?,NULL,'reserved')",
+    ).run(
+      `${videoOpId}:bytes`,
+      ownerKey.scope,
+      ownerKey.period,
+      "pin_bytes",
+      reservation,
+      String(videoPost.video.byteLength),
     );
-    b30Db.exec("DROP TABLE pin_adds_sent");
+    db.prepare(
+      "INSERT INTO spending_reservations(reservation_id,scope,period,asset,request_hash,amount,actual,status) VALUES(?,?,?,?,?,?,NULL,'reserved')",
+    ).run(videoOpId, `release:pins:${pinGrant.sha256}`, ownerKey.period, "ipfs_add_attempts", reqHash, "1");
+    db.prepare(
+      "INSERT INTO funded_pins(operation_id,request_hash,grant_hash,intent_json,state,provider_receipt_json,result_json,created_at) VALUES(?,?,?,?,'uncertain',NULL,NULL,?)",
+    ).run(videoOpId, reqHash, pinGrant.sha256, canonical(videoPost.video), Date.now() - 86_400_000);
+    db.prepare("INSERT INTO pin_credentials(operation_id,generation) VALUES(?,1)").run(videoOpId);
   } finally {
-    b30Db.close();
+    db.close();
   }
+
+  // Upgrade to the new executor.
   await host.restart();
-  host.setAdd(undefined);
-  // First look by the new version stores sent_at and sends nothing.
+  media.service.ports.video.pin = (req) => host.executor.video(req, cfg, owner.grant, async () => {});
+
+  // First look stores sent_at and sends nothing (old created_at is ignored).
   await media.service.process(b30.id);
-  assert.equal(host.addCount, addsAfterB30);
+  assert.equal(host.addCount, 0);
   assert.equal((await media.repository.get(b30.id)).state, "publishing");
-  // 59 minutes and a restart: still nothing sent.
-  host.advanceMinutes(59);
+
+  // 69 minutes and a restart: still nothing sent.
+  host.advanceMinutes(DOUBT_WAIT_MIN - 1);
   await host.restart();
   await media.service.process(b30.id);
-  assert.equal(host.addCount, addsAfterB30);
-  // 61 minutes with 503 pin/ls: still nothing sent.
+  assert.equal(host.addCount, 0);
+
+  // 71 minutes with 503 pin/ls: still nothing sent.
   host.advanceMinutes(2);
   host.setLs(() => new Response("unavailable", { status: 503 }));
   await media.service.process(b30.id);
-  assert.equal(host.addCount, addsAfterB30);
-  // 61 minutes with exact pinMissing: retried once, manifest pinned, mined, public in feed.
+  assert.equal(host.addCount, 0);
+
+  // 71 minutes with exact pinMissing: Call 1 ONLY resets to prepared (no send in ask call).
   host.setLs(undefined);
   await media.service.process(b30.id);
+  assert.equal(host.addCount, 0, "ask call must not send");
+  assert.equal((await host.executor.journal(videoOpId))?.state, "prepared");
+
+  // Next ordinary wake sends video + manifest, broadcasts, mines, and reaches the public feed.
+  await media.service.process(b30.id);
+  assert.equal(host.addCount, 2, "1 video retry + 1 manifest add");
   posts.mine();
   await media.service.process(b30.id);
   const b30Ready = await media.repository.get(b30.id);
   assert.equal(b30Ready.state, "ready");
   assert.ok(b30Ready.videoPost?.transactionHash);
-  assert.equal((await media.service.feed()).items.length, 2);
-  assert.equal(host.addCount, addsAfterB30 + 2, "1 video retry + 1 manifest add");
+  assert.equal((await media.service.feed()).items.length, 1);
   assert.deepEqual(
     host.budgets().filter((b) => b.asset === "pin_adds"),
-    [{ asset: "pin_adds", reserved: "0", spent: "4" }],
+    [{ asset: "pin_adds", reserved: "0", spent: "2" }],
+  );
+  assert.deepEqual(
+    host.budgets().filter((b) => b.asset === "ipfs_add_attempts"),
+    [{ asset: "ipfs_add_attempts", reserved: "0", spent: "2" }],
+  );
+  assert.deepEqual(
+    host.reservations("ipfs_add_attempts"),
+    [videoOpId, manifestOpId].sort().map((reservation_id) => ({
+      reservation_id,
+      status: "settled",
+      amount: "1",
+      actual: "1",
+    })),
   );
 });
 
-test("in-doubt video upload waits LATE_ADD_MS across restart, obeys pinMissing, late arrival, withdrawal, key rotation, and batch-30 rows", async (t) => {
+test("withdrawing a video while storage is being asked never sends a second upload", async (t) => {
+  const makeCase = async (requestId: string) => {
+    const owner = await ownerSongFixture();
+    t.after(owner.dispose);
+    const { configuration: cfg, posts, ports } = owner;
+    const postId = hashText(`withdraw-during-ask-${requestId}`) as `0x${string}`;
+    const media = await fixture(t, {
+      communityId: cfg.communityId,
+      songKey: songKeyOf({
+        communityId: cfg.communityId,
+        chainId: 6343,
+        posts: cfg.postsContract,
+        postId,
+      }),
+      publication: { postId, manifestSha256: "0x" + "56".repeat(32) },
+    });
+    await media.db
+      .prepare("INSERT INTO community_accounts VALUES(?,?,?)")
+      .bind(actor.accountId, owner.session.author_id, Date.now())
+      .run();
+    media.allowPublic();
+    const host = await videoPinHost(t);
+    const processed = new TextEncoder().encode(`withdraw-during-ask-bytes-${requestId}`);
+    const baseRender = media.ports.processor!;
+    media.ports.processor = {
+      async render(...args) {
+        const { facts } = await baseRender.render(...args);
+        return {
+          bytes: processed,
+          facts: { ...facts, sha256: sha256(processed).slice(2), bytes: processed.length },
+        };
+      },
+    };
+    media.service.ports.video = {
+      currentConfiguration: ports.posting.currentConfiguration,
+      posting: () => ports.posting,
+      reads: {
+        client: posts.client,
+        profile: posts.profile,
+        transport: async (req) => {
+          const bytes = host.pins.get(new URL(req.url).pathname.slice(6));
+          return bytes ? new Response(Uint8Array.from(bytes)) : new Response(null, { status: 404 });
+        },
+      },
+      pin: (req) => host.executor.video(req, cfg, owner.grant, async () => {}),
+    };
+    host.setAdd(() => { throw new Error("lost connection"); });
+    const rec = await media.ready({
+      purpose: "public-feed",
+      publicConsent: true,
+      publicationConsent: VIDEO_CONSENT,
+      requestId,
+    });
+    assert.equal(rec.state, "publishing");
+    assert.equal(host.addCount, 1);
+    host.advanceMinutes(DOUBT_WAIT_MIN + 1);
+    host.setAdd(undefined);
+    return { owner, cfg, media, host, rec };
+  };
+
+  // Case A: member withdraws AND removal reaches videoPins while holdsPin is in flight.
+  {
+    const { owner, cfg, media, host, rec } = await makeCase("case_a_tombstone_during_ls");
+    let lsStarted!: () => void;
+    let releaseLs!: () => void;
+    const entered = new Promise<void>((r) => { lsStarted = r; });
+    const hold = new Promise<void>((r) => { releaseLs = r; });
+    let pausedOnce = false;
+    host.setLs(async (url) => {
+      if (!pausedOnce) {
+        pausedOnce = true;
+        lsStarted();
+        await hold;
+      }
+      return filebasePinLs(url, []);
+    });
+    const askPromise = media.service.process(rec.id);
+    await entered;
+    await media.service.withdraw(rec.id, actor);
+    // Start removal while holdsPin is still waiting: its tombstone lands before tail.
+    const removeReq = await videoPinRequest(
+      cfg,
+      publisher,
+      rec.videoPost!.postId,
+      "video",
+      rec.videoPost!.video,
+    );
+    const removePromise = host.executor.video(removeReq, cfg, owner.grant, async () => {});
+    // Allow microtasks so remove writes video_pin_removals before holdsPin resolves.
+    await new Promise((r) => setTimeout(r, 20));
+    releaseLs();
+    await askPromise;
+    await assert.rejects(removePromise, /video_pin_outcome_unknown/);
+    assert.equal(host.addCount, 1, "withdrawal during storage lookup must never trigger a second upload");
+    const opId = hashJson(videoPinScope(cfg, rec.videoPost!.postId, "video"));
+    assert.equal((await host.executor.journal(opId))?.state, "uncertain");
+    const stalePin = await videoPinRequest(
+      cfg,
+      publisher,
+      rec.videoPost!.postId,
+      "video",
+      rec.videoPost!.video,
+      new TextEncoder().encode("withdraw-during-ask-bytes-case_a_tombstone_during_ls"),
+    );
+    await assert.rejects(
+      host.executor.video(stalePin, cfg, owner.grant, async () => {}),
+      /video_pin_withdrawn/,
+    );
+    assert.equal(host.addCount, 1);
+  }
+
+  // Case B: member withdraws in D1 while holdsPin is in flight (before removeVideo runs).
+  {
+    const { media, host, rec } = await makeCase("case_b_withdraw_before_next_wake");
+    const snapshotBeforeWithdraw = await media.repository.get(rec.id);
+    let lsStarted!: () => void;
+    let releaseLs!: () => void;
+    const entered = new Promise<void>((r) => { lsStarted = r; });
+    const hold = new Promise<void>((r) => { releaseLs = r; });
+    host.setLs(async (url) => {
+      lsStarted();
+      await hold;
+      return filebasePinLs(url, []);
+    });
+    const askPromise = media.service.process(rec.id);
+    await entered;
+    await media.service.withdraw(rec.id, actor);
+    releaseLs();
+    await askPromise;
+    // Call 1 only moved the row to prepared and sent nothing.
+    assert.equal(host.addCount, 1, "ask call must not send even before removeVideo arrives");
+    // Next wake sees withdrawn and sends nothing; even a stale publishVideo snapshot fails current().
+    host.setLs(undefined);
+    await media.service.process(rec.id);
+    await assert.rejects(publishVideo(media.service, snapshotBeforeWithdraw), /media_state_changed/);
+    assert.equal(host.addCount, 1);
+    const hidden = await removeVideo(media.service, await media.repository.get(rec.id));
+    assert.equal(hidden.videoPost?.removed, true);
+    assert.equal(host.addCount, 1);
+  }
+});
+
+test("in-doubt video upload waits DOUBT_WAIT_MS across restart, obeys pinMissing, late arrival, withdrawal, key rotation, and hand-crafted batch-30 rows", async (t) => {
   const bytes = new TextEncoder().encode("in-doubt video fixture bytes");
   const intent = await preparePin(bytes, "video/mp4");
   const cid = intent.uri.slice(7);
   const req = (postId: string, remove = false) =>
     videoPinRequest(videoConfig, publisher, postId, "video", intent, remove ? undefined : bytes);
 
-  // 1. Lost connection: 59m (with restart) nothing sent; 61m + unavailable list nothing sent; 61m + pinMissing sent once more and confirmed.
+  // 1. Lost connection: 69m (with restart) nothing sent; 71m + bad pin/ls nothing sent;
+  //    71m + pinMissing Call 1 returns 503 (no send), Call 2 sends once and returns 200.
   {
     const h = await videoPinHost(t);
     const postId = hashText("in-doubt-lost-conn");
@@ -671,12 +1114,12 @@ test("in-doubt video upload waits LATE_ADD_MS across restart, obeys pinMissing, 
     assert.equal((await h.executor.video(await req(postId), videoConfig, h.grant, async () => {})).status, 202);
     assert.equal(h.addCount, 1);
 
-    h.advanceMinutes(59);
+    h.advanceMinutes(DOUBT_WAIT_MIN - 1);
     await h.restart();
     assert.equal((await h.executor.video(await req(postId), videoConfig, h.grant, async () => {})).status, 202);
-    assert.equal(h.addCount, 1, "59 minutes: nothing is sent");
+    assert.equal(h.addCount, 1, "69 minutes: nothing is sent");
 
-    h.advanceMinutes(2); // 61 minutes total
+    h.advanceMinutes(2); // 71 minutes total
     for (const badLs of [
       () => new Response("unavailable", { status: 503 }),
       () => Response.json({ Keys: {} }),
@@ -688,10 +1131,12 @@ test("in-doubt video upload waits LATE_ADD_MS across restart, obeys pinMissing, 
       assert.equal(h.addCount, 1, "unavailable/cut/empty/refused list sends nothing");
     }
 
-    h.setLs(undefined); // returns exact Filebase 400 pinMissing
-    h.setAdd(undefined); // now Filebase accepts the retry
+    h.setLs(undefined);
+    h.setAdd(undefined);
+    assert.equal((await h.executor.video(await req(postId), videoConfig, h.grant, async () => {})).status, 503);
+    assert.equal(h.addCount, 1, "71 minutes Call 1 only puts row back to prepared");
     assert.equal((await h.executor.video(await req(postId), videoConfig, h.grant, async () => {})).status, 200);
-    assert.equal(h.addCount, 2, "61 minutes and absent: sent once more");
+    assert.equal(h.addCount, 2, "Call 2 sends once more and confirms");
     assert.deepEqual(h.budgets(), [
       { asset: "ipfs_add_attempts", reserved: "0", spent: "1" },
       { asset: "pin_adds", reserved: "0", spent: "1" },
@@ -706,7 +1151,7 @@ test("in-doubt video upload waits LATE_ADD_MS across restart, obeys pinMissing, 
     h.setAdd(() => { throw new Error("lost reply after provider stored"); });
     assert.equal((await h.executor.video(await req(postId), videoConfig, h.grant, async () => {})).status, 202);
     assert.equal(h.addCount, 1);
-    h.advanceMinutes(61);
+    h.advanceMinutes(DOUBT_WAIT_MIN + 1);
     await h.restart();
     h.pins.set(cid, bytes);
     h.setAdd(undefined);
@@ -714,7 +1159,7 @@ test("in-doubt video upload waits LATE_ADD_MS across restart, obeys pinMissing, 
     assert.equal(h.addCount, 1, "found late must never send a second upload");
   }
 
-  // 3. Withdrawn meanwhile: removal always wins, nothing is sent after 61 minutes.
+  // 3. Withdrawn meanwhile: removal always wins, nothing is sent after 71 minutes.
   {
     const h = await videoPinHost(t);
     const postId = hashText("in-doubt-withdrawn");
@@ -724,7 +1169,7 @@ test("in-doubt video upload waits LATE_ADD_MS across restart, obeys pinMissing, 
       h.executor.video(await req(postId, true), videoConfig, h.grant, async () => {}),
       /video_pin_outcome_unknown/,
     );
-    h.advanceMinutes(61);
+    h.advanceMinutes(DOUBT_WAIT_MIN + 1);
     await h.restart();
     h.setAdd(undefined);
     await assert.rejects(
@@ -735,89 +1180,167 @@ test("in-doubt video upload waits LATE_ADD_MS across restart, obeys pinMissing, 
     assert.equal((await h.executor.video(await req(postId, true), videoConfig, h.grant, async () => {})).status, 200);
   }
 
-  // 4. Older generation of the key: rotated while in doubt -> stays uncertain at 61m, never sent into newer key.
+  // 4. Older generation of the key: rotated while in doubt -> stays uncertain at 71m, never sent into newer key.
   {
     const h = await videoPinHost(t);
     const postId = hashText("in-doubt-rotated-key");
     h.setAdd(() => new Response("server error", { status: 503 }));
     assert.equal((await h.executor.video(await req(postId), videoConfig, h.grant, async () => {})).status, 202);
     assert.equal(await h.rotateKey(), 2);
-    h.advanceMinutes(61);
+    h.advanceMinutes(DOUBT_WAIT_MIN + 1);
     await h.restart();
     h.setAdd(undefined);
     assert.equal((await h.executor.video(await req(postId), videoConfig, h.grant, async () => {})).status, 202);
     assert.equal(h.addCount, 1, "older generation in-doubt upload never sends into newer key");
   }
 
-  // 5. Batch-30 hanging row without pin_adds_sent:
-  //    (a) with 4xx receipt -> freed immediately;
-  //    (b) without 4xx receipt -> hour starts at first look, 59m across restart sends nothing, 61m + pinMissing sends once more.
+  // 5. Hand-crafted launch rows (no pin_adds_sent table):
+  //    (a) 402 with body -> 10m pause from first look, then freed in Call 1 and sent in Call 2 (even on rotated key);
+  //    (b) 403 with EMPTY_BODY_SHA256 -> in doubt (70m from first look + pinMissing);
+  //    (c) crashed state='running' with NULL receipt -> in doubt (70m from first look + pinMissing).
   {
     const h = await videoPinHost(t);
-    const post4xx = hashText("batch30-with-4xx");
-    const postNull = hashText("batch30-without-receipt");
-    h.setAdd(() => new Response("quota full", { status: 402 }));
-    assert.equal((await h.executor.video(await req(post4xx), videoConfig, h.grant, async () => {})).status, 503);
-    h.setAdd(() => { throw new Error("lost connection"); });
-    assert.equal((await h.executor.video(await req(postNull), videoConfig, h.grant, async () => {})).status, 202);
-    // Simulate batch-30 state on disk: both rows uncertain, pin_credentials=1, no pin_adds_sent.
+    const ownerKey = ownerBudgetKey(h.grant, "pin_adds");
+    const seedRow = async (
+      db: DatabaseSync,
+      postId: string,
+      state: "uncertain" | "running",
+      receipt: string | null,
+      rowBytes: Uint8Array,
+    ) => {
+      const rowIntent = await preparePin(rowBytes, "video/mp4");
+      const scope = videoPinScope(videoConfig, postId, "video");
+      const id = hashJson(scope);
+      const pinGrant = {
+        sha256: hashJson({ ...scope, role: "video-post" }),
+        period: ownerKey.period,
+        maximumAdds: 3,
+      };
+      const resHash = hashJson({ scope, intent: rowIntent });
+      const reqHash = hashJson({ grant: pinGrant, intent: rowIntent });
+      const existingAdds = db
+        .prepare("SELECT reserved FROM spending_budgets WHERE scope=? AND period=? AND asset='pin_adds'")
+        .get(ownerKey.scope, ownerKey.period) as { reserved: string } | undefined;
+      if (!existingAdds) {
+        db.prepare(
+          "INSERT INTO owner_budget_windows(scope,valid_from,expires_at,limits_sha256) VALUES(?,?,?,?)",
+        ).run(ownerKey.scope, h.grant.validFrom, h.grant.expiresAt, ownerLimitsDigest(h.grant));
+        for (const asset of OWNER_ASSETS) {
+          db.prepare(
+            "INSERT INTO spending_budgets(scope,period,asset,ceiling,reserved,spent,version) VALUES(?,?,?,?,'0','0',1)",
+          ).run(ownerKey.scope, ownerKey.period, asset, ownerBudgetCeiling(h.grant, asset));
+        }
+      }
+      const curAdds = (
+        db
+          .prepare("SELECT reserved FROM spending_budgets WHERE scope=? AND period=? AND asset='pin_adds'")
+          .get(ownerKey.scope, ownerKey.period) as { reserved: string }
+      ).reserved;
+      const curBytes = (
+        db
+          .prepare("SELECT reserved FROM spending_budgets WHERE scope=? AND period=? AND asset='pin_bytes'")
+          .get(ownerKey.scope, ownerKey.period) as { reserved: string }
+      ).reserved;
+      db.prepare("UPDATE spending_budgets SET reserved=? WHERE scope=? AND period=? AND asset='pin_adds'").run(
+        String(BigInt(curAdds) + 1n),
+        ownerKey.scope,
+        ownerKey.period,
+      );
+      db.prepare("UPDATE spending_budgets SET reserved=? WHERE scope=? AND period=? AND asset='pin_bytes'").run(
+        String(BigInt(curBytes) + BigInt(rowBytes.length)),
+        ownerKey.scope,
+        ownerKey.period,
+      );
+      db.prepare(
+        "INSERT INTO spending_budgets(scope,period,asset,ceiling,reserved,spent,version) VALUES(?,?,?,'3','1','0',1)",
+      ).run(`release:pins:${pinGrant.sha256}`, ownerKey.period, "ipfs_add_attempts");
+      db.prepare(
+        "INSERT INTO spending_reservations(reservation_id,scope,period,asset,request_hash,amount,actual,status) VALUES(?,?,?,?,?,?,NULL,'reserved')",
+      ).run(`${id}:adds`, ownerKey.scope, ownerKey.period, "pin_adds", resHash, "1");
+      db.prepare(
+        "INSERT INTO spending_reservations(reservation_id,scope,period,asset,request_hash,amount,actual,status) VALUES(?,?,?,?,?,?,NULL,'reserved')",
+      ).run(`${id}:bytes`, ownerKey.scope, ownerKey.period, "pin_bytes", resHash, String(rowBytes.length));
+      db.prepare(
+        "INSERT INTO spending_reservations(reservation_id,scope,period,asset,request_hash,amount,actual,status) VALUES(?,?,?,?,?,?,NULL,'reserved')",
+      ).run(id, `release:pins:${pinGrant.sha256}`, ownerKey.period, "ipfs_add_attempts", reqHash, "1");
+      db.prepare(
+        "INSERT INTO funded_pins(operation_id,request_hash,grant_hash,intent_json,state,provider_receipt_json,result_json,created_at) VALUES(?,?,?,?,?,?,NULL,?)",
+      ).run(id, reqHash, pinGrant.sha256, canonical(rowIntent), state, receipt, Date.now() - 86_400_000);
+      db.prepare("INSERT INTO pin_credentials(operation_id,generation) VALUES(?,1)").run(id);
+      return {
+        req: () => videoPinRequest(videoConfig, publisher, postId, "video", rowIntent, rowBytes),
+      };
+    };
+
     await h.executor.close();
     const db = new DatabaseSync(h.journalPath);
+    let r402!: { req: () => Promise<Request> };
+    let rEmpty403!: { req: () => Promise<Request> };
+    let rCrash!: { req: () => Promise<Request> };
     try {
-      const id4xx = hashJson(videoPinScope(videoConfig, post4xx, "video"));
-      db.prepare("UPDATE funded_pins SET state='uncertain' WHERE operation_id=?").run(id4xx);
-      db.prepare("INSERT OR REPLACE INTO pin_credentials(operation_id,generation) VALUES(?,1)").run(id4xx);
-      db.exec("DELETE FROM pin_adds_sent");
+      db.exec("DROP TABLE IF EXISTS pin_adds_sent");
+      r402 = await seedRow(
+        db,
+        hashText("b30-hand-402"),
+        "uncertain",
+        canonical({ status: 402, bodySha256: hashText("quota") }),
+        new TextEncoder().encode("hand-402-video-bytes"),
+      );
+      rEmpty403 = await seedRow(
+        db,
+        hashText("b30-hand-empty-403"),
+        "uncertain",
+        canonical({ status: 403, bodySha256: EMPTY_BODY_SHA256 }),
+        new TextEncoder().encode("hand-empty-403-video-bytes"),
+      );
+      rCrash = await seedRow(
+        db,
+        hashText("b30-hand-crash"),
+        "running",
+        null,
+        new TextEncoder().encode("hand-crash-video-bytes"),
+      );
     } finally {
       db.close();
     }
     await h.restart();
-    h.setAdd(undefined);
-    const addsBefore = h.addCount;
-    // Batch-30 4xx row is freed immediately on first look.
-    assert.equal((await h.executor.video(await req(post4xx), videoConfig, h.grant, async () => {})).status, 200);
-    assert.equal(h.addCount, addsBefore + 1);
-    // Batch-30 null-receipt row is NOT freed immediately; first look stores the start time.
-    h.pins.delete(cid);
-    assert.equal((await h.executor.video(await req(postNull), videoConfig, h.grant, async () => {})).status, 202);
-    assert.equal(h.addCount, addsBefore + 1);
-    h.advanceMinutes(59);
+
+    // First look on all three: stores sent_at, sends nothing.
+    assert.equal((await h.executor.video(await r402.req(), videoConfig, h.grant, async () => {})).status, 503);
+    assert.equal((await h.executor.video(await rEmpty403.req(), videoConfig, h.grant, async () => {})).status, 202);
+    assert.equal((await h.executor.video(await rCrash.req(), videoConfig, h.grant, async () => {})).status, 202);
+    assert.equal(h.addCount, 0);
+
+    // At 10m: 402 frees in Call 1 and succeeds in Call 2; empty-403 and crash stay uncertain.
+    h.advanceMinutes(REFUSAL_PAUSE_MIN);
+    assert.equal((await h.executor.video(await r402.req(), videoConfig, h.grant, async () => {})).status, 503);
+    assert.equal(h.addCount, 0);
+    assert.equal((await h.executor.video(await r402.req(), videoConfig, h.grant, async () => {})).status, 200);
+    assert.equal(h.addCount, 1);
+    assert.equal((await h.executor.video(await rEmpty403.req(), videoConfig, h.grant, async () => {})).status, 202);
+    assert.equal((await h.executor.video(await rCrash.req(), videoConfig, h.grant, async () => {})).status, 202);
+    assert.equal(h.addCount, 1);
+
+    // At 69m total: empty-403 and crash still send nothing.
+    h.advanceMinutes(DOUBT_WAIT_MIN - REFUSAL_PAUSE_MIN - 1);
     await h.restart();
-    assert.equal((await h.executor.video(await req(postNull), videoConfig, h.grant, async () => {})).status, 202);
-    assert.equal(h.addCount, addsBefore + 1);
+    assert.equal((await h.executor.video(await rEmpty403.req(), videoConfig, h.grant, async () => {})).status, 202);
+    assert.equal((await h.executor.video(await rCrash.req(), videoConfig, h.grant, async () => {})).status, 202);
+    assert.equal(h.addCount, 1);
+
+    // At 71m total: Call 1 resets each to prepared (503, no send); Call 2 confirms each (200).
     h.advanceMinutes(2);
-    assert.equal((await h.executor.video(await req(postNull), videoConfig, h.grant, async () => {})).status, 200);
-    assert.equal(h.addCount, addsBefore + 2);
+    assert.equal((await h.executor.video(await rEmpty403.req(), videoConfig, h.grant, async () => {})).status, 503);
+    assert.equal((await h.executor.video(await rCrash.req(), videoConfig, h.grant, async () => {})).status, 503);
+    assert.equal(h.addCount, 1);
+    assert.equal((await h.executor.video(await rEmpty403.req(), videoConfig, h.grant, async () => {})).status, 200);
+    assert.equal((await h.executor.video(await rCrash.req(), videoConfig, h.grant, async () => {})).status, 200);
+    assert.equal(h.addCount, 3);
   }
 
-  // 6. Crashed while sending (state='running', NULL receipt, no pin_adds_sent) and hidden manifest role.
+  // 6. Hidden withdrawal manifest: lost connection -> 69m nothing -> 71m Call 1 (503) -> Call 2 (200).
   {
     const h = await videoPinHost(t);
-    const postCrash = hashText("batch30-crash-running");
-    h.setAdd(() => { throw new Error("lost connection"); });
-    assert.equal((await h.executor.video(await req(postCrash), videoConfig, h.grant, async () => {})).status, 202);
-    await h.executor.close();
-    const db = new DatabaseSync(h.journalPath);
-    try {
-      const idCrash = hashJson(videoPinScope(videoConfig, postCrash, "video"));
-      db.prepare("UPDATE funded_pins SET state='running',provider_receipt_json=NULL WHERE operation_id=?").run(idCrash);
-      db.exec("DROP TABLE pin_adds_sent");
-    } finally {
-      db.close();
-    }
-    await h.restart();
-    h.setAdd(undefined);
-    assert.equal((await h.executor.video(await req(postCrash), videoConfig, h.grant, async () => {})).status, 202);
-    assert.equal(h.addCount, 1);
-    h.advanceMinutes(59);
-    await h.restart();
-    assert.equal((await h.executor.video(await req(postCrash), videoConfig, h.grant, async () => {})).status, 202);
-    assert.equal(h.addCount, 1);
-    h.advanceMinutes(2);
-    assert.equal((await h.executor.video(await req(postCrash), videoConfig, h.grant, async () => {})).status, 200);
-    assert.equal(h.addCount, 2);
-
-    // Hidden withdrawal manifest: lost connection -> 59m nothing -> 61m + pinMissing -> 200 in same window.
     const hiddenBytes = new TextEncoder().encode('{"configurationRevision":1,"revision":2,"visibility":"hidden"}');
     const hiddenIntent = await preparePin(hiddenBytes, "application/json");
     const hiddenReq = () =>
@@ -826,18 +1349,107 @@ test("in-doubt video upload waits LATE_ADD_MS across restart, obeys pinMissing, 
     h.setAdd(() => { throw new Error("hidden line lost"); });
     assert.equal((await h.executor.video(await hiddenReq(), videoConfig, h.grant, async () => {})).status, 202);
     assert.equal(h.addCount, beforeHidden + 1);
-    h.advanceMinutes(59);
+    h.advanceMinutes(DOUBT_WAIT_MIN - 1);
     await h.restart();
     h.setAdd(undefined);
     assert.equal((await h.executor.video(await hiddenReq(), videoConfig, h.grant, async () => {})).status, 202);
     assert.equal(h.addCount, beforeHidden + 1);
     h.advanceMinutes(2);
+    assert.equal((await h.executor.video(await hiddenReq(), videoConfig, h.grant, async () => {})).status, 503);
+    assert.equal(h.addCount, beforeHidden + 1);
     assert.equal((await h.executor.video(await hiddenReq(), videoConfig, h.grant, async () => {})).status, 200);
     assert.equal(h.addCount, beforeHidden + 2);
   }
 });
 
-test("song recovers from three 4xx refusals (and key rotation) to public, and a lost-connection song waits LATE_ADD_MS across restart before retrying once", { timeout: 300_000 }, async (t) => {
+test("song recovers from three 4xx refusals (with 10m pause and key rotation) to public with exact single-counted budgets", { timeout: 300_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
+  t.after(f.close);
+  t.mock.method(console, "warn", () => {});
+  const owner = await f.login();
+
+  let audioAddAttempts = 0;
+  const audioRefusals = [
+    () => new Response("plan full", { status: 402 }),
+    () => new Response("write denied", { status: 403 }),
+    () => new Response("rate limit", { status: 429 }),
+  ];
+  f.pinner.transport = async (request, forward) => {
+    const url = new URL(request.url);
+    if (url.pathname === "/api/v0/add") {
+      const clone = request.clone();
+      const file = (await clone.formData()).get("file") as File;
+      if (file.type === "audio/mpeg") {
+        audioAddAttempts++;
+        const refuse = audioRefusals.shift();
+        if (refuse) return refuse();
+      }
+    }
+    return forward(request);
+  };
+
+  let pauseStep = 0;
+  let pinnerMin = 0;
+  const clearDue = (jobId: string) =>
+    f.application.db
+      .prepare("UPDATE publication_jobs SET due_at=0,lease_until=0 WHERE job_id=?")
+      .bind(jobId)
+      .run();
+
+  const song = await f.publish(owner, {
+    deliver: async (jobId, run) => {
+      await clearDue(jobId);
+      await run();
+      const cur = await loadJob(f.application.db, jobId);
+      if (
+        cur.phase === "uncertain" &&
+        JSON.parse(cur.progress_json).resumePhase === "pin_audio"
+      ) {
+        if (audioAddAttempts === 1 && pauseStep === 0) {
+          pauseStep = 1;
+          // At +9m: exhaust fast checks + an ordinary delivery; nothing is sent.
+          f.pinnerClock(REFUSAL_PAUSE_MIN - 1);
+          for (let i = 0; i < 5; i++) {
+            await clearDue(jobId);
+            await run();
+          }
+          assert.equal(audioAddAttempts, 1, "9m after 402 refusal: nothing sent");
+          pinnerMin = REFUSAL_PAUSE_MIN;
+          f.pinnerClock(pinnerMin);
+        } else if (audioAddAttempts === 2 && pauseStep === 1) {
+          pauseStep = 2;
+          // Owner replaces the read-only key with a writable generation.
+          await f.rotateStorage();
+          pinnerMin += REFUSAL_PAUSE_MIN;
+          f.pinnerClock(pinnerMin);
+        } else if (audioAddAttempts === 3 && pauseStep === 2) {
+          pauseStep = 3;
+          pinnerMin += REFUSAL_PAUSE_MIN;
+          f.pinnerClock(pinnerMin);
+        }
+      }
+    },
+  });
+  assert.equal(song.job.phase, "published");
+  assert.equal(audioAddAttempts, 4, "3 refused audio uploads + 1 confirmed audio upload");
+  await f.assertPublicSong(song);
+  const audioOp = (await f.localPin(song.jobId, "audio"))!;
+  assert.equal(audioOp.state, "confirmed");
+  const audioGen = f.pinJournal((journal) => ({
+    ...(journal
+      .prepare("SELECT generation FROM pin_credentials WHERE operation_id=?")
+      .get(audioOp.operationId) as { generation: number }),
+  }));
+  assert.equal(audioGen.generation, 2, "definite refusal retried with the rotated key");
+  const pinAdds = f.pinJournal((journal) => ({
+    ...(journal
+      .prepare("SELECT reserved,spent FROM spending_budgets WHERE asset='pin_adds'")
+      .get() as { reserved: string; spent: string }),
+  }));
+  assert.deepEqual(pinAdds, { reserved: "0", spent: "3" });
+});
+
+test("launch-release (batch 30) hanging song row without a receipt recovers after DOUBT_WAIT_MS across restart to the public feed", { timeout: 300_000 }, async (t) => {
   const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, localStorage: true });
   t.after(f.close);
   t.mock.method(console, "warn", () => {});
@@ -855,84 +1467,138 @@ test("song recovers from three 4xx refusals (and key rotation) to public, and a 
     return loadJob(f.application.db, jobId);
   };
 
-  // Part 1: Three 4xx refusals on the audio file (402, 403 read-only key, 429),
-  // then owner rotates to a writable key and room returns -> song becomes public
-  // with budgets counted exactly once.
-  let audioAddAttempts = 0;
-  let audioCid = "";
-  const audioRefusals = [
-    () => new Response("plan full", { status: 402 }),
-    () => new Response("write denied", { status: 403 }),
-    () => new Response("rate limit", { status: 429 }),
-  ];
-  f.pinner.transport = async (request, forward) => {
-    const url = new URL(request.url);
-    if (url.pathname === "/api/v0/add") {
-      const clone = request.clone();
-      const file = (await clone.formData()).get("file") as File;
-      if (file.type === "audio/mpeg") {
-        audioAddAttempts++;
-        const bytes = new Uint8Array(await file.arrayBuffer());
-        audioCid = (await preparePin(bytes, "audio/mpeg")).uri.slice(7);
-        const refuse = audioRefusals.shift();
-        if (refuse) return refuse();
+  // Intercept lyrics before the new pin service so the new executor never creates its journal row.
+  const realPinService = f.application.env.COMMUNITY_PIN_SERVICE!;
+  let lyricsPayload: unknown = null;
+  f.application.env.COMMUNITY_PIN_SERVICE = {
+    fetch: async (request: Request) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/owner-releases/pin" || url.pathname === "/v1/owner-releases/pin/status") {
+        const wire = (await request.clone().json()) as {
+          body?: { role?: string; context?: { lyrics?: unknown } };
+        };
+        if (wire.body?.role === "lyrics") {
+          lyricsPayload = wire.body.context?.lyrics ?? null;
+          throw new Error("launch-era lost connection on lyrics");
+        }
       }
-    }
-    return forward(request);
-  };
-
-  let song1JobId = "";
-  let rotated = false;
-  const song1 = await f.publish(owner, {
-    deliver: async (jobId, run) => {
-      song1JobId = jobId;
-      await f.application.db
-        .prepare("UPDATE publication_jobs SET due_at=0,lease_until=0 WHERE job_id=?")
-        .bind(jobId)
-        .run();
-      if (!rotated && audioAddAttempts === 2) {
-        rotated = true;
-        // Owner replaces the read-only key with a writable generation.
-        await f.rotateStorage();
-      }
-      await run();
+      return realPinService.fetch(request);
     },
-  });
-  assert.equal(song1.job.phase, "published");
-  assert.equal(audioAddAttempts, 4, "3 refused audio uploads + 1 confirmed audio upload");
-  assert.ok(audioCid.length > 0);
-  await f.assertPublicSong(song1);
-  // Verify exact single-counted pin budgets for all three roles of song1.
-  const song1Budgets = f.pinJournal((journal) =>
+  } as Fetcher;
+
+  let songJobId = "";
+  const stopOnUncertainLyrics = new Error("reached_uncertain_lyrics");
+  await assert.rejects(
+    f.publish(owner, {
+      deliver: async (jobId, run) => {
+        songJobId = jobId;
+        await f.application.db
+          .prepare("UPDATE publication_jobs SET due_at=0,lease_until=0 WHERE job_id=?")
+          .bind(jobId)
+          .run();
+        await run();
+        const cur = await loadJob(f.application.db, jobId);
+        if (
+          cur.phase === "uncertain" &&
+          JSON.parse(cur.progress_json).resumePhase === "pin_lyrics"
+        )
+          throw stopOnUncertainLyrics;
+      },
+    }),
+    stopOnUncertainLyrics,
+  );
+  assert.ok(lyricsPayload, "captured sealed lyrics context");
+  assert.equal(await f.localPin(songJobId, "lyrics"), null, "new executor never touched lyrics");
+
+  // Hand-write batch 30's exact hanging lyrics row in pin-journal.sqlite (no pin_adds_sent table).
+  const lyricsBytes = new TextEncoder().encode(canonical(lyricsPayload));
+  const lyricsIntent = await preparePin(lyricsBytes, "application/json");
+  const releaseKey = ownerReleaseKey(f.application.grant, songJobId);
+  const lyricsOpId = pinOperationId(releaseKey, "lyrics");
+  const ownerKey = ownerBudgetKey(f.application.grant, "pin_adds");
+  const pinGrant = {
+    sha256: releaseKey,
+    period: ownerBudgetKey(f.application.grant, "songs").period,
+    maximumAdds: 5,
+  };
+  const reservation = hashJson({ operationId: lyricsOpId, intent: lyricsIntent });
+  const reqHash = hashJson({ grant: pinGrant, intent: lyricsIntent });
+  f.pinJournal((journal) => {
+    journal.exec("DROP TABLE IF EXISTS pin_adds_sent");
+    const addRow = journal
+      .prepare("SELECT reserved FROM spending_budgets WHERE scope=? AND period=? AND asset='pin_adds'")
+      .get(ownerKey.scope, ownerKey.period) as { reserved: string };
+    const byteRow = journal
+      .prepare("SELECT reserved FROM spending_budgets WHERE scope=? AND period=? AND asset='pin_bytes'")
+      .get(ownerKey.scope, ownerKey.period) as { reserved: string };
+    const attemptRow = journal
+      .prepare("SELECT reserved FROM spending_budgets WHERE scope=? AND period=? AND asset='ipfs_add_attempts'")
+      .get(`release:pins:${releaseKey}`, pinGrant.period) as { reserved: string };
+    journal
+      .prepare("UPDATE spending_budgets SET reserved=?,version=version+1 WHERE scope=? AND period=? AND asset='pin_adds'")
+      .run(String(BigInt(addRow.reserved) + 1n), ownerKey.scope, ownerKey.period);
+    journal
+      .prepare("UPDATE spending_budgets SET reserved=?,version=version+1 WHERE scope=? AND period=? AND asset='pin_bytes'")
+      .run(String(BigInt(byteRow.reserved) + BigInt(lyricsBytes.length)), ownerKey.scope, ownerKey.period);
+    journal
+      .prepare("UPDATE spending_budgets SET reserved=?,version=version+1 WHERE scope=? AND period=? AND asset='ipfs_add_attempts'")
+      .run(String(BigInt(attemptRow.reserved) + 1n), `release:pins:${releaseKey}`, pinGrant.period);
     journal
       .prepare(
-        "SELECT asset,reserved,spent FROM spending_budgets WHERE asset IN ('pin_adds','pin_bytes') ORDER BY asset",
+        "INSERT INTO spending_reservations(reservation_id,scope,period,asset,request_hash,amount,actual,status) VALUES(?,?,?,?,?,?,NULL,'reserved')",
       )
-      .all() as Array<{ asset: string; reserved: string; spent: string }>,
-  );
-  assert.equal(song1Budgets.find((b) => b.asset === "pin_adds")?.spent, "3");
-  assert.equal(song1Budgets.find((b) => b.asset === "pin_adds")?.reserved, "0");
-  assert.equal(song1Budgets.find((b) => b.asset === "pin_bytes")?.reserved, "0");
+      .run(`${lyricsOpId}:adds`, ownerKey.scope, ownerKey.period, "pin_adds", reservation, "1");
+    journal
+      .prepare(
+        "INSERT INTO spending_reservations(reservation_id,scope,period,asset,request_hash,amount,actual,status) VALUES(?,?,?,?,?,?,NULL,'reserved')",
+      )
+      .run(
+        `${lyricsOpId}:bytes`,
+        ownerKey.scope,
+        ownerKey.period,
+        "pin_bytes",
+        reservation,
+        String(lyricsBytes.length),
+      );
+    journal
+      .prepare(
+        "INSERT INTO spending_reservations(reservation_id,scope,period,asset,request_hash,amount,actual,status) VALUES(?,?,?,?,?,?,NULL,'reserved')",
+      )
+      .run(lyricsOpId, `release:pins:${releaseKey}`, pinGrant.period, "ipfs_add_attempts", reqHash, "1");
+    journal
+      .prepare(
+        "INSERT INTO funded_pins(operation_id,request_hash,grant_hash,intent_json,state,provider_receipt_json,result_json,created_at) VALUES(?,?,?,?,'uncertain',NULL,NULL,?)",
+      )
+      .run(lyricsOpId, reqHash, releaseKey, canonical(lyricsIntent), Date.now() - 86_400_000);
+    journal.prepare("INSERT INTO pin_credentials(operation_id,generation) VALUES(?,1)").run(lyricsOpId);
+  });
 
-  // Part 2: Song 2 loses connection on its lyrics upload (unique per postId, never cached).
-  // 59m + restart sends nothing; 61m + unavailable pin/ls sends nothing; 61m + pinMissing sends once more and publishes.
+  // Restore pin service, record call order, and restart the upgraded local pinner.
+  const lyricsCalls: Array<{ path: string; status: number }> = [];
+  f.application.env.COMMUNITY_PIN_SERVICE = {
+    fetch: async (request: Request) => {
+      const url = new URL(request.url);
+      let isLyrics = false;
+      if (url.pathname === "/v1/owner-releases/pin" || url.pathname === "/v1/owner-releases/pin/status") {
+        const wire = (await request.clone().json()) as { body?: { role?: string } };
+        isLyrics = wire.body?.role === "lyrics";
+      }
+      const response = await realPinService.fetch(request);
+      if (isLyrics) lyricsCalls.push({ path: url.pathname, status: response.status });
+      return response;
+    },
+  } as Fetcher;
+  await f.restartLocalPinner!();
+
   let lyricsAdds = 0;
-  let dropLyrics = true;
   let lsFail = false;
   f.pinner.transport = async (request, forward) => {
     const url = new URL(request.url);
     if (url.pathname === "/api/v0/add") {
       const clone = request.clone();
       const file = (await clone.formData()).get("file") as File;
-      if (file.type === "application/json") {
-        const text = await file.text();
-        if (text.includes("sourceText")) {
-          lyricsAdds++;
-          if (dropLyrics) {
-            dropLyrics = false;
-            throw new Error("connection lost during lyrics upload");
-          }
-        }
+      if (file.type === "application/json" && (await file.text()).includes("sourceText")) {
+        lyricsAdds++;
       }
     }
     if (url.pathname === "/api/v0/pin/ls" && url.searchParams.has("arg") && lsFail) {
@@ -941,144 +1607,45 @@ test("song recovers from three 4xx refusals (and key rotation) to public, and a 
     return forward(request);
   };
 
-  let song2JobId = "";
-  const stopOnUncertainLyrics = new Error("reached_uncertain_lyrics");
-  await assert.rejects(
-    f.publish(owner, {
-      deliver: async (jobId, run) => {
-        song2JobId = jobId;
-        await f.application.db
-          .prepare("UPDATE publication_jobs SET due_at=0,lease_until=0 WHERE job_id=?")
-          .bind(jobId)
-          .run();
-        await run();
-        const cur = await loadJob(f.application.db, jobId);
-        if (
-          cur.phase === "uncertain" &&
-          JSON.parse(cur.progress_json).resumePhase === "pin_lyrics" &&
-          lyricsAdds === 1
-        )
-          throw stopOnUncertainLyrics;
-      },
-    }),
-    stopOnUncertainLyrics,
-  );
-  assert.equal(lyricsAdds, 1);
+  // First look by the new version stores sent_at and sends nothing.
+  assert.equal((await deliver(songJobId)).phase, "uncertain");
+  assert.equal(lyricsAdds, 0, "first look on batch-30 song row sends nothing");
 
-  // Convert pin-journal.sqlite to a batch-30 journal without pin_adds_sent and
-  // verify the hanging uncertain lyrics row has NULL receipt.
-  const song2Lyrics = await f.localPin(song2JobId, "lyrics");
-  assert.equal(song2Lyrics?.state, "uncertain");
-  assert.equal(song2Lyrics?.providerReceipt, null);
-  f.pinJournal((journal) => {
-    assert.deepEqual(
-      { ...(journal.prepare("SELECT generation FROM pin_credentials WHERE operation_id=?").get(song2Lyrics!.operationId) as { generation: number }) },
-      { generation: 2 },
-    );
-    journal.exec("DROP TABLE pin_adds_sent");
-  });
-  await f.restartLocalPinner!();
-  // First look by the new version records sent_at and sends nothing.
-  assert.equal((await deliver(song2JobId)).phase, "uncertain");
-  assert.equal(lyricsAdds, 1, "first look on batch-30 row without receipt sends nothing");
-
-  // 59 minutes and a pinner restart: exhaust fast status checks plus an
-  // ordinary cron delivery; nothing is sent.
-  f.pinnerClock(59);
+  // 69 minutes and a pinner restart: exhaust fast checks plus an ordinary delivery; nothing sent.
+  f.pinnerClock(DOUBT_WAIT_MIN - 1);
   await f.restartLocalPinner!();
   for (let i = 0; i < 5; i++)
-    assert.equal((await deliver(song2JobId)).phase, "uncertain");
-  assert.equal(lyricsAdds, 1, "59 minutes after first look: no second upload");
+    assert.equal((await deliver(songJobId)).phase, "uncertain");
+  assert.equal(lyricsAdds, 0, "69 minutes after first look: no upload sent");
 
-  // 61 minutes with unavailable pin/ls (on an ordinary cron delivery): nothing is sent.
-  f.pinnerClock(61);
+  // 71 minutes with 503 pin/ls: nothing sent.
+  f.pinnerClock(DOUBT_WAIT_MIN + 1);
   lsFail = true;
-  assert.equal((await deliver(song2JobId)).phase, "uncertain");
-  assert.equal(lyricsAdds, 1, "61 minutes with 503 pin/ls: no second upload");
+  assert.equal((await deliver(songJobId)).phase, "uncertain");
+  assert.equal(lyricsAdds, 0, "71 minutes with 503 pin/ls: no upload sent");
 
-  // 61 minutes with exact pinMissing: lyrics is resent once and song becomes public.
+  // 71 minutes with exact pinMissing: status call returns 404 absent (ask), pin call sends once (send),
+  // and song reaches the public feed with exact single-counted budgets.
   lsFail = false;
-  for (let round = 0; round < 12 && (await loadJob(f.application.db, song2JobId)).phase !== "published"; round++) {
+  for (let round = 0; round < 12 && (await loadJob(f.application.db, songJobId)).phase !== "published"; round++) {
     await f.chain.mine();
-    await deliver(song2JobId);
+    await deliver(songJobId);
   }
-  const finished2 = await loadJob(f.application.db, song2JobId);
-  assert.equal(finished2.phase, "published");
-  assert.equal(lyricsAdds, 2, "61 minutes and missing: lyrics sent once more");
+  assert.equal((await loadJob(f.application.db, songJobId)).phase, "published");
+  assert.equal(lyricsAdds, 1, "71 minutes and missing: lyrics sent once");
+  assert.deepEqual(lyricsCalls.slice(-2), [
+    { path: "/v1/owner-releases/pin/status", status: 404 },
+    { path: "/v1/owner-releases/pin", status: 200 },
+  ]);
   const feed = await f.application.fetch("/api/feed");
   assert.equal(feed.status, 200);
-  assert.equal(((await feed.json()) as { posts: unknown[] }).posts.length, 2);
-  assert.notEqual(song1JobId, song2JobId);
+  assert.equal(((await feed.json()) as { posts: unknown[] }).posts.length, 1);
   assert.equal(LATE_ADD_MS, 60 * 60_000);
-  assert.equal((await f.localPin(song1JobId, "audio"))?.state, "confirmed");
-  assert.equal((await f.localPin(song2JobId, "lyrics"))?.state, "confirmed");
-
-  // Part 3: Hanging batch-30 song row WITH a 4xx receipt is freed immediately
-  // (no 1-hour wait) and becomes public with exact single-counted budgets.
-  f.pinnerClock(0);
-  let song3LyricsAdds = 0;
-  let blockSong3Lyrics = true;
-  f.pinner.transport = async (request, forward) => {
-    const url = new URL(request.url);
-    if (url.pathname === "/api/v0/add") {
-      const clone = request.clone();
-      const file = (await clone.formData()).get("file") as File;
-      if (file.type === "application/json" && (await file.text()).includes("sourceText")) {
-        song3LyricsAdds++;
-        if (blockSong3Lyrics) return new Response("plan limit reached", { status: 402 });
-      }
-    }
-    return forward(request);
-  };
-  let song3JobId = "";
-  const stopOnSong3Refusal = new Error("reached_song3_refusal");
-  await assert.rejects(
-    f.publish(owner, {
-      deliver: async (jobId, run) => {
-        song3JobId = jobId;
-        await f.application.db
-          .prepare("UPDATE publication_jobs SET due_at=0,lease_until=0 WHERE job_id=?")
-          .bind(jobId)
-          .run();
-        await run();
-        const cur = await loadJob(f.application.db, jobId);
-        if (
-          cur.phase === "uncertain" &&
-          JSON.parse(cur.progress_json).resumePhase === "pin_lyrics" &&
-          song3LyricsAdds >= 1
-        )
-          throw stopOnSong3Refusal;
-      },
-    }),
-    stopOnSong3Refusal,
-  );
-  const addsBeforeFree = song3LyricsAdds;
-  const song3Lyrics = await f.localPin(song3JobId, "lyrics");
-  assert.equal(song3Lyrics?.state, "prepared");
-  assert.equal((song3Lyrics?.providerReceipt as { status?: number })?.status, 402);
-  const song3LyricsOp = song3Lyrics!.operationId;
-  // Rewrite row into batch-30 hanging state (uncertain + 402 receipt + gen 2, no pin_adds_sent).
-  f.pinJournal((journal) => {
-    journal.prepare("UPDATE funded_pins SET state='uncertain' WHERE operation_id=?").run(song3LyricsOp);
-    journal.prepare("INSERT OR REPLACE INTO pin_credentials(operation_id,generation) VALUES(?,2)").run(song3LyricsOp);
-    journal.exec("DROP TABLE pin_adds_sent");
-  });
-  await f.restartLocalPinner!();
-  blockSong3Lyrics = false;
-  // Without advancing the clock, the 402 receipt frees the hanging row immediately.
-  for (let round = 0; round < 16 && (await loadJob(f.application.db, song3JobId)).phase !== "published"; round++) {
-    await f.chain.mine();
-    await deliver(song3JobId);
-  }
-  assert.equal((await loadJob(f.application.db, song3JobId)).phase, "published");
-  assert.equal(song3LyricsAdds, addsBeforeFree + 1, "batch-30 4xx row freed immediately without waiting an hour");
-  const finalFeed = await f.application.fetch("/api/feed");
-  assert.equal(finalFeed.status, 200);
-  assert.equal(((await finalFeed.json()) as { posts: unknown[] }).posts.length, 3);
+  assert.equal((await f.localPin(songJobId, "lyrics"))?.state, "confirmed");
   const finalAdds = f.pinJournal((journal) => ({
     ...(journal
       .prepare("SELECT reserved,spent FROM spending_budgets WHERE asset='pin_adds'")
       .get() as { reserved: string; spent: string }),
   }));
-  assert.deepEqual(finalAdds, { reserved: "0", spent: "9" });
+  assert.deepEqual(finalAdds, { reserved: "0", spent: "3" });
 });
