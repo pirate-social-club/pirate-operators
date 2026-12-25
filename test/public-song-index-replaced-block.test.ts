@@ -32,8 +32,8 @@ test("the feed recovers by itself when the chain replaces the index's saved bloc
     (await db.prepare("SELECT next_block,checkpoint_hash FROM chain_scan_state WHERE contract_address=?").bind(key)
       .first<{ next_block: string; checkpoint_hash: string }>())!;
   const row = async (postId: string) =>
-    (await db.prepare("SELECT block_number,block_hash,transaction_hash,manifest_uri FROM public_post_revisions WHERE post_id=?").bind(postId)
-      .first<{ block_number: string; block_hash: string; transaction_hash: Hex; manifest_uri: string }>());
+    (await db.prepare("SELECT block_number,block_hash,transaction_hash FROM public_post_revisions WHERE post_id=?").bind(postId)
+      .first<{ block_number: string; block_hash: string; transaction_hash: Hex }>());
   /** Replaces every block from this one on with a block without transactions. */
   const replaceFrom = async (block: number) => {
     const saved = await place(),
@@ -55,7 +55,7 @@ test("the feed recovers by itself when the chain replaces the index's saved bloc
   assert.deepEqual(await feed(), [200, [newer, older]]);
   await withdraw(older);
   assert.deepEqual(await feed(), [200, [newer]]);
-  const { transaction_hash, manifest_uri } = (await row(newer))!,
+  const { transaction_hash } = (await row(newer))!,
     signed = f.chain.broadcastTransactions.find((raw) => keccak256(raw) === transaction_hash)!;
   /** The song's own transaction again, in the next block. */
   const publishAgain = async () => {
@@ -137,27 +137,6 @@ test("the feed recovers by itself when the chain replaces the index's saved bloc
     assert.deepEqual(await feed(), [200, []]);
   });
 
-  await t.test("a hidden song can move to an earlier page of the same scan", async () => {
-    const cid = manifest_uri.slice(7), bytes = f.chain.contents.get(cid)!;
-    f.chain.contents.delete(cid);
-    const snapshot = await rpc("evm_snapshot");
-    await rpc("anvil_mine", ["0x271a", "0x0"]);
-    await publishAgain();
-    assert.deepEqual(await feed(), [200, []]);
-    const original = Number((await row(newer))!.block_number);
-    await rpc("evm_revert", [snapshot]);
-    const clean = await rpc("evm_snapshot");
-    await publishAgain();
-    await rpc("anvil_mine", ["0x271a", "0x0"]);
-    assert.deepEqual(await feed(), [200, []]);
-    assert.equal(Number((await row(newer))!.block_number), original - 10_010);
-    f.chain.contents.set(cid, bytes);
-    // Rebuild the empty fork without advancing its clock by 10,012 seconds.
-    await rpc("evm_revert", [clean]);
-    await rpc("anvil_mine", ["0x271c", "0x0"]);
-    assert.deepEqual(await feed(), [200, []]);
-  });
-
   await t.test("a withdrawn song does not come back with its new block", async () => {
     await publishAgain();
     assert.deepEqual(await feed(), [200, [newer]]);
@@ -189,4 +168,44 @@ test("the feed recovers by itself when the chain replaces the index's saved bloc
     assert.ok(f.chain.logSearches.slice(searches).includes(BigInt(earlier.next_block)));
     assert.equal((await place()).checkpoint_hash, await hashAt(head - 1));
   });
+});
+
+test("a hidden song can move to an earlier page of the same scan", { timeout: 300_000 }, async (t) => {
+  const f = await web2FirstSongFixture({ http: true, authorizationVersion: 2, historyLimit: 20_000 });
+  t.after(f.close);
+  const { db } = f.application, { communityId } = f.application.configuration(), { rpc } = f.chain, owner = await f.login();
+  const feed = async () => {
+    const response = await f.application.fetch("/api/feed"),
+      body = (await response.json()) as { error?: string; posts?: { manifest: { postId: string } }[] };
+    return [response.status, body.error ?? body.posts!.map((post) => post.manifest.postId)];
+  };
+  const row = (postId: string) =>
+    db.prepare("SELECT community_id,block_number,transaction_hash,manifest_uri FROM public_post_revisions WHERE post_id=?")
+      .bind(postId).first<{ community_id: string; block_number: string; transaction_hash: Hex; manifest_uri: string }>();
+  const { submissionId } = await f.publish(owner),
+    postId = (await db.prepare("SELECT post_id FROM media_submissions WHERE submission_id=?").bind(submissionId)
+      .first<{ post_id: string }>())!.post_id;
+  assert.deepEqual(await feed(), [200, [postId]]);
+  const { block_number, transaction_hash, manifest_uri } = (await row(postId))!,
+    signed = f.chain.broadcastTransactions.find((raw) => keccak256(raw) === transaction_hash)!;
+  const publishAgain = async () => {
+    await rpc("eth_sendRawTransaction", [signed]);
+    await f.chain.client.waitForTransactionReceipt({ hash: transaction_hash });
+    await rpc("evm_mine");
+  };
+  await rpc("anvil_reorg", [Number(await rpc("eth_blockNumber")) - Number(block_number) + 1, []]);
+  assert.deepEqual(await feed(), [200, []]);
+  f.chain.contents.delete(manifest_uri.slice(7));
+  const snapshot = await rpc("evm_snapshot");
+  await rpc("anvil_mine", ["0x271a", "0x0"]);
+  await publishAgain();
+  assert.deepEqual(await feed(), [200, []]);
+  const original = Number((await row(postId))!.block_number);
+  await rpc("evm_revert", [snapshot]);
+  await publishAgain();
+  await rpc("anvil_mine", ["0x271a", "0x0"]);
+  assert.deepEqual(await feed(), [200, []]);
+  const moved = (await row(postId))!;
+  assert.equal(Number(moved.block_number), original - 10_010);
+  assert.equal(moved.community_id, `unresolved:${communityId}`);
 });
