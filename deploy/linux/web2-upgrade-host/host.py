@@ -42,6 +42,10 @@ UNFINISHED = {
     "web2_upgrade_old_reward_payment_in_flight": "A prize payment that was opened in the wallet is not settled, and the new version cannot settle it. "
                                                  "Settle it on the running site until it is confirmed or cancelled, then repeat the command. "
                                                  "If the wallet refuses, stop and ask for help. Do not pay the prize by hand.",
+    "web2_upgrade_reward_drawing_opening": "A prize drawing is being opened. Repeat the command once it is open or finished.",
+    "web2_upgrade_reward_drawing_closing_soon": "A prize drawing closes within 60 minutes and cannot be interrupted until it is drawn. Repeat the command once it has finished.",
+    "web2_upgrade_reward_drawing_sealing": "A prize drawing is being sealed. Repeat the command once it has been drawn.",
+    "web2_upgrade_reward_drawing_awaiting_draw": "A prize drawing is sealed and waiting to be drawn. Repeat the command once it has been drawn.",
 }
 # The upgrade tool would refuse this too, but only after the stop.
 UNREADABLE = "The database of the site could not be read, so it is not known if work is unfinished. The site keeps running. "
@@ -227,10 +231,14 @@ class Host(Machine):
 
     def check_rewards(self):
         row = self.helper("reward-payments", service=self.facts["service"])
-        code = row.get("code")
+        code, until = row.get("code"), row.get("until")
         require(code != "web2_upgrade_reward_payment_state_unavailable", "reward_payments_unknown", code=code,
                 next=UNREADABLE + WHY[row.get("why")])
-        require(code is None, "reward_payment_unfinished", code=code, next=UNFINISHED.get(code))
+        note = UNFINISHED.get(code)
+        if note and until:
+            when = re.sub(r"\.\d+Z$|Z$", " UTC", until.replace("T", " "))
+            note = f"{note} Wait until {when}."
+        require(code is None, "reward_payment_unfinished", code=code, **({"until": until} if until else {}), next=note)
 
     def stage(self):
         return self.done.get("stage", "ready")

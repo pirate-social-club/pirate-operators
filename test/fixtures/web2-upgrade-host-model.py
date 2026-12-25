@@ -70,7 +70,7 @@ class Server:
         self.done["facts"] = self.facts
         self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
         self.expired, self.refuse, self.lost_container, self.left = False, set(), False, []
-        self.live, self.payment, self.why, self.said, self.copies, self.late = None, None, None, "", 0, None
+        self.live, self.payment, self.until, self.why, self.said, self.copies, self.late = None, None, None, None, "", 0, None
 
     def effect(self, name, change):
         self.count += 1
@@ -135,7 +135,9 @@ class Server:
                 raise self.post_room
             return self.post_room
         self.copies += 1  # Each of these questions copies the database to /tmp.
-        return {"code": {"reward-payments": self.payment, "live-work": self.live}[action], **({"why": self.why} if self.why else {})}
+        return {"code": {"reward-payments": self.payment, "live-work": self.live}[action],
+                **({"until": self.until} if action == "reward-payments" and self.until else {}),
+                **({"why": self.why} if self.why else {})}
     def check_docker(self): pass
     check_writer = host.Host.check_writer
     writer_noted = False
@@ -488,6 +490,27 @@ class Upgrade(unittest.TestCase):
         s.payment = None
         self.assertEqual(command(s), 0)
         self.ends(s, 2)
+
+    def test_an_active_prize_drawing_refuses_before_stop_with_wait_time(self):
+        for code, phrase in (
+            ("web2_upgrade_reward_drawing_opening", "being opened"),
+            ("web2_upgrade_reward_drawing_closing_soon", "closes within 60 minutes"),
+            ("web2_upgrade_reward_drawing_sealing", "being sealed"),
+            ("web2_upgrade_reward_drawing_awaiting_draw", "waiting to be drawn"),
+        ):
+            with self.subTest(code=code):
+                s = Server()
+                s.payment, s.until = code, "2026-12-26T02:30:00.000Z"
+                self.assertEqual(command(s), 1)
+                self.assertNotIn("terminate " + WEB, s.trace)
+                self.assertTrue(s.owner_approved())
+                self.assertIn(phrase, s.said)
+                self.assertIn("Wait until 2026-12-26 02:30:00 UTC.", s.said)
+                self.assertIn('"until": "2026-12-26T02:30:00.000Z"', s.said)
+                self.ends(s, 1)
+                s.payment = s.until = None
+                self.assertEqual(command(s), 0)
+                self.ends(s, 2)
 
     def test_a_state_that_cannot_be_read_costs_no_outage_and_no_approval(self):
         for name, code in (("live", "web2_live_paid_state_unavailable"), ("live", "web2_live_state_unavailable"),

@@ -103,7 +103,8 @@ const actions = {
       return { code: null };
     } catch (error) {
       const text = error instanceof Error ? error.message : "";
-      return { code: /^web2_upgrade_[a-z_]+$/.test(text) ? text : "web2_upgrade_reward_payment_state_unavailable", ...why(error) };
+      const found = /^(web2_upgrade_[a-z_]+)(?:: wait until ([0-9TZ:.+-]+))?$/.exec(text);
+      return { code: found?.[1] ?? "web2_upgrade_reward_payment_state_unavailable", ...(found?.[2] ? { until: found[2] } : {}), ...why(error) };
     }
   },
 
