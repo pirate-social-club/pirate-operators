@@ -93,7 +93,7 @@ export function createProfileController(options: {
     pending = null;
     emit({ view: { kind: "ready", owner }, mutation: "idle" });
   };
-  const load = async () => {
+  const load = async (loadOptions?: { notifyUnauthorized?: boolean }) => {
     const task = start(),
       identity = options.identity();
     emit({ ...state, view: { kind: "loading" } });
@@ -114,7 +114,11 @@ export function createProfileController(options: {
                 : "unavailable",
           },
         });
-        if (error instanceof ProfileRequestError && error.status === 401)
+        if (
+          error instanceof ProfileRequestError &&
+          error.status === 401 &&
+          loadOptions?.notifyUnauthorized !== false
+        )
           options.onUnauthorized?.();
         if (error instanceof ProfileRequestError && error.status === 403)
           options.onForbidden?.();
