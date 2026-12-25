@@ -3,7 +3,6 @@ import type { OwnerProfile } from "../../../../../packages/community-profile/con
 import {
   Button,
   FormFieldLabel,
-  FormSectionHeading,
   Input,
   Textarea,
   Type,
@@ -208,10 +207,14 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
       onSubmit={(event) => void handleSubmit(event)}
       novalidate
     >
-      <FormSectionHeading
-        title="Edit profile"
-        description="Everyone can see your name, bio and pictures."
-      />
+      <div class="space-y-1">
+        <Type as="h2" variant="body-strong">
+          Edit profile
+        </Type>
+        <Type as="p" variant="caption">
+          Everyone can see your name, bio and pictures.
+        </Type>
+      </div>
 
       <div class="flex flex-col gap-2">
         <FormFieldLabel
