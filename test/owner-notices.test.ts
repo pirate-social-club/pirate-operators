@@ -786,7 +786,7 @@ test("Karaoke timing failures reach ScheduledJobs without stopping other jobs an
   await communityScheduled(copyEnv, ports, jobs);
   assert.deepEqual(backupFailing(), [{ job: "backup_copy", since: unansweredStart, code: "backup_copy_unreadable" }]);
   assert.deepEqual(await readBackupNotices(owner.cookie), [
-    { kind: "site_job_failing", id: `backup_copy:${unansweredStart}`, at: unansweredStart, job: "backup_copy", reason: "backup_copy_unreadable" },
+    { kind: "site_job_failing", id: `backup_copy:${unansweredStart}:backup_copy_unreadable`, at: unansweredStart, job: "backup_copy", reason: "backup_copy_unreadable" },
   ]);
   assert.deepEqual(await readBackupNotices(member.cookie), []);
   hostReply = "healthy";
