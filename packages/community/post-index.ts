@@ -1,5 +1,5 @@
 import { decodeEventLog, type Hex, type PublicClient } from "viem";
-import { canonical, insist, token } from "./common.ts";
+import { canonical, CommunityError, insist, token } from "./common.ts";
 import { proofsAtOnce } from "./chain.ts";
 import type { CommunityConfig } from "./config-manifest.ts";
 import { fetchPublicIpfs, type IpfsTransport } from "./ipfs.ts";
@@ -164,7 +164,7 @@ async function placeOnChain(
   insist(!cursor, "public_index_progress_changed", 503);
   return null;
 }
-const eventFor = (
+export const eventFor = (
   row: IndexedPost,
   profile: PostsProfile,
 ): PublicationEvent => ({
@@ -180,10 +180,33 @@ const eventFor = (
   manifestSha256: row.manifest_sha256,
 });
 
+// Hidden like a revoked revision, but distinguishable from its JSON null.
+// Keep the whole event so historical readers and the next retry can find it.
+export const UNRESOLVED = '{"unresolved":true}';
+
+/** Missing bytes can belong to a lost bucket. A readable but invalid file
+ * cannot establish a bucket loss, and must never become a public post. */
+export async function readSongManifest(event: PublicationEvent, config: CommunityConfig, transport?: IpfsTransport) {
+  let decoded = false;
+  try {
+    const { bytes } = await fetchPublicIpfs(event.manifestURI, event.manifestSha256, 1024 * 1024, transport);
+    const value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    decoded = true;
+    return canonical(validatePostForEvent(value, event, config));
+  } catch (error) {
+    if (error instanceof CommunityError) {
+      if (error.code === "public_ipfs_unavailable") return undefined;
+      if (error.code === "post_configuration_mismatch" || error.code === "post_admission_policy_mismatch") throw error;
+    } else if (decoded || !(error instanceof SyntaxError || error instanceof TypeError)) throw error;
+    console.warn(JSON.stringify({ event: "public_song_manifest_invalid", postId: event.postId, revision: event.revision }));
+    return UNRESOLVED;
+  }
+}
+
 /** Songs saved in one step, unless a single block holds more. */
 const SONGS_AT_ONCE = 100;
 /** Bounded, restartable public index. A cursor moves atomically with validated
- * content. When the chain has replaced the block it names, the index goes back to
+ * content or a hidden event. If the saved block was replaced, the index returns to
  * a place that is still there. `restarted` says that none was: the saved cursor
  * is gone, and the caller begins again from the first block it needs. */
 export async function syncPublicPosts(
@@ -260,22 +283,7 @@ export async function syncPublicPosts(
         history,
         current,
       );
-      let manifest = "null";
-      if (!revoked) {
-        const { bytes } = await fetchPublicIpfs(
-          publication.manifestURI,
-          publication.manifestSha256,
-          1024 * 1024,
-          transport,
-        );
-        manifest = canonical(
-          validatePostForEvent(
-            JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)),
-            publication,
-            config,
-          ),
-        );
-      }
+      const manifest = revoked ? "null" : await readSongManifest(publication, config, transport) ?? UNRESOLVED;
       writes.push(
         db
           .prepare(
@@ -295,7 +303,7 @@ export async function syncPublicPosts(
             log.blockHash,
             log.transactionHash,
             log.logIndex,
-            revoked ? 1 : 0,
+            revoked || manifest === UNRESOLVED ? 1 : 0,
           ),
       );
     }
@@ -447,6 +455,8 @@ export async function indexedPublicPosts(
       (c) => c.configurationRevision === row.configuration_revision,
     );
     insist(config, "publication_configuration_missing", 503);
+    // The latest revision still wins even while its manifest is unavailable.
+    if (row.manifest_json === UNRESOLVED) return [];
     return [{
       post: validatePostForEvent(JSON.parse(row.manifest_json), event, config),
       transactionHash: row.transaction_hash,

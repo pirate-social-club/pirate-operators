@@ -4074,13 +4074,13 @@ async function maintainWeb2Community(
             () => restoreReplacedPosts(posting, { clock, history, danceVerifier, filesLost, transport: ports.publicReads?.transport }),
             () => endUnsentPosts(posting, clock, filesLost, ports.publicReads?.transport),
             () => freeOutdatedNonce(posting, { clock, history, danceVerifier }),
-            async () => ports.publicReads && passLostPosts(posting, ports.publicReads, manifestLost, clock),
+            async () => ports.publicReads && passLostPosts(posting, ports.publicReads, { posting, manifestLost }, clock),
           ])
             await work().catch((error: unknown) => errors.push(error));
           if (errors.length > 1) throw new AggregateError(errors, "lost_posts_failed");
           if (errors.length) throw errors[0];
         })
-      : [];
+      : await run("lost_posts", async () => ports.publicReads && passLostPosts({ db: env.DB, config }, ports.publicReads));
   // Start media only after checking fresh community authority. Await every
   // part before reporting failures to the persistent scheduler.
   const parts = await Promise.all([

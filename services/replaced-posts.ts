@@ -9,11 +9,9 @@
 // is written to the record. A refused post ends once a safe block has the
 // refusal, and not before. Nothing here signs.
 //
-// A song whose manifest cannot be read waits instead, and its nonce with it: the
-// song index stops at a post it cannot read, and the feed with it. If its files
-// were in a bucket that is recorded as lost, it would wait for ever. Then the
-// song ends once two looks some minutes apart have failed, the site keeps its
-// post from the index, and the post goes out to use up the nonce.
+// A song whose manifest cannot be read waits, and its nonce with it. If its
+// bucket is recorded as lost, the song ends after two failed looks some
+// minutes apart. Its hidden post can then go out to use up the nonce.
 import {
   parseTransaction,
   recoverTransactionAddress,
@@ -26,6 +24,7 @@ import { amount, canonical, insist, object, token } from "../packages/community/
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { fetchPublicIpfs, type IpfsTransport, type PinIntent } from "../packages/community/ipfs.ts";
 import { filesLostGuard, postsWithoutFiles } from "../packages/community/lost-files.ts";
+import { UNRESOLVED } from "../packages/community/post-index.ts";
 import { STORAGE_REPLACED } from "../packages/community/publication.ts";
 import { outdatedPosted } from "../packages/community/outdated-posted.ts";
 import { observePublication, type FirstPublication } from "../packages/community/post-chain.ts";
@@ -361,8 +360,8 @@ export async function restoreReplacedPosts(
     gone = (song: ExternalOperation, readable: boolean) =>
       filesGone(db, { communityId: ports.config.communityId, postId: postIdOf(song), jobId: song.job_id }, readable, clock()),
     indexed = async (song: ExternalOperation) =>
-      await db.prepare("SELECT 1 FROM public_post_revisions WHERE community_id=? AND post_id=?")
-        .bind(ports.config.communityId, postIdOf(song)).first() !== null;
+      await db.prepare("SELECT 1 FROM public_post_revisions WHERE community_id=? AND post_id=? AND manifest_json<>?")
+        .bind(ports.config.communityId, postIdOf(song), UNRESOLVED).first() !== null;
 
   /** The chain has used this nonce. Writes what became of its post, and is true
    * once nothing about it is open. It is final below the safe nonce. */
@@ -383,7 +382,7 @@ export async function restoreReplacedPosts(
     }
     const { post, confirmed, ended } = found, refused = receipt.status === "reverted";
     // Sent before the site was lost, and not known to the copy it returned from.
-    // The index cannot read it, and stops there. Another gateway may still have it.
+    // The index has no readable manifest yet. Another gateway may still have it.
     if ("song" in found && !ended && !refused && !(await indexed(found.song)) &&
       (await stored(post, ports)).revision === BigInt(ports.config.configurationRevision) && await filesLost(post.id)) {
       const readable = await manifestReadable(db, post.id, transport);

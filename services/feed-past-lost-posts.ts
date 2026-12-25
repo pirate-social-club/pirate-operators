@@ -1,8 +1,8 @@
-import type { PublicClient } from "viem";
-import { CommunityError } from "../packages/community/common.ts";
-import { fetchPublicIpfs } from "../packages/community/ipfs.ts";
-import { filesLostGuard, indexStoppedGuard, postsWithoutFiles } from "../packages/community/lost-files.ts";
-import { publicationEvent, verifiedPostsHead } from "../packages/community/post-chain.ts";
+import { insist } from "../packages/community/common.ts";
+import { filesLostGuard, indexStoppedGuard } from "../packages/community/lost-files.ts";
+import { together, verifiedPostsHead } from "../packages/community/post-chain.ts";
+import { eventFor, readSongManifest, UNRESOLVED, type IndexedPost } from "../packages/community/post-index.ts";
+import { quarantined } from "../packages/community/post-manifest.ts";
 import type { PostingPorts } from "../packages/community/publication-posting.ts";
 import { STORAGE_REPLACED } from "../packages/community/publication.ts";
 import type { ExternalOperation } from "../packages/community/publication-store.ts";
@@ -19,63 +19,58 @@ const ENDED = new Set(["published", "failed"]);
 /** Manifests read at a time. */
 const READS = 8;
 
-/** The song index stops at a post whose manifest it cannot read. If that file was
- * in a bucket that is recorded as gone, and two looks some minutes apart have
- * failed, the post is marked and the index goes past it. Of a returned site, this
- * also finds the posts that the lost one made after the copy. Any other manifest is
- * waited for. Asks nothing unless a reader has found the index stopped. */
+/** Retry a bounded sample, so a permanently missing file cannot starve the
+ * others. Only the owner-authorized pass may decide that a bucket is gone. */
 export async function passLostPosts(
-  ports: PostingPorts,
+  { db, config }: Pick<PostingPorts, "db" | "config">,
   reads: PublicReadPorts,
-  manifestLost: ManifestLost,
+  loss?: { posting: PostingPorts; manifestLost: ManifestLost },
   clock = Date.now,
 ) {
-  const { db, config } = ports, { communityId } = config,
-    primary = db.withSession("first-primary"), stopped = indexStoppedGuard(communityId);
-  if (!(await primary.prepare("SELECT 1 FROM transaction_guards WHERE guard_id=?").bind(stopped).first())) return;
-  // The last page that the index asks for is the one that it cannot take.
-  let page: Awaited<ReturnType<PublicClient["getLogs"]>> = [];
-  const getLogs = async (...args: Parameters<PublicClient["getLogs"]>) => (page = await reads.client.getLogs(...args)),
-    client = Object.create(reads.client, { getLogs: { value: getLogs, enumerable: true } }) as PublicClient;
-  try {
-    await syncPublicSongs(db, config, { ...reads, client });
-    await db.prepare("DELETE FROM transaction_guards WHERE guard_id=?").bind(stopped).run();
-    return;
-  } catch (error) {
-    if (!(error instanceof CommunityError)) throw error;
-    if (error.code === "public_index_catching_up") return;
-    if (error.code !== "public_ipfs_unavailable") throw error;
-  }
-  const marked = await postsWithoutFiles(db, communityId), lost: Post[] = [];
-  for (const log of page as unknown as { args: Record<string, unknown>; transactionHash: string; blockNumber: bigint }[]) {
-    if (log.args.kind !== 0) continue;
-    const event = publicationEvent(log.args, reads.profile);
-    if (marked.has(event.postId) || await lookedJustNow(db, communityId, event.postId, clock())) continue;
-    const { timestamp } = await reads.client.getBlock({ blockNumber: log.blockNumber }),
-      { transactionHash } = log, stillLost = () => manifestLost(event.manifestURI, Number(timestamp));
-    if (await stillLost()) lost.push({ event, transactionHash, stillLost, job: await jobOf(primary, event.postId) });
-  }
-  for (let at = 0; at < lost.length; at += READS) {
-    // Another gateway may still have it. Then it is shown like any other.
-    const looks = await Promise.all(lost.slice(at, at + READS).map(async (post) => ({
-      post,
-      readable: await fetchPublicIpfs(post.event.manifestURI, post.event.manifestSha256, 1024 * 1024, reads.transport).then(() => true, () => false),
-    })));
-    for (const { post, readable } of looks) {
-      const song = { communityId, postId: post.event.postId, jobId: post.job?.job_id };
-      if (!(await filesGone(db, song, readable, clock()))) continue;
-      // Its own run may have stored the same file in the present bucket meanwhile.
-      if (await post.stillLost()) await pass(post, ports, clock);
-      else await filesGone(db, song, true, clock());
+  const { communityId } = config, primary = db.withSession("first-primary"),
+    stopped = indexStoppedGuard(communityId), // A stop saved by the previous release.
+    pending = primary.prepare(`SELECT * FROM public_post_revisions p WHERE community_id=? AND manifest_json=?
+      AND NOT EXISTS(SELECT 1 FROM transaction_guards WHERE guard_id=?||p.post_id) ORDER BY random() LIMIT ${READS}`)
+      .bind(communityId, UNRESOLVED, filesLostGuard(communityId, ""));
+  const legacy = await primary.prepare("SELECT 1 FROM transaction_guards WHERE guard_id=?").bind(stopped).first();
+  if (!legacy && !(await pending.first())) return;
+  // Reconcile a replaced checkpoint before trusting any saved event.
+  const { history, head } = await syncPublicSongs(db, config, reads);
+  if (legacy) await db.prepare("DELETE FROM transaction_guards WHERE guard_id=?").bind(stopped).run();
+  const { results } = await pending.all<IndexedPost>();
+  await together(results.map(async (row) => {
+    const event = eventFor(row, reads.profile), { postId } = event, blockNumber = BigInt(row.block_number);
+    if (blockNumber > head || quarantined(event, blockNumber, history, config)) return;
+    const issued = history.find(c => c.configurationRevision === event.configurationRevision)!;
+    const manifest = await readSongManifest(event, issued, reads.transport);
+    const block = await reads.client.getBlock({ blockNumber });
+    insist(block.hash === row.block_hash, "public_post_block_changed", 503);
+    const job = await jobOf(primary, postId), song = { communityId, postId, jobId: job?.job_id };
+    if (manifest !== undefined) {
+      await filesGone(db, song, true, clock());
+      if (manifest !== UNRESOLVED) await db.prepare(
+        `UPDATE public_post_revisions SET manifest_json=?,quarantined=0 WHERE community_id=? AND post_id=?
+         AND revision=? AND block_hash=? AND transaction_hash=? AND manifest_json=?
+         AND NOT EXISTS(SELECT 1 FROM transaction_guards WHERE guard_id=?)`,
+      ).bind(manifest, communityId, postId, row.revision, row.block_hash, row.transaction_hash,
+        UNRESOLVED, filesLostGuard(communityId, postId)).run();
+      return;
     }
-    if (looks.some(({ readable }) => !readable)) return; // The next run goes on.
-  }
+    if (!loss || await lookedJustNow(db, communityId, postId, clock())) return;
+    // The loss mark covers a whole post. An older revision must not end it.
+    if (await primary.prepare("SELECT 1 FROM public_post_revisions WHERE community_id=? AND post_id=? AND revision>?")
+      .bind(communityId, postId, row.revision).first()) return;
+    const stillLost = () => loss.manifestLost(event.manifestURI, Number(block.timestamp));
+    if (!(await stillLost()) || !(await filesGone(db, song, false, clock()))) return;
+    // The site's own run may have stored the file again during the second look.
+    if (await stillLost()) await pass({ event, transactionHash: row.transaction_hash, job }, loss.posting, clock);
+    else await filesGone(db, song, true, clock());
+  }));
 }
 
 interface Post {
-  event: ReturnType<typeof publicationEvent>;
+  event: ReturnType<typeof eventFor>;
   transactionHash: string;
-  stillLost: () => Promise<boolean>;
   job: Awaited<ReturnType<typeof jobOf>>;
 }
 

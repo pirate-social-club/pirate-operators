@@ -10,6 +10,7 @@ import {
   type PublicResultV3,
   type V3SourcePorts,
 } from "../packages/records/results-v3.ts";
+import { UNRESOLVED } from "../packages/community/post-index.ts";
 import { sourceAuthenticator } from "../packages/records/source-authentication.ts";
 import {
   studySourceReader,
@@ -647,6 +648,15 @@ function composeRewardSources(
           }),
         },
       );
+      // A failed historical proof normally becomes an unverified result.
+      // Never close with a partial list for this song at this cutoff.
+      const match = results.find(({ result: { song } }) =>
+        songKeyOf({ ...song, chainId: Number(song.chainId) }) === offer.songKey);
+      if (match) insist(!await scoredInput.db.prepare(
+        `SELECT 1 FROM public_post_revisions WHERE community_id=? AND post_id=?
+         AND manifest_json=? AND CAST(block_number AS INTEGER)<=CAST(? AS INTEGER)`,
+      ).bind(match.result.song.communityId, match.result.song.postId, UNRESOLVED, head.number.toString()).first(),
+      "reward_song_unresolved", 503);
       const study = results.some((e) => needsStudyPolicy(e, offer, scored))
         ? {
             policy: await rewardStudyPolicy(scored, scoredInput.reads),

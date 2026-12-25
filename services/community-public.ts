@@ -17,7 +17,7 @@ import {
   syncPublicPosts,
   indexedPublicPosts,
 } from "../packages/community/post-index.ts";
-import { indexStoppedGuard, postsWithoutFiles } from "../packages/community/lost-files.ts";
+import { postsWithoutFiles } from "../packages/community/lost-files.ts";
 import { proofsAtOnce } from "../packages/community/chain.ts";
 import { together, type PostsProfile } from "../packages/community/post-chain.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
@@ -54,8 +54,7 @@ export interface PublicReadPorts {
     >;
   };
 }
-/** The song index stops at a post whose manifest it cannot read. One that is
- * marked as lost is never shown, so the index does not hear of it. */
+/** A post already marked as lost needs no further manifest reads. */
 function withoutLostPosts(client: PublicClient, db: D1Database, communityId: string): PublicClient {
   const getLogs = async (...args: Parameters<PublicClient["getLogs"]>) => {
     const logs = await client.getLogs(...args),
@@ -110,18 +109,9 @@ export async function syncPublicSongs(
       ports.transport,
     );
   };
-  let scan: Awaited<ReturnType<typeof sync>>;
-  try {
-    scan = await sync();
-    // No saved place was still on the chain: read again from the registration.
-    if (scan.restarted) scan = await sync();
-  } catch (error) {
-    // The tick then looks whether the file is gone for good.
-    if (error instanceof CommunityError && error.code === "public_ipfs_unavailable")
-      await db.prepare("INSERT INTO transaction_guards(guard_id,valid) VALUES(?,1) ON CONFLICT DO NOTHING")
-        .bind(indexStoppedGuard(config.communityId)).run();
-    throw error;
-  }
+  let scan = await sync();
+  // No saved place was still on the chain: read again from the registration.
+  if (scan.restarted) scan = await sync();
   insist(scan.caughtUp, "public_index_catching_up", 503);
   return { history, head: scan.head };
 }
