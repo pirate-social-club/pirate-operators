@@ -1202,15 +1202,16 @@ test("inherited files after update or return, unreadable or corrupt dates, clock
   // row cannot be concealed by an in-memory entry.
   await resetMediaNotBefore(f.community.db, stageKey, clock - 1_000);
   await resetMediaNotBefore(f.community.db, audioKey, clock - 1_000);
-  const makeBrokenDb = (inner: D1Database): D1Database =>
+  let failKaraokeState = true;
+  const makeFlakyDb = (inner: D1Database): D1Database =>
     new Proxy(inner, {
       get(target, prop) {
         if (prop === "withSession") {
-          return () => makeBrokenDb(target);
+          return () => makeFlakyDb(target);
         }
         if (prop === "prepare") {
           return (sql: string) => {
-            if (sql.includes("karaoke_state")) {
+            if (failKaraokeState && sql.includes("karaoke_state")) {
               throw new Error("karaoke_state_unreadable");
             }
             return target.prepare(sql);
@@ -1220,14 +1221,15 @@ test("inherited files after update or return, unreadable or corrupt dates, clock
         return typeof value === "function" ? value.bind(target) : value;
       },
     });
-  const brokenDb = makeBrokenDb(f.community.db);
-  assert.equal(await trim(brokenDb), false);
+  const flakyDb = makeFlakyDb(f.community.db);
+  assert.equal(await trim(flakyDb), false);
   assert.ok(await f.community.media.head(stagingKey));
   assert.ok(await f.community.media.head(cacheKey));
 
   // Immediate recovery sweep at the exact same clock (no clock jump): must drop
   // nothing and reset every candidate's durable deadline to clock + 7 days.
-  assert.equal(await trim(), false);
+  failKaraokeState = false;
+  assert.equal(await trim(flakyDb), false);
   assert.ok(await f.community.media.head(stagingKey));
   assert.ok(await f.community.media.head(cacheKey));
   const afterRecovery = await readMediaNotBefore(f.community.db, communityId);

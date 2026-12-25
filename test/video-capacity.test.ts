@@ -1557,21 +1557,42 @@ test("both questions and the reading of one deletion share one time limit", { ti
   t.mock.method(console, "warn", (line: string) => notices.push(JSON.parse(line).event));
   let clockMs = 0;
   const timers = new Set<{ at: number; run: () => void }>();
+  let wakeDriver: (() => void) | undefined;
+  const pokeDriver = () => {
+    const fn = wakeDriver;
+    wakeDriver = undefined;
+    fn?.();
+  };
+  const waitForPoke = () =>
+    new Promise<void>((resolve, reject) => {
+      const guard = setTimeout(() => {
+        wakeDriver = undefined;
+        reject(new Error("trim_clock_driver_timeout"));
+      }, 5_000);
+      wakeDriver = () => {
+        clearTimeout(guard);
+        resolve();
+      };
+    });
   const trimClock = {
     now: () => clockMs,
     after(ms: number, onEnd: () => void) {
       const entry = { at: clockMs + ms, run: onEnd };
       timers.add(entry);
+      pokeDriver();
       return () => {
         timers.delete(entry);
       };
     },
   };
   f.service.ports.trimClock = trimClock;
-  video.pin = () =>
-    new Promise((resolve) => {
+  let pinCalled = false;
+  video.pin = () => {
+    pinCalled = true;
+    return new Promise((resolve) => {
       trimClock.after(4_500, () => resolve(Response.json({ storage: "held" })));
     });
+  };
   video.reads.transport = (request) =>
     new Promise((_, reject) => {
       request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
@@ -1582,9 +1603,12 @@ test("both questions and the reading of one deletion share one time limit", { ti
   let settled = false;
   const recovering = f.service.recover().finally(() => {
     settled = true;
+    pokeDriver();
   });
   for (let step = 0; step < 32 && !settled; step++) {
-    await new Promise((resolve) => setImmediate(resolve));
+    while (!settled && (timers.size === 0 || !pinCalled)) {
+      await waitForPoke();
+    }
     if (settled) break;
     let next: { at: number; run: () => void } | undefined;
     for (const entry of timers) {
@@ -1594,6 +1618,7 @@ test("both questions and the reading of one deletion share one time limit", { ti
     timers.delete(next);
     clockMs = next.at;
     next.run();
+    await new Promise((resolve) => setImmediate(resolve));
   }
   await recovering;
   assert.equal(settled, true);
@@ -1634,9 +1659,9 @@ test("a question that nobody waits for any more ends, and a pin that has begun d
       });
       client.end("x");
       const signal = await bounded(begun.promise, "request_begin");
-      const closed = once(client, "close", { signal: AbortSignal.timeout(5_000) });
+      const closed = new Promise<void>((resolve) => client.once("close", () => resolve()));
       client.destroy();
-      await closed;
+      await bounded(closed, "client_close");
       if (ends && !signal.aborted) await once(signal, "abort", { signal: AbortSignal.timeout(5_000) });
       if (!ends) await new Promise((resolve) => setTimeout(resolve, 50));
       assert.equal(signal.aborted, ends);

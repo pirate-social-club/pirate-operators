@@ -45,31 +45,18 @@ interface ClockMemory {
   persisted: number;
 }
 
-const DB_TOKEN = Symbol("mediaCacheDbToken");
-function dbToken(db: D1Database): object {
-  const holder = db as unknown as Record<symbol, object | undefined>;
-  let token = holder[DB_TOKEN];
-  if (!token) {
-    token = {};
-    try {
-      Object.defineProperty(db, DB_TOKEN, { value: token });
-    } catch {
-      return db;
-    }
-  }
-  return token;
-}
-
-const notBeforeMemoryByDb = new WeakMap<object, Map<string, NotBeforeMemory>>();
-const clockMemoryByDb = new WeakMap<object, Map<string, ClockMemory>>();
-const recoveryNeededByDb = new WeakMap<object, Set<string>>();
+const notBeforeMemoryByDb = new WeakMap<
+  D1Database,
+  Map<string, NotBeforeMemory>
+>();
+const clockMemoryByDb = new WeakMap<D1Database, Map<string, ClockMemory>>();
+const recoveryNeededByDb = new WeakMap<D1Database, Set<string>>();
 
 function notBeforeMemoryFor(db: D1Database) {
-  const token = dbToken(db);
-  let map = notBeforeMemoryByDb.get(token);
+  let map = notBeforeMemoryByDb.get(db);
   if (!map) {
     map = new Map();
-    notBeforeMemoryByDb.set(token, map);
+    notBeforeMemoryByDb.set(db, map);
   }
   return map;
 }
@@ -90,11 +77,10 @@ function touchNotBeforeMemory(
 }
 
 function clockMemoryFor(db: D1Database) {
-  const token = dbToken(db);
-  let map = clockMemoryByDb.get(token);
+  let map = clockMemoryByDb.get(db);
   if (!map) {
     map = new Map();
-    clockMemoryByDb.set(token, map);
+    clockMemoryByDb.set(db, map);
   }
   return map;
 }
@@ -113,11 +99,10 @@ export function markMediaCacheRecoveryNeeded(
   db: D1Database,
   communityId: string,
 ) {
-  const token = dbToken(db);
-  let set = recoveryNeededByDb.get(token);
+  let set = recoveryNeededByDb.get(db);
   if (!set) {
     set = new Set();
-    recoveryNeededByDb.set(token, set);
+    recoveryNeededByDb.set(db, set);
   }
   set.add(communityId);
 }
@@ -126,22 +111,21 @@ export function isMediaCacheRecoveryNeeded(
   db: D1Database,
   communityId: string,
 ): boolean {
-  return recoveryNeededByDb.get(dbToken(db))?.has(communityId) === true;
+  return recoveryNeededByDb.get(db)?.has(communityId) === true;
 }
 
 export function clearMediaCacheRecoveryNeeded(
   db: D1Database,
   communityId: string,
 ) {
-  recoveryNeededByDb.get(dbToken(db))?.delete(communityId);
+  recoveryNeededByDb.get(db)?.delete(communityId);
 }
 
 /** Clears process-local cache-state maps for `db` (used to test restarts). */
 export function clearMediaCacheMemory(db: D1Database) {
-  const token = dbToken(db);
-  notBeforeMemoryByDb.delete(token);
-  clockMemoryByDb.delete(token);
-  recoveryNeededByDb.delete(token);
+  notBeforeMemoryByDb.delete(db);
+  clockMemoryByDb.delete(db);
+  recoveryNeededByDb.delete(db);
 }
 
 export const mediaNotBeforePrefix = (communityId: string) =>
@@ -352,7 +336,7 @@ export async function forgetMediaNotBefore(
   key: string,
 ) {
   if (!db) return;
-  notBeforeMemoryByDb.get(dbToken(db))?.delete(key);
+  notBeforeMemoryByDb.get(db)?.delete(key);
   try {
     await db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(key).run();
   } catch {
@@ -391,7 +375,7 @@ export async function readMediaNotBefore(
       corruptKeys.add(row.key);
     }
   }
-  const mem = notBeforeMemoryByDb.get(dbToken(db));
+  const mem = notBeforeMemoryByDb.get(db);
   if (mem) {
     for (const [key, entry] of mem) {
       if (!key.startsWith(from) || corruptKeys.has(key)) continue;
@@ -431,7 +415,7 @@ export async function readMediaCacheClock(
     }
     dbClock = parsed;
   }
-  const memClock = clockMemoryByDb.get(dbToken(db))?.get(key)?.clock;
+  const memClock = clockMemoryByDb.get(db)?.get(key)?.clock;
   const clock =
     dbClock !== undefined && memClock !== undefined
       ? Math.max(dbClock, memClock)

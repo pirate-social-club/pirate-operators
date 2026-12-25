@@ -922,6 +922,7 @@ async function restoreLocalVideo(
     if (refusal) throw refusal;
     return;
   }
+  forgetLowRoomBytes(service.ports.bucket, key);
   if (stored?.etag && stored.size === intent.byteLength) {
     rememberVerifiedLocalVideo(service.ports.bucket, key, {
       etag: stored.etag,
