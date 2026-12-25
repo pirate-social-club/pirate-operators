@@ -1005,6 +1005,7 @@ function web2PrivateDanceV2Factory(
       enqueue: async (job, options) => {
         await env.JOBS.send(job, options);
       },
+      background: env.LIVE_WAIT_UNTIL,
       now,
     });
   };

@@ -12,9 +12,11 @@ import {
   preparePin,
   type PinIntent,
 } from "../packages/community/ipfs.ts";
-import { hasMediaRoom } from "../packages/community-media/room.ts";
+import { hasCacheWriteBackRoom } from "../packages/community-media/room.ts";
 import {
-  coalesceBucketWork,
+  abortableTransport,
+  DOWNLOAD_SHARE_BUDGET_MS,
+  shareBucketDownload,
   VERIFIED_R2_TTL_MS,
   verifyPublicIpfsBytes,
   watchVerifiedR2Stream,
@@ -836,10 +838,11 @@ const isDefinitiveRefusal = (error: unknown) =>
     error.status === 410 ||
     DEFINITIVE_VIDEO_CODES.has(error.code));
 
-/** Keeps a fetched published copy again only while the clip is still active,
- * unhidden and fits in available upload room. Any withdrawal, revocation,
- * expiry, author block, song withdrawal or on-chain hide prevents retention
- * and cleans up a racing write immediately. */
+/** Keeps a fetched published copy again only while at least 5 GiB + 256 MiB +
+ * file size remain for uploads and one fresh chain check confirms the clip is
+ * still public and active. Any withdrawal, revocation, expiry, author block,
+ * song withdrawal or on-chain hide prevents retention and cleans up a racing
+ * write immediately. */
 async function restoreLocalVideo(
   service: CommunityMedia,
   record: MediaRecord,
@@ -847,28 +850,32 @@ async function restoreLocalVideo(
   key: string,
   bytes: Uint8Array,
 ) {
-  const stillAllowed = async () => {
-    const live = await service.openPlayback(record.id, null);
-    const livePublished = "published" in live ? live.published : undefined;
-    return (
-      live.record.revision === record.revision &&
-      live.record.state === "ready" &&
-      live.record.renditionKey === key &&
-      livePublished?.uri === intent.uri &&
-      livePublished?.sha256 === intent.sha256 &&
-      livePublished?.byteLength === intent.byteLength
-    );
-  };
+  if (
+    record.purpose !== "public-feed" ||
+    record.publicationConsent !== VIDEO_CONSENT ||
+    !record.videoPost?.transactionHash
+  ) {
+    return;
+  }
+  if (!(await hasCacheWriteBackRoom(service.ports.room, bytes.byteLength))) {
+    return;
+  }
   let allowed = false;
   try {
-    allowed = await stillAllowed();
+    const fresh = await service.verifyFreshPublicClip(record.id);
+    allowed =
+      fresh.record.revision === record.revision &&
+      fresh.record.state === "ready" &&
+      fresh.record.renditionKey === key &&
+      fresh.published.uri === intent.uri &&
+      fresh.published.sha256 === intent.sha256 &&
+      fresh.published.byteLength === intent.byteLength;
   } catch (error) {
     if (isDefinitiveRefusal(error)) throw error;
     return;
   }
   if (!allowed) return;
   try {
-    if (!(await hasMediaRoom(service.ports.room, bytes.byteLength))) return;
     forgetVerifiedLocalVideo(service.ports.bucket, key);
     await service.ports.bucket.put(key, new Uint8Array(bytes), {
       sha256: hexToBytes(intent.sha256),
@@ -885,7 +892,13 @@ async function restoreLocalVideo(
       record,
       service.ports.now(),
     );
-    keep = restoredRow && (await stillAllowed());
+    if (restoredRow) {
+      const local = await service.verifyLocalPublicClip(record.id);
+      keep =
+        local.revision === record.revision &&
+        local.state === "ready" &&
+        local.renditionKey === key;
+    }
   } catch (error) {
     if (isDefinitiveRefusal(error)) refusal = error;
     keep = false;
@@ -912,10 +925,12 @@ async function resolvedVideoBytes(
   const key = record.renditionKey;
   requireMedia(key, "media_not_ready", 409);
   const bucket = service.ports.bucket;
-  return coalesceBucketWork(
+  return shareBucketDownload({
     bucket,
-    `video:${key}\n${intent.uri}\n${intent.sha256}\n${intent.byteLength}`,
-    async () => {
+    key: `video:${key}\n${intent.uri}\n${intent.sha256}\n${intent.byteLength}`,
+    budgetMs: DOWNLOAD_SHARE_BUDGET_MS,
+    waitUntil: service.ports.background,
+    read: async (budgetMs, signal) => {
       const local = await verifiedLocalVideo(bucket, key, intent);
       if (local) {
         if (local.etag) {
@@ -934,7 +949,9 @@ async function resolvedVideoBytes(
         intent.uri,
         intent.sha256,
         intent.byteLength,
-        video.reads.transport,
+        abortableTransport(video.reads.transport, signal),
+        undefined,
+        Date.now() + budgetMs,
       );
       requireMedia(
         bytes.length === intent.byteLength,
@@ -944,7 +961,7 @@ async function resolvedVideoBytes(
       await restoreLocalVideo(service, record, intent, key, bytes);
       return bytes;
     },
-  );
+  });
 }
 
 export type PublicVideoRangeResult =

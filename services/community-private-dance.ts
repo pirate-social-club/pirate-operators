@@ -543,7 +543,7 @@ export function createPublicDanceRuntime(input: {
     active: (actor) => activeCommunityAccount(db, actor),
     song,
     // Showing and removing need the video port. Publishing is refused here too.
-    video: { ...video, publishingAvailable: () => false },
+    video: { ...video, freshConfiguration, publishingAvailable: () => false },
     room,
     publicPosting: async () => SIGNED_IN_ACCOUNT_PUBLIC_POSTING,
     current,
@@ -567,6 +567,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
   verdictPublisher?:DancePrivateVerdictPublisher;
   /** Local-verification-only opt-in for simulated verdict publication; never set in production wiring. */
   allowLocalSimulatedVerdictPublisher?:boolean;
+  background?:CommunityMediaPorts["background"];
   current?:()=>Promise<void>;enqueue(job:PrivateMediaJob,options?:{delaySeconds:number}):Promise<void>;now?:()=>number}) {
   const capturedConfig=structuredClone(input.config);
   const ensureReference = input.verdictPublisher?.ensureReference
@@ -601,5 +602,5 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
         });
       }
     },
-    enqueue:input.enqueue,now:input.now});
+    enqueue:input.enqueue,background:input.background,now:input.now});
 }

@@ -12,7 +12,7 @@ import { listenCommunityRelease } from "../deploy/linux/community-release-socket
 import { ensRenewalOverdue } from "../deploy/linux/community-ens-overdue.ts";
 import { postRoomAfterUpgrade, readPostRoom } from "../deploy/linux/community-post-room.ts";
 import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
-import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, POST_ROOM_LOW, postRoom, readMediaDisk, uploadsLeave } from "../packages/community-media/room.ts";
+import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, POST_ROOM_LOW, postRoom, readMediaDisk, uploadsLeave, WRITE_BACK_ROOM_MIN } from "../packages/community-media/room.ts";
 import { CommunityError } from "../packages/community/common.ts";
 import { VIDEO_HELD_PATH, VIDEO_PIN_PATH } from "../packages/community-media/video-pin.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
@@ -20,7 +20,7 @@ import { BoundMediaProcessor, communityMediaRender } from "../packages/community
 import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS, sha256 } from "../packages/community-media/validation.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
-import { publicIpfsCache, publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
+import { publicIpfsCache, publicIpfsCacheKey, waitForSharedDownloadWaiters } from "../services/public-ipfs-cache.ts";
 import { actor, fixture, reviewer } from "./community-media-fixture.ts";
 import { socketFetch } from "./fixtures/community-pin-socket.ts";
 import { communityStorageHost } from "./fixtures/community-storage-host.ts";
@@ -664,6 +664,33 @@ test("verified ranges avoid duplicate MP4s and fall back safely after local rete
 //    onto disk during a fetch or while bucket.put is in flight.
 // 4. A disk with no upload room writes the video anyway instead of streaming.
 // 5. The 30-day sweep still deletes videos when disk room is available or unread.
+async function waitForBarrier(
+  barrier: Promise<void>,
+  initiating: Promise<unknown>,
+  label: string,
+  timeoutMs = 5_000,
+) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      barrier,
+      initiating.then(
+        () => {
+          throw new Error(`${label} finished before reaching barrier`);
+        },
+        (error) => {
+          throw new Error(`${label} rejected before reaching barrier: ${String(error)}`);
+        },
+      ),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 test("a trimmed video is fetched once across concurrent requests, kept again, and served locally", async (t) => {
   const f = await videos(t);
   const post = await f.publish("coalesced_video");
@@ -675,6 +702,10 @@ test("a trimmed video is fetched once across concurrent requests, kept again, an
   assert.equal((await f.repository.get(post.id)).renditionTrimmed, true);
 
   let remoteReads = 0;
+  const backgroundWork: Promise<unknown>[] = [];
+  f.service.ports.background = (work) => {
+    backgroundWork.push(work);
+  };
   const started = Promise.withResolvers<void>();
   const release = Promise.withResolvers<void>();
   const { transport } = f.service.ports.video!.reads;
@@ -687,16 +718,23 @@ test("a trimmed video is fetched once across concurrent requests, kept again, an
   const first = f.http(`/api/media/${post.id}/playback`, null, {
     method: "HEAD",
   });
-  await started.promise;
-  const second = f.http(`/api/media/${post.id}/playback`, null, {
-    headers: { range: "bytes=0-4" },
-  });
-  const third = f.http(`/api/media/${post.id}/playback`, null, {
-    headers: { range: "bytes=5-9" },
-  });
-  await new Promise((resolve) => setTimeout(resolve, 20));
-  release.resolve();
-  const [headRes, range1, range2] = await Promise.all([first, second, third]);
+  let second: ReturnType<typeof f.http> | undefined;
+  let third: ReturnType<typeof f.http> | undefined;
+  try {
+    await waitForBarrier(started.promise, first, "first video miss");
+    second = f.http(`/api/media/${post.id}/playback`, null, {
+      headers: { range: "bytes=0-4" },
+    });
+    third = f.http(`/api/media/${post.id}/playback`, null, {
+      headers: { range: "bytes=5-9" },
+    });
+    await waitForSharedDownloadWaiters(f.media, 2, 5_000);
+  } finally {
+    release.resolve();
+  }
+  const [headRes, range1, range2] = await Promise.all([first, second!, third!]);
+  await Promise.all(backgroundWork);
+  assert.ok(backgroundWork.length >= 1, "shared download is registered with waitUntil");
   assert.deepEqual(
     [headRes?.status, range1?.status, range2?.status],
     [200, 206, 206],
@@ -765,32 +803,35 @@ test("a withdrawn, revoked, blocked or hidden video never comes back onto disk",
       }
 
       const playing = f.play(post.id);
-      if (kind !== "put_race") {
-        await started.promise;
-        if (kind === "withdrawn") {
-          await f.service.withdraw(post.id, actor);
-          // Simulate a public gateway still serving cached bytes after unpin.
-          f.objects.set(cid, savedBytes);
-        } else if (kind === "revoked") {
-          f.service.ports.reviewAuthority = async () => true;
-          await f.service.revoke(post.id, reviewer);
-          f.objects.set(cid, savedBytes);
-        } else if (kind === "blocked") {
-          f.service.ports.active = async () => false;
-        } else if (kind === "hidden") {
-          // Hide on-chain while leaving the local D1 row ready and gateway bytes readable.
-          const saved = await f.db
-            .prepare("SELECT revision,state,expires_at,ready_at,body FROM community_media WHERE id=?")
-            .bind(post.id)
-            .first<{ revision: number; state: string; expires_at: number; ready_at: number; body: string }>();
-          await f.service.withdraw(post.id, actor);
-          f.posts.mine();
-          f.objects.set(cid, savedBytes);
-          await f.db
-            .prepare("UPDATE community_media SET revision=?,state=?,expires_at=?,ready_at=?,body=? WHERE id=?")
-            .bind(saved!.revision, saved!.state, saved!.expires_at, saved!.ready_at, saved!.body, post.id)
-            .run();
+      try {
+        if (kind !== "put_race") {
+          await waitForBarrier(started.promise, playing, `${kind} video fetch`);
+          if (kind === "withdrawn") {
+            await f.service.withdraw(post.id, actor);
+            // Simulate a public gateway still serving cached bytes after unpin.
+            f.objects.set(cid, savedBytes);
+          } else if (kind === "revoked") {
+            f.service.ports.reviewAuthority = async () => true;
+            await f.service.revoke(post.id, reviewer);
+            f.objects.set(cid, savedBytes);
+          } else if (kind === "blocked") {
+            f.service.ports.active = async () => false;
+          } else if (kind === "hidden") {
+            // Hide on-chain while leaving the local D1 row ready and gateway bytes readable.
+            const saved = await f.db
+              .prepare("SELECT revision,state,expires_at,ready_at,body FROM community_media WHERE id=?")
+              .bind(post.id)
+              .first<{ revision: number; state: string; expires_at: number; ready_at: number; body: string }>();
+            await f.service.withdraw(post.id, actor);
+            f.posts.mine();
+            f.objects.set(cid, savedBytes);
+            await f.db
+              .prepare("UPDATE community_media SET revision=?,state=?,expires_at=?,ready_at=?,body=? WHERE id=?")
+              .bind(saved!.revision, saved!.state, saved!.expires_at, saved!.ready_at, saved!.body, post.id)
+              .run();
+          }
         }
+      } finally {
         release.resolve();
       }
       const response = await playing;
@@ -815,19 +856,26 @@ test("a withdrawn, revoked, blocked or hidden video never comes back onto disk",
   }
 });
 
-test("without upload room a missing video still plays without keeping a local copy", async (t) => {
+test("without write-back room a missing video still plays without keeping a local copy", async (t) => {
   const f = await videos(t);
   const post = await f.publish("no_room_video");
   const intent = post.videoPost!.video;
   f.setNow(f.now() + PUBLIC_RETENTION_MS);
   await f.service.recover();
   assert.equal(await f.media.head(post.renditionKey!), null);
-  f.service.ports.room = async () => intent.byteLength - 1;
+  f.service.ports.room = async () => WRITE_BACK_ROOM_MIN + intent.byteLength - 1;
   const response = await f.play(post.id);
   assert.equal(response?.status, 206);
   assert.equal(await response?.text(), "local");
   assert.equal(await f.media.head(post.renditionKey!), null);
   assert.equal((await f.repository.get(post.id)).renditionTrimmed, true);
+
+  // At or above 5 GiB + 256 MiB + size, it writes back and stays local.
+  f.service.ports.room = async () => WRITE_BACK_ROOM_MIN + intent.byteLength;
+  const kept = await f.play(post.id);
+  assert.equal(kept?.status, 206);
+  assert.ok(await f.media.head(post.renditionKey!));
+  assert.equal((await f.repository.get(post.id)).renditionTrimmed, undefined);
 });
 
 test("the 30-day rule keeps videos while room stays available or unread, and trims when room is low", async (t) => {
@@ -872,6 +920,82 @@ test("the 30-day rule keeps videos while room stays available or unread, and tri
   assert.equal((await f.repository.get(post.id)).renditionTrimmed, true);
   assert.equal(pinCalls, 2);
   assert.equal(readCalls, 1);
+});
+
+test("dropping a published video from disk immediately ends its 1-hour warm verification entry", async (t) => {
+  const f = await videos(t);
+  const post = await f.publish("warm_then_dropped");
+  const key = post.renditionKey!;
+  const savedHead = await f.media.head(key);
+  assert.ok(savedHead);
+
+  const counts = { fullReads: 0, rangeReads: 0, headReads: 0 };
+  let corruptWithSameMeta = false;
+  const realBucket = f.media;
+  f.service.ports.bucket = new Proxy(realBucket, {
+    get(target, prop) {
+      if (prop === "head") {
+        return async (asked: string) => {
+          if (asked === key) {
+            counts.headReads++;
+            if (corruptWithSameMeta) return savedHead;
+          }
+          return target.head(asked);
+        };
+      }
+      if (prop === "get") {
+        return async (asked: string, options?: R2GetOptions) => {
+          if (asked === key) {
+            const isRange = Boolean(options && "range" in options && options.range);
+            if (isRange) counts.rangeReads++;
+            else counts.fullReads++;
+            if (corruptWithSameMeta) {
+              const flipped = new Uint8Array(savedHead.size).fill(0xff);
+              return {
+                etag: savedHead.etag,
+                version: savedHead.version,
+                size: savedHead.size,
+                body: new Response(flipped).body!,
+              } as unknown as R2ObjectBody;
+            }
+          }
+          return target.get(asked, options);
+        };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  // 1. Advance past retention first, then warm #702's 1-hour entry so the drop
+  // and post-drop check stay strictly inside that 1-hour window.
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  assert.equal((await f.play(post.id))?.status, 206);
+  assert.deepEqual([counts.fullReads, counts.rangeReads], [1, 0]);
+  assert.equal((await f.play(post.id))?.status, 206);
+  assert.deepEqual([counts.fullReads, counts.rangeReads], [1, 1]);
+
+  // 2. Dropping the local copy 1 second later ends the 1-hour warm entry immediately.
+  f.setNow(f.now() + 1_000);
+  f.service.ports.diskRoom = async () => POST_ROOM_LOW - 1;
+  await f.service.recover();
+  assert.equal(await realBucket.head(key), null);
+
+  // 3. One second after dropping (still strictly inside the 1-hour TTL) with corrupt bytes
+  // reusing the old ETag/version/size, HEAD and GET must not use the dropped warm entry.
+  f.setNow(f.now() + 1_000);
+  counts.fullReads = 0;
+  counts.rangeReads = 0;
+  counts.headReads = 0;
+  corruptWithSameMeta = true;
+  const headRes = await f.http(`/api/media/${post.id}/playback`, null, { method: "HEAD" });
+  assert.equal(headRes?.status, 200);
+  assert.deepEqual([counts.headReads, counts.rangeReads, counts.fullReads], [0, 0, 1]);
+
+  corruptWithSameMeta = false;
+  const restored = await f.play(post.id);
+  assert.equal(restored?.status, 206);
+  assert.equal(await restored?.text(), "local");
 });
 
 // How deleting the local copy after 30 days can still lose a video:

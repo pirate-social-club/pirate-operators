@@ -22,6 +22,10 @@ export interface CommunityMediaPorts {
     currentConfiguration(): Promise<
       import("../packages/community/config-manifest.ts").CommunityConfig
     >;
+    /** Fresh chain read of the Directory view, never a kept configuration. */
+    freshConfiguration?(): Promise<
+      import("../packages/community/config-manifest.ts").CommunityConfig
+    >;
     posting(): import("../packages/community/publication-posting.ts").PostingPorts;
     reads: import("./community-public.ts").PublicReadPorts;
     pin(request: Request): Promise<Response>;

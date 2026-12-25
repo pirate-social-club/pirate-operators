@@ -10,36 +10,192 @@ import {
   type PublicIpfsCache,
 } from "../packages/community/ipfs.ts";
 import { ipfsUri } from "../packages/community/manifest-core.ts";
-import { bytes32, insist, MAX_AUDIO_BYTES } from "../packages/community/common.ts";
-import { hasMediaRoom, type MediaRoom } from "../packages/community-media/room.ts";
+import { bytes32, CommunityError, insist, MAX_AUDIO_BYTES } from "../packages/community/common.ts";
+import { hasCacheWriteBackRoom, type MediaRoom } from "../packages/community-media/room.ts";
 
 const cacheBucket = new WeakMap<PublicIpfsCache, R2Bucket>();
 export const bucketOfPublicIpfsCache = (cache?: PublicIpfsCache) =>
   cache ? cacheBucket.get(cache) : undefined;
-const inFlightByBucket = new WeakMap<R2Bucket, Map<string, Promise<unknown>>>();
 
 /** Warm local R2 verification holds for one hour before the next read re-hashes the whole file. */
 export const VERIFIED_R2_TTL_MS = 60 * 60 * 1000;
 
-/** Shares one in-flight miss per bucket and key until it settles. */
-export function coalesceBucketWork<T>(
+/** Independent wall-clock budget for one shared cold download across gateway retries. */
+export const DOWNLOAD_SHARE_BUDGET_MS = 36_000;
+const DOWNLOAD_LOOK_MS = 25;
+
+interface DownloadSlot<T = unknown> {
+  readonly startedAtMs: number;
+  readonly deadlineMs: number;
+  waiters: number;
+  done: boolean;
+  result?: { readonly value: T };
+}
+
+const downloadsByBucket = new WeakMap<R2Bucket, Map<string, DownloadSlot>>();
+const waiterHooks = new WeakMap<R2Bucket, Set<() => void>>();
+
+const within = (now: number, from: number, until: number) =>
+  now >= from && now < until;
+
+function notifyWaiters(bucket: R2Bucket) {
+  const hooks = waiterHooks.get(bucket);
+  if (!hooks) return;
+  for (const hook of [...hooks]) hook();
+}
+
+/** Counts waiting requests currently attached to in-flight shared downloads on `bucket`. */
+export function sharedDownloadWaiters(bucket: R2Bucket): number {
+  const slots = downloadsByBucket.get(bucket);
+  if (!slots) return 0;
+  let total = 0;
+  for (const slot of slots.values()) total += slot.waiters;
+  return total;
+}
+
+/** Deterministic barrier for tests: resolves once at least `minWaiters` requests
+ * have joined an in-flight shared download on `bucket`, or rejects after `timeoutMs`. */
+export async function waitForSharedDownloadWaiters(
   bucket: R2Bucket,
-  key: string,
-  work: () => Promise<T>,
-): Promise<T> {
-  let flights = inFlightByBucket.get(bucket);
-  if (!flights) {
-    flights = new Map();
-    inFlightByBucket.set(bucket, flights);
+  minWaiters: number,
+  timeoutMs = 5_000,
+): Promise<void> {
+  if (sharedDownloadWaiters(bucket) >= minWaiters) return;
+  let hooks = waiterHooks.get(bucket);
+  if (!hooks) {
+    hooks = new Set();
+    waiterHooks.set(bucket, hooks);
   }
-  const existing = flights.get(key) as Promise<T> | undefined;
-  if (existing) return existing;
-  const running = Promise.resolve()
-    .then(work)
-    .finally(() => {
-      if (flights!.get(key) === running) flights!.delete(key);
-    });
-  flights.set(key, running);
+  await new Promise<void>((resolve, reject) => {
+    const onChange = () => {
+      if (sharedDownloadWaiters(bucket) < minWaiters) return;
+      clearTimeout(timer);
+      hooks!.delete(onChange);
+      resolve();
+    };
+    const timer = setTimeout(() => {
+      hooks!.delete(onChange);
+      reject(new Error(`timed out waiting for ${minWaiters} shared download waiters`));
+    }, timeoutMs);
+    (timer as { unref?: () => void }).unref?.();
+    hooks!.add(onChange);
+    onChange();
+  });
+}
+
+/** Binds an independent abort signal to an IPFS transport without mutating callers' requests. */
+export function abortableTransport(
+  send: IpfsTransport | undefined,
+  signal: AbortSignal,
+): IpfsTransport {
+  const base: IpfsTransport = send ?? ((request) => fetch(request));
+  return (request) => {
+    if (signal.aborted) {
+      return Promise.reject(
+        signal.reason ?? new CommunityError("public_ipfs_unavailable", 503),
+      );
+    }
+    return base(
+      new Request(request, {
+        signal: AbortSignal.any([request.signal, signal]),
+      }),
+    );
+  };
+}
+
+/** Shares one in-flight download per bucket and key without tying its lifetime
+ * to any single viewer request. Follows `community-live-playlist-share.ts`:
+ * waiting requests poll plain values on their own timer instead of awaiting
+ * another request's I/O promise, and the active download runs under its own
+ * time limit kept alive with `waitUntil`. */
+export async function shareBucketDownload<T>(input: {
+  readonly bucket: R2Bucket;
+  readonly key: string;
+  readonly budgetMs?: number;
+  readonly waitUntil?: (promise: Promise<unknown>) => void;
+  readonly read: (budgetMs: number, signal: AbortSignal) => Promise<T>;
+}): Promise<T> {
+  const { bucket, key } = input;
+  const budgetMs = Math.max(1, input.budgetMs ?? DOWNLOAD_SHARE_BUDGET_MS);
+  let slots = downloadsByBucket.get(bucket);
+  if (!slots) {
+    slots = new Map();
+    downloadsByBucket.set(bucket, slots);
+  }
+  let now = Date.now();
+  const viewerDeadlineMs = now + budgetMs;
+
+  for (;;) {
+    const slot = slots.get(key) as DownloadSlot<T> | undefined;
+    if (!slot || slot.done || !within(now, slot.startedAtMs, slot.deadlineMs)) {
+      break;
+    }
+    slot.waiters++;
+    notifyWaiters(bucket);
+    try {
+      for (;;) {
+        if (slot.result) return slot.result.value;
+        if (slot.done || !within(now, slot.startedAtMs, slot.deadlineMs)) break;
+        if (now >= viewerDeadlineMs) {
+          throw new CommunityError("public_ipfs_unavailable", 503);
+        }
+        const pauseMs = Math.min(
+          DOWNLOAD_LOOK_MS,
+          Math.max(1, Math.min(slot.deadlineMs, viewerDeadlineMs) - now),
+        );
+        await new Promise((resolve) => setTimeout(resolve, pauseMs));
+        now = Date.now();
+      }
+    } finally {
+      slot.waiters--;
+    }
+  }
+
+  for (const [id, slot] of slots) {
+    if (slot.done || !within(now, slot.startedAtMs, slot.deadlineMs)) {
+      slots.delete(id);
+    }
+  }
+  const remaining = viewerDeadlineMs - now;
+  if (remaining <= 0) {
+    throw new CommunityError("public_ipfs_unavailable", 503);
+  }
+  // Nothing is awaited between the last look and this claim, so one viewer runs the download.
+  const own: DownloadSlot<T> = {
+    startedAtMs: now,
+    deadlineMs: now + remaining,
+    waiters: 0,
+    done: false,
+  };
+  slots.set(key, own);
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const running = new Promise<T>((resolve, reject) => {
+    timer = setTimeout(() => {
+      const error = new CommunityError("public_ipfs_unavailable", 503);
+      controller.abort(error);
+      reject(error);
+    }, remaining);
+    (timer as { unref?: () => void }).unref?.();
+    Promise.resolve()
+      .then(() => input.read(remaining, controller.signal))
+      .then(resolve, reject);
+  }).then(
+    (value) => {
+      clearTimeout(timer);
+      own.result = { value };
+      own.done = true;
+      if (slots.get(key) === own) slots.delete(key);
+      return value;
+    },
+    (error) => {
+      clearTimeout(timer);
+      own.done = true;
+      if (slots.get(key) === own) slots.delete(key);
+      throw error;
+    },
+  );
+  input.waitUntil?.(running.catch(() => undefined));
   return running;
 }
 
@@ -145,8 +301,8 @@ export function publicIpfsCache(media: R2Bucket, room?: MediaRoom): PublicIpfsCa
       return readBoundedStream(stored.body, maximum);
     },
     async write(uri, digest, bytes) {
-      // Without room it is read from the gateway each time.
-      if (!await hasMediaRoom(room, bytes.byteLength)) return;
+      // Without room above the cache write-back margin, serve from memory and keep no copy.
+      if (!await hasCacheWriteBackRoom(room, bytes.byteLength)) return;
       await media.put(publicIpfsCacheKey(uri, digest), new Uint8Array(bytes), {
         sha256: hexToBytes(digest),
         httpMetadata: { contentType: "application/octet-stream" },
@@ -157,8 +313,8 @@ export function publicIpfsCache(media: R2Bucket, room?: MediaRoom): PublicIpfsCa
   return cache;
 }
 
-/** Reads verified public IPFS content through `cache`, coalescing concurrent
- * misses per bucket and key when a bucket is known. */
+/** Reads verified public IPFS content through `cache`, sharing one bounded
+ * in-flight download per bucket and key when a bucket is known. */
 export async function fetchCachedPublicIpfs(
   uri: string,
   expectedSha256: Hex,
@@ -167,13 +323,29 @@ export async function fetchCachedPublicIpfs(
   cache?: PublicIpfsCache,
   deadline = Infinity,
   coalesceBucket?: R2Bucket,
+  options?: {
+    readonly waitUntil?: (promise: Promise<unknown>) => void;
+    readonly budgetMs?: number;
+  },
 ) {
   const bucket = coalesceBucket ?? bucketOfPublicIpfsCache(cache);
   if (!bucket || deadline !== Infinity) {
     return fetchPublicIpfs(uri, expectedSha256, maximum, send, cache, deadline);
   }
   const key = `${publicIpfsCacheKey(uri, expectedSha256)}\n${maximum}`;
-  return coalesceBucketWork(bucket, key, () =>
-    fetchPublicIpfs(uri, expectedSha256, maximum, send, cache),
-  );
+  return shareBucketDownload({
+    bucket,
+    key,
+    budgetMs: options?.budgetMs ?? DOWNLOAD_SHARE_BUDGET_MS,
+    waitUntil: options?.waitUntil,
+    read: (budgetMs, signal) =>
+      fetchPublicIpfs(
+        uri,
+        expectedSha256,
+        maximum,
+        abortableTransport(send, signal),
+        cache,
+        Date.now() + budgetMs,
+      ),
+  });
 }

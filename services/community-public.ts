@@ -800,6 +800,7 @@ export async function publicSongResource(
     observedCache,
     Infinity,
     r2,
+    { waitUntil: ports.background },
   );
   insist(bytes.length === audio.byteLength, "public_audio_length_changed", 503);
   if (r2 && cacheKey && gateway === localAudioLabel && readMatched && readEtag) {

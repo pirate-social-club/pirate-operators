@@ -28,6 +28,10 @@ export const uploadsLeave = (databases: number) => DISK_RESERVE + 512 * 1024 ** 
 
 /** The owner is told from here on, before new posts and Lives stop. */
 export const POST_ROOM_LOW = 5 * 1024 ** 3;
+/** Extra margin above POST_ROOM_LOW required before writing fetched published
+ * media back to the local cache, so write-backs never fight trimming. */
+export const WRITE_BACK_HEADROOM = 256 * 1024 ** 2;
+export const WRITE_BACK_ROOM_MIN = POST_ROOM_LOW + WRITE_BACK_HEADROOM;
 /** What Status in the Wizard says about it. Without `left`, the disk could not be read and new posts wait. */
 export interface PostRoom { left?: number; low: boolean; live: boolean }
 export const postRoom = (left: number | undefined, live: boolean): PostRoom =>
@@ -40,6 +44,19 @@ export type MediaRoom = () => Promise<number | undefined>;
 export async function hasMediaRoom(room: MediaRoom | undefined, bytes: number) {
   const free = await room?.();
   return free === undefined || free >= bytes;
+}
+
+/** Whether a fetched published file may be written back to disk. Without a host
+ * that reports upload room, writing back stays allowed; when a host reports room
+ * or fails to answer, at least 5 GiB + 256 MiB + bytes must remain free. */
+export async function hasCacheWriteBackRoom(room: MediaRoom | undefined, bytes: number) {
+  if (!room) return true;
+  try {
+    const free = await room();
+    return free === undefined || free >= WRITE_BACK_ROOM_MIN + bytes;
+  } catch {
+    return false;
+  }
 }
 
 /** `bytes`: for a Live that is paid or on air, which may use what uploads leave.
