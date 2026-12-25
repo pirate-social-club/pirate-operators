@@ -49,6 +49,23 @@ const en = {
   endFailed: "Couldn’t end live",
   endUnsure: "Couldn’t confirm the end",
   endAgain: "Try End live again.",
+  cameraOff: "Camera is off",
+  allowCamera: "Allow camera and microphone in your browser.",
+  noMicrophone: "No microphone found",
+  connectMicrophone: "Connect a microphone, then try again.",
+  noCamera: "No camera found",
+  connectCamera: "Connect a camera, then try again.",
+  cameraInUse: "Your camera is in use by another app",
+  closeItThere: "Close it there, then try again.",
+  tryAgain: "Try again",
+  cannotStream: "Can’t stream from this browser",
+  otherDevice: "Open Live on another device.",
+  // Only the account that paid can use the payment.
+  otherDevicePaid: "Don’t pay again. Open it on another device with this account.",
+  noRecorder: "Couldn’t load the recorder",
+  reloadPage: "Reload this page, then open Live.",
+  payOnce: "Don’t pay again.",
+  viewPayment: "View payment",
 } as const;
 type Key = keyof typeof en;
 
@@ -98,6 +115,22 @@ const ar: MessageCatalog<Key> = {
   endFailed: "تعذّر إنهاء البث",
   endUnsure: "تعذّر تأكيد الإنهاء",
   endAgain: "حاول إنهاء البث مرة أخرى.",
+  cameraOff: "الكاميرا متوقفة",
+  allowCamera: "اسمح بالكاميرا والميكروفون في متصفحك.",
+  noMicrophone: "لم يُعثر على ميكروفون",
+  connectMicrophone: "وصّل ميكروفونًا، ثم حاول مرة أخرى.",
+  noCamera: "لم يُعثر على كاميرا",
+  connectCamera: "وصّل كاميرا، ثم حاول مرة أخرى.",
+  cameraInUse: "يستخدم تطبيق آخر الكاميرا",
+  closeItThere: "أغلقها هناك، ثم حاول مرة أخرى.",
+  tryAgain: "حاول مرة أخرى",
+  cannotStream: "لا يمكن البث من هذا المتصفح",
+  otherDevice: "افتح البث على جهاز آخر.",
+  otherDevicePaid: "لا تدفع مرة أخرى. افتحه على جهاز آخر بهذا الحساب.",
+  noRecorder: "تعذّر تحميل المسجّل",
+  reloadPage: "أعد تحميل هذه الصفحة، ثم افتح البث.",
+  payOnce: "لا تدفع مرة أخرى.",
+  viewPayment: "عرض الدفعة",
 };
 
 export const liveHostCatalog = (locale: LocaleCode): MessageCatalog<Key> => locale === "ar" ? ar : en;

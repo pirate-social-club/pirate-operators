@@ -80,7 +80,7 @@ function ports(): LiveBroadcastPorts {
   };
 }
 
-type Failure = "no-camera" | "camera-busy" | "switch" | "upload" | "reconnecting" | "encoder" | "no-replay" | "takeover" | "expired" | "ended" | "camera" | "start" | "resume";
+type Failure = "no-camera" | "camera-busy" | "switch" | "upload" | "reconnecting" | "encoder" | "no-replay" | "takeover" | "expired" | "ended" | "camera" | "start" | "resume" | "resume-encoder";
 /** The page before was closed or reloaded, and the server still holds its live. */
 const resumable: ActiveLiveHost = { id: broadcast.id, title: broadcast.title, revision: 1, interrupted: true };
 function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
@@ -88,9 +88,9 @@ function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
     <main class="min-h-dvh w-full bg-background text-foreground md:grid md:place-items-center md:p-8">
       <h1 class="sr-only">Broadcast studio</h1>
       <LiveBroadcastFlow onClose={() => undefined}
-        initialSetup={props.failure && props.failure !== "resume" ? setup : undefined}
+        initialSetup={props.failure && !props.failure.startsWith("resume") ? setup : undefined}
         paymentHref={props.paid ? transactionHref("0x" + "6".repeat(64)) : undefined}
-        resumeHost={props.failure === "resume" ? resumable : undefined}
+        resumeHost={props.failure?.startsWith("resume") ? resumable : undefined}
         ports={{
           ...ports(),
           ...(props.failure === "camera" ? { openPreview: () => Promise.reject(new Error("NotAllowedError")) } : {}),
@@ -102,7 +102,7 @@ function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
             if (options?.facingMode === "environment") throw new Error("NotReadableError");
             return fixtureStream();
           } } : {}),
-          ...(props.failure === "resume" ? { active: async () => resumable, resume: async () => broadcast } : {}),
+          ...(props.failure?.startsWith("resume") ? { active: async () => resumable, resume: async () => broadcast } : {}),
           ...(props.failure === "start" ? { goLive: () => Promise.reject(new Error("unavailable")) } : {}),
           ...(props.failure === "no-replay" ? {
             endBroadcast: async () => ({ ...broadcast, state: "ended" as const, publication: publication(false) }),
@@ -111,7 +111,7 @@ function LiveBroadcastFixture(props: { failure?: Failure; paid?: boolean }) {
             startCapture: async (input) => ({ ...await ports().startCapture(input), error: Promise.reject(new Error("offline")) }),
           } : {}),
           checkCapture: async () => {
-            if (props.failure === "encoder") throw new Error("live_capture_capability_unavailable");
+            if (props.failure === "encoder" || props.failure === "resume-encoder") throw new Error("live_capture_capability_unavailable");
           },
           heartbeat: async () => {
             if (props.failure === "reconnecting") throw new Error("offline");
@@ -448,4 +448,38 @@ export const CaptureUnavailable: Story = {
 };
 export const CaptureUnavailableDesktop: Story = {
   ...CaptureUnavailable, name: "Unsupported browser after checkout desktop", globals: { viewport: { value: "liveDesktop" } },
+};
+export const CaptureUnavailableArabic: Story = {
+  ...CaptureUnavailable, name: "Unsupported browser after checkout, Arabic", beforeEach: inArabic,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const start = await canvas.findByRole("button", { name: "بدء البث" });
+    await waitFor(() => expect(start).toBeEnabled());
+    await userEvent.click(start);
+    await expect(await canvas.findByRole("heading", { name: "لا يمكن البث من هذا المتصفح" })).toBeVisible();
+    await expect(canvas.getByText("لا تدفع مرة أخرى. افتحه على جهاز آخر بهذا الحساب.")).toBeVisible();
+    await expect(canvas.getByRole("link", { name: "عرض الدفعة" })).toBeVisible();
+  },
+};
+/** Back to a paid live, on a browser that can't stream. The server names no payment here. */
+export const ResumeUnavailable: Story = {
+  name: "Unsupported browser on resume", globals: { viewport: { value: "livePhone" } }, args: { failure: "resume-encoder" },
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    const resume = await canvas.findByRole("button", { name: "Resume live" });
+    await waitFor(() => expect(resume).toBeEnabled());
+    await userEvent.click(resume);
+    await expect(await canvas.findByRole("heading", { name: "Can’t stream from this browser" })).toBeVisible();
+    await expect(canvas.getByText("Don’t pay again. Open it on another device with this account.")).toBeVisible();
+    await expect(canvas.queryByRole("link", { name: "View payment" })).toBeNull();
+  },
+};
+export const CameraOffArabic: Story = {
+  ...CameraOff, name: "Camera is off, Arabic", beforeEach: inArabic,
+  play: async ({ canvasElement }) => {
+    const canvas = within(canvasElement);
+    await expect(await canvas.findByRole("heading", { name: "الكاميرا متوقفة" })).toBeVisible();
+    await expect(canvas.getByText("اسمح بالكاميرا والميكروفون في متصفحك.")).toBeVisible();
+    await expect(canvas.getByRole("button", { name: "حاول مرة أخرى" })).toBeVisible();
+  },
 };

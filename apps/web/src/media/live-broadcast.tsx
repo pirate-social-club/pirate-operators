@@ -24,7 +24,7 @@ import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
 import { LIVE_DISK_FULL } from "./live-client.ts";
 import { endUnfinished, LiveEnding, liveStopped, lossEnding, serverFull, type LiveEndingText } from "./live-broadcast-ending.tsx";
 import { holdLive, holdTab } from "../live/live-hold.ts";
-import { liveStatusLocale, liveStatusLocaleAttrs, wordsAttrs } from "../live-status-locale.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs, wordsAttrs, type LocaleCode } from "../live-status-locale.ts";
 import { clock } from "./live-clock.ts";
 import { liveHostCatalog } from "./live-host-locale.ts";
 import { LiveDiskFull, LiveUploadRejected } from "./live-client.ts";
@@ -61,19 +61,19 @@ type Stall = LiveEndingText & (
   | { readonly retry: "start"; readonly host: ActiveLiveHost | null });
 const sameHost = (a: ActiveLiveHost | null, b: ActiveLiveHost | null) =>
   a?.id === b?.id && a?.revision === b?.revision && a?.interrupted === b?.interrupted;
-const CAMERA_OFF: Stall = {
-  title: "Camera is off", line: "Allow camera and microphone in your browser.", retry: "camera",
-};
+type HostWords = ReturnType<typeof liveHostCatalog>;
+const cameraOffStall = (words: HostWords, locale: LocaleCode): Stall =>
+  ({ title: words.cameraOff, line: words.allowCamera, locale, retry: "camera" });
 /** Why the browser gave no picture. Only a refusal is about permission. */
-function cameraStall(failure?: unknown): Stall {
+function cameraStall(words: HostWords, locale: LocaleCode, failure?: unknown): Stall {
   const name = (failure as { name?: unknown } | undefined)?.name;
   if (errorCode(failure) === "live_no_microphone")
-    return { title: "No microphone found", line: "Connect a microphone, then try again.", retry: "camera" };
+    return { title: words.noMicrophone, line: words.connectMicrophone, locale, retry: "camera" };
   if (name === "NotFoundError" || name === "OverconstrainedError")
-    return { title: "No camera found", line: "Connect a camera, then try again.", retry: "camera" };
+    return { title: words.noCamera, line: words.connectCamera, locale, retry: "camera" };
   if (name === "NotReadableError")
-    return { title: "Your camera is in use by another app", line: "Close it there, then try again.", retry: "camera" };
-  return CAMERA_OFF;
+    return { title: words.cameraInUse, line: words.closeItThere, locale, retry: "camera" };
+  return cameraOffStall(words, locale);
 }
 const errorCode = (failure: unknown) => failure instanceof Error ? failure.message : undefined;
 /** A camera that was lost is known to the server only after 10 seconds of silence. */
@@ -189,6 +189,8 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   const ports = props.ports;
   const phone = createPhoneLayout();
   const locale = liveStatusLocale(), words = liveHostCatalog(locale);
+  /** A paid setup, or the paid live that this page goes back to. */
+  const paid = () => !!(props.initialSetup || props.resumeHost);
   const [stream, setStream] = createSignal<MediaStream | null>(null);
   const [facingMode, setFacingMode] = createSignal<"user" | "environment">("user");
   const [title, setTitle] = createSignal(untrack(() => props.initialSetup?.title ?? props.typedTitle?.read() ?? ""));
@@ -479,7 +481,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       setFacingMode("user");
       setStream(opened);
     } catch (failure) {
-      if (!unwanted()) setStall(cameraStall(failure));
+      if (!unwanted()) setStall(cameraStall(words, locale, failure));
     }
   };
   createEffect(naming, (first) => {
@@ -680,7 +682,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         // Nothing holds the kept microphone once the stream is cleared.
         stopTracks(existingAudioTracks);
         setStream(null);
-        setStall(cameraStall(refusal));
+        setStall(cameraStall(words, locale, refusal));
       }
     } finally {
       for (const track of previousVideoTracks) switchingVideoTracks.delete(track);
@@ -733,7 +735,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     const prior = previous();
     if (phase() !== "preview" || flipping() || (prior ? !prior.interrupted : !title().trim())) return;
     if (!currentStream) {
-      setStall(CAMERA_OFF);
+      setStall(cameraOffStall(words, locale));
       return;
     }
     stopRefreshing();
@@ -749,20 +751,20 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         const reason = failure instanceof Error ? failure.message : "";
         if (reason === "live_recorder_load_failed") {
           leaveCamera({
-            title: "Couldn’t load the recorder",
-            line: "Reload this page, then open Live." + (props.initialSetup ? " Don’t pay again." : ""),
+            title: words.noRecorder, locale,
+            line: words.reloadPage + (paid() ? ` ${words.payOnce}` : ""),
           });
           return;
         }
         if (reason === "live_capture_capability_unavailable") {
           leaveCamera({
-            title: "Can’t stream from this browser",
-            line: props.initialSetup ? "Don’t pay again. Open it on another device with this account." : "Open Live on another device.",
+            title: words.cannotStream, locale,
+            line: paid() ? words.otherDevicePaid : words.otherDevice,
           });
           return;
         }
         setHost({ phase: "preview" });
-        if (reason === "live_capture_requires_camera_and_microphone") setStall(CAMERA_OFF);
+        if (reason === "live_capture_requires_camera_and_microphone") setStall(cameraOffStall(words, locale));
         else stallStart(prior, { title: "Couldn’t go live", tone: "failed", line: "Check your connection, then try again." });
         void refreshActive();
         return;
@@ -1201,9 +1203,9 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       }>
         <Match when={blocked()}>
           {(ending) => (
-            <LiveEnding {...ending()} action={ending().action ?? "Close"} onAction={props.onClose}
+            <LiveEnding {...ending()} action={ending().action ?? (ending().locale ? words.close : "Close")} onAction={props.onClose}
               onClose={props.onClose} phase={phase()} phone={phone()}
-              other={props.paymentHref ? { action: "View payment", href: props.paymentHref } : undefined} />
+              other={props.paymentHref ? { action: ending().locale ? words.viewPayment : "View payment", href: props.paymentHref } : undefined} />
           )}
         </Match>
         <Match when={interrupted()}>
@@ -1274,7 +1276,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         </Match>
         <Match when={stalled()}>
           {(stopped) => (
-            <LiveEnding action={stopped().action ?? "Try again"} locale={stopped().locale} line={stopped().line} onAction={tryAgain} onClose={props.onClose}
+            <LiveEnding action={stopped().action ?? (stopped().locale ? words.tryAgain : "Try again")} locale={stopped().locale} line={stopped().line} onAction={tryAgain} onClose={props.onClose}
               phase={phase()} phone={phone()} title={stopped().title} tone={stopped().tone} />
           )}
         </Match>
