@@ -23,6 +23,8 @@ export interface PublicCheck {
   incomplete(): void;
   /** Optional synchronous last-instant guard run right before keeping the answer. */
   guard?(allow: () => boolean): void;
+  /** False once this check has been detached by drop() or superseded. */
+  readonly current?: () => boolean;
 }
 
 /** A check that has not ended by now belongs to a request that went away, and
@@ -311,6 +313,7 @@ export class PublicResultStore {
         guard: (allow) => {
           allowed = allow;
         },
+        current,
       });
       // Dropped or superseded while this ran: what it read may predate the reason.
       if (complete && current() && (!allowed || allowed()))

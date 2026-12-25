@@ -1228,6 +1228,7 @@ function dependencies(
         const { web2Registration: read, provisional } = await loadSnapshot();
         return read && !provisional ? { blockNumber: read.through, blockHash: read.blockHash } : undefined;
       },
+      configurationProvisional: async () => (await loadSnapshot()).provisional === true,
       artwork: {
         posts: () => postsWithArtwork(env.DB),
         read: (communityId, postId) =>
