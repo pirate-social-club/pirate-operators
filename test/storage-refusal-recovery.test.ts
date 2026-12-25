@@ -135,6 +135,8 @@ function videoGrant(validFrom: number, expiresAt: number): OwnerBudgetGrant {
   return grant;
 }
 
+const videoToken = (n: number) => Buffer.from(`video-${n}:secret-${n}:community-bucket`).toString("base64");
+
 async function videoPinHost(t: TestContext) {
   const installationId = "fixture-storage-refusal-video";
   const host = await communityStorageHost(installationId);
@@ -142,7 +144,6 @@ async function videoPinHost(t: TestContext) {
   const grant = videoGrant(nowSec - 60, nowSec + 7200);
   let clockOffsetMs = 0;
   const pins = new Map<string, Uint8Array>();
-  const videoToken = (n: number) => Buffer.from(`video-${n}:secret-${n}:community-bucket`).toString("base64");
   let activeToken = videoToken(1);
   const acceptedTokens = new Set<string>([activeToken]);
   let addCount = 0;
@@ -1272,11 +1273,11 @@ test("rows returned to prepared match batch-30 readers (web2-pin-status, reconci
     const grantA = { sha256: hashJson({ ...scopeA, role: "video-post" }), period, maximumAdds: 3 };
     const grantB = { sha256: hashJson({ ...scopeB, role: "video-post" }), period, maximumAdds: 3 };
     assert.deepEqual(
-      await fundedPin(d1 as unknown as D1Database, opA, grantA, intentA, bytesA, "video-token-1", h.send, "reconcile"),
+      await fundedPin(d1 as unknown as D1Database, opA, grantA, intentA, bytesA, videoToken(1), h.send, "reconcile"),
       { state: "absent" },
     );
     assert.deepEqual(
-      await fundedPin(d1 as unknown as D1Database, opB, grantB, intentB, bytesB, "video-token-1", h.send, "reconcile"),
+      await fundedPin(d1 as unknown as D1Database, opB, grantB, intentB, bytesB, videoToken(1), h.send, "reconcile"),
       { state: "absent" },
     );
     // Batch-30 fundedPin execute on the cleared prepared row succeeds cleanly without receipt conflict.
@@ -1286,7 +1287,7 @@ test("rows returned to prepared match batch-30 readers (web2-pin-status, reconci
       grantA,
       intentA,
       bytesA,
-      "video-token-1",
+      videoToken(1),
       h.send,
       "execute",
     );
