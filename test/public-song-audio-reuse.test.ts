@@ -1211,9 +1211,14 @@ test(
     assert.equal(fullAudio.byteLength, proofAudio.byteLength);
     assert.equal((await ask(audioPath, { headers: { range: "bytes=0-63" } })).status, 206);
 
+    let onStoreWait: (() => void) | undefined;
     const store = new PublicResultStore({
       now: () => now,
       unreachable: chainUnreachable,
+      wait: (ms) => {
+        onStoreWait?.();
+        return new Promise((done) => setTimeout(done, ms));
+      },
       places: { playback: 8, clips: 2, song: 8, songaudio: 8 },
     });
     env.PUBLIC_RESULTS = store;
@@ -1271,22 +1276,62 @@ test(
       "dropping a cached file must end only local byte verification, not #709's kept proof",
     );
 
-    // Playing while the kept proof is still warm must verify freshly on-chain before writing back.
-    const restoredAfterTrim = await ask(audioPath, { headers: { range: "bytes=0-63" } });
-    assert.equal(restoredAfterTrim.status, 206);
-    assert.ok(restoredAfterTrim.chainReads > 0, "dropped file restore must verify freshly on-chain");
+    // Concurrent listeners hitting the dropped file share ONE fresh chain check
+    // (a second listener arriving after drop while the first fresh check is still
+    // running waits on PUBLIC_RESULTS instead of starting its own check), keep
+    // that fresh proof in PUBLIC_RESULTS, and the very next seek takes zero chain reads.
+    const freshAnchorPaused = Promise.withResolvers<void>();
+    const releaseFreshAnchor = Promise.withResolvers<void>();
+    const secondWaiting = Promise.withResolvers<void>();
+    let pausedFreshAnchor = false;
+    const restoreDb = interceptPrimaryBatches(env, async (sqls, run) => {
+      if (
+        !pausedFreshAnchor &&
+        store.peek(audioStoreKey) === undefined &&
+        isSingleSongAudioBatch(sqls)
+      ) {
+        pausedFreshAnchor = true;
+        freshAnchorPaused.resolve();
+        await releaseFreshAnchor.promise;
+      }
+      return run();
+    });
+    let firstListener: Awaited<ReturnType<typeof ask>>;
+    let secondListener: Awaited<ReturnType<typeof ask>>;
+    const sharedRpcBefore = f.chain.rpcMethods.length;
+    try {
+      const p1 = ask(audioPath, { headers: { range: "bytes=0-63" } });
+      await awaitReached(freshAnchorPaused.promise, p1, "p1 fresh restoration anchor");
+      assert.equal(store.peek(audioStoreKey), undefined, "stale kept proof dropped during fresh check");
+      onStoreWait = () => secondWaiting.resolve();
+      const p2 = ask(audioPath, { headers: { range: "bytes=64-127" } });
+      await awaitReached(secondWaiting.promise, p2, "p2 waiting on shared fresh check");
+      onStoreWait = undefined;
+      releaseFreshAnchor.resolve();
+      [firstListener, secondListener] = await Promise.all([p1, p2]);
+    } finally {
+      onStoreWait = undefined;
+      releaseFreshAnchor.resolve();
+      restoreDb();
+    }
+    const sharedChainReads = f.chain.rpcMethods.length - sharedRpcBefore;
+    assert.deepEqual([firstListener.status, secondListener.status], [206, 206]);
+    assert.deepEqual(firstListener.bytes, fullAudio.slice(0, 64));
+    assert.deepEqual(secondListener.bytes, fullAudio.slice(64, 128));
+    assert.ok(sharedChainReads > 0, "dropped file restore must verify freshly on-chain");
     await Promise.all(refreshes);
     refreshes = [];
     assert.ok(await env.MEDIA.head(audioCacheKey), "restored after fresh chain proof");
+    assert.ok(store.peek(audioStoreKey), "fresh restoration proof must be kept in PUBLIC_RESULTS");
     const deadlineAfterRestore =
       (await readMediaNotBefore(f.application.db, config.communityId)).dates.get(notBeforeKey) ?? 0;
     assert.ok(deadlineAfterRestore > now, "cold restore must persist fresh notBefore");
 
-    // Re-warm the kept proof for the next checks.
-    assert.equal((await ask(audioPath, { headers: { range: "bytes=0-63" } })).status, 206);
-    await Promise.all(refreshes);
-    refreshes = [];
-    assert.ok(store.peek(audioStoreKey), "kept proof re-warmed after restore");
+    // The very next seek must reuse the kept proof with zero chain reads.
+    const nextSeek = await ask(audioPath, { headers: { range: "bytes=128-191" } });
+    assert.deepEqual([nextSeek.status, nextSeek.chainReads], [206, 0]);
+    assert.deepEqual(nextSeek.bytes, fullAudio.slice(128, 192));
+    assert.ok(store.peek(audioStoreKey), "kept proof stays warm across seeks");
 
     // 2. Local operator withdrawal DURING cold restoration rolls back the write-back,
     // refuses with 404, and leaves neither R2 bytes nor a protection date.
@@ -1341,25 +1386,39 @@ test(
     refreshes = [];
     assert.ok(store.peek(audioStoreKey), "kept proof warm before replace check");
 
-    // 3. Replacing the local R2 object with different bytes ends the kept proof's
-    // use inside the 15 s fresh window, verifies freshly on-chain, and restores.
+    // 3. Replacing the local R2 object with different bytes triggers one fresh
+    // chain check inside the 15 s fresh window, keeps that fresh proof, restores
+    // the bytes, and serves the next seek with zero chain reads.
     await env.MEDIA.put(audioCacheKey, new Uint8Array(fullAudio.byteLength).fill(0xee));
     const afterReplace = await ask(audioPath, { headers: { range: "bytes=0-63" } });
     assert.equal(afterReplace.status, 206);
     assert.ok(afterReplace.chainReads > 0, "replaced local file must trigger fresh chain verification");
-    assert.equal(store.peek(audioStoreKey), undefined, "kept proof must be dropped on replaced file");
+    assert.ok(
+      store.peek(audioStoreKey),
+      "fresh chain proof after replacing corrupt local file must be kept",
+    );
     assert.deepEqual(afterReplace.bytes, fullAudio.slice(0, 64));
     assert.deepEqual(
       new Uint8Array(await (await env.MEDIA.get(audioCacheKey))!.arrayBuffer()),
       fullAudio,
     );
+    // Sharing check: two concurrent listeners above took only one fresh check's worth of RPCs.
+    assert.equal(
+      sharedChainReads,
+      afterReplace.chainReads,
+      "concurrent listeners on a missing file must share one fresh chain check",
+    );
+    const seekAfterReplace = await ask(audioPath, { headers: { range: "bytes=64-127" } });
+    assert.deepEqual(
+      [seekAfterReplace.status, seekAfterReplace.chainReads],
+      [206, 0],
+      "next seek after restoration must take zero chain reads",
+    );
+    assert.deepEqual(seekAfterReplace.bytes, fullAudio.slice(64, 128));
 
-    // 4. Re-warm the kept proof, then drop the local file AND revoke the publisher
+    // 4. With the kept proof still warm, drop the local file AND revoke the publisher
     // on-chain inside the 15 s fresh window: must refuse 404 and write nothing back.
-    assert.equal((await ask(audioPath, { headers: { range: "bytes=0-63" } })).status, 206);
-    await Promise.all(refreshes);
-    refreshes = [];
-    assert.ok(store.peek(audioStoreKey), "kept proof re-warmed");
+    assert.ok(store.peek(audioStoreKey), "kept proof warm before revocation check");
 
     await env.MEDIA.delete(audioCacheKey);
     const current = f.application.configuration();
