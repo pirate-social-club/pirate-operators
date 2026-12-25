@@ -50,12 +50,18 @@ function mount(
     anonymous?: boolean;
     ownerId?: string;
     write?: () => Response | Promise<Response>;
+    blocked?: boolean;
   } = {},
 ) {
   const [session, setSession] = createSignal(options.anonymous ? null : viewer);
   const [refresh, setRefresh] = createSignal(0);
   const writes: (RequestInit & { url: string })[] = [];
-  const state = { profile: options.profile ?? member, lists: 0, reads: 0 };
+  const state = {
+    profile: options.profile ?? member,
+    blocked: options.blocked,
+    lists: 0,
+    reads: 0,
+  };
   const fetcher: typeof fetch = async (input, init) => {
     if (init?.method === "POST") {
       writes.push({ ...init, url: String(input) });
@@ -72,6 +78,10 @@ function mount(
         });
       case "/.well-known/pirate-community.json":
         return Response.json(options.config ?? config);
+      case "/api/profile/operator/block/" + authorId:
+        return state.blocked === undefined
+          ? Response.json({ error: "account_not_blockable" }, { status: 409 })
+          : Response.json({ blocked: state.blocked });
       case path:
         state.reads++;
         return Response.json(state.profile);
@@ -260,4 +270,43 @@ test("an uncertain outcome reloads the member without repeating the write", asyn
   await find("Remove cover");
   expect(button("Confirm removal")).toBeUndefined();
   expect(writes).toHaveLength(1);
+});
+
+test("Block and Unblock each send one command and show the state after it", async () => {
+  const bare = { ...member, revision: 0, avatarRef: null, coverRef: null };
+  const { find, button, writes, state } = mount({
+    profile: bare,
+    blocked: false,
+    write: () => Response.json({ blocked: (state.blocked = !state.blocked) }),
+  });
+  const block = await find("Block");
+  expect(button("Unblock")).toBeUndefined();
+  block.click();
+  block.click();
+  const unblock = await find("Unblock");
+  expect(button("Block")).toBeUndefined();
+  unblock.click();
+  await find("Block");
+  expect(writes.map(({ url, body }) => [url, body])).toEqual([
+    ["/api/profile/operator/block/" + authorId, '{"blocked":true}'],
+    ["/api/profile/operator/block/" + authorId, '{"blocked":false}'],
+  ]);
+  for (const write of writes)
+    expect(new Headers(write.headers).get("x-csrf-token")).toBe(viewer.csrf);
+});
+
+test("only the controller sees Block, and only for an account that can be blocked", async () => {
+  const first = mount({
+    config: { ...config, controller: "0x" + "b".repeat(40) },
+    blocked: false,
+  });
+  await vi.waitFor(() =>
+    expect(first.host.querySelector("h1")?.textContent).toBe("Member"),
+  );
+  expect(first.button("Block")).toBeUndefined();
+  dispose();
+  document.body.replaceChildren();
+  const second = mount();
+  await second.find("Remove avatar");
+  expect(second.button("Block")).toBeUndefined();
 });

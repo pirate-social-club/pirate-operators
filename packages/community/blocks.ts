@@ -1,0 +1,8 @@
+// An account that the community's owner has blocked. One row beside the other
+// small facts in karaoke_state, so an installed community needs no migration.
+// Nothing of the account is deleted: without the row all of it is back.
+const PREFIX = "blocked:";
+export const blockKey = (accountId: string) => PREFIX + accountId;
+/** Whether the account in this SQL expression is blocked. */
+export const isBlocked = (account: string) =>
+  `EXISTS(SELECT 1 FROM karaoke_state blocks WHERE blocks.key='${PREFIX}'||${account})`;

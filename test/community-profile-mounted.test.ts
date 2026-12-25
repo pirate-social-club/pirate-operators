@@ -20,6 +20,8 @@ import { firstSong } from "../services/first-song-profile.ts";
 import { releasePostsFixture } from "./fixtures/release-posts.ts";
 import { web2Controller } from "./fixtures/web2-first-song-chain.ts";
 import { communityRuntime } from "./community-runtime.ts";
+import { rewardTestProfile } from "./manual-rewards-fixture.ts";
+import { quicknetRuntimePin } from "../packages/rewards/validation.ts";
 
 const learner = privateKeyToAccount(`0x${"11".repeat(32)}`);
 const publisher = privateKeyToAccount(`0x${"12".repeat(32)}`);
@@ -763,4 +765,119 @@ test("operator removal cannot clear a replacement committed during the authority
   );
   assert.deepEqual((await f.owner()).profile, replacement);
   assert.equal((await f.call(replacement.avatarRef!)).status, 200);
+});
+
+// Ways a block can go wrong:
+// 1. One route forgets it, or signing in again gets round it.
+// 2. Somebody else than the owner sets it, or it hits the owner or the prizes.
+// 3. The profile stays visible, or something of it is lost for ever.
+test("the owner blocks a member, whose profile is hidden and comes back whole", async (t) => {
+  const f = await removalFixture();
+  t.after(f.dispose);
+  const { before, operator } = f;
+  const path = "/api/profile/operator/block/" + before.authorId;
+  const author = "/api/public/authors/" + before.authorId;
+  const block = (blocked: unknown, headers: Record<string, string> = operator, to = path) =>
+    f.post(to, { blocked }, headers);
+  const state = async () =>
+    (await f.call(path, { headers: { cookie: operator.cookie } })).json();
+
+  assert.equal((await f.call(path)).status, 401);
+  assert.equal((await f.call(path, { headers: f.other })).status, 403);
+  for (const headers of [
+    f.other,
+    { cookie: operator.cookie },
+    { ...operator, origin: "https://other.example" },
+  ])
+    assert.equal((await block(true, headers)).status, 403);
+  assert.equal((await block("true")).status, 400);
+  assert.equal(
+    (await block(true, operator, path.slice(0, -64) + "f".repeat(64))).status,
+    404,
+  );
+  assert.deepEqual(await state(), { blocked: false });
+  assert.deepEqual(await (await f.call(author)).json(), before);
+
+  assert.deepEqual(await (await block(true)).json(), { blocked: true });
+  assert.equal((await block(true)).status, 200);
+  assert.deepEqual(await state(), { blocked: true });
+  const again = await f.login(learner);
+  for (const headers of [f.auth, again]) {
+    const refused = await f.call("/api/profile/owner", { headers });
+    assert.deepEqual(
+      [refused.status, await refused.json()],
+      [403, { error: "account_blocked" }],
+    );
+    assert.equal((await f.save(upload(), headers)).status, 403);
+    assert.equal((await f.call("/api/session", { headers })).status, 200);
+  }
+  assert.equal((await f.post("/api/logout", {}, again)).status, 200);
+  assert.deepEqual(await (await f.call(author)).json(), {
+    ...before,
+    revision: 0,
+    displayName: null,
+    bio: null,
+    avatarRef: null,
+    coverRef: null,
+  });
+  assert.equal((await f.call(before.avatarRef!)).status, 404);
+  assert.equal((await f.owner(f.other)).profile.revision, 1);
+
+  assert.deepEqual(await (await block(false)).json(), { blocked: false });
+  assert.deepEqual((await f.owner()).profile, before);
+  assert.deepEqual(await (await f.call(author)).json(), before);
+  assert.equal((await f.call(before.avatarRef!)).status, 200);
+});
+
+test("the owner's account and the accounts of the prizes are never blocked", async (t) => {
+  const f = await removalFixture();
+  t.after(f.dispose);
+  const { ticketWallet: _, ...base } = rewardTestProfile;
+  const prizes = (wallets: object) =>
+    JSON.stringify({
+      ...base,
+      mode: "quicknet-6343",
+      programId: `0x${"7".repeat(64)}`,
+      ticketWallet: "",
+      quicknet: {
+        numerator: "1",
+        denominator: "2",
+        prizeAtomic: "500",
+        delayMs: 120000,
+        sealMarginMs: 60000,
+        verifierCodeHash: quicknetRuntimePin,
+      },
+      ...wallets,
+    });
+  const { authorId } = (await f.owner(f.operator)).profile;
+  const path = (id: string) => "/api/profile/operator/block/" + id;
+  const refused = async (id: string) => {
+    const response = await f.post(path(id), { blocked: true }, f.operator);
+    assert.deepEqual(
+      [response.status, await response.json()],
+      [409, { error: "account_not_blockable" }],
+    );
+    assert.equal(
+      (await f.call(path(id), { headers: f.operator })).status,
+      409,
+    );
+  };
+  await refused(authorId);
+  for (const role of ["operatorWallet", "payoutWallet", "drawingWallet"]) {
+    f.env.REWARDS_PROFILE_JSON = prizes({ [role]: learner.address });
+    await refused(f.before.authorId);
+  }
+  // A profile that cannot be read protects nobody by name, so nobody is blocked.
+  f.env.REWARDS_PROFILE_JSON = "{}";
+  assert.ok(
+    (await f.post(path(f.before.authorId), { blocked: true }, f.operator))
+      .status >= 400,
+  );
+  f.env.REWARDS_PROFILE_JSON = prizes({});
+  assert.equal(
+    (await f.post(path(f.before.authorId), { blocked: true }, f.operator))
+      .status,
+    200,
+  );
+  assert.equal((await f.owner(f.operator)).profile.authorId, authorId);
 });

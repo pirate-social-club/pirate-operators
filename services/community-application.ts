@@ -275,7 +275,7 @@ import {
   rewardsCommunityApi,
   type RewardsApiPorts,
 } from "./rewards-community-api.ts";
-import { rewardProfile } from "../packages/rewards/validation.ts";
+import { rewardProfile, web2RewardProfile } from "../packages/rewards/validation.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import { quicknetRewards, settledQuicknetRewards } from "./quicknet-rewards.ts";
 import { quicknetKaraokeReads } from "./quicknet-karaoke.ts";
@@ -300,6 +300,7 @@ import {
 } from "./community-private-dance.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { mediaRoom } from "../packages/community-media/room.ts";
+import { isBlocked } from "../packages/community/blocks.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
@@ -2404,6 +2405,11 @@ async function communityFetchBusiness(
       context,
       freshController: async () =>
         checkedConfiguration(await freshAuthority(ports, deployment)()).controller,
+      prizeWallets: () => {
+        if (!env.REWARDS_PROFILE_JSON) return [];
+        const prizes = web2RewardProfile(env.REWARDS_PROFILE_JSON);
+        return [prizes.operatorWallet, prizes.payoutWallet, prizes.ticketWallet, prizes.drawingWallet ?? ""];
+      },
       publicPosts: async (authorId, page) => {
         const current = await configuration();
         return {
@@ -2473,7 +2479,8 @@ async function communityFetchBusiness(
       insist(false, "not_found", 404);
     }
     if (request.method === "GET" && url.pathname === "/api/session") {
-      const session = await timing.measure("account", () => accountSession(request, env.DB, context)),
+      const session = await timing.measure("account", () =>
+          accountSession(request, env.DB, context, undefined, { evenBlocked: true })),
         // None of these needs another one.
         [[creator, pendingConnection], sessionConfig] = await Promise.all([
           timing.measure("member_rows", () => Promise.all([
@@ -2547,7 +2554,7 @@ async function communityFetchBusiness(
     }
     if (url.pathname === "/api/logout") {
       insist(request.method === "POST", "method_not_allowed", 405);
-      const session = await authenticatedWrite(request, env.DB, context);
+      const session = await authenticatedWrite(request, env.DB, context, { evenBlocked: true });
       await env.DB.prepare(
         "DELETE FROM community_sessions WHERE session_hash=?",
       )
@@ -3124,6 +3131,13 @@ async function communityFetchBusiness(
         400,
       );
       insist(env.KARAOKE_OPERATOR, "karaoke_unavailable", 503);
+      // The socket has its ticket's key and no session, so its owner is asked here.
+      const owner = await env.DB.prepare(
+        `SELECT ${isBlocked("json_extract(owner.value,'$.accountId')")} AS blocked FROM karaoke_state owner WHERE owner.key=?`,
+      )
+        .bind("karaokeTicketOwner:" + url.searchParams.get("ticketId"))
+        .first<{ blocked: number }>();
+      insist(!owner?.blocked, "account_blocked", 403);
       return env.KARAOKE_OPERATOR.fetch(
         new Request(`http://operator/attempt${url.search}`, request),
       );

@@ -174,6 +174,12 @@ test("actual account cookies, Origin and CSRF protect credits, verification inte
     assert.equal(await state(legacy.offerId), "closed");
 
     await f.settle("offer_0001", "1");
+    // The owner blocks the winner: only the way to the prize stays open.
+    await f.db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'1')")
+      .bind("blocked:" + f.principals[0].accountId).run();
+    const shut = await call(0, "/api/rewards/offers");
+    assert.deepEqual([shut.status, await shut.json()], [403, { error: "account_blocked" }]);
+    assert.equal((await call(0, "/api/rewards/wallet")).status, 200);
     const page = (await (
       await call(0, "/api/rewards/credits?limit=1")
     ).json()) as { items: { credit_id: string; claim: { status: string } }[] };

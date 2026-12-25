@@ -167,10 +167,15 @@ export async function rewardsCommunityApi(
     !path.startsWith("/api/operator/rewards")
   )
     return null;
+  // A prize that a blocked account has won stays theirs to claim and to send on.
+  const access = {
+    evenBlocked:
+      path.startsWith("/api/rewards/") && path !== "/api/rewards/offers",
+  };
   const session =
     request.method === "GET"
-      ? await accountSession(request, ports.db, context)
-      : await authenticatedWrite(request, ports.db, context);
+      ? await accountSession(request, ports.db, context, undefined, access)
+      : await authenticatedWrite(request, ports.db, context, access);
   // Optional captured-session guards for private paginated reads. Existing single-read
   // clients stay compatible; the wallet adapter always supplies the session guard.
   if (

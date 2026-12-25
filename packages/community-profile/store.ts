@@ -1,4 +1,5 @@
 import type { AccountSession, AuthContext } from "../community/accounts.ts";
+import { isBlocked } from "../community/blocks.ts";
 import { bytes32, hashJson, insist, token } from "../community/common.ts";
 import type {
   ProfileMutation,
@@ -59,11 +60,12 @@ export class CommunityProfileStore {
     insist(row, "profile_account_unavailable", 503);
     return projection(this.context.communityId, row);
   }
+  /** A blocked account's name, text and pictures are hidden, not deleted. */
   async public(author: string) {
     bytes32(author);
     const row = await this.db
       .prepare(
-        `SELECT ${columns} FROM community_accounts a LEFT JOIN community_profiles p ON p.account_id=a.account_id AND p.community_id=? WHERE a.author_id=?`,
+        `SELECT ${columns} FROM community_accounts a LEFT JOIN community_profiles p ON p.account_id=a.account_id AND p.community_id=? AND NOT ${isBlocked("a.account_id")} WHERE a.author_id=?`,
       )
       .bind(this.context.communityId, author)
       .first<Row>();

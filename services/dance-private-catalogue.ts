@@ -13,6 +13,7 @@ import {
   integer,
   object,
 } from "../packages/community/common.ts";
+import { isBlocked } from "../packages/community/blocks.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
   DANCE_PRIVATE_MEDIA_POLICY,
@@ -218,16 +219,17 @@ export async function danceConfigurationFence(
 
 const ACCOUNT_BINDINGS =
     "FROM community_accounts a JOIN credential_bindings b ON b.account_id=a.account_id",
-  WALLET_BINDING = "b.namespace='moss' AND b.network=6343";
+  ACTIVE_BINDING = `b.namespace='moss' AND b.network=6343 AND NOT ${isBlocked("a.account_id")}`;
 
-/** An account that signed in here with its wallet. No Dance policy is involved. */
+/** An account that signed in here with its wallet and is not blocked by the
+ * community's owner. No Dance policy is involved. */
 export async function activeCommunityAccount(
   db: D1Database,
   actor: { accountId: string },
 ) {
   const row = await db
     .prepare(
-      `SELECT 1 AS active ${ACCOUNT_BINDINGS} WHERE a.account_id=? AND ${WALLET_BINDING}`,
+      `SELECT 1 AS active ${ACCOUNT_BINDINGS} WHERE a.account_id=? AND ${ACTIVE_BINDING}`,
     )
     .bind(actor.accountId)
     .first();
@@ -242,7 +244,7 @@ export async function activeCommunityAccounts(
 ): Promise<ReadonlySet<string>> {
   const { results } = await db
     .prepare(
-      `SELECT DISTINCT a.account_id ${ACCOUNT_BINDINGS} WHERE a.account_id IN (SELECT value FROM json_each(?)) AND ${WALLET_BINDING}`,
+      `SELECT DISTINCT a.account_id ${ACCOUNT_BINDINGS} WHERE a.account_id IN (SELECT value FROM json_each(?)) AND ${ACTIVE_BINDING}`,
     )
     .bind(JSON.stringify([...new Set(accountIds)]))
     .all<{ account_id: string }>();
