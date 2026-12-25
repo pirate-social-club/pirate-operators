@@ -2459,6 +2459,32 @@ test("deterministic release race (1): superseded/orphaned latest observation bef
   assert.deepEqual((await f.bucket.list({ prefix: prefix2 })).objects, []);
 });
 
+test("the dances of a blocked member leave the owner's queue and bell until the block ends", async (t) => {
+  const f = await setupFixture(t, { withPublisher: true, withOffer: true });
+  const blocked = await f.recordAndSubmit(f.dancerA, { showPubliclyIfPassed: true }),
+    other = await f.recordAndSubmit(f.dancerB, { showPubliclyIfPassed: true }),
+    key = blockKey(f.dancerA.accountId);
+  const seen = async () => {
+    const queue = await f.apiCall("/api/dance/queue", { user: f.operator });
+    assert.equal(queue.status, 200, await queue.clone().text());
+    const bell = await communityNotificationsApi(
+      new Request(`${f.context.origin}/api/notifications`, { headers: { cookie: f.operator.cookieHeader } }),
+      { db: f.db, context: f.context, rewards: null, dance: true, now: f.nowMs, controller: async () => f.operator.wallet },
+    );
+    const { items } = (await bell.json()) as CommunityNotifications;
+    return {
+      queue: ((await queue.json()) as DanceOperatorQueue).items.map((item) => item.reviewId).sort(),
+      bell: items.flatMap((item) => (item.kind === "dances_waiting" ? [item.count] : [])),
+    };
+  };
+  const both = { queue: [blocked.capture.captureId, other.capture.captureId].sort(), bell: [2] };
+  assert.deepEqual(await seen(), both);
+  await f.db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'1')").bind(key).run();
+  assert.deepEqual(await seen(), { queue: [other.capture.captureId], bell: [1] });
+  await f.db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(key).run();
+  assert.deepEqual(await seen(), both);
+});
+
 test("a dance that passes while its author is blocked appears after the block", async (t) => {
   const f = await setupFixture(t, { withPublisher: true, withOffer: true });
   const take = await f.recordAndSubmit(f.dancerA, { showPubliclyIfPassed: true });

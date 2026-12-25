@@ -8,6 +8,8 @@ import { decisionIntent } from "../packages/dance/intent.ts";
 
 async function delegated() {
   const f = sqliteDanceFixture();
+  // As installed. The queue asks here whether a dancer is blocked.
+  f.db.sqlite.exec("CREATE TABLE karaoke_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
   const input = {
     delegationId: "grant_moderator",
     accountId: "moderator",

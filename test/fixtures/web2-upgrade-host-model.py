@@ -952,6 +952,18 @@ class Upgrade(unittest.TestCase):
         self.assertEqual(command(s, "--continue"), 4)
         self.ends(s, 1)
 
+    def test_a_finished_upgrade_without_an_answer_says_what_to_do_each_time(self):
+        s = Server()
+        with mock.patch.object(Server, "site_answers", lambda _: False):
+            for _ in range(2):
+                self.assertEqual(command(s), 5)
+                last = json.loads(s.said.splitlines()[-1])
+                self.assertEqual((last["status"], last["siteOk"]), ("done", False))
+                self.assertIn("pirate-web2-site.service", last["next"])
+                self.assertIn("Do not restore", last["next"])
+        self.assertEqual(command(s), 0)
+        self.assertNotIn("next", json.loads(s.said.splitlines()[-1]))
+
     def boots(self, s, until):
         """The server restarts and systemd obeys the real unit. `until(clock)` is
         called before each try. The times of the tries, in seconds."""
