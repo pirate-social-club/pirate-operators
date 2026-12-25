@@ -75,6 +75,9 @@ CREATE TABLE IF NOT EXISTS pin_credentials (
 CREATE TABLE IF NOT EXISTS pin_adds_sent (
   operation_id TEXT PRIMARY KEY, sent_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pin_returned_doubt (
+  operation_id TEXT PRIMARY KEY
+);
 CREATE TABLE IF NOT EXISTS pin_buckets_gone (
   through INTEGER PRIMARY KEY CHECK(through>0), noted_at INTEGER NOT NULL
 );
@@ -149,6 +152,7 @@ export type VideoPinDispatch = (
   mode: "execute" | "reconcile",
   beforeAdd?: () => Promise<void>,
   allowLateReset?: boolean,
+  beforeSendSync?: () => void,
 ) => Promise<PinStatus>;
 
 export interface CommunityPinExecutor {
@@ -250,6 +254,7 @@ export async function openCommunityPinExecutor(
       mode,
       beforeAdd,
       allowLateReset = true,
+      beforeSendSync,
     ) => {
       await input.lease.assertHeld();
       assert(!closed, "community_pin_executor_closed");
@@ -297,12 +302,25 @@ export async function openCommunityPinExecutor(
           provider_receipt_json: string | null;
           result_json: string | null;
         }>();
-      const recordFirstLook = async () => {
+      const recordFirstLook = async (expectedReceipt: string | null) => {
         await db
           .prepare(
-            "INSERT INTO pin_adds_sent(operation_id,sent_at) VALUES(?,?) ON CONFLICT DO NOTHING",
+            `INSERT INTO pin_adds_sent(operation_id,sent_at)
+             SELECT ?,? WHERE EXISTS(
+               SELECT 1 FROM funded_pins
+               WHERE operation_id=? AND request_hash=?
+                 AND state IN ('running','uncertain')
+                 AND result_json IS NULL
+                 AND provider_receipt_json IS ?
+             ) ON CONFLICT DO NOTHING`,
           )
-          .bind(operationId, nowMs())
+          .bind(
+            operationId,
+            nowMs(),
+            operationId,
+            requestHash,
+            expectedReceipt,
+          )
           .run();
         return db
           .prepare("SELECT sent_at FROM pin_adds_sent WHERE operation_id=?")
@@ -324,7 +342,7 @@ export async function openCommunityPinExecutor(
         (prior.state === "uncertain" ||
           (!inFlight.has(operationId) && prior.state === "running"))
       ) {
-        const sentAt = await recordFirstLook();
+        const sentAt = await recordFirstLook(prior.provider_receipt_json);
         if (
           allowLateReset &&
           sentAt !== null &&
@@ -370,13 +388,30 @@ export async function openCommunityPinExecutor(
           503,
         );
       // A dispatched operation from the older journal has no generation column.
-      // It can only be attributed if this vault has never rotated.
-      if (prior && prior.state !== "prepared" && storedGeneration === null)
-        insist(
-          active?.generation === 1,
-          "community_pin_generation_unknown",
-          409,
-        );
+      // It can only be attributed if this vault has never rotated, except for
+      // unfinished rows put into doubt on return from a copy (which adopt the
+      // returned server's active key).
+      const returnedDoubt =
+        prior !== null &&
+        storedGeneration === null &&
+        (await db
+          .prepare("SELECT 1 FROM pin_returned_doubt WHERE operation_id=?")
+          .bind(operationId)
+          .first()) !== null;
+      if (prior && prior.state !== "prepared" && storedGeneration === null) {
+        if (returnedDoubt)
+          insist(
+            active?.observation.outcome === "ok",
+            "community_storage_access_unconfirmed",
+            503,
+          );
+        else
+          insist(
+            active?.generation === 1,
+            "community_pin_generation_unknown",
+            409,
+          );
+      }
       const generation = boundPrepared
         ? storedGeneration
         : prior?.state === "prepared"
@@ -395,6 +430,11 @@ export async function openCommunityPinExecutor(
           "community_pin_generation_changed",
           409,
         );
+        if (returnedDoubt)
+          await db
+            .prepare("DELETE FROM pin_returned_doubt WHERE operation_id=?")
+            .bind(operationId)
+            .run();
       };
       if (prior && prior.state !== "prepared" && storedGeneration === null)
         await capture();
@@ -406,7 +446,7 @@ export async function openCommunityPinExecutor(
           prior.result_json === null &&
           pinRefusalStatus(prior.provider_receipt_json) === null
         ) {
-          const sentAt = await recordFirstLook();
+          const sentAt = await recordFirstLook(prior.provider_receipt_json);
           if (
             allowLateReset &&
             sentAt !== null &&
@@ -499,6 +539,20 @@ export async function openCommunityPinExecutor(
                   await checkGeneration();
                   await beforeAdd?.();
                   await checkGeneration();
+                  // Final synchronous check after the last await, directly before the bytes leave.
+                  insist(
+                    db
+                      .prepare(
+                        "SELECT 1 FROM video_pin_removals WHERE operation_id=?",
+                      )
+                      .bind(operationId)
+                      .allSync().results.length === 0,
+                    role === undefined
+                      ? "community_pin_removed"
+                      : "video_pin_withdrawn",
+                    409,
+                  );
+                  beforeSendSync?.();
                 } catch (error) {
                   refusal = { error };
                   throw error;
@@ -601,11 +655,12 @@ export async function openCommunityPinExecutor(
         if (result.state === "uncertain") {
           const current = await db
             .prepare(
-              "SELECT state,result_json FROM funded_pins WHERE operation_id=?",
+              "SELECT state,provider_receipt_json,result_json FROM funded_pins WHERE operation_id=?",
             )
             .bind(operationId)
             .first<{
               state: string;
+              provider_receipt_json: string | null;
               result_json: string | null;
             }>();
           if (
@@ -613,7 +668,7 @@ export async function openCommunityPinExecutor(
             (current.state === "uncertain" || current.state === "running") &&
             current.result_json === null
           )
-            await recordFirstLook();
+            await recordFirstLook(current.provider_receipt_json);
         }
         return result;
       }, generation);

@@ -417,7 +417,17 @@ export function videoPins(
             pinRefusalStatus(other.provider_receipt_json) === null,
         );
         if (!shared) {
-          insist(row.generation, "community_pin_generation_unknown", 409);
+          let generation = row.generation;
+          if (
+            generation === null &&
+            (await db
+              .prepare("SELECT 1 FROM pin_returned_doubt WHERE operation_id=?")
+              .bind(id)
+              .first())
+          ) {
+            generation = (await input.vault.status())?.generation ?? null;
+          }
+          insist(generation, "community_pin_generation_unknown", 409);
           let settled = row.state === "confirmed";
           if (!settled) {
             // The removal above lets no add start any more, so one that was sent
@@ -429,7 +439,7 @@ export function videoPins(
               .bind(id).first<number>("since");
             settled = since !== null && since < now - LATE_ADD_MS;
           }
-          if (row.generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
+          if (generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
           else await input.vault.useToken(
             (token) =>
               removeRoot(
@@ -441,7 +451,7 @@ export function videoPins(
                 send,
                 input.now,
               ),
-            await input.vault.removalGeneration(row.generation),
+            await input.vault.removalGeneration(generation),
           );
         }
       }
@@ -458,6 +468,8 @@ export function videoPins(
       "video_pin_withdrawn",
       409,
     );
+    const expiresAt = message.expiresAt as number;
+    insist(expiresAt > Date.now(), "video_pin_unauthorized", 403);
     const expected = await preparePin(
       bytes,
       role === "video" ? "video/mp4" : "application/json",
@@ -685,6 +697,7 @@ export function videoPins(
       reconcile ? "reconcile" : "execute",
       authorizeAdd,
       canLateReset,
+      () => insist(expiresAt > Date.now(), "video_pin_unauthorized", 403),
     );
     if (result.state === "prepared" || result.state === "absent")
       return Response.json(result, { status: 503 });
