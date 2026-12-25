@@ -174,14 +174,16 @@ export function NotificationsContent(props: { view: NotificationsView }) {
                             {...wordsAttrs(result.text)}
                           >
                             {result.text}
-                          </span>
-                          <span class="flex w-9 shrink-0 flex-col items-end gap-1.5">
-                            <span class="text-sm leading-5 text-muted-foreground">{result.age}</span>
-                            <Show when={result.unread}>
-                              <span aria-hidden="true" class="size-2.5 rounded-full bg-primary" />
-                              <span class="sr-only">New</span>
+                            <Show when={result.age}>
+                              <span class="ms-2 inline-block whitespace-nowrap text-sm font-normal leading-5 text-muted-foreground">
+                                {result.age}
+                              </span>
                             </Show>
                           </span>
+                          <Show when={result.unread}>
+                            <span aria-hidden="true" class="size-2.5 shrink-0 rounded-full bg-primary" />
+                            <span class="sr-only">New</span>
+                          </Show>
                         </a>
                       </li>
                     )}
