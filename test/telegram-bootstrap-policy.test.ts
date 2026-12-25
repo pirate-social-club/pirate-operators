@@ -63,7 +63,8 @@ function makeBaseGraph(rootPrefix = "/var/lib/pirate"): NativeGraph {
 
 function makeRecordingTransport() {
   const seenUrls: string[] = [];
-  const transport: typeof fetch = async (input) => {
+  let webhookUrl = "";
+  const transport: typeof fetch = async (input, init) => {
     const url =
       typeof input === "string"
         ? input
@@ -82,7 +83,22 @@ function makeRecordingTransport() {
         },
       });
     }
-    if (parsed.pathname.endsWith("/setWebhook") || parsed.pathname.endsWith("/setMyCommands")) {
+    if (parsed.pathname.endsWith("/getWebhookInfo")) {
+      return Response.json({ ok: true, result: { url: webhookUrl } });
+    }
+    if (parsed.pathname.endsWith("/setWebhook")) {
+      const body =
+        typeof init?.body === "string"
+          ? (JSON.parse(init.body) as { url?: unknown })
+          : {};
+      if (typeof body.url === "string") webhookUrl = body.url;
+      return Response.json({ ok: true, result: true });
+    }
+    if (parsed.pathname.endsWith("/deleteWebhook")) {
+      webhookUrl = "";
+      return Response.json({ ok: true, result: true });
+    }
+    if (parsed.pathname.endsWith("/setMyCommands")) {
       return Response.json({ ok: true, result: true });
     }
     if (/\/send(Message|Audio)$/.test(parsed.pathname)) {

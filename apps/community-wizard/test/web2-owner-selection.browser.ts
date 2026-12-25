@@ -758,7 +758,7 @@ test("Approval 4 is offered only while the chain has none, and one that took eff
     await page.clock.install();
     await page.reload();
     await says(wallets, "Couldn’t check", "Couldn’t check the balance.");
-    await says(space, "Couldn’t check", "Couldn’t check the disk. Nobody can post or set up a new live.", "Most are deleted after 30 days");
+    await says(space, "Couldn’t check", "Couldn’t check the disk. Nobody can post or set up a new live.", "Older ones go when space runs low");
     postRoom = { left: 3.9 * GB, low: true, live: true };
     wallet = { ...postingWallet, balance: { posts: 0, low: true, waitingSongs: 3 } };
     await page.clock.runFor(63_000);

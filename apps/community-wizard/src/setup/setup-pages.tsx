@@ -1,7 +1,7 @@
 // Community setup form pages. Each page takes plain props and names its
 // errors by kind; the copy lives here so Storybook and the Wizard agree.
 // Reference: Paper "Proposed · Simple setup", flow and recovery rows.
-import { For, Show, createSignal } from "solid-js";
+import { For, Show, createEffect, createSignal } from "solid-js";
 import { Button, IconCheckCircle, IconGlobe, Spinner, cn } from "../design-system.ts";
 import { HandshakeLogo } from "./setup-marks.tsx";
 import {
@@ -281,6 +281,7 @@ const STORAGE_ERRORS = {
   "other-bucket": "That key can’t see your community’s files. Use a key of the same bucket as before. If the old storage is gone, use this one: songs that aren’t posted yet then have to start again.",
   unreachable: "Couldn’t reach Filebase. Try again.",
   "saved-unchecked": "Key saved. Couldn’t reach Filebase.",
+  "missing-config": "Key saved. Community files aren’t confirmed in this storage yet.",
 } as const;
 
 export function StoragePage(
@@ -292,31 +293,97 @@ export function StoragePage(
     onOldStorageGone?: () => void;
   },
 ) {
+  const [confirmingGone, setConfirmingGone] = createSignal(false);
+  let restoreTriggerFocus = false;
+  createEffect(
+    () => !props.busy && (props.error !== "other-bucket" || !props.onOldStorageGone),
+    (clear) => {
+      if (clear) {
+        restoreTriggerFocus = false;
+        setConfirmingGone(false);
+      }
+    },
+  );
+  const cancelConfirm = () => {
+    restoreTriggerFocus = true;
+    setConfirmingGone(false);
+  };
   const inField = () => ["empty", "not-saved", "rejected", "other-bucket"].includes(props.error ?? "");
   return (
     <SetupShell step="storage">
-      <SetupKeyForm
-        action={props.error === "saved-unchecked" ? "Check again" : "Save"}
-        busy={props.busy}
-        error={inField() ? STORAGE_ERRORS[props.error!] : undefined}
-        label="Filebase key"
-        line={{
-          before: "Create a bucket in ",
-          link: { label: "Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" },
-          after: ", then copy its key from Access Keys.",
-        }}
-        note={props.error && !inField() ? STORAGE_ERRORS[props.error] : undefined}
-        onAction={props.onContinue}
-        onBack={props.onBack}
-        onInput={props.onInput}
-        secondaryAction={
-          props.error === "other-bucket" && props.onOldStorageGone
-            ? { label: "Old storage is gone, use this one", onClick: props.onOldStorageGone }
-            : undefined
+      <Show
+        when={confirmingGone()}
+        fallback={
+          <SetupKeyForm
+            action={
+              props.error === "saved-unchecked" || (props.error === "missing-config" && !props.value.trim())
+                ? "Check again"
+                : "Save"
+            }
+            busy={props.busy}
+            error={inField() ? STORAGE_ERRORS[props.error!] : undefined}
+            label="Filebase key"
+            line={{
+              before: "Create a bucket in ",
+              link: { label: "Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" },
+              after: ", then copy its key from Access Keys.",
+            }}
+            note={props.error && !inField() ? STORAGE_ERRORS[props.error] : undefined}
+            onAction={props.onContinue}
+            onBack={props.onBack}
+            onInput={(value) => {
+              restoreTriggerFocus = false;
+              setConfirmingGone(false);
+              props.onInput?.(value);
+            }}
+            secondaryAction={
+              props.error === "other-bucket" && props.onOldStorageGone
+                ? {
+                    label: "Old storage is gone, use this one",
+                    onClick: () => setConfirmingGone(true),
+                    ref: (el) => {
+                      if (!restoreTriggerFocus) return;
+                      restoreTriggerFocus = false;
+                      queueMicrotask(() => {
+                        if (el.isConnected) el.focus();
+                      });
+                    },
+                  }
+                : undefined
+            }
+            title="Connect storage"
+            value={props.value}
+          />
         }
-        title="Connect storage"
-        value={props.value}
-      />
+      >
+        <SetupHeading
+          focusTitle
+          line="This can’t be undone. This server stops looking in the old bucket, and songs that aren’t posted yet have to start again."
+          onBack={props.busy ? undefined : cancelConfirm}
+          title="Use this storage instead?"
+        />
+        <div class="flex flex-wrap justify-end gap-3 pt-2">
+          <Button
+            class="px-6"
+            disabled={props.busy}
+            onClick={cancelConfirm}
+            size="lg"
+            type="button"
+            variant="outline"
+          >
+            Cancel
+          </Button>
+          <Button
+            class="px-7"
+            loading={props.busy}
+            onClick={() => { if (!props.busy) props.onOldStorageGone?.(); }}
+            size="lg"
+            type="button"
+          >
+            Use this storage
+          </Button>
+        </div>
+      </Show>
     </SetupShell>
   );
 }

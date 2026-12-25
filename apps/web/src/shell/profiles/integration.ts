@@ -2,6 +2,7 @@ import { isServer } from "@solidjs/web";
 import { createEffect, createSignal, onCleanup } from "solid-js";
 import { createProfileClient, type ProfileClient } from "./client.ts";
 import { checkAccountRestricted } from "../../live/account-restricted.ts";
+import { recheckSessionOn401 } from "../../live/session-recheck.ts";
 import {
   createProfileController,
   type ProfileControllerState,
@@ -68,6 +69,7 @@ export function createCommunityProfileIntegration(options: {
           identity: options.identity,
           changed: publish,
           onForbidden: () => { if (!disposed) void checkAccountRestricted(); },
+          onUnauthorized: () => { if (!disposed) void recheckSessionOn401(); },
         });
       }
       if (isServer) return;

@@ -214,17 +214,26 @@ export function makeStudyTranscriber(
               body.language_probability > 1))
         )
           throw new StudySpeechError("speech_invalid_response");
-        let endSec = -1;
-        if (Array.isArray(body.words))
+        let durationSec =
+          typeof body.audio_duration_secs === "number" &&
+          Number.isFinite(body.audio_duration_secs) &&
+          body.audio_duration_secs >= 0 &&
+          Number.isFinite(body.audio_duration_secs * 1000)
+            ? body.audio_duration_secs
+            : -1;
+        if (durationSec < 0 && Array.isArray(body.words))
           for (const item of body.words) {
             const end = item && typeof item === "object" ? item.end : undefined;
-            if (typeof end === "number" && Number.isFinite(end) && end >= 0)
-              endSec = Math.max(endSec, end);
+            if (
+              typeof end === "number" &&
+              Number.isFinite(end) &&
+              end >= 0 &&
+              Number.isFinite(end * 1000)
+            )
+              durationSec = Math.max(durationSec, end);
           }
         const observedDurationMs =
-          endSec >= 0 && Number.isFinite(endSec * 1000)
-            ? Math.round(endSec * 1000)
-            : undefined;
+          durationSec >= 0 ? Math.round(durationSec * 1000) : undefined;
         return {
           text: body.text,
           language: body.language_code ?? null,

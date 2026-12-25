@@ -5,7 +5,7 @@
 import { saveRefusal, type SaveRefusal } from "./save-refusal.ts";
 
 export { saveRefusal as telegramSaveError };
-export type TelegramRefusal = SaveRefusal;
+export type TelegramRefusal = SaveRefusal & { otherWebhook?: string };
 
 /** Why a Telegram save did not finish, in the page's own words. */
 export type TelegramError =

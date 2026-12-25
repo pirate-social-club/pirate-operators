@@ -206,6 +206,27 @@ test("shouldPollWeb2State polls only for saved-install stops or unfailed server-
     shouldPollWeb2State({ viewBusy: true, localBusy: false, failureKind: "connection-lost" }),
     false,
   );
+  // Storage stops while the server is still busy keep polling until idle, then stay quiet.
+  assert.equal(
+    shouldPollWeb2State({
+      viewBusy: true,
+      localBusy: false,
+      failureKind: "stopped",
+      savedInstallStopped: false,
+      storageBusyStopped: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldPollWeb2State({
+      viewBusy: false,
+      localBusy: false,
+      failureKind: "stopped",
+      savedInstallStopped: false,
+      storageBusyStopped: true,
+    }),
+    false,
+  );
   assert.equal(
     shouldPollWeb2State({ viewBusy: true, localBusy: false, failureKind: "approval" }),
     false,

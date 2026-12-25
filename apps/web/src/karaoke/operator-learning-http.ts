@@ -2,6 +2,7 @@ import { practiceReadSignal } from "../live/practice-read.ts";
 import { chainWaitCode, chainWaitWords } from "../live/chain-wait.ts";
 import { accountRestrictedSentence, isAccountRestricted, setAccountRestricted } from "../live/account-restricted.ts";
 import { ShownError } from "../ui/readable-error.ts";
+import { songGoneWords } from "../study/closed-lesson.ts";
 /** Owned same-origin operator transport. No central API, auth or persona port. */
 export interface LearningRequestEvidence {
   readonly stage: "before_dispatch" | "endpoint_refusal" | "response_uncertain";
@@ -194,9 +195,11 @@ export async function learningRequest<T>(
               ? "Practice is used up today. Try again tomorrow."
               : code === "sponsor_exhausted"
                 ? "Sponsored practice is paused."
-                : chainWaitCode(code)
-                  ? chainWaitWords().action
-                  : "That didn’t work. Try again.";
+                : code === "public_song_not_found"
+                  ? songGoneWords().title
+                  : chainWaitCode(code)
+                    ? chainWaitWords().action
+                    : "That didn’t work. Try again.";
     throw new LearningServiceError(response.status, code, message, {
       stage:
         method === "POST" &&

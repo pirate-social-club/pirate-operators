@@ -15,12 +15,14 @@ import {
   toast,
 } from "../design-system.ts";
 import { createPhoneLayout } from "./reference/src/features/shell/composing-surface.tsx";
-import type {
-  ActiveLiveHost,
-  LiveBroadcastView,
-  LiveGoLiveResponse,
-  LiveSetupView,
+import {
+  LIVE_MIN_SESSION_MS,
+  type ActiveLiveHost,
+  type LiveBroadcastView,
+  type LiveGoLiveResponse,
+  type LiveSetupView,
 } from "../../../../packages/community/live.ts";
+import { recheckSessionOn401 } from "../live/session-recheck.ts";
 import type { LiveCaptureSession, LiveUploadMetadata } from "./live-capture.ts";
 import { LIVE_DISK_FULL } from "./live-client.ts";
 import { endUnfinished, LiveEnding, liveStopped, lossEnding, serverFull, type LiveEndingText } from "./live-broadcast-ending.tsx";
@@ -43,7 +45,7 @@ type HostPhase =
       /** An unconfirmed End live, a stopped camera or microphone, or a stopped upload. */
       cause: "end" | "device" | "upload" }
   | { phase: "ended"; broadcast: LiveBroadcastView; incomplete: boolean; replay: Replay }
-  | { phase: "blocked"; ending: LiveEndingText };
+  | { phase: "blocked"; ending: LiveEndingText & { readonly onAction?: () => void } };
 
 type Replay = "saved" | "none" | "unknown";
 /** An ended stream may never have been published, so ended alone promises nothing. */
@@ -131,6 +133,8 @@ export interface LiveBroadcastPorts {
 export interface LiveBroadcastFlowProps {
   readonly ports: LiveBroadcastPorts;
   readonly onClose: () => void;
+  readonly onSignIn?: () => void;
+  readonly sessionExpiresAt?: number;
   readonly onGoLive?: (broadcast: LiveBroadcastView) => void;
   /** Recovered setup for the same owner/browser session. */
   readonly initialSetup?: LiveSetupView;
@@ -214,7 +218,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   }
   const [confirmEnd, setConfirmEnd] = createSignal(false);
   let closeTrigger: HTMLButtonElement | undefined;
-  function leaveCamera(ending: LiveEndingText) {
+  function leaveCamera(ending: LiveEndingText & { readonly onAction?: () => void }) {
     if (disposed || phase() === "blocked") return;
     stopRefreshing();
     stopPulses?.();
@@ -482,8 +486,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (!unwanted()) setStall(cameraStall(failure));
     }
   };
-  createEffect(naming, (first) => {
-    if (!first) return void openPreview();
+  const sessionExpiring = () =>
+    props.sessionExpiresAt !== undefined && Boolean(props.onSignIn) && asked() &&
+    !previous() && !broadcast() && props.sessionExpiresAt - Date.now() < LIVE_MIN_SESSION_MS;
+  createEffect(() => naming() || sessionExpiring(), (wait) => {
+    if (!wait) return void openPreview();
     // Also when a live that could be resumed has ended meanwhile.
     previews++;
     cameraOff();
@@ -830,6 +837,20 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       props.onGoLive?.(started);
     } catch (failure) {
       if (disposed) return;
+      const code = errorCode(failure);
+      if (!prior && code === "session_required") {
+        await recheckSessionOn401();
+        if (disposed) return;
+      }
+      if (!prior && (code === "live_session_expiring" || code === "session_required") && props.onSignIn) {
+        leaveCamera({
+          title: "Sign in again",
+          line: code === "live_session_expiring" ? "Your sign-in ends soon. Sign in again before going live." : "Sign in again before going live.",
+          action: "Sign in",
+          onAction: props.onSignIn,
+        });
+        return;
+      }
       if (!prior && lossOfControl(failure)) {
         leaveCamera({
           title: "This camera can’t start the stream",
@@ -1188,7 +1209,10 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
   };
   const blocked = () => {
     const state = host();
-    return state.phase === "blocked" && state.ending;
+    if (state.phase === "blocked") return state.ending;
+    return sessionExpiring()
+      ? { title: "Sign in again", line: "Your sign-in ends soon. Sign in again before going live.", action: "Sign in", onAction: props.onSignIn }
+      : false;
   };
   const interrupted = () => {
     const state = host();
@@ -1201,7 +1225,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       }>
         <Match when={blocked()}>
           {(ending) => (
-            <LiveEnding {...ending()} action={ending().action ?? "Close"} onAction={props.onClose}
+            <LiveEnding {...ending()} action={ending().action ?? "Close"} onAction={ending().onAction ?? props.onClose}
               onClose={props.onClose} phase={phase()} phone={phone()}>
               {props.purchaseLink?.()}
             </LiveEnding>

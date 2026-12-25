@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, Match, onCleanup, onSettled, Show, Switch, untrack } from "solid-js";
 import { checkUntilAnswered } from "../../../../packages/page/check-until-answered.ts";
-import type { ActiveLiveHost, LiveSetupView } from "../../../../packages/community/live.ts";
+import { LIVE_MIN_SESSION_MS, type ActiveLiveHost, type LiveSetupView } from "../../../../packages/community/live.ts";
 import { Button } from "../design-system.ts";
 import { LiveBroadcastFlow, LiveStorageCheckFailed } from "../media/live-broadcast.tsx";
 import { LiveEnding } from "../media/live-broadcast-ending.tsx";
@@ -17,7 +17,7 @@ import { CopyLink, hasWallet, LiveOrder, PayFrame, PayHere } from "./live-paymen
 
 interface HostProps {
   csrf: () => string;
-  host: { mossAddress: string; livePaid?: true };
+  host: { mossAddress: string; livePaid?: true; expiresAt?: number };
   onClose: () => void;
   /** The row of kinds above the title. */
   kinds?: PostKinds;
@@ -47,7 +47,9 @@ function UnpaidLiveHost(props: HostProps) {
   return (
     <LiveBroadcastFlow
       onClose={props.onClose}
+      onSignIn={props.signIn}
       ports={browserLivePorts(props.csrf)}
+      sessionExpiresAt={props.host.expiresAt}
       setupNotice={captureNotice()}
       typedTitle={props.typedTitle}
     />
@@ -56,7 +58,7 @@ function UnpaidLiveHost(props: HostProps) {
 
 type Reservation = { setup: LiveSetupView; handle: string };
 const sessionEnded = (error: unknown) => error instanceof CheckoutUnavailable ? error.status === 401
-  : error instanceof Error && error.message === "session_required";
+  : error instanceof Error && (error.message === "session_required" || error.message === "live_session_expiring");
 type Capture = { setup: LiveSetupView; handle: string; tx: string } | { active: ActiveLiveHost };
 
 // Setup-time streaming check uses browser encoder APIs directly without
@@ -108,6 +110,9 @@ function PaidLiveHost(props: HostProps) {
   const [busy, setBusy] = createSignal(true);
   const [problem, setProblem] = createSignal("");
   const [signedOut, setSignedOut] = createSignal(false);
+  const [sessionExpiring, setSessionExpiring] = createSignal(false);
+  const expiring = () => sessionExpiring() ||
+    (props.host.expiresAt !== undefined && props.host.expiresAt - Date.now() < LIVE_MIN_SESSION_MS);
   const [releaseNotice, setReleaseNotice] = createSignal("");
   const [released, setReleased] = createSignal<string>();
   const [loaded, setLoaded] = createSignal(false);
@@ -133,12 +138,16 @@ function PaidLiveHost(props: HostProps) {
     setBusy(true);
     setProblem("");
     setSignedOut(false);
+    setSessionExpiring(false);
     await run(action);
   }
   async function run(action: () => Promise<void>) {
     try { await action(); }
     catch (error) {
-      if (!lifetime.signal.aborted) setSignedOut(sessionEnded(error));
+      if (!lifetime.signal.aborted) {
+        setSignedOut(sessionEnded(error));
+        setSessionExpiring(error instanceof CheckoutUnavailable && error.code === "live_session_expiring");
+      }
       if (!lifetime.signal.aborted) setProblem(networkUnconfirmed(error) ? networkWait
         : diskFull(error) ? "The server has no room for a live. Nothing was reserved. Make room, then try again."
         : liveHeld(error) ? "Live is on hold. Nothing was reserved. The owner can start it again in Settings."
@@ -237,7 +246,8 @@ function PaidLiveHost(props: HostProps) {
     // A resume never reserves a new order. A new capture rechecks readiness
     // for this setup even if the preview has been open for several minutes.
     const setup = "setup" in allowed ? allowed.setup : undefined;
-    return <LiveBroadcastFlow onClose={props.onClose} initialSetup={setup}
+    return <LiveBroadcastFlow onClose={props.onClose} onSignIn={props.signIn} initialSetup={setup}
+      sessionExpiresAt={"setup" in allowed ? props.host.expiresAt : undefined}
       purchaseLink={"setup" in allowed ? () => <TransactionLink label="Purchase" hash={allowed.tx} /> : undefined}
       resumeHost={"active" in allowed ? allowed.active : undefined}
       ports={{
@@ -263,21 +273,24 @@ function PaidLiveHost(props: HostProps) {
   }
 
   /** Not while the host has to sign in, or while the next price has to wait. */
-  const payHere = () => hasWallet() && !signedOut() && !heldUntil();
+  const payHere = () => hasWallet() && !signedOut() && !expiring() && !heldUntil();
   const notices = () => [releaseNotice(), heldNotice(), captureNotice()].filter(Boolean);
   // A released order stays known until the server has been asked again.
   const unread = () => !busy() && (!loaded() || !!reservation());
+  const signInBeforePay = () => !busy() && loaded() && !reservation() && expiring();
+  const askSignIn = () => signedOut() || signInBeforePay();
   return <Show when={capture()} keyed fallback={<Show when={paying()} keyed fallback={
     <Switch fallback={
       <LiveTitle busy={busy()} error={problem()} next="toPayment" notices={notices()} onClose={props.onClose}
         onContinue={() => void perform(create)} onTitle={text => { setTitle(text); props.typedTitle?.keep(text); }} phone={phone()} title={title()}
         waiting={!loaded() || !!reservation()} />
     }>
-      <Match when={unread()}>
-        <LiveEnding title={signedOut() ? "Sign in again" : "Couldn’t open Live"}
-          line={[releaseNotice(), signedOut() ? "Then your live can be checked." : problem()].filter(Boolean).join(" ")}
-          action={signedOut() && props.signIn ? "Sign in" : "Try again"}
-          onAction={() => signedOut() && props.signIn ? props.signIn() : void perform(recover)}
+      <Match when={unread() || signInBeforePay() || (signedOut() && !invitation())}>
+        <LiveEnding title={askSignIn() ? "Sign in again" : "Couldn’t open Live"}
+          line={[releaseNotice(), signInBeforePay() ? "Your sign-in ends soon. Sign in again before going live."
+            : signedOut() ? "Then your live can be checked." : problem()].filter(Boolean).join(" ")}
+          action={askSignIn() && props.signIn ? "Sign in" : "Try again"}
+          onAction={() => askSignIn() && props.signIn ? props.signIn() : void perform(recover)}
           onClose={props.onClose} phase="unread" phone={phone()} />
       </Match>
       <Match when={invitation()}>

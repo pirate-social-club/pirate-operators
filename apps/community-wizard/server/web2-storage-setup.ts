@@ -18,6 +18,8 @@ export interface Web2MediaStorageView {
     checkedAt: number;
     pinCount?: number;
   };
+  /** True when the active storage does not yet hold every community configuration file. */
+  configurationMissing?: boolean;
 }
 
 /** The typed result of a storage action, part of the public view contract.
@@ -56,6 +58,9 @@ export function createWeb2StorageSetup(input: {
     async act(
       action: string,
       body: Record<string, unknown>,
+      options?: {
+        beforeCommit?: (candidate: { token: string; generation: number }) => Promise<void>;
+      },
     ): Promise<Web2StorageOutcome> {
       insist(input.storage, "media_storage_unavailable", 503);
       if (action === "storage-save") {
@@ -75,6 +80,7 @@ export function createWeb2StorageSetup(input: {
           token: body.token,
           baseGeneration: body.baseGeneration as number | null,
           ...(body.oldStorageGone ? { oldStorageGone: true } : {}),
+          ...(options?.beforeCommit ? { beforeCommit: options.beforeCommit } : {}),
         });
         return { action, ...outcome } as Web2StorageOutcome;
       }

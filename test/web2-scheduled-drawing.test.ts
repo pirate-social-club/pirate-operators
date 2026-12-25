@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { test } from "node:test";
 import { keccak256, numberToHex, parseTransaction, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { POST_ROOM_LOW } from "../packages/community-media/room.ts";
 import { hashJson, hashText, object } from "../packages/community/common.ts";
 import {
   CATALOG_OWNER_POLICY_HASH, CATALOG_OWNER_POLICY_VERSION,
@@ -629,8 +630,8 @@ test("a drawing runs for a song that a hundred newer ones pushed out of the list
   assert.deepEqual(await operatorPage(), { offers: offersOfBoth, older: [older.post.title], unreadable: [] });
 });
 
-// Ways to fail: the notice depends on Dance, or comes only when not even a video fits.
-test("a site without Dance tells its owner that the disk has no room for a song", { timeout: 120000 }, async (t) => {
+// Ways to fail: the notice depends on Dance, or comes only once posting has stopped instead of at POST_ROOM_LOW.
+test("a site without Dance tells its owner when disk room falls below POST_ROOM_LOW or stops songs", { timeout: 120000 }, async (t) => {
   const f = await installation();
   t.after(f.dispose);
   f.ports.privateDance = async () => null as unknown as CommunityPrivateDance;
@@ -640,12 +641,16 @@ test("a site without Dance tells its owner that the disk has no room for a song"
   const look = async () => {
     clock += MINUTE;
     await f.schedule(host, jobs).catch(() => {});
-    return jobs.failing().some(({ job }) => job === "media_space");
+    return jobs.failing().find(({ job }) => job === "media_space");
   };
   await look();
-  assert.equal(await look(), true);
-  uploads++;
-  assert.equal(await look(), false);
+  assert.equal((await look())?.code, undefined);
+  assert.ok(jobs.failing().some(({ job }) => job === "media_space"));
+  // Above song room but below 5 GiB: posting still works, yet the owner's bell speaks with post_room_low.
+  uploads = POST_ROOM_LOW - 1;
+  assert.equal((await look())?.code, "post_room_low");
+  uploads = POST_ROOM_LOW;
+  assert.equal(await look(), undefined);
 });
 
 // Way to fail: every start tells the owner of a full disk, because the site runs before its host listens.

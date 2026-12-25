@@ -212,7 +212,7 @@ class Host(Machine):
             return say(warning="post_room_unknown", next="The room for new posts cannot be read. The upgrade goes on. While that lasts, the site takes no new posts.")
         def words(size):
             return f"{size / GIB:.1f} GiB"
-        out = "Use a larger disk, or wait: ordinary videos are deleted 30 days after they were posted."
+        out = "Use a larger disk, or wait: when room for new posts falls below 5 GiB, local copies of ordinary videos older than 30 days are removed once confirmed in external storage."
         if left <= 0:
             say(warning="no_room_for_new_posts", missingBytes=-left, next=f"After the upgrade the disk has no room for new posts and new Lives. "
                 f"{words(-left)} more must be free. The rest of the site works, and the upgrade goes on. {out}")

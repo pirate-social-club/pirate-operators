@@ -6,13 +6,14 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { web2TelegramPolicyIsWizardManaged } from "./web2-telegram-release.ts";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { createPublicClient, http, type Hex } from "viem";
 import { canonical, exact, object } from "../../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
-import { memoryIpfsCache } from "../../packages/community/ipfs.ts";
+import { memoryIpfsCache, type IpfsTransport } from "../../packages/community/ipfs.ts";
 import { parseInstallationPlanCommitment } from "../../packages/community/web2-installation-commitment.ts";
 import { communityIpfsTransport } from "../../services/community-deployment-profile.ts";
 import { privateFile } from "./backend-state.ts";
@@ -29,6 +30,8 @@ import {
   type Web2SigningPurpose,
 } from "./managed-key-channel.ts";
 import { pinataFallbackTransport } from "./web2-production-bootstrap.ts";
+import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
+import { repairWeb2ConfigurationPins } from "./web2-configuration-pin-repair.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 import { openUpgradeTelegram, type TelegramExpectation } from "./web2-upgrade-telegram.ts";
@@ -536,6 +539,40 @@ export async function runWeb2UpgradeOperation(
                     "web2_upgrade_service_speech_key_length_invalid",
                   );
                 });
+              },
+              repairConfigurationPins: async (repair) => {
+                if (
+                  !repair.media ||
+                  !existsSync(join(repair.wizardDirectory, "community-media-vault"))
+                )
+                  return;
+                const pinSend: IpfsTransport = (request) =>
+                  new URL(request.url).origin === "https://rpc.filebase.io"
+                    ? rawFetch(request)
+                    : send(request);
+                const vault = await openCommunityMediaVault({
+                  stateRoot: repair.wizardDirectory,
+                  lease,
+                  channel,
+                  keyRef: repair.media.keyRef,
+                  keyGeneration: repair.media.keyGeneration,
+                  installationId: cfg.installationId,
+                  send: pinSend,
+                });
+                try {
+                  await repairWeb2ConfigurationPins({
+                    wizardDirectory: repair.wizardDirectory,
+                    vault,
+                    lease,
+                    installationId: cfg.installationId,
+                    send: pinSend,
+                    originalPlan: repair.originalPlan,
+                    activePrivatePractice: repair.activePrivatePractice,
+                    privatePracticePolicy: repair.privatePracticePolicy,
+                  });
+                } finally {
+                  vault.dispose();
+                }
               },
             }
           : {}),

@@ -143,7 +143,7 @@ for (const direction of ["ltr", "rtl"] as const) {
               expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(wallet.address);
             }
             if (open === "Room for new posts") await expect(page.locator("main")).toContainText("New posts are kept here.LeftAbout 24 GB");
-            if (open === "Backup copy") await expect(page.locator("main")).toContainText("Last backup2026-12-25 14:30 UTC");
+            if (open === "Backup copy") await expect(page.locator("main")).toContainText("Last backup sent2026-12-25 14:30 UTC");
             await button(page, "Back").click();
             await settings(page);
           }
@@ -183,6 +183,7 @@ const waits: [string, () => Partial<Web2WizardView>, string, string, string][] =
   ["the backup copy record cannot be read", () => ({ backupCopy: { overdue: true, unreadable: true } }), "Backup copy", "Couldn’t check", "Couldn’t check the last backup. Ask your server operator."],
   ["Filebase refused the key", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "declined", checkedAt: 1 } } }), "Storage", "Needs attention", "Filebase refused the key."],
   ["Filebase did not answer the last check", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 1 } } }), "Storage", "Needs attention", "Couldn’t reach Filebase. Try again."],
+  ["community files are missing from active storage", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "ok", checkedAt: 1 }, configurationMissing: true } }), "Storage", "Needs attention", "Community files aren’t confirmed in this storage yet."],
   ["ElevenLabs refused the key", () => ({ speechCredential: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 2 }, definitiveObservation: { outcome: "declined", checkedAt: 1 } } }), "ElevenLabs", "Needs attention", "ElevenLabs"],
   ["the Handshake name does not run", () => ({ handshake: { ...settled().handshake!, redirectRunning: false } }), "club.hns-test", "Not running", "Add these to your name."],
   ["the .eth name is not published", () => ({ ensMirror: { ...ens, state: "idle", ipns: null, published: null } }), "harbor.eth", "Not published", "harbor.eth"],
@@ -301,6 +302,22 @@ test("setup that finishes here shows the finished page, also with a .eth name st
     await finished(page);
     await page.reload();
     await settings(page);
+  } finally {
+    await w.close();
+  }
+});
+
+test("Backup copy labels the row as Last backup sent in Arabic under ?lang=ar", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const w = await wizard(page, settled());
+  try {
+    await page.goto(new URL(page.url()).origin + "/?setup=linux-web2&lang=ar");
+    await openSettings(page);
+    await settingsRow(page, "Backup copy").click();
+    await expect(heading(page, "Backup copy")).toBeVisible();
+    await expect(page.getByText("آخر نسخة احتياطية أُرسلت", { exact: true })).toBeVisible();
+    await expect(page.locator("main")).toContainText("2026-12-25 14:30 UTC");
+    expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
   } finally {
     await w.close();
   }

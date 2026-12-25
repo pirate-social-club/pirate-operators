@@ -171,25 +171,30 @@ export function stoppedStatusPresentation(input: {
   };
 }
 
-/** Read-only state polling runs while the server is busy (when not failed), or
+/** Read-only state polling runs while the server is busy (when not failed),
  * while setup is stopped on a saved-install recovery (so external completion
- * reconciles directly to the live page). Every other stopped screen stays
- * quiet with zero background requests. */
+ * reconciles directly to the live page), or while a storage action stopped
+ * with the server still busy (so polling clears viewBusy once it finishes).
+ * Every other stopped screen stays quiet with zero background requests. */
 export function shouldPollWeb2State(input: {
   viewBusy: boolean;
   localBusy: boolean;
   failureKind?: "stopped" | "connection-lost" | "session-ended" | "approval";
   savedInstallStopped?: boolean;
+  storageBusyStopped?: boolean;
 }): boolean {
   if (input.localBusy) return false;
-  if (input.failureKind === "stopped") return Boolean(input.savedInstallStopped);
+  if (input.failureKind === "stopped")
+    return Boolean(input.savedInstallStopped || (input.viewBusy && input.storageBusyStopped));
   return Boolean(input.viewBusy && !input.failureKind);
 }
 
 /** How often the page checks an approval that another tab can give, or renews an expired one. */
 export const PUBLISHING_DELIVERY_POLL_MS = 15_000;
-/** How often it looks for the operator's next step, registration or publishing. */
+/** How often it looks for the operator's registration step (hosted Worker). */
 export const OPERATOR_STEP_POLL_MS = 3_000;
+/** How often it looks for local server publishing-delivery state. */
+export const PUBLISHING_GAP_POLL_MS = 1_000;
 /** A little more than the minute for which the server keeps its last read. */
 export const POSTING_WALLET_POLL_MS = 62_000;
 

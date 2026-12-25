@@ -364,6 +364,51 @@ for (const retained of [true, false])
     assert.equal(journal.prepare("SELECT count(*) AS n FROM pin_removals_impossible").get()!.n, 1);
   });
 
+test("after a multi-storage return, removing an older file absent from the connected bucket stays pending instead of reporting success", async (t) => {
+  const f = await setup(t);
+  // Pin in bucket A (gen 1), then switch to bucket B (gen 2) so last > 1 in the copy.
+  assert.equal((await f.run()).status, 200);
+  await save(f.vault, "offline-fixture", 1);
+  // Record an unattempted pending removal (completed=0, no attempt row) for a gen-2 file in bucket B
+  // so placeCommunityReturn keeps unattempted pending removals as bucket evidence.
+  const pending = await preparePin(new TextEncoder().encode("pending-removal-file"), "application/json");
+  const preCopy = new DatabaseSync(f.journalPath);
+  preCopy.prepare("INSERT INTO funded_pins VALUES('pending-rm','r','g',?,'confirmed',NULL,NULL,?)").run(JSON.stringify(pending), Date.now() + 10_000);
+  preCopy.prepare("INSERT INTO pin_credentials VALUES('pending-rm',2)").run();
+  preCopy.prepare("INSERT INTO video_pin_removals VALUES('pending-rm',0)").run();
+  preCopy.close();
+
+  // Bucket B holds its own file (`pending`) and does NOT hold the gen-1 post (`retained=false`).
+  const ret = await comeBack(t, f, true);
+  f.provider.kept.push(pending.uri.slice(7));
+  const returnedTokens = JSON.parse(
+    await readFile(join(ret.stateRoot, "community-media-vault/returned-tokens.json"), "utf8"),
+  ) as { last: number; roots?: string[] };
+  assert.ok(returnedTokens.last > 1, "multi-generation site must record last > 1");
+  assert.ok(
+    returnedTokens.roots?.includes(pending.uri.slice(7)),
+    "unattempted pending removal must remain eligible as bucket evidence",
+  );
+  f.provider.retained = false;
+  assert.equal((await save(ret.vault, "offline-fixture", null)).state, "saved");
+
+  // With the file absent from the connected bucket, removal MUST NOT report success!
+  await assert.rejects(ret.run(true), /video_pin_outcome_unknown/);
+  const db = new DatabaseSync(join(ret.stateRoot, "community-pin-journal/pin-journal.sqlite"), { readOnly: true });
+  try {
+    assert.equal(
+      db.prepare("SELECT completed FROM video_pin_removals WHERE operation_id=?").get(hashJson(videoPinScope(config, post, "video")))?.completed,
+      0,
+    );
+  } finally {
+    db.close();
+  }
+
+  // Only once the file is actually found in the connected bucket does removal succeed.
+  f.provider.retained = true;
+  assert.deepEqual(await (await ret.run(true)).json(), { removed: true });
+});
+
 test("the word of the owner does not count if the token sees the files of the lost site", async (t) => {
   const f = await setup(t);
   assert.equal((await f.run()).status, 200);

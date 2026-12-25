@@ -23,6 +23,7 @@ export function createProfileController(options: {
   identity: () => ProfileIdentity | null;
   changed: (state: ProfileControllerState) => void;
   onForbidden?: () => void;
+  onUnauthorized?: () => void;
 }) {
   let state: ProfileControllerState = {
     view: { kind: "loading" },
@@ -113,6 +114,8 @@ export function createProfileController(options: {
                 : "unavailable",
           },
         });
+        if (error instanceof ProfileRequestError && error.status === 401)
+          options.onUnauthorized?.();
         if (error instanceof ProfileRequestError && error.status === 403)
           options.onForbidden?.();
       }
@@ -148,6 +151,8 @@ export function createProfileController(options: {
         ...(authorityLost ? { view: { kind: "unavailable" as const } } : {}),
         mutation: definite ? "conflict" : "unknown",
       });
+      if (error instanceof ProfileRequestError && error.status === 401)
+        options.onUnauthorized?.();
       if (error instanceof ProfileRequestError && error.status === 403)
         options.onForbidden?.();
     };

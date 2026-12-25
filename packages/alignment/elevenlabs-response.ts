@@ -291,3 +291,7 @@ export function isSectionCue(value: string) {
     INSTRUMENTAL_DIRECTION.test(trimmed)
   );
 }
+
+/** Whether a lyric manifest contains at least one sung line beyond section cues. */
+export const hasSungWords = (lyrics: Pick<LyricManifest, "lines"> | undefined) =>
+  Boolean(lyrics?.lines.some((line) => !isSectionCue(line.text)));
