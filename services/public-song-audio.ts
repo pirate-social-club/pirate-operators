@@ -113,7 +113,10 @@ const isChainNotFoundError = (error: unknown): boolean => {
  * proof so anchor binding uses the proved blockHash and only genuine RPC
  * transport outages (never local decode/JSON errors or missing receipts) retain
  * a kept proof across the 15 s refresh boundary. */
-export function observeProvedReceipts(reads: PublicReadPorts): {
+export function observeProvedReceipts(
+  reads: PublicReadPorts,
+  onReceiptMissing?: () => void,
+): {
   readonly reads: PublicReadPorts;
   readonly receipts: Map<string, ReceiptEvidence>;
   readonly rpcTransportFailed: () => boolean;
@@ -122,9 +125,14 @@ export function observeProvedReceipts(reads: PublicReadPorts): {
   const receipts = new Map<string, ReceiptEvidence>();
   let transportFailed = false;
   let missingReceipt = false;
+  const markReceiptMissing = () => {
+    if (missingReceipt) return;
+    missingReceipt = true;
+    onReceiptMissing?.();
+  };
   const noteRpcError = (error: unknown, isReceipt: boolean) => {
     if (isReceipt && isChainNotFoundError(error)) {
-      missingReceipt = true;
+      markReceiptMissing();
     } else if (!authorityRefused(error) && !isChainNotFoundError(error)) {
       transportFailed = true;
     }
@@ -159,7 +167,7 @@ export function observeProvedReceipts(reads: PublicReadPorts): {
             throw error;
           }
           if (!receipt) {
-            missingReceipt = true;
+            markReceiptMissing();
           } else if (
             receipt.status === "success" &&
             typeof receipt.transactionHash === "string" &&
@@ -533,6 +541,7 @@ export async function publicSongAudio(
 
   const prove = async (check: PublicCheck): Promise<KeptAudioSong> => {
     const endActive = beginSongAudioProof(store, communityId, postId);
+    let proofActive = true;
     try {
       const attemptStartedAt = input.attempt
         ? check.startedAt
@@ -579,14 +588,32 @@ export async function publicSongAudio(
         );
       };
       check.guard?.(stillValid);
+      let missingInvalidated = false;
+      const invalidateMissingReceipt = () => {
+        if (missingInvalidated || provisional) return;
+        missingInvalidated = true;
+        if (stillValid()) {
+          invalidateSongAudio(store, communityId, postId, proofActive);
+        } else {
+          check.incomplete();
+        }
+      };
       const { reads: observedReads, receipts, rpcTransportFailed, receiptMissing } =
-        observeProvedReceipts(attempt.reads);
+        observeProvedReceipts(attempt.reads, invalidateMissingReceipt);
       let records: Awaited<ReturnType<typeof publicSongs>>;
       try {
         records = await watched(() =>
           publicSongs(db, config, observedReads, postId, undefined, "posted"),
         );
       } catch (error) {
+        // Definite receipt absence takes priority over both outageError and
+        // store.unreachable (e.g. when Promise.all rejects with a concurrent
+        // RPC disconnect/timeout alongside TransactionReceiptNotFoundError).
+        if (receiptMissing()) {
+          invalidateMissingReceipt();
+          if (error instanceof CommunityError) throw error;
+          throw new CommunityError("public_post_provenance_unavailable", 503);
+        }
         const outageError =
           error instanceof ChainUnreachable ||
           (error instanceof CommunityError &&
@@ -607,7 +634,7 @@ export async function publicSongAudio(
           !provisional &&
           !store.unreachable(error) &&
           !skipSongInvalidation &&
-          (authorityRefused(error) || receiptMissing() || !rpcTransportFailed());
+          (authorityRefused(error) || !rpcTransportFailed());
         if (shouldInvalidate) {
           if (stillValid()) {
             if (error instanceof CommunityError && error.status === 404) {
@@ -658,6 +685,7 @@ export async function publicSongAudio(
         record,
       };
     } finally {
+      proofActive = false;
       endActive();
     }
   };
