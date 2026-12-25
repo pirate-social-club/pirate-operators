@@ -12,6 +12,7 @@ remappings = [
   "@openzeppelin/=node_modules/@openzeppelin/",
 ]
 fs_permissions = [
+  { access = "read", path = "./out" },
   { access = "read", path = "./node_modules/@uniswap/v3-core/artifacts" },
 ]
 

@@ -1,0 +1,371 @@
+// The delivery against a pretend chain, for what rarely happens on a real one.
+import assert from "node:assert/strict";
+import { copyFileSync, mkdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { after, afterEach, test } from "node:test";
+import type { Address, Hex } from "viem";
+import type { Chain, Launched, Paid } from "../packages/community-coin/chain.ts";
+import { Community, isAmount } from "../packages/community-coin/coin.ts";
+import { DAY, EPOCH } from "../packages/community-coin/days.ts";
+import type { Send } from "../packages/community-coin/ledger.ts";
+
+const E18 = 10n ** 18n, dir = process.env.UNIT_DIR ? `${process.env.UNIT_DIR}/` : `${join(tmpdir(), `coin-unit-${process.pid}`)}/`; mkdirSync(dir, { recursive: true });
+after(() => { if (!process.env.UNIT_DIR) rmSync(dir, { recursive: true, force: true }); });
+const address = (n: number) => `0x${n.toString(16).padStart(40, "0")}` as Address;
+const at = (day: number) => EPOCH + day * DAY + 100;
+
+class Pretend {
+  now = 100n; ceiling = 1_000_000; used = 0; price = 1; tried: Hex[] = [];
+  held_ = new Map<string, number>(); paid_ = new Map<string, Paid & { block: bigint }>();
+  /** Runs once during the next read, just before or after it looks. */ meanwhile: (() => void) | null = null; after = false;
+  async block() { return this.now; }
+  /** What the clock of the chain says. */ clock = at(0);
+  async time() { return this.clock; }
+  async held(_: Address, of: Address) { return BigInt(this.held_.get(of) ?? 0) * E18; }
+  async look(_: Address, of: Address, ids: Hex[]) { await null; const f = this.meanwhile; this.meanwhile = null; if (!this.after) f?.(); const r = { there: this.held_.get(of) ?? 0, was: ids.map((i) => this.paid_.get(i) ?? null) }; if (this.after) f?.(); await null; return r; }
+  async paid(_: Address, id: Hex, block?: bigint) { await null; const p = this.paid_.get(id); return p && p.block <= (block ?? this.now) ? { to: p.to, coins: p.coins } : null; }
+  async leftToday() { return Math.max(0, this.ceiling - this.used); }
+  pay(id: Hex, to: Address, coins: number) {
+    const there = this.held_.get(address(2)) ?? 0;
+    if (this.paid_.has(id) || coins > there || this.used + coins > this.ceiling) throw new Error("refused");
+    this.held_.set(address(2), there - coins); this.held_.set(to, (this.held_.get(to) ?? 0) + coins); this.used += coins;
+    this.paid_.set(id, { to, coins, block: ++this.now });
+  }
+  async deliver(_: unknown, __: Address, s: Send) { await null; if (!this.paid_.has(s.id)) this.pay(s.id, s.to, s.coins); }
+  /** What is in every wallet. */ dollars = 1000; ether = 0n;
+  async funds(_: Address, dollars: number) { const missing = Math.max(0, Math.ceil(dollars + 1 - this.dollars)); return { pay: null, usdm: BigInt(Math.round(this.dollars * 100)) * E18 / 100n, eth: this.ether, has: this.dollars, fee: 0.5, missing, most: Math.max(0, Math.floor(this.dollars - 1)) }; }
+  /** The launch contract listed first now, and those that were used. */ newest = address(7); through: Address[] = [];
+  async launch(s: { attempt: Hex; starters?: Address[] }) { const starter = s.starters?.[0] ?? this.newest; this.tried.push(s.attempt); this.through.push(starter); return { starter, coins: 50_000, calls: [] }; }
+  async dailyCeiling() { return BigInt(this.ceiling) * E18; }
+  async addMore(_: Address, __: Launched, dollars: number) { return { coins: dollars * 1000, calls: [{ to: address(8), data: "0x", value: String(dollars) }] }; }
+  async launched(_: Address, __: Hex): Promise<Launched | null> { return null; }
+  /** Trading fees waiting in the market. */ fees: number | null = 0;
+  async collect(_: unknown, { starter, rewards }: Launched) { assert.equal(starter, address(7)); if (this.fees === null) throw new Error("no answer"); this.held_.set(rewards, (this.held_.get(rewards) ?? 0) + this.fees); this.fees = 0; return true; }
+  async worth(_: Address, coins: number) { return coins * this.price; }
+  swap(_: Address, __: Address, coins: number, least: number) { return [{ to: address(9), data: "0x", value: `${coins} ${least}` }]; }
+}
+const setup = { name: "Harbor", symbol: "HARBOR", picture: "", dollars: 50, perDay: 1000, streak: true };
+let serial = 0; const open: Community[] = [];
+async function community(coins = 50_000) {
+  const file = `${dir}${process.pid}-${serial++}.sqlite`, p = new Pretend(), make = (f = file, server = 1) => { const c = new Community(f, "harbor", p as unknown as Chain, { account: { address: address(server) } } as any); open.push(c); return c; };
+  const c = make(); await c.prepare(address(50), setup);
+  // Whatever id the community uses, this owner's launch is the one that counts.
+  p.launched = async (owner) => (owner === address(50) ? { starter: address(7), attempt: p.tried[0]!, coin: address(101), rewards: address(2), name: "Harbor", symbol: "HARBOR", at: EPOCH } : null);
+  p.held_.set(address(2), coins); assert.equal(await c.confirm(), true);
+  let n = 0; const play = (m: string, day: number) => c.complete({ member: m, activity: "study", source: `${m}${day}-${n++}`, at: at(day) });
+  return { c, p, play, file, make };
+}
+afterEach(() => { for (const c of open.splice(0)) try { c.close(); } catch {} for (let i = 0; i < serial; i++) for (const s of ["", "-wal", "-shm", ".old"]) rmSync(`${dir}${process.pid}-${i}.sqlite${s}`, { force: true }); });
+
+test("dollars and cents are fine, fractions of a cent are not", () => {
+  for (const d of [1, 1.1, 19.99, 50, 1234.56, 10_000]) assert.ok(isAmount(d), String(d));
+  for (const d of [0, 0.99, 1.005, 19.999, 10_000.01, NaN, Infinity]) assert.ok(!isAmount(d), String(d));
+});
+
+test("what the owner chose waits for the money, also after a restart", async () => {
+  const file = `${dir}${process.pid}-${serial++}.sqlite`, p = new Pretend(), make = () => { const c = new Community(file, "harbor", p as unknown as Chain, { account: { address: address(1) } } as any); open.push(c); return c; };
+  p.dollars = 0; const c = make(); assert.equal(c.draft(), null);
+  assert.throws(() => c.keep({ ...setup, symbol: "?" }), /symbol_invalid/); assert.equal(c.draft(), null);
+  c.keep({ ...setup, dollars: 20 }); c.keep(setup);
+  assert.deepEqual(await c.funds(address(50), 50, "launch"), { came: 0, note: null, has: 0, fee: 0.5, missing: 51, pays: 0 });
+  await assert.rejects(c.funds(address(50), 0.5, "launch"), /amount_invalid/);
+  c.close(); const again = make(); assert.deepEqual(again.draft(), setup);
+  p.dollars = 51; assert.equal((await again.funds(address(50), 50, "launch")).missing, 0);
+});
+
+test("goes on with a little less when an exchange kept its fee", async () => {
+  const { c, p } = await community(), ask = async (d: number, who = address(50)) => { const f = await c.funds(who, d, "add"); return f.missing ? `add ${f.missing}` : `pays ${f.pays}`; };
+  p.dollars = 0; assert.equal(await ask(50), "add 51");
+  p.dollars = 45.9; assert.equal(await ask(50), "add 6", "$44 is less than 90%");
+  p.dollars = 46; assert.equal(await ask(50), "pays 45"); assert.equal(await ask(50), "pays 45", "asking again changes nothing");
+  p.dollars = 51; assert.equal(await ask(50), "pays 50");
+  p.dollars = 80; assert.equal(await ask(50), "pays 50");
+  // Small amounts wait for all of it: nine tenths are less than a dollar off.
+  for (const d of [1, 2, 5, 9]) { p.dollars = 0; await ask(d); p.dollars = d + 0.99; assert.equal(await ask(d), "add 1", `$${d}`); }
+});
+test("never lowers the amount for money that was there before", async () => {
+  const { c, p, make } = await community(), ask = async (d: number, who = address(50), x = c) => { const f = await x.funds(who, d, "add"); return f.missing ? `add ${f.missing}` : `pays ${f.pays}`; };
+  p.dollars = 47; assert.equal(await ask(50), "add 4"); assert.equal(await ask(50), "add 4");
+  p.dollars = 48; assert.equal(await ask(50), "pays 47", "money came after the question");
+  assert.equal(await ask(49), "add 2", "a new amount is a new question");
+  p.dollars = 47; await ask(50); p.ether = 1n; assert.equal(await ask(50), "pays 46", "ETH counts as well");
+  // Before the launch the owner may change the wallet; coins are added by the one that launched.
+  const q = new Pretend(), d = new Community(`${dir}${process.pid}-${serial++}.sqlite`, "harbor", q as unknown as Chain, { account: { address: address(1) } } as any); open.push(d);
+  q.dollars = 47; await d.funds(address(50), 50, "launch"); q.dollars = 48; assert.equal((await d.funds(address(50), 50, "launch")).pays, 47); assert.equal((await d.funds(address(51), 50, "launch")).missing, 3, "another wallet is a new question");
+  await assert.rejects(ask(50, address(51)), /wrong_wallet/); await assert.rejects(c.prepareMore(address(51), 50), /wrong_wallet/);
+  p.ether = 0n; p.dollars = 0; assert.equal(await ask(50), "add 51", "the wallet was emptied for something else"); c.close(); const again = make(); p.dollars = 47; assert.equal(await ask(50, address(50), again), "pays 46", "also after a restart");
+  again.forget("add"); assert.equal(await ask(50, address(50), again), "add 4");
+});
+
+test("a balance above the daily ceiling arrives in parts", async () => {
+  const { c, p, play } = await community(); p.ceiling = 3000;
+  for (let d = 0; d < 4; d++) await play("a", d);
+  c.ledger.setChecked("a", address(11), "palm of a", 0);
+  assert.deepEqual(await c.ready("a", address(11)), { coins: 3000, moreTomorrow: true });
+  assert.equal(await c.deliver("a"), false); assert.equal(p.held_.get(address(11)), 3000); assert.equal(await c.deliver("a"), false, "nothing more today");
+  assert.deepEqual(await c.ready("a", address(11)), { coins: 3000, moreTomorrow: true });
+  assert.equal(await c.balance("a", address(11)), 4600);
+  p.used = 0; p.now += 20n;
+  assert.deepEqual(await c.ready("a", address(11)), { coins: 4600, moreTomorrow: false });
+  assert.equal(await c.deliver("a"), true); assert.equal(p.held_.get(address(11)), 4600);
+  assert.equal(await c.balance("a", address(11)), 4600); assert.equal(await c.deliver("a"), true, "nothing there is all there is");
+});
+
+test("a delivery under way costs nobody their day", async () => {
+  const { c, p, play } = await community(6000);
+  for (let d = 0; d < 4; d++) await play("a", d);
+  c.ledger.setChecked("a", address(11), "palm of a", 0); c.ledger.setChecked("b", address(12), "palm of b", 0);
+  await c.deliver("a");
+  assert.equal(c.ledger.sends("open").length, 1, "arrived, but not yet final");
+  assert.equal((await play("b", 3)).coins, 1000);
+  assert.equal((await c.stock()).left, 400);
+});
+
+test("coins that move during a read are counted once", async () => {
+  for (const after of [false, true]) {
+    const { c, p, play } = await community(); p.after = after;
+    await play("a", 0); c.ledger.setChecked("a", address(11), "palm of a", 0);
+    const s = c.ledger.deliver("a")!;
+    p.meanwhile = () => p.pay(s.id, s.to, s.coins);
+    assert.equal(await c.balance("a", address(11)), 1000);
+    await play("a", 1);
+    p.meanwhile = () => { const t = c.ledger.deliver("a")!; p.pay(t.id, t.to, t.coins); };
+    assert.equal(await c.balance("a", address(11)), 2100);
+  }
+});
+
+test("new coins do not wait for an earlier delivery to become final", async () => {
+  const { c, p, play } = await community();
+  await play("a", 0); c.ledger.setChecked("a", address(11), "palm of a", 0); await c.deliver("a");
+  await play("a", 1); await Promise.all([c.deliver("a"), c.deliver("a")]);
+  assert.equal(p.held_.get(address(11)), 2100);
+});
+
+test("ids used up by a stolen key stop the member's payment, and a new key puts it right", async () => {
+  const { c, p, play, make, file } = await community();
+  // The thief knows how ids are made; a second set of books gives them away.
+  const thief = make(`${file}.old`), ids: Hex[] = [];
+  thief.ledger.setRules(1000, true, at(0)); thief.ledger.setChecked("a", address(11), "palm of a", 0);
+  for (let d = 0; d < 3; d++) { thief.ledger.complete({ member: "a", activity: "study", source: `t${d}`, at: at(d) }, 1e6); ids.push(thief.ledger.deliver("a")!.id); }
+  p.paid_.set(ids[0]!, { to: address(66), coins: 0, block: 1n }); p.pay(ids[1]!, address(66), 500);
+  await play("a", 0); await play("a", 1); c.ledger.setChecked("a", address(11), "palm of a", 0);
+  await assert.rejects(c.deliver("a"), /send_taken/);
+  assert.equal(await c.balance("a", address(11)), 2100, "still owed, not written off");
+  assert.equal((await play("b", 1)).coins, 1000, "others go on");
+  c.close(); const next = make(file, 3);
+  await next.deliver("a");
+  assert.equal(p.held_.get(address(11)), 2100);
+  assert.equal(await next.balance("a", address(11)), 2100);
+});
+
+test("a send that no longer fits shrinks instead of blocking the member", async () => {
+  const { c, p, play } = await community();
+  for (let d = 0; d < 4; d++) await play("a", d);
+  c.ledger.setChecked("a", address(11), "palm of a", 0);
+  // Started, not sent, and then the owner lowers the ceiling.
+  const s = c.ledger.deliver("a")!; assert.equal(s.coins, 4600);
+  p.ceiling = 0; assert.equal(await c.deliver("a"), false, "on its way, but it did not go"); assert.equal(await c.balance("a", address(11)), 4600);
+  p.ceiling = 1500; await c.deliver("a");
+  assert.equal(p.held_.get(address(11)), 1500);
+  assert.equal(await c.balance("a", address(11)), 4600);
+  p.used = 0; p.ceiling = 1_000_000; await c.deliver("a"); assert.equal(p.held_.get(address(11)), 4600);
+  // The larger one was on its way after all and arrives first: it counts once.
+  await play("a", 4); const t = c.ledger.deliver("a")!; c.ledger.shrink(t.id, 400); p.pay(t.id, t.to, t.coins);
+  await c.deliver("a"); assert.equal(p.held_.get(address(11)), 6000);
+  assert.equal(await c.balance("a", address(11)), 6000);
+});
+
+test("a backup from before the palm scan does not pay a second wallet", async () => {
+  const { c, p, play, file, make } = await community();
+  await play("a", 0); c.close(); copyFileSync(file, `${file}.old`);
+  const lost = make(); lost.ledger.setChecked("a", address(11), "palm of a", 0); await lost.deliver("a"); lost.close();
+  const old = make(`${file}.old`); old.ledger.setChecked("a", address(12), "palm of a", 0);
+  await assert.rejects(old.deliver("a"), /send_taken/);
+  assert.deepEqual([p.held_.get(address(11)), p.held_.get(address(12)) ?? 0], [1000, 0]);
+});
+
+test("books restored from an old backup do not pay twice", async () => {
+  const { c, p, play, file, make } = await community();
+  await play("a", 0); await play("a", 1); c.ledger.setChecked("a", address(11), "palm of a", 0);
+  c.close(); copyFileSync(file, `${file}.old`);
+  const lost = make(); await lost.deliver("a"); assert.equal(p.held_.get(address(11)), 2100); lost.close();
+  const old = make(`${file}.old`);
+  await old.complete({ member: "a", activity: "study", source: "later", at: at(2) });
+  await old.deliver("a");
+  assert.equal(p.held_.get(address(11)), 3300);
+  assert.equal(await old.balance("a", address(11)), 3300);
+});
+
+test("an old copy pays nothing and tells no balance before it knows what was paid since", async () => {
+  const { c, p, play, file, make } = await community();
+  await play("a", 0); c.scanned("a", address(11), "palm of a", 0); c.close(); copyFileSync(file, `${file}.old`);
+  // The server that was copied goes on, and pays twice after that.
+  const still = make(), day = (x: Community, d: number, source = `${d}`) => x.complete({ member: "a", activity: "study", source, at: at(d) });
+  for (const d of [1, 2]) { await day(still, d); await still.deliver("a"); } assert.equal(p.held_.get(address(11)), 3300);
+  // The same key and an old copy, and the chain does not answer.
+  const old = make(`${file}.old`); assert.equal(old.ledger.balance("a"), 1000); p.look = async () => { throw new Error("no answer"); };
+  for (const f of [() => old.deliver("a"), () => old.deliverAll(), () => old.balance("a", address(11)), () => old.ready("a", address(11)), () => old.stock(), () => day(old, 3), () => old.catchUp()]) await assert.rejects(f(), /no answer/);
+  assert.deepEqual([p.held_.get(address(11)), old.ledger.sends().length], [3300, 0]);
+  delete (p as any).look;
+  assert.equal(await old.balance("a", address(11)), 3300); assert.deepEqual(old.ledger.sends().map((s) => s.coins), [2100, 1200]);
+  assert.deepEqual(old.ledger.sends().map((s) => s.id), still.ledger.sends().map((s) => s.id));
+  // Both go on side by side, whoever is faster. Together they never pay more
+  // than one of them owes.
+  const earned = (x: Community) => x.ledger.history("a").reduce((s, h) => s + h.coins + h.bonus, 0);
+  for (let d = 3; d < 9; d++) for (const x of d % 2 ? [still, old] : [old, still]) { await day(x, d); await x.deliver("a"); assert.ok(p.held_.get(address(11))! <= Math.max(earned(still), earned(old))); }
+  assert.deepEqual([p.held_.get(address(11)), earned(still)], [17_600, 17_600]); assert.equal(await old.balance("a", address(11)), 17_600);
+});
+
+test("coins that went to a stranger's wallet are never taken for the member's", async () => {
+  const { c, p, play, make, file } = await community(); await play("a", 0); c.scanned("a", address(11), "palm of a", 0);
+  p.pay(c.ledger.next("a").id, address(66), 9000); c.close(); const again = make(file);
+  assert.equal(await again.balance("a", address(11)), 1000); assert.equal(again.ledger.sends().length, 0);
+  await assert.rejects(again.deliver("a"), /send_taken/); assert.equal(p.held_.get(address(11)) ?? 0, 0);
+});
+
+test("a delivery that starts while the books are compared counts once", async () => {
+  const { c, p, play } = await community(); await play("a", 0); c.scanned("a", address(11), "palm of a", 0);
+  p.meanwhile = () => { const s = c.ledger.deliver("a")!; p.pay(s.id, s.to, s.coins); };
+  await c.catchUp(); assert.deepEqual(c.ledger.sends().map((s) => s.coins), [1000]); assert.equal(await c.balance("a", address(11)), 1000);
+});
+
+test("a member who is scanned after a return may have been paid before it", async () => {
+  const { c, p, play, file, make } = await community(); await play("a", 0); await play("a", 1); c.close(); copyFileSync(file, `${file}.old`);
+  const lost = make(); lost.scanned("a", address(11), "palm of a", 0); await lost.deliver("a"); lost.close();
+  const old = make(`${file}.old`); assert.equal(await old.balance("b", address(12)), 0, "compared once already");
+  old.scanned("a", address(11), "palm of a", 0); assert.equal(await old.balance("a", address(11)), 2100); assert.equal(p.held_.get(address(11)), 2100);
+});
+
+test("activities count from the launch on, however late anybody looks", async () => {
+  const p = new Pretend(), c = new Community(`${dir}${process.pid}-${serial++}.sqlite`, "harbor", p as unknown as Chain, { account: { address: address(1) } } as any); open.push(c);
+  let n = 0; const play = (t: number) => c.complete({ member: "a", activity: "study", source: `x${n++}`, at: t });
+  // Nobody ever prepared a launch: for good, and the chain is not even asked.
+  p.time = async () => { throw new Error("asked"); }; await assert.rejects(play(at(3)), /coin_not_live/); delete (p as any).time;
+  // Prepared and not on the chain. A minute later it can no longer count.
+  await c.prepare(address(50), { ...setup, perDay: 700 });
+  p.clock = at(3) + 59; await assert.rejects(play(at(3)), /try_again/); p.clock = at(3) + 60; await assert.rejects(play(at(3)), /coin_not_live/);
+  p.clock = at(1); await assert.rejects(play(at(3)), /try_again/, "the chain's clock is behind");
+  // Launched on day 3, and the first to look is an activity on day 5.
+  p.held_.set(address(2), 50_000); p.launched = async () => ({ starter: address(7), attempt: p.tried[0]!, coin: address(101), rewards: address(2), name: "Harbor", symbol: "HARBOR", at: at(3) }); p.clock = at(5);
+  assert.equal((await play(at(5))).coins, 700); assert.deepEqual([c.live().at, c.ledger.rules()], [at(3), [{ from: 3, perDay: 700, streak: true }]]);
+  await assert.rejects(play(at(3) - 1), /coin_not_started/, "the same day, a second too early"); assert.equal((await play(at(3))).coins, 700);
+});
+
+test("a community's number on the chain never changes, or its coin is not found again", async () => {
+  const p = new Pretend(), asked: Hex[] = [], c = new Community(":memory:", `0x${"ab".repeat(32)}`, p as unknown as Chain, { account: { address: address(1) } } as any); open.push(c);
+  p.launched = async (_, community) => { asked.push(community); return null; }; await c.prepare(address(50), setup); await c.confirm();
+  assert.equal(asked[0], "0x558f2ebac318c8ff6b2c77a8f9d4e90ef4241c8b772d8e53cf065e8a2ac4307b");
+});
+
+test("without money for the fees the week stops at the first member and says why", async () => {
+  const { c, p, play } = await community(); for (const [i, m] of ["a", "b"].entries()) { await play(m, 0); c.scanned(m, address(11 + i), `palm of ${m}`, 0); }
+  let tried = 0; p.deliver = async () => { tried++; throw new Error("fee_account_empty"); };
+  assert.deepEqual(await c.deliverAll(), { failed: ["a Error: fee_account_empty"], waiting: [] }); assert.equal(tried, 1);
+  delete (p as any).deliver; assert.deepEqual(await c.deliverAll(), { failed: [], waiting: [] }); assert.deepEqual([p.held_.get(address(11)), p.held_.get(address(12))], [1000, 1000]);
+});
+
+test("if there is not enough for all, whoever was scanned first is served first", async () => {
+  const { c, p, play } = await community(7000);
+  for (let d = 0; d < 4; d++) { await play("a", d); await play("b", d); }
+  c.ledger.setChecked("a", address(11), "palm of a", 0); c.ledger.setChecked("b", address(12), "palm of b", 0);
+  assert.deepEqual(await c.ready("b", address(12)), { coins: 2400, moreTomorrow: false });
+  assert.equal(await c.deliver("b"), false); assert.equal(p.held_.get(address(12)), 2400);
+  assert.equal(await c.deliver("a"), true); assert.equal(p.held_.get(address(11)), 4600);
+  assert.equal(await c.balance("b", address(12)), 4600, "the rest is still b's");
+  p.held_.set(address(2), 5000); await c.deliver("b"); assert.equal(p.held_.get(address(12)), 4600);
+});
+
+test("an earlier launch attempt that arrives late is the one that counts", async () => {
+  const p = new Pretend(), file = `${dir}${process.pid}-${serial++}.sqlite`, c = new Community(file, "harbor", p as unknown as Chain, { account: { address: address(1) } } as any); open.push(c);
+  await c.prepare(address(50), { ...setup, symbol: "FIRST", perDay: 700 });
+  await c.prepare(address(50), { ...setup, symbol: "SECOND" });
+  assert.equal(await c.confirm(), false);
+  p.held_.set(address(2), 50_000); p.launched = async () => ({ starter: address(7), attempt: p.tried[0]!, coin: address(101), rewards: address(2), name: "Harbor", symbol: "FIRST", at: EPOCH });
+  await assert.rejects(c.prepare(address(50), setup), /coin_already_live/);
+  assert.deepEqual([c.coin()!.symbol, c.ledger.rules()[0]!.perDay], ["FIRST", 700]);
+  assert.deepEqual([c.live().starter, c.live().coin, c.live().rewards, c.live().coins], [address(7), address(101), address(2), 50_000]);
+});
+
+test("a launch the books know nothing about is found, never paid for again", async () => {
+  // Restored from a backup: one without any attempt, one with an earlier attempt.
+  for (const earlier of [false, true]) {
+    const p = new Pretend(), c = new Community(`${dir}${process.pid}-${serial++}.sqlite`, "harbor", p as unknown as Chain, { account: { address: address(1) } } as any); open.push(c);
+    if (earlier) await c.prepare(address(50), { ...setup, name: "Old idea", symbol: "OLD", perDay: 700 });
+    p.held_.set(address(2), 50_000); p.launched = async () => ({ starter: address(7), attempt: "0xabc", coin: address(101), rewards: address(2), name: "Real", symbol: "REAL", at: EPOCH });
+    assert.equal(await c.confirm(), earlier); if (!earlier) assert.throws(() => c.live(), /coin_not_live/);
+    const tried = p.tried.length;
+    await assert.rejects(c.prepare(address(50), { ...setup, name: "Typed again", symbol: "TYPED" }), /coin_already_live/);
+    assert.equal(p.tried.length, tried); assert.deepEqual([c.live().coin, c.live().name, c.live().symbol, c.live().perDay, c.live().attempt], [address(101), "Real", "REAL", earlier ? 700 : 1000, "0xabc"]);
+  }
+});
+
+test("a launch that shows only at the second look keeps what its own approval said", async () => {
+  // The computer that was asked first is behind.
+  const p = new Pretend(), c = new Community(`${dir}${process.pid}-${serial++}.sqlite`, "harbor", p as unknown as Chain, { account: { address: address(1) } } as any); open.push(c);
+  await c.prepare(address(50), { ...setup, symbol: "FIRST", perDay: 700 }); let looks = 0; p.held_.set(address(2), 50_000);
+  p.launched = async () => (looks++ ? { starter: address(7), attempt: p.tried[0]!, coin: address(101), rewards: address(2), name: "Harbor", symbol: "FIRST", at: EPOCH } : null);
+  await c.prepare(address(50), { ...setup, symbol: "SECOND", perDay: 9000 }); assert.equal(await c.confirm(), true);
+  assert.deepEqual([c.live().symbol, c.live().perDay, c.ledger.rules()[0]!.perDay], ["FIRST", 700, 700]);
+});
+
+test("every attempt goes through the same launch contract, also when a newer one came up", async () => {
+  const p = new Pretend(), c = new Community(`${dir}${process.pid}-${serial++}.sqlite`, "harbor", p as unknown as Chain, { account: { address: address(1) } } as any); open.push(c);
+  await c.prepare(address(50), setup); p.newest = address(8);
+  await c.prepare(address(50), setup); await c.prepare(address(51), setup);
+  assert.deepEqual(p.through, [address(7), address(7), address(7)]);
+});
+
+test("nobody is asked for money again when only the wallet's answer was lost", async () => {
+  // The launch: the wallet is empty now, but the coin is there.
+  const q = new Pretend(), file = `${dir}${process.pid}-${serial++}.sqlite`, d = new Community(file, "harbor", q as unknown as Chain, { account: { address: address(1) } } as any); open.push(d);
+  await d.prepare(address(50), setup); q.dollars = 0; assert.equal((await d.funds(address(50), 50, "launch")).missing, 51);
+  q.held_.set(address(2), 50_000); q.launched = async () => ({ starter: address(7), attempt: q.tried[0]!, coin: address(101), rewards: address(2), name: "Harbor", symbol: "HARBOR", at: EPOCH });
+  assert.deepEqual(await d.funds(address(50), 50, "launch"), { came: 50_000, note: null, has: 0, fee: 0, missing: 0, pays: 0 }); assert.equal(d.live().coin, address(101));
+  // More coins: the same, however often it is asked, until the owner has read it.
+  q.dollars = 60; assert.equal((await d.funds(address(50), 50, "add")).pays, 50); const { note } = await d.prepareMore(address(50), 50); assert.ok(note); q.dollars = 0;
+  assert.equal((await d.funds(address(50), 50, "add")).missing, 51); q.ceiling += 2500;
+  for (let i = 0; i < 2; i++) assert.deepEqual(await d.funds(address(50), 50, "add"), { came: 50_000, note, has: 0, fee: 0, missing: 0, pays: 0 });
+  assert.deepEqual(await d.came(), { came: 50_000, note }); d.added(note); assert.deepEqual(await d.came(), { came: 0, note: null }); assert.equal((await d.funds(address(50), 50, "add")).missing, 51);
+});
+
+test("adding more is not prepared again when only the wallet's answer was lost", async () => {
+  const { c, p, make } = await community(), add = (d: number, x = c) => x.prepareMore(address(50), d);
+  await assert.rejects(add(0.5), /amount_invalid/);
+  const first = await add(20); assert.equal(first.calls.length, 1); assert.deepEqual([(await add(20)).calls.length, (await add(20)).note], [1, first.note], "nothing went through");
+  p.ceiling += 1000; // 20,000 coins came, the answer did not
+  for (let i = 0; i < 2; i++) assert.deepEqual(await add(50), { coins: 20_000, calls: [], note: first.note }, "this answer may get lost as well");
+  c.added(first.note!); const second = await add(50); assert.equal(second.calls.length, 1, "once it was read the next one is a new purchase"); assert.notEqual(second.note, first.note);
+  p.ceiling += 2500; c.added(first.note!); c.added("null"); assert.deepEqual(await add(50), { coins: 50_000, calls: [], note: second.note }, "a late request for the first one changes nothing");
+  c.close(); assert.deepEqual(await add(50, make()), { coins: 50_000, calls: [], note: second.note }, "also after a restart");
+});
+
+test("a week that is more than a day's ceiling reaches everybody and says who still waits", async () => {
+  const { c, p, play } = await community(1_000_000), all = ["a", "b", "c"], got = () => all.map((_, i) => p.held_.get(address(11 + i)) ?? 0);
+  all.forEach((m, i) => c.ledger.setChecked(m, address(11 + i), `palm of ${m}`, 0)); p.ceiling = 1000; // one member a day
+  const run = async () => { p.used = 0; p.now += 20n; const r = await c.deliverAll(); assert.deepEqual(r.failed, []); return r.waiting; };
+  for (const m of all) await play(m, 0);
+  // Again on the next days, as long as somebody waits.
+  assert.deepEqual(await run(), ["b", "c"]); assert.deepEqual(await run(), ["c"]); assert.deepEqual(await run(), []); assert.deepEqual(got(), [1000, 1000, 1000]);
+  // And once a week only: too little for all, but not always for the same.
+  for (let week = 1; week < 4; week++) { for (const m of all) await play(m, week * 7); assert.ok((await run()).length > 1); }
+  assert.deepEqual(got(), [2000, 2000, 2000]);
+});
+
+test("the weekly run brings the trading fees first, and goes on without them", async () => {
+  const { c, p, play } = await community(1200); // enough for one of two members
+  await play("a", 0); p.held_.set(address(2), 2000); await play("b", 0); p.held_.set(address(2), 1000);
+  c.ledger.setChecked("a", address(11), "palm of a", 0); c.ledger.setChecked("b", address(12), "palm of b", 0);
+  p.fees = 1000; assert.deepEqual(await c.deliverAll(), { failed: [], waiting: [] });
+  assert.deepEqual([p.held_.get(address(11)), p.held_.get(address(12)), p.fees], [1000, 1000, 0]);
+  p.held_.set(address(2), 5000); await play("a", 1); p.fees = null;
+  assert.deepEqual(await c.deliverAll(), { failed: ["fees Error: no answer"], waiting: [] }); assert.equal(p.held_.get(address(11)), 2100);
+});
+
+test("a swap never goes without a lowest price, and keeps a rise for the member", async () => {
+  const { c, p } = await community(); p.price = 0.001;
+  for (const bad of [0, -1, NaN, undefined as any]) await assert.rejects(c.prepareSwap(address(11), 10_000, bad), /amount_invalid/);
+  await assert.rejects(c.prepareSwap(address(11), 10_000, 11), /price_changed/);
+  assert.equal((await c.prepareSwap(address(11), 10_000, 10))[0]!.value, "10000 9.95");
+  assert.equal((await c.prepareSwap(address(11), 10_000, 5))[0]!.value, "10000 9.95");
+});

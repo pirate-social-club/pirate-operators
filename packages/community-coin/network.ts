@@ -49,7 +49,7 @@ export const networks: Readonly<Record<CoinNetworkName, Network>> = Object.freez
     quoter: "0xfb230b93803F90238cB03f254452bA3a3b0Ec38d",
     weth,
     usdm: "0x15e9f2B0A747aC05c7446559306687085D161e5C",
-    starters: Object.freeze(["0x85a24c57519ff931c7e3704d625b80db26ef2383"]),
+    starters: Object.freeze(["0x85a24c57519ff931c7e3704d625b80db26ef2383"] as const),
   }),
 });
 

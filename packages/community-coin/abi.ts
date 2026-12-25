@@ -3,7 +3,7 @@
 // Verified against `out/` by test/abi/community-coin.test.ts.
 import type { Abi } from "viem";
 
-export const starterAbi = [
+export const starterAbi: Abi = [
   {"type": "constructor", "inputs": [{"name": "factory_", "type": "address", "internalType": "contract IFactory"}, {"name": "weth_", "type": "address", "internalType": "contract IWETH"}], "stateMutability": "nonpayable"},
   {"type": "function", "name": "add", "inputs": [{"name": "rewards", "type": "address", "internalType": "contract DailyRewards"}, {"name": "minCoins", "type": "uint256", "internalType": "uint256"}], "outputs": [{"name": "coins", "type": "uint256", "internalType": "uint256"}], "stateMutability": "payable"},
   {"type": "function", "name": "collect", "inputs": [{"name": "rewards", "type": "address", "internalType": "contract DailyRewards"}], "outputs": [{"name": "coins", "type": "uint256", "internalType": "uint256"}, {"name": "eth", "type": "uint256", "internalType": "uint256"}], "stateMutability": "nonpayable"},
@@ -26,9 +26,9 @@ export const starterAbi = [
   {"type": "error", "name": "PurchaseFailed", "inputs": []},
   {"type": "error", "name": "TooFewCoins", "inputs": [{"name": "coins", "type": "uint256", "internalType": "uint256"}]},
   {"type": "error", "name": "WrongWallet", "inputs": []}
-] as const satisfies Abi;
+];
 
-export const rewardsAbi = [
+export const rewardsAbi: Abi = [
   {"type": "constructor", "inputs": [{"name": "owner_", "type": "address", "internalType": "address"}, {"name": "signer_", "type": "address", "internalType": "address"}, {"name": "dailyCeiling_", "type": "uint256", "internalType": "uint256"}, {"name": "coin_", "type": "address", "internalType": "contract IERC20"}], "stateMutability": "nonpayable"},
   {"type": "function", "name": "acceptOwnership", "inputs": [], "outputs": [], "stateMutability": "nonpayable"},
   {"type": "function", "name": "coin", "inputs": [], "outputs": [{"name": "", "type": "address", "internalType": "contract IERC20"}], "stateMutability": "view"},
@@ -75,4 +75,4 @@ export const rewardsAbi = [
   {"type": "error", "name": "StringTooLong", "inputs": [{"name": "str", "type": "string", "internalType": "string"}]},
   {"type": "error", "name": "WrongSignature", "inputs": []},
   {"type": "error", "name": "ZeroAddress", "inputs": []}
-] as const satisfies Abi;
+];
