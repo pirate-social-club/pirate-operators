@@ -86,7 +86,7 @@ test("the refusals of a return say what to do about the old server", async (t) =
   const post = await wizard(t, () => refusal());
   const said = async (code: string) => {
     const reply = await post();
-    assert.deepEqual([reply.status, reply.code], [409, code]);
+    assert.deepEqual([reply.status, reply.code], [code.endsWith("_unavailable") ? 503 : 409, code]);
     return (JSON.parse(reply.text) as { error: string }).error;
   };
   // The real lookup, whose failure was an ordinary error before.
