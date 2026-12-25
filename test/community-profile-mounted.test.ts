@@ -823,7 +823,10 @@ test("the owner blocks a member, whose profile is hidden and comes back whole", 
   assert.equal((await list(f.other)).status, 403);
   assert.equal((await f.post(listPath, {}, operator)).status, 405);
   assert.deepEqual(await (await list({ cookie: operator.cookie })).json(), { accounts: [] });
-  assert.equal((await (await f.call("/api/session", { headers: f.auth })).json()).blocked, undefined);
+  assert.equal(
+    ((await (await f.call("/api/session", { headers: f.auth })).json()) as { blocked?: boolean }).blocked,
+    undefined,
+  );
   for (const headers of [
     f.other,
     { cookie: operator.cookie },
@@ -859,7 +862,7 @@ test("the owner blocks a member, whose profile is hidden and comes back whole", 
     assert.equal((await f.save(upload(), headers)).status, 403);
     const sessionReply = await f.call("/api/session", { headers });
     assert.equal(sessionReply.status, 200);
-    assert.equal((await sessionReply.json()).blocked, true);
+    assert.equal(((await sessionReply.json()) as { blocked?: boolean }).blocked, true);
   }
   assert.equal((await f.post("/api/logout", {}, again)).status, 200);
   assert.deepEqual(await (await f.call(author)).json(), {
@@ -875,7 +878,10 @@ test("the owner blocks a member, whose profile is hidden and comes back whole", 
 
   assert.deepEqual(await (await block(false)).json(), { blocked: false });
   assert.deepEqual(await (await list({ cookie: operator.cookie })).json(), { accounts: [] });
-  assert.equal((await (await f.call("/api/session", { headers: f.auth })).json()).blocked, undefined);
+  assert.equal(
+    ((await (await f.call("/api/session", { headers: f.auth })).json()) as { blocked?: boolean }).blocked,
+    undefined,
+  );
   assert.deepEqual((await f.owner()).profile, before);
   assert.deepEqual(await (await f.call(author)).json(), before);
   assert.equal((await f.call(before.avatarRef!)).status, 200);

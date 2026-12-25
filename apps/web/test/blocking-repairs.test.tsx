@@ -124,7 +124,7 @@ test("Study and Karaoke show the shared restricted sentence without reading a he
   dispose();
 
   setAccountRestricted(false);
-  vi.stubGlobal("fetch", async (url) => {
+  vi.stubGlobal("fetch", async (url: string | URL | Request) => {
     if (String(url) === "/api/session")
       return Response.json({ authenticated: true, mossAddress: wallet, blocked: true });
     throw Error("unexpected");

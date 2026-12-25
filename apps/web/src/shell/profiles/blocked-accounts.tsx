@@ -32,7 +32,7 @@ function BlockedList(props: { current: () => boolean; transport?: typeof fetch }
     void (props.transport ?? fetch)("/api/profile/operator/blocked", {
       cache: "no-store", credentials: "same-origin", redirect: "error", signal, headers: { accept: "application/json" },
     })
-      .then((response) => (response.ok ? response.json() : null))
+      .then((response) => (response.ok ? (response.json() as Promise<{ accounts?: unknown }>) : null))
       .then((body: { accounts?: unknown } | null) => {
         if (signal.aborted || !props.current() || !Array.isArray(body?.accounts)) return;
         setAccounts(
