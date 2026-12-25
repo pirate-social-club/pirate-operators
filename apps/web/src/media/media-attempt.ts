@@ -643,6 +643,7 @@ export class MediaAttemptController {
    * again. Nothing is withdrawn: that would take down the post. */
   openNew() {
     return this.exclusive(async (active) => {
+      const wasReady = this.record?.status?.state === "ready";
       let answered = false;
       // A reconnect hold is not retried here, as in an automatic restore. For a
       // video the host had, asking retries nothing, and the answer ends the hold.
@@ -653,7 +654,11 @@ export class MediaAttemptController {
         } catch (error) {
           if (!mediaHeldByHost(this.record)) throw error;
         }
-      if (!mediaHeldByHost(this.record)) return this.record;
+      // Keep a post in flight across reload, including the read that first
+      // finds it ready. A later visit can start a new video.
+      if (!mediaHeldByHost(this.record) ||
+          (this.record?.status?.steps?.length && (!wasReady || this.record.status.state !== "ready")))
+        return this.record;
       active.assert();
       if (answered) await this.ports.storage.remove();
       this.forget(active);
@@ -909,6 +914,12 @@ export class MediaAttemptController {
   }
   async startOver() {
     const record = this.require();
+    // Leave the host's post alone. makeRoom checks it again before replacing
+    // the saved copy with the next video.
+    if (mediaHeldByHost(record) && record.status?.steps?.length) {
+      if (this.busy) throw new Error("A video command is already in progress");
+      return this.forget(this.fence());
+    }
     const rejectedBeforeCommit =
       record.rejection &&
       !record.status &&

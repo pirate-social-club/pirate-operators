@@ -257,6 +257,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     !disposed &&
     previewEligibility === true &&
     document.visibilityState !== "hidden";
+  const leaveAfterUpload = () =>
+    mediaHeldByHost(controller.current) && !controller.current?.status?.steps?.length;
   const operations: ComposerOperations = {
     async restore(signal) {
       try {
@@ -336,9 +338,8 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
         }
         signal.throwIfAborted();
         await controller.submit();
-        // Paper Flows/Posts/Video: the author leaves for the community page once
-        // the host has the video. It shows there when ready.
-        return { posted: mediaHeldByHost(controller.current) };
+        // Older hosts stop at upload. Keep a detailed receipt open for polling.
+        return { posted: leaveAfterUpload() };
       } finally {
         signal.removeEventListener("abort", abort);
       }
@@ -350,7 +351,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     },
     async refresh() {
       await controller.refresh();
-      return mediaHeldByHost(controller.current);
+      return leaveAfterUpload();
     },
     canCapture: (context) =>
       Boolean(props.accountId && props.communityId && approvedFor(context)),
@@ -368,7 +369,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
         !context.record?.authenticationHold &&
           (context.record?.pending ||
             context.record?.status?.state === "receiving" ||
-            mediaHeldByHost(context.record)),
+            (mediaHeldByHost(context.record) && context.record?.status?.state !== "ready")),
       ),
     onPosted: exit,
     onExit: exit,
@@ -557,6 +558,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     reviewVisible: () => file() !== null && !record(),
     uploadUnconfirmed: () => Boolean(record()?.pending),
     uploading,
+    canPostAnother: () => snapshot().matches("retained"),
     canStartOver: () =>
       !busy() && mediaMayStartOver(record()),
     // The stop is saved before the status read, so a failed read changes nothing.

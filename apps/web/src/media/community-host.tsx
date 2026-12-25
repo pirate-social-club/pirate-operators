@@ -338,7 +338,8 @@ function CommunityHostView(
   /** On the chain and not listed yet: the saved copy has nothing left to do. */
   const onChain = () => {
     const job = r.record()?.job;
-    return !!job && songSavedOnServer(job) && capability().allowed;
+    return !!job && !(job.steps && waitingForFeed() && !reconcileTimedOut()) &&
+      songSavedOnServer(job) && capability().allowed;
   };
   /** Posted and not seen in the list yet: it says so, whatever the job does next. */
   const awaitingList = () => {

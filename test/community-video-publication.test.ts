@@ -335,6 +335,12 @@ test(
       publicationConsent: "pirate.public-video/1",
     });
     assert.equal(adds, 1);
+    const report = async () => (await f.service.status(record.id, actor)).steps!;
+    const saving = await report();
+    assert.deepEqual(saving.map(({ key, state }) => [key, state]), [
+      ["converting", "done"], ["saving", "current"], ["publishing", "todo"],
+    ]);
+    assert.ok(saving[1]!.startedAt);
     // The reply to the first pin was lost. A quick look is asked for, and it
     // finds that pin instead of adding the file again.
     assert.equal(wakes.at(-1), 2);
@@ -346,6 +352,9 @@ test(
       (await f.service.status(record.id, actor)).state,
       "processing",
     );
+    const publishing = await report();
+    assert.deepEqual(publishing.map(step => step.state), ["done", "done", "current"]);
+    assert.ok(publishing[2]!.startedAt);
     // The first look came right after the send. Four more are asked for, then
     // the sweep decides, and none of them sends another transaction.
     wakes.splice(0, wakes.length - 1);
@@ -356,6 +365,10 @@ test(
     posts.mine();
     await f.service.process(record.id);
     assert.equal(posts.broadcasts() - songSends, 1);
+
+    const done = await report();
+    assert.deepEqual(done.map(step => step.state), ["done", "done", "done"]);
+    assert.deepEqual(done.map(step => step.startedAt), publishing.map(step => step.startedAt));
 
     const { goldskyVideo, readVideoRevisions, matchVideoRoutine } =
       await import("../packages/community-media/video-post.ts");

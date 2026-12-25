@@ -10,7 +10,7 @@ import { publishedKaraokeManifest } from "../packages/karaoke/published-manifest
 import type { PublicReadPorts } from "./community-public.ts";
 import { ALIGNMENT_RETRY_MS } from "./karaoke-auto-alignment.ts";
 import { KARAOKE_MAX_SEGMENT_MS, publishedLyrics } from "./karaoke-song.ts";
-import { triesSpent } from "./karaoke-tries.ts";
+import { lostAndSpent } from "./karaoke-tries.ts";
 import { songChangeKey } from "./song-changes.ts";
 
 /** Raise this when publishedKaraokeManifest accepts other songs than before:
@@ -96,7 +96,7 @@ export async function songsWithoutKaraoke(
     .prepare(
       `SELECT DISTINCT a.post_id ${currentAlignments}
       AND (a.state='unavailable'
-        OR ((a.state='uncertain' OR (a.state='running' AND COALESCE(a.started_at,0)<=?)) AND ${triesSpent}) OR (a.state='complete' AND k.value='"unusable"'))
+        OR ${lostAndSpent} OR (a.state='complete' AND k.value='"unusable"'))
       ORDER BY a.post_id`,
     )
     .bind(communityId, nowMs - ALIGNMENT_RETRY_MS)
