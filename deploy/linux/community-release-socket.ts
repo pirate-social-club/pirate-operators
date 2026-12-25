@@ -27,6 +27,8 @@ export async function listenCommunityRelease(
   writerRoomFile?: string,
   /** The installation's state folder, whose databases a community copy needs room for. */
   state?: string,
+  /** Whether the page at the .eth name is overdue. Absent without such a page. */
+  ensOverdue?: () => Promise<boolean>,
 ) {
   const file = communityPinSocket(readbackKeyFile);
   await privateDirectory(dirname(file));
@@ -52,7 +54,8 @@ export async function listenCommunityRelease(
           res
             .writeHead(200, { "content-type": "application/json", "cache-control": "no-store" })
             .end(JSON.stringify({ ...disk, ...(writer === "full" ? { writerFull: true } : {}),
-              ...(writerBeside && writer === "unknown" ? { writerUnknown: true } : {}) }));
+              ...(writerBeside && writer === "unknown" ? { writerUnknown: true } : {}),
+              ...(await ensOverdue?.() ? { ensOverdue: true } : {}) }));
           return;
         }
         if (

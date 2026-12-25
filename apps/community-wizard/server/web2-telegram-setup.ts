@@ -45,9 +45,12 @@ export interface Web2TelegramBotView {
   cleanupCustodyMissing?: boolean;
   connectedAt?: number;
   disconnectedAt?: number;
+  /** The owner skipped the step that asks for a first bot. */
+  stepSkipped?: true;
 }
 
 export type Web2TelegramOutcome =
+  | { action: "telegram-skip"; state: "skipped" }
   | {
       action: "telegram-connect";
       state: "connected";
@@ -145,6 +148,8 @@ interface PersistedTelegramState {
   pendingCleanups?: PendingCleanup[];
   connectedAt?: number;
   disconnectedAt?: number;
+  /** Asked once for each community, also after a new setup link or another browser. */
+  stepSkipped?: true;
   updatedAt: number;
 }
 
@@ -731,6 +736,8 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
   }
 
   function toView(state: PersistedTelegramState): Web2TelegramBotView {
+    // Only the first bot is asked for.
+    const skipped = state.stepSkipped === true && state.generation === 0 ? { stepSkipped: true as const } : {};
     if (state.state === "disconnected" && state.pendingCandidate) {
       return {
         state: "pending",
@@ -739,6 +746,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         username: state.pendingCandidate.username,
         ...(hasCleanupPending(state) ? { cleanupPending: true } : {}),
         ...(hasCleanupCustodyMissing(state) ? { cleanupCustodyMissing: true } : {}),
+        ...skipped,
       };
     }
     return {
@@ -762,6 +770,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
       ...(state.disconnectedAt !== undefined
         ? { disconnectedAt: state.disconnectedAt }
         : {}),
+      ...skipped,
     };
   }
 
@@ -775,6 +784,12 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     context: { origin?: string | null },
   ): Promise<Web2TelegramOutcome> {
     let current = await loadState();
+
+    if (action === "telegram-skip") {
+      exact(body, []);
+      if (!current.stepSkipped) await saveState({ ...current, stepSkipped: true, updatedAt: clock() });
+      return { action, state: "skipped" };
+    }
 
     if (action === "telegram-connect") {
       exact(body, ["botToken", "requestId", "baseGeneration"]);

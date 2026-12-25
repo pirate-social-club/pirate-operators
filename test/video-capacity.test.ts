@@ -9,6 +9,7 @@ import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstr
 import { openCommunityPinExecutor } from "../deploy/linux/community-publication-pins.ts";
 import { communityPinSocket } from "../deploy/linux/community-release-path.ts";
 import { listenCommunityRelease } from "../deploy/linux/community-release-socket.ts";
+import { ensRenewalOverdue } from "../deploy/linux/community-ens-overdue.ts";
 import { postRoomAfterUpgrade, readPostRoom } from "../deploy/linux/community-post-room.ts";
 import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
 import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, postRoom, readMediaDisk, uploadsLeave } from "../packages/community-media/room.ts";
@@ -265,6 +266,38 @@ test("the host answers with the free disk less a reserve for the site", async (t
   assert.ok(Math.abs(below - Math.max(0, DISK_RESERVE - free)) < 1024 ** 3);
   assert.deepEqual(mediaDisk(DISK_RESERVE - 7, 0), { bytes: 0, uploads: 0, below: 7 });
   assert.deepEqual(mediaDisk(DISK_RESERVE + 7, 0), { bytes: 7, uploads: 0, below: 0 });
+});
+
+// Ways to fail: the owner is told of a .eth page that was renewed yesterday or never published, or not of one that is
+// overdue or whose record is damaged; a site without a .eth name asks for one.
+test("the host says that the .eth page was not renewed for two days", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "ens-"));
+  t.after(() => rm(folder, { recursive: true }));
+  const origin = "https://fixture.test", file = join(folder, "web2-ens-mirror-original.json");
+  const overdue = async (named: boolean) => {
+    const key = join(folder, "readback");
+    const listener = await listenCommunityRelease(key, origin, async () => new Response(null, { status: 503 }), undefined, folder,
+      false, undefined, undefined, named ? () => ensRenewalOverdue(folder) : undefined);
+    try {
+      return (await readMediaDisk({ fetch: (request: Request) => socketFetch(communityPinSocket(key), request) } as Fetcher, origin))!.ensOverdue === true;
+    } finally { await listener.close(); }
+  };
+  const record = (hoursAgo: number | null) => writeFile(file, JSON.stringify({ schema: "pirate.web2-ens-mirror-original/1", revision: 1,
+    communityId: null, canonicalOrigin: null, ens: null, check: null, published: hoursAgo === null ? null : {
+      ipns: "k51qzi5uqu5dlvj2baxnqndepeb86cbk3ng7n3i46uzyxzyqj2xjonzllnv0v8",
+      rootCid: "bafybeigdyrzt5sfp7udm7hu76uh7y26nf3efuylqabf3oclgtqy55fbzdi",
+      carSha256: "c".repeat(64), sourceCommit: "d".repeat(40), publishedAt: Math.floor(Date.now() / 1000) - hoursAgo * 3600,
+    } }), { mode: 0o600 });
+  assert.equal(await overdue(true), false, "nothing published yet");
+  await record(null);
+  assert.equal(await overdue(true), false);
+  await record(30);
+  assert.equal(await overdue(true), false);
+  await record(49);
+  assert.equal(await overdue(true), true);
+  assert.equal(await overdue(false), false);
+  await writeFile(file, "{");
+  assert.equal(await overdue(true), true);
 });
 
 // Ways to fail: uploads fill the disk and the next copy is refused, at once or when the

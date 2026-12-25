@@ -34,6 +34,15 @@ class WriterSteps(Record):
             raise Stop("live_writer_unreadable")
         return status, row
 
+    def writer_ready(self):
+        """The writer's public values, or a stop until it can sell a Live for this site."""
+        status, seen = self.writer_command("--status")
+        require(status == 0 and seen.get("status") == "ready", "live_writer_not_ready", writer=seen.get("status"),
+                next=f"{seen.get('say', '')} Paid Live can only be chosen now, so setup waits for it. "
+                     "Run setup again when the writer is ready.".strip())
+        require(seen["site"] == self.c["hostname"], "live_writer_for_another_site", site=seen["site"])
+        return seen["public"]
+
     def writer(self, services):
         """The writer's public values for the policy, once it can sell a Live.
         After the review only the reviewed values count, also while it is away."""
@@ -43,12 +52,7 @@ class WriterSteps(Record):
         if "prepare" in self.done:
             require("writer" in self.done, "inputs_changed_after_prepare")
             return self.done["writer"]
-        status, seen = self.writer_command("--status")
-        require(status == 0 and seen.get("status") == "ready", "live_writer_not_ready", writer=seen.get("status"),
-                next=f"{seen.get('say', '')} Paid Live can only be chosen now, so setup waits for it. "
-                     "Run setup again when the writer is ready.".strip())
-        require(seen["site"] == self.c["hostname"], "live_writer_for_another_site", site=seen["site"])
-        public = seen["public"]
+        public = self.writer_ready()
         networks = json.loads(self.docker("network", "inspect", self.done["measure"]["network"])[1])
         ranges = [row["Subnet"] for row in networks[0]["IPAM"]["Config"] if ":" not in row["Subnet"]]
         require(len(ranges) == 1, "docker_network_conflict")

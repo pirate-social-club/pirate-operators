@@ -72,6 +72,8 @@ export function LiveNotifications(props: {
       };
     if (item.kind === "site_job_failing" && item.job === "media_space")
       return { ...shared, tone: "problem", text: "The server’s disk is nearly full or can’t be read, so new videos and songs have to wait. The space that is left is kept for the next upgrade. Free some disk space or use a larger disk." };
+    if (item.kind === "site_job_failing" && item.job === "ens_page")
+      return { ...shared, tone: "problem", text: "Your .eth page wasn’t renewed for two days. If this goes on, it stops opening. Look at its name in setup’s Settings." };
     if (item.kind === "site_job_failing" && item.job === "live_storage")
       return { ...shared, tone: "problem", text: "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server." };
     if (item.kind === "site_job_failing")
@@ -82,6 +84,16 @@ export function LiveNotifications(props: {
         tone: "problem",
         text: "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.",
       };
+    if (item.kind === "dances_waiting") {
+      const days = Math.floor((item.firstEndsAt - Date.now()) / 86_400_000),
+        left = days > 1 ? `in ${days} days` : days === 1 ? "in 1 day" : "today";
+      return {
+        ...shared,
+        tone: "neutral",
+        text: item.count === 1 ? `1 dance to review. It expires ${left}.` : `${item.count} dances to review. The first expires ${left}.`,
+        href: danceUrl(new URL(location.href), props.communityId, { kind: "queue" }).href,
+      };
+    }
     if (item.kind === "video_failed")
       return {
         ...shared,
