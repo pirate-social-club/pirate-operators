@@ -1276,7 +1276,7 @@ function dependencies(
               privatePractice,
               ordinaryPublicReads,
               async () => (await readHistory()).at(-1)!,
-              undefined,
+              env.CLOCK_NOW,
               keptSongs && { kept: keptSongs, showing: kept === "reused" },
               danceDb,
             )
@@ -4558,7 +4558,7 @@ function withWeb2Dance(
         practice,
         resolvedReads,
         freshAuthority(ports, deployment),
-        ports.now,
+        ports.now ?? env.CLOCK_NOW,
       ),
     };
   }

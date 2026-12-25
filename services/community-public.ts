@@ -5,10 +5,12 @@ import type { PublicSongView } from "../packages/community/application-api.ts";
 import { awaitingCatalog } from "../packages/community/confirmed-post.ts";
 import { songArtworkUrl } from "../packages/community/song-artwork.ts";
 import {
+  consumeDailyMediaCacheBudget,
   ipfsNotBeforeKey,
   noteMediaNotBefore,
   noteMediaNotBeforeSync,
 } from "./media-cache-state.ts";
+import { DAILY_FETCH_BACK_BYTES } from "../packages/community-media/room.ts";
 import {
   fetchPublicIpfs,
   readBoundedStream,
@@ -38,9 +40,12 @@ import {
   abortableTransport,
   bucketOfPublicIpfsCache,
   DOWNLOAD_SHARE_BUDGET_MS,
+  forgetLowRoomBytes,
   hasPublicIpfsWriteBackRoom,
   publicIpfsCacheKey,
+  readLowRoomBytes,
   readOnlyPublicIpfsCache,
+  rememberLowRoomBytes,
   shareBucketDownload,
   VERIFIED_R2_TTL_MS,
   verifyPublicIpfsBytes,
@@ -78,9 +83,10 @@ function rememberVerifiedR2Audio(bucket: R2Bucket, key: string, entry: VerifiedR
   }
 }
 
-/** Ends a warm local R2 verification entry immediately when a file is dropped from disk. */
+/** Ends warm local R2 verification and any low-room RAM copy immediately when a file is dropped from disk. */
 export function forgetVerifiedR2Audio(bucket: R2Bucket, key: string) {
   verifiedR2Audio.get(bucket)?.delete(key);
+  forgetLowRoomBytes(bucket, key);
 }
 
 function etagMatches(header: string | null, etag: string) {
@@ -100,6 +106,8 @@ export interface PublicReadPorts {
   transport?: IpfsTransport;
   contentCache?: PublicIpfsCache;
   now?: () => number;
+  /** Daily remote fetch-back allowance in bytes; defaults to DAILY_FETCH_BACK_BYTES. */
+  dailyFetchBackBytes?: number;
   /** Keeps work alive after the answer, as waitUntil does. */
   background?: (work: Promise<unknown>) => void;
   configurationHistory?: () => Promise<readonly CommunityConfig[]>;
@@ -916,6 +924,94 @@ export async function publicSongResource(
           }
           return { bytes: localBytes, fetchedBack: false };
         }
+        const lowRoom = readLowRoomBytes(r2, cacheKey, {
+          uri: audio.uri,
+          sha256: audio.sha256,
+          byteLength: audio.byteLength,
+          now: now(),
+        });
+        if (lowRoom) {
+          const canWriteBack =
+            ports.contentCache &&
+            (await hasPublicIpfsWriteBackRoom(
+              ports.contentCache,
+              lowRoom.byteLength,
+            ));
+          if (!canWriteBack) {
+            try {
+              if (provedAudio) {
+                await provedAudio.revalidate();
+              } else {
+                const change = await songChange(
+                  db,
+                  record.post.communityId,
+                  record.post.postId,
+                );
+                insist(!change.withdrawnAt, "public_song_not_found", 404);
+              }
+            } catch (error) {
+              forgetLowRoomBytes(r2, cacheKey);
+              throw error;
+            }
+            return { bytes: lowRoom, fetchedBack: false };
+          }
+          let fresh: SharedSongResult["changedFresh"];
+          if (provedAudio?.verifyFresh) {
+            fresh = await provedAudio.verifyFresh();
+            const freshAudio = fresh.record.post.media.find(
+              (m) => m.role === "audio",
+            )!;
+            if (
+              freshAudio.uri !== audio.uri ||
+              freshAudio.sha256 !== audio.sha256 ||
+              freshAudio.byteLength !== audio.byteLength
+            ) {
+              forgetLowRoomBytes(r2, cacheKey);
+              return {
+                bytes: new Uint8Array(0),
+                fetchedBack: false,
+                changedFresh: fresh,
+              };
+            }
+          }
+          const activeRevalidate = fresh?.revalidate ?? provedAudio?.revalidate;
+          let wroteBack = false;
+          try {
+            await ports.contentCache!.write(audio.uri, audio.sha256, lowRoom);
+            wroteBack = true;
+          } catch {
+            wroteBack = false;
+          }
+          try {
+            if (activeRevalidate) {
+              await activeRevalidate();
+            } else {
+              const change = await songChange(
+                db,
+                record.post.communityId,
+                record.post.postId,
+              );
+              insist(!change.withdrawnAt, "public_song_not_found", 404);
+            }
+          } catch (error) {
+            forgetLowRoomBytes(r2, cacheKey);
+            if (wroteBack) {
+              forgetVerifiedR2Audio(r2, cacheKey);
+              await r2.delete(cacheKey).catch(() => {});
+              forgetVerifiedR2Audio(r2, cacheKey);
+            }
+            throw error;
+          }
+          if (wroteBack) {
+            forgetLowRoomBytes(r2, cacheKey);
+            await noteMediaNotBefore(db, notBeforeKey, now(), true);
+          }
+          return {
+            bytes: lowRoom,
+            fetchedBack: wroteBack,
+            revalidate: activeRevalidate,
+          };
+        }
         // Dropped or corrupted local copy: take one fresh look at the chain
         // before fetching or writing back, never relying on a kept proof.
         forgetVerifiedR2Audio(r2, cacheKey);
@@ -937,6 +1033,15 @@ export async function publicSongResource(
             };
           }
         }
+        const allowedBudget = await consumeDailyMediaCacheBudget(
+          db,
+          record.post.communityId,
+          "fetchBack",
+          audio.byteLength,
+          now(),
+          ports.dailyFetchBackBytes ?? DAILY_FETCH_BACK_BYTES,
+        );
+        insist(allowedBudget, "media_fetch_back_budget_exhausted", 503);
         const { bytes } = await fetchPublicIpfs(
           audio.uri,
           audio.sha256,
@@ -989,6 +1094,14 @@ export async function publicSongResource(
           // Persist "not before" inside the shared flight so an abandoned viewer
           // never leaves a freshly restored file unprotected.
           await noteMediaNotBefore(db, notBeforeKey, now(), true);
+        } else {
+          rememberLowRoomBytes(r2, cacheKey, {
+            bytes,
+            uri: audio.uri,
+            sha256: audio.sha256,
+            byteLength: audio.byteLength,
+            now: now(),
+          });
         }
         return {
           bytes,

@@ -48,6 +48,108 @@ export function readOnlyPublicIpfsCache(
 /** Warm local R2 verification holds for one hour before the next read re-hashes the whole file. */
 export const VERIFIED_R2_TTL_MS = 60 * 60 * 1000;
 
+/** Short-lived in-memory reuse of verified remote downloads when disk room is
+ * below the write-back margin, so successive seeks do not re-download the whole file. */
+export const LOW_ROOM_REUSE_TTL_MS = 5 * 60 * 1000;
+export const LOW_ROOM_REUSE_MAX_BYTES = 64 * 1024 * 1024;
+
+interface LowRoomEntry {
+  readonly bytes: Uint8Array<ArrayBuffer>;
+  readonly uri: string;
+  readonly sha256: Hex;
+  readonly byteLength: number;
+  readonly storedAt: number;
+}
+
+const lowRoomByBucket = new WeakMap<R2Bucket, Map<string, LowRoomEntry>>();
+
+function pruneLowRoomBucket(map: Map<string, LowRoomEntry>, now: number) {
+  let total = 0;
+  for (const [k, entry] of map) {
+    if (now < entry.storedAt || now - entry.storedAt >= LOW_ROOM_REUSE_TTL_MS) {
+      map.delete(k);
+    } else {
+      total += entry.bytes.byteLength;
+    }
+  }
+  while (total > LOW_ROOM_REUSE_MAX_BYTES && map.size > 0) {
+    const oldestKey = map.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = map.get(oldestKey)!;
+    total -= oldest.bytes.byteLength;
+    map.delete(oldestKey);
+  }
+}
+
+export function rememberLowRoomBytes(
+  bucket: R2Bucket,
+  key: string,
+  entry: {
+    readonly bytes: Uint8Array;
+    readonly uri: string;
+    readonly sha256: Hex;
+    readonly byteLength: number;
+    readonly now: number;
+  },
+) {
+  if (
+    entry.bytes.byteLength !== entry.byteLength ||
+    entry.byteLength <= 0 ||
+    entry.byteLength > LOW_ROOM_REUSE_MAX_BYTES ||
+    !Number.isSafeInteger(entry.now) ||
+    entry.now <= 0
+  ) {
+    return;
+  }
+  let map = lowRoomByBucket.get(bucket);
+  if (!map) {
+    map = new Map();
+    lowRoomByBucket.set(bucket, map);
+  }
+  map.delete(key);
+  map.set(key, {
+    bytes: Uint8Array.from(entry.bytes),
+    uri: entry.uri,
+    sha256: entry.sha256,
+    byteLength: entry.byteLength,
+    storedAt: entry.now,
+  });
+  pruneLowRoomBucket(map, entry.now);
+}
+
+export function readLowRoomBytes(
+  bucket: R2Bucket,
+  key: string,
+  expected: {
+    readonly uri: string;
+    readonly sha256: Hex;
+    readonly byteLength: number;
+    readonly now: number;
+  },
+): Uint8Array<ArrayBuffer> | undefined {
+  const map = lowRoomByBucket.get(bucket);
+  if (!map) return undefined;
+  const entry = map.get(key);
+  if (!entry) return undefined;
+  if (
+    entry.uri !== expected.uri ||
+    entry.sha256 !== expected.sha256 ||
+    entry.byteLength !== expected.byteLength ||
+    expected.now < entry.storedAt ||
+    expected.now - entry.storedAt >= LOW_ROOM_REUSE_TTL_MS
+  ) {
+    map.delete(key);
+    return undefined;
+  }
+  map.delete(key);
+  map.set(key, entry);
+  return entry.bytes;
+}
+
+export function forgetLowRoomBytes(bucket: R2Bucket, key: string) {
+  lowRoomByBucket.get(bucket)?.delete(key);
+}
+
 /** Independent wall-clock budget for one shared cold download across gateway retries. */
 export const DOWNLOAD_SHARE_BUDGET_MS = 36_000;
 const DOWNLOAD_LOOK_MS = 25;

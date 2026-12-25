@@ -89,6 +89,7 @@ export interface PublicPageLook {
     songRevision: number,
     head: VideoHead | undefined,
     read: () => Promise<PublishedMediaSong>,
+    knownKey?: string,
   ): Promise<PublishedMediaSong>;
 }
 
@@ -115,10 +116,10 @@ export function createPublicPageLook(
       }
       return pinned;
     },
-    async song(songKey, songRevision, head, read) {
+    async song(songKey, songRevision, head, read, knownKey = "") {
       const base = `${songKey}:${songRevision}`;
       if (!shared.has(base)) return read();
-      const key = `${base}:${head ? `${head.blockNumber}:${head.blockHash}` : "none"}`;
+      const key = `${base}:${head ? `${head.blockNumber}:${head.blockHash}` : "none"}:${knownKey}`;
       let pending = songs.get(key);
       if (!pending) {
         pending = watched(read);
@@ -156,10 +157,13 @@ export class CommunityMedia {
           durationSamples: record.publicSong.durationSamples,
         }
       : undefined;
+    const knownKey = knownDuration
+      ? `${knownDuration.postId}:${knownDuration.manifestSha256}:${knownDuration.audioSha256}:${knownDuration.durationSamples}`
+      : "";
     const read = () =>
       this.ports.song(record.songKey, record.songRevision, head, knownDuration);
     const song = page
-      ? await page.song(record.songKey, record.songRevision, head, read)
+      ? await page.song(record.songKey, record.songRevision, head, read, knownKey)
       : await read();
     requireMedia(
       song.communityId === record.communityId &&
@@ -418,6 +422,22 @@ export class CommunityMedia {
       410,
     );
     if (!evenInactive) await this.actor({ accountId: record.accountId });
+    if (record.publicSong) {
+      // Reject clips with invalid or out-of-range duration bindings before any
+      // chain song projection or audio download.
+      requireMedia(
+        Number.isSafeInteger(record.publicSong.durationSamples) &&
+          record.publicSong.durationSamples > 0 &&
+          Number.isSafeInteger(record.startSample) &&
+          record.startSample >= 0 &&
+          Number.isSafeInteger(record.durationSamples) &&
+          record.durationSamples > 0 &&
+          record.startSample + record.durationSamples <=
+            record.publicSong.durationSamples,
+        "media_song_revision_changed",
+        409,
+      );
+    }
     const song = await this.song(record, head, page);
     if (record.publicSong) {
       requireMedia(

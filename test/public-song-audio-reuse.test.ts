@@ -1271,7 +1271,21 @@ test(
         now: () => futureNow,
         posting: () => ({ config, publisher: web2Publisher }),
         pin: async () => Response.json({ storage: "held" }),
-        transport: async () => new Response(fullAudio),
+        transport: async (request) => {
+          const range = request.headers.get("range");
+          const match = range ? /^bytes=(\d+)-(\d+)$/.exec(range) : null;
+          if (match) {
+            const start = Number(match[1]);
+            const end = Math.min(Number(match[2]), fullAudio.length - 1);
+            return new Response(new Uint8Array(fullAudio.subarray(start, end + 1)), {
+              status: 206,
+              headers: {
+                "content-range": `bytes ${start}-${end}/${fullAudio.length}`,
+              },
+            });
+          }
+          return new Response(fullAudio);
+        },
         cacheLimitBytes: 0,
       });
     // Staging (priority 0) then cached song audio (priority 1).

@@ -243,10 +243,28 @@ export async function web2SongChain(recognition: RecognitionProfile, options: {c
       const slow = slowDocuments.get((req.url ?? "").slice("/ipfs/".length));
       if (slow) await new Promise((done) => setTimeout(done, slow));
       const bytes = contents.get((req.url ?? "").slice("/ipfs/".length));
-      res.writeHead(bytes ? 200 : 404);
-      res.end(
-        bytes ? Buffer.from(bytes) : "missing explicit simulated IPFS object",
-      );
+      if (!bytes) {
+        res.writeHead(404);
+        res.end("missing explicit simulated IPFS object");
+        return;
+      }
+      const range = req.headers.range;
+      const match =
+        typeof range === "string" ? /^bytes=(\d+)-(\d+)$/.exec(range) : null;
+      if (match) {
+        const start = Number(match[1]);
+        const end = Math.min(Number(match[2]), bytes.length - 1);
+        if (start >= 0 && start <= end && start < bytes.length) {
+          res.writeHead(206, {
+            "content-range": `bytes ${start}-${end}/${bytes.length}`,
+            "content-length": String(end - start + 1),
+          });
+          res.end(Buffer.from(bytes.subarray(start, end + 1)));
+          return;
+        }
+      }
+      res.writeHead(200);
+      res.end(Buffer.from(bytes));
     } catch (error) {
       res.writeHead(503);
       res.end(String(error));

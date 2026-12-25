@@ -17,14 +17,18 @@
  * Every deletion requires the exact three checks within TRIM_MS (15 s):
  * storage confirms holding the pin -> uncached external readback verifies
  * bytes/digest/CID -> storage confirms holding the pin again. */
+import { sha256 as viemSha256 } from "viem";
 import type { PrivateKeyAccount } from "viem/accounts";
 import {
   bytes32,
-  CommunityError,
   object,
 } from "../packages/community/common.ts";
 import {
-  fetchPublicIpfs,
+  FINAL_GATEWAY_TIMEOUT_MS,
+  preparePin,
+  PRIMARY_GATEWAY_TIMEOUT_MS,
+  publicGateways,
+  readBoundedStream,
   type IpfsTransport,
   type PinIntent,
 } from "../packages/community/ipfs.ts";
@@ -35,10 +39,17 @@ import {
 } from "../packages/community-media/contracts.ts";
 import type { MediaRepository } from "../packages/community-media/repository.ts";
 import {
+  DAILY_TRIM_PROBE_BYTES,
   MEDIA_CACHE_MIN_AGE_MS,
   POST_ROOM_LOW,
   PUBLISHED_MEDIA_CACHE_BYTES,
+  TRIM_PROBE_MAX_BYTES,
 } from "../packages/community-media/room.ts";
+import {
+  MediaError,
+  outOfTime,
+  terminal,
+} from "../packages/community-media/validation.ts";
 import {
   videoPinRequest,
   type HeldRole,
@@ -47,11 +58,15 @@ import {
 import { forgetVerifiedLocalVideo } from "./community-video-publication.ts";
 import { forgetVerifiedR2Audio } from "./community-public.ts";
 import {
+  clearMediaCacheRecoveryNeeded,
   clearMediaCacheRefusal,
   CLOCK_BACKWARD_TOLERANCE_MS,
   CLOCK_FORWARD_JUMP_MS,
+  consumeDailyMediaCacheBudget,
   forgetMediaNotBefore,
   ipfsNotBeforeKey,
+  isMediaCacheRecoveryNeeded,
+  markMediaCacheRecoveryNeeded,
   noteMediaNotBefore,
   noteStagingTrimmed,
   readMediaCacheClock,
@@ -67,10 +82,23 @@ import {
 } from "./media-cache-state.ts";
 import { publicIpfsCacheKey } from "./public-ipfs-cache.ts";
 
-/** Both storage questions and external readback share one budget, well inside
- * the scheduler's 30-second lease. */
+/** Both storage questions and the short range probe share one budget, well
+ * inside the scheduler's 30-second lease. */
 const TRIM_MS = 15_000;
 const STORAGE_ASK_MS = 5_000;
+
+export interface TrimClock {
+  readonly now: () => number;
+  readonly after: (ms: number, onEnd: () => void) => () => void;
+}
+
+const defaultTrimClock: TrimClock = {
+  now: () => performance.now(),
+  after(ms, onEnd) {
+    const timer = setTimeout(onEnd, Math.max(0, ms));
+    return () => clearTimeout(timer);
+  },
+};
 
 export interface PublishedMediaCachePorts {
   db: D1Database;
@@ -88,6 +116,12 @@ export interface PublishedMediaCachePorts {
   diskRoom?: () => Promise<number | undefined>;
   /** Upper bound on cached published bytes; defaults to PUBLISHED_MEDIA_CACHE_BYTES (20 GiB). */
   cacheLimitBytes?: number;
+  /** Daily gateway probe allowance in bytes; defaults to DAILY_TRIM_PROBE_BYTES. */
+  dailyTrimProbeBytes?: number;
+  /** Optional monotonic clock/timer for bounded deterministic tests. */
+  trimClock?: TrimClock;
+  /** Optional random offset picker in `[0, maxStart]` for deterministic tests. */
+  randomOffset?: (maxStart: number) => number;
 }
 
 type CacheCandidate =
@@ -116,6 +150,18 @@ type CacheCandidate =
       readonly uploadedAt: 0;
     }
   | {
+      readonly kind: "video_legacy";
+      readonly priority: 1;
+      readonly retryKey: string;
+      readonly notBeforeKey: string;
+      readonly record: MediaRecord;
+      readonly postId: string;
+      readonly objectKey: string;
+      readonly intent: PinIntent;
+      readonly bytes: number;
+      readonly uploadedAt: number;
+    }
+  | {
       readonly kind: "song_cache";
       readonly priority: 1;
       readonly retryKey: string;
@@ -131,22 +177,23 @@ type ResolvedCandidate = CacheCandidate & { readonly notBefore: number };
 
 /** Ends the wait after this time, also when the work does not heed its signal. */
 async function within<T>(
+  clock: TrimClock,
   ms: number,
   work: (signal: AbortSignal) => Promise<T>,
 ): Promise<T> {
   const stop = new AbortController();
-  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancel: (() => void) | undefined;
   const ended = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
+    cancel = clock.after(Math.max(0, ms), () => {
       const error = new Error("media_trim_time_over");
       stop.abort(error);
       reject(error);
-    }, Math.max(0, ms));
+    });
   });
   try {
     return await Promise.race([work(stop.signal), ended]);
   } finally {
-    clearTimeout(timer);
+    cancel?.();
   }
 }
 
@@ -194,7 +241,7 @@ function audioFromManifestJson(
 ): PinIntent | null {
   try {
     const manifest = object(JSON.parse(manifestJson));
-    if (!Array.isArray(manifest.media)) return null;
+    if (manifest.kind !== "song" || !Array.isArray(manifest.media)) return null;
     for (const item of manifest.media) {
       if (
         item &&
@@ -207,6 +254,91 @@ function audioFromManifestJson(
     return null;
   } catch {
     return null;
+  }
+}
+
+function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function randomSliceStart(
+  maxStart: number,
+  picker?: (maxStart: number) => number,
+): number {
+  if (maxStart <= 0) return 0;
+  if (picker) {
+    const picked = picker(maxStart);
+    if (Number.isSafeInteger(picked) && picked >= 0 && picked <= maxStart) {
+      return picked;
+    }
+  }
+  const word = new Uint32Array(1);
+  crypto.getRandomValues(word);
+  return Math.floor((word[0]! / 0x1_0000_0000) * (maxStart + 1));
+}
+
+function parseExactContentRange(
+  header: string | null,
+  start: number,
+  end: number,
+  total: number,
+): boolean {
+  if (!header) return false;
+  const match = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(header.trim());
+  if (!match) return false;
+  return (
+    Number(match[1]) === start &&
+    Number(match[2]) === end &&
+    Number(match[3]) === total
+  );
+}
+
+/** Reads every locally withdrawn song postId (failing closed if a row is corrupt). */
+async function readWithdrawnSongs(
+  db: D1Database,
+  communityId: string,
+): Promise<Set<string>> {
+  const from = `publicSong:${communityId}:`;
+  const { results } = await db
+    .withSession("first-primary")
+    .prepare("SELECT key,value FROM karaoke_state WHERE key>=? AND key<?")
+    .bind(from, from.slice(0, -1) + ";")
+    .all<{ key: string; value: string }>();
+  const withdrawn = new Set<string>();
+  for (const row of results) {
+    const postId = row.key.slice(from.length);
+    try {
+      const parsed = JSON.parse(row.value) as { withdrawnAt?: unknown };
+      if (parsed.withdrawnAt !== undefined && parsed.withdrawnAt !== null) {
+        withdrawn.add(postId);
+      }
+    } catch {
+      withdrawn.add(postId);
+    }
+  }
+  return withdrawn;
+}
+
+async function isSongWithdrawn(
+  db: D1Database,
+  communityId: string,
+  postId: string,
+): Promise<boolean> {
+  const row = await db
+    .withSession("first-primary")
+    .prepare("SELECT value FROM karaoke_state WHERE key=?")
+    .bind(`publicSong:${communityId}:${postId}`)
+    .first<{ value: string }>();
+  if (!row) return false;
+  try {
+    const parsed = JSON.parse(row.value) as { withdrawnAt?: unknown };
+    return parsed.withdrawnAt !== undefined && parsed.withdrawnAt !== null;
+  } catch {
+    return true;
   }
 }
 
@@ -244,7 +376,7 @@ function candidateNotice(
   suffix: string,
   extra: Record<string, unknown> = {},
 ) {
-  if (candidate.kind === "video") {
+  if (candidate.kind === "video" || candidate.kind === "video_legacy") {
     return JSON.stringify({
       event: `video_${suffix}`,
       mediaId: candidate.record.id,
@@ -263,16 +395,64 @@ function candidateNotice(
   });
 }
 
+/** Hashes the local copy to its own CID and confirms it matches the candidate's
+ * expected length, SHA-256, and CID before checking the connected bucket. */
+async function verifyLocalFileMatchesIntent(
+  ports: PublishedMediaCachePorts,
+  candidate: CacheCandidate,
+): Promise<
+  | { readonly status: "ok"; readonly bytes: Uint8Array; readonly intent: PinIntent }
+  | { readonly status: "missing" }
+  | { readonly status: "mismatch" }
+> {
+  const object = await ports.bucket.get(candidate.objectKey);
+  if (!object) return { status: "missing" };
+  if (object.size !== candidate.intent.byteLength) {
+    await object.body.cancel().catch(() => {});
+    console.warn(candidateNotice(candidate, "local_copy_mismatch"));
+    return { status: "mismatch" };
+  }
+  try {
+    const bytes = await readBoundedStream(object.body, candidate.intent.byteLength);
+    if (
+      bytes.length !== candidate.intent.byteLength ||
+      viemSha256(bytes) !== candidate.intent.sha256
+    ) {
+      console.warn(candidateNotice(candidate, "local_copy_mismatch"));
+      return { status: "mismatch" };
+    }
+    const computed = await preparePin(bytes, candidate.intent.mediaType);
+    if (
+      computed.uri !== candidate.intent.uri ||
+      computed.sha256 !== candidate.intent.sha256 ||
+      computed.byteLength !== candidate.intent.byteLength
+    ) {
+      console.warn(candidateNotice(candidate, "local_copy_mismatch"));
+      return { status: "mismatch" };
+    }
+    return { status: "ok", bytes, intent: computed };
+  } catch {
+    console.warn(candidateNotice(candidate, "local_copy_mismatch"));
+    return { status: "mismatch" };
+  }
+}
+
 async function inStorage(
   ports: PublishedMediaCachePorts,
   candidate: CacheCandidate,
+  verifiedIntent: PinIntent,
+  clock: TrimClock,
   end: number,
 ) {
-  const role: HeldRole = candidate.kind === "video" ? "video" : "audio";
+  const role: HeldRole =
+    candidate.kind === "video" || candidate.kind === "video_legacy"
+      ? "video"
+      : "audio";
   const storage = await within(
-    Math.min(STORAGE_ASK_MS, end - performance.now()),
+    clock,
+    Math.min(STORAGE_ASK_MS, end - clock.now()),
     (signal) =>
-      storageHoldsPin(ports, candidate.postId, role, candidate.intent, signal),
+      storageHoldsPin(ports, candidate.postId, role, verifiedIntent, signal),
   ).catch(() => "unavailable" as const);
   if (storage === "held") return true;
   console.warn(
@@ -284,34 +464,111 @@ async function inStorage(
   return false;
 }
 
-async function pinnedCopyReads(
+/** Confirms public gateway reachability by reading at most TRIM_PROBE_MAX_BYTES
+ * (64 KiB <= 256 KiB) at a random offset and comparing it against the locally
+ * hashed bytes, never downloading the whole file. */
+async function pinnedRangeReads(
   ports: PublishedMediaCachePorts,
   candidate: CacheCandidate,
+  verifiedIntent: PinIntent,
+  localBytes: Uint8Array | undefined,
+  clock: TrimClock,
   end: number,
-) {
-  const { uri, sha256, byteLength } = candidate.intent;
-  try {
-    await within(end - performance.now(), (limit) =>
-      fetchPublicIpfs(uri, sha256, byteLength, (request) => {
-        const bounded = new Request(request, {
-          signal: AbortSignal.any([request.signal, limit]),
-        });
-        return ports.transport ? ports.transport(bounded) : fetch(bounded);
-      }),
+  now: number,
+): Promise<"ok" | "unreadable" | "budget_exhausted"> {
+  const { uri, byteLength } = verifiedIntent;
+  const cid = ipfsUri(uri).slice(7);
+  const probeLength = Math.min(byteLength, TRIM_PROBE_MAX_BYTES);
+  const start = randomSliceStart(byteLength - probeLength, ports.randomOffset);
+  const endByte = start + probeLength - 1;
+  const expectedSlice = localBytes
+    ? localBytes.subarray(start, endByte + 1)
+    : undefined;
+  const looks = [
+    [publicGateways[1], PRIMARY_GATEWAY_TIMEOUT_MS],
+    [publicGateways[0], PRIMARY_GATEWAY_TIMEOUT_MS],
+    [publicGateways[1], FINAL_GATEWAY_TIMEOUT_MS],
+  ] as const;
+  const budgetLimit = ports.dailyTrimProbeBytes ?? DAILY_TRIM_PROBE_BYTES;
+  let lastCode = "public_ipfs_unavailable";
+
+  for (const [gateway, timeoutMs] of looks) {
+    const remaining = end - clock.now();
+    if (remaining <= 0) {
+      lastCode = "media_trim_time_over";
+      break;
+    }
+    const allowed = await consumeDailyMediaCacheBudget(
+      ports.db,
+      ports.communityId,
+      "trimProbe",
+      probeLength,
+      now,
+      budgetLimit,
     );
-    return true;
-  } catch (error) {
-    console.warn(
-      candidateNotice(candidate, "pinned_copy_unreadable", {
-        code: error instanceof CommunityError ? error.code : "unknown",
-      }),
-    );
-    return false;
+    if (!allowed) return "budget_exhausted";
+    try {
+      const matched = await within(
+        clock,
+        Math.min(timeoutMs, remaining),
+        async (limit) => {
+          const request = new Request(`${gateway}/ipfs/${cid}`, {
+            signal: limit,
+            redirect: "manual",
+            headers: {
+              "cache-control": "no-cache",
+              range: `bytes=${start}-${endByte}`,
+            },
+          });
+          const response = await (ports.transport
+            ? ports.transport(request)
+            : fetch(request));
+          if (response.status === 206) {
+            if (
+              !response.body ||
+              !parseExactContentRange(
+                response.headers.get("content-range"),
+                start,
+                endByte,
+                byteLength,
+              )
+            ) {
+              await response.body?.cancel().catch(() => {});
+              return false;
+            }
+            const slice = await readBoundedStream(response.body, probeLength);
+            if (slice.length !== probeLength) return false;
+            return expectedSlice ? bytesEqual(slice, expectedSlice) : true;
+          }
+          if (response.status === 200 && byteLength <= TRIM_PROBE_MAX_BYTES) {
+            if (!response.body) return false;
+            const slice = await readBoundedStream(response.body, byteLength);
+            if (slice.length !== byteLength) return false;
+            return expectedSlice ? bytesEqual(slice, expectedSlice) : true;
+          }
+          // Reject 200 OK on larger files immediately without reading the body.
+          await response.body?.cancel().catch(() => {});
+          return false;
+        },
+      );
+      if (matched) return "ok";
+      lastCode = "pinned_range_mismatch";
+    } catch (error) {
+      lastCode =
+        error instanceof Error && error.message
+          ? error.message
+          : "public_ipfs_unavailable";
+    }
   }
+  console.warn(
+    candidateNotice(candidate, "pinned_copy_unreadable", { code: lastCode }),
+  );
+  return "unreadable";
 }
 
 async function collectPublishedCandidates(
   ports: PublishedMediaCachePorts,
+  now: number,
 ): Promise<CacheCandidate[]> {
   const { db, bucket, communityId } = ports;
   const candidates: CacheCandidate[] = [];
@@ -325,28 +582,92 @@ async function collectPublishedCandidates(
       hasTable(db, "karaoke_state"),
     ]);
 
-  // Index authenticated song audio intents from public_post_revisions.
+  const withdrawnSongs = hasKaraokeState
+    ? await readWithdrawnSongs(db, communityId)
+    : new Set<string>();
+
+  const nonPublishedPosts = new Set<string>();
+  if (hasSubmissions && hasJobs) {
+    const { results } = await db
+      .withSession("first-primary")
+      .prepare(
+        `SELECT s.post_id, j.phase, j.authority_json
+         FROM media_submissions s
+         JOIN publication_jobs j ON j.submission_id = s.submission_id
+         WHERE j.phase != 'published'`,
+      )
+      .all<{ post_id: string; phase: string; authority_json: string }>();
+    for (const row of results) {
+      try {
+        if (object(JSON.parse(row.authority_json)).communityId === communityId) {
+          nonPublishedPosts.add(row.post_id);
+        }
+      } catch {
+        nonPublishedPosts.add(row.post_id);
+      }
+    }
+  }
+
+  // Index only latest non-quarantined, non-withdrawn published song revisions.
+  // Any audio key referenced by a withdrawn, quarantined, or non-published song
+  // is blocked so shared bytes of a withdrawn song can never be evicted.
   const audioByCacheKey = new Map<
     string,
     { postId: string; intent: PinIntent }
   >();
   const audioByPostId = new Map<string, PinIntent>();
+  const blockedCacheKeys = new Set<string>();
+  const quarantinedLatestPosts = new Set<string>();
   if (hasRevisions) {
     const { results } = await db
+      .withSession("first-primary")
       .prepare(
-        `SELECT post_id, manifest_json
-         FROM public_post_revisions
-         WHERE community_id = ? AND quarantined = 0
-         ORDER BY revision DESC`,
+        `SELECT r.post_id, r.quarantined, r.manifest_json,
+                (r.revision = (
+                  SELECT MAX(p.revision) FROM public_post_revisions p
+                  WHERE p.community_id = r.community_id AND p.post_id = r.post_id
+                )) AS is_latest
+         FROM public_post_revisions r
+         WHERE r.community_id = ?
+         ORDER BY r.post_id ASC, r.revision DESC`,
       )
       .bind(communityId)
-      .all<{ post_id: string; manifest_json: string }>();
+      .all<{
+        post_id: string;
+        quarantined: number;
+        manifest_json: string;
+        is_latest: number;
+      }>();
+    for (const row of results) {
+      if (row.is_latest === 1 && row.quarantined !== 0) {
+        quarantinedLatestPosts.add(row.post_id);
+      }
+    }
     for (const row of results) {
       const intent = audioFromManifestJson(row.manifest_json);
       if (!intent) continue;
-      if (!audioByPostId.has(row.post_id)) audioByPostId.set(row.post_id, intent);
+      if (
+        withdrawnSongs.has(row.post_id) ||
+        quarantinedLatestPosts.has(row.post_id) ||
+        nonPublishedPosts.has(row.post_id)
+      ) {
+        blockedCacheKeys.add(publicIpfsCacheKey(intent.uri, intent.sha256));
+      }
+    }
+    for (const row of results) {
+      if (
+        row.is_latest !== 1 ||
+        row.quarantined !== 0 ||
+        withdrawnSongs.has(row.post_id) ||
+        nonPublishedPosts.has(row.post_id)
+      ) {
+        continue;
+      }
+      const intent = audioFromManifestJson(row.manifest_json);
+      if (!intent) continue;
+      audioByPostId.set(row.post_id, intent);
       const cacheKey = publicIpfsCacheKey(intent.uri, intent.sha256);
-      if (!audioByCacheKey.has(cacheKey)) {
+      if (!blockedCacheKeys.has(cacheKey) && !audioByCacheKey.has(cacheKey)) {
         audioByCacheKey.set(cacheKey, { postId: row.post_id, intent });
       }
     }
@@ -356,6 +677,7 @@ async function collectPublishedCandidates(
   // non-withdrawn songs.
   if (hasSubmissions && hasJobs && hasKaraokeState) {
     const { results } = await db
+      .withSession("first-primary")
       .prepare(
         `SELECT s.submission_id, s.post_id, s.object_key, s.audio_sha256, s.audio_bytes,
                 j.authority_json, j.progress_json
@@ -365,14 +687,8 @@ async function collectPublishedCandidates(
            AND NOT EXISTS (
              SELECT 1 FROM karaoke_state k
              WHERE k.key = 'mediaCache:stagingTrimmed:' || s.submission_id
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM karaoke_state w
-             WHERE w.key = 'publicSong:' || ? || ':' || s.post_id
-               AND json_extract(w.value, '$.withdrawnAt') IS NOT NULL
            )`,
       )
-      .bind(communityId)
       .all<{
         submission_id: string;
         post_id: string;
@@ -383,6 +699,13 @@ async function collectPublishedCandidates(
         progress_json: string;
       }>();
     for (const row of results) {
+      if (
+        withdrawnSongs.has(row.post_id) ||
+        quarantinedLatestPosts.has(row.post_id) ||
+        nonPublishedPosts.has(row.post_id)
+      ) {
+        continue;
+      }
       let rowCommunity: unknown;
       try {
         rowCommunity = object(JSON.parse(row.authority_json)).communityId;
@@ -432,17 +755,19 @@ async function collectPublishedCandidates(
     }
   }
 
-  // 2. Priority 1a: untrimmed published feed videos and Dance routine references.
+  // 2. Priority 1a: untrimmed published feed videos and Dance routine references,
+  // plus tracking legacy public-ipfs/v1/ video copies through the same path.
+  const videoByLegacyKey = new Map<string, MediaRecord>();
   if (hasMedia && ports.repository && ports.mediaPrefix) {
     const { results } = await db
+      .withSession("first-primary")
       .prepare(
         `SELECT body FROM community_media
          WHERE community_id = ?
            AND state = 'ready'
            AND purpose = 'public-feed'
            AND json_extract(body, '$.publicationConsent') = ?
-           AND json_extract(body, '$.videoPost.transactionHash') IS NOT NULL
-           AND json_extract(body, '$.renditionTrimmed') IS NULL`,
+           AND json_extract(body, '$.videoPost.transactionHash') IS NOT NULL`,
       )
       .bind(communityId, VIDEO_CONSENT)
       .all<{ body: string }>();
@@ -454,13 +779,38 @@ async function collectPublishedCandidates(
         continue;
       }
       if (
+        terminal(record) ||
+        outOfTime(record, now) ||
+        record.erasePending ||
+        record.removedAt !== undefined ||
         !record.videoPost?.transactionHash ||
         record.videoPost.routinePending ||
-        record.renditionTrimmed ||
         !record.rendition?.bytes ||
-        !record.renditionKey?.startsWith(ports.mediaPrefix(record.id))
-      )
+        (record.publicSong && withdrawnSongs.has(record.publicSong.postId))
+      ) {
+        if (record.videoPost?.video) {
+          blockedCacheKeys.add(
+            publicIpfsCacheKey(
+              record.videoPost.video.uri,
+              record.videoPost.video.sha256,
+            ),
+          );
+        }
         continue;
+      }
+      const legacyKey = publicIpfsCacheKey(
+        record.videoPost.video.uri,
+        record.videoPost.video.sha256,
+      );
+      if (!blockedCacheKeys.has(legacyKey) && !videoByLegacyKey.has(legacyKey)) {
+        videoByLegacyKey.set(legacyKey, record);
+      }
+      if (
+        record.renditionTrimmed ||
+        !record.renditionKey?.startsWith(ports.mediaPrefix(record.id))
+      ) {
+        continue;
+      }
       candidates.push({
         kind: "video",
         priority: 1,
@@ -476,33 +826,59 @@ async function collectPublishedCandidates(
     }
   }
 
-  // 3. Priority 1b: cached published song audio under public-ipfs/v1/.
-  if (audioByCacheKey.size > 0) {
+  // 3. Priority 1b: cached published song audio and legacy video copies under public-ipfs/v1/.
+  if (audioByCacheKey.size > 0 || videoByLegacyKey.size > 0) {
     let cursor: string | undefined;
     for (;;) {
       const page = await bucket.list({ prefix: "public-ipfs/v1/", cursor });
       for (const item of page.objects) {
-        const matched = audioByCacheKey.get(item.key);
-        if (!matched || item.size !== matched.intent.byteLength) continue;
+        if (blockedCacheKeys.has(item.key)) continue;
         const uploadedMs =
           item.uploaded instanceof Date ? item.uploaded.getTime() : 0;
         const uploadedAt =
           Number.isSafeInteger(uploadedMs) && uploadedMs > 0 ? uploadedMs : 0;
-        candidates.push({
-          kind: "song_cache",
-          priority: 1,
-          retryKey: `cache:${item.key}`,
-          notBeforeKey: ipfsNotBeforeKey(
-            communityId,
-            matched.intent.uri,
-            matched.intent.sha256,
-          ),
-          postId: matched.postId,
-          objectKey: item.key,
-          intent: matched.intent,
-          bytes: item.size,
-          uploadedAt,
-        });
+        const matchedAudio = audioByCacheKey.get(item.key);
+        if (matchedAudio && item.size === matchedAudio.intent.byteLength) {
+          candidates.push({
+            kind: "song_cache",
+            priority: 1,
+            retryKey: `cache:${item.key}`,
+            notBeforeKey: ipfsNotBeforeKey(
+              communityId,
+              matchedAudio.intent.uri,
+              matchedAudio.intent.sha256,
+            ),
+            postId: matchedAudio.postId,
+            objectKey: item.key,
+            intent: matchedAudio.intent,
+            bytes: item.size,
+            uploadedAt,
+          });
+          continue;
+        }
+        const matchedVideo = videoByLegacyKey.get(item.key);
+        if (
+          matchedVideo &&
+          item.size === matchedVideo.videoPost!.video.byteLength
+        ) {
+          const intent = matchedVideo.videoPost!.video;
+          candidates.push({
+            kind: "video_legacy",
+            priority: 1,
+            retryKey: `videoLegacy:${matchedVideo.id}`,
+            notBeforeKey: ipfsNotBeforeKey(
+              communityId,
+              intent.uri,
+              intent.sha256,
+            ),
+            record: matchedVideo,
+            postId: matchedVideo.videoPost!.postId,
+            objectKey: item.key,
+            intent,
+            bytes: item.size,
+            uploadedAt,
+          });
+        }
       }
       if (!page.truncated || !page.cursor || page.cursor === cursor) break;
       cursor = page.cursor;
@@ -539,49 +915,189 @@ function forgetCheckedLocalCopy(
 ) {
   if (candidate.kind === "video") {
     forgetVerifiedLocalVideo(ports.bucket, candidate.objectKey);
-  } else if (candidate.kind === "song_cache") {
+  } else if (
+    candidate.kind === "song_cache" ||
+    candidate.kind === "video_legacy"
+  ) {
     forgetVerifiedR2Audio(ports.bucket, candidate.objectKey);
   }
 }
 
+type CandidateStatus = "active" | "gone" | "error";
+
+/** Rechecks current publication and withdrawal status on primary D1 directly
+ * before deletion. Distinguishes confirmed disappearance/withdrawal ("gone")
+ * from transient DB errors ("error") so DB errors never clear a refusal. */
 async function candidateStillActive(
   ports: PublishedMediaCachePorts,
   candidate: CacheCandidate,
-): Promise<boolean> {
-  if (candidate.kind === "video") {
-    const current = await ports.repository!
-      .get(candidate.record.id)
-      .catch(() => null);
-    return (
-      current !== null &&
-      current.revision === candidate.record.revision &&
-      current.state === "ready" &&
-      !current.renditionTrimmed &&
-      current.renditionKey === candidate.objectKey
-    );
-  }
-  if (candidate.kind === "song_staging") {
-    const row = await ports.db
+  now: number,
+): Promise<CandidateStatus> {
+  try {
+    if (candidate.kind === "video" || candidate.kind === "video_legacy") {
+      let current: MediaRecord;
+      try {
+        current = await ports.repository!.get(candidate.record.id);
+      } catch (error) {
+        if (error instanceof MediaError && error.status === 404) return "gone";
+        return "error";
+      }
+      if (
+        current.revision !== candidate.record.revision ||
+        current.state !== "ready" ||
+        current.purpose !== "public-feed" ||
+        current.publicationConsent !== VIDEO_CONSENT ||
+        terminal(current) ||
+        outOfTime(current, now) ||
+        current.erasePending ||
+        current.removedAt !== undefined ||
+        !current.videoPost?.transactionHash ||
+        current.videoPost.routinePending
+      ) {
+        return "gone";
+      }
+      if (
+        candidate.kind === "video" &&
+        (current.renditionTrimmed || current.renditionKey !== candidate.objectKey)
+      ) {
+        return "gone";
+      }
+      if (
+        candidate.kind === "video_legacy" &&
+        publicIpfsCacheKey(
+          current.videoPost.video.uri,
+          current.videoPost.video.sha256,
+        ) !== candidate.objectKey
+      ) {
+        return "gone";
+      }
+      if (
+        current.publicSong &&
+        (await isSongWithdrawn(
+          ports.db,
+          ports.communityId,
+          current.publicSong.postId,
+        ))
+      ) {
+        return "gone";
+      }
+      return "active";
+    }
+    if (candidate.kind === "song_staging") {
+      if (
+        await isSongWithdrawn(ports.db, ports.communityId, candidate.postId)
+      ) {
+        return "gone";
+      }
+      const row = await ports.db
+        .withSession("first-primary")
+        .prepare(
+          `SELECT 1 AS ok FROM media_submissions s
+           JOIN publication_jobs j ON j.submission_id = s.submission_id
+           WHERE s.submission_id = ? AND s.upload_state = 'sealed'
+             AND s.object_key = ? AND j.phase = 'published'
+             AND NOT EXISTS (
+               SELECT 1 FROM karaoke_state k
+               WHERE k.key = 'mediaCache:stagingTrimmed:' || s.submission_id
+             )`,
+        )
+        .bind(candidate.submissionId, candidate.objectKey)
+        .first<{ ok: number }>();
+      if (row?.ok !== 1) return "gone";
+      if (await hasTable(ports.db, "public_post_revisions")) {
+        const rev = await ports.db
+          .withSession("first-primary")
+          .prepare(
+            `SELECT quarantined FROM public_post_revisions
+             WHERE community_id = ? AND post_id = ?
+             ORDER BY revision DESC LIMIT 1`,
+          )
+          .bind(ports.communityId, candidate.postId)
+          .first<{ quarantined: number }>();
+        if (rev && rev.quarantined !== 0) return "gone";
+      }
+      return "active";
+    }
+    // song_cache: verify current latest revision, non-withdrawal, and no shared
+    // withdrawn or quarantined post referencing the same audio digest.
+    if (await isSongWithdrawn(ports.db, ports.communityId, candidate.postId)) {
+      return "gone";
+    }
+    const latest = await ports.db
+      .withSession("first-primary")
       .prepare(
-        `SELECT 1 AS ok FROM media_submissions s
-         JOIN publication_jobs j ON j.submission_id = s.submission_id
-         WHERE s.submission_id = ? AND s.upload_state = 'sealed'
-           AND s.object_key = ? AND j.phase = 'published'
-           AND NOT EXISTS (
-             SELECT 1 FROM karaoke_state k
-             WHERE k.key = 'mediaCache:stagingTrimmed:' || s.submission_id
-           )
-           AND NOT EXISTS (
-             SELECT 1 FROM karaoke_state w
-             WHERE w.key = 'publicSong:' || ? || ':' || s.post_id
-               AND json_extract(w.value, '$.withdrawnAt') IS NOT NULL
-           )`,
+        `SELECT quarantined, manifest_json FROM public_post_revisions
+         WHERE community_id = ? AND post_id = ?
+         ORDER BY revision DESC LIMIT 1`,
       )
-      .bind(candidate.submissionId, candidate.objectKey, ports.communityId)
-      .first<{ ok: number }>();
-    return row?.ok === 1;
+      .bind(ports.communityId, candidate.postId)
+      .first<{ quarantined: number; manifest_json: string }>();
+    if (!latest || latest.quarantined !== 0) return "gone";
+    const latestIntent = audioFromManifestJson(
+      latest.manifest_json,
+      candidate.intent.sha256,
+      candidate.intent.byteLength,
+    );
+    if (!latestIntent || latestIntent.uri !== candidate.intent.uri) {
+      return "gone";
+    }
+    if (
+      (await hasTable(ports.db, "media_submissions")) &&
+      (await hasTable(ports.db, "publication_jobs"))
+    ) {
+      const badJob = await ports.db
+        .withSession("first-primary")
+        .prepare(
+          `SELECT j.authority_json FROM media_submissions s
+           JOIN publication_jobs j ON j.submission_id = s.submission_id
+           WHERE s.post_id = ? AND j.phase != 'published'`,
+        )
+        .bind(candidate.postId)
+        .all<{ authority_json: string }>();
+      for (const row of badJob.results) {
+        try {
+          if (
+            object(JSON.parse(row.authority_json)).communityId ===
+            ports.communityId
+          ) {
+            return "gone";
+          }
+        } catch {
+          return "gone";
+        }
+      }
+    }
+    const shared = await ports.db
+      .withSession("first-primary")
+      .prepare(
+        `SELECT DISTINCT post_id FROM public_post_revisions
+         WHERE community_id = ? AND post_id != ? AND manifest_json LIKE ?`,
+      )
+      .bind(
+        ports.communityId,
+        candidate.postId,
+        `%${candidate.intent.sha256}%`,
+      )
+      .all<{ post_id: string }>();
+    for (const other of shared.results) {
+      if (await isSongWithdrawn(ports.db, ports.communityId, other.post_id)) {
+        return "gone";
+      }
+      const otherLatest = await ports.db
+        .withSession("first-primary")
+        .prepare(
+          `SELECT quarantined FROM public_post_revisions
+           WHERE community_id = ? AND post_id = ?
+           ORDER BY revision DESC LIMIT 1`,
+        )
+        .bind(ports.communityId, other.post_id)
+        .first<{ quarantined: number }>();
+      if (otherLatest && otherLatest.quarantined !== 0) return "gone";
+    }
+    return "active";
+  } catch {
+    return "error";
   }
-  return true;
 }
 
 async function markTrimmed(
@@ -614,19 +1130,21 @@ async function unmarkTrimmed(
  * published bytes exceed PUBLISHED_MEDIA_CACHE_BYTES (20 GiB) or the host
  * reports fewer than POST_ROOM_LOW (5 GiB) remaining for uploads, or re-probes
  * one due refused item when refused bytes alone exceed the cap. Every file has
- * one stored "not before" date (7 days ahead on post, fetch-back, play, first
- * run after update/return, or clock-jump/unreadable reset) and is never dropped
- * earlier. */
+ * one durable stored "not before" date (7 days ahead on post, fetch-back, play,
+ * first run after update/return, or clock-jump/unreadable recovery) and is never
+ * dropped earlier. */
 export async function trimPublishedMediaCache(
   ports: PublishedMediaCachePorts,
 ): Promise<boolean> {
   const now = ports.now();
   if (!Number.isSafeInteger(now) || now <= 0) return false;
+  const trimClock = ports.trimClock ?? defaultTrimClock;
 
   let candidates: CacheCandidate[];
   try {
-    candidates = await collectPublishedCandidates(ports);
+    candidates = await collectPublishedCandidates(ports, now);
   } catch {
+    markMediaCacheRecoveryNeeded(ports.db, ports.communityId);
     return false;
   }
   if (!candidates.length) {
@@ -643,6 +1161,7 @@ export async function trimPublishedMediaCache(
         now,
         jumped || clockState.clock === undefined,
       );
+      clearMediaCacheRecoveryNeeded(ports.db, ports.communityId);
     } catch {
       /* Minimal fixtures without karaoke_state have no candidates to trim. */
     }
@@ -650,7 +1169,7 @@ export async function trimPublishedMediaCache(
   }
 
   // Fail closed: if protection dates, clock anchor, or refusals cannot be read,
-  // drop nothing.
+  // mark recovery needed and drop nothing.
   let notBeforeState: Awaited<ReturnType<typeof readMediaNotBefore>>;
   let clockState: Awaited<ReturnType<typeof readMediaCacheClock>>;
   let refusals: Awaited<ReturnType<typeof readMediaCacheRefusals>>;
@@ -661,6 +1180,7 @@ export async function trimPublishedMediaCache(
       readMediaCacheRefusals(ports.db, ports.communityId),
     ]);
   } catch {
+    markMediaCacheRecoveryNeeded(ports.db, ports.communityId);
     return false;
   }
 
@@ -669,28 +1189,33 @@ export async function trimPublishedMediaCache(
     (clockState.clock !== undefined &&
       (now < clockState.clock - CLOCK_BACKWARD_TOLERANCE_MS ||
         now - clockState.clock > CLOCK_FORWARD_JUMP_MS));
+  const recoveryNeeded = isMediaCacheRecoveryNeeded(ports.db, ports.communityId);
 
-  if (clockJumped) {
-    // Clock jumped backward or forward (or clock record corrupt): drop nothing
-    // and set every file's "not before" date anew to seven days ahead.
+  if (clockJumped || recoveryNeeded) {
+    // Clock jumped or a previous cache-state read/write failed: drop nothing
+    // and set every candidate's durable "not before" date anew to seven days ahead.
     try {
       const freshDeadline = now + MEDIA_CACHE_MIN_AGE_MS;
       for (const candidate of candidates) {
         await resetMediaNotBefore(ports.db, candidate.notBeforeKey, freshDeadline);
       }
       await writeMediaCacheClock(ports.db, ports.communityId, now, true);
+      clearMediaCacheRecoveryNeeded(ports.db, ports.communityId);
     } catch {
-      /* Fail closed on write error too. */
+      markMediaCacheRecoveryNeeded(ports.db, ports.communityId);
     }
     return false;
   }
 
-  // Initialize or repair any missing, corrupt, or future-anomalous "not before"
+  // Initialize or repair any missing durable row, corrupt date, or future-anomalous
   // date (including every inherited file after an update or community-return).
   const toReset: CacheCandidate[] = [];
   const resolved: ResolvedCandidate[] = [];
   for (const candidate of candidates) {
-    const stored = notBeforeState.dates.get(candidate.notBeforeKey);
+    const hasDurableRow = notBeforeState.durableKeys.has(candidate.notBeforeKey);
+    const stored = hasDurableRow
+      ? notBeforeState.dates.get(candidate.notBeforeKey)
+      : undefined;
     const corrupt = notBeforeState.corruptKeys.has(candidate.notBeforeKey);
     const futureNotBefore =
       stored !== undefined &&
@@ -730,7 +1255,7 @@ export async function trimPublishedMediaCache(
         clockState.clock === undefined,
       );
     } catch {
-      /* Fail closed on write error too. */
+      markMediaCacheRecoveryNeeded(ports.db, ports.communityId);
     }
     return false;
   }
@@ -743,6 +1268,7 @@ export async function trimPublishedMediaCache(
       clockState.clock === undefined,
     );
   } catch {
+    markMediaCacheRecoveryNeeded(ports.db, ports.communityId);
     return false;
   }
 
@@ -807,24 +1333,45 @@ export async function trimPublishedMediaCache(
     return false;
   };
 
-  const end = performance.now() + TRIM_MS;
-  const local = !!(await ports.bucket.head(candidate.objectKey));
-  // Also when the index lost the local file, confirm storage and read it back
-  // before clearing the backup warning.
-  if (!(await inStorage(ports, candidate, end))) return recordRefusal();
+  // 1. Hash the local file to its own CID before checking storage.
+  const localCheck = await verifyLocalFileMatchesIntent(ports, candidate);
+  if (localCheck.status === "mismatch") return recordRefusal();
+  const local = localCheck.status === "ok";
+  const localBytes = local ? localCheck.bytes : undefined;
+  const verifiedIntent = local ? localCheck.intent : candidate.intent;
+
+  const end = trimClock.now() + TRIM_MS;
+  // 2. Confirm the connected bucket holds the pin of this exact CID.
+  if (!(await inStorage(ports, candidate, verifiedIntent, trimClock, end))) {
+    return recordRefusal();
+  }
   // A member may have withdrawn or changed the item while storage ran.
-  if (!(await candidateStillActive(ports, candidate))) {
+  const midStatus = await candidateStillActive(ports, candidate, ports.now());
+  if (midStatus === "error") return false;
+  if (midStatus === "gone") {
     await clearMediaCacheRefusal(ports.db, ports.communityId, candidate.retryKey);
     return false;
   }
+  // 3. Compare one short random slice (<= 64 KiB) from the public gateway, then
+  //    confirm the pin in the connected bucket a second time.
+  const probe = await pinnedRangeReads(
+    ports,
+    candidate,
+    verifiedIntent,
+    localBytes,
+    trimClock,
+    end,
+    now,
+  );
+  if (probe === "budget_exhausted") return false;
   if (
-    !(await pinnedCopyReads(ports, candidate, end)) ||
-    !(await inStorage(ports, candidate, end))
+    probe !== "ok" ||
+    !(await inStorage(ports, candidate, verifiedIntent, trimClock, end))
   ) {
     return recordRefusal();
   }
 
-  // Final activity, clock, and state recheck before marking trimmed or deleting.
+  // Final activity, withdrawal, clock, and durable-date recheck directly before deletion.
   const dropNow = ports.now();
   if (
     !Number.isSafeInteger(dropNow) ||
@@ -838,15 +1385,29 @@ export async function trimPublishedMediaCache(
   try {
     freshNotBefore = await readMediaNotBefore(ports.db, ports.communityId);
   } catch {
+    markMediaCacheRecoveryNeeded(ports.db, ports.communityId);
     return false;
   }
-  const latestDeadline = freshNotBefore.dates.get(candidate.notBeforeKey);
+  const hasDurableFinal = freshNotBefore.durableKeys.has(candidate.notBeforeKey);
+  const latestDeadline = hasDurableFinal
+    ? freshNotBefore.dates.get(candidate.notBeforeKey)
+    : undefined;
   if (
     freshNotBefore.corruptKeys.has(candidate.notBeforeKey) ||
-    latestDeadline === undefined ||
-    dropNow < Math.max(candidate.notBefore, latestDeadline) ||
-    !(await candidateStillActive(ports, candidate))
+    latestDeadline === undefined
   ) {
+    markMediaCacheRecoveryNeeded(ports.db, ports.communityId);
+    return false;
+  }
+  if (dropNow < Math.max(candidate.notBefore, latestDeadline)) {
+    // Storage confirmed the file; a concurrent play extended its protection date.
+    await clearMediaCacheRefusal(ports.db, ports.communityId, candidate.retryKey);
+    return false;
+  }
+  const finalStatus = await candidateStillActive(ports, candidate, dropNow);
+  if (finalStatus === "error") return false;
+  if (finalStatus === "gone") {
+    await clearMediaCacheRefusal(ports.db, ports.communityId, candidate.retryKey);
     return false;
   }
 

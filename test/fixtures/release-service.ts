@@ -158,9 +158,22 @@ export async function releaseFixture(
         }
         if (url.pathname === "/api/v0/pin/ls") return filebasePinLs(url, retained.keys());
         const bytes = retained.get(url.pathname.slice("/ipfs/".length));
-        return bytes
-          ? new Response(new Uint8Array(bytes))
-          : new Response("missing fixture content", { status: 404 });
+        if (!bytes) return new Response("missing fixture content", { status: 404 });
+        const range = request.headers.get("range");
+        const match = range ? /^bytes=(\d+)-(\d+)$/.exec(range) : null;
+        if (match) {
+          const start = Number(match[1]);
+          const end = Math.min(Number(match[2]), bytes.length - 1);
+          if (start >= 0 && start <= end && start < bytes.length) {
+            return new Response(new Uint8Array(bytes.subarray(start, end + 1)), {
+              status: 206,
+              headers: {
+                "content-range": `bytes ${start}-${end}/${bytes.length}`,
+              },
+            });
+          }
+        }
+        return new Response(new Uint8Array(bytes));
       },
     };
     const send = async (path: string, body: Record<string, unknown>) => {

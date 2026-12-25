@@ -75,6 +75,17 @@ export interface CommunityMediaPorts {
   diskRoom?(): Promise<number | undefined>;
   /** Upper bound on cached published media bytes; defaults to PUBLISHED_MEDIA_CACHE_BYTES. */
   cacheLimitBytes?: number;
+  /** Daily remote fetch-back allowance in bytes; defaults to DAILY_FETCH_BACK_BYTES. */
+  dailyFetchBackBytes?: number;
+  /** Daily public-gateway probe allowance for cache trimming; defaults to DAILY_TRIM_PROBE_BYTES. */
+  dailyTrimProbeBytes?: number;
+  /** Optional monotonic clock/timer for bounded deterministic cache-trim tests. */
+  trimClock?: {
+    readonly now: () => number;
+    readonly after: (ms: number, onEnd: () => void) => () => void;
+  };
+  /** Optional random offset picker `[0, maxStart]` for deterministic range-probe tests. */
+  randomOffset?: (maxStart: number) => number;
   /** The account of the community's owner, once there is one. */
   owner?(): Promise<string | undefined>;
   /** Frozen by community/Dance admission, never selected by the browser. */

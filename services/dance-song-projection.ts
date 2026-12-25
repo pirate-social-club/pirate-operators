@@ -247,15 +247,44 @@ export function createDancePublishedSongProjection(
     const post = matches[0]!.post;
     insist(post.revision === songRevision, "dance_song_revision_changed", 409);
     const manifestSha256 = hashJson(post);
-    const matchedDuration =
-      knownDuration &&
-      knownDuration.postId === post.postId &&
-      knownDuration.manifestSha256 === manifestSha256
-        ? {
-            audioSha256: knownDuration.audioSha256,
-            durationSamples: knownDuration.durationSamples,
-          }
-        : undefined;
+    const audio = post.media.filter((row) => row.role === "audio");
+    insist(audio.length === 1, "dance_song_audio_changed", 409);
+    const reference = audio[0]!;
+    let matchedDuration:
+      | { readonly audioSha256: string; readonly durationSamples: number }
+      | undefined;
+    if (knownDuration) {
+      // Mismatched or invalid duration info on a clip is refused immediately
+      // without downloading song audio from IPFS.
+      insist(
+        knownDuration.postId === post.postId &&
+          knownDuration.manifestSha256 === manifestSha256 &&
+          knownDuration.audioSha256 === reference.sha256.slice(2) &&
+          Number.isSafeInteger(knownDuration.durationSamples) &&
+          knownDuration.durationSamples > 0,
+        "dance_song_revision_changed",
+        409,
+      );
+      if (!input.probe) {
+        const storedDuration = await readSongAudioDuration(
+          input.db,
+          reference.uri,
+          reference.sha256,
+          reference.byteLength,
+        );
+        if (storedDuration !== undefined) {
+          insist(
+            storedDuration === knownDuration.durationSamples,
+            "dance_song_revision_changed",
+            409,
+          );
+        }
+      }
+      matchedDuration = {
+        audioSha256: knownDuration.audioSha256,
+        durationSamples: knownDuration.durationSamples,
+      };
+    }
     const change = await songChange(input.db, config.communityId, post.postId);
     return {
       ...await measurePost(post, matchedDuration),

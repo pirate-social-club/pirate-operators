@@ -1,3 +1,4 @@
+import { sha256 as viemSha256 } from "viem";
 import {
   forgetVerifiedLocalVideo,
   removeVideo,
@@ -13,6 +14,7 @@ import {
 } from "./media-cache-state.ts";
 import { publicIpfsCacheKey } from "./public-ipfs-cache.ts";
 import { trimPublishedMediaCache } from "./published-media-cache.ts";
+import { preparePin, readBoundedStream } from "../packages/community/ipfs.ts";
 import {
   VIDEO_CONSENT,
   type MediaRecord,
@@ -203,13 +205,72 @@ async function awaitsOutdatedReceipt(service: CommunityMedia, record: MediaRecor
 /** Waiting videos that one sweep sends on. The next sweep takes the next ones. */
 const TURNS_AT_ONCE = 20;
 
+/** Deletes a legacy `public-ipfs/v1/` video copy directly ONLY when the clip's
+ * own local rendition exists and holds the exact same verified bytes. Otherwise
+ * leaves it intact so `trimPublishedMediaCache` governs it through the protected path. */
+async function deleteDuplicateLegacyVideo(
+  service: CommunityMedia,
+  record: MediaRecord,
+) {
+  if (!record.videoPost || !record.renditionKey) return;
+  const legacy = legacyVideoKey(record);
+  const legacyHead = await service.ports.bucket.head(legacy).catch(() => null);
+  if (!legacyHead) return;
+  const intent = record.videoPost.video;
+  if (legacyHead.size !== intent.byteLength) return;
+  const renditionObj = await service.ports.bucket
+    .get(record.renditionKey)
+    .catch(() => null);
+  if (!renditionObj) return;
+  if (renditionObj.size !== intent.byteLength) {
+    await renditionObj.body.cancel().catch(() => {});
+    return;
+  }
+  let renditionBytes: Uint8Array;
+  try {
+    renditionBytes = await readBoundedStream(
+      renditionObj.body,
+      intent.byteLength,
+    );
+    if (
+      renditionBytes.length !== intent.byteLength ||
+      viemSha256(renditionBytes) !== intent.sha256
+    ) {
+      return;
+    }
+    const computed = await preparePin(renditionBytes, "video/mp4");
+    if (computed.uri !== intent.uri) return;
+  } catch {
+    return;
+  }
+  const legacyObj = await service.ports.bucket.get(legacy).catch(() => null);
+  if (!legacyObj) return;
+  if (legacyObj.size !== intent.byteLength) {
+    await legacyObj.body.cancel().catch(() => {});
+    return;
+  }
+  let legacyBytes: Uint8Array;
+  try {
+    legacyBytes = await readBoundedStream(legacyObj.body, intent.byteLength);
+  } catch {
+    return;
+  }
+  if (legacyBytes.length !== renditionBytes.length) return;
+  for (let i = 0; i < legacyBytes.length; i++) {
+    if (legacyBytes[i] !== renditionBytes[i]) return;
+  }
+  forgetVerifiedR2Audio(service.ports.bucket, legacy);
+  await service.ports.bucket.delete(legacy).catch(() => {});
+  forgetVerifiedR2Audio(service.ports.bucket, legacy);
+}
+
 export async function recoverCommunityMedia(
   service: CommunityMedia,
   after = "",
 ) {
   const records = await service.ports.repository.records(100, after);
   const wakes: string[] = [];
-  const disposable = new Set<string>();
+  const legacyChecks: MediaRecord[] = [];
   for (let record of records) {
     // Nobody but freeOutdatedNonce may touch it, so it is not woken either.
     if (await awaitsOutdatedReceipt(service, record)) continue;
@@ -242,9 +303,10 @@ export async function recoverCommunityMedia(
       record.publicationConsent === VIDEO_CONSENT &&
       record.videoPost?.transactionHash
     ) {
-      // Remove any legacy duplicate video copy from public-ipfs/v1/; published
-      // video playback caches on the clip's own renditionKey.
-      disposable.add(legacyVideoKey(record));
+      // Only remove a legacy duplicate when the clip's own local rendition is
+      // present with identical verified bytes; otherwise the protected cache
+      // sweep below handles it.
+      legacyChecks.push(record);
     }
     if (
       ["receiving", "processing"].includes(record.state) &&
@@ -285,11 +347,8 @@ export async function recoverCommunityMedia(
   wakes.push(...await service.ports.repository.storageTurns(
     service.ports.now(), TURNS_AT_ONCE, await service.places()));
   await dropFailedFiles(service);
-  // One key per row. A failed deletion remains eligible next sweep.
-  if (disposable.size) {
-    for (const key of disposable) forgetVerifiedR2Audio(service.ports.bucket, key);
-    await service.ports.bucket.delete([...disposable]).catch(() => {});
-    for (const key of disposable) forgetVerifiedR2Audio(service.ports.bucket, key);
+  for (const record of legacyChecks) {
+    await deleteDuplicateLegacyVideo(service, record);
   }
   // Retention is independent of the transport. Queued rows are already the
   // durable wake intent, so failure leaves them eligible on the next sweep.
@@ -315,6 +374,9 @@ export async function recoverCommunityMedia(
       mediaPrefix: (id) => service.prefix(id),
       diskRoom: service.ports.diskRoom,
       cacheLimitBytes: service.ports.cacheLimitBytes,
+      dailyTrimProbeBytes: service.ports.dailyTrimProbeBytes,
+      trimClock: service.ports.trimClock,
+      randomOffset: service.ports.randomOffset,
     });
   }
   return records.length === 100 ? records.at(-1)!.id : null;

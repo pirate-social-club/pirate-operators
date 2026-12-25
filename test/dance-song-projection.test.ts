@@ -534,17 +534,40 @@ test("song projection reuses measured duration without downloading evicted audio
       (await readMediaNotBefore(f.f.db, f.config.communityId)).dates.size,
       0,
     );
-    // A mismatched manifest digest must not reuse an unverified duration.
-    await assert.rejects(
-      offlineProjection(key, 1, undefined, {
+    // Mismatched or invalid duration info on a clip is refused immediately
+    // without downloading song audio from IPFS.
+    for (const bad of [
+      {
         postId: f.post.postId,
         manifestSha256: `0x${"ff".repeat(32)}`,
         audioSha256: f.audio.sha256.slice(2),
-        durationSamples: 999,
-      }),
-    );
-    assert.ok(offlineAudioCalls > 0);
-    offlineAudioCalls = 0;
+        durationSamples: 250 * 1152,
+      },
+      {
+        postId: `0x${"ee".repeat(32)}`,
+        manifestSha256,
+        audioSha256: f.audio.sha256.slice(2),
+        durationSamples: 250 * 1152,
+      },
+      {
+        postId: f.post.postId,
+        manifestSha256,
+        audioSha256: "00".repeat(32),
+        durationSamples: 250 * 1152,
+      },
+      {
+        postId: f.post.postId,
+        manifestSha256,
+        audioSha256: f.audio.sha256.slice(2),
+        durationSamples: 0,
+      },
+    ]) {
+      await assert.rejects(
+        offlineProjection(key, 1, undefined, bad),
+        /dance_song_revision_changed/,
+      );
+    }
+    assert.equal(offlineAudioCalls, 0);
 
     // First measurement without a clip record when audio is evicted from R2:
     // probes once, does NOT write evicted audio back to R2, and does NOT stamp notBefore.
@@ -556,6 +579,19 @@ test("song projection reuses measured duration without downloading evicted audio
       (await readMediaNotBefore(f.f.db, f.config.communityId)).dates.size,
       0,
     );
+
+    // Once songAudioDuration is saved, a clip reporting the wrong duration is
+    // refused immediately without any audio download.
+    await assert.rejects(
+      offlineProjection(key, 1, undefined, {
+        postId: f.post.postId,
+        manifestSha256,
+        audioSha256: f.audio.sha256.slice(2),
+        durationSamples: 999,
+      }),
+      /dance_song_revision_changed/,
+    );
+    assert.equal(offlineAudioCalls, 0);
 
     // Subsequent projection and postId checks reuse the saved duration with 0 audio downloads.
     const offlineByPostId = createDancePublishedSongFactsByPostId({

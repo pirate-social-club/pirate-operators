@@ -27,7 +27,7 @@ import {
   refusalBackoffMs,
   writeMediaCacheClock,
 } from "../services/media-cache-state.ts";
-import { publicIpfsCache, publicIpfsCacheKey, waitForSharedDownloadWaiters } from "../services/public-ipfs-cache.ts";
+import { LOW_ROOM_REUSE_TTL_MS, publicIpfsCache, publicIpfsCacheKey, waitForSharedDownloadWaiters } from "../services/public-ipfs-cache.ts";
 import { actor, fixture, reviewer } from "./community-media-fixture.ts";
 import { socketFetch } from "./fixtures/community-pin-socket.ts";
 import { communityStorageHost } from "./fixtures/community-storage-host.ts";
@@ -74,9 +74,22 @@ async function videos(t: TestContext) {
       contentCache: cache,
       transport: async (request) => {
         const bytes = objects.get(new URL(request.url).pathname.slice(6));
-        return bytes
-          ? new Response(bytes)
-          : new Response(null, { status: 404 });
+        if (!bytes) return new Response(null, { status: 404 });
+        const range = request.headers.get("range");
+        const match = range ? /^bytes=(\d+)-(\d+)$/.exec(range) : null;
+        if (match) {
+          const start = Number(match[1]);
+          const end = Math.min(Number(match[2]), bytes.length - 1);
+          if (start >= 0 && start <= end && start < bytes.length) {
+            return new Response(new Uint8Array(bytes.subarray(start, end + 1)), {
+              status: 206,
+              headers: {
+                "content-range": `bytes ${start}-${end}/${bytes.length}`,
+              },
+            });
+          }
+        }
+        return new Response(bytes);
       },
     },
     async pin(request) {
@@ -1537,51 +1550,99 @@ test("a video whose deletion fails waits a day behind the others, with one notic
 
 // How one slow deletion can hold up the scheduler: each step has a limit of its own,
 // and together they outlast its 30 seconds, or a step is not ended at all.
-test("both questions and the reading of one deletion share one time limit", { timeout: 90_000 }, async (t) => {
+test("both questions and the reading of one deletion share one time limit", { timeout: 30_000 }, async (t) => {
   const f = await videos(t);
   const post = await f.publish("ordinary_video"), video = f.service.ports.video!;
   const notices: string[] = [];
   t.mock.method(console, "warn", (line: string) => notices.push(JSON.parse(line).event));
-  video.pin = async () => {
-    await new Promise((resolve) => setTimeout(resolve, 4_500));
-    return Response.json({ storage: "held" });
+  let clockMs = 0;
+  const timers = new Set<{ at: number; run: () => void }>();
+  const trimClock = {
+    now: () => clockMs,
+    after(ms: number, onEnd: () => void) {
+      const entry = { at: clockMs + ms, run: onEnd };
+      timers.add(entry);
+      return () => {
+        timers.delete(entry);
+      };
+    },
   };
+  f.service.ports.trimClock = trimClock;
+  video.pin = () =>
+    new Promise((resolve) => {
+      trimClock.after(4_500, () => resolve(Response.json({ storage: "held" })));
+    });
   video.reads.transport = (request) =>
     new Promise((_, reject) => {
       request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
     });
   f.service.ports.cacheLimitBytes = 0;
   await f.pass(PUBLIC_RETENTION_MS);
-  const begun = performance.now();
-  await f.service.recover();
-  const seconds = (performance.now() - begun) / 1000;
-  assert.ok(seconds < 18, `the sweep took ${seconds.toFixed(1)} s`);
+
+  let settled = false;
+  const recovering = f.service.recover().finally(() => {
+    settled = true;
+  });
+  for (let step = 0; step < 32 && !settled; step++) {
+    await new Promise((resolve) => setImmediate(resolve));
+    if (settled) break;
+    let next: { at: number; run: () => void } | undefined;
+    for (const entry of timers) {
+      if (!next || entry.at < next.at) next = entry;
+    }
+    if (!next) continue;
+    timers.delete(next);
+    clockMs = next.at;
+    next.run();
+  }
+  await recovering;
+  assert.equal(settled, true);
+  assert.equal(clockMs, 15_000, "pin and gateway retries must share one 15 s budget");
   assert.ok(await f.media.head(post.renditionKey!));
   assert.deepEqual(notices, ["video_pinned_copy_unreadable"]);
 });
 
-test("a question that nobody waits for any more ends, and a pin that has begun does not", async (t) => {
+test("a question that nobody waits for any more ends, and a pin that has begun does not", { timeout: 30_000 }, async (t) => {
   const folder = await mkdtemp(join(tmpdir(), "held-"));
   t.after(() => rm(folder, { recursive: true }));
   const key = join(folder, "readback");
+  const bounded = async <T>(work: Promise<T>, label: string, ms = 5_000): Promise<T> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      return await Promise.race([
+        work,
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error(`${label}_timeout`)), ms);
+        }),
+      ]);
+    } finally {
+      clearTimeout(timer);
+    }
+  };
   for (const [path, ends] of [[VIDEO_HELD_PATH, true], [VIDEO_PIN_PATH, false]] as const) {
     const begun = Promise.withResolvers<AbortSignal>(), finish = Promise.withResolvers<Response>();
+    let begunSettled = false;
     const listener = await listenCommunityRelease(key, "https://fixture.test", (request) => {
+      begunSettled = true;
       begun.resolve(request.signal);
       return finish.promise;
     });
     try {
       const client = http({ socketPath: communityPinSocket(key), path, method: "POST", headers: { host: "fixture.test" } });
-      client.on("error", () => {});
+      client.on("error", (error) => {
+        if (!begunSettled) begun.reject(error);
+      });
       client.end("x");
-      const signal = await begun.promise;
+      const signal = await bounded(begun.promise, "request_begin");
+      const closed = once(client, "close", { signal: AbortSignal.timeout(5_000) });
       client.destroy();
+      await closed;
       if (ends && !signal.aborted) await once(signal, "abort", { signal: AbortSignal.timeout(5_000) });
-      if (!ends) await new Promise((resolve) => setTimeout(resolve, 200));
+      if (!ends) await new Promise((resolve) => setTimeout(resolve, 50));
       assert.equal(signal.aborted, ends);
     } finally {
       finish.resolve(new Response());
-      await listener.close();
+      await bounded(listener.close(), "listener_close");
     }
   }
 });
@@ -2035,4 +2096,147 @@ test("VIDEO_HELD_PATH accepts role audio on the real pin executor while VIDEO_PI
     pins.video(forgedPin, configuration, grant, async () => {}),
     (error: unknown) => error instanceof CommunityError && error.code === "video_pin_invalid",
   );
+});
+
+test("legacy public-ipfs video copy is only deleted directly with an identical local rendition, otherwise follows the protected cache path", async (t) => {
+  const f = await videos(t);
+  const post = await f.publish("legacy_video_copy");
+  const intent = post.videoPost!.video;
+  const legacyKey = publicIpfsCacheKey(intent.uri, intent.sha256);
+
+  // 1. When local rendition is missing and Filebase pin is missing, recover() must
+  // NOT blindly delete the legacy copy (preserving the last copy).
+  await f.media.put(legacyKey, f.source);
+  await f.media.delete(post.renditionKey!);
+  const video = f.service.ports.video!;
+  const origPin = video.pin;
+  let storageMissing = true;
+  let heldAsks = 0;
+  video.pin = async (request) => {
+    heldAsks++;
+    if (storageMissing) return Response.json({ storage: "missing" });
+    return origPin(request);
+  };
+  t.mock.method(console, "warn", () => {});
+  f.service.ports.cacheLimitBytes = 0;
+  await f.service.recover();
+  assert.ok(await f.media.head(legacyKey), "missing rendition + missing pin must keep legacy copy");
+
+  // Even after 7 days, missing pin refuses deletion of both the missing rendition row and the legacy copy.
+  await f.pass(MEDIA_CACHE_MIN_AGE_MS);
+  await f.service.recover();
+  await f.service.recover();
+  assert.ok(await f.media.head(legacyKey), "legacy copy stays when pin is missing");
+  assert.ok(heldAsks >= 2);
+
+  // Once pin is held again and refusal backoff passes, the protected sweep
+  // finalizes the missing rendition row and deletes the legacy copy through the normal checks.
+  storageMissing = false;
+  await f.pass(refusalBackoffMs(1));
+  await f.service.recover();
+  await f.service.recover();
+  assert.equal(await f.media.head(legacyKey), null, "protected sweep drops legacy copy once pin + range pass");
+
+  // 2. When an intact local rendition holds identical verified bytes, recover() removes the duplicate immediately.
+  const post2 = await f.publish("legacy_dup_video");
+  const legacyKey2 = publicIpfsCacheKey(post2.videoPost!.video.uri, post2.videoPost!.video.sha256);
+  await f.media.put(legacyKey2, f.source);
+  await f.service.recover();
+  assert.equal(await f.media.head(legacyKey2), null, "verified identical local rendition allows direct legacy dedup");
+  assert.ok(await f.media.head(post2.renditionKey!));
+});
+
+test("a transient DB error during video lookup never clears a persisted drop refusal, and low-room reuse plus daily fetch-back budget bound video downloads", async (t) => {
+  const f = await videos(t);
+  const oldMissing = await f.publish("refused_db_err_video");
+  f.setNow(f.now() + 1_000);
+  const healthyNew = await f.publish("healthy_db_err_video");
+  await f.pass(MEDIA_CACHE_MIN_AGE_MS);
+
+  const video = f.service.ports.video!;
+  const origPin = video.pin;
+  const origTransport = video.reads.transport!;
+  const intent = oldMissing.videoPost!.video;
+  const videoCid = intent.uri.slice(7);
+  let missingInStorage = true;
+  let gatewayReads = 0;
+  video.pin = async (request) => {
+    const frame = await request.clone().arrayBuffer();
+    const offset = 4 + new DataView(frame).getUint32(0);
+    const { message } = JSON.parse(new TextDecoder().decode(frame.slice(4, offset)));
+    if (missingInStorage && String(message.scope.postId) === oldMissing.videoPost!.postId) {
+      return Response.json({ storage: "missing" });
+    }
+    return origPin(request);
+  };
+  video.reads.transport = async (request) => {
+    if (new URL(request.url).pathname.endsWith(videoCid)) gatewayReads++;
+    return origTransport(request);
+  };
+  t.mock.method(console, "warn", () => {});
+
+  // 1. Persist refusal on oldMissing.
+  f.service.ports.cacheLimitBytes = f.source.length;
+  await f.service.recover();
+  assert.ok(await f.media.head(oldMissing.renditionKey!));
+  assert.ok(await f.media.head(healthyNew.renditionKey!));
+
+  // Advance 1 day so oldMissing is due; inject a transient DB error on repository.get
+  // during candidateStillActive after storage confirms held: refusal MUST remain persisted.
+  missingInStorage = false;
+  await f.pass(refusalBackoffMs(1));
+  const origGet = f.repository.get.bind(f.repository);
+  let failGetOnce = true;
+  f.repository.get = async (id: string) => {
+    if (failGetOnce && id === oldMissing.id) {
+      failGetOnce = false;
+      throw new Error("transient_d1_error");
+    }
+    return origGet(id);
+  };
+  await f.service.recover();
+  f.repository.get = origGet;
+  const refusalRow = await f.db
+    .prepare("SELECT value FROM karaoke_state WHERE key=?")
+    .bind(`mediaCache:refused:${f.repository.communityId}:${oldMissing.id}`)
+    .first<{ value: string }>();
+  assert.ok(refusalRow, "transient DB error must NOT clear persisted refusal");
+  assert.ok(await f.media.head(oldMissing.renditionKey!));
+  assert.ok(await f.media.head(healthyNew.renditionKey!));
+
+  // 2. Evict oldMissing cleanly now, then verify low-room 5-minute reuse and daily fetch-back allowance.
+  await f.service.recover();
+  assert.equal(await f.media.head(oldMissing.renditionKey!), null);
+  f.service.ports.room = async () => WRITE_BACK_ROOM_MIN + intent.byteLength - 1;
+  f.service.ports.dailyFetchBackBytes = intent.byteLength;
+  gatewayReads = 0;
+
+  // Seek 1 under low room: 1 gateway fetch, no R2 write.
+  const seek1 = await f.play(oldMissing.id);
+  assert.equal(seek1?.status, 206);
+  assert.equal(await seek1?.text(), "local");
+  assert.equal(gatewayReads, 1);
+  assert.equal(await f.media.head(oldMissing.renditionKey!), null);
+
+  // Seek 2 within 5 minutes under low room: 0 gateway fetches (served from short-lived RAM copy).
+  f.setNow(f.now() + 60_000);
+  const seek2 = await f.http(`/api/media/${oldMissing.id}/playback`, null, {
+    headers: { range: "bytes=5-9" },
+  });
+  assert.equal(seek2?.status, 206);
+  assert.equal(gatewayReads, 1);
+  assert.equal(await f.media.head(oldMissing.renditionKey!), null);
+
+  // After 5-minute TTL expires on the same UTC day, daily fetch-back allowance is exhausted -> 503, 0 gateway reads.
+  f.setNow(f.now() + LOW_ROOM_REUSE_TTL_MS);
+  const blocked = await f.play(oldMissing.id);
+  assert.equal(blocked?.status, 503);
+  assert.deepEqual(await blocked?.json(), { error: "media_fetch_back_budget_exhausted" });
+  assert.equal(gatewayReads, 1);
+
+  // Next UTC day resets the daily fetch-back allowance.
+  f.setNow(f.now() + 86_400_000);
+  const nextDay = await f.play(oldMissing.id);
+  assert.equal(nextDay?.status, 206);
+  assert.equal(gatewayReads, 2);
 });

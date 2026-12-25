@@ -287,13 +287,30 @@ test("a play under way and the next feed outlast the deletion of the local copy"
         posting: () => ({ config, publisher: web2Publisher }),
         pin: async () => Response.json({ storage: "held" }),
         reads: {
-          transport: async (request: Request) =>
-            new Response(
-              new Uint8Array(
-                f.chain.contents.get(new URL(request.url).pathname.slice(6)) ??
-                  file,
-              ),
-            ),
+          transport: async (request: Request) => {
+            const bytes = new Uint8Array(
+              f.chain.contents.get(new URL(request.url).pathname.slice(6)) ??
+                file,
+            );
+            const range = request.headers.get("range");
+            const match = range ? /^bytes=(\d+)-(\d+)$/.exec(range) : null;
+            if (match) {
+              const start = Number(match[1]);
+              const end = Math.min(Number(match[2]), bytes.length - 1);
+              if (start >= 0 && start <= end && start < bytes.length) {
+                return new Response(
+                  new Uint8Array(bytes.subarray(start, end + 1)),
+                  {
+                    status: 206,
+                    headers: {
+                      "content-range": `bytes ${start}-${end}/${bytes.length}`,
+                    },
+                  },
+                );
+              }
+            }
+            return new Response(bytes);
+          },
         },
       },
     } as unknown as CommunityMediaPorts);
@@ -349,6 +366,32 @@ test("a play under way and the next feed outlast the deletion of the local copy"
       null,
       "feed refresh must never write evicted song audio back",
     );
+
+    // A clip with a wrong duration length is refused at feed refresh with zero audio downloads.
+    const origBodyRow = await db
+      .prepare("SELECT body FROM community_media WHERE id=?")
+      .bind(id)
+      .first<{ body: string }>();
+    const readsBefore = f.chain.documentReads.filter((u) => u.includes(songAudioCid)).length;
+    await db
+      .prepare("UPDATE community_media SET body=json_set(body,'$.publicSong.durationSamples',100) WHERE id=?")
+      .bind(id)
+      .run();
+    try {
+      const badFeed = await ask("/api/media/feed");
+      assert.equal(badFeed.status, 200);
+      assert.deepEqual((JSON.parse(badFeed.text) as { items: unknown[] }).items, []);
+      assert.equal(
+        f.chain.documentReads.filter((u) => u.includes(songAudioCid)).length,
+        readsBefore,
+        "wrong-length clip refusal must not download song audio",
+      );
+    } finally {
+      await db
+        .prepare("UPDATE community_media SET body=? WHERE id=?")
+        .bind(origBodyRow!.body, id)
+        .run();
+    }
   } finally {
     if (savedSongBytes) f.chain.contents.set(songAudioCid, savedSongBytes);
   }
@@ -646,6 +689,13 @@ test("quiet-site ticks still run cache cleanup and non-visitor fetch-backs witho
   assert.equal(lowVideo.status, 200);
   assert.deepEqual(new Uint8Array(await lowVideo.arrayBuffer()), videoBytes);
   assert.equal(await media.head(renditionKey), null, "low room serves video without write-back");
+
+  const lowVideoSeek = await f.application.fetch(`/api/media/${id}/playback`, {
+    headers: { "X-Pirate-Setup-Nonce": "quiet-probe-1b", range: "bytes=0-3" },
+  });
+  assert.equal(lowVideoSeek.status, 206);
+  assert.deepEqual(new Uint8Array(await lowVideoSeek.arrayBuffer()), videoBytes.slice(0, 4));
+  assert.equal(await media.head(renditionKey), null, "low-room reuse serves seeks without write-back");
 
   const lowSong = await f.application.fetch(audioPath, {
     headers: { "X-Pirate-Setup-Nonce": "quiet-probe-2" },

@@ -38,20 +38,38 @@ const MEMORY_LIMIT = 4_096;
 interface NotBeforeMemory {
   notBefore: number;
   persistedNotBefore: number;
+  inFlight?: boolean;
 }
 interface ClockMemory {
   clock: number;
   persisted: number;
 }
 
-const notBeforeMemoryByDb = new WeakMap<D1Database, Map<string, NotBeforeMemory>>();
-const clockMemoryByDb = new WeakMap<D1Database, Map<string, ClockMemory>>();
+const DB_TOKEN = Symbol("mediaCacheDbToken");
+function dbToken(db: D1Database): object {
+  const holder = db as unknown as Record<symbol, object | undefined>;
+  let token = holder[DB_TOKEN];
+  if (!token) {
+    token = {};
+    try {
+      Object.defineProperty(db, DB_TOKEN, { value: token });
+    } catch {
+      return db;
+    }
+  }
+  return token;
+}
+
+const notBeforeMemoryByDb = new WeakMap<object, Map<string, NotBeforeMemory>>();
+const clockMemoryByDb = new WeakMap<object, Map<string, ClockMemory>>();
+const recoveryNeededByDb = new WeakMap<object, Set<string>>();
 
 function notBeforeMemoryFor(db: D1Database) {
-  let map = notBeforeMemoryByDb.get(db);
+  const token = dbToken(db);
+  let map = notBeforeMemoryByDb.get(token);
   if (!map) {
     map = new Map();
-    notBeforeMemoryByDb.set(db, map);
+    notBeforeMemoryByDb.set(token, map);
   }
   return map;
 }
@@ -72,18 +90,58 @@ function touchNotBeforeMemory(
 }
 
 function clockMemoryFor(db: D1Database) {
-  let map = clockMemoryByDb.get(db);
+  const token = dbToken(db);
+  let map = clockMemoryByDb.get(token);
   if (!map) {
     map = new Map();
-    clockMemoryByDb.set(db, map);
+    clockMemoryByDb.set(token, map);
   }
   return map;
 }
 
+function communityIdFromNotBeforeKey(key: string): string | undefined {
+  if (!key.startsWith("mediaNotBefore:")) return undefined;
+  const rest = key.slice("mediaNotBefore:".length);
+  const sep = rest.indexOf(":");
+  return sep > 0 ? rest.slice(0, sep) : undefined;
+}
+
+/** Marks that cache-state reads or durable date writes failed for `communityId`;
+ * the next sweep after recovery must reset every candidate's "not before" date
+ * anew before anything can be deleted. */
+export function markMediaCacheRecoveryNeeded(
+  db: D1Database,
+  communityId: string,
+) {
+  const token = dbToken(db);
+  let set = recoveryNeededByDb.get(token);
+  if (!set) {
+    set = new Set();
+    recoveryNeededByDb.set(token, set);
+  }
+  set.add(communityId);
+}
+
+export function isMediaCacheRecoveryNeeded(
+  db: D1Database,
+  communityId: string,
+): boolean {
+  return recoveryNeededByDb.get(dbToken(db))?.has(communityId) === true;
+}
+
+export function clearMediaCacheRecoveryNeeded(
+  db: D1Database,
+  communityId: string,
+) {
+  recoveryNeededByDb.get(dbToken(db))?.delete(communityId);
+}
+
 /** Clears process-local cache-state maps for `db` (used to test restarts). */
 export function clearMediaCacheMemory(db: D1Database) {
-  notBeforeMemoryByDb.delete(db);
-  clockMemoryByDb.delete(db);
+  const token = dbToken(db);
+  notBeforeMemoryByDb.delete(token);
+  clockMemoryByDb.delete(token);
+  recoveryNeededByDb.delete(token);
 }
 
 export const mediaNotBeforePrefix = (communityId: string) =>
@@ -218,7 +276,11 @@ export function noteMediaNotBeforeSync(
     });
     return undefined;
   }
-  touchNotBeforeMemory(db, key, { notBefore, persistedNotBefore: notBefore });
+  touchNotBeforeMemory(db, key, {
+    notBefore,
+    persistedNotBefore: notBefore,
+    inFlight: true,
+  });
   return async () => {
     try {
       await db
@@ -229,13 +291,26 @@ export function noteMediaNotBeforeSync(
         )
         .bind(key, String(notBefore))
         .run();
-    } catch {
       const current = map.get(key);
       if (current && current.persistedNotBefore === notBefore) {
         touchNotBeforeMemory(db, key, {
           notBefore: current.notBefore,
-          persistedNotBefore: existing?.persistedNotBefore ?? 0,
+          persistedNotBefore: current.persistedNotBefore,
         });
+      }
+    } catch {
+      const communityId = communityIdFromNotBeforeKey(key);
+      if (communityId) markMediaCacheRecoveryNeeded(db, communityId);
+      const current = map.get(key);
+      if (current && current.persistedNotBefore === notBefore) {
+        if (existing) {
+          touchNotBeforeMemory(db, key, {
+            notBefore: current.notBefore,
+            persistedNotBefore: existing.persistedNotBefore,
+          });
+        } else {
+          map.delete(key);
+        }
       }
     }
   };
@@ -277,7 +352,7 @@ export async function forgetMediaNotBefore(
   key: string,
 ) {
   if (!db) return;
-  notBeforeMemoryByDb.get(db)?.delete(key);
+  notBeforeMemoryByDb.get(dbToken(db))?.delete(key);
   try {
     await db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(key).run();
   } catch {
@@ -287,17 +362,21 @@ export async function forgetMediaNotBefore(
 
 export interface MediaNotBeforeState {
   readonly dates: Map<string, number>;
+  /** Keys backed by a valid durable row in `karaoke_state`. */
+  readonly durableKeys: Set<string>;
   readonly corruptKeys: Set<string>;
 }
 
 /** Reads every stored "not before" date for `communityId`. Does NOT swallow D1
- * errors: callers must fail closed and drop nothing when state is unreadable. */
+ * errors: callers must fail closed and drop nothing when state is unreadable.
+ * In-memory entries can push a durable date later, never conceal a missing row. */
 export async function readMediaNotBefore(
   db: D1Database,
   communityId: string,
 ): Promise<MediaNotBeforeState> {
   const from = mediaNotBeforePrefix(communityId);
   const dates = new Map<string, number>();
+  const durableKeys = new Set<string>();
   const corruptKeys = new Set<string>();
   const { results } = await db
     .prepare("SELECT key,value FROM karaoke_state WHERE key>=? AND key<?")
@@ -305,17 +384,27 @@ export async function readMediaNotBefore(
     .all<{ key: string; value: string }>();
   for (const row of results) {
     const ts = Number(row.value);
-    if (Number.isSafeInteger(ts) && ts > 0) dates.set(row.key, ts);
-    else corruptKeys.add(row.key);
+    if (Number.isSafeInteger(ts) && ts > 0) {
+      dates.set(row.key, ts);
+      durableKeys.add(row.key);
+    } else {
+      corruptKeys.add(row.key);
+    }
   }
-  const mem = notBeforeMemoryByDb.get(db);
+  const mem = notBeforeMemoryByDb.get(dbToken(db));
   if (mem) {
     for (const [key, entry] of mem) {
       if (!key.startsWith(from) || corruptKeys.has(key)) continue;
-      dates.set(key, Math.max(dates.get(key) ?? 0, entry.notBefore));
+      if (durableKeys.has(key)) {
+        dates.set(key, Math.max(dates.get(key)!, entry.notBefore));
+      } else if (entry.inFlight) {
+        dates.set(key, entry.notBefore);
+      } else {
+        mem.delete(key);
+      }
     }
   }
-  return { dates, corruptKeys };
+  return { dates, durableKeys, corruptKeys };
 }
 
 export interface MediaCacheClockState {
@@ -342,7 +431,7 @@ export async function readMediaCacheClock(
     }
     dbClock = parsed;
   }
-  const memClock = clockMemoryByDb.get(db)?.get(key)?.clock;
+  const memClock = clockMemoryByDb.get(dbToken(db))?.get(key)?.clock;
   const clock =
     dbClock !== undefined && memClock !== undefined
       ? Math.max(dbClock, memClock)
@@ -530,4 +619,86 @@ export async function unnoteStagingTrimmed(
     .prepare("DELETE FROM karaoke_state WHERE key=?")
     .bind(stagingTrimmedKey(submissionId))
     .run();
+}
+
+export type MediaCacheBudgetKind = "fetchBack" | "trimProbe";
+
+const budgetPrefix = (kind: MediaCacheBudgetKind, communityId: string) =>
+  `mediaCache:budget:${kind}:${communityId}:`;
+
+export function mediaCacheBudgetKey(
+  kind: MediaCacheBudgetKind,
+  communityId: string,
+  now: number,
+) {
+  const day = new Date(now).toISOString().slice(0, 10);
+  return `${budgetPrefix(kind, communityId)}${day}`;
+}
+
+/** Reads bytes already consumed today for `kind` on `communityId`. */
+export async function readDailyMediaCacheBudget(
+  db: D1Database,
+  communityId: string,
+  kind: MediaCacheBudgetKind,
+  now: number,
+): Promise<number> {
+  const row = await db
+    .prepare("SELECT value FROM karaoke_state WHERE key=?")
+    .bind(mediaCacheBudgetKey(kind, communityId, now))
+    .first<{ value: string }>();
+  const parsed = row ? Number(row.value) : 0;
+  return Number.isSafeInteger(parsed) && parsed >= 0 ? parsed : 0;
+}
+
+/** Atomically reserves `bytes` against the community's persisted UTC-day budget
+ * for `kind`. Fails closed when the allowance is exceeded or state is unreadable. */
+export async function consumeDailyMediaCacheBudget(
+  db: D1Database | undefined,
+  communityId: string,
+  kind: MediaCacheBudgetKind,
+  bytes: number,
+  now: number,
+  limit: number,
+): Promise<boolean> {
+  if (
+    !db ||
+    !Number.isSafeInteger(bytes) ||
+    bytes <= 0 ||
+    !Number.isSafeInteger(now) ||
+    now <= 0 ||
+    !Number.isSafeInteger(limit) ||
+    limit < 0 ||
+    bytes > limit
+  ) {
+    return false;
+  }
+  const key = mediaCacheBudgetKey(kind, communityId, now);
+  try {
+    const inserted = await db
+      .prepare("INSERT OR IGNORE INTO karaoke_state(key,value) VALUES(?,'0')")
+      .bind(key)
+      .run();
+    const updated = await db
+      .prepare(
+        `UPDATE karaoke_state
+         SET value = CAST(CAST(value AS INTEGER) + ? AS TEXT)
+         WHERE key = ?
+           AND value GLOB '[0-9]*'
+           AND value NOT GLOB '*[^0-9]*'
+           AND CAST(value AS INTEGER) + ? <= ?`,
+      )
+      .bind(bytes, key, bytes, limit)
+      .run();
+    if (inserted.meta.changes === 1) {
+      const from = budgetPrefix(kind, communityId);
+      await db
+        .prepare("DELETE FROM karaoke_state WHERE key >= ? AND key < ?")
+        .bind(from, key)
+        .run()
+        .catch(() => {});
+    }
+    return updated.meta.changes === 1;
+  } catch {
+    return false;
+  }
 }

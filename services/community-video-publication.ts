@@ -12,10 +12,16 @@ import {
   preparePin,
   type PinIntent,
 } from "../packages/community/ipfs.ts";
-import { hasCacheWriteBackRoom } from "../packages/community-media/room.ts";
+import {
+  DAILY_FETCH_BACK_BYTES,
+  hasCacheWriteBackRoom,
+} from "../packages/community-media/room.ts";
 import {
   abortableTransport,
   DOWNLOAD_SHARE_BUDGET_MS,
+  forgetLowRoomBytes,
+  readLowRoomBytes,
+  rememberLowRoomBytes,
   shareBucketDownload,
   VERIFIED_R2_TTL_MS,
   verifyPublicIpfsBytes,
@@ -23,6 +29,7 @@ import {
 } from "./public-ipfs-cache.ts";
 import {
   clearMediaCacheRefusal,
+  consumeDailyMediaCacheBudget,
   noteMediaNotBefore,
   videoNotBeforeKey,
 } from "./media-cache-state.ts";
@@ -765,9 +772,10 @@ function rememberVerifiedLocalVideo(
   }
 }
 
-/** Ends a warm local R2 verification entry immediately when a video file is dropped from disk. */
+/** Ends warm local R2 verification and any low-room RAM copy immediately when a video file is dropped or erased. */
 export function forgetVerifiedLocalVideo(bucket: R2Bucket, key: string) {
   verifiedLocalVideos.get(bucket)?.delete(key);
+  forgetLowRoomBytes(bucket, key);
 }
 
 async function verifiedLocalVideo(
@@ -836,9 +844,6 @@ async function restoreLocalVideo(
   ) {
     return;
   }
-  if (!(await hasCacheWriteBackRoom(service.ports.room, bytes.byteLength))) {
-    return;
-  }
   let allowed = false;
   try {
     const fresh = await service.verifyFreshPublicClip(record.id);
@@ -854,6 +859,30 @@ async function restoreLocalVideo(
     return;
   }
   if (!allowed) return;
+  const keepInLowRoomCache = async () => {
+    try {
+      const local = await service.verifyLocalPublicClip(record.id);
+      if (
+        local.revision === record.revision &&
+        local.state === "ready" &&
+        local.renditionKey === key
+      ) {
+        rememberLowRoomBytes(service.ports.bucket, key, {
+          bytes,
+          uri: intent.uri,
+          sha256: intent.sha256,
+          byteLength: intent.byteLength,
+          now: service.ports.now(),
+        });
+      }
+    } catch (error) {
+      if (isDefinitiveRefusal(error)) throw error;
+    }
+  };
+  if (!(await hasCacheWriteBackRoom(service.ports.room, bytes.byteLength))) {
+    await keepInLowRoomCache();
+    return;
+  }
   let stored: Awaited<ReturnType<typeof service.ports.bucket.put>>;
   try {
     forgetVerifiedLocalVideo(service.ports.bucket, key);
@@ -862,6 +891,7 @@ async function restoreLocalVideo(
       httpMetadata: { contentType: "video/mp4" },
     });
   } catch {
+    await keepInLowRoomCache();
     return;
   }
   let keep = false;
@@ -948,6 +978,24 @@ async function resolvedVideoBytes(
         }
         return { bytes: local.bytes, remote: false };
       }
+      const lowRoom = readLowRoomBytes(bucket, key, {
+        uri: intent.uri,
+        sha256: intent.sha256,
+        byteLength: intent.byteLength,
+        now: service.ports.now(),
+      });
+      if (lowRoom) {
+        return { bytes: lowRoom, remote: false };
+      }
+      const allowedBudget = await consumeDailyMediaCacheBudget(
+        service.ports.repository.db,
+        record.communityId,
+        "fetchBack",
+        intent.byteLength,
+        service.ports.now(),
+        service.ports.dailyFetchBackBytes ?? DAILY_FETCH_BACK_BYTES,
+      );
+      requireMedia(allowedBudget, "media_fetch_back_budget_exhausted", 503);
       const { bytes } = await fetchPublicIpfs(
         intent.uri,
         intent.sha256,
@@ -1045,6 +1093,23 @@ export async function publicVideoRange(
     bucketVerifiedVideos(bucket).delete(key);
   } else if (known) {
     bucketVerifiedVideos(bucket).delete(key);
+  }
+  const lowRoom = readLowRoomBytes(bucket, key, {
+    uri: intent.uri,
+    sha256: intent.sha256,
+    byteLength: intent.byteLength,
+    now: nowMs,
+  });
+  if (lowRoom) {
+    if (await hasCacheWriteBackRoom(service.ports.room, lowRoom.byteLength)) {
+      try {
+        await restoreLocalVideo(service, record, intent, key, lowRoom);
+      } catch (error) {
+        forgetLowRoomBytes(bucket, key);
+        throw error;
+      }
+    }
+    return method === "HEAD" ? { kind: "head" } : { kind: "bytes", bytes: lowRoom };
   }
   const bytes = await resolvedVideoBytes(service, record, intent);
   return method === "HEAD" ? { kind: "head" } : { kind: "bytes", bytes };

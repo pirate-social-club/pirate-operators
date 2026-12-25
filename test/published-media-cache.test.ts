@@ -29,8 +29,12 @@ import {
 } from "../packages/community/submissions.ts";
 import { uploadAudio } from "../packages/community/uploads.ts";
 import {
+  DAILY_FETCH_BACK_BYTES,
+  DAILY_TRIM_PROBE_BYTES,
   MEDIA_CACHE_MIN_AGE_MS,
   POST_ROOM_LOW,
+  TRIM_PROBE_MAX_BYTES,
+  WRITE_BACK_ROOM_MIN,
 } from "../packages/community-media/room.ts";
 import { sha256 as sha256Hex } from "../packages/community-media/validation.ts";
 import { publicSongResource, publicSongs } from "../services/community-public.ts";
@@ -51,6 +55,7 @@ import {
   writeMediaCacheClock,
 } from "../services/media-cache-state.ts";
 import {
+  LOW_ROOM_REUSE_TTL_MS,
   publicIpfsCache,
   publicIpfsCacheKey,
 } from "../services/public-ipfs-cache.ts";
@@ -1191,29 +1196,64 @@ test("inherited files after update or return, unreadable or corrupt dates, clock
     clock + MEDIA_CACHE_MIN_AGE_MS,
   );
 
-  // 3. Unreadable karaoke_state (DB read failure) -> fails closed and drops nothing.
+  // 3. Unreadable karaoke_state (DB read failure) -> fails closed, drops nothing,
+  // and on recovery WITHOUT any clock jump resets every file's durable notBefore
+  // to now + 7 days before anything can be deleted. Also verify a missing durable
+  // row cannot be concealed by an in-memory entry.
   await resetMediaNotBefore(f.community.db, stageKey, clock - 1_000);
   await resetMediaNotBefore(f.community.db, audioKey, clock - 1_000);
-  const brokenDb = new Proxy(f.community.db, {
-    get(target, prop) {
-      if (prop === "prepare") {
-        return (sql: string) => {
-          if (sql.includes("karaoke_state")) {
-            throw new Error("karaoke_state_unreadable");
-          }
-          return target.prepare(sql);
-        };
-      }
-      const value = Reflect.get(target, prop);
-      return typeof value === "function" ? value.bind(target) : value;
-    },
-  });
+  const makeBrokenDb = (inner: D1Database): D1Database =>
+    new Proxy(inner, {
+      get(target, prop) {
+        if (prop === "withSession") {
+          return () => makeBrokenDb(target);
+        }
+        if (prop === "prepare") {
+          return (sql: string) => {
+            if (sql.includes("karaoke_state")) {
+              throw new Error("karaoke_state_unreadable");
+            }
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, prop);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+  const brokenDb = makeBrokenDb(f.community.db);
   assert.equal(await trim(brokenDb), false);
   assert.ok(await f.community.media.head(stagingKey));
   assert.ok(await f.community.media.head(cacheKey));
 
+  // Immediate recovery sweep at the exact same clock (no clock jump): must drop
+  // nothing and reset every candidate's durable deadline to clock + 7 days.
+  assert.equal(await trim(), false);
+  assert.ok(await f.community.media.head(stagingKey));
+  assert.ok(await f.community.media.head(cacheKey));
+  const afterRecovery = await readMediaNotBefore(f.community.db, communityId);
+  assert.equal(afterRecovery.dates.get(stageKey), clock + MEDIA_CACHE_MIN_AGE_MS);
+  assert.equal(afterRecovery.dates.get(audioKey), clock + MEDIA_CACHE_MIN_AGE_MS);
+  assert.equal(afterRecovery.durableKeys.has(stageKey), true);
+  assert.equal(afterRecovery.durableKeys.has(audioKey), true);
+
+  // Removing the durable D1 row while RAM still holds an expired deadline must
+  // never conceal the missing row: the sweep drops nothing and writes a fresh
+  // durable 7-day date instead of treating it as expired.
+  await resetMediaNotBefore(f.community.db, stageKey, clock - 1_000);
+  await f.community.db
+    .prepare("DELETE FROM karaoke_state WHERE key=?")
+    .bind(stageKey)
+    .run();
+  assert.equal(await trim(), false);
+  assert.ok(await f.community.media.head(stagingKey));
+  const afterMissingRow = await readMediaNotBefore(f.community.db, communityId);
+  assert.equal(afterMissingRow.durableKeys.has(stageKey), true);
+  assert.equal(afterMissingRow.dates.get(stageKey), clock + MEDIA_CACHE_MIN_AGE_MS);
+
   // 4. Forward clock jump (> CLOCK_FORWARD_JUMP_MS without ticks) -> drops nothing
   // and sets every file's notBefore anew to now + 7 days.
+  await resetMediaNotBefore(f.community.db, stageKey, clock - 1_000);
+  await resetMediaNotBefore(f.community.db, audioKey, clock - 1_000);
   clock += CLOCK_FORWARD_JUMP_MS + 10_000;
   assert.equal(await trim(), false);
   assert.ok(await f.community.media.head(stagingKey));
@@ -1430,4 +1470,347 @@ test("openInstalledCommunityDanceRenderer wires signed policy.graph.stateRoots.o
   } finally {
     await renderer.close();
   }
+});
+
+test("deletion hashes locally to CID, probes at most 64 KiB at a random offset, rejects full-body 200 and byte mismatches, and honors daily probe budget", async (t) => {
+  const f = await ownerSongFixture({ songs: 2, pinAdds: 10 });
+  t.after(f.dispose);
+  // Build a valid MP3 payload strictly larger than TRIM_PROBE_MAX_BYTES (192 KiB > 64 KiB).
+  const frameCount = Math.ceil((TRIM_PROBE_MAX_BYTES * 3) / 384);
+  const bigAudio = new Uint8Array(frameCount * 384);
+  for (let i = 0; i < frameCount; i++) {
+    bigAudio.set([0xff, 0xfb, 0x94, 0, i & 0xff], i * 384);
+  }
+  const song = await addSongWithAudio(f, "Large Range Song", "large-range-song-key", bigAudio);
+  assert.equal((await f.drive(song.sealed.jobId)).phase, "published");
+  const stagingKey = await sealedObjectKey(f.community.db, song.row.submission_id);
+  const pin = await preparePin(bigAudio, "audio/mpeg");
+  const heldCids = new Set(f.managed.retained.keys());
+
+  let clock = 1_900_000_000_000;
+  await resetMediaNotBefore(
+    f.community.db,
+    stagingNotBeforeKey(f.configuration.communityId, song.row.submission_id),
+    clock - 1_000,
+  );
+  await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
+  const notices: string[] = [];
+  t.mock.method(console, "warn", (line: string) => {
+    notices.push(JSON.parse(line).event);
+  });
+
+  // 1. Corrupt local file bytes fail local CID hashing before any gateway call.
+  const origStaging = new Uint8Array(await (await f.community.media.get(stagingKey))!.arrayBuffer());
+  const corruptCopy = origStaging.slice();
+  corruptCopy[100] ^= 0xff;
+  await f.community.media.put(stagingKey, corruptCopy);
+  let gatewayCalls = 0;
+  assert.equal(
+    await trimPublishedMediaCache({
+      db: f.community.db,
+      bucket: f.community.media,
+      communityId: f.configuration.communityId,
+      now: () => clock,
+      posting: () => ({ config: f.configuration, publisher: f.ports.posting.publisher }),
+      pin: pinHandler(heldCids),
+      transport: async () => {
+        gatewayCalls++;
+        return new Response(bigAudio);
+      },
+      cacheLimitBytes: 0,
+    }),
+    false,
+  );
+  assert.equal(gatewayCalls, 0);
+  assert.deepEqual(notices, ["song_local_copy_mismatch"]);
+  await f.community.media.put(stagingKey, origStaging);
+
+  // 2. Gateway ignoring Range (returning 200 OK on > 64 KiB file) is rejected without full download.
+  clock += refusalBackoffMs(1);
+  await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
+  let full200ReadBytes = 0;
+  let full200Cancelled = false;
+  assert.equal(
+    await trimPublishedMediaCache({
+      db: f.community.db,
+      bucket: f.community.media,
+      communityId: f.configuration.communityId,
+      now: () => clock,
+      posting: () => ({ config: f.configuration, publisher: f.ports.posting.publisher }),
+      pin: pinHandler(heldCids),
+      randomOffset: () => 50_000,
+      transport: async () =>
+        new Response(
+          new ReadableStream({
+            pull(controller) {
+              full200ReadBytes += 16_384;
+              controller.enqueue(new Uint8Array(16_384));
+            },
+            cancel() {
+              full200Cancelled = true;
+            },
+          }),
+          { status: 200 },
+        ),
+      cacheLimitBytes: 0,
+    }),
+    false,
+  );
+  assert.equal(full200Cancelled, true);
+  assert.ok(full200ReadBytes < bigAudio.length);
+  assert.ok(await f.community.media.head(stagingKey));
+
+  // 3. Gateway returning 206 with 1 flipped byte fails comparison and keeps the file.
+  clock += refusalBackoffMs(2);
+  await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
+  assert.equal(
+    await trimPublishedMediaCache({
+      db: f.community.db,
+      bucket: f.community.media,
+      communityId: f.configuration.communityId,
+      now: () => clock,
+      posting: () => ({ config: f.configuration, publisher: f.ports.posting.publisher }),
+      pin: pinHandler(heldCids),
+      randomOffset: () => 50_000,
+      transport: async (request) => {
+        const match = /^bytes=(\d+)-(\d+)$/.exec(request.headers.get("range") ?? "");
+        assert.ok(match);
+        const start = Number(match[1]);
+        const end = Number(match[2]);
+        const slice = bigAudio.slice(start, end + 1);
+        slice[10] ^= 0x01;
+        return new Response(slice, {
+          status: 206,
+          headers: { "content-range": `bytes ${start}-${end}/${bigAudio.length}` },
+        });
+      },
+      cacheLimitBytes: 0,
+    }),
+    false,
+  );
+  assert.ok(await f.community.media.head(stagingKey));
+
+  // 4. Exhausted dailyTrimProbeBytes budget pauses trimming without calling gateway or adding refusal backoff.
+  clock += refusalBackoffMs(3);
+  await writeMediaCacheClock(f.community.db, f.configuration.communityId, clock, true);
+  let probeHits = 0;
+  assert.equal(
+    await trimPublishedMediaCache({
+      db: f.community.db,
+      bucket: f.community.media,
+      communityId: f.configuration.communityId,
+      now: () => clock,
+      posting: () => ({ config: f.configuration, publisher: f.ports.posting.publisher }),
+      pin: pinHandler(heldCids),
+      randomOffset: () => 50_000,
+      dailyTrimProbeBytes: TRIM_PROBE_MAX_BYTES - 1,
+      transport: async () => {
+        probeHits++;
+        return new Response(null, { status: 503 });
+      },
+      cacheLimitBytes: 0,
+    }),
+    false,
+  );
+  assert.equal(probeHits, 0);
+  assert.ok(await f.community.media.head(stagingKey));
+
+  // 5. Exact 64 KiB random Range 206 match succeeds immediately (no extra backoff from budget pause).
+  const seenRanges: string[] = [];
+  assert.equal(
+    await trimPublishedMediaCache({
+      db: f.community.db,
+      bucket: f.community.media,
+      communityId: f.configuration.communityId,
+      now: () => clock,
+      posting: () => ({ config: f.configuration, publisher: f.ports.posting.publisher }),
+      pin: pinHandler(heldCids),
+      randomOffset: () => 50_000,
+      dailyTrimProbeBytes: DAILY_TRIM_PROBE_BYTES,
+      transport: async (request) => {
+        const range = request.headers.get("range") ?? "";
+        seenRanges.push(range);
+        return f.managed.service.pinTransport(request);
+      },
+      cacheLimitBytes: 0,
+    }),
+    true,
+  );
+  assert.deepEqual(seenRanges, [`bytes=50000-${50_000 + TRIM_PROBE_MAX_BYTES - 1}`]);
+  assert.equal(await f.community.media.head(stagingKey), null);
+  assert.equal(pin.byteLength, bigAudio.length);
+});
+
+test("withdrawn songs and mid-probe withdrawals are never deleted from public-ipfs cache, and low-room song reuse and daily fetch-back allowance bound gateway traffic", async (t) => {
+  const f = await ownerSongFixture({ songs: 3, pinAdds: 15 });
+  t.after(f.dispose);
+  const audio1 = distinctAudio(f.managed.audio, 21);
+  const audio2 = distinctAudio(f.managed.audio, 22);
+  const song1 = await addSongWithAudio(f, "Withdrawn Song One", "withdrawn-song-1", audio1);
+  assert.equal((await f.drive(song1.sealed.jobId)).phase, "published");
+  const song2 = await addSongWithAudio(f, "Mid-Withdraw Song Two", "mid-withdraw-song-2", audio2);
+  assert.equal((await f.drive(song2.sealed.jobId)).phase, "published");
+
+  const pin1 = await preparePin(audio1, "audio/mpeg");
+  const pin2 = await preparePin(audio2, "audio/mpeg");
+  const cacheKey1 = publicIpfsCacheKey(pin1.uri, pin1.sha256);
+  const cacheKey2 = publicIpfsCacheKey(pin2.uri, pin2.sha256);
+  let clock = 1_900_100_000_000;
+  let gatewayFetches = 0;
+  let roomFree = WRITE_BACK_ROOM_MIN + audio1.length + audio2.length;
+  const contentCache = publicIpfsCache(f.community.media, async () => roomFree);
+  let dailyFetchLimit = DAILY_FETCH_BACK_BYTES;
+  const publicPorts = () => ({
+    client: f.posts.client,
+    profile: f.posts.profile,
+    transport: async (request: Request) => {
+      if (new URL(request.url).pathname.startsWith("/ipfs/")) gatewayFetches++;
+      return f.managed.service.pinTransport(request);
+    },
+    contentCache,
+    now: () => clock,
+    dailyFetchBackBytes: dailyFetchLimit,
+  });
+
+  await publicSongs(f.community.db, f.configuration, publicPorts());
+  for (const postId of [song1.row.post_id, song2.row.post_id]) {
+    const res = await publicSongResource(
+      new Request(`${f.configuration.app.origin}/api/public/posts/${postId}/audio`),
+      f.community.db,
+      f.configuration,
+      publicPorts(),
+    );
+    assert.equal(res?.status, 200);
+    await res!.arrayBuffer();
+  }
+  const heldCids = new Set(f.managed.retained.keys());
+  const communityId = f.configuration.communityId;
+
+  // Clear staging copies first, then withdraw song1 locally: song1's cached audio
+  // must NEVER be selected even under cacheLimitBytes = 0 and diskRoom = 0.
+  for (const key of [
+    stagingNotBeforeKey(communityId, song1.row.submission_id),
+    stagingNotBeforeKey(communityId, song2.row.submission_id),
+    ipfsNotBeforeKey(communityId, pin1.uri, pin1.sha256),
+    ipfsNotBeforeKey(communityId, pin2.uri, pin2.sha256),
+  ]) {
+    await resetMediaNotBefore(f.community.db, key, clock - 1_000);
+  }
+  await writeMediaCacheClock(f.community.db, communityId, clock, true);
+  const trimWith = (transport = f.managed.service.pinTransport) =>
+    trimPublishedMediaCache({
+      db: f.community.db,
+      bucket: f.community.media,
+      communityId,
+      now: () => clock,
+      posting: () => ({ config: f.configuration, publisher: f.ports.posting.publisher }),
+      pin: pinHandler(heldCids),
+      transport,
+      cacheLimitBytes: 0,
+      diskRoom: async () => 0,
+    });
+  assert.equal(await trimWith(), true);
+  assert.equal(await trimWith(), true);
+  assert.equal(await f.community.media.head(song1.row.object_key), null);
+  assert.equal(await f.community.media.head(song2.row.object_key), null);
+
+  await f.community.db
+    .prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,?)")
+    .bind(`publicSong:${communityId}:${song1.row.post_id}`, JSON.stringify({ withdrawnAt: clock }))
+    .run();
+
+  // Withdraw song2 mid-probe (during the range check): final pre-delete check must keep song2 too.
+  let withdrewSong2MidProbe = false;
+  assert.equal(
+    await trimWith(async (request) => {
+      if (!withdrewSong2MidProbe) {
+        withdrewSong2MidProbe = true;
+        await f.community.db
+          .prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,?)")
+          .bind(`publicSong:${communityId}:${song2.row.post_id}`, JSON.stringify({ withdrawnAt: clock }))
+          .run();
+      }
+      return f.managed.service.pinTransport(request);
+    }),
+    false,
+  );
+  assert.equal(withdrewSong2MidProbe, true);
+  assert.ok(await f.community.media.head(cacheKey1), "withdrawn song1 audio must never be evicted");
+  assert.ok(await f.community.media.head(cacheKey2), "mid-probe withdrawn song2 audio must never be evicted");
+  // Next sweep has zero candidates left (both songs withdrawn).
+  assert.equal(await trimWith(), false);
+  assert.ok(await f.community.media.head(cacheKey1));
+  assert.ok(await f.community.media.head(cacheKey2));
+
+  // Restore song2 (unwithdraw), drop its local cache copy, and test low-room
+  // 5-minute reuse + daily fetch-back allowance.
+  await f.community.db
+    .prepare("DELETE FROM karaoke_state WHERE key=?")
+    .bind(`publicSong:${communityId}:${song2.row.post_id}`)
+    .run();
+  await f.community.media.delete(cacheKey2);
+  roomFree = WRITE_BACK_ROOM_MIN - 1;
+  dailyFetchLimit = audio2.length;
+  gatewayFetches = 0;
+
+  // Fetch 1 under low room: downloads once from gateway, writes nothing to R2.
+  const firstLow = await publicSongResource(
+    new Request(`${f.configuration.app.origin}/api/public/posts/${song2.row.post_id}/audio`, {
+      headers: { range: "bytes=0-31" },
+    }),
+    f.community.db,
+    f.configuration,
+    publicPorts(),
+  );
+  assert.equal(firstLow?.status, 206);
+  assert.deepEqual(new Uint8Array(await firstLow!.arrayBuffer()), audio2.slice(0, 32));
+  assert.equal(gatewayFetches, 1);
+  assert.equal(await f.community.media.head(cacheKey2), null);
+
+  // Seek 2 within 5 minutes under low room: reuses short-lived RAM copy (0 gateway hits, 0 budget).
+  clock += 60_000;
+  const secondLow = await publicSongResource(
+    new Request(`${f.configuration.app.origin}/api/public/posts/${song2.row.post_id}/audio`, {
+      headers: { range: "bytes=32-63" },
+    }),
+    f.community.db,
+    f.configuration,
+    publicPorts(),
+  );
+  assert.equal(secondLow?.status, 206);
+  assert.deepEqual(new Uint8Array(await secondLow!.arrayBuffer()), audio2.slice(32, 64));
+  assert.equal(gatewayFetches, 1);
+  assert.equal(await f.community.media.head(cacheKey2), null);
+
+  // After 5-minute TTL expires on the same UTC day, daily fetch-back budget is exhausted -> 503, 0 gateway hits.
+  clock += LOW_ROOM_REUSE_TTL_MS;
+  await assert.rejects(
+    publicSongResource(
+      new Request(`${f.configuration.app.origin}/api/public/posts/${song2.row.post_id}/audio`, {
+        headers: { range: "bytes=0-31" },
+      }),
+      f.community.db,
+      f.configuration,
+      publicPorts(),
+    ),
+    (err: unknown) =>
+      err instanceof CommunityError &&
+      err.status === 503 &&
+      err.code === "media_fetch_back_budget_exhausted",
+  );
+  assert.equal(gatewayFetches, 1);
+
+  // Next UTC day resets the daily fetch-back allowance.
+  clock += 86_400_000;
+  const nextDay = await publicSongResource(
+    new Request(`${f.configuration.app.origin}/api/public/posts/${song2.row.post_id}/audio`, {
+      headers: { range: "bytes=0-31" },
+    }),
+    f.community.db,
+    f.configuration,
+    publicPorts(),
+  );
+  assert.equal(nextDay?.status, 206);
+  assert.deepEqual(new Uint8Array(await nextDay!.arrayBuffer()), audio2.slice(0, 32));
+  assert.equal(gatewayFetches, 2);
 });
