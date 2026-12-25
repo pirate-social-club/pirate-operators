@@ -10,7 +10,7 @@ import type { ExternalOperation } from "../packages/community/publication-store.
 // A sent transaction counts one block behind the head, so the look right after
 // the send nearly always comes too early. These further looks take three
 // seconds; a new delivery would repeat every opening check instead.
-const RECEIPT_LOOK_MS = [500, 500, 1000, 1000] as const;
+const RECEIPT_LOOK_MS = [200, 300, 500, 1000, 1000] as const;
 
 export type ReceiptPause = (ms: number) => Promise<void>;
 const sleep: ReceiptPause = (ms) =>

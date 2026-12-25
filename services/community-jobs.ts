@@ -34,8 +34,8 @@ import { reportPostTiming, StageTimes, timingCode } from "./post-timing.ts";
 // Each catalog poll also rechecks Directory authority, but is never a paid
 // lookup. The faster cadence covers about the first minute, counted in parks
 // across the whole job so that it stays bounded after a restart.
-const EARLY_CATALOG_SECONDS = 5;
-const EARLY_CATALOG_PARKS = 12;
+const EARLY_CATALOG_SECONDS = 2;
+const EARLY_CATALOG_PARKS = 24;
 const CATALOG_POLL_SECONDS = 15;
 // One entry per status-only check of the same original operation. Once these
 // are used up, the minute cron decides.

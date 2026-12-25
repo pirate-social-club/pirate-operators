@@ -39,6 +39,7 @@ export default {
         release_sha256 TEXT NOT NULL)`).run();
       const saved = (await env.DB.prepare('SELECT * FROM _pirate_linux_migrations ORDER BY ordinal').all()).results;
       if (saved.length > plan.migrations.length) throw new Error('Foreign migration ledger');
+      const pendingStatements = [];
       for (const [index, migration] of plan.migrations.entries()) {
         if (index < saved.length) {
           const row = saved[index];
@@ -46,11 +47,16 @@ export default {
             row.release_sha256 !== plan.releaseSha256) throw new Error('Migration ledger changed');
           continue;
         }
-        await env.DB.batch([
-          ...migration.statements.filter((sql) => sql.trim()).map((sql) => env.DB.prepare(sql)),
+        for (const sql of migration.statements) {
+          if (sql.trim()) pendingStatements.push(env.DB.prepare(sql));
+        }
+        pendingStatements.push(
           env.DB.prepare('INSERT INTO _pirate_linux_migrations VALUES(?,?,?,?)')
             .bind(index + 1, migration.name, migration.sha256, plan.releaseSha256),
-        ]);
+        );
+      }
+      if (pendingStatements.length > 0) {
+        await env.DB.batch(pendingStatements);
       }
       if (web2) {
         await initializeWeb2Schema(env.DB, plan.web2Schema, plan.releaseSha256, { privateDance });

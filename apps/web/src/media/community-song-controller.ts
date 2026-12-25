@@ -428,10 +428,15 @@ export class CommunitySongController {
         );
       terms = { revision: 1, allowsDerivatives: input.allowsDerivatives };
     }
+    const [audioHash, instrumentalHash, vocalsHash] = await Promise.all([
+      fileHash(input.file),
+      fileHash(input.instrumental),
+      fileHash(input.vocals),
+    ]);
     const hashes = {
-      audio: await fileHash(input.file),
-      instrumental: await fileHash(input.instrumental),
-      vocals: await fileHash(input.vocals),
+      audio: audioHash,
+      instrumental: instrumentalHash,
+      vocals: vocalsHash,
     };
     const body = {
       title: input.title.trim(),

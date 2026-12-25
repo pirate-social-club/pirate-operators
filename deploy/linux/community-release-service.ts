@@ -197,13 +197,13 @@ export function communityReleaseService(input: CommunityReleaseInputs) {
       const beforePurchase = async () => {
         const t0 = Date.now();
         try {
-          const observation = requireGrantObservation(
-            await input.managedGrant.reconcile(selection.selectionDigest),
-            selection,
-          );
           const freshAttachmentStarted = Date.now();
-          const freshAttachment = await input.currentAttachment();
+          const [rawObservation, freshAttachment] = await Promise.all([
+            input.managedGrant.reconcile(selection.selectionDigest),
+            input.currentAttachment(),
+          ]);
           attachmentMs += Date.now() - freshAttachmentStarted;
+          const observation = requireGrantObservation(rawObservation, selection);
           insist(
             observation.state === "attached" &&
               freshAttachment.digest === attachment.digest,

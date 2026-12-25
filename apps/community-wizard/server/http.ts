@@ -151,10 +151,12 @@ export function createWizardServer(
       if (req.method === "GET" && path === "/api/web2/state") {
         if (!integrations.web2) throw new CommunityError("web2_setup_unavailable", 503);
         await integrations.authorizeWeb2!(req, "read");
-        await integrations.web2.refreshPublishingDelivery?.();
-        await integrations.web2.refreshRegistrationService?.();
-        await integrations.web2.refreshPostingWallet?.();
-        await integrations.web2.refreshPostRoom?.();
+        await Promise.all([
+          integrations.web2.refreshPublishingDelivery?.(),
+          integrations.web2.refreshRegistrationService?.(),
+          integrations.web2.refreshPostingWallet?.(),
+          integrations.web2.refreshPostRoom?.(),
+        ]);
         if (typeof integrations.web2.snapshotWithTime === "function") {
           const { view, serverTimeSeconds } = integrations.web2.snapshotWithTime();
           res.setHeader("X-Pirate-Server-Time-Seconds", String(serverTimeSeconds));

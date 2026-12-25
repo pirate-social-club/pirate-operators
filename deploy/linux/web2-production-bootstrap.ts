@@ -13,7 +13,7 @@ import { request as httpsRequest } from "node:https";
 import { dirname, isAbsolute, join } from "node:path";
 import { mkdir, open, readFile, realpath, rename, rm } from "node:fs/promises";
 import { createPublicClient, http, type Hex } from "viem";
-import { readRetryingFetch } from "../../packages/community/chain.ts";
+import { readBatchingFetch, readRetryingFetch } from "../../packages/community/chain.ts";
 import { canonical, CommunityError, hashJson, insist } from "../../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
@@ -436,7 +436,11 @@ export async function createProductionWeb2BootstrapInputs(
       assert(bindingPolicy.graph.allowedOrigins.includes(url.origin), "unconfigured_native_fixture_origin");
       return fetch(new Request(route.upstream + url.pathname + url.search, request), { redirect: "manual" });
     };
-    const client = createPublicClient({ transport: http(cfg.rpcTransportUrl, { retryCount: 0, fetchFn: readRetryingFetch(rawFetch) }), cacheTime: 0 });
+    const client = createPublicClient({
+      name: "Batching MegaETH reads",
+      transport: http(cfg.rpcTransportUrl, { retryCount: 0, fetchFn: readBatchingFetch(readRetryingFetch(rawFetch)) }),
+      cacheTime: 0,
+    });
     const baseContentTransport = pinataFallbackTransport(
       (request: Request) => rawFetch(request),
     );

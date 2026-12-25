@@ -443,7 +443,6 @@ async function publishInTurn(
       409,
     );
     const pinned = journal;
-    await current(service, record);
     await times.measure("pin_video", () =>
       changePin(service, posting, pinned, "video", intent, bytes, () => {
         place.sent = true;

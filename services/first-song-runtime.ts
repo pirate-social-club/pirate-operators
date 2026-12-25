@@ -184,7 +184,7 @@ export function ownerSongRuntime(
     ),
     managed = { origin: deployment.managedOrigin, publisher, configuration, transport: managedTransport(env) };
   insist(publisher.address.toLowerCase() === configuration.publisher,"publisher_custody_binding_changed",503);
-  const managedChainClient = megaethReadClient(observe, deployment.rpcUrl);
+  const managedChainClient = megaethReadClient(observe, deployment.rpcUrl, true);
   // Checking this kind of authorization ends with a live Directory read. The
   // older kind is checked offline, so its callers read the Directory separately.
   const proofReadsDirectory =
