@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { request as http } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,6 +10,7 @@ import { openCommunityPinExecutor } from "../deploy/linux/community-publication-
 import { communityPinSocket } from "../deploy/linux/community-release-path.ts";
 import { listenCommunityRelease } from "../deploy/linux/community-release-socket.ts";
 import { ensRenewalOverdue } from "../deploy/linux/community-ens-overdue.ts";
+import { backupCopyOverdue, COPY_OVERDUE_MS, LAST_COMPLETE_COPY, readBackupCopy, recordCompleteCopy } from "../deploy/linux/community-copy-status.ts";
 import { postRoomAfterUpgrade, readPostRoom } from "../deploy/linux/community-post-room.ts";
 import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
 import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, postRoom, readMediaDisk, uploadsLeave } from "../packages/community-media/room.ts";
@@ -298,6 +299,62 @@ test("the host says that the .eth page was not renewed for two days", async (t) 
   assert.equal(await overdue(false), false);
   await writeFile(file, "{");
   assert.equal(await overdue(true), true);
+});
+
+// Ways to fail: the owner is told of a fresh site or a copy from yesterday, or not of one older
+// than two days, none two days after setup, or a damaged or unsafe record file.
+test("the host notes complete copies and says when none has left for two days", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "copy-status-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const state = join(folder, "state"), origin = "https://fixture.test", key = join(folder, "readback");
+  await mkdir(state, { mode: 0o700 });
+  let now = Date.UTC(2026, 11, 25, 14, 30);
+  const listener = await listenCommunityRelease(key, origin, async () => new Response(null, { status: 503 }), undefined, folder,
+    false, undefined, undefined, undefined, () => backupCopyOverdue(state, now));
+  t.after(() => listener.close());
+  const ask = async () => (await readMediaDisk({ fetch: (request: Request) => socketFetch(communityPinSocket(key), request) } as Fetcher, origin))!.copyOverdue === true;
+
+  // Before setup writes its original plan, nothing is overdue.
+  assert.deepEqual(await readBackupCopy(state, now), { overdue: false });
+  assert.equal(await ask(), false);
+
+  // Within two days of setup, none yet is not overdue. After two days, it is.
+  await mkdir(join(state, "plans"), { mode: 0o700 });
+  const original = join(state, "plans/web2-original.json");
+  await writeFile(original, "{}", { mode: 0o600 });
+  const installedAt = new Date(now - 24 * 3_600_000);
+  await utimes(original, installedAt, installedAt);
+  assert.deepEqual(await readBackupCopy(state, now), { overdue: false });
+  assert.equal(await ask(), false);
+  const longAgo = new Date(now - COPY_OVERDUE_MS - 1_000);
+  await utimes(original, longAgo, longAgo);
+  assert.deepEqual(await readBackupCopy(state, now), { overdue: true });
+  assert.equal(await ask(), true);
+
+  // A complete copy clears the overdue signal until two days have passed.
+  const copiedAt = now - 60_000;
+  await recordCompleteCopy(state, new Date(copiedAt).toISOString(), now);
+  assert.deepEqual(await readBackupCopy(state, now), { at: copiedAt, overdue: false });
+  assert.equal(await ask(), false);
+  now = copiedAt + COPY_OVERDUE_MS - 1;
+  assert.deepEqual(await readBackupCopy(state, now), { at: copiedAt, overdue: false });
+  assert.equal(await ask(), false);
+  now = copiedAt + COPY_OVERDUE_MS;
+  assert.deepEqual(await readBackupCopy(state, now), { at: copiedAt, overdue: true });
+  assert.equal(await ask(), true);
+
+  // A corrupt, world-readable or symlinked record counts as overdue and unreadable.
+  const record = join(state, LAST_COMPLETE_COPY);
+  await writeFile(record, "{", { mode: 0o600 });
+  assert.deepEqual(await readBackupCopy(state, now), { overdue: true, unreadable: true });
+  assert.equal(await ask(), true);
+  await recordCompleteCopy(state, new Date(now).toISOString(), now);
+  await chmod(record, 0o644);
+  assert.deepEqual(await readBackupCopy(state, now), { overdue: true, unreadable: true });
+  await rm(record);
+  await symlink(join(folder, "missing"), record);
+  assert.deepEqual(await readBackupCopy(state, now), { overdue: true, unreadable: true });
+  assert.equal(await ask(), true);
 });
 
 // Ways to fail: uploads fill the disk and the next copy is refused, at once or when the

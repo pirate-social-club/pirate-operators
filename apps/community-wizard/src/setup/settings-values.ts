@@ -1,5 +1,5 @@
 // What each Settings row says at its end. No SolidJS or DOM imports.
-import type { PostRoom } from "../../../../packages/community-media/room.ts";
+import type { BackupCopy, PostRoom } from "../../../../packages/community-media/room.ts";
 import { MAX_MEDIA_BYTES } from "../../../../packages/community-media/validation.ts";
 import type { Web2PostingWalletView } from "../../server/web2-posting-wallet.ts";
 import type { Web2WizardView } from "../../server/web2-setup.ts";
@@ -45,6 +45,17 @@ export function roomValue({ left, low }: PostRoom): RowValue {
   if (left === undefined) return { text: "Couldn’t check", warning: true };
   if (roomFull(left)) return { text: "Full", warning: true };
   return low ? { text: "Almost full", warning: true } : { text: `${roomLeft(left)} left` };
+}
+
+/** UTC to the minute, so every screen and operator log reads the same time. */
+export function backupCopyTime(at: number): string {
+  return new Date(at).toISOString().slice(0, 16).replace("T", " ") + " UTC";
+}
+
+export function backupCopyValue({ at, overdue, unreadable }: BackupCopy): RowValue {
+  if (unreadable) return { text: "Couldn’t check", warning: true };
+  if (at === undefined) return { text: "None yet", ...(overdue ? { warning: true } : {}) };
+  return { text: backupCopyTime(at), ...(overdue ? { warning: true } : {}) };
 }
 
 /** Only the server's report about itself, so a running name claims nothing more. */

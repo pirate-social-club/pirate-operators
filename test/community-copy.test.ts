@@ -13,6 +13,7 @@ import { test, type TestContext } from "node:test";
 import { Miniflare } from "miniflare";
 import { copyWriter, readPublicKey } from "../deploy/linux/community-copy-format.ts";
 import { clearCopyWork, writeCommunityCopy } from "../deploy/linux/community-copy.ts";
+import { LAST_COMPLETE_COPY, readBackupCopy } from "../deploy/linux/community-copy-status.ts";
 import { damagedTogether, type CopiedSite } from "../deploy/linux/community-copy-checks.ts";
 import { policyFiles } from "../deploy/linux/community-copy-files.ts";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
@@ -24,6 +25,10 @@ import { createHostIdentities, createRedirectLeaf } from "../deploy/linux/web2-h
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import { createKey, openCopy, pull, runCopyCommand } from "../harness/community-copy.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
+import { nativeCanonical, nativeDigest } from "../packages/community/native-business-binding.ts";
+import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
+import { web2NativeOriginal, web2NativeUpgrade } from "../packages/community/web2-native-business-binding.ts";
+import { linuxWeb2DraftFrom } from "../packages/community-setup/linux-web2-profile.ts";
 import { UNREGISTERED_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import { removeSongArtwork, saveSongArtwork } from "../packages/community/song-artwork.ts";
@@ -34,6 +39,7 @@ import { profileMutation } from "../packages/community-profile/validation.ts";
 import { removeProfileMedia } from "../services/community-profile-removal.ts";
 import { privateKeyToAccount } from "viem/accounts";
 import { siteAddresses, siteIssuer, siteKeys } from "./fixtures/site-keys.ts";
+import { a, h, web2DirectoryFixture } from "./fixtures/web2-directory.ts";
 import * as ensSite from "./fixtures/web2-host-ens.ts";
 
 const SITE = "community-example";
@@ -86,6 +92,73 @@ const KEPT: Record<string, string | Buffer> = {
   "state/wizard/web2-wizard-original.json": REGISTERED,
 };
 const MARKER = "must-not-be-in-a-copy";
+const sqlString = (value: string) => "'" + value.replaceAll("'", "''") + "'";
+
+const INSTALLATION = await (async () => {
+  const { config, profile, records } = await web2DirectoryFixture(1, "", undefined, { chainId: 6343, controller: a("4") });
+  const profileDoc = web2ProfileDocument(profile), enrollmentId = h("9"), txHash = h("8"), durableScope = "a".repeat(64);
+  const deployment = {
+    schema: "pirate.community-deployment/2" as const, origin: config.app.origin, name: config.app.label,
+    planId: "b".repeat(64), postingPeriod: "60", rpcUrl: "https://rpc.example", ipfsGateways: ["https://ipfs.example"],
+    managedOrigin: "https://hosted.example", directoryProfile: profileDoc,
+    posts: { address: config.postsContract, runtimeCodeHash: h("4"), deploymentBlock: "1" },
+    freshness: { maxSafeBlockAgeSeconds: "600" },
+  };
+  const draft = linuxWeb2DraftFrom({
+    schema: "pirate.linux-web2-draft/1", name: config.app.label, origin: config.app.origin, deployment, configuration: config,
+    enrollment: {
+      schema: "pirate.hosted-enrollment-status/1", enrollmentId, communityId: profileDoc.communityId,
+      installationId: profileDoc.installationId, profile: profileDoc, configurationUri: records[0]!.pin.uri,
+      operations: [{ kind: "registration", state: "consumed", transactionHash: txHash, receipt: null }],
+    },
+  });
+  const pair = generateKeyPairSync("ed25519"), privateKey = pair.privateKey.export({ format: "der", type: "pkcs8" });
+  const trust = { keyId: "copy-fixture-issuer", spki: pair.publicKey.export({ format: "der", type: "spki" }).toString("base64") };
+  const body = {
+    schema: "pirate.linux-web2-install-plan/1" as const, planId: "web2-" + enrollmentId.slice(2), installationId: SITE,
+    durableScope, generation: 1, draft, releaseArtifactDigest: h("1"), releaseSourceDigest: h("2"), targetDigest: "3".repeat(64),
+    hostFingerprint: "copy-fixture-host",
+    enrollment: {
+      schema: "pirate.linux-web2-enrollment-evidence/1" as const, transactionHash: txHash, registrationBlock: "51",
+      registrationBlockHash: h("7"), configurationRevision: 1, configurationSha256: "4".repeat(64),
+    },
+    registrationAuthority: { registrar: a("1"), registrarRevision: "3", maxSafeBlockAgeSeconds: "600" },
+  };
+  const release = {
+    schema: "pirate.complete-linux-web2-release/1" as const, artifactDigest: body.releaseArtifactDigest,
+    sourceDigest: body.releaseSourceDigest,
+    graph: { installationId: SITE, durableScope, directoryRuntimeBinding: nativeCanonical(draft.deployment) },
+  };
+  const original = {
+    schema: "pirate.web2-native-application-original/1" as const,
+    record: signRecord(body, trust, privateKey), release: signRecord(release, trust, privateKey), trust, durableScope,
+  };
+  const originalJson = nativeCanonical(original), originalDigest = nativeDigest(original);
+  await web2NativeOriginal(originalJson);
+  const upgradeBody = { ...body, generation: 2, releaseArtifactDigest: h("5"), releaseSourceDigest: h("6") };
+  const upgradeRelease = { ...release, artifactDigest: upgradeBody.releaseArtifactDigest, sourceDigest: upgradeBody.releaseSourceDigest };
+  const releaseSha256 = "7".repeat(64);
+  const upgrade = {
+    schema: "pirate.web2-native-application-upgrade/1" as const, originalDigest, previousGeneration: 1,
+    previousPlanDigest: nativeDigest(body), previousReleaseSha256: "8".repeat(64), releaseSha256,
+    record: signRecord(upgradeBody, trust, privateKey), release: signRecord(upgradeRelease, trust, privateKey), trust, durableScope,
+  };
+  const upgradeJson = nativeCanonical(upgrade), upgradeDigest = nativeDigest(upgrade);
+  await web2NativeUpgrade(upgradeJson, originalJson);
+  const sql = [
+    "CREATE TABLE native_application_original(singleton INTEGER PRIMARY KEY,original_digest TEXT NOT NULL,original_json TEXT NOT NULL)",
+    "CREATE TABLE application_identity(id INTEGER PRIMARY KEY)",
+    "CREATE TABLE native_business_bindings(kind TEXT)",
+    "CREATE TABLE _pirate_linux_migrations(ordinal INTEGER,name TEXT,sha256 TEXT)",
+    "CREATE TABLE _pirate_web2_schema(singleton INTEGER PRIMARY KEY,manifest_sha256 TEXT NOT NULL)",
+    "CREATE TRIGGER native_original_no_update BEFORE UPDATE ON native_application_original BEGIN SELECT RAISE(ABORT,'native_original_immutable'); END",
+    "CREATE TRIGGER native_business_no_update BEFORE UPDATE ON native_business_bindings BEGIN SELECT RAISE(ABORT,'native_business_binding_immutable'); END",
+    `INSERT INTO native_application_original VALUES(1,${sqlString(originalDigest)},${sqlString(originalJson)})`,
+    `INSERT INTO _pirate_linux_migrations VALUES(1,'0001_setup.sql','${"1".repeat(64)}')`,
+    `INSERT INTO _pirate_web2_schema VALUES(1,'${"2".repeat(64)}')`,
+  ];
+  return { originalDigest, originalJson, upgradeDigest, upgradeJson, releaseSha256, sql };
+})();
 
 async function put(folder: string, files: Record<string, string | Buffer>) {
   for (const [path, text] of Object.entries(files)) {
@@ -105,7 +178,7 @@ const site = (state: string) => new Miniflare({
     export default { async fetch(request, env) {
       const url = new URL(request.url), n = Number(url.searchParams.get("n"));
       if (url.pathname === "/begin") {
-        await env.DB.batch(["CREATE TABLE native_application_original(singleton INTEGER)", "CREATE TABLE application_identity(id INTEGER)",
+        await env.DB.batch([...${JSON.stringify(INSTALLATION.sql)},
           "CREATE TABLE credits(id INTEGER PRIMARY KEY AUTOINCREMENT, filler BLOB)",
           "CREATE TABLE media(key TEXT PRIMARY KEY, sha TEXT)",
           "CREATE TABLE media_submissions(object_key TEXT, upload_state TEXT)",
@@ -533,7 +606,7 @@ test("no copy without the community's own database, a key that setup made or a r
   };
   await database("state/data/db/main/metadata.sqlite", "CREATE TABLE alarms(n INTEGER)");
   await refused("copy_community_database_not_one", { found: [] });
-  const own = "CREATE TABLE native_application_original(n INTEGER); CREATE TABLE application_identity(n INTEGER)";
+  const own = INSTALLATION.sql.join(";\n");
   await database("state/data/db/main/one.sqlite", own);
   assert.equal((await attempt()).databases, 2);
   await database("state/data/db/other/two.sqlite", own);
@@ -621,7 +694,7 @@ async function smallSite(t: TestContext) {
     db.exec(sql);
     db.close();
   };
-  await database("state/data/db/one.sqlite", "CREATE TABLE native_application_original(n INTEGER); CREATE TABLE application_identity(n INTEGER)");
+  await database("state/data/db/one.sqlite", INSTALLATION.sql.join(";\n"));
   return { folder, database, notComplete: async (about?: CopiedSite) =>
     (await copyAndOpen(folder, roomy, { keys: [], tokens: [] }, await mkdtemp(join(folder, "a-")), about)).done.notComplete };
 }
@@ -1144,7 +1217,7 @@ test("no copy without a key that the site is configured with, also when it goes 
   t.after(() => rm(folder, { recursive: true, force: true }));
   await put(folder, { ...KEPT, "state/data/db/.keep": "" });
   const db = new DatabaseSync(join(folder, "state/data/db/one.sqlite"));
-  db.exec("CREATE TABLE native_application_original(n INTEGER); CREATE TABLE application_identity(n INTEGER)");
+  db.exec(INSTALLATION.sql.join(";\n"));
   db.close();
   const { publicKey } = await createKey(join(folder, "copy-key"));
   const configured = ["keys/drawing/drawing.hex", "state/inputs/live-feed.hex", "keys/custom/signing.key"];
@@ -1214,7 +1287,7 @@ test("the server's script finds the installation, takes its lock and works as th
   });
   await mkdir(join(state, "data/db"), { recursive: true, mode: 0o700 });
   const db = new DatabaseSync(join(state, "data/db/community.sqlite"));
-  db.exec("CREATE TABLE native_application_original(n INTEGER); CREATE TABLE application_identity(n INTEGER)");
+  db.exec(INSTALLATION.sql.join(";\n"));
   db.close();
   for (const part of ["state", `keys/${SITE}`]) execFileSync("chown", ["-R", `${owner.uid}:${owner.gid}`, join(folder, part)]);
   execFileSync("chown", ["-R", `${owner.uid}:${owner.gid}`, join(folder, "setup", SITE, "public")]);
@@ -1256,8 +1329,11 @@ exec unshare --mount bash -ec '
   const { privateKey, publicKey } = await createKey(join(folder, "copy-key"));
   const run = (name = SITE) => pull({ server: "server.example", site: name, publicKeyFile: publicKey, folder: join(folder, "copies"), ssh });
 
-  const done = await run() as { copy: string; notComplete: unknown; leftOut: { path: string; reason: string }[] };
+  const done = await run() as { copy: string; createdAt: string; notComplete: unknown; leftOut: { path: string; reason: string }[] };
   assert.deepEqual(done.notComplete, []);
+  const recorded = await stat(join(state, LAST_COMPLETE_COPY));
+  assert.deepEqual([recorded.uid, recorded.mode & 0o777], [owner.uid, 0o600]);
+  assert.equal(JSON.parse(await readFile(join(state, LAST_COMPLETE_COPY), "utf8")).createdAt, done.createdAt);
   const opened = join(folder, "opened");
   await openCopy({ copy: done.copy, privateKeyFile: privateKey, folder: opened });
   assert.deepEqual(await readFile(join(opened, "keys/issuer/issuer-ed25519.pkcs8.der")), issuer["keys/issuer/issuer-ed25519.pkcs8.der"]);
@@ -1301,4 +1377,100 @@ exec unshare --mount bash -ec '
   const lock = join(folder, "setup", SITE, "lock");
   const held = execFileSync("bash", ["-c", `exec 9<"$1"; flock -n 9; (sleep 30) >/dev/null 2>&1 & echo $!`, "-", lock], { encoding: "utf8" }).trim();
   try { await assert.rejects(run(), /setup_or_upgrade_running/); } finally { process.kill(Number(held)); }
+});
+
+// Ways to fail: a copy whose database lacks the installation record, active upgrade row,
+// schema ledgers or immutability triggers is called complete, or records a complete copy.
+test("a copy without the record of the installation is not called complete and notes no complete copy", async t => {
+  const one = "state/data/db/one.sqlite";
+  const reason = "the record of the installation is missing or damaged, and a return stops without it";
+  const cases: [label: string, change: (db: DatabaseSync) => void][] = [
+    ["empty native_application_original", db => db.exec("DELETE FROM native_application_original")],
+    ["wrong original digest", db => {
+      db.exec("DROP TRIGGER native_original_no_update");
+      db.exec(`UPDATE native_application_original SET original_digest='${"0".repeat(64)}' WHERE singleton=1`);
+      db.exec("CREATE TRIGGER native_original_no_update BEFORE UPDATE ON native_application_original BEGIN SELECT RAISE(ABORT,'native_original_immutable'); END");
+    }],
+    ["damaged original json", db => {
+      db.exec("DROP TRIGGER native_original_no_update");
+      db.exec("UPDATE native_application_original SET original_json='{}' WHERE singleton=1");
+      db.exec("CREATE TRIGGER native_original_no_update BEFORE UPDATE ON native_application_original BEGIN SELECT RAISE(ABORT,'native_original_immutable'); END");
+    }],
+    ["empty active release table", db => db.exec(
+      "CREATE TABLE _pirate_web2_active_release(singleton INTEGER PRIMARY KEY,original_digest TEXT,generation INTEGER,upgrade_digest TEXT,release_sha256 TEXT,upgrade_json TEXT)")],
+    ["damaged active release row", db => {
+      db.exec("CREATE TABLE _pirate_web2_active_release(singleton INTEGER PRIMARY KEY,original_digest TEXT,generation INTEGER,upgrade_digest TEXT,release_sha256 TEXT,upgrade_json TEXT)");
+      db.prepare("INSERT INTO _pirate_web2_active_release VALUES(1,?,2,?,?,?)").run(INSTALLATION.originalDigest, INSTALLATION.upgradeDigest, INSTALLATION.releaseSha256, "{}");
+    }],
+    ["empty migrations ledger", db => db.exec("DELETE FROM _pirate_linux_migrations")],
+    ["empty schema record", db => db.exec("DELETE FROM _pirate_web2_schema")],
+    ["missing original trigger", db => db.exec("DROP TRIGGER native_original_no_update")],
+    ["missing business trigger", db => db.exec("DROP TRIGGER native_business_no_update")],
+  ];
+  for (const [label, change] of cases) {
+    const { folder, notComplete } = await smallSite(t);
+    const db = new DatabaseSync(join(folder, one));
+    change(db);
+    db.close();
+    assert.deepEqual(await notComplete(), [{ object: one, reason }], label);
+    assert.equal(existsSync(join(folder, "state", LAST_COMPLETE_COPY)), false, label);
+  }
+
+  // A valid upgraded site is called complete and notes when the complete copy left.
+  const { folder, notComplete } = await smallSite(t);
+  const db = new DatabaseSync(join(folder, one));
+  db.exec("CREATE TABLE _pirate_web2_active_release(singleton INTEGER PRIMARY KEY,original_digest TEXT,generation INTEGER,upgrade_digest TEXT,release_sha256 TEXT,upgrade_json TEXT)");
+  db.prepare("INSERT INTO _pirate_web2_active_release VALUES(1,?,2,?,?,?)")
+    .run(INSTALLATION.originalDigest, INSTALLATION.upgradeDigest, INSTALLATION.releaseSha256, INSTALLATION.upgradeJson);
+  db.close();
+  assert.deepEqual(await notComplete(), []);
+  const status = await readBackupCopy(join(folder, "state"));
+  assert.equal(status.overdue, false);
+  assert.equal(typeof status.at, "number");
+});
+
+// Ways to fail: running `key` a second time after moving the private key away writes a new
+// mismatched private key beside the existing public key, or overwrites either half.
+test("making the backup key a second time refuses before writing anything", async t => {
+  const folder = await realpath(await mkdtemp(join(tmpdir(), "copy-key-")));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const key = join(folder, "community-copy-key"), pub = key + ".pub";
+  const created = await createKey(key);
+  const originalKey = await readFile(key), originalPub = await readFile(pub);
+  assert.deepEqual([created.privateKey, created.publicKey], [key, pub]);
+
+  // Both halves present: refuses and leaves both untouched.
+  await assert.rejects(createKey(key), (error: Error & { detail?: unknown }) => {
+    assert.deepEqual([error.message, error.detail], ["copy_key_exists", { path: key }]);
+    return true;
+  });
+  assert(originalKey.equals(await readFile(key)));
+  assert(originalPub.equals(await readFile(pub)));
+
+  // Private key moved away (normal state on the operator's machine): refuses and writes no private key.
+  await rm(key);
+  await assert.rejects(createKey(key), (error: Error & { detail?: unknown }) => {
+    assert.deepEqual([error.message, error.detail], ["copy_key_exists", { path: pub }]);
+    return true;
+  });
+  assert.equal(existsSync(key), false);
+  assert(originalPub.equals(await readFile(pub)));
+  const errors: string[] = [];
+  const origError = console.error;
+  console.error = (line: string) => { errors.push(line); };
+  try {
+    assert.equal(await runCopyCommand(["key", "--name", key]), 1);
+  } finally { console.error = origError; }
+  assert.equal(existsSync(key), false);
+  assert.deepEqual(JSON.parse(errors[0]!), { error: "copy_key_exists", path: pub });
+
+  // Public key removed while private key stays: refuses and writes no public key.
+  await writeFile(key, originalKey, { mode: 0o600 });
+  await rm(pub);
+  await assert.rejects(createKey(key), (error: Error & { detail?: unknown }) => {
+    assert.deepEqual([error.message, error.detail], ["copy_key_exists", { path: key }]);
+    return true;
+  });
+  assert.equal(existsSync(pub), false);
+  assert(originalKey.equals(await readFile(key)));
 });
