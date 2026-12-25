@@ -9,6 +9,7 @@ import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
 import type { MediaClient, MediaFeedItem } from "../src/media/client.ts";
 import { FeedVideoPlayer } from "../src/media/feed-video-player.tsx";
 import { MediaFeed } from "../src/media/MediaFeed.tsx";
+import { claimEarlyVideo, disposeEarlyVideo, type EarlyVideo } from "../src/live/early-read.ts";
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -82,6 +83,15 @@ beforeEach(() => {
 
 afterEach(() => {
   for (const dispose of disposers.splice(0)) dispose();
+  const globals = globalThis as {
+    pirateEarlyVideo?: EarlyVideo;
+    pirateEarlyCancelled?: boolean;
+    pirateEarlyVideoClaimed?: boolean;
+  };
+  globals.pirateEarlyVideo?.cancel();
+  delete globals.pirateEarlyVideo;
+  delete globals.pirateEarlyCancelled;
+  delete globals.pirateEarlyVideoClaimed;
   vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
@@ -1051,4 +1061,126 @@ test("a refused unmuted autoplay mutes that one video, and the next is asked to 
   // And the choice is still on for the video after.
   await swipe("ArrowUp");
   expect(playCalls[0]).toEqual({ src: item2.playbackUrl, muted: false });
+});
+
+test("FeedVideoPlayer adopts a fresh early video without reloading and dispatches loadeddata for MediaFeed", async () => {
+  const item = makeItem(1);
+  const earlyVideo = document.createElement("video");
+  earlyVideo.src = item.playbackUrl;
+  Object.defineProperty(earlyVideo, "readyState", { configurable: true, value: 4 });
+  const state: MediaState = { paused: true };
+  installPausedGetter(earlyVideo, state);
+
+  let disarmed = false;
+  let cancelled = false;
+  const globals = globalThis as {
+    pirateEarlyVideo?: EarlyVideo;
+    pirateEarlyVideoClaimed?: boolean;
+  };
+  globals.pirateEarlyVideo = {
+    url: item.playbackUrl,
+    video: earlyVideo,
+    at: performance.now(),
+    cancel: () => {
+      cancelled = true;
+    },
+    disarm: () => {
+      disarmed = true;
+    },
+  };
+
+  const loadSpy = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  const playSpy = vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(() => {
+    state.paused = false;
+    return Promise.resolve();
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {
+    state.paused = true;
+  });
+
+  let shownCount = 0;
+  const host = document.createElement("div");
+  document.body.append(host);
+  const dispose = render(
+    () => (
+      <MediaFeed
+        client={{ feed: async () => ({ version: MEDIA_VERSION, items: [item], cursor: null }) }}
+        onShare={() => {}}
+        onSong={() => {}}
+        onBrowse={() => {}}
+        onShown={() => {
+          shownCount += 1;
+        }}
+      />
+    ),
+    host,
+  );
+  disposers.push(dispose);
+  await settle();
+
+  expect(disarmed).toBe(true);
+  expect(cancelled).toBe(false);
+  expect(globals.pirateEarlyVideoClaimed).toBe(true);
+  expect(host.querySelector(`[data-media-post="${item.id}"] video`)).toBe(earlyVideo);
+  expect(loadSpy).not.toHaveBeenCalled();
+  expect(playSpy).toHaveBeenCalledTimes(1);
+  expect(shownCount).toBe(1);
+});
+
+test("claimEarlyVideo cancels mismatched or expired early videos and disposeEarlyVideo prevents late warmup", () => {
+  const globals = globalThis as {
+    pirateEarlyVideo?: EarlyVideo;
+    pirateEarlyCancelled?: boolean;
+    pirateEarlyVideoClaimed?: boolean;
+  };
+  let cancelled = 0;
+  let disarmed = 0;
+  const v1 = document.createElement("video");
+  globals.pirateEarlyVideo = {
+    url: "/api/media/a/playback",
+    video: v1,
+    at: performance.now(),
+    cancel: () => {
+      cancelled += 1;
+    },
+    disarm: () => {
+      disarmed += 1;
+    },
+  };
+  expect(claimEarlyVideo("/api/media/b/playback")).toBeUndefined();
+  expect(cancelled).toBe(1);
+  expect(disarmed).toBe(0);
+  expect(globals.pirateEarlyVideoClaimed).toBe(true);
+
+  const v2 = document.createElement("video");
+  globals.pirateEarlyVideo = {
+    url: "/api/media/b/playback",
+    video: v2,
+    at: performance.now() - 31_000,
+    cancel: () => {
+      cancelled += 1;
+    },
+    disarm: () => {
+      disarmed += 1;
+    },
+  };
+  expect(claimEarlyVideo("/api/media/b/playback")).toBeUndefined();
+  expect(cancelled).toBe(2);
+
+  const v3 = document.createElement("video");
+  globals.pirateEarlyVideo = {
+    url: "/api/media/c/playback",
+    video: v3,
+    at: performance.now(),
+    cancel: () => {
+      cancelled += 1;
+    },
+    disarm: () => {
+      disarmed += 1;
+    },
+  };
+  disposeEarlyVideo();
+  expect(cancelled).toBe(3);
+  expect(globals.pirateEarlyCancelled).toBe(true);
+  expect(globals.pirateEarlyVideo).toBeUndefined();
 });

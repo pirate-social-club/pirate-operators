@@ -3,7 +3,7 @@
 // each answer in place of its own request, and shows a member's only once the
 // session is known. Here only the community's settings are looked at: a
 // community without rewards is not asked for them.
-import type { EarlyReads } from "./early-read.ts";
+import type { EarlyReads, EarlyVideo } from "./early-read.ts";
 
 /** Fetches the code of the page this address names beside the application's own,
  * and runs none of it. The build writes the names of the files on this script. */
@@ -19,7 +19,135 @@ function fetchCode(name: "dance" | "wallet" | "home") {
   }
 }
 
-const page = globalThis as { pirateEarlyReads?: EarlyReads };
+interface EarlyGlobals {
+  pirateEarlyReads?: EarlyReads;
+  pirateEarlyVideo?: EarlyVideo;
+  pirateEarlyCancelled?: boolean;
+  pirateEarlyVideoClaimed?: boolean;
+}
+const page = globalThis as EarlyGlobals;
+const EARLY_VIDEO_TTL_MS = 30_000;
+
+/** Starts loading the single eligible first Home video as soon as the community
+ * settings, community feed (confirming no live broadcast sits ahead of clips),
+ * and media feed all agree, so playback bytes overlap with JS download/parse.
+ * FeedVideoPlayer adopts this exact element to preserve one range request. */
+function warmFirstVideo(
+  clientJson: Promise<unknown>,
+  communityJson: Promise<unknown>,
+  feedJson: Promise<unknown>,
+  expectedHash: string,
+) {
+  void Promise.all([clientJson, communityJson, feedJson]).then(
+    ([rawClient, rawCommunity, rawFeed]) => {
+      if (
+        page.pirateEarlyCancelled ||
+        page.pirateEarlyVideoClaimed ||
+        page.pirateEarlyVideo ||
+        document.visibilityState === "hidden" ||
+        location.pathname !== "/" ||
+        location.search !== "" ||
+        location.hash !== expectedHash
+      ) {
+        return;
+      }
+      const client = rawClient as Record<string, unknown> | null;
+      const community = rawCommunity as Record<string, unknown> | null;
+      const feed = rawFeed as Record<string, unknown> | null;
+      if (
+        !client ||
+        typeof client !== "object" ||
+        client.schema !== "pirate.community-client-config/1" ||
+        client.canonicalOrigin !== location.origin ||
+        client.fixture === true ||
+        typeof client.communityId !== "string" ||
+        !client.communityId ||
+        client.publicVideo !== true
+      ) {
+        return;
+      }
+      if (
+        !community ||
+        typeof community !== "object" ||
+        community.communityId !== client.communityId ||
+        (Array.isArray(community.livePosts) &&
+          community.livePosts.some(
+            (post) =>
+              post &&
+              typeof post === "object" &&
+              (post as { state?: unknown }).state === "live",
+          ))
+      ) {
+        return;
+      }
+      if (
+        !feed ||
+        typeof feed !== "object" ||
+        feed.version !== "pirate.community-media/2" ||
+        !Array.isArray(feed.items) ||
+        feed.items.length === 0
+      ) {
+        return;
+      }
+      const first = (
+        feed.items as Array<Record<string, unknown> | null | undefined>
+      )[0];
+      const id = first && typeof first === "object" ? first.id : undefined;
+      const playbackUrl =
+        first && typeof first === "object" ? first.playbackUrl : undefined;
+      if (
+        typeof id !== "string" ||
+        !id ||
+        playbackUrl !== `/api/media/${id}/playback`
+      ) {
+        return;
+      }
+      const video = document.createElement("video");
+      video.muted = true;
+      video.playsInline = true;
+      video.setAttribute("playsinline", "");
+      video.loop = true;
+      video.preload = "auto";
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onNavigate = () => {
+        if (location.pathname !== "/" || location.search !== "" || location.hash !== expectedHash) {
+          cancel();
+        }
+      };
+      const disarm = () => {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+        window.removeEventListener("hashchange", onNavigate);
+        window.removeEventListener("popstate", onNavigate);
+      };
+      const cancel = () => {
+        disarm();
+        if (page.pirateEarlyVideo?.video === video) {
+          page.pirateEarlyVideo = undefined;
+        }
+        video.pause();
+        video.removeAttribute("src");
+        video.load();
+      };
+      timer = setTimeout(cancel, EARLY_VIDEO_TTL_MS);
+      window.addEventListener("hashchange", onNavigate);
+      window.addEventListener("popstate", onNavigate);
+      page.pirateEarlyVideo = {
+        url: playbackUrl,
+        video,
+        at: performance.now(),
+        cancel,
+        disarm,
+      };
+      video.src = playbackUrl;
+      video.load();
+    },
+    () => undefined,
+  );
+}
+
 // The application was quicker, and has asked for itself.
 if (!page.pirateEarlyReads) {
   const reads: EarlyReads = (page.pirateEarlyReads = new Map());
@@ -40,9 +168,17 @@ if (!page.pirateEarlyReads) {
     reads.set(path, Object.assign(state, { answer, stop, at: performance.now() }));
     return answer;
   };
+  /** Clones before any later consumer attaches to `answer`, preserving the
+   * original Response body for entry.tsx and MediaFeed. */
+  const cloneJson = (answer: Promise<Response>) =>
+    answer.then(
+      (response) => (response.ok ? response.clone().json().catch(() => null) : null),
+      () => null,
+    );
+
   ask("/api/session");
-  ask("/.well-known/pirate-client.json");
-  ask("/api/public/community");
+  const clientRes = ask("/.well-known/pirate-client.json");
+  const communityRes = ask("/api/public/community");
   const settings = ask("/api/capabilities/opening");
   const { pathname, search, hash } = location;
   // A dance page names its member by the private account of the profile.
@@ -59,7 +195,15 @@ if (!page.pirateEarlyReads) {
     ask("/api/rewards/credits?limit=100", rewards);
     fetchCode("wallet");
   } else if (pathname === "/" && !search && (!hash || hash === "#/" || hash.startsWith("#video-"))) {
-    ask("/api/media/feed");
+    const feedRes = ask("/api/media/feed");
     fetchCode("home");
+    if (!hash || hash === "#/") {
+      warmFirstVideo(
+        cloneJson(clientRes),
+        cloneJson(communityRes),
+        cloneJson(feedRes),
+        hash,
+      );
+    }
   }
 }

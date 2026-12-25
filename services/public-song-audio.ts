@@ -8,6 +8,7 @@ import {
   authorityGeneration,
   beginSongAudioProof,
   clearSongAudioRefusal,
+  invalidateSongAudio,
   observeConfiguration,
   retireSongAudio,
   songAudioCurrent,
@@ -44,6 +45,8 @@ interface KeptAudioSong extends SongRowAnchor {
   readonly songGeneration: number;
   /** When the chain verification for this proof began (never compounded past 90 s). */
   readonly verifiedAt: number;
+  /** True when proved against a provisional `latest` configuration before `safe`. */
+  readonly provisional?: true;
   readonly record: PublicSongRecord;
 }
 
@@ -137,7 +140,7 @@ function scanCoversRecord(
   }
 }
 
-type LocalCheckResult = "ok" | "withdrawn" | "missing_or_changed" | "rewound";
+type LocalCheckResult = "ok" | "withdrawn" | "missing" | "changed" | "rewound";
 
 /** Single-song O(1) primary D1 batch checking withdrawal, exact post revision
  * anchor, covering chain scan cursor, and v4 catalogue obligation state. */
@@ -204,23 +207,24 @@ async function verifyLocalAudioSong(
         manifest_sha256: string;
       }
     | undefined;
+  if (!revRow || revRow.quarantined !== 0) {
+    return "missing";
+  }
   if (
-    !revRow ||
-    revRow.quarantined !== 0 ||
     revRow.revision !== revision ||
     revRow.transaction_hash !== record.transactionHash ||
     revRow.block_number !== record.blockNumber ||
     revRow.block_hash !== kept.blockHash ||
     revRow.manifest_sha256 !== kept.manifestSha256
   ) {
-    return "missing_or_changed";
+    return "changed";
   }
   const scanRow = results[2]?.results[0] as { next_block: string } | undefined;
   if (!scanCoversRecord(scanRow, record.blockNumber)) {
     return "rewound";
   }
   if (schema === "pirate.community-post/4" && recognition && !results[3]?.results[0]) {
-    return "missing_or_changed";
+    return "missing";
   }
   return "ok";
 }
@@ -254,10 +258,13 @@ async function readBoundSongAnchor(
   };
 }
 
-function isProofFreshAndCurrent(store: PublicResultStore, kept: KeptAudioSong): boolean {
+function isProofLive(store: PublicResultStore, kept: KeptAudioSong): boolean {
   const age = store.now() - kept.verifiedAt;
   if (age < 0 || age > PUBLIC_RESULT_MAX_MS) return false;
-  if (!authorityCurrent(store, kept.config, kept.authorityGeneration)) return false;
+  const authorityOk = kept.provisional
+    ? authorityGeneration(store, kept.config.communityId) === kept.authorityGeneration
+    : authorityCurrent(store, kept.config, kept.authorityGeneration);
+  if (!authorityOk) return false;
   if (
     !songAudioCurrent(
       store,
@@ -269,6 +276,10 @@ function isProofFreshAndCurrent(store: PublicResultStore, kept: KeptAudioSong): 
     return false;
   }
   return true;
+}
+
+function isProofFreshAndCurrent(store: PublicResultStore, kept: KeptAudioSong): boolean {
+  return !kept.provisional && isProofLive(store, kept);
 }
 
 /** Pre-warms audio proofs for published songs already proved by publicSongFeed
@@ -378,16 +389,22 @@ async function revalidateAudioSong(
       throw new CommunityError("public_audio_proof_expired", 503);
     }
     insist(
-      authorityCurrent(store, kept.config, kept.authorityGeneration),
+      kept.provisional
+        ? authorityGeneration(store, communityId) === kept.authorityGeneration
+        : authorityCurrent(store, kept.config, kept.authorityGeneration),
       "public_audio_proof_expired",
       503,
     );
   };
   assertFreshAndCurrent();
   const local = await verifyLocalAudioSong(db, kept);
-  if (local === "withdrawn" || local === "missing_or_changed") {
+  if (local === "withdrawn" || local === "missing") {
     retireSongAudio(store, communityId, postId, store.now());
     throw new CommunityError("public_song_not_found", 404);
+  }
+  if (local === "changed") {
+    invalidateSongAudio(store, communityId, postId);
+    throw new CommunityError("public_audio_proof_expired", 503);
   }
   if (local === "rewound") {
     store.drop(audioKey(communityId, postId));
@@ -447,18 +464,27 @@ export async function publicSongAudio(
         ? input.attempt()
         : { configuration: input.configuration, reads: input.reads };
       const config = await attempt.configuration();
-      const observed = observeConfiguration(store, config, attemptStartedAt, beforeAuthGen);
-      if (!observed.accepted) {
+      const provisional = (await attempt.reads.configurationProvisional?.()) === true;
+      let authGen = beforeAuthGen;
+      if (provisional) {
         check.incomplete();
-        throw new AuthoritySupersededError();
+      } else {
+        const observed = observeConfiguration(store, config, attemptStartedAt, beforeAuthGen);
+        if (!observed.accepted) {
+          check.incomplete();
+          throw new AuthoritySupersededError();
+        }
+        authGen = observed.generation;
       }
-      const authGen = observed.generation;
       const stillValid = () => {
         const age = store.now() - attemptStartedAt;
+        const authorityOk = provisional
+          ? authorityGeneration(store, communityId) === authGen
+          : authorityCurrent(store, config, authGen);
         return (
           age >= 0 &&
           age <= PUBLIC_RESULT_MAX_MS &&
-          authorityCurrent(store, config, authGen) &&
+          authorityOk &&
           songAudioCurrent(store, communityId, postId, beforeSongGen)
         );
       };
@@ -476,9 +502,13 @@ export async function publicSongAudio(
             error.code === "catalog_pending" ||
             error.code === "posts_not_confirmed" ||
             error.code === "public_index_catching_up");
-        if (!store.unreachable(error) && authorityRefused(error) && !transientSongError) {
+        if (!provisional && !store.unreachable(error) && authorityRefused(error) && !transientSongError) {
           if (stillValid()) {
-            retireSongAudio(store, communityId, postId, attemptStartedAt, true);
+            if (error instanceof CommunityError && error.status === 404) {
+              retireSongAudio(store, communityId, postId, attemptStartedAt, true);
+            } else {
+              invalidateSongAudio(store, communityId, postId, true);
+            }
           } else {
             check.incomplete();
           }
@@ -486,7 +516,7 @@ export async function publicSongAudio(
         throw error;
       }
       if (records.length !== 1) {
-        if (stillValid()) {
+        if (!provisional && stillValid()) {
           retireSongAudio(store, communityId, postId, attemptStartedAt, true);
         } else {
           check.incomplete();
@@ -507,12 +537,13 @@ export async function publicSongAudio(
         check.incomplete();
         throw new AuthoritySupersededError();
       }
-      clearSongAudioRefusal(store, communityId, postId);
+      if (!provisional) clearSongAudioRefusal(store, communityId, postId);
       return {
         config,
         authorityGeneration: authGen,
         songGeneration: beforeSongGen,
         verifiedAt: attemptStartedAt,
+        ...(provisional ? { provisional: true as const } : {}),
         blockHash: anchor.blockHash,
         manifestSha256: anchor.manifestSha256,
         record,
@@ -554,7 +585,7 @@ export async function publicSongAudio(
         revalidate: () => revalidateAudioSong(store, db, cloned),
       };
     }
-    if (!isProofFreshAndCurrent(store, found)) {
+    if (!isProofLive(store, found)) {
       dropIfStale();
       continue;
     }
@@ -563,7 +594,7 @@ export async function publicSongAudio(
       retireSongAudio(store, communityId, postId, store.now());
       throw new CommunityError("public_song_not_found", 404);
     }
-    if (local === "ok" && isProofFreshAndCurrent(store, found)) {
+    if (local === "ok" && isProofLive(store, found)) {
       const cloned = structuredClone(found);
       return {
         config: cloned.config,
@@ -590,9 +621,13 @@ export async function publicSongAudio(
       ? input.attempt()
       : { configuration: input.configuration, reads: input.reads };
     const config = await attempt.configuration();
-    const observed = observeConfiguration(store, config, attemptStartedAt, beforeAuthGen);
-    insist(observed.accepted, "public_audio_proof_expired", 503);
-    const authGen = observed.generation;
+    const provisional = (await attempt.reads.configurationProvisional?.()) === true;
+    let authGen = beforeAuthGen;
+    if (!provisional) {
+      const observed = observeConfiguration(store, config, attemptStartedAt, beforeAuthGen);
+      insist(observed.accepted, "public_audio_proof_expired", 503);
+      authGen = observed.generation;
+    }
     const { reads: observedReads, receipts } = observeProvedReceipts(attempt.reads);
     const records = await publicSongs(db, config, observedReads, postId, undefined, "posted");
     insist(records.length === 1, "public_song_not_found", 404);
@@ -607,12 +642,13 @@ export async function publicSongAudio(
       authorityGeneration: authGen,
       songGeneration: beforeSongGen,
       verifiedAt: attemptStartedAt,
+      ...(provisional ? { provisional: true as const } : {}),
       blockHash: anchor.blockHash,
       manifestSha256: anchor.manifestSha256,
       record,
     };
-    insist(isProofFreshAndCurrent(store, own), "public_audio_proof_expired", 503);
-    clearSongAudioRefusal(store, communityId, postId);
+    insist(isProofLive(store, own), "public_audio_proof_expired", 503);
+    if (!provisional) clearSongAudioRefusal(store, communityId, postId);
     return {
       config: own.config,
       record: own.record,

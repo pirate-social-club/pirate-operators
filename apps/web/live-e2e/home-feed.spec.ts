@@ -66,6 +66,8 @@ interface Home {
   reportUrl?: string;
   /** The person may broadcast here. */
   liveHost?: boolean;
+  /** Optional livePosts returned by /api/public/community. */
+  livePosts?: unknown[];
   revoke?: (
     id: string,
     req: http.IncomingMessage,
@@ -131,6 +133,7 @@ async function home(options: Home = {}) {
         name: "Harbor Sound",
         description: "",
         ...(options.reportUrl ? { reportUrl: options.reportUrl } : {}),
+        ...(options.livePosts ? { livePosts: options.livePosts } : {}),
         posts: SONGS.map((song, index) => ({
           manifest: {
             schema: "pirate.community-post/4",
@@ -473,6 +476,89 @@ for (const [screen, viewport] of Object.entries(screens)) {
       answer();
       await plays(page, 1).toBe(true);
       expect(lists()).toBe(1);
+    });
+    test("the first Home video starts loading before the main bundle finishes and is requested once", async ({
+      page,
+    }) => {
+      const firstPath = `/api/media/${VIDEOS[0]!.id}/playback`;
+      await using site = await home();
+      let releaseIndex!: () => void;
+      const indexHeld = new Promise<void>((done) => {
+        releaseIndex = done;
+      });
+      await page.route(/\/app\/assets\/index-[^/]*\.js$/, async (route) => {
+        await indexHeld;
+        return route.fallback();
+      });
+      const asked = () =>
+        site.requests.filter((path) => path === firstPath).length;
+      await page.goto(site.origin, { waitUntil: "commit" });
+      await expect.poll(asked).toBe(1);
+      releaseIndex();
+      await plays(page, 1).toBe(true);
+      expect(asked()).toBe(1);
+      expect(
+        site.requests.filter((path) => path === "/api/media/feed"),
+      ).toHaveLength(1);
+    });
+    test("early video prewarm stays off when publicVideo is false, a live broadcast leads, or on a shared video link", async ({
+      page,
+    }) => {
+      for (const mode of ["disabled", "live", "linked"] as const) {
+        await using site = await home({
+          publicVideo: mode !== "disabled",
+          ...(mode === "live"
+            ? {
+                livePosts: [
+                  {
+                    postId: `0x${"9".repeat(64)}`,
+                    state: "live",
+                    title: "Live now",
+                    authorId: `0x${"c".repeat(64)}`,
+                    startedAt: 1_796_582_400_000,
+                    hlsUrl: "/api/live/test/index.m3u8",
+                  },
+                ],
+              }
+            : {}),
+        });
+        let releaseIndex!: () => void;
+        const indexHeld = new Promise<void>((done) => {
+          releaseIndex = done;
+        });
+        await page.route(/\/app\/assets\/index-[^/]*\.js$/, async (route) => {
+          await indexHeld;
+          return route.fallback();
+        });
+        const target =
+          mode === "linked"
+            ? `${site.origin}/#video-${VIDEOS[1]!.id}`
+            : site.origin;
+        await page.goto(target, { waitUntil: "commit" });
+        await expect
+          .poll(() =>
+            site.requests.includes("/.well-known/pirate-client.json") &&
+            site.requests.includes("/api/public/community") &&
+            site.requests.includes("/api/media/feed"),
+          )
+          .toBe(true);
+        await page.waitForTimeout(250);
+        expect(
+          site.requests.filter((path) => path.endsWith("/playback")),
+        ).toEqual([]);
+        releaseIndex();
+        if (mode === "linked") {
+          await plays(page, 2).toBe(true);
+        } else if (mode === "disabled") {
+          await expect(
+            page.getByRole("heading", { name: "Harbor Sound" }).first(),
+          ).toBeVisible();
+          expect(
+            site.requests.filter((path) => path.endsWith("/playback")),
+          ).toEqual([]);
+        }
+        await page.unroute(/\/app\/assets\/index-[^/]*\.js$/);
+      }
     });
     for (const who of ["a visitor", "a member"]) {
       test(`${who} gets the posting code ${who === "a member" ? "once the first video shows" : "only by opening it"}`, async ({

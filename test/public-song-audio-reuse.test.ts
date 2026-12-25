@@ -30,11 +30,16 @@ import { publicSongs } from "../services/community-public.ts";
 import { keptSongProofs } from "../services/kept-song-proof.ts";
 import { chainUnreachable } from "../services/public-chain-watch.ts";
 import {
+  authorityGeneration,
   clearSongAudioRefusal,
+  invalidateSongAudio,
+  observeConfiguration,
+  retireCommunity,
   retireSongAudio,
   snapshotSongGenerations,
   songAudioCurrent,
   songAudioGeneration,
+  songAudioRefused,
   songAudioTrackingCounts,
   songGenerationFromSnapshot,
 } from "../services/public-result-local.ts";
@@ -45,6 +50,7 @@ import {
   PublicResultStore,
 } from "../services/public-result-store.ts";
 import { publicSongAudio } from "../services/public-song-audio.ts";
+import { publicConfiguration } from "../services/public-song-feed.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
 import { web2Other } from "./fixtures/web2-first-song-chain.ts";
 import { reservationFixture } from "./recognition-reservation-fixture.ts";
@@ -408,7 +414,8 @@ test(
             .bind(`0x${"ff".repeat(32)}`, config.communityId, postId)
             .run();
         });
-        assert.equal(response.status, 404);
+        assert.equal(response.status, 503);
+        assert.deepEqual(JSON.parse(response.text), { error: "public_audio_proof_expired" });
         assert.equal(streamCancelled, true, "block-hash mismatch during open must cancel warm R2 stream");
       } finally {
         await db
@@ -1151,4 +1158,231 @@ test("missing-ID retireSongAudio probes retain zero heap entries and overflow ro
     "evicted song must NEVER revert to matching a pre-overflow feed seed",
   );
   assert.ok(songAudioGeneration(store, communityId, targetId) >= counts.songFloor);
+});
+
+async function postedV4Fixture(t: test.TestContext) {
+  const f = await reservationFixture();
+  t.after(() => f.dispose());
+  const { app, jobId, intent } = await submit(f);
+  const {
+    community: { db },
+    posts,
+    configuration,
+  } = app.f;
+  const reads = app.ports.publicReads!;
+  for (let round = 0; round < 40 && !posts.broadcasts(); round++) {
+    await f.recoverShared();
+    for (let n = 0; n < 6 && f.wakes.length; n++) await f.deliverShared();
+    await app.deliver(jobId);
+  }
+  assert.equal(posts.broadcasts(), 1);
+  for (let round = 0; round < 6 && (await loadJob(db, jobId)).phase !== "catalog_confirm"; round++) {
+    posts.mine();
+    await app.deliver(jobId);
+  }
+  assert.equal((await loadJob(db, jobId)).phase, "catalog_confirm");
+  return { db, configuration, reads, jobId, intent };
+}
+
+test("provisional configuration reads never latch a higher revision ahead of settled fallback", async (t) => {
+  const { db, configuration, reads, jobId, intent } = await postedV4Fixture(t);
+  await db
+    .prepare("UPDATE publication_jobs SET phase='published' WHERE job_id=?")
+    .bind(jobId)
+    .run();
+  await db
+    .prepare(
+      "UPDATE publication_catalog_obligations SET state='complete',promotion_receipt_json='{\"txHash\":\"0x1\"}' WHERE job_id=?",
+    )
+    .bind(jobId)
+    .run();
+
+  let now = 10_000;
+  const store = new PublicResultStore({ now: () => now, unreachable: chainUnreachable });
+  const rev1 = configuration;
+  const rev2 = { ...configuration, configurationRevision: configuration.configurationRevision + 1 };
+
+  // 1. Provisional rev 2 on `latest` before `safe` must succeed live without
+  // caching or latching state.revision = rev2.
+  const provReads = { ...reads, configurationProvisional: async () => true };
+  const provConfig = await publicConfiguration({
+    store,
+    communityId: rev1.communityId,
+    configuration: async () => rev2,
+    reads: provReads,
+    background: () => {},
+  });
+  assert.equal(provConfig.configurationRevision, rev2.configurationRevision);
+  assert.equal(store.peek(`configuration:${rev1.communityId}`), undefined);
+
+  const provAudio = await publicSongAudio(
+    {
+      store,
+      db,
+      communityId: rev1.communityId,
+      configuration: async () => rev2,
+      reads: provReads,
+      background: () => {},
+    },
+    intent.postId,
+  );
+  assert.equal(provAudio.config.configurationRevision, rev2.configurationRevision);
+  await provAudio.revalidate();
+  assert.equal(store.peek(`songaudio:${rev1.communityId}:${intent.postId}`), undefined);
+
+  // 2. Reorg drops provisional rev 2 and falls back to settled rev 1: must NOT
+  // reject rev 1 < rev 2 with 503 public_audio_proof_expired.
+  const settledReads = { ...reads, configurationProvisional: async () => false };
+  const settledConfig = await publicConfiguration({
+    store,
+    communityId: rev1.communityId,
+    configuration: async () => rev1,
+    reads: settledReads,
+    background: () => {},
+  });
+  assert.equal(settledConfig.configurationRevision, rev1.configurationRevision);
+  assert.ok(store.peek(`configuration:${rev1.communityId}`));
+
+  const settledAudio = await publicSongAudio(
+    {
+      store,
+      db,
+      communityId: rev1.communityId,
+      configuration: async () => rev1,
+      reads: settledReads,
+      background: () => {},
+    },
+    intent.postId,
+  );
+  assert.equal(settledAudio.config.configurationRevision, rev1.configurationRevision);
+  await settledAudio.revalidate();
+  assert.ok(store.peek(`songaudio:${rev1.communityId}:${intent.postId}`));
+});
+
+test("NTP backward clock step after retireCommunity does not reject fresh same-revision reads", () => {
+  let now = 100_000;
+  const store = new PublicResultStore({ now: () => now, unreachable: () => false });
+  const communityId = `0x${"22".repeat(32)}` as `0x${string}`;
+  const config = {
+    schema: "pirate.community-config/4",
+    communityId,
+    configurationRevision: 1,
+    chainId: 6343,
+    postsContract: `0x${"33".repeat(20)}`,
+    publisher: `0x${"44".repeat(20)}`,
+    controller: `0x${"55".repeat(20)}`,
+    app: { origin: "https://example.test" },
+  } as unknown as Parameters<typeof observeConfiguration>[1];
+
+  assert.equal(observeConfiguration(store, config, now).accepted, true);
+  retireCommunity(store, communityId, now);
+  const genAfterRetire = authorityGeneration(store, communityId);
+
+  // Under normal forward time, a read started before the retirement is still rejected.
+  now = 105_000;
+  assert.equal(
+    observeConfiguration(store, config, 99_000, genAfterRetire).accepted,
+    false,
+  );
+
+  // Backward NTP clock step (state.observedAt 100_000 > now 95_000): fresh read
+  // at current time must be accepted instead of returning 503 for the step window.
+  now = 95_000;
+  assert.equal(
+    observeConfiguration(store, config, now, genAfterRetire).accepted,
+    true,
+  );
+});
+
+test("generation-only invalidation on revision change or transient 503 returns 503 (not 404) to racing warm revalidations", async (t) => {
+  const { db, configuration, reads, intent } = await postedV4Fixture(t);
+
+  let now = 50_000;
+  const store = new PublicResultStore({ now: () => now, unreachable: chainUnreachable });
+  const input = {
+    store,
+    db,
+    communityId: configuration.communityId,
+    configuration: async () => configuration,
+    reads,
+    background: () => {},
+  };
+
+  // Seed a warm proof and capture two concurrent revalidation handles.
+  const warmA = await publicSongAudio(input, intent.postId);
+  const warmB = await publicSongAudio(input, intent.postId);
+
+  // Case 1: Revision/block-hash update in D1 triggers generation-only invalidation
+  // (503 public_audio_proof_expired) on warmA AND leaves warmB with 503 (not 404).
+  const saved = (await db
+    .prepare("SELECT block_hash FROM public_post_revisions WHERE community_id=? AND post_id=? ORDER BY revision DESC LIMIT 1")
+    .bind(configuration.communityId, intent.postId)
+    .first<{ block_hash: string }>())!;
+  try {
+    await db
+      .prepare("UPDATE public_post_revisions SET block_hash=? WHERE community_id=? AND post_id=?")
+      .bind(`0x${"ee".repeat(32)}`, configuration.communityId, intent.postId)
+      .run();
+    await assert.rejects(
+      () => warmA.revalidate(),
+      (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
+    );
+    assert.equal(songAudioRefused(store, configuration.communityId, intent.postId), false);
+    await assert.rejects(
+      () => warmB.revalidate(),
+      (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
+    );
+  } finally {
+    await db
+      .prepare("UPDATE public_post_revisions SET block_hash=? WHERE community_id=? AND post_id=?")
+      .bind(saved.block_hash, configuration.communityId, intent.postId)
+      .run();
+  }
+
+  // Case 2: Non-404 non-allowlisted 503 in prove() (e.g. public_post_state_changed)
+  // uses invalidateSongAudio (not retireSongAudio), so a racing warm revalidate
+  // receives 503 public_audio_proof_expired instead of 404 public_song_not_found.
+  const warmC = await publicSongAudio(input, intent.postId);
+  store.drop(`songaudio:${configuration.communityId}:${intent.postId}`);
+  const failingReads = {
+    ...reads,
+    client: new Proxy(reads.client, {
+      get(target, prop, receiver) {
+        if (prop === "getTransactionReceipt" || prop === "getBlock") {
+          return async () => {
+            throw new CommunityError("public_post_state_changed", 503);
+          };
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    }),
+  };
+  await assert.rejects(
+    () =>
+      publicSongAudio(
+        {
+          ...input,
+          reads: failingReads,
+        },
+        intent.postId,
+      ),
+    (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_post_state_changed",
+  );
+  assert.equal(songAudioRefused(store, configuration.communityId, intent.postId), false);
+  await assert.rejects(
+    () => warmC.revalidate(),
+    (err: unknown) => err instanceof CommunityError && err.status === 503 && err.code === "public_audio_proof_expired",
+  );
+
+  // Sanity check: confirmed withdrawal/retire still sets refusedSongs and returns 404.
+  const warmD = await publicSongAudio(input, intent.postId);
+  invalidateSongAudio(store, configuration.communityId, intent.postId);
+  assert.equal(songAudioRefused(store, configuration.communityId, intent.postId), false);
+  retireSongAudio(store, configuration.communityId, intent.postId, now);
+  assert.equal(songAudioRefused(store, configuration.communityId, intent.postId), true);
+  await assert.rejects(
+    () => warmD.revalidate(),
+    (err: unknown) => err instanceof CommunityError && err.status === 404 && err.code === "public_song_not_found",
+  );
 });
