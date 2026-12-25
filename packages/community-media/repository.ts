@@ -344,6 +344,27 @@ export class MediaRepository {
       .bind(record.id, this.communityId, record.revision)
       .run();
   }
+  /** Notes that a missing converted copy is back on this server. Keeps the
+   * revision so plays under way go on, and matches only an active ready row at
+   * this exact revision and key so a withdrawal or removal is never undone. */
+  async noteRestored(record: MediaRecord, now: number): Promise<boolean> {
+    if (!record.renditionKey) return false;
+    const result = await this.db
+      .prepare(
+        `UPDATE community_media SET body=json_remove(body,'$.renditionTrimmed')
+         WHERE id=? AND community_id=? AND revision=? AND state='ready'
+           AND expires_at>? AND json_extract(body,'$.renditionKey')=?`,
+      )
+      .bind(
+        record.id,
+        this.communityId,
+        record.revision,
+        now,
+        record.renditionKey,
+      )
+      .run();
+    return result.meta.changes === 1;
+  }
   /** Whether a video may be sent to storage today. One that has not waited yet
    * goes behind all that do. */
   storageTurn(
