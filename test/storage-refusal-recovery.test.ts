@@ -167,7 +167,7 @@ async function videoPinHost(t: TestContext) {
     get executor() {
       return executor;
     },
-    get addCount() {
+    get addCount(): number {
       return addCount;
     },
     setAdd(fn: typeof addOverride) {
@@ -324,7 +324,7 @@ test("Linux pin executor returns definite 4xx refusals to prepared, keeps in-dou
     const op = `0x${(index + 5).toString(16).padStart(64, "0")}`;
     const s = await sample(`in-doubt case ${label}`);
     savedOps.set(label, { op, ...s });
-    const before = h.addCount;
+    const before: number = h.addCount;
     h.setAdd(reply);
     assert.deepEqual(
       await h.executor.pin(op, grant2, s.intent, s.bytes, "execute"),
