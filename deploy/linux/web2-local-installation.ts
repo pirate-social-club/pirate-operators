@@ -1909,8 +1909,13 @@ export async function createWeb2Installation(
             assertStartBuffer,
           );
         }
-        await waitForUpstreamReadiness(body, originalBody, (answered) => answered ? current() : here());
-        await ensurePublicIngress(current, here);
+        let atAnswer: HostCheck | undefined;
+        await waitForUpstreamReadiness(body, originalBody, async (answered) => {
+          atAnswer = undefined;
+          if (answered) atAnswer = await current();
+          else await here();
+        });
+        await ensurePublicIngress(current, here, atAnswer);
         if (companion) {
           const practice = companion.body.privatePractice;
           await waitForPrivatePracticeCapabilities(
@@ -2303,8 +2308,13 @@ export async function createWeb2Installation(
             assertStartBuffer,
           );
         }
-        await waitForUpstreamReadiness(body, originalBody, (answered) => answered ? current() : here());
-        await ensurePublicIngress(current, here);
+        let atAnswer: HostCheck | undefined;
+        await waitForUpstreamReadiness(body, originalBody, async (answered) => {
+          atAnswer = undefined;
+          if (answered) atAnswer = await current();
+          else await here();
+        });
+        await ensurePublicIngress(current, here, atAnswer);
         const pp = signedActivation.body.privatePractice;
         await waitForPrivatePracticeCapabilities(
           ingress,

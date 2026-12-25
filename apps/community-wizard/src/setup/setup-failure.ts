@@ -192,7 +192,7 @@ export function shouldPollWeb2State(input: {
 /** How often the page checks an approval that another tab can give, or renews an expired one. */
 export const PUBLISHING_DELIVERY_POLL_MS = 15_000;
 /** How often it looks for the operator's next step, registration or publishing. */
-export const OPERATOR_STEP_POLL_MS = 3_000;
+export const OPERATOR_STEP_POLL_MS = 1_000;
 /** A little more than the minute for which the server keeps its last read. */
 export const POSTING_WALLET_POLL_MS = 62_000;
 
