@@ -350,14 +350,24 @@ test("startup falls back immediately on batch-size refusals (bare object or 1-el
       body: [{ jsonrpc: "2.0", id: null, error: { code: -32000, message: "too many requests in batch" } }],
     },
     {
-      name: "bare only 10 requests per batch",
+      name: "bare -32000 only 10 requests per batch",
       status: 200,
       body: { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Only 10 requests per batch" } },
     },
     {
-      name: "1-element list only 10 requests per batch",
+      name: "1-element list -32000 only 10 requests per batch",
       status: 200,
       body: [{ jsonrpc: "2.0", id: null, error: { code: -32000, message: "Only 10 requests per batch" } }],
+    },
+    {
+      name: "bare -32005 only 10 requests per batch",
+      status: 200,
+      body: { jsonrpc: "2.0", id: null, error: { code: -32005, message: "Only 10 requests per batch" } },
+    },
+    {
+      name: "1-element list -32005 only 10 requests per batch",
+      status: 200,
+      body: [{ jsonrpc: "2.0", id: null, error: { code: -32005, message: "Only 10 requests per batch" } }],
     },
     {
       name: "HTTP 400 1-element list -32600 batch size limit exceeded",
@@ -403,9 +413,11 @@ test("startup falls back immediately on batch-size refusals (bare object or 1-el
     { status: 200, body: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } } },
     { status: 400, body: { jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } } },
     { status: 200, body: { jsonrpc: "2.0", id: null, error: { code: -32000, message: "Only 10 requests per batch" } } },
+    { status: 200, body: { jsonrpc: "2.0", id: null, error: { code: -32005, message: "Only 10 requests per batch" } } },
     { status: 200, body: [{ jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } }] },
     { status: 400, body: [{ jsonrpc: "2.0", id: null, error: { code: -32600, message: "batch size limit exceeded" } }] },
     { status: 200, body: [{ jsonrpc: "2.0", id: null, error: { code: -32000, message: "Only 10 requests per batch" } }] },
+    { status: 200, body: [{ jsonrpc: "2.0", id: null, error: { code: -32005, message: "Only 10 requests per batch" } }] },
   ]) {
     const requests: boolean[] = [];
     const waits: number[] = [];

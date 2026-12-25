@@ -29,7 +29,7 @@ export async function readBoundedRpcText(response: Response): Promise<string> {
 /** Statuses that can refuse a batch request as a whole (matches chain.ts). */
 const BATCH_REFUSAL_STATUSES: ReadonlySet<number> = new Set([400, 413, 415, 422]);
 const BATCH_REFUSAL_RE =
-  /\bbatch(?:es|ing)?\b.*(?:limit|size|large|max|exceed|too many|disabl|support|allow|enable|invalid|not permitted)|\b(?:too many|max(?:imum)?|exceed(?:s|ed)?|invalid|unsupported|disabled)\b.*\bbatch(?:es|ing)?\b/i;
+  /\bbatch(?:es|ing)?\b.*(?:limit|size|large|max|exceed|too many|disabl|support|allow|enable|invalid|not permitted)|\b(?:too many|max(?:imum)?|exceed(?:s|ed)?|invalid|unsupported|disabled)\b.*\bbatch(?:es|ing)?\b|\b(?:\d+|only\s+\d+|up\s+to\s+\d+|at\s+most\s+\d+)\s+(?:requests?|calls?|items?|rpc\s+calls?)\s+(?:per|in(?:\s+a)?)\s+batch\b|\bper\s+batch\b/i;
 const EXPLICIT_RATE_RE =
   /\brate\b|throttl|quota|compute units|\bcu\/s\b|\brps\b|\bqps\b|\bper\s+(?:sec(?:ond)?|min(?:ute)?|hour|day)\b|\b(?:second|minute|hour|day)\s+limit\b|\bdaily\s+limit\b/i;
 const GENERIC_LIMIT_RE = /limit exceeded|too many requests/i;
@@ -118,7 +118,7 @@ function isMalformedBareError(text: string): boolean {
   try {
     const parsed: unknown = JSON.parse(text);
     return (
-      Boolean(parsed) &&
+      parsed !== null &&
       typeof parsed === "object" &&
       !Array.isArray(parsed) &&
       "result" in parsed &&
