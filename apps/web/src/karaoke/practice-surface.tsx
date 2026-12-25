@@ -343,7 +343,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
               <div class="flex min-h-full flex-1 flex-col">
                 <ActivityResults
                   heading={view().heading}
-                  note={props.resultNote ?? view().note}
+                  note={view().note ?? props.resultNote}
                   scoreDetail={view().scoreDetail}
                   scoreLabel="Score"
                   scorePercent={view().scorePercent}

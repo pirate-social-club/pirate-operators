@@ -26,6 +26,8 @@ export function formatCompactCoins(amount: number): string {
 export interface ActivityStreakScreenProps {
   readonly streakDays: number;
   readonly symbol: string;
+  /** Server-reported Monday-to-Sunday completion flags; omitted when unavailable. */
+  readonly week?: readonly boolean[];
   /** Bonus earned today (for example 5,000 on day 7 or 20,000 on day 30). */
   readonly bonusToday?: number;
   /** Upcoming bonus shown when today is not a bonus day. */
@@ -34,7 +36,7 @@ export interface ActivityStreakScreenProps {
 }
 
 export function ActivityStreakScreen(props: ActivityStreakScreenProps) {
-  const filledCount = () => ((Math.max(1, Math.floor(props.streakDays)) - 1) % 7) + 1;
+  const week = () => (props.week?.length === 7 ? props.week : undefined);
   const pillText = () => {
     if (props.bonusToday) {
       return `+${formatCompactCoins(props.bonusToday)} $${props.symbol}`;
@@ -74,30 +76,34 @@ export function ActivityStreakScreen(props: ActivityStreakScreenProps) {
             day streak
           </p>
         </div>
-        <div
-          aria-label={`${filledCount()} of 7 days this week`}
-          class="flex w-full max-w-[320px] justify-between"
-          role="group"
-        >
-          <For each={WEEK_DAYS}>
-            {(label, index) => (
-              <div class="flex flex-col items-center gap-2">
-                <span aria-hidden="true" class="text-sm leading-5 text-muted-foreground">
-                  {label}
-                </span>
-                <span
-                  aria-hidden="true"
-                  class={cn(
-                    "size-7 shrink-0 rounded-full",
-                    index() < filledCount()
-                      ? "bg-warning"
-                      : "border border-border",
-                  )}
-                />
-              </div>
-            )}
-          </For>
-        </div>
+        <Show when={week()}>
+          {(days) => (
+            <div
+              aria-label={`${days().filter(Boolean).length} of 7 days this week`}
+              class="flex w-full max-w-[320px] justify-between"
+              role="group"
+            >
+              <For each={WEEK_DAYS}>
+                {(label, index) => (
+                  <div class="flex flex-col items-center gap-2">
+                    <span aria-hidden="true" class="text-sm leading-5 text-muted-foreground">
+                      {label}
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      class={cn(
+                        "size-7 shrink-0 rounded-full",
+                        days()[index()]
+                          ? "bg-warning"
+                          : "border border-border",
+                      )}
+                    />
+                  </div>
+                )}
+              </For>
+            </div>
+          )}
+        </Show>
         <Show when={pillText()}>
           {(pill) => (
             <p class="rounded-full bg-warning/15 px-3.5 py-1.5 text-sm font-semibold leading-5 text-warning">

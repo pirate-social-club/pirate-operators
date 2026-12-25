@@ -52,6 +52,7 @@ function StudyToCoinFlow() {
           onContinue={() => setStep("coins")}
           streakDays={4}
           symbol="HARBOR"
+          week={[true, true, true, true, false, false, false]}
         />
       </Match>
       <Match when={step() === "coins"}>
@@ -93,6 +94,7 @@ export const StreakDay1: Story = {
       onContinue={noop}
       streakDays={1}
       symbol="HARBOR"
+      week={[true, false, false, false, false, false, false]}
     />
   ),
 };
@@ -106,6 +108,7 @@ export const StreakDay4: Story = {
       onContinue={noop}
       streakDays={4}
       symbol="HARBOR"
+      week={[true, true, true, true, false, false, false]}
     />
   ),
   play: async ({ canvasElement }) => {
@@ -124,6 +127,7 @@ export const StreakDay7: Story = {
       onContinue={noop}
       streakDays={7}
       symbol="HARBOR"
+      week={[true, true, true, true, true, true, true]}
     />
   ),
 };
@@ -137,6 +141,7 @@ export const StreakDay30: Story = {
       onContinue={noop}
       streakDays={30}
       symbol="HARBOR"
+      week={[true, true, false, false, false, false, false]}
     />
   ),
 };

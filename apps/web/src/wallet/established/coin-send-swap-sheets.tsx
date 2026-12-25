@@ -158,24 +158,26 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                     />
                   </DropdownMenuTrigger>
                   <DropdownMenuContent class="w-64">
-                    <For each={props.tokens}>
-                      {(token) => (
-                        <DropdownMenuItem
-                          class="flex items-center gap-3"
-                          onSelect={() => {
-                            setSelectedId(token.id);
-                          }}
-                        >
-                          <CoinTokenIcon kind={token.kind} size="xs" />
-                          <span class="min-w-0 flex-1 font-medium text-foreground">
-                            {token.symbol}
-                          </span>
-                          <span class="text-sm tabular-nums text-muted-foreground">
-                            {token.availableLabel}
-                          </span>
-                        </DropdownMenuItem>
-                      )}
-                    </For>
+                    <div dir={attrs().dir} lang={attrs().lang} role="none">
+                      <For each={props.tokens}>
+                        {(token) => (
+                          <DropdownMenuItem
+                            class="flex items-center gap-3"
+                            onSelect={() => {
+                              setSelectedId(token.id);
+                            }}
+                          >
+                            <CoinTokenIcon kind={token.kind} size="xs" />
+                            <span class="min-w-0 flex-1 font-medium text-foreground">
+                              {token.symbol}
+                            </span>
+                            <span class="text-sm tabular-nums text-muted-foreground" dir="ltr">
+                              {token.availableLabel}
+                            </span>
+                          </DropdownMenuItem>
+                        )}
+                      </For>
+                    </div>
                   </DropdownMenuContent>
                 </DropdownMenu>
 
@@ -257,21 +259,23 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
               <div class="flex flex-col gap-4">
                 <dl class="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
                   <dt class="text-muted-foreground">{t("amount")}</dt>
-                  <dd class="tabular-nums text-foreground" dir="ltr">
-                    {displayAmount()} {selectedToken().symbol}
+                  <dd class="text-start tabular-nums text-foreground">
+                    <span dir="ltr">
+                      {displayAmount()} {selectedToken().symbol}
+                    </span>
                   </dd>
                   <dt class="text-muted-foreground">{t("from")}</dt>
-                  <dd class="tabular-nums text-foreground" dir="ltr">
-                    {shortAddress(sender())}
+                  <dd class="text-start tabular-nums text-foreground">
+                    <span dir="ltr">{shortAddress(sender())}</span>
                   </dd>
                   <dt class="text-muted-foreground">{t("to")}</dt>
-                  <dd class="break-all tabular-nums text-foreground" dir="ltr">
-                    {displayRecipient()}
+                  <dd class="break-all text-start tabular-nums text-foreground">
+                    <span dir="ltr">{displayRecipient()}</span>
                   </dd>
                   <dt class="text-muted-foreground">{t("network")}</dt>
-                  <dd class="text-foreground">MegaETH</dd>
+                  <dd class="text-start text-foreground">MegaETH</dd>
                   <dt class="text-muted-foreground">{t("fee")}</dt>
-                  <dd class="text-foreground">{t("feeUnderCent")}</dd>
+                  <dd class="text-start text-foreground">{t("feeUnderCent")}</dd>
                 </dl>
                 <Button
                   class="w-full"

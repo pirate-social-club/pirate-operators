@@ -4,6 +4,7 @@ import { Show, createUniqueId } from "solid-js";
 import {
   Button,
   IconCamera,
+  Input,
   Skeleton,
   Switch,
   cn,
@@ -184,12 +185,12 @@ export function DailyRewardsPage(props: DailyRewardsPageProps) {
           <label class="min-w-0 flex-1 font-medium text-foreground" for={dollarsId}>
             You put in
           </label>
-          <input
+          <Input
             aria-invalid={props.error === "amount" ? "true" : undefined}
             autocomplete="off"
             class={cn(
-              "h-10 w-28 rounded-lg border bg-background px-3 text-end text-base tabular-nums text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              props.error === "amount" ? "border-destructive" : "border-input",
+              "h-10 w-28 px-3 py-0 text-end tabular-nums",
+              props.error === "amount" && "border-destructive",
             )}
             id={dollarsId}
             inputmode="decimal"
@@ -205,12 +206,12 @@ export function DailyRewardsPage(props: DailyRewardsPageProps) {
             </label>
             <span class="text-sm leading-5 text-muted-foreground">For each member</span>
           </div>
-          <input
+          <Input
             aria-invalid={props.error === "perDay" ? "true" : undefined}
             autocomplete="off"
             class={cn(
-              "h-10 w-28 rounded-lg border bg-background px-3 text-end text-base tabular-nums text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
-              props.error === "perDay" ? "border-destructive" : "border-input",
+              "h-10 w-28 px-3 py-0 text-end tabular-nums",
+              props.error === "perDay" && "border-destructive",
             )}
             id={perDayId}
             inputmode="numeric"

@@ -1,5 +1,14 @@
+import type { ParentProps } from "solid-js";
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, within } from "storybook/test";
+import { liveStatusLocaleAttrs } from "../live-status-locale.ts";
+import type { LocaleCode } from "../locale.ts";
+import {
+  AppSidebar,
+  SidebarContent,
+  type SidebarItem,
+} from "../shell/reference/app-sidebar.tsx";
+import { MobileFooterNav } from "../shell/reference/mobile-footer-nav.tsx";
 import { VerifySheet } from "../verification/verify-sheet.tsx";
 import {
   CoinDetailScreen,
@@ -27,6 +36,97 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 const noop = () => {};
+
+const SHELL_LABELS = {
+  en: {
+    ariaLabel: "Navigation",
+    home: "For You",
+    songs: "Your songs",
+    wallet: "Wallet",
+    notifications: "Notifications",
+    profile: "Profile",
+  },
+  ar: {
+    ariaLabel: "التنقل",
+    home: "لك",
+    songs: "أغانيك",
+    wallet: "المحفظة",
+    notifications: "الإشعارات",
+    profile: "الملف الشخصي",
+  },
+} as const;
+
+function WalletStoryShell(props: ParentProps<{ locale?: LocaleCode }>) {
+  const locale = () => props.locale ?? "en";
+  const attrs = () => liveStatusLocaleAttrs(locale());
+  const labels = () => (locale() === "ar" ? SHELL_LABELS.ar : SHELL_LABELS.en);
+  const items = (): readonly SidebarItem[] => [
+    { id: "home", label: labels().home, href: "/#/", iconKind: "home" },
+    { id: "songs", label: labels().songs, href: "/#/songs", iconKind: "songs" },
+    { id: "wallet", label: labels().wallet, href: "/wallet", iconKind: "wallet" },
+    {
+      id: "notifications",
+      label: labels().notifications,
+      href: "/#/notifications",
+      iconKind: "notifications",
+    },
+    { id: "profile", label: labels().profile, href: "/#/account", iconKind: "profile" },
+  ];
+
+  return (
+    <div
+      class="min-h-screen bg-background text-foreground"
+      dir={attrs().dir}
+      lang={attrs().lang}
+    >
+      <div class="flex min-h-screen">
+        <div class="hidden md:block">
+          <AppSidebar
+            accountControl={{
+              avatarSeed: "harbor.club",
+              displayName: "harbor.club",
+              label: labels().profile,
+              onClick: noop,
+              subtitle: "Harbor Lights",
+            }}
+            activeItemId="wallet"
+            ariaLabel={labels().ariaLabel}
+            class="sticky top-0 hidden h-dvh md:flex"
+            communities={[]}
+            onHomeClick={noop}
+            onNavigate={noop}
+            primaryItems={items()}
+          />
+        </div>
+        <SidebarContent class="min-h-[100dvh] bg-background pb-20 md:min-h-screen md:pb-0">
+          {props.children}
+          <MobileFooterNav
+            accountHandle="harbor.club"
+            activeItem="wallet"
+            avatarFallback="harbor.club"
+            class="md:hidden"
+            forceMobile
+            labels={{
+              home: labels().home,
+              notifications: labels().notifications,
+              primaryNavAriaLabel: labels().ariaLabel,
+              profile: labels().profile,
+              songs: labels().songs,
+              wallet: labels().wallet,
+            }}
+            onHomeClick={noop}
+            onNotificationsClick={noop}
+            onProfileClick={noop}
+            onSongsClick={noop}
+            onWalletClick={noop}
+            showNotifications
+            signedIn
+          />
+        </SidebarContent>
+      </div>
+    </div>
+  );
+}
 
 const harborToken: CoinWalletToken = {
   id: "harbor",
@@ -92,15 +192,17 @@ export const OnlyTheCoin: Story = {
   name: "Wallet, only the coin (planned)",
   globals: { viewport: { value: "mobile1", isRotated: false } },
   render: () => (
-    <CoinWalletScreen
-      activity={sampleActivity}
-      onReceive={noop}
-      onRefresh={noop}
-      onSelectToken={noop}
-      onSend={noop}
-      tokens={[harborToken]}
-      totalUsd="$0.05"
-    />
+    <WalletStoryShell>
+      <CoinWalletScreen
+        activity={sampleActivity}
+        onReceive={noop}
+        onRefresh={noop}
+        onSelectToken={noop}
+        onSend={noop}
+        tokens={[harborToken]}
+        totalUsd="$0.05"
+      />
+    </WalletStoryShell>
   ),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
@@ -114,15 +216,17 @@ export const TokensPhone: Story = {
   name: "Wallet, tokens on phone (planned)",
   globals: { viewport: { value: "mobile1", isRotated: false } },
   render: () => (
-    <CoinWalletScreen
-      activity={sampleActivity}
-      onReceive={noop}
-      onRefresh={noop}
-      onSelectToken={noop}
-      onSend={noop}
-      tokens={allTokens}
-      totalUsd="$15.50"
-    />
+    <WalletStoryShell>
+      <CoinWalletScreen
+        activity={sampleActivity}
+        onReceive={noop}
+        onRefresh={noop}
+        onSelectToken={noop}
+        onSend={noop}
+        tokens={allTokens}
+        totalUsd="$15.50"
+      />
+    </WalletStoryShell>
   ),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
@@ -135,15 +239,17 @@ export const TokensPhone: Story = {
 export const TokensComputer: Story = {
   name: "Wallet, tokens on computer (planned)",
   render: () => (
-    <CoinWalletScreen
-      activity={sampleActivity}
-      onReceive={noop}
-      onRefresh={noop}
-      onSelectToken={noop}
-      onSend={noop}
-      tokens={allTokens}
-      totalUsd="$15.50"
-    />
+    <WalletStoryShell>
+      <CoinWalletScreen
+        activity={sampleActivity}
+        onReceive={noop}
+        onRefresh={noop}
+        onSelectToken={noop}
+        onSend={noop}
+        tokens={allTokens}
+        totalUsd="$15.50"
+      />
+    </WalletStoryShell>
   ),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
@@ -156,15 +262,17 @@ export const CoinAtZeroInWallet: Story = {
   name: "Wallet, coin at 0 after sending all (planned)",
   globals: { viewport: { value: "mobile1", isRotated: false } },
   render: () => (
-    <CoinWalletScreen
-      activity={zeroActivity}
-      onReceive={noop}
-      onRefresh={noop}
-      onSelectToken={noop}
-      onSend={noop}
-      tokens={coinAtZeroTokens}
-      totalUsd="$15.45"
-    />
+    <WalletStoryShell>
+      <CoinWalletScreen
+        activity={zeroActivity}
+        onReceive={noop}
+        onRefresh={noop}
+        onSelectToken={noop}
+        onSend={noop}
+        tokens={coinAtZeroTokens}
+        totalUsd="$15.45"
+      />
+    </WalletStoryShell>
   ),
 };
 
@@ -278,16 +386,18 @@ export const TokensArabic: Story = {
   name: "Wallet, tokens in Arabic (planned)",
   globals: { viewport: { value: "mobile1", isRotated: false } },
   render: () => (
-    <CoinWalletScreen
-      activity={arabicSampleActivity}
-      locale="ar"
-      onReceive={noop}
-      onRefresh={noop}
-      onSelectToken={noop}
-      onSend={noop}
-      tokens={allTokens}
-      totalUsd="$15.50"
-    />
+    <WalletStoryShell locale="ar">
+      <CoinWalletScreen
+        activity={arabicSampleActivity}
+        locale="ar"
+        onReceive={noop}
+        onRefresh={noop}
+        onSelectToken={noop}
+        onSend={noop}
+        tokens={allTokens}
+        totalUsd="$15.50"
+      />
+    </WalletStoryShell>
   ),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);

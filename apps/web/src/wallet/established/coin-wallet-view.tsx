@@ -18,8 +18,6 @@ import {
 } from "../../design-system.ts";
 import { liveStatusLocaleAttrs } from "../../live-status-locale.ts";
 import type { LocaleCode } from "../../locale.ts";
-import { AppSidebar, SidebarContent, type SidebarItem } from "../../shell/reference/app-sidebar.tsx";
-import { MobileFooterNav } from "../../shell/reference/mobile-footer-nav.tsx";
 import { formatCompactCoins } from "../../ui/coin-activity-reward.tsx";
 import ethIconUrl from "./assets/eth.svg";
 import harborCoinUrl from "./assets/harbor-coin.svg";
@@ -173,20 +171,11 @@ function ActivityRows(props: {
   );
 }
 
-const SHELL_ITEMS: readonly SidebarItem[] = [
-  { id: "home", label: "For You", href: "/#/", iconKind: "home" },
-  { id: "songs", label: "Your songs", href: "/#/songs", iconKind: "songs" },
-  { id: "wallet", label: "Wallet", href: "/wallet", iconKind: "wallet" },
-  { id: "notifications", label: "Notifications", href: "/#/notifications", iconKind: "notifications" },
-  { id: "profile", label: "Profile", href: "/#/account", iconKind: "profile" },
-];
-
 export interface CoinWalletScreenProps {
   readonly totalUsd: string;
   readonly tokens: readonly CoinWalletToken[];
   readonly activity?: readonly CoinActivityItem[];
   readonly locale?: LocaleCode;
-  readonly withShell?: boolean;
   readonly onRefresh?: () => void;
   readonly onReceive?: () => void;
   readonly onSend?: () => void;
@@ -199,9 +188,8 @@ export function CoinWalletScreen(props: CoinWalletScreenProps) {
   const t = (key: CoinWalletKey) => coinWalletMessage(locale(), key);
   const [tab, setTab] = createSignal<"tokens" | "activity">("tokens");
   const canSend = () => props.tokens.some((token) => token.hasBalance);
-  const noop = () => {};
 
-  const body = () => (
+  return (
     <main
       class="mx-auto flex w-full max-w-[640px] flex-col gap-5 px-4 py-5 md:px-6 md:py-10"
       dir={attrs().dir}
@@ -297,62 +285,6 @@ export function CoinWalletScreen(props: CoinWalletScreenProps) {
         </ul>
       </Show>
     </main>
-  );
-
-  return (
-    <Show
-      when={props.withShell !== false}
-      fallback={
-        <div class="min-h-dvh bg-background text-foreground">{body()}</div>
-      }
-    >
-      <div class="min-h-screen bg-background text-foreground" dir={attrs().dir}>
-        <div class="flex min-h-screen">
-          <div class="hidden md:block">
-            <AppSidebar
-              accountControl={{
-                avatarSeed: "harbor.pirate",
-                displayName: "harbor.pirate",
-                label: "Profile",
-                onClick: noop,
-                subtitle: "Harbor Collective",
-              }}
-              activeItemId="wallet"
-              ariaLabel="Navigation"
-              class="sticky top-0 hidden h-dvh md:flex"
-              communities={[]}
-              onHomeClick={noop}
-              onNavigate={noop}
-              primaryItems={SHELL_ITEMS}
-            />
-          </div>
-          <SidebarContent class="min-h-[100dvh] bg-background pb-20 md:min-h-screen md:pb-0">
-            {body()}
-            <MobileFooterNav
-              accountHandle="harbor.pirate"
-              activeItem="wallet"
-              avatarFallback="harbor.pirate"
-              class="md:hidden"
-              forceMobile
-              labels={{
-                home: "For You",
-                notifications: "Notifications",
-                profile: "Profile",
-                songs: "Your songs",
-                wallet: "Wallet",
-              }}
-              onHomeClick={noop}
-              onNotificationsClick={noop}
-              onProfileClick={noop}
-              onSongsClick={noop}
-              onWalletClick={noop}
-              showNotifications
-              signedIn
-            />
-          </SidebarContent>
-        </div>
-      </div>
-    </Show>
   );
 }
 

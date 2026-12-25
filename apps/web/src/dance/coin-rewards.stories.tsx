@@ -42,6 +42,7 @@ function DanceToCoinFlow() {
           onContinue={() => setStep("coins")}
           streakDays={4}
           symbol="HARBOR"
+          week={[true, true, true, true, false, false, false]}
         />
       </Match>
       <Match when={step() === "coins"}>

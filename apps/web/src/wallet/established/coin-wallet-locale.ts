@@ -103,7 +103,7 @@ const coinWalletAr: MessageCatalog<CoinWalletKey> = {
   newSend: "إرسال جديد",
   sent: "تم الإرسال",
   sentLine: "\u2068{amount} {symbol}\u2069 إلى \u2068{to}\u2069",
-  readyToday: "\u2068{amount}\u2069 جاهزة اليوم. والباقي يصل غداً.",
+  readyToday: "\u2068{amount}\u2069 جاهزة اليوم. والمزيد يصل غداً.",
   atLeast: "الحد الأدنى \u2068{amount} {symbol}\u2069.",
   priceChanged: "تغيّر السعر.",
   swapping: "جارٍ التبديل",

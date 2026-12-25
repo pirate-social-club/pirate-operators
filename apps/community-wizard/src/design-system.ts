@@ -4,6 +4,7 @@ export { IconButton } from "@/components/actions/icon-button/icon-button";
 export { Type } from "@/components/data-display/type/type";
 export { Skeleton } from "@/components/feedback/skeleton/skeleton";
 export { Spinner } from "@/components/feedback/spinner/spinner";
+export { Input } from "@/components/forms/input/input";
 export { Switch } from "@/components/forms/switch/switch";
 export {
   TextField,
