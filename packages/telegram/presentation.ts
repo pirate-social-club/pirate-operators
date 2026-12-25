@@ -88,7 +88,7 @@ export const nativeTelegramPresentation: TelegramPresentationPort = {
   prompt(view) {
     return {
       kind: "text",
-      text: `Say it back:\n${view.prompt!.line.text}`,
+      text: `Say it back with a voice message:\n${view.prompt!.line.text}`,
       forceReply: true,
       promptKey: view.prompt!.key,
     };

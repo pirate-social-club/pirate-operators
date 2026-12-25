@@ -2,6 +2,7 @@ import { logUnnamedError } from "../packages/community/unnamed-error-log.ts";
 import { digest } from "../packages/protocol/index.ts";
 import { StudyError } from "../packages/study/contracts.ts";
 import {
+  TELEGRAM_OPEN_MS,
   TelegramError,
   actorKey,
   sameScope,
@@ -20,7 +21,10 @@ import {
   readJson,
 } from "../packages/telegram/security.ts";
 import type { TelegramNativeMessage } from "../packages/telegram/messages.ts";
-import type { TelegramStudyWork } from "../packages/telegram/work.ts";
+import type {
+  TelegramStudySession,
+  TelegramStudyWork,
+} from "../packages/telegram/work.ts";
 import type { TelegramBotViews } from "./telegram-bot-view.ts";
 import {
   isTerminalOutboxRow,
@@ -31,6 +35,8 @@ import { laterToken } from "./telegram-token-change.ts";
 import { telegramScanDue } from "./telegram-store.ts";
 
 export const MAX_UPDATE_TRIES = 5;
+export const UNSUPPORTED_REPLY_WINDOW_MS = 3_600_000;
+export const UNSUPPORTED_REPLY_LIMIT = 10;
 
 const UNUSABLE_SONG_STUDY_ERRORS = new Set([
   "insufficient_study_lines",
@@ -167,6 +173,7 @@ export class TelegramBot {
         { generation: _generation, ...actorIdentity } = update.actor,
         fingerprint = digest({ ...update, actor: actorIdentity }),
         grants = this.views.linking.grants;
+      let ignored: string | null = null;
       grants.store.transaction(() => {
         const previous = grants.store.get<UpdateReceipt>(key);
         if (previous) {
@@ -177,12 +184,31 @@ export class TelegramBot {
           );
           return;
         }
+        const now = grants.now();
+        if (update.kind === "unsupported_private") {
+          const limitKey = `unsupported-reply:${actorKey(update.actor)}`;
+          const bucket =
+            grants.store.get<{ start: number; count: number }>(limitKey);
+          const active =
+            bucket !== undefined &&
+            now >= bucket.start &&
+            now - bucket.start < UNSUPPORTED_REPLY_WINDOW_MS;
+          const count = active ? bucket.count : 0;
+          if (count >= UNSUPPORTED_REPLY_LIMIT) {
+            ignored = "telegram_reply_rate_limited";
+            return;
+          }
+          grants.store.set(limitKey, {
+            start: active ? bucket.start : now,
+            count: count + 1,
+          });
+        }
         const record: UpdateReceipt = {
           update,
           fingerprint,
           state: "queued",
-          retryAt: grants.now(),
-          createdAt: grants.now(),
+          retryAt: now,
+          createdAt: now,
           tries: 0,
           failure: null,
           failedAt: null,
@@ -190,6 +216,12 @@ export class TelegramBot {
         grants.store.set(key, record);
         grants.store.set(`update-ready:${key}`, key);
       });
+      if (ignored) {
+        return Response.json(
+          { ok: true, ignored },
+          { headers: privateHeaders() },
+        );
+      }
       return Response.json(
         update.kind === "callback"
           ? { method: "answerCallbackQuery", callback_query_id: update.queryId }
@@ -240,6 +272,30 @@ export class TelegramBot {
             : "To practice, reply to the lesson line with a voice message between 1 and 60 seconds.",
         },
       ];
+    if (update.kind === "unsupported_private") {
+      const activeId = grants.store.get<string>(
+        `active-session:${actorKey(actor)}`,
+      );
+      const session = activeId
+        ? grants.store.get<TelegramStudySession>(
+            `session:${actorKey(actor)}:${activeId}`,
+          )
+        : undefined;
+      const lessonOpen =
+        session?.view.status === "active" &&
+        session.view.prompt !== null &&
+        !grants.store.get(`linked-history-expired:${actorKey(actor)}:${activeId}`) &&
+        (session.mode !== "trial" ||
+          grants.now() < session.view.startedAt + TELEGRAM_OPEN_MS);
+      return lessonOpen
+        ? [
+            {
+              kind: "text",
+              text: "Reply to the lesson line with a voice message to answer.",
+            },
+          ]
+        : help();
+    }
     if (update.kind === "voice") {
       const job = await study.accept(
         actor,

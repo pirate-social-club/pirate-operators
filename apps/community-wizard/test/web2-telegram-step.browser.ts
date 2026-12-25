@@ -204,7 +204,7 @@ test.describe("Telegram step", () => {
       await expect(heading("Your community is live")).toBeVisible();
       await openSettings(page);
       await expect(settingsRow(page, "Telegram")).toContainText("harborlightsbot");
-      expect(f.telegram.calls.map((call) => call.method)).toEqual(["getMe", "setWebhook"]);
+      expect(f.telegram.calls.map((call) => call.method)).toEqual(["getMe", "setWebhook", "setMyCommands"]);
       expect(f.telegram.webhooks.get(bot.id)).toBe(`https://${f.communityHostname}/api/telegram/webhook`);
       expect((await lstat(f.telegramDirectory + "/bot-token.secret")).mode & 0o777).toBe(0o600);
       await w.expectNoTokenShown();

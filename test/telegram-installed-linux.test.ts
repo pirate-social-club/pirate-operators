@@ -1262,7 +1262,7 @@ test("defect 1 regression: HTTP 502 uncertain speech with makeStudyTranscriber s
     (e) =>
       e.actor.chatId === "6001" &&
       e.message.kind === "text" &&
-      e.message.text.startsWith("Say it back:"),
+      e.message.text.startsWith("Say it back with a voice message:"),
   )!;
   assert.equal(prompt1.message.kind, "text");
   const expectedLine = prompt1.message.text.split("\n")[1]!;
@@ -1331,7 +1331,7 @@ test("defect 1 regression: HTTP 502 uncertain speech with makeStudyTranscriber s
     (e) =>
       e.actor.chatId === "6001" &&
       e.message.kind === "text" &&
-      e.message.text.startsWith("Say it back:"),
+      e.message.text.startsWith("Say it back with a voice message:"),
   )!;
   assert.equal(
     (
@@ -1496,7 +1496,7 @@ test("defect 2 regression: same-botId generation rotation preserves update_id de
     (e) =>
       e.actor.chatId === "6002" &&
       e.message.kind === "text" &&
-      e.message.text.startsWith("Say it back:"),
+      e.message.text.startsWith("Say it back with a voice message:"),
   )!;
   const voice1 = {
     update_id: 4103,
@@ -1647,7 +1647,7 @@ test("a new token for the same bot keeps the chat, its lesson and an answer alre
   });
   const say = (text: string) => ({ message: { message_id: 1, date: 1796600001, ...who(), text } });
   const prompts = () =>
-    sent.filter(({ actor, message }) => actor.userId === String(member) && message.kind === "text" && message.text.startsWith("Say it back:"));
+    sent.filter(({ actor, message }) => actor.userId === String(member) && message.kind === "text" && message.text.startsWith("Say it back with a voice message:"));
   const press = (button: { messageId: number; message: TelegramNativeMessage }) => ({
     callback_query: {
       id: "press",
@@ -3500,12 +3500,12 @@ const config :Workerd.Config=(extensions=[(modules=[
       (e) => e.method === "sendVoice" && e.chatId === "5001",
     )!;
     assert.equal(firstPrompt.voiceMagic, "OggS");
-    assert.ok(firstPrompt.caption?.startsWith("Say it back:\n"));
+    assert.ok(firstPrompt.caption?.startsWith("Say it back with a voice message:\n"));
     assert.deepEqual(firstPrompt.replyMarkup, {
       force_reply: true,
       selective: true,
     });
-    const firstPromptLine = firstPrompt.caption!.slice("Say it back:\n".length);
+    const firstPromptLine = firstPrompt.caption!.slice("Say it back with a voice message:\n".length);
 
     // 6. Learner replies with an INCORRECT voice note first -> stays on the SAME lyric, zero transcript leaked!
     const privateWrongSentinel = "PRIVATE_LEARNER_MISTAKE_SENTINEL_9941";
@@ -3556,7 +3556,7 @@ const config :Workerd.Config=(extensions=[(modules=[
       (e) => e.method === "sendVoice" && e.chatId === "5001",
     )[1]!;
     assert.equal(
-      retryPrompt.caption!.slice("Say it back:\n".length),
+      retryPrompt.caption!.slice("Say it back with a voice message:\n".length),
       firstPromptLine,
       "incorrect attempt must stay on the same lyric",
     );
@@ -3571,7 +3571,7 @@ const config :Workerd.Config=(extensions=[(modules=[
         (e) => e.method === "sendVoice" && e.chatId === "5001",
       );
       const currentPrompt = prompts.at(-1)!;
-      const expectedLine = currentPrompt.caption!.slice("Say it back:\n".length);
+      const expectedLine = currentPrompt.caption!.slice("Say it back with a voice message:\n".length);
       firstLessonLines.push(expectedLine);
       const fileId = `voice-ok-${step}`;
       voiceBlobs.set(fileId, makeOggBytes(fileId));
@@ -3800,7 +3800,7 @@ const config :Workerd.Config=(extensions=[(modules=[
     const lesson2FirstLine = telegramEvents
       .filter((e) => e.method === "sendVoice" && e.chatId === "5001")
       .at(-1)!
-      .caption!.slice("Say it back:\n".length);
+      .caption!.slice("Say it back with a voice message:\n".length);
     assert.ok(
       unpractisedLines.has(lesson2FirstLine),
       `expected second lesson to start on an unpractised line (${[...unpractisedLines].join(" | ")}), got: ${lesson2FirstLine}`,
@@ -3940,7 +3940,7 @@ const config :Workerd.Config=(extensions=[(modules=[
     const prompt5004 = telegramEvents.find(
       (e) => e.method === "sendVoice" && e.chatId === "5004",
     )!;
-    const line5004 = prompt5004.caption!.slice("Say it back:\n".length);
+    const line5004 = prompt5004.caption!.slice("Say it back with a voice message:\n".length);
     const file502 = "voice-5004-502";
     voiceBlobs.set(file502, makeOggBytes(file502));
     failSpeech502Tags.add(file502);

@@ -61,6 +61,7 @@ export function pairedTelegram(origin: string, stateRoot: string) {
     const method = url.pathname.slice(prefix.length);
     const body = await request.json() as {
       url?: string; secret_token?: string; allowed_updates?: string[]; drop_pending_updates?: boolean;
+      scope?: { type?: string }; commands?: Array<{ command?: string; description?: string }>;
       chat_id?: string | number; text?: string; message_id?: number; file_id?: string;
       reply_markup?: { inline_keyboard?: Button[][]; force_reply?: boolean; selective?: boolean };
     };
@@ -76,6 +77,15 @@ export function pairedTelegram(origin: string, stateRoot: string) {
       assert.equal(body.drop_pending_updates, false);
       registrations.push(method);
       webhookProof = body.secret_token;
+      return ok(true);
+    }
+    if (method === "setMyCommands") {
+      assert.deepEqual(body.scope, { type: "all_private_chats" });
+      assert.deepEqual(
+        body.commands?.map((entry) => entry.command),
+        ["songs", "resume", "stop", "download", "history", "website", "help"],
+      );
+      registrations.push(method);
       return ok(true);
     }
     if (method === "getFile") {
@@ -150,7 +160,7 @@ export function pairedTelegram(origin: string, stateRoot: string) {
     transport,
     fixture: { credential, username },
     async verify(call: Ingress, directory: string, title: string, input: Exercise) {
-      assert.deepEqual(registrations, ["getMe", "setWebhook"]);
+      assert.deepEqual(registrations, ["getMe", "setWebhook", "setMyCommands"]);
       assert.ok(webhookProof.length > 0);
       for (const file of ["bot-token.secret", "webhook-secret.secret", "bot-token-g1.secret", "webhook-secret-g1.secret"]) {
         const saved = await lstat(join(directory, "telegram-bot", file));
@@ -181,7 +191,7 @@ export function pairedTelegram(origin: string, stateRoot: string) {
       await record(call, { update_id: 1002, callback_query: callback }, callback.id);
       await waitForCount(3);
       const prompt = sent(2);
-      assert.equal(prompt.text, "Say it back:\n" + input.firstLine);
+      assert.equal(prompt.text, "Say it back with a voice message:\n" + input.firstLine);
       assert.ok(prompt.forceReply);
 
       await record(call, {
@@ -198,7 +208,7 @@ export function pairedTelegram(origin: string, stateRoot: string) {
       await waitForCount(5);
       assert.equal(sent(3).text, "Correct");
       const next = sent(4);
-      assert.ok(next.forceReply && next.text.startsWith("Say it back:\n") && next.text !== prompt.text);
+      assert.ok(next.forceReply && next.text.startsWith("Say it back with a voice message:\n") && next.text !== prompt.text);
       checkSpeech();
 
       // Match the selected post, even when two catalogue titles are identical.
@@ -226,7 +236,7 @@ export function pairedTelegram(origin: string, stateRoot: string) {
       picker(0, chatId, title);
       picker(7, nextChat, title);
       checkSpeech();
-      assert.deepEqual(registrations, ["getMe", "setWebhook"]);
+      assert.deepEqual(registrations, ["getMe", "setWebhook", "setMyCommands"]);
       console.log(JSON.stringify({ event: "paired-telegram-recovered", updates: 10, replays: 4, sends: 7, pins: 2, downloads }));
     },
   };

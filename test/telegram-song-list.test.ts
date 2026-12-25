@@ -179,7 +179,7 @@ test("after a lesson, Songs under the result and /songs each show one new list a
   assert.ok(!c.calls.includes("editMessageText"));
   // An older list still starts a song.
   await c.send(c.tap(first!, "Midnight Waves"));
-  assert.match(c.messages.get(c.newest())!.text, /^Say it back:/);
+  assert.match(c.messages.get(c.newest())!.text, /^Say it back with a voice message:/);
   c.settled();
 });
 
