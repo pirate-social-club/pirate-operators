@@ -411,7 +411,4 @@ function CommunityVideoSession(
   );
 }
 
-export { createTextSubmissionStore } from "./reference/src/features/posts/text-submission/text-submission-store.tsx";
-export { createSongSubmissionStore } from "./reference/src/features/posts/song-submission/song-submission-store.tsx";
-export { PendingSongs } from "./reference/src/features/posts/song-submission/pending-songs.tsx";
 export { PostedSong } from "./reference/src/features/posts/song-submission/posted-song.tsx";

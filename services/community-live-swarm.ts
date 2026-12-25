@@ -413,9 +413,6 @@ function isValidNodeAuthToken(value: string): boolean {
     /^[\x21-\x7e]+$/.test(value)
   );
 }
-export function isValidLiveFeedPrivateKey(value: string): boolean {
-  return parseFeedPrivateKey(value) !== null;
-}
 function defaultAllowLoopbackHttp(env: LiveConfigEnvironment) {
   const nativeOriginal = (env as { NATIVE_APPLICATION_ORIGINAL_JSON?: unknown })
     .NATIVE_APPLICATION_ORIGINAL_JSON;

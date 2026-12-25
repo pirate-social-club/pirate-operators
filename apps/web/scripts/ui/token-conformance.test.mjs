@@ -22,7 +22,6 @@ test("isAllowed matches exact files and named directories only", () => {
   assert.equal(isAllowed("src/styles/document-v1.css", ALLOWED), true);
   assert.equal(isAllowed("src/styles/client.css", ALLOWED), false);
   assert.equal(isAllowed("src/media/reference/src/design-system.ts", ALLOWED), true);
-  assert.equal(isAllowed("src/media/reference-capture.tsx", ALLOWED), true);
   assert.equal(isAllowed("src/media/community-ui/song-step.tsx", ALLOWED), false);
 });
 

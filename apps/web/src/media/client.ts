@@ -10,7 +10,6 @@ import type {
 export type {
   MediaFeedItem,
   MediaStatus,
-  ReadyMedia,
 } from "../../../../packages/community-media/contracts.ts";
 export interface MediaClient {
   feed(cursor?: string): Promise<MediaFeedPage>;

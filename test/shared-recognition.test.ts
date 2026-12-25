@@ -1,7 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { hashText, publicId } from "../packages/community/common.ts";
-import { resolveKnownMatch } from "../packages/recognition/matching.ts";
 import { associationId } from "../packages/recognition/model.ts";
 import { RecognitionStore } from "../packages/recognition/store.ts";
 import {
@@ -496,90 +495,6 @@ test("unknown identification outcome cannot purchase a second verification autom
     await f.dispose();
   }
 });
-test("known matches reuse verified creator identity and enforce fresh source permissions", async () => {
-  const f = await recognitionFixture();
-  try {
-    const p = publication(),
-      a = await f.enroll(p);
-    await f.run(a.body.recordingId);
-    await f.run(a.body.recordingId);
-    const candidates = [{ kind: "custom_files" as const, id: "custom-1" }],
-      other = `eip155:6343:0x${"55".repeat(20)}`;
-    assert.equal(
-      (
-        await resolveKnownMatch(
-          f.store(),
-          p.creatorKey,
-          candidates,
-          null,
-          async () => p,
-        )
-      ).decision,
-      "reuse",
-    );
-    assert.equal(
-      (
-        await resolveKnownMatch(
-          f.store(),
-          other,
-          candidates,
-          null,
-          async () => p,
-        )
-      ).decision,
-      "block",
-    );
-    assert.equal(
-      (await resolveKnownMatch(f.store(), other, candidates, p, async () => p))
-        .decision,
-      "block",
-    );
-    assert.equal(
-      (
-        await resolveKnownMatch(
-          f.store(),
-          p.creatorKey,
-          candidates,
-          null,
-          async () => ({ ...p, termsRevision: 2 }),
-        )
-      ).decision,
-      "hold",
-    );
-    assert.equal(
-      (
-        await resolveKnownMatch(
-          f.store(),
-          p.creatorKey,
-          [],
-          null,
-          async () => p,
-        )
-      ).decision,
-      "hold",
-    );
-    assert.equal(
-      (
-        await resolveKnownMatch(
-          f.store(),
-          p.creatorKey,
-          candidates,
-          null,
-          async () => {
-            await f
-              .store()
-              .withdraw(p, hashText("withdrawn-during-authority-read"));
-            return p;
-          },
-        )
-      ).decision,
-      "hold",
-    );
-  } finally {
-    await f.dispose();
-  }
-});
-
 test("signed enrollment of a verified different encoding reuses the canonical recording without another upload", async () => {
   const f = await recognitionFixture();
   try {

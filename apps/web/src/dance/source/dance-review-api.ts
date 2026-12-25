@@ -268,5 +268,3 @@ export function danceResultPresentation(result: DanceResult): {
 }
 export const danceReviewPath = (community: string, id: string) =>
   `/dance/${encodeURIComponent(community)}/reviews/${encodeURIComponent(id)}/recording`;
-export const danceResultPath = (community: string, id: string) =>
-  `/dance/${encodeURIComponent(community)}/reviews/${encodeURIComponent(id)}`;

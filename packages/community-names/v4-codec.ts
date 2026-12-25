@@ -316,19 +316,6 @@ export function decodeName(rdata: Uint8Array): string {
   return `${labels.join(".")}.`;
 }
 
-export function encodeRdata(type: DnsType, value: string): Uint8Array {
-  switch (type) {
-    case "A":
-      return encodeA(value);
-    case "AAAA":
-      return encodeAAAA(value);
-    case "TXT":
-      return encodeTXT([value]);
-    case "CNAME":
-      return encodeName(value);
-  }
-}
-
 export function decodeRdata(type: DnsType, rdata: Uint8Array): string | string[] {
   switch (type) {
     case "A":

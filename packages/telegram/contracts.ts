@@ -1,6 +1,5 @@
 import { digest } from "../protocol/index.ts";
 
-export const TELEGRAM_SCHEMA = "pirate.telegram/1" as const;
 export const TELEGRAM_OPEN_MS = 30 * 86400_000;
 export const TELEGRAM_HISTORY_MS = 30 * 86400_000;
 export const TELEGRAM_LINK_MS = 5 * 60_000;
@@ -72,8 +71,6 @@ export const sameActor = (a: ChatActor, b: ChatActor) =>
   sameScope(a, b) && a.userId === b.userId && a.chatId === b.chatId;
 export const actorKey = (actor: ChatActor) =>
   digest([actor.communityId, actor.botId, actor.userId]);
-export const scopedKey = (scope: BotScope) =>
-  digest([scope.communityId, scope.botId, scope.generation]);
 
 export interface AccountIdentity {
   accountId: string;

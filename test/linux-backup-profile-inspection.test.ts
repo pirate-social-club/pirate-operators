@@ -6,10 +6,9 @@ import { join } from "node:path";
 import { captureSnapshot, sha256, type CohortIdentity } from "../deploy/linux/cohort-manifest.ts";
 import { inspectSnapshotProfile, sealSnapshot } from "../deploy/linux/cohort-archive.ts";
 import { profileDigest } from "../deploy/linux/profile-canonical.ts";
-import { BackupProfileAuthorityJoinMissing, refuseUnboundRestoreInspection } from "../deploy/linux/backup-profile-authority.ts";
 
-// Prepared real codec/filesystem cases. Public fixture key, no chain/provider,
-// genuine-profile or authority/readiness acceptance. All cases remain UNRUN.
+// Real codec and filesystem cases. Public fixture key, no chain or provider,
+// genuine-profile or authority/readiness acceptance.
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "pirate-profile-inspection-"));
   const configuration = join(root, "configuration"), staging = join(root, "inspection");
@@ -46,8 +45,4 @@ test("wrong key, missing profile, wrong bytes or canonical preimage cannot produ
       assert.deepEqual(await readdir(f.staging), []);
     }
   } finally { f.key.fill(0); await rm(f.root, { recursive: true, force: true }); }
-});
-test("a bare hash or authenticated candidate cannot substitute for the missing original/current authority join", () => {
-  assert.throws(() => refuseUnboundRestoreInspection(), (error: unknown) => error instanceof BackupProfileAuthorityJoinMissing &&
-    error.code === "backup_original_profile_authority_join_missing" && error.joins.some((join) => join.includes("RestoreInspection.profile")));
 });

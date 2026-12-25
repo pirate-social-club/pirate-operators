@@ -1,6 +1,5 @@
 import {fullLinuxV2PlanFrom} from "../apps/community-wizard/server/linux-boundaries.ts";
-// UNRUN model/controller tests only. Genuine native positive is separately
-// registered by linux-genuine-factory-acceptance with actual installed inputs.
+// Model and controller tests only; no actual installed inputs.
 import test from "node:test";
 import assert from "node:assert/strict";
 import {sameOperationalSelection,operationActionMatches} from "../packages/community-setup/operational-selection.ts";

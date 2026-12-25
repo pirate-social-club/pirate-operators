@@ -6,7 +6,6 @@ import type { KaraokeLineRating } from "./lyric-stage.tsx";
 export const RATING_PERFECT_THRESHOLD = 0.9;
 export const RATING_GREAT_THRESHOLD = 0.75;
 const RATING_GOOD_THRESHOLD = 0.5;
-export const COMBO_THRESHOLD = RATING_GOOD_THRESHOLD;
 
 export type RatingTier = "perfect" | "great" | "good" | "miss";
 

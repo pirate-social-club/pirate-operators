@@ -8,7 +8,6 @@ import {
   FormFieldLabel,
   IconImage,
   IconX,
-  Textarea,
 } from "../../../../../../design-system.ts";
 import { cn } from "../../../../../../design-system.ts";
 
@@ -193,40 +192,6 @@ export function UploadField(props: {
           </button>
         </Show>
       </div>
-    </div>
-  );
-}
-
-export function LabeledTextarea(props: {
-  label: string;
-  placeholder: string;
-  value?: string;
-  onChange?: (value: string) => void;
-  class?: string;
-  labelClass?: string;
-  labelTextClass?: string;
-  variant?: "default" | "flat";
-  required?: boolean;
-  htmlFor?: string;
-}) {
-  return (
-    <div>
-      <FieldLabel
-        class={props.labelClass}
-        htmlFor={props.htmlFor}
-        label={props.label}
-        labelClass={props.labelTextClass}
-        required={props.required}
-      />
-      <Textarea
-        class={props.class}
-        id={props.htmlFor}
-        onChange={(event) => props.onChange?.(event.currentTarget.value)}
-        placeholder={props.placeholder}
-        required={props.required}
-        variant={props.variant}
-        value={props.value}
-      />
     </div>
   );
 }

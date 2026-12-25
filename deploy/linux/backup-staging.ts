@@ -87,26 +87,3 @@ export async function createBackupStaging(directory: string, lease: OperationLea
     },
   };
 }
-
-/** Existing managed-key boundary: inherited fd, never argv/env/journal/archive.
- * The supplying owner must close the pipe; the admitted outer bound handles
- * stalled input. Key creation, provider lookup and password guessing are absent. */
-export async function withRecoveryKeyFd<T>(fd: number, action: (key: Uint8Array) => Promise<T>, excludedRoots: readonly string[]) {
-  assert.equal(fd, 3, "backup_dedicated_key_fd_required");
-  const { readSync, fstatSync, readlinkSync, realpathSync } = await import("node:fs");
-  const descriptor = fstatSync(fd);
-  if (descriptor.isFile()) {
-    const path = readlinkSync("/proc/self/fd/" + fd);
-    assert(realpathSync(path) === path && descriptor.nlink === 1 && descriptor.uid === process.getuid!() &&
-      !(descriptor.mode & 0o077) && descriptor.size === 32, "backup_recovery_key_file_not_private");
-    assert(excludedRoots.every((root) => path !== root && !path.startsWith(root + "/")), "backup_recovery_key_inside_cohort");
-  } else assert(descriptor.isFIFO() || descriptor.isSocket(), "backup_managed_key_pipe_required");
-  const key = Buffer.alloc(33); let size = 0;
-  try {
-    while (size < key.length) {
-      const n = readSync(fd, key, size, key.length - size, null); if (n === 0) break; size += n;
-    }
-    assert.equal(size, 32, "backup_recovery_key_size");
-    return await action(key.subarray(0, 32));
-  } finally { key.fill(0); }
-}

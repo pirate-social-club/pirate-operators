@@ -1,7 +1,5 @@
 import {
-  clampExcerpt,
   type ExcerptBounds,
-  isSubmittableExcerpt,
 } from "./song-excerpt.ts";
 
 /** The excerpt selection as it is retained with a video draft.
@@ -58,54 +56,6 @@ export function makeSongExcerptDraft(
   };
 }
 
-/** Narrows a stored value to a draft. A guard rather than an assertion, so
- * nothing is claimed about the value that has not been checked. */
-export function isSongExcerptDraft(value: unknown): value is SongExcerptDraft {
-  if (typeof value !== "object" || value === null) return false;
-  if (
-    !(
-      "version" in value &&
-      "songPostId" in value &&
-      "startMs" in value &&
-      "endMs" in value
-    )
-  ) {
-    return false;
-  }
-  return (
-    value.version === SONG_EXCERPT_DRAFT_VERSION &&
-    typeof value.songPostId === "string" &&
-    typeof value.startMs === "number" &&
-    typeof value.endMs === "number"
-  );
-}
-
-/** The I/O boundary: whatever a store held becomes a draft or nothing. Stale,
- * hand-edited and older-version values are rejected here rather than repaired,
- * so nothing downstream has to wonder what it is holding. */
-export function parseStoredExcerptDraft(
-  value: unknown,
-): SongExcerptDraft | null {
-  return isSongExcerptDraft(value) ? value : null;
-}
-
-/** Reads a retained draft against the song post it names. Range is the one
- * thing clamped rather than rejected, because a song can legitimately have
- * changed length under a draft; identity and shape are not repaired. */
-export function readSongExcerptDraft(
-  draft: SongExcerptDraft | null,
-  song: { readonly durationMs: number; readonly id: string } | undefined,
-): { bounds: ExcerptBounds; songPostId: string } | null {
-  if (!song || !draft || draft.songPostId !== song.id) return null;
-  const bounds = clampExcerpt(
-    { startMs: draft.startMs, endMs: draft.endMs },
-    song.durationMs,
-  );
-  return isSubmittableExcerpt(bounds, song.durationMs)
-    ? { bounds, songPostId: song.id }
-    : null;
-}
-
 /** Round-trips through a store. Kept as one pair so the save and the load
  * cannot drift apart. */
 export async function retainSongExcerpt(
@@ -114,11 +64,4 @@ export async function retainSongExcerpt(
   bounds: ExcerptBounds,
 ): Promise<void> {
   await store.save(makeSongExcerptDraft(songPostId, bounds));
-}
-
-export async function restoreSongExcerpt(
-  store: SongExcerptDraftStore,
-  song: { readonly durationMs: number; readonly id: string } | undefined,
-): Promise<{ bounds: ExcerptBounds; songPostId: string } | null> {
-  return readSongExcerptDraft(await store.load(), song);
 }

@@ -7,7 +7,6 @@ export class SongSubmissionContractError extends Error {
 
 export const PUBLIC_SONG_AUDIO_MAX_BYTES = 64 * 1024 * 1024;
 export const PUBLIC_SONG_LYRICS_MAX_CHARACTERS = 200_000;
-export const PUBLIC_SONG_LYRICS_MAX_BYTES = 800_000;
 
 export function publicSongAudioIssue(
   file: Pick<File, "name" | "size" | "type">,

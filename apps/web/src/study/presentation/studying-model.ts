@@ -198,10 +198,6 @@ function defaultIdempotencyRandom(): string {
   return suffix;
 }
 
-export function clampPercent(value: number): number {
-  return Math.max(0, Math.min(100, Math.round(value)));
-}
-
 export function primaryActionLabel(
   state: StudyingSurfaceState,
   sayItBackIdleLabel?: string,
@@ -312,12 +308,6 @@ export function formatNextReviewLabel(nextDueAt?: number, now: number = Date.now
   if (days === 1) return "tomorrow";
   if (days < 7) return `in ${days} days`;
   return new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }).format(new Date(dueMs));
-}
-
-export function caughtUpMessage(nextDueAt?: number, now?: number): string {
-  const nextReviewLabel = formatNextReviewLabel(nextDueAt, now);
-  if (!nextReviewLabel) return "You're caught up for this song.";
-  return `You're caught up for this song. Review again ${nextReviewLabel} to keep going.`;
 }
 
 export function completeSurface(input: {

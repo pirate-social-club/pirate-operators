@@ -30,14 +30,6 @@ export type KaraokeOperatorPhase =
   | "reconnecting"
   | "closed"
   | "aborted";
-export interface KaraokeOperatorReady {
-  type: "ready";
-  attemptId: string;
-  resumed: boolean;
-  /** Last sequence accepted by the operator, preserved across page reloads. */
-  audioSequence?: number;
-  [key: string]: unknown;
-}
 export interface KaraokeOperatorClientOptions {
   /** Opens the operator's /attempt socket for this ticket (connection proof included). */
   openSocket: () => KaraokeOperatorSocket;

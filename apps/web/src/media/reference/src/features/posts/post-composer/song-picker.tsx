@@ -50,29 +50,6 @@ export type SongPickerSource = (
   personaId?: string,
 ) => Promise<SongPickerPage>;
 
-export async function filterVideoReadySongs(
-  candidates: readonly SongPickerItem[],
-  read: (
-    postId: string,
-  ) => Promise<Readonly<{ can_post_with_song: boolean; video_ready: boolean }>>,
-): Promise<readonly SongPickerItem[]> {
-  const ready = Array.from({ length: candidates.length }, () => false);
-  let index = 0;
-  // A feed page is bounded, but checking all its songs at once would burst
-  // authenticated policy reads and exact-object HEADs at the API.
-  await Promise.all(
-    Array.from({ length: Math.min(4, candidates.length) }, async () => {
-      while (index < candidates.length) {
-        const at = index++;
-        const policy = await read(candidates[at]!.postId);
-        ready[at] =
-          policy.can_post_with_song === true && policy.video_ready === true;
-      }
-    }),
-  );
-  return candidates.filter((_, at) => ready[at]);
-}
-
 /** Resolves a song's playable audio for a preview; an empty string means the
  * song has no audio yet. */
 export type SongPreviewSource = (

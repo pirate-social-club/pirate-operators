@@ -55,10 +55,7 @@
       }
     ],
     "adopted": {
-      "apps/web/src/media/reference-capture.tsx": "Pure capture/review source with local design-system imports and documented permission/binding adapters",
-      "apps/web/src/media/MediaFeed.tsx": "Pinned VerticalFeed, VideoPlayer, MediaMore; source MediaPost geometry and HomeVideoFeed copy/continuation",
-      "apps/web/src/media/MediaUpload.tsx": "Recorder processing/review journey and actual submission callback, no second recorder",
-      "apps/web/src/media/dance-review-surface.tsx": "Actual DanceReviewPage pure review branch: compact header, flexible private preview and submit/resume action; private Back preserves recording"
+      "apps/web/src/media/MediaFeed.tsx": "Pinned VerticalFeed, VideoPlayer, MediaMore; source MediaPost geometry and HomeVideoFeed copy/continuation"
     },
     "departures": "docs/archive/lanes/v1/v1-video-ui-reference.md",
     "visualGate": "Not rerun in repair 1; no heavy slot granted. Earlier bespoke UI screenshot does not establish repaired UI acceptance.",

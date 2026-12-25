@@ -156,24 +156,6 @@ export function moveExcerpt(
   };
 }
 
-/** Resize from the start. The end holds, so this changes the length rather
- * than the position. Dragging the start must not move the end, which is why
- * this is separate from `moveExcerpt`. */
-export function resizeExcerptStart(
-  bounds: ExcerptBounds,
-  nextStartMs: number,
-  songDurationMs: number,
-): ExcerptBounds {
-  const duration = whole(songDurationMs);
-  const endMs = clamp(bounds.endMs, MIN_EXCERPT_MS, duration);
-  const highest = endMs - MIN_EXCERPT_MS;
-  const lowest = Math.max(0, endMs - MAX_EXCERPT_MS);
-  return {
-    startMs: clamp(whole(nextStartMs), lowest, Math.max(lowest, highest)),
-    endMs,
-  };
-}
-
 /** Resize from the end. The start holds. */
 export function resizeExcerptEnd(
   bounds: ExcerptBounds,

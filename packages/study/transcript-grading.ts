@@ -67,22 +67,6 @@ const normalizeText = (value: string): string =>
     .trim()
     .replaceAll(/\s+/gu, " ");
 
-export const gradeAcceptedTextV2 = (
-  submitted: string,
-  acceptedAnswers: readonly string[],
-): boolean => {
-  const candidate = normalizeText(submitted);
-  return (
-    candidate.length > 0 &&
-    acceptedAnswers.some((answer) => normalizeText(answer) === candidate)
-  );
-};
-
-export const gradeExactChoiceV2 = (
-  submittedChoiceKey: string,
-  correctChoiceKey: string,
-): boolean => submittedChoiceKey === correctChoiceKey;
-
 const ignoredEnglishRecallTokens = new Set(["a", "an", "the"]);
 
 // Tokens whose substitution, omission or insertion changes what the line
@@ -593,28 +577,6 @@ const compareTranscript = (
     policyRevision,
   };
 };
-
-export const gradeEnglishTranscriptV2 = (
-  reference: string,
-  heardTranscript: string,
-) =>
-  gradeTranscriptV2(
-    reference,
-    heardTranscript,
-    "en",
-    STUDY_TRANSCRIPT_GRADER_POLICY_V2,
-  );
-
-export const gradeEnglishTranscriptV3 = (
-  reference: string,
-  heardTranscript: string,
-) =>
-  gradeTranscriptV2(
-    reference,
-    heardTranscript,
-    "en",
-    STUDY_TRANSCRIPT_GRADER_POLICY_V3,
-  );
 
 export const gradeEnglishTranscriptV4 = (
   reference: string,

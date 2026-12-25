@@ -1,5 +1,4 @@
-// UNRUN. Controlled structural services are negative inputs only.
-// Positive actual construction is in linux-shared-native-genuine-scenarios.ts.
+// Controlled structural services are negative inputs only.
 import test from "node:test";
 import assert from "node:assert/strict";
 import {createSharedLinuxDeploymentPort} from "../deploy/linux/wizard-backend.ts";

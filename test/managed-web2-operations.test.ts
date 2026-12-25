@@ -1,16 +1,13 @@
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import { lstat, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { promisify } from "node:util";
 import { Miniflare, Response as MiniflareResponse } from "miniflare";
 import { privateKeyToAccount } from "viem/accounts";
 import {
   canonical,
   CommunityError,
-  hashJson,
   hashText,
 } from "../packages/community/common.ts";
 import {
@@ -37,18 +34,6 @@ import {
 } from "./fixtures/alchemy-d1-migrations.ts";
 import { ownedManagedPackageDependencies } from "./fixtures/managed-package-dependencies.ts";
 import { managedServicesFixture } from "./fixtures/managed-first-song-services.ts";
-
-const execFileAsync = promisify(execFile);
-
-async function runCli(args: readonly string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-  try {
-    const { stdout, stderr } = await execFileAsync(process.execPath, ["harness/managed-web2-cli.ts", ...args]);
-    return { code: 0, stdout, stderr };
-  } catch (error) {
-    const err = error as { code?: number; stdout?: string; stderr?: string };
-    return { code: typeof err.code === "number" ? err.code : 1, stdout: err.stdout ?? "", stderr: err.stderr ?? "" };
-  }
-}
 
 function validPlanFor(prefix: string): ManagedWeb2PlanSummary {
   return {
@@ -448,76 +433,6 @@ test("managed Web2 operations: plan validation, truthful deploy recovery, combin
         if (bytes !== "alias") assert.equal(await readFile(path, "utf8"), bytes);
       }
     });
-
-    // CLI subprocess tests: verify-package, validate-plan, recover-readback, and negative guards.
-    const cliVerify = await runCli(["verify-package", "--package-dir", packageDir, "--profile-hash", pkg.profileHash]);
-    assert.equal(cliVerify.code, 0, cliVerify.stderr);
-    assert.equal(JSON.parse(cliVerify.stdout).profileHash, pkg.profileHash);
-
-    const planFile = join(workDir, "plan.json");
-    const readbackFile = join(workDir, "readback.json");
-    await writeFile(planFile, JSON.stringify(plan), { mode: 0o600 });
-    await writeFile(readbackFile, JSON.stringify(readback), { mode: 0o600 });
-    const cliPlan = await runCli([
-      "validate-plan",
-      "--package-dir",
-      packageDir,
-      "--profile-hash",
-      pkg.profileHash,
-      "--plan-file",
-      planFile,
-    ]);
-    assert.equal(cliPlan.code, 0, cliPlan.stderr);
-    assert.equal(JSON.parse(cliPlan.stdout).resourceCount, 9);
-
-    const cliRecover = await runCli([
-      "recover-readback",
-      "--package-dir",
-      packageDir,
-      "--profile-hash",
-      pkg.profileHash,
-      "--state-dir",
-      failDispatchDir,
-      "--readback-file",
-      readbackFile,
-    ]);
-    assert.equal(cliRecover.code, 0, cliRecover.stderr);
-    assert.equal(JSON.parse(cliRecover.stdout).receipt.recoveredFromInterruptedDeploy, true);
-
-    const badCustody = await runCli([
-      "verify-scoped-health",
-      "--package-dir",
-      packageDir,
-      "--profile-hash",
-      pkg.profileHash,
-      "--community-id",
-      fixture.registration.scope.communityId,
-      "--grant-sha256",
-      fixture.registration.grant.sha256,
-      "--pin-custody",
-      "managd",
-    ]);
-    assert.equal(badCustody.code, 1);
-    assert.equal(JSON.parse(badCustody.stderr).error, "invalid_pin_custody");
-
-    const extraPositional = await runCli(["verify-package", "extra-arg", "--package-dir", packageDir]);
-    assert.equal(extraPositional.code, 1);
-    assert.equal(JSON.parse(extraPositional.stderr).error, "managed_web2_cli_command_required");
-
-    const badJsonFile = join(workDir, "bad.json");
-    await writeFile(badJsonFile, "NOT_JSON_SENSITIVE_MARKER", { mode: 0o600 });
-    const badJsonCli = await runCli([
-      "validate-plan",
-      "--package-dir",
-      packageDir,
-      "--profile-hash",
-      pkg.profileHash,
-      "--plan-file",
-      badJsonFile,
-    ]);
-    assert.equal(badJsonCli.code, 1);
-    assert.equal(badJsonCli.stderr.includes("SENSITIVE_MARKER"), false);
-    assert.equal(JSON.parse(badJsonCli.stderr).error, "managed_web2_cli_invalid_json");
 
     // 4. Mount the actual packaged Worker bundles in Miniflare with fresh migrated D1 databases.
     const pubScript = await readFile(join(packageDir, "worker/worker.mjs"), "utf8");

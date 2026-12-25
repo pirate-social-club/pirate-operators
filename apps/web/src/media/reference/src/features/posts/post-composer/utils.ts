@@ -114,25 +114,6 @@ function isValidLiveScheduleAt(scheduleAt: string | undefined): boolean {
   return Number.isFinite(Date.parse(value));
 }
 
-export function normalizePriceInput(value: string) {
-  const normalized = value.replace(/[^\d.]/g, "");
-  const [whole, ...rest] = normalized.split(".");
-  const decimals = rest.join("").slice(0, 2);
-  return rest.length ? `${whole}.${decimals}` : whole;
-}
-
-export function normalizeRoyaltyInput(value: string) {
-  const normalized = value.replace(/[^\d]/g, "").slice(0, 3);
-  const numeric = Math.min(100, Number(normalized || 0));
-  return normalized ? String(numeric) : "";
-}
-
-export function normalizeSecondsInput(value: string): string {
-  const digits = value.replace(/\D/g, "");
-  if (!digits) return "";
-  return String(Math.min(Number.parseInt(digits, 10), 86_400));
-}
-
 function formatPreviewPrice(value?: string) {
   const normalized = value?.trim();
   if (!normalized) return "$1.00";

@@ -1,7 +1,6 @@
 import { ServiceRefusal as ApiClientError } from "../../../service-refusal.ts";
 import {
   type ExcerptBounds,
-  formatExcerptTime,
 } from "../post-composer/song-excerpt.ts";
 import { VideoContractError, type SongVideoSelection } from "./contracts.ts";
 export type SongIntervalPreflightResponse =
@@ -59,11 +58,6 @@ export type SongIntervalRefusal = Extract<
   NonNullable<ReadyPreflight["interval"]>,
   { accepted: false }
 >["reason"];
-type SongReasonCode =
-  | "song_not_published"
-  | "song_audio_revision_missing"
-  | "derivative_video_blocked"
-  | "derivative_video_owner_only";
 
 /** Every `reason_code` the server gives when it refuses a song-backed video,
  * from preflight or reservation. Anything else is not a song refusal. */
@@ -261,85 +255,6 @@ export function songPlanFromError(error: ApiClientError): SongPlanState {
   return { kind: "failed", retryable: error.retryable };
 }
 
-/** Reservation refusals that no replay of the same command can change. A
- * conflict usually names an existing operation and is replayed; these name a
- * fact about the song instead. */
-export function isDefinitiveSongRefusal(error: ApiClientError): boolean {
-  const reason = songRefusalCode(error);
-  return (
-    reason === "song_audio_revision_changed" ||
-    reason === "canonical_timing_unavailable"
-  );
-}
-
-const SONG_BLOCKED =
-  "Publishing waits until the excerpt is accepted; choose another part of the song or a different song.";
-
-function refusalText(reason: SongIntervalRefusal): string {
-  switch (reason) {
-    case "invalid_interval":
-      return "The server couldn’t read this excerpt’s bounds. Adjust it and retain it again.";
-    case "interval_too_short":
-      return "This excerpt is shorter than the server allows. Lengthen it and retain it again.";
-    case "interval_too_long":
-      return "This excerpt is longer than the server allows. Shorten it and retain it again.";
-    case "canonical_song_interval_uncovered":
-      return "This excerpt runs past the end of the song’s audio. Move or shorten it and retain it again.";
-  }
-}
-
-function ineligibleText(reason: SongVideoIneligibility): string {
-  switch (reason) {
-    case "song_not_found":
-      return "That song isn’t available to post a video to.";
-    case "age_restricted":
-      return "That song is age restricted for this account, so a video can’t be posted to it.";
-    case "song_owner_policy_unavailable":
-      return "This song’s owner settings couldn’t be read, so a video can’t be posted to it yet.";
-    case "derivative_video_blocked":
-      return "This song’s owner doesn’t allow videos to be posted to it.";
-    case "derivative_video_owner_only":
-      return "Only this song’s owner can post videos to it.";
-  }
-}
-
-/** The excerpt's span as the author chose it, from the samples that will be sent. */
-export function selectionSpan(selection: SongVideoSelection): string {
-  const start = selection.clipStartSamples / SAMPLES_PER_MS;
-  const end =
-    (selection.clipStartSamples + selection.clipDurationSamples) /
-    SAMPLES_PER_MS;
-  return `${formatExcerptTime(start)} to ${formatExcerptTime(end)}`;
-}
-
-/** What publishing will do, in every state. Only `ready` carries the song into
- * a publication, and even then as the server's decision; any other state
- * blocks publishing, because every video uses a song. */
-export function songPlanText(state: SongPlanState): string {
-  switch (state.kind) {
-    case "none":
-      return "Retain an excerpt to ask whether this video can be posted to the song. Every video uses a song, so publishing waits for it.";
-    case "checking":
-      return "Checking this excerpt with the server…";
-    case "not_available":
-      return `Posting a video to a song isn’t available yet. ${SONG_BLOCKED}`;
-    case "measuring":
-      return `The song is still being prepared for video; it will be checked again in a moment. ${SONG_BLOCKED}`;
-    case "timing_unavailable":
-      return `This song’s length couldn’t be measured, so a video can’t be posted to it. ${SONG_BLOCKED}`;
-    case "refused":
-      return `${refusalText(state.reason)} ${SONG_BLOCKED}`;
-    case "ineligible":
-      return `${ineligibleText(state.reasonCode)} ${SONG_BLOCKED}`;
-    case "failed":
-      return state.retryable
-        ? `This excerpt couldn’t be checked. Check it again. ${SONG_BLOCKED}`
-        : `This excerpt couldn’t be checked. ${SONG_BLOCKED}`;
-    case "ready":
-      return `Publishing asks the server to post this video to the song, from ${selectionSpan(state.selection)}. It checks the excerpt again then, and the video is posted to the song only if it accepts.`;
-  }
-}
-
 /** Why a song-backed reservation was refused, and what the author can do. */
 export function songReservationRefusalText(
   reasonCode: SongRejectionCode | undefined,
@@ -375,25 +290,5 @@ export function songReservationRefusalText(
       return "This song is closed to video posts.";
     case "derivative_video_owner_only":
       return "Only the song’s creator can use it for video posts.";
-  }
-}
-
-/** A blocked song-backed video: why the song can no longer be used. */
-export function songReferenceInvalidText(
-  code: SongReasonCode | null | undefined,
-): string {
-  const next = "Start a new video and choose a song again.";
-  switch (code) {
-    case "song_not_published":
-      return `The song this video was posted to is no longer published, so the video can’t be published with it. ${next}`;
-    case "song_audio_revision_missing":
-      return `The song’s audio changed after the excerpt was chosen, so this video can’t be published with it. ${next}`;
-    case "derivative_video_blocked":
-      return `The song’s owner no longer allows videos to be posted to it. ${next}`;
-    case "derivative_video_owner_only":
-      return `Only the song’s owner can post videos to it now. ${next}`;
-    case null:
-    case undefined:
-      return `The song this video was posted to can no longer be used. ${next}`;
   }
 }

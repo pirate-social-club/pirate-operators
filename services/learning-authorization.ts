@@ -63,11 +63,6 @@ import { scopeOf } from "./study-linked-withdrawal-contract.ts";
 import type { Env } from "./runtime.ts";
 import { body } from "./service-call.ts";
 
-/**
- * The V4 contract's RELAY_WINDOW, the thirty-day community session: a sign-in
- * is recorded within it or never.
- */
-export const LEARNING_AUTHORITY_INTERFACE = "pirate.learning-authorization/1";
 export const AUTHORIZATION_RELAY_WINDOW_S = 30 * 86400;
 export interface AuthorizationReceipt {
   id: Hex;

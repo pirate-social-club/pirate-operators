@@ -3,8 +3,6 @@ import {readFile,lstat,readdir,realpath} from "node:fs/promises";
 import {join,dirname} from "node:path";
 import {canonicalDigest,canonicalPublicKeyIdentity,readPrivateJSON,verifyRecord,type SignedRecord,type TrustAnchor} from "./installed-records.ts";
 import {readInstalledFiles} from "./installed-file-reader.ts";
-import {immutableRecord} from "./installed-records.ts";
-import {type OperationLease} from "./backend-state.ts";
 import {type NativeGraph,renderFullNativeConfig} from "./full-native-config.ts";
 export interface FullRelease {
   schema:"pirate.complete-linux-release/1"|"pirate.complete-linux-web2-release/1";sourceHead:string;sourceTree:string;root:string;
@@ -228,13 +226,3 @@ export async function verifyInstalledRelease(record:SignedRecord<FullRelease>,tr
   assert.equal(release.graph.migrationPlanFile,join(release.root,"migration-plan.json"),"exact_installed_migration_plan_required");
   return release;
 }
-/** Real producer over already-built owning artifacts. It does not compile or
- * replace any handler. Signature requires the actual installed issuer. */
-export async function produceInstalledRelease(input:{
-  record:SignedRecord<FullRelease>;trust:TrustAnchor;directory:string;lease:OperationLease;
-}) {
-  const release=await verifyInstalledRelease(input.record,input.trust);
-  const evidence=await immutableRecord(input.directory,"complete-release-"+release.artifactDigest.slice(2),input.record,input.lease);
-  return {release,evidence};
-}
-
