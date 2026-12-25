@@ -107,7 +107,8 @@ export class ScheduledJobs {
     const now = this.now();
     return [...this.states].flatMap(([job, { failures, since, code }]) =>
       failures && now - since >= NOTICE_MS
-        // Only here does the notice say why: the words that stay are a member's.
-        ? [{ job, since, ...(job === "practice_cleanup" && { code }) }] : []);
+        // Only here does the notice say why: the words that stay are a member's,
+        // or the live writer's disk is full rather than unreachable.
+        ? [{ job, since, ...((job === "practice_cleanup" || (job === "live_storage" && code === "live_disk_full")) && { code }) }] : []);
   }
 }

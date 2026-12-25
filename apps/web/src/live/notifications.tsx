@@ -4,6 +4,7 @@
 import { createSignal, onCleanup } from "solid-js";
 import { formatUnits } from "viem";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../api-contract.ts";
+import { liveStatusLocale } from "../live-status-locale.ts";
 import {
   NotificationsContent,
   type NotificationResult,
@@ -47,12 +48,37 @@ const videoAdvice = (reason?: string) => {
   }
 };
 
+/** Operator notices for posting, storage, speech and live disk stops. */
+const ownerNotices = {
+  en: {
+    posting_funds_low:
+      "New posts are waiting because the posting account has too little ETH; add funds in setup’s Settings.",
+    storage_refused:
+      "New posts are waiting because storage refused uploads; check your storage key and plan in setup’s Settings.",
+    speech_refused:
+      "Study and Karaoke speech was refused; check your speech key, credits and limit in setup’s Settings.",
+    live_disk_full:
+      "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.",
+  },
+  ar: {
+    posting_funds_low:
+      "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ أضف رصيدًا في Settings بالإعداد.",
+    storage_refused:
+      "المنشورات الجديدة في الانتظار لأن التخزين رفض الرفع؛ تحقّق من مفتاح التخزين وخطتك في Settings بالإعداد.",
+    speech_refused:
+      "رُفضت خدمة الكلام في Study وKaraoke؛ تحقّق من مفتاح الكلام والرصيد والحد في Settings بالإعداد.",
+    live_disk_full:
+      "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.",
+  },
+} as const;
+
 export function LiveNotifications(props: {
   communityId: string;
   authorId: string;
   /** Opens a dance page in place. Without it the row is an ordinary link. */
   openDance?: (href: string) => void;
 }) {
+  const notices = ownerNotices[liveStatusLocale()];
   const [view, setView] = createSignal<NotificationsView>({ status: "loading" }, { ownedWrite: true });
   const left = new AbortController();
   onCleanup(() => left.abort());
@@ -74,10 +100,18 @@ export function LiveNotifications(props: {
       return { ...shared, tone: "problem", text: "The server’s disk is nearly full or can’t be read, so new videos and songs have to wait. The space that is left is kept for the next upgrade. Free some disk space or use a larger disk." };
     if (item.kind === "site_job_failing" && item.job === "ens_page")
       return { ...shared, tone: "problem", text: "Your .eth page wasn’t renewed for two days. If this goes on, it stops opening. Look at its name in setup’s Settings." };
+    if (item.kind === "site_job_failing" && item.job === "live_storage" && item.reason === "live_disk_full")
+      return { ...shared, tone: "problem", text: notices.live_disk_full };
     if (item.kind === "site_job_failing" && item.job === "live_storage")
       return { ...shared, tone: "problem", text: "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server." };
     if (item.kind === "site_job_failing")
       return { ...shared, tone: "problem", text: `${jobNames[item.job] ?? "Background work"} isn’t working. The site keeps trying.${item.reason ? ` Reason: ${item.reason}.` : ""}` };
+    if (item.kind === "posting_funds_low")
+      return { ...shared, tone: "problem", text: notices.posting_funds_low };
+    if (item.kind === "storage_refused")
+      return { ...shared, tone: "problem", text: notices.storage_refused };
+    if (item.kind === "speech_refused")
+      return { ...shared, tone: "problem", text: notices.speech_refused };
     if (item.kind === "removal_unfinished")
       return {
         ...shared,

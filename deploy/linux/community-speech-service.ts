@@ -1,5 +1,9 @@
 import { SPEECH_UNSENT_HEADER } from "../../packages/alignment/speech-proxy.ts";
 import { insist } from "../../packages/community/common.ts";
+import {
+  elevenLabsKeyProblem,
+  readElevenLabsRefusal,
+} from "../../packages/speech/elevenlabs-refusal.ts";
 import { setTimeout as pause } from "node:timers/promises";
 import { keyServiceAway, waitForKeyService } from "./managed-key-channel.ts";
 import type {
@@ -34,10 +38,14 @@ const neverSent = (error: unknown) => {
   return UNSENT_CODES.has(String((cause as { code?: unknown })?.code));
 };
 
+/** How long a speech refusal stays reported without a later success. */
+export const SPEECH_REFUSAL_RECENT_MS = 24 * 60 * 60_000;
+
 export interface CommunitySpeechServiceInputs {
   vault: Pick<CommunitySpeechCredential, "useApiKey">;
   upstreamOrigin?: string;
   send?: SpeechProbeTransport;
+  now?: () => number;
 }
 
 /** Private host-side speech proxy bound over a mode-0600 Unix domain socket.
@@ -52,6 +60,18 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
   ).replace(/\/$/, "");
   const send: SpeechProbeTransport =
     input.send ?? ((request) => fetch(request, { redirect: "manual" }));
+  const now = input.now ?? (() => Date.now());
+  // Last refusal and last success in this process, so the owner hears of a
+  // refused key, credit or limit without sending any paid probe.
+  let seq = 0;
+  let lastRefusal: { since: number; at: number; seq: number } | undefined;
+  let lastSuccess: { at: number; seq: number } | undefined;
+  const refusedSince = (at: number) =>
+    lastRefusal !== undefined &&
+    lastRefusal.seq > (lastSuccess?.seq ?? 0) &&
+    at - lastRefusal.at <= SPEECH_REFUSAL_RECENT_MS
+      ? lastRefusal.since
+      : null;
   // Callers such as the Telegram bot send one recording after the other. Once
   // one has waited in vain, the next ones do not wait until the key service
   // answers again; this asks it every second.
@@ -66,6 +86,12 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
 
   return async (request: Request): Promise<Response> => {
     const url = new URL(request.url);
+    if (request.method === "POST" && url.pathname === "/status" && !url.search) {
+      const since = refusedSince(now());
+      return Response.json(since !== null ? { refusedAt: since } : {}, {
+        headers: { "cache-control": "no-store" },
+      });
+    }
     if (request.method === "POST" && url.pathname === "/ready") {
       // Whether a request could be sent now. Nothing reaches the provider.
       const ready = await input.vault
@@ -125,6 +151,23 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
         );
       }), () => sending, () => !away);
       const responseBytes = new Uint8Array(await upstream.arrayBuffer());
+      if (upstream.ok) {
+        lastSuccess = { at: now(), seq: ++seq };
+      } else if (
+        upstream.status === 401 ||
+        upstream.status === 402 ||
+        upstream.status === 403 ||
+        upstream.status === 429 ||
+        (upstream.status === 400 &&
+          elevenLabsKeyProblem(
+            await readElevenLabsRefusal(
+              new Response(responseBytes, { status: upstream.status }),
+            ),
+          ) !== undefined)
+      ) {
+        const at = now();
+        lastRefusal = { since: refusedSince(at) ?? at, at, seq: ++seq };
+      }
       const replyHeaders = new Headers({ "cache-control": "no-store" });
       const replyType = upstream.headers.get("content-type");
       if (replyType) replyHeaders.set("content-type", replyType);

@@ -24,6 +24,10 @@ const items = () => [
   { kind: "dances_waiting", id: "2", at: Date.now() - 53 * hour, count: 2, firstEndsAt: Date.now() + 118 * hour },
   { kind: "site_job_failing", id: "ens_page:1", at: Date.now() - 54 * hour, job: "ens_page" },
   { kind: "site_job_failing", id: "live_storage:1", at: Date.now() - 55 * hour, job: "live_storage" },
+  { kind: "posting_funds_low", id: "1", at: Date.now() - 56 * hour },
+  { kind: "storage_refused", id: "2", at: Date.now() - 57 * hour },
+  { kind: "speech_refused", id: "3", at: Date.now() - 58 * hour },
+  { kind: "site_job_failing", id: "live_storage:2", at: Date.now() - 59 * hour, job: "live_storage", reason: "live_disk_full" },
   { kind: "removal_unfinished", id: "video-0", at: Date.now() - 60 * hour },
   { kind: "video_failed", id: "video-1", at: Date.now() - 74 * hour, reason: "media_video_too_short" },
   { kind: "video_failed", id: "video-2", at: Date.now() - 98 * hour, reason: "media_processing_failed" },
@@ -66,6 +70,10 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "2 dances to review. The first expires in 4 days.2dNew",
       "Your .eth page wasn’t renewed for two days. If this goes on, it stops opening. Look at its name in setup’s Settings.2dNew",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2dNew",
+      "New posts are waiting because the posting account has too little ETH; add funds in setup’s Settings.2dNew",
+      "New posts are waiting because storage refused uploads; check your storage key and plan in setup’s Settings.2dNew",
+      "Study and Karaoke speech was refused; check your speech key, credits and limit in setup’s Settings.2dNew",
+      "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.2dNew",
       "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.2dNew",
       "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3dNew",
       "Your video couldn’t be posted. Post it again.4dNew",
@@ -90,6 +98,10 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "2 dances to review. The first expires in 4 days.2d",
       "Your .eth page wasn’t renewed for two days. If this goes on, it stops opening. Look at its name in setup’s Settings.2d",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2d",
+      "New posts are waiting because the posting account has too little ETH; add funds in setup’s Settings.2d",
+      "New posts are waiting because storage refused uploads; check your storage key and plan in setup’s Settings.2d",
+      "Study and Karaoke speech was refused; check your speech key, credits and limit in setup’s Settings.2d",
+      "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.2d",
       "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.2d",
       "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3d",
       "Your video couldn’t be posted. Post it again.4d",
@@ -205,4 +217,28 @@ test("a visitor's bell has no dot and asks for nothing", async ({ page }) => {
   await expect(page.getByRole("link", { name: "Notifications" })).toBeVisible();
   await expect(page.getByRole("link", { name: "Notifications" }).locator(".bg-primary")).toHaveCount(0);
   expect(state.events.filter((event) => event.path === "/api/notifications")).toEqual([]);
+});
+
+test("owner posting, storage, speech and live disk notices also appear in Arabic with rtl attributes", async ({ page }) => {
+  await serve(page, true, false, true, "strict-origin", {
+    ...options(),
+    notifications: [
+      { kind: "posting_funds_low", id: "1", at: Date.now() - hour },
+      { kind: "storage_refused", id: "2", at: Date.now() - 2 * hour },
+      { kind: "speech_refused", id: "3", at: Date.now() - 3 * hour },
+      { kind: "site_job_failing", id: "live_storage:2", at: Date.now() - 4 * hour, job: "live_storage", reason: "live_disk_full" },
+    ],
+  });
+  await page.goto(origin + "/?lang=ar#/notifications");
+  const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
+  await expect(rows).toHaveText([
+    "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ أضف رصيدًا في Settings بالإعداد.1hNew",
+    "المنشورات الجديدة في الانتظار لأن التخزين رفض الرفع؛ تحقّق من مفتاح التخزين وخطتك في Settings بالإعداد.2hNew",
+    "رُفضت خدمة الكلام في Study وKaraoke؛ تحقّق من مفتاح الكلام والرصيد والحد في Settings بالإعداد.3hNew",
+    "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.4hNew",
+  ]);
+  for (let i = 0; i < 4; i++) {
+    const label = rows.nth(i).locator('[lang="ar"][dir="rtl"]');
+    await expect(label).toHaveCount(1);
+  }
 });
