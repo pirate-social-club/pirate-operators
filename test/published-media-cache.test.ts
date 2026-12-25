@@ -1314,6 +1314,7 @@ test("inherited files after update or return, unreadable or corrupt dates, clock
     srcDb.close();
   }
   for (const rel of [
+    "opened/keys",
     "new/state/maintenance",
     "new/state/data/db",
     "new/state/plans",
