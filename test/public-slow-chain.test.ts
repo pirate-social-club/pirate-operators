@@ -161,7 +161,7 @@ test("public pages stay open while the chain is only slow, and nothing else does
   const before = await practice();
   assert.deepEqual(before.statuses, [200, 200]);
   assert.deepEqual([before.offers.upload, before.offers.publication, before.offers.waiting], [true, true, undefined]);
-  await f.chain.holdSafe();
+  const held = await f.chain.holdSafe();
 
   await t.test("a warm 90 s authority answer still omits communityId when publisher or dance checks fail", async () => {
     const readSession = async ({ cookie }: { cookie: string }) => {
@@ -177,13 +177,15 @@ test("public pages stay open while the chain is only slow, and nothing else does
       [true, false, true, communityId],
     );
 
-    const safeBlock = await f.chain.client.getBlock({ blockTag: "safe" }),
+    const safeBlock = await f.chain.client.getBlock({ blockNumber: held }),
       ageNow = Math.floor(Date.now() / 1_000) - Number(safeBlock.timestamp);
     await pass(Math.max(0, limit - ageNow - 30));
     restart();
     assert.equal((await f.application.fetch("/api/feed")).status, 200);
     await settled();
     await pass(45);
+    assert.ok(Math.floor(Date.now() / 1_000) - Number(safeBlock.timestamp) > limit);
+    assert.ok(env.PUBLIC_RESULTS!.peek(`authority:${communityId}`));
 
     const staleOwner = await readSession(owner),
       staleController = await readSession(controller);

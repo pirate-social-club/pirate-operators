@@ -19,6 +19,7 @@ vi.setConfig({ testTimeout: 180_000, hookTimeout: 180_000 });
 const COMMUNITY_A = "0x" + "1".repeat(64);
 const COMMUNITY_B = "0x" + "2".repeat(64);
 const AUTHOR = "0x" + "3".repeat(64);
+const AUTHOR_B = "0x" + "6".repeat(64);
 const WALLET_A = ("0x" + "4".repeat(40)) as `0x${string}`;
 const WALLET_B = ("0x" + "5".repeat(40)) as `0x${string}`;
 const CONFIG = "/.well-known/pirate-client.json";
@@ -27,6 +28,7 @@ type SessionReply =
   | number
   | {
       readonly communityId?: string | null;
+      readonly authorId?: string;
       readonly mossAddress?: string;
       readonly csrf?: string;
       readonly publicResults?: "on" | "pending" | "off" | "unavailable";
@@ -177,7 +179,7 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
       ...(reply.communityId === null
         ? {}
         : { communityId: reply.communityId ?? server.communityId }),
-      authorId: AUTHOR,
+      authorId: reply.authorId ?? AUTHOR,
       mossAddress: reply.mossAddress ?? WALLET_A,
       csrf: reply.csrf ?? "csrf-1",
       creator: null,
@@ -668,14 +670,22 @@ test("wallet page sign-in completes with held capabilities retry without repeati
 });
 
 test("sign-out of account A then fast-path sign-in of account B skips redundant refresh and replaces session state", async () => {
-  await open({
-    sessionQueue: [
-      401,
-      { communityId: COMMUNITY_A, mossAddress: WALLET_A, csrf: "csrf-a" },
-      { communityId: COMMUNITY_A, mossAddress: WALLET_B, csrf: "csrf-b" },
-    ],
-    defaultSession: { communityId: COMMUNITY_A, mossAddress: WALLET_B, csrf: "csrf-b" },
-  });
+  await open(
+    {
+      sessionQueue: [
+        401,
+        { communityId: COMMUNITY_A, authorId: AUTHOR, mossAddress: WALLET_A, csrf: "csrf-a" },
+        { communityId: COMMUNITY_A, authorId: AUTHOR_B, mossAddress: WALLET_B, csrf: "csrf-b" },
+      ],
+      defaultSession: {
+        communityId: COMMUNITY_A,
+        authorId: AUTHOR_B,
+        mossAddress: WALLET_B,
+        csrf: "csrf-b",
+      },
+    },
+    "/#/settings",
+  );
   const firstSignIn = await until(() => button("Sign in"));
   await until(() => times("/api/capabilities") === 1);
   await new Promise((resolve) => setTimeout(resolve, 50));
