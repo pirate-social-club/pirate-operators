@@ -293,8 +293,15 @@ test("a degraded coin service never blocks setup or GET /api/web2/state", async 
   assert.equal(snap.view.coin?.available, false);
   assert.equal(snap.view.coin?.error, "coin_key_missing");
 
+  // refresh() stays non-throwing and surfaces the degraded code cleanly.
+  const refreshed = await client.send("coin-refresh", {}, snap);
+  assert(refreshed.view.outcome?.action === "coin-refresh");
+  assert.equal(refreshed.view.outcome.refresh.available, false);
+  assert.equal(refreshed.view.outcome.refresh.error, "coin_key_missing");
+
+  // Mutating/active coin actions fail closed with the exact non-secret code.
   const refused = await client
-    .send("coin-refresh", {}, snap)
+    .send("coin-estimate", { dollars: 50, perDay: 1000, streak: true }, refreshed)
     .then(() => assert.fail("expected 503"), (e) => e);
   assert.equal((refused as { status?: number }).status, 503);
   assert.equal((refused as { code?: string }).code, "coin_key_missing");

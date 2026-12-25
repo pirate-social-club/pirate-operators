@@ -60,15 +60,15 @@ export type Web2CoinSetRulesResult = Awaited<
 >;
 
 export type Web2CoinOutcome =
-  | { action: "coin-refresh"; refresh: Web2CoinRefreshResult }
-  | { action: "coin-estimate"; estimate: Web2CoinEstimateResult }
-  | { action: "coin-keep"; keep: Web2CoinKeepResult }
-  | { action: "coin-skip"; skip: Web2CoinSkipResult }
-  | { action: "coin-funds"; funds: Web2CoinFundsResult }
-  | { action: "coin-forget"; forget: { ok: true } }
-  | { action: "coin-prepare-launch"; prepared: Web2CoinPrepareLaunchResult }
-  | { action: "coin-confirm-launch"; confirmed: Web2CoinConfirmLaunchResult }
-  | { action: "coin-set-rules"; rules: Web2CoinSetRulesResult };
+  | { action: "coin-refresh"; state: "refreshed"; refresh: Web2CoinRefreshResult }
+  | { action: "coin-estimate"; state: "estimated"; estimate: Web2CoinEstimateResult }
+  | { action: "coin-keep"; state: "kept"; keep: Web2CoinKeepResult }
+  | { action: "coin-skip"; state: "skipped"; skip: Web2CoinSkipResult }
+  | { action: "coin-funds"; state: "funds"; funds: Web2CoinFundsResult }
+  | { action: "coin-forget"; state: "forgotten"; forget: { ok: true } }
+  | { action: "coin-prepare-launch"; state: "prepared"; prepared: Web2CoinPrepareLaunchResult }
+  | { action: "coin-confirm-launch"; state: "confirmed"; confirmed: Web2CoinConfirmLaunchResult }
+  | { action: "coin-set-rules"; state: "rules-saved"; rules: Web2CoinSetRulesResult };
 
 const PICTURE_HASH_RE = /^[0-9a-f]{64}$/;
 const MAX_PICTURE_INPUT_CHARS = 40_000;
@@ -218,7 +218,7 @@ export function createWeb2CoinSetup(port?: Web2CoinOwnerPort) {
         switch (action) {
           case "coin-refresh": {
             exact(body, []);
-            return { action: "coin-refresh", refresh: await port.refresh() };
+            return { action: "coin-refresh", state: "refreshed", refresh: await port.refresh() };
           }
           case "coin-estimate": {
             exact(body, ["dollars", "perDay", "streak"]);
@@ -227,14 +227,14 @@ export function createWeb2CoinSetup(port?: Web2CoinOwnerPort) {
               perDay: safeInt(body.perDay, "per_day_invalid"),
               streak: boolField(body.streak),
             });
-            return { action: "coin-estimate", estimate };
+            return { action: "coin-estimate", state: "estimated", estimate };
           }
           case "coin-keep": {
             exact(body, ["draft"]);
             const keep = await port.keep({
               draft: parseSetupPayload(body.draft),
             });
-            return { action: "coin-keep", keep };
+            return { action: "coin-keep", state: "kept", keep };
           }
           case "coin-skip": {
             exact(body, body.input !== undefined ? ["input"] : []);
@@ -243,7 +243,7 @@ export function createWeb2CoinSetup(port?: Web2CoinOwnerPort) {
                 ? { input: parseSkippedInput(body.input) }
                 : undefined,
             );
-            return { action: "coin-skip", skip };
+            return { action: "coin-skip", state: "skipped", skip };
           }
           case "coin-funds": {
             exact(body, ["dollars", "what"]);
@@ -252,25 +252,25 @@ export function createWeb2CoinSetup(port?: Web2CoinOwnerPort) {
               dollars: finiteNumber(body.dollars, "amount_invalid"),
               what: "launch",
             });
-            return { action: "coin-funds", funds };
+            return { action: "coin-funds", state: "funds", funds };
           }
           case "coin-forget": {
             exact(body, ["what"]);
             insist(body.what === "launch", "invalid_json", 400);
             const forget = await port.forget({ what: "launch" });
-            return { action: "coin-forget", forget };
+            return { action: "coin-forget", state: "forgotten", forget };
           }
           case "coin-prepare-launch": {
             exact(body, ["wish"]);
             const prepared = await port.prepareLaunch({
               wish: parseSetupPayload(body.wish),
             });
-            return { action: "coin-prepare-launch", prepared };
+            return { action: "coin-prepare-launch", state: "prepared", prepared };
           }
           case "coin-confirm-launch": {
             exact(body, []);
             const confirmed = await port.confirmLaunch();
-            return { action: "coin-confirm-launch", confirmed };
+            return { action: "coin-confirm-launch", state: "confirmed", confirmed };
           }
           case "coin-set-rules": {
             exact(body, ["perDay", "streak"]);
@@ -278,7 +278,7 @@ export function createWeb2CoinSetup(port?: Web2CoinOwnerPort) {
               perDay: safeInt(body.perDay, "per_day_invalid"),
               streak: boolField(body.streak),
             });
-            return { action: "coin-set-rules", rules };
+            return { action: "coin-set-rules", state: "rules-saved", rules };
           }
           default:
             throw new CommunityError("web2_action_unknown", 400);

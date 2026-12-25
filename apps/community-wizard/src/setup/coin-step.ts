@@ -17,7 +17,21 @@ export const COIN_DOLLARS_MIN = 1;
 export const COIN_DOLLARS_MAX = 10_000;
 export const COIN_PER_DAY_MIN = 1;
 export const COIN_PER_DAY_MAX = 1_000_000;
+export const COIN_DAY_7_BONUS_MULTIPLIER = 5;
+export const COIN_DAY_30_BONUS_MULTIPLIER = 20;
 export const DEFAULT_COIN_DOLLARS = "50";
+
+/** Milestone bonuses scale with daily coins (5x on day 7, 20x every 30 days). */
+export function coinBonusAmounts(perDay: number): {
+  day7: number;
+  day30: number;
+} {
+  const safe = Number.isSafeInteger(perDay) && perDay > 0 ? perDay : 0;
+  return {
+    day7: safe * COIN_DAY_7_BONUS_MULTIPLIER,
+    day30: safe * COIN_DAY_30_BONUS_MULTIPLIER,
+  };
+}
 export const DEFAULT_COIN_PER_DAY = "1,000";
 export const COIN_FUNDS_POLL_MS = 3_000;
 export const COIN_ESTIMATE_DEBOUNCE_MS = 300;

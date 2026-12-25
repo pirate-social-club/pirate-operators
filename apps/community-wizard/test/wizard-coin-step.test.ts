@@ -33,6 +33,7 @@ import {
 import {
   clearPendingCoinAttempt,
   coinApprovalCount,
+  coinBonusAmounts,
   coinFormFromView,
   coinPictureUrl,
   coinSettingsValue,
@@ -161,6 +162,8 @@ test("coin setup validation, formatting, and English/Arabic copy cover all state
   assert.equal(validateCoinRewards({ dollars: "$0", perDay: "1,000" }), "amount");
   assert.equal(validateCoinRewards({ dollars: "$50", perDay: "0" }), "perDay");
   assert.equal(validateCoinRewards({ dollars: "$50", perDay: "1,000" }), undefined);
+  assert.deepEqual(coinBonusAmounts(1000), { day7: 5000, day30: 20_000 });
+  assert.deepEqual(coinBonusAmounts(250), { day7: 1250, day30: 5000 });
 
   assert.equal(formatCoinUsd(50), "$50.00");
   assert.equal(formatCoinFee(0.004, "en"), "Less than $0.01");
@@ -637,6 +640,7 @@ test("Wizard HTTP server serves coin pictures by hash, validates coin payloads s
   );
   assert.deepEqual(est.view.outcome, {
     action: "coin-estimate",
+    state: "estimated",
     estimate: { coins: 50_000_000, days: 180 },
   });
 
