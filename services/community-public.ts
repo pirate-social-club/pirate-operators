@@ -31,8 +31,10 @@ import {
 } from "./community-registration-block.ts";
 import {
   bucketOfPublicIpfsCache,
+  fetchCachedPublicIpfs,
   publicIpfsCacheKey,
   VERIFIED_R2_TTL_MS,
+  verifyPublicIpfsBytes,
   watchVerifiedR2Stream,
 } from "./public-ipfs-cache.ts";
 
@@ -65,6 +67,11 @@ function rememberVerifiedR2Audio(bucket: R2Bucket, key: string, entry: VerifiedR
     if (oldest === undefined) break;
     map.delete(oldest);
   }
+}
+
+/** Ends a warm local R2 verification entry immediately when a file is dropped from disk. */
+export function forgetVerifiedR2Audio(bucket: R2Bucket, key: string) {
+  verifiedR2Audio.get(bucket)?.delete(key);
 }
 
 function etagMatches(header: string | null, etag: string) {
@@ -602,8 +609,16 @@ export async function publicSongResource(
   config: CommunityConfig,
   ports: PublicReadPorts,
   provedAudio?: {
+    readonly config?: CommunityConfig;
     readonly record: Awaited<ReturnType<typeof publicSongs>>[number];
     readonly revalidate: () => Promise<void>;
+    readonly drop?: () => void;
+    readonly verifyFresh?: () => Promise<{
+      readonly config: CommunityConfig;
+      readonly record: Awaited<ReturnType<typeof publicSongs>>[number];
+      readonly revalidate: () => Promise<void>;
+      readonly drop?: () => void;
+    }>;
   },
 ) {
   const url = new URL(request.url),
@@ -761,6 +776,7 @@ export async function publicSongResource(
                   () => {
                     const currentEntry = bucketVerifiedAudio(r2).get(cacheKey);
                     if (currentEntry === known) bucketVerifiedAudio(r2).delete(cacheKey);
+                    provedAudio?.drop?.();
                   },
                 ),
               };
@@ -794,9 +810,79 @@ export async function publicSongResource(
       bucketVerifiedAudio(r2).delete(cacheKey);
     }
   }
+  let activeRevalidate = provedAudio?.revalidate;
+  if (provedAudio?.verifyFresh && r2 && cacheKey) {
+    let localBytes: Uint8Array<ArrayBuffer> | undefined;
+    let localEtag: string | undefined;
+    let localVersion: string | undefined;
+    let localMatched = false;
+    try {
+      const stored = await r2.get(cacheKey);
+      if (stored) {
+        if (stored.size > audio.byteLength) {
+          await stored.body.cancel();
+        } else {
+          const candidate = await readBoundedStream(stored.body, audio.byteLength);
+          await verifyPublicIpfsBytes(
+            audio.uri,
+            audio.sha256,
+            audio.byteLength,
+            candidate,
+          );
+          if (candidate.length === audio.byteLength) {
+            localBytes = candidate;
+            localEtag = stored.etag;
+            localVersion = stored.version;
+            localMatched = stored.size === audio.byteLength;
+          }
+        }
+      }
+    } catch {
+      localBytes = undefined;
+    }
+    if (localBytes) {
+      if (localMatched && localEtag) {
+        rememberVerifiedR2Audio(r2, cacheKey, {
+          etag: localEtag,
+          version: localVersion,
+          uri: audio.uri,
+          sha256: audio.sha256,
+          byteLength: audio.byteLength,
+          verifiedAt: now(),
+        });
+      }
+      await activeRevalidate?.();
+      if (!partial) {
+        return new Response(request.method === "HEAD" ? null : localBytes, { headers });
+      }
+      return new Response(
+        request.method === "HEAD" ? null : localBytes.slice(start, end + 1),
+        { status: 206, headers },
+      );
+    }
+    // The local file was dropped or replaced/corrupted on disk: end the kept
+    // proof's use and take one fresh look at the chain before fetching or writing back.
+    forgetVerifiedR2Audio(r2, cacheKey);
+    const fresh = await provedAudio.verifyFresh();
+    const freshAudio = fresh.record.post.media.find((m) => m.role === "audio")!;
+    if (
+      freshAudio.uri !== audio.uri ||
+      freshAudio.sha256 !== audio.sha256 ||
+      freshAudio.byteLength !== audio.byteLength
+    ) {
+      return publicSongResource(request, db, fresh.config, ports, {
+        config: fresh.config,
+        record: fresh.record,
+        revalidate: fresh.revalidate,
+        drop: fresh.drop,
+      });
+    }
+    activeRevalidate = fresh.revalidate;
+  }
   let readEtag: string | undefined;
   let readVersion: string | undefined;
   let readMatched = false;
+  let wroteBack = false;
   const localAudioLabel = "r2:verified-public-audio";
   const observedCache: PublicIpfsCache | undefined =
     r2 && cacheKey && ports.contentCache
@@ -817,15 +903,21 @@ export async function publicSongResource(
             readMatched = stored.size === audio.byteLength;
             return readBoundedStream(stored.body, maximum);
           },
-          write: (uri, digest, data) => ports.contentCache!.write(uri, digest, data),
+          async write(uri, digest, data) {
+            await ports.contentCache!.write(uri, digest, data);
+            wroteBack = true;
+          },
         }
       : ports.contentCache;
-  const { bytes, gateway } = await fetchPublicIpfs(
+  const { bytes, gateway } = await fetchCachedPublicIpfs(
     audio.uri,
     audio.sha256,
     audio.byteLength,
     ports.transport,
     observedCache,
+    Infinity,
+    r2,
+    { waitUntil: ports.background },
   );
   insist(bytes.length === audio.byteLength, "public_audio_length_changed", 503);
   if (r2 && cacheKey && gateway === localAudioLabel && readMatched && readEtag) {
@@ -838,7 +930,16 @@ export async function publicSongResource(
       verifiedAt: now(),
     });
   }
-  await provedAudio?.revalidate();
+  try {
+    await activeRevalidate?.();
+  } catch (error) {
+    if (wroteBack && r2 && cacheKey) {
+      forgetVerifiedR2Audio(r2, cacheKey);
+      await r2.delete(cacheKey).catch(() => {});
+      forgetVerifiedR2Audio(r2, cacheKey);
+    }
+    throw error;
+  }
   if (!partial) {
     return new Response(request.method === "HEAD" ? null : bytes, { headers });
   }
