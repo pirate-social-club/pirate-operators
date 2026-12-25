@@ -55,10 +55,10 @@ import { quicknetOffchainSource } from "../packages/rewards/quicknet-authority.t
 import {
   communityFetch,
   communityTick,
-  PUBLIC_WARM_IDLE_MS,
   type CommunityDependencies,
   type CommunityEnv,
 } from "../services/community-application.ts";
+import { PUBLIC_WARM_IDLE_MS } from "../services/public-result-warmup.ts";
 import {
   CommunityMedia,
   createPublicPageLook,
@@ -130,6 +130,17 @@ async function installAllActivities(
     ])
       await applySql(db, sql);
   }
+  const hasReleases = await db
+    .prepare("SELECT 1 AS found FROM sqlite_schema WHERE name='dance_private_video_releases'")
+    .first();
+  if (!hasReleases)
+    await applySql(
+      db,
+      await readFile(
+        new URL("../apps/community-wizard/infra/migrations/0023_dance_private_verdict_release.sql", import.meta.url),
+        "utf8",
+      ),
+    );
   const consent = "Private recordings stay private to your account.";
   const policy = {
     version: "pirate.dance-private-policy/2" as const,
@@ -176,6 +187,7 @@ async function installAllActivities(
       policy,
       renderer: { fetch: async () => assert.fail("quiet ticks never render") },
       verdictPublisher: {
+        mode: "canonical-chain/1",
         async publish() {
           throw new Error("unexpected_verdict_publish");
         },
@@ -333,6 +345,8 @@ test("configuration-diagnostics keeps one answer for a minute and runs one gatew
     const ports: CommunityDependencies = {
       deployment: f.deployment,
       configuration: async () => assert.fail("diagnostics must not read chain"),
+      freshConfiguration: async () =>
+        assert.fail("diagnostics must not read chain"),
       verifyLogin: async () => false,
       creatorHealth: async () => false,
       now: () => httpNow,
@@ -1025,14 +1039,23 @@ test(
     t.after(f.close);
     const { env, db } = f.application;
     const owner = await f.login();
-    await f.publish(owner);
-    const firstFeed = (await (
-      await f.application.fetch("/api/feed")
-    ).json()) as { posts: { manifest: PostManifest }[] };
-    assert.equal(firstFeed.posts.length, 1);
+    const { submissionId } = await f.publish(owner);
+    const firstId = (
+      await db
+        .prepare("SELECT post_id FROM media_submissions WHERE submission_id=?")
+        .bind(submissionId)
+        .first<{ post_id: Hex }>()
+    )!.post_id;
+    const firstProofRes = await f.application.fetch(
+      `/api/public/posts/${firstId}/proof`,
+    );
+    assert.equal(firstProofRes.status, 200);
+    const { post: firstPost } = (await firstProofRes.json()) as {
+      post: PostManifest;
+    };
 
     // Add 9 more published songs on chain + in the catalogue (10 songs total).
-    await postNewer(f, firstFeed.posts[0]!.manifest, 9, db);
+    await postNewer(f, firstPost, 9, db);
     const tenSongsFeed = (await (
       await f.application.fetch("/api/feed")
     ).json()) as { posts: { manifest: PostManifest }[] };
@@ -1168,11 +1191,7 @@ test(
 
     // Mark song 0's vocal alignment complete (and judged) and let Dance enable
     // all 10 songs so the site reaches steady state before counting idle ticks.
-    const song0Lyrics = (
-      tenSongsFeed.posts.find(
-        (p) => p.manifest.postId === row.post_id,
-      )!.manifest.media.find((m) => m.role === "lyrics")!
-    );
+    const song0Lyrics = firstPost.media.find((m) => m.role === "lyrics")!;
     const alignmentRequest = JSON.stringify({
       intent: { lyricsSha256: song0Lyrics.sha256 },
     });
@@ -1298,6 +1317,12 @@ test(
         typeof init?.body === "string" &&
         init.body.includes("eth_getTransactionReceipt")
       ) {
+        if (!store.peek(`songs:${config.communityId}`)) {
+          receiptGate.resolve();
+          throw new Error(
+            "visitor fell back to cold receipt check instead of openPublicPage",
+          );
+        }
         blockedReceipts++;
         await receiptGate.promise;
       }

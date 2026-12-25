@@ -243,7 +243,7 @@ import { practising, publicReading, requireOnlySlow, runningBroadcast, takingAwa
 import { createPublicResults, publicConfiguration, publicSongFeed } from "./public-song-feed.ts";
 import { saveCheckedState } from "./public-checked-state.ts";
 import { openCheckedState } from "./public-state-opening.ts";
-import { warmDuring, warmPublicResults } from "./public-result-warmup.ts";
+import { PUBLIC_WARM_IDLE_MS, warmDuring, warmPublicResults } from "./public-result-warmup.ts";
 import { runCommunityJob, recoverCommunityJobs } from "./community-jobs.ts";
 import type { ProviderTransport } from "../packages/moderation/provider-http.ts";
 import {
@@ -4679,8 +4679,6 @@ const scheduledJobs = new ScheduledJobs(() => Date.now());
  * external lyric revisions without a visitor. */
 const IDLE_KARAOKE_REVISION_CHECK_MS = 60 * 60_000;
 const karaokeRevisionChecks = new WeakMap<ScheduledJobs, number>();
-/** Without a visitor within this window, the minute tick skips feed renewals. */
-export const PUBLIC_WARM_IDLE_MS = 10 * 60_000;
 /** How long to pause after an opening found nothing before trying again. */
 const REOPEN_RETRY_MS = 10_000;
 const defaultPublicPlaces = new ConcurrentPlaces({ limits: PUBLIC_REQUEST_LIMITS });
