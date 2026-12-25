@@ -481,6 +481,7 @@ export async function publicSongAudio(
   const oldestStartedAt = store.now();
 
   const held = store.peek<KeptAudioSong>(key);
+  const entryRepair = !held ? activeRestorations.get(store)?.get(key) : undefined;
   let checkedHeld: KeptAudioSong | undefined;
   if (held) {
     if (!isProofFreshAndCurrent(store, held)) {
@@ -544,6 +545,10 @@ export async function publicSongAudio(
       if (provisional) {
         check.incomplete();
       } else {
+        if (check.current?.() === false) {
+          check.incomplete();
+          throw new AuthoritySupersededError();
+        }
         const observed = observeConfiguration(store, config, attemptStartedAt, beforeAuthGen);
         if (!observed.accepted) {
           check.incomplete();
@@ -557,6 +562,7 @@ export async function publicSongAudio(
           ? authorityGeneration(store, communityId) === authGen
           : authorityCurrent(store, config, authGen);
         return (
+          check.current?.() !== false &&
           age >= 0 &&
           age <= PUBLIC_RESULT_MAX_MS &&
           authorityOk &&
@@ -657,8 +663,6 @@ export async function publicSongAudio(
         throw reported(error);
       });
 
-  const drop = () => store.drop(key);
-
   const dropIfStale = () => {
     const current = store.peek<KeptAudioSong>(key);
     if (current && !isProofFreshAndCurrent(store, current)) store.drop(key);
@@ -675,7 +679,7 @@ export async function publicSongAudio(
       config: cloned.config,
       record: cloned.record,
       revalidate: () => revalidateAudioSong(store, db, cloned),
-      drop,
+      drop: () => dropFound(kept),
       ...(rawForRefresh ? { verifyFresh: () => verifyFreshShared(rawForRefresh) } : {}),
     };
   };
@@ -772,5 +776,7 @@ export async function publicSongAudio(
     return proveFreshUnshared(minRestorationId);
   };
 
-  return readShared(true);
+  return entryRepair
+    ? readShared(false, entryRepair.id, entryRepair.songGeneration)
+    : readShared(true);
 }
