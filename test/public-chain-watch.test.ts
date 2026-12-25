@@ -171,7 +171,7 @@ test("every real refusal kind is distinguished from dropped connections and a st
     ["BaseError wrapping plain TypeError", new BaseError("call failed", { cause: new TypeError("Network connection lost.") })],
     ["viem TimeoutError", new TimeoutError({ body: {}, url: "https://rpc.example" })],
     ["viem InternalRpcError", new InternalRpcError(new Error("internal"))],
-    ["viem UnknownNodeError", new UnknownNodeError({ cause: new Error("node error") })],
+    ["viem UnknownNodeError", new UnknownNodeError({ cause: new BaseError("node error") })],
     ["stalled chain (community_authority_unavailable)", new CommunityError("community_authority_unavailable", 503)],
     ["IPFS gateway outage (public_ipfs_unavailable)", new CommunityError("public_ipfs_unavailable", 503)],
     ["confirming registration", new CommunityError("community_registration_confirming", 503)],
