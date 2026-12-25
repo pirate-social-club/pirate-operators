@@ -55,6 +55,12 @@ import {
   writeCommunityCopy,
 } from "../deploy/linux/community-copy.ts";
 import {
+  backupCopyOverdue,
+  LAST_COMPLETE_COPY,
+  readBackupCopy,
+} from "../deploy/linux/community-copy-status.ts";
+import { RETURN_HOLD } from "../services/return-hold-file.ts";
+import {
   copyFiles,
   databaseWhole,
   readPublicKey,
@@ -673,6 +679,9 @@ test("a copy of a site without a coin stays byte-for-byte identical and an older
   const copyB = join(fixture.root, "second.copy");
 
   const resultA = await copySite(fixture, copyA);
+  // First complete copy writes state/control/last-complete-copy.json; remove it
+  // before the second copy so both runs read an identical filesystem state.
+  await rm(join(fixture.state, "control"), { recursive: true, force: true });
   const resultB = await copySite(fixture, copyB);
   assert.deepEqual(resultA.notComplete, []);
   assert.deepEqual(resultA.leftOut, []);
@@ -1093,6 +1102,18 @@ test("full copy -> wipe -> return -> boot: returned service holds offline and as
   assert.equal((await lstat(coinDbPath(freshWizard, "test"))).mode & 0o777, 0o600);
   assert.equal((await lstat(coinNetworkPath(freshWizard))).mode & 0o777, 0o600);
 
+  // Write web2-return-hold.json to prove return-hold.ts does NOT hold coin payments
+  // once the chain answers (audit point 3: only update journal and operator pause hold).
+  await writeFile(
+    join(fresh.state, "plans", RETURN_HOLD),
+    JSON.stringify({
+      schema: "pirate.community-return-hold/1",
+      copySha256: "d".repeat(64),
+      returnId: "1".repeat(64),
+    }) + "\n",
+    { mode: 0o600 },
+  );
+
   // Boot the returned coin service while the chain is unreachable: it must hold
   // payments and counts and report null chain balances without paying anything.
   chain.rpcFails = true;
@@ -1176,6 +1197,38 @@ test("full copy -> wipe -> return -> boot: returned service holds offline and as
   const reconciled = await returned.owner.reconcile();
   assert.equal(reconciled.signerAddress, signerAddress);
   assert.equal(reconciled.signerMatchesOnChain, true);
+});
+
+test("a live coin makes backup copy immediately due until a complete copy includes its key", async (t) => {
+  const fixture = await makeSiteFixture(t);
+  const preLaunchCopy = join(fixture.root, "pre-launch.copy");
+  assert.deepEqual((await copySite(fixture, preLaunchCopy)).notComplete, []);
+
+  // Before any coin exists, the fresh copy satisfies backupCopy without coinSigners.
+  const preStatus = await readBackupCopy(fixture.state);
+  assert.equal(preStatus.overdue, false);
+  const preRecord = JSON.parse(
+    await readFile(join(fixture.state, LAST_COMPLETE_COPY), "utf8"),
+  ) as Record<string, unknown>;
+  assert.equal("coinSigners" in preRecord, false);
+
+  // As soon as a coin goes live, backupCopy becomes overdue immediately so its key is copied at once.
+  const chain = new PretendChain();
+  const { opened, signerAddress } = await launchCoinOnServer(fixture, chain);
+  t.after(() => opened.close());
+  assert.equal((await readBackupCopy(fixture.state)).overdue, true);
+  assert.equal(await backupCopyOverdue(fixture.state), true);
+
+  // Pulling a complete copy that includes the live coin clears overdue and records the public signer address.
+  const postLaunchCopy = join(fixture.root, "post-launch.copy");
+  assert.deepEqual((await copySite(fixture, postLaunchCopy)).notComplete, []);
+  const postStatus = await readBackupCopy(fixture.state);
+  assert.equal(postStatus.overdue, false);
+  assert.equal(await backupCopyOverdue(fixture.state), false);
+  const postRecord = JSON.parse(
+    await readFile(join(fixture.state, LAST_COMPLETE_COPY), "utf8"),
+  ) as { coinSigners?: string[] };
+  assert.deepEqual(postRecord.coinSigners, [signerAddress.toLowerCase()]);
 });
 
 test("placeHostReturn records the testnet coin signer nonce on chain 6343 when present and omits it on older copies", async (t) => {
@@ -1293,10 +1346,11 @@ test("upgrade host leftovers accepts a dead community-coin.sock and refuses a li
   const upgradeHostDir = join(import.meta.dirname, "../deploy/linux/web2-upgrade-host");
 
   const script = `
-import json, os, socket, subprocess, sys
+import json, socket, sys
 from pathlib import Path
 
 sys.path.insert(0, sys.argv[1])
+import account as account_mod
 import host as host_mod
 
 base = Path(sys.argv[2])
@@ -1304,14 +1358,12 @@ sock_dir = base / "inputs"
 ctrl_dir = base / "control"
 sock_dir.mkdir(mode=0o700)
 ctrl_dir.mkdir(mode=0o700)
-account_py = Path(sys.argv[1]) / "account.py"
 
 class TestHost(host_mod.Host):
     def __init__(self):
         self.facts = {"socketDirectory": str(sock_dir), "controlDirectory": str(ctrl_dir), "ports": []}
     def as_service(self, args):
-        out = subprocess.run([sys.executable, "-I", "-B", str(account_py), *args], check=True, capture_output=True)
-        return out.stdout.decode()
+        return account_mod.files([str(a) for a in args]).decode()
 
 host_mod.port_free = lambda _port: True
 h = TestHost()

@@ -87,6 +87,9 @@ function dropSessions(db: DatabaseSync) {
   for (const table of ["community_sessions", "login_challenges"]) if (has(table)) db.exec(`DELETE FROM ${table}`);
 }
 
+const sqliteDamaged = (error: unknown) =>
+  [11, 26].includes(((error as { errcode?: number }).errcode ?? 0) & 0xff);
+
 /** Opens every database, then starts a read transaction on each in one go. What
  * is copied from them afterwards is what they held at this one moment, whatever
  * the site writes meanwhile. Only a store without WAL is not held, because that
@@ -94,10 +97,17 @@ function dropSessions(db: DatabaseSync) {
 function holdMoment(rows: { path: string; name: string }[]) {
   const held: { name: string; db: DatabaseSync }[] = [];
   const release = () => { for (const { db } of held.splice(0)) db.close(); };
+  const checked = <T>(name: string, use: () => T): T => {
+    try { return use(); }
+    catch (error) {
+      if (sqliteDamaged(error)) throw new CopyRefused("copy_database_damaged", { path: name });
+      throw error;
+    }
+  };
   try {
-    for (const { path, name } of rows) held.push({ name, db: new DatabaseSync(path, { readOnly: true, timeout: 10_000 }) });
-    const wal = held.filter(({ db }) => (db.prepare("PRAGMA journal_mode").get() as { journal_mode?: string }).journal_mode === "wal");
-    for (const { db } of wal) db.exec("BEGIN; SELECT count(*) FROM sqlite_schema");
+    for (const { path, name } of rows) held.push({ name, db: checked(name, () => new DatabaseSync(path, { readOnly: true, timeout: 10_000 })) });
+    const wal = held.filter(({ db, name }) => checked(name, () => (db.prepare("PRAGMA journal_mode").get() as { journal_mode?: string }).journal_mode === "wal"));
+    for (const { db, name } of wal) checked(name, () => db.exec("BEGIN; SELECT count(*) FROM sqlite_schema"));
   } catch (error) { release(); throw error; }
   return { held, release };
 }
@@ -397,6 +407,7 @@ export async function writeCommunityCopy(input: {
   /** Names and paths of keys that are compared with another file, and their bytes as they went into the copy. */
   const compared = new Set([...TOGETHER, ISSUER_KEY, ISSUER_PUBLIC, REGISTRATION, COIN_NETWORK_PATH, handshake?.key, handshake?.certificate]), bytes = new Map<string | undefined, Buffer>();
   const coinSigners = new Map<string, string>();
+  const coinLiveSigners: string[] = [];
   let coinMainLive = false;
   let attended = false;
   const unread = new Set<string>();
@@ -505,6 +516,7 @@ export async function writeCommunityCopy(input: {
       const application = [...databases.entries()].filter(([number, row]) => finishSnapshot(row.name, join(work, String(number))));
       if (application.length !== 1) throw new CopyRefused("copy_community_database_not_one", { found: application.map(([, row]) => row.name) });
       coinSigners.clear();
+      coinLiveSigners.length = 0;
       coinMainLive = false;
       for (const [number, row] of databases.entries()) {
         const match = COIN_DATABASE_PATTERN.exec(row.name);
@@ -512,6 +524,7 @@ export async function writeCommunityCopy(input: {
         const net = match[1] as CopiedCoinNetwork;
         const meta = coinSnapshotMeta(join(work, String(number)), net);
         coinSigners.set(coinKeyPath(net), meta.signerAddress);
+        if (meta.live) coinLiveSigners.push(meta.signerAddress);
         if (net === "main" && meta.live) coinMainLive = true;
       }
       const appCopy = join(work, String(application[0]![0]));
@@ -584,7 +597,7 @@ export async function writeCommunityCopy(input: {
       const more = Object.fromEntries(Object.entries(report).filter(([, rows]) => rows.length > ANSWERED).map(([list, rows]) => [list, rows.length]));
       const finished = await writer.finish({ files: count, databases: databases.length, objects: copied.size,
         notComplete: first.slice(0, ANSWERED), leftOut: report.leftOut.slice(0, ANSWERED), ...(Object.keys(more).length ? { all: more } : {}) });
-      if (!notComplete.length) await recordCompleteCopy(state, finished.createdAt).catch(() => {});
+      if (!notComplete.length) await recordCompleteCopy(state, finished.createdAt, undefined, coinLiveSigners).catch(() => {});
       return finished;
     }
   } finally {
