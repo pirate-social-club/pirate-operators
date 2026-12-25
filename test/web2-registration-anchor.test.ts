@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import {
   encodeAbiParameters,
   encodeEventTopics,
+  keccak256,
+  stringToHex,
   TransactionReceiptNotFoundError,
   zeroAddress,
   zeroHash,
@@ -22,14 +24,19 @@ import type { Web2PrivatePracticePolicySelection } from "../deploy/linux/web2-pr
 import { liveWeb2RegistrationAnchor } from "../deploy/linux/web2-profile-authority.ts";
 import { canonical, CommunityError, hashJson, hashText } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
-import { CATALOG_OWNER_POLICY_HASH, CATALOG_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
+import { UNREGISTERED_OWNER_POLICY_HASH, UNREGISTERED_OWNER_POLICY_VERSION } from "../packages/community/owner-policy.ts";
 import { directoryV3Abi, directoryV3Build, web2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { directoryV3Runtime } from "../packages/community/generated/directory-v3.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../packages/community-setup/linux-web2-profile.ts";
+import { danceSourceHash } from "../packages/dance-chain/v2/wire.ts";
+import { digest } from "../packages/protocol/index.ts";
+import { DANCE_PRIVATE_MEDIA_POLICY } from "../services/dance-private-catalogue.ts";
 import { renewalFixture } from "./fixtures/web2-publishing-renewal.ts";
 
 const UNCLOSED_BLOCK_HASH = `0x${"f".repeat(64)}` as Hex;
+const formatRanges = (ranges: readonly [bigint, bigint][]) =>
+  ranges.map(([from, to]) => `[${from}..${to}]`).join(", ");
 
 test("OPERATOR_STEP_POLL_MS is lowered to 1 s", () => {
   assert.equal(OPERATOR_STEP_POLL_MS, 1_000);
@@ -145,7 +152,7 @@ test("web2-publishing-setup narrows provisional latest reads to the live registr
   const dir = await mkdtemp(join(tmpdir(), "web2-pub-anchor-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const fixture = await renewalFixture();
-  const { clock, directoryState, chain, draft, config, scope } = fixture;
+  const { clock, directoryState, chain, draft, config, scope, custodyBindingDigest } = fixture;
   const granted = config("first", clock.now - 30, clock.now + 600);
   const grantBody = {
     schema: "pirate.web2-configured-owner-grant/1" as const,
@@ -183,105 +190,130 @@ test("web2-publishing-setup narrows provisional latest reads to the live registr
     now: () => clock.now,
     publisher: {
       selected: async () => ({
-        address: draft.configuration.publisher,
-        sign: async () => `0x${"11".repeat(65)}` as Hex,
+        address: scope.publisher,
+        custodyBindingDigest,
       }),
+      signEnrollment: async () => assert.fail("no enrollment signing"),
     },
     publishing: {
       chain: { ...chain, initialSetup: true },
       authenticateEnrollment: async () => {},
+      activate: async () => {},
       grants: {
         prepare: async () => selection,
-        attach: async () => ({
-          schema: "pirate.web2-publishing-attachment/1",
-          grant: selection.grant,
-          ownerAuthorization: {} as never,
-          admissionReference: "first",
-        }),
-        reconcile: async () => null,
+        attach: async () => assert.fail("no attach in prepare test"),
+        reconcile: async () => assert.fail("no reconcile in prepare test"),
       },
     },
   });
 
   directoryState.logRanges.length = 0;
-  await publishing.act("publishing-prepare", { ownerWallet: scope.ownerWallet }, draftWithStaleReceipt);
+  await publishing.act(
+    "publishing-prepare",
+    { ownerWallet: scope.ownerWallet, rolesReviewed: true },
+    draftWithStaleReceipt,
+  );
   assert.ok(directoryState.logRanges.length > 0, "expected Directory eth_getLogs call");
   assert.ok(
     directoryState.logRanges.every(([from]) => from === 51n),
-    `expected provisional publishing read to start at registration block 51, got ${JSON.stringify(directoryState.logRanges)}`,
+    `expected provisional publishing read to start at registration block 51, got ${formatRanges(directoryState.logRanges)}`,
   );
 
   // Contradictory closed receipt (reverted) must fail closed rather than falling back to deploymentBlock.
   directoryState.receiptStatus = "0x0";
   await assert.rejects(
-    () => publishing.act("publishing-prepare", { ownerWallet: scope.ownerWallet }, draftWithStaleReceipt),
+    () =>
+      publishing.act(
+        "publishing-prepare",
+        { ownerWallet: scope.ownerWallet, rolesReviewed: true },
+        draftWithStaleReceipt,
+      ),
     (err: unknown) => err instanceof CommunityError && err.code === "directory_registration_event_mismatch",
   );
 });
 
 async function makeTwoRevSetupFixture() {
-  const dirBytecode = directoryV3Runtime.deployedBytecode.object as Hex;
-  const directory = `0x${"11".repeat(20)}` as Address;
-  const postsContract = `0x${"22".repeat(20)}` as Address;
-  const controller = `0x${"33".repeat(20)}` as Address;
-  const publisher = `0x${"44".repeat(20)}` as Address;
-  const registrar = `0x${"55".repeat(20)}` as Address;
-  const moderationSigner = `0x${"66".repeat(20)}` as Address;
-  const learningAddr = `0x${"77".repeat(20)}` as Address;
-  const communityKey = `0x${"aa".repeat(32)}` as Hex;
-  const installationId = `0x${"bb".repeat(32)}` as Hex;
-  const communityId = directoryInstanceId(6343, communityKey);
+  const CHAIN_ID = 6343;
+  const directory = "0x1111111111111111111111111111111111111111" as Address;
+  const posts = "0x2222222222222222222222222222222222222222" as Address;
+  const learningAddr = "0x3333333333333333333333333333333333333333" as Address;
+  const danceAddr = "0x4444444444444444444444444444444444444444" as Address;
+  const captureAddr = "0x5555555555555555555555555555555555555555" as Address;
+  const controller = "0x70997970c51812dc3a010c7d01b50e0d17dc79c8" as Address;
+  const publisher = "0x3c44cdddb6a900fa2b585dd299e03d12fa4293bc" as Address;
+  const registrar = "0x90f79bf6eb2c4f870365e785982e1f101e93b906" as Address;
+  const communityKey = ("0x" + "1".repeat(64)) as Hex;
+  const installationId = ("0x" + "2".repeat(64)) as Hex;
+  const communityId = directoryInstanceId(CHAIN_ID, communityKey);
+  const name = "Anchor Test Community";
   const origin = "https://anchor-test.example";
-  const nowSec = 1_750_000_000n;
-  const regTxHash = `0x${"12".repeat(32)}` as Hex;
-  const wrongRegTxHash = `0x${"13".repeat(32)}` as Hex;
-  const actTxHash = `0x${"23".repeat(32)}` as Hex;
-  const failedActTxHash = `0x${"24".repeat(32)}` as Hex;
-  const regBlockHash = `0x${"a1".repeat(32)}` as Hex;
-  const actBlockHash = `0x${"a2".repeat(32)}` as Hex;
+  const dirBytecode = directoryV3Runtime;
+  const dirCodeHash = directoryV3Build.runtimeCodeHash;
+  const postsCodeHash = hashText("posts-runtime");
+  const nowSec = 1_796_000_100n;
 
-  const rev1Config = {
+  const regTxHash = hashText("anchor-reg-tx-1");
+  const wrongRegTxHash = hashText("anchor-wrong-reg-tx-1");
+  const actTxHash = hashText("anchor-act-tx-1");
+  const failedActTxHash = hashText("anchor-failed-act-tx-1");
+  const regBlockHash = hashText("anchor-block-10");
+  const safe12Hash = hashText("anchor-block-12");
+  const actBlockHash = hashText("anchor-block-25");
+
+  const configRev1 = {
     schema: "pirate.community-config/4" as const,
-    chainId: 6343,
+    chainId: CHAIN_ID,
     directory,
     communityKey,
     communityId,
     installationId,
-    configurationRevision: 1,
-    postsContract,
     controller,
     publisher,
-    operatorPayments: zeroAddress as Address,
-    learningRecords: zeroAddress as Address,
-    app: { label: "Anchor Test", origin },
-    feed: { endpoint: `${origin}/api/feed`, signingKeyId: "fixture" },
+    configurationRevision: 1,
+    postsContract: posts,
+    operatorPayments: zeroAddress,
+    learningRecords: zeroAddress,
+    app: { label: name, origin },
+    feed: { signingKeyId: "pub-1", endpoint: `${origin}/api/feed` },
     policies: {
-      admission: { version: CATALOG_OWNER_POLICY_VERSION, sha256: CATALOG_OWNER_POLICY_HASH },
-      moderationSigner,
+      admission: {
+        version: UNREGISTERED_OWNER_POLICY_VERSION,
+        sha256: UNREGISTERED_OWNER_POLICY_HASH,
+      },
+      moderationSigner: publisher,
     },
     publisherRevocations: [],
   };
-  const rev1Pin = await preparePin(new TextEncoder().encode(canonical(rev1Config)), "application/json");
-  const rev2Config = { ...rev1Config, configurationRevision: 2, learningRecords: learningAddr };
-  const rev2Pin = await preparePin(new TextEncoder().encode(canonical(rev2Config)), "application/json");
+  const rev1Bytes = new TextEncoder().encode(canonical(configRev1));
+  const rev1Pin = await preparePin(rev1Bytes, "application/json");
+  const rev1Sha = hashJson(configRev1);
 
-  const ipfsStore = new Map<string, Uint8Array>([
-    [rev1Pin.uri.slice("ipfs://".length), rev1Pin.bytes],
-    [rev2Pin.uri.slice("ipfs://".length), rev2Pin.bytes],
-  ]);
+  const configRev2 = {
+    ...configRev1,
+    configurationRevision: 2,
+    learningRecords: learningAddr,
+  };
+  const rev2Bytes = new TextEncoder().encode(canonical(configRev2));
+  const rev2Pin = await preparePin(rev2Bytes, "application/json");
+  const rev2Sha = hashJson(configRev2);
 
   const directoryProfile = web2ProfileDocument({
     schema: "pirate.web2-directory/3",
-    chainId: 6343,
+    chainId: CHAIN_ID,
     directory,
-    directoryCodeHash: directoryV3Build.runtimeCodeHash,
+    directoryCodeHash: dirCodeHash,
     directoryAbiSha256: directoryV3Build.abiSha256,
-    sourceCommit: "1".repeat(40),
+    sourceCommit: "a".repeat(40),
     deploymentBlock: 1n,
-    communityId,
     communityKey,
+    communityId,
     installationId,
   });
+
+  const ipfsStore = new Map<string, Uint8Array>([
+    [rev1Pin.uri.slice("ipfs://".length), rev1Bytes],
+    [rev2Pin.uri.slice("ipfs://".length), rev2Bytes],
+  ]);
 
   const makeConfigLog = (
     revision: bigint,
@@ -371,25 +403,32 @@ async function makeTwoRevSetupFixture() {
 
   const state = {
     safeHead: 12n,
-    latestHead: 25n,
+    latestHead: 12n,
     onLatestBlockRead: undefined as (() => void) | undefined,
     logFromBlocks: [] as bigint[],
     blockTags: [] as string[],
-    regReceiptReads: 0,
-    rev2Published: true,
-    actReceiptOk: true,
+    receiptReadsByHash: new Map<string, number>(),
+    rev2Uri: rev2Pin.uri,
+    rev2Sha,
+    rev2Published: false,
+    validFromSaved: 0n,
+    expiresAtSaved: 0n,
   };
 
   const blocks: Record<string, { number: bigint; hash: Hex; timestamp: bigint }> = {
-    "1": { number: 1n, hash: `0x${"b1".repeat(32)}` as Hex, timestamp: nowSec - 100n },
-    "8": { number: 8n, hash: `0x${"b8".repeat(32)}` as Hex, timestamp: nowSec - 30n },
-    "10": { number: 10n, hash: regBlockHash, timestamp: nowSec - 20n },
-    "12": { number: 12n, hash: `0x${"bc".repeat(32)}` as Hex, timestamp: nowSec - 10n },
-    "25": { number: 25n, hash: actBlockHash, timestamp: nowSec - 2n },
+    "1": { number: 1n, hash: hashText("anchor-block-1"), timestamp: nowSec - 100n },
+    "8": { number: 8n, hash: hashText("anchor-block-8"), timestamp: nowSec - 70n },
+    "10": { number: 10n, hash: regBlockHash, timestamp: nowSec - 60n },
+    "12": { number: 12n, hash: safe12Hash, timestamp: nowSec - 30n },
+    "25": { number: 25n, hash: actBlockHash, timestamp: nowSec - 5n },
+  };
+
+  const countReceipt = (hash: string) => {
+    state.receiptReadsByHash.set(hash, (state.receiptReadsByHash.get(hash) ?? 0) + 1);
   };
 
   const client = {
-    getChainId: async () => 6343,
+    getChainId: async () => CHAIN_ID,
     getBlock: async (args: { blockTag?: string; blockNumber?: bigint }) => {
       if (args.blockTag) state.blockTags.push(args.blockTag);
       if (args.blockTag === "safe") return blocks[String(state.safeHead)]!;
@@ -403,21 +442,20 @@ async function makeTwoRevSetupFixture() {
     getCode: async () => dirBytecode,
     getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
       const h = hash.toLowerCase();
+      countReceipt(h);
       if (h === regTxHash) {
-        state.regReceiptReads++;
         return {
           status: "success",
           transactionHash: regTxHash,
           blockNumber: 10n,
           blockHash: regBlockHash,
           logs: [
-            makeConfigLog(1n, zeroAddress, rev1Pin.sha256, rev1Pin.uri, 10n, regBlockHash, regTxHash, 0),
+            makeConfigLog(1n, zeroAddress, rev1Sha, rev1Pin.uri, 10n, regBlockHash, regTxHash, 0),
             makeOriginLog(1n, 10n, regBlockHash, regTxHash, 1),
           ],
         };
       }
       if (h === wrongRegTxHash) {
-        state.regReceiptReads++;
         // Valid closed receipt at block 10, but NOT the transaction that emitted rev 1.
         return {
           status: "success",
@@ -429,16 +467,14 @@ async function makeTwoRevSetupFixture() {
       }
       if (h === actTxHash) {
         return {
-          status: state.actReceiptOk ? "success" : "reverted",
+          status: "success",
           transactionHash: actTxHash,
           blockNumber: 25n,
           blockHash: actBlockHash,
-          logs: state.actReceiptOk
-            ? [
-                makeConfigLog(2n, learningAddr, rev2Pin.sha256, rev2Pin.uri, 25n, actBlockHash, actTxHash, 0),
-                makeOriginLog(2n, 25n, actBlockHash, actTxHash, 1),
-              ]
-            : [],
+          logs: [
+            makeConfigLog(2n, learningAddr, state.rev2Sha, state.rev2Uri, 25n, actBlockHash, actTxHash, 0),
+            makeOriginLog(2n, 25n, actBlockHash, actTxHash, 1),
+          ],
         };
       }
       if (h === failedActTxHash) {
@@ -455,9 +491,9 @@ async function makeTwoRevSetupFixture() {
     getLogs: async ({ fromBlock, toBlock }: { fromBlock: bigint; toBlock: bigint }) => {
       state.logFromBlocks.push(fromBlock);
       const all = [
-        makeConfigLog(1n, zeroAddress, rev1Pin.sha256, rev1Pin.uri, 10n, regBlockHash, regTxHash, 0),
+        makeConfigLog(1n, zeroAddress, rev1Sha, rev1Pin.uri, 10n, regBlockHash, regTxHash, 0),
         ...(state.rev2Published
-          ? [makeConfigLog(2n, learningAddr, rev2Pin.sha256, rev2Pin.uri, 25n, actBlockHash, actTxHash, 0)]
+          ? [makeConfigLog(2n, learningAddr, state.rev2Sha, state.rev2Uri, 25n, actBlockHash, actTxHash, 0)]
           : []),
       ];
       return all.filter((l) => l.blockNumber >= fromBlock && l.blockNumber <= toBlock);
@@ -477,8 +513,8 @@ async function makeTwoRevSetupFixture() {
                 publisher,
                 operatorPayments: zeroAddress,
                 learningRecords: rev === 2n ? learningAddr : zeroAddress,
-                sha256Digest: rev === 2n ? rev2Pin.sha256 : rev1Pin.sha256,
-                uri: rev === 2n ? rev2Pin.uri : rev1Pin.uri,
+                sha256Digest: rev === 2n ? state.rev2Sha : rev1Sha,
+                uri: rev === 2n ? state.rev2Uri : rev1Pin.uri,
               },
             };
           case "getBinding":
@@ -505,6 +541,14 @@ async function makeTwoRevSetupFixture() {
         if (args.functionName === "communityId") return communityId;
         if (args.functionName === "isAdmitted") return true;
       }
+      if (args.address.toLowerCase() === danceAddr) {
+        if (args.functionName === "communityId") return communityId;
+        if (args.functionName === "learningRecords") return learningAddr;
+        if (args.functionName === "isAdmitted") return true;
+        if (args.functionName === "ownerContext") {
+          return [1n, 2n, controller, controller, state.validFromSaved, state.expiresAtSaved] as const;
+        }
+      }
       throw new Error(`unexpected readContract ${args.address}.${args.functionName}`);
     },
   } as unknown as PublicClient;
@@ -522,27 +566,28 @@ async function makeTwoRevSetupFixture() {
   const makeDraft = (txHash: Hex): LinuxWeb2Draft =>
     linuxWeb2DraftFrom({
       schema: "pirate.linux-web2-draft/1",
-      name: "Anchor Test",
+      name,
       origin,
       deployment: {
-        schema: "pirate.community-deployment-profile/1",
-        name: "fixture",
-        planId: hashText("anchor-plan").slice(2),
-        postingPeriod: "anchor-period",
+        schema: "pirate.community-deployment/2",
+        name,
+        origin,
+        planId: "a".repeat(64),
+        postingPeriod: "weekly-v1",
         rpcUrl: "https://rpc.example",
         ipfsGateways: ["https://ipfs.example"],
         managedOrigin: "https://managed.example",
         directoryProfile,
         posts: {
-          address: postsContract,
-          runtimeCodeHash: hashText("posts-code"),
+          address: posts,
+          runtimeCodeHash: postsCodeHash,
           deploymentBlock: "1",
         },
         freshness: { maxSafeBlockAgeSeconds: "120" },
       },
       enrollment: {
         schema: "pirate.hosted-enrollment-status/1",
-        enrollmentId: hashText("anchor-enrollment"),
+        enrollmentId: hashText("anchor-enroll-1"),
         communityId,
         installationId,
         profile: directoryProfile,
@@ -552,30 +597,24 @@ async function makeTwoRevSetupFixture() {
             kind: "registration",
             state: "consumed",
             transactionHash: txHash,
-            receipt: { transactionHash: txHash, blockNumber: "1", blockHash: `0x${"ee".repeat(32)}` },
+            receipt: {
+              transactionHash: txHash,
+              blockNumber: "1",
+              blockHash: hashText("stale-disk-block"),
+            },
           },
         ],
       },
-      configuration: rev1Config,
+      configuration: configRev1,
     });
 
-  const { communityId: _c, communityKey: _k, installationId: _i, ...dirDeployment } = directoryProfile;
-  const chain = {
-    client,
-    send,
-    now: () => nowSec,
-    maxSafeBlockAgeSeconds: 120n,
-    deployment: dirDeployment,
-    registrar,
-    registrarRevision: 1n,
-  };
   const template: Web2PrivatePracticePolicySelection = {
     schema: "pirate.web2-private-practice-policy/1",
     learning: {
       study: true,
       karaoke: true,
       contract: learningAddr,
-      releaseHash: hashText("anchor-release"),
+      releaseHash: digest({ release: "anchor-test" }),
       speechAdmission: {
         keyGeneration: "gen-1",
         dailyUnits: 50,
@@ -589,8 +628,8 @@ async function makeTwoRevSetupFixture() {
         address: controller,
         issuerAddress: publisher,
         communityAddress: controller,
-        paymentChainId: 6343,
-        signatureChainId: 6343,
+        paymentChainId: CHAIN_ID,
+        signatureChainId: CHAIN_ID,
         paymentToken: "0x0000000000000000000000000000000000000001" as Address,
         rpcUrl: "https://rpc.example",
         signerKeyFile: "/tmp/karaoke.key",
@@ -599,16 +638,74 @@ async function makeTwoRevSetupFixture() {
         quoteValidUntil: 2_000_000_000,
       },
     },
+    dance: {
+      policy: {
+        version: "pirate.dance-private-policy/2",
+        configurationRevision: 2,
+        rulesEpoch: 0,
+        mediaEpoch: 0,
+        captureTtlMs: 600_000,
+        consent: {
+          version: "private-review-v2",
+          termsHash: hashText("Private practice terms."),
+          publicityPolicyHash: hashText("unit-publicity/2"),
+          text: "Private practice terms.",
+          admission: "admitted",
+        },
+        rulesDocument: "private-rules-v2",
+        rubricText: "Stay on rhythm.",
+        mediaPolicyDocument: canonical(DANCE_PRIVATE_MEDIA_POLICY),
+      },
+      source: (() => {
+        const domain = { chainId: 6343n, verifier: danceAddr, communityId };
+        const pin = {
+          directory,
+          directoryRuntimeHash: dirCodeHash,
+          learningRecords: learningAddr,
+          learningRecordsRuntimeHash: dirCodeHash,
+          posts,
+          postsRuntimeHash: postsCodeHash,
+          executionRule: keccak256(stringToHex("directory-current-publisher/1")),
+          deploymentBlock: 10n,
+          runtimeCodeHash: dirCodeHash,
+        };
+        return {
+          schema: "pirate.dance-canonical-source/2" as const,
+          domain: { chainId: "6343", verifier: danceAddr, communityId },
+          pin: { ...pin, deploymentBlock: "10" },
+          sourceHash: danceSourceHash(domain, pin),
+          capturePolicy: captureAddr,
+          capturePolicyRuntimeHash: hashText("cp-runtime"),
+        };
+      })(),
+      rendererService: "dance-renderer",
+      rendererStateRoot: "/tmp/dance-renderer",
+      publisherKeyFile: "/tmp/dance-pub.key",
+    },
+  };
+
+  const { communityId: _c, communityKey: _k, installationId: _i, ...dirDeployment } = directoryProfile;
+  const chain = {
+    client,
+    send,
+    now: () => nowSec,
+    maxSafeBlockAgeSeconds: 120n,
+    deployment: dirDeployment,
+    registrar,
+    registrarRevision: 1n,
   };
 
   return {
     state,
+    ipfsStore,
     chain,
     template,
     makeDraft,
     communityId,
     learningAddr,
+    danceAddr,
     rev2Pin,
+    rev2Sha,
     regTxHash,
     wrongRegTxHash,
     actTxHash,
@@ -622,72 +719,114 @@ test("web2-activation-setup narrows provisional latest reads, retries proven lag
   t.after(() => rm(dir, { recursive: true, force: true }));
   const fx = await makeTwoRevSetupFixture();
 
-  const openSetup = () =>
-    createWeb2ActivationSetup(dir, {
+  const openSetup = (directory: string, firstActivation: (hash?: Hex) => Promise<boolean> = async () => true) =>
+    createWeb2ActivationSetup(directory, {
       activation: {
         template: fx.template,
         chain: { ...fx.chain, initialSetup: true },
+        firstActivation,
         activate: async () => hashText("act-digest"),
       },
-      pinConfiguration: async () => {},
+      pinConfiguration: async (pin) => {
+        fx.state.rev2Uri = pin.uri;
+        fx.state.rev2Sha = pin.sha256;
+        fx.ipfsStore.set(pin.uri.slice("ipfs://".length), pin.bytes);
+      },
       activateRuntime: async () => ({ restartElapsedMs: 100 }),
       now: () => Number(fx.nowSec),
     });
 
+  // Prepare at rev 1 (latestHead = 12n, rev2Published = false).
   const draft = fx.makeDraft(fx.regTxHash);
-  const setup = await openSetup();
+  const setup = await openSetup(dir);
   await setup.act("activation-prepare", {}, draft);
+  const prepared = setup.snapshot()!;
+  const rawSidecar = JSON.parse(
+    await readFile(join(dir, "web2-activation-sidecar.json"), "utf8"),
+  ) as { validFromSeconds: number; expiresAtSeconds: number };
+  fx.state.validFromSaved = BigInt(rawSidecar.validFromSeconds);
+  fx.state.expiresAtSaved = BigInt(rawSidecar.expiresAtSeconds);
 
-  // 1. Proven lag (latestHead = 8n < regBlock = 10n) retries inside 5 s,
-  // refreshes the live receipt, and succeeds once latestHead catches up to 25n,
-  // anchoring eth_getLogs at registration block 10n (not deploymentBlock 1n).
+  // 1. Proven lag (readDirectory observes through = 8n < registration = 10n):
+  // retries inside 5 s with refreshed live receipt, succeeds once latestHead
+  // advances to 25n, and anchors eth_getLogs at registration block 10n.
+  fx.state.rev2Published = true;
   fx.state.latestHead = 8n;
-  let latestReads = 0;
   fx.state.onLatestBlockRead = () => {
-    latestReads++;
-    // First read is readDirectory's block read (8n); second is catch's proven-lag check (8n);
-    // once proven-lag check completes, advance latestHead to 25n for the retry.
-    if (latestReads >= 2) fx.state.latestHead = 25n;
+    // Advance immediately on the first latest read: proves retry decision comes
+    // from readDirectory's own through=8n cause rather than re-sampling latest.
+    fx.state.latestHead = 25n;
   };
   fx.state.logFromBlocks.length = 0;
-  fx.state.regReceiptReads = 0;
-  await setup.act("activation-confirm", { transactionHash: fx.actTxHash }, draft);
-  assert.ok(fx.state.regReceiptReads >= 2, "proven-lag retry must refresh the live registration receipt");
+  fx.state.receiptReadsByHash.clear();
+  await setup.act(
+    "activation-confirm",
+    { transactionHash: fx.actTxHash, requestDigest: prepared.requestDigest },
+    draft,
+  );
+  assert.equal(setup.snapshot()?.live, true);
+  // Attempt 1 (hint read, then through=8n lag before scan) + Attempt 2 (hint read + rev-1 proof read) = 3.
+  assert.equal(
+    fx.state.receiptReadsByHash.get(fx.regTxHash),
+    3,
+    "proven-lag retry must refresh the live registration receipt and prove rev 1 once",
+  );
   assert.ok(
     fx.state.logFromBlocks.length > 0 && fx.state.logFromBlocks.every((from) => from === 10n),
-    `expected anchored getLogs fromBlock 10, got ${fx.state.logFromBlocks}`,
+    `expected anchored getLogs fromBlock 10, got ${fx.state.logFromBlocks.join(",")}`,
   );
 
-  // 2. Wrong rev-1 provenance (latestHead = 25n >= regBlock = 10n, but live receipt
-  // at block 10n is for a different tx) must NOT retry as lag and must fail immediately.
+  // 2. Wrong rev-1 provenance (through = 25n >= 10n, live receipt at block 10n is
+  // a different tx that did not emit rev 1): prepare via safe head, then confirm
+  // via latest with includedAt and verify it fails immediately with zero lag retry.
   const dir2 = await mkdtemp(join(tmpdir(), "web2-act-wrong-rev1-"));
   t.after(() => rm(dir2, { recursive: true, force: true }));
-  const wrongDraft = fx.makeDraft(fx.wrongRegTxHash);
-  const setup2 = await createWeb2ActivationSetup(dir2, {
-    activation: {
-      template: fx.template,
-      chain: { ...fx.chain, initialSetup: true },
-      activate: async () => hashText("act-digest-2"),
-    },
-    pinConfiguration: async () => {},
-    activateRuntime: async () => ({ restartElapsedMs: 100 }),
-    now: () => Number(fx.nowSec),
-  });
-  await setup2.act("activation-prepare", {}, wrongDraft);
-  fx.state.latestHead = 25n;
+  fx.state.rev2Published = false;
+  fx.state.latestHead = 12n;
   fx.state.onLatestBlockRead = undefined;
-  fx.state.regReceiptReads = 0;
+  const wrongDraft = fx.makeDraft(fx.wrongRegTxHash);
+  const setup2 = await openSetup(dir2, async (hash) => hash !== undefined);
+  await setup2.act("activation-prepare", {}, wrongDraft);
+  const prepared2 = setup2.snapshot()!;
+  const rawSidecar2 = JSON.parse(
+    await readFile(join(dir2, "web2-activation-sidecar.json"), "utf8"),
+  ) as { validFromSeconds: number; expiresAtSeconds: number };
+  fx.state.validFromSaved = BigInt(rawSidecar2.validFromSeconds);
+  fx.state.expiresAtSaved = BigInt(rawSidecar2.expiresAtSeconds);
+
+  fx.state.rev2Published = true;
+  fx.state.latestHead = 25n;
+  fx.state.receiptReadsByHash.clear();
   await assert.rejects(
-    () => setup2.act("activation-confirm", { transactionHash: fx.actTxHash }, wrongDraft),
+    () =>
+      setup2.act(
+        "activation-confirm",
+        { transactionHash: fx.actTxHash, requestDigest: prepared2.requestDigest },
+        wrongDraft,
+      ),
     (err: unknown) => err instanceof CommunityError && err.code === "directory_registration_event_mismatch",
   );
-  assert.equal(fx.state.regReceiptReads, 1, "wrong rev-1 provenance must fail immediately without lag retry");
+  assert.equal(
+    fx.state.receiptReadsByHash.get(fx.wrongRegTxHash),
+    1,
+    "wrong rev-1 provenance must fail immediately with 1 hint read and zero lag retries",
+  );
+  assert.equal(
+    fx.state.receiptReadsByHash.get(fx.regTxHash),
+    1,
+    "readDirectory verified the real rev-1 proof receipt once before failing provenance match",
+  );
 });
 
 test("web2-pending-private-practice keeps failed reported activation on safe and anchors unreported first activation at both sites", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "web2-pending-anchor-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const fx = await makeTwoRevSetupFixture();
+  fx.state.rev2Published = true;
+  fx.state.safeHead = 12n;
+  fx.state.latestHead = 25n;
+  fx.state.validFromSaved = fx.nowSec - 10n;
+  fx.state.expiresAtSaved = fx.nowSec + 3600n;
   const draft = fx.makeDraft(fx.regTxHash);
   const activationFile = join(dir, "web2-private-practice-activation.json");
   const sidecarFile = join(dir, "web2-activation-sidecar.json");
@@ -699,11 +838,11 @@ test("web2-pending-private-practice keeps failed reported activation on safe and
       communityId: fx.communityId,
       configurationRevision: 2,
       configurationUri: fx.rev2Pin.uri,
-      configurationSha256: fx.rev2Pin.sha256,
+      configurationSha256: fx.rev2Sha,
       learningRecords: fx.learningAddr,
-      danceVerdicts: zeroAddress,
-      validFromSeconds: Number(fx.nowSec) - 10,
-      expiresAtSeconds: Number(fx.nowSec) + 3600,
+      danceVerdicts: fx.danceAddr,
+      validFromSeconds: Number(fx.state.validFromSaved),
+      expiresAtSeconds: Number(fx.state.expiresAtSaved),
       commandId: hashText("cmd"),
       commandHash: hashText("cmd-hash"),
       batch,
@@ -719,10 +858,8 @@ test("web2-pending-private-practice keeps failed reported activation on safe and
 
   // 1. Failed reported activation must keep discovery on "safe" (never provisional "latest").
   await writeSidecar(fx.failedActTxHash);
-  fx.state.safeHead = 12n;
-  fx.state.latestHead = 25n;
   fx.state.blockTags.length = 0;
-  fx.state.regReceiptReads = 0;
+  fx.state.receiptReadsByHash.clear();
   const failedResult = await readConfirmedPendingPrivatePracticeActivation({
     wizardDirectory: dir,
     privatePracticeActivationFile: activationFile,
@@ -733,14 +870,15 @@ test("web2-pending-private-practice keeps failed reported activation on safe and
   });
   assert.equal(failedResult, null);
   assert.ok(!fx.state.blockTags.includes("latest"), "failed reported activation must stay on safe");
-  assert.equal(fx.state.regReceiptReads, 0, "safe discovery must not fetch provisional registration anchor");
+  // Safe discovery verifies rev-1 proof receipt once, with zero provisional hint reads.
+  assert.equal(fx.state.receiptReadsByHash.get(fx.regTxHash), 1);
 
   // 2. Unreported first activation anchors provisional "latest" reads at registration block 10n
   // independently at both discovery (line 183) and confirmation (line 225).
   await writeSidecar(null);
   fx.state.blockTags.length = 0;
   fx.state.logFromBlocks.length = 0;
-  fx.state.regReceiptReads = 0;
+  fx.state.receiptReadsByHash.clear();
   const pending = await readConfirmedPendingPrivatePracticeActivation({
     wizardDirectory: dir,
     privatePracticeActivationFile: activationFile,
@@ -751,9 +889,10 @@ test("web2-pending-private-practice keeps failed reported activation on safe and
   });
   assert.ok(pending !== null, "expected unreported pending rev 2 activation to verify");
   assert.equal(pending.activationTransactionHash, fx.actTxHash);
-  assert.equal(fx.state.regReceiptReads, 2, "both readWeb2InstallationDirectory sites must resolve live registration anchor independently");
+  // Two anchored provisional reads x (1 live hint receipt + 1 rev-1 proof receipt) = 4.
+  assert.equal(fx.state.receiptReadsByHash.get(fx.regTxHash), 4);
   assert.ok(
     fx.state.logFromBlocks.length >= 2 && fx.state.logFromBlocks.every((from) => from === 10n),
-    `expected both pending-practice provisional scans to start at block 10, got ${fx.state.logFromBlocks}`,
+    `expected both pending-practice provisional scans to start at block 10, got ${fx.state.logFromBlocks.join(",")}`,
   );
 });

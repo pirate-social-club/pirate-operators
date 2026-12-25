@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
+import { hashText } from "../packages/community/common.ts";
 import { preparedDeliveryModule } from "../harness/managed-configuration-delivery.ts";
 import {
   buildManagedWeb2DeliveryModules,
@@ -19,18 +20,27 @@ test("managed Web2 Worker bundles match reviewed delivery digest pins using iden
   // and pass its output through preparedDeliveryModule.
   const work = await mkdtemp(join(tmpdir(), "pirate-worker-pins-"));
   try {
+    const mismatches: string[] = [];
     for (const { kind, entry } of MANAGED_WEB2_WORKER_ENTRIES) {
       const built = await buildManagedWeb2WorkerBundle(entry);
       assert.equal(built.outputFiles?.length, 1);
       const original = built.outputFiles![0]!.text;
       assert(original.length > 0, `${entry} bundle must be non-empty`);
 
-      const delivered = preparedDeliveryModule(
-        original,
-        kind,
-        publishingFixture,
-        recognitionFixture,
-      );
+      let delivered;
+      try {
+        delivered = preparedDeliveryModule(
+          original,
+          kind,
+          publishingFixture,
+          recognitionFixture,
+        );
+      } catch (error) {
+        mismatches.push(
+          `${kind}: digest=${hashText(original)} tail=${JSON.stringify(original.slice(-160))} err=${String(error)}`,
+        );
+        continue;
+      }
       assert(delivered.text.startsWith(original));
       assert.match(delivered.digest, /^0x[0-9a-f]{64}$/);
 
@@ -57,6 +67,7 @@ test("managed Web2 Worker bundles match reviewed delivery digest pins using iden
         /reviewed_application_bundle_changed/,
       );
     }
+    assert.equal(mismatches.length, 0, mismatches.join("\n"));
   } finally {
     await rm(work, { recursive: true, force: true });
   }

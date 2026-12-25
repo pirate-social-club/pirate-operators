@@ -826,19 +826,13 @@ export async function createWeb2ActivationSetup(
             options.includedAt !== undefined &&
             error instanceof CommunityError &&
             error.code === "configuration_history_missing";
-          let retryableLag = false;
-          if (
+          const retryableLag =
             options.includedAt !== undefined &&
             anchor !== undefined &&
             error instanceof CommunityError &&
-            error.code === "directory_registration_event_mismatch"
-          ) {
-            const latest = await authority.client.getBlock({ blockTag: "latest" }).catch(() => null);
-            retryableLag =
-              latest !== null &&
-              typeof latest.number === "bigint" &&
-              latest.number < anchor.blockNumber;
-          }
+            error.code === "directory_registration_event_mismatch" &&
+            (error.cause as { reason?: unknown } | undefined)?.reason ===
+              "registration_ahead_of_head";
           if (!retryableHistory && !retryableLag) throw error;
         }
         if (Date.now() >= until) throw new CommunityError("web2_activation_safe_block_pending", 503);
