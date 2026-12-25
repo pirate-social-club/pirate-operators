@@ -218,7 +218,16 @@ export interface CommunityUploadView {
   state: string;
   jobId: string | null;
 }
+/** Unix milliseconds. Null means the step has no recorded start. */
+export interface PostingStep {
+  key: "checking" | "saving" | "registering" | "publishing" | "timing" | "converting";
+  state: "todo" | "current" | "waiting" | "done" | "failed" | "unavailable";
+  startedAt: number | null;
+}
 export interface CommunityJobView {
+  steps?: PostingStep[];
+  observedAt?: number;
+  publishedAt?: number;
   schema: "pirate.publication-job-view/1";
   jobId: string;
   submissionId: string;

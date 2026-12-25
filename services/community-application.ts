@@ -2741,6 +2741,7 @@ async function communityFetchBusiness(
       },
       async () => !!(await ports.awaitsSafe?.()),
       async (post) => !!ports.publicReads && postGone(env.DB, ports.publicReads.client, post),
+      Boolean(privatePractice?.activities.karaoke),
     );
     if (release) return release;
     // A loopback challenge can prove that a just restarted process loaded

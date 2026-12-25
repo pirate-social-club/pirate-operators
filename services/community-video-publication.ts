@@ -461,7 +461,10 @@ async function publishInTurn(
       ...journal,
       operation: await prepare(record, journal, manifest, posting),
     };
-    record = await repository.save(record, { videoPost: journal });
+    record = await repository.save(record, {
+      videoPost: journal,
+      publishingStartedAt: service.ports.now(),
+    });
   }
   // freeOutdatedNonce found the receipt of a post signed for an earlier
   // configuration. It is only checked and shown, never sent.

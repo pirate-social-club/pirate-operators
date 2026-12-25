@@ -293,6 +293,15 @@ async function karaokeCommunity(
   };
 }
 
+async function timing(f: Awaited<ReturnType<typeof karaokeCommunity>>, cookie: string, jobId: string) {
+  const response = await f.application.fetch(`/api/jobs/${jobId}`, {
+    headers: { cookie, "x-pirate-posting-steps": "1" },
+  });
+  assert.equal(response.status, 200);
+  const { steps } = await response.json() as { steps: { key: string; state: string }[] };
+  return steps.find(step => step.key === "timing")?.state;
+}
+
 test(
   "publishing a song times it for Karaoke by itself, once",
   { timeout: 300_000 },
@@ -300,7 +309,8 @@ test(
     const f = await karaokeCommunity();
     t.after(f.close);
     f.host.key = "fixture-elevenlabs-key";
-    await f.publish(await f.login());
+    const owner = await f.login(), { jobId } = await f.publish(owner);
+    assert.equal(await timing(f, owner.cookie, jobId), "done");
     const postId = await f.posted();
     assert.deepEqual(
       (await f.alignments()).map((row) => [row.post_id, row.state]),
@@ -345,7 +355,8 @@ test(
     t.after(f.close);
 
     // Published with no key saved: it costs nothing, and waits.
-    await f.publish(await f.login());
+    const owner = await f.login(), { jobId } = await f.publish(owner);
+    assert.equal(await timing(f, owner.cookie, jobId), "current");
     const postId = await f.posted();
     await f.tick();
     assert.deepEqual(await f.alignments(), []);
@@ -437,6 +448,7 @@ test(
       assert.equal(f.host.sent.length, sent, label);
       const [row] = await f.alignments();
       assert.equal(row!.state, "unavailable", label);
+      assert.equal(await timing(f, owner.cookie, jobId), "unavailable");
       assert.equal(
         JSON.parse(String(row!.response_json)).status,
         (await answer()).status,

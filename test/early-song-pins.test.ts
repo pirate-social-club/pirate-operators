@@ -23,6 +23,15 @@ import { loadJob } from "../packages/community/publication-store.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
 type Fixture = Awaited<ReturnType<typeof web2FirstSongFixture>>;
+async function posting(f: Fixture, cookie: string, id: string) {
+  const response = await f.application.fetch(`/api/jobs/${id}`, {
+    headers: { cookie, "x-pirate-posting-steps": "1" },
+  });
+  assert.equal(response.status, 200);
+  const view = await response.json() as { steps: { key: string; state: string; startedAt: number | null }[] };
+  assert.equal("progress" in view, false);
+  return view.steps;
+}
 const steps = ["pin_audio", "pin_lyrics", "pin_manifest"];
 
 async function deliver(f: Fixture, jobId: string) {
@@ -51,11 +60,19 @@ test("an identified song stores its files once while the catalog works, and is p
   const owner = await f.login(), { jobId, recordingId } = await identifiedSong(f, owner);
   assert.equal(f.sentPins().length, 0, "nothing was sent before the identification had passed");
 
+  let registering: number | null = null;
   for (const look of ["first", "second", "after a restart"]) {
     if (look === "after a restart") await f.restartLocalPinner!();
     const job = await deliver(f, jobId);
     assert.deepEqual([job.phase, JSON.parse(job.progress_json).resumePhase], ["uncertain", "catalog_reserve"], look);
     assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "confirmed"]), look);
+    const report = await posting(f, owner.cookie, jobId);
+    assert.deepEqual(report.map(({ key, state }) => [key, state]), [
+      ["checking", "done"], ["saving", "done"], ["registering", "current"], ["publishing", "todo"],
+    ], look);
+    registering ??= report[2]!.startedAt;
+    assert.ok(registering);
+    assert.equal(report[2]!.startedAt, registering, look);
     assert.equal(new Set(f.sentPins().map((pin) => pin.uri)).size, 3, look);
     assert.equal(f.sentPins().length, 3, look);
   }
@@ -73,6 +90,7 @@ test("an identified song stores its files once while the catalog works, and is p
   assert.equal(f.sentPins().length, 3, "its own steps took what was stored");
   assert.equal(f.effects.broadcasts, 1);
   assert.equal(await shown(f), 1);
+  assert.deepEqual((await posting(f, owner.cookie, jobId)).map(step => step.state), Array(4).fill("done"));
 });
 
 test("a file whose answer was lost while the catalog works is only looked at again", { timeout: 240_000 }, async (t) => {
@@ -89,6 +107,10 @@ test("a file whose answer was lost while the catalog works is only looked at aga
   await deliver(f, jobId);
   env.COMMUNITY_PIN_SERVICE = service;
   assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "uncertain"]));
+  const concurrent = await posting(f, owner.cookie, jobId);
+  assert.deepEqual(concurrent.map(step => step.state), ["done", "current", "current", "todo"]);
+  assert.ok(concurrent[1]!.startedAt);
+  assert.equal(concurrent[1]!.startedAt, concurrent[2]!.startedAt);
   await deliver(f, jobId);
   assert.deepEqual(await pins(f, jobId), steps.map((step) => [step, "confirmed"]));
   assert.equal(f.sentPins().length, 3, "none was sent again");
