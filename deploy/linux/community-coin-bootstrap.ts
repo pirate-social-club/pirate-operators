@@ -129,8 +129,10 @@ async function resolveInstalledCommunityId(
 
 /** Opens the single-writer community coin service under the installation's
  * foreground control lease. Refuses mainnet in code, enforces strict key and
- * database custody, and creates NO files, NO Unix socket, and NO chain client
- * until coin storage exists on disk or the owner initiates setup. */
+ * database custody, always binds the Unix socket on eligible sites (so the
+ * site can tell "no coin" from "service down"), and creates NO coin files,
+ * NO key, and NO chain client until coin storage exists on disk or the owner
+ * initiates setup. */
 export async function openInstalledCommunityCoin(
   stateRoot: string,
   binding: Pick<Web2RuntimeBindingInputs, "policy" | "trust" | "lease">,
@@ -258,17 +260,20 @@ export async function openInstalledCommunityCoin(
       checkStandaloneOutcome(getChain(), query),
   });
 
-  if (initialStorage) {
-    // Existing coin on disk: start catchUp() quietly and bind the Unix socket.
-    try {
+  // Always bind the Unix socket on an eligible site so the Worker can tell
+  // "no coin configured" (status live: false / 409 coin_not_live) apart from
+  // "service down" (no answer / 503), while still creating no coin files, no
+  // key, and no chain client when no coin exists on disk.
+  try {
+    if (initialStorage) {
       await service.warmup();
-      await ensureSocketBound();
-    } catch (error) {
-      closed = true;
-      await closeBoundListener().catch(() => {});
-      await service.close();
-      throw error;
     }
+    await ensureSocketBound();
+  } catch (error) {
+    closed = true;
+    await closeBoundListener().catch(() => {});
+    await service.close();
+    throw error;
   }
 
   return {

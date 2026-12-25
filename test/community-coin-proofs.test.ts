@@ -1103,21 +1103,37 @@ test(
         readbackKeyFile: rig.readbackKeyFile,
         configurationRoot: rig.configurationRoot,
         chain,
-        lazySocket: true,
       });
     t.after(async () => {
       if (host) await host.close();
     });
 
-    // Without a coin on disk, no socket and no coin files are created yet.
-    assert.equal(host.socketPath, null);
-    assert.equal((await rig.ask("/coin-status")).status, 503);
+    // Without a coin on disk, the socket is already bound on an eligible site
+    // so the site gets live: false / 409 coin_not_live (distinct from 503 down),
+    // while zero coin files or keys are created on disk.
+    assert.ok(host.socketPath);
+    const beforeSetup = await rig.ask("/coin-status");
+    assert.equal(beforeSetup.status, 200);
+    assert.deepEqual(JSON.parse(beforeSetup.body.toString()), {
+      bound: true,
+      status: 200,
+      body: { live: false, network: "test", chainId: TEST_CHAIN_ID },
+    });
+    const noCoinCompletion = await host.post("/v1/completions", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      activity: "study",
+      source: "before-setup-1",
+      at: dayAt(0),
+    });
+    assert.equal(noCoinCompletion.status, 409);
+    assert.equal(noCoinCompletion.body.error, "coin_not_live");
     await assert.rejects(() => lstat(coinRootPath(rig.wizard)), {
       code: "ENOENT",
     });
 
-    // Save draft and validated JPEG picture via owner port: storage and socket
-    // materialize lazily and workerd connects on the next request without restart.
+    // Save draft and validated JPEG picture via owner port: storage materializes
+    // lazily and workerd keeps using the same socket without restart.
     const kept = await host.service.owner.keep({
       draft: {
         name: "Harbor Lights",
@@ -1155,7 +1171,6 @@ test(
       readbackKeyFile: rig.readbackKeyFile,
       configurationRoot: rig.configurationRoot,
       chain,
-      lazySocket: true,
     });
     const reconnected = await rig.ask("/coin-status");
     assert.equal(reconnected.status, 200);
@@ -1190,7 +1205,6 @@ test(
       readbackKeyFile: rig.readbackKeyFile,
       configurationRoot: rig.configurationRoot,
       chain,
-      lazySocket: true,
     });
     const afterUpdate = await host.service.owner.read();
     assert.equal(afterUpdate.signerAddress, originalSigner);
@@ -1933,7 +1947,7 @@ test("bootstrap failure isolation: missing key degrades cleanly without blocking
   await opened.close();
 });
 
-test("a site without a coin makes no socket and no chain client until owner initializes setup", async (t) => {
+test("an eligible site without a coin always binds the socket, answers coin_not_live without files/key/chain client, and answers 503 on broken disk state", async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-lazy-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -2018,6 +2032,7 @@ test("a site without a coin makes no socket and no chain client until owner init
     {
       communityId: COMMUNITY_ID,
       resolveOwner: () => OWNER,
+      clock: () => dayAt(2),
       createChain: () => {
         chainConstructed++;
         return pretend as unknown as Chain;
@@ -2026,19 +2041,76 @@ test("a site without a coin makes no socket and no chain client until owner init
   );
   t.after(() => opened.close());
 
-  // Eligible site with no coin on disk: zero files, zero socket, zero chain client.
+  // Eligible site with no coin on disk: socket is always bound, while zero coin
+  // files, zero key, and zero chain client are created.
   assert.equal(chainConstructed, 0);
-  assert.equal(opened.socketPath, null);
-  await assert.rejects(() => lstat(communityCoinSocket(readbackKey)), {
-    code: "ENOENT",
-  });
+  assert.equal(opened.socketPath, communityCoinSocket(readbackKey));
   await assert.rejects(() => lstat(coinRootPath(wizard)), { code: "ENOENT" });
+
+  // Status says live: false; completions return final 409 coin_not_live.
+  const statusBefore = await fetchCommunityCoinSocket(
+    opened.socketPath!,
+    new Request("https://coin.internal/v1/status", { method: "GET" }),
+  );
+  assert.equal(statusBefore.status, 200);
+  assert.deepEqual(await statusBefore.json(), {
+    live: false,
+    network: "test",
+    chainId: TEST_CHAIN_ID,
+  });
+  const completionBefore = await fetchCommunityCoinSocket(
+    opened.socketPath!,
+    new Request("https://coin.internal/v1/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        communityId: COMMUNITY_ID,
+        member: MEMBER_1,
+        activity: "study",
+        source: "no-coin-receipt-1",
+        at: dayAt(0),
+      }),
+    }),
+  );
+  assert.equal(completionBefore.status, 409);
+  assert.deepEqual(await completionBefore.json(), { error: "coin_not_live" });
   const initialRead = await opened.owner.read();
   assert.equal(initialRead.status, "not-set-up");
   assert.equal(chainConstructed, 0);
-  assert.equal(opened.socketPath, null);
+  await assert.rejects(() => lstat(coinRootPath(wizard)), { code: "ENOENT" });
 
-  // Initializing coin state lazily constructs the chain client and binds the socket.
+  // If state on disk exists but cannot be opened (missing key), answers are
+  // 503 — never 409 coin_not_live.
+  await mkdir(coinNetworkDir(wizard, "test"), { recursive: true, mode: 0o700 });
+  await chmod(coinRootPath(wizard), 0o700);
+  await chmod(coinNetworkDir(wizard, "test"), 0o700);
+  const brokenCompletion = await fetchCommunityCoinSocket(
+    opened.socketPath!,
+    new Request("https://coin.internal/v1/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        communityId: COMMUNITY_ID,
+        member: MEMBER_1,
+        activity: "study",
+        source: "broken-state-receipt-1",
+        at: dayAt(0),
+      }),
+    }),
+  );
+  assert.equal(brokenCompletion.status, 503);
+  assert.deepEqual(await brokenCompletion.json(), {
+    error: "coin_key_missing",
+  });
+  const brokenStatus = await fetchCommunityCoinSocket(
+    opened.socketPath!,
+    new Request("https://coin.internal/v1/status", { method: "GET" }),
+  );
+  assert.equal(brokenStatus.status, 503);
+  assert.deepEqual(await brokenStatus.json(), { error: "coin_key_missing" });
+  await rm(coinRootPath(wizard), { recursive: true, force: true });
+
+  // Initializing coin state lazily creates storage and constructs the chain client.
   const kept = await opened.owner.keep({
     draft: {
       name: "Harbor Lights",
