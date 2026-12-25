@@ -2,6 +2,20 @@
 const HASHED_ASSET = /^app\/assets\/[^/]+-[A-Za-z0-9_-]{8,}\.[A-Za-z0-9]+$/;
 const IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable';
 const NO_STORE_HEADERS = { 'cache-control': 'no-store' };
+const ALLOWED_TYPES = new Set([
+  'text/html; charset=utf-8', 'text/css; charset=utf-8', 'text/javascript; charset=utf-8',
+  'application/json', 'image/svg+xml', 'image/png', 'image/webp', 'image/jpeg', 'audio/mpeg',
+  'font/woff2', 'application/octet-stream',
+]);
+let cachedRaw = '';
+let cachedInventory = null;
+function readInventory(raw) {
+  if (raw !== cachedRaw || cachedInventory === null) {
+    cachedInventory = JSON.parse(raw);
+    cachedRaw = raw;
+  }
+  return cachedInventory;
+}
 
 export default {
   async fetch(request, env) {
@@ -9,7 +23,7 @@ export default {
       return new Response(null, { status: 405, headers: NO_STORE_HEADERS });
     }
     const path = new URL(request.url).pathname;
-    const inventory = JSON.parse(env.ASSET_INDEX_JSON);
+    const inventory = readInventory(env.ASSET_INDEX_JSON);
     let file = path.slice(1);
     if (!file) file = 'index.html';
     const directInventoried = Object.hasOwn(inventory, file);
@@ -20,9 +34,7 @@ export default {
       file = 'index.html';
     }
     const metadata = inventory[file];
-    if (!metadata || !['text/html; charset=utf-8', 'text/css; charset=utf-8', 'text/javascript; charset=utf-8',
-      'application/json', 'image/svg+xml', 'image/png', 'image/webp', 'image/jpeg', 'audio/mpeg',
-      'font/woff2', 'application/octet-stream'].includes(metadata.contentType)) {
+    if (!metadata || !ALLOWED_TYPES.has(metadata.contentType)) {
       return new Response(null, { status: 503, headers: NO_STORE_HEADERS });
     }
     const response = await env.FILES.fetch(new Request('http://release.invalid/' + file, {
