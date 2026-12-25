@@ -533,12 +533,12 @@ test("defect 3B: 25 delayed keys at front of update-ready, job-ready, and outbox
   assert.equal(f.store.get(`job-ready:${readyJobId}`), undefined);
 });
 
-test("defect 4: connected bot (linkingAvailable=true) acknowledges unsupported Telegram updates with 200 ignored while preserving 403/409 guards", async (t) => {
+test("defect 4: connected bot (linkingAvailable=true) acknowledges non-private/non-message updates with 200 ignored, answers private fallback messages once, and preserves 403/409 guards", async (t) => {
   const f = await botFixture();
   t.after(f.dispose);
   assert.equal(f.views.linkingAvailable, true);
 
-  const unsupportedCases: Array<{ name: string; payload: unknown; expectedIgnored: string }> = [
+  const ignoredCases: Array<{ name: string; payload: unknown; expectedIgnored: string }> = [
     {
       name: "my_chat_member",
       payload: {
@@ -562,32 +562,6 @@ test("defect 4: connected bot (linkingAvailable=true) acknowledges unsupported T
           chat: { id: Number(actor.userId), type: "private" },
           from: { id: Number(actor.userId) },
           text: "/start",
-        },
-      },
-      expectedIgnored: "telegram_update_unsupported",
-    },
-    {
-      name: "sticker",
-      payload: {
-        update_id: 4003,
-        message: {
-          message_id: 3,
-          chat: { id: Number(actor.userId), type: "private" },
-          from: { id: Number(actor.userId) },
-          sticker: { file_id: "sticker-1", file_unique_id: "su-1" },
-        },
-      },
-      expectedIgnored: "telegram_update_unsupported",
-    },
-    {
-      name: "photo",
-      payload: {
-        update_id: 4004,
-        message: {
-          message_id: 4,
-          chat: { id: Number(actor.userId), type: "private" },
-          from: { id: Number(actor.userId) },
-          photo: [{ file_id: "photo-1", width: 100, height: 100 }],
         },
       },
       expectedIgnored: "telegram_update_unsupported",
@@ -619,35 +593,9 @@ test("defect 4: connected bot (linkingAvailable=true) acknowledges unsupported T
       },
       expectedIgnored: "telegram_private_chat_required",
     },
-    {
-      name: "unsupported_command",
-      payload: {
-        update_id: 4007,
-        message: {
-          message_id: 7,
-          chat: { id: Number(actor.userId), type: "private" },
-          from: { id: Number(actor.userId) },
-          text: "/unknown_command",
-        },
-      },
-      expectedIgnored: "telegram_command_unsupported",
-    },
-    {
-      name: "plain_text",
-      payload: {
-        update_id: 4008,
-        message: {
-          message_id: 8,
-          chat: { id: Number(actor.userId), type: "private" },
-          from: { id: Number(actor.userId) },
-          text: "hello bot",
-        },
-      },
-      expectedIgnored: "telegram_update_unsupported",
-    },
   ];
 
-  for (const tc of unsupportedCases) {
+  for (const tc of ignoredCases) {
     const res = await f.webhook(tc.payload);
     assert.equal(res.status, 200, `${tc.name} must return 200 to prevent Telegram retry storm`);
     const body = (await res.json()) as { ok?: boolean; ignored?: string };
@@ -660,13 +608,78 @@ test("defect 4: connected bot (linkingAvailable=true) acknowledges unsupported T
   assert.equal(f.sent.length, 0);
   assert.equal(f.speechCalls(), 0);
 
+  // Private-chat non-command messages return 200 and get one short help reply each.
+  const privateFallbackCases = [
+    {
+      name: "sticker",
+      payload: {
+        update_id: 4003,
+        message: {
+          message_id: 3,
+          chat: { id: Number(actor.userId), type: "private" },
+          from: { id: Number(actor.userId) },
+          sticker: { file_id: "sticker-1", file_unique_id: "su-1" },
+        },
+      },
+    },
+    {
+      name: "photo",
+      payload: {
+        update_id: 4004,
+        message: {
+          message_id: 4,
+          chat: { id: Number(actor.userId), type: "private" },
+          from: { id: Number(actor.userId) },
+          photo: [{ file_id: "photo-1", width: 100, height: 100 }],
+        },
+      },
+    },
+    {
+      name: "unsupported_command",
+      payload: {
+        update_id: 4007,
+        message: {
+          message_id: 7,
+          chat: { id: Number(actor.userId), type: "private" },
+          from: { id: Number(actor.userId) },
+          text: "/unknown_command",
+        },
+      },
+    },
+    {
+      name: "plain_text",
+      payload: {
+        update_id: 4008,
+        message: {
+          message_id: 8,
+          chat: { id: Number(actor.userId), type: "private" },
+          from: { id: Number(actor.userId) },
+          text: "hello bot",
+        },
+      },
+    },
+  ];
+  for (const tc of privateFallbackCases) {
+    const before = f.sent.length;
+    const res = await f.webhook(tc.payload);
+    assert.equal(res.status, 200, `${tc.name} must return 200`);
+    assert.deepEqual(await res.json(), { ok: true });
+    await f.bot.tick();
+    assert.equal(f.sent.length, before + 1, `${tc.name} must send one short help reply`);
+    const reply = f.sent.at(-1)!;
+    assert.equal(reply.message.kind, "text");
+    assert.match((reply.message as { text: string }).text, /Use \/songs to practise/);
+  }
+  assert.equal(f.speechCalls(), 0);
+
   // /help remains a supported command.
+  const beforeHelp = f.sent.length;
   assert.equal((await f.webhook(f.message("/help", 4090))).status, 200);
   await f.bot.tick();
+  assert.equal(f.sent.length, beforeHelp + 1);
   assert.ok(
-    f.sent.some(
-      (item) => item.message.kind === "text" && /Use \/songs to practise/.test(item.message.text),
-    ),
+    f.sent.at(-1)!.message.kind === "text" &&
+      /Use \/songs to practise/.test((f.sent.at(-1)!.message as { text: string }).text),
   );
 
   // Security and conflict guards remain strict: 403 invalid secret, 403 wrong bot, 409 conflict.

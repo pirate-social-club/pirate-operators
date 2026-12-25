@@ -2300,7 +2300,7 @@ const config :Workerd.Config=(extensions=[(modules=[
         (e) => e.method === "sendVoice" && e.chatId === "8001",
       );
       const currentPrompt = prompts.at(-1)!;
-      const expectedLine = currentPrompt.caption!.slice("Say it back:\n".length);
+      const expectedLine = currentPrompt.caption!.slice("Say it back with a voice message:\n".length);
       const fileId = `launcher-voice-ok-${step}`;
       voiceBlobs.set(fileId, makeOggBytes(fileId));
       voiceTranscripts.set(fileId, expectedLine);

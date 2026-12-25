@@ -67,10 +67,10 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "The prize drawing isn’t working. The site keeps trying.2dNew",
       "Removing old practice history isn’t working. The site keeps trying. Reason: practice_cleanup_unfinished_take_incomplete.2dNew",
       "2 dances to review. The first expires in 4 days.2dNew",
-      "Your .eth page wasn’t renewed for two days. If this goes on, it stops opening. Look at its name in setup’s Settings.2dNew",
+      "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.2dNew",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2dNew",
-      "New posts are waiting because the posting account has too little ETH; add funds in setup’s Settings.2dNew",
-      "Speech was refused; check ElevenLabs in setup’s Settings, and your credits or limit.2dNew",
+      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.2dNew",
+      "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.2dNew",
       "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.2dNew",
       "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.2dNew",
       "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3dNew",
@@ -94,10 +94,10 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "The prize drawing isn’t working. The site keeps trying.2d",
       "Removing old practice history isn’t working. The site keeps trying. Reason: practice_cleanup_unfinished_take_incomplete.2d",
       "2 dances to review. The first expires in 4 days.2d",
-      "Your .eth page wasn’t renewed for two days. If this goes on, it stops opening. Look at its name in setup’s Settings.2d",
+      "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.2d",
       "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server.2d",
-      "New posts are waiting because the posting account has too little ETH; add funds in setup’s Settings.2d",
-      "Speech was refused; check ElevenLabs in setup’s Settings, and your credits or limit.2d",
+      "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.2d",
+      "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.2d",
       "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.2d",
       "A removed video is gone from this site, but not yet from storage or the public record. The site keeps trying.2d",
       "Your video couldn’t be posted. It was shorter than your part of the song. Post a longer one.3d",
@@ -216,23 +216,25 @@ test("a visitor's bell has no dot and asks for nothing", async ({ page }) => {
   expect(state.events.filter((event) => event.path === "/api/notifications")).toEqual([]);
 });
 
-test("owner posting, speech and live disk notices also appear in Arabic with rtl attributes", async ({ page }) => {
+test("owner posting, speech, .eth renewal and live disk notices also appear in Arabic with rtl attributes", async ({ page }) => {
   await serve(page, true, false, true, "strict-origin", {
     ...options(),
     notifications: [
       { kind: "posting_funds_low", id: "1", at: Date.now() - hour },
       { kind: "speech_refused", id: "3", at: Date.now() - 2 * hour },
-      { kind: "site_job_failing", id: "live_storage:2", at: Date.now() - 3 * hour, job: "live_storage", reason: "live_disk_full" },
+      { kind: "site_job_failing", id: "ens_page:1", at: Date.now() - 3 * hour, job: "ens_page" },
+      { kind: "site_job_failing", id: "live_storage:2", at: Date.now() - 4 * hour, job: "live_storage", reason: "live_disk_full" },
     ],
   });
   await page.goto(origin + "/?lang=ar#/notifications");
   const rows = page.getByRole("list", { name: "Activity" }).getByRole("listitem");
   await expect(rows).toHaveText([
-    "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ أضف رصيدًا في Settings بالإعداد.1hNew",
-    "رُفضت خدمة الكلام؛ تحقّق من ElevenLabs في Settings بالإعداد، ومن رصيدك أو الحد المسموح به.2hNew",
-    "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.3hNew",
+    "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد.1hNew",
+    "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر.2hNew",
+    "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها.3hNew",
+    "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.4hNew",
   ]);
-  for (let i = 0; i < 3; i++) {
+  for (let i = 0; i < 4; i++) {
     const label = rows.nth(i).locator('[lang="ar"][dir="rtl"]');
     await expect(label).toHaveCount(1);
   }

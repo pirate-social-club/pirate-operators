@@ -2099,6 +2099,9 @@ test("community-telegram-service binds credentials to immutable generation files
       secretsByBot.set(bot.id, String(parsed.secret_token ?? ""));
       return Response.json({ ok: true, result: true });
     }
+    if (method === "setMyCommands") {
+      return Response.json({ ok: true, result: true });
+    }
     if (method === "deleteWebhook") {
       secretsByBot.delete(bot.id);
       return Response.json({ ok: true, result: true });
@@ -2467,6 +2470,9 @@ test("wizard-managed Telegram DO alarm re-arms on transient 503/throw and comple
     }
     if (method === "setWebhook") {
       webhookSecret = String(parsed.secret_token ?? "");
+      return Response.json({ ok: true, result: true });
+    }
+    if (method === "setMyCommands") {
       return Response.json({ ok: true, result: true });
     }
     if (method === "deleteWebhook") {

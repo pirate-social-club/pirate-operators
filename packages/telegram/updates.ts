@@ -30,6 +30,7 @@ export type TelegramUpdate = {
   | { kind: "callback"; token: string; queryId: string }
   | { kind: "voice"; voice: TelegramVoiceInput; replyMessageId: number }
   | { kind: "invalid_voice" }
+  | { kind: "unsupported_private" }
 );
 const integer = (value: unknown, min = 1) => {
   telegramCheck(
@@ -134,9 +135,15 @@ export function parseTelegramUpdate(
         typeof voice.file_unique_id === "string" &&
         voice.file_unique_id.length > 0 &&
         voice.file_unique_id.length <= 256 &&
-        (voice.mime_type === undefined || voice.mime_type === "audio/ogg"),
+        (voice.mime_type === undefined || typeof voice.mime_type === "string"),
       "telegram_voice_invalid",
     );
+    if (
+      voice.mime_type !== undefined &&
+      voice.mime_type.split(";", 1)[0].trim().toLowerCase() !== "audio/ogg"
+    ) {
+      return { id, actor, messageId, kind: "unsupported_private" };
+    }
     return {
       id,
       actor,
@@ -152,27 +159,25 @@ export function parseTelegramUpdate(
       },
     };
   }
-  telegramCheck(
-    typeof message.text === "string",
-    "telegram_update_unsupported",
-  );
+  if (typeof message.text !== "string") {
+    return { id, actor, messageId, kind: "unsupported_private" };
+  }
   const trimmed = message.text.trim();
   const match =
-    /^\/(start|songs|resume|download|rewards|connect|settings|history|website|stop|help)(?:\s*)$/.exec(
+    /^\/(start|songs|resume|download|rewards|connect|settings|history|website|stop|help)(?:@[A-Za-z0-9_]{3,64})?(?:[ \t]+([A-Za-z0-9_-]{1,64}))?$/i.exec(
       trimmed,
     );
-  if (!match) {
-    telegramCheck(
-      !trimmed.startsWith("/"),
-      "telegram_command_unsupported",
-    );
-    telegramCheck(false, "telegram_update_unsupported");
+  const command = match?.[1]?.toLowerCase() as
+    | Extract<TelegramUpdate, { kind: "command" }>["command"]
+    | undefined;
+  if (!command || (match?.[2] && command !== "start")) {
+    return { id, actor, messageId, kind: "unsupported_private" };
   }
   return {
     id,
     actor,
     messageId,
     kind: "command",
-    command: match[1] as Extract<TelegramUpdate, { kind: "command" }>["command"],
+    command,
   };
 }

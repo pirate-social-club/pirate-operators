@@ -82,7 +82,7 @@ function makeRecordingTransport() {
         },
       });
     }
-    if (parsed.pathname.endsWith("/setWebhook")) {
+    if (parsed.pathname.endsWith("/setWebhook") || parsed.pathname.endsWith("/setMyCommands")) {
       return Response.json({ ok: true, result: true });
     }
     if (/\/send(Message|Audio)$/.test(parsed.pathname)) {

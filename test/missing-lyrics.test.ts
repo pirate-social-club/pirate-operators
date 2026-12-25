@@ -203,7 +203,7 @@ test("one missing lyrics file stops nothing, and the bot still knows a song behi
     first = await songs();
   assert.equal(first.buttons.length, 2);
   // The newest song is listed first.
-  assert.match((await bot.press(first.list, first.buttons[1]!)).text, /^Say it back:\n/);
+  assert.match((await bot.press(first.list, first.buttons[1]!)).text, /^Say it back with a voice message:\n/);
   // This bot links no accounts, so it knows no rewards and names no song for them.
   const help = "Use /songs to practise, /stop to end a lesson, or /download to save the current song.",
     noRewards = async () => {
@@ -286,7 +286,7 @@ test("one missing lyrics file stops nothing, and the bot still knows a song behi
   await t.test("the bot finds it behind a hundred newer songs", async () => {
     await postNewer(f, proof.post, 100);
     assert.equal((await feed())[older], undefined, "the feed lists the newest hundred only");
-    assert.match((await bot.press(listed.list, listed.buttons[1]!)).text, /^Say it back:\n/);
+    assert.match((await bot.press(listed.list, listed.buttons[1]!)).text, /^Say it back with a voice message:\n/);
     await chosen();
   });
 
@@ -327,7 +327,7 @@ test("a bot that starts anew answers while the chain is only slow to confirm", {
   const list = await bot.say("/start"),
     [song] = list.buttons.filter((button) => button.callback_data);
   assert.ok(song, list.text);
-  assert.match((await bot.press(list, song)).text, /^Say it back:\n/);
+  assert.match((await bot.press(list, song)).text, /^Say it back with a voice message:\n/);
 });
 
 // Only the clock, the timers and the gateways are simulated.
