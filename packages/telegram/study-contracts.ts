@@ -50,6 +50,8 @@ export interface TelegramCatalogPort {
     grant: TelegramGrant | null,
   ): Promise<TelegramSong>;
   lines(song: StudySong): Promise<StudyLine[]>;
+  /** Local withdrawal check, without reading the chain. */
+  withdrawn?(postId: string): Promise<boolean>;
   /** Read an admitted/cached prompt recording; never start paid generation from this read. */
   referenceAudio(line: StudyLine): Promise<TelegramPublicAudio | null>;
 }

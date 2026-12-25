@@ -576,6 +576,8 @@ export async function hostedWizardFixture(
       bots: new Map<string, { id: string; username: string }>(),
       webhooks: new Map<string, string>(),
       getMeUnavailable: false,
+      getWebhookInfoUnavailable: false,
+      getWebhookInfoFailOnce: false,
       setWebhookUnavailable: false,
       setWebhookFailOnce: false,
       setWebhookApplyThenLoseOnce: false,
@@ -610,6 +612,20 @@ export async function hostedWizardFixture(
             ok: true,
             result: { id: Number(bot.id), is_bot: true, username: bot.username },
           }),
+          { status: 200, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (method === "getWebhookInfo") {
+        if (telegram.getWebhookInfoFailOnce) {
+          telegram.getWebhookInfoFailOnce = false;
+          return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
+        }
+        if (telegram.getWebhookInfoUnavailable)
+          return new Response(JSON.stringify({ ok: false, error_code: 503 }), { status: 503 });
+        if (!bot)
+          return new Response(JSON.stringify({ ok: false, error_code: 401 }), { status: 401 });
+        return new Response(
+          JSON.stringify({ ok: true, result: { url: telegram.webhooks.get(bot.id) ?? "" } }),
           { status: 200, headers: { "content-type": "application/json" } },
         );
       }

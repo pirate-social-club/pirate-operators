@@ -257,6 +257,8 @@ export function telegramPublishedCatalog(options: {
         (entry) => entry.line,
       );
     },
+    withdrawn: async (postId) =>
+      Boolean((await songChange(options.db, options.config.communityId, postId)).withdrawnAt),
     referenceAudio: options.referenceAudio,
   };
   return catalog;

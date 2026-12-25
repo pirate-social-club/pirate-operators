@@ -6,7 +6,7 @@
 import { Show, type ParentProps } from "solid-js";
 import { Button, buttonVariants, cn } from "../design-system.ts";
 import { CommunityIdentityCard } from "./community-images.tsx";
-import { SetupHeading, SetupKeyForm, SetupShell } from "./setup-shell.tsx";
+import { isArabic, SetupHeading, SetupKeyForm, SetupShell } from "./setup-shell.tsx";
 import { botName } from "./settings-values.ts";
 import type { TelegramError, TelegramRefusal } from "./telegram-step.ts";
 
@@ -31,6 +31,8 @@ export interface ConnectTelegramPageProps {
   busy?: boolean;
   /** This page's own error, or the runner's. */
   error?: TelegramError | TelegramRefusal;
+  /** Confirm taking over a bot already pointing to another site. */
+  onTakeOver?: () => void;
   onBack?: () => void;
   /** The step before the finish page: finish without Telegram. */
   onSkip?: () => void;
@@ -39,7 +41,14 @@ export interface ConnectTelegramPageProps {
 export function ConnectTelegramPage(props: ConnectTelegramPageProps) {
   const refusal = () => (typeof props.error === "object" ? props.error : undefined);
   const pageError = () => (typeof props.error === "string" ? props.error : undefined);
-  const message = () => refusal()?.message ?? (pageError() && TELEGRAM_ERRORS[pageError()!]);
+  const ar = () => isArabic();
+  const otherWebhook = () => refusal()?.otherWebhook;
+  const message = () =>
+    otherWebhook()
+      ? ar()
+        ? `هذا البوت يرسل الرسائل بالفعل إلى ${otherWebhook()}. استخدم بوتًا آخر.`
+        : `This bot already sends messages to ${otherWebhook()}. Use another bot.`
+      : refusal()?.message ?? (pageError() && TELEGRAM_ERRORS[pageError()!]);
   const inField = () => pageError() !== undefined && TELEGRAM_FIELD_ERRORS.includes(pageError()!);
   /** Only a fresh page shows the bot that is connected now. */
   const outdated = () => refusal()?.code === "web2_telegram_generation_changed";
@@ -66,6 +75,19 @@ export function ConnectTelegramPage(props: ConnectTelegramPageProps) {
         title="Connect Telegram"
         value={props.value}
       />
+      <Show when={otherWebhook() && props.onTakeOver}>
+        {(takeOver) => (
+          <div class="flex flex-wrap items-center justify-end gap-3" dir={ar() ? "rtl" : undefined} lang={ar() ? "ar" : undefined}>
+            <span class="text-sm text-muted-foreground">{ar() ? "هل توقّف الموقع القديم؟" : "Is the old site gone?"}</span>
+            <Button disabled={props.busy} onClick={takeOver()} size="sm" type="button" variant="outline">
+              {ar() ? "استخدم هذا البوت" : "Use this bot"}
+            </Button>
+          </div>
+        )}
+      </Show>
+      <p class="text-sm text-muted-foreground" dir={ar() ? "rtl" : undefined} lang={ar() ? "ar" : undefined}>
+        {ar() ? "يحتاج كل مجتمع إلى بوت خاص به." : "Each community needs its own bot."}
+      </p>
       <Show when={props.community}>
         {(community) => (
           <div class="grid gap-2">

@@ -181,6 +181,9 @@ test("a refused second token is shown and retried as entered, not as the earlier
   const settled = { message: "Refused.", code: "web2_telegram_input_invalid", settled: true };
   assert.equal(telegramShownError({ ...staged, error: settled }), settled);
   assert.equal(confirmsTelegramSave({ ...staged, error: settled }), false);
+  const inUse = { message: "", settled: true, otherWebhook: "other.example" };
+  assert.equal(telegramShownError({ ...staged, entered: true, error: inUse }), inUse);
+  assert.equal(confirmsTelegramSave({ ...staged, entered: true, error: inUse }), false);
   // An unsettled failure is checked first, with its own error still shown.
   const unsettled = { message: "This step did not complete.", settled: false };
   assert.equal(telegramShownError({ ...staged, requested: true, error: unsettled }), unsettled);

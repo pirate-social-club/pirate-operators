@@ -1453,7 +1453,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     retainConfirmedTelegramRequest(requestId);
     setConfirmedTelegram(requestId);
   }
-  async function saveTelegram() {
+  async function saveTelegram(takeOver = false) {
     if (telegramBusy()) return;
     const entered = telegramToken().trim();
     const tg = telegram();
@@ -1502,7 +1502,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setPendingTelegram(requestId);
     setTelegramToken("");
     const baseGeneration = tg?.generation ?? 0;
-    const outcome = await telegramAct("telegram-connect", { botToken: entered, requestId, baseGeneration }, (refused) => {
+    const outcome = await telegramAct("telegram-connect", { botToken: entered, requestId, baseGeneration, ...(takeOver ? { takeOver: true } : {}) }, (refused) => {
       // Nothing was saved, so the token stays. Another tab's bot needs a reload.
       if (refused.code !== "web2_telegram_generation_changed") setTelegramToken(entered);
     });
@@ -1526,7 +1526,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     clearPendingTelegramRequest();
     setPendingTelegram(null);
     setTelegramToken(entered);
-    setTelegramError(outcome.state === "declined" ? "rejected" : "unreachable");
+    setTelegramError(
+      outcome.state === "in-use" ? { message: "", settled: true, otherWebhook: outcome.otherWebhook }
+      : outcome.state === "declined" ? "rejected" : "unreachable",
+    );
   }
   async function disconnectTelegram() {
     const tg = telegram();
@@ -2915,6 +2918,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                           }
                     }
                     onContinue={() => void saveTelegram()}
+                    onTakeOver={() => void saveTelegram(true)}
                     onInput={(value) => {
                       setTelegramToken(value);
                       setTelegramError(undefined);
