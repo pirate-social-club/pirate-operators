@@ -91,10 +91,10 @@ class Machine:
         """Close any stuck forward release durably once this release has armed itself."""
         if not self.takeover:
             return
+        self.retire_boot_unit()
         for other, row in self.takeover:
             write(other, json.dumps({**row, "stage": "superseded", "supersededBy": self.release}))
         self.takeover = []
-        self.retire_boot_unit()
 
     def retire_boot_unit(self):
         pass

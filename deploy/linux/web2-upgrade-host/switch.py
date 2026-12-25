@@ -121,6 +121,10 @@ class Switch:
             self.h.save("stopped", True)
         self.down = True
         if self.h.active(self.web):
+            if self.h.done.get("priorActive") is False:
+                self.h.save("priorActive", True)
+                if self.h.done.get("priorDown") and self.h.site_up():
+                    self.h.save("priorDown", False)
             self.h.terminate(self.web)
         left = self.h.leftovers()
         if left:
