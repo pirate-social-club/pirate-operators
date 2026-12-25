@@ -5,8 +5,13 @@
 // kept list does not show at once, and private media reaching the shared store.
 import assert from "node:assert/strict";
 import test from "node:test";
+import { encodeFunctionData } from "viem";
+import { canonical } from "../packages/community/common.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
+import { postsAbi } from "../packages/community/post-chain.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import { PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
+import { videoManifest } from "../packages/community-media/video-post.ts";
 import { CommunityMedia, type CommunityMediaPorts } from "../services/community-media.ts";
 import { chainUnreachable } from "../services/public-chain-watch.ts";
 import { PublicResultStore } from "../services/public-result-store.ts";
@@ -259,8 +264,87 @@ test("a play under way and the next feed outlast the deletion of the local copy"
   assert.deepEqual([played.status, played.text], [206, new TextDecoder().decode(file.slice(2, 6))]);
   env.MEDIA = media;
   assert.deepEqual(await ask("/api/media/feed"), listed);
+  // Cold restore takes one fresh look at the chain before writing back to disk.
   const again = await ask(`/api/media/${id}/playback`);
-  assert.deepEqual([again.status, again.chainReads], [200, 0], "from the storage");
+  assert.equal(again.status, 200, "from the storage");
+  assert.ok(again.chainReads > 0, "fresh chain check before write-back");
+  assert.ok(await media.head(renditionKey!), "restored locally after fresh check");
+  const warm = await ask(`/api/media/${id}/playback`);
+  assert.deepEqual([warm.status, warm.chainReads], [200, 0], "restored copy stays warm");
+});
+
+test("an externally hidden clip is refused and never written back even while proof reuse is warm", { timeout: 240_000 }, async (t) => {
+  const { f, ids } = await publishedClips(1);
+  t.after(f.close);
+  const { env, db } = f.application,
+    config = f.application.configuration(),
+    id = ids[0]!,
+    repository = new MediaRepository(db, config.communityId),
+    media = env.MEDIA;
+  const record = await repository.get(id),
+    renditionKey = record.renditionKey!,
+    file = new Uint8Array(await (await media.get(renditionKey))!.arrayBuffer());
+  f.chain.contents.set(record.videoPost!.video.uri.slice(7), file);
+  const ask = async (path: string) => {
+    const start = f.chain.rpcMethods.length,
+      response = await f.application.fetch(path),
+      text = await response.text();
+    return { status: response.status, text, chainReads: f.chain.rpcMethods.length - start };
+  };
+  assert.equal((await ask("/api/media/feed")).status, 200);
+  const refreshes: Promise<unknown>[] = [];
+  env.PUBLIC_RESULTS = new PublicResultStore({ now: Date.now, unreachable: chainUnreachable, places: { playback: 8, clips: 2 } });
+  env.LIVE_WAIT_UNTIL = (work) => { refreshes.push(work); };
+  await ask("/api/media/feed");
+  await Promise.all(refreshes);
+  const warmBefore = await ask(`/api/media/${id}/playback`);
+  assert.deepEqual([warmBefore.status, warmBefore.chainReads], [200, 0]);
+
+  // Drop the local file, then hide the clip on-chain while leaving D1 and PUBLIC_RESULTS untouched.
+  await media.delete(renditionKey);
+  await repository.noteTrimmed(record);
+  const hiddenBytes = new TextEncoder().encode(
+    canonical(videoManifest(record, config, record.videoPost!, true)),
+  );
+  const hiddenPin = await preparePin(hiddenBytes, "application/json");
+  f.chain.contents.set(hiddenPin.uri.slice(7), hiddenBytes);
+  const txHash = await f.chain.client.sendRawTransaction({
+    serializedTransaction: await web2Publisher.signTransaction({
+      chainId: 6343,
+      type: "eip1559",
+      nonce: await f.chain.client.getTransactionCount({
+        address: web2Publisher.address,
+        blockTag: "pending",
+      }),
+      gas: 1_000_000n,
+      maxFeePerGas: 10_000_000_000n,
+      maxPriorityFeePerGas: 0n,
+      to: config.postsContract,
+      data: encodeFunctionData({
+        abi: postsAbi,
+        functionName: "publishRevision",
+        args: [
+          config.communityId,
+          record.videoPost!.postId,
+          1n,
+          BigInt(config.configurationRevision),
+          record.videoPost!.authorId,
+          1,
+          hiddenPin.sha256,
+          hiddenPin.uri,
+        ],
+      }),
+    }),
+  });
+  const receipt = await f.chain.client.waitForTransactionReceipt({ hash: txHash });
+  assert.equal(receipt.status, "success");
+  await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
+
+  const refused = await ask(`/api/media/${id}/playback`);
+  assert.equal(refused.status, 503);
+  assert.equal((JSON.parse(refused.text) as { error?: string }).error, "video_post_unavailable");
+  assert.ok(refused.chainReads > 0);
+  assert.equal(await media.head(renditionKey), null, "hidden clip must never be written back");
 });
 
 test("a clip removed by its author or the community owner leaves the kept answers at once", { timeout: 240_000 }, async (t) => {
