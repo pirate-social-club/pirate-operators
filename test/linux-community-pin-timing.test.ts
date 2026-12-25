@@ -986,6 +986,7 @@ test("N1 regression: 200 replay with multiple intermediate config reads still en
     onTiming: (e) => replayTimings.push(e),
     pins: {
       video: async () => { throw Error("unexpected_video_request"); },
+      held: async () => { throw Error("unexpected_held_question"); },
       pin: async () => ({ state: "absent" }),
       remove: async () => { throw Error("unexpected_pin_removal"); },
       lost: async () => { throw Error("unexpected_lost_question"); },

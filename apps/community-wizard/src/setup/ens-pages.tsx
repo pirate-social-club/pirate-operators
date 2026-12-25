@@ -1,4 +1,4 @@
-// The ENS name on online Status. It is chosen in host setup, so it is only
+// The ENS name in Settings. It is chosen in host setup, so it is only
 // shown here. Publish happens on the owner's click and never by itself. The
 // server checks the name and the exact page again.
 import { createSignal, Match, Show, Switch } from "solid-js";
@@ -12,9 +12,8 @@ import {
   type EnsBlocked,
   type EnsFix,
 } from "./ens-mirror-model.ts";
-import { EnsLogo } from "./setup-marks.tsx";
 import { RecordRow } from "./setup-pages.tsx";
-import { NameRow, SetupAction, SetupBack, SetupHeading, SetupShell, type SetupLinkLine } from "./setup-shell.tsx";
+import { SetupAction, SetupBack, SetupHeading, SetupShell, type SetupLinkLine } from "./setup-shell.tsx";
 import { StateText } from "./setup-states.tsx";
 
 export type EnsPublishState =
@@ -31,29 +30,6 @@ export interface EnsNameProps {
   check?: EnsCheckOutcome | null;
   /** Renewal keeps failing. The page says what to do. */
   attention?: boolean;
-}
-
-/** A published name still opens nothing, or another page, while its record is
- * known to be wrong or something blocks the page. */
-const rowProblem = (props: EnsNameProps & { blocked?: EnsBlocked }) =>
-  !props.content
-    ? "Not published"
-    : props.attention || props.blocked || props.check === "elsewhere" || props.check === "missing"
-      ? "Needs attention"
-      : undefined;
-
-/** One row on Status that opens the page. */
-export function EnsRow(props: EnsNameProps & { blocked?: EnsBlocked; onOpen?: () => void }) {
-  return (
-    <NameRow
-      icon={<EnsLogo class="size-5" />}
-      label="ENS name"
-      name={props.name}
-      onOpen={props.onOpen}
-      openLabel={`Open ${props.name}`}
-      problem={rowProblem(props)}
-    />
-  );
 }
 
 export function EnsPage(

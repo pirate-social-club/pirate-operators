@@ -713,6 +713,7 @@ test("installed authority blocks payment overrides and rechecks the operator bef
     ...f.env, ...app, KARAOKE_SIGNER_PRIVATE_KEY: hashJson("inert-offline-binding"),
     SPEECH_BUDGET: {} as NonNullable<CommunityEnv["SPEECH_BUDGET"]>,
     KARAOKE_OPERATOR: { async fetch(url: string) {
+      if (url === "http://service/practice-cleanup") return Response.json({});
       assert.equal(url, "http://service/quicknet-karaoke-authority");
       if (lost) throw Error("lost authority reply");
       return quicknetOperatorAuthority(remote);

@@ -26,6 +26,7 @@ test("native fragment views preserve song permalinks and refuse unknown destinat
   for (const hash of [
     "#account",
     "#/wallet",
+    "#/telegram",
     "#/songs/unknown",
     "#app-content",
     "#video-1",

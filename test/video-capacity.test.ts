@@ -1,22 +1,29 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import { request as http } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
+import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
+import { openCommunityPinExecutor } from "../deploy/linux/community-publication-pins.ts";
 import { communityPinSocket } from "../deploy/linux/community-release-path.ts";
 import { listenCommunityRelease } from "../deploy/linux/community-release-socket.ts";
 import { postRoomAfterUpgrade, readPostRoom } from "../deploy/linux/community-post-room.ts";
 import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
 import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, postRoom, readMediaDisk, uploadsLeave } from "../packages/community-media/room.ts";
 import { CommunityError } from "../packages/community/common.ts";
+import { VIDEO_HELD_PATH, VIDEO_PIN_PATH } from "../packages/community-media/video-pin.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { BoundMediaProcessor, communityMediaRender } from "../packages/community-media/processor-transport.ts";
-import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS } from "../packages/community-media/validation.ts";
+import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS, sha256 } from "../packages/community-media/validation.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import { publicIpfsCache, publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
 import { actor, fixture, reviewer } from "./community-media-fixture.ts";
 import { socketFetch } from "./fixtures/community-pin-socket.ts";
+import { communityStorageHost } from "./fixtures/community-storage-host.ts";
+import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import { ownerSongFixture } from "./fixtures/owner-song-job.ts";
 
 const upload = {
@@ -75,6 +82,7 @@ async function videos(t: TestContext) {
         objects.delete(cid);
         return Response.json({ removed: true });
       }
+      if (message.action === "held") return Response.json({ storage: "held" });
       objects.set(cid, new Uint8Array(frame, offset));
       return Response.json({ retained: message.intent });
     },
@@ -182,13 +190,16 @@ test("where the host knows its disk, dances fill the disk and not a fixed number
   const f = await videos(t);
   f.ports.quota.bytesPerCommunity = 1;
   const one = f.source.length + MAX_MEDIA_BYTES; // An upload and its copy.
-  let free: number | undefined = 2 * one;
+  // Beside two uploads, the room for one more that only the owner may use.
+  let free: number | undefined = 2 * one + 2 * MAX_MEDIA_BYTES;
   f.service.ports.room = async () => free;
   await f.publish("dance_video_1", true);
   await f.publish("dance_video_2", true);
   await f.publish("dance_video_3", true);
-  await f.reserve({ ...upload, requestId: "arriving_1" });
-  await f.reserve({ ...upload, requestId: "arriving_2" });
+  for (const requestId of ["arriving_1", "arriving_2"]) {
+    const { id } = await f.reserve({ ...upload, requestId });
+    await f.service.upload(id, actor, f.source);
+  }
   const next = { ...upload, requestId: "arriving_3" };
   await assert.rejects(f.reserve(next), /^Error: media_capacity_full$/);
   free = 0;
@@ -201,7 +212,7 @@ test("where the host knows its disk, dances fill the disk and not a fixed number
 
 test("the operator hears that there is no room for videos until there is again", async (t) => {
   const f = await videos(t);
-  let clock = 0, free: number | undefined = 3 * MAX_MEDIA_BYTES;
+  let clock = 0, free: number | undefined = 5 * MAX_MEDIA_BYTES;
   f.service.ports.room = async () => free;
   const jobs = new ScheduledJobs(() => clock, () => {}),
     look = async () => {
@@ -214,7 +225,7 @@ test("the operator hears that there is no room for videos until there is again",
   await assert.rejects(f.reserve({ ...upload, requestId: "no_room_left" }), /^Error: media_capacity_full$/);
   await look();
   assert.deepEqual(await look(), ["media_space"]);
-  free = 3 * MAX_MEDIA_BYTES;
+  free = 5 * MAX_MEDIA_BYTES;
   assert.deepEqual(await look(), []);
   // A host that does not say leaves the fixed limit, and that is told as well.
   free = undefined;
@@ -499,25 +510,21 @@ test("community and byte ceilings apply independently, including competing inten
     f.service.reserve(other, { ...f.intent, ...upload, requestId });
   f.ports.quota.bytesPerCommunity = f.source.length;
   await assert.rejects(reserve("too_many_bytes"), /media_capacity_full/);
-  f.ports.quota.bytesPerCommunity *= 4;
-  const take = await f.ready({ requestId: "private_take" });
-  f.ports.quota.perCommunity = 2;
-  const results = await Promise.allSettled([
-    reserve("compete_1"),
-    reserve("compete_2"),
-  ]);
-  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
-  await assert.rejects(
-    f.reserve({ requestId: "overlapping_activity" }),
-    /media_capacity_full/,
-  );
-  await f.service.withdraw(take.id, actor);
+  f.ports.quota.bytesPerCommunity *= 8;
+  // A finished take that is not handed in holds no place, and a reservation
+  // without a file holds none either. Of two files only one gets the last place.
+  await f.ready({ requestId: "private_take" });
   f.ports.quota.perCommunity = 1;
+  const both = await Promise.all([reserve("compete_1"), reserve("compete_2")]);
+  const results = await Promise.allSettled(both.map(({ id }) => f.service.upload(id, other, f.source)));
+  assert.equal(results.filter((r) => r.status === "fulfilled").length, 1);
+  await assert.rejects(f.reserve({ requestId: "overlapping_activity" }), /^Error: media_capacity_full_community$/);
   await assert.rejects(
     f.repository.reserve(
       {
         ...post,
         id: crypto.randomUUID(),
+        accountId: "third-learner",
         requestId: "released_copy",
         performance: { referenceId: null },
         state: "publishing",
@@ -627,6 +634,223 @@ test("the local copy of a video stays until its pinned copy was read back", asyn
   reads = 0;
   await sweeps(3);
   assert.equal(reads, 0);
+});
+
+// How a gateway's answer can still cost the last copy of a video:
+// 1. The bucket in use does not have the file: it was changed, or the file went there.
+// 2. The storage does not answer, or there is no pin service, and that counts as a yes.
+// 3. The bucket has it, but nobody can read it from outside, and it goes all the same.
+// 4. The question is repeated every minute, or never again.
+// 5. The file stays, but its bytes no longer count, so uploads are promised its room.
+// 6. A pin that is not finished, or not of the whole file, counts as the file, or
+//    an answer that is cut off, says more or names the file twice.
+// 7. The bucket is changed while the file is read back, and the old answer deletes it.
+// 8. Noting the deletion makes the record another one, so a play under way fails.
+test("the local copy of a video stays until the bucket in use has the file", async (t) => {
+  const f = await videos(t);
+  const post = await f.publish("ordinary_video");
+  const { uri } = post.videoPost!.video, cid = uri.slice(7);
+  const file = f.objects.get(cid)!;
+
+  // The real pin service and vault. Only Filebase is simulated, a bucket for each token.
+  const installationId = "fixture-video-own-copy";
+  const host = await communityStorageHost(installationId);
+  t.after(() => host.close());
+  const buckets: Record<string, string[]> = { "earlier-bucket": [cid], "bucket-in-use": [] };
+  let offline = false, answer: (() => Response) | undefined;
+  const asked: string[] = [];
+  const send = async (request: Request) => {
+    const url = new URL(request.url), token = request.headers.get("authorization")!.slice("Bearer ".length);
+    assert.equal(url.pathname, "/api/v0/pin/ls", "the question changes nothing in the bucket");
+    if (url.searchParams.has("arg")) {
+      asked.push(token);
+      if (answer) return answer();
+    }
+    return offline ? new Response(null, { status: 503 }) : filebasePinLs(url, buckets[token]!);
+  };
+  const { lease, channel } = host, stateRoot = join(host.root, "pins");
+  const vault = await openCommunityMediaVault({ stateRoot, lease, channel, keyRef: "community-media", keyGeneration: 1, installationId, send });
+  for (const [index, token] of Object.keys(buckets).entries())
+    assert.equal((await vault.checkAndSave({ requestId: `${index}`.repeat(32), token, baseGeneration: index || null })).state, "saved");
+  const pins = await openCommunityPinExecutor({ stateRoot, lease, vault, installationId, send });
+  t.after(() => pins.close());
+  const video = f.service.ports.video!, { config } = video.posting();
+  const service = (request: Request) => pins.held(request, config);
+
+  const notices: string[] = [];
+  t.mock.method(console, "warn", (line: string) => {
+    const { event, mediaId } = JSON.parse(line);
+    assert.equal(mediaId, post.id);
+    notices.push(event);
+  });
+  f.ports.quota.bytesPerCommunity = post.rendition!.bytes + f.source.length - 1;
+  let uploads = 0;
+  const reserveNext = () => f.reserve({ ...upload, requestId: `room_probe_${++uploads}` });
+  /** A day later: three sweeps, one of which asks. */
+  const nextDay = async () => {
+    f.setNow(f.now() + (notices.length ? 86_400_000 : PUBLIC_RETENTION_MS));
+    for (let i = 0; i < 3; i++) await f.service.recover();
+    return notices.at(-1);
+  };
+  const kept = async (when: string) => {
+    assert.ok(await f.media.head(post.renditionKey!), when);
+    await assert.rejects(reserveNext(), /^Error: media_capacity_full$/, when);
+  };
+
+  video.pin = service;
+  assert.equal(await nextDay(), "video_missing_in_storage");
+  await kept("only the earlier bucket and the gateway have it");
+  buckets["bucket-in-use"] = [cid];
+  offline = true;
+  assert.equal(await nextDay(), "video_storage_unconfirmed");
+  await kept("the storage does not answer");
+  offline = false;
+  video.pin = async () => { throw Error("no pin service"); };
+  assert.equal(await nextDay(), "video_storage_unconfirmed");
+  await kept("the pin service does not answer");
+  video.pin = service;
+  f.objects.delete(cid);
+  assert.equal(await nextDay(), "video_pinned_copy_unreadable");
+  await kept("nobody can read it from outside");
+  f.objects.set(cid, file);
+  const pin = (Type: string, status = 200) => () => Response.json({ Keys: { [cid]: { Type } } }, { status });
+  const entry = `"${cid}":{"Type":"recursive"}`, text = (body: string) => () => new Response(body);
+  for (const [when, found] of [["accepted", pin("recursive", 202)], ["first block only", pin("direct")], ["part of another", pin("indirect")],
+    ["cut off after the entry", text(`{"Keys":{${entry},`)], ["more than the list", text(`{"Keys":{${entry}},"Status":"pinning"}`)],
+    ["named twice", text(`{"Keys":{${entry},${entry}}}`)]] as const) {
+    answer = found;
+    assert.equal(await nextDay(), "video_storage_unconfirmed");
+    await kept(when);
+  }
+  answer = undefined;
+  const { transport } = video.reads;
+  video.reads.transport = (request) => {
+    buckets["bucket-in-use"] = [];
+    return transport!(request);
+  };
+  assert.equal(await nextDay(), "video_missing_in_storage");
+  await kept("the bucket changed during the reading");
+  video.reads.transport = transport;
+  buckets["bucket-in-use"] = [cid];
+  assert.equal(notices.length, 11, "one try a day");
+
+  const { revision } = await f.repository.get(post.id);
+  await nextDay();
+  assert.equal(notices.length, 11);
+  assert.equal((await f.repository.get(post.id)).revision, revision);
+  assert.equal(await f.media.head(post.renditionKey!), null);
+  assert.equal((await reserveNext()).state, "uploading");
+  assert.equal((await f.play(post.id))?.status, 206);
+  assert.deepEqual(new Set(asked), new Set(["bucket-in-use"]));
+});
+
+test("videos that stay for good keep no other from its turn, however long a round of all pages takes", async (t) => {
+  const f = await videos(t);
+  const posts = [await f.publish("video_one"), await f.publish("video_two"), await f.publish("video_three")]
+    .sort((a, b) => (a.id < b.id ? -1 : 1));
+  const last = posts[2]!, video = f.service.ports.video!;
+  t.mock.method(console, "warn", () => {});
+  // The two that come first are only in a former bucket.
+  video.pin = async (request) => {
+    const frame = await request.arrayBuffer();
+    const { message } = JSON.parse(new TextDecoder().decode(frame.slice(4)));
+    return Response.json({ storage: message.scope.postId === last.videoPost!.postId ? "held" : "missing" });
+  };
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  for (let round = 0; round < 3; round++) {
+    await f.service.recover();
+    f.setNow(f.now() + 86_400_000);
+  }
+  const there = await Promise.all(posts.map(async (post) => !!(await f.media.head(post.renditionKey!))));
+  assert.deepEqual(there, [true, true, false]);
+});
+
+test("a video whose deletion fails waits a day behind the others, with one notice", async (t) => {
+  const f = await videos(t);
+  const posts = [await f.publish("video_one"), await f.publish("video_two"), await f.publish("video_three")]
+    .sort((a, b) => (a.id < b.id ? -1 : 1));
+  const first = posts[0]!, { bucket } = f.ports;
+  const notices: unknown[] = [];
+  t.mock.method(console, "warn", (line: string) => {
+    const { event, mediaId } = JSON.parse(line);
+    notices.push([event, mediaId]);
+  });
+  let broken = true, tries = 0;
+  f.ports.bucket = new Proxy(bucket, {
+    get(real, name) {
+      const value: unknown = Reflect.get(real, name);
+      if (typeof value !== "function") return value;
+      if (name !== "delete") return value.bind(real);
+      return async (keys: string | string[]) => {
+        if (keys === first.renditionKey) {
+          tries++;
+          if (broken) throw Error("storage failed");
+        }
+        return real.delete(keys);
+      };
+    },
+  });
+  const there = () => Promise.all(posts.map(async (post) => !!(await f.media.head(post.renditionKey!))));
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  for (let sweep = 0; sweep < 3; sweep++) await f.service.recover();
+  assert.deepEqual(await there(), [true, false, false]);
+  assert.equal(tries, 1);
+  assert.deepEqual(notices, [["video_local_copy_not_deleted", first.id]]);
+  broken = false;
+  f.setNow(f.now() + 86_400_000);
+  await f.service.recover();
+  assert.deepEqual(await there(), [false, false, false]);
+  assert.equal(notices.length, 1);
+});
+
+// How one slow deletion can hold up the scheduler: each step has a limit of its own,
+// and together they outlast its 30 seconds, or a step is not ended at all.
+test("both questions and the reading of one deletion share one time limit", { timeout: 90_000 }, async (t) => {
+  const f = await videos(t);
+  const post = await f.publish("ordinary_video"), video = f.service.ports.video!;
+  const notices: string[] = [];
+  t.mock.method(console, "warn", (line: string) => notices.push(JSON.parse(line).event));
+  video.pin = async () => {
+    await new Promise((resolve) => setTimeout(resolve, 4_500));
+    return Response.json({ storage: "held" });
+  };
+  video.reads.transport = (request) =>
+    new Promise((_, reject) => {
+      request.signal.addEventListener("abort", () => reject(request.signal.reason), { once: true });
+    });
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  const begun = performance.now();
+  await f.service.recover();
+  const seconds = (performance.now() - begun) / 1000;
+  assert.ok(seconds < 18, `the sweep took ${seconds.toFixed(1)} s`);
+  assert.ok(await f.media.head(post.renditionKey!));
+  assert.deepEqual(notices, ["video_pinned_copy_unreadable"]);
+});
+
+test("a question that nobody waits for any more ends, and a pin that has begun does not", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "held-"));
+  t.after(() => rm(folder, { recursive: true }));
+  const key = join(folder, "readback");
+  for (const [path, ends] of [[VIDEO_HELD_PATH, true], [VIDEO_PIN_PATH, false]] as const) {
+    const begun = Promise.withResolvers<AbortSignal>(), finish = Promise.withResolvers<Response>();
+    const listener = await listenCommunityRelease(key, "https://fixture.test", (request) => {
+      begun.resolve(request.signal);
+      return finish.promise;
+    });
+    try {
+      const client = http({ socketPath: communityPinSocket(key), path, method: "POST", headers: { host: "fixture.test" } });
+      client.on("error", () => {});
+      client.end("x");
+      const signal = await begun.promise;
+      client.destroy();
+      if (ends && !signal.aborted) await once(signal, "abort", { signal: AbortSignal.timeout(5_000) });
+      if (!ends) await new Promise((resolve) => setTimeout(resolve, 200));
+      assert.equal(signal.aborted, ends);
+    } finally {
+      finish.resolve(new Response());
+      await listener.close();
+    }
+  }
 });
 
 test("a routine keeps its verified rendition, withdrawal retries cache erasure before releasing quota", async (t) => {
@@ -821,20 +1045,29 @@ test("a video waits for an empty wallet or a long row as long as it takes, and i
 
 test("a video that fails late is told to its author for thirty days, and then goes", async (t) => {
   const f = await videos(t);
-  const { id } = await f.reserve({ ...upload, requestId: "fails_late" });
-  await f.service.upload(id, actor, f.source);
+  // It has the parts of a video, so its file stays for another try.
+  const source = new TextEncoder().encode("....ftypisom....moov....");
+  const { id } = await f.reserve({
+    ...upload, requestId: "fails_late", bytes: source.length, recordingSha256: await sha256(source),
+  });
+  await f.service.upload(id, actor, source);
   f.setNow(f.now() + LONG);
   f.ports.processor = { render: async () => { throw new MediaError("media_video_invalid", 422); } };
   await f.service.process(id);
   const told = async () => (await f.repository.failedVideos(actor.accountId, 5)).map((video) => video.id);
-  await f.service.recover();
-  assert.deepEqual(await told(), [id]);
-  const status = await f.service.status(id, actor);
-  assert.deepEqual([status.state, status.canRetry], ["failed", true]);
-  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  const files = async () => (await f.media.list({ prefix: f.service.prefix(id) })).objects.length;
+  for (const later of [0, PUBLIC_RETENTION_MS - 1]) {
+    f.setNow(f.now() + later);
+    await f.service.recover();
+    assert.deepEqual(await told(), [id]);
+    const status = await f.service.status(id, actor);
+    assert.deepEqual([status.state, status.canRetry], ["failed", true]);
+    assert.equal(await files(), 1);
+  }
+  f.setNow(f.now() + 1);
   await f.service.recover();
   assert.deepEqual(await told(), []);
-  assert.equal((await f.media.list({ prefix: f.service.prefix(id) })).objects.length, 0);
+  assert.equal(await files(), 0);
 });
 
 test("a waiting video whose song was withdrawn fails with that reason", async (t) => {

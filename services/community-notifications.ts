@@ -23,7 +23,7 @@ export async function communityNotificationsApi(
     /** Also the host of the community's videos. */
     dance: boolean;
     /** Work in the background that keeps failing. Only the controller sees it. */
-    failing?: () => { job: MaintenanceJob; since: number }[];
+    failing?: () => { job: MaintenanceJob; since: number; code?: string }[];
     controller?: () => Promise<string>;
     now?: () => number;
   },
@@ -73,11 +73,12 @@ export async function communityNotificationsApi(
       at: video.sealedAt ?? video.createdAt,
       ...(video.error ? { reason: video.error } : {}),
     })),
-    ...(operator ? failing : []).map(({ job, since }) => ({
+    ...(operator ? failing : []).map(({ job, since, code }) => ({
       kind: "site_job_failing" as const,
       id: `${job}:${since}`,
       at: since,
       job,
+      ...(code ? { reason: code } : {}),
     })),
     ...(operator ? removals : []).map(({ id, at }) => ({
       kind: "removal_unfinished" as const,

@@ -17,6 +17,7 @@ Start here. When another document conflicts with these, the release plan wins.
 - [Set up a new host](self-hosting/host-setup.md) — one command from the six release files to the attended Wizard, and the order of operator work around it.
 - [Upgrade your community](self-hosting/upgrade.md) — one command from a downloaded release to the new version, or back to the old one.
 - [Keep a copy away from the server](self-hosting/community-copy.md) — one command that pulls an encrypted copy of what only the server holds.
+- [What the private practice service keeps](practice-data.md) — every kind of record from Study and Karaoke, and when it is deleted.
 - [Bring a community back](self-hosting/community-return.md) — how such a copy becomes a running community on a new server.
 - [Linux runtime foundation candidate](self-hosting/linux-foundation-v1.md) — foundation Compose/runtime boundary.
 - [First-song acceptance status](self-hosting/checkpoint-1-pilot-delivery-20261114.md#first-song-acceptance-status) — single volatile VM-versus-live-staging status entry.

@@ -45,7 +45,7 @@ function beeFixture() {
   // Everything a feed POST puts on the wire: signer, slot, signature and body.
   const history: string[] = [], wire: string[] = [];
   const control = {
-    beforeFile: async (_digest: string) => {},
+    beforeFile: async (_digest: string, _signal: AbortSignal) => {},
     beforeFeedAck: async (_index: number) => {},
     soc: async (_signal: AbortSignal, commit:()=>Promise<Response>) => commit(),
     beforeChunk: async (): Promise<Response|void> => {},
@@ -71,7 +71,7 @@ function beeFixture() {
         control.active++;
         control.peak = Math.max(control.peak, control.active);
         try {
-          await control.beforeFile(reference);
+          await control.beforeFile(reference, init?.signal ?? request.signal);
           files.set(reference, body);
           ack.push(reference);
         } finally { control.active--; }
@@ -1595,6 +1595,7 @@ test("paid grace expiry keeps a verified prefix when the final upload never reac
   // Simulate a worker that went away before recording the third receipt.
   await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',reference=NULL "+
     "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(3)).run();
+  f.bee.control.beforeFile=async()=>{throw new Error("fixture_file_lost");};
   await f.interrupt(41_000);
   await f.worker().recover();
   assert.equal((await f.state()).current.replayPending,undefined);
@@ -2225,17 +2226,37 @@ test("paid grace expiry: a newer playlist whose feed write may have landed still
   assert.equal(f.bee.wire.length,2);
 });
 
-test("paid grace expiry: a segment that never arrived ends the replay there instead of losing it",async t=>{
-  const f=await crossing(t);
-  // Segment 3 reached Bee while segment 2 was still uploading.
-  await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',reference=NULL "+
-    "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).run();
-  await f.interrupt(41_000);
-  await f.worker().recover();
-  assert.equal((await f.state()).current.replayPending,undefined,"the confirmed recording was not recovered");
-  assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(1,true))]);
-  assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(1,true))));
-});
+// The host's page is lost while segment 2, which the site had accepted, is not stored yet.
+for (const storage of ["answers again","still refuses","never answers"] as const) {
+  test("paid grace expiry: an accepted segment gets one last try when storage "+storage,async t=>{
+    const f=await crossing(t);
+    // Segment 3 reached Bee while segment 2 was still uploading.
+    await f.db.prepare("UPDATE live_swarm_publication_events SET status='uploading',reference=NULL "+
+      "WHERE community_id=? AND broadcast_id=? AND path=?").bind(...f.scope,segment(2)).run();
+    const logged:string[]=[];
+    t.mock.method(console,"error",(line:unknown)=>{logged.push(String(line));});
+    if(storage==="still refuses") f.bee.control.beforeFile=async()=>{throw new Error("fixture_file_lost");};
+    // Only the service's own limit ends this one.
+    if(storage==="never answers") f.bee.control.beforeFile=(_digest,signal)=>new Promise((_,reject)=>{
+      signal.addEventListener("abort",()=>reject(signal.reason),{once:true});
+    });
+    const before=f.bee.started.length;
+    await f.interrupt(41_000);
+    await finishesWithin(f.worker().recover(),35_000,"the last try has no limit");
+    const {current,admission}=await f.state();
+    assert.equal(admission,"ended");
+    assert.equal(current.replayPending,undefined,"the confirmed recording was not recovered");
+    const kept=storage==="answers again" ? 3 : 1;
+    assert.deepEqual(f.bee.history,[render(manifest(1)),render(manifest(kept,true))]);
+    assert.deepEqual(await f.worker().readPlaylist(f.view),bytes(render(manifest(kept,true))));
+    const tries=f.bee.started.length-before;
+    assert.equal(tries,storage==="still refuses" ? 3 : 1);
+    await f.worker().recover();
+    assert.equal(f.bee.started.length-before,tries,"tried again after the close");
+    assert.deepEqual(logged.filter(line=>line.includes("live_replay_ends_at_gap")).map(line=>JSON.parse(line)),
+      kept===3 ? [] : [{level:"error",event:"live_replay_ends_at_gap",broadcastId:f.view.id,segments:1,lost:2}]);
+  });
+}
 
 for (const saved of ["never sent","sent and dropped","sent with a lost reply"] as const) {
   test("paid grace expiry: a feed write "+saved+" is settled, then the replay closes",async t=>{

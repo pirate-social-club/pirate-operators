@@ -49,6 +49,11 @@ const supportPaths = [
   // is when its line goes.
   "src/verification/verify-sheet.tsx",
   "src/verification/verify-sheet-locale.ts",
+  // The Telegram guest trial is a drawing with made-up answers. No site has it.
+  "src/telegram/account-settings.tsx",
+  "src/telegram/guest-trial-boundary.ts",
+  "src/telegram/guest-trial-contract.ts",
+  "src/telegram/guest-trial-route.tsx",
   // Management is drawn but not mounted, apart from its review queue and winners.
   "src/shell/management/account-pages.tsx",
   "src/shell/management/community-management.fixtures.ts",

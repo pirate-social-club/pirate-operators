@@ -11,6 +11,7 @@ import { StudyError } from "../packages/study/contracts.ts";
 import { studyV5PrivateHttp } from "../services/study-v5-http.ts";
 import { studyOperatorRoute } from "../services/study-operator.ts";
 import type { StudyEnv } from "../services/study-community.ts";
+import type { Store } from "../services/operator-store.ts";
 import type { StudyLesson, StudySong } from "../packages/study/lesson.ts";
 import type { StudyTranscript } from "../packages/study/speech-transcriber.ts";
 
@@ -44,9 +45,12 @@ export async function privateStudyV5Fixture(
     productionSpeech?: boolean;
     dailyUnits?: number;
     perAccountDailyUnits?: number;
+    /** The operator's own store, in place of the plain map. */
+    operatorStore?: Store;
   } = {},
 ) {
-  const f = await studyCommunityFixture(port);
+  const site = await studyCommunityFixture(port);
+  const f = { ...site, store: (options.operatorStore ?? site.store) as typeof site.store };
   const budget = speechRepairFixture({
     communityId: f.config.communityId,
     ...(options.dailyUnits === undefined

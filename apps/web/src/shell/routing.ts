@@ -7,7 +7,6 @@ export type AppView =
   | "account"
   | "publish"
   | "settings"
-  | "telegram"
   | "song"
   | "missing";
 export type ActivityRoute =
@@ -33,7 +32,6 @@ export function appView(hash: string): AppView {
       "account",
       "publish",
       "settings",
-      "telegram",
     ].includes(view)
     ? (view as AppView)
     : "missing";
@@ -106,7 +104,7 @@ export function fragmentNavigationHref(href: string, current?: URL): string {
     target.origin !== current.origin ||
     target.pathname !== current.pathname ||
     !(
-      /^#\/(?:community|songs|notifications|account|publish|settings|telegram|join)?$/.test(
+      /^#\/(?:community|songs|notifications|account|publish|settings|join)?$/.test(
         target.hash,
       ) ||
       target.hash.startsWith("#song-") ||

@@ -135,7 +135,9 @@ async function karaokeCommunity(
     KARAOKE_SIGNER_PRIVATE_KEY: keys[1],
     KARAOKE_PAYMENT_CHAIN_ID: "6343",
     KARAOKE_OPERATOR: {
-      fetch: async () => new Response("not_found", { status: 404 }),
+      fetch: async (url: string) => url === "http://service/practice-cleanup"
+        ? Response.json({})
+        : new Response("not_found", { status: 404 }),
     },
     COMMUNITY_SPEECH_SERVICE: {
       fetch: async (input: RequestInfo | URL, init?: RequestInit) => {

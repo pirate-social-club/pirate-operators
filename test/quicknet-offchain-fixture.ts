@@ -36,6 +36,7 @@ export async function offchainFixture(input: {
   const state = { fault: "", pendingId: "", reads: 0 };
   const binding = {
     async fetch(url: string, init: RequestInit) {
+      if (url === "http://service/practice-cleanup") return Response.json({});
       const { ticketId } = JSON.parse(String(init.body));
       const take = takes.get(ticketId);
       assert.ok(take);

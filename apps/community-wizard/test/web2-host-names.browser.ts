@@ -65,7 +65,7 @@ test("the owner opens one link, enters both names and sees what to set", async (
     const handshake = page.getByRole("region", { name: "Handshake name" });
     await expect(handshake.getByText("203.0.113.10", { exact: true })).toBeVisible();
     await expect(handshake.getByText("_443._tcp.club.example-name", { exact: true })).toBeVisible();
-    await expect(page.getByRole("region", { name: "ENS name" })).toContainText("publish this name from Status");
+    await expect(page.getByRole("region", { name: "ENS name" })).toContainText("publish this name from Settings");
     expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 
     await page.getByRole("button", { name: "Change" }).click();

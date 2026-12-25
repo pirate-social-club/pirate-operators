@@ -169,7 +169,12 @@ async function installation(managed = true, site?: Awaited<ReturnType<typeof web
       COMMUNITY_PRIVATE_PRACTICE_PROFILE_JSON: JSON.stringify(practice),
       KARAOKE_SIGNER_PRIVATE_KEY: hashText("inert"), SPEECH_BUDGET: {},
       ...(managed ? { DRAWING_SIGNER_PRIVATE_KEY: key } : {}),
-      KARAOKE_OPERATOR: { async fetch() { probes++; return quicknetOperatorAuthority(remote); } },
+      KARAOKE_OPERATOR: { async fetch(url: string) {
+        // The minute job also asks for a step of the clean-up. That is no probe.
+        if (url === "http://service/practice-cleanup") return Response.json({});
+        probes++;
+        return quicknetOperatorAuthority(remote);
+      } },
     } as unknown as CommunityEnv;
 
     // Whole seconds, ahead of the database clock that guards closing.

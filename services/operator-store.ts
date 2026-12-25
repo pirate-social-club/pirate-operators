@@ -4,6 +4,7 @@ import {
   type LinkedStudyBindingIndex,
 } from "./study-linked-binding-index.ts";
 
+import { practiceCleanupIndexes } from "./practice-cleanup.ts";
 import type {
   LinkedScope,
   WithdrawalSource,
@@ -48,6 +49,7 @@ export class Store {
     this.sql.exec(`CREATE INDEX IF NOT EXISTS records_unclassified_speech_lesson
       ON records(key) WHERE key>='studySpeech:' AND key<'studySpeech;'
         AND COALESCE(json_type(value,'$.parameters.lessonId'),'')!='text'`);
+    practiceCleanupIndexes(this.sql);
   }
   linkedWithdrawalSource(scope: LinkedScope): WithdrawalSource {
     const selected = this.withdrawalSources.filter(

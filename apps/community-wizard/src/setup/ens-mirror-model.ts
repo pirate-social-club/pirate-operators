@@ -114,7 +114,7 @@ export interface EnsPageState {
   blocked?: EnsBlocked;
   renewal?: string;
   renewalFix?: EnsFix;
-  /** Renewal does not recover by itself, so Status says so too. */
+  /** Renewal does not recover by itself, so Settings says so too. */
   attention?: true;
   /** Present only while there is something to publish and nothing blocks it. */
   publishInput?: EnsPublishInput;
@@ -157,6 +157,17 @@ export function ensPageState(view: Web2EnsMirrorView | null | undefined): EnsPag
         }
       : {}),
   };
+}
+
+/** What the name's row says is wrong. A published name still opens nothing, or
+ * another page, while its record is known to be wrong or something blocks the page. */
+export function ensRowProblem(
+  name: Pick<EnsPageState, "content" | "blocked"> & { check?: EnsCheckOutcome | null; attention?: boolean },
+): "Not published" | "Needs attention" | undefined {
+  if (!name.content) return "Not published";
+  return name.attention || name.blocked || name.check === "elsewhere" || name.check === "missing"
+    ? "Needs attention"
+    : undefined;
 }
 
 /** Refusals that prove nothing was published. For any other error, also a lost

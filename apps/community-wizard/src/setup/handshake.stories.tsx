@@ -1,11 +1,8 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, userEvent, within } from "storybook/test";
-import { HandshakePage, HandshakeRow, type HandshakeRecord } from "./handshake-pages.tsx";
-import { StatusPage } from "./setup-states.tsx";
-import { domain } from "./setup-story-fixtures.ts";
-import { TelegramRow } from "./telegram-pages.tsx";
+import { HandshakePage, type HandshakeRecord } from "./handshake-pages.tsx";
 
-// The Handshake name on online Status. Example values only.
+// The records of the Handshake name. Example values only.
 const meta = {
   title: "Wizard/Screens/Handshake name",
   tags: ["screen"],
@@ -21,23 +18,6 @@ const recordsFor = (host: string): HandshakeRecord[] => [
   { type: "TLSA", at: `_443._tcp.${host}`, value: `3 1 1 ${"5e".repeat(32)}` },
 ];
 
-export const LiveHandshakeRunning: Story = {
-  name: "live-handshake-running",
-  render: () => (
-    <StatusPage domain={domain} kind="live">
-      <TelegramRow />
-      <HandshakeRow name={name} onOpen={back} redirectRunning />
-    </StatusPage>
-  ),
-};
-export const LiveHandshakeNotRunning: Story = {
-  name: "live-handshake-not-running",
-  render: () => (
-    <StatusPage domain={domain} kind="live">
-      <HandshakeRow name={name} onOpen={back} redirectRunning={false} />
-    </StatusPage>
-  ),
-};
 export const Records: Story = {
   name: "handshake-records",
   render: () => <HandshakePage onBack={back} records={recordsFor(name)} />,

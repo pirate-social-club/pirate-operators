@@ -1,6 +1,6 @@
 import { FILES_LOST_PATH } from "../../packages/community/lost-files.ts";
 import { OWNER_PIN_REMOVE_PATH } from "../../packages/release/artifacts.ts";
-import { VIDEO_PIN_PATH, VIDEO_PIN_LIMIT } from "../../packages/community-media/video-pin.ts";
+import { VIDEO_HELD_PATH, VIDEO_PIN_PATH, VIDEO_PIN_LIMIT } from "../../packages/community-media/video-pin.ts";
 import assert from "node:assert/strict";
 import { chmod } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -58,7 +58,7 @@ export async function listenCommunityRelease(
         if (
           req.method !== "POST" ||
           req.headers.host !== origin.host ||
-          ![VIDEO_PIN_PATH, "/v1/owner-releases/pin", "/v1/owner-releases/pin/status", OWNER_PIN_REMOVE_PATH, FILES_LOST_PATH].includes(
+          ![VIDEO_PIN_PATH, VIDEO_HELD_PATH, "/v1/owner-releases/pin", "/v1/owner-releases/pin/status", OWNER_PIN_REMOVE_PATH, FILES_LOST_PATH].includes(
             req.url ?? "",
           )
         ) {
@@ -79,11 +79,16 @@ export async function listenCommunityRelease(
           res.writeHead(503, { "cache-control": "no-store" }).end();
           return;
         }
+        // Only a question may stop when nobody waits for it any more. The rest
+        // finishes what it has begun.
+        const left = new AbortController();
+        if (req.url === VIDEO_HELD_PATH) res.once("close", () => left.abort());
         const task = dispatch(
           new Request(origin.origin + req.url, {
             method: "POST",
             headers: { "content-type": req.headers["content-type"] ?? "" },
             body: Buffer.concat(chunks),
+            signal: left.signal,
           }),
         );
         pending.add(task);

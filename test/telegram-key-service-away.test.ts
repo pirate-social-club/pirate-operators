@@ -113,7 +113,7 @@ async function fixture(t: TestContext) {
         clock(Math.max(next, f.now()));
         next = null;
         await runtime.tick();
-        await telegramCleanup(storage as never, () => runtime.tick());
+        await telegramCleanup(storage as never, async () => {}, () => runtime.tick());
       }
       clock(end);
     },
