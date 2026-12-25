@@ -72,14 +72,19 @@ export function watchVerifiedR2Stream(
   });
   // Preserve explicit Content-Length framing on workerd 206/200 responses
   // instead of falling back to chunked encoding (needed by Safari/AVPlayer).
-  if (typeof FixedLengthStream === "undefined") return watched;
-  const fixed = new FixedLengthStream(expectedBytes);
-  void watched
-    .pipeTo(fixed.writable as unknown as WritableStream<Uint8Array>)
-    .catch(() => {
-      // Stream errors propagate to the response; a cancelled client stops upstream on the next chunk.
-    });
-  return fixed.readable as unknown as ReadableStream<Uint8Array>;
+  const FixedStream = (
+    globalThis as {
+      FixedLengthStream?: new (
+        expectedLength: number,
+      ) => TransformStream<Uint8Array, Uint8Array>;
+    }
+  ).FixedLengthStream;
+  if (typeof FixedStream !== "function") return watched;
+  const fixed = new FixedStream(expectedBytes);
+  void watched.pipeTo(fixed.writable).catch(() => {
+    // Stream errors propagate to the response; a cancelled client stops upstream on the next chunk.
+  });
+  return fixed.readable;
 }
 
 export function publicIpfsCacheKey(uri: string, digest: Hex) {
