@@ -249,7 +249,9 @@ test("playback never asks this service for segments, and a direct request costs 
   for (const address of addresses) assert.ok(address.startsWith(GATEWAY + "/bzz/"), address);
   for (const file of ["init.m4s", "segment-1.m4s"]) {
     const before = await live.directoryReads();
-    assert.equal((await live.read(file)).status, 200);
+    const piece = await live.read(file);
+    assert.equal(piece.status, 200);
+    assert.equal(piece.headers.get("cache-control"), "no-store");
     assert.equal(await live.directoryReads(), before + 1);
     assert.equal((await live.read(file, { headers: { "x-test-directory-down": "1" } })).status, 503);
   }

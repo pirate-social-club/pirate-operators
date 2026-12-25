@@ -102,7 +102,14 @@ export async function accountBlock(
     "account_not_blockable",
     409,
   );
-  if (!write) return { blocked: !!member.blocked };
+  if (!write) {
+    if (!member.blocked) return { blocked: false };
+    const p = await db
+      .prepare("SELECT revision,avatar_ref,cover_ref FROM community_profiles WHERE community_id=? AND account_id=?")
+      .bind(context.communityId, member.account_id)
+      .first<{ revision: number; avatar_ref: string | null; cover_ref: string | null }>();
+    return { blocked: true, revision: p?.revision ?? 0, avatarRef: p?.avatar_ref ?? null, coverRef: p?.cover_ref ?? null };
+  }
   const key = blockKey(member.account_id);
   await (blocked
     ? db

@@ -759,7 +759,7 @@ function publicFileRefusal(broadcast: StoredLiveBroadcast, path: string, nowMs: 
 }
 function publicFileHeaders(path: string) {
   return new Headers({
-    "cache-control": path.endsWith(".m3u8") ? "no-store" : "public, max-age=31536000, immutable",
+    "cache-control": "no-store",
     "content-type": contentType(path),
     "x-content-type-options": "nosniff",
   });

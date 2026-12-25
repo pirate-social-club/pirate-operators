@@ -488,10 +488,9 @@ test("feed and scheduled cleanup honor the 72-hour cutoff for owned replay media
       feedBefore.livePosts.some((row) => row.postId === expired.postId),
       "unexpired replay must stay in /api/feed",
     );
-    assert.equal(
-      (await f.call(`/api/public/live/${expired.postId}/segment-1.m4s`)).status,
-      200,
-    );
+    const livePiece = await f.call(`/api/public/live/${expired.postId}/segment-1.m4s`);
+    assert.equal(livePiece.status, 200);
+    assert.equal(livePiece.headers.get("cache-control"), "no-store");
     await communityScheduled(f.makeEnv(), f.ports);
     assert.ok(
       await f.community.media.head(`live/${cid}/broadcast/${expired.id}/media/segment-1.m4s`),

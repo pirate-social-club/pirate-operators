@@ -1,4 +1,4 @@
-import { createSignal, Show } from "solid-js";
+import { createSignal, onCleanup, onSettled, Show } from "solid-js";
 import {
   Button,
   Modal,
@@ -32,8 +32,24 @@ export function SongOperatorDialog(props: {
   const [artist, setArtist] = createSignal(by);
   const [pending, setPending] = createSignal(false);
   const [error, setError] = createSignal("");
+  const [videos, setVideos] = createSignal<number>();
+  if (action === "withdraw" && props.operator.videos) {
+    const abort = new AbortController();
+    onCleanup(() => abort.abort());
+    onSettled(() => {
+      void props.operator.videos!(postId, abort.signal).then(
+        (n) => { if (!abort.signal.aborted && Number.isSafeInteger(n) && n >= 0) setVideos(n); },
+        () => {},
+      );
+    });
+  }
   const unchanged = () =>
     action === "title" && (!title().trim() || (title().trim() === original && artist().trim() === by));
+  const videosNote = () =>
+    videos() === 0 ? ""
+      : videos() === 1 ? " 1 member video made with it also leaves this site."
+        : videos() ? ` ${videos()} member videos made with it also leave this site.`
+          : " Members’ videos made with it also leave this site.";
 
   async function save() {
     if (pending() || unchanged()) return;
@@ -81,7 +97,7 @@ export function SongOperatorDialog(props: {
               <ModalDescription>
                 {action === "title"
                   ? "The publication receipt keeps the original title."
-                  : `“${original}” leaves this site. Open drawings finish and prizes can still be claimed. You can’t undo this.`}
+                  : `“${original}” leaves this site.${videosNote()} Open drawings finish and prizes can still be claimed. The public record and independent copies may remain. You can’t undo this.`}
               </ModalDescription>
             </Show>
             <Show when={error()}>

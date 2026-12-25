@@ -2682,8 +2682,8 @@ async function communityFetchBusiness(
     const songChanged = await songChangeApi(request, {
       db: env.DB,
       context,
-      freshController: async () =>
-        checkedConfiguration(await freshAuthority(ports, deployment)()).controller,
+      freshConfiguration: async () =>
+        checkedConfiguration(await freshAuthority(ports, deployment)()),
       now: ports.now,
     });
     if (songChanged) return reply(songChanged);

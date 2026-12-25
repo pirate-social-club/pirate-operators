@@ -30,6 +30,8 @@ export interface ShellSongOperator {
   /** Without an artist, the one it has stays; an empty one takes it away. */
   retitle(postId: string, title: string, artist?: string): Promise<void>;
   withdraw(postId: string): Promise<void>;
+  /** How many posted member videos leave the site with this song. */
+  videos?(postId: string, signal: AbortSignal): Promise<number>;
 }
 export interface ShellCommunityMembership {
   /** Only an accepted observational Join readback may set this. */
