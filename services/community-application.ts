@@ -4251,6 +4251,10 @@ async function maintainWeb2Community(
     run("ens_page", async () =>
       insist(!(await readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin))?.ensOverdue, "ens_page_not_renewed", 503),
       () => ({ quick: 0, longestMs: 60_000 })),
+    // The host notes each complete backup copy and says when none has left for two days.
+    run("backup_copy", async () =>
+      insist(!(await readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin))?.copyOverdue, "backup_copy_overdue", 503),
+      () => ({ quick: 0, longestMs: 60_000 })),
     (async () => [
       ...await nonces, // Later sends and removals must wait for nonce reconciliation.
       ...await run("posts", async () => recoverCommunityJobs(env.DB, env.JOBS, ports.now?.(), installedPermissionValid(

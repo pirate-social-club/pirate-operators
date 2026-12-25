@@ -13,9 +13,12 @@ import { backup, DatabaseSync } from "node:sqlite";
 import { AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { damagedTogether, ENS_ADMISSION, READ_ALONE, reads, TOGETHER, type CopiedSite } from "./community-copy-checks.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
+import { recordCompleteCopy } from "./community-copy-status.ts";
 import { returnedJournal } from "./community-return-files.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { accountAddress, certificateFits, type HostIdentities } from "./web2-host-keys.ts";
+import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
+import { web2NativeOriginal, web2NativeUpgrade } from "../../packages/community/web2-native-business-binding.ts";
 import { copyNeeds } from "../../packages/community-media/room.ts";
 import { readFilesystemSpace, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
 
@@ -345,6 +348,36 @@ function storageOnly(application: string, index: Set<string>, now: number): Stor
   };
 }
 
+/** What a return reads from the community's database: the signed installation record,
+ * the active upgrade record when present, the schema ledgers and both immutability triggers. */
+async function installationRecordWhole(application: string) {
+  const db = new DatabaseSync(application, { readOnly: true });
+  try {
+    const has = (type: string, name: string) =>
+      db.prepare("SELECT 1 FROM sqlite_schema WHERE type=? AND name=?").get(type, name) !== undefined;
+    const original = db.prepare("SELECT original_digest,original_json FROM native_application_original WHERE singleton=1")
+      .get() as { original_digest?: unknown; original_json?: unknown } | undefined;
+    if (typeof original?.original_digest !== "string" || typeof original.original_json !== "string") return false;
+    const parsed = await web2NativeOriginal(original.original_json);
+    if (original.original_digest !== nativeDigest(parsed) || original.original_json !== nativeCanonical(parsed)) return false;
+    if (has("table", "_pirate_web2_active_release")) {
+      const active = db.prepare("SELECT original_digest,generation,upgrade_digest,release_sha256,upgrade_json FROM _pirate_web2_active_release WHERE singleton=1")
+        .get() as { original_digest?: unknown; generation?: unknown; upgrade_digest?: unknown; release_sha256?: unknown; upgrade_json?: unknown } | undefined;
+      if (active?.original_digest !== original.original_digest || typeof active.upgrade_json !== "string") return false;
+      const upgraded = await web2NativeUpgrade(active.upgrade_json, original.original_json);
+      if (active.generation !== upgraded.upgrade.record.body.generation ||
+        active.upgrade_digest !== upgraded.upgradeDigest ||
+        active.release_sha256 !== upgraded.upgrade.releaseSha256 ||
+        active.upgrade_json !== nativeCanonical(upgraded.upgrade)) return false;
+    }
+    if (!has("table", "_pirate_linux_migrations") || !has("table", "_pirate_web2_schema")) return false;
+    const migrations = db.prepare("SELECT count(*) AS count FROM _pirate_linux_migrations").get() as { count?: number } | undefined;
+    const schema = db.prepare("SELECT manifest_sha256 FROM _pirate_web2_schema WHERE singleton=1").get() as { manifest_sha256?: unknown } | undefined;
+    if (!migrations?.count || typeof schema?.manifest_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(schema.manifest_sha256)) return false;
+    return ["native_original_no_update", "native_business_no_update"].every(name => has("trigger", name));
+  } catch { return false; } finally { db.close(); }
+}
+
 /** An upgrade or a restore that is not finished. The database and the records can
  * then belong to different versions. */
 async function refuseUnfinished(state: string) {
@@ -559,11 +592,13 @@ export async function writeCommunityCopy(input: {
       } finally { release(); }
       const application = [...databases.entries()].filter(([number, row]) => finishSnapshot(row.name, join(work, String(number))));
       if (application.length !== 1) throw new CopyRefused("copy_community_database_not_one", { found: application.map(([, row]) => row.name) });
+      const appCopy = join(work, String(application[0]![0]));
       // Without the disk of the media the store makes a new index at the first request, and
       // the site soon fills it again. Only the community's own rows say what was in the old one.
-      const snapshotAt = Date.now(), applicationDb = join(work, String(application[0]![0]));
-      const unnamed = notIndexed(applicationDb, stored, snapshotAt);
-      const onlyInStorage = storageOnly(applicationDb, stored, snapshotAt);
+      const snapshotAt = Date.now();
+      const unnamed = notIndexed(appCopy, stored, snapshotAt);
+      const onlyInStorage = storageOnly(appCopy, stored, snapshotAt);
+      const recordWhole = await installationRecordWhole(appCopy);
       const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0);
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
@@ -592,6 +627,8 @@ export async function writeCommunityCopy(input: {
       // Only an approved site that setup made has the proof. A request alone still waits for the owner.
       if (attended && there(APPROVED_INPUTS) || there(NEEDED_TO_POST[2]!)) for (const object of [APPROVED_INPUTS, ...NEEDED_TO_POST]) if (!there(object))
         notComplete.push({ object, reason: "it is missing on the server, and nobody can post without it" });
+      if (!recordWhole)
+        notComplete.push({ object: application[0]![1].name, reason: "the record of the installation is missing or damaged, and a return stops without it" });
       if (!registrationReads(bytes.get(REGISTRATION)))
         notComplete.push({ object: REGISTRATION, reason: "it is damaged or names no finished registration, and a return stops without one" });
       for (const object of unread) notComplete.push({ object, reason: "it is damaged, and a return stops with it" });
@@ -621,10 +658,12 @@ export async function writeCommunityCopy(input: {
       if (notComplete.length > ANSWERED) more.notComplete = notComplete.length;
       if (report.leftOut.length > ANSWERED) more.leftOut = report.leftOut.length;
       if (onlyInStorage.objects.length > ANSWERED) more.onlyInStorage = onlyInStorage.objects.length;
-      return await writer.finish({ files: count, databases: databases.length, objects: copied.size,
+      const finished = await writer.finish({ files: count, databases: databases.length, objects: copied.size,
         notComplete: first.slice(0, ANSWERED), leftOut: report.leftOut.slice(0, ANSWERED),
         onlyInStorage: { files: onlyInStorage.files, bytes: onlyInStorage.bytes, objects: onlyInStorage.objects.slice(0, ANSWERED) },
         ...(Object.keys(more).length ? { all: more } : {}) });
+      if (!notComplete.length) await recordCompleteCopy(state, finished.createdAt).catch(() => {});
+      return finished;
     }
   } finally {
     await closeLate();

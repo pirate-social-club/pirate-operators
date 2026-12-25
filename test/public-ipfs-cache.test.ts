@@ -3,7 +3,6 @@ import assert from "node:assert/strict";
 import { build } from "esbuild";
 import { Miniflare } from "miniflare";
 import { preparePin } from "../packages/community/ipfs.ts";
-import { WRITE_BACK_ROOM_MIN } from "../packages/community-media/room.ts";
 
 const bytes = Uint8Array.from({ length: 262145 }, (_, i) => i % 251);
 const intent = await preparePin(bytes, "audio/mpeg");
@@ -11,6 +10,7 @@ const key = `public-ipfs/v1/${intent.uri.slice(7)}/${intent.sha256}`;
 const compiled = await build({
   stdin: {
     contents: `import {
+        expireSharedDownloads,
         fetchCachedPublicIpfs,
         publicIpfsCache,
         waitForSharedDownloadWaiters,
@@ -21,6 +21,9 @@ const compiled = await build({
         if(url.pathname==='/waiters'){
           await waitForSharedDownloadWaiters(env.MEDIA,Number(q.get('n')??1),5000);
           return Response.json({ok:true});
+        }
+        if(url.pathname==='/expire'){
+          return Response.json({expired:expireSharedDownloads(env.MEDIA)});
         }
         const base=publicIpfsCache(env.MEDIA,q.has('room')?async()=>Number(q.get('room')):undefined);
         const mode=q.get('mode');
@@ -79,6 +82,23 @@ async function waitBounded(
     clearTimeout(timer);
   }
 }
+async function withTimeout<T>(
+  promise: Promise<T>,
+  label: string,
+  timeoutMs = 5_000,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 async function fixture(options?: {
   onOutbound?: () => Promise<void> | void;
 }) {
@@ -112,6 +132,13 @@ async function fixture(options?: {
         `https://cache-fixture.example/waiters?n=${n}`,
       );
       assert.equal(response.status, 200);
+    },
+    expire: async () => {
+      const response = await mf.dispatchFetch(
+        "https://cache-fixture.example/expire",
+      );
+      assert.equal(response.status, 200);
+      return ((await response.json()) as { expired: number }).expired;
     },
   };
 }
@@ -189,21 +216,15 @@ test("R2 failures do not reject authenticated gateway bytes and uncached calls s
   }
 });
 
-test("a disk without write-back room still plays from the gateway and keeps no copy", async () => {
+test("a disk without room still plays from the gateway and keeps no copy", async () => {
   const f = await fixture();
   try {
     for (const requests of [1, 2]) {
-      assert.equal(
-        (await f.read("room=" + (WRITE_BACK_ROOM_MIN + bytes.length - 1))).status,
-        200,
-      );
+      assert.equal((await f.read("room=" + (bytes.length - 1))).status, 200);
       assert.equal(f.requests(), requests);
       assert.equal(await f.bucket.get(key), null);
     }
-    assert.equal(
-      (await f.read("room=" + (WRITE_BACK_ROOM_MIN + bytes.length))).status,
-      200,
-    );
+    assert.equal((await f.read("room=" + bytes.length)).status, 200);
     // A copy that is there is used, however full the disk is.
     assert.equal((await f.read("room=0")).status, 200);
     assert.equal(f.requests(), 3);
@@ -254,57 +275,81 @@ test("concurrent cold misses wait on one gateway fetch and recover cleanly after
   }
 });
 
-test("a viewer leaving does not cancel a shared download and a stalled slot expires on its own budget", async () => {
-  await (async () => {
-    const started = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
-    const f = await fixture({
-      onOutbound: async () => {
-        started.resolve();
-        await release.promise;
-      },
-    });
-    try {
-      const abandoned = await f.read("abandon=1");
-      assert.equal(abandoned.status, 202);
-      await waitBounded(started.promise, new Promise(() => {}), "abandoned download start");
-      const follower = f.read();
-      await f.waiters(1);
-      release.resolve();
-      const response = await follower;
-      assert.equal(response.status, 200);
-      assert.equal(f.requests(), 1);
-      assert.ok(await f.bucket.get(key));
-    } finally {
-      release.resolve();
-      await f.mf.dispose();
-    }
-  })();
+test(
+  "a viewer leaving does not cancel a shared download and a stalled slot expires on its own budget",
+  { timeout: 30_000 },
+  async () => {
+    await (async () => {
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const f = await fixture({
+        onOutbound: async () => {
+          started.resolve();
+          await release.promise;
+        },
+      });
+      try {
+        const abandoned = await withTimeout(f.read("abandon=1"), "abandoned start");
+        assert.equal(abandoned.status, 202);
+        await waitBounded(started.promise, new Promise(() => {}), "abandoned download start");
+        const follower = f.read();
+        await withTimeout(f.waiters(1), "abandoned follower joined");
+        release.resolve();
+        const response = await withTimeout(follower, "abandoned follower response");
+        assert.equal(response.status, 200);
+        assert.equal(f.requests(), 1);
+        assert.ok(await withTimeout(f.bucket.get(key), "abandoned cached bytes"));
+      } finally {
+        release.resolve();
+        await f.mf.dispose();
+      }
+    })();
 
-  const started = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
-  let hold = true;
-  const f = await fixture({
-    onOutbound: async () => {
-      if (!hold) return;
-      started.resolve();
-      await release.promise;
-    },
-  });
-  try {
-    const stalled = f.read("budget=120");
-    await waitBounded(started.promise, stalled, "stalled download");
-    const follower = f.read("budget=5000");
-    await f.waiters(1);
-    // Let the first download hit its own 120 ms budget, then allow the follower's takeover to finish.
-    assert.equal((await stalled).status, 503);
-    hold = false;
-    release.resolve();
-    assert.equal((await follower).status, 200);
-    assert.ok(await f.bucket.get(key));
-  } finally {
-    hold = false;
-    release.resolve();
-    await f.mf.dispose();
-  }
-});
+    await (async () => {
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      let hold = true;
+      const f = await fixture({
+        onOutbound: async () => {
+          if (!hold) return;
+          started.resolve();
+          await release.promise;
+        },
+      });
+      try {
+        const stalled = f.read("budget=20000");
+        await waitBounded(started.promise, stalled, "stalled download");
+        const follower = f.read("budget=20000");
+        await withTimeout(f.waiters(1), "stalled follower joined");
+        // Trigger expiry deterministically after observing the follower, then let takeover finish.
+        assert.equal(await withTimeout(f.expire(), "expire stalled download"), 1);
+        assert.equal((await withTimeout(stalled, "stalled response")).status, 503);
+        hold = false;
+        release.resolve();
+        assert.equal((await withTimeout(follower, "follower response")).status, 200);
+        assert.ok(await withTimeout(f.bucket.get(key), "follower cached bytes"));
+      } finally {
+        hold = false;
+        release.resolve();
+        await f.mf.dispose();
+      }
+    })();
+
+    await (async () => {
+      const release = Promise.withResolvers<void>();
+      const f = await fixture({
+        onOutbound: async () => {
+          await release.promise;
+        },
+      });
+      try {
+        const timedOut = f.read("budget=50");
+        assert.equal((await withTimeout(timedOut, "wall-clock timeout response")).status, 503);
+        assert.equal(await withTimeout(f.bucket.get(key), "timed-out cache check"), null);
+      } finally {
+        release.resolve();
+        await f.mf.dispose();
+      }
+    })();
+  },
+);

@@ -11,7 +11,7 @@ import {
 } from "../packages/community/ipfs.ts";
 import { ipfsUri } from "../packages/community/manifest-core.ts";
 import { bytes32, CommunityError, insist, MAX_AUDIO_BYTES } from "../packages/community/common.ts";
-import { hasCacheWriteBackRoom, type MediaRoom } from "../packages/community-media/room.ts";
+import { hasMediaRoom, type MediaRoom } from "../packages/community-media/room.ts";
 
 const cacheBucket = new WeakMap<PublicIpfsCache, R2Bucket>();
 export const bucketOfPublicIpfsCache = (cache?: PublicIpfsCache) =>
@@ -26,23 +26,16 @@ const DOWNLOAD_LOOK_MS = 25;
 
 interface DownloadSlot<T = unknown> {
   readonly startedAtMs: number;
-  readonly deadlineMs: number;
+  deadlineMs: number;
   waiters: number;
   done: boolean;
   result?: { readonly value: T };
 }
 
 const downloadsByBucket = new WeakMap<R2Bucket, Map<string, DownloadSlot>>();
-const waiterHooks = new WeakMap<R2Bucket, Set<() => void>>();
 
 const within = (now: number, from: number, until: number) =>
   now >= from && now < until;
-
-function notifyWaiters(bucket: R2Bucket) {
-  const hooks = waiterHooks.get(bucket);
-  if (!hooks) return;
-  for (const hook of [...hooks]) hook();
-}
 
 /** Counts waiting requests currently attached to in-flight shared downloads on `bucket`. */
 export function sharedDownloadWaiters(bucket: R2Bucket): number {
@@ -54,33 +47,40 @@ export function sharedDownloadWaiters(bucket: R2Bucket): number {
 }
 
 /** Deterministic barrier for tests: resolves once at least `minWaiters` requests
- * have joined an in-flight shared download on `bucket`, or rejects after `timeoutMs`. */
+ * have joined an in-flight shared download on `bucket`, or rejects after `timeoutMs`.
+ * Polls plain counters in the caller's own request context to avoid cross-request I/O. */
 export async function waitForSharedDownloadWaiters(
   bucket: R2Bucket,
   minWaiters: number,
   timeoutMs = 5_000,
 ): Promise<void> {
-  if (sharedDownloadWaiters(bucket) >= minWaiters) return;
-  let hooks = waiterHooks.get(bucket);
-  if (!hooks) {
-    hooks = new Set();
-    waiterHooks.set(bucket, hooks);
+  const deadline = Date.now() + timeoutMs;
+  while (sharedDownloadWaiters(bucket) < minWaiters) {
+    const left = deadline - Date.now();
+    if (left <= 0) {
+      throw new Error(
+        `timed out waiting for ${minWaiters} shared download waiters`,
+      );
+    }
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.min(DOWNLOAD_LOOK_MS, left)),
+    );
   }
-  await new Promise<void>((resolve, reject) => {
-    const onChange = () => {
-      if (sharedDownloadWaiters(bucket) < minWaiters) return;
-      clearTimeout(timer);
-      hooks!.delete(onChange);
-      resolve();
-    };
-    const timer = setTimeout(() => {
-      hooks!.delete(onChange);
-      reject(new Error(`timed out waiting for ${minWaiters} shared download waiters`));
-    }, timeoutMs);
-    (timer as { unref?: () => void }).unref?.();
-    hooks!.add(onChange);
-    onChange();
-  });
+}
+
+/** Deterministically expires active shared downloads for `bucket` using plain
+ * state only so each owning request aborts inside its own workerd I/O context. */
+export function expireSharedDownloads(bucket: R2Bucket): number {
+  const slots = downloadsByBucket.get(bucket);
+  if (!slots) return 0;
+  let expired = 0;
+  for (const slot of slots.values()) {
+    if (!slot.done && slot.deadlineMs > 0) {
+      slot.deadlineMs = 0;
+      expired++;
+    }
+  }
+  return expired;
 }
 
 /** Binds an independent abort signal to an IPFS transport without mutating callers' requests. */
@@ -131,7 +131,6 @@ export async function shareBucketDownload<T>(input: {
       break;
     }
     slot.waiters++;
-    notifyWaiters(bucket);
     try {
       for (;;) {
         if (slot.result) return slot.result.value;
@@ -156,7 +155,7 @@ export async function shareBucketDownload<T>(input: {
       slots.delete(id);
     }
   }
-  const remaining = viewerDeadlineMs - now;
+  const remaining = Math.min(budgetMs, viewerDeadlineMs - now);
   if (remaining <= 0) {
     throw new CommunityError("public_ipfs_unavailable", 503);
   }
@@ -171,15 +170,46 @@ export async function shareBucketDownload<T>(input: {
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   const running = new Promise<T>((resolve, reject) => {
-    timer = setTimeout(() => {
+    let settled = false;
+    const onTimeout = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      own.done = true;
+      if (slots.get(key) === own) slots.delete(key);
       const error = new CommunityError("public_ipfs_unavailable", 503);
       controller.abort(error);
       reject(error);
-    }, remaining);
-    (timer as { unref?: () => void }).unref?.();
+    };
+    const scheduleCheck = () => {
+      if (settled) return;
+      const current = Date.now();
+      if (current < own.startedAtMs) {
+        own.deadlineMs = Math.min(own.deadlineMs, current + remaining);
+      }
+      const left = own.deadlineMs - current;
+      if (left <= 0) {
+        onTimeout();
+        return;
+      }
+      timer = setTimeout(scheduleCheck, Math.min(left, DOWNLOAD_LOOK_MS));
+      (timer as { unref?: () => void }).unref?.();
+    };
+    scheduleCheck();
     Promise.resolve()
       .then(() => input.read(remaining, controller.signal))
-      .then(resolve, reject);
+      .then(
+        (value) => {
+          if (settled) return;
+          settled = true;
+          resolve(value);
+        },
+        (error) => {
+          if (settled) return;
+          settled = true;
+          reject(error);
+        },
+      );
   }).then(
     (value) => {
       clearTimeout(timer);
@@ -301,8 +331,8 @@ export function publicIpfsCache(media: R2Bucket, room?: MediaRoom): PublicIpfsCa
       return readBoundedStream(stored.body, maximum);
     },
     async write(uri, digest, bytes) {
-      // Without room above the cache write-back margin, serve from memory and keep no copy.
-      if (!await hasCacheWriteBackRoom(room, bytes.byteLength)) return;
+      // Without room for the bytes, serve from memory and keep no copy.
+      if (!await hasMediaRoom(room, bytes.byteLength)) return;
       await media.put(publicIpfsCacheKey(uri, digest), new Uint8Array(bytes), {
         sha256: hexToBytes(digest),
         httpMetadata: { contentType: "application/octet-stream" },
