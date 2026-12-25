@@ -11,7 +11,6 @@ import {
   publicIpfsCacheKey,
   VERIFIED_R2_TTL_MS,
 } from "../services/public-ipfs-cache.ts";
-import { songChangeKey } from "../services/song-changes.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import { mediaPlayback } from "../packages/community-media/playback.ts";
 import type { MediaRecord } from "../packages/community-media/contracts.ts";
@@ -67,7 +66,9 @@ function wrapBucket(real: R2Bucket, targetKey: () => string) {
         if (mode === "missing") return null;
       }
       const obj = await real.get(key, options as never);
-      if (!obj || !isTarget) return obj;
+      if (!obj || !isTarget || !("body" in obj) || !("arrayBuffer" in obj)) {
+        return obj;
+      }
       if (mode === "normal") return obj;
 
       if (mode === "changed-etag") {
@@ -137,18 +138,18 @@ test(
     t.after(() => f.dispose());
     const config = f.configuration;
 
-    // Build a deterministic 6144-byte (16 x 384B) valid 48 kHz MP3 fixture so
-    // uploadAudio validates it and first/middle/last/suffix slices are distinct.
-    const audio = new Uint8Array(16 * 384);
-    for (let frame = 0; frame < 16; frame++) {
-      audio.set([0xff, 0xfb, 0x94, 0], frame * 384);
-      for (let b = 4; b < 384; b++) audio[frame * 384 + b] = (frame * 37 + b * 13 + 7) & 0xff;
+    // Use the fixture's 1600-frame valid MP3 and fill deterministic payload bytes
+    // so first/middle/last/suffix slices are distinct while preserving MP3 headers.
+    const audio = f.managed.audio;
+    for (let frame = 0; frame < Math.floor(audio.length / 417); frame++) {
+      for (let b = 4; b < 417; b++) {
+        audio[frame * 417 + b] = (frame * 37 + b * 13 + 7) & 0xff;
+      }
     }
     const len = audio.length;
-    f.managed.audio = audio;
 
     // Publish one song through the standard fixture pipeline.
-    const { sealed } = await f.addSong("Range test song", "range-song-1");
+    const { sealed } = await f.addSong("Range test song", "verified-range-song-0001");
     const done = await f.drive(sealed.jobId);
     assert.equal(done.phase, "published");
 
@@ -174,17 +175,17 @@ test(
     const audioUrl = config.app.origin + song.audioUrl;
 
     // Seed R2 cache via cold read (populates R2 via cache.write) then verify warm read populates cache entry.
-    const audioMedia = (
-      await f.community.db
-        .prepare("SELECT manifest_json FROM public_post_revisions WHERE community_id=? AND post_id=? ORDER BY revision DESC LIMIT 1")
-        .bind(config.communityId, song.postId)
-        .first<{ manifest_json: string }>()
-    )!;
-    const manifestAudio = (
-      JSON.parse(audioMedia.manifest_json) as {
-        media: Array<{ role: string; uri: string; sha256: Hex }>;
-      }
-    ).media.find((m) => m.role === "audio")!;
+    const proofRes = await publicSongResource(
+      new Request(`${config.app.origin}/api/public/posts/${song.manifest.postId}/proof`),
+      f.community.db,
+      config,
+      ports,
+    );
+    assert.equal(proofRes!.status, 200);
+    const proofBody = (await proofRes!.json()) as {
+      post: { media: Array<{ role: string; uri: string; sha256: Hex }> };
+    };
+    const manifestAudio = proofBody.post.media.find((m) => m.role === "audio")!;
     audioCacheKey = publicIpfsCacheKey(manifestAudio.uri, manifestAudio.sha256);
 
     // Cold read 1 populates R2 from IPFS.
@@ -364,6 +365,20 @@ test(
     );
     await assert.rejects(() => brokenIo!.arrayBuffer(), /simulated_disk_io_error/);
 
+    // Next request sees evicted entry, cannot read local R2, and recovers from IPFS!
+    wrapped.resetCounts();
+    ipfsFetches = 0;
+    const recoveredIo = await publicSongResource(
+      new Request(audioUrl, { headers: { range: "bytes=0-63" } }),
+      f.community.db,
+      config,
+      ports,
+    );
+    assert.equal(recoveredIo!.status, 206);
+    assert.deepEqual(new Uint8Array(await recoveredIo!.arrayBuffer()), audio.slice(0, 64));
+    assert.equal(wrapped.counts.fullReads, 1);
+    assert.ok(ipfsFetches >= 1);
+
     // Changed ETag / metadata on disk evicts immediately and recovers from IPFS.
     wrapped.setMode("normal");
     await (await publicSongResource(
@@ -439,11 +454,10 @@ test(
       ports,
     ))!.arrayBuffer();
     await f.community.db
-      .prepare("INSERT OR REPLACE INTO karaoke_state(key,value,updated_at) VALUES(?,?,?)")
+      .prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,?)")
       .bind(
-        songChangeKey(config.communityId, song.postId),
+        `publicSong:${config.communityId}:${song.manifest.postId}`,
         JSON.stringify({ withdrawnAt: clock }),
-        clock,
       )
       .run();
     await assert.rejects(
@@ -479,30 +493,44 @@ test(
     const wrapped = wrapBucket(f.media, () => renditionKey);
     f.service.ports.bucket = wrapped.bucket;
 
-    // Install a ready public video record directly in the repository and a stubbed publishedClip proof.
+    // Install ready public video records directly in the repository and a stubbed publishedClip proof.
     const record = await f.ready({
+      requestId: "request_warm_video_01",
       purpose: "public-feed",
+      publicConsent: true,
       publicationConsent: "pirate.public-video/1",
     });
+    const record2 = await f.ready({
+      requestId: "request_warm_video_02",
+      purpose: "public-feed",
+      publicConsent: true,
+      publicationConsent: "pirate.public-video/1",
+    });
+    const renditionFacts = {
+      sha256: videoShaHex,
+      bytes: videoBytes.length,
+      durationMs: 12000,
+      width: 320,
+      height: 240,
+      videoCodec: "h264" as const,
+      audioCodec: "aac" as const,
+    };
     const updated: MediaRecord = await f.repository.save(record, {
       renditionKey,
-      rendition: {
-        sha256: videoShaHex,
-        bytes: videoBytes.length,
-        durationMs: 12000,
-        width: 320,
-        height: 240,
-        videoCodec: "h264",
-        audioCodec: "aac",
-      },
+      rendition: renditionFacts,
+      expiresAt: f.now() + 7 * 86_400_000,
+    });
+    const updated2: MediaRecord = await f.repository.save(record2, {
+      renditionKey,
+      rendition: renditionFacts,
+      expiresAt: f.now() + 7 * 86_400_000,
     });
 
     const publishedProof = {
-      role: "video" as const,
       uri: videoPin.uri,
       sha256: ("0x" + videoShaHex) as Hex,
       byteLength: videoBytes.length,
-      mimeType: "video/mp4" as const,
+      mediaType: "video/mp4" as const,
     };
 
     f.service.ports.video = {
@@ -529,22 +557,24 @@ test(
     // Use CommunityMedia's real PublicClipReuse boundary so openPlayback runs
     // presentable() (active author, non-terminal, unexpired) and mediaPlayback
     // runs publicVideoRange() + revalidate().
+    let hidden = false;
     f.service.reuse = {
       async proof(rec: MediaRecord) {
-        return rec.id === updated.id
+        if (hidden) return undefined;
+        return rec.id === updated.id || rec.id === updated2.id
           ? { published: publishedProof, title: "Fixture song" }
           : undefined;
       },
     };
 
-    const play = (headers: Record<string, string> = {}, method = "GET") =>
+    const play = (headers: Record<string, string> = {}, method = "GET", id = updated.id) =>
       mediaPlayback(
-        new Request(`https://community.example/api/media/${updated.id}/playback`, {
+        new Request(`https://community.example/api/media/${id}/playback`, {
           method,
           headers,
         }),
         f.service,
-        updated.id,
+        id,
         null,
       );
 
@@ -639,16 +669,26 @@ test(
     assert.equal(wrapped.counts.fullReads, 1);
     assert.ok(ipfsFetches >= 1);
 
-    // Blocked author AFTER warm read -> refused even while warm entry exists!
+    // Hidden post AFTER warm read -> refused even while warm entry exists!
     wrapped.setMode("normal");
     await (await play({ range: "bytes=0-63" })).arrayBuffer();
-    f.deactivate();
+    hidden = true;
+    await assert.rejects(() => play({ range: "bytes=0-63" }), /media_unavailable/);
+    hidden = false;
+
+    // Withdrawn clip AFTER warm read -> refused while author is still active!
+    await (await play({ range: "bytes=0-63" })).arrayBuffer();
+    const currentRecord = await f.repository.get(updated.id);
+    await f.repository.save(currentRecord, { state: "withdrawn" });
     await assert.rejects(() => play({ range: "bytes=0-63" }), /media_unavailable/);
 
-    // Hidden/removed clip AFTER warm read -> refused!
-    const currentRecord = await f.repository.get(updated.id);
-    await f.repository.save(currentRecord, { state: "removed" });
-    await assert.rejects(() => play({ range: "bytes=0-63" }), /media_not_ready|media_unavailable/);
+    // Blocked author AFTER warm read -> refused on a still-ready clip!
+    await (await play({ range: "bytes=0-63" }, "GET", updated2.id)).arrayBuffer();
+    f.deactivate();
+    await assert.rejects(
+      () => play({ range: "bytes=0-63" }, "GET", updated2.id),
+      /media_unavailable/,
+    );
 
     // Actor reference check keeps fixture import used cleanly.
     assert.equal(actor.accountId, "learner-a");
