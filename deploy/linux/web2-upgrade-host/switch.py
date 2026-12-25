@@ -192,7 +192,8 @@ class Switch:
         """`forward`, `back` or `undo`. A new version that fails twice goes back.
         Nobody has reached it, because the site opens only in `settle`."""
         # The tool asks for a recent safe block once more, and may wait for it.
-        wait = ("--wait-for-chain-until", str(self.h.done["candidate"]["restartDeadlineAt"]), "--start-stopped-predecessor")
+        wait = ("--wait-for-chain-until", str(self.h.done["candidate"]["restartDeadlineAt"]), "--start-stopped-predecessor",
+                *(("--allow-drawing-interruption",) if self.h.done.get("priorActive") is False else ()))
         for _attempt in (1, 2):
             state = self.h.status()
             if state["state"] in ("rolling_back", "restoring"):

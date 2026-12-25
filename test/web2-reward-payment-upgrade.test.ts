@@ -139,26 +139,31 @@ test("community-upgrade asks the same question of the installed site", async t =
 
 test("the upgrade checks reward payments before the stop and again before the backup", async () => {
   const source = await readFile("deploy/linux/web2-state-preserving-upgrade.ts", "utf8");
-  const call = "await requireNoOldRewardPayment(priorPolicy);";
-  const [first, second, ...more] = [...source.matchAll(new RegExp(call.replace(/[()]/g, "\\$&"), "g"))].map(match => match.index);
+  const [first, second, ...more] = [...source.matchAll(/await requireNoOldRewardPayment\(priorPolicy\b/g)].map(match => match.index);
   const stop = source.indexOf('await advance("stopping", upgradeDigest)');
   const backup = source.indexOf('await advance("backing_up", upgradeDigest)');
   assert(first! > 0 && first! < stop && stop < second! && second! < backup && more.length === 0);
 });
 
-test("an upgrade refuses a drawing that closes within 60 minutes or is being opened, sealed, or drawn", async t => {
+test("an upgrade bounds drawing refusals to end+60m, warns on uncomputable times, and skips drawings on a down site", async t => {
   const f = await application(t);
   const now = 1_800_000_000_000;
   const delayMs = 30 * 60 * 1000;
-  const quicknetPolicy = f.policy({ privatePractice: { rewards: { profile: { mode: "quicknet-6343", quicknet: { delayMs } } } } });
+  const sealMarginMs = 2 * 60 * 1000;
+  const OVERDUE_MS = 60 * 60 * 1000;
+  const GRACE_MS = 2 * 60 * 1000;
+  const quicknetPolicy = f.policy({
+    privatePractice: { rewards: { profile: { mode: "quicknet-6343", quicknet: { delayMs, sealMarginMs } } } },
+  });
   const roundFor = (cutoffAt: number) => String(1n + (BigInt(cutoffAt + delayMs) - 1_692_803_367_000n + 2999n) / 3000n);
   const revealFor = (round: string) => 1_692_803_367_000 + 3000 * (Number(round) - 1);
+  const esc = (iso: string) => iso.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const clear = () => {
-    for (const table of ["reward_drawing_intents", "reward_anchor_slots", "reward_offers", "reward_credits"])
+    for (const table of ["reward_drawing_intents", "reward_anchor_slots", "reward_offers", "reward_credits", "reward_payments"])
       f.db.exec(`DELETE FROM ${table}`);
   };
-  const putOffer = (id: string, state: string, opensAt: number, cutoffAt: number, settlement: string | null = null) => {
-    const round = roundFor(cutoffAt);
+  const putOffer = (id: string, state: string, opensAt: number, cutoffAt: number, settlement: string | null = null, roundOverride?: string) => {
+    const round = roundOverride ?? roundFor(cutoffAt);
     f.db.prepare(`INSERT INTO reward_offers
       (program_id,offer_id,drawing_id,song_key,cutoff_at,opens_at,purchase_hash,ticket_ids_json,input_hash,purchase_evidence,state,settlement_evidence)
       VALUES ('p1',?,?,'song',?,?,'0xopen','[]','input','{}',?,?)`).run(id, round, cutoffAt, opensAt, state, settlement);
@@ -168,10 +173,12 @@ test("an upgrade refuses a drawing that closes within 60 minutes or is being ope
     f.db.prepare(`INSERT INTO reward_anchor_slots
       (sender,program_id,offer_id,commitment,opening_nonce,seal_nonce,opening_hash,seal_hash)
       VALUES ('0x11','p1',?,'0xcomm','1','2',?,?)`).run(id, openingHash, sealHash);
-  const putIntent = (id: string, kind: string, nonce: string, terms: object | null) =>
+  const putIntent = (id: string, kind: string, nonce: string, terms: object | string | null) =>
     f.db.prepare(`INSERT INTO reward_drawing_intents
       (sender,nonce,program_id,offer_id,kind,commitment,terms_json,hash,raw,prepared_at)
-      VALUES ('0x11',?,'p1',?,?,'0xcomm',?,?, '0x02', 1)`).run(nonce, id, kind, terms ? JSON.stringify(terms) : null, `0x${kind}${nonce}`);
+      VALUES ('0x11',?,'p1',?,?,'0xcomm',?,?, '0x02', 1)`).run(
+        nonce, id, kind, typeof terms === "string" ? terms : terms ? JSON.stringify(terms) : null, `0x${kind}${nonce}`,
+      );
 
   // 1. Open drawing closing later than 60 minutes, plus unclaimed prize on a settled drawing -> allowed.
   clear();
@@ -191,70 +198,142 @@ test("an upgrade refuses a drawing that closes within 60 minutes or is being ope
   putSlot("missed", "0xopen", null);
   await requireNoOldRewardPayment(quicknetPolicy, now);
 
-  // 3. Open drawing closing within 60 minutes (boundary exact 60m and 30m) -> refused with wait time.
+  // 3. Open drawing closing within 60 minutes (boundary exact 60m and 30m) -> refused with "look again at".
   for (const lead of [60 * 60 * 1000, 30 * 60 * 1000]) {
     clear();
     const cutoff = now + lead;
     const round = putOffer("soon", "open", now - 60_000, cutoff);
     putSlot("soon", "0xopen", null);
-    const expected = new Date(revealFor(round) + 2 * 60 * 1000).toISOString();
+    const expected = new Date(revealFor(round) + GRACE_MS).toISOString();
     await assert.rejects(
       requireNoOldRewardPayment(quicknetPolicy, now),
-      new RegExp(`^Error: web2_upgrade_reward_drawing_closing_soon: wait until ${expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`),
+      new RegExp(`^Error: web2_upgrade_reward_drawing_closing_soon: look again at ${esc(expected)}$`),
     );
   }
 
-  // 4. Drawing being opened (with terms_json, far cutoff vs short cutoff vs missed opening, and without intents).
+  // 4. State 1 (opening without offer): bounded by computedEnd + 60m (both far cutoff and short cutoff).
   clear();
   const opensAt = now + 20 * 60 * 1000;
   const openFarCutoff = opensAt + 90 * 60 * 1000;
-  putSlot("opening", null, null);
-  putIntent("opening", "open", "1", { opensAt, cutoffAt: openFarCutoff, drawingId: roundFor(openFarCutoff) });
+  putSlot("opening-far", null, null);
+  putIntent("opening-far", "open", "1", { opensAt, cutoffAt: openFarCutoff, drawingId: roundFor(openFarCutoff) });
   await assert.rejects(
     requireNoOldRewardPayment(quicknetPolicy, now),
-    new RegExp(`^Error: web2_upgrade_reward_drawing_opening: wait until ${new Date(opensAt).toISOString().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`),
+    new RegExp(`^Error: web2_upgrade_reward_drawing_opening: look again at ${esc(new Date(opensAt).toISOString())}$`),
   );
+  // Just before opensAt + 60m: overdue (not "opening"), look again at opensAt + 60m.
+  const openFarHardEnd = opensAt + OVERDUE_MS;
+  await assert.rejects(
+    requireNoOldRewardPayment(quicknetPolicy, openFarHardEnd - 1),
+    new RegExp(`^Error: web2_upgrade_reward_drawing_overdue: look again at ${esc(new Date(openFarHardEnd).toISOString())}$`),
+  );
+  // At opensAt + 60m: no longer blocks.
+  await requireNoOldRewardPayment(quicknetPolicy, openFarHardEnd);
 
   clear();
   const shortCutoff = opensAt + 30 * 60 * 1000;
   const shortRound = roundFor(shortCutoff);
+  const shortEnd = revealFor(shortRound) + GRACE_MS;
+  const shortHardEnd = shortEnd + OVERDUE_MS;
   putSlot("opening-short", null, null);
   putIntent("opening-short", "open", "1", { opensAt, cutoffAt: shortCutoff, drawingId: shortRound });
   await assert.rejects(
     requireNoOldRewardPayment(quicknetPolicy, now),
-    new RegExp(`^Error: web2_upgrade_reward_drawing_opening: wait until ${new Date(revealFor(shortRound) + 2 * 60 * 1000).toISOString().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`),
+    new RegExp(`^Error: web2_upgrade_reward_drawing_opening: look again at ${esc(new Date(shortEnd).toISOString())}$`),
   );
-
-  clear();
-  putSlot("opening-manual", null, null);
-  await assert.rejects(requireNoOldRewardPayment(quicknetPolicy, now), /^Error: web2_upgrade_reward_drawing_opening$/);
-
-  // 5. Drawing being sealed (open past cutoff, closed without settlement_evidence, or seal intent stored).
-  clear();
-  const sealingCutoff = now - 60_000;
-  const sealingRound = putOffer("sealing", "closed", now - 3_600_000, sealingCutoff, null);
-  putSlot("sealing", "0xopen", null);
   await assert.rejects(
-    requireNoOldRewardPayment(quicknetPolicy, now),
-    new RegExp(`^Error: web2_upgrade_reward_drawing_sealing: wait until ${new Date(revealFor(sealingRound) + 2 * 60 * 1000).toISOString().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`),
+    requireNoOldRewardPayment(quicknetPolicy, shortHardEnd - 1),
+    new RegExp(`^Error: web2_upgrade_reward_drawing_overdue: look again at ${esc(new Date(shortHardEnd).toISOString())}$`),
   );
+  await requireNoOldRewardPayment(quicknetPolicy, shortHardEnd);
 
+  // 5. State 2 (open past deadline): sealing before beforeMs, overdue (never sealing) from beforeMs to end+60m, clear at end+60m.
   clear();
-  const overdueCutoff = now - 60 * 60 * 1000;
-  putOffer("overdue", "open", now - 7_200_000, overdueCutoff, null);
-  await assert.rejects(requireNoOldRewardPayment(quicknetPolicy, now), /^Error: web2_upgrade_reward_drawing_sealing$/);
+  const openPastCutoff = now;
+  const openPastRound = putOffer("open-past", "open", now - 3_600_000, openPastCutoff, null);
+  const openPastReveal = revealFor(openPastRound);
+  const openPastBeforeMs = openPastReveal - sealMarginMs;
+  const openPastEnd = openPastReveal + GRACE_MS;
+  const openPastHardEnd = openPastEnd + OVERDUE_MS;
+  await assert.rejects(
+    requireNoOldRewardPayment(quicknetPolicy, openPastBeforeMs - 1),
+    new RegExp(`^Error: web2_upgrade_reward_drawing_sealing: look again at ${esc(new Date(openPastEnd).toISOString())}$`),
+  );
+  await assert.rejects(
+    requireNoOldRewardPayment(quicknetPolicy, openPastBeforeMs),
+    new RegExp(`^Error: web2_upgrade_reward_drawing_overdue: look again at ${esc(new Date(openPastEnd).toISOString())}$`),
+  );
+  await assert.rejects(
+    requireNoOldRewardPayment(quicknetPolicy, openPastHardEnd - 1),
+    new RegExp(`^Error: web2_upgrade_reward_drawing_overdue: look again at ${esc(new Date(openPastHardEnd).toISOString())}$`),
+  );
+  await requireNoOldRewardPayment(quicknetPolicy, openPastHardEnd);
 
-  // 6. Drawing sealed and awaiting draw (closed with settlement_evidence) -> refused with wait time.
+  // 6. State 3 (closed unsealed): sealing before beforeMs, overdue (never sealing) from beforeMs to end+60m, clear at end+60m.
+  clear();
+  const closedCutoff = now - 60_000;
+  const closedRound = putOffer("closed-unsealed", "closed", now - 3_600_000, closedCutoff, null);
+  putSlot("closed-unsealed", "0xopen", null);
+  const closedReveal = revealFor(closedRound);
+  const closedBeforeMs = closedReveal - sealMarginMs;
+  const closedEnd = closedReveal + GRACE_MS;
+  const closedHardEnd = closedEnd + OVERDUE_MS;
+  await assert.rejects(
+    requireNoOldRewardPayment(quicknetPolicy, closedBeforeMs - 1),
+    new RegExp(`^Error: web2_upgrade_reward_drawing_sealing: look again at ${esc(new Date(closedEnd).toISOString())}$`),
+  );
+  await assert.rejects(
+    requireNoOldRewardPayment(quicknetPolicy, closedBeforeMs),
+    new RegExp(`^Error: web2_upgrade_reward_drawing_overdue: look again at ${esc(new Date(closedEnd).toISOString())}$`),
+  );
+  await assert.rejects(
+    requireNoOldRewardPayment(quicknetPolicy, closedHardEnd - 1),
+    new RegExp(`^Error: web2_upgrade_reward_drawing_overdue: look again at ${esc(new Date(closedHardEnd).toISOString())}$`),
+  );
+  await requireNoOldRewardPayment(quicknetPolicy, closedHardEnd);
+
+  // 7. State 4 (sealed not drawn): awaiting_draw until end+60m, clear at end+60m.
   clear();
   const drawnCutoff = now - 5 * 60 * 1000;
   const drawnRound = putOffer("awaiting", "closed", now - 3_600_000, drawnCutoff, '{"seal":{"transactionHash":"0xseal"}}');
   putSlot("awaiting", "0xopen", "0xseal");
+  const drawnEnd = revealFor(drawnRound) + GRACE_MS;
+  const drawnHardEnd = drawnEnd + OVERDUE_MS;
   await assert.rejects(
     requireNoOldRewardPayment(quicknetPolicy, now),
-    new RegExp(`^Error: web2_upgrade_reward_drawing_awaiting_draw: wait until ${new Date(revealFor(drawnRound) + 2 * 60 * 1000).toISOString().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`),
+    new RegExp(`^Error: web2_upgrade_reward_drawing_awaiting_draw: look again at ${esc(new Date(drawnEnd).toISOString())}$`),
   );
+  await assert.rejects(
+    requireNoOldRewardPayment(quicknetPolicy, drawnHardEnd - 1),
+    new RegExp(`^Error: web2_upgrade_reward_drawing_awaiting_draw: look again at ${esc(new Date(drawnHardEnd).toISOString())}$`),
+  );
+  await requireNoOldRewardPayment(quicknetPolicy, drawnHardEnd);
 
-  // 7. Facts helper returns code and ISO until timestamp.
+  // 8. Uncomputable time (manual slot without terms_json, corrupt terms_json, or invalid offer cutoff_at) -> warns, never blocks.
+  clear();
+  putSlot("opening-manual", null, null);
+  const manualWarnings: string[] = [];
+  await requireNoOldRewardPayment(quicknetPolicy, { now, warnings: manualWarnings });
+  assert.deepEqual(manualWarnings, ["reward_anchor_slots:opening-manual"]);
+
+  clear();
+  putSlot("opening-corrupt", null, null);
+  putIntent("opening-corrupt", "open", "1", "{not-json");
+  putOffer("bad-cutoff", "open", 0, 0, null, "bad");
+  const corruptWarnings: string[] = [];
+  await requireNoOldRewardPayment(quicknetPolicy, { now, warnings: corruptWarnings });
+  assert.deepEqual(corruptWarnings, ["reward_anchor_slots:opening-corrupt", "reward_offers:bad-cutoff"]);
+
+  // 9. Down site (checkDrawings=false): open drawing never refuses, while old IN_FLIGHT payment still refuses.
+  clear();
+  putOffer("down-soon", "open", now - 60_000, now + 10 * 60 * 1000);
+  putSlot("down-soon", "0xopen", null);
+  await assert.rejects(requireNoOldRewardPayment(quicknetPolicy, { now, checkDrawings: true }), /web2_upgrade_reward_drawing_closing_soon/);
+  await requireNoOldRewardPayment(quicknetPolicy, { now, checkDrawings: false });
+  f.only("submitted", oldId, 2);
+  await assert.rejects(requireNoOldRewardPayment(quicknetPolicy, { now, checkDrawings: false }), IN_FLIGHT);
+
+  // 10. Facts helper returns code/until for running site, clears for down site, keeps IN_FLIGHT, and returns warnings.
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const trust = { keyId: "site", spki: publicKey.export({ format: "der", type: "spki" }).toString("base64") };
   const signed = (body: object) => signRecord(body, trust, privateKey.export({ format: "der", type: "pkcs8" }));
@@ -263,15 +342,24 @@ test("an upgrade refuses a drawing that closes within 60 minutes or is being ope
   await writeFile(service, JSON.stringify({ trust, release: signed({ root: "/srv/release" }) }), { mode: 0o600 });
   await writeFile(join(folder, "service-secrets/backend.json"), JSON.stringify({ bindingPolicy: signed({
     target: { maintenanceDirectory: folder }, graph: { releaseRoot: "/srv/release", stateRoots: { database: f.root } },
-    privatePractice: { rewards: { profile: { mode: "quicknet-6343", quicknet: { delayMs } } } },
+    privatePractice: { rewards: { profile: { mode: "quicknet-6343", quicknet: { delayMs, sealMarginMs } } } },
   }) }), { mode: 0o600 });
+  const askFacts = async (extra: object = {}) => {
+    const going = promisify(execFile)(process.execPath, ["deploy/linux/web2-upgrade-host-facts.ts", "reward-payments"]);
+    going.child.stdin!.end(JSON.stringify({ service, ...extra }));
+    return JSON.parse((await going).stdout);
+  };
   clear();
   const liveNow = Date.now();
   const liveRound = putOffer("live-soon", "open", liveNow - 60_000, liveNow + 15 * 60 * 1000);
-  const going = promisify(execFile)(process.execPath, ["deploy/linux/web2-upgrade-host-facts.ts", "reward-payments"]);
-  going.child.stdin!.end(JSON.stringify({ service }));
-  assert.deepEqual(JSON.parse((await going).stdout), {
+  assert.deepEqual(await askFacts(), {
     code: "web2_upgrade_reward_drawing_closing_soon",
-    until: new Date(revealFor(liveRound) + 2 * 60 * 1000).toISOString(),
+    until: new Date(revealFor(liveRound) + GRACE_MS).toISOString(),
   });
+  assert.deepEqual(await askFacts({ checkDrawings: false }), { code: null });
+  f.only("submitted", oldId, 2);
+  assert.deepEqual(await askFacts({ checkDrawings: false }), { code: "web2_upgrade_old_reward_payment_in_flight" });
+  clear();
+  putSlot("opening-manual", null, null);
+  assert.deepEqual(await askFacts(), { code: null, warnings: ["reward_anchor_slots:opening-manual"] });
 });

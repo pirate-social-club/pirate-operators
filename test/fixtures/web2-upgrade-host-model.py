@@ -70,7 +70,8 @@ class Server:
         self.done["facts"] = self.facts
         self.done["candidate"] = {"restartDeadlineAt": 1234567890123}
         self.expired, self.refuse, self.lost_container, self.left = False, set(), False, []
-        self.live, self.payment, self.until, self.why, self.said, self.copies, self.late = None, None, None, None, "", 0, None
+        self.live, self.payment, self.until, self.drawing_warnings, self.why, self.said, self.copies, self.late = None, None, None, [], None, "", 0, None
+        self.last_check_drawings, self.last_upgrade_flags = None, None
 
     def effect(self, name, change):
         self.count += 1
@@ -131,15 +132,22 @@ class Server:
     check_rewards = host.Host.check_rewards
     check_live = host.Host.check_live
     post_room = {"left": 100 * 1024 ** 3, "low": False}
-    def helper(self, action, **_):
+    def helper(self, action, **kwargs):
         if action == "post-room":  # This one copies nothing.
             if isinstance(self.post_room, Exception):
                 raise self.post_room
             return self.post_room
         self.copies += 1  # Each of these questions copies the database to /tmp.
-        return {"code": {"reward-payments": self.payment, "live-work": self.live}[action],
-                **({"until": self.until} if action == "reward-payments" and self.until else {}),
-                **({"why": self.why} if self.why else {})}
+        if action == "reward-payments":
+            self.last_check_drawings = kwargs.get("checkDrawings", True)
+            code = self.payment
+            if code and code.startswith("web2_upgrade_reward_drawing_") and not self.last_check_drawings:
+                code = None
+            return {"code": code,
+                    **({"until": self.until} if code and self.until else {}),
+                    **({"warnings": list(self.drawing_warnings)} if self.drawing_warnings and self.last_check_drawings else {}),
+                    **({"why": self.why} if self.why else {})}
+        return {"code": self.live, **({"why": self.why} if self.why else {})}
     def check_docker(self): pass
     check_writer = host.Host.check_writer
     writer_noted = False
@@ -237,7 +245,10 @@ class Server:
             self.effect(action + " ends", finish)
             return True
         assert self.boot == 2 or self.running.get(AGENT) == "agent-2", "only the new agent can sign"
-        assert flags == ("--wait-for-chain-until", "1234567890123", "--start-stopped-predecessor"), "the site would stay closed past the signed moment"
+        self.last_upgrade_flags = flags
+        expected = ("--wait-for-chain-until", "1234567890123", "--start-stopped-predecessor",
+                    *(("--allow-drawing-interruption",) if self.done.get("priorActive") is False else ()))
+        assert flags == expected, ("the site would stay closed past the signed moment", flags, expected)
         if self.moving:
             return False
         order = [*self.phases, "starting"]
@@ -497,8 +508,9 @@ class Upgrade(unittest.TestCase):
         for code, phrase in (
             ("web2_upgrade_reward_drawing_opening", "being opened"),
             ("web2_upgrade_reward_drawing_closing_soon", "closes within 60 minutes"),
-            ("web2_upgrade_reward_drawing_sealing", "being sealed"),
+            ("web2_upgrade_reward_drawing_sealing", "closing or being sealed"),
             ("web2_upgrade_reward_drawing_awaiting_draw", "waiting to be drawn"),
+            ("web2_upgrade_reward_drawing_overdue", "passed its deadline"),
         ):
             with self.subTest(code=code):
                 s = Server()
@@ -507,12 +519,40 @@ class Upgrade(unittest.TestCase):
                 self.assertNotIn("terminate " + WEB, s.trace)
                 self.assertTrue(s.owner_approved())
                 self.assertIn(phrase, s.said)
-                self.assertIn("Wait until 2026-12-26 02:30:00 UTC.", s.said)
+                self.assertIn("Look again at 2026-12-26 02:30:00 UTC.", s.said)
+                self.assertNotIn("Wait until", s.said)
                 self.assertIn('"until": "2026-12-26T02:30:00.000Z"', s.said)
                 self.ends(s, 1)
                 s.payment = s.until = None
                 self.assertEqual(command(s), 0)
                 self.ends(s, 2)
+
+        # Uncomputable drawing time warns without blocking.
+        s_warn = Server()
+        s_warn.drawing_warnings = ["reward_anchor_slots:manual_01"]
+        self.assertEqual(command(s_warn), 0)
+        self.assertIn('"warning": "reward_drawing_time_unknown"', s_warn.said)
+        self.assertIn("reward_anchor_slots:manual_01", s_warn.said)
+        self.ends(s_warn, 2)
+
+        # Down site: open drawing does not block (and upgrade tool receives --allow-drawing-interruption),
+        # while an old IN_FLIGHT reward payment still refuses.
+        s_down = Server()
+        s_down.running.pop(WEB, None)
+        s_down.lock = None
+        s_down.payment, s_down.until = "web2_upgrade_reward_drawing_closing_soon", "2026-12-26T02:30:00.000Z"
+        self.assertEqual(command(s_down), 0)
+        self.assertIs(s_down.last_check_drawings, False)
+        self.assertIn("--allow-drawing-interruption", s_down.last_upgrade_flags)
+        self.ends(s_down, 2)
+
+        s_down_pay = Server()
+        s_down_pay.running.pop(WEB, None)
+        s_down_pay.lock = None
+        s_down_pay.payment = "web2_upgrade_old_reward_payment_in_flight"
+        self.assertEqual(command(s_down_pay), 1)
+        self.assertIs(s_down_pay.last_check_drawings, False)
+        self.assertIn("web2_upgrade_old_reward_payment_in_flight", s_down_pay.said)
 
     def test_a_state_that_cannot_be_read_costs_no_outage_and_no_approval(self):
         for name, code in (("live", "web2_live_paid_state_unavailable"), ("live", "web2_live_state_unavailable"),

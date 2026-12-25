@@ -140,6 +140,7 @@ export async function runWeb2UpgradeOperation(
   expectedOperationSha256?: string,
   waitForChainUntil?: number,
   startStoppedPredecessor?: boolean,
+  allowDrawingInterruption?: boolean,
 ): Promise<
   | Web2StatePreservingUpgradeOutcome
   | Web2UpgradeOfflineStatus
@@ -518,6 +519,7 @@ export async function runWeb2UpgradeOperation(
         now: Date.now,
         ...(waitForChainUntil === undefined ? {} : { waitForChainUntil }),
         ...(startStoppedPredecessor ? { startStoppedPredecessor: true } : {}),
+        ...(allowDrawingInterruption ? { allowDrawingInterruption: true } : {}),
         ...(openDanceRenderer ? { openDanceRenderer } : {}),
         priorPolicy: cfg.priorPolicy,
         successorBootstrap: cfg.successorBootstrap,
@@ -582,6 +584,7 @@ if (
   let allowAbsentPreSwapSuccessor = false;
   let successorNeverOpened = false;
   let startStoppedPredecessor = false;
+  let allowDrawingInterruption = false;
   let waitForChainUntil: number | undefined;
   for (let i = 0; i < args.length; ) {
     const flag = args[i];
@@ -600,6 +603,11 @@ if (
       i += 1;
       continue;
     }
+    if (flag === "--allow-drawing-interruption") {
+      allowDrawingInterruption = true;
+      i += 1;
+      continue;
+    }
     const value = args[i + 1];
     assert(typeof value === "string" && value.length > 0, "web2_upgrade_cli_args_invalid");
     if (flag === "--config") configArg = value;
@@ -615,7 +623,10 @@ if (
     !(allowAbsentPreSwapSuccessor || successorNeverOpened) || actionArg === "restore-backup",
     "web2_upgrade_cli_args_invalid",
   );
-  assert((waitForChainUntil === undefined && !startStoppedPredecessor) || actionArg === "upgrade", "web2_upgrade_cli_args_invalid");
+  assert(
+    (waitForChainUntil === undefined && !startStoppedPredecessor && !allowDrawingInterruption) || actionArg === "upgrade",
+    "web2_upgrade_cli_args_invalid",
+  );
   assert(
     configArg?.startsWith("/") &&
       (actionArg === "upgrade" ||
@@ -624,7 +635,7 @@ if (
         actionArg === "restore-backup" ||
         actionArg === "abort-restore-pre-swap" ||
         actionArg === "release-control"),
-    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status|restore-backup|abort-restore-pre-swap|release-control> [--operation-sha256 <sha256>] [--backup <path>] [--expected-manifest-sha256 <sha256>] [--allow-absent-pre-swap-successor] [--successor-never-opened] [--wait-for-chain-until <unix-ms>] [--start-stopped-predecessor]",
+    "usage: web2-upgrade-cli.ts --config <absolute-private-json> --action <upgrade|rollback|status|restore-backup|abort-restore-pre-swap|release-control> [--operation-sha256 <sha256>] [--backup <path>] [--expected-manifest-sha256 <sha256>] [--allow-absent-pre-swap-successor] [--successor-never-opened] [--wait-for-chain-until <unix-ms>] [--start-stopped-predecessor] [--allow-drawing-interruption]",
   );
   const cancellation = new AbortController();
   const abort = () =>
@@ -651,6 +662,7 @@ if (
       operationDigest,
       waitForChainUntil,
       startStoppedPredecessor,
+      allowDrawingInterruption,
     );
     process.stdout.write(JSON.stringify(result) + "\n");
   } finally {

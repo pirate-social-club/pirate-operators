@@ -96,15 +96,21 @@ const actions = {
   },
 
   // Asked before the stop for the same reason.
-  async "reward-payments"(input: { service: string }) {
+  async "reward-payments"(input: { service: string; checkDrawings?: boolean }) {
     const { policy } = await installed(input.service);
+    const warnings: string[] = [];
     try {
-      await requireNoOldRewardPayment(policy);
-      return { code: null };
+      await requireNoOldRewardPayment(policy, { checkDrawings: input.checkDrawings !== false, warnings });
+      return { code: null, ...(warnings.length ? { warnings } : {}) };
     } catch (error) {
       const text = error instanceof Error ? error.message : "";
-      const found = /^(web2_upgrade_[a-z_]+)(?:: wait until ([0-9TZ:.+-]+))?$/.exec(text);
-      return { code: found?.[1] ?? "web2_upgrade_reward_payment_state_unavailable", ...(found?.[2] ? { until: found[2] } : {}), ...why(error) };
+      const found = /^(web2_upgrade_[a-z_]+)(?:: look again at ([0-9TZ:.+-]+))?$/.exec(text);
+      return {
+        code: found?.[1] ?? "web2_upgrade_reward_payment_state_unavailable",
+        ...(found?.[2] ? { until: found[2] } : {}),
+        ...(warnings.length ? { warnings } : {}),
+        ...why(error),
+      };
     }
   },
 
