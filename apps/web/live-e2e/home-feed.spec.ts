@@ -1198,11 +1198,45 @@ for (const [screen, viewport] of Object.entries(screens)) {
       };
       options.down!.add(path);
       await go(page, "#/");
-      await expect(post(page, 1).getByText("Playback error")).toBeVisible();
+      await expect(post(page, 1).getByText("Tap to try again")).toBeVisible();
       options.down!.clear();
       answer();
       await plays(page, 1).toBe(true);
-      await expect(post(page, 1).getByText("Playback error")).toHaveCount(0);
+      await expect(post(page, 1).getByText("Tap to try again")).toHaveCount(0);
+    });
+
+    test("a failed feed video can be tapped to try again in English and Arabic and retries once on reconnect", async ({
+      page,
+    }) => {
+      const path = `/api/media/${VIDEOS[0]!.id}/playback`;
+      const options: Home = { down: new Set([path]) };
+      await using site = await home(options);
+      // Arabic wording with rtl attributes (before clearing down so the clip is not cached).
+      await page.goto(`${site.origin}/?lang=ar`);
+      const retryAr = post(page, 1).getByRole("button", { name: "اضغط للمحاولة مرة أخرى" });
+      await expect(retryAr).toBeVisible();
+      await expect(retryAr.locator('[lang="ar"][dir="rtl"]')).toHaveCount(1);
+
+      await page.goto(site.origin);
+      const retry = post(page, 1).getByRole("button", { name: "Tap to try again" });
+      await expect(retry).toBeVisible();
+      const count = () => site.requests.filter((seen) => seen === path).length;
+      const beforeAuto = count();
+      // Reconnect tries once automatically while still failing, and does not loop on another event.
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await expect.poll(count).toBe(beforeAuto + 1);
+      await expect(retry).toBeVisible();
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event("online"));
+        window.dispatchEvent(new Event("pageshow"));
+      });
+      await page.waitForTimeout(150);
+      expect(count()).toBe(beforeAuto + 1);
+      // Tapping retries again and plays once the video is back.
+      options.down!.clear();
+      await retry.click();
+      await plays(page, 1).toBe(true);
+      await expect(retry).toHaveCount(0);
     });
 
     test("leaving the community's own page ends what its videos were asking for", async ({

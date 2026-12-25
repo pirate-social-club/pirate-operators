@@ -14,7 +14,7 @@ import time
 from urllib.parse import urlsplit
 
 from base import (
-    DOCKER, KEPT_SOCKETS, KEYS, LOCK, RECORDS, RUNTIME, SETUP, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, discard_mounts, plain_path, require,
+    DOCKER, KEPT_SOCKETS, KEYS, LOCK, RECORDS, RUN, RUNTIME, SETUP, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, discard_mounts, plain_path, require,
     require_space, same, say, sha256, sync_dir, write,
 )
 from machine import Machine
@@ -42,9 +42,14 @@ UNFINISHED = {
     "web2_upgrade_old_reward_payment_in_flight": "A prize payment that was opened in the wallet is not settled, and the new version cannot settle it. "
                                                  "Settle it on the running site until it is confirmed or cancelled, then repeat the command. "
                                                  "If the wallet refuses, stop and ask for help. Do not pay the prize by hand.",
+    "web2_upgrade_reward_drawing_opening": "A prize drawing is being opened. Repeat the command once it is open or finished.",
+    "web2_upgrade_reward_drawing_closing_soon": "A prize drawing closes within 60 minutes. Repeat the command once it has been drawn.",
+    "web2_upgrade_reward_drawing_sealing": "A prize drawing is closing or being sealed. Repeat the command once it has been drawn.",
+    "web2_upgrade_reward_drawing_awaiting_draw": "A prize drawing is sealed and waiting to be drawn. Repeat the command once it has been drawn.",
+    "web2_upgrade_reward_drawing_overdue": "A prize drawing passed its deadline and has not finished yet. Repeat the command once it has settled or been marked missed.",
 }
 # The upgrade tool would refuse this too, but only after the stop.
-UNREADABLE = "The database of the site could not be read, so it is not known if work is unfinished. The site keeps running. "
+UNREADABLE = "The database of the site could not be read, so it is not known if work is unfinished. Nothing was stopped or changed. "
 WHY = {
     "full": "It is copied beside the backups to look at it, and there is no room. Free or add space on that disk, then repeat the command.",
     "busy": "The site wrote to it during every try. Repeat the command, best when few people use the site.",
@@ -183,7 +188,7 @@ class Host(Machine):
                                      RECORDS, SETUP, KEYS, SYSTEM))]
         except (Stop, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             raise Stop("disk_space_unknown", cause=getattr(error, "reason", type(error).__name__),
-                       next="The space that the upgrade needs cannot be read. The site keeps running on the old version.") from None
+                       next="The space that the upgrade needs cannot be read. Nothing was stopped or changed.") from None
         require_space(needs, SPACE_MARGIN, [(RUNTIME, 0)])
         if self.warned:
             return  # This runs up to three times in one command.
@@ -225,12 +230,47 @@ class Host(Machine):
         require(code is None, "live_work_unfinished", code=code, **({"until": until} if until else {}),
                 next=UNFINISHED.get(code, "The state of the lives does not fit this site. Repeating does not help."))
 
+    def drawing_container_running(self):
+        """Whether the installed container that runs scheduled drawings is running.
+        If its state cannot be read, assume running so drawing protection stays on."""
+        containers = (self.facts or {}).get("containers")
+        if not isinstance(containers, list) or not containers:
+            return True
+        names = [c.get("name") for c in containers if isinstance(c, dict)]
+        if not names or not all(isinstance(n, str) and n for n in names):
+            return True
+        try:
+            res = self.docker("inspect", "--type", "container", *names, check=False, seconds=15)
+            if res.returncode != 0:
+                return True
+            rows = json.loads(res.stdout)
+            if not isinstance(rows, list) or len(rows) != len(names):
+                return True
+            return not all(
+                isinstance(row, dict) and isinstance(row.get("State"), dict) and row["State"].get("Running") is False
+                for row in rows
+            )
+        except (Stop, OSError, ValueError, TypeError, AttributeError):
+            return True
+
     def check_rewards(self):
-        row = self.helper("reward-payments", service=self.facts["service"])
-        code = row.get("code")
+        if self.done.get("stopped"):
+            running = self.done.get("priorContainerRunning", True) or self.drawing_container_running()
+        else:
+            running = self.drawing_container_running()
+        row = self.helper("reward-payments", service=self.facts["service"], checkDrawings=running)
+        warnings = row.get("warnings") or []
+        if warnings:
+            say(warning="reward_drawing_time_unknown", drawings=warnings,
+                next="A prize drawing row has no usable deadline time, so it did not block this upgrade. Check the drawings page after the upgrade.")
+        code, until = row.get("code"), row.get("until")
         require(code != "web2_upgrade_reward_payment_state_unavailable", "reward_payments_unknown", code=code,
                 next=UNREADABLE + WHY[row.get("why")])
-        require(code is None, "reward_payment_unfinished", code=code, next=UNFINISHED.get(code))
+        note = UNFINISHED.get(code)
+        if note and until:
+            when = re.sub(r"\.\d+Z$|Z$", " UTC", until.replace("T", " "))
+            note = f"{note} Look again at {when}."
+        require(code is None, "reward_payment_unfinished", code=code, **({"until": until} if until else {}), next=note)
 
     def stage(self):
         return self.done.get("stage", "ready")
@@ -240,6 +280,7 @@ class Host(Machine):
         takes an approval in its folder for done, so each attempt has its own."""
         if stage == "rolled_back":
             self.drop("candidate")
+            self.done.pop("stopped", None)
         self.save("stage", stage)
 
     def drop(self, first):
@@ -473,11 +514,16 @@ class Host(Machine):
     def boot_unit(self):
         return f"community-upgrade-{self.id}.service"
 
+    def site_up(self):
+        """One check, on this server first."""
+        origin = self.facts["origin"]
+        return healthy(origin, "127.0.0.1") or healthy(origin)
+
     def site_answers(self):
         """On this server first: behind some routers a server cannot reach its own
         public address, although visitors can."""
-        origin, deadline = self.facts["origin"], time.monotonic() + SITE_WAIT
-        while not (healthy(origin, "127.0.0.1") or healthy(origin)):
+        deadline = time.monotonic() + SITE_WAIT
+        while not self.site_up():
             if time.monotonic() >= deadline:
                 return False
             time.sleep(3)
@@ -502,6 +548,23 @@ class Host(Machine):
         self.systemctl("daemon-reload")
         self.systemctl("enable", unit)
         self.sync_enablement()
+
+    def inside_boot_unit(self):
+        try:
+            return self.boot_unit() in Path("/proc/self/cgroup").read_text(errors="replace")
+        except OSError:
+            return False
+
+    def retire_boot_unit(self):
+        """End a superseded release's waiting boot process and clear its failure count.
+        Never stop this process's own running boot unit."""
+        if self.continuing or self.inside_boot_unit():
+            return
+        unit = self.boot_unit()
+        for action, reason in (("stop", "boot_unit_not_stopped"), ("reset-failed", "boot_unit_not_reset")):
+            res = self.run(["/usr/bin/systemctl", action, unit], check=False)
+            require(res.returncode == 0, reason, 5, unit=unit, exit=res.returncode)
+        (RUN / f"community-upgrade-{self.id}.failures").unlink(missing_ok=True)
 
     def disarm(self):
         """Never stops the unit, because this process can be that unit."""

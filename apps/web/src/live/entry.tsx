@@ -1,3 +1,4 @@
+import "../abort-signal-any.ts";
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
 import { createUnreadNotifications } from "./notifications-seen.ts";
 import { createDancesToReview } from "./dances-to-review.ts";
@@ -10,6 +11,7 @@ import { MountedCommunityProfiles } from "../shell/profiles/mounted-routes.tsx";
 import { BlockedAccounts } from "../shell/profiles/blocked-accounts.tsx";
 import { publicProfileAuthor } from "../shell/profiles/pages.tsx";
 import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, setAccountRestricted, setRestrictedSessionCheck } from "./account-restricted.ts";
+import { setSessionRecheck } from "./session-recheck.ts";
 import { render } from "@solidjs/web";
 import {
   createEffect,
@@ -416,7 +418,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setAccountRestricted(blocked);
     return blocked;
   });
-  onCleanup(() => { setRestrictedSessionCheck(null); setAccountRestricted(false); sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
+  setSessionRecheck(async () => {
+    if (!session() || settling()) return;
+    await refreshSession({ keep: true });
+  });
+  onCleanup(() => { setRestrictedSessionCheck(null); setSessionRecheck(null); setAccountRestricted(false); sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
   createEffect(
     () => ({ postId: liveWatchPostId(), currentFeed: feed() }),
     ({ postId, currentFeed }) => {
@@ -613,6 +619,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           retitle: (postId: string, title: string, artist?: string) =>
             changeSong(postId, "title", { title, ...(artist === undefined ? {} : { artist }) }),
           withdraw: (postId: string) => changeSong(postId, "withdraw", {}),
+          videos: async (postId: string, signal: AbortSignal) => {
+            const { videos } = await get<{ videos?: unknown }>(`/api/operator/songs/${postId}/withdraw`, { signal });
+            if (typeof videos !== "number" || !Number.isSafeInteger(videos) || videos < 0) throw new Error("invalid_song_videos");
+            return videos;
+          },
         }
       : undefined;
   const danceNavigation = () => boot() && danceAvailable() ? {
@@ -1382,6 +1393,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   }
   /** The chain confirms slowly, or has not confirmed a change yet. */
   const [chainWaiting, setChainWaiting] = createSignal(false);
+  /** Incremented whenever a slow-chain wait clears, so an in-flight sign-in
+   * session check cannot miss a recovery that happened while settling. */
+  let chainRecoveries = 0;
+  function updateChainWaiting(waiting: boolean) {
+    if (chainWaiting() && !waiting) chainRecoveries++;
+    setChainWaiting(waiting);
+  }
   // What waits goes on without anybody asking: the page that could not load,
   // else what the page offers, and with it who may post.
   const chainTimer = setInterval(() => {
@@ -1407,11 +1425,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         caps.schema === "pirate.community-capabilities/1"
           ? caps
           : null;
-      setChainWaiting(resolved?.waiting === true);
+      updateChainWaiting(resolved?.waiting === true);
     } catch (failure) {
       if (request !== capabilitiesRead || gen !== bootGeneration) return;
       if (waitsForChain(failure)) {
-        setChainWaiting(true);
+        updateChainWaiting(true);
         // The page stays as it is, or goes on loading, until the next answer.
         if (!error()) return;
       }
@@ -1572,7 +1590,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         setNotOpen(true);
       } else if (gen === bootGeneration) {
         const waits = waitsForChain(failure);
-        if (waits) setChainWaiting(true);
+        if (waits) updateChainWaiting(true);
         const capabilitiesAnswered = waits || (stagedCapabilities?.gen === gen && stagedCapabilities.ready);
         setNotOpen(false);
         setOffline(failure instanceof TypeError || (failure instanceof DOMException && failure.name === "TimeoutError"));
@@ -1660,6 +1678,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     attempt: number,
     sheet: SignInSheetState | null,
     ask: () => Promise<T>,
+    onWait?: () => void,
   ): Promise<T> {
     for (;;) {
       try {
@@ -1667,6 +1686,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       } catch (failure) {
         if (!signInGuard.isActive(attempt) || !waitsForChain(failure)) throw failure;
       }
+      onWait?.();
       setSignInSheet("waiting");
       await signInGuard.awaitActive(attempt, new Promise<void>((resolve) => setTimeout(resolve, CHAIN_WAIT_MS)));
       setSignInSheet(sheet);
@@ -1685,6 +1705,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     );
     if (account?.status === "cancelled") throw new SignInCancelledByUser();
     if (!account?.address) throw new Error("Couldn’t sign in. Try again.");
+    let waitedForChain = false;
+    const onWait = () => { waitedForChain = true; };
     // Plain SIWE, or the V4 sign-in: one SIWE text that is both the sign-in
     // and the standing publication permission. Either is signed as text.
     const challenge = await onceChainAnswers(attempt, null, () =>
@@ -1693,6 +1715,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         message: string;
         kind?: "sign-in-v4";
       }>("/api/auth/challenge", { address: account.address }),
+      onWait,
     );
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     setSignInSheet(null);
@@ -1709,14 +1732,24 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       post("/api/auth/verify", {
         id: challenge.id,
         signature: signed.signature,
-      }));
+      }), onWait);
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     // Only the session here: the page (and any Study link) opens once, after
     // the permission below is settled.
+    const minAppliedRead = sessionRead + 1;
+    const chainWaitingAtRead = chainWaiting();
+    const chainRecoveriesAtRead = chainRecoveries;
     await refreshSession({ keep: false });
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     if (!session()) throw new Error("Couldn’t sign in. Try again.");
     rememberSignIn(account.address);
+    return {
+      address: account.address,
+      minAppliedRead,
+      chainWaitingAtRead,
+      chainRecoveriesAtRead,
+      waitedForChain,
+    };
   }
   function openPendingSignInLearning() {
     const target = pendingSignInLearning;
@@ -1754,6 +1787,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     sessionRead++;
     forgetEarlyReads();
+    earlyVideos = undefined;
     invalidateDance();
     composerRuntime.invalidate();
     toast.clear();
@@ -1787,7 +1821,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setSignInSheet(null);
     const mega = await signInGuard.awaitActive(attempt, moss());
     const known = await accountForSignIn(mega, attempt);
-    await holdWallet("shared", () => signInOnce(mega, attempt, known));
+    const firstAttempt = await holdWallet("shared", () => signInOnce(mega, attempt, known));
     // Results are always public. A session still reads "off" when an old
     // withdrawal is on record, or when a slow check meant this sign-in was not
     // yet recorded as the publication permission. Either way, clear any old
@@ -1795,7 +1829,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // unavailable, stay signed in; signing in again later completes it.
     const current = session();
     let declined = false;
+    let secondAttempt = false;
     if (current?.publicResults === "off") {
+      secondAttempt = true;
       const cleared = await signInGuard.awaitActive(
         attempt,
         post("/api/learning/public-results/on", {}, current.csrf).then(
@@ -1817,8 +1853,44 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       }
     }
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
-    if (!declined) setSignInSheet("working");
-    await refresh();
+    const verified = session();
+    const shownBoot = boot();
+    const shownFeed = feed();
+    const canSkipRefresh =
+      !secondAttempt &&
+      !firstAttempt.waitedForChain &&
+      appliedRead >= firstAttempt.minAppliedRead &&
+      appliedRead === sessionRead &&
+      verified !== null &&
+      verified.publicResults !== "off" &&
+      verified.publicResults !== "pending" &&
+      verified.mossAddress.toLowerCase() === firstAttempt.address.toLowerCase() &&
+      shownBoot !== null &&
+      verified.communityId === shownBoot.communityId &&
+      shownFeed !== null &&
+      shownFeed.communityId === shownBoot.communityId &&
+      committedGen === bootGeneration &&
+      bootGeneration > 0 &&
+      !bootPending() &&
+      !publicRefreshing() &&
+      !opening() &&
+      !notOpen() &&
+      !error() &&
+      !firstAttempt.chainWaitingAtRead &&
+      firstAttempt.chainRecoveriesAtRead === chainRecoveries &&
+      !chainWaiting() &&
+      !accountInDoubt() &&
+      sessionStatus() === "ready";
+    if (canSkipRefresh) {
+      earlyVideos = undefined;
+      if (capabilitiesReady() && !capabilities()) {
+        setCapabilitiesReady(false);
+        void refreshCapabilities(bootGeneration);
+      }
+    } else {
+      if (!declined) setSignInSheet("working");
+      await refresh();
+    }
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     if (!session()) {
       throw new Error("Couldn’t sign in. Try again.");

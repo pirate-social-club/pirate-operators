@@ -843,7 +843,12 @@ test("the owner blocks a member, whose profile is hidden and comes back whole", 
 
   assert.deepEqual(await (await block(true)).json(), { blocked: true });
   assert.equal((await block(true)).status, 200);
-  assert.deepEqual(await state(), { blocked: true });
+  assert.deepEqual(await state(), {
+    blocked: true,
+    revision: before.revision,
+    avatarRef: before.avatarRef,
+    coverRef: before.coverRef,
+  });
   assert.deepEqual(await (await list({ cookie: operator.cookie })).json(), {
     accounts: [{ authorId: before.authorId, displayName: before.displayName }],
   });
@@ -947,4 +952,77 @@ test("the owner's account, the accounts of the prizes and the host of the Lives 
     200,
   );
   assert.equal((await f.owner(f.operator)).profile.authorId, authorId);
+});
+
+test("the owner removes a blocked member's avatar and cover while the block stands, and public reads stay empty", async (t) => {
+  const f = await removalFixture();
+  t.after(f.dispose);
+  const { before, operator } = f;
+  const blockPath = "/api/profile/operator/block/" + before.authorId;
+  const author = "/api/public/authors/" + before.authorId;
+  const hiddenPublic = {
+    ...before,
+    revision: 0,
+    displayName: null,
+    bio: null,
+    avatarRef: null,
+    coverRef: null,
+  };
+  assert.equal((await f.post(blockPath, { blocked: true }, operator)).status, 200);
+  assert.equal((await f.call(blockPath)).status, 401);
+  assert.equal((await f.call(blockPath, { headers: f.other })).status, 403);
+  assert.equal((await f.call(blockPath, { headers: f.auth })).status, 403);
+  assert.deepEqual(await (await f.call(author)).json(), hiddenPublic);
+  assert.equal((await f.call(before.avatarRef!)).status, 404);
+  assert.equal((await f.call(before.coverRef!)).status, 404);
+
+  const readState = async () => {
+    const response = await f.call(blockPath, { headers: { cookie: operator.cookie } });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    assert.equal(response.headers.get("vary"), "Cookie");
+    return response.json();
+  };
+  assert.deepEqual(await readState(), {
+    blocked: true,
+    revision: 1,
+    avatarRef: before.avatarRef,
+    coverRef: before.coverRef,
+  });
+
+  assert.equal(
+    (await f.post(removalPath, { mediaRef: before.avatarRef, expectedRevision: 1 }, operator)).status,
+    200,
+  );
+  assert.equal((await f.media.list()).objects.length, 3);
+  assert.deepEqual(await readState(), {
+    blocked: true,
+    revision: 2,
+    avatarRef: null,
+    coverRef: before.coverRef,
+  });
+  assert.deepEqual(await (await f.call(author)).json(), hiddenPublic);
+
+  assert.equal(
+    (await f.post(removalPath, { mediaRef: before.coverRef, expectedRevision: 2 }, operator)).status,
+    200,
+  );
+  assert.equal((await f.media.list()).objects.length, 2);
+  assert.deepEqual(await readState(), {
+    blocked: true,
+    revision: 3,
+    avatarRef: null,
+    coverRef: null,
+  });
+
+  assert.equal((await f.post(blockPath, { blocked: false }, operator)).status, 200);
+  assert.deepEqual(await readState(), { blocked: false });
+  assert.deepEqual(await (await f.call(author)).json(), {
+    ...before,
+    revision: 3,
+    avatarRef: null,
+    coverRef: null,
+  });
+  assert.equal((await f.call(before.avatarRef!)).status, 404);
+  assert.equal((await f.call(before.coverRef!)).status, 404);
 });

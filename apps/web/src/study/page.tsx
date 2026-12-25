@@ -5,6 +5,7 @@ import type {
   StudySong,
 } from "../../../../packages/study/lesson.ts";
 import { createStudyClient, type StudyClient, type StudyStartHandoff } from "./client.ts";
+import { songGoneWords, songIsGone } from "./closed-lesson.ts";
 import { StudyScreen, StudyLoading } from "./screen.tsx";
 import {
   StudyAuthRequiredState,
@@ -100,7 +101,7 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
   const [client, setClient] = createSignal<StudyClient>();
   const [error, setError] = createSignal("");
   const [chainWaits, setChainWaits] = createSignal(false);
-  const [waitState, setWaitState] = createSignal<"preparing" | "slow" | null>(
+  const [waitState, setWaitState] = createSignal<"preparing" | "slow" | "gone" | null>(
     null,
   );
   const [readyAnnouncement, setReadyAnnouncement] = createSignal("");
@@ -255,6 +256,12 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
       }
       preparePoller.reset();
       wasWaiting = false;
+      if (songIsGone(error)) {
+        setWaitState("gone");
+        setError("");
+        setChainWaits(false);
+        return;
+      }
       setWaitState(null);
       if (waitsForChain(error)) {
         setChainWaits(true);
@@ -396,14 +403,22 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
                   title={
                     state() === "preparing"
                       ? songPrepareWords().study
-                      : songPrepareWords().takesLonger
+                      : state() === "gone"
+                        ? songGoneWords().title
+                        : songPrepareWords().takesLonger
                   }
                   description={
                     state() === "preparing"
                       ? songPrepareWords().page
                       : undefined
                   }
-                  tone={state() === "preparing" ? "waiting" : "retryable"}
+                  tone={
+                    state() === "preparing"
+                      ? "waiting"
+                      : state() === "gone"
+                        ? "calm"
+                        : "retryable"
+                  }
                   exitIcon="close"
                   exitLabel="Exit study"
                   onExit={props.onExit}
@@ -415,7 +430,12 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
                           label: songPrepareWords().tryAgain,
                           onClick: () => void load(),
                         }
-                      : undefined
+                      : state() === "gone"
+                        ? {
+                            label: songGoneWords().action,
+                            onClick: props.onExit,
+                          }
+                        : undefined
                   }
                 />
               )}

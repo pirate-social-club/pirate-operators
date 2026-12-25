@@ -165,6 +165,12 @@ class CleanUp(unittest.TestCase):
         self.assertTrue(self.s.clean())
         self.assertEqual(self.s.everything(), before, "a second run changes nothing")
 
+    def test_a_superseded_upgrade_is_cleaned_like_a_finished_one(self):
+        (self.s.state("4") / "steps.json").write_text(json.dumps({**self.s.row("4"), "stage": "superseded", "supersededBy": self.s.digest("5")}))
+        self.assertTrue(self.s.clean())
+        self.tidy(self.s)
+        self.assertEqual(self.s.row("4")["stage"], "superseded")
+
     def test_a_power_cut_at_any_deletion_leaves_no_half_copy_that_counts(self):
         real = {name: getattr(os, name) for name in ("unlink", "rmdir", "rename", "replace", "ftruncate")}
         def cut_at(s, number):
@@ -218,6 +224,7 @@ class CleanUp(unittest.TestCase):
             path.write_text(path.read_text().replace("releases/5", "releases/1"))
         for name, doubt in (("upgrade journal", journal("web2-upgrade-journal.json")), ("restore journal", journal("web2-restore-journal.json")),
                             ("no answer", lambda s: setattr(s, "healthy", False)), ("unfinished", change("back", stage="undo")),
+                            ("stopped in ready", change("only", stage="ready", stopped=True)),
                             ("went back by hand", change("only", stage="done")), ("the first version runs", unit),
                             ("another completion", lambda s: s.completed(4, "gen3-to-gen4", "4")),
                             ("no completion", lambda s: (s.top / "plans/web2-upgrade-completed.json").unlink())):

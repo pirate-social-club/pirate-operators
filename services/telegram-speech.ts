@@ -12,9 +12,14 @@ import {
 import type { StudyTranscriptGraderPolicyRevision } from "../packages/study/transcript-grading.ts";
 import type { StudyLine } from "../packages/study/contracts.ts";
 import {
+  TelegramError,
   telegramCheck,
   type ChatActor,
 } from "../packages/telegram/contracts.ts";
+const cancelFailure = (error: unknown) =>
+  error instanceof TelegramError && error.code === "telegram_song_withdrawn"
+    ? error.code
+    : "telegram_authority_changed";
 import { TelegramDeliveryError } from "../packages/telegram/messages.ts";
 import type { TelegramVoiceInput } from "../packages/telegram/study-contracts.ts";
 import { speechDayLimit } from "./study-speech-admission.ts";
@@ -421,7 +426,7 @@ export class TelegramTrialSpeech {
       nextAt: this.now() + Math.max(pause, asked),
     });
   }
-  cancel(id: string) {
+  cancel(id: string, failure = "telegram_authority_changed") {
     const job = this.get(id);
     if (
       ["applied", "cancelled", "settling", "releasing"].includes(job.state) ||
@@ -433,9 +438,9 @@ export class TelegramTrialSpeech {
         state: "cancelled",
         grade: null,
         voice: null,
-        failure: "telegram_authority_changed",
+        failure,
       });
-    return this.stopUnsent(job, "cancelled", "telegram_authority_changed");
+    return this.stopUnsent(job, "cancelled", failure);
   }
   private async settle(job: TelegramSpeechJob) {
     const owner = this.admissionForExisting(job);
@@ -464,7 +469,7 @@ export class TelegramTrialSpeech {
           state: "cancelled",
           grade: null,
           voice: null,
-          failure: "telegram_authority_changed",
+          failure: cancelFailure(error),
         },
         job.retryOnRefusal ? "always" : undefined,
       );
@@ -681,7 +686,7 @@ export class TelegramTrialSpeech {
       this.beforeSubmission(job);
     } catch (error) {
       if (!telegramWorkAuthorityLost(error)) throw error;
-      return this.stopUnsent(job, "cancelled", "telegram_authority_changed");
+      return this.stopUnsent(job, "cancelled", cancelFailure(error));
     }
     if (!job.voice)
       return this.stopUnsent(job, "cancelled", "telegram_recording_expired");
@@ -857,7 +862,7 @@ export class TelegramTrialSpeech {
       return this.stopUnsent(
         job,
         revoked ? "cancelled" : "refused",
-        revoked ? "telegram_authority_changed" : "speech_unavailable",
+        revoked ? cancelFailure(error) : "speech_unavailable",
       );
     }
     // The provider call and accounting have separate error paths. Once this

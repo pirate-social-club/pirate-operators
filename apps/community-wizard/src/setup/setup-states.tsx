@@ -197,7 +197,7 @@ export interface StatusPageProps {
   domain?: string;
   /** Live only: where "Open community" goes. */
   href?: string;
-  /** Stopped only: validated runner code. Kept as an attribute, never printed. */
+  /** Stopped only: validated runner code. Kept as an attribute and named in the server-stopped message. */
   code?: string;
   /** Stopped only: runner correction or pending-step message, in place of the line. */
   detail?: string;
@@ -231,7 +231,11 @@ function QuestionCircle(props: { class?: string }) {
 export function StatusPage(props: StatusPageProps) {
   const stopped = () =>
     props.kind === "stopped"
-      ? stoppedStatusPresentation({ code: props.code, detail: props.detail })
+      ? stoppedStatusPresentation({
+          code: props.code,
+          detail: props.detail,
+          lang: typeof window !== "undefined" ? (new URLSearchParams(window.location.search).get("lang") ?? undefined) : undefined,
+        })
       : undefined;
   return (
     <SetupShell>

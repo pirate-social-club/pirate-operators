@@ -328,6 +328,14 @@ export interface Web2StatePreservingUpgradeInputs {
   now: () => number;
   /** Until when a safe block that is too old is waited for. Absent: not at all. */
   waitForChainUntil?: number;
+  /** Explicit opt-in from community-upgrade: start the verified existing
+   * predecessor container if a reboot left it stopped (--restart=no) before
+   * capturing the predecessor baseline. Never creates a container. */
+  startStoppedPredecessor?: boolean;
+  /** Explicit opt-in from community-upgrade when the site was already down
+   * before the update began: skip prize drawing refusals while still enforcing
+   * old in-flight reward payment refusals. */
+  allowDrawingInterruption?: boolean;
   priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
   successorBootstrap: SignedRecord<Web2BootstrapRelease>;
   successorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
@@ -3927,12 +3935,12 @@ async function runWeb2StatePreservingUpgrade(
         planDirectory,
         resolvedWizardDirectory,
       );
-      if (dockerBinaryTransition && host.resources.every((r) => r.actual !== null) &&
+      if ((dockerBinaryTransition || inputs.startStoppedPredecessor) && host.resources.every((r) => r.actual !== null) &&
           host.resources.some((r) => r.actual.State.Running !== true)) {
-        // Updating Docker can restart its daemon, which ends the predecessor.
-        // Its own service refuses the new client, so only this can start it.
-        // Another operation's guard forbids that. Refuse before the journal,
-        // whose rollback would remove the guard.
+        // Updating Docker can restart its daemon, or a reboot during recovery of
+        // a broken prior upgrade leaves the predecessor stopped (--restart=no).
+        // Another operation's guard forbids starting it. Refuse before the
+        // journal, whose rollback would remove the guard.
         await assertStartAllowed(priorPolicy.target.maintenanceDirectory);
         await danceRenderer.require(captured.priorPolicy, captured.trust);
         // The journal comes first. From here only this operation's retry or
@@ -4285,7 +4293,15 @@ async function runWeb2StatePreservingUpgrade(
     await verifyWeb2LiveSecretCustody(successorGraph);
     // Refuse while the writer still runs, so a capture is never cut off here.
     await requireSettledPaidLive(priorPolicy, now());
-    await requireNoOldRewardPayment(priorPolicy);
+    {
+      const warnings: string[] = [];
+      await requireNoOldRewardPayment(priorPolicy, {
+        now: now(),
+        checkDrawings: !inputs.allowDrawingInterruption,
+        warnings,
+      });
+      if (warnings.length) await lease.record("web2-upgrade-reward-drawing-time-unknown", { warnings });
+    }
     await verifyWeb2PirateNamesSecretCustody(
       successorGraph,
       originalPlan.draft.enrollment.communityId,
@@ -4353,7 +4369,15 @@ async function runWeb2StatePreservingUpgrade(
     // Work may have begun between the first check and the stop barrier. Nothing
     // has been retired yet, so the ordinary rollback restarts this generation.
     await requireSettledPaidLive(priorPolicy, now());
-    await requireNoOldRewardPayment(priorPolicy);
+    {
+      const warnings: string[] = [];
+      await requireNoOldRewardPayment(priorPolicy, {
+        now: now(),
+        checkDrawings: !inputs.allowDrawingInterruption,
+        warnings,
+      });
+      if (warnings.length) await lease.record("web2-upgrade-reward-drawing-time-unknown", { warnings });
+    }
     if (journal.phase !== "backing_up") {
       await advance("backing_up", upgradeDigest);
     }

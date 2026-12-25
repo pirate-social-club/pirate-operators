@@ -9,12 +9,13 @@ from pathlib import Path
 import re
 import time
 
-from base import SYSTEM, remove, say, write
+from base import RESTING, SYSTEM, remove, say, write
 from download import HOME, private
 from host import AFTER_COPY, healthy
 from prepare import installed
 
 COPIED = ("receive", "verify", "image", "parent", "place")  # The steps of a copy that is gone.
+INSTALLED = ("done", "superseded")
 IMAGE_PAUSE = 10  # Seconds at least after each image. Docker frees one in a single piece.
 JOURNALS = ("web2-upgrade-journal.json", "web2-restore-journal.json")
 
@@ -33,20 +34,21 @@ class Clean:
 
     def find(self, root):
         """The finished upgrade that brought this release."""
-        found = [state for state, row in self.rows.items() if row.get("stage") == "done" and row.get("place", {}).get("root") == root]
+        found = [state for state, row in self.rows.items() if row.get("stage") in INSTALLED and row.get("place", {}).get("root") == root]
         return found[0] if len(found) == 1 else None
 
     def run(self):
         """False if it could not be told what is old."""
         h, rows = self.h, self.rows
         unit = f"pirate-web2-{h.id}.service"
-        if any(row.get("stage", "ready") not in ("ready", "done", "rolled_back") for row in rows.values()) or not h.active(unit):
+        if any(row.get("stage", "ready") not in RESTING or (row.get("stage", "ready") == "ready" and row.get("stopped"))
+               for row in rows.values()) or not h.active(unit):
             return False
         now = self.find(installed(h, unit, "web2-service-boot.ts")[1])
         if now is None:
             return False  # The first installation, or a version that went back by hand.
         facts = rows[now]["facts"]
-        if any(row.get("stage") == "done" and row["facts"]["nextGeneration"] > facts["nextGeneration"] for row in rows.values()):
+        if any(row.get("stage") in INSTALLED and row["facts"]["nextGeneration"] > facts["nextGeneration"] for row in rows.values()):
             return False
         plans = Path(facts["bindingDirectory"])
         if h.present(*(plans / name for name in JOURNALS)) or not (healthy(facts["origin"], "127.0.0.1") or healthy(facts["origin"])):
@@ -59,8 +61,8 @@ class Clean:
         self.backups(Path(facts["maintenanceDirectory"]) / "backups", Path(last["backupManifestPath"]).parent, facts["nextGeneration"])
         # It ran, but no upgrade of this command brought it: the first installation.
         # `release` names its folder from the start, `place` only at the end of the copy.
-        ran = {row["facts"]["priorRoot"] for row in rows.values() if row.get("stage") == "done"}
-        first = {state for state, row in rows.items() if row.get("stage") != "done" and row.get("release", {}).get("root") in ran}
+        ran = {row["facts"]["priorRoot"] for row in rows.values() if row.get("stage") in INSTALLED}
+        first = {state for state, row in rows.items() if row.get("stage") not in INSTALLED and row.get("release", {}).get("root") in ran}
         kept = {now, before, h.state, *first}
         self.copies(kept, {facts["priorRoot"], *(rows[s]["place"]["root"] for s in kept if s and "place" in rows[s])}, before)
         if self.alone:
@@ -88,7 +90,7 @@ class Clean:
             if "receive" in row or "place" in row:
                 leaving.pop("work", None)  # In use again since the interruption.
             if state in kept or not self.alone:
-                if state != self.h.state or row.get("stage") == "done":
+                if state != self.h.state or row.get("stage") in INSTALLED:
                     if "receive" in row:
                         leaving["inbox"] = str(work / "inbox")
                         del row["receive"]
@@ -134,7 +136,7 @@ class Clean:
 
     def forget(self, row):
         """A repeat of a release that never ran begins from its start."""
-        for name in (*COPIED, *(AFTER_COPY if row.get("stage") != "done" else ())):
+        for name in (*COPIED, *(AFTER_COPY if row.get("stage") not in INSTALLED else ())):
             row.pop(name, None)
         row["attempt"] = row.get("attempt", 1) + 1
 

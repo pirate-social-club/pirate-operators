@@ -287,6 +287,8 @@ export class TelegramBot {
         !grants.store.get(`linked-history-expired:${actorKey(actor)}:${activeId}`) &&
         (session.mode !== "trial" ||
           grants.now() < session.view.startedAt + TELEGRAM_OPEN_MS);
+      if (lessonOpen && (await this.views.catalog.withdrawn?.(session!.view.prompt!.line.postId)))
+        await study.resume(actor);
       return lessonOpen
         ? [
             {
@@ -561,6 +563,8 @@ export class TelegramBot {
         throw error;
       } else if (code === "telegram_start_required")
         messages = [{ kind: "start-required" }];
+      else if (code === "telegram_song_withdrawn")
+        messages = await this.withdrawnReply(update.actor);
       else {
         if (code === "telegram_song_unusable") {
           terminalFailure = code;
@@ -688,6 +692,12 @@ export class TelegramBot {
     });
     grants.store.delete(`update-ready:${key}`);
   }
+  private async withdrawnReply(actor: ChatActor): Promise<TelegramNativeMessage[]> {
+    return [
+      { kind: "text", text: "This song is no longer available." },
+      ...(await this.views.home(actor).then((m) => [m], () => [])),
+    ];
+  }
   async processWork(id: string) {
     const grants = this.views.linking.grants;
     const storedJob = grants.store.get<TelegramStudyWork>(`speech-job:${id}`);
@@ -698,13 +708,16 @@ export class TelegramBot {
     // The bot has a new token since this tick began. Its successor grades it.
     if (storedJob && laterToken(storedJob.actor, this.scope)) return;
     const job = await this.views.study.work(id);
-    if (job.state === "cancelled") {
+    const withdrawn =
+      (job.state === "cancelled" && job.failure === "telegram_song_withdrawn") ||
+      (job.state === "applied" && !job.rendered && Boolean(await this.views.catalog.withdrawn?.(job.line.postId)));
+    if (job.state === "cancelled" && !withdrawn) {
       grants.store.delete(`job-ready:${id}`);
       return;
     }
     if (laterToken(job.actor, this.scope)) return;
     if (!sameScope(job.actor, this.scope)) {
-      if (job.state === "applied" || job.state === "refused") {
+      if (job.state === "applied" || job.state === "refused" || withdrawn) {
         grants.store.delete(`job-ready:${id}`);
       }
       return;
@@ -714,28 +727,22 @@ export class TelegramBot {
     } catch {
       return;
     }
-    if (job.state !== "applied" || job.rendered) return;
-    const messages = await this.views.outcome(job);
+    if ((!withdrawn && job.state !== "applied") || job.rendered) return;
+    if (withdrawn && job.state === "applied") await this.views.study.permit(job).catch(() => undefined);
+    const messages = withdrawn ? await this.withdrawnReply(job.actor) : await this.views.outcome(job);
     grants.store.transaction(() => {
       const current = grants.store.get<TelegramStudyWork>(`speech-job:${id}`)!;
       if (!current || current.rendered) return;
       const guard = {
-        sessionId: job.lessonId,
-        ...(job.grant
-          ? {
-              grantId: job.grant.id,
-              authorityVersion: job.grant.authorityVersion,
-            }
-          : {}),
+        ...(withdrawn ? {} : { sessionId: job.lessonId }),
+        ...(job.grant ? { grantId: job.grant.id, authorityVersion: job.grant.authorityVersion } : {}),
       };
-      messages.forEach((message, index) =>
-        this.outbox.enqueue(
-          job.actor,
-          `outcome:${id}:${index}`,
-          message,
-          guard,
-        ),
-      );
+      messages.forEach((message, index) => {
+        const effect = `outcome:${id}:${index}`;
+        this.outbox.enqueue(job.actor, effect, message, guard);
+        if (message.kind === "text" && message.home && !message.editMessageId)
+          this.outbox.enqueue(job.actor, `outcome:${id}:pin`, { kind: "pin", targetEffect: effect }, guard);
+      });
       grants.store.set(`speech-job:${id}`, { ...current, rendered: true });
       grants.store.delete(`job-ready:${id}`);
     });

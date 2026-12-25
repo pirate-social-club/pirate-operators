@@ -18,7 +18,7 @@ class Switch:
         """`begins` is called when nothing may stop this any more."""
         self.h, self.p, self.begins = h, plan, begins
         self.web, self.agent = plan["web"], plan["agent"]
-        self.down = False
+        self.down, self.armed = False, False
 
     def run(self):
         """Exit 1 promises that the old site still runs. Once this or an earlier
@@ -29,24 +29,31 @@ class Switch:
             failure = stop
         except (OSError, ValueError, KeyError) as error:
             failure = Stop("unexpected_error", kind=type(error).__name__)
+        if failure.reason in ("upgrade_superseded", "upgrade_generation_outdated"):
+            raise failure
         stage = self.h.stage()
-        if failure.status == 1 and (self.down or stage not in ("ready", "rolled_back") or not self.h.active(self.web)):
+        if failure.status == 1 and (self.down or self.h.done.get("stopped") or stage not in ("ready", "rolled_back")):
             failure.status = 5
-        if failure.status == 1:
-            self.h.disarm()  # The old site runs, so the next boot has nothing to do.
+        if failure.status == 1 and (self.armed or stage != "ready" or self.h.done.get("stopped") or getattr(self.h, "continuing", False)):
+            self.h.disarm()  # Only our own boot unit, never a prior forward release's.
         failure.facts.setdefault("stage", stage)
         raise failure
 
     def advance(self):
         stage = self.h.stage()
-        if stage not in ("done", "rolled_back"):
-            self.h.check_docker()  # Neither release can start with another client.
-        if stage != "ready" or not self.h.active(self.web):
+        if stage in ("done", "rolled_back", "superseded"):
+            self.h.require_current_generation(exact=(stage == "done"))
+            self.h.disarm()
+            return stage
+        self.h.check_docker()  # Neither release can start with another client.
+        if stage != "ready" or self.h.done.get("stopped"):
             self.begins()  # An earlier run has stopped the site.
         if stage == "ready":
             self.check_approval()
             self.begins()
+            self.armed = True
             self.h.arm()
+            self.h.retire_superseded()
             self.hold()
             stage = self.mark("held")
         if stage == "held":
@@ -55,11 +62,21 @@ class Switch:
             stage = self.mark(self.go_back())
         if stage in ("forward", "back"):
             side = "new" if stage == "forward" else "old"
+            if side == "new":
+                self.h.require_current_generation(exact=True)
             # A killed upgrade tool leaves its lock, and no service starts over it.
             require(self.h.tool("release-control"), "upgrade_lock_not_released", 5,
                     next="The upgrade tool may still be running. Repeat the command. Nothing is lost.")
-            self.settle(side)
-            if side == "old":
+            prior_down = side == "old" and bool(self.h.done.get("priorDown"))
+            prior_unit_down = side == "old" and not self.h.done.get("priorActive", True)
+            if prior_down:
+                state, prior = self.h.status(), self.h.facts["nextGeneration"] - 1
+                require(state["state"] == "idle" and state.get("journalPhase") is None
+                        and state.get("activeGeneration") in (None, prior)
+                        and self.h.completed_generation(self.h.facts.get("bindingDirectory")) == (prior if prior > 1 else None),
+                        "old_state_not_restored", 5, next="The return to the earlier version did not finish. Repeat the command.")
+            self.settle(side, allow_down=prior_unit_down)
+            if side == "old" and not prior_down:
                 require(self.h.site_answers(), "old_site_does_not_answer", 5,
                         next="The old version is started but does not answer yet. Repeat the command. Nothing is lost.")
             stage = self.mark("done" if side == "new" else "rolled_back")
@@ -72,6 +89,7 @@ class Switch:
         try:
             require(self.h.owner_approved(), "owner_approval_needed_again")
             require(not self.h.approval_expired(), "last_moment_to_begin_passed")
+            self.h.check_takeover_current()
             self.h.verify_owner()
             self.h.check_writer()
             self.h.check_space()  # First, because the next ones copy the database.
@@ -79,8 +97,11 @@ class Switch:
             self.h.check_space()
             self.h.check_live()  # Last, because a live can begin at any moment.
         except Stop:
-            if not self.h.active(self.web):
-                self.settle("old")  # An earlier run was cut while it stopped the site.
+            if self.h.done.get("stopped"):
+                self.settle("old", allow_down=not self.h.done.get("priorActive", True))  # An earlier run was cut while it stopped the site.
+                for key in ("priorActive", "priorContainerRunning", "priorDown"):
+                    self.h.done.pop(key, None)
+                self.h.save("stopped", False)
             raise
 
     def mark(self, stage):
@@ -90,8 +111,25 @@ class Switch:
     def hold(self):
         for unit in (self.web, self.agent):
             require(self.h.read_unit(unit) == self.p["old"][unit], "installed_unit_changed", unit=unit)
+        if not self.h.done.get("stopped"):
+            active = self.h.active(self.web)
+            container_running = self.h.drawing_container_running()
+            down = not active or not self.h.site_up()
+            if not active or down or "priorActive" in self.h.done:
+                self.h.save("priorActive", active)
+            if not container_running or not active or down or "priorContainerRunning" in self.h.done:
+                self.h.save("priorContainerRunning", container_running)
+            if down or self.h.done.get("priorDown"):
+                self.h.save("priorDown", down)
+            self.h.save("stopped", True)
         self.down = True
+        if self.h.done.get("priorContainerRunning") is False and self.h.drawing_container_running():
+            self.h.save("priorContainerRunning", True)
         if self.h.active(self.web):
+            if self.h.done.get("priorActive") is False:
+                self.h.save("priorActive", True)
+                if self.h.done.get("priorDown") and self.h.site_up():
+                    self.h.save("priorDown", False)
             self.h.terminate(self.web)
         left = self.h.leftovers()
         if left:
@@ -107,10 +145,14 @@ class Switch:
 
     def reopen(self, **facts):
         """The old site again. Nothing of it has changed."""
-        self.h.systemctl("reset-failed", self.web)
-        self.h.systemctl("start", self.web)
-        require(self.h.active(self.web), "unit_not_running", 5, unit=self.web, **facts)
+        if self.h.done.get("priorActive", True):
+            self.h.systemctl("reset-failed", self.web)
+            self.h.systemctl("start", self.web)
+            require(self.h.active(self.web), "unit_not_running", 5, unit=self.web, **facts)
         self.down = False
+        for key in ("priorActive", "priorContainerRunning", "priorDown"):
+            self.h.done.pop(key, None)
+        self.h.save("stopped", False)
 
     def disable(self):
         # The web unit wants the agent, so it goes first and returns last.
@@ -155,7 +197,8 @@ class Switch:
         """`forward`, `back` or `undo`. A new version that fails twice goes back.
         Nobody has reached it, because the site opens only in `settle`."""
         # The tool asks for a recent safe block once more, and may wait for it.
-        wait = ("--wait-for-chain-until", str(self.h.done["candidate"]["restartDeadlineAt"]))
+        wait = ("--wait-for-chain-until", str(self.h.done["candidate"]["restartDeadlineAt"]), "--start-stopped-predecessor",
+                *(("--allow-drawing-interruption",) if self.h.done.get("priorContainerRunning") is False else ()))
         for _attempt in (1, 2):
             state = self.h.status()
             if state["state"] in ("rolling_back", "restoring"):
@@ -228,12 +271,14 @@ class Switch:
             self.mark("held")  # Nothing was restored, so a repeat may try the new version again.
         raise Stop("going_back_incomplete", 5, journalPhase=found.get("journalPhase"), next="Repeat the command. Both services stay stopped until then.")
 
-    def settle(self, side):
+    def settle(self, side, allow_down=False):
         if not self.matches(side):
             self.disable()
             self.replace(self.agent, side)
             self.replace(self.web, side)
         self.h.systemctl("daemon-reload")
+        for unit in (self.agent, self.web):
+            require(self.h.read_unit(unit) == self.p[side][unit] and not self.h.reload_needed(unit), "unit_not_loaded", 5, unit=unit)
         # Agent first: alone it serves nobody, and it matches the boot record. The
         # web unit follows only when the new agent has been accepted.
         self.enable(self.agent)
@@ -247,7 +292,11 @@ class Switch:
         self.enable(self.web)
         for unit in (self.agent, self.web):
             if not self.h.active(unit):
-                self.start(unit, side)
+                try:
+                    self.start(unit, side)
+                except Stop:
+                    if not allow_down:
+                        raise
 
     def enable(self, unit):
         self.h.systemctl("enable", unit)

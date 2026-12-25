@@ -22,6 +22,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { keccak256, stringToHex, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { POST_ROOM_LOW } from "../packages/community-media/room.ts";
 import type { CommunityNotifications } from "../apps/web/src/api-contract.ts";
 import {
   createCommunitySpeechCredential,
@@ -719,36 +720,161 @@ test("Karaoke timing failures reach ScheduledJobs without stopping other jobs an
   assert.deepEqual(jobs.failing(), []);
 
   // An overdue backup copy from the host socket surfaces in the owner's bell only and clears once copied.
-  let copyOverdue = true;
+  let hostReply: "healthy" | "overdue" | "timeout" | "http503" = "overdue";
   const copyEnv = {
     ...env(null),
     COMMUNITY_PIN_SERVICE: {
-      fetch: async () => Response.json({ bytes: 100 * 1024 ** 3, uploads: 50 * 1024 ** 3, below: 0, ...(copyOverdue ? { copyOverdue: true } : {}) }),
+      fetch: async () => {
+        if (hostReply === "timeout") throw new DOMException("The operation was aborted", "TimeoutError");
+        if (hostReply === "http503") return new Response(null, { status: 503 });
+        return Response.json({
+          bytes: 100 * 1024 ** 3,
+          uploads: 50 * 1024 ** 3,
+          below: 0,
+          ...(hostReply === "overdue" ? { copyOverdue: true } : {}),
+        });
+      },
+    },
+  } as unknown as CommunityEnv;
+  const backupFailing = () => jobs.failing().filter(({ job }) => job === "backup_copy");
+  const readBackupNotices = async (cookie: string) => {
+    const reply = await communityNotificationsApi(
+      new Request(`${ORIGIN}/api/notifications`, { headers: { cookie } }),
+      { db, context, rewards: null, dance: true, failing: () => jobs.failing(), controller: async () => owner.wallet, now: () => clock },
+    );
+    return ((await reply.json()) as CommunityNotifications).items.filter(
+      (item) => item.kind === "site_job_failing" && item.job === "backup_copy",
+    );
+  };
+  clock += MINUTE;
+  await communityScheduled(copyEnv, ports, jobs);
+  clock += MINUTE;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(backupFailing().map(({ job }) => job), ["backup_copy"]);
+  assert.deepEqual(
+    (await readBackupNotices(owner.cookie)).map((item) => item.kind === "site_job_failing" ? [item.job, item.reason ?? null] : []),
+    [["backup_copy", null]],
+  );
+  assert.deepEqual(await readBackupNotices(member.cookie), []);
+  hostReply = "healthy";
+  clock += MINUTE;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(jobs.failing(), []);
+
+  // One slow/timed-out backup check rings nothing, even if an hour passes without another failure.
+  hostReply = "timeout";
+  clock += MINUTE;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(backupFailing(), []);
+  clock += 61 * MINUTE;
+  assert.deepEqual(backupFailing(), []);
+  hostReply = "healthy";
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(jobs.failing(), []);
+
+  // Staying unanswered for an hour alerts the owner only as backup_copy_unreadable, then clears once healthy.
+  hostReply = "http503";
+  clock += MINUTE;
+  const unansweredStart = clock;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(backupFailing(), []);
+  clock = unansweredStart + 59 * MINUTE;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(backupFailing(), []);
+  hostReply = "timeout";
+  clock = unansweredStart + 60 * MINUTE;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(backupFailing(), [{ job: "backup_copy", since: unansweredStart, code: "backup_copy_unreadable" }]);
+  assert.deepEqual(await readBackupNotices(owner.cookie), [
+    { kind: "site_job_failing", id: `backup_copy:${unansweredStart}:backup_copy_unreadable`, at: unansweredStart, job: "backup_copy", reason: "backup_copy_unreadable" },
+  ]);
+  assert.deepEqual(await readBackupNotices(member.cookie), []);
+  hostReply = "healthy";
+  clock += MINUTE;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(jobs.failing(), []);
+
+  // An unanswered check never counts as healthy: it cannot reset an overdue backup,
+  // and only switches to backup_copy_unreadable after staying unanswered for a full hour.
+  hostReply = "overdue";
+  clock += MINUTE;
+  const overdueStart = clock;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(backupFailing(), []);
+  hostReply = "timeout";
+  clock += MINUTE;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(backupFailing(), [{ job: "backup_copy", since: overdueStart }]);
+  hostReply = "overdue";
+  clock += MINUTE;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(backupFailing(), [{ job: "backup_copy", since: overdueStart }]);
+  hostReply = "http503";
+  clock += MINUTE;
+  const silentAfterOverdue = clock;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(backupFailing(), [{ job: "backup_copy", since: overdueStart }]);
+  clock = silentAfterOverdue + 60 * MINUTE;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(backupFailing(), [{ job: "backup_copy", since: silentAfterOverdue, code: "backup_copy_unreadable" }]);
+  hostReply = "healthy";
+  clock += MINUTE;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(jobs.failing(), []);
+
+  // Less than POST_ROOM_LOW (5 GiB) left for posts rings the owner's bell before posting stops.
+  let uploads = POST_ROOM_LOW - 1;
+  const roomEnv = {
+    ...env(null),
+    COMMUNITY_PIN_SERVICE: {
+      fetch: async () => Response.json({ bytes: 100 * 1024 ** 3, uploads, below: 0 }),
     },
   } as unknown as CommunityEnv;
   clock += MINUTE;
-  await communityScheduled(copyEnv, ports, jobs);
+  await communityScheduled(roomEnv, ports, jobs);
   clock += MINUTE;
-  await communityScheduled(copyEnv, ports, jobs);
-  assert.deepEqual(jobs.failing().map(({ job }) => job), ["backup_copy"]);
-  const ownerCopyReply = await communityNotificationsApi(
+  await communityScheduled(roomEnv, ports, jobs);
+  assert.deepEqual(jobs.failing().map(({ job, code }) => ({ job, code })), [{ job: "media_space", code: "post_room_low" }]);
+  const ownerLowReply = await communityNotificationsApi(
     new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: owner.cookie } }),
     { db, context, rewards: null, dance: true, failing: () => jobs.failing(), controller: async () => owner.wallet, now: () => clock },
   );
-  const memberCopyReply = await communityNotificationsApi(
+  const memberLowReply = await communityNotificationsApi(
     new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: member.cookie } }),
     { db, context, rewards: null, dance: true, failing: () => jobs.failing(), controller: async () => owner.wallet, now: () => clock },
   );
+  const ownerLowItems = ((await ownerLowReply.json()) as CommunityNotifications).items;
   assert.deepEqual(
-    ((await ownerCopyReply.json()) as CommunityNotifications).items.map((item) =>
-      item.kind === "site_job_failing" ? item.job : item.kind,
+    ownerLowItems.map((item) =>
+      item.kind === "site_job_failing" ? { job: item.job, reason: item.reason } : item.kind,
     ),
-    ["backup_copy"],
+    [{ job: "media_space", reason: "post_room_low" }],
   );
-  assert.deepEqual(((await memberCopyReply.json()) as CommunityNotifications).items, []);
-  copyOverdue = false;
+  const lowId = ownerLowItems[0]!.id;
+  assert.match(lowId, /^media_space:\d+:post_room_low$/);
+  assert.deepEqual(((await memberLowReply.json()) as CommunityNotifications).items, []);
+
+  // Escalating from low room to a full disk keeps since but changes the notice id so the bell lights again.
+  uploads = 0;
   clock += MINUTE;
-  await communityScheduled(copyEnv, ports, jobs);
+  await communityScheduled(roomEnv, ports, jobs);
+  const ownerFullReply = await communityNotificationsApi(
+    new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: owner.cookie } }),
+    { db, context, rewards: null, dance: true, failing: () => jobs.failing(), controller: async () => owner.wallet, now: () => clock },
+  );
+  const ownerFullItems = ((await ownerFullReply.json()) as CommunityNotifications).items;
+  assert.deepEqual(
+    ownerFullItems.map((item) =>
+      item.kind === "site_job_failing" ? { job: item.job, reason: item.reason } : item.kind,
+    ),
+    [{ job: "media_space", reason: undefined }],
+  );
+  assert.notEqual(ownerFullItems[0]!.id, lowId);
+  assert.equal(ownerFullItems[0]!.at, ownerLowItems[0]!.at);
+
+  uploads = POST_ROOM_LOW;
+  clock += MINUTE;
+  await communityScheduled(roomEnv, ports, jobs);
   assert.deepEqual(jobs.failing(), []);
 
   // On an empty database alignUntimedSongs skips chain reads; with a published

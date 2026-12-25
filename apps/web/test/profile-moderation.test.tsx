@@ -30,7 +30,7 @@ const member = {
   communityId,
   authorId,
   revision: 7,
-  displayName: "Member",
+  displayName: "Member" as string | null,
   bio: null,
   avatarRef: avatar as string | null,
   coverRef: cover as string | null,
@@ -49,8 +49,9 @@ function mount(
     profile?: typeof member;
     anonymous?: boolean;
     ownerId?: string;
-    write?: () => Response | Promise<Response>;
+    write?: (url: string, body: unknown) => Response | Promise<Response>;
     blocked?: boolean;
+    blockRead?: () => Response | Promise<Response>;
   } = {},
 ) {
   const [session, setSession] = createSignal(options.anonymous ? null : viewer);
@@ -65,7 +66,7 @@ function mount(
   const fetcher: typeof fetch = async (input, init) => {
     if (init?.method === "POST") {
       writes.push({ ...init, url: String(input) });
-      return options.write?.() ?? Response.json({ revision: 8 });
+      return options.write?.(String(input), init.body ? JSON.parse(String(init.body)) : undefined) ?? Response.json({ revision: 8 });
     }
     switch (String(input)) {
       case "/api/profile/owner":
@@ -79,9 +80,11 @@ function mount(
       case "/.well-known/pirate-community.json":
         return Response.json(options.config ?? config);
       case "/api/profile/operator/block/" + authorId:
-        return state.blocked === undefined
-          ? Response.json({ error: "account_not_blockable" }, { status: 409 })
-          : Response.json({ blocked: state.blocked });
+        return options.blockRead
+          ? options.blockRead()
+          : state.blocked === undefined
+            ? Response.json({ error: "account_not_blockable" }, { status: 409 })
+            : Response.json({ blocked: state.blocked });
       case path:
         state.reads++;
         return Response.json(state.profile);
@@ -309,4 +312,99 @@ test("only the controller sees Block, and only for an account that can be blocke
   const second = mount();
   await second.find("Remove avatar");
   expect(second.button("Block")).toBeUndefined();
+});
+
+test("a blocked member's avatar and cover can be removed while blocked, without showing the pictures", async () => {
+  const empty = { ...member, revision: 0, displayName: null, bio: null, avatarRef: null, coverRef: null };
+  const hidden = {
+    blocked: true,
+    revision: 7,
+    avatarRef: avatar as string | null,
+    coverRef: cover as string | null,
+  };
+  const { find, button, writes, state, host } = mount({
+    profile: empty,
+    blockRead: () => Response.json(hidden),
+    write: (_url, body) => {
+      const { mediaRef, expectedRevision } = body as { mediaRef: string; expectedRevision: number };
+      if (mediaRef === hidden.avatarRef) hidden.avatarRef = null;
+      if (mediaRef === hidden.coverRef) hidden.coverRef = null;
+      hidden.revision = expectedRevision + 1;
+      return Response.json({ revision: hidden.revision });
+    },
+  });
+  await find("Unblock");
+  await find("Remove avatar");
+  await find("Remove cover");
+  expect([...host.querySelectorAll("img")].map((img) => img.getAttribute("src"))).not.toContain(avatar);
+  expect([...host.querySelectorAll("img")].map((img) => img.getAttribute("src"))).not.toContain(cover);
+
+  button("Remove avatar")!.click();
+  (await find("Confirm removal")).click();
+  await vi.waitFor(() => expect(state.lists).toBe(2));
+  expect(writes).toHaveLength(1);
+  expect(JSON.parse(String(writes[0].body))).toEqual({ mediaRef: avatar, expectedRevision: 7 });
+  await find("Remove cover");
+  expect(button("Remove avatar")).toBeUndefined();
+  await find("Unblock");
+
+  // A revision change between mount and review reloads without opening confirmation.
+  hidden.revision = 9;
+  button("Remove cover")!.click();
+  await vi.waitFor(() => expect(state.lists).toBe(3));
+  expect(button("Confirm removal")).toBeUndefined();
+  expect(writes).toHaveLength(1);
+
+  (await find("Remove cover")).click();
+  (await find("Confirm removal")).click();
+  await vi.waitFor(() => expect(state.lists).toBe(4));
+  expect(writes).toHaveLength(2);
+  expect(JSON.parse(String(writes[1].body))).toEqual({ mediaRef: cover, expectedRevision: 9 });
+  await find("Unblock");
+  expect(button("Remove cover")).toBeUndefined();
+  expect(button("Remove avatar")).toBeUndefined();
+});
+
+test("confirming after a late block lookup sends the reviewed pair, which the server refuses", async () => {
+  let resolveBlock!: (response: Response) => void;
+  let blockCalls = 0;
+  let lateRead = false;
+  const { find, button, writes, state } = mount({
+    blockRead: () =>
+      blockCalls++ === 0
+        ? new Promise<Response>((resolve) => {
+            resolveBlock = resolve;
+          })
+        : Response.json({ blocked: true, revision: 8, avatarRef: replacement, coverRef: cover }),
+    write: (_url, body) => {
+      const { mediaRef, expectedRevision } = body as { mediaRef: string; expectedRevision: number };
+      return mediaRef === replacement && expectedRevision === 8
+        ? Response.json({ revision: 9 })
+        : new Response(null, { status: 409 });
+    },
+  });
+  (await find("Remove avatar")).click();
+  const confirm = await find("Confirm removal");
+  await vi.waitFor(() => expect(blockCalls).toBe(1));
+
+  // While confirmation is open, the member replaced the avatar and was blocked,
+  // and the mount's block read resolves with the replacement reference.
+  state.profile = { ...member, revision: 0, displayName: null, bio: null, avatarRef: null, coverRef: null };
+  const late = Response.json({ blocked: true, revision: 8, avatarRef: replacement, coverRef: cover });
+  const parse = late.json.bind(late);
+  late.json = async () => {
+    const value = await parse();
+    lateRead = true;
+    return value;
+  };
+  resolveBlock(late);
+  await vi.waitFor(() => expect(lateRead).toBe(true));
+  await new Promise((done) => setTimeout(done, 0));
+
+  confirm.click();
+  await vi.waitFor(() => expect(state.lists).toBe(2));
+  expect(writes).toHaveLength(1);
+  expect(JSON.parse(String(writes[0].body))).toEqual({ mediaRef: avatar, expectedRevision: 7 });
+  expect(button("Confirm removal")).toBeUndefined();
+  await find("Unblock");
 });

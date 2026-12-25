@@ -37,6 +37,7 @@ const profile = (authorId: string) => ({ schema: "pirate.community-profile/1", c
 /** All songs, newest first. The feed lists the first four, a page has three. */
 let first: number, size: number, manyAuthors: boolean, asked: string[][], refuseAuthor: string | undefined;
 let all: number[], pages: string[], failing: boolean, signedIn: boolean, operator: boolean;
+let withdrawVideos: number | "fail", withdrawReads: number;
 /** Videos by the time of the songs around them, newest first, two on a page. */
 let clips: number[], clipPages: string[], refuseClips: string | undefined;
 const clipId = (at: number) => `00000000-0000-4000-8000-${String(at * 10).padStart(12, "0")}`;
@@ -59,12 +60,18 @@ class Watcher {
 }
 const scroll = (near: boolean) => { for (const end of [...ends]) end.tell(near); };
 
-async function answer(input: RequestInfo | URL): Promise<Response> {
+async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
   const url = new URL(input instanceof Request ? input.url : String(input), location.href);
   const feed = { communityId: id, name: "Harbor Collective", posts: all.slice(0, first).map(song), livePosts: [],
     ...(all.length > first ? { older: postId(all[first - 1]!) } : {}) };
   const withdrawn = /^\/api\/operator\/songs\/(0x[0-9a-f]{64})\/withdraw$/.exec(url.pathname);
   if (withdrawn) {
+    if ((init?.method ?? "GET") === "GET") {
+      withdrawReads++;
+      return withdrawVideos === "fail"
+        ? Response.json({ error: "fresh_community_authority_required" }, { status: 503 })
+        : Response.json({ videos: withdrawVideos });
+    }
     all = all.filter((n) => postId(n) !== withdrawn[1]);
     return Response.json({});
   }
@@ -136,6 +143,8 @@ beforeEach(() => {
   clipPages = [];
   refuseClips = undefined;
   failing = signedIn = operator = false;
+  withdrawVideos = 0;
+  withdrawReads = 0;
   vi.stubGlobal("fetch", answer);
   vi.stubGlobal("IntersectionObserver", Watcher);
   localStorage.clear();
@@ -325,12 +334,67 @@ test("a song that the operator withdraws leaves the older ones too", async () =>
   const confirm = () => [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')]
     .find((button) => button.textContent!.trim() === "Withdraw")!;
   await soon(() => expect(confirm()).toBeTruthy());
-  expect(document.querySelector('[role="dialog"]')!.textContent).toContain("You can’t undo this.");
+  await soon(() => {
+    const text = document.querySelector('[role="dialog"]')!.textContent!;
+    expect(withdrawReads).toBe(1);
+    expect(text).toContain("The public record and independent copies may remain.");
+    expect(text).toContain("You can’t undo this.");
+    expect(text).not.toMatch(/video/i);
+  });
   confirm().click();
   await soon(() => expect(all).not.toContain(3));
   await soon(() => expect(location.hash).not.toContain("song-"));
   location.hash = "#/community";
   await soon(() => expect(shown()).toEqual([10, 9, 8, 7, 6, 5, 4, 2, 1]));
+});
+
+test("song withdrawal confirmation names affected member videos and never blocks when the count fails", async () => {
+  Element.prototype.scrollIntoView ??= () => {};
+  signedIn = operator = true;
+  await open(`/#song-${postId(10)}`);
+  const key = (node: Element) => {
+    (node as HTMLElement).focus();
+    node.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+  };
+  const openWithdraw = async () => {
+    await soon(() => expect(shown()).toEqual([10]));
+    await soon(() => {
+      if (!document.querySelector('[role="menu"]')) key(host.querySelector('#app-content [aria-haspopup]')!);
+      expect(document.querySelector('[role="menu"]')).toBeTruthy();
+    });
+    key([...document.querySelectorAll('[role="menuitem"]')].find((item) => item.textContent!.trim() === "Withdraw song")!);
+    await soon(() => expect(document.querySelector('[role="dialog"]')).toBeTruthy());
+  };
+  const dialogButton = (label: string) =>
+    [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find((b) => b.textContent!.trim() === label)!;
+
+  withdrawVideos = 1;
+  await openWithdraw();
+  await soon(() => {
+    const text = document.querySelector('[role="dialog"]')!.textContent!;
+    expect(text).toContain("1 member video made with it also leaves this site.");
+    expect(text).toContain("The public record and independent copies may remain.");
+  });
+  dialogButton("Cancel").click();
+  await soon(() => expect(document.querySelector('[role="dialog"]')).toBeNull());
+
+  withdrawVideos = 3;
+  await openWithdraw();
+  await soon(() => expect(document.querySelector('[role="dialog"]')!.textContent).toContain("3 member videos made with it also leave this site."));
+  dialogButton("Cancel").click();
+  await soon(() => expect(document.querySelector('[role="dialog"]')).toBeNull());
+
+  withdrawVideos = "fail";
+  await openWithdraw();
+  await soon(() => expect(withdrawReads).toBe(3));
+  await soon(() => {
+    const text = document.querySelector('[role="dialog"]')!.textContent!;
+    expect(text).toContain("Members’ videos made with it also leave this site.");
+    expect(text).toContain("The public record and independent copies may remain.");
+  });
+  expect(dialogButton("Withdraw").disabled).toBe(false);
+  dialogButton("Withdraw").click();
+  await soon(() => expect(all).not.toContain(10));
 });
 
 test("the video picker reads on, also with a song that a link put last", async () => {

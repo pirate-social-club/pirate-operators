@@ -8,7 +8,6 @@ import { songEndMs } from "../packages/protocol/payments.ts";
 import { encodeKaraokeBinaryFrame } from "../packages/karaoke/binary-codec.ts";
 import { startChain, stopChain, type Chain } from "./payments-fixture.ts";
 import {
-  AUDIO_LINES,
   AUDIO_MANIFEST,
   audioCommunity,
   finishAudioAttempt,
@@ -193,7 +192,14 @@ test("total audio per take never exceeds song length plus grace, even after seek
 
 test("an honest singer on a slow connection with stalls and reconnect finishes with every line assessed", async () => {
   const c = await audioCommunity(evm, "slow-phone", [
-    { words: sungAudioWords(AUDIO_MANIFEST, AUDIO_LINES) },
+    {
+      words: [
+        ...sungAudioWords(AUDIO_MANIFEST, ["line-01", "line-02", "line-03"]),
+        // The real browser drops [12_000, 15_000) during a disconnect and never
+        // replays it, so line-04 arrives 3 s earlier on the provider clock.
+        ...sungAudioWords(AUDIO_MANIFEST, ["line-04"], 3_000),
+      ],
+    },
   ]);
   try {
     const a = await c.attempt();
@@ -218,13 +224,30 @@ test("an honest singer on a slow connection with stalls and reconnect finishes w
     await c.at(a.start.body.startedAt + 12);
     await sendRange(a.socket, 4_000, 12_000);
 
-    // Connection drops and reconnects 3 seconds later; resumes smoothly to song end.
+    // Connection drops at 12 s and reconnects 3 s later; sound from the gap
+    // [12_000, 15_000) is lost, matching KaraokeOperatorAudioClient, and the
+    // singer resumes at 15 s through song end.
+    a.socket.ws.close();
+    for (let i = 0; i < 100; i++) {
+      const row = (await c.state(`attempt:${ticketId}`))[0].value as {
+        disconnectedAt: number | null;
+      };
+      if (row.disconnectedAt !== null) break;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      if (i === 99) assert.fail("socket_close_not_processed");
+    }
     await c.at(a.start.body.startedAt + 15);
     const rejoined = await c.reconnect(a);
     assert.equal(rejoined.ready.resumed, true);
+    assert.equal(rejoined.ready.audioSequence, seq);
     await c.at(a.start.body.startedAt + 21);
-    await sendRange(rejoined, 12_000, 22_500);
+    await sendRange(rejoined, 15_000, 22_500);
 
+    const log = await c.simulator();
+    assert.equal(
+      log.streams.reduce((sum, s) => sum + s.audioMs, 0),
+      19_500,
+    );
     const result = await finishAudioAttempt(c, a, rejoined);
     assert.equal(result.status, "completed");
     assert.deepEqual(

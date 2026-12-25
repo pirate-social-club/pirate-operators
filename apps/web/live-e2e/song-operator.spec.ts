@@ -8,7 +8,7 @@ const heading = (page: Page, name: string) =>
 
 /** The server's side: what is saved shows in the next feed. */
 async function serveOperator(page: Page, operator: boolean) {
-  const saved = { title: "Published fixture song" as string | null, refuse: false },
+  const saved = { title: "Published fixture song" as string | null, refuse: false, videos: 0 },
     calls: { path: string; csrf?: string; body: unknown }[] = [];
   await serveCommunity(page, true, false, false, "strict-origin", {
     songs: true,
@@ -18,11 +18,13 @@ async function serveOperator(page: Page, operator: boolean) {
   });
   await page.route("**/api/operator/songs/**", async (route) => {
     const request = route.request(),
-      body = request.postDataJSON() as { title?: string },
       path = new URL(request.url()).pathname.replace(
         `/api/operator/songs/${catalogPostId}/`,
         "",
       );
+    if (request.method() === "GET" && path === "withdraw")
+      return route.fulfill({ json: { videos: saved.videos } });
+    const body = request.postDataJSON() as { title?: string };
     calls.push({ path, csrf: request.headers()["x-csrf-token"], body });
     if (saved.refuse)
       return route.fulfill({ status: 403, json: { error: "song_operator_required" } });
@@ -69,9 +71,12 @@ test("the operator corrects the title, and a refusal keeps the dialog open", asy
 
 test("the operator withdraws the song and lands on a feed without it", async ({ page }) => {
   const { saved, calls } = await serveOperator(page, true);
+  saved.videos = 2;
   await menu(page).click();
   await page.getByRole("menuitem", { name: "Withdraw song" }).click();
   const dialog = page.getByRole("dialog", { name: "Withdraw song" });
+  await expect(dialog.getByText(/2 member videos made with it also leave this site\./)).toBeVisible();
+  await expect(dialog.getByText(/The public record and independent copies may remain\./)).toBeVisible();
   saved.refuse = true;
   await dialog.getByRole("button", { name: "Withdraw" }).click();
   await expect(dialog.getByRole("alert")).toBeVisible();

@@ -22,6 +22,9 @@ import {
 import { SETUP_STEPS, type SetupStep } from "./setup-order.ts";
 
 export type { SetupStep };
+export const isArabic = () =>
+  typeof location !== "undefined" &&
+  new URLSearchParams(location.search).get("lang")?.trim().toLowerCase() === "ar";
 
 export type RailStep = SetupStep | "usernames" | "telegram";
 
@@ -504,7 +507,7 @@ export function SetupField(props: SetupFieldProps) {
       </div>
       <TextFieldErrorMessage class="text-sm leading-5">{props.error}</TextFieldErrorMessage>
       <Show when={!props.error && props.note}>
-        <p class="text-sm leading-5 text-destructive-text" role="alert">
+        <p class="text-sm leading-5 text-destructive-text" dir="auto" role="alert">
           {props.note}
         </p>
       </Show>

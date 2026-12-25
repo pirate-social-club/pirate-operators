@@ -153,16 +153,103 @@ const STOPPED_MESSAGES: Record<string, string> = {
   web2_installation_start_timeout: "Your community didn’t answer in time. Wait a moment, then try again.",
 };
 
-/** Projects stopped-screen props into terse display strings for StatusPage. The
- * page shows the detail. The code only marks the page for tests and support. */
+const GENERIC_RUNNER_DETAILS = new Set([
+  "This step didn't finish. Try again. If this message returns, ask the administrator.",
+  "This step didn't finish. Try again.",
+  "This step didn't finish.",
+  "This step did not complete.",
+]);
+
+const AR_BUCKET_FULL = "مساحة التخزين ممتلئة. استخدم مفتاح تخزين آخر أو أفرغ مساحة ثم حاول مرة أخرى.";
+const AR_STORAGE_CHECK = "تعذّر التحقّق من تخزين Filebase. حاول مرة أخرى أو غيّر مفتاح التخزين.";
+const AR_APPROVAL_EXPIRED = "انتهت صلاحية هذه الموافقة.";
+const AR_PUBLISHING_EXPIRED = "انتهت صلاحية النشر. اسأل المسؤول لتجديدها.";
+const AR_WAITING_NETWORK = "بانتظار تأكيد الشبكة.";
+const AR_CONFIRMING_APPROVAL = "لا تزال الشبكة تؤكّد الموافقة. انتظر ثم حاول مرة أخرى.";
+
+/** Arabic words for refusals the owner can act on (keys, storage, account,
+ * address, wallet approval, or time run out). Every other coded refusal uses
+ * the one server sentence with its code. */
+const AR_OWNER_STOPPED: Record<string, string> = {
+  community_storage_access_unconfirmed: AR_STORAGE_CHECK,
+  media_storage_credential_missing: AR_STORAGE_CHECK,
+  pin_credentials_missing: AR_STORAGE_CHECK,
+  pin_provider_unavailable: "رفض Filebase الرفع. حاول مرة أخرى أو غيّر مفتاح التخزين.",
+  ipfs_unavailable: "تعذّر الوصول إلى تخزين Filebase. حاول مرة أخرى أو غيّر مفتاح التخزين.",
+  pin_not_retained: "لم يحفظ التخزين الملف. حاول مرة أخرى أو غيّر مفتاح التخزين.",
+  public_ipfs_unavailable: "تعذّرت قراءة الملف من التخزين. حاول مرة أخرى أو غيّر مفتاح التخزين.",
+  web2_configuration_pin_uncertain: "تعذّر تأكيد الملف في التخزين. حاول مرة أخرى أو غيّر مفتاح التخزين.",
+  media_storage_bucket_gone: "لم يعد يُستخدم مخزن الملفات هذا. غيّر مفتاح التخزين.",
+  media_storage_generation_changed: "تغيّر التخزين في نافذة أخرى. حاول مرة أخرى بالتخزين الحالي.",
+  web2_controller_not_selected: "أُعدّ هذا الخادم لمحفظة أخرى. اربط تلك المحفظة للمتابعة.",
+  web2_controller_address_invalid: "عنوان المحفظة غير صالح. اربط المحفظة مرة أخرى.",
+  web2_wallet_change_unavailable: "لم يعد بالإمكان تغيير المحفظة. تابع بالمحفظة التي ربطتها.",
+  hosted_authorization_refused: "رفضت خدمة التسجيل الموافقة. وافق مرة أخرى.",
+  web2_activation_approval_mismatch: "لم تطابق الموافقة السجلّ المحفوظ. توقّف واسأل المسؤول.",
+  web2_activation_readback_pending: "حُفظت موافقتك. لم يردّ المجتمع بعد. حاول مرة أخرى.",
+  web2_activation_readback_refused: "تعذّر التحقّق من المجتمع. توقّف واسأل المسؤول.",
+  web2_private_practice_capabilities_inactive: "حُفظت موافقتك. الأنشطة غير جاهزة بعد. حاول مرة أخرى.",
+  web2_original_authorization_changed: "حُفظت موافقتك بالفعل. أعد تحميل الصفحة.",
+  web2_revision_changed: "تواصل الإعداد في نافذة أخرى. أعد تحميل الصفحة.",
+  web2_verified_domain_selected: "تم التحقّق من نطاق في نافذة أخرى. راجعه في النطاقات.",
+  web2_community_address_invalid: "تحقّق من كتابة الاسم في النطاقات.",
+  web2_name_verification_invalid: "تعذّر تأكيد تحكّم هذه المحفظة في الاسم. تحقّق من المحفظة ثم حاول مرة أخرى.",
+  web2_origin_already_reserved: "هذا الاسم محجوز بالفعل. اختر اسماً آخر في النطاقات.",
+  web2_approval_expired: AR_APPROVAL_EXPIRED,
+  install_enrollment_authorization_expired: AR_APPROVAL_EXPIRED,
+  owner_grant_outside_window: AR_PUBLISHING_EXPIRED,
+  owner_authorization_outside_window: AR_PUBLISHING_EXPIRED,
+  web2_safe_block_stale: AR_WAITING_NETWORK,
+  web2_waiting_network_confirmation: AR_WAITING_NETWORK,
+  web2_activation_transaction_pending: AR_CONFIRMING_APPROVAL,
+  web2_activation_safe_block_pending: AR_CONFIRMING_APPROVAL,
+  web2_installation_start_timeout: "لم يردّ مجتمعك في الوقت المحدّد. انتظر لحظة ثم حاول مرة أخرى.",
+  community_return_too_early: "قرأ هذا الخادم حسابات المجتمع قبل أقل من خمس دقائق. انتظر خمس دقائق ثم حاول مرة أخرى.",
+  community_return_old_site_answers: "لا يزال الخادم القديم يردّ على عنوان المجتمع. لم يتغيّر شيء. اسأل المسؤول لإتلافه ثم حاول مرة أخرى.",
+  community_return_keys_in_use: "لا يزال الخادم القديم يعمل ويرسل معاملات بمفاتيح المجتمع. لا تحاول قبل أن يتلفه المسؤول، ثم انتظر خمس دقائق.",
+  community_return_address_unread: "تعذّر البحث عن عنوان المجتمع. حاول مرة أخرى بعد دقيقة.",
+  community_return_other_release: "يعمل هذا الخادم بإصدار مختلف عن الخادم المفقود. لم يتغيّر شيء. توقّف واسأل المسؤول.",
+  pilot_notice_required: "اقبل الإشعار أولاً.",
+  invalid_invite: "أدخل رمز الدعوة كاملاً.",
+  hosted_invitation_refused: "لم يعمل رمز الدعوة. تحقّق منه وأدخله مرة أخرى.",
+  invalid_community_image: "تعذّر حفظ الصورة. اختر صورة أخرى أو أزلها وتابع.",
+};
+
+export function serverStoppedMessage(code: string, arabic = false): string {
+  return arabic
+    ? `توقّف الإعداد على الخادم. أرسل هذا الرمز إلى من يديره: ${code}`
+    : `Setup stopped on the server. Send this code to whoever runs it: ${code}`;
+}
+
+/** Projects stopped-screen props into terse display strings for StatusPage.
+ * Refusals the owner can act on keep their own words; every other coded
+ * refusal shows the general server sentence with the code itself. */
 export function stoppedStatusPresentation(input: {
   code?: string;
   detail?: string;
+  lang?: string;
 }): StoppedStatusPresentation {
   const code = safeErrorCode(input.code);
-  const detail =
-    safeStoppedDetail(input.detail) ??
-    (code ? (STOPPED_MESSAGES[code] ?? "This step did not complete.") : undefined);
+  const raw = safeStoppedDetail(input.detail);
+  let detail: string | undefined;
+  if (code) {
+    if (input.lang === "ar") {
+      detail =
+        (code === "pin_provider_unavailable" && raw?.includes("bucket is full")
+          ? AR_BUCKET_FULL
+          : raw === "Waiting for network confirmation."
+            ? AR_WAITING_NETWORK
+            : AR_OWNER_STOPPED[code]) ??
+        serverStoppedMessage(code, true);
+    } else {
+      detail =
+        (raw && !GENERIC_RUNNER_DETAILS.has(raw.replaceAll("’", "'")) ? raw : undefined) ??
+        STOPPED_MESSAGES[code] ??
+        serverStoppedMessage(code, false);
+    }
+  } else {
+    detail = raw;
+  }
   return {
     title: "Setup stopped",
     line: "Your progress is saved.",

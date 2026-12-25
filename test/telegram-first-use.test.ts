@@ -558,6 +558,7 @@ test("setup calls setMyCommands for private chats with guest commands after setW
       botId: string;
       body: Record<string, unknown>;
     }> = [];
+    const webhooks = new Map<string, string>();
     let webhookFailuresRemaining = failWebhookOnce ? 1 : 0;
     const transport: typeof fetch = async (input, init) => {
       const url = new URL(
@@ -583,11 +584,18 @@ test("setup calls setMyCommands for private chats with guest commands after setW
           result: { id: Number(botId), is_bot: true, username },
         });
       }
+      if (method === "getWebhookInfo") {
+        return Response.json({
+          ok: true,
+          result: { url: webhooks.get(botId) ?? "" },
+        });
+      }
       if (method === "setWebhook") {
         if (webhookFailuresRemaining > 0) {
           webhookFailuresRemaining--;
           return Response.json({ ok: false, error_code: 503 }, { status: 503 });
         }
+        if (typeof body.url === "string") webhooks.set(botId, body.url);
         return Response.json({ ok: true, result: true });
       }
       if (method === "setMyCommands") {
@@ -600,6 +608,7 @@ test("setup calls setMyCommands for private chats with guest commands after setW
         return Response.json({ ok: true, result: true });
       }
       if (method === "deleteWebhook") {
+        webhooks.delete(botId);
         return Response.json({ ok: true, result: true });
       }
       return new Response("unknown", { status: 404 });
@@ -629,7 +638,7 @@ test("setup calls setMyCommands for private chats with guest commands after setW
   assert.equal(recovered.state, "connected");
   assert.deepEqual(
     ok.calls.map((c) => c.method),
-    ["getMe", "setWebhook", "setWebhook", "setMyCommands"],
+    ["getMe", "getWebhookInfo", "setWebhook", "setWebhook", "setMyCommands"],
   );
   const setCmd = ok.calls.find((c) => c.method === "setMyCommands")!;
   assert.deepEqual(setCmd.body.scope, { type: "all_private_chats" });
@@ -674,4 +683,195 @@ test("setup calls setMyCommands for private chats with guest commands after setW
       `prior webhook cleanup must still run under setMyCommands ${mode}`,
     );
   }
+});
+
+test("connecting checks existing webhook ownership, supports explicit takeover, and disconnecting or replacing never deletes another site's webhook", async (t) => {
+  const bot1Id = "9121969577";
+  const bot2Id = "9221969588";
+  const bot1Token = `${bot1Id}:FixtureOwnershipBotOne_0123456789abc`;
+  const bot2Token = `${bot2Id}:FixtureOwnershipBotTwo_0123456789abc`;
+  const originA = "https://site-a.example";
+  const originB = "https://site-b.example";
+  const dirA = await mkdtemp(join(tmpdir(), "pirate-tg-owner-a-"));
+  const dirB = await mkdtemp(join(tmpdir(), "pirate-tg-owner-b-"));
+  t.after(() => rm(dirA, { recursive: true, force: true }));
+  t.after(() => rm(dirB, { recursive: true, force: true }));
+
+  const webhooks = new Map<string, string>();
+  const calls: Array<{ method: string; botId: string }> = [];
+  let webhookInfoUnavailable = false;
+  const transport: typeof fetch = async (input, init) => {
+    const url = new URL(
+      typeof input === "string"
+        ? input
+        : input instanceof URL
+          ? input.href
+          : input.url,
+    );
+    const match = /^\/bot([^/]+)\/([A-Za-z]+)$/.exec(url.pathname);
+    assert.ok(match);
+    const [, token, method] = match;
+    const botId = token!.split(":")[0]!;
+    const body = init?.body
+      ? (JSON.parse(String(init.body)) as Record<string, unknown>)
+      : {};
+    calls.push({ method: method!, botId });
+    if (method === "getMe") {
+      return Response.json({
+        ok: true,
+        result: {
+          id: Number(botId),
+          is_bot: true,
+          username: botId === bot1Id ? "harborlightsbot" : "harbornightsbot",
+        },
+      });
+    }
+    if (method === "getWebhookInfo") {
+      if (webhookInfoUnavailable)
+        return Response.json({ ok: false, error_code: 503 }, { status: 503 });
+      return Response.json({
+        ok: true,
+        result: { url: webhooks.get(botId) ?? "" },
+      });
+    }
+    if (method === "setWebhook") {
+      webhooks.set(botId, String(body.url ?? ""));
+      return Response.json({ ok: true, result: true });
+    }
+    if (method === "setMyCommands") {
+      return Response.json({ ok: true, result: true });
+    }
+    if (method === "deleteWebhook") {
+      webhooks.delete(botId);
+      return Response.json({ ok: true, result: true });
+    }
+    return new Response("unknown", { status: 404 });
+  };
+
+  const setupA = await createWeb2TelegramSetup({ directory: dirA, transport });
+  const setupB = await createWeb2TelegramSetup({ directory: dirB, transport });
+
+  // 1. Site A connects bot 1.
+  const connA = await setupA.act(
+    "telegram-connect",
+    { botToken: bot1Token, requestId: "1".repeat(32), baseGeneration: 0 },
+    { origin: originA },
+  );
+  assert.equal(connA.state, "connected");
+  assert.equal(webhooks.get(bot1Id), `${originA}/api/telegram/webhook`);
+
+  // 2. Site B is refused without takeOver, saves nothing, and leaves site A's webhook intact.
+  const callsBeforeB = calls.length;
+  const refusedB = await setupB.act(
+    "telegram-connect",
+    { botToken: bot1Token, requestId: "2".repeat(32), baseGeneration: 0 },
+    { origin: originB },
+  );
+  assert.deepEqual(refusedB, {
+    action: "telegram-connect",
+    state: "in-use",
+    botId: bot1Id,
+    username: "@harborlightsbot",
+    otherWebhook: "site-a.example",
+  });
+  assert.equal((await setupB.read()).state, "disconnected");
+  assert.equal(webhooks.get(bot1Id), `${originA}/api/telegram/webhook`);
+  assert.equal(
+    calls.slice(callsBeforeB).some((c) => c.method === "setWebhook"),
+    false,
+  );
+
+  // Query strings on a foreign webhook URL are never echoed back.
+  webhooks.set(bot1Id, "https://foreign.example/hook?token=DO_NOT_LEAK");
+  const redacted = await setupB.act(
+    "telegram-connect",
+    { botToken: bot1Token, requestId: "3".repeat(32), baseGeneration: 0 },
+    { origin: originB },
+  );
+  assert.ok(redacted.action === "telegram-connect" && redacted.state === "in-use");
+  assert.equal(redacted.otherWebhook, "foreign.example");
+  assert.equal(JSON.stringify(redacted).includes("DO_NOT_LEAK"), false);
+  webhooks.set(bot1Id, `${originA}/api/telegram/webhook`);
+
+  // Failing getWebhookInfo fails closed without calling setWebhook.
+  webhookInfoUnavailable = true;
+  const unavailableB = await setupB.act(
+    "telegram-connect",
+    { botToken: bot1Token, requestId: "4".repeat(32), baseGeneration: 0 },
+    { origin: originB },
+  );
+  assert.deepEqual(unavailableB, { action: "telegram-connect", state: "unavailable" });
+  assert.equal(webhooks.get(bot1Id), `${originA}/api/telegram/webhook`);
+  webhookInfoUnavailable = false;
+
+  // 3. Site B explicitly takes over (e.g., old site is gone).
+  const takenOver = await setupB.act(
+    "telegram-connect",
+    { botToken: bot1Token, requestId: "5".repeat(32), baseGeneration: 0, takeOver: true },
+    { origin: originB },
+  );
+  assert.equal(takenOver.state, "connected");
+  assert.equal(webhooks.get(bot1Id), `${originB}/api/telegram/webhook`);
+
+  // Same-site reconnect on B succeeds without takeOver.
+  const sameSite = await setupB.act(
+    "telegram-connect",
+    { botToken: bot1Token, requestId: "6".repeat(32), baseGeneration: 1 },
+    { origin: originB },
+  );
+  assert.equal(sameSite.state, "connected");
+
+  // 4. Site A disconnects: sees bot 1 now belongs to site B, skips deleteWebhook,
+  //    cleans up locally, and leaves site B's live webhook untouched.
+  const deletesBeforeDisconnect = calls.filter((c) => c.method === "deleteWebhook").length;
+  const discA = await setupA.act(
+    "telegram-disconnect",
+    { baseGeneration: 1 },
+    { origin: originA },
+  );
+  assert.deepEqual(discA, {
+    action: "telegram-disconnect",
+    state: "disconnected",
+    generation: 1,
+    webhookDeleted: false,
+  });
+  assert.equal(
+    calls.filter((c) => c.method === "deleteWebhook").length,
+    deletesBeforeDisconnect,
+    "disconnecting A must not call deleteWebhook on B's bot",
+  );
+  assert.equal(webhooks.get(bot1Id), `${originB}/api/telegram/webhook`);
+  await assert.rejects(lstat(setupA.tokenPath), /ENOENT/);
+
+  // 5. Site A connects bot 1 again via takeOver, then B takes it back, then A replaces
+  //    with bot 2: A must not delete B's live webhook on bot 1.
+  const retakeA = await setupA.act(
+    "telegram-connect",
+    { botToken: bot1Token, requestId: "7".repeat(32), baseGeneration: 1, takeOver: true },
+    { origin: originA },
+  );
+  assert.equal(retakeA.state, "connected");
+  const retakeB = await setupB.act(
+    "telegram-connect",
+    { botToken: bot1Token, requestId: "8".repeat(32), baseGeneration: 2, takeOver: true },
+    { origin: originB },
+  );
+  assert.equal(retakeB.state, "connected");
+  assert.equal(webhooks.get(bot1Id), `${originB}/api/telegram/webhook`);
+
+  const deletesBeforeReplace = calls.filter((c) => c.method === "deleteWebhook").length;
+  const replaceA = await setupA.act(
+    "telegram-connect",
+    { botToken: bot2Token, requestId: "9".repeat(32), baseGeneration: 2 },
+    { origin: originA },
+  );
+  assert.ok(replaceA.action === "telegram-connect" && replaceA.state === "connected");
+  assert.equal(replaceA.cleanupPending, false);
+  assert.equal(
+    calls.filter((c) => c.method === "deleteWebhook").length,
+    deletesBeforeReplace,
+    "replacing bot 1 on A must not call deleteWebhook on B's live webhook",
+  );
+  assert.equal(webhooks.get(bot1Id), `${originB}/api/telegram/webhook`);
+  assert.equal(webhooks.get(bot2Id), `${originA}/api/telegram/webhook`);
 });
