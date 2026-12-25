@@ -49,7 +49,11 @@ import {
   PUBLIC_RESULT_MAX_MS,
   PublicResultStore,
 } from "../services/public-result-store.ts";
-import { publicSongAudio } from "../services/public-song-audio.ts";
+import {
+  keepAudioSongs,
+  observeProvedReceipts,
+  publicSongAudio,
+} from "../services/public-song-audio.ts";
 import { publicConfiguration } from "../services/public-song-feed.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
 import { web2Other } from "./fixtures/web2-first-song-chain.ts";
@@ -1612,7 +1616,7 @@ test(
 );
 
 test(
-  "B8: concurrent missing-file restoration shares one fresh chain proof, keeps it for zero-RPC next seeks, and drops pre-miss refreshes",
+  "B8: concurrent missing-file restoration shares one fresh chain proof, blocks pre-miss feed replacement, and forces a fresh check after restoration before writeback",
   { timeout: 30_000 },
   async (t) => {
     const { db, configuration, reads, intent } = await postedV4Fixture(t);
@@ -1625,12 +1629,26 @@ test(
     });
     let refreshes: Promise<unknown>[] = [];
 
+    const revokedConfig = {
+      ...configuration,
+      configurationRevision: configuration.configurationRevision + 1,
+      publisherRevocations: [
+        {
+          postsContract: configuration.postsContract,
+          publisher: configuration.publisher,
+          fromBlock: "0",
+        },
+      ],
+    };
+    let revoked = false;
     let receiptCalls = 0;
     let pauseNextReceipt = false;
     const receiptEntered = Promise.withResolvers<void>();
     const receiptRelease = Promise.withResolvers<void>();
     const gatedReads = {
       ...reads,
+      configurationHistory: async () =>
+        revoked ? [configuration, revokedConfig] : [configuration],
       client: new Proxy(reads.client, {
         get(target, prop, receiver) {
           if (prop === "getTransactionReceipt") {
@@ -1654,22 +1672,36 @@ test(
       store,
       db,
       communityId: configuration.communityId,
-      configuration: async () => configuration,
+      configuration: async () => (revoked ? revokedConfig : configuration),
       reads: gatedReads,
-      attempt: () => ({ configuration: async () => configuration, reads: gatedReads }),
+      attempt: () => ({
+        configuration: async () => (revoked ? revokedConfig : configuration),
+        reads: gatedReads,
+      }),
       background: (work: Promise<unknown>) => {
         refreshes.push(work);
       },
     };
 
     try {
-      // Seed warm kept proof; two concurrent listeners both hit the warm cache.
+      // Pre-capture a valid feed observation so keepAudioSongs can seed a real
+      // pre-miss proof later without advancing the frozen clock.
+      const observed = observeProvedReceipts(reads);
+      const feedRecords = await publicSongs(
+        db,
+        configuration,
+        observed.reads,
+        intent.postId,
+        undefined,
+        "posted",
+      );
+
+      // 1. Two concurrent warm listeners hit a missing R2 file on a frozen clock.
       await publicSongAudio(input, intent.postId);
       const listenerA = await publicSongAudio(input, intent.postId);
       const listenerB = await publicSongAudio(input, intent.postId);
       assert.ok(listenerA.verifyFresh && listenerB.verifyFresh);
 
-      // Both hit a missing R2 object at t + 5 s and call verifyFresh() concurrently.
       now += 5_000;
       const callsBefore = receiptCalls;
       pauseNextReceipt = true;
@@ -1681,7 +1713,18 @@ test(
         }),
       ]);
       const restoreB = listenerB.verifyFresh();
-      // Give listener B a tick to observe listener A's in-flight check in store.read.
+      // A delayed feed prewarm finishing mid-restoration must not inject a pre-miss proof.
+      await keepAudioSongs(
+        store,
+        db,
+        configuration,
+        feedRecords,
+        now,
+        authorityGeneration(store, configuration.communityId),
+        observed.receipts,
+        snapshotSongGenerations(store, configuration.communityId),
+      );
+      assert.equal(store.peek(key), undefined, "delayed feed prewarm must skip active restoration");
       await new Promise((resolve) => setTimeout(resolve, 10));
       receiptRelease.resolve();
 
@@ -1693,19 +1736,56 @@ test(
       assert.equal(receiptCalls - callsBefore, 1, "concurrent listeners must share one fresh chain check");
       assert.ok(store.peek(key), "restored fresh proof must remain kept in store");
 
-      // Next seek reuses the kept proof with zero chain reads.
+      // Next seek reuses the kept restoration proof with zero chain reads.
       const callsBeforeSeek = receiptCalls;
       const seek = await publicSongAudio(input, intent.postId);
       await seek.revalidate();
       assert.equal(receiptCalls, callsBeforeSeek, "next seek after restoration must take zero chain reads");
 
-      // If a newer proof was cached before this listener observed an R2 miss
-      // (verifiedAt < missAt), verifyFresh must drop it and run a fresh check.
-      now += 2_000;
-      const callsBeforeDrop = receiptCalls;
-      const postRefresh = await listenerA.verifyFresh();
-      await postRefresh.revalidate();
-      assert.equal(receiptCalls - callsBeforeDrop, 1, "pre-miss cached proof must be dropped before restoring");
+      // 2. Third listener arrives AFTER restoration finished, BEFORE R2 writeback
+      // completes, at the same timestamp: must verify freshly (not silently reuse
+      // the completed repair), keep its fresh proof, and leave freshA valid.
+      const listenerC = await publicSongAudio(input, intent.postId);
+      assert.ok(listenerC.verifyFresh);
+      const callsBeforeC = receiptCalls;
+      const freshC = await listenerC.verifyFresh();
+      await freshC.revalidate();
+      await freshA.revalidate();
+      assert.equal(receiptCalls - callsBeforeC, 1, "third listener before writeback must run a fresh check");
+      assert.ok(store.peek(key), "fresh proof from third listener must remain kept");
+      const callsAfterC = receiptCalls;
+      await (await publicSongAudio(input, intent.postId)).revalidate();
+      assert.equal(receiptCalls, callsAfterC, "seek after third listener must take zero chain reads");
+
+      // 3. Same-millisecond pre-miss feed replacement (proofB !== proofA,
+      // verifiedAt === now) followed by revocation: listener holding proofA must
+      // drop proofB, refuse 404, retire the song, and fence freshC's writeback.
+      const proofA = store.peek(key);
+      const listenerPre = await publicSongAudio(input, intent.postId);
+      assert.ok(listenerPre.verifyFresh);
+      await keepAudioSongs(
+        store,
+        db,
+        configuration,
+        feedRecords,
+        now,
+        authorityGeneration(store, configuration.communityId),
+        observed.receipts,
+        snapshotSongGenerations(store, configuration.communityId),
+      );
+      const proofB = store.peek(key);
+      assert.ok(proofB && proofB !== proofA, "feed prewarm replaced kept entry at the same timestamp");
+
+      revoked = true;
+      await assert.rejects(
+        () => listenerPre.verifyFresh!(),
+        (err: unknown) => err instanceof CommunityError && err.status === 404 && err.code === "public_song_not_found",
+      );
+      assert.equal(store.peek(key), undefined, "revoked restoration must retire kept proof");
+      await assert.rejects(
+        () => freshC.revalidate(),
+        (err: unknown) => err instanceof CommunityError && err.status === 404 && err.code === "public_song_not_found",
+      );
     } finally {
       receiptRelease.resolve();
       await Promise.all(refreshes);

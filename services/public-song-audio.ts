@@ -52,6 +52,8 @@ interface KeptAudioSong extends SongRowAnchor {
   readonly verifiedAt: number;
   /** True when proved against a provisional `latest` configuration before `safe`. */
   readonly provisional?: true;
+  /** Restoration attempt id when proved after a missing/corrupted local file. */
+  readonly restorationId?: number;
   readonly record: PublicSongRecord;
 }
 
@@ -89,6 +91,21 @@ class AuthoritySupersededError extends Error {}
 const audioKey = (communityId: string, postId: string) =>
   `songaudio:${communityId}:${postId}`;
 
+interface ActiveRestoration {
+  readonly id: number;
+  readonly mediaKey: string;
+  readonly authorityGeneration: number;
+  readonly songGeneration: number;
+}
+
+let nextRestorationId = 0;
+const activeRestorations = new WeakMap<PublicResultStore, Map<string, ActiveRestoration>>();
+
+const audioMediaKey = (record: PublicSongRecord): string => {
+  const audio = record.post.media.find((m) => m.role === "audio");
+  return audio ? `${audio.uri}\0${audio.sha256}\0${audio.byteLength}` : "";
+};
+
 /** Drops a song's kept audio proof from the shared store (for example when its
  * local cached file is dropped or replaced) without marking the song refused. */
 export function dropSongAudio(
@@ -102,20 +119,13 @@ export function dropSongAudio(
 /** Matches packages/community/post-index.ts scanKey ([6343, profile.address]). */
 const POSTS_SCAN_CHAIN_ID = 6343;
 
-const isChainNotFoundError = (error: unknown): boolean => {
-  if (!(error instanceof Error)) return false;
-  if (
-    error.name === "TransactionReceiptNotFoundError" ||
-    error.name === "BlockNotFoundError"
-  ) {
-    return true;
-  }
-  return (
-    "cause" in error &&
-    error.cause !== error &&
-    isChainNotFoundError((error as { cause?: unknown }).cause)
-  );
-};
+const isChainNotFoundError = (error: unknown): boolean =>
+  error instanceof Error &&
+  (error.name === "TransactionReceiptNotFoundError" ||
+    error.name === "BlockNotFoundError" ||
+    ("cause" in error &&
+      error.cause !== error &&
+      isChainNotFoundError((error as { cause?: unknown }).cause)));
 
 /** Observes transaction receipts and RPC transport failures during a live song
  * proof so anchor binding uses the proved blockHash and only genuine RPC
@@ -128,11 +138,6 @@ export function observeProvedReceipts(reads: PublicReadPorts): {
 } {
   const receipts = new Map<string, ReceiptEvidence>();
   let transportFailed = false;
-  const noteRpcError = (error: unknown) => {
-    if (!authorityRefused(error) && !isChainNotFoundError(error)) {
-      transportFailed = true;
-    }
-  };
   const client = new Proxy(reads.client, {
     get(target, name, receiver) {
       const value = Reflect.get(target, name, receiver);
@@ -164,7 +169,9 @@ export function observeProvedReceipts(reads: PublicReadPorts): {
             return resolved;
           },
           (error: unknown) => {
-            noteRpcError(error);
+            if (!authorityRefused(error) && !isChainNotFoundError(error)) {
+              transportFailed = true;
+            }
             throw error;
           },
         );
@@ -407,6 +414,7 @@ export async function keepAudioSongs(
       record,
     };
     if (!isProofFreshAndCurrent(store, kept)) continue;
+    if (activeRestorations.get(store)?.has(audioKey(config.communityId, postId))) continue;
     clearSongAudioRefusal(store, config.communityId, postId);
     store.put(audioKey(config.communityId, postId), kept, verifiedAt);
   }
@@ -496,9 +504,23 @@ export async function publicSongAudio(
   }
 
   let provedResult: KeptAudioSong | undefined;
-  const prove = async (check: PublicCheck): Promise<KeptAudioSong> => {
+  const prove = async (
+    check: PublicCheck,
+    restorationId?: number,
+    joinSongGen?: number,
+  ): Promise<KeptAudioSong> => {
     const endActive = beginSongAudioProof(store, communityId, postId);
     try {
+      const effectiveRestorationId =
+        restorationId ?? activeRestorations.get(store)?.get(key)?.id;
+      if (
+        joinSongGen !== undefined &&
+        !songAudioCurrent(store, communityId, postId, joinSongGen) &&
+        songAudioRefused(store, communityId, postId)
+      ) {
+        check.incomplete();
+        throw new CommunityError("public_song_not_found", 404);
+      }
       const attemptStartedAt = input.attempt
         ? check.startedAt
         : Math.min(oldestStartedAt, check.startedAt);
@@ -614,6 +636,9 @@ export async function publicSongAudio(
         songGeneration: beforeSongGen,
         verifiedAt: attemptStartedAt,
         ...(provisional ? { provisional: true as const } : {}),
+        ...(effectiveRestorationId !== undefined
+          ? { restorationId: effectiveRestorationId }
+          : {}),
         blockHash: anchor.blockHash,
         manifestSha256: anchor.manifestSha256,
         record,
@@ -625,26 +650,40 @@ export async function publicSongAudio(
     }
   };
 
-  const ask = () =>
-    store.read<KeptAudioSong>(key, prove, input.background).catch((error: unknown) => {
-      throw reported(error);
-    });
+  const ask = (restorationId?: number, joinSongGen?: number) =>
+    store
+      .read<KeptAudioSong>(key, (c) => prove(c, restorationId, joinSongGen), input.background)
+      .catch((error: unknown) => {
+        throw reported(error);
+      });
+
+  const drop = () => store.drop(key);
 
   const dropIfStale = () => {
-    const currentEntry = store.peek<KeptAudioSong>(key);
-    if (currentEntry && !isProofFreshAndCurrent(store, currentEntry)) {
-      store.drop(key);
-    }
+    const current = store.peek<KeptAudioSong>(key);
+    if (current && !isProofFreshAndCurrent(store, current)) store.drop(key);
   };
 
-  const drop = () => {
-    store.drop(key);
+  const dropFound = (found: KeptAudioSong) => {
+    if (store.peek<KeptAudioSong>(key) === found) store.drop(key);
+    else dropIfStale();
   };
 
-  const proveFreshUnshared = async (): Promise<ProvedSongAudio> => {
+  const makeProved = (kept: KeptAudioSong, rawForRefresh?: KeptAudioSong): ProvedSongAudio => {
+    const cloned = structuredClone(kept);
+    return {
+      config: cloned.config,
+      record: cloned.record,
+      revalidate: () => revalidateAudioSong(store, db, cloned),
+      drop,
+      ...(rawForRefresh ? { verifyFresh: () => verifyFreshShared(rawForRefresh) } : {}),
+    };
+  };
+
+  const proveFreshUnshared = async (restorationId?: number): Promise<ProvedSongAudio> => {
     let own: KeptAudioSong;
     try {
-      own = await prove({ startedAt: store.now(), incomplete() {} });
+      own = await prove({ startedAt: store.now(), incomplete() {} }, restorationId);
     } catch (error) {
       if (error instanceof AuthoritySupersededError) {
         throw new CommunityError("public_audio_proof_expired", 503);
@@ -652,29 +691,52 @@ export async function publicSongAudio(
       throw reported(error);
     }
     insist(isProofLive(store, own), "public_audio_proof_expired", 503);
-    return {
-      config: own.config,
-      record: own.record,
-      revalidate: () => revalidateAudioSong(store, db, own),
-      drop,
-    };
+    return makeProved(own);
   };
 
-  const verifyFreshShared = (stale: KeptAudioSong): Promise<ProvedSongAudio> => {
-    const missAt = store.now();
-    const current = store.peek<KeptAudioSong>(key);
-    if (current && (current === stale || current.verifiedAt < missAt)) {
-      store.drop(key);
+  const verifyFreshShared = async (stale: KeptAudioSong): Promise<ProvedSongAudio> => {
+    const mediaKey = audioMediaKey(stale.record);
+    let map = activeRestorations.get(store);
+    const existing = map?.get(key);
+    if (
+      existing &&
+      store.peek<KeptAudioSong>(key)?.restorationId !== existing.id &&
+      stale.restorationId !== existing.id &&
+      existing.mediaKey === mediaKey &&
+      existing.authorityGeneration === stale.authorityGeneration &&
+      existing.songGeneration === stale.songGeneration
+    ) {
+      return readShared(false, existing.id, stale.songGeneration);
     }
-    return readShared(false);
+    const restoration: ActiveRestoration = {
+      id: ++nextRestorationId,
+      mediaKey,
+      authorityGeneration: stale.authorityGeneration,
+      songGeneration: stale.songGeneration,
+    };
+    if (!map) activeRestorations.set(store, (map = new Map()));
+    map.set(key, restoration);
+    store.drop(key);
+    try {
+      return await readShared(false, restoration.id);
+    } finally {
+      if (map.get(key) === restoration) {
+        map.delete(key);
+        if (!map.size) activeRestorations.delete(store);
+      }
+    }
   };
 
-  const readShared = async (allowVerifyFresh: boolean): Promise<ProvedSongAudio> => {
+  const readShared = async (
+    allowVerifyFresh: boolean,
+    minRestorationId?: number,
+    joinSongGen?: number,
+  ): Promise<ProvedSongAudio> => {
     for (let pass = 1; pass <= 2; pass++) {
       provedResult = undefined;
       let found: KeptAudioSong;
       try {
-        found = await ask();
+        found = await ask(minRestorationId, joinSongGen);
       } catch (error) {
         if (error instanceof AuthoritySupersededError) {
           dropIfStale();
@@ -682,19 +744,19 @@ export async function publicSongAudio(
         }
         throw error;
       }
-      // Fast path: warm hit already validated against primary D1 right before store.read.
-      if (allowVerifyFresh && found === checkedHeld && isProofFreshAndCurrent(store, found)) {
-        const cloned = structuredClone(found);
-        return {
-          config: cloned.config,
-          record: cloned.record,
-          revalidate: () => revalidateAudioSong(store, db, cloned),
-          drop,
-          verifyFresh: () => verifyFreshShared(found),
-        };
+      if (
+        allowVerifyFresh &&
+        minRestorationId === undefined &&
+        found === checkedHeld &&
+        isProofFreshAndCurrent(store, found)
+      ) {
+        return makeProved(found, found);
       }
-      if (!isProofLive(store, found)) {
-        dropIfStale();
+      if (
+        (minRestorationId !== undefined && (found.restorationId ?? 0) < minRestorationId) ||
+        !isProofLive(store, found)
+      ) {
+        dropFound(found);
         continue;
       }
       const local = await verifyLocalAudioSong(db, found);
@@ -703,26 +765,11 @@ export async function publicSongAudio(
         throw new CommunityError("public_song_not_found", 404);
       }
       if (local === "ok" && isProofLive(store, found)) {
-        const cloned = structuredClone(found);
-        return {
-          config: cloned.config,
-          record: cloned.record,
-          revalidate: () => revalidateAudioSong(store, db, cloned),
-          drop,
-          ...(allowVerifyFresh && found !== provedResult
-            ? { verifyFresh: () => verifyFreshShared(found) }
-            : {}),
-        };
+        return makeProved(found, allowVerifyFresh && found !== provedResult ? found : undefined);
       }
-      if (store.peek<KeptAudioSong>(key) === found) {
-        store.drop(key);
-      } else {
-        dropIfStale();
-      }
+      dropFound(found);
     }
-
-    // Concurrent changes or supersessions twice: prove once unshared with a fresh attempt.
-    return proveFreshUnshared();
+    return proveFreshUnshared(minRestorationId);
   };
 
   return readShared(true);
