@@ -16,7 +16,8 @@ import {
 import { pinEntries } from "../../packages/community/pin-list.ts";
 import { ipfsUri } from "../../packages/community/manifest-core.ts";
 import type { videoPinScope } from "../../packages/community-media/video-pin.ts";
-import { fundedPin, pinRefusalStatus } from "../../packages/release/pin-operations.ts";
+import { fundedPin } from "../../packages/release/pin-operations.ts";
+import { pinRefusalStatus } from "./pin-refusal.ts";
 import type { OperationLease } from "./backend-state.ts";
 import type { CommunityMediaStorage } from "./community-media-storage.ts";
 

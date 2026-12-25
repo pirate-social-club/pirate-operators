@@ -14,7 +14,7 @@ import {
   removalImpossible,
   removeRoot,
 } from "./community-video-pins.ts";
-import { pinRefusalStatus } from "../../packages/release/pin-operations.ts";
+import { pinRefusalStatus } from "./pin-refusal.ts";
 
 export interface EarlyPinAuthority {
   origin: string;

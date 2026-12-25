@@ -35,7 +35,7 @@ import {
   requireOwnerGrantTime,
   type OwnerBudgetGrant,
 } from "../../packages/release/owner-grant.ts";
-import { pinRefusalStatus } from "../../packages/release/pin-operations.ts";
+import { pinRefusalStatus } from "./pin-refusal.ts";
 import type {
   CommunityPinExecutorInputs,
   VideoPinDispatch,
@@ -92,6 +92,7 @@ export async function freeRefusedPin(
   db: D1Database,
   operationId: string,
   expectedRequestHash?: string,
+  allowRunning = true,
 ): Promise<boolean> {
   const row = await db
     .prepare(
@@ -124,11 +125,13 @@ export async function freeRefusedPin(
     ]);
     return false;
   }
-  if (row.state !== "uncertain" && row.state !== "running") return false;
+  if (row.state !== "uncertain" && !(allowRunning && row.state === "running"))
+    return false;
+  const states = allowRunning ? "('running','uncertain')" : "('uncertain')";
   const [updated] = await db.batch([
     db
       .prepare(
-        "UPDATE funded_pins SET state='prepared' WHERE operation_id=? AND state IN ('running','uncertain') AND result_json IS NULL AND provider_receipt_json=?",
+        `UPDATE funded_pins SET state='prepared' WHERE operation_id=? AND state IN ${states} AND result_json IS NULL AND provider_receipt_json=?`,
       )
       .bind(operationId, row.provider_receipt_json),
     db

@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { privateDirectory } from "./backend-state.ts";
 import type { TrustAnchor } from "./installed-records.ts";
 import { readInstalledWeb2Runtime } from "./web2-installed-runtime.ts";
-import { pinRefusalStatus } from "../../packages/release/pin-operations.ts";
+import { pinRefusalStatus } from "./pin-refusal.ts";
 
 type Reason =
   | "service_configuration_absent"

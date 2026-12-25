@@ -214,11 +214,12 @@ function rpc(token: string, path: string, body?: BodyInit) {
     signal: AbortSignal.timeout(60000),
   });
 }
-/** An add is sent by the outer publication journal. A complete 4xx refusal
- * (other than 408) proves nothing was stored and returns the operation to
- * prepared; any other failure is reconciled by the expected root, and only
- * retries after LATE_ADD_MS with an explicit missing-pin reply for that root.
- * Public availability and retained pin status are both required. */
+/** An add is sent by the outer publication journal. On the Linux pin executor,
+ * a complete 4xx refusal with a body (other than 408) proves nothing was stored
+ * and returns the operation to prepared; any other failure is reconciled by the
+ * expected root, and only retries after LATE_ADD_MS with an explicit
+ * missing-pin reply for that root. Public availability and retained pin status
+ * are both required. */
 export async function addPin(
   intent: PinIntent,
   bytes: Uint8Array,
@@ -245,12 +246,9 @@ export async function addPin(
   const response = await send(
     rpc(token, "/api/v0/add?cid-version=1&wrap-with-directory=false", form),
   );
-  const raw =
-    !response.ok && response.body === null
-      ? ""
-      : new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
-          await readBounded(response, 65536, false),
-        );
+  const raw = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(
+    await readBounded(response, 65536, false),
+  );
   await received({
     status: response.status,
     body: raw,

@@ -741,6 +741,7 @@ export async function web2FirstSongFixture(options: { localStorage?: boolean; so
         await writeFile(directory + "/returned-tokens.json", JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: again?.last ?? 0, roots: [again ? [...c.contents.keys()][0] : "bafyold"] }), { mode: 0o600 });
         vault = await openVault();
         token = crypto.randomUUID();
+        tokens.add(token);
         const asked = { requestId: crypto.randomUUID().replaceAll("-", ""), token, baseGeneration: null };
         if (!again) assert.deepEqual(await vault.checkAndSave(asked), { state: "other-bucket" });
         assert.equal((await vault.checkAndSave({ ...asked, ...(again ? {} : { oldStorageGone: true }) })).state, "saved");

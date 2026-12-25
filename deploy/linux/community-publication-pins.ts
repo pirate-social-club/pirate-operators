@@ -15,10 +15,10 @@ import { openSqliteD1 } from "./d1-sqlite.ts";
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
 import {
   fundedPin,
-  pinRefusalStatus,
   type PinGrant,
   type PinStatus,
 } from "../../packages/release/pin-operations.ts";
+import { pinRefusalStatus } from "./pin-refusal.ts";
 import {
   checkPinListAccess,
   type PinIntent,
@@ -31,20 +31,20 @@ import {
   ownerReleaseFetch,
   type OwnerReleaseService,
 } from "../../packages/release/owner-release.ts";
-import { hashJson, insist } from "../../packages/community/common.ts";
+import { canonical, hashJson, insist } from "../../packages/community/common.ts";
 
 /** VPS-local pin execution for community-owned publication. The component
  * accepts authorized pin work — an immutable operation identity, the grant
  * scope it spends against, the exact content intent and the approved bytes —
  * and executes it through the shared funded-pin journal with the credential
  * resolved from the community media vault. The operation is journaled before
- * any provider submission. A complete 4xx refusal (other than 408) returns
- * the operation to prepared with its receipt kept for retry. A lost reply or
- * other uncertain outcome reconciles by its expected root, and only returns
- * to prepared after LATE_ADD_MS when Filebase explicitly reports that root
- * missing and no removal, bucket loss or key rotation intervened. Confirmation
- * requires both the retained pin and independent public retrieval of the exact
- * bytes.
+ * any provider submission. A complete 4xx refusal with a body (other than 408)
+ * returns the operation to prepared with its receipt kept for retry. A lost
+ * reply, empty-body refusal or other uncertain outcome reconciles by its
+ * expected root, and only returns to prepared after LATE_ADD_MS when Filebase
+ * explicitly reports that root missing and no removal, bucket loss or key
+ * rotation intervened. Confirmation requires both the retained pin and
+ * independent public retrieval of the exact bytes.
  *
  * The token plaintext exists only inside the vault's useToken callback scope.
  * Nothing here writes it to the journal, a log or an evidence record, and the
@@ -223,6 +223,7 @@ export async function openCommunityPinExecutor(
   // so no removal takes away what an add has just stored.
   let adding = 0;
   let removing: Promise<unknown> | undefined;
+  const inFlight = new Map<string, number>();
   const nowMs = () => (input.now ?? Date.now)();
   const d1 = db as unknown as D1Database;
   const pinFor = (role?: VideoRole): VideoPinDispatch =>
@@ -249,7 +250,12 @@ export async function openCommunityPinExecutor(
       assert(!closed, "community_pin_executor_closed");
       assert(bytes.length > 0, "community_pin_bytes_required");
       const requestHash = hashJson({ grant, intent });
-      await freeRefusedPin(d1, operationId, requestHash);
+      await freeRefusedPin(
+        d1,
+        operationId,
+        requestHash,
+        !inFlight.has(operationId),
+      );
       // A song with a file in a bucket that is gone can never be posted whole.
       // The grant names the song, so this also finds its other files.
       const goneThrough = (await bucketsGone(d1, input)).through;
@@ -281,14 +287,18 @@ export async function openCommunityPinExecutor(
       const storedGeneration = await generationForOperation();
       const prior = await db
         .prepare(
-          "SELECT state,provider_receipt_json,result_json FROM funded_pins WHERE operation_id=?",
+          "SELECT request_hash,grant_hash,intent_json,state,provider_receipt_json,result_json FROM funded_pins WHERE operation_id=?",
         )
         .bind(operationId)
         .first<{
+          request_hash: string;
+          grant_hash: string;
+          intent_json: string;
           state: string;
           provider_receipt_json: string | null;
           result_json: string | null;
         }>();
+      const hadPriorDispatch = prior !== null && prior.state !== "prepared";
       const active = await input.vault.status();
       // An in-doubt row freed after LATE_ADD_MS keeps its original generation
       // in pin_credentials and may only retry into that same active key.
@@ -357,91 +367,150 @@ export async function openCommunityPinExecutor(
           .first<number>("sent_at");
       };
       return input.vault.useToken(async (token) => {
-        let refusal: { error: unknown } | undefined;
-        const result = await fundedPin(
-          d1,
-          operationId,
-          grant,
-          intent,
-          bytes,
-          token,
-          async (request) => {
-            if (new URL(request.url).pathname === "/api/v0/add") {
-              try {
-                await input.lease.assertHeld();
-                const live = await input.vault.status();
-                insist(
-                  live?.generation === generation &&
-                    live.observation.outcome === "ok",
-                  "community_storage_access_unconfirmed",
-                  503,
-                );
-                await beforeAdd?.();
-              } catch (error) {
-                refusal = { error };
-                throw error;
+        if (
+          prior &&
+          (prior.state === "uncertain" ||
+            (!inFlight.has(operationId) && prior.state === "running")) &&
+          prior.result_json === null &&
+          prior.request_hash === requestHash &&
+          prior.grant_hash === grant.sha256 &&
+          prior.intent_json === canonical(intent) &&
+          pinRefusalStatus(prior.provider_receipt_json) === null
+        ) {
+          const sentAt = await recordFirstLook();
+          if (
+            allowLateReset &&
+            sentAt !== null &&
+            nowMs() - sentAt >= LATE_ADD_MS &&
+            !(goneThrough > 0 && generation <= goneThrough)
+          ) {
+            const live = await input.vault.status();
+            const removed = await db
+              .prepare("SELECT 1 FROM video_pin_removals WHERE operation_id=?")
+              .bind(operationId)
+              .first();
+            if (
+              !removed &&
+              live?.generation === generation &&
+              live.observation.outcome === "ok" &&
+              !(await openRemoval(d1, intent.uri, nowMs()))
+            ) {
+              const held = await holdsPin(
+                ipfsUri(intent.uri).slice(7),
+                token,
+                send,
+              );
+              if (held === "missing") {
+                const states = inFlight.has(operationId)
+                  ? "('uncertain')"
+                  : "('running','uncertain')";
+                const reset = await db
+                  .prepare(
+                    `UPDATE funded_pins SET state='prepared',provider_receipt_json=NULL
+                     WHERE operation_id=? AND request_hash=? AND state IN ${states} AND result_json IS NULL
+                       AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id)`,
+                  )
+                  .bind(operationId, requestHash)
+                  .run();
+                if (reset.meta.changes === 1 && mode === "reconcile")
+                  return { state: "absent" };
               }
             }
-            return send(request);
-          },
-          mode,
-          async () => {
-            // A removal whose answer was lost can still arrive, and would take
-            // this file away. Nothing is sent before it is over.
-            insist(
-              !(await openRemoval(d1, intent.uri, nowMs())),
-              "community_pin_removal_open",
-              503,
-            );
-            const live = await input.vault.status();
-            insist(
-              live?.generation === generation &&
-                live.observation.outcome === "ok" &&
-                (await checkPinListAccess(token, send)).state === "ok",
-              "community_storage_access_unconfirmed",
-              503,
-            );
-            // Commit bucket selection, send time and exclusive add ownership in one transaction.
-            const claimable =
-              "EXISTS(SELECT 1 FROM funded_pins WHERE operation_id=? AND state='prepared' AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id))";
-            const rows = await db.batch([
-              db
-                .prepare(
-                  `INSERT INTO pin_credentials(operation_id,generation)
-              SELECT ?,? WHERE ${claimable}
-              ON CONFLICT(operation_id) DO UPDATE SET generation=excluded.generation`,
-                )
-                .bind(operationId, generation, operationId),
-              db
-                .prepare(
-                  `INSERT INTO pin_adds_sent(operation_id,sent_at)
-              SELECT ?,? WHERE ${claimable}
-              ON CONFLICT(operation_id) DO UPDATE SET sent_at=excluded.sent_at`,
-                )
-                .bind(operationId, nowMs(), operationId),
-              db
-                .prepare(
-                  `UPDATE funded_pins SET state='running',provider_receipt_json=NULL
-              WHERE operation_id=? AND state='prepared'
-                AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id)
-              RETURNING operation_id`,
-                )
-                .bind(operationId),
-            ]);
-            if (rows[2]!.results.length !== 1) return false;
-            insist(
-              (await generationForOperation()) === generation,
-              "community_pin_generation_changed",
-              409,
-            );
-            return true;
-          },
-        );
+          }
+        }
+        let refusal: { error: unknown } | undefined;
+        inFlight.set(operationId, (inFlight.get(operationId) ?? 0) + 1);
+        let result: PinStatus;
+        try {
+          result = await fundedPin(
+            d1,
+            operationId,
+            grant,
+            intent,
+            bytes,
+            token,
+            async (request) => {
+              if (new URL(request.url).pathname === "/api/v0/add") {
+                try {
+                  await input.lease.assertHeld();
+                  const live = await input.vault.status();
+                  insist(
+                    live?.generation === generation &&
+                      live.observation.outcome === "ok",
+                    "community_storage_access_unconfirmed",
+                    503,
+                  );
+                  await beforeAdd?.();
+                } catch (error) {
+                  refusal = { error };
+                  throw error;
+                }
+              }
+              return send(request);
+            },
+            mode,
+            async () => {
+              // A removal whose answer was lost can still arrive, and would take
+              // this file away. Nothing is sent before it is over.
+              insist(
+                !(await openRemoval(d1, intent.uri, nowMs())),
+                "community_pin_removal_open",
+                503,
+              );
+              const live = await input.vault.status();
+              insist(
+                live?.generation === generation &&
+                  live.observation.outcome === "ok" &&
+                  (await checkPinListAccess(token, send)).state === "ok",
+                "community_storage_access_unconfirmed",
+                503,
+              );
+              // Commit bucket selection, send time and exclusive add ownership in one transaction.
+              const claimable =
+                "EXISTS(SELECT 1 FROM funded_pins WHERE operation_id=? AND state='prepared' AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id))";
+              const rows = await db.batch([
+                db
+                  .prepare(
+                    `INSERT INTO pin_credentials(operation_id,generation)
+                SELECT ?,? WHERE ${claimable}
+                ON CONFLICT(operation_id) DO UPDATE SET generation=excluded.generation`,
+                  )
+                  .bind(operationId, generation, operationId),
+                db
+                  .prepare(
+                    `INSERT INTO pin_adds_sent(operation_id,sent_at)
+                SELECT ?,? WHERE ${claimable}
+                ON CONFLICT(operation_id) DO UPDATE SET sent_at=excluded.sent_at`,
+                  )
+                  .bind(operationId, nowMs(), operationId),
+                db
+                  .prepare(
+                    `UPDATE funded_pins SET state='running',provider_receipt_json=NULL
+                WHERE operation_id=? AND state='prepared'
+                  AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id)
+                RETURNING operation_id`,
+                  )
+                  .bind(operationId),
+              ]);
+              if (rows[2]!.results.length !== 1) return false;
+              insist(
+                (await generationForOperation()) === generation,
+                "community_pin_generation_changed",
+                409,
+              );
+              return true;
+            },
+          );
+        } finally {
+          const left = (inFlight.get(operationId) ?? 1) - 1;
+          if (left <= 0) inFlight.delete(operationId);
+          else inFlight.set(operationId, left);
+        }
         if (refusal) {
           // This caller owned the claim and never invoked the provider transport.
           const restore = `UPDATE funded_pins SET state='prepared' WHERE operation_id=?
             AND state='uncertain' AND provider_receipt_json IS NULL`;
-          if (storedGeneration === null) {
+          if (storedGeneration === null && !hadPriorDispatch) {
             // Only release this call's new credential and send time if the
             // preceding update restored the unsent add in this same transaction.
             const restored =
@@ -462,25 +531,18 @@ export async function openCommunityPinExecutor(
           } else await db.prepare(restore).bind(operationId).run();
           throw refusal.error;
         }
-        if (result.state === "prepared") {
-          // Definite 4xx refusal: nothing was stored in this generation.
-          const kept =
-            "EXISTS(SELECT 1 FROM funded_pins WHERE operation_id=? AND state='prepared' AND result_json IS NULL)";
-          await db.batch([
-            db
-              .prepare(
-                `DELETE FROM pin_credentials WHERE operation_id=? AND generation=? AND ${kept}`,
-              )
-              .bind(operationId, generation, operationId),
-            db
-              .prepare(
-                `DELETE FROM pin_adds_sent WHERE operation_id=? AND ${kept}`,
-              )
-              .bind(operationId, operationId),
-          ]);
-          return result;
-        }
         if (result.state === "uncertain") {
+          if (
+            await freeRefusedPin(
+              d1,
+              operationId,
+              requestHash,
+              !inFlight.has(operationId),
+            )
+          )
+            return mode === "reconcile"
+              ? { state: "absent" }
+              : { state: "prepared" };
           const current = await db
             .prepare(
               "SELECT state,provider_receipt_json,result_json FROM funded_pins WHERE operation_id=?",
@@ -496,47 +558,8 @@ export async function openCommunityPinExecutor(
             (current.state === "uncertain" || current.state === "running") &&
             current.result_json === null &&
             pinRefusalStatus(current.provider_receipt_json) === null
-          ) {
-            const sentAt = await recordFirstLook();
-            if (
-              allowLateReset &&
-              sentAt !== null &&
-              nowMs() - sentAt >= LATE_ADD_MS &&
-              !(goneThrough > 0 && generation <= goneThrough)
-            ) {
-              const live = await input.vault.status();
-              const removed = await db
-                .prepare("SELECT 1 FROM video_pin_removals WHERE operation_id=?")
-                .bind(operationId)
-                .first();
-              if (
-                !removed &&
-                live?.generation === generation &&
-                live.observation.outcome === "ok" &&
-                !(await openRemoval(d1, intent.uri, nowMs()))
-              ) {
-                const held = await holdsPin(
-                  ipfsUri(intent.uri).slice(7),
-                  token,
-                  send,
-                );
-                if (held === "missing") {
-                  const reset = await db
-                    .prepare(
-                      `UPDATE funded_pins SET state='prepared',provider_receipt_json=NULL
-                       WHERE operation_id=? AND state IN ('running','uncertain') AND result_json IS NULL
-                         AND NOT EXISTS(SELECT 1 FROM video_pin_removals r WHERE r.operation_id=funded_pins.operation_id)`,
-                    )
-                    .bind(operationId)
-                    .run();
-                  if (reset.meta.changes === 1)
-                    return mode === "reconcile"
-                      ? { state: "absent" }
-                      : { state: "prepared" };
-                }
-              }
-            }
-          }
+          )
+            await recordFirstLook();
         }
         return result;
       }, generation);
