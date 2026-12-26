@@ -3,10 +3,10 @@ import test, { type TestContext } from "node:test";
 import { setImmediate, setTimeout as delay } from "node:timers/promises";
 import { Effect } from "effect";
 import { catalogObligation } from "../packages/community/catalog-outbox.ts";
-import { hashJson } from "../packages/community/common.ts";
+import { canonical, hashJson } from "../packages/community/common.ts";
 import { publicationStep } from "../packages/community/publication.ts";
 import { loadJob, resumeUncertainJob } from "../packages/community/publication-store.ts";
-import type { CanonicalWireRequest } from "../packages/recognition/canonical-protocol.ts";
+import { signCanonicalRequest, type CanonicalWireRequest } from "../packages/recognition/canonical-protocol.ts";
 import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
 import { acceptedIntent, originalOperationId, reservationId } from "../packages/recognition/intent.ts";
 import { verifyReservation } from "../packages/recognition/reservation-receipt.ts";
@@ -47,8 +47,7 @@ function memoryChannel({ service, host, inputs }: Fixture) {
 
 type WorkerMailbox = Awaited<ReturnType<typeof workerMailbox>>;
 
-// The test harness selects an admitted synthetic origin locally. No remote
-// peer authentication is implied by access to these Miniflare requests.
+// Miniflare supplies isolated peer identities. The Worker enforces their scope.
 function workerChannel({ service, host }: Fixture, worker: WorkerMailbox, streamed = new Set<string>()) {
   // Fetch, queue and reconciliation all resolve this installed community.
   // Route its canonical calls through the signed client even after restart.
@@ -120,6 +119,68 @@ function collectSite(channel: { next(): Promise<Delivery | undefined>; close?():
     watch<T>(run: Promise<T>) { return Promise.race([run, failed.promise]); },
   };
 }
+
+test("Recognition Worker refuses disabled or unadmitted collectors without opening or charging", { timeout: 60_000 }, async t => {
+  for (const enabled of [false, true]) {
+    const f = await song(t);
+    const { service, host, jobId } = f;
+    const worker = await workerMailbox(t, service, f, 5_000, enabled);
+    const caller = enabled ? worker.site(f, 0, "unknown") : worker;
+    service.communityOverrides.set(host.configuration.communityId, caller.client);
+    const db = host.community.db;
+    assert.equal(await Effect.runPromise(publicationStep(db, jobId, firstSongDriver(host.ports))), "uncertain");
+    assert.equal(caller.starts.questions, 1);
+    assert.equal(service.responses.length, 1);
+    assert.ok(service.responses[0]!.status >= 400);
+    assert.equal((await caller.post("/collect")).status, enabled ? 403 : 503);
+    if (enabled) assert.equal(await worker.poll(), undefined);
+    assert.deepEqual(await rows(db, "spending_reservations"), []);
+    for (const table of ["reservations", "quota_charges", "original_calls"])
+      assert.deepEqual(await rows(service.db, "shared_recognition_" + table), []);
+    assert.deepEqual(service.wakes, []);
+    assert.deepEqual(service.counts, { identifies: 0, uploads: 0, deletes: 0, lookups: 0 });
+    assert.equal(f.offline.mock.callCount(), 0);
+    f.offline.mock.restore();
+  }
+});
+
+test("Recognition Worker checks the installed peer independently of signed questions and replies", { timeout: 60_000 }, async t => {
+  const f = await song(t, { secondCommunity: true });
+  const worker = await workerMailbox(t, f.service, f);
+  const wire = await worker.signAudio();
+  const site = worker.site(f, 0, "site");
+  assert.equal((await site.ask(wire)).status, 403);
+  assert.equal((await worker.ask({ ...wire, signature: "0x" })).status, 403);
+  const foreign = await signCanonicalRequest(f.host.ports.catalog!.publisher, f.host.configuration, "read", { jobId: f.jobId });
+  assert.equal((await worker.ask(foreign)).status, 403);
+  assert.equal(await worker.poll(), undefined);
+  const pending = worker.ask(wire);
+  const peers = ["unknown", "recognition", "prior", "stale", "other"] as const;
+  for (const peer of peers) {
+    const refused = worker.site(f, 0, peer);
+    assert.equal((await refused.post("/collect")).status, 403);
+  }
+  const claim = await worker.collect();
+  assert.deepEqual(claim.wire, wire);
+  const reply = await worker.produce(claim);
+  assert.equal((await site.cancel(wire)).status, 403);
+  for (const peer of peers) {
+    const refused = worker.site(f, 0, peer);
+    assert.equal((await refused.upload(claim, reply, new Uint8Array([1]))).status, 403);
+  }
+  const changed = reply.clone();
+  const header = "x-pirate-canonical-receipt";
+  const receipt = JSON.parse(changed.headers.get(header)!);
+  receipt.payload.configurationSha256 = hashJson("other configuration");
+  changed.headers.set(header, canonical(receipt));
+  assert.equal((await worker.upload(claim, changed, new Uint8Array([1]))).status, 409);
+  changed.headers.set(header, canonical({ ...JSON.parse(reply.headers.get(header)!), signature: "0x" }));
+  assert.equal((await worker.upload(claim, changed, new Uint8Array([1]))).status, 403);
+  const receiving = pending.then(response => response.arrayBuffer());
+  assert.equal((await worker.upload(claim, reply)).status, 200);
+  assert.deepEqual(new Uint8Array(await receiving), f.audio);
+  assert.equal((await worker.upload(claim, reply, new Uint8Array([1]))).status, 409);
+});
 
 test("two open reserves collect in reverse order and a lost allowance answer recovers once", t => twoSongs(t, false));
 

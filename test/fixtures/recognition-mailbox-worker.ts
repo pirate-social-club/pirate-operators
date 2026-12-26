@@ -1,13 +1,16 @@
+import recognitionWorker from "../../services/shared-recognition-worker.ts";
+import { collectorCapability } from "../../services/shared-recognition-collector.ts";
 import { DurableObject } from "cloudflare:workers";
-import { canonical, CommunityError, hashJson, integer, MAX_AUDIO_BYTES, object } from "../../packages/community/common.ts";
+import { CommunityError, hashJson } from "../../packages/community/common.ts";
 import type { CommunityConfig } from "../../packages/community/config-manifest.ts";
 import {
-  authorizeCanonicalRequest, canonicalPath, canonicalRequestBody, readCanonicalBytes,
+  readCanonicalBytes,
   type CanonicalWireRequest,
 } from "../../packages/recognition/canonical-protocol.ts";
 
 interface Env {
   SITES: string;
+  ENABLED: string;
   LEASE_MS: string;
   MAIL: DurableObjectNamespace<Mailbox>;
 }
@@ -147,7 +150,7 @@ export class Mailbox extends DurableObject<Env> {
   // Consume the independent collector's HTTP body in its own request.
   // Only bounded byte arrays cross to the waiting request, never its I/O handles.
   async fetch(request: Request) {
-    const [, , id, version] = new URL(request.url).pathname.split("/");
+    const [id, version] = new URL(request.url).pathname.split("/").slice(-2);
     const generation = Number(version);
     const [claim] = this.sql.exec<{ audioBytes: number; lease: number; deadline: number }>(
       `SELECT audioBytes, lease, deadline FROM questions WHERE id = ? AND wire IS NOT NULL
@@ -205,66 +208,56 @@ export class Mailbox extends DurableObject<Env> {
   }
 }
 
-async function wait(request: Request, site: CommunityConfig, box: DurableObjectStub<Mailbox>) {
-  const wire = await authorizeCanonicalRequest(await canonicalRequestBody(request), site);
-  const id = hashJson(wire);
-  const limit = Number(request.headers.get("x-wait-ms") ?? 30_000);
-  if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 30_000) return empty(400);
-  const audioBytes = wire.payload.action === "audio"
-    ? integer(object(wire.body.source).audioBytes, 1, MAX_AUDIO_BYTES) : 0;
-  const status = await box.open(canonical(wire), limit, audioBytes);
-  if (status !== 200) return empty(status);
-  const first = await box.take(id);
-  if (!first) return empty(504);
-  const body = new ReadableStream<Uint8Array>({
-    start(controller) {
-      controller.enqueue(first.bytes);
-      if (first.last) controller.close();
-    },
-    async pull(controller) {
-      const part = await box.take(id);
-      if (!part) throw new Error("collector_interrupted");
-      controller.enqueue(part.bytes);
-      if (part.last) controller.close();
-    },
-    async cancel() { await box.cancel(id); },
-  }, { highWaterMark: 0 });
-  // A failed chunked response can look like clean EOF to the HTTP reader.
-  // Frame successful audio with the exact length from the signed source.
-  const fixed = audioBytes && first.status < 300 ? new FixedLengthStream(audioBytes) : undefined;
-  if (fixed) void body.pipeTo(fixed.writable).catch(() => box.cancel(id));
-  return new Response(fixed?.readable ?? body, {
-    status: first.status, headers: { "content-type": first.mime, [receiptHeader]: first.receipt },
-  });
+interface Installation {
+  config: CommunityConfig;
+  installationId: string;
+  site: string;
+  recognition: string;
+  prior: string;
+  stale: string;
 }
 
-// Synthetic origins stand in for already admitted site channels. Only the
-// canonical client can accept a receipt, after verifying the complete body.
+function scope({ config, installationId }: Installation) {
+  return { installationId, communityId: config.communityId, configurationSha256: hashJson(config) };
+}
+
+// These identities exist only inside this Miniflare. No request can select
+// a role or installation in the deployed Worker.
 export default {
   async fetch(request: Request, env: Env) {
-    const { origin, pathname } = new URL(request.url);
-    const site = (JSON.parse(env.SITES) as CommunityConfig[]).find(c => c.app.origin === origin);
-    if (!site || request.method !== "POST") return empty(403);
-    const box = env.MAIL.getByName(site.communityId);
+    const sites = JSON.parse(env.SITES) as Installation[];
+    const [, , , communityId, verb, id, generation, offset, last] = new URL(request.url).pathname.split("/");
+    const current = sites.find(s => s.config.communityId === communityId);
+    const channel = request.headers.get("x-fixture-peer");
+    const capability = {
+      async verifyPeer() {
+        for (const s of sites) {
+          if (channel === s.recognition) return { ...scope(s), role: "recognition" };
+          if (channel === s.site) return { ...scope(s), role: "site" };
+          if (channel === s.prior) return { ...scope(s), role: "site", installationId: "retired" };
+          if (channel === s.stale) return { ...scope(s), role: "site", configurationSha256: hashJson("old") };
+        }
+        return null;
+      },
+      async current() { return current; },
+      mailbox: (key: string) => env.MAIL.getByName(key),
+    };
+    const injected = env.ENABLED === "true" ? { [collectorCapability]: capability } : {};
+    if (verb !== "progress" && verb !== "frame")
+      return recognitionWorker.fetch(request as Parameters<typeof recognitionWorker.fetch>[0],
+        injected as unknown as Parameters<typeof recognitionWorker.fetch>[1]);
+
+    // Only the old frame-by-frame control and instrumentation stay local.
+    if (!current || channel !== current.site || env.ENABLED !== "true") return empty(403);
+    const box = env.MAIL.getByName(hashJson(scope(current)));
     try {
-      if (pathname === canonicalPath) return await wait(request, site, box);
-      if (pathname === "/collect") {
-        const claim = await box.collect();
-        return claim ? Response.json({ wire: JSON.parse(claim.wire), generation: claim.generation }) : empty(204);
-      }
-      const [, verb, id, generation, offset, last] = pathname.split("/");
-      if (verb === "cancel") {
-        await box.cancel(id);
-        return empty(204);
-      }
       if (verb === "progress") return Response.json(await box.progress(id));
-      if (verb !== "upload" && (verb !== "answer" || !["0", "1"].includes(last))) return empty(400);
+      if (!["0", "1"].includes(last)) return empty(400);
       const status = Number(request.headers.get("x-answer-status"));
       const mime = request.headers.get("content-type") ?? "";
       const receipt = request.headers.get(receiptHeader) ?? "";
       if (!Number.isInteger(status) || status < 200 || status > 599 || [204, 205, 304].includes(status)) return empty(400);
       if (status < 300 && JSON.parse(receipt || "null")?.payload?.requestSha256 !== id) return empty(409);
-      if (verb === "upload") return status === 200 ? box.fetch(request) : empty(400);
       const bytes = await readCanonicalBytes(request, 65_536, AbortSignal.timeout(10_000));
       if (!bytes.length) return empty(400);
       return empty(await box.offer(id, Number(generation), Number(offset), {

@@ -16,10 +16,18 @@ import type { prepareSong } from "./recognition-songs.ts";
 import type { ReservationFixture } from "../recognition-reservation-fixture.ts";
 
 type Claim = { wire: CanonicalWireRequest; generation: number };
+type Peer = "site" | "recognition" | "unknown" | "prior" | "stale" | "other";
 type Site = Awaited<ReturnType<typeof prepareSong>>;
 const receipt = "x-pirate-canonical-receipt";
 
-export async function workerMailbox(t: TestContext, service: ReservationFixture, f: Site, lease = 5_000) {
+export async function workerMailbox(t: TestContext, service: ReservationFixture, f: Site, lease = 5_000, enabled = true) {
+  // Historical catalog fixtures predate installation IDs. Supply an independent
+  // installation and opaque channel identities only to this isolated runtime.
+  const sites = service.apps.map(({ f }) => ({
+    config: f.configuration, installationId: crypto.randomUUID(),
+    site: crypto.randomUUID(), recognition: crypto.randomUUID(),
+    prior: crypto.randomUUID(), stale: crypto.randomUUID(),
+  }));
   const compiled = await build({
     entryPoints: ["test/fixtures/recognition-mailbox-worker.ts"],
     bundle: true, write: false, format: "esm", platform: "browser", target: "es2024",
@@ -32,7 +40,7 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
     durableObjects: { MAIL: { className: "Mailbox", useSQLite: true } },
     durableObjectsPersist: root,
     bindings: {
-      SITES: JSON.stringify(service.apps.map(({ f }) => f.configuration)),
+      SITES: JSON.stringify(sites), ENABLED: String(enabled),
       LEASE_MS: String(lease),
     },
   });
@@ -43,18 +51,22 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
   });
   await runtime.ready;
 
-  function site({ host, inputs, intent }: Site, rtt = 0) {
+  function site({ host, inputs, intent }: Site, rtt = 0, peer?: Peer) {
     const config = host.configuration;
+    const installed = sites.find(s => s.config.communityId === config.communityId)!;
     const starts = { questions: 0, polls: 0, answers: 0, busy: 0, peakFrame: 0, headersAt: 0 };
     async function post(path: string, body?: string | Uint8Array<ArrayBuffer> | AsyncIterable<Uint8Array>, headers?: Record<string, string>) {
       if (path === canonicalPath) starts.questions++;
       if (path === "/collect") starts.polls++;
-      if (path.startsWith("/answer/") || path.startsWith("/upload/")) starts.answers++;
+      if (path.startsWith("/frame/") || path.startsWith("/answer/") || path.startsWith("/upload/")) starts.answers++;
       if (body instanceof Uint8Array) starts.peakFrame = Math.max(starts.peakFrame, body.buffer.byteLength);
       // Model a full round trip per collector start, including empty polls.
       if (rtt && (path === "/collect" || path.startsWith("/upload/"))) await delay(rtt);
-      const init = { method: "POST", headers, body, duplex: "half" as const };
-      const result = await runtime.dispatchFetch(config.app.origin + path, init);
+      const role = peer ?? (path === canonicalPath || path.startsWith("/cancel/") ? "recognition" : "site");
+      const channel = role === "unknown" ? "" : role === "other" ? sites[1]!.site : installed[role];
+      const init = { method: "POST", headers: { ...headers, "x-fixture-peer": channel }, body, duplex: "half" as const };
+      const route = path === canonicalPath ? "/open" : path;
+      const result = await runtime.dispatchFetch(service.profile.origin + "/v1/collector/" + config.communityId + route, init);
       if (path === canonicalPath) starts.headersAt = performance.now();
       if (result.status === 429) starts.busy++;
       return result;
@@ -106,7 +118,7 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
       return reply;
     }
     async function frame({ wire, generation }: Claim, reply: Response, bytes: Uint8Array<ArrayBuffer>, offset = 0, last = true) {
-      const url = `/answer/${hashJson(wire)}/${generation}/${offset}/${Number(last)}`;
+      const url = `/frame/${hashJson(wire)}/${generation}/${offset}/${Number(last)}`;
       const send = async () => (await post(url, bytes, {
         [receipt]: reply.headers.get(receipt)!, "content-type": reply.headers.get("content-type")!,
         "x-answer-status": String(reply.status),
@@ -120,8 +132,11 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
       }
       return status;
     }
-    async function answer(question: Claim, reply: Response) {
-      return frame(question, reply, new Uint8Array(await reply.arrayBuffer()));
+    async function answer({ wire, generation }: Claim, reply: Response) {
+      return (await post(`/answer/${hashJson(wire)}/${generation}`, new Uint8Array(await reply.arrayBuffer()), {
+        [receipt]: reply.headers.get(receipt)!, "content-type": reply.headers.get("content-type")!,
+        "x-answer-status": String(reply.status),
+      })).status;
     }
     async function stream(question: Claim, full: Response, size: number) {
       const frames = collectorFrames(full.body!);
@@ -154,7 +169,7 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
     }
     const signAudio = () => signCanonicalRequest(inputs.signer, config, "audio", { source: intent });
     const cancel = (wire: CanonicalWireRequest) => post("/cancel/" + hashJson(wire));
-    return { ask, client, poll, collect, produce, frame, answer, stream, signAudio, cancel, starts, upload, progress };
+    return { post, ask, client, poll, collect, produce, frame, answer, stream, signAudio, cancel, starts, upload, progress };
   }
   return { ...site(f), site, async reopen() {
     await runtime.dispose();
