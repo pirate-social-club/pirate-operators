@@ -1722,6 +1722,242 @@ const absent = { what: WHAT_1, status: "not_sent" as const, finalized: true, las
 const sheet = (state: string) => document.querySelector(`[data-coin-send-state="${state}"]`)!;
 const tick = (ms = 1) => vi.advanceTimersByTimeAsync(ms);
 
+const savedSend = (storage: CoinSendStorageLike) => readStoredCoinSend(ADDRESS, COIN_ADDR, storage);
+const provisional = { ...went, finalized: false };
+const missing = { ...absent, finalized: false };
+const winner = { ...went, what: WHAT_0, amount: 9000, to: RECIPIENT_2 };
+
+async function openTab(storage: CoinSendStorageLike, fetcher: typeof fetch) {
+  const tab = mountSendTab(storage, fetcher);
+  await tab.controller.openSend();
+  await tick();
+  return tab;
+}
+
+async function clickSendAction(panel: Element, label: string) {
+  findButton(panel, label)!.click();
+  await tick();
+}
+
+test.each([
+  ["sent", "poll"], ["sent", "click"], ["earlier", "poll"], ["earlier", "click"],
+])("a retired %s disappears on the next %s without acknowledging a vanished payment", async (panel, action) => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  storage.setItem(sendKey, JSON.stringify({ seen: WHAT_0, maxBlock: "200",
+    presses: { [WHAT_1]: { ...firstPress, before: WHAT_0 } } }));
+  const payment = { ...provisional, before: WHAT_0,
+    ...(panel === "earlier" ? { what: WHAT_2, amount: 7000 } : {}) };
+  let reversed = false;
+  const status: typeof fetch = async (_, init) => {
+    const body = JSON.parse(String(init?.body));
+    return Response.json(makeStatus(reversed ? {
+      blockNumber: "202", lastHash: WHAT_0,
+      results: body.presses ? { [WHAT_1]: { ...absent, lastHash: WHAT_0 } } : {},
+    } : {
+      blockNumber: "201", lastHash: payment.what, head: { kind: "unseen", payment },
+      results: { [WHAT_1]: panel === "sent" ? payment : {
+        what: WHAT_1, status: "replaced", finalized: false, lastHash: WHAT_2, replacedBy: payment,
+      } },
+    }));
+  };
+  const a = await openTab(storage, status);
+  expect(sheet(panel).textContent).toContain(panel === "sent" ? "5,000" : "7,000");
+  reversed = true;
+  const b = await openTab(storage, status);
+  await clickSendAction(sheet("not-sent"), "Cancel");
+  expect(savedSend(storage)).toMatchObject({ seen: WHAT_0, presses: {} });
+  if (action === "poll") await tick(2_010);
+  else await clickSendAction(sheet(panel), "New send");
+  expect(savedSend(storage).seen).toBe(WHAT_0);
+  expect(sheet(panel)).toBeNull();
+  expect(sheet("details")).toBeTruthy();
+  expect(a.approver).not.toHaveBeenCalled();
+  expect(b.approver).not.toHaveBeenCalled();
+});
+
+test("a late Done on a final receipt cannot overwrite the next acknowledgement", async () => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  storage.setItem(sendKey, JSON.stringify({ seen: ZERO_HASH, presses: { [WHAT_1]: firstPress } }));
+  let next = false;
+  const status: typeof fetch = async () => Response.json(makeStatus(next
+    ? { blockNumber: "202", lastHash: WHAT_2, head: { kind: "unseen",
+        payment: { ...went, what: WHAT_2, before: WHAT_1, amount: 7000 } } }
+    : { blockNumber: "201", lastHash: WHAT_1, results: { [WHAT_1]: went } }));
+  await openTab(storage, status);
+  const first = sheet("sent");
+  const b = await openTab(storage, status);
+  await clickSendAction(document.querySelectorAll('[data-coin-send-state="sent"]')[1]!, "Done");
+  expect(savedSend(storage).seen).toBe(WHAT_1);
+  next = true;
+  await b.controller.openSend();
+  await tick();
+  await clickSendAction(sheet("earlier"), "New send");
+  expect(savedSend(storage).seen).toBe(WHAT_2);
+  await clickSendAction(first, "Done");
+  expect(savedSend(storage).seen).toBe(WHAT_2);
+});
+
+test("a provisional receipt acknowledged and finalized elsewhere retires on the next poll", async () => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  storage.setItem(sendKey, JSON.stringify({ seen: ZERO_HASH, presses: { [WHAT_1]: firstPress } }));
+  let final = false;
+  const status: typeof fetch = async (_, init) => Response.json(makeStatus({
+    blockNumber: final ? "202" : "201", lastHash: WHAT_1,
+    results: JSON.parse(String(init?.body)).presses ? { [WHAT_1]: final ? went : provisional } : {},
+  }));
+  await openTab(storage, status);
+  const b = await openTab(storage, status);
+  await clickSendAction(document.querySelectorAll('[data-coin-send-state="sent"]')[1]!, "Done");
+  final = true;
+  await b.controller.openSend();
+  await tick();
+  b.controller.close();
+  await tick(2_010);
+  expect(savedSend(storage).presses).toEqual({});
+  expect(savedSend(storage).seen).toBe(WHAT_1);
+  expect(sheet("sent")).toBeNull();
+  expect(sheet("details")).toBeTruthy();
+});
+
+test("two reversed sends with one winner stay distinct across a stale click, close and reload", async () => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  const prior = { ...firstPress, reported: "sent", acknowledged: true };
+  storage.setItem(sendKey, JSON.stringify({ seen: WHAT_2, presses: {
+    [WHAT_1]: prior, [WHAT_2]: { ...prior, what: WHAT_2, before: WHAT_1, amount: 7000 },
+  } }));
+  const status: typeof fetch = async (_, init) => {
+    const body = JSON.parse(String(init?.body));
+    const results = Object.fromEntries((body.presses ?? []).map(({ what }: { what: string }) =>
+      [what, { what, status: "replaced", finalized: true, lastHash: WHAT_0, replacedBy: winner }]));
+    return Response.json(makeStatus({ blockNumber: "202", lastHash: WHAT_0, results,
+      head: body.shown === WHAT_0 ? { kind: "ready" } : { kind: "unseen", payment: winner } }));
+  };
+  const a = await openTab(storage, status);
+  const first = sheet("earlier");
+  expect(first.textContent).toContain("9,000 $HARBOR to 0x9b4e…a912");
+  expect.soft(first.textContent).toContain("5,000 $HARBOR to 0x7a3f…c21d");
+  expect(first.textContent).not.toContain("7,000");
+  const b = await openTab(storage, status);
+  await clickSendAction(document.querySelectorAll('[data-coin-send-state="earlier"]')[1]!, "New send");
+  expect(savedSend(storage).seen).toBe(WHAT_0);
+  expect(Object.keys(savedSend(storage).presses)).toEqual([WHAT_2]);
+  expect(document.querySelectorAll('[data-coin-send-state="earlier"]')[1]?.textContent).toContain("7,000");
+  b.controller.close();
+  await tick();
+  await clickSendAction(first, "New send");
+  expect(sheet("earlier").textContent).toContain("7,000 $HARBOR to 0x7a3f…c21d");
+  a.controller.close();
+  await tick();
+  expect(savedSend(storage).presses[WHAT_2]?.noticePending).toBe(true);
+  await openTab(storage, status);
+  expect(sheet("earlier").textContent).toContain("9,000 $HARBOR to 0x9b4e…a912");
+  expect(sheet("earlier").textContent).toContain("7,000 $HARBOR to 0x7a3f…c21d");
+  expect(sheet("earlier").textContent).not.toContain("5,000");
+  await clickSendAction(sheet("earlier"), "New send");
+  expect(savedSend(storage).presses).toEqual({});
+  expect(savedSend(storage).seen).toBe(WHAT_0);
+  expect(sheet("details")).toBeTruthy();
+});
+
+test.each(["before", "after"])("a failure dismissed elsewhere cannot prefill a retry %s the next poll", async (when) => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  storage.setItem(sendKey, JSON.stringify({ seen: ZERO_HASH, presses: { [WHAT_1]: firstPress } }));
+  const status: typeof fetch = async () => Response.json(makeStatus({ results: { [WHAT_1]: missing } }));
+  await openTab(storage, status);
+  await openTab(storage, status);
+  await clickSendAction(document.querySelectorAll('[data-coin-send-state="not-sent"]')[1]!, "Cancel");
+  if (when === "after") await tick(2_010);
+  findButton(document, "Try again")?.click();
+  await tick();
+  expect(sheet("not-sent")).toBeNull();
+  expect([...sheet("details").querySelectorAll("input")].map((input) => input.value)).toEqual(["", ""]);
+});
+
+test.each(["sent", "not-sent"])("Checking preserves the previous %s acknowledgement until evidence changes", async (panel) => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  storage.setItem(sendKey, JSON.stringify({ seen: ZERO_HASH, presses: { [WHAT_1]: firstPress } }));
+  let phase = 0;
+  const tab = await openTab(storage, async () => Response.json(makeStatus({
+    blockNumber: String(201 + phase), lastHash: panel === "sent" ? WHAT_1 : ZERO_HASH,
+    results: { [WHAT_1]: phase === 1
+      ? { what: WHAT_1, status: "checking", finalized: false, blockNumber: "202" }
+      : panel === "sent" ? provisional : missing },
+  })));
+  await clickSendAction(sheet(panel), panel === "sent" ? "Done" : "Cancel");
+  phase = 1;
+  await tab.controller.openSend();
+  await tick();
+  expect(sheet("checking")).toBeTruthy();
+  phase = 2;
+  await tick(2_010);
+  expect(sheet(panel)).toBeNull();
+  expect(sheet("details")).toBeTruthy();
+  expect(savedSend(storage).seen).toBe(panel === "sent" ? WHAT_1 : ZERO_HASH);
+});
+
+test.each(["identical", "changed"])("a failed Cancel write recovers against a newer block with an %s result", async (result) => {
+  vi.useFakeTimers();
+  const shared = makeMemoryStorage();
+  shared.setItem(sendKey, JSON.stringify({ seen: ZERO_HASH, presses: { [WHAT_1]: firstPress } }));
+  let full = false;
+  const flaky = { getItem: shared.getItem, setItem(key: string, value: string) {
+    if (full) throw new Error("storage_full");
+    shared.setItem(key, value);
+  } };
+  let advanced = false;
+  const status: typeof fetch = async () => Response.json(makeStatus({
+    blockNumber: advanced ? "210" : "201",
+    results: { [WHAT_1]: advanced && result === "changed" ? {
+      what: WHAT_1, status: "replaced", finalized: true, lastHash: WHAT_0, replacedBy: winner,
+    } : missing },
+  }));
+  const a = await openTab(flaky, status);
+  full = true;
+  await clickSendAction(sheet("not-sent"), "Cancel");
+  expect(savedSend(shared).presses[WHAT_1]?.noticePending).toBe(true);
+  advanced = true;
+  await openTab(shared, status);
+  disposers.pop()!();
+  full = false;
+  await a.controller.openSend();
+  await tick();
+  expect(savedSend(shared).maxBlock).toBe("210");
+  disposers.pop()!();
+  await openTab(shared, status);
+  if (result === "changed") expect(sheet("earlier").textContent).toContain("9,000");
+  else expect(sheet("details")).toBeTruthy();
+});
+
+test("a changed winner cannot be acknowledged from the previous correction before polling", async () => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  storage.setItem(sendKey, JSON.stringify({ seen: ZERO_HASH, presses: { [WHAT_1]: firstPress } }));
+  let changed = false;
+  const status: typeof fetch = async () => {
+    const payment = changed ? winner : { ...provisional, what: WHAT_2, amount: 7000 };
+    return Response.json(makeStatus({ lastHash: payment.what, blockNumber: changed ? "202" : "201",
+      head: { kind: "unseen", payment }, results: { [WHAT_1]: {
+        what: WHAT_1, status: "replaced", finalized: changed, lastHash: payment.what, replacedBy: payment,
+      } } }));
+  };
+  await openTab(storage, status);
+  expect(sheet("earlier").textContent).toContain("7,000");
+  changed = true;
+  const b = await openTab(storage, status);
+  b.controller.close();
+  await tick();
+  await clickSendAction(sheet("earlier"), "New send");
+  expect(savedSend(storage).seen).toBe(ZERO_HASH);
+  expect(savedSend(storage).presses[WHAT_1]?.noticePending).toBe(true);
+  expect(sheet("earlier").textContent).toContain("9,000");
+});
+
 async function sendFive() {
   const inputs = document.querySelectorAll<HTMLInputElement>('[role="dialog"] input');
   setInputValue(inputs[0]!, RECIPIENT);
