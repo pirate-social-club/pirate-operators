@@ -1,6 +1,7 @@
 // Independently adopted from api-next a5c63b8 packages/platform-cf/src/elevenlabs-karaoke-stt.ts; see docs/archive/handoffs/karaoke-capture-handoff.md.
 import { SPEECH_UNSENT_HEADER } from "../alignment/speech-proxy.ts";
 import {
+  elevenLabsKeyProblem,
   readElevenLabsRefusal,
   type ElevenLabsRefusal,
 } from "../speech/elevenlabs-refusal.ts";
@@ -28,18 +29,25 @@ const REFUSAL_DETAIL_MS = 500;
 
 /** Why ElevenLabs refused a stream, for operators; members are told only that
  * singing is unavailable. No response body, token or credential is retained.
- * This is created only before the WebSocket upgrade is attempted. */
+ * Created only when ElevenLabs answered with a refusal and opened no stream. */
 export class KaraokeTokenRefusal extends Error {
   readonly evidence: {
     schema: "pirate.karaoke-token-refusal/1";
-    phase: "token-mint";
+    phase: "token-mint" | "upgrade";
     providerStreamOpened: false;
   } & ElevenLabsRefusal;
-  constructor(refusal: ElevenLabsRefusal) {
-    super(`elevenlabs_stt_token_mint_failed_${refusal.httpStatus}`);
+  constructor(
+    refusal: ElevenLabsRefusal,
+    phase: "token-mint" | "upgrade" = "token-mint",
+  ) {
+    super(
+      phase === "upgrade"
+        ? `elevenlabs_stt_upgrade_failed_${refusal.httpStatus}`
+        : `elevenlabs_stt_token_mint_failed_${refusal.httpStatus}`,
+    );
     this.evidence = {
       schema: "pirate.karaoke-token-refusal/1",
-      phase: "token-mint",
+      phase,
       ...refusal,
       providerStreamOpened: false,
     };
@@ -85,16 +93,16 @@ export const makeElevenLabsKaraokeSocketConnect = (
   fetchRequest: typeof fetch,
   options: {
     readonly tokenTimeoutMs?: number;
+    readonly upgradeTimeoutMs?: number;
     readonly tokenFetch?: typeof fetch;
   } = {},
 ): KaraokeSttSocketConnect => {
   const tokenTimeoutMs = options.tokenTimeoutMs ?? 20_000;
-  if (
-    !Number.isSafeInteger(tokenTimeoutMs) ||
-    tokenTimeoutMs < 1 ||
-    tokenTimeoutMs > 20_000
-  )
+  if (!Number.isSafeInteger(tokenTimeoutMs) || tokenTimeoutMs < 1 || tokenTimeoutMs > 20_000)
     throw new Error("elevenlabs_stt_token_bound_invalid");
+  const upgradeTimeoutMs = options.upgradeTimeoutMs ?? tokenTimeoutMs;
+  if (!Number.isSafeInteger(upgradeTimeoutMs) || upgradeTimeoutMs < 1 || upgradeTimeoutMs > 20_000)
+    throw new Error("elevenlabs_stt_upgrade_bound_invalid");
   return async (input) => {
     const upgradeUrl = input.url
       .replace(/^wss:/iu, "https:")
@@ -209,12 +217,46 @@ export const makeElevenLabsKaraokeSocketConnect = (
     }
     const websocketUrl = new URL(upgradeUrl);
     websocketUrl.searchParams.set("token", token);
-    const response = (await fetchRequest(websocketUrl, {
-      headers: { Upgrade: "websocket" },
-    })) as Response & {
-      readonly webSocket: (WebSocket & { accept(): void }) | null;
+    const up = new AbortController();
+    const upTimeout = new Error("elevenlabs_stt_upgrade_timeout");
+    const upDeadline = performance.now() + upgradeTimeoutMs;
+    let upTimer: ReturnType<typeof setTimeout> | undefined;
+    type UpgradeResponse = Response & { readonly webSocket?: (WebSocket & { accept(): void }) | null };
+    const discard = (res: UpgradeResponse) => {
+      try { void res.body?.cancel().catch(() => undefined); } catch {}
+      try { res.webSocket?.close?.(); } catch {}
     };
-    if (response.webSocket === null) {
+    let response: UpgradeResponse;
+    try {
+      const expiredUpgrade = new Promise<never>((_, reject) => {
+        upTimer = setTimeout(() => { up.abort(upTimeout); reject(upTimeout); }, upgradeTimeoutMs);
+      });
+      const attempt = fetchRequest(websocketUrl, { headers: { Upgrade: "websocket" }, signal: up.signal }).then((res) => {
+        const upgraded = res as UpgradeResponse;
+        if (up.signal.aborted) {
+          discard(upgraded);
+          throw upTimeout;
+        }
+        return upgraded;
+      });
+      response = await Promise.race([attempt, expiredUpgrade]);
+      if (up.signal.aborted || performance.now() >= upDeadline) {
+        discard(response);
+        throw upTimeout;
+      }
+    } catch (error) {
+      up.abort();
+      throw error;
+    } finally {
+      clearTimeout(upTimer);
+    }
+    if (!response.webSocket) {
+      if (CONFIRMED_TOKEN_REFUSALS.has(response.status))
+        throw new KaraokeTokenRefusal(
+          await readElevenLabsRefusal(response, AbortSignal.timeout(Math.min(REFUSAL_DETAIL_MS, upgradeTimeoutMs))),
+          "upgrade",
+        );
+      try { void response.body?.cancel().catch(() => undefined); } catch {}
       throw new Error("elevenlabs_stt_upgrade_failed_" + response.status);
     }
     response.webSocket.accept();
@@ -354,12 +396,22 @@ export class ElevenLabsKaraokeSttAdapter implements KaraokeStreamingSttAdapter {
       "enable_logging",
       String(this.options.enableLogging !== false),
     );
-    const socket = await (
-      this.options.connect ?? connectElevenLabsKaraokeSocket
-    )({
-      url: url.toString(),
-      apiKey: this.options.apiKey,
-    });
+    let socket: KaraokeSttSocket;
+    try {
+      socket = await (
+        this.options.connect ?? connectElevenLabsKaraokeSocket
+      )({
+        url: url.toString(),
+        apiKey: this.options.apiKey,
+      });
+    } catch (error) {
+      if (
+        error instanceof KaraokeTokenRefusal &&
+        elevenLabsKeyProblem(error.evidence) !== undefined
+      )
+        input.onTerminalError?.("reconnect_failed");
+      throw error;
+    }
     this.socket = socket;
     socket.addEventListener("message", (event) => {
       this.inbound = this.inbound

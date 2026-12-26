@@ -166,6 +166,15 @@ export async function createWeb2BootstrapInputs(
         channel,
         keyRef: configuration.speech.keyRef,
         keyGeneration: configuration.speech.keyGeneration,
+        send: async (request) => {
+          const url = new URL(request.url);
+          assert.equal(url.pathname, "/v1/single-use-token/realtime_scribe");
+          assert.match(
+            request.headers.get("xi-api-key") ?? "",
+            /^fixture-[0-9a-f]{32}$/,
+          );
+          return Response.json({ token: "fixture" });
+        },
       },
       communityDanceRenderer: {
         ipfsGateways: configuration.wizard.deployment.ipfsGateways,

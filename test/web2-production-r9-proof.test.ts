@@ -181,9 +181,12 @@ test("large full-release and projection signing use bounded owned-intent handoff
 test("setup pin lost reply reconciles original generation and never adds twice", { timeout: 30000 }, async (t) => {
   const fixture = await custodyFixture();
   t.after(() => fixture.close());
+  const fbKey = (id: string, bucket = "community-a") => Buffer.from(`${id}:secret-${id}:${bucket}`).toString("base64");
+  const tokenGen1 = fbKey("gen1"), tokenGen2 = fbKey("gen2");
   const accepted = new Map<string, Map<string, Uint8Array>>();
-  accepted.set("token-generation-1", new Map());
-  accepted.set("token-generation-2", new Map());
+  const bucket = new Map<string, Uint8Array>();
+  accepted.set(tokenGen1, bucket);
+  accepted.set(tokenGen2, bucket);
   let addCount = 0, dropNextAdd = true;
   const transport = async (request: Request) => {
     const url = new URL(request.url);
@@ -214,7 +217,7 @@ test("setup pin lost reply reconciles original generation and never adds twice",
   const vault = await openCommunityMediaVault({ stateRoot: join(fixture.root, "wizard"), lease: fixture.lease, channel: fixture.key,
     keyRef: "community-media", keyGeneration: 1, installationId: fixture.installationId, send: transport });
   t.after(() => vault.dispose());
-  const save = await vault.checkAndSave({ requestId: "aa".repeat(16), token: "token-generation-1", baseGeneration: null });
+  const save = await vault.checkAndSave({ requestId: "aa".repeat(16), token: tokenGen1, baseGeneration: null });
   assert.equal(save.state, "saved");
   const pins = await openWeb2ConfigurationPins({ stateRoot: join(fixture.root, "wizard"), vault, lease: fixture.lease,
     installationId: fixture.installationId, send: transport });
@@ -227,12 +230,12 @@ test("setup pin lost reply reconciles original generation and never adds twice",
   assert.equal(uncertain?.state, "uncertain");
   assert.equal(uncertain?.providerReceipt, null, "a reply lost before receipt cannot invent a provider receipt");
   assert.equal(addCount, 1);
-  const replacement = await vault.checkAndSave({ requestId: "bb".repeat(16), token: "token-generation-2", baseGeneration: 1 });
+  const replacement = await vault.checkAndSave({ requestId: "bb".repeat(16), token: tokenGen2, baseGeneration: 1 });
   assert.equal(replacement.state, "saved");
   await pins.pin({ operationId, uri: prepared.uri, bytes, sha256: prepared.sha256 });
   const journal = await pins.journal(operationId);
   assert.equal(journal?.state, "confirmed");
-  assert.equal(journal?.generation, 1, "retry after rotation used the first durable dispatch generation");
+  assert.equal(journal?.generation, 2, "retry after same-bucket rotation reconciles under active generation");
   assert.equal(journal?.providerReceipt, null, "reconcile-only recovery does not fabricate the lost original receipt");
   assert.equal(addCount, 1, "an absent or lost reply never authorized a second non-idempotent add");
   const secondOperation = hashText("genuinely new setup commitment") as `0x${string}`;
@@ -331,15 +334,19 @@ test("a setup file of a bucket that is gone is stored in the new one, also after
     const pins = await openWeb2ConfigurationPins({ stateRoot: directory, vault, lease: fixture.lease, installationId: fixture.installationId, send });
     return { vault, pins };
   };
-  filebase.key("token-old-bucket");
+  const fbKey = (id: string, bucket: string) => Buffer.from(`${id}:secret-${id}:${bucket}`).toString("base64");
+  const oldBucketKey = fbKey("old", "community-old");
+  const newBucketKey1 = fbKey("new1", "community-new");
+  const newBucketKey2 = fbKey("new2", "community-new");
+  filebase.key(oldBucketKey);
   const lost = await open();
-  await lost.vault.checkAndSave({ requestId: "aa".repeat(16), token: "token-old-bucket", baseGeneration: null });
+  await lost.vault.checkAndSave({ requestId: "aa".repeat(16), token: oldBucketKey, baseGeneration: null });
   for (const one of [first, second, third]) await lost.pins.pin(one);
   await lost.pins.close();
   lost.vault.dispose();
 
   published.clear();
-  filebase.revoke("token-old-bucket");
+  filebase.revoke(oldBucketKey);
   const tokens = join(directory, "community-media-vault");
   await rename(tokens, tokens + "-lost");
   await mkdir(tokens, { mode: 0o700 });
@@ -352,8 +359,8 @@ test("a setup file of a bucket that is gone is stored in the new one, also after
     const row = await pins.journal(one.operationId);
     return [row?.state, row?.generation, filebase.adds];
   };
-  filebase.key("token-new-bucket");
-  const save = { requestId: "bb".repeat(16), token: "token-new-bucket", baseGeneration: null };
+  filebase.key(newBucketKey1);
+  const save = { requestId: "bb".repeat(16), token: newBucketKey1, baseGeneration: null };
   assert.deepEqual(await vault.checkAndSave(save), { state: "other-bucket" });
   assert.deepEqual(await vault.checkAndSave({ ...save, oldStorageGone: true }), { state: "saved", generation: 2, recovered: false });
   await pins.pin(first);
@@ -378,10 +385,10 @@ test("a setup file of a bucket that is gone is stored in the new one, also after
   // The file arrived without an answer, and its key was replaced and revoked since.
   filebase.failNextAdd("lost");
   await assert.rejects(pins.pin(third), /answer was lost/);
-  filebase.key("token-new-bucket-2", "token-new-bucket");
-  assert.deepEqual(await vault.checkAndSave({ requestId: "cc".repeat(16), token: "token-new-bucket-2", baseGeneration: 2 }),
+  filebase.key(newBucketKey2, newBucketKey1);
+  assert.deepEqual(await vault.checkAndSave({ requestId: "cc".repeat(16), token: newBucketKey2, baseGeneration: 2 }),
     { state: "saved", generation: 3, recovered: false });
-  filebase.revoke("token-new-bucket");
+  filebase.revoke(newBucketKey1);
   await pins.pin(third);
   assert.deepEqual(await state(third), ["confirmed", 3, 8], "it is not sent twice");
   for (const one of [first, second, fourth]) await pins.pin(one);

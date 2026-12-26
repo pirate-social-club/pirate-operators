@@ -2,6 +2,7 @@ import { test, expect } from "@playwright/test";
 import { fileURLToPath } from "node:url";
 import { readFile } from "node:fs/promises";
 import { hostedWizardFixture } from "../../../test/fixtures/web2-hosted-wizard.ts";
+import { setupLayoutProblems } from "./setup-layout.ts";
 
 // The packaged browser rehearsal for community media storage: the operator
 // enters the token once, the save reply is dropped after the server committed,
@@ -177,6 +178,8 @@ for (const gone of [false, true]) test(`after a return a key of another bucket i
     await page.goto(f.origin + "/?setup=linux-web2");
     await page.getByLabel("Community name").fill(f.communityName);
     await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(page.getByText("Copy a key for your community’s bucket from", { exact: false })).toBeVisible();
+    await expect(page.getByText("Create a bucket in", { exact: false })).toHaveCount(0);
     const field = page.getByLabel("Filebase key");
     f.filebase.accepted.set("token-other", 0).set("token-same", 3);
     await field.fill("token-other");
@@ -186,6 +189,26 @@ for (const gone of [false, true]) test(`after a return a key of another bucket i
     expect((await f.state()).mediaStorage?.state).toBe("empty");
     if (gone) {
       await page.getByRole("button", { name: "Old storage is gone, use this one", exact: true }).click();
+      // Asks once more before acting: nothing saved yet, and the question takes focus.
+      const confirmHeading = page.getByRole("heading", { level: 1, name: "Use this storage instead?", exact: true });
+      await expect(confirmHeading).toBeVisible();
+      await expect(confirmHeading).toBeFocused();
+      expect((await f.state()).mediaStorage?.state).toBe("empty");
+      await page.evaluate(() => document.fonts.ready);
+      expect(await page.evaluate(setupLayoutProblems, { rail: true })).toEqual([]);
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.evaluate(() => document.fonts.ready);
+      expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+      // Canceling returns to Connect storage with the entered key intact, restores focus, and saves nothing.
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(page.getByRole("heading", { level: 1, name: "Connect storage", exact: true })).toBeVisible();
+      await expect(page.getByRole("button", { name: "Old storage is gone, use this one", exact: true })).toBeFocused();
+      await expect(field).toHaveValue("token-other");
+      expect((await f.state()).mediaStorage?.state).toBe("empty");
+      // Confirming on the second click saves and lists files left behind.
+      await page.getByRole("button", { name: "Old storage is gone, use this one", exact: true }).click();
+      await expect(page.getByRole("heading", { level: 1, name: "Use this storage instead?", exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Use this storage", exact: true }).click();
       await expect(page.getByRole("heading", { level: 1, name: "Key saved", exact: true })).toBeVisible();
       await expect(page.getByText("ipfs://bafybeig" + "0".repeat(40), { exact: true })).toBeVisible();
       await page.getByRole("button", { name: "Continue", exact: true }).click();

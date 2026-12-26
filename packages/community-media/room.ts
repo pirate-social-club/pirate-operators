@@ -27,11 +27,19 @@ export const uploadsLeave = (databases: number) => DISK_RESERVE + 512 * 1024 ** 
   (UPGRADE_DATABASE_COPIES.maintenance + UPGRADE_DATABASE_COPIES.database + 3) * databases;
 
 /** The owner is told from here on, before new posts and Lives stop. */
-const POST_ROOM_LOW = 5 * 1024 ** 3;
+export const POST_ROOM_LOW = 5 * 1024 ** 3;
+/** Extra margin above POST_ROOM_LOW required before writing fetched published
+ * media back to the local cache, so write-backs never fight trimming. */
+export const WRITE_BACK_HEADROOM = 256 * 1024 ** 2;
+export const WRITE_BACK_ROOM_MIN = POST_ROOM_LOW + WRITE_BACK_HEADROOM;
 /** What Status in the Wizard says about it. Without `left`, the disk could not be read and new posts wait. */
 export interface PostRoom { left?: number; low: boolean; live: boolean }
 export const postRoom = (left: number | undefined, live: boolean): PostRoom =>
   ({ ...(left === undefined ? {} : { left }), low: left === undefined || left < POST_ROOM_LOW, live });
+
+/** When the last complete backup copy left this server. Without `at` and without `unreadable`,
+ * none has left yet. */
+export interface BackupCopy { at?: number; overdue: boolean; unreadable?: true }
 
 /** Asks for the room of this server. */
 export type MediaRoom = () => Promise<number | undefined>;
@@ -42,12 +50,25 @@ export async function hasMediaRoom(room: MediaRoom | undefined, bytes: number) {
   return free === undefined || free >= bytes;
 }
 
+/** Whether a fetched published file may be written back to disk. Without a host
+ * that reports upload room, writing back stays allowed; when a host reports room
+ * or fails to answer, at least 5 GiB + 256 MiB + bytes must remain free. */
+export async function hasCacheWriteBackRoom(room: MediaRoom | undefined, bytes: number) {
+  if (!room) return true;
+  try {
+    const free = await room();
+    return free === undefined || free >= WRITE_BACK_ROOM_MIN + bytes;
+  } catch {
+    return false;
+  }
+}
+
 /** `bytes`: for a Live that is paid or on air, which may use what uploads leave.
  * `uploads`: for everything new. `below`: how much of the reserve itself is used up. `writerFull`: the Swarm
  * writer on this server has no room left on its own disk. `writerUnknown`: one
  * is there, and does not say that it can take a Live. `ensOverdue`: the page at the .eth
- * name was not renewed for two days. */
-export interface MediaDisk { bytes: number; uploads: number; below: number; writerFull?: true; writerUnknown?: true; ensOverdue?: true }
+ * name was not renewed for two days. `copyOverdue`: no complete backup copy left for two days. */
+export interface MediaDisk { bytes: number; uploads: number; below: number; writerFull?: true; writerUnknown?: true; ensOverdue?: true; copyOverdue?: true; storagePlanFullAt?: number; storageWaitingAt?: number }
 export const mediaDisk = (free: number, databases: number): MediaDisk =>
   ({ bytes: Math.max(0, free - DISK_RESERVE), uploads: Math.max(0, free - uploadsLeave(databases)), below: Math.max(0, DISK_RESERVE - free) });
 
@@ -63,9 +84,12 @@ export async function readMediaDisk(host: MediaHost, origin: string, waitMs = 2_
       new Request(origin + MEDIA_ROOM_PATH, { signal: AbortSignal.timeout(waitMs) }),
     );
     if (response?.status !== 200) return undefined;
-    const { bytes, uploads, below, writerFull, writerUnknown, ensOverdue } = (await response.json()) as Record<string, unknown>;
+    const { bytes, uploads, below, writerFull, writerUnknown, ensOverdue, copyOverdue, storagePlanFullAt, storageWaitingAt } = (await response.json()) as Record<string, unknown>;
     return size(bytes) ? { bytes, uploads: size(uploads) ? uploads : bytes, below: size(below) ? below : 0, ...(writerFull === true ? { writerFull } : {}),
-      ...(writerUnknown === true ? { writerUnknown } : {}), ...(ensOverdue === true ? { ensOverdue } : {}) } : undefined;
+      ...(writerUnknown === true ? { writerUnknown } : {}), ...(ensOverdue === true ? { ensOverdue } : {}),
+      ...(copyOverdue === true ? { copyOverdue } : {}),
+      ...(typeof storagePlanFullAt === "number" && Number.isSafeInteger(storagePlanFullAt) && storagePlanFullAt > 0 ? { storagePlanFullAt } : {}),
+      ...(typeof storageWaitingAt === "number" && Number.isSafeInteger(storageWaitingAt) && storageWaitingAt > 0 ? { storageWaitingAt } : {}) } : undefined;
   } catch {
     return undefined;
   }

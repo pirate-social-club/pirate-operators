@@ -45,6 +45,8 @@ async function readBody(req: http.IncomingMessage): Promise<Buffer> {
 interface FixtureState {
   signedIn: boolean;
   publicResults?: "on" | "off" | "unavailable";
+  sessionCommunityId?: string;
+  omitSessionCommunityId?: boolean;
   sessionReturns401EvenWhenSignedIn?: boolean;
   capabilitiesGate?: Promise<void> | null;
   sessionGate?: Promise<void> | null;
@@ -52,6 +54,7 @@ interface FixtureState {
   challengeAddresses?: string[];
   verifiedChallengeIds: string[];
   publicResultsOnCalls: number;
+  requestedPaths?: string[];
   /** How often a sign-in is refused because the chain has not confirmed. */
   waits?: number;
 }
@@ -64,6 +67,7 @@ async function startLiveFixture(state: FixtureState) {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const p = url.pathname;
     const m = req.method ?? "GET";
+    state.requestedPaths?.push(p);
 
     if (p === "/.well-known/pirate-client.json") {
       return json(res, 200, {
@@ -111,6 +115,9 @@ async function startLiveFixture(state: FixtureState) {
         return json(res, 401, { error: "session_required" });
       return json(res, 200, {
         authenticated: true,
+        ...(state.omitSessionCommunityId
+          ? {}
+          : { communityId: state.sessionCommunityId ?? COMMUNITY_ID }),
         authorId: AUTHOR_ID,
         mossAddress: WALLET_ADDRESS,
         csrf: "fixture-csrf",
@@ -149,6 +156,26 @@ async function startLiveFixture(state: FixtureState) {
       state.publicResultsOnCalls++;
       state.publicResults = "on";
       return json(res, 200, { ok: true });
+    }
+    if (p === "/api/profile/owner") {
+      if (!state.signedIn || state.sessionReturns401EvenWhenSignedIn)
+        return json(res, 401, { error: "session_required" });
+      return json(res, 200, {
+        schema: "pirate.community-profile-owner/1",
+        communityId: COMMUNITY_ID,
+        accountId: "fixture-account",
+        profile: {
+          schema: "pirate.community-profile/1",
+          communityId: COMMUNITY_ID,
+          authorId: AUTHOR_ID,
+          revision: 1,
+          displayName: null,
+          bio: null,
+          avatarRef: null,
+          coverRef: null,
+        },
+        capabilities: { metadata: true, handles: false, publicMedia: false },
+      });
     }
     if (p.startsWith("/api/profile/")) {
       return json(res, 401, { error: "session_required" });
@@ -383,6 +410,7 @@ test("desktop sign-in clicking inside real MOSS iframe completes on first click 
     challengeIds: [],
     verifiedChallengeIds: [],
     publicResultsOnCalls: 0,
+    requestedPaths: [],
   };
   const srv = await startLiveFixture(state);
   await routeInteractiveMoss(page);
@@ -411,6 +439,13 @@ test("desktop sign-in clicking inside real MOSS iframe completes on first click 
     await expect(
       page.getByRole("button", { name: "Sign in", exact: true }),
     ).toHaveCount(0);
+    const count = (path: string) =>
+      state.requestedPaths!.filter((entry) => entry === path).length;
+    await expect.poll(() => count("/api/profile/owner")).toBe(1);
+    expect(count("/.well-known/pirate-client.json")).toBe(1);
+    expect(count("/api/public/community")).toBe(1);
+    expect(count("/api/capabilities")).toBe(1);
+    expect(count("/api/session")).toBe(2);
   } finally {
     await srv.close();
   }
@@ -783,6 +818,7 @@ test("sign-in works while /api/capabilities is still pending without showing una
     challengeIds: [],
     verifiedChallengeIds: [],
     publicResultsOnCalls: 0,
+    requestedPaths: [],
   };
   const srv = await startLiveFixture(state);
   await routeInteractiveMoss(page);
@@ -809,6 +845,13 @@ test("sign-in works while /api/capabilities is still pending without showing una
         .filter({ hasText: "Signed in" }),
     ).toBeVisible({ timeout: 5000 });
     expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
+    const count = (path: string) =>
+      state.requestedPaths!.filter((entry) => entry === path).length;
+    await expect.poll(() => count("/api/profile/owner")).toBe(1);
+    expect(count("/.well-known/pirate-client.json")).toBe(1);
+    expect(count("/api/public/community")).toBe(1);
+    expect(count("/api/capabilities")).toBe(1);
+    expect(count("/api/session")).toBe(2);
   } finally {
     releaseCapabilities();
     await srv.close();
@@ -931,3 +974,267 @@ for (const route of ["#/", "#/songs"]) {
     }
   });
 }
+
+test("a stalled MOSS handshake shows Safari/Chrome advice with Copy link after 8 s, can be cancelled, and does not cut a slow sign-in", async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const state: FixtureState = {
+    signedIn: false,
+    challengeIds: [],
+    verifiedChallengeIds: [],
+    publicResultsOnCalls: 0,
+  };
+  const srv = await startLiveFixture(state);
+  const penpalSrc = await readFile(PENPAL_PATH, "utf8");
+  let mode: "hung" | "slow" = "hung";
+  await page.route("https://account.megaeth.com/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === "/penpal.mjs") {
+      return route.fulfill({
+        contentType: "application/javascript",
+        body: penpalSrc,
+      });
+    }
+    if (mode === "hung") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: "<!doctype html><body><div id='blocked'></div></body>",
+      });
+    }
+    // Delay the handshake past the 8 s hint without cutting the sign-in.
+    return route.fulfill({
+      contentType: "text/html",
+      body: interactiveMossIframeHtml().replace(
+        "await app.ready();",
+        "await new Promise((r) => setTimeout(r, 9500)); await app.ready();",
+      ),
+    });
+  });
+
+  try {
+    await page.addInitScript(() => {
+      const copied: string[] = [];
+      Object.assign(window, { __copiedLinks: copied });
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async (text: string) => {
+            copied.push(text);
+          },
+        },
+      });
+    });
+
+    await page.goto(`${srv.origin}/#/community`, { waitUntil: "domcontentloaded" });
+    const signInButton = page
+      .getByRole("button", { name: "Sign in", exact: true })
+      .first();
+    await expect(signInButton).toBeVisible();
+    await signInButton.click();
+
+    const opening = page.locator('[data-sign-in-state="opening"]');
+    await expect(opening).toBeVisible();
+    await expect(page.getByRole("button", { name: "Cancel", exact: true })).toBeVisible();
+
+    const slow = page.locator('[data-sign-in-state="opening-slow"]');
+    await expect(slow).toBeVisible({ timeout: 12_000 });
+    await expect(slow).toContainText("Safari or Chrome");
+    await page.getByRole("button", { name: "Copy link", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Copied", exact: true })).toBeVisible();
+    expect(
+      await page.evaluate(() => (window as unknown as { __copiedLinks: string[] }).__copiedLinks),
+    ).toEqual([`${srv.origin}/#/community`]);
+
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+    await expect(signInButton).toBeEnabled();
+
+    // A slow wallet that takes ~8.6 s shows the hint and still completes once ready.
+    mode = "slow";
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await signInButton.click();
+    await expect(slow).toBeVisible({ timeout: 12_000 });
+    await clickMossButton(page, "#moss-connect");
+    await clickMossButton(page, "#moss-sign");
+    await expect(
+      page.getByRole("status").filter({ hasText: "Signed in" }),
+    ).toBeVisible({ timeout: 10_000 });
+    expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("after handshake succeeds, a hidden MOSS connect shows opening-slow after 8 s, Cancel frees Sign in and wallet locks, and a delayed wallet showing at 9 s clears the sheet and signs in", async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const state: FixtureState = {
+    signedIn: false,
+    challengeIds: [],
+    verifiedChallengeIds: [],
+    publicResultsOnCalls: 0,
+  };
+  const srv = await startLiveFixture(state);
+  const penpalSrc = await readFile(PENPAL_PATH, "utf8");
+  await page.route("https://account.megaeth.com/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === "/penpal.mjs") {
+      return route.fulfill({
+        contentType: "application/javascript",
+        body: penpalSrc,
+      });
+    }
+    // First connect hangs without calling app.show(); second connect delays 9 s
+    // so opening-slow appears and then clears as soon as real app.show() runs.
+    return route.fulfill({
+      contentType: "text/html",
+      body: interactiveMossIframeHtml().replace(
+        "if (remembered && (!request?.address || request.address.toLowerCase() === remembered.toLowerCase()))",
+        `window.__pirateConnectCount = (window.__pirateConnectCount || 0) + 1;
+            if (window.__pirateConnectCount === 1) return await new Promise(() => {});
+            if (window.__pirateConnectCount === 2) await new Promise((r) => setTimeout(r, 9000));
+            if (remembered && (!request?.address || request.address.toLowerCase() === remembered.toLowerCase()))`,
+      ),
+    });
+  });
+
+  try {
+    await page.goto(`${srv.origin}/#/community`, { waitUntil: "domcontentloaded" });
+    const signInButton = page
+      .getByRole("button", { name: "Sign in", exact: true })
+      .first();
+    await expect(signInButton).toBeVisible();
+    await signInButton.click();
+
+    // Handshake finishes and sheet closes while connect runs with the iframe hidden.
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+    await expect.poll(() =>
+      page.evaluate(() => {
+        const el = document.querySelector<HTMLIFrameElement>(
+          'iframe[src^="https://account.megaeth.com"]',
+        );
+        return el ? el.style.display : null;
+      }),
+    ).toBe("none");
+
+    const slow = page.locator('[data-sign-in-state="opening-slow"]');
+    await expect(slow).toBeVisible({ timeout: 12_000 });
+    await expect(slow).toContainText("Safari or Chrome");
+    await expect(page.getByRole("button", { name: "Copy link", exact: true })).toBeVisible();
+
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+    await expect(signInButton).toBeEnabled();
+
+    // No shared wallet lock stayed held after Cancel.
+    const lockFree = await page.evaluate(() =>
+      navigator.locks.request(
+        "pirate.wallet-account/1",
+        { mode: "exclusive", ifAvailable: true },
+        (lock) => Boolean(lock),
+      ),
+    );
+    expect(lockFree).toBe(true);
+
+    // Second Sign in: stays hidden past 8 s so opening-slow appears, then real
+    // app.show() at 9 s clears opening-slow immediately so the wallet prompt works.
+    await signInButton.click();
+    await expect(slow).toBeVisible({ timeout: 12_000 });
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0, {
+      timeout: 5_000,
+    });
+    await clickMossButton(page, "#moss-connect");
+    await clickMossButton(page, "#moss-sign");
+    await expect(
+      page.getByRole("status").filter({ hasText: "Signed in" }),
+    ).toBeVisible({ timeout: 10_000 });
+    expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
+  } finally {
+    await srv.close();
+  }
+});
+
+test("Back cancels when our opening sheet is on screen, and lets sign-in continue when the MOSS wallet prompt is on screen", async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const state: FixtureState = {
+    signedIn: false,
+    challengeIds: [],
+    verifiedChallengeIds: [],
+    publicResultsOnCalls: 0,
+  };
+  const srv = await startLiveFixture(state);
+  const penpalSrc = await readFile(PENPAL_PATH, "utf8");
+  let mode: "hung" | "interactive" = "hung";
+  await page.route("https://account.megaeth.com/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === "/penpal.mjs") {
+      return route.fulfill({
+        contentType: "application/javascript",
+        body: penpalSrc,
+      });
+    }
+    if (mode === "hung") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: "<!doctype html><body><div id='blocked'></div></body>",
+      });
+    }
+    return route.fulfill({
+      contentType: "text/html",
+      body: interactiveMossIframeHtml(),
+    });
+  });
+
+  try {
+    await page.goto(`${srv.origin}/#/`, { waitUntil: "domcontentloaded" });
+    const signInButton = page
+      .getByRole("button", { name: "Sign in", exact: true })
+      .first();
+    await expect(signInButton).toBeVisible();
+    await page.evaluate(() => {
+      location.hash = "#/community";
+    });
+    await expect(page).toHaveURL(`${srv.origin}/#/community`);
+    await expect(signInButton).toBeVisible();
+    await signInButton.click();
+    await expect(page.locator('[data-sign-in-state="opening"]')).toBeVisible();
+
+    await page.goBack();
+    await expect(page).toHaveURL(`${srv.origin}/#/`);
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+    await expect(signInButton).toBeEnabled();
+
+    // Reload with a working MOSS prompt: Back while MOSS is visible cuts nothing.
+    mode = "interactive";
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await expect(signInButton).toBeVisible();
+    await page.evaluate(() => {
+      location.hash = "#/community";
+    });
+    await expect(page).toHaveURL(`${srv.origin}/#/community`);
+    await expect(signInButton).toBeVisible();
+    await signInButton.click();
+
+    const frame = page.frameLocator('iframe[src^="https://account.megaeth.com"]');
+    await expect(frame.locator("#moss-connect")).toBeVisible({ timeout: 10_000 });
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+
+    await page.goBack();
+    await expect(page).toHaveURL(`${srv.origin}/#/`);
+    await clickMossButton(page, "#moss-connect");
+    await clickMossButton(page, "#moss-sign");
+    await expect(
+      page.getByRole("status").filter({ hasText: "Signed in" }),
+    ).toBeVisible({ timeout: 10_000 });
+    expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
+  } finally {
+    await srv.close();
+  }
+});

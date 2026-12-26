@@ -191,7 +191,7 @@ test("the replay's line moves by touch and keyboard across the change from Opus 
   await context.close();
 });
 
-test("a host without a name has no profile to open, and the copied link is said in Arabic", async ({ page, context }) => {
+test("a host without a name still links to their profile, and the copied link is said in Arabic", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"], { origin });
   await page.addInitScript(() => Object.defineProperty(navigator, "share", { value: undefined }));
   const { liveStore } = await serveCommunity(page, false, false, false, "strict-origin", { ownerDisplayName: null });
@@ -203,10 +203,13 @@ test("a host without a name has no profile to open, and the copied link is said 
   liveStore.broadcastsByPost.set(postId, id);
   await page.goto(origin + "/posts/fixture-live-aaaaaaaa/?lang=ar");
   await expect(page.locator("[data-live-host]")).toHaveText(/^User [0-9A-Z]{6}$/);
-  await expect(page.locator('[data-live-watch] a[href*="#profile-"]')).toHaveCount(0);
+  const profileLink = page.locator(`[data-live-host] a[href="/#profile-${ownerAuthorId}"]`);
+  await expect(profileLink).toHaveCount(1);
   await page.getByRole("button", { name: "مشاركة" }).click();
   await expect(page.getByText("تم نسخ الرابط")).toBeVisible();
   expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(origin + "/posts/fixture-live-aaaaaaaa/");
+  await profileLink.click();
+  await expect(page).toHaveURL(origin + "/#profile-" + ownerAuthorId);
 });
 
 /** A phone that wants a tap for each video with sound. Its `autoplay` is refused

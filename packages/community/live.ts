@@ -11,6 +11,9 @@ export const LIVE_ROOM = (LIVE_VIDEO_BITRATE + LIVE_AUDIO_BITRATE) / 8 * 3600 * 
 export const LIVE_START_ROOM = LIVE_ROOM / 4;
 /** The payer's wallet is not opened any more when a price ends this soon. */
 export const LIVE_LAST_MOMENT_MS = 30_000;
+/** Minimum host session time left to set up or start a Live: covers the ~16 h
+ * theoretical capacity of a depth-21 Swarm stamp at this bitrate plus 8 h margin. */
+export const LIVE_MIN_SESSION_MS = 24 * 60 * 60 * 1000;
 /** A host's setup identifies a stream. Payment and start authorization
  * are checked separately on installations with paid storage. */
 export interface LiveSetupView {
@@ -90,6 +93,8 @@ export type PublicLiveBroadcastView = Pick<LiveBroadcastView,
   "schema" | "communityId" | "postId" | "slug" | "postPath" | "title" |
   "state" | "interrupted" | "replayPending" | "endReason" | "startedAtMs" | "endedAtMs" | "replayUntilMs" | "playlistPath"
 > & {
+  /** Milliseconds left before an ended replay expires, measured on the server. */
+  readonly replayRemainingMs?: number;
   readonly reportUrl?: string;
   /** Who is live. One from before hosts were recorded names nobody. */
   readonly authorId?: string;

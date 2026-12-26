@@ -38,6 +38,8 @@ export interface CommunityMediaStorageInputs {
   send?: IpfsTransport;
   /** Files that were to be removed and are not known to be gone. */
   openRemovals?: () => string[];
+  /** Whether this site has already stored files in its current bucket. */
+  hasStoredFiles?: (goneThrough: number) => boolean;
   now?: () => number;
 }
 export interface CommunityMediaGeneration {
@@ -92,7 +94,29 @@ function bucketOf(token: string) {
   if (Buffer.from(text, "latin1").toString("base64").replace(/=+$/, "") !== token.replace(/=+$/, "")) return undefined;
   return /^[!-9;-~]+:[!-9;-~]+:([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])$/.exec(text)?.[1];
 }
+export type StorageDeclineReason = "plan-full" | "bucket-refused";
+/** Any 4xx refusal other than 408 (timeout) and 429 (rate limit) means
+ * Filebase answered and refused the key, bucket or plan, never that
+ * Filebase could not be reached. */
+function declinedReason(status: number | null): StorageDeclineReason | undefined {
+  if (status === 402) return "plan-full";
+  if (
+    status !== null &&
+    status >= 400 &&
+    status < 500 &&
+    status !== 401 &&
+    status !== 403 &&
+    status !== 408 &&
+    status !== 429
+  )
+    return "bucket-refused";
+  return undefined;
+}
 const CREDENTIAL_ID = "filebase-ipfs-rpc";
+const RETURN_CHECK_BATCH_SIZE = 3;
+/** Minimum gap between automatic probes of an "unavailable" observation across
+ * the whole site, however many waiting posts ask. */
+const UNAVAILABLE_RECHECK_INTERVAL_MS = 60_000;
 const fileName = (generation: number) =>
   evidenceId(CREDENTIAL_ID) + "-" + generation + ".json";
 /** Written by a return. The pin journals came back with token numbers up to
@@ -113,8 +137,22 @@ export async function createCommunityMediaStorage(
 ) {
   await privateDirectory(input.directory);
   const send = input.send ?? ((request: Request) => fetch(request)),
-    now = input.now ?? (() => Math.floor(Date.now() / 1000));
+    now = input.now ?? (() => Math.floor(Date.now() / 1000)),
+    nowMs = () => (input.now ? input.now() * 1000 : Date.now());
   let disposed = false;
+  let observationWriteTail: Promise<unknown> = Promise.resolve();
+  let unavailableProbe:
+    | {
+        generation: number;
+        promise: Promise<{
+          status: CommunityMediaGeneration | null;
+          reason?: StorageDeclineReason;
+        }>;
+      }
+    | undefined;
+  let lastUnavailableProbe:
+    | { generation: number; atMs: number; reason?: StorageDeclineReason }
+    | undefined;
   assert(
     input.keyRef.length > 0 &&
       input.keyGeneration > 0 &&
@@ -231,6 +269,56 @@ export async function createCommunityMediaStorage(
           },
     };
   }
+  async function writeObservation(
+    entry: Omit<ObservationRecord, "schema" | "sequence">,
+    onlyIfUnavailable = false,
+  ): Promise<boolean> {
+    const run = observationWriteTail.then(async () => {
+      assert(!disposed);
+      await input.lease.assertHeld();
+      if (onlyIfUnavailable) {
+        const current = await active();
+        if (!current || current.generation !== entry.generation) return false;
+        const latest = await latestObservation(entry.generation);
+        if (latest?.outcome !== "unavailable") return false;
+      }
+      const sequence = ((await observations()).pop() ?? 0) + 1;
+      await immutableRecord(
+        input.directory,
+        evidenceId(CREDENTIAL_ID) + "-observation-" + sequence,
+        {
+          schema: "pirate.community-media-observation/1",
+          sequence,
+          ...entry,
+        } satisfies ObservationRecord,
+        input.lease,
+      );
+      return true;
+    });
+    observationWriteTail = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
+  }
+  async function probeGeneration(generation: number) {
+    return api.useToken(async (token) => {
+      const probe = await checkPinListAccess(token, send);
+      if (probe.state === "ok") {
+        return {
+          state: "ok" as const,
+          ...counted(probe),
+        };
+      }
+      if (probe.state === "declined") {
+        return { state: "declined" as const };
+      }
+      const reason = declinedReason(probe.status);
+      return reason
+        ? { state: "declined" as const, reason }
+        : { state: "unavailable" as const };
+    }, generation);
+  }
   const api = {
     /** Check the submitted token read-only, then commit that same generation.
      * A repeated request id returns the originally committed generation
@@ -244,6 +332,7 @@ export async function createCommunityMediaStorage(
       token,
       baseGeneration,
       oldStorageGone,
+      beforeCommit,
     }: {
       requestId: string;
       token: string;
@@ -254,11 +343,14 @@ export async function createCommunityMediaStorage(
       /** The owner's word, after a refusal, that the bucket of the lost site is
        * gone. It counts only if this token really sees none of its files. */
       oldStorageGone?: boolean;
+      /** Runs with the candidate token before replacing an already-active key.
+       * If it throws, the previous generation stays active and nothing is written. */
+      beforeCommit?: (candidate: { token: string; generation: number }) => Promise<void>;
     }): Promise<
       | { state: "saved"; generation: number; recovered: boolean; notRemoved?: string[] }
-      | { state: "declined" }
-      | { state: "unavailable" }
-      | { state: "other-bucket" }
+      | { state: "declined"; reason?: StorageDeclineReason }
+      | { state: "unavailable"; unreadable?: true }
+      | { state: "other-bucket"; bucket?: string }
     > {
       assert(!disposed);
       await input.lease.assertHeld();
@@ -270,36 +362,68 @@ export async function createCommunityMediaStorage(
         token.length > 0 && token.length <= 1024 && !/[\s\x00-\x1f]/.test(token),
         "media_storage_token_invalid",
       );
-      for (const existing of await generations()) {
-        const record = await load(existing);
-        if (record.requestId === requestId)
-          return { state: "saved", generation: existing, recovered: true, ...leftBehind(record) };
-      }
       const list = await generations();
       const activeGeneration = list.length ? list[list.length - 1]! : null;
+      if (activeGeneration !== null) {
+        const record = await load(activeGeneration);
+        if (record.requestId === requestId)
+          return { state: "saved", generation: activeGeneration, recovered: true, ...leftBehind(record) };
+      }
       insist(
         baseGeneration === activeGeneration,
         "media_storage_generation_changed",
         409,
       );
+      insist(!oldStorageGone || activeGeneration === null, "media_storage_input_invalid");
       const outcome = await checkPinListAccess(token, send);
       if (outcome.state === "declined") return { state: "declined" };
-      if (outcome.state === "unavailable") return { state: "unavailable" };
+      if (outcome.state === "unavailable") {
+        const reason = declinedReason(outcome.status);
+        return reason ? { state: "declined", reason } : { state: "unavailable" };
+      }
+      // A running site that has stored files stays in one bucket: same-bucket key
+      // rotation works, another bucket is refused before anything is written.
+      if (activeGeneration !== null) {
+        let stored = false;
+        let currentBucket: string | undefined;
+        try {
+          stored = Boolean(input.hasStoredFiles?.(await api.goneThrough()));
+          if (stored) {
+            currentBucket = await api.useToken(async (current) => bucketOf(current), activeGeneration);
+          }
+        } catch {
+          return { state: "unavailable", unreadable: true };
+        }
+        if (stored) {
+          if (currentBucket === undefined) return { state: "unavailable", unreadable: true };
+          if (bucketOf(token) !== currentBucket) return { state: "other-bucket", bucket: currentBucket };
+        }
+      }
       // The first token after a return stands in for the lost ones for good. One
       // of another bucket would never find their files, and could not be corrected.
       let oldBucketGone: CipherRecord["oldBucketGone"];
       if (!list.length && lostRoots.length) {
         let seen = false;
-        for (const root of lostRoots) {
-          const held = await holdsPin(root, token, send);
-          if (held === "unavailable") return { state: "unavailable" };
-          if ((seen = held === "held")) break;
+        for (let at = 0; at < lostRoots.length; at += RETURN_CHECK_BATCH_SIZE) {
+          const results = await Promise.all(
+            lostRoots
+              .slice(at, at + RETURN_CHECK_BATCH_SIZE)
+              .map((root) => holdsPin(root, token, send)),
+          );
+          if (results.includes("held")) {
+            seen = true;
+            break;
+          }
+          if (results.includes("unavailable")) return { state: "unavailable" };
         }
         if (!seen && !oldStorageGone) return { state: "other-bucket" };
         if (!seen) oldBucketGone = { notRemoved: input.openRemovals?.() ?? [] };
       }
       // Then no number of the lost site may name this token, also not number 1.
       const generation = (list[list.length - 1] ?? (oldBucketGone ? Math.max(lost, 1) : lost)) + 1;
+      if (beforeCommit && activeGeneration !== null) {
+        await beforeCommit({ token, generation });
+      }
       const value = Buffer.from(token, "utf8");
       const iv = randomBytes(12);
       try {
@@ -349,11 +473,9 @@ export async function createCommunityMediaStorage(
     > {
       assert(!disposed);
       await input.lease.assertHeld();
-      for (const generation of await generations()) {
-        const record = await load(generation);
-        if (record.requestId === requestId)
-          return { state: "saved", generation, ...leftBehind(record) };
-      }
+      const record = await active();
+      if (record?.requestId === requestId)
+        return { state: "saved", generation: record.generation, ...leftBehind(record) };
       return { state: "not-saved" };
     },
     /** Secret-free state for wizard display and refresh recovery. */
@@ -370,6 +492,11 @@ export async function createCommunityMediaStorage(
       const first = (await generations())[0];
       if (first === undefined) return 0;
       return (gone = (await load(first)).oldBucketGone ? first - 1 : 0);
+    },
+    /** True when this server came back from a daily copy (`returned-tokens.json`). */
+    isReturning(): boolean {
+      assert(!disposed);
+      return returned !== undefined;
     },
     /** The token that removes a file stored with an older one. Filebase can end that
      * one when it is replaced, so it is the newest that names the same bucket. The
@@ -426,41 +553,31 @@ export async function createCommunityMediaStorage(
     async recheckActive(): Promise<
       | { state: "missing" }
       | { state: "ok"; pinCount?: number }
-      | { state: "declined" }
+      | { state: "declined"; reason?: StorageDeclineReason }
       | { state: "unavailable" }
     > {
       assert(!disposed);
       await input.lease.assertHeld();
       const record = await active();
       if (!record) return { state: "missing" };
-      const outcome = await api.useToken(async (token) => {
-        const probe = await checkPinListAccess(token, send);
-        return probe.state === "ok"
-          ? {
-              state: "ok" as const,
-              ...counted(probe),
-            }
-          : probe.state === "declined"
-            ? { state: "declined" as const }
-            : { state: "unavailable" as const };
-      }, record.generation);
+      const outcome = await probeGeneration(record.generation);
       // The observation is durable: after a restart the display still knows
       // the stored credential was declined or unverifiable, rather than
-      // reverting to a bare saved appearance.
-      const sequence = ((await observations()).pop() ?? 0) + 1;
-      await immutableRecord(
-        input.directory,
-        evidenceId(CREDENTIAL_ID) + "-observation-" + sequence,
-        {
-          schema: "pirate.community-media-observation/1",
-          generation: record.generation,
-          sequence,
-          outcome: outcome.state === "ok" ? "ok" : outcome.state,
-          ...(outcome.state === "ok" ? counted(outcome) : {}),
-          checkedAt: now(),
-        } satisfies ObservationRecord,
-        input.lease,
-      );
+      // reverting to a bare saved appearance. A full plan (HTTP 402) on an
+      // already-active key is stored as "unavailable" so automatic recovery
+      // resumes posting once the owner raises the plan, while the immediate
+      // Check reply still says "plan-full".
+      const storedOutcome =
+        outcome.state === "declined" && outcome.reason === "plan-full"
+          ? "unavailable"
+          : outcome.state;
+      await writeObservation({
+        generation: record.generation,
+        outcome: storedOutcome,
+        ...(outcome.state === "ok" ? counted(outcome) : {}),
+        checkedAt: now(),
+      });
+      lastUnavailableProbe = undefined;
       return outcome.state === "ok"
         ? {
             state: "ok",
@@ -469,8 +586,92 @@ export async function createCommunityMediaStorage(
               : { pinCount: outcome.pinCount }),
           }
         : outcome.state === "declined"
-          ? { state: "declined" }
+          ? { state: "declined", ...(outcome.reason ? { reason: outcome.reason } : {}) }
           : { state: "unavailable" };
+    },
+    /** Re-probe the committed credential only when its latest observation is
+     * "unavailable", at most once a minute across the whole site regardless of
+     * how many posts wait. Writes a new observation only when the answer is
+     * "ok"; every other answer (400, 402, 403, 404, 5xx, network error) writes
+     * no file and leaves "unavailable" so transient refusals never lock
+     * posting out permanently. Never probes when the outcome is "ok" or
+     * "declined". */
+    async recheckIfUnavailable(atMs?: number): Promise<{
+      status: CommunityMediaGeneration | null;
+      reason?: StorageDeclineReason;
+    }> {
+      assert(!disposed);
+      await input.lease.assertHeld();
+      const record = await active();
+      if (!record) return { status: null };
+      const current = await metadata(record);
+      if (current.observation.outcome !== "unavailable") {
+        return { status: current };
+      }
+      const generation = record.generation;
+      if (unavailableProbe && unavailableProbe.generation === generation) {
+        return unavailableProbe.promise;
+      }
+      const startedAtMs = atMs ?? nowMs();
+      if (
+        lastUnavailableProbe &&
+        lastUnavailableProbe.generation === generation
+      ) {
+        const elapsed = startedAtMs - lastUnavailableProbe.atMs;
+        if (elapsed >= 0 && elapsed < UNAVAILABLE_RECHECK_INTERVAL_MS) {
+          const latest = await active();
+          const status = latest ? await metadata(latest) : null;
+          return {
+            status,
+            ...(status?.observation.outcome === "unavailable" &&
+            lastUnavailableProbe.reason
+              ? { reason: lastUnavailableProbe.reason }
+              : {}),
+          };
+        }
+      }
+      lastUnavailableProbe = { generation, atMs: startedAtMs };
+      const promise = (async (): Promise<{
+        status: CommunityMediaGeneration | null;
+        reason?: StorageDeclineReason;
+      }> => {
+        const outcome = await probeGeneration(generation);
+        if (disposed) return { status: null };
+        if (outcome.state !== "ok") {
+          const planFullReason =
+            outcome.state === "declined" && outcome.reason === "plan-full"
+              ? ("plan-full" as const)
+              : undefined;
+          lastUnavailableProbe = {
+            generation,
+            atMs: Math.max(startedAtMs, atMs ?? nowMs()),
+            ...(planFullReason ? { reason: planFullReason } : {}),
+          };
+          const latest = await active();
+          const status = latest ? await metadata(latest) : null;
+          return {
+            status,
+            ...(status?.observation.outcome === "unavailable" && planFullReason
+              ? { reason: planFullReason }
+              : {}),
+          };
+        }
+        await writeObservation(
+          {
+            generation,
+            outcome: "ok",
+            ...counted(outcome),
+            checkedAt: now(),
+          },
+          true,
+        );
+        const refreshed = await active();
+        return { status: refreshed ? await metadata(refreshed) : null };
+      })().finally(() => {
+        if (unavailableProbe?.promise === promise) unavailableProbe = undefined;
+      });
+      unavailableProbe = { generation, promise };
+      return promise;
     },
     /** Current active generation number, for journal binding without any
      * secret material. Null before the first committed generation. */

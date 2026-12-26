@@ -15,12 +15,14 @@ import {
 } from "../packages/community/post-chain.ts";
 import { directoryV3Abi, type Web2DirectoryProfile } from "../packages/community/web2-directory.ts";
 import { validateWeb2Configuration } from "../packages/community/web2-config-manifest.ts";
+import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
 import {
   carryOver,
   CLIPS,
   fittingState,
   loadCheckedState,
+  lookedSongs,
   type CheckedState,
   type SavedBlock,
 } from "./public-checked-state.ts";
@@ -86,7 +88,7 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
       );
     },
     state = await loadCheckedState(bucket, directory.communityId, installed);
-  if (!state || expired()) return "nothing" as const;
+  if (!state?.looked || expired()) return "nothing" as const;
   // A node that lags could agree with a file from before the last revision.
   const { communityId, configurationRevision } = state.configuration.value,
     newer = await db
@@ -113,32 +115,53 @@ async function open(input: OpeningInput, at: number, expired: () => boolean) {
     judge = await changesSince(input, state, expected, [...asked]),
     unchanged = (block: SavedBlock, ...postIds: string[]) => judge(block, ...postIds) === "unchanged";
   const views = songs.filter(({ view }) => unchanged(state.songs.block, view.manifest.postId)),
+    lookedSongSet = new Set(state.looked.songs),
+    songsComplete =
+      views.length > 0 &&
+      views.length === state.songs.posts.length &&
+      lookedSongs(local).every((entry) => lookedSongSet.has(entry)),
     fitting = new Map(clips.map((clip) => [clip.id, clip])),
+    savedClipIds = new Set(state.clips.map((clip) => clip.id)),
+    lookedClipIds = new Set(state.looked.clips),
     page = rows.map((record) => {
       const clip = fitting.get(record.id),
         video = record.videoPost?.postId,
         song = record.publicSong?.postId;
-      if (!clip || !video || !song) return { record };
+      if (record.publicationConsent !== VIDEO_CONSENT || !video || !song)
+        return { record, refused: true as const };
+      if (!clip)
+        return !savedClipIds.has(record.id) && lookedClipIds.has(record.id)
+          ? { record, refused: true as const }
+          : { record };
       // By the clip's own block: it may be older than that of the songs.
       const verdict = judge(clip.block, video, song);
       if (verdict !== "unchanged") {
-        // A block this node does not have yet says nothing.
-        if (verdict === "changed") forget(clip.id);
+        // A block this node does not have yet says nothing: check afresh, never hide.
+        if (verdict === "changed") {
+          forget(clip.id);
+          return { record, refused: true as const };
+        }
         return { record };
       }
-      const { title, artist, published, block } = clip;
-      return { record, proof: { title, ...(artist ? { artist } : {}), published, block: head(block) } };
-    });
-  // An empty feed would say that there are no songs. That needs a real check.
-  if (!views.length || expired()) return "nothing" as const;
+      const { title, artist, published, block, provedAt } = clip;
+      return {
+        record,
+        proof: { title, ...(artist ? { artist } : {}), published, block: head(block) },
+        provedAt,
+      };
+    }),
+    clipsComplete = page.some(({ proof }) => proof) && page.every(({ proof, refused }) => proof || refused);
+  // An empty or incomplete feed needs a real check.
+  if (!views.length || (!songsComplete && !clipsComplete) || expired()) return "nothing" as const;
   const config = state.configuration.value;
   openSongs(
     store,
     { config, block: head(state.configuration.block) },
-    { posts: views.map(({ view }) => view), songs: local, block: head(state.songs.block) },
+    songsComplete ? { posts: views.map(({ view }) => view), songs: local, block: head(state.songs.block) } : undefined,
     at,
+    state.savedAt,
   );
-  openClips(store, config, local, CLIPS, page, at);
+  openClips(store, config, local, CLIPS, page, at, state.savedAt);
   return "opened" as const;
 }
 

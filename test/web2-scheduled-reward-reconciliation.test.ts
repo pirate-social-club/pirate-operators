@@ -725,6 +725,7 @@ test("installed authority blocks payment overrides and rechecks the operator bef
   let loseDuringScan = false, rotateDuringScan = false, rotated = false;
   const ports: CommunityDependencies = {
     ...f.ports(chain), now: Date.now,
+    configuration: async () => rotated ? { ...config, publisher: config.postsContract } : config,
     freshConfiguration: async () => rotated ? { ...config, publisher: config.postsContract } : config,
     publicReads: { profile: publicPostsProfile(deployment), client: {
       ...client, async getChainId() {
@@ -862,4 +863,121 @@ test("unavailable Quicknet selection cannot initialize or expire but still recov
   } finally {
     await f.dispose();
   }
+});
+
+test("scheduled Quicknet release uses confirmed chain safe-block time and releases nothing on fast clock or unreadable chain", async (t) => {
+  const f = await createWeb2Fixture({ enableRewardsPolicy: false });
+  t.after(f.dispose);
+  const { db, deployment, config } = f;
+  for (const file of ["0014_reward_closure_snapshots.sql", "0030_quicknet.sql"]) {
+    const sql = await readFile(new URL("../apps/community-wizard/infra/migrations/" + file, import.meta.url), "utf8");
+    await db.batch(sql.replace(/--[^\n]*/g, "").split(";").map(s => s.trim()).filter(Boolean).map(s => db.prepare(s)));
+  }
+  const fixture = installedAuthorityFixture();
+  const learning = fixture.learning;
+  learning.contract = config.learningRecords;
+  const op = learning.karaokeOperator;
+  op.origin = deployment.origin;
+  op.issuerAddress = config.publisher;
+  op.communityAddress = config.controller;
+  const profile = Object.assign(f.rewardProfile, fixture.profile, {
+    resultSourceHash: quicknetOffchainSource({
+      operator: op.address, issuer: config.publisher, contract: learning.contract, token: op.paymentToken,
+    }),
+  });
+  const release = buildWeb2PrivatePracticeFromPolicy(deployment, fixture.baseGraph.durableScope, {
+    schema: "pirate.web2-private-practice-policy/1", learning, rewards: { profile },
+  });
+  const actor = release.actors.find(a => a.service === op.service)!;
+  const remote = Object.fromEntries(actor.bindings.map(b => [b.name, b.text]));
+  const app = Object.fromEntries(release.applicationBindings.map(b => [b.name, b.text]));
+  const env: CommunityEnv = {
+    ...f.env, ...app, KARAOKE_SIGNER_PRIVATE_KEY: hashJson("inert-offline-binding"),
+    SPEECH_BUDGET: {} as NonNullable<CommunityEnv["SPEECH_BUDGET"]>,
+    KARAOKE_OPERATOR: { async fetch(url: string) {
+      if (url === "http://service/practice-cleanup") return Response.json({});
+      return quicknetOperatorAuthority(remote);
+    } } as unknown as Fetcher,
+  };
+  const chain = stubChain({ outgoing: async () => [] });
+  const { client, pool, cutoffAt } = await installedEvidence(profile, chain);
+  const store = new RewardStore(db, profile);
+  await store.init();
+  const deadline = cutoffAt + 30 * 24 * 60 * 60 * 1000;
+  await db.batch([
+    db.prepare("INSERT INTO community_accounts(account_id,author_id,created_at) VALUES('acct_1','author_1',?)")
+      .bind(cutoffAt - 500_000),
+    db.prepare("UPDATE reward_inventory SET audit_cursor='90',received_atomic='500',reserved_atomic='500' WHERE program_id=?")
+      .bind(profile.programId),
+    db.prepare(
+      `INSERT INTO reward_offers(program_id,offer_id,drawing_id,song_key,cutoff_at,opens_at,
+        purchase_hash,ticket_ids_json,input_hash,purchase_evidence,state,settled_at)
+       VALUES(?,'offer_clock','draw_clock','song_1',?,?,?,'[]',?,?,'settled',?)`,
+    ).bind(
+      profile.programId, cutoffAt, cutoffAt - 300_000, hashJson("buy"), hashJson("in"),
+      JSON.stringify({ mode: profile.mode }), cutoffAt + 1000,
+    ),
+    db.prepare(
+      `INSERT INTO reward_credits(credit_id,program_id,offer_id,account_id,wallet,amount_atomic,claim_state,paid_atomic)
+       VALUES('credit_clock',?,'offer_clock','acct_1',?,'500','unclaimed','0')`,
+    ).bind(profile.programId, LEARNER_WALLET),
+  ]);
+
+  let serverNow = deadline + 30_000;
+  let safeTimestampSec = BigInt(Math.floor((deadline - 10_000) / 1000));
+  let chainError = false;
+  let wrongChain = false;
+  const ports: CommunityDependencies = {
+    ...f.ports(pool),
+    now: () => serverNow,
+    configuration: async () => config,
+    freshConfiguration: async () => config,
+    publicReads: {
+      profile: publicPostsProfile(deployment),
+      client: {
+        ...client,
+        getChainId: async () => wrongChain ? 1 : profile.chainId,
+        getBlock: async () => {
+          if (chainError) throw new Error("safe_block_unavailable");
+          return { number: 200n, timestamp: safeTimestampSec, hash: hashJson("safe") } as never;
+        },
+      },
+    },
+    releaseRuntime: () => { throw Error("offline release"); },
+  };
+  const reserved = () => db.prepare("SELECT reserved_atomic FROM reward_inventory WHERE program_id=?")
+    .bind(profile.programId).first<string>("reserved_atomic");
+  const releasedAt = () => db.prepare(
+    "SELECT json_extract(purchase_evidence,'$.releasedAt') AS released FROM reward_offers WHERE offer_id='offer_clock'",
+  ).first<number | null>("released");
+
+  // 1. Server clock is 30 s past the 30-day deadline while the chain's safe block is still 10 s before it.
+  await communityScheduled(env, ports);
+  assert.equal(await reserved(), "500");
+  assert.equal(await releasedAt(), null);
+
+  // 2. Chain cannot be read or reports the wrong chain ID: nothing is released.
+  chainError = true;
+  await communityScheduled(env, ports);
+  assert.equal(await reserved(), "500");
+  chainError = false;
+  wrongChain = true;
+  await communityScheduled(env, ports);
+  assert.equal(await reserved(), "500");
+  wrongChain = false;
+
+  // 3. Safe block is past the deadline while server clock is behind: never later than server's own.
+  serverNow = deadline - 5_000;
+  safeTimestampSec = BigInt(Math.floor((deadline + 60_000) / 1000));
+  await communityScheduled(env, ports);
+  assert.equal(await reserved(), "500");
+  assert.equal(await releasedAt(), null);
+
+  // 4. Both safe block and server clock are at or past the deadline: releases once with min(confirmed, server).
+  const expectedConfirmed = deadline + 2_000;
+  safeTimestampSec = BigInt(Math.floor(expectedConfirmed / 1000));
+  serverNow = deadline + 30_000;
+  await communityScheduled(env, ports);
+  assert.equal(await reserved(), "0");
+  assert.equal(await releasedAt(), expectedConfirmed);
 });

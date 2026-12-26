@@ -1,6 +1,7 @@
 import { createSignal, onCleanup, onSettled, Show } from "solid-js";
 import { stringToHex } from "viem";
 import { liveStatusLocale } from "../live-status-locale.ts";
+import { serverClock } from "../media/live-site-time.ts";
 import type { EIP1193Provider } from "../media/live-storage-wallet.ts";
 import { CheckoutUnavailable, networkUnconfirmed } from "./live-checkout.ts";
 import { livePayerCatalog } from "./live-payer-locale.ts";
@@ -19,12 +20,14 @@ type Step =
 export function LivePayerPage(props: { route: string; community: string; leave: () => void }) {
   const locale = liveStatusLocale(), text = livePayerCatalog(locale);
   const base = "/api/live/payer/" + props.route.slice(2);
+  const clock = serverClock();
   const lifetime = new AbortController();
   onCleanup(() => lifetime.abort());
   const [step, setStep] = createSignal<Step>({ kind: "opening" });
   const show = (next: Step) => { if (!lifetime.signal.aborted) setStep(next); };
 
   async function ask(action: string, body?: unknown, csrf?: string): Promise<Record<string, unknown>> {
+    const sentAt = performance.now();
     const response = await fetch(base + action, {
       method: action ? "POST" : "GET", cache: "no-store", credentials: "same-origin",
       referrerPolicy: "no-referrer", redirect: "error",
@@ -32,6 +35,7 @@ export function LivePayerPage(props: { route: string; community: string; leave: 
       headers: { ...(body ? { "content-type": "application/json" } : {}), ...(csrf ? { "x-csrf-token": csrf } : {}) },
       body: body ? JSON.stringify(body) : undefined,
     });
+    clock.heard(response.headers?.get("date") ?? null, sentAt);
     const answer = await response.json().catch(() => ({})) as Record<string, unknown>;
     if (!response.ok) throw new CheckoutUnavailable(response.status,
       answer.error === "community_registration_confirming" ? answer.error : undefined);
@@ -109,7 +113,8 @@ export function LivePayerPage(props: { route: string; community: string; leave: 
     <PayFrame locale={step().kind === "unconfirmed" ? undefined : locale} screen={screen()} onClose={props.leave}
       held={step().kind === "signing"} />
   }>
-    {({ payer }) => <LivePaymentPage route={props.route} community={props.community} session={payer} title={payer?.title} leave={props.leave}
+    {({ payer }) => <LivePaymentPage route={props.route} community={props.community} session={payer} title={payer?.title}
+      clock={clock} leave={props.leave}
       signIn={() => void signIn()} otherWallet={payer ? () => void otherWallet(payer) : undefined} />}
   </Show>;
 }

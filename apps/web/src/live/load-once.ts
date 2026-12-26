@@ -1,7 +1,22 @@
-/** One load of a page's code for whoever asks, early or on opening. A second
- * import after a failed one finds the stylesheet link already in the document
- * and would show the page without its styles. */
-export function loadOnce<T>(load: () => Promise<T>) {
+/** Shares an in-flight or resolved chunk load across early preloaders and lazy
+ * mounts. Rejections are cleared by default so transient network failures or
+ * failed background prefetches never poison a later tap; pass `keepFailure`
+ * only where the chunk appends a stylesheet (such as `learningPages`). */
+export function loadOnce<T>(
+  load: () => Promise<T>,
+  options?: { readonly keepFailure?: boolean },
+) {
   let loading: Promise<T> | undefined;
-  return () => (loading ??= load());
+  return () => {
+    if (!loading) {
+      const pending = load();
+      loading = pending;
+      if (!options?.keepFailure) {
+        pending.catch(() => {
+          if (loading === pending) loading = undefined;
+        });
+      }
+    }
+    return loading;
+  };
 }

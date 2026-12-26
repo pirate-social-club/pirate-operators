@@ -5,6 +5,7 @@ import { createSignal, onCleanup } from "solid-js";
 import { formatUnits } from "viem";
 import type { CommunityNotification, CommunityNotifications, MaintenanceJob } from "../api-contract.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
+import type { LocaleCode, MessageCatalog } from "../locale.ts";
 import {
   NotificationsContent,
   type NotificationResult,
@@ -12,12 +13,15 @@ import {
 } from "../shell/notifications-content.tsx";
 import { compactRelativeTime } from "../shell/reference/relative-time.ts";
 import { danceUrl } from "../shell/routing.ts";
-import { get } from "./api.ts";
+import { POST_ROOM_LOW } from "../../../../packages/community-media/room.ts";
+import { CommunityRequestError, get } from "./api.ts";
 import { isAccountRestricted, restrictedVideoFailedText } from "./account-restricted.ts";
+import { firstWeekNoticeRow } from "./first-week-notices.ts";
 import { notificationMark as mark, rememberNotifications, unseenNotifications } from "./notifications-seen.ts";
+import { recheckSessionOn401 } from "./session-recheck.ts";
 
 /** For the operator only. */
-const jobNames: Partial<Record<MaintenanceJob, string>> = {
+const jobNamesEn = {
   authority: "Reading the community from the chain",
   drawing: "The prize drawing",
   lost_posts: "Finishing posts",
@@ -33,7 +37,103 @@ const jobNames: Partial<Record<MaintenanceJob, string>> = {
   study: "Study",
   karaoke: "Karaoke timing",
   rewards: "Checking prize payments",
+} as const satisfies Partial<Record<MaintenanceJob, string>>;
+type JobNameKey = keyof typeof jobNamesEn;
+const jobNamesAr: MessageCatalog<JobNameKey> = {
+  authority: "قراءة المجتمع من السلسلة",
+  drawing: "سحب الجوائز",
+  lost_posts: "إنهاء المنشورات",
+  song_manifests: "استعادة الأغاني",
+  media: "إنهاء مقاطع الفيديو",
+  posts: "إنهاء المنشورات",
+  live_posts: "حفظ مقاطع البث المباشر",
+  replay_cleanup: "تنظيف التخزين",
+  upload_cleanup: "تنظيف التخزين",
+  sign_in_cleanup: "تنظيف التخزين",
+  practice_cleanup: "مسح سجل التمرين القديم",
+  study_history: "مسح سجل التعلّم القديم",
+  study: "التعلّم",
+  karaoke: "توقيت الكاريوكي",
+  rewards: "التحقّق من مدفوعات الجوائز",
 };
+const jobNames: Record<LocaleCode, Partial<Record<MaintenanceJob, string>>> = {
+  en: jobNamesEn,
+  ar: jobNamesAr,
+};
+
+/** Short words for the site's known job failure codes; unknown codes stay as sent. */
+const jobReasonsEn = {
+  practice_cleanup_unfinished_take_incomplete:
+    "An unfinished take is missing its ticket or song.",
+  practice_cleanup_unfinished_history_retention_unconfigured:
+    "The history retention setting is missing.",
+  practice_cleanup_unfinished_closure_reverted:
+    "Closing an unfinished take was refused on chain.",
+  practice_cleanup_unfinished_unknown:
+    "An unfinished take couldn’t be finished.",
+  history_retention_unconfigured:
+    "The history retention setting is missing.",
+  community_authority_unavailable:
+    "Couldn’t reach the chain.",
+  community_configuration_changed:
+    "The community configuration changed.",
+  media_capacity_full:
+    "The server’s disk is full.",
+  backup_copy_overdue:
+    "The backup is overdue.",
+  live_storage_not_ready:
+    "Live storage isn’t ready.",
+} as const;
+type JobReasonKey = keyof typeof jobReasonsEn;
+const jobReasonsAr: MessageCatalog<JobReasonKey> = {
+  practice_cleanup_unfinished_take_incomplete:
+    "محاولة غير مكتملة تفتقد تذكرتها أو أغنيتها.",
+  practice_cleanup_unfinished_history_retention_unconfigured:
+    "مدة الاحتفاظ بالسجل غير مضبوطة.",
+  practice_cleanup_unfinished_closure_reverted:
+    "رُفض إغلاق محاولة غير مكتملة على السلسلة.",
+  practice_cleanup_unfinished_unknown:
+    "تعذّر إنهاء محاولة غير مكتملة.",
+  history_retention_unconfigured:
+    "مدة الاحتفاظ بالسجل غير مضبوطة.",
+  community_authority_unavailable:
+    "تعذّر الوصول إلى السلسلة.",
+  community_configuration_changed:
+    "تغيّر إعداد المجتمع.",
+  media_capacity_full:
+    "قرص الخادم ممتلئ.",
+  backup_copy_overdue:
+    "النسخة الاحتياطية متأخرة.",
+  live_storage_not_ready:
+    "تخزين البث غير جاهز.",
+};
+const jobReasons: Record<LocaleCode, MessageCatalog<JobReasonKey>> = {
+  en: jobReasonsEn,
+  ar: jobReasonsAr,
+};
+
+const feminineJobsAr = new Set<MaintenanceJob>(["authority", "song_manifests"]);
+
+const siteJobNotice = (locale: LocaleCode, job: MaintenanceJob, reason?: string) => {
+  const known =
+    reason && Object.hasOwn(jobReasons[locale], reason)
+      ? jobReasons[locale][reason as JobReasonKey]
+      : undefined;
+  if (locale === "ar") {
+    const name = jobNames.ar[job] ?? "العمل في الخلفية";
+    const verb = feminineJobsAr.has(job) ? "لا تعمل" : "لا يعمل";
+    const detail = reason ? ` ${known ?? `السبب: ${reason}.`}` : "";
+    return `${name} ${verb}. يواصل الموقع المحاولة.${detail}`;
+  }
+  const name = jobNames.en[job] ?? "Background work";
+  const detail = reason ? ` ${known ?? `Reason: ${reason}.`}` : "";
+  return `${name} isn’t working. The site keeps trying.${detail}`;
+};
+
+/** Not on every return to the tab. */
+const READ_AGAIN_AFTER_MS = 60_000;
+/** While this page stays open. */
+const REFRESH_EVERY_MS = 5 * 60_000;
 
 /** What the author can do about a video that could not be posted. */
 const videoAdvice = (reason?: string) => {
@@ -50,25 +150,38 @@ const videoAdvice = (reason?: string) => {
   }
 };
 
-/** Operator notices for posting, speech, .eth renewal and live disk stops. */
+const postRoomLowGiB = POST_ROOM_LOW / 1024 ** 3;
+/** Operator notices for posting, speech, .eth renewal, backup copies and live disk stops. */
 const ownerNotices = {
   en: {
+    post_room_low:
+      `Less than ${postRoomLowGiB} GiB is left for new posts. Free some disk space or use a larger disk before posting stops.`,
     posting_funds_low:
       "New posts are waiting because the posting account has too little ETH; ask your server operator to add funds.",
     speech_refused:
       "Speech was refused; check your credits or limit at ElevenLabs first, and ask your server operator if the key needs replacing.",
     ens_page:
       "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.",
+    backup_copy:
+      "No backup for two days. Ask your server operator.",
+    backup_copy_unreadable:
+      "Couldn’t check the last backup. Ask your server operator.",
     live_disk_full:
       "Nobody can pay for a live because the live storage writer’s disk is full; free disk space on its server.",
   },
   ar: {
+    post_room_low:
+      `بقي أقل من ${postRoomLowGiB} GiB للمنشورات الجديدة. أفرغ مساحة على القرص أو استخدم قرصًا أكبر قبل أن يتوقّف النشر.`,
     posting_funds_low:
       "المنشورات الجديدة في الانتظار لأن حساب النشر يحتاج إلى ETH؛ اطلب من مشغّل الخادم إضافة رصيد.",
     speech_refused:
       "رُفضت خدمة الكلام؛ تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، واطلب من مشغّل الخادم استبدال المفتاح إذا لزم الأمر.",
     ens_page:
       "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها.",
+    backup_copy:
+      "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم.",
+    backup_copy_unreadable:
+      "تعذّر التحقّق من آخر نسخة احتياطية. اسأل مشغّل الخادم.",
     live_disk_full:
       "لا يمكن لأحد الدفع لبث مباشر لأن قرص كاتب تخزين البث ممتلئ؛ أفرغ مساحة على الخادم.",
   },
@@ -80,16 +193,29 @@ export function LiveNotifications(props: {
   /** Opens a dance page in place. Without it the row is an ordinary link. */
   openDance?: (href: string) => void;
 }) {
-  const notices = ownerNotices[liveStatusLocale()];
+  const locale = liveStatusLocale();
+  const notices = ownerNotices[locale];
   const [view, setView] = createSignal<NotificationsView>({ status: "loading" }, { ownedWrite: true });
-  const left = new AbortController();
-  onCleanup(() => left.abort());
+  let current = 0;
+  let active: AbortController | undefined;
+  let disposed = false;
+  let readAt = -Infinity;
+  let latestItems: readonly CommunityNotification[] = [];
+  let latestItemsJson: string | undefined;
+  let unacknowledged = false;
+  const acknowledge = () => {
+    if (disposed || !unacknowledged || document.visibilityState === "hidden") return;
+    unacknowledged = false;
+    rememberNotifications(props.communityId, props.authorId, latestItems);
+  };
   const row = (item: CommunityNotification, unread: boolean): NotificationResult | null => {
     const shared = {
       id: mark(item),
       age: compactRelativeTime(new Date(item.at).toISOString()) ?? "",
       unread,
     };
+    const firstWeek = firstWeekNoticeRow(item, shared, liveStatusLocale());
+    if (firstWeek) return firstWeek;
     if (item.kind === "claim_ready")
       return {
         ...shared,
@@ -98,16 +224,22 @@ export function LiveNotifications(props: {
         // Never /wallet?claim=, which claims as it loads.
         href: "/wallet",
       };
+    if (item.kind === "site_job_failing" && item.job === "media_space" && item.reason === "post_room_low")
+      return { ...shared, tone: "problem", text: notices.post_room_low };
     if (item.kind === "site_job_failing" && item.job === "media_space")
       return { ...shared, tone: "problem", text: "The server’s disk is nearly full or can’t be read, so new videos and songs have to wait. The space that is left is kept for the next upgrade. Free some disk space or use a larger disk." };
     if (item.kind === "site_job_failing" && item.job === "ens_page")
       return { ...shared, tone: "problem", text: notices.ens_page };
+    if (item.kind === "site_job_failing" && item.job === "backup_copy" && item.reason === "backup_copy_unreadable")
+      return { ...shared, tone: "problem", text: notices.backup_copy_unreadable };
+    if (item.kind === "site_job_failing" && item.job === "backup_copy")
+      return { ...shared, tone: "problem", text: notices.backup_copy };
     if (item.kind === "site_job_failing" && item.job === "live_storage" && item.reason === "live_disk_full")
       return { ...shared, tone: "problem", text: notices.live_disk_full };
     if (item.kind === "site_job_failing" && item.job === "live_storage")
       return { ...shared, tone: "problem", text: "Storage for a live isn’t ready, so nobody can pay for one. Check the storage writer on the server." };
     if (item.kind === "site_job_failing")
-      return { ...shared, tone: "problem", text: `${jobNames[item.job] ?? "Background work"} isn’t working. The site keeps trying.${item.reason ? ` Reason: ${item.reason}.` : ""}` };
+      return { ...shared, tone: "problem", text: siteJobNotice(locale, item.job, item.reason) };
     if (item.kind === "posting_funds_low")
       return { ...shared, tone: "problem", text: notices.posting_funds_low };
     if (item.kind === "speech_refused")
@@ -151,16 +283,40 @@ export function LiveNotifications(props: {
     }
     return null;
   };
-  const load = async () => {
-    setView({ status: "loading" });
+  const load = async (quiet = false, seen = true) => {
+    const mine = ++current;
+    active?.abort();
+    const controller = new AbortController();
+    active = controller;
+    readAt = Date.now();
+    if (!quiet) {
+      latestItemsJson = undefined;
+      setView({ status: "loading" });
+    }
     try {
       const { items } = await get<CommunityNotifications>("/api/notifications", {
         timeoutMs: 15_000,
-        signal: left.signal,
+        signal: controller.signal,
       });
-      if (left.signal.aborted) return;
+      if (disposed || mine !== current || controller.signal.aborted) return;
+      const visible = seen && document.visibilityState !== "hidden";
+      const json = JSON.stringify(items);
+      if (quiet && view().status === "ready" && json === latestItemsJson) {
+        if (visible && unacknowledged) {
+          unacknowledged = false;
+          rememberNotifications(props.communityId, props.authorId, items);
+        }
+        return;
+      }
       const fresh = unseenNotifications(props.communityId, props.authorId, items);
-      rememberNotifications(props.communityId, props.authorId, items);
+      latestItems = items;
+      latestItemsJson = json;
+      if (visible) {
+        unacknowledged = false;
+        rememberNotifications(props.communityId, props.authorId, items);
+      } else {
+        unacknowledged = fresh.size > 0;
+      }
       setView({
         status: "ready",
         todos: [],
@@ -169,10 +325,48 @@ export function LiveNotifications(props: {
           return built ? [built] : [];
         }),
       });
-    } catch {
-      if (!left.signal.aborted) setView({ status: "failed", onRetry: () => void load() });
+    } catch (error) {
+      if (disposed || mine !== current || controller.signal.aborted) return;
+      if (seen) acknowledge();
+      if (error instanceof CommunityRequestError && error.status === 401) {
+        await recheckSessionOn401();
+        if (disposed || mine !== current) return;
+      }
+      if (!quiet || view().status !== "ready") {
+        latestItemsJson = undefined;
+        setView({ status: "failed", onRetry: () => void load() });
+      }
     }
   };
-  void load();
+  const poll = () => {
+    if (disposed || document.visibilityState === "hidden" || Date.now() - readAt < READ_AGAIN_AFTER_MS) return;
+    void load(view().status === "ready", false);
+  };
+  const onVisible = () => {
+    if (disposed || document.visibilityState !== "visible") return;
+    if (Date.now() - readAt < READ_AGAIN_AFTER_MS) {
+      acknowledge();
+      return;
+    }
+    void load(view().status === "ready", true);
+  };
+  document.addEventListener("visibilitychange", onVisible);
+  window.addEventListener("pointerdown", acknowledge, { passive: true });
+  window.addEventListener("touchstart", acknowledge, { passive: true });
+  window.addEventListener("keydown", acknowledge, { passive: true });
+  window.addEventListener("scroll", acknowledge, { capture: true, passive: true });
+  const timer = setInterval(poll, REFRESH_EVERY_MS);
+  onCleanup(() => {
+    disposed = true;
+    current++;
+    clearInterval(timer);
+    document.removeEventListener("visibilitychange", onVisible);
+    window.removeEventListener("pointerdown", acknowledge);
+    window.removeEventListener("touchstart", acknowledge);
+    window.removeEventListener("keydown", acknowledge);
+    window.removeEventListener("scroll", acknowledge, { capture: true });
+    active?.abort();
+  });
+  void load(false, true);
   return <NotificationsContent view={view()} />;
 }

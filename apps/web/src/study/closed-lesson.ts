@@ -29,3 +29,29 @@ const words = {
 };
 export const closedLessonWords = (locale: LocaleCode = liveStatusLocale()) =>
   words[locale === "ar" ? "ar" : "en"];
+
+export const songIsGone = (error: unknown) =>
+  (error as { code?: string } | null | undefined)?.code ===
+  "public_song_not_found";
+
+const goneWords = {
+  en: { title: "This song is no longer here.", action: "Go Home" },
+  ar: { title: "لم تعد هذه الأغنية هنا.", action: "العودة إلى الرئيسية" },
+};
+export const songGoneWords = (locale: LocaleCode = liveStatusLocale()) =>
+  goneWords[locale === "ar" ? "ar" : "en"];
+
+const checkingWords = {
+  en: {
+    title: "Your answer is being checked",
+    page: "Wait a moment, then check again.",
+    action: "Check again",
+  },
+  ar: {
+    title: "جارٍ التحقق من إجابتك",
+    page: "انتظر قليلًا، ثم تحقق مرة أخرى.",
+    action: "التحقق مرة أخرى",
+  },
+};
+export const checkingAnswerWords = (locale: LocaleCode = liveStatusLocale()) =>
+  checkingWords[locale === "ar" ? "ar" : "en"];

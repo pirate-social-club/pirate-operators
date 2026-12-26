@@ -316,7 +316,7 @@ async function liveHarness(
       db.prepare("INSERT INTO credential_bindings(binding_id,account_id,namespace,network,subject,created_at) VALUES(?,?,'moss',6343,?,?)")
         .bind(bindingId, accountId, subject, clock),
       db.prepare(`INSERT INTO community_sessions(session_hash,community_id,community_origin,account_id,binding_id,csrf_token,expires_at)
-        VALUES(?,?,?,?,?,?,?)`).bind(hashText(session), context.communityId, context.origin, accountId, bindingId, csrf, clock + 3_600_000),
+        VALUES(?,?,?,?,?,?,?)`).bind(hashText(session), context.communityId, context.origin, accountId, bindingId, csrf, clock + 30 * 86_400_000),
     ]);
     return { origin: context.origin, cookie: "__Host-community_session=" + session, "x-csrf-token": csrf, accountId, account };
   };
@@ -360,6 +360,7 @@ async function liveHarness(
         return "0x" + BigInt(value).toString(16).padStart(64, "0");
       }
       case "eth_getLogs": return mined ? [event] : [];
+      case "eth_getCode": return "0x";
       case "eth_getTransactionByHash":
         assert.ok(mined);
         return { ...where, hash: mined.tx, chainId: "0x64", from: sponsorWallet, to: mined.buy.to, input: mined.buy.data, value: "0x0" };

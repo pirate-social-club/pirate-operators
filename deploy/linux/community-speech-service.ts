@@ -3,6 +3,7 @@ import { insist } from "../../packages/community/common.ts";
 import {
   elevenLabsKeyProblem,
   readElevenLabsRefusal,
+  type ElevenLabsRefusal,
 } from "../../packages/speech/elevenlabs-refusal.ts";
 import { setTimeout as pause } from "node:timers/promises";
 import { keyServiceAway, waitForKeyService } from "./managed-key-channel.ts";
@@ -46,7 +47,7 @@ export const SPEECH_LIMIT_HOLD_MS = 2 * 60_000;
 
 export interface CommunitySpeechServiceInputs {
   vault: Pick<CommunitySpeechCredential, "useApiKey"> &
-    Partial<Pick<CommunitySpeechCredential, "lastVerifiedAt">>;
+    Partial<Pick<CommunitySpeechCredential, "lastVerifiedAt" | "activeGeneration">>;
   upstreamOrigin?: string;
   send?: SpeechProbeTransport;
   now?: () => number;
@@ -85,6 +86,28 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
     if (key && sustained) return Math.min(key.since, sustained.since);
     return key?.since ?? sustained?.since ?? null;
   };
+  const noStore = { headers: { "cache-control": "no-store" } };
+  const recordOutcome = (
+    ok: boolean,
+    countsAsSpeech: boolean,
+    refusal: ElevenLabsRefusal | undefined,
+    verifiedBefore: number,
+  ) => {
+    if (ok) {
+      // Minting a single-use Karaoke token opens no stream and proves no credits.
+      if (countsAsSpeech) keyRefusal = limitRefusal = undefined;
+      return;
+    }
+    if (verifiedAt() !== verifiedBefore || !refusal) return;
+    const at = now();
+    if (refusal.httpStatus === 429)
+      limitRefusal = { since: live(limitRefusal, at)?.since ?? at, at, verifiedAt: verifiedBefore };
+    else if (
+      [401, 402, 403].includes(refusal.httpStatus) ||
+      (refusal.httpStatus === 400 && elevenLabsKeyProblem(refusal) !== undefined)
+    )
+      keyRefusal = { since: live(keyRefusal, at)?.since ?? at, at, verifiedAt: verifiedBefore };
+  };
   // Callers such as the Telegram bot send one recording after the other. Once
   // one has waited in vain, the next ones do not wait until the key service
   // answers again; this asks it every second.
@@ -105,18 +128,59 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
         headers: { "cache-control": "no-store" },
       });
     }
+    if (request.method === "POST" && url.pathname === "/upgrade" && !url.search) {
+      const bytes = new Uint8Array(await request.arrayBuffer());
+      let item: Record<string, unknown> | null = null;
+      if (bytes.byteLength <= 1_024) {
+        try {
+          const parsed: unknown = JSON.parse(new TextDecoder().decode(bytes));
+          if (parsed && typeof parsed === "object" && !Array.isArray(parsed))
+            item = parsed as Record<string, unknown>;
+        } catch {}
+      }
+      if (item?.ok === true) {
+        recordOutcome(true, true, undefined, verifiedAt());
+        return Response.json({ ok: true }, noStore);
+      }
+      if (Number.isSafeInteger(item?.httpStatus) && (item!.httpStatus as number) >= 400 && (item!.httpStatus as number) <= 599) {
+        recordOutcome(false, true, {
+          httpStatus: item!.httpStatus as number,
+          ...(typeof item!.code === "string" ? { code: item!.code as ElevenLabsRefusal["code"] } : {}),
+        }, verifiedAt());
+        return Response.json({ ok: true }, noStore);
+      }
+      return Response.json({ error: "invalid_request" }, { status: 400, ...noStore });
+    }
     if (request.method === "POST" && url.pathname === "/ready") {
-      // Whether a request could be sent now. Nothing reaches the provider.
-      const ready = await input.vault
-        .useApiKey(async (apiKey) => apiKey.length > 0)
-        .catch(() => false);
-      return Response.json(
-        ready ? { ready: true } : { error: "speech_credential_unavailable" },
-        {
-          status: ready ? 200 : 503,
-          headers: { "cache-control": "no-store" },
-        },
-      );
+      // Whether a key is configured now. Uses activeGeneration so readiness
+      // checks never open the key agent, and never reaches the provider.
+      try {
+        const active = input.vault.activeGeneration
+          ? (await input.vault.activeGeneration()) !== null
+          : await input.vault.useApiKey(async (apiKey) => apiKey.length > 0);
+        return Response.json(
+          active ? { ready: true } : { error: "speech_credential_missing" },
+          {
+            status: active ? 200 : 503,
+            headers: { "cache-control": "no-store" },
+          },
+        );
+      } catch (error) {
+        const missing =
+          error instanceof Error &&
+          error.message === "speech_credential_missing";
+        return Response.json(
+          {
+            error: missing
+              ? "speech_credential_missing"
+              : "speech_credential_unavailable",
+          },
+          {
+            status: 503,
+            headers: { "cache-control": "no-store" },
+          },
+        );
+      }
     }
     if (request.method !== "POST" || !ALLOWED_SPEECH_PATHS.has(url.pathname)) {
       return Response.json(
@@ -165,30 +229,14 @@ export function communitySpeechService(input: CommunitySpeechServiceInputs) {
         );
       }), () => sending, () => !away);
       const responseBytes = new Uint8Array(await upstream.arrayBuffer());
-      if (upstream.ok) {
-        limitRefusal = undefined;
-        // Minting a single-use Karaoke token does not prove credits for speech.
-        if (url.pathname !== TOKEN_PATH) keyRefusal = undefined;
-      } else if (verifiedAt() === verifiedBefore && upstream.status === 429) {
-        const at = now();
-        const prior = live(limitRefusal, at);
-        limitRefusal = { since: prior?.since ?? at, at, verifiedAt: verifiedBefore };
-      } else if (
-        verifiedAt() === verifiedBefore &&
-        (upstream.status === 401 ||
-          upstream.status === 402 ||
-          upstream.status === 403 ||
-          (upstream.status === 400 &&
-            elevenLabsKeyProblem(
-              await readElevenLabsRefusal(
-                new Response(responseBytes, { status: upstream.status }),
-              ),
-            ) !== undefined))
-      ) {
-        const at = now();
-        const prior = live(keyRefusal, at);
-        keyRefusal = { since: prior?.since ?? at, at, verifiedAt: verifiedBefore };
-      }
+      const refusal = upstream.ok
+        ? undefined
+        : upstream.status === 400
+          ? await readElevenLabsRefusal(
+              new Response(responseBytes, { status: upstream.status }),
+            )
+          : { httpStatus: upstream.status };
+      recordOutcome(upstream.ok, url.pathname !== TOKEN_PATH, refusal, verifiedBefore);
       const replyHeaders = new Headers({ "cache-control": "no-store" });
       const replyType = upstream.headers.get("content-type");
       if (replyType) replyHeaders.set("content-type", replyType);

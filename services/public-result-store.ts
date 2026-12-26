@@ -9,6 +9,10 @@ interface Entry {
   readonly value: unknown;
   /** When its verification began, so no answer is older than it claims. */
   readonly verifiedAt: number;
+  /** When a saved state was originally proved, if restored rather than proved here. */
+  readonly provedAt?: number;
+  /** True when restored from a saved state rather than proved by this process. */
+  readonly opened?: true;
 }
 
 /** What one verification may say about the answer it is replacing. */
@@ -17,6 +21,10 @@ export interface PublicCheck {
   readonly startedAt: number;
   /** What this check returns is for its own request only. */
   incomplete(): void;
+  /** Optional synchronous last-instant guard run right before keeping the answer. */
+  guard?(allow: () => boolean): void;
+  /** False once this check has been detached by drop() or superseded. */
+  readonly current?: () => boolean;
 }
 
 /** A check that has not ended by now belongs to a request that went away, and
@@ -221,6 +229,30 @@ export class PublicResultStore {
     this.keep(key, { value, verifiedAt });
   }
 
+  /** Fills a key from a saved state, never replacing a held live answer, a
+   * refusal, or anything dropped or proved more recently in this process. */
+  putOpened(
+    key: string,
+    value: unknown,
+    verifiedAt: number,
+    provedAt?: number,
+  ) {
+    if (this.refusals.has(key)) return;
+    const now = this.now(),
+      held = this.held(key, PUBLIC_RESULT_MAX_MS);
+    if (held && !held.opened) return;
+    const stamp = provedAt ?? verifiedAt,
+      floor = this.floorOf(key, now);
+    if (floor !== undefined && floor <= now && (stamp > now || floor > stamp)) return;
+    if (
+      held?.opened &&
+      (held.provedAt ?? held.verifiedAt) <= now &&
+      (held.provedAt ?? held.verifiedAt) > stamp
+    )
+      return;
+    this.keep(key, { value, verifiedAt, provedAt, opened: true });
+  }
+
   /** Forgets an answer that a check begun at `since` has refused. */
   refuse(key: string, since: number) {
     if (!this.forget(key, since)) return;
@@ -235,9 +267,13 @@ export class PublicResultStore {
   }
 
   private forget(key: string, since: number) {
-    const entry = this.entries.get(key);
+    const entry = this.entries.get(key),
+      entryTime = entry?.opened
+        ? entry.provedAt ?? entry.verifiedAt
+        : entry?.verifiedAt;
     // A newer check knows better than one that began before it.
-    if (entry && entry.verifiedAt > since) return false;
+    if (entryTime !== undefined && entryTime <= this.now() && entryTime > since)
+      return false;
     this.entries.delete(key);
     for (const [other, floor] of this.floors)
       if (this.now() - floor > PUBLIC_RESULT_MAX_MS + LOST_MS) this.floors.delete(other);
@@ -267,19 +303,24 @@ export class PublicResultStore {
     this.running.set(key, runs.add(run));
     const current = () => this.running.get(key)?.has(run) === true;
     let complete = true;
+    let allowed: (() => boolean) | undefined;
     try {
       const value = await verify({
         startedAt: run.startedAt,
         incomplete: () => {
           complete = false;
         },
+        guard: (allow) => {
+          allowed = allow;
+        },
+        current,
       });
-      // Dropped while this ran: what it read may predate the reason.
-      if (complete && current())
+      // Dropped or superseded while this ran: what it read may predate the reason.
+      if (complete && current() && (!allowed || allowed()))
         this.keep(key, { value, verifiedAt: run.startedAt });
       return value;
     } catch (error) {
-      if (current() && !this.unreachable(error)) this.refuse(key, run.startedAt);
+      if (complete && current() && !this.unreachable(error)) this.refuse(key, run.startedAt);
       throw error;
     } finally {
       runs.delete(run);
@@ -324,10 +365,21 @@ export class PublicResultStore {
     return entry && age >= 0 && age <= max ? entry : undefined;
   }
 
+  private floorOf(key: string, now: number) {
+    const floor = this.floors.get(key);
+    if (floor === undefined || now - floor <= PUBLIC_RESULT_MAX_MS + LOST_MS) return floor;
+    this.floors.delete(key);
+    return undefined;
+  }
+
   private keep(key: string, entry: Entry) {
     // The second of two checks may end after a newer one.
-    const now = this.now();
-    for (const time of [this.entries.get(key)?.verifiedAt, this.floors.get(key)])
+    const now = this.now(),
+      existing = this.entries.get(key),
+      existingTime = existing?.opened
+        ? existing.provedAt ?? existing.verifiedAt
+        : existing?.verifiedAt;
+    for (const time of [existingTime, this.floorOf(key, now)])
       // A time still to come is from before the clock went back.
       if (time !== undefined && time <= now && time > entry.verifiedAt) return;
     this.refusals.delete(key);

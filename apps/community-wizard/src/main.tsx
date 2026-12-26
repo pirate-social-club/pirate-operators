@@ -1,3 +1,4 @@
+import "../../web/src/abort-signal-any.ts";
 import {WizardEntry} from "./wizard-entry.tsx";
 import { render } from "@solidjs/web";
 import { createSignal, For, Show, onSettled } from "solid-js";

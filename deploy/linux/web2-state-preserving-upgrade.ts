@@ -328,6 +328,14 @@ export interface Web2StatePreservingUpgradeInputs {
   now: () => number;
   /** Until when a safe block that is too old is waited for. Absent: not at all. */
   waitForChainUntil?: number;
+  /** Explicit opt-in from community-upgrade: start the verified existing
+   * predecessor container if a reboot left it stopped (--restart=no) before
+   * capturing the predecessor baseline. Never creates a container. */
+  startStoppedPredecessor?: boolean;
+  /** Explicit opt-in from community-upgrade when the site was already down
+   * before the update began: skip prize drawing refusals while still enforcing
+   * old in-flight reward payment refusals. */
+  allowDrawingInterruption?: boolean;
   priorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
   successorBootstrap: SignedRecord<Web2BootstrapRelease>;
   successorPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
@@ -350,6 +358,16 @@ export interface Web2StatePreservingUpgradeInputs {
    * generation 1) verifying the managed key agent holds the planned speech
    * master-key reference and that its key material is 32 bytes. */
   verifyServiceSpeechKey?: (ref: Web2ServiceSpeechKeyReference) => Promise<void>;
+  /** Optional pre-authentication repair ensuring reconstructed rev-1/rev-2
+   * configuration files are pinned in the active storage bucket before
+   * authenticateWeb2InstallEnrollment reads them from public IPFS. */
+  repairConfigurationPins?: (input: {
+    wizardDirectory: string;
+    media?: Web2ServiceSpeechKeyReference;
+    originalPlan: Web2InstallPlan;
+    activePrivatePractice?: Web2PrivatePracticeActivation;
+    privatePracticePolicy?: Web2PrivatePracticePolicySelection;
+  }) => Promise<void>;
   /** Explicit opt-in ONLY for legitimate headless deployments that do not
    * install web2-local-installation.json. On the web2-first-song/1 profile,
    * omitting serviceConfigurationFile without this flag fails closed pre-stop
@@ -1447,6 +1465,7 @@ interface ServiceBootPromotionPlan {
   runtimeProfileFile: string;
   backendConfigurationFile: string;
   wizardDirectory?: string;
+  media?: Web2ServiceSpeechKeyReference;
   effectiveServiceSpeech?: Web2ServiceSpeechKeyReference;
   promote(lease: OperationLease): Promise<void>;
 }
@@ -1942,6 +1961,16 @@ async function validateAndPlanServiceBootPromotion(input: {
     release: structuredClone(input.successorBootstrap),
   };
 
+  const mediaConfig = backendConfig.media as
+    | { keyRef?: unknown; keyGeneration?: unknown }
+    | undefined;
+  const mediaRef =
+    mediaConfig &&
+    typeof mediaConfig.keyRef === "string" &&
+    typeof mediaConfig.keyGeneration === "number"
+      ? { keyRef: mediaConfig.keyRef, keyGeneration: mediaConfig.keyGeneration }
+      : undefined;
+
   return {
     serviceConfigurationFile,
     runtimeProfileFile,
@@ -1949,6 +1978,7 @@ async function validateAndPlanServiceBootPromotion(input: {
     ...(typeof backendConfig.wizardDirectory === "string"
       ? { wizardDirectory: backendConfig.wizardDirectory }
       : {}),
+    ...(mediaRef ? { media: mediaRef } : {}),
     effectiveServiceSpeech: structuredClone(plannedSpeech),
     async promote(lease: OperationLease) {
       await lease.assertHeld();
@@ -3572,6 +3602,28 @@ async function runWeb2StatePreservingUpgrade(
   // Not already completed: require live policy window and fresh remote chain authority.
   await checkLive();
 
+  const repairWizardDirectory =
+    captured.wizardDirectory ?? serviceBootPromotion?.wizardDirectory;
+  if (inputs.repairConfigurationPins && repairWizardDirectory) {
+    try {
+      await inputs.repairConfigurationPins({
+        wizardDirectory: repairWizardDirectory,
+        media: serviceBootPromotion?.media,
+        originalPlan,
+        activePrivatePractice: activePrivatePractice?.body,
+        privatePracticePolicy: successorPolicy.privatePractice,
+      });
+    } catch (error) {
+      const code =
+        error instanceof CommunityError
+          ? error.code
+          : "web2_configuration_pin_repair_failed";
+      console.error(
+        JSON.stringify({ event: "web2_configuration_pin_repair_failed", code }),
+      );
+    }
+  }
+
   // Re-authenticate on-chain registration at fresh safe block (supporting both
   // pre-registered drafts and chain-first pre-registration installs like the
   // live phone host where web2-original.json predates on-chain registration)
@@ -3883,12 +3935,12 @@ async function runWeb2StatePreservingUpgrade(
         planDirectory,
         resolvedWizardDirectory,
       );
-      if (dockerBinaryTransition && host.resources.every((r) => r.actual !== null) &&
+      if ((dockerBinaryTransition || inputs.startStoppedPredecessor) && host.resources.every((r) => r.actual !== null) &&
           host.resources.some((r) => r.actual.State.Running !== true)) {
-        // Updating Docker can restart its daemon, which ends the predecessor.
-        // Its own service refuses the new client, so only this can start it.
-        // Another operation's guard forbids that. Refuse before the journal,
-        // whose rollback would remove the guard.
+        // Updating Docker can restart its daemon, or a reboot during recovery of
+        // a broken prior upgrade leaves the predecessor stopped (--restart=no).
+        // Another operation's guard forbids starting it. Refuse before the
+        // journal, whose rollback would remove the guard.
         await assertStartAllowed(priorPolicy.target.maintenanceDirectory);
         await danceRenderer.require(captured.priorPolicy, captured.trust);
         // The journal comes first. From here only this operation's retry or
@@ -4241,7 +4293,15 @@ async function runWeb2StatePreservingUpgrade(
     await verifyWeb2LiveSecretCustody(successorGraph);
     // Refuse while the writer still runs, so a capture is never cut off here.
     await requireSettledPaidLive(priorPolicy, now());
-    await requireNoOldRewardPayment(priorPolicy);
+    {
+      const warnings: string[] = [];
+      await requireNoOldRewardPayment(priorPolicy, {
+        now: now(),
+        checkDrawings: !inputs.allowDrawingInterruption,
+        warnings,
+      });
+      if (warnings.length) await lease.record("web2-upgrade-reward-drawing-time-unknown", { warnings });
+    }
     await verifyWeb2PirateNamesSecretCustody(
       successorGraph,
       originalPlan.draft.enrollment.communityId,
@@ -4309,7 +4369,15 @@ async function runWeb2StatePreservingUpgrade(
     // Work may have begun between the first check and the stop barrier. Nothing
     // has been retired yet, so the ordinary rollback restarts this generation.
     await requireSettledPaidLive(priorPolicy, now());
-    await requireNoOldRewardPayment(priorPolicy);
+    {
+      const warnings: string[] = [];
+      await requireNoOldRewardPayment(priorPolicy, {
+        now: now(),
+        checkDrawings: !inputs.allowDrawingInterruption,
+        warnings,
+      });
+      if (warnings.length) await lease.record("web2-upgrade-reward-drawing-time-unknown", { warnings });
+    }
     if (journal.phase !== "backing_up") {
       await advance("backing_up", upgradeDigest);
     }

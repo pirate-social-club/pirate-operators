@@ -1,3 +1,4 @@
+import { videoPostingSteps } from "./posting-steps.ts";
 import {
   readyForMediaReview,
   readyForMediaSubmission,
@@ -19,7 +20,15 @@ import type {
   OwnerVideoPage,
   PublishedMediaSong,
 } from "../packages/community-media/contracts.ts";
-import { verifiedVideo, verifiedVideoAt, type VideoHead } from "../packages/community-media/video-post.ts";
+import {
+  pinVideoHead,
+  verifiedVideo,
+  verifiedVideoAt,
+  type VideoHead,
+} from "../packages/community-media/video-post.ts";
+import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import type { PublicReadPorts } from "./community-public.ts";
+import { watched } from "./public-chain-watch.ts";
 import {
   MEDIA_VERSION,
   VIDEO_CONSENT,
@@ -58,6 +67,7 @@ import { postGone } from "./replaced-posts.ts";
 export interface ProvedClip {
   readonly title: string;
   readonly artist?: string;
+  readonly songPostId?: string;
   /** The published bytes, for a clip that is itself on the chain. */
   readonly published?: Awaited<ReturnType<typeof verifiedVideo>>;
   /** The block it was proved at. */
@@ -69,6 +79,57 @@ export interface PublicClipReuse {
   proof(record: MediaRecord): Promise<ProvedClip | undefined>;
   /** Which authors of one page are active now, asked once for all of them. */
   activeAuthors?(accountIds: readonly string[]): Promise<ReadonlySet<string>>;
+}
+
+/** Shares one pinned block and one song lookup among clips of the same song
+ * within a single page. Each clip still verifies its own post and binding. */
+export interface PublicPageLook {
+  shares(songKey: string, songRevision: number): boolean;
+  head(reads: PublicReadPorts, config: CommunityConfig): Promise<VideoHead>;
+  song(
+    songKey: string,
+    songRevision: number,
+    head: VideoHead | undefined,
+    read: () => Promise<PublishedMediaSong>,
+  ): Promise<PublishedMediaSong>;
+}
+
+export function createPublicPageLook(
+  records: readonly MediaRecord[],
+): PublicPageLook | undefined {
+  const counts = new Map<string, number>();
+  for (const record of records) {
+    const key = `${record.songKey}:${record.songRevision}`;
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  const shared = new Set(
+    [...counts].filter(([, count]) => count > 1).map(([key]) => key),
+  );
+  if (!shared.size) return undefined;
+  let pinned: Promise<VideoHead> | undefined;
+  const songs = new Map<string, Promise<PublishedMediaSong>>();
+  return {
+    shares: (songKey, songRevision) => shared.has(`${songKey}:${songRevision}`),
+    head(reads, config) {
+      if (!pinned) {
+        pinned = watched(() => pinVideoHead(reads, config));
+        pinned.catch(() => {});
+      }
+      return pinned;
+    },
+    async song(songKey, songRevision, head, read) {
+      const base = `${songKey}:${songRevision}`;
+      if (!shared.has(base)) return read();
+      const key = `${base}:${head ? `${head.blockNumber}:${head.blockHash}` : "none"}`;
+      let pending = songs.get(key);
+      if (!pending) {
+        pending = watched(read);
+        pending.catch(() => {});
+        songs.set(key, pending);
+      }
+      return structuredClone(await pending);
+    },
+  };
 }
 
 export class CommunityMedia {
@@ -84,8 +145,11 @@ export class CommunityMedia {
   async actor(actor: MediaActor) {
     requireMedia(await this.ports.active(actor), "media_account_inactive", 403);
   }
-  async song(record: MediaBinding, head?: VideoHead) {
-    const song = await this.ports.song(record.songKey, record.songRevision, head);
+  async song(record: MediaBinding, head?: VideoHead, page?: PublicPageLook) {
+    const read = () => this.ports.song(record.songKey, record.songRevision, head);
+    const song = page
+      ? await page.song(record.songKey, record.songRevision, head, read)
+      : await read();
     requireMedia(
       song.communityId === record.communityId &&
         song.songKey === record.songKey &&
@@ -331,14 +395,19 @@ export class CommunityMedia {
     return record;
   }
   /** `evenInactive`: its author may have been blocked since. */
-  async usable(record: MediaRecord, head?: VideoHead, evenInactive = false) {
+  async usable(
+    record: MediaRecord,
+    head?: VideoHead,
+    evenInactive = false,
+    page?: PublicPageLook,
+  ) {
     requireMedia(
       !terminal(record) && !outOfTime(record, this.ports.now()),
       "media_unavailable",
       410,
     );
     if (!evenInactive) await this.actor({ accountId: record.accountId });
-    const song = await this.song(record, head);
+    const song = await this.song(record, head, page);
     if (record.publicSong) {
       requireMedia(
         song.publication &&
@@ -439,13 +508,15 @@ export class CommunityMedia {
       409,
     );
     const quota = await this.quota();
+    const now = this.ports.now();
     const queued = await this.ports.repository.takePlace(record, {
       state: "queued",
       // A previously failed upload can acquire its first verified binding on retry.
       ...(!record.publicSong ? publicSongBinding(record, song) : {}),
       ...(startsAfresh(record) ? { attempts: 0 } : {}),
+      ...(record.publicationConsent && !record.rendition ? { convertingStartedAt: now } : {}),
       error: undefined,
-    }, this.ports.now(), quota);
+    }, now, quota);
     await this.ports.enqueue(id).catch(() => {});
     return this.statusOf(queued);
   }
@@ -521,6 +592,7 @@ export class CommunityMedia {
         this.ports.now() >= record.uploadExpiresAt);
     return {
       id: record.id,
+      ...(!expired && videoPostingSteps(record, this.ports.now())),
       state: expired
         ? "expired"
         : record.state === "publishing"
@@ -569,6 +641,25 @@ export class CommunityMedia {
     const { published } = await this.publishedClip(record);
     return { record, published };
   }
+  /** Fresh chain verification for a published public clip, never using a kept proof. */
+  async verifyFreshPublicClip(id: string) {
+    const record = await this.ports.repository.get(id);
+    requireMedia(
+      record.purpose === "public-feed" &&
+        record.publicationConsent === VIDEO_CONSENT &&
+        !!record.videoPost?.transactionHash,
+      "media_unavailable",
+      410,
+    );
+    const { published } = await this.publishedClip(record, true);
+    return { record, published };
+  }
+  /** Local D1 and active-author recheck without a second chain read. */
+  async verifyLocalPublicClip(id: string) {
+    const record = await this.ports.repository.get(id);
+    await this.presentable(record);
+    return record;
+  }
   /** What the community's own records refuse. Asked before any proof, so a
    * failing proof never hides the reason. */
   private async presentable(record: MediaRecord, activeAuthors?: ReadonlySet<string>) {
@@ -599,15 +690,18 @@ export class CommunityMedia {
     return { record, published: proof.published };
   }
   /** Everything a public clip needs from the chain, for the feed and playback. */
-  async provePublicClip(id: string): Promise<{ record: MediaRecord; clip: ProvedClip }> {
+  async provePublicClip(
+    id: string,
+    page?: PublicPageLook,
+  ): Promise<{ record: MediaRecord; clip: ProvedClip }> {
     const record = await this.ports.repository.get(id);
     requireMedia(record.purpose === "public-feed", "media_not_found", 404);
     if (record.publicationConsent) {
-      const { song, published, block } = await this.publishedClip(record);
+      const { song, published, block } = await this.publishedClip(record, false, page);
       return { record, clip: { ...named(song), published, block } };
     }
     await this.presentable(record);
-    const song = await this.usable(record);
+    const song = await this.usable(record, undefined, false, page);
     requireMedia(
       (await this.visibility({ accountId: record.accountId }, song)).allowed,
       "media_unavailable",
@@ -615,7 +709,11 @@ export class CommunityMedia {
     );
     return { record, clip: named(song) };
   }
-  private async publishedClip(record: MediaRecord) {
+  private async publishedClip(
+    record: MediaRecord,
+    fresh = false,
+    page?: PublicPageLook,
+  ) {
     await this.presentable(record);
     const video = this.ports.video;
     requireMedia(video, "media_publication_unavailable", 503);
@@ -623,13 +721,19 @@ export class CommunityMedia {
     const refusals = new Set<unknown>();
     const proved: { song?: PublishedMediaSong } = {};
     try {
+      const config = await (fresh && video.freshConfiguration
+        ? video.freshConfiguration()
+        : video.currentConfiguration());
+      const pin = page?.shares(record.songKey, record.songRevision)
+        ? await page.head(video.reads, config)
+        : undefined;
       const { video: published, head: block } = await verifiedVideoAt(
         record,
-        await video.currentConfiguration(),
+        config,
         video.reads,
         async (_key, _revision, head) => {
           try {
-            const song = await this.usable(record, head);
+            const song = await this.usable(record, head, false, page);
             requireMedia(
               (await this.visibility({ accountId: record.accountId }, song))
                 .allowed,
@@ -643,6 +747,7 @@ export class CommunityMedia {
             throw error;
           }
         },
+        pin,
       );
       requireMedia(proved.song, "media_unavailable", 410);
       return { song: proved.song, published, block };
@@ -738,7 +843,11 @@ export class CommunityMedia {
     };
   }
   /** A public video as the feed lists it, or nothing when it may not be. */
-  private async listed(record: MediaRecord, activeAuthors?: ReadonlySet<string>) {
+  private async listed(
+    record: MediaRecord,
+    activeAuthors?: ReadonlySet<string>,
+    page?: PublicPageLook,
+  ) {
     if (this.reuse) {
       await this.presentable(record, activeAuthors);
       const proof = await this.reuse.proof(record);
@@ -748,17 +857,22 @@ export class CommunityMedia {
     if (record.publicationConsent) {
       const video = this.ports.video;
       if (!video) return;
+      const config = await video.currentConfiguration();
+      const pin = page?.shares(record.songKey, record.songRevision)
+        ? await page.head(video.reads, config)
+        : undefined;
       await verifiedVideo(
         record,
-        await video.currentConfiguration(),
+        config,
         video.reads,
         async (_key, _revision, head) => {
-          song = await this.usable(record, head);
+          song = await this.usable(record, head, false, page);
           return song;
         },
+        pin,
       );
     } else {
-      song = await this.usable(record);
+      song = await this.usable(record, undefined, false, page);
     }
     if (!song || !(await this.visibility({ accountId: record.accountId }, song)).allowed) return;
     return feedItem(record, song);
@@ -778,10 +892,11 @@ export class CommunityMedia {
     const rows = await (author
         ? this.ports.repository.authorFeed(author, limit, position)
         : this.ports.repository.feed(limit, position)),
-      activeAuthors = await this.reuse?.activeAuthors?.(rows.map((row) => row.accountId));
+      activeAuthors = await this.reuse?.activeAuthors?.(rows.map((row) => row.accountId)),
+      page = this.reuse ? undefined : createPublicPageLook(rows);
     const items = await atMost(CLIPS_AT_A_TIME, rows, (record) =>
       // Fail closed on unavailable publication authority.
-      this.listed(record, activeAuthors).catch(() => undefined),
+      this.listed(record, activeAuthors, page).catch(() => undefined),
     );
     const last = rows.at(-1);
     return {
@@ -796,19 +911,38 @@ export class CommunityMedia {
 }
 
 /** What a clip says of its song. */
-const named = ({ title, artist }: Pick<ProvedClip, "title" | "artist">) => ({ title, ...(artist ? { artist } : {}) });
-const feedItem = (record: MediaRecord, song: Pick<ProvedClip, "title" | "artist">): MediaFeedPage["items"][number] => ({
-  id: record.id,
-  ...(record.videoPost?.transactionHash
-    ? { postId: record.videoPost.postId, authorId: record.videoPost.authorId }
-    : {}),
-  songKey: record.songKey,
-  songRevision: record.songRevision,
-  ...named(song),
-  readyAt: record.readyAt!,
-  durationMs: record.rendition!.durationMs,
-  playbackUrl: `/api/media/${record.id}/playback`,
+const named = ({
+  title,
+  artist,
+  publication,
+}: Pick<PublishedMediaSong, "title" | "artist" | "publication">) => ({
+  title,
+  ...(artist ? { artist } : {}),
+  ...(publication?.postId ? { songPostId: publication.postId } : {}),
 });
+const feedItem = (
+  record: MediaRecord,
+  song: Pick<ProvedClip, "title" | "artist" | "songPostId"> & {
+    readonly publication?: { readonly postId: string };
+  },
+): MediaFeedPage["items"][number] => {
+  const songPostId =
+    record.publicSong?.postId ?? song.songPostId ?? song.publication?.postId;
+  return {
+    id: record.id,
+    ...(record.videoPost?.transactionHash
+      ? { postId: record.videoPost.postId, authorId: record.videoPost.authorId }
+      : {}),
+    ...(songPostId ? { songPostId } : {}),
+    songKey: record.songKey,
+    songRevision: record.songRevision,
+    title: song.title,
+    ...(song.artist ? { artist: song.artist } : {}),
+    readyAt: record.readyAt!,
+    durationMs: record.rendition!.durationMs,
+    playbackUrl: `/api/media/${record.id}/playback`,
+  };
+};
 
 function mediaPosition(limit: number, cursor?: string) {
   requireMedia(

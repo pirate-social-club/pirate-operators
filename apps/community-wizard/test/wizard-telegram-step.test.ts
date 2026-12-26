@@ -40,6 +40,11 @@ test("the Telegram step is offered until a bot connects or the operator skips it
   // Disconnected on purpose: the finish page still adds a bot again.
   assert.equal(offered({ state: "disconnected", generation: 1 }), false);
   assert.equal(offered({ state: "pending", generation: 1 }), false);
+  // After a return, a previously connected bot was disconnected and is asked for again unless skipped.
+  assert.equal(offersTelegramStep({ telegram: { state: "disconnected", generation: 1 }, skipped: false, returned: true }), true);
+  assert.equal(offersTelegramStep({ telegram: { state: "pending", generation: 1 }, skipped: false, returned: true }), true);
+  assert.equal(offersTelegramStep({ telegram: { state: "disconnected", generation: 1 }, skipped: true, returned: true }), false);
+  assert.equal(offersTelegramStep({ telegram: { state: "connected", generation: 2 }, skipped: false, returned: true }), false);
 });
 
 test("a live page opens Telegram first for unfinished work the operator has not skipped", () => {
@@ -64,6 +69,12 @@ test("a live page opens Telegram first for unfinished work the operator has not 
   assert.equal(opens({ state: "connected", generation: 1 }), false);
   assert.equal(opens({ state: "disconnected", generation: 1 }), false);
   assert.equal(opens(null, { requested: true }), false);
+  // On a returned site, a disconnected prior bot opens first until connected or skipped,
+  // while a later replacement on a connected bot still opens after a reload.
+  assert.equal(opensTelegramFirst({ telegram: { state: "disconnected", generation: 1 }, skipped: false, requested: false, returned: true }), true);
+  assert.equal(opensTelegramFirst({ telegram: { state: "disconnected", generation: 1 }, skipped: true, requested: false, returned: true }), false);
+  assert.equal(opensTelegramFirst({ telegram: { state: "pending", generation: 1 }, skipped: true, requested: false, returned: true }), false);
+  assert.equal(opensTelegramFirst({ telegram: replacing, skipped: true, requested: false, returned: true }), true);
 });
 
 test("a refused Telegram save shows the runner's own error through the real HTTP layer and never an ended pairing", async (t) => {
@@ -181,6 +192,9 @@ test("a refused second token is shown and retried as entered, not as the earlier
   const settled = { message: "Refused.", code: "web2_telegram_input_invalid", settled: true };
   assert.equal(telegramShownError({ ...staged, error: settled }), settled);
   assert.equal(confirmsTelegramSave({ ...staged, error: settled }), false);
+  const inUse = { message: "", settled: true, otherWebhook: "other.example" };
+  assert.equal(telegramShownError({ ...staged, entered: true, error: inUse }), inUse);
+  assert.equal(confirmsTelegramSave({ ...staged, entered: true, error: inUse }), false);
   // An unsettled failure is checked first, with its own error still shown.
   const unsettled = { message: "This step did not complete.", settled: false };
   assert.equal(telegramShownError({ ...staged, requested: true, error: unsettled }), unsettled);

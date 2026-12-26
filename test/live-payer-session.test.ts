@@ -97,11 +97,14 @@ async function site(runtime?: Miniflare, returned?: { community: Community; owne
       perChunk: String(209528n * 138240n), first: 10, last: 30, observedAtMs: clock.now, expiresAtMs: clock.now + 600_000 }; },
     releaseRuntime: () => ({ liveTransport: writer }) as ReturnType<NonNullable<CommunityDependencies["releaseRuntime"]>>,
   };
-  const call = (path: string, options: { method?: string; body?: unknown; cookie?: string; csrf?: string; payer?: boolean; from?: string } = {}) => {
+  const call = (path: string, options: { method?: string; body?: unknown; cookie?: string; csrf?: string; payer?: boolean; from?: string; extraHeaders?: Record<string, string> } = {}) => {
     const headers = new Headers({ origin: options.from ?? origin });
     if (options.cookie) headers.set("cookie", options.cookie);
     if (options.csrf) headers.set("x-csrf-token", options.csrf);
     if (options.payer) headers.set("x-live-payer", "1");
+    if (options.extraHeaders) {
+      for (const [k, v] of Object.entries(options.extraHeaders)) headers.set(k, v);
+    }
     if (options.body) headers.set("content-type", "application/json");
     return communityFetch(new Request(origin + path, { method: options.method ?? "GET", headers,
       body: options.body ? JSON.stringify(options.body) : undefined }), env, ports);
@@ -226,7 +229,12 @@ test("nobody is asked to pay for another order while an earlier payment may stil
   assert.deepEqual(await s.read(await second.reserve(stranger), 409), held(ends + 10 * minute));
   // The host also keeps the invitation that nobody has used yet.
   const unused = { title: "Evening", reservationPath: second.path };
-  assert.deepEqual(await waiting(), { setupId: null, invitation: unused, heldUntilMs: ends + 10 * minute });
+  assert.deepEqual(await waiting(), {
+    setupId: null,
+    invitation: unused,
+    heldUntilMs: ends + 10 * minute,
+    heldForMs: 10 * minute,
+  });
   // It is confirmed there after all. The wait counts from the first report.
   s.clock.now = ends + minute;
   for (let again = 0; again < 2; again++) {
@@ -666,4 +674,53 @@ test("a restored database keeps no session or challenge of a payer", { timeout: 
   const { results } = await s.db.prepare("SELECT challenge_id FROM login_challenges").all();
   assert.deepEqual(results, [{ challenge_id: "other" }]);
   await s.read(await s.call("/api/live/payer/" + paying, session), 401);
+});
+
+test("a sent report always holds its 30 minutes, whatever else the page sends", { timeout: 120_000 }, async t => {
+  const s = await site(), hostAuth = await s.member(), minute = 60_000;
+  t.after(() => s.community.dispose());
+  let made = 0;
+  async function makeOrder() {
+    const invited = await s.invitation(hostAuth, "sent-hold-setup-00000" + ++made);
+    return {
+      ...invited,
+      reserve: async (account = wallet) => s.post(invited.path, { payer: true, ...await s.payer(invited.link, account) }),
+    };
+  }
+  const link = async (id: string) =>
+    (await s.read(await s.post(`/api/live/setup/${id}/payment-link`, hostAuth))).sponsorUrl!.split("/").at(-1)!;
+  const tell = (handle: string, step: string, who: Auth, extraHeaders?: Record<string, string>) =>
+    s.post(`/api/live/payment-progress/${handle}/${step}`, {
+      payer: true, ...who, ...(extraHeaders ? { extraHeaders } : {}),
+    });
+
+  const first = await makeOrder();
+  assert.deepEqual(await s.read(await first.reserve()), { reserved: true });
+  const second = await makeOrder();
+  const handle = await link(first.id), paying = await s.payer("live-payment/" + handle);
+  const ends = s.clock.now + 10 * minute;
+  assert.deepEqual(await s.read(await tell(handle, "opened", paying)), { recorded: true });
+  const sentAt = s.clock.now;
+  // Any extra client headers (including a stale payment nonce) cannot shorten the 30-minute hold.
+  assert.deepEqual(await s.read(await tell(handle, "sent", paying, { "x-live-payment-nonce": "0" })), { recorded: true });
+  assert.deepEqual(await s.read(await tell(handle, "sent", paying, { "x-live-payment-nonce": "999", "x-custom-hint": "cancelled" })), { recorded: true });
+
+  s.clock.now = ends + minute;
+  assert.deepEqual(await s.read(await second.reserve(stranger), 409),
+    { error: "live_payment_on_its_way", untilMs: sentAt + 30 * minute });
+  assert.equal((await s.read(await s.call("/api/live/reserved-setup", hostAuth))).heldUntilMs, sentAt + 30 * minute);
+  assert.deepEqual(
+    await s.read(await s.post("/api/live/payment-confirmation/" + handle, { payer: true, ...paying })),
+    { handle, chainId: 100, phase: "expired", heldUntilMs: sentAt + 30 * minute },
+  );
+
+  // Still held 1 ms before the full 30 minutes elapse.
+  s.clock.now = sentAt + 30 * minute - 1;
+  assert.deepEqual(await s.read(await second.reserve(stranger), 409),
+    { error: "live_payment_on_its_way", untilMs: sentAt + 30 * minute });
+
+  // Released once the full 30 minutes pass.
+  s.clock.now = sentAt + 30 * minute;
+  assert.equal((await s.read(await s.call("/api/live/reserved-setup", hostAuth))).heldUntilMs, undefined);
+  assert.deepEqual(await s.read(await second.reserve(stranger)), { reserved: true });
 });

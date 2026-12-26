@@ -214,6 +214,28 @@ test(
       recovered = token;
     });
     assert.equal(recovered, "token-bravo");
+
+    // Reconcile after a lost reply counts a key as saved only when it is the
+    // active generation, never an earlier generation replaced by another window.
+    assert.deepEqual(
+      await storage.reconcile({ requestId: "e".repeat(32) }),
+      { state: "saved", generation: 2 },
+    );
+    assert.deepEqual(
+      await storage.reconcile({ requestId: "b".repeat(32) }),
+      { state: "not-saved" },
+    );
+    const callsBeforeSuperseded = calls.length;
+    await assert.rejects(
+      storage.checkAndSave({
+        requestId: "b".repeat(32),
+        token: "token-alpha",
+        baseGeneration: null,
+      }),
+      /media_storage_generation_changed/,
+    );
+    assert.equal(calls.length, callsBeforeSuperseded);
+
     // No response or evidence value anywhere contains either secret.
     const artifact = JSON.stringify(status) + JSON.stringify(first);
     assert(!artifact.includes("token-alpha") && !artifact.includes("token-bravo"));

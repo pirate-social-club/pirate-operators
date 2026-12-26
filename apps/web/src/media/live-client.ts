@@ -1,5 +1,11 @@
 import type { LiveUploadMetadata } from "./live-capture.ts";
-import { siteTime } from "./live-site-time.ts";
+import {
+  parseHttpDate,
+  rememberDeadline,
+  remainingDurationMs,
+  siteTime,
+  type ServerClock,
+} from "./live-site-time.ts";
 import type {
   ActiveLiveHost,
   LiveBroadcastReadResponse,
@@ -68,7 +74,11 @@ async function parse<T>(response: Response): Promise<T> {
 }
 
 /** Same-origin authenticated live setup and host publication transport. */
-export function liveClient(csrf: () => string, transport: typeof fetch = fetch) {
+export function liveClient(
+  csrf: () => string,
+  transport: typeof fetch = fetch,
+  clock?: ServerClock,
+) {
   let captureId = crypto.randomUUID();
   const time = siteTime();
   const call = async <T>(path: string, init: RequestInit = {}) => {
@@ -79,7 +89,10 @@ export function liveClient(csrf: () => string, transport: typeof fetch = fetch) 
     }
     const sentAt = performance.now();
     const response = await transport(path, { ...init, headers, credentials: "same-origin" });
-    time.heard(response.headers.get("date"), sentAt);
+    const receivedAt = performance.now();
+    const date = response.headers?.get("date") ?? null;
+    time.heard(date, sentAt);
+    clock?.heard(date, sentAt, receivedAt);
     const { status } = response;
     if (init.method === "PUT" && (status === LIVE_DISK_FULL ||
         (status >= 400 && status < 500 && status !== 408 && status !== 429))) {
@@ -168,9 +181,16 @@ export async function readPublicLiveBroadcast(
   postId: string,
   transport: typeof fetch = fetch,
 ): Promise<PublicLiveBroadcastView> {
-  const reply = await parse<{ broadcast: PublicLiveBroadcastView }>(
-    await transport(`/api/public/live/${postId}`, { credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(10_000) }),
-  );
+  const response = await transport(`/api/public/live/${postId}`, {
+    credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(10_000),
+  });
+  const receivedAt = performance.now();
+  const dateMs = parseHttpDate(response.headers?.get("date") ?? null);
+  const reply = await parse<{ broadcast: PublicLiveBroadcastView }>(response);
+  if (reply.broadcast.state === "ended") {
+    const remaining = remainingDurationMs(reply.broadcast.replayRemainingMs, reply.broadcast.replayUntilMs, dateMs);
+    if (remaining !== undefined) rememberDeadline(reply.broadcast, receivedAt + remaining);
+  }
   return reply.broadcast;
 }
 
@@ -178,8 +198,15 @@ export async function readPublicLivePostBySlug(
   slug: string,
   transport: typeof fetch = fetch,
 ): Promise<PublicLiveBroadcastView> {
-  const reply = await parse<{ broadcast: PublicLiveBroadcastView }>(
-    await transport(`/api/public/live-post/${slug}`, { credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(10_000) }),
-  );
+  const response = await transport(`/api/public/live-post/${slug}`, {
+    credentials: "same-origin", cache: "no-store", signal: AbortSignal.timeout(10_000),
+  });
+  const receivedAt = performance.now();
+  const dateMs = parseHttpDate(response.headers?.get("date") ?? null);
+  const reply = await parse<{ broadcast: PublicLiveBroadcastView }>(response);
+  if (reply.broadcast.state === "ended") {
+    const remaining = remainingDurationMs(reply.broadcast.replayRemainingMs, reply.broadcast.replayUntilMs, dateMs);
+    if (remaining !== undefined) rememberDeadline(reply.broadcast, receivedAt + remaining);
+  }
   return reply.broadcast;
 }

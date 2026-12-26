@@ -4,6 +4,7 @@ import { digest } from "../packages/protocol/index.ts";
 import { readStudyAudio } from "./study-spoken.ts";
 import {
   reportStudySpeechRefusal,
+  STUDY_SPEECH_OVERLONG_MS,
   StudySpeechError,
   type StudyTranscript,
   type StudyTranscriber,
@@ -11,9 +12,14 @@ import {
 import type { StudyTranscriptGraderPolicyRevision } from "../packages/study/transcript-grading.ts";
 import type { StudyLine } from "../packages/study/contracts.ts";
 import {
+  TelegramError,
   telegramCheck,
   type ChatActor,
 } from "../packages/telegram/contracts.ts";
+const cancelFailure = (error: unknown) =>
+  error instanceof TelegramError && error.code === "telegram_song_withdrawn"
+    ? error.code
+    : "telegram_authority_changed";
 import { TelegramDeliveryError } from "../packages/telegram/messages.ts";
 import type { TelegramVoiceInput } from "../packages/telegram/study-contracts.ts";
 import { speechDayLimit } from "./study-speech-admission.ts";
@@ -30,6 +36,7 @@ import {
 } from "./telegram-work-claim.ts";
 import { readTelegramSpeechJob } from "./telegram-job-privacy.ts";
 import {
+  exhaustTrialQuota,
   refundTrialDebit,
   refundUnsentTrialDebit,
 } from "./telegram-trial-quota.ts";
@@ -202,6 +209,7 @@ export class TelegramTrialSpeech {
     job: TelegramSpeechJob,
     change: Partial<TelegramSpeechJob>,
     refund?: "if-unsent" | "always",
+    exhaustDay = false,
   ) {
     return this.store.transaction(() => {
       const current = this.get(job.id);
@@ -216,6 +224,7 @@ export class TelegramTrialSpeech {
         return current;
       if (refund === "always") refundTrialDebit(this.store, current);
       else if (refund) refundUnsentTrialDebit(this.store, current);
+      if (exhaustDay) exhaustTrialQuota(this.store, current);
       const next = { ...current, ...change };
       this.store.set("speech-job:" + job.id, next);
       return next;
@@ -417,7 +426,7 @@ export class TelegramTrialSpeech {
       nextAt: this.now() + Math.max(pause, asked),
     });
   }
-  cancel(id: string) {
+  cancel(id: string, failure = "telegram_authority_changed") {
     const job = this.get(id);
     if (
       ["applied", "cancelled", "settling", "releasing"].includes(job.state) ||
@@ -429,9 +438,9 @@ export class TelegramTrialSpeech {
         state: "cancelled",
         grade: null,
         voice: null,
-        failure: "telegram_authority_changed",
+        failure,
       });
-    return this.stopUnsent(job, "cancelled", "telegram_authority_changed");
+    return this.stopUnsent(job, "cancelled", failure);
   }
   private async settle(job: TelegramSpeechJob) {
     const owner = this.admissionForExisting(job);
@@ -460,7 +469,7 @@ export class TelegramTrialSpeech {
           state: "cancelled",
           grade: null,
           voice: null,
-          failure: "telegram_authority_changed",
+          failure: cancelFailure(error),
         },
         job.retryOnRefusal ? "always" : undefined,
       );
@@ -529,6 +538,13 @@ export class TelegramTrialSpeech {
     if (!activeSubmission(current) || current.submissionStarted === false)
       return current;
     const assessed = receipt.state === "assessed";
+    const { observedDurationMs, ...transcript } = assessed
+      ? receipt.transcript
+      : ({ text: "", language: null } as StudyTranscript);
+    const overlong =
+      assessed &&
+      observedDurationMs !== undefined &&
+      observedDurationMs > STUDY_SPEECH_OVERLONG_MS;
     const next = this.advance(current, {
       state: "settling",
       resolution: {
@@ -540,14 +556,14 @@ export class TelegramTrialSpeech {
               : "refused",
         evidenceDigest:
           evidenceDigest ??
-          digest(assessed ? receipt.transcript : { failure: receipt.error }),
+          digest(assessed ? transcript : { failure: receipt.error }),
       },
       finishedAt: this.now(),
       grade: assessed
         ? telegramGrade(
             this.grading.grade({
               line: job.line,
-              transcript: receipt.transcript,
+              transcript,
               policy: job.policy,
               take: job.take,
             }),
@@ -558,7 +574,7 @@ export class TelegramTrialSpeech {
       ...(!assessed && receipt.error === UNSENT
         ? { unsentTries: (current.unsentTries ?? 0) + 1 }
         : {}),
-    }, assessed || retryOnRefusal ? undefined : "always");
+    }, assessed || retryOnRefusal ? undefined : "always", overlong);
     return next.state === "settling" ? this.settle(next) : next;
   }
   private async recover(job: TelegramSpeechJob) {
@@ -670,7 +686,7 @@ export class TelegramTrialSpeech {
       this.beforeSubmission(job);
     } catch (error) {
       if (!telegramWorkAuthorityLost(error)) throw error;
-      return this.stopUnsent(job, "cancelled", "telegram_authority_changed");
+      return this.stopUnsent(job, "cancelled", cancelFailure(error));
     }
     if (!job.voice)
       return this.stopUnsent(job, "cancelled", "telegram_recording_expired");
@@ -846,7 +862,7 @@ export class TelegramTrialSpeech {
       return this.stopUnsent(
         job,
         revoked ? "cancelled" : "refused",
-        revoked ? "telegram_authority_changed" : "speech_unavailable",
+        revoked ? cancelFailure(error) : "speech_unavailable",
       );
     }
     // The provider call and accounting have separate error paths. Once this

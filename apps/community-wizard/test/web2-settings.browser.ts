@@ -34,6 +34,7 @@ const settled = () => liveView({
   speechCredential: { state: "saved", generation: 1, observation: { outcome: "ok", checkedAt: 1 } },
   postingWallet: wallet,
   postRoom: { left: 24 * GB, low: false, live: true },
+  backupCopy: { at: Date.UTC(2026, 11, 25, 14, 30), overdue: false },
   telegram: { state: "connected", generation: 1, username: "@harborlightsbot" } as Web2WizardView["telegram"],
   handshake: {
     hostname: "club.hns-test", redirectRunning: true,
@@ -116,6 +117,7 @@ for (const direction of ["ltr", "rtl"] as const) {
             ["Telegram", "Telegram"],
             ["Posting wallet", "Posting wallet"],
             ["Room for new posts", "Room for new posts"],
+            ["Backup copy", "Backup copy"],
           ] as const) {
             await settingsRow(page, open).click();
             await expect(heading(page, title)).toBeVisible();
@@ -141,13 +143,14 @@ for (const direction of ["ltr", "rtl"] as const) {
               expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(wallet.address);
             }
             if (open === "Room for new posts") await expect(page.locator("main")).toContainText("New posts are kept here.LeftAbout 24 GB");
+            if (open === "Backup copy") await expect(page.locator("main")).toContainText("Last backup sent2026-12-25 14:30 UTC");
             await button(page, "Back").click();
             await settings(page);
           }
           await expect(page.getByRole("region").getByRole("button")).toHaveText([
             "club.hns-testHandshake", "harbor.ethENS",
             "ElevenLabsConnected", "StorageConnected", "Telegramharborlightsbot",
-            "Posting wallet25,000 posts left", "Room for new posts24 GB left",
+            "Posting wallet25,000 posts left", "Room for new posts24 GB left", "Backup copy2026-12-25 14:30 UTC",
           ]);
           await button(page, "Back").click();
           await finished(page);
@@ -175,8 +178,12 @@ const waits: [string, () => Partial<Web2WizardView>, string, string, string][] =
   ["not even a small video fits", () => ({ postRoom: { left: 32 * 1024 ** 2, low: true, live: true } }), "Room for new posts", "Full", "Full. Nobody can post or set up a new live."],
   ["only a small video fits", () => ({ postRoom: { left: 32 * 1024 ** 2 + 1, low: true, live: true } }), "Room for new posts", "Almost full", "Almost full. Nobody can post a song or set up a new live."],
   ["no song fits any more", () => ({ postRoom: { left: 100 * 1024 ** 2 - 1, low: true, live: true } }), "Room for new posts", "Almost full", "Almost full. Nobody can post a song or set up a new live."],
+  ["the backup copy is older than two days", () => ({ backupCopy: { at: Date.UTC(2026, 11, 22, 14, 30), overdue: true } }), "Backup copy", "2026-12-22 14:30 UTC", "No backup for two days. Ask your server operator."],
+  ["no backup copy has left after two days", () => ({ backupCopy: { overdue: true } }), "Backup copy", "None yet", "No backup for two days. Ask your server operator."],
+  ["the backup copy record cannot be read", () => ({ backupCopy: { overdue: true, unreadable: true } }), "Backup copy", "Couldn’t check", "Couldn’t check the last backup. Ask your server operator."],
   ["Filebase refused the key", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "declined", checkedAt: 1 } } }), "Storage", "Needs attention", "Filebase refused the key."],
   ["Filebase did not answer the last check", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 1 } } }), "Storage", "Needs attention", "Couldn’t reach Filebase. Try again."],
+  ["community files are missing from active storage", () => ({ mediaStorage: { state: "saved", generation: 1, observation: { outcome: "ok", checkedAt: 1 }, configurationMissing: true } }), "Storage", "Needs attention", "Community files aren’t confirmed in this storage yet."],
   ["ElevenLabs refused the key", () => ({ speechCredential: { state: "saved", generation: 1, observation: { outcome: "unavailable", checkedAt: 2 }, definitiveObservation: { outcome: "declined", checkedAt: 1 } } }), "ElevenLabs", "Needs attention", "ElevenLabs"],
   ["the Handshake name does not run", () => ({ handshake: { ...settled().handshake!, redirectRunning: false } }), "club.hns-test", "Not running", "Add these to your name."],
   ["the .eth name is not published", () => ({ ensMirror: { ...ens, state: "idle", ipns: null, published: null } }), "harbor.eth", "Not published", "harbor.eth"],
@@ -247,10 +254,11 @@ test("what passes by itself keeps the finished page, and its row still says so",
   try {
     await openSettings(page);
     await expect(settingsRow(page, "Posting wallet")).toContainText("Fees too high");
-    w.show({ ...settled(), postingWallet: { ...wallet, balance: undefined } });
+    w.show({ ...settled(), postingWallet: { ...wallet, balance: undefined }, backupCopy: { overdue: false } });
     await page.reload();
     await openSettings(page);
     await expect(settingsRow(page, "Posting wallet")).toContainText("Couldn’t check");
+    await expect(settingsRow(page, "Backup copy")).toContainText("None yet");
   } finally {
     await w.close();
   }
@@ -294,6 +302,101 @@ test("setup that finishes here shows the finished page, also with a .eth name st
     await finished(page);
     await page.reload();
     await settings(page);
+  } finally {
+    await w.close();
+  }
+});
+
+test("Backup copy labels the row as Last backup sent in Arabic under ?lang=ar", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  const w = await wizard(page, settled());
+  try {
+    await page.goto(new URL(page.url()).origin + "/?setup=linux-web2&lang=ar");
+    await openSettings(page);
+    await settingsRow(page, "Backup copy").click();
+    await expect(heading(page, "Backup copy")).toBeVisible();
+    await expect(page.getByText("آخر نسخة احتياطية أُرسلت", { exact: true })).toBeVisible();
+    await expect(page.locator("main")).toContainText("2026-12-25 14:30 UTC");
+    expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+  } finally {
+    await w.close();
+  }
+});
+
+for (const lang of ["en", "ar"] as const) {
+  test(`Settings shows a live speech refusal in ${lang} and says nothing new when absent`, async ({ page }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    const refused = {
+      ...settled(),
+      speechCredential: {
+        state: "saved" as const,
+        generation: 1,
+        observation: { outcome: "ok" as const, checkedAt: 1 },
+        refusedAt: Date.UTC(2026, 11, 26, 10, 0, 0),
+      },
+    };
+    const w = await wizard(page, refused);
+    try {
+      if (lang === "ar") await page.goto(new URL(page.url()).origin + "/?setup=linux-web2&lang=ar");
+      await settings(page);
+      const rowText = lang === "ar" ? "رُفضت خدمة الكلام" : "Speech was refused";
+      await expect(settingsRow(page, "ElevenLabs")).toContainText(rowText);
+      expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+
+      await settingsRow(page, "ElevenLabs").click();
+      await expect(heading(page, "Replace ElevenLabs key")).toBeVisible();
+      await expect(
+        page.getByText(
+          lang === "ar"
+            ? "رُفضت خدمة الكلام. تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، أو استبدل المفتاح."
+            : "Speech was refused. Check your credits or limit at ElevenLabs first, or replace the key.",
+          { exact: true },
+        ),
+      ).toBeVisible();
+      await expect(button(page, "Check again")).toBeEnabled();
+      await expect(button(page, "Save")).toBeEnabled();
+      expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+
+      // Without refusedAt (cleared or unreadable /status), the row says nothing new.
+      w.show(settled());
+      await page.reload();
+      await openSettings(page);
+      await expect(settingsRow(page, "ElevenLabs")).toContainText("Connected");
+    } finally {
+      await w.close();
+    }
+  });
+}
+
+test("a failed Telegram disconnect on one bot never shows Try again after another window replaces it", async ({ page }) => {
+  const w = await wizard(page, settled());
+  try {
+    await openSettings(page);
+    await settingsRow(page, "Telegram").click();
+    await expect(heading(page, "Telegram")).toBeVisible();
+    await expect(page.getByText("harborlightsbot", { exact: true })).toBeVisible();
+
+    // Pre-server drop on disconnecting generation 1 sets disconnectFailed for generation 1 only.
+    await page.route("**/api/web2/telegram-disconnect", (route) => route.abort("failed"), { times: 1 });
+    await button(page, "Disconnect").click();
+    await expect(page.getByText("Couldn’t disconnect harborlightsbot.", { exact: true })).toBeVisible();
+    await expect(button(page, "Try again")).toBeVisible();
+
+    // Another window replaces the bot with generation 2 and focus returns to this window.
+    w.show({
+      ...settled(),
+      telegram: { state: "connected", generation: 2, username: "@harbornightsbot" } as Web2WizardView["telegram"],
+    });
+    await w.look();
+    await expect(page.getByText("harbornightsbot", { exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Open in Telegram", exact: true })).toHaveAttribute(
+      "href",
+      "https://t.me/harbornightsbot",
+    );
+    await expect(button(page, "Try again")).toHaveCount(0);
+    await expect(page.getByText(/Couldn’t disconnect/)).toHaveCount(0);
+    await expect(button(page, "Disconnect")).toBeEnabled();
+    expect(w.actions).toEqual([]);
   } finally {
     await w.close();
   }

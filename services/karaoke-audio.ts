@@ -11,6 +11,8 @@
 import { decodeKaraokeBinaryFrame } from "../packages/karaoke/binary-codec.ts";
 import { admittedKaraokeAdapter } from "./karaoke-speech-adapter.ts";
 import {
+  KARAOKE_AUDIO_RATE_RESERVE_MS,
+  KARAOKE_MAX_AUDIO_OVERAGE_MS,
   KaraokeAudioRelay,
   SEEK_WORD_TOLERANCE_MS,
   type KaraokeRelaySnapshot,
@@ -20,6 +22,7 @@ import type { SpeechAdmissionEnv } from "./study-speech-reservation.ts";
 import { isSpeechDayLimit } from "./study-speech-admission.ts";
 import {
   RECONNECT_WINDOW_S,
+  songEndMs,
   type KaraokeManifest,
 } from "../packages/protocol/payments.ts";
 import type { KaraokeRecognizedWord } from "../packages/scoring/scoring.ts";
@@ -106,7 +109,16 @@ export class KaraokeAudioState extends ServiceState {
     if (ticketId && attempt?.generation === generation) {
       // Words heard so far reach the scorer even if the learner never returns.
       if (!relay) this.forwardStored(ticketId);
-      else {
+      else if (relay.terminal === "stt_reconnect_failed") {
+        clearTimeout(this.idle.get(ticketId));
+        this.idle.delete(ticketId);
+        this.relays.delete(ticketId);
+        this.forward(ticketId, relay);
+        void relay
+          .finish()
+          .catch(() => relay.close())
+          .then(() => this.forward(ticketId, relay));
+      } else {
         this.forward(ticketId, relay);
         this.idle.set(
           ticketId,
@@ -147,8 +159,11 @@ export class KaraokeAudioState extends ServiceState {
    * drops and reconnects, so this cannot wait for the next frame.
    */
   private tellLimit(ticketId: string, relay: KaraokeAudioRelay) {
-    const code = relay.terminal?.replace(/^stt_/, "");
-    if (!isSpeechDayLimit(code)) return;
+    if (!relay.terminal) return;
+    const stripped = relay.terminal.replace(/^stt_/, "");
+    const code = isSpeechDayLimit(stripped)
+      ? stripped
+      : "stt_reconnect_failed";
     for (const socket of this.ctx.getWebSockets(ticketId)) {
       if (this.toldLimit.has(socket)) continue;
       this.toldLimit.add(socket);
@@ -217,7 +232,7 @@ export class KaraokeAudioState extends ServiceState {
     const manifest =
       ticket &&
       this.store.get<KaraokeManifest>(`manifest:${ticket.manifestSha256}`);
-    if (!manifest) return undefined;
+    if (!ticket || !manifest) return undefined;
     const key = `audioRelay:${ticketId}`;
     const audioEnv = this.env as KaraokeAudioEnv;
     const apiKey = audioEnv.ELEVENLABS_API_KEY;
@@ -231,6 +246,15 @@ export class KaraokeAudioState extends ServiceState {
         startMs,
         endMs,
       })),
+      maxAudioMs: Math.min(
+        ticket.maxDurationMs,
+        songEndMs(manifest) + KARAOKE_MAX_AUDIO_OVERAGE_MS,
+      ),
+      rateLimit: {
+        startedAtMs: attempt.startedAt * 1_000,
+        nowMs: () => this.store.now() * 1_000,
+        reserveMs: KARAOKE_AUDIO_RATE_RESERVE_MS,
+      },
       createAdapter:
         live && (apiKey || speechService)
           ? () =>

@@ -1399,6 +1399,7 @@ export async function createWeb2Installation(
         release: selected.applicationRelease, trust: selected.trust, durableScope: release.graph.durableScope }),
       // verifyInstalledRelease compared this file with the signed release.
       migrationPlan: async () => JSON.parse(await readFile(release.graph.migrationPlanFile, "utf8")) as ReturnMigrationPlan,
+      sourceHead: release.sourceHead,
       transactions: async (address) => chain.client.getTransactionCount({ address: address as Hex }),
       async assertStopped() {
         await lease.assertHeld();
@@ -1411,6 +1412,9 @@ export async function createWeb2Installation(
       },
       now,
     });
+    if (finished?.releaseWarning) {
+      process.stderr.write(JSON.stringify({ warning: "return_release_unknown", ...finished.releaseWarning }) + "\n");
+    }
     if (finished) await lease.record("community-return-finished", finished);
   }
   const service: Web2InstalledService = {
@@ -2303,8 +2307,13 @@ export async function createWeb2Installation(
             assertStartBuffer,
           );
         }
-        await waitForUpstreamReadiness(body, originalBody, (answered) => answered ? current() : here());
-        await ensurePublicIngress(current, here);
+        let atAnswer: HostCheck | undefined;
+        await waitForUpstreamReadiness(body, originalBody, async (answered) => {
+          atAnswer = undefined;
+          if (answered) atAnswer = await current();
+          else await here();
+        });
+        await ensurePublicIngress(current, here, atAnswer);
         const pp = signedActivation.body.privatePractice;
         await waitForPrivatePracticeCapabilities(
           ingress,

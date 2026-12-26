@@ -1,6 +1,6 @@
 import { fallbackUserName } from "./fallback-name.ts";
 import { createSignal } from "solid-js";
-import type { CommunityFeed } from "../api-contract.ts";
+import type { CommunityFeed, PublicSongView } from "../api-contract.ts";
 import type { LibrarySong, SongActivityReward } from "./reference/your-songs-page.tsx";
 import type { CommunityPost } from "./reference/community-model.ts";
 import type { ShellIntegrations, ShellPostAuthors, ShellPublicVideo } from "./interfaces.ts";
@@ -25,8 +25,9 @@ const sameJoin = (a: AuthorJoin, b: AuthorJoin) =>
 
 /** Shared pure author-join resolution for every projection flavor. An
  * ambiguous authors projection is not an authoritative public identity, and
- * no avatar or profile link is asserted without a public label. Without one
- * the author reads as "User" plus six characters from the author id. */
+ * no avatar is asserted without a public label. Without one the author reads
+ * as "User" plus six characters from the author id and keeps their profile
+ * link. */
 export function authorJoinResolver(
   feed: Pick<CommunityFeed, "communityId">,
   authors?: ShellPostAuthors,
@@ -42,7 +43,7 @@ export function authorJoinResolver(
     return {
       handle: label || fallbackUserName(authorId),
       avatarSrc: label ? publicProfilePath(profile?.avatarRef) : undefined,
-      href: label ? publicProfilePath(profile?.profileHref) : undefined,
+      href: publicProfilePath(profile?.profileHref),
     };
   };
 }
@@ -239,6 +240,12 @@ export function createPostProjector(): (
   };
 }
 
+export function songOffersStudy(
+  song?: Pick<PublicSongView, "practice">,
+): boolean {
+  return song?.practice?.study !== false;
+}
+
 export function songLibrary(input: {
   feed: CommunityFeed;
   communityId: string;
@@ -246,7 +253,7 @@ export function songLibrary(input: {
   account?: string;
   progress?: ShellIntegrations["songProgress"];
   currentUrl: URL;
-  study: boolean;
+  study: boolean | ((postId: string) => boolean);
   karaoke?: (postId: string) => boolean;
   danceHref?: (postId: string) => string | undefined;
   /** What Karaoke on this song can win now. */
@@ -272,6 +279,10 @@ export function songLibrary(input: {
     ) &&
     input.feed.posts.every((song) => rows.has(song.manifest.postId));
   const songs: LibrarySong[] = input.feed.posts.map((song) => {
+    const studyEnabled =
+      (typeof input.study === "function"
+        ? input.study(song.manifest.postId)
+        : input.study) && songOffersStudy(song);
     const karaokeEnabled = input.karaoke?.(song.manifest.postId) !== false;
     const rewards = karaokeEnabled ? input.karaokeRewards?.(song.manifest.postId) : undefined;
     return {
@@ -281,7 +292,7 @@ export function songLibrary(input: {
     community: input.communityName,
     artwork: songArtworkSrc(song),
     songPath: `/#song-${song.manifest.postId}`,
-    studyPath: input.study
+    studyPath: studyEnabled
       ? activityUrl(input.currentUrl, "study", song.manifest.postId).href
       : undefined,
     karaokePath: karaokeEnabled
@@ -291,7 +302,7 @@ export function songLibrary(input: {
     ...(rewards ? { activityRewards: { karaoke: rewards } } : {}),
     currentStreak: valid ? rows.get(song.manifest.postId) : undefined,
     activities: [
-      ...(input.study ? (["study"] as const) : []),
+      ...(studyEnabled ? (["study"] as const) : []),
       ...(karaokeEnabled ? (["karaoke"] as const) : []),
       ...(input.danceHref?.(song.manifest.postId) ? (["dance"] as const) : []),
     ],

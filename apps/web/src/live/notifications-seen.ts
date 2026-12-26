@@ -87,6 +87,8 @@ export function createUnreadNotifications(input: {
       if (!same) {
         forget();
         due = true;
+      } else if (before?.[2]) {
+        due = true;
       }
       if (!due || covered) return;
       due = false;

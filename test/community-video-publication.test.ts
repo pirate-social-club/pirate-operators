@@ -335,6 +335,12 @@ test(
       publicationConsent: "pirate.public-video/1",
     });
     assert.equal(adds, 1);
+    const report = async () => (await f.service.status(record.id, actor)).steps!;
+    const saving = await report();
+    assert.deepEqual(saving.map(({ key, state }) => [key, state]), [
+      ["converting", "done"], ["saving", "current"], ["publishing", "todo"],
+    ]);
+    assert.ok(saving[1]!.startedAt);
     // The reply to the first pin was lost. A quick look is asked for, and it
     // finds that pin instead of adding the file again.
     assert.equal(wakes.at(-1), 2);
@@ -346,6 +352,9 @@ test(
       (await f.service.status(record.id, actor)).state,
       "processing",
     );
+    const publishing = await report();
+    assert.deepEqual(publishing.map(step => step.state), ["done", "done", "current"]);
+    assert.ok(publishing[2]!.startedAt);
     // The first look came right after the send. Four more are asked for, then
     // the sweep decides, and none of them sends another transaction.
     wakes.splice(0, wakes.length - 1);
@@ -356,6 +365,10 @@ test(
     posts.mine();
     await f.service.process(record.id);
     assert.equal(posts.broadcasts() - songSends, 1);
+
+    const done = await report();
+    assert.deepEqual(done.map(step => step.state), ["done", "done", "done"]);
+    assert.deepEqual(done.map(step => step.startedAt), publishing.map(step => step.startedAt));
 
     const { goldskyVideo, readVideoRevisions, matchVideoRoutine } =
       await import("../packages/community-media/video-post.ts");
@@ -702,7 +715,27 @@ test(
       error.code === "dance_public_reference_unavailable";
     const temporary = (error: unknown) =>
       error instanceof CommunityError && error.status === 503;
-    assert.ok((await lease()).url.endsWith(routine.id + "/playback"));
+    const granted = await lease();
+    assert.ok(granted.url.endsWith(routine.id + "/playback"));
+    const fenceHolds = async () =>
+      (
+        await replica.db
+          .prepare(`SELECT ${granted.fence.sql} AS ok`)
+          .bind(...granted.fence.values)
+          .first<{ ok: number }>()
+      )?.ok;
+    assert.equal(await fenceHolds(), 1);
+    // Toggling renditionTrimmed does not break an in-flight Dance reference fence.
+    await replica.repository.noteTrimmed(await replica.repository.get(routine.id));
+    assert.equal(await fenceHolds(), 1);
+    assert.equal(
+      await replica.repository.noteRestored(
+        await replica.repository.get(routine.id),
+        Date.now(),
+      ),
+      true,
+    );
+    assert.equal(await fenceHolds(), 1);
     // Nobody can choose the routine of a blocked member, whose video is hidden.
     const blocked = blockKey((await replica.repository.get(routine.id)).accountId);
     await replica.db.prepare("INSERT INTO karaoke_state(key,value) VALUES(?,'1')").bind(blocked).run();
@@ -875,3 +908,44 @@ test(
     );
   },
 );
+
+test("retrying a failed video conversion resets the converting step start time", async (t) => {
+  const f = await fixture(t, {
+    publication: {
+      postId: ("0x" + "1".repeat(64)) as Hex,
+      manifestSha256: "b".repeat(64),
+    },
+  });
+  f.allowPublic();
+  f.service.ports.video = { publishingAvailable: () => true } as never;
+  f.ports.processor = {
+    async render() {
+      throw new Error("conversion failed");
+    },
+  };
+  const sealedAt = f.now();
+  const { id } = await f.reserve({
+    purpose: "public-feed",
+    publicConsent: true,
+    publicationConsent: "pirate.public-video/1",
+  });
+  await f.service.upload(id, actor, f.source);
+  const initial = await f.service.status(id, actor);
+  assert.equal(initial.steps?.[0]?.key, "converting");
+  assert.equal(initial.steps?.[0]?.startedAt, sealedAt);
+
+  await f.service.process(id).catch(() => {});
+  const failed = await f.service.status(id, actor);
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.canRetry, true);
+
+  const retryAt = sealedAt + 20_000;
+  f.setNow(retryAt);
+  const retried = await f.service.retry(id, actor);
+  assert.equal(retried.state, "queued");
+  assert.deepEqual(retried.steps?.[0], {
+    key: "converting",
+    state: "current",
+    startedAt: retryAt,
+  });
+});

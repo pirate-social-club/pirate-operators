@@ -21,6 +21,7 @@ export type KaraokeMicErrorCode =
   | "permission_denied"
   | "no_device"
   | "device_unavailable"
+  | "unsupported_browser"
   | "worklet_unavailable"
   | "unknown";
 
@@ -90,7 +91,11 @@ type Phase = "idle" | "started" | "stopped";
 const DEFAULT_FLUSH_TIMEOUT_MS = 1_000;
 
 function mapGetUserMediaError(error: unknown): KaraokeMicError {
-  const name = error instanceof Error ? error.name : "";
+  if (error instanceof KaraokeMicError) return error;
+  const name =
+    typeof error === "object" && error !== null && "name" in error
+      ? String(error.name)
+      : "";
   switch (name) {
     case "NotAllowedError":
     case "SecurityError":

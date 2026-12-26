@@ -8,6 +8,7 @@ import { privateKeyToAccount } from "viem/accounts";
 import { insist, jsonBody } from "../packages/community/common.ts";
 import { address } from "../packages/community/manifest-core.ts";
 import { megaethReadClient } from "../packages/community/chain.ts";
+import { batchedReadClient } from "../packages/community/chain-batch-limits.ts";
 import { storyReadClient } from "../packages/community/registration-chain.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import {
@@ -184,7 +185,7 @@ export function ownerSongRuntime(
     ),
     managed = { origin: deployment.managedOrigin, publisher, configuration, transport: managedTransport(env) };
   insist(publisher.address.toLowerCase() === configuration.publisher,"publisher_custody_binding_changed",503);
-  const managedChainClient = megaethReadClient(observe, deployment.rpcUrl);
+  const managedChainClient = batchedReadClient(observe, deployment.rpcUrl);
   // Checking this kind of authorization ends with a live Directory read. The
   // older kind is checked offline, so its callers read the Directory separately.
   const proofReadsDirectory =

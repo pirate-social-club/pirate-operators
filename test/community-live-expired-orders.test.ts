@@ -55,7 +55,7 @@ async function community(t: TestContext, count = EXPIRED, providersOnline?: { ur
       db.prepare("INSERT INTO credential_bindings(binding_id,account_id,namespace,network,subject,created_at) VALUES(?,?,'moss',6343,?,?)")
         .bind(binding, account, subject, now),
       db.prepare(`INSERT INTO community_sessions(session_hash,community_id,community_origin,account_id,binding_id,csrf_token,expires_at)
-        VALUES(?,?,?,?,?,?,?)`).bind(hashText(session), context.communityId, context.origin, account, binding, csrf, now + 3_600_000),
+        VALUES(?,?,?,?,?,?,?)`).bind(hashText(session), context.communityId, context.origin, account, binding, csrf, now + 30 * 86_400_000),
     ]);
     return { account, headers: { origin: context.origin, cookie: "__Host-community_session=" + session, "x-csrf-token": csrf } };
   };

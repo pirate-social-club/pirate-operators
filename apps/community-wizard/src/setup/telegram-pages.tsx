@@ -6,7 +6,7 @@
 import { Show, type ParentProps } from "solid-js";
 import { Button, buttonVariants, cn } from "../design-system.ts";
 import { CommunityIdentityCard } from "./community-images.tsx";
-import { SetupHeading, SetupKeyForm, SetupShell } from "./setup-shell.tsx";
+import { isArabic, SetupHeading, SetupKeyForm, SetupShell } from "./setup-shell.tsx";
 import { botName } from "./settings-values.ts";
 import type { TelegramError, TelegramRefusal } from "./telegram-step.ts";
 
@@ -31,6 +31,8 @@ export interface ConnectTelegramPageProps {
   busy?: boolean;
   /** This page's own error, or the runner's. */
   error?: TelegramError | TelegramRefusal;
+  /** Confirm taking over a bot already pointing to another site. */
+  onTakeOver?: () => void;
   onBack?: () => void;
   /** The step before the finish page: finish without Telegram. */
   onSkip?: () => void;
@@ -39,7 +41,14 @@ export interface ConnectTelegramPageProps {
 export function ConnectTelegramPage(props: ConnectTelegramPageProps) {
   const refusal = () => (typeof props.error === "object" ? props.error : undefined);
   const pageError = () => (typeof props.error === "string" ? props.error : undefined);
-  const message = () => refusal()?.message ?? (pageError() && TELEGRAM_ERRORS[pageError()!]);
+  const ar = () => isArabic();
+  const otherWebhook = () => refusal()?.otherWebhook;
+  const message = () =>
+    otherWebhook()
+      ? ar()
+        ? `هذا البوت يرسل الرسائل بالفعل إلى ${otherWebhook()}. استخدم بوتًا آخر.`
+        : `This bot already sends messages to ${otherWebhook()}. Use another bot.`
+      : refusal()?.message ?? (pageError() && TELEGRAM_ERRORS[pageError()!]);
   const inField = () => pageError() !== undefined && TELEGRAM_FIELD_ERRORS.includes(pageError()!);
   /** Only a fresh page shows the bot that is connected now. */
   const outdated = () => refusal()?.code === "web2_telegram_generation_changed";
@@ -66,6 +75,19 @@ export function ConnectTelegramPage(props: ConnectTelegramPageProps) {
         title="Connect Telegram"
         value={props.value}
       />
+      <Show when={otherWebhook() ? props.onTakeOver : undefined}>
+        {(takeOver) => (
+          <div class="flex flex-wrap items-center justify-end gap-3" dir={ar() ? "rtl" : undefined} lang={ar() ? "ar" : undefined}>
+            <span class="text-sm text-muted-foreground">{ar() ? "هل توقّف الموقع القديم؟" : "Is the old site gone?"}</span>
+            <Button disabled={props.busy} onClick={takeOver()} size="sm" type="button" variant="outline">
+              {ar() ? "استخدم هذا البوت" : "Use this bot"}
+            </Button>
+          </div>
+        )}
+      </Show>
+      <p class="text-sm text-muted-foreground" dir={ar() ? "rtl" : undefined} lang={ar() ? "ar" : undefined}>
+        {ar() ? "يحتاج كل مجتمع إلى بوت خاص به." : "Each community needs its own bot."}
+      </p>
       <Show when={props.community}>
         {(community) => (
           <div class="grid gap-2">
@@ -95,6 +117,8 @@ export interface TelegramBotPageProps {
   pending?: boolean;
   /** Telegram could not confirm disconnecting; Try again stays available. */
   disconnectFailed?: boolean;
+  /** Another window replaced the bot before a disconnect took effect. */
+  changed?: boolean;
   /** Shown when a retired bot's webhook deletion still needs confirmation. */
   cleanupPending?: boolean;
   /** The server no longer has the token, so only the owner can revoke the bot. */
@@ -106,6 +130,7 @@ const BOTFATHER = { label: "BotFather", href: "https://t.me/BotFather" };
 
 /** The connected bot: open it in Telegram, replace it, or disconnect it. */
 export function TelegramBotPage(props: ParentProps<TelegramBotPageProps>) {
+  const ar = () => isArabic();
   const name = () => botName(props.username);
   const cleaning = () => !props.disconnectFailed && Boolean(props.cleanupPending);
   const error = () => {
@@ -126,6 +151,16 @@ export function TelegramBotPage(props: ParentProps<TelegramBotPageProps>) {
         onBack={props.onBack}
         title="Telegram"
       />
+      <Show when={props.changed && !props.disconnectFailed && !cleaning()}>
+        <p
+          class="text-sm leading-5 text-destructive-text"
+          dir={ar() ? "rtl" : undefined}
+          lang={ar() ? "ar" : undefined}
+          role="alert"
+        >
+          {ar() ? "تغيّر البوت في نافذة أخرى." : "The bot was changed in another window."}
+        </p>
+      </Show>
       {props.children}
       <div class="flex flex-wrap justify-end gap-3 pt-2">
         <Show when={!props.disconnectFailed}>

@@ -1,6 +1,29 @@
 import type { JSX } from "@solidjs/web";
-import { Errored, Loading, Show } from "solid-js";
+import { createEffect, createSignal, Errored, Loading, Show } from "solid-js";
 import { ErrorState } from "./error-state.tsx";
+
+/** Turns true only after `pending` stays true past `delayMs` so fast loads do
+ * not flash a spinner while slow lines show feedback on the tapped control. */
+export function createDelayedLoading(pending: () => boolean, delayMs = 300) {
+  const [showing, setShowing] = createSignal(false, { ownedWrite: true });
+  createEffect(pending, (waiting) => {
+    if (!waiting) {
+      setShowing(false);
+      return;
+    }
+    const timer = setTimeout(() => setShowing(true), delayMs);
+    return () => clearTimeout(timer);
+  });
+  return showing;
+}
+
+/** Restores keyboard focus to an opener element after a failed/closed overlay
+ * unmounts, skipping elements that have left the document. */
+export function restoreFocus(target: HTMLElement | undefined) {
+  queueMicrotask(() => {
+    if (target?.isConnected) target.focus({ preventScroll: true });
+  });
+}
 
 export interface DeferredFeatureErrorProps {
   /** Human-readable name of the deferred feature (e.g. "Song composer", "Wallet"). */
@@ -84,6 +107,9 @@ export interface DeferredFeatureBoundaryProps extends DeferredFeatureErrorProps 
   loadingLabel?: string;
   /** Optional callback invoked when the boundary catches a load/render error. */
   onError?: (err: unknown) => void;
+  /** Suppresses the error overlay while an underlying flow (such as in-flight
+   * sign-in verification) must remain unobstructed. */
+  suppressError?: boolean;
   children: JSX.Element;
 }
 
@@ -109,16 +135,18 @@ export function DeferredFeatureBoundary(props: DeferredFeatureBoundaryProps) {
       fallback={(err) => {
         props.onError?.(err());
         return (
-          <DeferredFeatureError
-            feature={props.feature}
-            description={props.description}
-            onReload={props.onReload}
-            exitLabel={props.exitLabel}
-            exitHref={props.exitHref}
-            onExit={props.onExit}
-            asMain={props.asMain}
-            class={props.class}
-          />
+          <Show when={!props.suppressError}>
+            <DeferredFeatureError
+              feature={props.feature}
+              description={props.description}
+              onReload={props.onReload}
+              exitLabel={props.exitLabel}
+              exitHref={props.exitHref}
+              onExit={props.onExit}
+              asMain={props.asMain}
+              class={props.class}
+            />
+          </Show>
         );
       }}
     >

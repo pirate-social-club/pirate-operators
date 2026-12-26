@@ -5,6 +5,7 @@ import {
   isLearningAuthorityLoss,
   learningRequest,
 } from "./operator-learning-http.ts";
+import { recheckSessionOn401 } from "../live/session-recheck.ts";
 
 export interface KaraokeHistoryTicket {
   readonly communityId: string;
@@ -186,6 +187,9 @@ export function createSavedKaraokeHistory(
       }).catch((error: unknown) => {
         if (active && saved() === selected && isLearningAuthorityLoss(error))
           clear();
+        const failed = error as { status?: number; code?: string } | null;
+        if (failed?.status === 401 && failed.code !== "study_account_changed")
+          void recheckSessionOn401();
         throw error;
       });
       if (!current())

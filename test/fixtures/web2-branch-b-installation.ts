@@ -1655,6 +1655,13 @@ export async function createBranchBInstallation(
     ).journal;
 
   /** What each person and an anonymous visitor can currently read. */
+  /** The time left for a sign-in runs down between two readings; all else stays. */
+  const withoutCountdown = (body: unknown): unknown => {
+    if (!body || typeof body !== "object" || !("expiresInMs" in body)) return body;
+    const { expiresInMs, ...rest } = body;
+    assert(typeof expiresInMs === "number" && expiresInMs > 0, "a sign-in has time left");
+    return rest;
+  };
   const observe = async () => {
     await ready();
     const reads: Array<[label: string, path: string, cookie?: string]> = [
@@ -1691,7 +1698,7 @@ export async function createBranchBInstallation(
       seen[label] = {
         status: response.status,
         body: type.includes("json")
-          ? JSON.parse(response.body.toString("utf8"))
+          ? withoutCountdown(JSON.parse(response.body.toString("utf8")))
           : sha256Hex(response.body),
       };
     }

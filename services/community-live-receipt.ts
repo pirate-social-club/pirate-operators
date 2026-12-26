@@ -275,13 +275,32 @@ export function validate(
   return { state: previous === null ? "claimable" : "resume", claim } as const;
 }
 
-/** The payer used this order's batch id for something else. The reading itself
- * worked, so this is not an outage, and the order can never be paid. */
+/**
+ * The payer's batch id was used on-chain by a purchase that cannot pay this
+ * order. The reading itself worked, so this is not an outage, and the order
+ * can never be paid.
+ *
+ * Why an OtherPurchase cannot be used safely after all:
+ * - Wrong batch terms (owner, depth, bucketDepth, or mutable flag) mean the
+ *   community Bee node cannot safely write or keep the replay.
+ * - Another sender, contract wrapper/relayer/bundler, calldata, or value breaks
+ *   the direct-EOA authorization bound to this order, can share a single
+ *   transaction hash or emit multiple BatchCreated logs across unrelated calls
+ *   (conflicting with `logs.length === 1` and `live_paid_orders.tx UNIQUE`),
+ *   and pinning such a tx would break rollback to the launch version whose
+ *   `readLiveChain` and `validate` strictly require `tx.from === q.payer`,
+ *   `tx.to === buy.to`, `tx.input === buy.data`, and `tx.value === "0x0"`.
+ */
 export class OtherPurchase extends Error {
   readonly evidence: string;
+  readonly tx?: string;
   constructor(reason: string, evidence: unknown[]) {
     super(reason);
     this.evidence = JSON.stringify(evidence);
+    if (reason === "transaction" && typeof evidence[0] === "string" &&
+        /^0x(?!0{64}$)[0-9a-f]{64}$/.test(evidence[0])) {
+      this.tx = evidence[0];
+    }
   }
 }
 

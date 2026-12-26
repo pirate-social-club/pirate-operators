@@ -7,7 +7,9 @@ import { CommunityError } from "../../../packages/community/common.ts";
 import { createWizardServer } from "../server/http.ts";
 import type { Web2Setup } from "../server/web2-setup.ts";
 import { isWeb2SessionEnded } from "../src/setup/setup-failure.ts";
+import { ownerNeeds } from "../src/setup/owner-needs.ts";
 import { saveRefusal } from "../src/setup/save-refusal.ts";
+import { speechValue } from "../src/setup/settings-values.ts";
 import {
   checksSavedSpeechFirst,
   confirmsSpeechSave,
@@ -174,4 +176,100 @@ test("only a whole, coded refusal through the real HTTP layer settles a save", a
       .then(() => assert.fail("the reply was incomplete"), (e: unknown) => e);
     assert.equal(saveRefusal(error), undefined);
   }
+});
+
+test("live speech refusal surfaces in Settings and on the speech page in English and Arabic, and GET /api/web2/state refreshes speech", async (t) => {
+  assert.deepEqual(speechValue("saved", true), { text: "Connected" });
+  assert.deepEqual(speechValue("saved", true, false, true), { text: "Connected" });
+  assert.deepEqual(speechValue("saved", true, true, false), { text: "Speech was refused", warning: true });
+  assert.deepEqual(speechValue("saved", true, true, true), { text: "رُفضت خدمة الكلام", warning: true });
+  assert.deepEqual(speechValue("saved", false, false, false), { text: "Needs attention", warning: true });
+  assert.deepEqual(speechValue("empty", false, true, false), { text: "Not connected" });
+
+  assert.deepEqual(
+    ownerNeeds({
+      mediaStorage: null,
+      ensMirror: null,
+      speechCredential: { state: "saved", generation: 1, observation: { outcome: "ok", checkedAt: 1 }, refusedAt: 1000 },
+    }),
+    ["speech"],
+  );
+  assert.deepEqual(
+    ownerNeeds({
+      mediaStorage: null,
+      ensMirror: null,
+      speechCredential: { state: "saved", generation: 1, observation: { outcome: "ok", checkedAt: 1 } },
+    }),
+    [],
+  );
+
+  const liveRefused = speechShownError({
+    busy: false,
+    entered: false,
+    requested: false,
+    saved: { ...ok, refusedAt: 1000 },
+  });
+  assert.equal(liveRefused, "live-refused");
+  assert.deepEqual(speechErrorText(liveRefused!, false), {
+    message: "Speech was refused. Check your credits or limit at ElevenLabs first, or replace the key.",
+    inField: false,
+  });
+  assert.deepEqual(speechErrorText(liveRefused!, true), {
+    message: "رُفضت خدمة الكلام. تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، أو استبدل المفتاح.",
+    inField: false,
+  });
+  // A durable declined check still shows its specific refusal reason ahead of live-refused.
+  assert.deepEqual(
+    speechShownError({
+      busy: false,
+      entered: false,
+      requested: false,
+      saved: { state: "saved", definitiveObservation: { outcome: "declined", refusal: { reason: "no_credits" } }, refusedAt: 1000 },
+    }),
+    { declined: { reason: "no_credits" }, saved: true },
+  );
+
+  // GET /api/web2/state refreshes speech before composing the snapshot.
+  const dir = await mkdtemp(join(tmpdir(), "wizard-speech-refresh-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  let refreshed = 0;
+  let refusedAt: number | undefined;
+  const web2 = {
+    async refreshSpeech() {
+      refreshed++;
+      refusedAt = 1_700_000_000_000;
+    },
+    snapshot: () => ({
+      schema: "pirate.web2-wizard-view/1",
+      revision: 1,
+      phase: "running",
+      busy: false,
+      recipients: [],
+      speechCredential: {
+        state: "saved",
+        generation: 1,
+        observation: { outcome: "ok", checkedAt: 1 },
+        ...(refusedAt !== undefined ? { refusedAt } : {}),
+      },
+    }),
+    async send() {
+      throw new Error("no action expected");
+    },
+    async settled() {},
+  } as unknown as Web2Setup;
+  const server = createWizardServer(
+    undefined,
+    dir,
+    { infisical: false, cloudflare: false },
+    { web2, authorizeWeb2: async () => {} },
+  );
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const reply = await fetch(`http://127.0.0.1:${address.port}/api/web2/state`);
+  assert.equal(reply.status, 200);
+  const body = (await reply.json()) as { view: { speechCredential?: { refusedAt?: number } } };
+  assert.equal(refreshed, 1);
+  assert.equal(body.view.speechCredential?.refusedAt, 1_700_000_000_000);
 });

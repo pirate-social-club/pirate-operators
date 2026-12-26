@@ -12,6 +12,8 @@ export type SpeechPageError =
   | "saved-unchecked"
   /** The reply was lost: the save may or may not have landed. */
   | "unconfirmed"
+  /** Live speech calls were refused by ElevenLabs. */
+  | "live-refused"
   /** ElevenLabs declined the entered key, or the saved one. */
   | { declined: ElevenLabsKeyRefusal; saved?: boolean }
   | SaveRefusal;
@@ -60,9 +62,18 @@ export interface SpeechErrorText {
   code?: string;
 }
 
-export function speechErrorText(error: SpeechPageError): SpeechErrorText {
-  if (typeof error === "string")
+export function speechErrorText(error: SpeechPageError, arabic = false): SpeechErrorText {
+  if (typeof error === "string") {
+    if (error === "live-refused") {
+      return {
+        message: arabic
+          ? "رُفضت خدمة الكلام. تحقّق أولًا من رصيدك أو الحد المسموح به في ElevenLabs، أو استبدل المفتاح."
+          : "Speech was refused. Check your credits or limit at ElevenLabs first, or replace the key.",
+        inField: false,
+      };
+    }
     return { message: MESSAGES[error], inField: error === "empty" || error === "not-saved" };
+  }
   if ("declined" in error)
     return { message: declinedMessage(error.declined, error.saved === true), inField: true };
   return { message: error.message, inField: false, ...(error.code ? { code: error.code } : {}) };
@@ -89,6 +100,7 @@ interface SavedSpeechKey {
   state: string;
   observation?: { outcome: string };
   definitiveObservation?: { outcome: string; refusal?: ElevenLabsKeyRefusal };
+  refusedAt?: number;
 }
 
 /** What the page shows: the last error, the unanswered save, or else what is
@@ -102,6 +114,7 @@ export function speechShownError(
   if (saved?.state !== "saved") return undefined;
   if ((saved.definitiveObservation ?? saved.observation)?.outcome === "declined")
     return { declined: saved.definitiveObservation?.refusal ?? { reason: "refused" }, saved: true };
+  if (saved.refusedAt !== undefined) return "live-refused";
   return saved.observation?.outcome === "unavailable" ? "saved-unchecked" : undefined;
 }
 

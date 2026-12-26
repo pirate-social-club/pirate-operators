@@ -5,7 +5,7 @@ import { VIDEO_CONSENT, type MediaRecord } from "../packages/community-media/con
 import { MediaRepository } from "../packages/community-media/repository.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
 import type { ProvedClip } from "./community-media.ts";
-import { clipRefused, heldClips, withoutTrimNote } from "./public-clips.ts";
+import { clipRefused, heldClips, heldRefusedClipIds, withoutTrimNote } from "./public-clips.ts";
 import { localSongs } from "./public-result-local.ts";
 import type { PublicResultStore } from "./public-result-store.ts";
 import { heldSongs } from "./public-song-feed.ts";
@@ -61,6 +61,12 @@ export interface CheckedState {
      * clip younger that is only carried along. */
     readonly provedAt: number;
   }[];
+  /** Ids looked at when saving (shown or not): top-100 songs + unindexed jobs as
+   * `<postId>:<revision>:<rowHash>`, and public clip ids of the first page of 20. */
+  readonly looked?: {
+    readonly songs: readonly string[];
+    readonly clips: readonly string[];
+  };
 }
 type SavedClip = CheckedState["clips"][number];
 
@@ -74,15 +80,16 @@ interface Known {
   readonly clip: SavedClip;
   readonly config: string;
 }
-const proved = new WeakMap<PublicResultStore, ReadonlyMap<string, Known>>();
+const proved = new WeakMap<PublicResultStore, Map<string, Known>>();
 /** Lets the first save after a restart carry along what an earlier process has
  * proved, as its own later saves do, so that it does not write fewer clips.
  * Returns how to take one out again. */
 export function carryOver(store: PublicResultStore, state: CheckedState) {
   const config = canonical(state.configuration.value),
     known = new Map(state.clips.map((clip) => [clip.id, { clip, config }]));
+  const target = proved.get(store) ?? known;
   if (!proved.has(store)) proved.set(store, known);
-  return (id: string) => { known.delete(id); };
+  return (id: string) => { target.delete(id); };
 }
 /** The save that is still running, if any. */
 const running = new WeakMap<PublicResultStore, { readonly since: number }>();
@@ -99,6 +106,25 @@ function songRows(songs: string) {
   const parts = JSON.parse(songs) as { post_id: string }[][];
   return (postId: string) =>
     hashText(JSON.stringify(parts.map((rows) => rows.filter((row) => row.post_id === postId))));
+}
+/** The songs the live feed page of 100 looks at, plus any unindexed published or
+ * open job: each as `<postId>:<revision>:<rowHash>` (`0` before indexing). */
+export function lookedSongs(songs: string): string[] {
+  const [rows, jobs] = JSON.parse(songs) as [{ post_id: string; revision: number; block_number: string; log_index: number }[], { post_id: string }[]],
+    hash = songRows(songs),
+    latest = new Map<string, (typeof rows)[number]>();
+  for (const row of rows)
+    if (row.revision >= (latest.get(row.post_id)?.revision ?? 0)) latest.set(row.post_id, row);
+  const page = [...latest.values()]
+    .sort((a, b) => {
+      const ba = BigInt(a.block_number), bb = BigInt(b.block_number);
+      return (bb > ba ? 1 : bb < ba ? -1 : 0) || b.log_index - a.log_index || (a.post_id < b.post_id ? -1 : 1);
+    })
+    .slice(0, 100)
+    .map((row) => `${row.post_id}:${row.revision}:${hash(row.post_id)}`);
+  const seen = new Set(latest.keys());
+  for (const job of jobs) if (!seen.has(job.post_id)) { seen.add(job.post_id); page.push(`${job.post_id}:0:${hash(job.post_id)}`); }
+  return page;
 }
 
 interface SaveInput {
@@ -191,7 +217,14 @@ async function save(input: SaveInput, current: () => boolean) {
       known.set(record.id, before);
   }
   proved.set(store, known);
-  const clips = [...known.values()].map(({ clip }) => clip);
+  const clips = [...known.values()].map(({ clip }) => clip),
+    refusedIds = heldRefusedClipIds(store, communityId, rows, songs),
+    looked = {
+      songs: lookedSongs(songs),
+      clips: rows
+        .filter((r) => r.publicationConsent === VIDEO_CONSENT && !!r.publicSong && (known.has(r.id) || refusedIds.has(r.id)))
+        .map((r) => r.id),
+    };
   const state: CheckedState = {
     schema: SCHEMA,
     communityId,
@@ -202,12 +235,14 @@ async function save(input: SaveInput, current: () => boolean) {
       posts: feed.posts.map((view) => ({ view, row: row(view.manifest.postId) })),
     },
     clips,
+    looked,
   };
   const content = hashText(
       JSON.stringify([
         config,
         state.songs.posts,
         state.clips.map(({ block: _, provedAt: __, ...clip }) => clip),
+        looked,
       ]),
     ),
     last = written.get(store);
@@ -268,7 +303,10 @@ export async function loadCheckedState(
           isHash(clip.published.sha256) &&
           isBlock(clip.block) &&
           Number.isSafeInteger(clip.provedAt),
-      )
+      ) &&
+      (state.looked === undefined ||
+        (!!state.looked && Array.isArray(state.looked.songs) && state.looked.songs.every(text) &&
+          Array.isArray(state.looked.clips) && state.looked.clips.every(text)))
       ? state
       : undefined;
   } catch {

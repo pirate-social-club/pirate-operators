@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
-import { mkdir, mkdtemp, rm, truncate, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, rm, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { request as http } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -10,9 +10,10 @@ import { openCommunityPinExecutor } from "../deploy/linux/community-publication-
 import { communityPinSocket } from "../deploy/linux/community-release-path.ts";
 import { listenCommunityRelease } from "../deploy/linux/community-release-socket.ts";
 import { ensRenewalOverdue } from "../deploy/linux/community-ens-overdue.ts";
+import { backupCopyOverdue, COPY_FUTURE_MS, COPY_OVERDUE_MS, LAST_COMPLETE_COPY, readBackupCopy, recordCompleteCopy } from "../deploy/linux/community-copy-status.ts";
 import { postRoomAfterUpgrade, readPostRoom } from "../deploy/linux/community-post-room.ts";
 import { readFilesystemSpace } from "../deploy/linux/web2-upgrade-space.ts";
-import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, postRoom, readMediaDisk, uploadsLeave } from "../packages/community-media/room.ts";
+import { copyNeeds, DISK_RESERVE, mediaDisk, mediaRoom, POST_ROOM_LOW, postRoom, readMediaDisk, uploadsLeave, WRITE_BACK_ROOM_MIN } from "../packages/community-media/room.ts";
 import { CommunityError } from "../packages/community/common.ts";
 import { VIDEO_HELD_PATH, VIDEO_PIN_PATH } from "../packages/community-media/video-pin.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
@@ -20,7 +21,7 @@ import { BoundMediaProcessor, communityMediaRender } from "../packages/community
 import { MAX_MEDIA_BYTES, MediaError, PUBLIC_RETENTION_MS, sha256 } from "../packages/community-media/validation.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
-import { publicIpfsCache, publicIpfsCacheKey } from "../services/public-ipfs-cache.ts";
+import { publicIpfsCache, publicIpfsCacheKey, waitForSharedDownloadWaiters } from "../services/public-ipfs-cache.ts";
 import { actor, fixture, reviewer } from "./community-media-fixture.ts";
 import { socketFetch } from "./fixtures/community-pin-socket.ts";
 import { communityStorageHost } from "./fixtures/community-storage-host.ts";
@@ -298,6 +299,92 @@ test("the host says that the .eth page was not renewed for two days", async (t) 
   assert.equal(await overdue(false), false);
   await writeFile(file, "{");
   assert.equal(await overdue(true), true);
+});
+
+// Ways to fail: the owner is told of a fresh site or a copy from 48 hours ago,
+// or an update resets the 50-hour clock from installation, or the owner is not
+// told of a copy older than 50 hours, none 50 hours after installation, a time
+// far in the future, or a damaged or unsafe record file.
+test("the host notes complete copies and says when none has left for two days", async (t) => {
+  const folder = await mkdtemp(join(tmpdir(), "copy-status-"));
+  t.after(() => rm(folder, { recursive: true, force: true }));
+  const state = join(folder, "state"), origin = "https://fixture.test", key = join(folder, "readback");
+  await mkdir(state, { mode: 0o700 });
+  let now = Date.UTC(2026, 11, 25, 14, 30);
+  const listener = await listenCommunityRelease(key, origin, async () => new Response(null, { status: 503 }), undefined, folder,
+    false, undefined, undefined, undefined, () => backupCopyOverdue(state, now));
+  t.after(() => listener.close());
+  const ask = async () => (await readMediaDisk({ fetch: (request: Request) => socketFetch(communityPinSocket(key), request) } as Fetcher, origin))!.copyOverdue === true;
+
+  // Before setup writes its original plan, nothing is overdue.
+  assert.deepEqual(await readBackupCopy(state, now), { overdue: false });
+  assert.equal(await ask(), false);
+
+  // Within 50 hours of setup, none yet is not overdue. After 50 hours, it is.
+  await mkdir(join(state, "plans"), { mode: 0o700 });
+  const original = join(state, "plans/web2-original.json");
+  await writeFile(original, "{}", { mode: 0o600 });
+  const installedAt = new Date(now - 48 * 3_600_000);
+  await utimes(original, installedAt, installedAt);
+  assert.deepEqual(await readBackupCopy(state, now), { overdue: false });
+  assert.equal(await ask(), false);
+  const longAgo = new Date(now - COPY_OVERDUE_MS - 1_000);
+  await utimes(original, longAgo, longAgo);
+  assert.deepEqual(await readBackupCopy(state, now), { overdue: true });
+  assert.equal(await ask(), true);
+
+  // Updating the site rewrites web2-upgrade-completed.json and must NOT reset the
+  // 50-hour window counted from installation (web2-original.json).
+  const tenDaysAgo = new Date(now - 10 * 86_400_000);
+  await utimes(original, tenDaysAgo, tenDaysAgo);
+  const upgraded = join(state, "plans/web2-upgrade-completed.json");
+  await writeFile(upgraded, "{}", { mode: 0o600 });
+  const oneMinuteAgo = new Date(now - 60_000);
+  await utimes(upgraded, oneMinuteAgo, oneMinuteAgo);
+  assert.deepEqual(await readBackupCopy(state, now), { overdue: true });
+  assert.equal(await ask(), true);
+  // A recently installed site upgraded 1 minute ago still counts its 50 hours from installation.
+  const fortyHoursAgo = new Date(now - 40 * 3_600_000);
+  await utimes(original, fortyHoursAgo, fortyHoursAgo);
+  assert.deepEqual(await readBackupCopy(state, now), { overdue: false });
+  assert.equal(await ask(), false);
+  assert.deepEqual(await readBackupCopy(state, now + 10 * 3_600_000), { overdue: true });
+
+  // A complete copy clears the overdue signal until 50 hours have passed (so 48h stays quiet).
+  const copiedAt = now - 60_000;
+  await recordCompleteCopy(state, new Date(copiedAt).toISOString(), now);
+  assert.deepEqual(await readBackupCopy(state, now), { at: copiedAt, overdue: false });
+  assert.equal(await ask(), false);
+  now = copiedAt + 48 * 3_600_000;
+  assert.deepEqual(await readBackupCopy(state, now), { at: copiedAt, overdue: false });
+  assert.equal(await ask(), false);
+  now = copiedAt + COPY_OVERDUE_MS - 1;
+  assert.deepEqual(await readBackupCopy(state, now), { at: copiedAt, overdue: false });
+  assert.equal(await ask(), false);
+  now = copiedAt + COPY_OVERDUE_MS;
+  assert.deepEqual(await readBackupCopy(state, now), { at: copiedAt, overdue: true });
+  assert.equal(await ask(), true);
+
+  // A recorded time up to one hour ahead is accepted; more than an hour ahead is not believed.
+  await recordCompleteCopy(state, new Date(now + COPY_FUTURE_MS).toISOString(), now);
+  assert.deepEqual(await readBackupCopy(state, now), { at: now + COPY_FUTURE_MS, overdue: false });
+  assert.equal(await ask(), false);
+  await recordCompleteCopy(state, new Date(now + COPY_FUTURE_MS + 1).toISOString(), now);
+  assert.deepEqual(await readBackupCopy(state, now), { overdue: true, unreadable: true });
+  assert.equal(await ask(), true);
+
+  // A corrupt, world-readable or symlinked record counts as overdue and unreadable.
+  const record = join(state, LAST_COMPLETE_COPY);
+  await writeFile(record, "{", { mode: 0o600 });
+  assert.deepEqual(await readBackupCopy(state, now), { overdue: true, unreadable: true });
+  assert.equal(await ask(), true);
+  await recordCompleteCopy(state, new Date(now).toISOString(), now);
+  await chmod(record, 0o644);
+  assert.deepEqual(await readBackupCopy(state, now), { overdue: true, unreadable: true });
+  await rm(record);
+  await symlink(join(folder, "missing"), record);
+  assert.deepEqual(await readBackupCopy(state, now), { overdue: true, unreadable: true });
+  assert.equal(await ask(), true);
 });
 
 // Ways to fail: uploads fill the disk and the next copy is refused, at once or when the
@@ -644,12 +731,426 @@ test("verified ranges avoid duplicate MP4s and fall back safely after local rete
   );
   assert.ok(await f.media.head(take.renditionKey!));
   assert.equal((await f.play(post.id))?.status, 206);
+  assert.ok(await f.media.head(post.renditionKey!));
+  assert.equal((await f.repository.get(post.id)).renditionTrimmed, undefined);
   assert.equal(
     await f.cache.read(intent.uri, intent.sha256, intent.byteLength),
     undefined,
   );
   f.objects.set(cid, new Uint8Array(intent.byteLength));
+  // Served from the restored local copy even when remote bytes are corrupt.
+  assert.equal((await f.play(post.id))?.status, 206);
+  await f.media.delete(post.renditionKey!);
   assert.equal((await f.play(post.id))?.status, 503);
+});
+
+// Ways restoring a missing published video on playback can go wrong:
+// 1. Overlapping requests (HEAD + ranges) each download the full MP4 again.
+// 2. Subsequent ranges keep hitting storage instead of the restored local copy.
+// 3. A withdrawn, revoked, blocked-author or on-chain-hidden clip comes back
+//    onto disk during a fetch or while bucket.put is in flight.
+// 4. A disk with no upload room writes the video anyway instead of streaming.
+// 5. The 30-day sweep still deletes videos when disk room is available or unread.
+async function waitForBarrier(
+  barrier: Promise<void>,
+  initiating: Promise<unknown>,
+  label: string,
+  timeoutMs = 5_000,
+) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      barrier,
+      initiating.then(
+        () => {
+          throw new Error(`${label} finished before reaching barrier`);
+        },
+        (error) => {
+          throw new Error(`${label} rejected before reaching barrier: ${String(error)}`);
+        },
+      ),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+test("a trimmed video is fetched once across concurrent requests, kept again, and served locally", async (t) => {
+  const f = await videos(t);
+  const post = await f.publish("coalesced_video");
+  const intent = post.videoPost!.video;
+  const cid = intent.uri.slice(7);
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.service.recover();
+  assert.equal(await f.media.head(post.renditionKey!), null);
+  assert.equal((await f.repository.get(post.id)).renditionTrimmed, true);
+
+  let remoteReads = 0;
+  const counts = { fullReads: 0, rangeReads: 0 };
+  const countingBucket = new Proxy(f.media, {
+    get(target, prop) {
+      if (prop === "get") {
+        return async (asked: string, options?: R2GetOptions) => {
+          if (asked === post.renditionKey) {
+            if (options && "range" in options && options.range) counts.rangeReads++;
+            else counts.fullReads++;
+          }
+          return target.get(asked, options);
+        };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  f.service.ports.bucket = countingBucket;
+  const backgroundWork: Promise<unknown>[] = [];
+  f.service.ports.background = (work) => {
+    backgroundWork.push(work);
+  };
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const { transport } = f.service.ports.video!.reads;
+  f.service.ports.video!.reads.transport = async (request) => {
+    remoteReads++;
+    started.resolve();
+    await release.promise;
+    return transport!(request);
+  };
+  const first = f.http(`/api/media/${post.id}/playback`, null, {
+    method: "HEAD",
+  });
+  let second: ReturnType<typeof f.http> | undefined;
+  let third: ReturnType<typeof f.http> | undefined;
+  try {
+    await waitForBarrier(started.promise, first, "first video miss");
+    second = f.http(`/api/media/${post.id}/playback`, null, {
+      headers: { range: "bytes=0-4" },
+    });
+    third = f.http(`/api/media/${post.id}/playback`, null, {
+      headers: { range: "bytes=5-9" },
+    });
+    await waitForSharedDownloadWaiters(countingBucket, 2, 5_000);
+  } finally {
+    release.resolve();
+  }
+  const [headRes, range1, range2] = await Promise.all([first, second!, third!]);
+  await Promise.all(backgroundWork);
+  assert.ok(backgroundWork.length >= 1, "shared download is registered with waitUntil");
+  assert.deepEqual(
+    [headRes?.status, range1?.status, range2?.status],
+    [200, 206, 206],
+  );
+  assert.equal(await range1?.text(), "local");
+  assert.equal(remoteReads, 1, "concurrent misses wait for one fetch");
+  assert.deepEqual(counts, { fullReads: 1, rangeReads: 0 });
+  assert.ok(await f.media.head(post.renditionKey!));
+  assert.equal((await f.repository.get(post.id)).renditionTrimmed, undefined);
+  assert.equal(
+    await f.cache.read(intent.uri, intent.sha256, intent.byteLength),
+    undefined,
+  );
+
+  // Subsequent seeks use the remembered verified copy via range streaming without re-hashing.
+  f.objects.delete(cid);
+  const warm = await f.play(post.id);
+  assert.equal(warm?.status, 206);
+  assert.equal(await warm?.text(), "local");
+  assert.equal(remoteReads, 1);
+  assert.deepEqual(
+    counts,
+    { fullReads: 1, rangeReads: 1 },
+    "seek after write-back must stream from remembered local R2 without re-reading the whole file",
+  );
+});
+
+test("a withdrawn shared video download answers all waiting viewers once without retrying", async (t) => {
+  const f = await videos(t);
+  const post = await f.publish("withdrawn_shared_video");
+  const key = post.renditionKey!;
+  const cid = post.videoPost!.video.uri.slice(7);
+  const savedBytes = f.objects.get(cid)!;
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.service.recover();
+  assert.equal(await f.media.head(key), null);
+
+  let remoteReads = 0;
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const { transport } = f.service.ports.video!.reads;
+  f.service.ports.video!.reads.transport = async (request) => {
+    const url = new URL(request.url);
+    if (url.pathname.slice(6) === cid) {
+      remoteReads++;
+      started.resolve();
+      await release.promise;
+    }
+    return transport!(request);
+  };
+
+  const first = f.http(`/api/media/${post.id}/playback`, null, {
+    headers: { range: "bytes=0-4" },
+  });
+  let second: ReturnType<typeof f.http> | undefined;
+  try {
+    await waitForBarrier(started.promise, first, "first viewer on withdrawn video");
+    second = f.http(`/api/media/${post.id}/playback`, null, {
+      headers: { range: "bytes=5-9" },
+    });
+    await waitForSharedDownloadWaiters(f.media, 1, 5_000);
+    await f.service.withdraw(post.id, actor);
+    f.objects.set(cid, savedBytes);
+  } finally {
+    release.resolve();
+  }
+  const [res1, res2] = await Promise.all([first, second!]);
+  assert.deepEqual([res1?.status, res2?.status], [410, 410]);
+  assert.equal(remoteReads, 1, "waiting viewers must receive the refusal without a second download");
+  assert.equal(await f.media.head(key), null);
+});
+
+test("a withdrawn, revoked, blocked or hidden video never comes back onto disk", async (t) => {
+  for (const kind of ["withdrawn", "revoked", "blocked", "hidden", "put_race"] as const) {
+    await t.test(kind, async (st) => {
+      const f = await videos(st);
+      const post = await f.publish(`gone_${kind}`);
+      const key = post.renditionKey!;
+      f.setNow(f.now() + PUBLIC_RETENTION_MS);
+      await f.service.recover();
+      assert.equal(await f.media.head(key), null);
+
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const { reads } = f.service.ports.video!;
+      const { transport } = reads;
+      const cid = post.videoPost!.video.uri.slice(7);
+      const savedBytes = f.objects.get(cid)!;
+      if (kind !== "put_race") {
+        reads.transport = async (request) => {
+          const url = new URL(request.url);
+          if (url.pathname.slice(6) === cid) {
+            started.resolve();
+            await release.promise;
+          }
+          return transport!(request);
+        };
+      } else {
+        const realBucket = f.ports.bucket;
+        let raced = false;
+        f.ports.bucket = new Proxy(realBucket, {
+          get(target, prop) {
+            if (prop === "put") {
+              return async (...args: Parameters<R2Bucket["put"]>) => {
+                if (!raced && args[0] === key) {
+                  raced = true;
+                  // Withdrawal and local erasure complete before the late put lands.
+                  await f.service.withdraw(post.id, actor);
+                }
+                return target.put(...args);
+              };
+            }
+            const value = Reflect.get(target, prop);
+            return typeof value === "function" ? value.bind(target) : value;
+          },
+        });
+      }
+
+      const playing = f.play(post.id);
+      try {
+        if (kind !== "put_race") {
+          await waitForBarrier(started.promise, playing, `${kind} video fetch`);
+          if (kind === "withdrawn") {
+            await f.service.withdraw(post.id, actor);
+            // Simulate a public gateway still serving cached bytes after unpin.
+            f.objects.set(cid, savedBytes);
+          } else if (kind === "revoked") {
+            f.service.ports.reviewAuthority = async () => true;
+            await f.service.revoke(post.id, reviewer);
+            f.objects.set(cid, savedBytes);
+          } else if (kind === "blocked") {
+            f.service.ports.active = async () => false;
+          } else if (kind === "hidden") {
+            // Hide on-chain while leaving the local D1 row ready and gateway bytes readable.
+            const saved = await f.db
+              .prepare("SELECT revision,state,expires_at,ready_at,body FROM community_media WHERE id=?")
+              .bind(post.id)
+              .first<{ revision: number; state: string; expires_at: number; ready_at: number; body: string }>();
+            await f.service.withdraw(post.id, actor);
+            f.posts.mine();
+            f.objects.set(cid, savedBytes);
+            await f.db
+              .prepare("UPDATE community_media SET revision=?,state=?,expires_at=?,ready_at=?,body=? WHERE id=?")
+              .bind(saved!.revision, saved!.state, saved!.expires_at, saved!.ready_at, saved!.body, post.id)
+              .run();
+          }
+        }
+      } finally {
+        release.resolve();
+      }
+      const response = await playing;
+      if (kind === "hidden") {
+        assert.equal(response?.status, 503);
+        assert.equal(
+          (JSON.parse(await response!.text()) as { error?: string }).error,
+          "video_post_unavailable",
+        );
+      } else {
+        assert.ok(
+          response && (response.status === 404 || response.status === 410),
+          `expected refusal for ${kind}, got ${response?.status}`,
+        );
+      }
+      assert.equal(
+        await f.media.head(key),
+        null,
+        `no local bytes may remain for ${kind}`,
+      );
+    });
+  }
+});
+
+test("without write-back room a missing video still plays without keeping a local copy", async (t) => {
+  const f = await videos(t);
+  const post = await f.publish("no_room_video");
+  const intent = post.videoPost!.video;
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.service.recover();
+  assert.equal(await f.media.head(post.renditionKey!), null);
+  f.service.ports.room = async () => WRITE_BACK_ROOM_MIN + intent.byteLength - 1;
+  const response = await f.play(post.id);
+  assert.equal(response?.status, 206);
+  assert.equal(await response?.text(), "local");
+  assert.equal(await f.media.head(post.renditionKey!), null);
+  assert.equal((await f.repository.get(post.id)).renditionTrimmed, true);
+
+  // At or above 5 GiB + 256 MiB + size, it writes back and stays local.
+  f.service.ports.room = async () => WRITE_BACK_ROOM_MIN + intent.byteLength;
+  const kept = await f.play(post.id);
+  assert.equal(kept?.status, 206);
+  assert.ok(await f.media.head(post.renditionKey!));
+  assert.equal((await f.repository.get(post.id)).renditionTrimmed, undefined);
+});
+
+test("the 30-day rule keeps videos while room stays available or unread, and trims when room is low", async (t) => {
+  const f = await videos(t);
+  const post = await f.publish("room_gated_video");
+  let pinCalls = 0;
+  let readCalls = 0;
+  const video = f.service.ports.video!;
+  const { pin } = video;
+  const { transport } = video.reads;
+  video.pin = async (request) => {
+    pinCalls++;
+    return pin(request);
+  };
+  video.reads.transport = async (request) => {
+    readCalls++;
+    return transport!(request);
+  };
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+
+  // Room above POST_ROOM_LOW: nothing leaves and storage is never asked.
+  f.service.ports.diskRoom = async () => POST_ROOM_LOW;
+  await f.service.recover();
+  assert.ok(await f.media.head(post.renditionKey!));
+  assert.deepEqual([pinCalls, readCalls], [0, 0]);
+
+  // Host did not answer or threw: in doubt it stays.
+  f.service.ports.diskRoom = async () => undefined;
+  await f.service.recover();
+  assert.ok(await f.media.head(post.renditionKey!));
+  f.service.ports.diskRoom = async () => {
+    throw new Error("socket unavailable");
+  };
+  await f.service.recover();
+  assert.ok(await f.media.head(post.renditionKey!));
+  assert.deepEqual([pinCalls, readCalls], [0, 0]);
+
+  // Below POST_ROOM_LOW: trims under the three checks.
+  f.service.ports.diskRoom = async () => POST_ROOM_LOW - 1;
+  await f.service.recover();
+  assert.equal(await f.media.head(post.renditionKey!), null);
+  assert.equal((await f.repository.get(post.id)).renditionTrimmed, true);
+  assert.equal(pinCalls, 2);
+  assert.equal(readCalls, 1);
+});
+
+test("dropping a published video from disk immediately ends its 1-hour warm verification entry", async (t) => {
+  const f = await videos(t);
+  const post = await f.publish("warm_then_dropped");
+  const key = post.renditionKey!;
+  const savedHead = await f.media.head(key);
+  assert.ok(savedHead);
+
+  const counts = { fullReads: 0, rangeReads: 0, headReads: 0 };
+  let corruptWithSameMeta = false;
+  const realBucket = f.media;
+  f.service.ports.bucket = new Proxy(realBucket, {
+    get(target, prop) {
+      if (prop === "head") {
+        return async (asked: string) => {
+          if (asked === key) {
+            counts.headReads++;
+            if (corruptWithSameMeta) return savedHead;
+          }
+          return target.head(asked);
+        };
+      }
+      if (prop === "get") {
+        return async (asked: string, options?: R2GetOptions) => {
+          if (asked === key) {
+            const isRange = Boolean(options && "range" in options && options.range);
+            if (isRange) counts.rangeReads++;
+            else counts.fullReads++;
+            if (corruptWithSameMeta) {
+              const flipped = new Uint8Array(savedHead.size).fill(0xff);
+              return {
+                etag: savedHead.etag,
+                version: savedHead.version,
+                size: savedHead.size,
+                body: new Response(flipped).body!,
+              } as unknown as R2ObjectBody;
+            }
+          }
+          return target.get(asked, options);
+        };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+
+  // 1. Advance past retention first, then warm #702's 1-hour entry so the drop
+  // and post-drop check stay strictly inside that 1-hour window.
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  assert.equal((await f.play(post.id))?.status, 206);
+  assert.deepEqual([counts.fullReads, counts.rangeReads], [1, 0]);
+  assert.equal((await f.play(post.id))?.status, 206);
+  assert.deepEqual([counts.fullReads, counts.rangeReads], [1, 1]);
+
+  // 2. Dropping the local copy 1 second later ends the 1-hour warm entry immediately.
+  f.setNow(f.now() + 1_000);
+  f.service.ports.diskRoom = async () => POST_ROOM_LOW - 1;
+  await f.service.recover();
+  assert.equal(await realBucket.head(key), null);
+
+  // 3. One second after dropping (still strictly inside the 1-hour TTL) with corrupt bytes
+  // reusing the old ETag/version/size, HEAD and GET must not use the dropped warm entry.
+  f.setNow(f.now() + 1_000);
+  counts.fullReads = 0;
+  counts.rangeReads = 0;
+  counts.headReads = 0;
+  corruptWithSameMeta = true;
+  const headRes = await f.http(`/api/media/${post.id}/playback`, null, { method: "HEAD" });
+  assert.equal(headRes?.status, 200);
+  assert.deepEqual([counts.headReads, counts.rangeReads, counts.fullReads], [0, 0, 1]);
+
+  corruptWithSameMeta = false;
+  const restored = await f.play(post.id);
+  assert.equal(restored?.status, 206);
+  assert.equal(await restored?.text(), "local");
 });
 
 // How deleting the local copy after 30 days can still lose a video:

@@ -1,5 +1,7 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { fn } from "storybook/test";
+import type { PostingStep } from "../api-contract.ts";
+import { inArabic } from "../../test/story-language.ts";
 import { PostedSong } from "./reference/src/features/posts/song-submission/posted-song.tsx";
 import type { SongSubmissionItem } from "./reference/src/features/posts/song-submission/song-submission-store.tsx";
 
@@ -322,6 +324,136 @@ export const PostedNotListed: Story = {
           submissionId: baseItem.submissionId,
           phase: "publish",
           reasonCode: "publication_posted",
+        },
+      }}
+    />
+  ),
+};
+
+const songSteps = (states: readonly PostingStep["state"][], startedAt: number | null = 10_000): PostingStep[] =>
+  (["checking", "saving", "registering", "publishing", "timing"] as const).map((key, index) => ({
+    key,
+    state: states[index]!,
+    startedAt: states[index] === "todo" ? null : startedAt,
+  }));
+
+export const WaitingToStart: Story = {
+  render: () => (
+    <PostedSongScreen
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing",
+          submissionId: baseItem.submissionId,
+          phase: "reserve",
+          reasonCode: "community_registration_confirming",
+          steps: songSteps(["todo", "todo", "todo", "todo", "todo"]),
+          observedAt: 20_000,
+        },
+      }}
+    />
+  ),
+};
+
+export const SavingAndRegistering: Story = {
+  render: () => (
+    <PostedSongScreen
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing",
+          submissionId: baseItem.submissionId,
+          phase: "analysis",
+          steps: songSteps(["done", "current", "current", "todo", "todo"]),
+          observedAt: 20_000,
+        },
+      }}
+    />
+  ),
+};
+
+export const SavingAndRegisteringArabic: Story = {
+  beforeEach: inArabic,
+  render: () => (
+    <PostedSongScreen
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing",
+          submissionId: baseItem.submissionId,
+          phase: "analysis",
+          steps: songSteps(["done", "current", "current", "todo", "todo"]),
+          observedAt: 20_000,
+        },
+      }}
+    />
+  ),
+};
+
+export const GeneratingKaraokeTiming: Story = {
+  render: () => (
+    <PostedSongScreen
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing",
+          submissionId: baseItem.submissionId,
+          phase: "publish",
+          postHref: "/#song-" + "0x" + "4".repeat(64),
+          steps: songSteps(["done", "done", "done", "done", "current"]),
+          observedAt: 12_000,
+        },
+      }}
+    />
+  ),
+};
+
+export const WaitingForFees: Story = {
+  render: () => (
+    <PostedSongScreen
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing",
+          submissionId: baseItem.submissionId,
+          phase: "publish",
+          reasonCode: "publication_fee_exceeds_cap",
+          steps: songSteps(["done", "done", "done", "waiting", "todo"]),
+          observedAt: 20_000,
+        },
+      }}
+    />
+  ),
+};
+
+export const SlowerThanUsual: Story = {
+  render: () => (
+    <PostedSongScreen
+      item={{
+        ...baseItem,
+        view: {
+          status: "processing",
+          submissionId: baseItem.submissionId,
+          phase: "analysis",
+          steps: songSteps(["done", "done", "current", "todo", "todo"], 1_000),
+          observedAt: 120_000,
+        },
+      }}
+    />
+  ),
+};
+
+export const PostedKaraokeBeingMade: Story = {
+  render: () => (
+    <PostedSongScreen
+      item={{
+        ...baseItem,
+        view: {
+          status: "published",
+          submissionId: baseItem.submissionId,
+          postId: "0x" + "4".repeat(64),
+          postHref: "/#song-" + "0x" + "4".repeat(64),
+          karaokePending: true,
         },
       }}
     />

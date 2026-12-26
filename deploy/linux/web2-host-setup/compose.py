@@ -40,14 +40,24 @@ class ComposeSteps(WriterSteps):
             for name in [*names, *files]:
                 self.h.own(Path(folder) / name)
                 size += (Path(folder) / name).lstat().st_size
-        done = self.node("web2-host-compose-cli.ts", "--action", "return-place", "--request", self.request("return-place", {
-            "opened": str(opened), "copySha256": self.c["returning"]["copySha256"], "state": str(self.state), "keys": str(self.keys),
-            "setup": str(self.root), "hostname": self.c["hostname"], "serverIpv4": self.c["serverIpv4"], "oldServer": typed,
-            "migrationPlan": str(Path(self.done["tools"]) / "migration-plan.json"),
-            **({"hnsHostname": self.c["hnsHostname"]} if "hnsHostname" in self.c else {})}), seconds=900 + size // SLOWEST_DISK)
+        manifest = self.inbox / "release-build-manifest.json"
+        this_release = json.loads(manifest.read_bytes())["sourceHead"] if manifest.is_file() else None
+        try:
+            done = self.node("web2-host-compose-cli.ts", "--action", "return-place", "--request", self.request("return-place", {
+                "opened": str(opened), "copySha256": self.c["returning"]["copySha256"], "state": str(self.state), "keys": str(self.keys),
+                "setup": str(self.root), "hostname": self.c["hostname"], "serverIpv4": self.c["serverIpv4"], "oldServer": typed,
+                "migrationPlan": str(Path(self.done["tools"]) / "migration-plan.json"),
+                **({"sourceHead": this_release} if this_release else {}),
+                **({"hnsHostname": self.c["hnsHostname"]} if "hnsHostname" in self.c else {})}), seconds=900 + size // SLOWEST_DISK)
+        except Stop as stop:
+            if stop.report.get("reason") == "community_return_chain_unreadable":
+                raise Stop("return_chain_unreadable",
+                           next="The site's chain provider did not answer for network 6343; nothing was placed and the opened copy was kept.")
+            raise
         if "otherRelease" in done:
-            raise Stop("return_other_release", copyRelease=done["otherRelease"]["copy"] or "unknown",
-                       thisRelease=json.loads((self.inbox / "release-build-manifest.json").read_bytes())["sourceHead"],
+            raise Stop("return_other_release",
+                       copyRelease=done["otherRelease"]["copy"] or done["otherRelease"].get("copyState") or "missing",
+                       thisRelease=this_release or "unknown",
                        remedy="Nothing is in place yet. The opened copy, with every key of the community in the clear, is still on this server. "
                               "Delete it with the command in deleteCopy. Then send the copy to an empty server and run setup there with the "
                               "release that it came from. Upgrade when the community is back.",
@@ -56,6 +66,14 @@ class ComposeSteps(WriterSteps):
             raise Stop("return_other_name", old=done["otherName"], chosen=self.c["hnsHostname"],
                        next="The community had another Handshake name than the choices file says. Nothing is in place yet. "
                             "Remove hnsHostname from the choices file and run setup again. Setup takes the old name and its key from the copy.")
+        if "releaseWarning" in done:
+            warn = done["releaseWarning"]
+            print(json.dumps({
+                "warning": "return_release_unknown",
+                "copyRelease": warn["copyRelease"],
+                "thisRelease": warn["thisRelease"],
+                **({k: warn[k] for k in ("copyReleaseSha256", "thisReleaseSha256") if k in warn}),
+            }), flush=True)
         return {**done, "chosen": self.c.get("hnsHostname")}
 
     def names_back(self):

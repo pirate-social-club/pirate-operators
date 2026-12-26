@@ -16,7 +16,7 @@ export interface CommunityClientConfig {
 /** One thing a member can open. `at` is when it happened, in Unix milliseconds. */
 /** The parts of the site's work in the background. */
 export type MaintenanceJob =
-  | "authority" | "drawing" | "lost_posts" | "song_manifests" | "media" | "media_space" | "ens_page" | "posts" | "live_posts" | "live_storage" | "replay_cleanup"
+  | "authority" | "drawing" | "lost_posts" | "song_manifests" | "media" | "media_space" | "ens_page" | "backup_copy" | "posts" | "live_posts" | "live_storage" | "replay_cleanup"
   | "upload_cleanup" | "sign_in_cleanup" | "practice_cleanup" | "study_history" | "study" | "karaoke" | "rewards";
 export type CommunityNotification = Readonly<{ id: string; at: number }> &
   (
@@ -34,6 +34,14 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
     | Readonly<{ kind: "posting_funds_low" }>
     /** Only for the operator: the speech service was refused lately. */
     | Readonly<{ kind: "speech_refused" }>
+    /** Only for the rewards operator: a prize was claimed and waits for payment. */
+    | Readonly<{ kind: "prize_claimed"; amountAtomic: string; tokenDecimals: number }>
+    /** Only for the operator: the Filebase storage plan is full (HTTP 402), so posts wait. */
+    | Readonly<{ kind: "storage_plan_full" }>
+    /** Only for the operator: posts have waited over 30 minutes for Filebase storage. */
+    | Readonly<{ kind: "storage_waiting" }>
+    /** Only for the operator: a song has waited longer than an hour for its check. */
+    | Readonly<{ kind: "song_check_waiting" }>
   );
 /** GET /api/notifications: the signed-in member's own list, newest first. */
 export interface CommunityNotifications {
@@ -49,9 +57,17 @@ export interface CreatorConnectionView {
 }
 export interface CommunitySessionView {
   authenticated: true;
+  /** Present when the server verified full community configuration for this
+   * session; omitted on slow-chain/degraded or older servers so sign-in falls
+   * back to a full refresh. */
+  communityId?: string;
   authorId: string;
   mossAddress: string;
   csrf: string;
+  /** Session expiry time in Unix milliseconds. */
+  expiresAt?: number;
+  /** Remaining session lifetime in milliseconds, measured on the server. */
+  expiresInMs?: number;
   /** Preserved for the deferred creator connection; the launch client ignores it. */
   creator: { evmAddress: string; verifiedAt: number } | null;
   /** Preserved for the deferred creator connection; the launch client ignores it. */
@@ -172,11 +188,13 @@ export interface PublicSongView {
   transactionHash: string;
   lyricsText?: string;
   /** What names this song in Study and Dance, from its published manifest.
-   * `lyricRevision` is there when Study can open it. */
+   * `lyricRevision` is there when Study can open it; `study: false` when its
+   * lyrics have fewer than four Study lines. */
   practice?: {
     readonly chainId: number;
     readonly postsContract: string;
     readonly lyricRevision?: number;
+    readonly study?: false;
   };
 }
 export interface PublicLivePostView {
@@ -224,7 +242,18 @@ export interface CommunityUploadView {
   state: string;
   jobId: string | null;
 }
+/** Unix milliseconds. Null means the step has no recorded start. */
+export interface PostingStep {
+  key: "checking" | "saving" | "registering" | "publishing" | "timing" | "converting";
+  state: "todo" | "current" | "waiting" | "done" | "failed" | "stopped" | "unavailable";
+  startedAt: number | null;
+}
 export interface CommunityJobView {
+  steps?: PostingStep[];
+  observedAt?: number;
+  /** Receipt confirmation can precede the end of the catalogue job. */
+  postedAt?: number;
+  publishedAt?: number;
   schema: "pirate.publication-job-view/1";
   jobId: string;
   submissionId: string;
@@ -233,8 +262,8 @@ export interface CommunityJobView {
   catalog?: {state:"pending"|"complete";stage:string};
   /** Finished steps of this job. Absent once it has stopped. */
   progress?: { completed: number; total: number };
-  /** The chain has confirmed this post. The server never takes it back. The
-   * community may not list the song yet: only the phase "published" says so. */
+  /** The chain has confirmed this post. The community may not list it yet.
+   * A lost block puts it back in publication. */
   posted?: true;
   errorCode: string | null;
   resumable: boolean;

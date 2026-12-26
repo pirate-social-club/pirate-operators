@@ -282,8 +282,12 @@ const save = (vault: Awaited<ReturnType<typeof setup>>["vault"], token: string, 
 // is saved as the first one, or found right by a file that the lost site had removed.
 for (const replaced of [true, false])
   test(`after a return ${replaced ? "the first new token stands in for the replaced ones of" : "the only token has the same number as on"} the lost server`, async (t) => {
-    const f = await setup(t);
-    if (replaced) await save(f.vault, "offline-fixture", 1);
+    const key = (pair: string, bucket: string) => Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
+    const firstKey = key("FIRST", "community-files");
+    const secondKey = key("SECOND", "community-files");
+    const otherBucketKey = key("OTHER", "other-files");
+    const f = await setup(t, bytes, firstKey);
+    if (replaced) await save(f.vault, firstKey, 1);
     f.provider.loseAdd = true;
     assert.equal((await f.run()).status, 202);
 
@@ -292,10 +296,11 @@ for (const replaced of [true, false])
     if (replaced) await assert.rejects(run(), /media_storage_credential_missing/);
     assert.deepEqual(await save(vault, "wrong-bucket", null), { state: "other-bucket" });
     assert.equal(await vault.activeGeneration(), null);
-    assert.deepEqual(await save(vault, "offline-fixture", null), { state: "saved", generation: first, recovered: false });
-    // The provider refuses this one for the files of the community.
-    assert.deepEqual(await save(vault, "another-bucket", first), { state: "saved", generation: first + 1, recovered: false });
+    assert.deepEqual(await save(vault, firstKey, null), { state: "saved", generation: first, recovered: false });
+    assert.deepEqual(await save(vault, otherBucketKey, first), { state: "other-bucket", bucket: "community-files" });
+    assert.deepEqual(await save(vault, secondKey, first), { state: "saved", generation: first + 1, recovered: false });
     assert.equal((await run()).status, 200);
+    f.provider.accepted = secondKey;
     assert.deepEqual(await (await run(true)).json(), { removed: true });
     assert.deepEqual([f.provider.adds, f.provider.removals, f.provider.retained], [1, 1, false]);
   });
@@ -364,6 +369,82 @@ for (const retained of [true, false])
     assert.equal(journal.prepare("SELECT count(*) AS n FROM pin_removals_impossible").get()!.n, 1);
   });
 
+test("a running site with stored files refuses another bucket with nothing written, accepts the same bucket, and says try again if the key agent is silent", async (t) => {
+  const key = (pair: string, bucket: string) => Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
+  const firstKey = key("FIRST", "community-files");
+  const sameBucketKey = key("SECOND", "community-files");
+  const otherBucketKey = key("THIRD", "other-files");
+  const f = await setup(t, bytes, firstKey);
+  assert.equal((await f.run()).status, 200);
+  const vaultDir = join(dirname(dirname(f.journalPath)), "community-media-vault");
+  const beforeFiles = (await readdir(vaultDir)).sort();
+
+  // Another bucket and an unparseable key are refused before beforeCommit or any disk write.
+  let staged = 0;
+  const checkRefused = async (candidate: string) => {
+    const out = await f.vault.checkAndSave({
+      requestId: crypto.randomUUID().replaceAll("-", ""),
+      token: candidate,
+      baseGeneration: 1,
+      beforeCommit: async () => { staged++; },
+    });
+    assert.deepEqual(out, { state: "other-bucket", bucket: "community-files" });
+  };
+  await checkRefused(otherBucketKey);
+  await checkRefused("a-key-of-another-shape");
+  assert.equal(staged, 0, "beforeCommit must not run when another bucket is refused");
+  assert.equal(await f.vault.activeGeneration(), 1);
+  assert.deepEqual((await readdir(vaultDir)).sort(), beforeFiles, "nothing may be written to the vault");
+  // oldStorageGone is refused on a running site.
+  await assert.rejects(
+    save(f.vault, otherBucketKey, 1, true),
+    /media_storage_input_invalid/,
+  );
+
+  // When the key agent is silent, checking the active bucket returns unavailable ("try again"), not other-bucket.
+  const silentVault = await openCommunityMediaVault({
+    stateRoot: dirname(dirname(f.journalPath)),
+    lease: f.lease,
+    channel: { ...f.channel, withKey: async () => { throw new Error("key_agent_silent"); } },
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId,
+    send: f.send,
+  });
+  t.after(() => silentVault.dispose());
+  for (const candidate of [otherBucketKey, sameBucketKey]) {
+    assert.deepEqual(
+      await silentVault.checkAndSave({
+        requestId: crypto.randomUUID().replaceAll("-", ""),
+        token: candidate,
+        baseGeneration: 1,
+        beforeCommit: async () => { staged++; },
+      }),
+      { state: "unavailable", unreadable: true },
+    );
+  }
+  assert.equal(staged, 0);
+  assert.equal(await f.vault.activeGeneration(), 1);
+  assert.deepEqual((await readdir(vaultDir)).sort(), beforeFiles);
+
+  // A new key of the same bucket is accepted, and after a return "not found" from it ends a removal as on launch.
+  assert.deepEqual(await save(f.vault, sameBucketKey, 1), { state: "saved", generation: 2, recovered: false });
+  assert.equal(await f.vault.activeGeneration(), 2);
+  const ret = await comeBack(t, f, true);
+  assert.deepEqual(await save(ret.vault, "wrong-bucket", null), { state: "other-bucket" });
+  f.provider.accepted = sameBucketKey;
+  assert.equal((await save(ret.vault, sameBucketKey, null)).state, "saved");
+  f.provider.retained = false;
+  assert.deepEqual(await (await ret.run(true)).json(), { removed: true });
+
+  // When the saved key itself has an unreadable shape on a site with stored files, replacing refuses with unreadable ("try again").
+  const opaque = await setup(t, bytes, "offline-fixture");
+  assert.equal((await opaque.run()).status, 200);
+  assert.deepEqual(await save(opaque.vault, otherBucketKey, 1), { state: "unavailable", unreadable: true });
+  assert.deepEqual(await save(opaque.vault, sameBucketKey, 1), { state: "unavailable", unreadable: true });
+  assert.equal(await opaque.vault.activeGeneration(), 1);
+});
+
 test("the word of the owner does not count if the token sees the files of the lost site", async (t) => {
   const f = await setup(t);
   assert.equal((await f.run()).status, 200);
@@ -377,24 +458,22 @@ test("the word of the owner does not count if the token sees the files of the lo
 // place of the member; a key of another bucket is asked, and its "not pinned" ends the
 // removal or its own file with the same content is removed; a key whose bucket cannot be
 // read counts as one of the same bucket; a lost answer to the new key leaves it open.
-test("a removal goes through the key that replaced an ended one, and never through one of another bucket", async (t) => {
+test("a removal goes through the key that replaced an ended one, and another bucket is refused", async (t) => {
   const key = (pair: string, bucket: string) => Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
   const old = key("FIRST", "community-files"), other = key("SECOND", "other-files"), next = key("THIRD", "community-files");
   const f = await setup(t, bytes, old);
   assert.equal((await f.run()).status, 200);
-  // The account's pair was rotated, and every bucket now answers only to its new key.
-  await save(f.vault, other, 1);
+  // Another bucket and an unreadable shape are refused before saving.
+  assert.deepEqual(await save(f.vault, other, 1), { state: "other-bucket", bucket: "community-files" });
+  assert.deepEqual(await save(f.vault, "a-key-of-another-shape", 1), { state: "other-bucket", bucket: "community-files" });
   f.provider.asked = [];
   for (const retained of [true, false]) {
     Object.assign(f.provider, { accepted: other, retained });
     await assert.rejects(f.run(post, true));
   }
-  await save(f.vault, "a-key-of-another-shape", 2);
-  f.provider.accepted = "a-key-of-another-shape";
-  await assert.rejects(f.run(post, true));
   assert.deepEqual([new Set(f.provider.asked), f.provider.removals], [new Set([old]), 0]);
 
-  await save(f.vault, next, 3);
+  assert.deepEqual(await save(f.vault, next, 1), { state: "saved", generation: 2, recovered: false });
   Object.assign(f.provider, { accepted: next, retained: true, loseRemove: true });
   await assert.rejects(f.run(post, true), /lost remove/);
   await f.restart();
@@ -402,15 +481,14 @@ test("a removal goes through the key that replaced an ended one, and never throu
   assert.deepEqual([f.provider.removals, f.provider.retained], [1, false]);
 });
 
-// Ways to fail: only the newest key is compared, so the one between it and the ended key,
-// which still opens the bucket, is passed over.
-test("a removal uses the newest key of its own bucket, also when a later key names another", async (t) => {
+// Ways to fail: a rotated key of the same bucket is ignored, or another bucket is saved after it.
+test("a removal uses the newest key of its own bucket, and a later key for another bucket is refused", async (t) => {
   const key = (pair: string, bucket: string) => Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
   const old = key("FIRST", "community-files"), next = key("SECOND", "community-files"), other = key("THIRD", "other-files");
   const f = await setup(t, bytes, old);
   assert.equal((await f.run()).status, 200);
-  await save(f.vault, next, 1);
-  await save(f.vault, other, 2);
+  assert.deepEqual(await save(f.vault, next, 1), { state: "saved", generation: 2, recovered: false });
+  assert.deepEqual(await save(f.vault, other, 2), { state: "other-bucket", bucket: "community-files" });
   f.provider.asked = [];
   Object.assign(f.provider, { accepted: next, retained: true });
   assert.deepEqual(await (await f.run(post, true)).json(), { removed: true });
@@ -955,14 +1033,24 @@ test("the service checks closing configuration even for a signed no-cost removal
 
 // Ways to fail: the question waits behind a slow removal, or a removal behind the
 // question; the installed service does not know the question; it adds or removes.
-test("whether the storage has a video is answered while a removal is under way", async (t) => {
+test("whether the storage has a video is answered while a removal is under way", { timeout: 60_000 }, async (t) => {
   const f = await setup(t), { provider } = f;
   await f.run();
   const { service } = await mountedRelease(f, true);
   const begun = Promise.withResolvers<void>(), finish = Promise.withResolvers<Response>();
   provider.remove = () => (begun.resolve(), finish.promise);
   const removal = f.run(post, true);
-  await begun.promise;
+  t.after(async () => {
+    finish.resolve(Response.json({ Pins: [cid] }));
+    await Promise.race([
+      removal.catch(() => {}),
+      new Promise<void>((resolve) => setTimeout(resolve, 10_000).unref()),
+    ]);
+  });
+  await Promise.race([
+    begun.promise,
+    new Promise<never>((_, reject) => setTimeout(() => reject(Error("removal did not begin in time")), 10_000).unref()),
+  ]);
   const held = await service(await videoPinRequest(config, publisher, post, "video", intent, undefined, "held"));
   assert.deepEqual([held.status, await held.json()], [200, { storage: "held" }]);
   provider.retained = false;
@@ -1198,7 +1286,10 @@ test("operator reconciles one mounted 202 across restart without another buy", a
   const { listenCommunityRelease } = await import("../deploy/linux/community-release-socket.ts");
   const { communityPinSocket } = await import("../deploy/linux/community-release-path.ts");
   const { socketFetch } = await import("./fixtures/community-pin-socket.ts");
-  const f = await setup(t);
+  const fbKey = (pair: string, bucket: string) => Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
+  const firstKey = fbKey("FIRST", "community-files");
+  const nextKey = fbKey("NEXT", "community-files");
+  const f = await setup(t, bytes, firstKey);
   const { service, attachment, deployment } = await mountedRelease(f, true);
   const root = dirname(dirname(f.journalPath));
   const key = join(root, "readback");
@@ -1222,7 +1313,7 @@ test("operator reconciles one mounted 202 across restart without another buy", a
   const pending = f.reservations();
   const rotated = await f.vault.checkAndSave({
     requestId: crypto.randomUUID().replaceAll("-", ""),
-    token: "next-offline-fixture",
+    token: nextKey,
     baseGeneration: 1,
   });
   assert.equal(rotated.state, "saved");
@@ -1373,4 +1464,1405 @@ test("a removal that was already sent ends by itself with the real answer for a 
   const lookups = f.provider.lookups;
   assert.equal((await f.run(post, true)).status, 200);
   assert.equal(f.provider.lookups, lookups);
+});
+
+// Ways to fail: a returned site samples only the newest three rows so removing
+// the two newest videos after the copy falsely refuses its own bucket; it asks
+// for roots one by one or all at once; or an unanswered provider check is
+// treated as "other-bucket" and offers "Old storage is gone".
+test("after a return the site samples across kinds and ages, checks a few at a time, and treats an unanswered provider as try again", async (t) => {
+  const f = await setup(t);
+  const root = dirname(dirname(dirname(f.journalPath)));
+  const at = (...parts: string[]) => join(root, "return-sampled", ...parts);
+  for (const sub of [
+    "opened/state/wizard/community-pin-journal",
+    "opened/keys",
+    "opened/setup/public",
+    "state/maintenance",
+    "state/data",
+    "state/plans",
+    "state/wizard",
+    "state/service",
+    "keys",
+    "setup/public",
+  ]) {
+    await mkdir(at(sub), { recursive: true, mode: 0o700 });
+  }
+  const db = new DatabaseSync(at("opened/state/wizard/community-pin-journal/pin-journal.sqlite"));
+  db.exec(
+    "CREATE TABLE funded_pins(operation_id TEXT PRIMARY KEY, intent_json TEXT, state TEXT, created_at INTEGER);" +
+      "CREATE TABLE pin_credentials(operation_id TEXT PRIMARY KEY, generation INTEGER);" +
+      "CREATE TABLE video_pin_removals(operation_id TEXT PRIMARY KEY, completed INTEGER);",
+  );
+  const videos: { videoCid: string; manifestCid: string }[] = [];
+  for (let i = 1; i <= 6; i++) {
+    const vid = await preparePin(new TextEncoder().encode(`video-bytes-${i}`), "video/mp4");
+    const man = await preparePin(new TextEncoder().encode(JSON.stringify({ video: i })), "application/json");
+    db.prepare("INSERT INTO funded_pins VALUES(?,?,?,?)").run(`vid-${i}`, JSON.stringify(vid), "confirmed", i * 10);
+    db.prepare("INSERT INTO pin_credentials VALUES(?,?)").run(`vid-${i}`, 1);
+    db.prepare("INSERT INTO funded_pins VALUES(?,?,?,?)").run(`man-${i}`, JSON.stringify(man), "confirmed", i * 10 + 1);
+    db.prepare("INSERT INTO pin_credentials VALUES(?,?)").run(`man-${i}`, 1);
+    videos.push({ videoCid: vid.uri.slice(7), manifestCid: man.uri.slice(7) });
+  }
+  db.close();
+  await writeFile(
+    at("opened/state/wizard/web2-wizard-original.json"),
+    JSON.stringify({
+      schema: "pirate.web2-wizard-original/1",
+      revision: 1,
+      phase: "running",
+      enrollment: { operations: [{ kind: "registration", state: "consumed" }] },
+    }),
+    { mode: 0o600 },
+  );
+  await writeFile(at("opened/setup/public/identities.json"), "{}", { mode: 0o600 });
+  await placeCommunityReturn({
+    opened: at("opened"),
+    copySha256: "b".repeat(64),
+    state: at("state"),
+    keys: at("keys"),
+    setup: at("setup"),
+  });
+
+  const returnedTokens = JSON.parse(
+    await readFile(at("state/wizard/community-media-vault/returned-tokens.json"), "utf8"),
+  ) as { roots: string[] };
+  assert.equal(returnedTokens.roots.length, 12, "a fair number of files across kinds and ages must be sampled");
+  assert.ok(returnedTokens.roots.includes(videos[0]!.videoCid), "oldest video must be sampled");
+  assert.ok(returnedTokens.roots.includes(videos[0]!.manifestCid), "oldest manifest must be sampled");
+  assert.ok(returnedTokens.roots.includes(videos[5]!.videoCid), "newest video must be sampled");
+  assert.ok(returnedTokens.roots.includes(videos[5]!.manifestCid), "newest manifest must be sampled");
+
+  // Simulate removing the two newest videos (4 pins) after the copy.
+  const surviving = new Set(
+    videos.slice(0, 4).flatMap((v) => [v.videoCid, v.manifestCid]),
+  );
+  let active = 0;
+  let maxConcurrent = 0;
+  let askedRoots: string[] = [];
+  let failOnCall = 0;
+  const resetTrace = (failAt = 0) => {
+    active = 0;
+    maxConcurrent = 0;
+    askedRoots = [];
+    failOnCall = failAt;
+  };
+  const send = async (request: Request): Promise<Response> => {
+    const url = new URL(request.url);
+    const token = request.headers.get("authorization")?.slice("Bearer ".length) ?? "";
+    if (url.pathname === "/api/v0/pin/ls" && !url.searchParams.has("arg")) {
+      return filebasePinLs(url, []);
+    }
+    const arg = url.searchParams.get("arg") ?? "";
+    askedRoots.push(arg);
+    const callNo = askedRoots.length;
+    active++;
+    maxConcurrent = Math.max(maxConcurrent, active);
+    try {
+      // Yield across a microtask + timer so concurrent batch calls overlap deterministically without waiting in real time.
+      await Promise.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (failOnCall > 0 && callNo === failOnCall) {
+        return new Response("provider down", { status: 503 });
+      }
+      if (token === "same-bucket" && surviving.has(arg)) {
+        return filebasePinLs(url, [arg]);
+      }
+      return filebaseMissing(arg);
+    } finally {
+      active--;
+    }
+  };
+
+  const vault = await openCommunityMediaVault({
+    stateRoot: at("state/wizard"),
+    lease: f.lease,
+    channel: f.channel,
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId,
+    send,
+  });
+  t.after(() => vault.dispose());
+
+  // Provider outage on a later batch (after batch 1 returned missing) must say "unavailable" (try again), never "other-bucket".
+  resetTrace(5);
+  assert.deepEqual(await save(vault, "wrong-bucket", null), { state: "unavailable" });
+  assert.equal(askedRoots.length, 6, "must stop after the batch where the provider failed");
+  assert.ok(maxConcurrent > 1 && maxConcurrent <= 3, `expected small batch concurrency 2..3, got ${maxConcurrent}`);
+
+  // Even with oldStorageGone=true, an unanswered provider must never commit oldBucketGone.
+  resetTrace(5);
+  assert.deepEqual(await save(vault, "wrong-bucket", null, true), { state: "unavailable" });
+  assert.equal(await vault.activeGeneration(), null);
+
+  // Only when all 12 sampled files definitely report missing does the site return "other-bucket".
+  resetTrace(0);
+  assert.deepEqual(await save(vault, "wrong-bucket", null), { state: "other-bucket" });
+  assert.equal(askedRoots.length, 12, "must check every sampled root before refusing as other-bucket");
+  assert.ok(maxConcurrent > 1 && maxConcurrent <= 3, `expected small batch concurrency 2..3, got ${maxConcurrent}`);
+  assert.equal(await vault.activeGeneration(), null);
+
+  // The real bucket (missing the two newest videos removed after the copy) succeeds on the first small batch.
+  resetTrace(0);
+  assert.deepEqual(await save(vault, "same-bucket", null), { state: "saved", generation: 1, recovered: false });
+  assert.equal(askedRoots.length, 3, "must stop after the first small batch finds a surviving file");
+});
+
+// Ways to fail: HTTP 402 on a video or song pin is hidden from /v1/media-room,
+// flickers when freeRefusedPin resets the row after 10 minutes, disappears on
+// restart, or stays stuck after Filebase accepts a pin or the post is removed.
+test("Filebase HTTP 402 surfaces storagePlanFullAt over the host socket across restarts and refusal resets, and clears on success or removal", async (t) => {
+  const { listenCommunityRelease } = await import("../deploy/linux/community-release-socket.ts");
+  const { communityPinSocket } = await import("../deploy/linux/community-release-path.ts");
+  const { readMediaDisk } = await import("../packages/community-media/room.ts");
+  const { REFUSAL_PAUSE_MS } = await import("../deploy/linux/community-video-pins.ts");
+  const { socketFetch } = await import("./fixtures/community-pin-socket.ts");
+
+  const host = await communityStorageHost(installationId);
+  t.after(() => host.close());
+  let now = Date.now();
+  let full = true;
+  let retained = false;
+  const send = async (req: Request): Promise<Response> => {
+    const url = new URL(req.url);
+    if (url.pathname === "/api/v0/pin/ls") {
+      return filebasePinLs(url, retained ? [cid] : []);
+    }
+    if (url.pathname === "/api/v0/add") {
+      if (full) return new Response(JSON.stringify({ Message: "plan limit reached" }), { status: 402 });
+      retained = true;
+      return Response.json({ Hash: cid });
+    }
+    if (url.pathname === "/api/v0/pin/rm") {
+      retained = false;
+      return Response.json({ Pins: [cid] });
+    }
+    assert.equal(url.pathname, "/ipfs/" + cid);
+    return new Response(bytes);
+  };
+  const stateRoot = join(host.root, "pins");
+  const vault = await openCommunityMediaVault({
+    stateRoot,
+    lease: host.lease,
+    channel: host.channel,
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId,
+    send,
+  });
+  t.after(() => vault.dispose());
+  await vault.checkAndSave({
+    requestId: crypto.randomUUID().replaceAll("-", ""),
+    token: "plan-token",
+    baseGeneration: null,
+  });
+  const openPins = () =>
+    openCommunityPinExecutor({
+      stateRoot,
+      lease: host.lease,
+      vault,
+      installationId,
+      send,
+      now: () => now,
+    });
+  let pins = await openPins();
+  t.after(() => pins.close());
+
+  const key = join(host.root, "readback");
+  const listener = await listenCommunityRelease(
+    key,
+    config.app.origin,
+    async () => new Response(null, { status: 404 }),
+    undefined,
+    host.root,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => pins.storagePlanFull(),
+  );
+  t.after(() => listener.close());
+  const askDisk = () =>
+    readMediaDisk(
+      { fetch: (req: Request) => socketFetch(communityPinSocket(key), req) } as Fetcher,
+      config.app.origin,
+    );
+
+  // Healthy before any HTTP 402.
+  assert.equal((await askDisk())?.storagePlanFullAt, undefined);
+
+  // First video pin hits HTTP 402 -> storagePlanFullAt surfaces over /v1/media-room.
+  const grant = windowGrant(Math.floor(now / 1000) - 60, Math.floor(now / 1000) + 7200);
+  const fullAt = now;
+  const first = await pins.video(await request(post), config, grant, async () => {});
+  assert.equal(first.status, 503);
+  assert.equal((await askDisk())?.storagePlanFullAt, fullAt);
+
+  // Surviving a host process restart: re-seeded from funded_pins + pin_adds_sent without any new stored form.
+  await pins.close();
+  pins = await openPins();
+  assert.equal((await askDisk())?.storagePlanFullAt, fullAt);
+
+  // After 10 minutes freeRefusedPin resets the pin to prepared (503 { state: "absent" }), keeping the same timestamp (no flicker).
+  now = fullAt + REFUSAL_PAUSE_MS + 1;
+  const freed1 = await pins.video(await request(post), config, grant, async () => {});
+  assert.equal(freed1.status, 503);
+  assert.deepEqual(await freed1.json(), { state: "absent" });
+  assert.equal((await askDisk())?.storagePlanFullAt, fullAt);
+
+  // Resending while still full hits 402 again and keeps the original timestamp.
+  const second402 = await pins.video(await request(post), config, grant, async () => {});
+  assert.equal(second402.status, 503);
+  assert.deepEqual(await second402.json(), { state: "refused" });
+  assert.equal((await askDisk())?.storagePlanFullAt, fullAt);
+
+  // Once the plan is raised and Filebase accepts the next retry, storagePlanFullAt clears immediately.
+  now += REFUSAL_PAUSE_MS + 1;
+  const freed2 = await pins.video(await request(post), config, grant, async () => {});
+  assert.equal(freed2.status, 503);
+  assert.deepEqual(await freed2.json(), { state: "absent" });
+  full = false;
+  assert.equal((await pins.video(await request(post), config, grant, async () => {})).status, 200);
+  assert.equal((await askDisk())?.storagePlanFullAt, undefined);
+
+  // If a second post hits 402 and is then removed, storagePlanFullAt clears without needing another add.
+  full = true;
+  now += 60_000;
+  const secondFullAt = now;
+  assert.equal((await pins.video(await request(second), config, grant, async () => {})).status, 503);
+  assert.equal((await askDisk())?.storagePlanFullAt, secondFullAt);
+  assert.equal((await pins.video(await request(second, true), config, grant, async () => {})).status, 200);
+  assert.equal((await askDisk())?.storagePlanFullAt, undefined);
+});
+
+// Ways to fail:
+// 1. A deleted (404/400) or suspended/full (402) bucket maps to "unavailable"
+//    ("Couldn't reach Filebase") instead of "declined" with its reason.
+// 2. hasStoredFiles in community-media-bootstrap.ts counts old rows from a
+//    given-up bucket, trapping an empty replacement bucket after oldStorageGone.
+test("deleted or suspended buckets are declined (not unreachable) and given-up buckets do not lock an empty replacement", async (t) => {
+  const key = (pair: string, bucket: string) => Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
+  const keyA = key("KEYA", "bucket-alpha");
+  const keyB = key("KEYB", "bucket-beta");
+  const keyC = key("KEYC", "bucket-gamma");
+
+  const host = await communityStorageHost(installationId);
+  t.after(() => host.close());
+  let pinLsStatus = 200;
+  const send = async (req: Request): Promise<Response> => {
+    const url = new URL(req.url);
+    if (url.pathname === "/api/v0/pin/ls") {
+      if (pinLsStatus === 200) return filebasePinLs(url, []);
+      if (pinLsStatus === 0) throw new Error("network_down");
+      return new Response(JSON.stringify({ Message: `status ${pinLsStatus}` }), { status: pinLsStatus });
+    }
+    return new Response(null, { status: 404 });
+  };
+  const stateRoot = join(host.root, "pins");
+  const vault = await openCommunityMediaVault({
+    stateRoot,
+    lease: host.lease,
+    channel: host.channel,
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId,
+    send,
+  });
+  t.after(() => vault.dispose());
+
+  // On save: 404/400 -> bucket-refused, 402 -> plan-full, 401/403 -> declined, 408/429/503/network -> unavailable.
+  for (const [status, expected] of [
+    [404, { state: "declined", reason: "bucket-refused" }],
+    [400, { state: "declined", reason: "bucket-refused" }],
+    [402, { state: "declined", reason: "plan-full" }],
+    [401, { state: "declined" }],
+    [403, { state: "declined" }],
+    [408, { state: "unavailable" }],
+    [429, { state: "unavailable" }],
+    [503, { state: "unavailable" }],
+    [0, { state: "unavailable" }],
+  ] as const) {
+    pinLsStatus = status;
+    assert.deepEqual(await save(vault, keyA, null), expected, `checkAndSave status ${status}`);
+  }
+
+  // Save a healthy key, then recheck against deleted (404), full (402), and unreachable (503).
+  pinLsStatus = 200;
+  assert.deepEqual(await save(vault, keyA, null), { state: "saved", generation: 1, recovered: false });
+
+  pinLsStatus = 404;
+  assert.deepEqual(await vault.recheckActive(), { state: "declined", reason: "bucket-refused" });
+  assert.equal((await vault.status())?.observation.outcome, "declined");
+
+  pinLsStatus = 402;
+  assert.deepEqual(await vault.recheckActive(), { state: "declined", reason: "plan-full" });
+  assert.equal((await vault.status())?.observation.outcome, "unavailable");
+
+  pinLsStatus = 503;
+  assert.deepEqual(await vault.recheckActive(), { state: "unavailable" });
+  assert.equal((await vault.status())?.observation.outcome, "unavailable");
+
+  // Returned site gives up bucket 1 (which has confirmed rows in funded_pins and setup_pins):
+  // the new empty bucket 2 must NOT be locked by gen 1's rows until gen 2 itself stores a file.
+  const f = await setup(t, bytes, keyA);
+  assert.equal((await f.run()).status, 200);
+  const ret = await comeBack(t, f, false);
+  // Seed gen 1 setup_pins in the returned state too, plus a gen 1 pin_credentials row for every funded_pins row.
+  const setupDir = join(ret.stateRoot, "web2-configuration-pins");
+  await mkdir(setupDir, { recursive: true, mode: 0o700 });
+  const setupDb = new DatabaseSync(join(setupDir, "configuration-pins.sqlite"));
+  setupDb.exec(
+    "CREATE TABLE setup_pins(operation_id TEXT PRIMARY KEY, uri TEXT, generation INTEGER, state TEXT, provider_receipt_json TEXT, result_json TEXT, created_at INTEGER)",
+  );
+  setupDb
+    .prepare("INSERT INTO setup_pins VALUES('rev1','ipfs://bafyrev1',1,'confirmed',NULL,'{\"retained\":true}',1)")
+    .run();
+  setupDb.close();
+  // Give up old bucket -> saves gen 2 (keyB) with oldBucketGone.
+  f.provider.retained = false;
+  f.provider.kept = [];
+  f.provider.accepted = keyB;
+  assert.equal((await save(ret.vault, keyB, null, true)).state, "saved");
+  assert.equal(await ret.vault.goneThrough(), 1);
+  // Replacing empty gen 2 (keyB) with a different bucket (keyC) must succeed because gen 1 was given up.
+  f.provider.accepted = keyC;
+  assert.deepEqual(await save(ret.vault, keyC, 2), { state: "saved", generation: 3, recovered: false });
+
+  // Once gen 3 actually stores a setup pin, the site locks to bucket-gamma (keyC) and refuses another bucket.
+  const setupDb2 = new DatabaseSync(join(setupDir, "configuration-pins.sqlite"));
+  setupDb2
+    .prepare("INSERT INTO setup_pins VALUES('rev2','ipfs://bafyrev2',3,'confirmed',NULL,'{\"retained\":true}',2)")
+    .run();
+  setupDb2.close();
+  f.provider.accepted = keyB;
+  assert.deepEqual(await save(ret.vault, keyB, 3), { state: "other-bucket", bucket: "bucket-gamma" });
+});
+
+// Ways to fail:
+// 1. An "unavailable" observation from Settings Check during an outage halts
+//    songs and videos forever instead of re-probing when storage returns.
+// 2. Ten waiting posts send ten probes or write new observation files while
+//    Filebase stays down, or hold the add/remove or video serialization locks
+//    during the probe.
+// 3. A "declined" observation (wrong key / wrong bucket) or a wrong-bucket
+//    replacement stops staying refused.
+// 4. Waiting posts on unavailable/declined storage stay silent instead of
+//    surfacing storageWaitingAt and clearing when they move on.
+test("unavailable observation probes at most once a minute outside locks, writes no file while down, recovers waiting songs and videos without restart, and keeps wrong buckets and declined keys refused", async (t) => {
+  const { listenCommunityRelease } = await import("../deploy/linux/community-release-socket.ts");
+  const { communityPinSocket } = await import("../deploy/linux/community-release-path.ts");
+  const { readMediaDisk } = await import("../packages/community-media/room.ts");
+  const { socketFetch } = await import("./fixtures/community-pin-socket.ts");
+
+  const key = (pair: string, bucket: string) =>
+    Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
+  const keyAlpha = key("ALPHA", "bucket-alpha");
+  const keyBeta = key("BETA", "bucket-beta");
+
+  const host = await communityStorageHost(installationId);
+  t.after(() => host.close());
+
+  let nowMs = Date.now();
+  let pinLsStatus = 200;
+  let pinLsCalls = 0;
+  let probeBarrier: { entered: () => void; release: Promise<void> } | undefined;
+  const storedPins = new Map<string, Uint8Array>();
+
+  const send = async (req: Request): Promise<Response> => {
+    const url = new URL(req.url);
+    if (url.origin === "https://rpc.filebase.io") {
+      if (url.pathname === "/api/v0/pin/ls") {
+        if (!url.searchParams.has("arg")) {
+          pinLsCalls++;
+          if (probeBarrier) {
+            const current = probeBarrier;
+            probeBarrier = undefined;
+            current.entered();
+            await current.release;
+          }
+        }
+        if (pinLsStatus !== 200) {
+          return new Response(JSON.stringify({ Message: `status ${pinLsStatus}` }), { status: pinLsStatus });
+        }
+        return filebasePinLs(url, storedPins.keys());
+      }
+      if (url.pathname === "/api/v0/add") {
+        const file = (await req.formData()).get("file") as File;
+        const buf = new Uint8Array(await file.arrayBuffer());
+        const mediaType = (file.type || "application/json") as "audio/mpeg" | "video/mp4" | "application/json";
+        const computed = await preparePin(buf, mediaType);
+        const addedCid = computed.uri.slice(7);
+        storedPins.set(addedCid, buf);
+        return Response.json({ Hash: addedCid });
+      }
+      if (url.pathname === "/api/v0/pin/rm") {
+        const target = url.searchParams.get("arg")!;
+        storedPins.delete(target);
+        return Response.json({ Pins: [target] });
+      }
+    }
+    const target = url.pathname.slice(6);
+    const data = storedPins.get(target);
+    return data ? new Response(Uint8Array.from(data)) : new Response(null, { status: 404 });
+  };
+
+  const stateRoot = join(host.root, "pins");
+  const vault = await openCommunityMediaVault({
+    stateRoot,
+    lease: host.lease,
+    channel: host.channel,
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId,
+    send,
+    now: () => Math.floor(nowMs / 1000),
+  });
+  t.after(() => vault.dispose());
+
+  const observationFiles = async () =>
+    (await readdir(join(stateRoot, "community-media-vault"))).filter((name) =>
+      name.includes("-observation-"),
+    );
+
+  assert.deepEqual(await save(vault, keyAlpha, null), { state: "saved", generation: 1, recovered: false });
+
+  const openPins = () =>
+    openCommunityPinExecutor({
+      stateRoot,
+      lease: host.lease,
+      vault,
+      installationId,
+      send,
+      now: () => nowMs,
+    });
+  let pins = await openPins();
+  t.after(() => pins.close());
+
+  const socketKey = join(host.root, "readback-outage");
+  const listener = await listenCommunityRelease(
+    socketKey,
+    config.app.origin,
+    async () => new Response(null, { status: 404 }),
+    undefined,
+    host.root,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => pins.storagePlanFull(),
+    () => pins.storageWaiting(),
+  );
+  t.after(() => listener.close());
+  const askDisk = () =>
+    readMediaDisk(
+      { fetch: (req: Request) => socketFetch(communityPinSocket(socketKey), req) } as Fetcher,
+      config.app.origin,
+    );
+
+  // Store one song first so bucket-alpha is locked as the site's bucket.
+  const seedAudio = new TextEncoder().encode("seed-song-audio");
+  const seedIntent = await preparePin(seedAudio, "audio/mpeg");
+  const seedGrant = { sha256: hashText("seed-song-grant"), period: "2026-12", maximumAdds: 4 };
+  assert.equal(
+    (await pins.pin(hashText("seed-song-op"), seedGrant, seedIntent, seedAudio, "execute")).state,
+    "confirmed",
+  );
+
+  // Settings "Check again" during a Filebase outage saves outcome: "unavailable".
+  pinLsStatus = 503;
+  assert.deepEqual(await vault.recheckActive(), { state: "unavailable" });
+  assert.equal((await vault.status())?.observation.outcome, "unavailable");
+  assert.equal((await observationFiles()).length, 1);
+  assert.equal((await askDisk())?.storageWaitingAt, undefined, "no waiting post yet");
+
+  const realNowSec = Math.floor(Date.now() / 1000);
+  const bigGrant: OwnerBudgetGrant = {
+    schema: "pirate.owner-publishing-grant/1",
+    sha256: "",
+    communityId: config.communityId,
+    communityOrigin: config.app.origin,
+    ownerWallet,
+    policy,
+    destination: {
+      chainId: 6343,
+      postsContract: config.postsContract,
+      publisher: config.publisher,
+    },
+    validFrom: realNowSec - 60,
+    expiresAt: realNowSec + 7200,
+    limits: {
+      songs: 10,
+      pinAdds: 30,
+      pinBytes: "200000",
+      recognitionRequests: 10,
+      postFeeWei: "1",
+    },
+  };
+  bigGrant.sha256 = ownerGrantDigest(bigGrant);
+
+  // Prepare 5 waiting songs + 5 waiting videos (10 waiting posts total).
+  const waitingSongs = await Promise.all(
+    Array.from({ length: 5 }, async (_, i) => {
+      const data = new TextEncoder().encode(`waiting-song-${i}`);
+      return {
+        op: hashText(`waiting-song-op-${i}`),
+        grant: { sha256: hashText(`waiting-song-grant-${i}`), period: "2026-12", maximumAdds: 4 },
+        bytes: data,
+        intent: await preparePin(data, "audio/mpeg"),
+      };
+    }),
+  );
+  const waitingVideos = await Promise.all(
+    Array.from({ length: 5 }, async (_, i) => {
+      const data = new TextEncoder().encode(`waiting-video-${i}`);
+      return {
+        postId: hashText(`waiting-video-post-${i}`),
+        bytes: data,
+        intent: await preparePin(data, "video/mp4"),
+      };
+    }),
+  );
+
+  // Pause the single automatic Filebase probe mid-flight to verify locks are NOT held.
+  let enteredProbe!: () => void;
+  let releaseProbe!: () => void;
+  const probeEntered = new Promise<void>((resolve) => { enteredProbe = resolve; });
+  probeBarrier = {
+    entered: enteredProbe,
+    release: new Promise<void>((resolve) => { releaseProbe = resolve; }),
+  };
+  t.after(() => releaseProbe());
+
+  pinLsCalls = 0;
+  const waitStartedAt = nowMs;
+  const attemptAllTen = async () => {
+    const videoReqs = await Promise.all(
+      waitingVideos.map((v) =>
+        videoPinRequest(config, publisher, v.postId, "video", v.intent, v.bytes),
+      ),
+    );
+    return Promise.allSettled([
+      ...waitingVideos.map((_v, index) =>
+        pins.video(videoReqs[index]!, config, bigGrant, async () => {}),
+      ),
+      ...waitingSongs.map((s) => pins.pin(s.op, s.grant, s.intent, s.bytes, "execute")),
+    ]);
+  };
+
+  const firstWave = attemptAllTen();
+  await probeEntered;
+
+  // While the outage probe is paused, video removals do not wait behind videoPins' tail
+  // and song removals do not fail with early_pin_removal_busy.
+  const removeWhileProbing = await pins.video(
+    await request(hashText("remove-during-probe"), true),
+    config,
+    bigGrant,
+    async () => {},
+  );
+  assert.equal(removeWhileProbing.status, 200);
+  assert.deepEqual(await removeWhileProbing.json(), { removed: true });
+  await assert.rejects(
+    pins.remove(
+      new Request(config.app.origin + "/v1/owner-releases/pin/remove", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: "{}",
+      }),
+      {
+        origin: config.app.origin,
+        ownerGrant: bigGrant,
+        pairings: [],
+        currentConfiguration: async () => config,
+      },
+    ),
+    (error: unknown) => !(error instanceof CommunityError && error.code === "early_pin_removal_busy"),
+    "outage probe must run outside the add/remove gate",
+  );
+
+  releaseProbe();
+  const firstResults = await firstWave;
+  assert.equal(firstResults.length, 10);
+  for (const res of firstResults) {
+    assert.equal(res.status, "rejected");
+    assert.match(String(res.reason), /community_storage_access_unconfirmed/);
+  }
+  assert.equal(pinLsCalls, 1, "ten concurrent waiting posts must ask Filebase at most once");
+  assert.equal((await observationFiles()).length, 1, "repeated unavailable answer writes no new file");
+  assert.equal((await askDisk())?.storageWaitingAt, waitStartedAt);
+  assert.equal((await askDisk())?.storagePlanFullAt, undefined);
+
+  // Within the same minute (59s later): ten more attempts ask Filebase zero times.
+  nowMs += 59_000;
+  const midResults = await attemptAllTen();
+  for (const res of midResults) assert.equal(res.status, "rejected");
+  assert.equal(pinLsCalls, 1, "no second probe before one full minute has passed");
+  assert.equal((await observationFiles()).length, 1);
+
+  // After one full minute (60s) while still down: exactly one probe, still no new file.
+  nowMs += 1_000;
+  const minuteResults = await attemptAllTen();
+  for (const res of minuteResults) assert.equal(res.status, "rejected");
+  assert.equal(pinLsCalls, 2, "exactly one probe per minute across ten waiting posts");
+  assert.equal((await observationFiles()).length, 1, "still no new file while unavailable persists");
+
+  // Filebase comes back WITHOUT restarting and WITHOUT pressing Check again:
+  // waiting song and video recover by themselves and clear storageWaitingAt.
+  nowMs += 60_000;
+  pinLsStatus = 200;
+  const recoveredSong = await pins.pin(
+    waitingSongs[0]!.op,
+    waitingSongs[0]!.grant,
+    waitingSongs[0]!.intent,
+    waitingSongs[0]!.bytes,
+    "execute",
+  );
+  assert.equal(recoveredSong.state, "confirmed");
+  const recoveredVideo = await pins.video(
+    await videoPinRequest(
+      config,
+      publisher,
+      waitingVideos[0]!.postId,
+      "video",
+      waitingVideos[0]!.intent,
+      waitingVideos[0]!.bytes,
+    ),
+    config,
+    bigGrant,
+    async () => {},
+  );
+  assert.equal(recoveredVideo.status, 200);
+  assert.equal((await vault.status())?.observation.outcome, "ok");
+  assert.equal((await observationFiles()).length, 2, "changed answer saves one new observation file");
+  assert.equal((await askDisk())?.storageWaitingAt, undefined, "storageWaitingAt clears once storage recovers");
+
+  // Wrong bucket replacement is still refused.
+  assert.deepEqual(await save(vault, keyBeta, 1), { state: "other-bucket", bucket: "bucket-alpha" });
+
+  // One 403 and one 404 between two 503 outages during automatic probing must
+  // write NO observation file and leave "unavailable" (posting stays blocked
+  // meanwhile), so returning to 200 recovers without a Check press or restart.
+  pinLsStatus = 503;
+  assert.deepEqual(await vault.recheckActive(), { state: "unavailable" });
+  assert.equal((await observationFiles()).length, 3);
+
+  pinLsCalls = 0;
+  const transientWaitAt = nowMs;
+  for (const [index, status] of ([403, 404, 503] as const).entries()) {
+    pinLsStatus = status;
+    if (index > 0) nowMs += 60_000;
+    await assert.rejects(
+      pins.pin(
+        waitingSongs[1]!.op,
+        waitingSongs[1]!.grant,
+        waitingSongs[1]!.intent,
+        waitingSongs[1]!.bytes,
+        "execute",
+      ),
+      /community_storage_access_unconfirmed/,
+      `status ${status} must stay refused during auto-probe`,
+    );
+    assert.equal(pinLsCalls, index + 1);
+    assert.equal((await vault.status())?.observation.outcome, "unavailable", `status ${status} must not write declined`);
+    assert.equal((await observationFiles()).length, 3, `status ${status} must write no observation file`);
+    assert.equal((await askDisk())?.storageWaitingAt, transientWaitAt);
+  }
+  // Storage answers 200 again after 503 -> 403 -> 404 -> 503: waiting song recovers automatically.
+  nowMs += 60_000;
+  pinLsStatus = 200;
+  assert.equal(
+    (
+      await pins.pin(
+        waitingSongs[1]!.op,
+        waitingSongs[1]!.grant,
+        waitingSongs[1]!.intent,
+        waitingSongs[1]!.bytes,
+        "execute",
+      )
+    ).state,
+    "confirmed",
+  );
+  assert.equal((await vault.status())?.observation.outcome, "ok");
+  assert.equal((await observationFiles()).length, 4);
+  assert.equal((await askDisk())?.storageWaitingAt, undefined);
+
+  // Explicit owner "Check again" on 404 DOES save "declined", and "declined"
+  // stays refused with ZERO auto-probes even after 2 minutes and a restart.
+  pinLsStatus = 404;
+  assert.deepEqual(await vault.recheckActive(), { state: "declined", reason: "bucket-refused" });
+  assert.equal((await vault.status())?.observation.outcome, "declined");
+  assert.equal((await observationFiles()).length, 5);
+
+  pinLsStatus = 200;
+  pinLsCalls = 0;
+  const declinedWaitAt = nowMs;
+  await assert.rejects(
+    pins.pin(
+      waitingSongs[2]!.op,
+      waitingSongs[2]!.grant,
+      waitingSongs[2]!.intent,
+      waitingSongs[2]!.bytes,
+      "execute",
+    ),
+    /community_storage_access_unconfirmed/,
+  );
+  assert.equal((await askDisk())?.storageWaitingAt, declinedWaitAt);
+
+  nowMs += 120_000;
+  await pins.close();
+  pins = await openPins();
+  assert.equal((await askDisk())?.storageWaitingAt, declinedWaitAt);
+  await assert.rejects(
+    pins.pin(
+      waitingSongs[2]!.op,
+      waitingSongs[2]!.grant,
+      waitingSongs[2]!.intent,
+      waitingSongs[2]!.bytes,
+      "execute",
+    ),
+    /community_storage_access_unconfirmed/,
+  );
+  await assert.rejects(
+    pins.video(
+      await videoPinRequest(
+        config,
+        publisher,
+        waitingVideos[1]!.postId,
+        "video",
+        waitingVideos[1]!.intent,
+        waitingVideos[1]!.bytes,
+      ),
+      config,
+      bigGrant,
+      async () => {},
+    ),
+    /community_storage_access_unconfirmed/,
+  );
+  assert.equal(pinLsCalls, 0, "declined observation must never auto-probe Filebase");
+});
+
+// Ways to fail:
+// 1. HTTP 402 at Check saves "declined" on disk so raising the plan never
+//    resumes posting without pressing Check again, with or without a restart.
+// 2. When owner Check or startup saw 402 first, waiting posts get plan_full = 0
+//    instead of 1 and never surface storagePlanFullAt.
+// 3. Clearing a storage wait on /api/v0/add HTTP 200 before confirmation resets
+//    or drops the wait when reconcilePin fails, or misses 404/408/429 on pin/ls.
+test("HTTP 402 at Check saves unavailable, surfaces storagePlanFullAt when Check saw it first, resumes posting after plan raise with and without restart, and keeps waits until confirmation", async (t) => {
+  const { listenCommunityRelease } = await import("../deploy/linux/community-release-socket.ts");
+  const { communityPinSocket } = await import("../deploy/linux/community-release-path.ts");
+  const { readMediaDisk } = await import("../packages/community-media/room.ts");
+  const { socketFetch } = await import("./fixtures/community-pin-socket.ts");
+
+  const host = await communityStorageHost(installationId);
+  t.after(() => host.close());
+
+  let nowMs = Date.now();
+  let pinLsStatus = 200;
+  let pinLsArgStatus = 200;
+  let pinLsCalls = 0;
+  const storedPins = new Map<string, Uint8Array>();
+
+  const send = async (req: Request): Promise<Response> => {
+    const url = new URL(req.url);
+    if (url.origin === "https://rpc.filebase.io") {
+      if (url.pathname === "/api/v0/pin/ls") {
+        if (url.searchParams.has("arg")) {
+          if (pinLsArgStatus !== 200) {
+            return new Response(JSON.stringify({ Message: `reconcile ${pinLsArgStatus}` }), { status: pinLsArgStatus });
+          }
+          return filebasePinLs(url, storedPins.keys());
+        }
+        pinLsCalls++;
+        if (pinLsStatus !== 200) {
+          return new Response(JSON.stringify({ Message: `pin/ls ${pinLsStatus}` }), { status: pinLsStatus });
+        }
+        return filebasePinLs(url, storedPins.keys());
+      }
+      if (url.pathname === "/api/v0/add") {
+        const file = (await req.formData()).get("file") as File;
+        const buf = new Uint8Array(await file.arrayBuffer());
+        const mediaType = (file.type || "application/json") as "audio/mpeg" | "video/mp4" | "application/json";
+        const addedCid = (await preparePin(buf, mediaType)).uri.slice(7);
+        storedPins.set(addedCid, buf);
+        return Response.json({ Hash: addedCid });
+      }
+    }
+    const target = url.pathname.slice(6);
+    const data = storedPins.get(target);
+    return data ? new Response(Uint8Array.from(data)) : new Response(null, { status: 404 });
+  };
+
+  const stateRoot = join(host.root, "pins");
+  const openVault = () =>
+    openCommunityMediaVault({
+      stateRoot,
+      lease: host.lease,
+      channel: host.channel,
+      keyRef: "community-media",
+      keyGeneration: 1,
+      installationId,
+      send,
+      now: () => Math.floor(nowMs / 1000),
+    });
+  let vault = await openVault();
+  t.after(() => vault.dispose());
+  assert.deepEqual(await save(vault, "check-402-token", null), { state: "saved", generation: 1, recovered: false });
+
+  const openPins = () =>
+    openCommunityPinExecutor({
+      stateRoot,
+      lease: host.lease,
+      vault,
+      installationId,
+      send,
+      now: () => nowMs,
+    });
+  let pins = await openPins();
+  t.after(() => pins.close());
+
+  const socketKey = join(host.root, "readback-check-402");
+  const listener = await listenCommunityRelease(
+    socketKey,
+    config.app.origin,
+    async () => new Response(null, { status: 404 }),
+    undefined,
+    host.root,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => pins.storagePlanFull(),
+    () => pins.storageWaiting(),
+  );
+  t.after(() => listener.close());
+  const askDisk = () =>
+    readMediaDisk(
+      { fetch: (req: Request) => socketFetch(communityPinSocket(socketKey), req) } as Fetcher,
+      config.app.origin,
+    );
+
+  const realNowSec = Math.floor(Date.now() / 1000);
+  const bigGrant: OwnerBudgetGrant = {
+    schema: "pirate.owner-publishing-grant/1",
+    sha256: "",
+    communityId: config.communityId,
+    communityOrigin: config.app.origin,
+    ownerWallet,
+    policy,
+    destination: {
+      chainId: 6343,
+      postsContract: config.postsContract,
+      publisher: config.publisher,
+    },
+    validFrom: realNowSec - 60,
+    expiresAt: realNowSec + 7200,
+    limits: {
+      songs: 10,
+      pinAdds: 30,
+      pinBytes: "200000",
+      recognitionRequests: 10,
+      postFeeWei: "1",
+    },
+  };
+  bigGrant.sha256 = ownerGrantDigest(bigGrant);
+
+  // 1. Owner presses Check first when Filebase answers 402: reply says plan-full,
+  //    saved observation is "unavailable", and waiting posts get plan_full = 1.
+  pinLsStatus = 402;
+  assert.deepEqual(await vault.recheckActive(), { state: "declined", reason: "plan-full" });
+  assert.equal((await vault.status())?.observation.outcome, "unavailable");
+
+  pinLsCalls = 0;
+  const fullCheckAt = nowMs;
+  const song1Bytes = new TextEncoder().encode("check-402-song-1");
+  const song1Intent = await preparePin(song1Bytes, "audio/mpeg");
+  const song1Op = hashText("check-402-song-1-op");
+  const song1Grant = { sha256: hashText("check-402-song-1-grant"), period: "2026-12", maximumAdds: 4 };
+  await assert.rejects(
+    pins.pin(song1Op, song1Grant, song1Intent, song1Bytes, "execute"),
+    /community_storage_access_unconfirmed/,
+  );
+  assert.equal(pinLsCalls, 1);
+  assert.equal((await askDisk())?.storagePlanFullAt, fullCheckAt, "waiting post after Check 402 must surface storagePlanFullAt");
+  assert.equal((await askDisk())?.storageWaitingAt, undefined);
+
+  // A second post within the same minute also gets plan_full = 1 without another probe.
+  const vid1Bytes = new TextEncoder().encode("check-402-video-1");
+  const vid1Intent = await preparePin(vid1Bytes, "video/mp4");
+  const vid1Post = hashText("check-402-video-1-post");
+  await assert.rejects(
+    pins.video(
+      await videoPinRequest(config, publisher, vid1Post, "video", vid1Intent, vid1Bytes),
+      config,
+      bigGrant,
+      async () => {},
+    ),
+    /community_storage_access_unconfirmed/,
+  );
+  assert.equal(pinLsCalls, 1);
+  assert.equal((await askDisk())?.storagePlanFullAt, fullCheckAt);
+
+  // Plan is raised WITHOUT restart and WITHOUT pressing Check again: within a minute, posts go on.
+  pinLsStatus = 200;
+  nowMs += 60_000;
+  assert.equal((await pins.pin(song1Op, song1Grant, song1Intent, song1Bytes, "execute")).state, "confirmed");
+  assert.equal(
+    (
+      await pins.video(
+        await videoPinRequest(config, publisher, vid1Post, "video", vid1Intent, vid1Bytes),
+        config,
+        bigGrant,
+        async () => {},
+      )
+    ).status,
+    200,
+  );
+  assert.equal((await vault.status())?.observation.outcome, "ok");
+  assert.equal((await askDisk())?.storagePlanFullAt, undefined);
+
+  // 2. Check sees 402, service restarts while still 402 (startup probe runs first),
+  //    waiting post still gets plan_full = 1 during cooldown, then plan is raised + restart -> recovers.
+  nowMs += 60_000;
+  pinLsStatus = 402;
+  assert.deepEqual(await vault.recheckActive(), { state: "declined", reason: "plan-full" });
+  assert.equal((await vault.status())?.observation.outcome, "unavailable");
+
+  await pins.close();
+  vault.dispose();
+  vault = await openVault();
+  pins = await openPins();
+
+  // Startup probe runs before any waiting post arrives and sees 402 (discards reason like repairWeb2ConfigurationPins).
+  pinLsCalls = 0;
+  await vault.recheckIfUnavailable(nowMs);
+  assert.equal(pinLsCalls, 1);
+  assert.equal((await vault.status())?.observation.outcome, "unavailable");
+
+  const fullAfterStartupAt = nowMs;
+  const vid2Bytes = new TextEncoder().encode("check-402-video-2");
+  const vid2Intent = await preparePin(vid2Bytes, "video/mp4");
+  const vid2Post = hashText("check-402-video-2-post");
+  await assert.rejects(
+    pins.video(
+      await videoPinRequest(config, publisher, vid2Post, "video", vid2Intent, vid2Bytes),
+      config,
+      bigGrant,
+      async () => {},
+    ),
+    /community_storage_access_unconfirmed/,
+  );
+  assert.equal(pinLsCalls, 1, "post within cooldown must reuse startup probe's plan-full reason");
+  assert.equal((await askDisk())?.storagePlanFullAt, fullAfterStartupAt);
+  assert.equal((await askDisk())?.storageWaitingAt, undefined);
+
+  // Plan is raised and host restarts: startup recheckIfUnavailable recovers to "ok" and post goes on without Check.
+  pinLsStatus = 200;
+  await pins.close();
+  vault.dispose();
+  vault = await openVault();
+  pins = await openPins();
+  await vault.recheckIfUnavailable(nowMs);
+  assert.equal((await vault.status())?.observation.outcome, "ok");
+  assert.equal(
+    (
+      await pins.video(
+        await videoPinRequest(config, publisher, vid2Post, "video", vid2Intent, vid2Bytes),
+        config,
+        bigGrant,
+        async () => {},
+      )
+    ).status,
+    200,
+  );
+  assert.equal((await askDisk())?.storagePlanFullAt, undefined);
+
+  // 3. Note 1: a wait clears ONLY on confirmation (not on /api/v0/add 200 before reconcilePin),
+  //    and 404, 408, 429 on reconcilePin's pin/ls count as waiting.
+  nowMs += 60_000;
+  const keepWaitAt = nowMs;
+  const keepBytes = new TextEncoder().encode("reconcile-keeps-original-wait-at");
+  const keepIntent = await preparePin(keepBytes, "audio/mpeg");
+  const keepOp = hashText("reconcile-keeps-original-wait-op");
+  const keepGrant = { sha256: hashText("reconcile-keeps-original-wait-grant"), period: "2026-12", maximumAdds: 4 };
+  pinLsStatus = 503;
+  await assert.rejects(
+    pins.pin(keepOp, keepGrant, keepIntent, keepBytes, "execute"),
+    /community_storage_access_unconfirmed/,
+  );
+  assert.equal((await askDisk())?.storageWaitingAt, keepWaitAt);
+
+  // Add succeeds with HTTP 200, but reconcilePin fails with 404: wait must NOT clear or reset its timestamp.
+  nowMs += 60_000;
+  pinLsStatus = 200;
+  pinLsArgStatus = 404;
+  assert.deepEqual(await pins.pin(keepOp, keepGrant, keepIntent, keepBytes, "execute"), { state: "uncertain" });
+  assert.equal((await askDisk())?.storageWaitingAt, keepWaitAt, "add 200 before confirmation must not clear or reset wait timestamp");
+
+  pinLsArgStatus = 200;
+  assert.equal((await pins.pin(keepOp, keepGrant, keepIntent, keepBytes, "reconcile")).state, "confirmed");
+  assert.equal((await askDisk())?.storageWaitingAt, undefined);
+
+  for (const status of [404, 408, 429] as const) {
+    nowMs += 60_000;
+    const waitAt = nowMs;
+    const recBytes = new TextEncoder().encode(`reconcile-status-${status}`);
+    const recIntent = await preparePin(recBytes, "audio/mpeg");
+    const recOp = hashText(`reconcile-status-op-${status}`);
+    const recGrant = { sha256: hashText(`reconcile-status-grant-${status}`), period: "2026-12", maximumAdds: 4 };
+    pinLsArgStatus = status;
+    assert.deepEqual(await pins.pin(recOp, recGrant, recIntent, recBytes, "execute"), { state: "uncertain" });
+    assert.equal((await askDisk())?.storageWaitingAt, waitAt, `reconcilePin HTTP ${status} must count as waiting`);
+
+    // A later retry that still fails keeps the original timestamp.
+    nowMs += 60_000;
+    assert.deepEqual(await pins.pin(recOp, recGrant, recIntent, recBytes, "reconcile"), { state: "uncertain" });
+    assert.equal((await askDisk())?.storageWaitingAt, waitAt);
+
+    // Confirming clears the wait.
+    pinLsArgStatus = 200;
+    assert.equal((await pins.pin(recOp, recGrant, recIntent, recBytes, "reconcile")).state, "confirmed");
+    assert.equal((await askDisk())?.storageWaitingAt, undefined);
+  }
+});
+
+// Ways to fail:
+// 1. HTTP 402 on /api/v0/pin/ls fails without setting storagePlanFullAt.
+// 2. A smaller file succeeding clears storagePlanFullAt while a refused post still waits.
+// 3. Restarting after the 10-minute refusal reset loses storagePlanFullAt (provider_receipt_json was cleared).
+// 4. A non-402 add refusal (e.g. HTTP 400 on a full plan) stays silent instead of setting storageWaitingAt.
+// 5. pin_storage_waits breaks 088d140a's inspectPinJournal reader.
+test("HTTP 402 on pin/ls and add persists storagePlanFullAt over restart, ten-minute reset and smaller files, and non-402 add refusals surface storageWaitingAt", async (t) => {
+  const { generateKeyPairSync } = await import("node:crypto");
+  const { listenCommunityRelease } = await import("../deploy/linux/community-release-socket.ts");
+  const { communityPinSocket } = await import("../deploy/linux/community-release-path.ts");
+  const { readMediaDisk } = await import("../packages/community-media/room.ts");
+  const { REFUSAL_PAUSE_MS } = await import("../deploy/linux/community-video-pins.ts");
+  const { inspectPinJournal } = await import("../deploy/linux/web2-pin-status.ts");
+  const { socketFetch } = await import("./fixtures/community-pin-socket.ts");
+
+  const host = await communityStorageHost(installationId);
+  t.after(() => host.close());
+
+  let nowMs = Date.now();
+  let pinLsStatus = 200;
+  let maxAllowedBytes = Infinity;
+  let refusalStatus = 402;
+  const storedPins = new Map<string, Uint8Array>();
+
+  const send = async (req: Request): Promise<Response> => {
+    const url = new URL(req.url);
+    if (url.origin === "https://rpc.filebase.io") {
+      if (url.pathname === "/api/v0/pin/ls") {
+        if (pinLsStatus !== 200) {
+          return new Response(JSON.stringify({ Message: `pin/ls ${pinLsStatus}` }), { status: pinLsStatus });
+        }
+        return filebasePinLs(url, storedPins.keys());
+      }
+      if (url.pathname === "/api/v0/add") {
+        const file = (await req.formData()).get("file") as File;
+        const buf = new Uint8Array(await file.arrayBuffer());
+        if (buf.byteLength > maxAllowedBytes) {
+          return new Response(JSON.stringify({ Message: "quota reached" }), { status: refusalStatus });
+        }
+        const mediaType = (file.type || "application/json") as "audio/mpeg" | "video/mp4" | "application/json";
+        const addedCid = (await preparePin(buf, mediaType)).uri.slice(7);
+        storedPins.set(addedCid, buf);
+        return Response.json({ Hash: addedCid });
+      }
+    }
+    const target = url.pathname.slice(6);
+    const data = storedPins.get(target);
+    return data ? new Response(Uint8Array.from(data)) : new Response(null, { status: 404 });
+  };
+
+  const stateRoot = join(host.root, "pins");
+  const vault = await openCommunityMediaVault({
+    stateRoot,
+    lease: host.lease,
+    channel: host.channel,
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId,
+    send,
+    now: () => Math.floor(nowMs / 1000),
+  });
+  t.after(() => vault.dispose());
+  assert.deepEqual(await save(vault, "plan-full-token", null), { state: "saved", generation: 1, recovered: false });
+
+  const openPins = () =>
+    openCommunityPinExecutor({
+      stateRoot,
+      lease: host.lease,
+      vault,
+      installationId,
+      send,
+      now: () => nowMs,
+    });
+  let pins = await openPins();
+  t.after(() => pins.close());
+
+  const socketKey = join(host.root, "readback-full");
+  const listener = await listenCommunityRelease(
+    socketKey,
+    config.app.origin,
+    async () => new Response(null, { status: 404 }),
+    undefined,
+    host.root,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => pins.storagePlanFull(),
+    () => pins.storageWaiting(),
+  );
+  t.after(() => listener.close());
+  const askDisk = () =>
+    readMediaDisk(
+      { fetch: (req: Request) => socketFetch(communityPinSocket(socketKey), req) } as Fetcher,
+      config.app.origin,
+    );
+
+  const realNowSec = Math.floor(Date.now() / 1000);
+  const bigGrant: OwnerBudgetGrant = {
+    schema: "pirate.owner-publishing-grant/1",
+    sha256: "",
+    communityId: config.communityId,
+    communityOrigin: config.app.origin,
+    ownerWallet,
+    policy,
+    destination: {
+      chainId: 6343,
+      postsContract: config.postsContract,
+      publisher: config.publisher,
+    },
+    validFrom: realNowSec - 60,
+    expiresAt: realNowSec + 7200,
+    limits: {
+      songs: 10,
+      pinAdds: 30,
+      pinBytes: "200000",
+      recognitionRequests: 10,
+      postFeeWei: "1",
+    },
+  };
+  bigGrant.sha256 = ownerGrantDigest(bigGrant);
+
+  // 1. HTTP 402 on /api/v0/pin/ls sets storagePlanFullAt, survives restart, and clears when that post succeeds.
+  const pinLsBytes = new TextEncoder().encode("pin-ls-402-video-bytes");
+  const pinLsIntent = await preparePin(pinLsBytes, "video/mp4");
+  const pinLsPost = hashText("pin-ls-402-post");
+  const pinLs402At = nowMs;
+  pinLsStatus = 402;
+  await assert.rejects(
+    pins.video(
+      await videoPinRequest(config, publisher, pinLsPost, "video", pinLsIntent, pinLsBytes),
+      config,
+      bigGrant,
+      async () => {},
+    ),
+    /community_storage_access_unconfirmed/,
+  );
+  assert.equal((await askDisk())?.storagePlanFullAt, pinLs402At);
+  assert.equal((await askDisk())?.storageWaitingAt, undefined);
+  await pins.close();
+  pins = await openPins();
+  assert.equal((await askDisk())?.storagePlanFullAt, pinLs402At, "pin/ls 402 survives restart");
+
+  pinLsStatus = 200;
+  assert.equal(
+    (
+      await pins.video(
+        await videoPinRequest(config, publisher, pinLsPost, "video", pinLsIntent, pinLsBytes),
+        config,
+        bigGrant,
+        async () => {},
+      )
+    ).status,
+    200,
+  );
+  assert.equal((await askDisk())?.storagePlanFullAt, undefined);
+
+  // 2. Larger file hits 402 on /api/v0/add; smaller file succeeds, 10-minute reset runs,
+  //    host restarts after the 10-minute reset, and another smaller file succeeds -> notice stays throughout.
+  nowMs += 60_000;
+  const bigBytes = new TextEncoder().encode("L".repeat(200));
+  const bigIntent = await preparePin(bigBytes, "video/mp4");
+  const bigPost = hashText("big-402-post");
+  const smallBytes1 = new TextEncoder().encode("small-1");
+  const smallIntent1 = await preparePin(smallBytes1, "audio/mpeg");
+  const smallBytes2 = new TextEncoder().encode("small-2");
+  const smallIntent2 = await preparePin(smallBytes2, "audio/mpeg");
+  maxAllowedBytes = 50;
+  refusalStatus = 402;
+  const add402At = nowMs;
+
+  const bigRefused = await pins.video(
+    await videoPinRequest(config, publisher, bigPost, "video", bigIntent, bigBytes),
+    config,
+    bigGrant,
+    async () => {},
+  );
+  assert.equal(bigRefused.status, 503);
+  assert.equal((await askDisk())?.storagePlanFullAt, add402At);
+
+  // Smaller file succeeds while bigPost waits -> storagePlanFullAt MUST NOT clear.
+  const small1 = await pins.pin(
+    hashText("small-op-1"),
+    { sha256: hashText("small-grant-1"), period: "2026-12", maximumAdds: 4 },
+    smallIntent1,
+    smallBytes1,
+    "execute",
+  );
+  assert.equal(small1.state, "confirmed");
+  assert.equal((await askDisk())?.storagePlanFullAt, add402At, "smaller file must not clear full-plan notice");
+
+  // After 10 minutes freeRefusedPin resets bigPost to prepared (provider_receipt_json=NULL),
+  // and a restart happens BEFORE bigPost retries -> storagePlanFullAt MUST STILL stay.
+  nowMs += REFUSAL_PAUSE_MS + 1;
+  const freed = await pins.video(
+    await videoPinRequest(config, publisher, bigPost, "video", bigIntent, bigBytes),
+    config,
+    bigGrant,
+    async () => {},
+  );
+  assert.equal(freed.status, 503);
+  assert.deepEqual(await freed.json(), { state: "absent" });
+
+  await pins.close();
+  // Verify 088d140a's inspectPinJournal reads the stopped journal cleanly with pin_storage_waits present.
+  const inspectKeys = generateKeyPairSync("ed25519");
+  const inspectTrust = {
+    keyId: "plan-full-inspect",
+    spki: inspectKeys.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
+  };
+  const profileFile = join(stateRoot, "inspect-profile.json");
+  const serviceFile = join(stateRoot, "inspect-service.json");
+  await writeFile(
+    profileFile,
+    JSON.stringify({
+      installationId,
+      backendConfigurationFile: join(stateRoot, "unused"),
+      wizardDirectory: stateRoot,
+      pairingNonceDirectory: join(stateRoot, "unused"),
+      frontPort: 12340,
+      innerPort: 12341,
+    }),
+    { mode: 0o600 },
+  );
+  await writeFile(
+    serviceFile,
+    JSON.stringify({
+      schema: "pirate.web2-local-installation/1",
+      runtimeProfileFile: profileFile,
+      trust: inspectTrust,
+    }),
+    { mode: 0o600 },
+  );
+  const inspected = await inspectPinJournal(serviceFile, installationId, inspectTrust);
+  assert.equal(inspected.available, true);
+
+  pins = await openPins();
+  assert.equal(
+    (await askDisk())?.storagePlanFullAt,
+    add402At,
+    "full-plan notice must survive restart after 10-minute refusal reset",
+  );
+
+  // Another smaller file succeeds after the 10-minute reset and restart -> still stays.
+  const small2 = await pins.pin(
+    hashText("small-op-2"),
+    { sha256: hashText("small-grant-2"), period: "2026-12", maximumAdds: 4 },
+    smallIntent2,
+    smallBytes2,
+    "execute",
+  );
+  assert.equal(small2.state, "confirmed");
+  assert.equal((await askDisk())?.storagePlanFullAt, add402At);
+
+  // Once the plan is raised and the refused post itself succeeds, the notice clears.
+  maxAllowedBytes = Infinity;
+  assert.equal(
+    (
+      await pins.video(
+        await videoPinRequest(config, publisher, bigPost, "video", bigIntent, bigBytes),
+        config,
+        bigGrant,
+        async () => {},
+      )
+    ).status,
+    200,
+  );
+  assert.equal((await askDisk())?.storagePlanFullAt, undefined);
+
+  // 3. Non-402 add refusal (e.g. HTTP 400 on a full plan) must not stay silent:
+  //    it sets storageWaitingAt across 10-minute reset, restart and smaller files, and clears when it goes on.
+  nowMs += 60_000;
+  const non402At = nowMs;
+  maxAllowedBytes = 50;
+  refusalStatus = 400;
+  const otherBigBytes = new TextEncoder().encode("M".repeat(200));
+  const otherBigIntent = await preparePin(otherBigBytes, "video/mp4");
+  const otherBigPost = hashText("big-400-post");
+  const smallBytes3 = new TextEncoder().encode("small-3");
+  const smallIntent3 = await preparePin(smallBytes3, "audio/mpeg");
+
+  const refused400 = await pins.video(
+    await videoPinRequest(config, publisher, otherBigPost, "video", otherBigIntent, otherBigBytes),
+    config,
+    bigGrant,
+    async () => {},
+  );
+  assert.equal(refused400.status, 503);
+  assert.equal((await askDisk())?.storagePlanFullAt, undefined);
+  assert.equal((await askDisk())?.storageWaitingAt, non402At);
+
+  assert.equal(
+    (
+      await pins.pin(
+        hashText("small-op-3"),
+        { sha256: hashText("small-grant-3"), period: "2026-12", maximumAdds: 4 },
+        smallIntent3,
+        smallBytes3,
+        "execute",
+      )
+    ).state,
+    "confirmed",
+  );
+  assert.equal((await askDisk())?.storageWaitingAt, non402At);
+
+  nowMs += REFUSAL_PAUSE_MS + 1;
+  assert.equal(
+    (
+      await pins.video(
+        await videoPinRequest(config, publisher, otherBigPost, "video", otherBigIntent, otherBigBytes),
+        config,
+        bigGrant,
+        async () => {},
+      )
+    ).status,
+    503,
+  );
+  await pins.close();
+  pins = await openPins();
+  assert.equal((await askDisk())?.storageWaitingAt, non402At);
+
+  maxAllowedBytes = Infinity;
+  assert.equal(
+    (
+      await pins.video(
+        await videoPinRequest(config, publisher, otherBigPost, "video", otherBigIntent, otherBigBytes),
+        config,
+        bigGrant,
+        async () => {},
+      )
+    ).status,
+    200,
+  );
+  assert.equal((await askDisk())?.storageWaitingAt, undefined);
 });

@@ -73,9 +73,11 @@ async function advance(ms = 0) {
   flush();
 }
 
+const realPerformanceNow = performance.now.bind(performance);
+
 async function appears(check: () => unknown, label: string) {
-  const limit = performance.now() + 2_000;
-  while (!check() && performance.now() < limit) await advance();
+  const limit = realPerformanceNow() + 2_000;
+  while (!check() && realPerformanceNow() < limit) await advance();
   expect(check(), label).toBeTruthy();
 }
 
@@ -87,7 +89,7 @@ const session = {
 /** A test with its own order passes that order's expiry: one that differs from
  * the reviewed price, even by a millisecond, is rightly never offered. */
 function mountView(view: () => JSX.Element, script: Record<string, Reply[]> = {}, expiresAtMs?: number) {
-  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date", "performance"] });
   const calls: string[] = [];
   const funding = {
     method: "contract", network: "Gnosis", community, contractAddress: postage,

@@ -17,11 +17,12 @@ export async function reconcileRewardPayments(
   chain: RewardChain = rewardChain(),
   now: () => number = Date.now,
   scope: "maintenance" | "guards-only" = "maintenance",
+  confirmedNow?: () => Promise<number>,
 ) {
   const store = new RewardStore(db, profile);
   if (scope === "maintenance") {
     await store.init();
-    await new RewardClaims(store, rewardVeryProvider(), now).expire();
+    await new RewardClaims(store, rewardVeryProvider(), now).expire(confirmedNow);
   }
   const rows = await store
     .statement(

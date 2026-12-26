@@ -1,16 +1,20 @@
-import { Show } from "solid-js";
+import { lazy, Show } from "solid-js";
 import type { JSX } from "@solidjs/web";
-import {
-  CommunityAccountSettings,
-  CommunityProfilePage,
-  ProfileAuthorProvider,
-  publicProfileAuthor,
-  type CommunityAccountProps,
-} from "./pages.tsx";
+import { loadOnce } from "../../live/load-once.ts";
+import { DeferredFeatureBoundary } from "../../ui/deferred-feature-boundary.tsx";
 import type { ShellIntegrations } from "../interfaces.ts";
-import { isAccountRestricted } from "../../live/account-restricted.ts";
+import { publicProfileAuthor } from "../routing.ts";
+import { ProfileAuthorProvider } from "./authors.tsx";
+import type { CommunityAccountProps } from "./pages.tsx";
+import type { OwnerVideosConfig } from "./profile-pages.tsx";
 
-/** Actual App route boundary. Protected entry proposal mounts this export. */
+export const loadProfilePages = loadOnce(() => import("./profile-pages.tsx"));
+const LazyProfilePagesMount = lazy(loadProfilePages, {
+  export: "ProfilePagesMount",
+});
+
+/** Actual App route boundary. Keeps ProfileAuthorProvider direct for Home while
+ * lazy-loading Profile, Settings, editor, moderation, and settings panels. */
 export function MountedCommunityProfiles(
   props: CommunityAccountProps & {
     view: string;
@@ -19,6 +23,8 @@ export function MountedCommunityProfiles(
     authorityKey: string;
     authorIds: readonly string[];
     privateDance?: () => JSX.Element;
+    ownerVideos?: OwnerVideosConfig;
+    blockedAccountsKey?: string;
     children: (authors: ShellIntegrations["postAuthors"]) => JSX.Element;
   },
 ) {
@@ -39,26 +45,14 @@ export function MountedCommunityProfiles(
           }
           fallback={props.children(authors)}
         >
-          <Show
-            when={props.view === "settings"}
-            fallback={
-              <>
-                <CommunityProfilePage {...props} authorId={publicAuthor()} />
-                <Show
-                  when={
-                    props.view === "account" &&
-                    props.integration.state().view.kind === "ready" &&
-                    props.session?.blocked !== true &&
-                    !isAccountRestricted()
-                  }
-                >
-                  {props.privateDance?.()}
-                </Show>
-              </>
-            }
+          <DeferredFeatureBoundary
+            feature={props.view === "settings" ? "Settings" : "Profile"}
+            asMain
+            exitLabel="Go home"
+            onExit={() => props.navigate("/#/")}
           >
-            <CommunityAccountSettings {...props} />
-          </Show>
+            <LazyProfilePagesMount {...props} authorId={publicAuthor()} />
+          </DeferredFeatureBoundary>
         </Show>
       )}
     </ProfileAuthorProvider>

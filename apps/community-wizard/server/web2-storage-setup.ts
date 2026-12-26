@@ -1,5 +1,10 @@
 import { exact, insist } from "../../../packages/community/common.ts";
-import type { CommunityMediaStorage } from "../../../deploy/linux/community-media-storage.ts";
+import type {
+  CommunityMediaStorage,
+  StorageDeclineReason,
+} from "../../../deploy/linux/community-media-storage.ts";
+
+export type { StorageDeclineReason } from "../../../deploy/linux/community-media-storage.ts";
 
 /** Wizard-facing orchestration of the community media credential vault. The
  * vault is the durable record, so this module keeps no journal of its own:
@@ -18,19 +23,23 @@ export interface Web2MediaStorageView {
     checkedAt: number;
     pinCount?: number;
   };
+  /** True when the active storage does not yet hold every community configuration file. */
+  configurationMissing?: boolean;
+  /** True on a returned site before the first storage key has been saved. */
+  returning?: true;
 }
 
 /** The typed result of a storage action, part of the public view contract.
  * The browser reads it without casts; no secret material is ever present. */
 export type Web2StorageOutcome =
   | { action: "storage-save"; state: "saved"; generation: number; recovered: boolean; notRemoved?: string[] }
-  | { action: "storage-save"; state: "declined" }
-  | { action: "storage-save"; state: "unavailable" }
-  | { action: "storage-save"; state: "other-bucket" }
+  | { action: "storage-save"; state: "declined"; reason?: StorageDeclineReason }
+  | { action: "storage-save"; state: "unavailable"; unreadable?: true }
+  | { action: "storage-save"; state: "other-bucket"; bucket?: string }
   | { action: "storage-reconcile"; state: "saved"; generation: number; notRemoved?: string[] }
   | { action: "storage-reconcile"; state: "not-saved" }
   | { action: "storage-check"; state: "ok"; pinCount?: number }
-  | { action: "storage-check"; state: "declined" }
+  | { action: "storage-check"; state: "declined"; reason?: StorageDeclineReason }
   | { action: "storage-check"; state: "unavailable" };
 
 export function createWeb2StorageSetup(input: {
@@ -39,7 +48,7 @@ export function createWeb2StorageSetup(input: {
   async function read(): Promise<Web2MediaStorageView | null> {
     if (!input.storage) return null;
     const status = await input.storage.status();
-    if (!status) return { state: "empty" };
+    if (!status) return input.storage.isReturning() ? { state: "empty", returning: true } : { state: "empty" };
     return {
       state: "saved",
       generation: status.generation,
@@ -56,13 +65,16 @@ export function createWeb2StorageSetup(input: {
     async act(
       action: string,
       body: Record<string, unknown>,
+      options?: {
+        beforeCommit?: (candidate: { token: string; generation: number }) => Promise<void>;
+      },
     ): Promise<Web2StorageOutcome> {
       insist(input.storage, "media_storage_unavailable", 503);
       if (action === "storage-save") {
         // Only the second choice after a refusal carries the last field.
         exact(body, ["token", "requestId", "baseGeneration", ...("oldStorageGone" in body ? ["oldStorageGone"] : [])]);
         insist(
-          (!("oldStorageGone" in body) || body.oldStorageGone === true) &&
+          (!("oldStorageGone" in body) || (body.oldStorageGone === true && body.baseGeneration === null)) &&
           typeof body.token === "string" &&
             typeof body.requestId === "string" &&
             (body.baseGeneration === null ||
@@ -75,6 +87,7 @@ export function createWeb2StorageSetup(input: {
           token: body.token,
           baseGeneration: body.baseGeneration as number | null,
           ...(body.oldStorageGone ? { oldStorageGone: true } : {}),
+          ...(options?.beforeCommit ? { beforeCommit: options.beforeCommit } : {}),
         });
         return { action, ...outcome } as Web2StorageOutcome;
       }

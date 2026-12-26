@@ -35,6 +35,8 @@ export interface SpeechKeyPorts {
   ) => Promise<Web2SpeechOutcome | null>;
   /** The key is saved, or accepted again. */
   onDone: () => void;
+  /** Keep the speech page open when a lost replacement reconciles to not-saved. */
+  onStay?: () => void;
 }
 
 export function createSpeechKey(ports: SpeechKeyPorts) {
@@ -133,7 +135,7 @@ export function createSpeechKey(ports: SpeechKeyPorts) {
       const requestId = pending();
       const confirming = confirmsSpeechSave(state());
       const live = ports.live();
-      const done = accepted() && requestId === null && !live;
+      const done = accepted() && requestId === null && !live && error() !== "not-saved" && error() !== "empty";
       const saved = ports.saved();
       setError(undefined);
       // Only an answer leaves the finish page's key page, whatever a fresh
@@ -142,6 +144,7 @@ export function createSpeechKey(ports: SpeechKeyPorts) {
       if (confirming) {
         const outcome = await act("speech-reconcile", { requestId: requestId! });
         if (!outcome) return;
+        if (outcome.state !== "saved") ports.onStay?.();
         forget();
         if (outcome.state === "saved") finish();
         else setError("not-saved");

@@ -229,7 +229,8 @@ export async function walletJourney(input: {
   assert.deepEqual(await acknowledge(), paid);
   // Only the schedule returns a lapsed share; a member's request does not.
   assert.equal(await reserved(), "250");
-  await new RewardClaims(new RewardStore(db, input.profile), rewardVeryProvider(), () => state.now).expire();
+  await new RewardClaims(new RewardStore(db, input.profile), rewardVeryProvider(), () => state.now)
+    .expire(async () => state.now);
   assert.equal(await reserved(), "0");
   assert.equal(await db.prepare("SELECT paid_atomic FROM reward_inventory").first("paid_atomic"), "250");
   assert.equal((await credit(peer)).payment_id, null);

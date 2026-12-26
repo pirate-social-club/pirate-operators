@@ -13,7 +13,9 @@ import type {
   CommunityJobView,
 } from "../api-contract.ts";
 import { earlyRead } from "./early-read.ts";
+import { recheckSessionOn401 } from "./session-recheck.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
+import { parseHttpDate, rememberDeadline, remainingDurationMs } from "../media/live-site-time.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import { chainWaitCode, chainWaitWords } from "./chain-wait.ts";
 import {
@@ -43,7 +45,8 @@ export class CommunityRequestError extends ShownError {
     this.retryAfterSeconds = retryAfterSeconds;
   }
 }
-function rejectAuthentication(response: Response) {
+function rejectAuthentication(response: Response, path: string) {
+  if (response.status === 401 && path !== "/api/session") void recheckSessionOn401();
   if (response.status === 401 || response.status === 403)
     throw new CommunityRequestError(
       response.status === 401
@@ -80,7 +83,7 @@ export async function get<T>(
       : {}),
   }));
   if (!response.ok) {
-    rejectAuthentication(response);
+    rejectAuthentication(response, path);
     const error = (await response.json().catch(() => ({}))) as {
       error?: string;
     };
@@ -97,7 +100,14 @@ export async function get<T>(
       error.error,
     );
   }
-  return response.json() as Promise<T>;
+  const receivedAt = performance.now();
+  const body = (await response.json()) as T;
+  if (path === "/api/session" && body && typeof body === "object") {
+    const view = body as unknown as Partial<CommunitySessionView>;
+    const remaining = remainingDurationMs(view.expiresInMs, view.expiresAt, parseHttpDate(response.headers?.get("date") ?? null));
+    if (remaining !== undefined) rememberDeadline(body, receivedAt + remaining);
+  }
+  return body;
 }
 /** Rounded down, so that the time it names is always accepted. */
 function longest(ms: number) {
@@ -125,7 +135,7 @@ export async function post<T>(
     },
     body: JSON.stringify(body),
   });
-  rejectAuthentication(response);
+  rejectAuthentication(response, path);
   const value = (await response.json()) as T & {
     error?: string;
     longestWindowMs?: number;
@@ -291,12 +301,14 @@ export async function switchDanceForSong(
     },
     body: JSON.stringify({ enabled }),
   });
-  if (response.status === 401)
+  if (response.status === 401) {
+    void recheckSessionOn401();
     throw new CommunityRequestError(
       "Sign in to continue.",
       401,
       "session_required",
     );
+  }
   const value = (await response
     .json()
     .catch(() => ({}))) as Partial<DanceSongSwitchView> & { error?: string };

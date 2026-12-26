@@ -22,6 +22,9 @@ import {
 import { SETUP_STEPS, type SetupStep } from "./setup-order.ts";
 
 export type { SetupStep };
+export const isArabic = () =>
+  typeof location !== "undefined" &&
+  new URLSearchParams(location.search).get("lang")?.trim().toLowerCase() === "ar";
 
 export type RailStep = SetupStep | "usernames" | "telegram";
 
@@ -49,11 +52,16 @@ export interface SetupShellProps {
   step?: RailStep;
   /** Draw content over the page, such as the wallet window. */
   overlay?: JSX.Element;
+  /** Explicit direction for RTL views. Language tags stay on localized text only. */
+  dir?: "ltr" | "rtl";
 }
 
 export function SetupShell(props: ParentProps<SetupShellProps>) {
   return (
-    <div class="relative flex min-h-dvh flex-col bg-background text-foreground antialiased">
+    <div
+      class="relative flex min-h-dvh flex-col bg-background text-foreground antialiased"
+      dir={props.dir}
+    >
       <header class={cn("flex h-16 shrink-0 items-center gap-3 border-b border-border-soft px-5 lg:px-8", props.step && "max-lg:hidden")}>
         <PirateBrandMark class="size-8 rounded-md" />
         <span class="text-[15px] font-medium leading-5 text-muted-foreground">Community setup</span>
@@ -162,23 +170,39 @@ export interface SetupLinkLine {
   after?: string;
 }
 
+/** One line with an isolated LTR name (such as a domain or TLD) inside its sentence. */
+export interface SetupNameLine {
+  before: string;
+  ltrName: string;
+  after?: string;
+}
+
 export interface SetupHeadingProps {
   title: string;
   /** At most one line. An error takes its place. */
-  line?: string | SetupLinkLine;
+  line?: string | SetupLinkLine | SetupNameLine;
   error?: string | SetupLinkLine;
   /** Where this page is in its set, such as "3 of 4". */
   count?: string;
   onBack?: () => void;
+  /** Accessible name of the back button when localized. */
+  backLabel?: string;
+  /** Language tag applied only to this heading's text and back button. */
+  lang?: string;
+  /** Keep the non-error line in a persistent polite live region (role="status"). */
+  statusLine?: boolean;
+  /** Move keyboard/screen-reader focus to the heading when this view mounts. */
+  focusTitle?: boolean;
 }
 
-export function SetupBack(props: { onBack?: () => void }) {
+export function SetupBack(props: { onBack?: () => void; label?: string; lang?: string }) {
   return (
     <Show when={props.onBack}>
       {(back) => (
         <Button
-          aria-label="Back"
+          aria-label={props.label ?? "Back"}
           class="size-10 border-border-soft lg:border"
+          lang={props.lang}
           onClick={back()}
           size="icon"
           variant="ghost"
@@ -190,10 +214,44 @@ export function SetupBack(props: { onBack?: () => void }) {
   );
 }
 
-function LineText(props: { line: string | SetupLinkLine }) {
-  const linked = () => (typeof props.line === "object" ? props.line : undefined);
+function isSetupLinkLine(line: unknown): line is SetupLinkLine {
   return (
-    <Show when={linked()} fallback={props.line as string}>
+    typeof line === "object" &&
+    line !== null &&
+    "before" in line &&
+    "link" in line &&
+    typeof (line as SetupLinkLine).before === "string"
+  );
+}
+
+function isSetupNameLine(line: unknown): line is SetupNameLine {
+  return (
+    typeof line === "object" &&
+    line !== null &&
+    "before" in line &&
+    "ltrName" in line &&
+    typeof (line as SetupNameLine).ltrName === "string"
+  );
+}
+
+function LineText(props: { line: string | SetupLinkLine | SetupNameLine }) {
+  const linked = () => (isSetupLinkLine(props.line) ? props.line : undefined);
+  const named = () => (isSetupNameLine(props.line) ? props.line : undefined);
+  return (
+    <Show
+      when={linked()}
+      fallback={
+        <Show when={named()} fallback={props.line as string}>
+          {(line) => (
+            <>
+              {line().before}
+              <bdi dir="ltr">{line().ltrName}</bdi>
+              {line().after}
+            </>
+          )}
+        </Show>
+      }
+    >
       {(line) => (
         <>
           {line().before}
@@ -219,32 +277,69 @@ export function SetupHeading(props: SetupHeadingProps) {
         {/* Below lg this row lies on the bar that names the step. */}
         <div class="flex min-h-10 items-center justify-between max-lg:[nav~main_&]:pointer-events-none max-lg:[nav~main_&]:absolute max-lg:[nav~main_&]:inset-x-5 max-lg:[nav~main_&]:top-0 max-lg:[nav~main_&]:h-14 max-lg:[nav~main_&]:*:pointer-events-auto">
           <span class="max-lg:-ms-2.5">
-            <SetupBack onBack={props.onBack} />
+            <SetupBack label={props.backLabel} lang={props.lang} onBack={props.onBack} />
           </span>
           <span class="text-sm leading-5 text-muted-foreground">{props.count}</span>
         </div>
       </Show>
-      <div class="flex flex-col gap-2">
-        <Type as="h1" class="text-[32px] leading-10 tracking-[-0.025em]" variant="h1">
+      <div
+        class="flex flex-col gap-2"
+        lang={props.lang}
+        ref={(el) => {
+          if (!props.focusTitle) return;
+          queueMicrotask(() => {
+            const heading = el.querySelector("h1");
+            if (heading?.isConnected) {
+              heading.tabIndex = -1;
+              heading.focus();
+            }
+          });
+        }}
+      >
+        <Type as="h1" class="text-[32px] leading-10 tracking-[-0.025em] outline-none" variant="h1">
           {props.title}
         </Type>
         <Show
-          when={props.error}
+          when={props.statusLine}
           fallback={
-            <Show when={props.line}>
-              {(line) => (
-                <Type as="p" class="text-muted-foreground" variant="body">
-                  <LineText line={line()} />
-                </Type>
+            <Show
+              when={props.error}
+              fallback={
+                <Show when={props.line}>
+                  {(line) => (
+                    <Type as="p" class="text-muted-foreground" variant="body">
+                      <LineText line={line()} />
+                    </Type>
+                  )}
+                </Show>
+              }
+            >
+              {(error) => (
+                <SetupAlert>
+                  <LineText line={error()} />
+                </SetupAlert>
               )}
             </Show>
           }
         >
-          {(error) => (
-            <SetupAlert>
-              <LineText line={error()} />
-            </SetupAlert>
-          )}
+          <div>
+            <div role="status">
+              <Show when={!props.error && props.line}>
+                {(line) => (
+                  <Type as="p" class="text-muted-foreground" variant="body">
+                    <LineText line={line()} />
+                  </Type>
+                )}
+              </Show>
+            </div>
+            <Show when={props.error}>
+              {(error) => (
+                <SetupAlert>
+                  <LineText line={error()} />
+                </SetupAlert>
+              )}
+            </Show>
+          </div>
         </Show>
       </div>
     </div>
@@ -300,6 +395,7 @@ export interface SetupKeyFormProps {
     label: string;
     onClick: () => void;
     disabled?: boolean;
+    ref?: (el: HTMLElement) => void;
   };
   busy?: boolean;
 }
@@ -328,6 +424,7 @@ export function SetupKeyForm(props: SetupKeyFormProps) {
               class="px-6"
               disabled={props.busy || secondary().disabled}
               onClick={secondary().onClick}
+              ref={(el: HTMLElement) => secondary().ref?.(el)}
               size="lg"
               type="button"
               variant="outline"
@@ -488,7 +585,7 @@ export function SetupField(props: SetupFieldProps) {
       </div>
       <TextFieldErrorMessage class="text-sm leading-5">{props.error}</TextFieldErrorMessage>
       <Show when={!props.error && props.note}>
-        <p class="text-sm leading-5 text-destructive-text" role="alert">
+        <p class="text-sm leading-5 text-destructive-text" dir="auto" role="alert">
           {props.note}
         </p>
       </Show>

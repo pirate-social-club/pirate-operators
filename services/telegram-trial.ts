@@ -33,7 +33,11 @@ import {
   type TelegramGrade,
   type TelegramTrialGradingPort,
 } from "../packages/telegram/grading.ts";
-import { trialDebitKey, trialQuotaKey } from "./telegram-trial-quota.ts";
+import { trialDebitKey, trialExhaustedKey, trialQuotaKey } from "./telegram-trial-quota.ts";
+
+const practiceFresh = (row: StudyLinePractice | undefined, now: number) =>
+  typeof row?.lastPractisedAt === "number" &&
+  now <= row.lastPractisedAt + TELEGRAM_HISTORY_MS;
 
 /** What an installed site allows one guest. */
 export const TELEGRAM_GUEST_LIMITS = {
@@ -224,11 +228,14 @@ export class TelegramTrialLessons {
     );
     // Guest practice history mirrors the web selection input: every assessed
     // attempt counts once per line, so later lessons prefer unpractised lines.
+    // Rows older than 30 days without practice are not read.
+    const now = this.grants.now();
     const history = this.grants.store
       .entries<StudyLinePractice>(
         `trial-practice:${actorKey(actor)}:${digest([songKey])}:`,
       )
-      .map((row) => row.value);
+      .map((row) => row.value)
+      .filter((row) => practiceFresh(row, now));
     const lines = selectStudyLessonLines(
       song.song,
       await this.catalog.lines(song.song),
@@ -316,7 +323,8 @@ export class TelegramTrialLessons {
         quotaKey = trialQuotaKey(actor, day);
       const used = this.grants.store.get<number>(quotaKey) ?? 0;
       telegramCheck(
-        used < this.limits.perUserDailySpeech,
+        used < this.limits.perUserDailySpeech &&
+          !this.grants.store.get<boolean>(trialExhaustedKey(actor, day)),
         "telegram_trial_budget_exhausted",
         429,
       );
@@ -454,11 +462,14 @@ export class TelegramTrialLessons {
       consumed.currentIndex = index;
     }
     const practiceKey = `trial-practice:${actorKey(record.actor)}:${digest([record.songKey])}:${digest([normalizeStudyLineText(line.text), line.language])}`,
-      previousPractice = this.grants.store.get<StudyLinePractice>(practiceKey);
+      previousPractice = this.grants.store.get<StudyLinePractice>(practiceKey),
+      priorPresentations = practiceFresh(previousPractice, finishedAt)
+        ? previousPractice!.presentations
+        : 0;
     this.grants.store.set(practiceKey, {
       text: line.text,
       language: line.language,
-      presentations: (previousPractice?.presentations ?? 0) + 1,
+      presentations: priorPresentations + 1,
       lastPractisedAt: finishedAt,
     });
     return {

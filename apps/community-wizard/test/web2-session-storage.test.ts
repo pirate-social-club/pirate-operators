@@ -9,7 +9,7 @@ import {
   remainingSessionSeconds,
   shouldExpireSessionLocally,
 } from "../src/setup/session-status.ts";
-import { storageRowStatus } from "../src/setup/storage-status.ts";
+import { storageCurrentStatusLine, storageRowStatus } from "../src/setup/storage-status.ts";
 import { createWeb2WizardClient } from "../src/web2-api.ts";
 
 const VALID_CSRF = "a".repeat(64);
@@ -162,4 +162,71 @@ test("storageRowStatus projects saved observations, errors, and empty state with
       canCheck: true,
     },
   );
+
+  assert.equal(
+    storageCurrentStatusLine({ state: "saved", generation: 2, observation: { outcome: "ok", checkedAt: 1000 } }),
+    "Current storage: Connected",
+  );
+  assert.equal(
+    storageCurrentStatusLine({ state: "saved", generation: 2, observation: { outcome: "ok", checkedAt: 1000 } }, true),
+    "التخزين الحالي: متّصل",
+  );
+  assert.equal(
+    storageCurrentStatusLine({ state: "saved", generation: 2, observation: { outcome: "declined", checkedAt: 1000 } }, true),
+    "التخزين الحالي: رفض Filebase المفتاح.",
+  );
+  assert.equal(
+    storageCurrentStatusLine({ state: "empty" }, true),
+    "التخزين الحالي: غير متّصل",
+  );
+
+  const declined = {
+    state: "saved" as const,
+    generation: 1,
+    observation: { outcome: "declined" as const, checkedAt: 1000 },
+  };
+  assert.deepEqual(storageRowStatus(declined, "plan-full"), {
+    connected: false,
+    warning: true,
+    detail: "This storage plan is full. Raise the plan in the same Filebase account.",
+    canCheck: true,
+  });
+  assert.deepEqual(storageRowStatus(declined, "plan-full", true), {
+    connected: false,
+    warning: true,
+    detail: "خطة التخزين ممتلئة. ارفع الخطة في نفس حساب Filebase.",
+    canCheck: true,
+  });
+  assert.deepEqual(storageRowStatus(declined, "bucket-refused"), {
+    connected: false,
+    warning: true,
+    detail: "Filebase refused this bucket. Check in Filebase that it still exists and is active.",
+    canCheck: true,
+  });
+  assert.deepEqual(storageRowStatus(declined, "bucket-refused", true), {
+    connected: false,
+    warning: true,
+    detail: "رفض Filebase هذا المخزن. تحقّق في Filebase من أنه ما زال موجودًا ونشطًا.",
+    canCheck: true,
+  });
+
+  // HTTP 402 on Check again stores "unavailable" for automatic recovery while still
+  // showing the plan-full message immediately for the active check response.
+  const unavailable = {
+    state: "saved" as const,
+    generation: 1,
+    observation: { outcome: "unavailable" as const, checkedAt: 1000 },
+  };
+  assert.deepEqual(storageRowStatus(unavailable, "plan-full"), {
+    connected: false,
+    warning: true,
+    detail: "This storage plan is full. Raise the plan in the same Filebase account.",
+    canCheck: true,
+  });
+  assert.deepEqual(storageRowStatus(unavailable, "plan-full", true), {
+    connected: false,
+    warning: true,
+    detail: "خطة التخزين ممتلئة. ارفع الخطة في نفس حساب Filebase.",
+    canCheck: true,
+  });
 });

@@ -2,22 +2,69 @@ import {
   createEffect,
   createSignal,
   onCleanup,
-  Show,
   type Accessor,
 } from "solid-js";
 import type { MediaFeedItem } from "../../../../packages/community-media/contracts.ts";
-import {
-  Button,
-  Modal,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
-  toast,
-  Type,
-} from "../design-system.ts";
+import { toast } from "../design-system.ts";
 import { mediaClient, MediaHttpError } from "./client.ts";
+import { liveStatusLocale, type LocaleCode } from "../live-status-locale.ts";
+
+export interface VideoClipSummary {
+  readonly title: string;
+  readonly detail?: string;
+}
+
+/** Identifies a specific clip using only fields already loaded on the page
+ * (author handle when known, plus published timestamp) so two takes of the
+ * same song are distinguishable without any extra network request. */
+export function videoClipSummary(
+  item: {
+    readonly title: string;
+    readonly artist?: string;
+    readonly readyAt?: number;
+  },
+  authorHandle?: string,
+  locale: LocaleCode = liveStatusLocale(),
+): VideoClipSummary {
+  const title = item.artist ? `${item.title} - ${item.artist}` : item.title;
+  const parts: string[] = [];
+  const handle = authorHandle?.trim();
+  if (handle) parts.push(handle);
+  if (typeof item.readyAt === "number" && Number.isFinite(item.readyAt)) {
+    parts.push(
+      new Date(item.readyAt).toLocaleString(locale === "ar" ? "ar" : undefined, {
+        dateStyle: "medium",
+        timeStyle: "short",
+      }),
+    );
+  }
+  return {
+    title,
+    detail: parts.length > 0 ? parts.join(" · ") : undefined,
+  };
+}
+
+export function videoRevokeCopy(
+  title: string | null | undefined,
+  locale: LocaleCode = liveStatusLocale(),
+) {
+  if (locale === "ar") {
+    const name = title ?? "هذا الفيديو";
+    return {
+      title: "إزالة الفيديو",
+      description: `إزالة «${name}» من هذا المجتمع؟ سيختفي من الخلاصة ولن يمكن تشغيله هنا بعد الآن. قد يبقى السجل العام والنسخ المستقلة. لا يمكنك التراجع عن هذا.`,
+      cancel: "إلغاء",
+      confirm: "تأكيد الإزالة",
+    };
+  }
+  const name = title ?? "this video";
+  return {
+    title: "Remove video",
+    description: `Remove “${name}” from this community? It will disappear from the feed and can no longer be played here. The public record and independent copies may remain. You can’t undo this.`,
+    cancel: "Cancel",
+    confirm: "Confirm removal",
+  };
+}
 
 export interface VideoModerationSession {
   readonly communityId: string;
@@ -183,54 +230,4 @@ export function createVideoModeration(options: {
     cancel,
     confirm,
   };
-}
-
-export function VideoRevokeDialog(props: {
-  target: MediaFeedItem | null;
-  pending: boolean;
-  error: string;
-  onCancel: () => void;
-  onConfirm: () => void;
-}) {
-  return (
-    <Modal
-      open={Boolean(props.target)}
-      onOpenChange={(open) => {
-        if (!open && !props.pending) props.onCancel();
-      }}
-    >
-      <ModalContent closeButtonDisabled={props.pending}>
-        <ModalHeader>
-          <ModalTitle>Remove video</ModalTitle>
-          <ModalDescription>
-            Remove “{props.target?.title ?? "this video"}” from this community?
-            It will disappear from the feed and can no longer be played here.
-            You can’t undo this.
-          </ModalDescription>
-          <Show when={props.error}>
-            <Type role="alert" class="text-destructive-text">
-              {props.error}
-            </Type>
-          </Show>
-        </ModalHeader>
-        <ModalFooter>
-          <Button
-            variant="outline"
-            disabled={props.pending}
-            onClick={() => props.onCancel()}
-          >
-            Cancel
-          </Button>
-          <Button
-            variant="destructive"
-            loading={props.pending}
-            disabled={props.pending}
-            onClick={() => props.onConfirm()}
-          >
-            Confirm removal
-          </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
-  );
 }

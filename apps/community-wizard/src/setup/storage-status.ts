@@ -1,5 +1,5 @@
 // Pure status projection for the live Filebase storage row.
-import type { Web2MediaStorageView } from "../../server/web2-storage-setup.ts";
+import type { StorageDeclineReason, Web2MediaStorageView } from "../../server/web2-storage-setup.ts";
 
 export interface StorageRowStatus {
   connected: boolean;
@@ -8,7 +8,11 @@ export interface StorageRowStatus {
   canCheck: boolean;
 }
 
-export function storageRowStatus(media: Web2MediaStorageView): StorageRowStatus {
+export function storageRowStatus(
+  media: Web2MediaStorageView,
+  reason?: StorageDeclineReason,
+  arabic = false,
+): StorageRowStatus {
   if (media.state !== "saved") {
     return {
       connected: false,
@@ -18,11 +22,21 @@ export function storageRowStatus(media: Web2MediaStorageView): StorageRowStatus 
     };
   }
   const outcome = media.observation?.outcome;
-  if (outcome === "declined") {
+  if (outcome === "declined" || (outcome === "unavailable" && reason === "plan-full")) {
+    const detail =
+      reason === "plan-full"
+        ? arabic
+          ? "خطة التخزين ممتلئة. ارفع الخطة في نفس حساب Filebase."
+          : "This storage plan is full. Raise the plan in the same Filebase account."
+        : reason === "bucket-refused"
+          ? arabic
+            ? "رفض Filebase هذا المخزن. تحقّق في Filebase من أنه ما زال موجودًا ونشطًا."
+            : "Filebase refused this bucket. Check in Filebase that it still exists and is active."
+          : "Filebase refused the key.";
     return {
       connected: false,
       warning: true,
-      detail: "Filebase refused the key.",
+      detail,
       canCheck: true,
     };
   }
@@ -34,10 +48,28 @@ export function storageRowStatus(media: Web2MediaStorageView): StorageRowStatus 
       canCheck: true,
     };
   }
+  if (media.configurationMissing) {
+    return {
+      connected: false,
+      warning: true,
+      detail: "Community files aren’t confirmed in this storage yet.",
+      canCheck: true,
+    };
+  }
   return {
     connected: true,
     warning: false,
     detail: "Connected",
     canCheck: true,
   };
+}
+
+/** One short line naming the present storage state after a conflict in another window. */
+export function storageCurrentStatusLine(media: Web2MediaStorageView, arabic = false): string {
+  if (!arabic) return `Current storage: ${storageRowStatus(media).detail}`;
+  if (media.state !== "saved") return "التخزين الحالي: غير متّصل";
+  if (media.observation?.outcome === "declined") return "التخزين الحالي: رفض Filebase المفتاح.";
+  if (media.observation?.outcome === "unavailable") return "التخزين الحالي: تعذّر الوصول إلى Filebase. حاول مرة أخرى.";
+  if (media.configurationMissing) return "التخزين الحالي: لم تُؤكَّد ملفات المجتمع في هذا التخزين بعد.";
+  return "التخزين الحالي: متّصل";
 }

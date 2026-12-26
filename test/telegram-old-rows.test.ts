@@ -89,7 +89,7 @@ test("finished rows go after a week, and the finished lesson after thirty days",
   await alarm(TELEGRAM_HISTORY_MS / DAY);
   assert.throws(() => f.trial.history(actor, lesson), /telegram_history_expired/);
   for (const prefix of ["update:", "outbox:", "outbox-effect:", "delivered:", "lesson-delivery:", "prompt-delivery:",
-    "action:", "button-message:", "button-current:", "speech-job:"])
+    "action:", "button-message:", "button-current:", "speech-job:", "trial-practice:"])
     assert.equal(count(prefix), 0, prefix);
 
   const before = f.sent.length;
@@ -194,4 +194,132 @@ test("answers that can still be graded when the bot is back are graded, however 
   const waiting = f.store.entries<{ state: string; failure: string | null }>("speech-job:").map(({ value }) => value);
   assert.deepEqual(waiting.map(({ state, failure }) => [state, failure]), [["applied", null], ["applied", null]]);
   assert.ok(f.speechCalls() >= graded && f.speechCalls() === 2);
+});
+
+test("guest trial-practice rows expire from reads at 30 days and are cleaned up in small steps", async (t) => {
+  const { f, count, alarm } = await fixture(t);
+  await f.choose();
+  const firstLesson = f.study.session(actor).view;
+  const firstLineText = firstLesson.prompt!.line.text;
+  // Answer only the first line, then end the lesson so line 0 has presentations=1 while lines 1..3 have 0.
+  await f.answer();
+  assert.equal(count("trial-practice:"), 1);
+  f.trial.end(actor, firstLesson.id);
+
+  // Within 30 days: practice row is read, so the next lesson prefers an unpractised line.
+  f.advance(TELEGRAM_HISTORY_MS);
+  t.mock.timers.setTime(f.now());
+  const within = await f.trial.start(actor, "song-one", "within-30d");
+  assert.notEqual(within.prompt!.line.text, firstLineText);
+  f.trial.end(actor, within.id);
+
+  // Past 30 days without practice (before cleanup runs): row is ignored on start and count resets on practice.
+  f.advance(1);
+  t.mock.timers.setTime(f.now());
+  await f.choose();
+  const afterExpiry = f.study.session(actor).view;
+  assert.equal(afterExpiry.prompt!.line.text, firstLineText);
+  await f.answer();
+  const [refreshed] = f.store.entries<{ presentations: number; lastPractisedAt: number }>("trial-practice:");
+  assert.equal(refreshed!.value.presentations, 1, "expired practice count must not carry over");
+  assert.equal(refreshed!.value.lastPractisedAt, f.now());
+  f.trial.end(actor, afterExpiry.id);
+
+  // Seed a backlog of 55 expired practice rows and 5 recent ones to verify bounded small-step cleanup.
+  const expiredAt = f.now() - TELEGRAM_HISTORY_MS - 1_000;
+  const freshAt = f.now() - DAY;
+  for (let i = 0; i < 55; i++) {
+    f.store.set(`trial-practice:old:${String(i).padStart(4, "0")}`, {
+      text: `Expired line ${i}`,
+      language: "en",
+      presentations: 3,
+      lastPractisedAt: expiredAt,
+    });
+  }
+  for (let i = 0; i < 5; i++) {
+    f.store.set(`trial-practice:fresh:${String(i).padStart(4, "0")}`, {
+      text: `Fresh line ${i}`,
+      language: "en",
+      presentations: 1,
+      lastPractisedAt: freshAt,
+    });
+  }
+  const initialTotal = count("trial-practice:");
+  assert.equal(initialTotal, 61); // 1 refreshed + 55 seeded expired + 5 seeded fresh
+
+  // First alarm: removes at most 20 expired rows and schedules the next step soon (not a whole day).
+  const firstDelay = await alarm(0);
+  const afterFirst = count("trial-practice:");
+  assert.ok(initialTotal - afterFirst > 0 && initialTotal - afterFirst <= 20, `removed ${initialTotal - afterFirst}`);
+  assert.ok(firstDelay !== null && firstDelay <= 2 * 60_000, `expected short step delay, got ${firstDelay}`);
+
+  // Subsequent alarms finish the remaining expired rows in small steps, then return to daily cadence.
+  let steps = 1;
+  let delay: number | null = firstDelay;
+  while (delay !== null && delay < DAY / 2 && steps < 10) {
+    steps++;
+    delay = await alarm(1 / (24 * 60)); // advance 1 minute
+  }
+  assert.ok(steps >= 3, `expected multiple small steps, got ${steps}`);
+  assert.equal(count("trial-practice:"), 6, "only the 6 fresh practice rows remain");
+  assert.equal(f.store.get("retention-practice-cursor"), undefined, "cursor cleared once sweep finishes");
+  assert.ok(delay !== null && delay > DAY / 2, `expected daily cadence after sweep, got ${delay}`);
+});
+
+test("cleanup scans many fresh trial-practice rows in one run with one chain check and still caps deletions", async (t) => {
+  const { f, storage, count } = await fixture(t);
+  const freshAt = f.now() - DAY;
+  for (let i = 0; i < 250; i++) {
+    f.store.set(`trial-practice:fresh:${String(i).padStart(4, "0")}`, {
+      text: `Fresh line ${i}`,
+      language: "en",
+      presentations: 1,
+      lastPractisedAt: freshAt,
+    });
+  }
+  f.store.set("update:old-finished", {
+    state: "complete",
+    createdAt: f.now() - 8 * DAY,
+  });
+
+  let chainChecks = 0;
+  const runCleanup = async () => {
+    // Firing a Durable Object alarm clears the scheduled slot before running.
+    await (storage as unknown as { setAlarm(at: number | null): Promise<void> }).setAlarm(null);
+    chainChecks = 0;
+    await telegramCleanup(storage as never, async () => {
+      chainChecks++;
+    });
+  };
+  await runCleanup();
+  assert.equal(chainChecks, 1, "chain is asked once for the whole run");
+  assert.equal(count("trial-practice:"), 250, "all fresh practice rows stay");
+  assert.equal(f.store.get("retention-practice-cursor"), undefined, "fresh scan finishes without leaving a cursor");
+  assert.equal(count("update:"), 0, "deleteFinished is not starved by fresh trial-practice pages");
+  assert.equal((await storage.getAlarm())! - f.now(), DAY, "daily cadence when nothing hits the step limit");
+
+  // Mix 250 fresh rows with 25 expired rows after them: one chain check per alarm, at most 20 deleted per alarm.
+  const expiredAt = f.now() - TELEGRAM_HISTORY_MS - 1_000;
+  for (let i = 0; i < 25; i++) {
+    f.store.set(`trial-practice:z-old:${String(i).padStart(4, "0")}`, {
+      text: `Expired line ${i}`,
+      language: "en",
+      presentations: 2,
+      lastPractisedAt: expiredAt,
+    });
+  }
+  f.advance(DAY);
+  t.mock.timers.setTime(f.now());
+  await runCleanup();
+  assert.equal(chainChecks, 1);
+  assert.equal(count("trial-practice:"), 255, "first step scans past fresh pages and removes 20 expired rows");
+  assert.equal((await storage.getAlarm())! - f.now(), 60_000, "schedules next step in one minute");
+
+  f.advance(60_000);
+  t.mock.timers.setTime(f.now());
+  await runCleanup();
+  assert.equal(chainChecks, 1);
+  assert.equal(count("trial-practice:"), 250, "second step removes the remaining 5 expired rows");
+  assert.equal(f.store.get("retention-practice-cursor"), undefined);
+  assert.equal((await storage.getAlarm())! - f.now(), DAY);
 });

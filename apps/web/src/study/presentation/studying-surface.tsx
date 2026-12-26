@@ -27,6 +27,7 @@ import {
   primaryActionVariant,
   type StudyingSurfaceState,
 } from "./studying-model.ts";
+import { STUDY_SPEECH_BUSY_MESSAGE } from "../studying-recording-policy.ts";
 
 // Solid port of the legacy `SongStudySurface`
 // (`web/src/components/compositions/song-study/song-study-surface.tsx`).
@@ -104,14 +105,16 @@ function LockedState(props: { state: Extract<StudyingSurfaceState, { kind: "lock
  * a coloured border and tint, with a check and Correct or a cross and
  * Incorrect. A spoken miss shows only what was heard.
  */
-/** Why an answer does not count yet, boxed as the board draws it. */
+/** Why an answer does not count yet, boxed as the board draws it. Red means
+ * something was wrong; a busy service is only announced. */
 function StudyNote(props: { error?: boolean; text: string }) {
+  const red = () => props.error && props.text !== STUDY_SPEECH_BUSY_MESSAGE;
   return (
     <Type
       as="p"
       class={cn(
         "rounded-[var(--radius-lg)] border bg-card px-3.5 py-3",
-        props.error ? "border-destructive text-destructive-text" : "border-border-soft text-foreground",
+        red() ? "border-destructive text-destructive-text" : "border-border-soft text-foreground",
       )}
       role={props.error ? "alert" : "status"}
       variant="caption"
@@ -464,7 +467,9 @@ function primaryActionIcon(state: StudyingSurfaceState): JSX.Element {
 
 export function StudyingSurface(props: StudyingSurfaceProps) {
   const complete = () => props.state.kind === "complete";
-  const recordingBlocked = () => props.state.kind === "say_it_back" && props.state.phase === "blocked";
+  const recordingBlocked = () =>
+    props.state.kind === "say_it_back" &&
+    (props.state.phase === "blocked" || props.state.phase === "awaiting_result");
   // Unknown recordings are rendered by the route's ErrorState, never as a
   // disabled action inside the exercise surface.
   const primaryLabel = () => recordingBlocked()

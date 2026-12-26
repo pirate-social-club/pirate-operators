@@ -42,7 +42,7 @@ function checkLink(root: HTMLElement, shown: boolean) {
 }
 
 for (const member of [false, true]) {
-  test("About only offers a configured link, member=" + member, () => {
+  test("About only offers a configured link, member=" + member, async () => {
     for (const reportUrl of [undefined, destination, destination + "?private"]) {
       const root = mount(() => (
         <CommunityPages
@@ -59,6 +59,9 @@ for (const member of [false, true]) {
           onNavigate={vi.fn()} onLearningLink={vi.fn()}
         />
       ));
+      await vi.waitFor(() =>
+        expect(root.querySelector("[data-community-about]")).not.toBeNull(),
+      );
       checkLink(root.querySelector<HTMLElement>("[data-community-about]")!, reportUrl === destination);
     }
   });

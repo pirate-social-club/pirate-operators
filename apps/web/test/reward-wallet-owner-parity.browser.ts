@@ -42,7 +42,7 @@ for (const [name, width, height] of [
       dialog.getByText("MegaETH testnet", { exact: true }),
     ).toBeVisible();
     await expect(
-      dialog.getByText("0.002 USDm reserved", { exact: true }),
+      dialog.getByText("Up to 0.002 USDm", { exact: true }),
     ).toBeVisible();
     await expect(
       dialog.getByText("Covered by Pirate", { exact: true }),

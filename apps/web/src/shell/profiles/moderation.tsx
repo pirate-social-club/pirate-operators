@@ -1,13 +1,15 @@
 import { createSignal, onCleanup, onSettled, Show } from "solid-js";
 import type { PublicProfile } from "../../../../../packages/community-profile/contracts.ts";
 import { Button, toast, Type } from "../../design-system.ts";
+import { recheckSessionOn401 } from "../../live/session-recheck.ts";
 import type { ProfileClient } from "./client.ts";
 
 type Slot = "avatar" | "cover";
+type MediaRefs = Pick<PublicProfile, "authorId" | "revision" | "avatarRef" | "coverRef">;
 
 // Public profiles can also contain other local media paths. Only a version
 // belonging to this author and this slot is a removal target.
-function target(profile: PublicProfile, slot: Slot) {
+function target(profile: MediaRefs, slot: Slot) {
   const ref = profile[`${slot}Ref`];
   const prefix = `/api/public/authors/${profile.authorId}/media/${slot}/`;
   return profile.revision > 0 &&
@@ -17,57 +19,36 @@ function target(profile: PublicProfile, slot: Slot) {
     ? ref
     : null;
 }
-
-// Display only. The write checks fresh controller authority independently.
-async function isController(
-  communityId: string,
-  wallet: string,
-  signal: AbortSignal,
-) {
-  if (
-    typeof wallet !== "string" ||
-    !/^0x[0-9a-fA-F]{40}$/.test(wallet) ||
-    /^0x0{40}$/.test(wallet)
-  )
-    return false;
-  const response = await fetch("/.well-known/pirate-community.json", {
-    cache: "no-store",
-    credentials: "omit",
-    redirect: "error",
-    signal,
-  });
-  if (!response.ok) return false;
-  const config = await response.json();
-  return (
-    typeof config.schema === "string" &&
-    /^pirate\.community-config\/[1-4]$/.test(config.schema) &&
-    config.communityId === communityId &&
-    config.app?.origin === location.origin &&
-    typeof config.controller === "string" &&
-    config.controller.toLowerCase() === wallet.toLowerCase()
-  );
+function hiddenRefs(authorId: string, body: Record<string, unknown>): MediaRefs | undefined {
+  const { revision, avatarRef, coverRef } = body;
+  return typeof revision === "number" && Number.isSafeInteger(revision) && revision >= 0 &&
+    (avatarRef === null || typeof avatarRef === "string") && (coverRef === null || typeof coverRef === "string")
+    ? { authorId, revision, avatarRef, coverRef }
+    : undefined;
 }
 
-/** Keyed by the signed-in viewer and the public profile under review. */
+/** Keyed by the signed-in viewer and the public profile under review.
+ * Session operator is display-only; every operator route checks current
+ * controller authority live on the server. */
 export function ProfileModeration(props: {
-  session: { mossAddress: string; csrf: string };
+  session: { csrf: string; operator?: boolean };
   member: PublicProfile;
   client: ProfileClient;
   refresh: () => void;
 }) {
-  const [allowed, setAllowed] = createSignal(false);
+  const [allowed, setAllowed] = createSignal(props.session.operator === true);
   const [pending, setPending] = createSignal(false);
-  const [selection, setSelection] = createSignal<Slot>();
+  const [selection, setSelection] = createSignal<{
+    slot: Slot;
+    mediaRef: string;
+    expectedRevision: number;
+  }>();
   // Unknown until the server has said it, and for an account it never blocks.
   const [blocked, setBlocked] = createSignal<boolean>();
+  const [hidden, setHidden] = createSignal<MediaRefs>();
+  const subject = () => (blocked() ? hidden() : undefined) ?? props.member;
   const abort = new AbortController();
   const { signal } = abort;
-  const checkRole = () =>
-    isController(
-      props.member.communityId,
-      props.session.mossAddress,
-      signal,
-    ).catch(() => false);
   onCleanup(() => abort.abort());
 
   // Signal updates are batched. Lock before a second click can dispatch.
@@ -97,20 +78,24 @@ export function ProfileModeration(props: {
             }),
       },
     );
-    const state = response.ok ? (await response.json()).blocked : undefined;
+    if (response.status === 401) void recheckSessionOn401();
+    const raw: unknown = response.ok ? await response.json() : undefined;
+    const body = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : undefined;
+    const state = body?.blocked;
     if (typeof state !== "boolean" || (value !== undefined && state !== value))
       throw Error("account_block_unconfirmed");
-    return state;
+    return { blocked: state, media: state && body ? hiddenRefs(props.member.authorId, body) : undefined };
   }
 
   onSettled(() => {
-    void checkRole().then(async (ok) => {
-      if (signal.aborted) return;
-      setAllowed(ok);
-      if (!ok) return;
-      const state = await block().catch(() => undefined);
-      if (!signal.aborted) setBlocked(state);
-    });
+    if (!allowed()) return;
+    void block()
+      .then((state) => {
+        if (signal.aborted) return;
+        setBlocked(state.blocked);
+        setHidden(state.media);
+      })
+      .catch(() => undefined);
   });
 
   async function toggleBlock() {
@@ -135,25 +120,20 @@ export function ProfileModeration(props: {
     if (signal.aborted || !allowed() || busy || selection()) return;
     setBusy(true);
     try {
-      const shown = props.member;
-      const [current, fresh] = await Promise.all([
-        checkRole(),
-        props.client.public(shown.authorId, signal),
-      ]);
+      const shown = subject();
+      const fresh = blocked()
+        ? await block().then((state) => (state.blocked ? state.media : undefined))
+        : await props.client.public(shown.authorId, signal);
       if (signal.aborted) return;
-      if (!current) {
-        setAllowed(false);
-        toast.error("Couldn’t check your access");
-        return;
-      }
-      const ref = target(fresh, slot);
+      const ref = fresh && target(fresh, slot);
       if (
+        !fresh ||
         fresh.revision !== shown.revision ||
         !ref ||
         ref !== target(shown, slot)
       )
         return changed();
-      setSelection(slot);
+      setSelection({ slot, mediaRef: ref, expectedRevision: fresh.revision });
     } catch {
       if (!signal.aborted) toast.error("Couldn’t check this image");
     } finally {
@@ -162,11 +142,9 @@ export function ProfileModeration(props: {
   }
 
   async function remove() {
-    const slot = selection();
-    if (signal.aborted || !allowed() || busy || !slot) return;
-    const mediaRef = target(props.member, slot);
-    if (!mediaRef) return;
-    const expectedRevision = props.member.revision;
+    const chosen = selection();
+    if (signal.aborted || !allowed() || busy || !chosen) return;
+    const { slot, mediaRef, expectedRevision } = chosen;
     setBusy(true);
     try {
       const response = await fetch("/api/profile/operator/remove-media", {
@@ -182,6 +160,7 @@ export function ProfileModeration(props: {
       });
       if (signal.aborted) return;
       if (response.status === 401 || response.status === 403) {
+        if (response.status === 401) void recheckSessionOn401();
         setAllowed(false);
         toast.error("You can’t do this.");
         return;
@@ -206,8 +185,8 @@ export function ProfileModeration(props: {
       when={
         allowed() &&
         (blocked() !== undefined ||
-          target(props.member, "avatar") ||
-          target(props.member, "cover"))
+          target(subject(), "avatar") ||
+          target(subject(), "cover"))
       }
     >
       <section
@@ -221,7 +200,7 @@ export function ProfileModeration(props: {
           when={selection()}
           fallback={
             <div class="flex flex-wrap gap-3">
-              <Show when={target(props.member, "avatar")}>
+              <Show when={target(subject(), "avatar")}>
                 <Button
                   variant="outline"
                   disabled={pending()}
@@ -230,7 +209,7 @@ export function ProfileModeration(props: {
                   Remove avatar
                 </Button>
               </Show>
-              <Show when={target(props.member, "cover")}>
+              <Show when={target(subject(), "cover")}>
                 <Button
                   variant="outline"
                   disabled={pending()}
@@ -252,7 +231,7 @@ export function ProfileModeration(props: {
           }
         >
           <Type as="p">
-            Remove this member’s {selection()} from this community? This version
+            Remove this member’s {selection()?.slot} from this community? This version
             will no longer be public here.
           </Type>
           <div class="flex flex-wrap gap-3">

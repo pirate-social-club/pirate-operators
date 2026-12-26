@@ -1,12 +1,21 @@
-import { CommunityError } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { songArtworkUrl } from "../packages/community/song-artwork.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
 import { keepSongs } from "./kept-song-proof.ts";
+import { keepAudioSongs, observeProvedReceipts } from "./public-song-audio.ts";
 import { newestSongsEnd, publicSongViewsAt, type publicSongViews, type PublicReadPorts } from "./community-public.ts";
-import { chainUnreachable, reported, watched } from "./public-chain-watch.ts";
+import { authorityRefused, chainUnreachable, reported, watched } from "./public-chain-watch.ts";
 import { OPENED_AGE_MS, PublicResultStore, type PublicCheck } from "./public-result-store.ts";
-import { retireOtherConfigurations, settledSongs, localSongs } from "./public-result-local.ts";
+import {
+  authorityCurrent,
+  authorityGeneration,
+  beginSongFeedProof,
+  localSongs,
+  observeConfiguration,
+  retireCommunity,
+  settledSongs,
+  snapshotSongGenerations,
+} from "./public-result-local.ts";
 
 /** One per process, shared by its requests and its scheduler tick. */
 export const createPublicResults = (
@@ -15,13 +24,10 @@ export const createPublicResults = (
 ) =>
   new PublicResultStore({
     now,
-    // An index that is still reading has refused nothing either. What was proved
-    // before is served for its 90 s, unless a song row changes meanwhile.
-    unreachable: (error) =>
-      chainUnreachable(error) ||
-      (error instanceof CommunityError && error.code === "public_index_catching_up"),
+    // Only a real refusal drops kept answers; outages and a stalled chain keep them for 90 s.
+    unreachable: chainUnreachable,
     // Page sizes share their places: a caller chooses the size freely.
-    places: { playback: 8, clips: 2, authorclips: 2, song: 8, songfacts: 8, songdance: 8 },
+    places: { playback: 8, clips: 2, authorclips: 2, song: 8, songaudio: 8, songfacts: 8, songdance: 8 },
     ...(wait ? { wait } : {}),
   });
 
@@ -36,7 +42,13 @@ interface ConfigurationInput {
   store: PublicResultStore;
   communityId: string;
   configuration: () => Promise<CommunityConfig>;
-  reads?: Pick<PublicReadPorts, "configurationBlock">;
+  reads?: Pick<PublicReadPorts, "configurationBlock" | "configurationProvisional">;
+  /** Builds a fresh unmemoized configuration+reads snapshot for each proof
+   * attempt so retries never re-stamp a memoized Directory history. */
+  attempt?: () => {
+    readonly configuration: () => Promise<CommunityConfig>;
+    readonly reads: PublicReadPorts;
+  };
   background: (refresh: Promise<unknown>) => void;
   /** The scheduler asks, and proves the answer again even if it is fresh. */
   renew?: boolean;
@@ -47,16 +59,31 @@ const configurationKey = (communityId: string) => `configuration:${communityId}`
  * that need nothing else from the chain. A refusal ends that one as well. */
 async function openingConfiguration(input: ConfigurationInput, check: PublicCheck) {
   const { store } = input,
-    key = configurationKey(input.communityId);
+    key = configurationKey(input.communityId),
+    beforeGen = authorityGeneration(store, input.communityId);
   try {
     const config = await input.configuration(),
+      provisional = (await input.reads?.configurationProvisional?.()) === true,
       block = await input.reads?.configurationBlock?.(),
       kept: KeptConfiguration = { config, block };
-    retireOtherConfigurations(store, config, check.startedAt);
-    store.put(key, kept, check.startedAt);
-    return kept;
+    if (provisional) {
+      check.incomplete();
+      return { ...kept, authorityGeneration: beforeGen, accepted: false };
+    }
+    const observed = observeConfiguration(store, config, check.startedAt, beforeGen);
+    if (observed.accepted) {
+      store.put(key, kept, check.startedAt);
+    } else {
+      check.incomplete();
+    }
+    return { ...kept, authorityGeneration: observed.generation, accepted: observed.accepted };
   } catch (error) {
-    if (!store.unreachable(error)) store.refuse(key, check.startedAt);
+    if (!store.unreachable(error)) {
+      store.refuse(key, check.startedAt);
+      if (authorityRefused(error)) {
+        retireCommunity(store, input.communityId, check.startedAt);
+      }
+    }
     throw error;
   }
 }
@@ -104,13 +131,14 @@ export function heldSongs(store: PublicResultStore, communityId: string) {
 export function openSongs(
   store: PublicResultStore,
   opening: Omit<KeptConfiguration, "opened">,
-  feed: Omit<SongFeed, "opened" | "config">,
+  feed: Omit<SongFeed, "opened" | "config"> | undefined,
   at: number,
+  provedAt?: number,
 ) {
   const { config } = opening,
     verifiedAt = at - OPENED_AGE_MS;
-  store.put(configurationKey(config.communityId), { ...opening, opened: true }, verifiedAt);
-  store.put(songsKey(config.communityId), { ...feed, config, opened: true }, verifiedAt);
+  store.putOpened(configurationKey(config.communityId), { ...opening, opened: true }, verifiedAt, provedAt);
+  if (feed) store.putOpened(songsKey(config.communityId), { ...feed, config, opened: true }, verifiedAt, provedAt);
 }
 
 /** The songs of the public feed. What the chain proved may be reused; the
@@ -128,15 +156,41 @@ export async function publicSongFeed(
   const current = held !== undefined && held.songs === (await localSongs(db, communityId));
   if (held && !current) store.drop(key);
   const prove = async (check: PublicCheck): Promise<SongFeed> => {
-    const { config } = await openingConfiguration(input, check);
-    const { value, songs, settled } = await settledSongs(db, communityId, async () => ({
-      // Covers are the community's own data and are added on every call.
-      ...(await watched(() => publicSongViewsAt(db, config, { ...reads, artwork: undefined }, true, "posted"))),
-      older: await newestSongsEnd(db, communityId),
-    }));
-    if (settled) keepSongs(store, config, songs, value.published, check.startedAt);
-    else check.incomplete();
-    return { config, posts: value.views, older: value.older, songs, block: value.block };
+    const endFeed = beginSongFeedProof(store, communityId);
+    try {
+      const attempt = input.attempt
+        ? input.attempt()
+        : { configuration: input.configuration, reads: input.reads };
+      const { config, authorityGeneration: authGen, accepted } = await openingConfiguration(
+        { ...input, configuration: attempt.configuration, reads: attempt.reads },
+        check,
+      );
+      const beforeSongGens = snapshotSongGenerations(store, communityId);
+      const { reads: observedReads, receipts } = observeProvedReceipts(attempt.reads);
+      const { value, songs, settled } = await settledSongs(db, communityId, async () => ({
+        // Covers are the community's own data and are added on every call.
+        ...(await watched(() => publicSongViewsAt(db, config, { ...observedReads, artwork: undefined }, true, "posted"))),
+        older: await newestSongsEnd(db, communityId),
+      }));
+      const currentAuthority = () => accepted && authorityCurrent(store, config, authGen);
+      check.guard?.(currentAuthority);
+      if (settled && currentAuthority()) {
+        keepSongs(store, config, songs, value.published, check.startedAt);
+        await keepAudioSongs(
+          store,
+          db,
+          config,
+          value.published,
+          check.startedAt,
+          authGen,
+          receipts,
+          beforeSongGens,
+        );
+      } else check.incomplete();
+      return { config, posts: value.views, older: value.older, songs, block: value.block };
+    } finally {
+      endFeed();
+    }
   };
   const ask = () =>
     (input.renew ? store.renew(key, prove, async (feed) => feed.songs === (await localSongs(db, communityId))) : store.read(key, prove, input.background)).catch(

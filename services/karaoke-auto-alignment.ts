@@ -5,8 +5,10 @@
 // it has one or its tries are used up. Songs published before this existed are
 // found the same way.
 import type { Hex } from "viem";
+import { hasSungWords } from "../packages/alignment/elevenlabs-response.ts";
 import { hashJson, insist } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import { filesLostGuard, unresolvedKey } from "../packages/community/lost-files.ts";
 import { syncPublicSongs, type PublicReadPorts } from "./community-public.ts";
 import {
   alignPublishedSong,
@@ -15,6 +17,10 @@ import {
   type AlignmentSendPorts,
 } from "./karaoke-song.ts";
 import type { KaraokeEnv } from "./karaoke-community.ts";
+import {
+  speechAdmissionObjectName,
+  type SpeechAdmissionPolicy,
+} from "./study-speech-admission.ts";
 import {
   reserveCommunitySpeech,
   type SpeechAdmissionEnv,
@@ -163,21 +169,44 @@ async function unalignedSongs(
   ).results;
 }
 
-/** Whether the host's speech proxy is up and holds a usable key. Asked before
- * a song claims its one call, so neither a host that is still starting nor a
- * missing key can spend it. */
-async function speechReady(
+/** Whether the host's speech proxy holds an active key ("ready"), knows none
+ * is saved ("missing"), or could not be checked right now ("unknown"). */
+export async function speechReadiness(
   service: NonNullable<AlignmentSendPorts["speechService"]>,
-) {
+): Promise<"ready" | "missing" | "unknown"> {
   try {
     const response = await service.fetch(
       new Request(SPEECH_READY_URL, { method: "POST" }),
     );
-    await response.body?.cancel();
-    return response.status === 200;
+    if (response.status === 200) {
+      await response.body?.cancel();
+      return "ready";
+    }
+    const body = (await response.json().catch(() => null)) as {
+      error?: unknown;
+    } | null;
+    return body?.error === "speech_credential_missing" ? "missing" : "unknown";
   } catch {
-    return false;
+    return "unknown";
   }
+}
+
+/** Whether the host's speech proxy is up and holds a usable key. Asked before
+ * a song claims its one call, so neither a host that is still starting nor a
+ * missing key can spend it. */
+export async function speechReady(
+  service: NonNullable<AlignmentSendPorts["speechService"]>,
+) {
+  return (await speechReadiness(service)) === "ready";
+}
+
+/** Whether the day's voice budget still has room for a Karaoke alignment. */
+export async function karaokeSpeechCapacity(env: AlignmentSpeechEnv) {
+  if (env.KARAOKE_SERVICE_MODE !== "internal") return true;
+  const budget = env.SPEECH_ADMISSION_CONFIG && env.SPEECH_BUDGET
+    ? env.SPEECH_BUDGET.getByName(speechAdmissionObjectName(JSON.parse(env.SPEECH_ADMISSION_CONFIG) as SpeechAdmissionPolicy))
+    : env.KARAOKE_SPEECH_BUDGET?.getByName("elevenlabs-service");
+  return budget ? (typeof budget.hasCapacity === "function" ? budget.hasCapacity("website-karaoke", 1) : true) : false;
 }
 
 function warn(event: string, detail: Record<string, unknown> = {}) {
@@ -187,6 +216,48 @@ const codeOf = (error: unknown) =>
   error instanceof Error && error.message
     ? error.message
     : "karaoke_alignment_unavailable";
+
+/** Whether this community has any non-withdrawn published song with sealed vocals. */
+async function hasPublishedVocalSong(db: D1Database, communityId: string) {
+  return !!(await db
+    .prepare(
+      `SELECT 1 FROM media_submissions s
+       JOIN publication_jobs j ON j.submission_id=s.submission_id
+       JOIN media_stems m ON m.submission_id=s.submission_id
+       WHERE s.upload_state='sealed' AND j.phase='published'
+         AND json_extract(j.authority_json,'$.communityId')=?1
+         AND m.slot='vocals' AND m.state='sealed'
+         AND NOT EXISTS(SELECT 1 FROM karaoke_state c
+           WHERE c.key=${songChangeKey("?1", "s.post_id")}
+           AND json_extract(c.value,'$.withdrawnAt') IS NOT NULL)
+       LIMIT 1`,
+    )
+    .bind(communityId)
+    .first());
+}
+
+/** Whether a published vocal song of this community is not yet in public_post_revisions. */
+async function hasUnindexedVocalSong(db: D1Database, communityId: string) {
+  return !!(await db
+    .prepare(
+      `SELECT 1 FROM media_submissions s
+       JOIN publication_jobs j ON j.submission_id=s.submission_id
+       JOIN media_stems m ON m.submission_id=s.submission_id
+       WHERE s.upload_state='sealed' AND j.phase='published'
+         AND json_extract(j.authority_json,'$.communityId')=?1
+         AND m.slot='vocals' AND m.state='sealed'
+         AND NOT EXISTS(SELECT 1 FROM public_post_revisions p
+           WHERE p.community_id IN (?1,?2) AND p.post_id=s.post_id)
+         AND NOT EXISTS(SELECT 1 FROM transaction_guards g
+           WHERE g.guard_id=?3||s.post_id)
+         AND NOT EXISTS(SELECT 1 FROM karaoke_state c
+           WHERE c.key=${songChangeKey("?1", "s.post_id")}
+           AND json_extract(c.value,'$.withdrawnAt') IS NOT NULL)
+       LIMIT 1`,
+    )
+    .bind(communityId, unresolvedKey(communityId), filesLostGuard(communityId, ""))
+    .first());
+}
 
 /**
  * Aligns published songs that still need it, sending at most one per call so a
@@ -200,14 +271,22 @@ export async function alignUntimedSongs(input: {
   config: CommunityConfig;
   reads: PublicReadPorts;
   now?: () => number;
+  /** When false, skip syncing the chain if every published vocal song in D1 is already indexed and aligned. */
+  syncIdle?: boolean;
 }) {
-  const { env, db, media, config, reads } = input,
+  const { env, db, media, config, reads, syncIdle = true } = input,
     now = input.now ?? Date.now,
     service = env.COMMUNITY_SPEECH_SERVICE,
     outcomes: Array<{ postId: Hex; state: string }> = [];
   if (!service) return outcomes;
+  let songs = await unalignedSongs(db, config.communityId, now());
+  const needsSync =
+    songs.length > 0 ||
+    (await hasUnindexedVocalSong(db, config.communityId)) ||
+    (syncIdle && (await hasPublishedVocalSong(db, config.communityId)));
+  if (!needsSync) return outcomes;
   await syncPublicSongs(db, config, reads);
-  const songs = await unalignedSongs(db, config.communityId, now());
+  songs = await unalignedSongs(db, config.communityId, now());
   if (!songs.length) return outcomes;
   const ready =
     songs.some((song) => !answered(song.state)) &&
@@ -236,6 +315,7 @@ export async function alignUntimedSongs(input: {
       )
         continue;
       const { state } = await alignOne(input, service, song.post_id, now());
+      if (state === "no_sung_words") continue;
       outcomes.push({ postId: song.post_id, state });
       if (state !== "complete")
         warn("karaoke_alignment_incomplete", { postId: song.post_id, state });
@@ -257,8 +337,9 @@ async function alignOne(
   startedMs: number,
 ) {
   const { env, db, media, config, reads, now } = input,
-    lyrics = await publishedLyrics(db, config, reads, postId),
-    stem = await publishedStem(db, config.communityId, postId, "vocals"),
+    lyrics = await publishedLyrics(db, config, reads, postId);
+  if (!hasSungWords(lyrics)) return { state: "no_sung_words" };
+  const stem = await publishedStem(db, config.communityId, postId, "vocals"),
     authority = hashJson({
       schema: "pirate.song-alignment-host-authority/1",
       communityId: config.communityId,

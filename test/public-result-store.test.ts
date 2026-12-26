@@ -443,6 +443,42 @@ test("an opened answer never replaces a check or a refusal of this process", asy
   assert.ok(f.store.refused("feed"));
 });
 
+test("an opened answer never replaces a held proof, refusal, or newer drop even after 45 s", async () => {
+  const f = setup();
+  await f.hold("proved");
+  f.pass(50_000);
+  f.store.putOpened("feed", "saved", 1_050_000 - 45_000, 900_000);
+  assert.equal(f.store.peek("feed"), "proved");
+  f.store.putOpened("feed", "saved-future", 1_050_000 - 45_000, 2_000_000);
+  assert.equal(f.store.peek("feed"), "proved");
+  f.store.refuse("feed", 1_050_000);
+  f.pass(50_000);
+  f.store.putOpened("feed", "saved", 1_100_000 - 45_000, 900_000);
+  assert.equal(f.store.peek("feed"), undefined);
+  assert.ok(f.store.refused("feed"));
+  await f.hold("live", "other");
+  f.store.drop("other");
+  f.pass(50_000);
+  f.store.putOpened("other", "saved", 1_150_000 - 45_000, 900_000);
+  assert.equal(f.store.peek("other"), undefined);
+});
+
+test("a refusal that began after an opened answer's provedAt forgets it even before its synthetic time", () => {
+  const f = setup();
+  // Opened at 1_000_000 (synthetic verifiedAt 955_000) from a state saved at 800_000.
+  f.store.putOpened("feed", "saved", 1_000_000 - 45_000, 800_000);
+  assert.equal(f.store.peek("feed"), "saved");
+  // A check that began at 950_000 (after 800_000, before 955_000) refuses it.
+  f.store.refuse("feed", 950_000);
+  assert.equal(f.store.peek("feed"), undefined);
+  assert.ok(f.store.refused("feed"));
+  // A check that began before provedAt does not refuse an opened answer.
+  f.store.putOpened("other", "saved", 1_000_000 - 45_000, 960_000);
+  f.store.refuse("other", 950_000);
+  assert.equal(f.store.peek("other"), "saved");
+  assert.ok(!f.store.refused("other"));
+});
+
 test("a refusal by an older check than the last change here still counts, until a new proof", async () => {
   const f = setup();
   await f.hold("proved");
@@ -459,6 +495,25 @@ test("remembered refusals are bounded, and the latest stay", () => {
   const f = setup();
   for (const key of ["songs", "a", "b", "songs"]) f.store.refuse(key, 1_000_000);
   assert.deepEqual(["songs", "a", "b"].map((key) => f.store.refused(key)), [true, false, true]);
+});
+
+test("old floors end by themselves so a saved page can open after a quiet night", async () => {
+  const f = setup();
+  await f.hold("live");
+  f.store.drop("feed");
+  // Within PUBLIC_RESULT_MAX_MS + LOST_MS (150 s), the floor still blocks an older saved state.
+  f.pass(150_000);
+  f.store.putOpened("feed", "saved", 1_150_000 - 45_000, 900_000);
+  assert.equal(f.store.peek("feed"), undefined);
+  // Once past 150 s, the floor expires on its own without any other drop/refuse running.
+  f.pass(1);
+  f.store.putOpened("feed", "saved", 1_150_001 - 45_000, 900_000);
+  assert.equal(f.store.peek("feed"), "saved");
+  // A real refusal still blocks opening even hours later until a real check proves it again.
+  f.store.refuse("other", 1_150_001);
+  f.pass(3_600_000);
+  f.store.putOpened("other", "saved", 4_750_001 - 45_000, 900_000);
+  assert.equal(f.store.peek("other"), undefined);
 });
 
 /** The warm-up as the server starts it, asking for this one answer. */

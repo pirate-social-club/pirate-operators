@@ -11,6 +11,12 @@ const LIMIT = 50;
  * post, takes a few runs of the schedule at most. After this long the operator
  * is told. */
 const WAIT_LATE_MS = 10 * 60_000;
+/** A song's recognition check normally finishes in minutes. After an hour the
+ * operator is told so they can ask the server operator to check it. */
+export const SONG_CHECK_LATE_MS = 60 * 60_000;
+/** Posts waiting on unreachable or refusing Filebase storage notify the owner
+ * after half an hour and clear automatically once they move on. */
+export const STORAGE_WAIT_LATE_MS = 30 * 60_000;
 /** The operator is told a second time when a dance has less than this left. */
 const DANCE_ENDS_SOON_MS = 2 * 86_400_000;
 
@@ -27,6 +33,15 @@ export const SONGS_WAITING_FOR_FUNDS_SQL = `SELECT MIN(created_at) AS at FROM pu
     AND created_at<=?
     AND lower(json_extract(authority_json,'$.communityId'))=?`;
 
+/** Queries by the phases where a song waits for its recognition check so SQLite
+ * uses `due_publication_jobs(phase)` and tests `created_at` and `error_code` before JSON. */
+export const SONGS_WAITING_FOR_CHECK_SQL = `SELECT MIN(created_at) AS at FROM publication_jobs
+  WHERE phase IN ('catalog_reserve','uncertain')
+    AND created_at<?
+    AND COALESCE(error_code,'') NOT IN ('publication_permission_ended','publication_upload_unclear')
+    AND (phase='catalog_reserve' OR json_extract(progress_json,'$.resumePhase')='catalog_reserve')
+    AND lower(json_extract(authority_json,'$.communityId'))=?`;
+
 async function songsWaitingForFunds(
   db: D1Database,
   communityId: string,
@@ -34,6 +49,18 @@ async function songsWaitingForFunds(
 ): Promise<number | null> {
   const row = await db
     .prepare(SONGS_WAITING_FOR_FUNDS_SQL)
+    .bind(before, communityId.toLowerCase())
+    .first<{ at: number | null }>();
+  return typeof row?.at === "number" ? row.at : null;
+}
+
+async function songsWaitingForCheck(
+  db: D1Database,
+  communityId: string,
+  before: number,
+): Promise<number | null> {
+  const row = await db
+    .prepare(SONGS_WAITING_FOR_CHECK_SQL)
     .bind(before, communityId.toLowerCase())
     .first<{ at: number | null }>();
   return typeof row?.at === "number" ? row.at : null;
@@ -54,6 +81,10 @@ export async function communityNotificationsApi(
     failing?: () => { job: MaintenanceJob; since: number; code?: string }[];
     /** When the speech service began being refused, if no later call succeeded. */
     speechRefused?: () => Promise<number | null>;
+    /** When Filebase began returning HTTP 402 while posts still wait. */
+    storagePlanFull?: () => Promise<number | null>;
+    /** Earliest time posts began waiting on unreachable or refusing storage. */
+    storageWaiting?: () => Promise<number | null>;
     controller?: () => Promise<string>;
     now?: () => number;
   },
@@ -66,12 +97,15 @@ export async function communityNotificationsApi(
     wallet = session.wallet.toLowerCase(),
     now = (ports.now ?? Date.now)(),
     late = now - WAIT_LATE_MS,
-    media = ports.dance ? new MediaRepository(db, context.communityId) : null;
-  const [prizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt] =
+    checkLate = now - SONG_CHECK_LATE_MS,
+    storageLate = now - STORAGE_WAIT_LATE_MS,
+    media = ports.dance ? new MediaRepository(db, context.communityId) : null,
+    rewardStore = ports.rewards ? new RewardStore(db, ports.rewards) : null,
+    rewardsOperator = ports.rewards !== null && wallet === ports.rewards.operatorWallet.toLowerCase();
+  const [prizes, claimedPrizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt] =
     await Promise.all([
-      ports.rewards
-        ? new RewardStore(db, ports.rewards).claimable(session.account_id, wallet, now, LIMIT)
-        : [],
+      rewardStore ? rewardStore.claimable(session.account_id, wallet, now, LIMIT) : [],
+      rewardStore && rewardsOperator ? rewardStore.claimedUnpaid(LIMIT) : [],
       ports.dance
         ? reviewedDances(db, context.communityId, session.account_id, wallet, LIMIT)
         : [],
@@ -81,16 +115,31 @@ export async function communityNotificationsApi(
       songsWaitingForFunds(db, context.communityId, late),
       media ? media.waitingForFunds(late) : null,
       ports.speechRefused ? ports.speechRefused().catch(() => null) : null,
+      ports.storagePlanFull ? ports.storagePlanFull().catch(() => null) : null,
+      ports.storageWaiting ? ports.storageWaiting().catch(() => null) : null,
+      songsWaitingForCheck(db, context.communityId, checkLate),
     ]);
+  const storageWaitAt =
+    rawStorageWaitAt !== null && rawStorageWaitAt < storageLate
+      ? rawStorageWaitAt
+      : null;
   const fundsAt = earliest(songFunds, videoFunds),
     failing = ports.failing?.() ?? [],
     operator = (failing.length + removals.length > 0 || waiting !== null ||
-      fundsAt !== null || speechAt !== null) &&
+      fundsAt !== null || speechAt !== null || storageFullAt !== null ||
+      storageWaitAt !== null || songCheckAt !== null) &&
       (await ports.controller?.().catch(() => undefined))?.toLowerCase() === wallet;
   // The first two kinds are the ones Telegram notices already use.
   const items: CommunityNotification[] = [
     ...prizes.map((prize) => ({
       kind: "claim_ready" as const,
+      id: prize.credit_id,
+      at: prize.ready_at,
+      amountAtomic: prize.amount_atomic,
+      tokenDecimals: ports.rewards!.decimals,
+    })),
+    ...claimedPrizes.map((prize) => ({
+      kind: "prize_claimed" as const,
       id: prize.credit_id,
       at: prize.ready_at,
       amountAtomic: prize.amount_atomic,
@@ -111,7 +160,7 @@ export async function communityNotificationsApi(
     })),
     ...(operator ? failing : []).map(({ job, since, code }) => ({
       kind: "site_job_failing" as const,
-      id: `${job}:${since}`,
+      id: code ? `${job}:${since}:${code}` : `${job}:${since}`,
       at: since,
       job,
       ...(code ? { reason: code } : {}),
@@ -137,6 +186,21 @@ export async function communityNotificationsApi(
       kind: "speech_refused" as const,
       id: String(speechAt),
       at: speechAt,
+    }] : []),
+    ...(operator && storageFullAt !== null ? [{
+      kind: "storage_plan_full" as const,
+      id: String(storageFullAt),
+      at: storageFullAt,
+    }] : []),
+    ...(operator && storageWaitAt !== null ? [{
+      kind: "storage_waiting" as const,
+      id: String(storageWaitAt),
+      at: storageWaitAt,
+    }] : []),
+    ...(operator && songCheckAt !== null ? [{
+      kind: "song_check_waiting" as const,
+      id: String(songCheckAt),
+      at: songCheckAt,
     }] : []),
   ].sort((a, b) => b.at - a.at);
   const value: CommunityNotifications = {

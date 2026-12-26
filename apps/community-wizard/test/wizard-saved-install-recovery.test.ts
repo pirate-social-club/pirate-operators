@@ -86,6 +86,126 @@ test("stoppedStatusPresentation stays terse and validates code", () => {
     title: "Setup stopped",
     line: "Your progress is saved.",
   });
+  // An unknown coded refusal never falls back to generic "This step didn't finish."
+  // without naming its code, in either English or Arabic.
+  const generic = "This step didn’t finish. Try again. If this message returns, ask the administrator.";
+  assert.deepEqual(
+    stoppedStatusPresentation({ code: "web2_future_unknown_code", detail: generic }),
+    {
+      title: "Setup stopped",
+      line: "Your progress is saved.",
+      code: "web2_future_unknown_code",
+      detail: "Setup stopped on the server. Send this code to whoever runs it: web2_future_unknown_code",
+    },
+  );
+  assert.deepEqual(
+    stoppedStatusPresentation({ code: "web2_future_unknown_code", detail: generic, lang: "ar" }),
+    {
+      title: "Setup stopped",
+      line: "Your progress is saved.",
+      code: "web2_future_unknown_code",
+      detail: "توقّف الإعداد على الخادم. أرسل هذا الرمز إلى من يديره: web2_future_unknown_code",
+    },
+  );
+  assert.deepEqual(
+    stoppedStatusPresentation({ code: "web2_future_unknown_code" }),
+    {
+      title: "Setup stopped",
+      line: "Your progress is saved.",
+      code: "web2_future_unknown_code",
+      detail: "Setup stopped on the server. Send this code to whoever runs it: web2_future_unknown_code",
+    },
+  );
+  // Owner-actionable refusals keep their own Arabic words.
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "pin_provider_unavailable",
+      detail: "This storage plan is full. Raise the plan in the same Filebase account.",
+      lang: "ar",
+    }).detail,
+    "خطة التخزين ممتلئة. ارفع الخطة في نفس حساب Filebase.",
+  );
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "pin_provider_unavailable",
+      detail: "This storage bucket is full. Use another storage key, or free space and try again.",
+      lang: "ar",
+    }).detail,
+    "خطة التخزين ممتلئة. ارفع الخطة في نفس حساب Filebase.",
+  );
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "install_directory_unavailable",
+      detail: "Waiting for network confirmation.",
+      lang: "ar",
+    }).detail,
+    "بانتظار تأكيد الشبكة.",
+  );
+  const keysInUseEn =
+    "The old server is still running and still sends transactions with the community’s keys. Don’t try again before the administrator has destroyed it. Then wait five minutes.";
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "community_return_keys_in_use",
+      detail: keysInUseEn,
+    }).detail,
+    keysInUseEn,
+  );
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "community_return_keys_in_use",
+      detail: keysInUseEn,
+      lang: "ar",
+    }).detail,
+    "لا يزال الخادم القديم يعمل ويرسل معاملات بمفاتيح المجتمع. لا تحاول قبل أن يتلفه المسؤول، ثم انتظر خمس دقائق.",
+  );
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "community_return_other_release",
+      detail: "This server runs another version than the lost server. Nothing changed. Stop and ask the administrator.",
+      lang: "ar",
+    }).detail,
+    "يعمل هذا الخادم بإصدار مختلف عن الخادم المفقود. لم يتغيّر شيء. توقّف واسأل المسؤول.",
+  );
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "community_return_other_release",
+      detail: `This server runs release ${"5".repeat(40)}, not the lost server’s ${"4".repeat(40)}. Nothing changed. Stop and ask the administrator.`,
+      lang: "ar",
+    }).detail,
+    `يعمل هذا الخادم بالإصدار ${"5".repeat(40)} وليس إصدار الخادم المفقود ${"4".repeat(40)}. لم يتغيّر شيء. توقّف واسأل المسؤول.`,
+  );
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "community_return_other_release",
+      detail: `This server runs release ${"5".repeat(40)}, and the copy’s release note is missing. Nothing changed. Stop and ask the administrator.`,
+      lang: "ar",
+    }).detail,
+    `يعمل هذا الخادم بالإصدار ${"5".repeat(40)}، وملاحظة إصدار النسخة مفقودة. لم يتغيّر شيء. توقّف واسأل المسؤول.`,
+  );
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "community_return_other_release",
+      detail: `This server runs release ${"5".repeat(40)}, and the copy’s release note is damaged. Nothing changed. Stop and ask the administrator.`,
+      lang: "ar",
+    }).detail,
+    `يعمل هذا الخادم بالإصدار ${"5".repeat(40)}، وملاحظة إصدار النسخة تالفة. لم يتغيّر شيء. توقّف واسأل المسؤول.`,
+  );
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "web2_telegram_not_connected",
+      detail: "No Telegram bot is connected.",
+      lang: "ar",
+    }).detail,
+    "لا يوجد بوت تيليجرام متّصل.",
+  );
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "media_storage_generation_changed",
+      detail: "The storage key was changed in another window. Enter a new key to replace it.",
+      lang: "ar",
+    }).detail,
+    "تغيّر مفتاح التخزين في نافذة أخرى. أدخل مفتاحاً جديداً لاستبداله.",
+  );
   assert.equal(
     safeErrorCode("web2_installation_start_timeout"),
     "web2_installation_start_timeout",
@@ -204,6 +324,27 @@ test("shouldPollWeb2State polls only for saved-install stops or unfailed server-
   );
   assert.equal(
     shouldPollWeb2State({ viewBusy: true, localBusy: false, failureKind: "connection-lost" }),
+    false,
+  );
+  // Storage stops while the server is still busy keep polling until idle, then stay quiet.
+  assert.equal(
+    shouldPollWeb2State({
+      viewBusy: true,
+      localBusy: false,
+      failureKind: "stopped",
+      savedInstallStopped: false,
+      storageBusyStopped: true,
+    }),
+    true,
+  );
+  assert.equal(
+    shouldPollWeb2State({
+      viewBusy: false,
+      localBusy: false,
+      failureKind: "stopped",
+      savedInstallStopped: false,
+      storageBusyStopped: true,
+    }),
     false,
   );
   assert.equal(

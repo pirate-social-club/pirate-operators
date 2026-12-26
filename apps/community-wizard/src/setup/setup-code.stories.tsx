@@ -3,7 +3,7 @@ import { CodePage } from "./setup-pages.tsx";
 
 // Paper proposal only. The paired Web2 wizard opens on the community name.
 const meta = {
-  title: "Wizard/Screens/Setup code (proposed)",
+  title: "Wizard/Screens/Setup code",
   tags: ["screen"],
 } satisfies Meta;
 

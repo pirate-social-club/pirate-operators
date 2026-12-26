@@ -204,7 +204,7 @@ test.describe("Telegram step", () => {
       await expect(heading("Your community is live")).toBeVisible();
       await openSettings(page);
       await expect(settingsRow(page, "Telegram")).toContainText("harborlightsbot");
-      expect(f.telegram.calls.map((call) => call.method)).toEqual(["getMe", "setWebhook", "setMyCommands"]);
+      expect(f.telegram.calls.map((call) => call.method)).toEqual(["getMe", "getWebhookInfo", "setWebhook", "setMyCommands"]);
       expect(f.telegram.webhooks.get(bot.id)).toBe(`https://${f.communityHostname}/api/telegram/webhook`);
       expect((await lstat(f.telegramDirectory + "/bot-token.secret")).mode & 0o777).toBe(0o600);
       await w.expectNoTokenShown();
@@ -568,4 +568,49 @@ test.describe("Telegram step", () => {
       await f.close();
     }
   });
+
+  for (const lang of ["en", "ar"] as const) {
+    test(`warns in ${lang} when a bot already delivers to another address, asks for another bot, and offers one takeover path`, async ({
+      page,
+      context,
+    }, info) => {
+      test.setTimeout(120_000);
+      const w = await wizard(page, context);
+      const { f, heading, button } = w;
+      try {
+        await goLive(f);
+        f.telegram.webhooks.set(bot.id, "https://other.example/api/telegram/webhook");
+        await page.goto(f.origin + (lang === "ar" ? "/?setup=linux-web2&lang=ar" : "/?setup=linux-web2"));
+        await expect(heading("Connect Telegram")).toBeVisible();
+        await expect(
+          page.getByText(
+            lang === "ar" ? "يحتاج كل مجتمع إلى بوت خاص به." : "Each community needs its own bot.",
+            { exact: true },
+          ),
+        ).toBeVisible();
+
+        await w.save(bot.token);
+        await w.expectStillConnecting(
+          lang === "ar"
+            ? "هذا البوت يرسل الرسائل بالفعل إلى other.example. استخدم بوتًا آخر."
+            : "This bot already sends messages to other.example. Use another bot.",
+        );
+        await expect(
+          page.getByText(lang === "ar" ? "هل توقّف الموقع القديم؟" : "Is the old site gone?", { exact: true }),
+        ).toBeVisible();
+        const takeOverBtn = button(lang === "ar" ? "استخدم هذا البوت" : "Use this bot");
+        await expect(takeOverBtn).toBeVisible();
+        expect(f.telegram.webhooks.get(bot.id)).toBe("https://other.example/api/telegram/webhook");
+        expect((await f.state()).telegram?.state).toBe("disconnected");
+        await w.checkLayout(`telegram-in-use-${lang}`, (name) => info.outputPath(name));
+
+        await takeOverBtn.click();
+        await expect(heading("Your community is live")).toBeVisible();
+        expect(f.telegram.webhooks.get(bot.id)).toBe(`https://${f.communityHostname}/api/telegram/webhook`);
+        await w.expectNoTokenShown();
+      } finally {
+        await f.close();
+      }
+    });
+  }
 });

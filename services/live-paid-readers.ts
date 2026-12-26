@@ -5,7 +5,7 @@ import {
 } from "./community-live-receipt.ts";
 import type { ReadRpc } from "./live-chain-read.ts";
 import { findEmptyBatches } from "./live-empty-batches.ts";
-import { liveOrderQuote, LiveQuoteSettling, type QuoteRpc } from "./live-order-quote.ts";
+import { liveOrderQuote, LivePayerSmartAccount, LiveQuoteSettling, type QuoteRpc } from "./live-order-quote.ts";
 import { readLiveReceiptPair } from "./live-receipt-pair.ts";
 
 type EvidenceSource = Parameters<typeof liveOrders>[2];
@@ -22,7 +22,7 @@ export interface LivePaidReaderOptions {
 }
 
 const methods = new Set([
-  "eth_chainId", "eth_getBlockByNumber", "eth_call",
+  "eth_chainId", "eth_getBlockByNumber", "eth_call", "eth_getCode",
   "eth_getLogs", "eth_getTransactionByHash", "eth_getTransactionReceipt",
 ]);
 const unavailable = "live_order_unavailable";
@@ -63,7 +63,7 @@ async function bounded<T>(read: (signal: AbortSignal) => Promise<T>, code = unav
   try {
     return await Promise.race([read(controller.signal), timeout]);
   } catch (error) {
-    if (error instanceof LiveQuoteSettling || error instanceof OtherPurchase) throw error;
+    if (error instanceof LiveQuoteSettling || error instanceof LivePayerSmartAccount || error instanceof OtherPurchase) throw error;
     throw new Error(code);
   } finally {
     clearTimeout(timer);

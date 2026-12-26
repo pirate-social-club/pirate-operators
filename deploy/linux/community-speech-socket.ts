@@ -10,6 +10,7 @@ const MAX_SPEECH_BODY_BYTES = 32 * 1024 * 1024;
 const ALLOWED_PATHS = new Set([
   "/ready",
   "/status",
+  "/upgrade",
   "/v1/speech-to-text",
   "/v1/forced-alignment",
   "/v1/single-use-token/realtime_scribe",
@@ -122,6 +123,7 @@ export async function fetchCommunitySpeechSocket(
         path: `${url.pathname}${url.search}`,
         headers,
         timeout: 60_000,
+        signal: request.signal,
       },
       (res) => {
         const parts: Buffer[] = [];

@@ -492,6 +492,8 @@ export function createVideoComposerMachine(
               issue: ({ event }) => event.issue,
               session: null,
               prepared: null,
+              takeSoundtrack: null,
+              takeAlignment: "none",
               progress: "",
             }),
           },
@@ -517,6 +519,8 @@ export function createVideoComposerMachine(
                 target: "inspecting",
                 actions: assign({
                   file: ({ event }) => event.file,
+                  takeSoundtrack: null,
+                  takeAlignment: "none",
                   error: "",
                   issue: null,
                 }),
@@ -776,6 +780,8 @@ export function createVideoComposerMachine(
                 actions: assign({
                   session: null,
                   prepared: null,
+                  takeSoundtrack: null,
+                  takeAlignment: "none",
                   issue: "guide_interrupted",
                 }),
               },

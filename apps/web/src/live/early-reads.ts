@@ -7,7 +7,17 @@ import type { EarlyReads } from "./early-read.ts";
 
 /** Fetches the code of the page this address names beside the application's own,
  * and runs none of it. The build writes the names of the files on this script. */
-function fetchCode(name: "dance" | "wallet" | "home") {
+function fetchCode(
+  name:
+    | "dance"
+    | "wallet"
+    | "home"
+    | "community"
+    | "songs"
+    | "song"
+    | "notifications"
+    | "profile",
+) {
   const files = document.querySelector<HTMLScriptElement>(`script[data-code-${name}]`)
     ?.getAttribute(`data-code-${name}`);
   for (const file of files?.split(" ") ?? []) {
@@ -58,8 +68,34 @@ if (!page.pirateEarlyReads) {
     ask("/api/rewards/wallet", rewards);
     ask("/api/rewards/credits?limit=100", rewards);
     fetchCode("wallet");
-  } else if (pathname === "/" && !search && (!hash || hash === "#/" || hash.startsWith("#video-"))) {
-    ask("/api/media/feed");
-    fetchCode("home");
+  } else if (pathname === "/") {
+    const params = search ? new URLSearchParams(search) : null;
+    const hasActivity =
+      params !== null &&
+      (params.has("study") || params.has("sing") || params.has("dance"));
+    if (!hasActivity) {
+      if (!search && (!hash || hash === "#/" || hash.startsWith("#video-"))) {
+        ask("/api/media/feed");
+        fetchCode("home");
+      } else if (
+        hash === "#/community" ||
+        hash === "#/join" ||
+        hash === "#/publish"
+      ) {
+        fetchCode("community");
+      } else if (hash === "#/songs") {
+        fetchCode("songs");
+      } else if (hash.startsWith("#song-")) {
+        fetchCode("song");
+      } else if (hash === "#/notifications") {
+        fetchCode("notifications");
+      } else if (
+        hash === "#/account" ||
+        hash === "#/settings" ||
+        /^#profile-0x[0-9a-f]{64}$/.test(hash)
+      ) {
+        fetchCode("profile");
+      }
+    }
   }
 }

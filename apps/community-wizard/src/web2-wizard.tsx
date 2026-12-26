@@ -63,19 +63,21 @@ import { CommunityNameStep } from "./web2-identity.tsx";
 import { SpeechPage } from "./setup/speech-pages.tsx";
 import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
 import { askedActivationUntil, keepAskedActivation, keepSentActivation, sentActivation, type SentActivation } from "./setup/sent-activation.ts";
-import { SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setup-shell.tsx";
+import { isArabic, SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setup-shell.tsx";
 import {
   ACTIVATION_OBSERVE_MS,
   ACTIVATION_SAFE_BLOCK_BUDGET_MS,
   POSTING_WALLET_POLL_MS,
   OPERATOR_STEP_POLL_MS,
   PUBLISHING_DELIVERY_POLL_MS,
+  PUBLISHING_GAP_POLL_MS,
   classifyObserveFailure,
   isActivationPendingError,
   isRecoverableSavedInstallView,
   isStaleSafeObserveError,
   isTemporaryReadFailure,
   isWeb2SessionEnded,
+  isWeb2TransportError,
   shouldPollWeb2State,
   stoppedFailureFromError,
   stopsBeforeWallet,
@@ -91,10 +93,11 @@ import {
 } from "./setup/session-status.ts";
 import { ownerNeeds, type OwnerNeed } from "./setup/owner-needs.ts";
 import { SettingsGroup, SettingsPage, SettingsRow } from "./setup/settings-page.tsx";
-import { ensValue, handshakeValue, roomValue, speechValue, storageValue, telegramValue, walletValue } from "./setup/settings-values.ts";
+import { backupCopyValue, ensValue, handshakeValue, roomValue, speechValue, storageValue, telegramValue, walletValue } from "./setup/settings-values.ts";
 import { PublishingWaitPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
-import { HandshakePage } from "./setup/handshake-pages.tsx";
+import { ConnectHandshakePage, HandshakePage, type HandshakeConnectRecord } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
+import { BackupCopyPage } from "./setup/backup-copy-page.tsx";
 import { PostingWalletPage } from "./setup/posting-wallet-page.tsx";
 import { PostRoomPage } from "./setup/post-room-page.tsx";
 import { StorageStatusPage } from "./setup/storage-status-page.tsx";
@@ -122,7 +125,7 @@ import "./setup/setup.css";
  * once on their own. A failed step stops on "Setup stopped" with Try again,
  * which re-derives the page from a fresh snapshot. */
 
-type Screen = "name" | "addresses" | "add-domain" | NameKind | "records" | "storage" | "speech" | "wallet";
+type Screen = "name" | "addresses" | "add-domain" | NameKind | "records" | "handshake-records" | "storage" | "speech" | "wallet";
 type ApprovalError = "failed" | "not-finished" | "popup-blocked" | "signing-unavailable" | "wrong-wallet" | "expired";
 /** A connected account that the services file does not name. */
 const DIFFERENT_WALLET = "web2_controller_not_selected";
@@ -131,15 +134,30 @@ const STORAGE_STOPPED_CODES = new Set([
   "community_storage_access_unconfirmed",
   "ipfs_unavailable",
   "pin_not_retained",
+  "public_ipfs_unavailable",
+  "web2_configuration_pin_uncertain",
+  "media_storage_credential_missing",
+  "media_storage_bucket_gone",
+  "pin_credentials_missing",
+]);
+/** Steps that settle an effect already sent and need no speech key first. */
+const SETTLING_STEPS = new Set([
+  "register-host", "install-observe", "install-check", "register-status", "register-send",
+  "register-confirm", "funding-settlement", "topup-confirm", "publishing-reconcile", "activation-reconcile",
 ]);
 const installRecovery = { action: "install" } as const;
-type Recovery = typeof installRecovery | { action: "storage-reconcile"; requestId: string };
+type Recovery =
+  | typeof installRecovery
+  | { action: "storage-reconcile"; requestId: string }
+  | { action: "storage-save"; retry: () => void };
 type ApprovalStep = "register" | "install" | "publish" | "activate";
 type Failure =
   | (StoppedFailureBase & {
       recovery?: Recovery;
       /** The explicit step Try again runs, where re-reading state is not enough. */
       retry?: () => Promise<Web2Snapshot>;
+      /** Failure came from saving, reconciling, or checking storage: Change storage key stays available even on a timeout. */
+      storageAction?: boolean;
     })
   /** Shown on the page of this approval, and nowhere else. */
   | { kind: "approval"; error: ApprovalError; step?: ApprovalStep }
@@ -176,10 +194,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [sessionRemaining, setSessionRemaining] = createSignal<number | undefined>(undefined);
   const [publishingAnchor, setPublishingAnchor] = createSignal<PublishingClockAnchor | null>(null);
   const [recoveringSpeechSave, setRecoveringSpeechSave] = createSignal(false);
+  const [returnedSite, setReturnedSite] = createSignal(false);
   const setSnapshot = (next: Web2Snapshot) => {
     // The recovery read may find the runner still working. Keep the warning
     // through busy snapshots until the state poll sees an idle runner.
     if (!next.view.busy) setRecoveringSpeechSave(false);
+    if (next.view.returned || (next.view.publishing?.grantAttached && !next.view.publishing.attached && !next.view.observation))
+      setReturnedSite(true);
     if (next.sessionRemainingSeconds !== undefined) {
       const anchor = createSessionAnchor(next.sessionRemainingSeconds);
       setSessionAnchor(anchor);
@@ -215,10 +236,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [domainDraft, setDomainDraft] = createSignal("");
   const [domainError, setDomainError] = createSignal<"invalid" | "other-server">();
   const [dnsCheckFailed, setDnsCheckFailed] = createSignal(false);
+  const [handshakeCheckFailed, setHandshakeCheckFailed] = createSignal(false);
   const [token, setToken] = createSignal("");
   const [addressDraft, setAddressDraft] = createSignal<CommunityAddress>();
   const [addressError, setAddressError] = createSignal<string>();
-  const [storageError, setStorageError] = createSignal<"empty" | "not-saved" | "rejected" | "other-bucket" | "unreachable">();
+  const [storageError, setStorageError] = createSignal<"empty" | "not-saved" | "rejected" | "plan-full" | "bucket-refused" | "other-bucket" | "unreachable" | "unreadable" | "changed">();
   /** Files left in a storage that was given up, until the owner has read it. */
   const [storageLeft, setStorageLeft] = createSignal<readonly string[]>();
   const [pending, setPending] = createSignal(pendingRequest());
@@ -226,12 +248,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   /** What waited for the owner when they left Settings. It does not open Settings again. */
   const [needsLeft, setNeedsLeft] = createSignal<readonly OwnerNeed[]>([]);
   /** The page open above Settings, for the rows that have no other state of their own. */
-  const [settingsDetail, setSettingsDetail] = createSignal<"storage" | "wallet" | "room">();
+  const [settingsDetail, setSettingsDetail] = createSignal<"storage" | "wallet" | "room" | "backup">();
   const [telegramScreen, setTelegramScreen] = createSignal<"auto" | "live" | "connect" | "bot">("auto");
   const [telegramReplacing, setTelegramReplacing] = createSignal(false);
   const [telegramToken, setTelegramToken] = createSignal("");
   const [telegramError, setTelegramError] = createSignal<TelegramError | TelegramRefusal>();
-  const [telegramDisconnectFailed, setTelegramDisconnectFailed] = createSignal(false);
+  const [telegramDisconnectFailed, setTelegramDisconnectFailed] = createSignal<number | null>(null);
+  const [telegramChanged, setTelegramChanged] = createSignal(false);
   const [ensMirrorOpen, setEnsMirrorOpen] = createSignal(false);
   const [handshakeOpen, setHandshakeOpen] = createSignal(false);
   const [ensPublish, setEnsPublish] = createSignal<EnsPublishState>();
@@ -309,7 +332,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       ? (outcome as Web2StorageOutcome)
       : undefined;
   };
-  const storageReady = () => media()?.state === "saved" && media()?.observation?.outcome !== "declined";
+  const storageReady = () =>
+    media()?.state === "saved" &&
+    media()?.observation?.outcome !== "declined" &&
+    !media()?.configurationMissing;
   const speech = () => view()?.speechCredential;
   const speechBusy = () => busy() || Boolean(view()?.busy);
   const speechKey = createSpeechKey({
@@ -323,9 +349,16 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         setFailure(null);
         setSpeechDetour(false);
         // Also after a reload, which opens an unanswered save's page by itself.
-        if (isLive()) setSettingsOpen(true);
+        if (isLive() && !storageNeedsReturn()) setSettingsOpen(true);
       } else {
         go("wallet");
+      }
+    },
+    onStay: () => {
+      if (continuation()) {
+        if (!isLive()) setSpeechDetour(true);
+      } else {
+        setScreen("speech");
       }
     },
   });
@@ -348,13 +381,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   };
   // A retained reservation owns the next step even before an origin is issued.
   const continuation = () => Boolean(view()?.selection || view()?.communityAddress);
+  const returning = () => Boolean(view()?.returned || returnedSite());
   const isLive = () => continuation() && stage().page === "live";
+  const storageNeedsReturn = () => isLive() && returning() && media()?.state === "empty";
   // Something new that waits for the owner opens Settings, so that it is never
   // hidden behind the finished page's button. It stays open once that is settled.
   createEffect(
     () => ({
       known: Boolean(snapshot()),
-      live: isLive(),
+      live: isLive() && !storageNeedsReturn(),
       needs: ownerNeeds(view()),
       left: needsLeft(),
     }),
@@ -465,9 +500,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       /** A failure this accepts is temporary: setup keeps going on fresh state. */
       transient?: (e: unknown) => boolean;
       recovery?: Recovery;
+      storageAction?: boolean;
     } = {},
   ) {
-    const { readOnly, transient, recovery } = options;
+    const { readOnly, transient, recovery, storageAction } = options;
     if (busy() || (!readOnly && view()?.busy)) return false;
     if (sessionOver()) {
       setToken("");
@@ -494,15 +530,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         return false;
       }
       const stopped = stoppedFailureFromError(e);
-      if (new URLSearchParams(location.search).get("lang") === "ar") {
-        if (stopped.code === "web2_activation_approval_mismatch")
-          stopped.detail = "لم تطابق الموافقة السجلّ المحفوظ. توقّف واسأل المسؤول.";
-        if (stopped.code === "web2_activation_readback_pending")
-          stopped.detail = "حُفظت موافقتك. لم يردّ المجتمع بعد. حاول مرة أخرى.";
-        if (stopped.code === "web2_activation_readback_refused")
-          stopped.detail = "تعذّر التحقّق من المجتمع. توقّف واسأل المسؤول.";
-        if (stopped.code === "web2_private_practice_capabilities_inactive")
-          stopped.detail = "حُفظت موافقتك. الأنشطة غير جاهزة بعد. حاول مرة أخرى.";
+      if (storageAction && !stopped.detail && isWeb2TransportError(e)) {
+        stopped.detail = "Storage didn’t answer in time. Try again, or change the storage key.";
       }
       const correction = addressCorrection(stopped.code);
       if (correction) stopped.detail = correction;
@@ -514,11 +543,14 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         ? { kind: "approval", error: e.kind, step: asked?.page === "approve" ? asked.kind : undefined }
         // The chain is sure that it failed, so the same approval is asked again.
         : stopped.code === "web2_activation_approval_failed" ? { kind: "approval", error: "failed", step: "activate" }
-        : speechBlocked || storageBlocked ? null : { ...stopped, recovery };
+        : speechBlocked || storageBlocked ? null : { ...stopped, recovery, ...(storageAction ? { storageAction: true } : {}) };
       try {
         setSnapshot(await api.state());
         if (storageBlocked) setStorageDetour(true);
-        if (speechBlocked && !continuation()) go("speech");
+        if (speechBlocked) {
+          if (continuation()) setSpeechDetour(true);
+          else go("speech");
+        }
         if (recovery?.action === "install" && nextFailure?.kind === "stopped" && savedInstallResolved()) {
           resetAttempts();
           setFailure(null);
@@ -593,6 +625,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         localBusy: busy(),
         failureKind: f?.kind,
         savedInstallStopped: f?.kind === "stopped" && f.recovery?.action === "install",
+        storageBusyStopped: f?.kind === "stopped" && Boolean(f.storageAction),
       });
     },
     (poll) => {
@@ -888,6 +921,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setFailure(null);
     setDomainError(undefined);
     setDnsCheckFailed(false);
+    setHandshakeCheckFailed(false);
     if (addressDraft() && !supportedDraft()) {
       setAddressDraft(undefined);
       if (next === "wallet" || next === "speech") next = "addresses";
@@ -985,6 +1019,25 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       if (!pointsAway()) go("addresses");
     } else setDnsCheckFailed(control === "unavailable");
   }
+  const handshakeConnectRecords = (): readonly HandshakeConnectRecord[] => {
+    const h = handshake();
+    if (!h) return [];
+    if (h.check && h.check.state !== "unavailable") {
+      return h.check.records;
+    }
+    return h.records;
+  };
+  const handshakeStatus = (): "matched" | "unconfirmed" | "not-found" | "wrong" | undefined => {
+    const state = handshake()?.check?.state;
+    return state && state !== "unavailable" ? state : undefined;
+  };
+  async function checkHandshake() {
+    setHandshakeCheckFailed(false);
+    if (!(await perform(() => send("handshake-check")))) return;
+    const outcome = view()?.outcome;
+    const state = outcome?.action === "handshake-check" ? outcome.state : handshake()?.check?.state;
+    setHandshakeCheckFailed(state === "unavailable");
+  }
   async function removeDomain() {
     const challenge = dns()?.challenge?.value;
     if (busy() || !dnsVerified() || !challenge) return;
@@ -1053,7 +1106,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         return;
       }
       const stopped = stoppedFailureFromError(e);
-      setStorageCheckError({ message: stopped.message, code: stopped.code });
+      const message = !stopped.detail && isWeb2TransportError(e)
+        ? "Storage didn’t answer in time. Try again, or change the storage key."
+        : stopped.message;
+      setStorageCheckError({ message, code: stopped.code });
       try {
         setSnapshot(await api.state());
       } catch (lost) {
@@ -1064,40 +1120,100 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       setBusy(false);
     }
   }
-  async function saveStorage(oldStorageGone = false) {
+  async function saveStorage(
+    oldStorageGone = false,
+    retrySave?: { token: string; requestId: string; baseGeneration: number | null },
+  ) {
     if (busy() || view()?.busy) return;
+    const mustEnter = storageError() === "changed" || storageError() === "not-saved" || storageError() === "empty";
     setStorageError(undefined);
-    const entered = token().trim();
+    const entered = retrySave ? retrySave.token : token().trim();
     if (!entered) {
+      if (mustEnter) {
+        setStorageError("empty");
+        return;
+      }
       if (storageReady() && media()?.observation?.outcome !== "unavailable") return storageDone();
-      if (media()?.state === "saved" && media()?.observation?.outcome === "unavailable") {
-        if (await perform(() => send("storage-check"))) {
+      if (media()?.state === "saved" && (media()?.observation?.outcome === "unavailable" || media()?.configurationMissing)) {
+        if (await perform(() => send("storage-check"), { storageAction: true })) {
           const outcome = storageOutcome();
-          if (outcome?.state === "ok") storageDone();
-          else setStorageError(outcome?.state === "declined" ? "rejected" : "unreachable");
+          if (outcome?.state === "ok" && !media()?.configurationMissing) storageDone();
+          else if (outcome?.state === "declined")
+            setStorageError(
+              outcome.reason === "plan-full"
+                ? "plan-full"
+                : outcome.reason === "bucket-refused"
+                  ? "bucket-refused"
+                  : "rejected",
+            );
+          else if (outcome?.state === "unavailable") setStorageError("unreachable");
         }
         return;
       }
       setStorageError("empty");
       return;
     }
-    const bytes = crypto.getRandomValues(new Uint8Array(16));
-    const requestId = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    let requestId: string;
+    if (retrySave) {
+      requestId = retrySave.requestId;
+    } else {
+      const bytes = crypto.getRandomValues(new Uint8Array(16));
+      requestId = Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+    }
     retainPendingRequest(requestId);
     setPending(requestId);
     setToken("");
-    const baseGeneration = media()?.state === "saved" ? (media()?.generation ?? null) : null;
-    // A lost save reply is still in progress until we have checked its id.
+    const baseGeneration = retrySave
+      ? retrySave.baseGeneration
+      : media()?.state === "saved"
+        ? (media()?.generation ?? null)
+        : null;
+    // Only a lost answer (transport failure or uncoded reply) is reconciled;
+    // a coded server refusal is final and never triggers a second try on its own.
+    // A retry keeps the original baseGeneration so it never overwrites a newer key.
     let needsReconcile = false;
-    const saved = await perform(() => send("storage-save", { token: entered, requestId, baseGeneration, ...(oldStorageGone ? { oldStorageGone } : {}) }), {
-      transient: (error) => {
-        if (stoppedFailureFromError(error).code === "web2_speech_credential_required") return false;
-        needsReconcile = true;
-        return true;
+    let generationChanged = false;
+    const retryRecovery: Recovery = {
+      action: "storage-save",
+      retry: () => {
+        void saveStorage(oldStorageGone, { token: entered, requestId, baseGeneration });
       },
-    });
+    };
+    const saved = await perform(
+      () =>
+        send("storage-save", {
+          token: entered,
+          requestId,
+          baseGeneration,
+          ...(oldStorageGone ? { oldStorageGone } : {}),
+        }),
+      {
+        storageAction: true,
+        recovery: retryRecovery,
+        transient: (error) => {
+          const refusal = saveRefusal(error);
+          if (refusal?.settled && refusal.code === "media_storage_generation_changed") {
+            generationChanged = true;
+            return true;
+          }
+          if (!isWeb2TransportError(error) && stoppedFailureFromError(error).code !== undefined) return false;
+          needsReconcile = true;
+          return true;
+        },
+      },
+    );
     if (!saved) {
-      if (needsReconcile && !failure()) await reconcileStorage(requestId);
+      if (needsReconcile) {
+        if (!failure()) await reconcileStorage(requestId);
+      } else {
+        clearPendingRequest();
+        setPending(null);
+        if (generationChanged && !failure()) {
+          if (continuation()) setStorageDetour(true);
+          else setScreen("storage");
+          setStorageError("changed");
+        }
+      }
       return;
     }
     const outcome = storageOutcome();
@@ -1107,23 +1223,39 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     else {
       // Nothing was saved. The key stays, to correct it or to try again.
       setToken(entered);
-      setStorageError(outcome?.state === "declined" ? "rejected" : outcome?.state === "other-bucket" ? "other-bucket" : "unreachable");
+      setStorageError(
+        outcome?.state === "declined"
+          ? outcome.reason === "plan-full"
+            ? "plan-full"
+            : outcome.reason === "bucket-refused"
+              ? "bucket-refused"
+              : "rejected"
+          : outcome?.state === "other-bucket"
+            ? "other-bucket"
+            : outcome?.action === "storage-save" && outcome.state === "unavailable" && outcome.unreadable
+              ? "unreadable"
+              : "unreachable",
+      );
     }
   }
   /** Settles a save whose reply was lost, by its retained request id. */
   async function reconcileStorage(requestId: string) {
     const recovery: Recovery = { action: "storage-reconcile", requestId };
     if (view()?.busy) {
-      setFailure({ kind: "stopped", message: "Setup is continuing in another tab.", recovery });
+      setFailure({ kind: "stopped", message: "Setup is continuing in another tab.", recovery, storageAction: true });
       return;
     }
-    if (!(await perform(() => send("storage-reconcile", { requestId }), { recovery }))) return;
+    if (!(await perform(() => send("storage-reconcile", { requestId }), { recovery, storageAction: true }))) return;
     if (pending() === requestId) {
       clearPendingRequest();
       setPending(null);
     }
     if (storageOutcome()?.state === "saved") storageDone();
-    else setStorageError("not-saved");
+    else {
+      if (continuation()) setStorageDetour(true);
+      else setScreen("storage");
+      setStorageError("not-saved");
+    }
   }
   // Required community speech key ----------------------------------------
   async function speechAct(
@@ -1289,7 +1421,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     return seen === "found" ? undefined : seen;
   };
   /** The optional step before the finish page. */
-  const telegramStep = () => offersTelegramStep({ telegram: telegram(), skipped: skippedTelegram() });
+  const telegramStep = () => offersTelegramStep({ telegram: telegram(), skipped: skippedTelegram(), returned: returning() });
   async function telegramAct(
     action: "telegram-connect" | "telegram-check" | "telegram-disconnect" | "telegram-skip",
     input: Record<string, unknown>,
@@ -1309,11 +1441,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       }
       const refused = telegramSaveError(e);
       const connecting = action === "telegram-connect";
-      // A refused check leaves the earlier save to check again.
-      setTelegramError(refused && { ...refused, settled: refused.settled && connecting });
-      if (refused?.settled && connecting) {
-        clearPendingTelegramRequest();
-        setPendingTelegram(null);
+      if (action !== "telegram-disconnect") {
+        // A refused check leaves the earlier save to check again.
+        setTelegramError(refused && { ...refused, settled: refused.settled && connecting });
+      }
+      if (refused?.settled) {
+        if (connecting) {
+          clearPendingTelegramRequest();
+          setPendingTelegram(null);
+        }
         onRefused?.(refused);
       }
       try {
@@ -1334,7 +1470,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     if (tg?.state === "connected" && tg.cleanupPending && (telegramCleanupAutoTried() || tg.cleanupCustodyMissing))
       return "bot";
     const requested = Boolean(pendingTelegram()) && pendingTelegram() !== leftTelegram();
-    return opensTelegramFirst({ telegram: tg, skipped: skippedTelegram(), requested }) ? "connect" : "live";
+    return opensTelegramFirst({ telegram: tg, skipped: skippedTelegram(), requested, returned: returning() }) ? "connect" : "live";
   };
   /** Leaving a save does not answer it: its request is kept for the next
    * visit to the page. */
@@ -1396,19 +1532,22 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     retainConfirmedTelegramRequest(requestId);
     setConfirmedTelegram(requestId);
   }
-  async function saveTelegram() {
+  async function saveTelegram(takeOver = false) {
     if (telegramBusy()) return;
     const entered = telegramToken().trim();
     const tg = telegram();
     const pendingId = pendingTelegram();
-    const confirming = confirmsTelegramSave(telegramSave());
+    const confirming = confirmsTelegramSave(telegramSave()) || (takeOver && !entered && telegramPending());
     // The optional step ends on the finished page, any other save in Settings.
     if (!telegramStep()) setSettingsOpen(true);
     setTelegramError(undefined);
     // Only an answer leaves this page, whatever a fresh state says.
     setTelegramScreen("connect");
     if (confirming) {
-      const outcome = await telegramAct("telegram-check", pendingId ? { requestId: pendingId } : {});
+      const outcome = await telegramAct("telegram-check", {
+        ...(pendingId ? { requestId: pendingId } : {}),
+        ...(takeOver ? { takeOver: true } : {}),
+      });
       if (!outcome) return;
       if (outcome.state === "connected") {
         clearPendingTelegramRequest();
@@ -1420,6 +1559,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         } else {
           setTelegramScreen("live");
         }
+      } else if (outcome.state === "in-use") {
+        setTelegramError({ message: "", settled: true, otherWebhook: outcome.otherWebhook });
       } else if (outcome.state === "not-saved") {
         clearPendingTelegramRequest();
         setPendingTelegram(null);
@@ -1445,7 +1586,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setPendingTelegram(requestId);
     setTelegramToken("");
     const baseGeneration = tg?.generation ?? 0;
-    const outcome = await telegramAct("telegram-connect", { botToken: entered, requestId, baseGeneration }, (refused) => {
+    const outcome = await telegramAct("telegram-connect", { botToken: entered, requestId, baseGeneration, ...(takeOver ? { takeOver: true } : {}) }, (refused) => {
       // Nothing was saved, so the token stays. Another tab's bot needs a reload.
       if (refused.code !== "web2_telegram_generation_changed") setTelegramToken(entered);
     });
@@ -1469,27 +1610,48 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     clearPendingTelegramRequest();
     setPendingTelegram(null);
     setTelegramToken(entered);
-    setTelegramError(outcome.state === "declined" ? "rejected" : "unreachable");
+    setTelegramError(
+      outcome.state === "in-use" ? { message: "", settled: true, otherWebhook: outcome.otherWebhook }
+      : outcome.state === "declined" ? "rejected" : "unreachable",
+    );
   }
   async function disconnectTelegram() {
     const tg = telegram();
     if (!tg || (tg.state !== "connected" && tg.state !== "disconnecting")) return;
     setTelegramError(undefined);
-    setTelegramDisconnectFailed(false);
-    const outcome = await telegramAct("telegram-disconnect", { baseGeneration: tg.generation });
-    if (!outcome || outcome.state === "unconfirmed") {
-      setTelegramDisconnectFailed(true);
-      return;
-    }
-    if (outcome.state === "disconnected") {
+    setTelegramDisconnectFailed(null);
+    setTelegramChanged(false);
+    let disconnectRefused: TelegramRefusal | undefined;
+    const outcome = await telegramAct(
+      "telegram-disconnect",
+      { baseGeneration: tg.generation },
+      (refused) => {
+        disconnectRefused = refused;
+      },
+    );
+    if (outcome?.state === "disconnected" || telegram()?.state === "disconnected") {
       clearPendingTelegramRequest();
       setPendingTelegram(null);
       setTelegramReplacing(false);
       setTelegramToken("");
       setTelegramError(undefined);
-      setTelegramDisconnectFailed(false);
+      setTelegramDisconnectFailed(null);
+      setTelegramChanged(false);
       setTelegramScreen("live");
       setSettingsOpen(true);
+      return;
+    }
+    if (
+      disconnectRefused?.code === "web2_telegram_generation_changed" ||
+      (telegram()?.state === "connected" && telegram()?.generation !== tg.generation)
+    ) {
+      setTelegramChanged(true);
+      return;
+    }
+    if (disconnectRefused?.settled) return;
+    if (!outcome || outcome.state === "unconfirmed") {
+      setTelegramDisconnectFailed(tg.generation);
+      return;
     }
   }
   // Saves made on this page settle in saveStorage instead.
@@ -1503,13 +1665,23 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       void reconcileStorage(lostSave!);
     },
   );
+  const storageExpectedBucket = () => {
+    const outcome = storageOutcome();
+    return outcome?.action === "storage-save" && outcome.state === "other-bucket" ? outcome.bucket : undefined;
+  };
+  const storageCheckReason = () => {
+    const outcome = storageOutcome();
+    return outcome?.action === "storage-check" && outcome.state === "declined" ? outcome.reason : undefined;
+  };
   const storagePageError = () =>
     storageError() ??
     (media()?.observation?.outcome === "declined"
       ? "rejected"
       : media()?.state === "saved" && media()?.observation?.outcome === "unavailable"
         ? "saved-unchecked"
-        : undefined);
+        : media()?.state === "saved" && media()?.configurationMissing
+          ? "missing-config"
+          : undefined);
 
   // Wallet and enrollment ------------------------------------------------
   /** `another` signs out of MOSS first, so that the owner can choose. */
@@ -1926,7 +2098,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       return { page: "approve", kind: "publish", approve: () => approvePublishing(v, terms!) };
     }
     // A community that comes back has its permission, but no site here yet.
-    if (publishing.grantAttached && !publishing.attached && !v.observation) return installStage();
+    if (publishing.grantAttached && !publishing.attached && !installRunning()) return installStage();
     if (!publishing.attached) {
       if (!publishing.pending && !publishing.live)
         return { page: "approve", kind: "publish", expired: true, approve: () => send("publishing-attach") };
@@ -2046,16 +2218,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     });
   };
   const recoveringEffect = () => {
-    const v = view();
-    if (!v) return false;
-    return Boolean(
-      v.publishing?.pending ||
-        v.activation?.pending ||
-        v.activation?.waitingForSafeBlock ||
-        v.installationUnconfirmed ||
-        v.observation?.state === "starting" ||
-        v.registrationRetryRequired,
-    );
+    if (!view()) return false;
+    if (installing() || checkingSent()) return true;
+    const next = nextStage();
+    return next.page === "wait" && Boolean(next.auto && SETTLING_STEPS.has(next.auto[0]));
   };
   const speechNeedsRepair = () =>
     continuation() &&
@@ -2068,7 +2234,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [sawPublishingGap, setSawPublishingGap] = createSignal(false);
   const [reconnecting, setReconnecting] = createSignal(false);
   const shownPage = () =>
-    snapshot() && continuation() && !storageDetour() && !speechDetour() && !speechNeedsRepair()
+    snapshot() && continuation() && !storageDetour() && !storageNeedsReturn() && !speechDetour() && !speechNeedsRepair()
       ? stage()
       : undefined;
   const operatorWait = createMemo(() => {
@@ -2076,7 +2242,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const f = failure();
     const page = f && f.kind !== "approval" ? undefined : shownPage();
     if (page?.page === "publishing-gap") return "publishing";
-    if (page?.page === "live" && (view()?.postingWallet || view()?.postRoom)) return "posting-wallet";
+    if (page?.page === "live" && (view()?.postingWallet || view()?.postRoom || view()?.backupCopy)) return "posting-wallet";
     // Another tab can give these approvals. Approval 3 is prepared anew by its press.
     if (page?.page === "approve" && page.kind !== "publish") return "approval";
     if (page?.page === "wait" && page.kind === "approval-renewal" && !page.auto) return "approval";
@@ -2111,7 +2277,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const timer = window.setInterval(() => {
       if (!reading) void read();
     }, waiting === "posting-wallet" ? POSTING_WALLET_POLL_MS :
-      waiting === "approval" ? PUBLISHING_DELIVERY_POLL_MS : OPERATOR_STEP_POLL_MS);
+      waiting === "approval" ? PUBLISHING_DELIVERY_POLL_MS :
+      waiting === "publishing" ? PUBLISHING_GAP_POLL_MS : OPERATOR_STEP_POLL_MS);
     // A read from before the computer slept may never answer, so do not wait for it.
     const onVisible = () => {
       if (document.visibilityState === "visible") void read();
@@ -2307,6 +2474,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       void perform(retrySavedInstall, { recovery: installRecovery });
       return;
     }
+    if (stopped?.recovery?.action === "storage-save") {
+      stopped.recovery.retry();
+      return;
+    }
     if (stopped?.retry) {
       void perform(stopped.retry);
       return;
@@ -2364,14 +2535,23 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
             {(() => {
               const f = () => failure() as Extract<Failure, { kind: "stopped" }>;
               const changeStorage = () => {
-                const code = f().code;
-                if (!continuation() || media() === null || !code || !STORAGE_STOPPED_CODES.has(code)) return undefined;
+                const current = f();
+                const code = current.code;
+                if (media() === null) return undefined;
+                if (!current.storageAction && (!continuation() || !code || !STORAGE_STOPPED_CODES.has(code))) return undefined;
                 return {
                   label: "Change storage key",
                   onClick: () => {
                     if (busy() || view()?.busy) return;
+                    clearPendingRequest();
+                    setPending(null);
                     resetAttempts();
-                    openStorageDetour();
+                    if (continuation()) openStorageDetour();
+                    else {
+                      setToken("");
+                      setStorageError(undefined);
+                      go("storage");
+                    }
                     setFailure(null);
                   },
                 };
@@ -2389,13 +2569,15 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
           <Match when={view()?.approvalBlock === "web2_signed_home_required"}>
             <StatusPage kind="stopped" code="web2_signed_home_required" detail="This server doesn’t match its signed installation. Ask the administrator." onAction={tryAgain} />
           </Match>
-          <Match when={!continuation() || storageDetour() || speechDetour() || speechNeedsRepair() || view()?.approvalBlock === "web2_storage_check_required"}>
+          <Match when={!continuation() || storageDetour() || storageNeedsReturn() || speechDetour() || speechNeedsRepair() || view()?.approvalBlock === "web2_storage_check_required"}>
             <Switch>
-              <Match when={storageDetour() || view()?.approvalBlock === "web2_storage_check_required" || (!speechDetour() && !speechNeedsRepair() && activeScreen() === "storage")}>
+              <Match when={storageDetour() || (storageNeedsReturn() && !speechDetour()) || view()?.approvalBlock === "web2_storage_check_required" || (!speechDetour() && !speechNeedsRepair() && activeScreen() === "storage")}>
                 <StoragePage
+                  bucket={storageExpectedBucket()}
                   busy={busy() || Boolean(view()?.busy)}
                   error={storagePageError()}
-                  onBack={view()?.approvalBlock === "web2_storage_check_required" ? undefined : () => {
+                  media={media()}
+                  onBack={storageNeedsReturn() || view()?.approvalBlock === "web2_storage_check_required" ? undefined : () => {
                     if (storageDetour()) {
                       setToken("");
                       setStorageError(undefined);
@@ -2405,11 +2587,13 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                     }
                   }}
                   onContinue={() => void saveStorage()}
-                  onOldStorageGone={() => void saveStorage(true)}
+                  onOldStorageGone={media()?.state === "saved" ? undefined : () => void saveStorage(true)}
                   onInput={(value) => {
                     setToken(value);
                     setStorageError(undefined);
                   }}
+                  replacing={media()?.state === "saved"}
+                  returning={media()?.state === "empty" && Boolean(media()?.returning)}
                   value={token()}
                 />
               </Match>
@@ -2479,16 +2663,33 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
               <Match when={activeScreen() === "addresses" && !dns()}>
                 <StatusPage kind="cant-continue" />
               </Match>
-              <Match when={activeScreen() === "addresses"}>
+              <Match when={activeScreen() === "addresses" || (activeScreen() === "handshake-records" && !handshake())}>
                 <AddressesPage
                   domain={dnsVerified() ? hostname() : undefined}
                   domainStatus={pointsAway()}
                   handshakeName={handshake()?.hostname}
+                  handshakeStatus={handshakeStatus()}
+                  onOpenHandshake={handshake() ? () => go("handshake-records") : undefined}
                   onAdd={() => go(dns()?.selection ? "records" : "add-domain")}
                   onEdit={() => go(pointsAway() ? "records" : "add-domain")}
                   onBack={() => nav.open("storage")}
                   onContinue={() => void leaveAddresses()}
                 />
+              </Match>
+              <Match when={activeScreen() === "handshake-records" && handshake()}>
+                {(name) => (
+                  <ConnectHandshakePage
+                    checkFailed={handshakeCheckFailed()}
+                    checking={busy()}
+                    kind="hostname"
+                    name={name().hostname}
+                    onBack={() => go("addresses")}
+                    onCheck={name().checkAvailable ? () => void checkHandshake() : undefined}
+                    onContinue={() => go("addresses")}
+                    records={handshakeConnectRecords()}
+                    unconfirmed={handshake()?.check?.state === "unconfirmed"}
+                  />
+                )}
               </Match>
               <Match when={activeScreen() === "add-domain"}>
                 <AddDomainPage
@@ -2698,7 +2899,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                               <SettingsRow
                                 name="ElevenLabs"
                                 onOpen={speechKey.replace}
-                                value={speechValue(key().state, speechKey.accepted())}
+                                value={speechValue(key().state, speechKey.accepted(), key().refusedAt !== undefined, isArabic())}
                               />
                             )}
                           </Show>
@@ -2718,6 +2919,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                                 onOpen={() => {
                                   setTelegramToken("");
                                   setTelegramError(undefined);
+                                  setTelegramChanged(false);
                                   setTelegramReplacing(false);
                                   setTelegramScreen(tg().state === "connected" || tg().state === "disconnecting" ? "bot" : "connect");
                                 }}
@@ -2727,7 +2929,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                           </Show>
                         </SettingsGroup>
                       </Show>
-                      <Show when={view()?.postingWallet || view()?.postRoom}>
+                      <Show when={view()?.postingWallet || view()?.postRoom || view()?.backupCopy}>
                         <SettingsGroup label="Server">
                           <Show when={view()?.postingWallet}>
                             {(paying) => (
@@ -2737,6 +2939,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                           <Show when={view()?.postRoom}>
                             {(room) => (
                               <SettingsRow name="Room for new posts" onOpen={() => setSettingsDetail("room")} value={roomValue(room())} />
+                            )}
+                          </Show>
+                          <Show when={view()?.backupCopy}>
+                            {(copy) => (
+                              <SettingsRow name="Backup copy" onOpen={() => setSettingsDetail("backup")} value={backupCopyValue(copy())} />
                             )}
                           </Show>
                         </SettingsGroup>
@@ -2755,6 +2962,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       onBack={leaveDetail}
                       onCheck={() => void checkLiveStorage()}
                       onReplace={openStorageDetour}
+                      reason={storageCheckReason()}
                     />
                   )}
                 </Match>
@@ -2763,6 +2971,9 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                 </Match>
                 <Match when={settingsDetail() === "room" && view()?.postRoom}>
                   {(room) => <PostRoomPage onBack={leaveDetail} room={room()} />}
+                </Match>
+                <Match when={settingsDetail() === "backup" && view()?.backupCopy}>
+                  {(copy) => <BackupCopyPage onBack={leaveDetail} copy={copy()} />}
                 </Match>
                 <Match when={handshakeOpen() && handshake()}>
                   {(name) => (
@@ -2835,6 +3046,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                           }
                     }
                     onContinue={() => void saveTelegram()}
+                    onTakeOver={() => void saveTelegram(true)}
                     onInput={(value) => {
                       setTelegramToken(value);
                       setTelegramError(undefined);
@@ -2852,15 +3064,20 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                 >
                   {(username) => (
                     <TelegramBotPage
+                      changed={telegramChanged()}
                       deliveryOff={telegram()?.state === "disconnecting"}
                       pending={telegramPending()}
                       cleanupPending={Boolean(telegram()?.cleanupPending)}
-                      disconnectFailed={telegramDisconnectFailed() || telegram()?.state === "disconnecting"}
+                      disconnectFailed={
+                        (telegramDisconnectFailed() !== null && telegramDisconnectFailed() === telegram()?.generation) ||
+                        telegram()?.state === "disconnecting"
+                      }
                       tokenMissing={Boolean(telegram()?.cleanupCustodyMissing)}
                       disconnecting={busy()}
                       onBack={() => {
                         setTelegramReplacing(false);
-                        setTelegramDisconnectFailed(false);
+                        setTelegramDisconnectFailed(null);
+                        setTelegramChanged(false);
                         setTelegramScreen("live");
                         setSettingsOpen(true);
                       }}
@@ -2868,7 +3085,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       onReplace={() => {
                         setTelegramToken("");
                         setTelegramError(undefined);
-                        setTelegramDisconnectFailed(false);
+                        setTelegramDisconnectFailed(null);
+                        setTelegramChanged(false);
                         setTelegramReplacing(true);
                         setTelegramScreen("connect");
                       }}

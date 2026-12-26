@@ -304,6 +304,20 @@ test("a blocking start failure stays visible while media is still loading", asyn
   expect(host.querySelector("audio")).not.toBeNull();
 });
 
+test("lyrics are readable before Start even when instrumental audio never fires canplay", async () => {
+  const { host } = mount(
+    vi.fn(async () => true),
+    undefined,
+    undefined,
+    lyricLines,
+  );
+  await vi.waitFor(() =>
+    expect(host.textContent).toContain("Meet me by the old harbor"),
+  );
+  expect(button(host, "Start")).toBeDefined();
+  expect(host.querySelector("audio")?.getAttribute("src")).toBe("/fixture.mp3");
+});
+
 test("centers a direct playback retry and pauses scoring when the browser refuses audio", async () => {
   const play = vi
     .spyOn(HTMLMediaElement.prototype, "play")

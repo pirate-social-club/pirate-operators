@@ -303,6 +303,8 @@ const screens = {
   desktop: { width: 1280, height: 900 },
 };
 
+const removalTest = test.extend({ trace: "retain-on-failure" });
+
 for (const [screen, viewport] of Object.entries(screens)) {
   test.describe(screen, () => {
     test.use({ viewport });
@@ -965,13 +967,30 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await plays(page, 6).toBe(true);
     });
 
-    test("removing another video keeps the linked one, and removing that one is not called missing", async ({ page }) => {
+    removalTest("removing another video keeps the linked one, and removing that one is not called missing", async ({ page }) => {
       const wallet = `0x${"a".repeat(40)}`;
       await using site = await home({
         signedIn: true, sessionWallet: wallet, controller: wallet, capabilities: { publicVideo: true },
       });
+      if (screen === "phone") {
+        // Record the browser's click in the trace even if the sheet never opens.
+        await page.addInitScript(() => {
+          const postId = (el?: Element) => el?.closest("[data-media-post]")?.getAttribute("data-media-post");
+          document.addEventListener("click", (event) => {
+            const more = event.target instanceof Element && event.target.closest('[data-media-more="phone"] button');
+            if (!more) return;
+            const playing = [...document.querySelectorAll("video")].find((video) => !video.paused);
+            console.debug("More click", postId(more), "playing", postId(playing));
+          }, true);
+        });
+      }
       const remove = async (n: number) => {
         await post(page, n).getByRole("button", { name: "More options" }).filter({ visible: true }).click();
+        if (screen === "phone") {
+          // The modal sheet hides the feed from role queries while open.
+          const trigger = post(page, n).locator('[data-media-more="phone"] button');
+          await expect(trigger).toHaveAttribute("aria-expanded", "true");
+        }
         await page.locator('[data-media-more-row="revoke"]').filter({ visible: true }).click();
         await page.getByRole("dialog").getByRole("button", { name: "Confirm removal", exact: true }).click();
         await expect(page.getByRole("dialog")).toBeHidden();
@@ -1031,13 +1050,17 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await page.goto(site.origin);
       await plays(page, 1).toBe(true);
       await expect(post(page, 1).locator("[data-feed-author]")).toHaveText("Harbor singer");
-      // One without a name has the generated one, and no profile to open.
-      await expect(post(page, 2).locator("[data-feed-author]")).not.toBeEmpty();
-      await expect(post(page, 2).locator('[data-feed-action="author"]')).toHaveCount(0);
+      // One without a name has the generated one, and still keeps a link to their profile.
+      await expect(post(page, 2).locator("[data-feed-author]")).toHaveText(/^User [0-9A-Z]{6}$/);
+      await expect(post(page, 2).locator('[data-feed-action="author"]')).toHaveCount(1);
       // From before authors were recorded: nobody is named.
       await expect(post(page, 3).locator("[data-feed-author]")).toHaveCount(0);
       await post(page, 1).getByRole("button", { name: "Open Harbor singer" }).click();
       await expect.poll(() => new URL(page.url()).hash).toBe(`#profile-${named}`);
+      await page.goto(site.origin);
+      await post(page, 2).scrollIntoViewIfNeeded();
+      await post(page, 2).locator("[data-feed-author]").click();
+      await expect.poll(() => new URL(page.url()).hash).toBe(`#profile-${unnamed}`);
     });
 
     test("a notice on Home covers the video and moves nothing", async ({
@@ -1198,11 +1221,45 @@ for (const [screen, viewport] of Object.entries(screens)) {
       };
       options.down!.add(path);
       await go(page, "#/");
-      await expect(post(page, 1).getByText("Playback error")).toBeVisible();
+      await expect(post(page, 1).getByText("Tap to try again")).toBeVisible();
       options.down!.clear();
       answer();
       await plays(page, 1).toBe(true);
-      await expect(post(page, 1).getByText("Playback error")).toHaveCount(0);
+      await expect(post(page, 1).getByText("Tap to try again")).toHaveCount(0);
+    });
+
+    test("a failed feed video can be tapped to try again in English and Arabic and retries once on reconnect", async ({
+      page,
+    }) => {
+      const path = `/api/media/${VIDEOS[0]!.id}/playback`;
+      const options: Home = { down: new Set([path]) };
+      await using site = await home(options);
+      // Arabic wording with rtl attributes (before clearing down so the clip is not cached).
+      await page.goto(`${site.origin}/?lang=ar`);
+      const retryAr = post(page, 1).getByRole("button", { name: "اضغط للمحاولة مرة أخرى" });
+      await expect(retryAr).toBeVisible();
+      await expect(retryAr.locator('[lang="ar"][dir="rtl"]')).toHaveCount(1);
+
+      await page.goto(site.origin);
+      const retry = post(page, 1).getByRole("button", { name: "Tap to try again" });
+      await expect(retry).toBeVisible();
+      const count = () => site.requests.filter((seen) => seen === path).length;
+      const beforeAuto = count();
+      // Reconnect tries once automatically while still failing, and does not loop on another event.
+      await page.evaluate(() => window.dispatchEvent(new Event("online")));
+      await expect.poll(count).toBe(beforeAuto + 1);
+      await expect(retry).toBeVisible();
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event("online"));
+        window.dispatchEvent(new Event("pageshow"));
+      });
+      await page.waitForTimeout(150);
+      expect(count()).toBe(beforeAuto + 1);
+      // Tapping retries again and plays once the video is back.
+      options.down!.clear();
+      await retry.click();
+      await plays(page, 1).toBe(true);
+      await expect(retry).toHaveCount(0);
     });
 
     test("leaving the community's own page ends what its videos were asking for", async ({

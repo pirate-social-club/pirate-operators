@@ -190,11 +190,14 @@ export function checkApp(root) {
   const cache = new Map();
   const kitViolations = [];
   const source = path.join(root, "src") + path.sep;
-  const facade = path.join(root, "src/design-system.ts");
+  const facades = new Set([
+    path.join(root, "src/design-system.ts"),
+    path.join(root, "src/design-system-home.ts"),
+  ]);
   const importsOf = (file) => {
     if (cache.has(file)) return cache.get(file);
     const text = readFileSync(file, "utf8");
-    if (file.startsWith(source) && file !== facade) {
+    if (file.startsWith(source) && !facades.has(file)) {
       // Check type-only imports too, without making them runtime graph edges.
       for (const { fileName } of ts.preProcessFile(text).importedFiles) {
         if (fileName.startsWith("@/") || /^@pirate\/web-solid-ui(?:\/|$)/u.test(fileName))

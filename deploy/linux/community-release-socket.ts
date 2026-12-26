@@ -29,6 +29,12 @@ export async function listenCommunityRelease(
   state?: string,
   /** Whether the page at the .eth name is overdue. Absent without such a page. */
   ensOverdue?: () => Promise<boolean>,
+  /** Whether no complete backup copy left this server for two days. */
+  copyOverdue?: () => Promise<boolean>,
+  /** When Filebase began returning HTTP 402 while posts still wait. */
+  storagePlanFullAt?: () => Promise<number | null>,
+  /** Earliest time posts began waiting on unreachable or refusing storage. */
+  storageWaitingAt?: () => Promise<number | null>,
 ) {
   const file = communityPinSocket(readbackKeyFile);
   await privateDirectory(dirname(file));
@@ -51,11 +57,16 @@ export async function listenCommunityRelease(
         ) {
           const disk = await readPostDisk(mediaFolder, state);
           const writer = await writerRoom(origin.hostname, writerRoomFile);
+          const fullAt = await storagePlanFullAt?.();
+          const waitAt = await storageWaitingAt?.();
           res
             .writeHead(200, { "content-type": "application/json", "cache-control": "no-store" })
             .end(JSON.stringify({ ...disk, ...(writer === "full" ? { writerFull: true } : {}),
               ...(writerBeside && writer === "unknown" ? { writerUnknown: true } : {}),
-              ...(await ensOverdue?.() ? { ensOverdue: true } : {}) }));
+              ...(await ensOverdue?.() ? { ensOverdue: true } : {}),
+              ...(await copyOverdue?.() ? { copyOverdue: true } : {}),
+              ...(typeof fullAt === "number" && Number.isSafeInteger(fullAt) && fullAt > 0 ? { storagePlanFullAt: fullAt } : {}),
+              ...(typeof waitAt === "number" && Number.isSafeInteger(waitAt) && waitAt > 0 ? { storageWaitingAt: waitAt } : {}) }));
           return;
         }
         if (

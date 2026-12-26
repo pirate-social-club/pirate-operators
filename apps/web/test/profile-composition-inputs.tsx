@@ -10,6 +10,10 @@ import {
   type ProfileClient,
 } from "../src/shell/profiles/client.ts";
 import type { OwnerProfile } from "../../../packages/community-profile/contracts.ts";
+const fixtureVideoUrl = new URL(
+  "./dance-fixtures/paper-neutral-avc-aac.mp4",
+  import.meta.url,
+).href;
 export function ProfileCompositionInput(props: {
   scenario:
     | "empty"
@@ -21,12 +25,24 @@ export function ProfileCompositionInput(props: {
     | "signed-out"
     | "loading"
     | "settings"
-    | "settings-unavailable";
+    | "settings-unavailable"
+    | "full"
+    | "edit"
+    | "person"
+    | "person-gone";
   canGetHandle?: boolean;
 }) {
   const [action, setAction] = createSignal("");
   const communityId = "0x" + "1".repeat(64),
     authorId = "0x" + "2".repeat(64);
+  // With a picture, a cover and words about them.
+  const full = {
+    displayName: "harbor.pirate",
+    bio: "Songs from the north pier, mostly at night.",
+    avatarRef: "/storybook/karaoke-artwork.svg",
+    coverRef: "/storybook/karaoke-artwork.svg",
+  };
+  const another = ["person", "person-gone"].includes(props.scenario) ? "0x" + "3".repeat(64) : undefined;
   const owner: OwnerProfile = {
     schema: "pirate.community-profile-owner/1",
     communityId,
@@ -40,9 +56,11 @@ export function ProfileCompositionInput(props: {
       bio: null,
       avatarRef: null,
       coverRef: null,
+      ...(["full", "edit"].includes(props.scenario) ? full : {}),
     },
-    capabilities: { metadata: true, publicMedia: false, handles: false },
+    capabilities: { metadata: true, publicMedia: props.scenario === "edit", handles: false },
   };
+  const shown = another ? { ...owner.profile, ...full, authorId: another } : owner.profile;
   let reads = 0,
     activityReads = 0;
   const hoursAgo = (hours: number) => Date.now() - hours * 3_600_000;
@@ -50,7 +68,7 @@ export function ProfileCompositionInput(props: {
     manifest: {
       schema: "pirate.community-post/4" as const,
       postId: `song-${hours}`,
-      authorId,
+      authorId: shown.authorId,
       title: "Harbor lights",
       language: "en",
       rating: "general" as const,
@@ -78,7 +96,10 @@ export function ProfileCompositionInput(props: {
         throw new ProfileRequestError(503, "fixture unavailable");
       return owner;
     },
-    public: async () => owner.profile,
+    public: async () => {
+      if (props.scenario === "person-gone") throw new ProfileRequestError(404, "profile_not_found");
+      return shown;
+    },
     authors: async () => [owner.profile],
     activity: async () => {
       if (props.scenario === "activity-error" && activityReads++ === 0)
@@ -86,9 +107,9 @@ export function ProfileCompositionInput(props: {
       return {
         schema: "pirate.community-profile-activity/1",
         communityId,
-        authorId,
-        profile: owner.profile,
-        items: props.scenario === "with-posts" ? [song(2), song(26)] : [],
+        authorId: shown.authorId,
+        profile: shown,
+        items: ["with-posts", "person"].includes(props.scenario) ? [song(2), song(26)] : [],
         nextCursor: null,
         window: "current-public-catalogue",
       };
@@ -98,7 +119,7 @@ export function ProfileCompositionInput(props: {
         id: `video-${hours}`,
         title: "Harbor lights",
         readyAt: hoursAgo(hours),
-        playbackUrl: "/storybook/silence.wav",
+        playbackUrl: fixtureVideoUrl,
       })),
       nextCursor: null,
     }),
@@ -131,16 +152,19 @@ export function ProfileCompositionInput(props: {
     publicVideo: props.scenario === "with-posts",
     canSignOut: props.scenario !== "signed-out",
     canGetHandle: props.canGetHandle,
+    communityName: ["full", "person"].includes(props.scenario) ? "Harbor Collective" : undefined,
   };
   return (
     <div data-profile-fixture={props.scenario} data-last-action={action()}>
       {props.scenario === "logout-error" ||
       props.scenario === "settings" ||
+      props.scenario === "edit" ||
       props.scenario === "settings-unavailable" ? (
         <CommunityAccountSettings {...shared} />
       ) : (
         <CommunityProfilePage
           {...shared}
+          authorId={another}
           communityId={communityId}
           authorityKey="fixture-session"
         />

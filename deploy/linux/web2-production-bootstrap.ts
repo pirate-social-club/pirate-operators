@@ -1,6 +1,7 @@
 /** Production Web2 bootstrap composition. Dynamic issuer signatures stay inside
  * the already installed managed key agent; absent admission fails closed. */
 import { songsWaitingToPost } from "./web2-waiting-songs.ts";
+import { readBackupCopy } from "./community-copy-status.ts";
 import { readPostRoom } from "./community-post-room.ts";
 import assert from "node:assert/strict";
 import { policyDockerBinary } from "./web2-docker-transition.ts";
@@ -11,9 +12,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomBytes } from "node:crypto";
 import { request as httpsRequest } from "node:https";
 import { dirname, isAbsolute, join } from "node:path";
+import { existsSync } from "node:fs";
 import { mkdir, open, readFile, realpath, rename, rm } from "node:fs/promises";
 import { createPublicClient, http, type Hex } from "viem";
-import { readRetryingFetch } from "../../packages/community/chain.ts";
+import { readBatchingFetch, readRetryingFetch } from "../../packages/community/chain.ts";
+import { batchLimitsAsStatus } from "../../packages/community/chain-batch-limits.ts";
 import { canonical, CommunityError, hashJson, insist } from "../../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
 import { linuxWeb2DraftFrom, type LinuxWeb2Draft } from "../../packages/community-setup/linux-web2-profile.ts";
@@ -41,6 +44,8 @@ import { createWeb2ManagedServiceInputs, type InstalledWeb2ManagedServiceInputs 
 import { createWeb2PublisherProofSigner } from "./web2-publisher-proof.ts";
 import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
 import { openCommunitySpeechVault } from "./community-speech-bootstrap.ts";
+import { communitySpeechSocket } from "./community-release-path.ts";
+import { fetchCommunitySpeechSocket } from "./community-speech-socket.ts";
 import { openCommunityTelegramSetup } from "./community-telegram-bootstrap.ts";
 import { openWeb2EnsMirrorOrDisable } from "./web2-ens-mirror.ts";
 import type { EnsListenerProvider } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
@@ -436,7 +441,13 @@ export async function createProductionWeb2BootstrapInputs(
       assert(bindingPolicy.graph.allowedOrigins.includes(url.origin), "unconfigured_native_fixture_origin");
       return fetch(new Request(route.upstream + url.pathname + url.search, request), { redirect: "manual" });
     };
-    const client = createPublicClient({ transport: http(cfg.rpcTransportUrl, { retryCount: 0, fetchFn: readRetryingFetch(rawFetch) }), cacheTime: 0 });
+    const client = createPublicClient({
+      transport: http(cfg.rpcTransportUrl, {
+        retryCount: 0,
+        fetchFn: readBatchingFetch(readRetryingFetch(batchLimitsAsStatus(rawFetch))),
+      }),
+      cacheTime: 0,
+    });
     const baseContentTransport = pinataFallbackTransport(
       (request: Request) => rawFetch(request),
     );
@@ -1044,12 +1055,30 @@ export async function createProductionWeb2BootstrapInputs(
           : undefined;
         const redirect = bindingPolicy.ingress?.hnsRedirect;
         let pins: Awaited<ReturnType<typeof openWeb2ConfigurationPins>> | undefined;
-        const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
+        const getPins = async () => {
+          if (!pins) {
+            pins = await openWeb2ConfigurationPins({ stateRoot: input.directory, vault: mediaStorage, lease,
+              installationId: cfg.installationId, ...(proofSeam.pinTransport ? { send: proofSeam.pinTransport } : {}) });
+            const owned = pins;
+            closeCallbacks.push(() => owned.close());
+          }
+          return pins;
+        };
+        const speechService =
+          input.speechService ??
+          ((request: Request) =>
+            fetchCommunitySpeechSocket(
+              communitySpeechSocket(bindingPolicy.graph.readbackKeyFile),
+              request,
+            ));
+        const runtime = await createWeb2WizardRuntime({ ...cfg.wizard, policy, ...input, mediaStorage, speechCredential, speechService, telegram, dns, hostedOrigin: named, hostInstallationId: cfg.installationId,
           // Only this start's guard can supply the comparison. Missing evidence fails closed.
           serviceHomeMatched: input.serviceHomeMatched === true,
           ensMirror: ensMirror ?? undefined,
           waitingSongs: (communityId) => songsWaitingToPost(bindingPolicy.graph.stateRoots.database!, communityId),
           postRoom: () => readPostRoom(bindingPolicy),
+          backupCopy: () => readBackupCopy(bindingPolicy.target.stateRoot),
+          ...(existsSync(join(bindingPolicy.bindingDirectory, "web2-return.json")) ? { returned: true } : {}),
           // The site runs without it, but Status must not hide that.
           ensMirrorDown: !named && !ensMirror && bindingPolicy.ensMirrorAdmissionSha256 !== undefined,
           ...(named ? {} : { handshake: redirect ? handshakeRecords(redirect, cfg.dns.serverIpv4) : null }),
@@ -1075,13 +1104,13 @@ export async function createProductionWeb2BootstrapInputs(
             : {}),
           ...(proofSeam.hostedTransport ? { transport: proofSeam.hostedTransport } : {}),
           pinConfiguration: async (pin) => {
-            if (!pins) {
-              pins = await openWeb2ConfigurationPins({ stateRoot: input.directory, vault: mediaStorage, lease,
-                installationId: cfg.installationId, ...(proofSeam.pinTransport ? { send: proofSeam.pinTransport } : {}) });
-              const owned = pins;
-              closeCallbacks.push(() => owned.close());
-            }
-            await pins.pin(pin);
+            await (await getPins()).pin(pin);
+          },
+          configurationPins: {
+            stageWithToken: async (pin, token) => (await getPins()).stageWithToken(pin, token),
+            commitGeneration: async (entries, generation) => (await getPins()).commitGeneration(entries, generation),
+            isConfirmedAt: async (operationId, generation) => (await getPins()).isConfirmedAt(operationId, generation),
+            journal: async (operationId) => (await getPins()).journal(operationId),
           } });
         const closeRuntime = runtime.close.bind(runtime);
         runtime.close = async () => {

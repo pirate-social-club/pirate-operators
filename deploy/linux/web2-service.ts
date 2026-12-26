@@ -79,7 +79,9 @@ import {
 } from "./web2-profile-authority.ts";
 
 import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./community-release-bootstrap.ts";
+import { repairWeb2ConfigurationPins } from "./web2-configuration-pin-repair.ts";
 import { openInstalledCommunitySpeech, type CommunityPackageSpeech } from "./community-speech-bootstrap.ts";
+import { fetchCommunitySpeechSocket } from "./community-speech-socket.ts";
 import { openInstalledCommunityTelegram, type CommunityPackageTelegram } from "./community-telegram-bootstrap.ts";
 import {
   ONE_SHOT_DANCE_RENDERER_START_ATTEMPTS,
@@ -134,6 +136,7 @@ export interface Web2BootstrapInputs {
     installation: LinuxWeb2Installation;
     mediaStorage?: CommunityMediaStorage;
     speechCredential?: CommunitySpeechCredential;
+    speechService?: (request: Request) => Promise<Response>;
     telegram?: Web2TelegramSetup;
     /** Null when the service found no usable mirror, so it is not opened again. */
     ensMirror?: Web2EnsMirrorSetup | null;
@@ -836,6 +839,39 @@ export async function launchWeb2LocalInstallation(
         storage?.vault,
       );
     }
+    if (storage && inputs.communityStorage) {
+      const policyBody = inputs.binding.policy.body;
+      await repairWeb2ConfigurationPins({
+        wizardDirectory: runtime.wizardDirectory,
+        ...(typeof policyBody.bindingDirectory === "string"
+          ? { planDirectory: policyBody.bindingDirectory }
+          : {}),
+        ...(typeof policyBody.currentAdmissionFile === "string"
+          ? {
+              privatePracticeActivationFile: join(
+                dirname(policyBody.currentAdmissionFile),
+                "web2-private-practice-activation.json",
+              ),
+            }
+          : {}),
+        ...(policyBody.privatePractice
+          ? { privatePracticePolicy: policyBody.privatePractice }
+          : {}),
+        trust: inputs.binding.trust,
+        vault: storage.vault,
+        lease: inputs.binding.lease,
+        installationId: runtime.installationId,
+        ...(inputs.communityStorage.send ? { send: inputs.communityStorage.send } : {}),
+      }).catch((error) => {
+        const code =
+          error instanceof CommunityError
+            ? error.code
+            : "web2_configuration_pin_repair_failed";
+        console.error(
+          JSON.stringify({ event: "web2_configuration_pin_repair_failed", code }),
+        );
+      });
+    }
     const paired = await startPairedOperator({
       installationId: runtime.installationId,
       frontPort: runtime.frontPort,
@@ -858,7 +894,13 @@ export async function launchWeb2LocalInstallation(
           installation: installation.port,
           authorization,
           ...(storage ? {mediaStorage:storage.vault} : {}),
-          ...(speech ? {speechCredential:speech.vault} : {}),
+          ...(speech
+            ? {
+                speechCredential: speech.vault,
+                speechService: (request: Request) =>
+                  fetchCommunitySpeechSocket(speech!.socketPath, request),
+              }
+            : {}),
           ...(telegram ? {telegram:telegram.setup} : {}),
           ...(inputs.communityEnsMirror ? {ensMirror:ensMirror?.setup ?? null} : {}),
         }),

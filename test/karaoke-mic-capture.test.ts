@@ -282,6 +282,23 @@ describe("KaraokeMicCapture", () => {
     expect(h.errors[0]!.code).toBe("permission_denied");
   });
 
+  test("preserves a typed unsupported_browser error from getUserMedia instead of mapping it to unknown", async () => {
+    const unsupported = new KaraokeMicError(
+      "unsupported_browser",
+      "This browser can’t record. Try another browser.",
+    );
+    const h = harness({ getUserMedia: async () => { throw unsupported; } });
+    let thrown: unknown;
+    try {
+      await h.capture.start();
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown instanceof KaraokeMicError).toBe(true);
+    expect((thrown as KaraokeMicError).code).toBe("unsupported_browser");
+    expect(h.errors[0]?.code).toBe("unsupported_browser");
+  });
+
   test("a worklet module failure reports worklet_unavailable and fully cleans up the graph", async () => {
     const h = harness({ addWorkletModule: () => { throw new Error("addModule failed"); } });
     let thrown: unknown;

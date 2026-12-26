@@ -314,6 +314,7 @@ function waitsOnPermission(
  * provider or synthesized receipt. */
 export class CommunitySongController {
   private record: CommunitySongDraft | null = null;
+  private verifiedJobId?: string;
   private busy = false;
   private generation = 0;
   private operationGeneration = 0;
@@ -881,7 +882,7 @@ export class CommunitySongController {
     return this.exclusive(async () => {
       if (!this.record || this.record.editing) throw new Error("Prepare the saved release first.");
       if (!this.require().jobId) await this.publishSaved();
-      return this.observeSaved();
+      return this.followPosting();
     });
   }
   /** Post: save, upload and publish under one lock, so that a stop at any
@@ -892,7 +893,7 @@ export class CommunitySongController {
         await this.saveInput(input);
         await this.publishSaved(onPublishing);
       }
-      return this.observeSaved();
+      return this.followPosting();
     });
   }
   private async observeSaved(
@@ -903,14 +904,15 @@ export class CommunitySongController {
       throw new Error("Publication job is not confirmed.");
     const answer = await this.http<CommunityJobView>(
       `/api/jobs/${encodeURIComponent(draft.jobId)}`,
-      {},
+      { headers: { "x-pirate-posting-steps": "1" } },
       signal,
     );
-    // The server never takes "posted" back, so neither does this page: a later
-    // answer without it may be an older server's, as during a deployment. Only
-    // that fact is carried over; the rest of the answer counts as it came.
+    const detailed = Array.isArray(answer.steps) && answer.steps.length > 0;
+    // An older server without steps can omit "posted". A detailed answer
+    // without it means the song is no longer confirmed on the chain.
+    const unposted = detailed && answer.posted !== true;
     const job: CommunityJobView =
-      draft.job?.posted === true && draft.job.jobId === answer.jobId
+      !unposted && draft.job?.posted === true && draft.job.jobId === answer.jobId
         ? { ...answer, posted: true }
         : answer;
     // A page opened before an update must survive what the server says after it.
@@ -943,7 +945,9 @@ export class CommunitySongController {
           : draft.pending,
     });
     this.assertActive();
-    const progress = publishProgress(job.progress);
+    const progress = detailed
+      ? { steps: job.steps, observedAt: job.observedAt }
+      : publishProgress(job.progress);
     // Read like a running song, so that it turns published by itself.
     const reason = songSavedReason(job);
     const saved = reason && {
@@ -952,40 +956,67 @@ export class CommunitySongController {
       phase: "publish" as const,
       reasonCode: reason,
     };
-    // The list takes a posted song before its job has ended. Until it does, a
-    // read of the list that fails changes nothing: the song stays posted.
+    if (unposted) this.verifiedJobId = undefined;
+    const elapsed = (job.observedAt ?? 0) - (job.postedAt ?? job.publishedAt ?? 0);
+    // The list can take a posted song before its job has ended.
     const early = job.phase !== "published" && reason === "publication_posted" &&
-      RUNNING_PHASES.includes(job.phase) ? saved : null;
+      RUNNING_PHASES.includes(job.phase);
     if (job.phase === "published" || early) {
-      const look = <T>(path: string) => {
-        const read = this.http<T>(path, {}, signal);
-        return early ? read.catch(() => null) : read;
+      const linked = {
+        status: "published" as const,
+        submissionId: draft.submissionId,
+        postId: draft.postId!,
+        postHref: `/#song-${draft.postId}`,
       };
-      const feed = await look<CommunityFeed>("/api/feed");
+      const unlisted = (): SongSubmissionView => {
+        if (saved && (early || !detailed || reason === "publication_outdated_posted" || elapsed >= 60_000))
+          return saved;
+        return {
+          status: "reconciling",
+          submissionId: job.submissionId,
+          resumable: false,
+          reasonCode: null,
+          ...(!detailed ? progress : {}),
+        };
+      };
+      const unanswered = () => this.verifiedJobId === job.jobId ? linked : unlisted();
+      const tolerate = early || (detailed && reason === "publication_posted");
+      const feed = await this.http<CommunityFeed>("/api/feed", {}, signal).catch((error) => {
+        if (tolerate) return null;
+        throw error;
+      });
       this.assertActive();
-      if (!feed) return early!;
+      if (!feed) return unanswered();
       const matches = feed.posts.filter(
         (post) =>
           post.manifest.postId === draft.postId &&
           post.manifest.authorId === draft.authorId,
       );
-      // A posted song that the feed does not show yet stays posted.
-      if (feed.communityId !== draft.communityId || matches.length !== 1)
-        return (
-          saved || {
-            status: "reconciling",
-            submissionId: draft.submissionId,
-            resumable: false,
-            reasonCode: null,
-            ...progress,
-          }
-        );
-      const proof = await look<{
+      // A successful read can show a withdrawal. A later outage cannot undo it.
+      if (feed.communityId !== draft.communityId || matches.length !== 1) {
+        this.verifiedJobId = undefined;
+        return unlisted();
+      }
+      type Proof = {
         schema: string;
         post: { communityId: string; postId: string; authorId: string };
         transactionHash: string;
-      }>(`/api/public/posts/${draft.postId}/proof`);
-      if (!proof) return early!;
+      };
+      let proof: Proof | null;
+      try {
+        proof = await this.http<Proof>(`/api/public/posts/${draft.postId}/proof`, {}, signal);
+      } catch (error) {
+        this.assertActive();
+        // A 404 from the proof means the song was withdrawn, not an outage.
+        if (error instanceof CommunityPortError && error.status === 404) {
+          this.verifiedJobId = undefined;
+          return unlisted();
+        }
+        if (!tolerate) throw error;
+        proof = null;
+      }
+      this.assertActive();
+      if (!proof) return unanswered();
       if (
         proof.schema !== "pirate.community-publication-proof/1" ||
         proof.post.communityId !== draft.communityId ||
@@ -994,13 +1025,8 @@ export class CommunitySongController {
         proof.transactionHash !== matches[0].transactionHash
       )
         throw new Error("Published feed/proof identity changed.");
-      this.assertActive();
-      return {
-        status: "published",
-        submissionId: draft.submissionId,
-        postId: draft.postId!,
-        postHref: `/#song-${draft.postId}`,
-      };
+      this.verifiedJobId = job.jobId;
+      return linked;
     }
     if (saved) return saved;
     // The server says these two on any running phase, "uncertain" included.
@@ -1051,6 +1077,30 @@ export class CommunitySongController {
       ...progress,
     };
   }
+  /** A confirmed receipt and link can arrive while the page is still
+   * following catalogue confirmation or timing. A link only comes from
+   * the feed and proof checks above. Keep it usable during those steps. */
+  private async followPosting(signal?: AbortSignal): Promise<SongSubmissionView> {
+    const receipt = await this.observeSaved(signal);
+    const job = this.require().job!;
+    if (!job.steps?.length || (receipt.status !== "published" &&
+        !(receipt.status === "processing" && receipt.reasonCode === "publication_posted")))
+      return receipt;
+    if (job.phase === "published") {
+      if (receipt.status !== "published" ||
+          !job.steps.some(step => step.key === "timing" && step.state === "current"))
+        return receipt;
+      if ((job.observedAt ?? 0) - (job.publishedAt ?? 0) >= 15_000)
+        return { ...receipt, karaokePending: true };
+    } else if (!RUNNING_PHASES.includes(job.phase) ||
+        (job.postedAt != null && (job.observedAt ?? 0) - job.postedAt >= 60_000)) return receipt;
+    return {
+      status: "processing", submissionId: job.submissionId, phase: "publish",
+      steps: job.steps, observedAt: job.observedAt,
+      ...(receipt.status === "published" ? { postHref: receipt.postHref } : {}),
+    };
+  }
+  /** One read returns the receipt as soon as it can be proved. */
   observe(signal?: AbortSignal) {
     return this.exclusive(() => this.observeSaved(signal));
   }
@@ -1078,12 +1128,12 @@ export class CommunitySongController {
           return this.require();
         },
       );
-      return this.observeSaved(signal);
+      return this.followPosting(signal);
     });
   }
   source(): SongObservationSource {
     return {
-      refresh: (signal) => this.observe(signal),
+      refresh: (signal) => this.exclusive(() => this.followPosting(signal)),
       retry: (signal) => this.resume(signal),
     };
   }
