@@ -42,6 +42,70 @@ async function unavailable(tab: Page, heading: string) {
 
 const opening = ["/.well-known/pirate-client.json", "/api/public/community", "/api/capabilities/opening", "/api/media/feed"];
 
+function staticPage(html: string, service: string, expected: string | null) {
+  const pin = expected === null ? "" : ` data-community-id="${expected}"`;
+  return html.replace("<html ", `<html data-community-service="${service}"${pin} `);
+}
+
+// The server cannot choose which community a static page was published for.
+// Even two consistent replies have to match the page that started the reads.
+for (const first of ["early", "entry"] as const) {
+  test(`separate service refuses a different destination or community, ${first} first`, async ({ page }) => {
+    const html = await readFile("dist/live/index.html", "utf8");
+    const other = "0x" + "3".repeat(64);
+    const failure = "This is not the live community. Open its canonical address.";
+    for (const [expected, canonicalOrigin, returned] of [
+      [communityId, site, communityId],
+      [communityId, "https://other.invalid", communityId],
+      [communityId, alternate, other],
+      [null, alternate, communityId],
+      ["invalid", alternate, "invalid"],
+    ] as const) {
+      const requests: string[] = [];
+      const release = latch();
+      await page.route("**/*", async (route) => {
+        const request = route.request();
+        const { origin, pathname } = new URL(request.url());
+        if (request.isNavigationRequest()) {
+          expect(request.url()).toBe(site + "/");
+          return route.fulfill({ contentType: "text/html", body: staticPage(html, alternate, expected) });
+        }
+        if (pathname.startsWith("/app/assets/")) {
+          expect(origin).toBe(site);
+          if (pathname.startsWith(first === "early" ? "/app/assets/index-" : "/app/assets/early-reads-") && pathname.endsWith(".js"))
+            await release.promise;
+          return route.fulfill({ path: "dist/live" + pathname });
+        }
+        if (!pathname.startsWith("/api/") && !pathname.startsWith("/.well-known/")) return route.abort();
+        expect(origin).toBe(alternate);
+        expect(request.method()).toBe("GET");
+        requests.push(pathname);
+        const headers = { "access-control-allow-origin": site };
+        if (pathname === "/.well-known/pirate-client.json") {
+          release.resolve();
+          return route.fulfill({ headers, json: { schema: "pirate.community-client-config/1", canonicalOrigin, communityId: returned } });
+        }
+        if (pathname === "/api/public/community")
+          return route.fulfill({ headers, json: { communityId: returned, name: "Unexpected community", posts: [] } });
+        return route.fulfill({ headers, status: 404, json: {} });
+      });
+      try {
+        await page.goto(site, { waitUntil: "commit" });
+        await expect(page.getByText(failure)).toBeVisible();
+        await expect(page).toHaveURL(site + "/");
+        await expect(page).not.toHaveTitle("Unexpected community");
+        await expect(page.locator("[data-community-post]")).toHaveCount(0);
+        expect(requests).toContain("/.well-known/pirate-client.json");
+        expect(requests).not.toContain("/api/session");
+        expect(requests).not.toContain("/api/feed");
+      } finally {
+        release.resolve();
+        await page.unrouteAll({ behavior: "wait" });
+      }
+    }
+  });
+}
+
 for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "early"], [alternate, "entry"]] as const) {
   test(`built member page, ${service === site ? "default" : "separate"} service, ${first} first`, async ({ page }) => {
     const html = await readFile("dist/live/index.html", "utf8");
@@ -84,7 +148,7 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
       if (origin === site && (path === "/" || path === onAir.postUrl))
         return route.fulfill({
           contentType: "text/html",
-          body: service === site ? html : html.replace("<html ", `<html data-community-service="${service}" `),
+          body: service === site ? html : staticPage(html, service, communityId),
         });
       if (path.startsWith("/app/assets/")) {
         expect(origin).toBe(site);
@@ -113,7 +177,7 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
       const json = (value: object, status = 200) => route.fulfill({ status, json: value, headers: cors });
       if (path === "/api/session") return json({}, 401);
       if (path === "/.well-known/pirate-client.json")
-        return json({ schema: "pirate.community-client-config/1", canonicalOrigin: site, communityId, publicVideo: true, apiBase: "https://other.invalid" });
+        return json({ schema: "pirate.community-client-config/1", canonicalOrigin: service, communityId, publicVideo: true, apiBase: "https://other.invalid" });
       if (path === "/api/public/community")
         return json({ communityId, name: "Member fixture", avatarUrl: communityAvatar, coverUrl: communityCover });
       if (path === "/api/public/authors") {
@@ -213,7 +277,10 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
       if (first === "early") {
         expect(requests).not.toContain("/api/feed");
         // The held application must use the same destination as the first reads.
-        await page.evaluate(() => document.documentElement.setAttribute("data-community-service", "https://other.invalid"));
+        await page.evaluate(() => {
+          document.documentElement.setAttribute("data-community-service", "https://other.invalid");
+          document.documentElement.setAttribute("data-community-id", "0x" + "9".repeat(64));
+        });
       } else await expect(page).toHaveTitle("Member fixture");
     } finally {
       held.resolve();

@@ -1,4 +1,4 @@
-import { memberFetch, publicService } from "./member-service.ts";
+import { expectedCommunityId, memberFetch, publicService } from "./member-service.ts";
 import "../abort-signal-any.ts";
 import { askBeforeLeaving, liveHolds } from "./live-hold.ts";
 import { createUnreadNotifications } from "./notifications-seen.ts";
@@ -1652,7 +1652,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       !config ||
       typeof config !== "object" ||
       config.schema !== "pirate.community-client-config/1" ||
-      config.canonicalOrigin !== location.origin ||
+      config.canonicalOrigin !== (publicService || location.origin) ||
+      (publicService && config.communityId !== expectedCommunityId) ||
       config.fixture === true ||
       typeof config.communityId !== "string" ||
       !config.communityId
