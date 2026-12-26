@@ -118,12 +118,19 @@ test("the channel refuses a changed destination, configuration or caller before 
   assert.equal(offline.mock.callCount(), 0);
 });
 
+function copyQuestion(request: Request, body: string) {
+  return new Request(request.url, {
+    method: request.method, redirect: request.redirect,
+    headers: request.headers, signal: request.signal, body,
+  });
+}
+
 test("the site still checks the signed body and the sealed source before releasing audio", async (t) => {
   const { client, collect, handle, channel, intent } = await disconnected(t);
   const pending = client.audio({ ...intent, audioSha256: hashText("different recording") });
   const question = await collect();
   const wire = await question.request.clone().json() as CanonicalWireRequest;
-  const altered = new Request(question.request.clone(), { body: JSON.stringify({ ...wire, body: { source: intent } }) });
+  const altered = copyQuestion(question.request, JSON.stringify({ ...wire, body: { source: intent } }));
   await assert.rejects(handle(altered), { code: "canonical_request_body_changed" });
   await assert.rejects(handle(question.request), { code: "recognition_private_source_changed" });
   assert.equal(question.answer(channel, new Response(null, { status: 403 })), true);
@@ -172,7 +179,7 @@ test("the site and client reject a question or receipt at its signed expiry", as
   const { client, collect, jobId, handle, channel } = await disconnected(t);
   const pending = client.read(jobId);
   const question = await collect();
-  const copy = question.request.clone();
+  const copy = copyQuestion(question.request, await question.request.clone().text());
   const wire = await question.request.clone().json() as CanonicalWireRequest;
   assert.equal(wire.payload.expiresAt - wire.payload.issuedAt, 60);
   const reply = await handle(question.request);
@@ -259,9 +266,7 @@ test("the existing byte ceilings still apply before any changed payload can be a
     async transport(request) {
       const body = (await request.text()).padEnd(size, " ");
       assert.equal(new TextEncoder().encode(body).length, size);
-      return mailbox.transport(new Request(request.url, {
-        method: request.method, headers: request.headers, signal: request.signal, body,
-      }));
+      return mailbox.transport(copyQuestion(request, body));
     },
   }).read(jobId);
   assert.deepEqual((await deliver(readPadded(64 * 1024))).intent, intent);
