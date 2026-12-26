@@ -474,8 +474,9 @@ export function MediaFeed(props: {
       feedDone = false,
       end: "stopped" | "failed" = "stopped";
     // Both leave at once; the list alone does not stand in for a lost answer.
-    const link = first && unlinked && props.linked ? readLinked(props.linked, readGen) : undefined;
-    const earlyLink = Boolean(link && (!openAt || openAt === props.linked));
+    const linkId = first && unlinked ? untrack(() => props.linked) : undefined;
+    const link = linkId ? readLinked(linkId, readGen) : undefined;
+    const earlyLink = Boolean(link && (!openAt || openAt === linkId));
     link?.then(
       (got) => {
         const one = got[0];
@@ -492,7 +493,7 @@ export function MediaFeed(props: {
       for (let n = 0; n < PAGES && cursor !== null && !found.length; n++) {
         const page = await props.client.feed(cursor);
         // Resolve a conflicting row before deciding whether this page is empty.
-        if (link && page.items.some(({ id }) => id === props.linked)) await link;
+        if (link && page.items.some(({ id }) => id === linkId)) await link;
         if (gone || readGen !== generation) return;
         cursor = page.cursor;
         const listed = missingLink ? page.items.filter(({ id }) => id !== missingLink) : page.items;
