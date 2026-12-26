@@ -362,17 +362,26 @@ export class CommunitySongController {
     if (this.owner.active() && this.operationGeneration === this.generation)
       this.changed(next);
   }
-  private async exclusive<T>(work: () => Promise<T>) {
+  private async exclusive<T>(
+    work: () => Promise<T>,
+    check?: (saved: CommunitySongDraft) => Promise<void>,
+  ) {
     if (this.busy) throw new Error("A release step is already in progress.");
     this.busy = true;
     this.operationGeneration = this.generation;
     try {
       return await this.store.exclusive(async () => {
         this.assertActive();
-        this.record = await this.store.load();
-        if (this.record) await this.validate(this.record);
-        if (this.owner.active() && this.operationGeneration === this.generation)
-          this.changed(this.record);
+        // Loading the slot does not make it this form's song. Check it under
+        // the lock before either the form or the job observer can see it.
+        const saved = await this.store.load();
+        if (saved) {
+          await this.validate(saved);
+          await check?.(saved);
+        }
+        this.assertActive();
+        this.record = saved;
+        this.changed(saved);
         this.assertActive();
         return await work();
       });
@@ -787,46 +796,53 @@ export class CommunitySongController {
       this.uploadAbort = undefined;
     }
   }
-  /** Save the song in this browser, or check the form against the saved copy. */
-  private async saveInput(input?: SongReleaseInput) {
-    if (!this.record || this.record.editing) {
-      if (!input) throw new SongFormError("Add the full song, instrumental and vocals.");
-      const captured = await this.capture(input);
-      const cover = await savedCover(undefined, input.cover, input.coverSource);
-      this.assertActive();
-      await this.save({
-        version: "pirate.community-song-draft/1",
-        accountId: this.owner.accountId,
-        communityId: this.owner.communityId,
-        authorId: this.owner.authorId,
-        requestId: crypto.randomUUID(),
-        ...captured,
-        ...(cover ? { cover } : {}),
-        ...(input.artist?.trim() ? { artist: { name: input.artist.trim(), stored: false } } : {}),
-        master: false,
-        stems: { instrumental: false, vocals: false },
-        pending: null,
-      });
-    } else if (input) {
-      const next = await this.capture(input, this.record.body.rating);
+  private async saveNew(input?: SongReleaseInput) {
+    if (!input) throw new SongFormError("Add the full song, instrumental and vocals.");
+    const captured = await this.capture(input);
+    const cover = await savedCover(undefined, input.cover, input.coverSource);
+    this.assertActive();
+    await this.save({
+      version: "pirate.community-song-draft/1",
+      accountId: this.owner.accountId,
+      communityId: this.owner.communityId,
+      authorId: this.owner.authorId,
+      requestId: crypto.randomUUID(),
+      ...captured,
+      ...(cover ? { cover } : {}),
+      ...(input.artist?.trim() ? { artist: { name: input.artist.trim(), stored: false } } : {}),
+      master: false,
+      stems: { instrumental: false, vocals: false },
+      pending: null,
+    });
+  }
+  private write<T>(
+    step: "prepare" | "post",
+    input: SongReleaseInput | undefined,
+    work: () => Promise<T>,
+  ) {
+    const held = this.record;
+    let cover: SavedCover | undefined;
+    const check = async (saved: CommunitySongDraft) => {
+      if (!input || (saved.editing && held?.requestId === saved.requestId)) return;
+      const next = await this.capture(input, saved.body.rating);
+      cover = await savedCover(saved.cover, input.cover, input.coverSource);
+      // Prepare can replace a refused cover. Post can also change the cover
+      // on the unsent copy the author actually opened, until another tab does.
+      const canChangeCover =
+        !saved.jobId &&
+        (step === "prepare" ||
+          (held?.requestId === saved.requestId && held.cover?.sha256 === saved.cover?.sha256));
       if (
-        next.bodyDigest !== this.record.bodyDigest ||
-        next.hashes.instrumental !== this.record.hashes.instrumental ||
-        next.hashes.vocals !== this.record.hashes.vocals
+        next.bodyDigest !== saved.bodyDigest ||
+        next.hashes.instrumental !== saved.hashes.instrumental ||
+        next.hashes.vocals !== saved.hashes.vocals ||
+        (input.artist?.trim() ?? "") !== (saved.artist?.name ?? "") ||
+        (!canChangeCover && cover !== saved.cover)
       )
         throw new SongFormError(
-          "Finish your saved song, or edit it.",
+          "A different song or version is saved in another tab. Keep this tab open. Finish and close the saved song there, then press Post here.",
         );
-      const cover = await savedCover(this.record.cover, input.cover, input.coverSource);
-      if (cover !== this.record.cover && !this.record.jobId)
-        await this.save({ ...this.record, cover });
-    }
-  }
-  /** Run one step that writes. `held` is whether the caller was looking at a
-   * saved copy: if it has gone since, or another tab has given it up to edit
-   * the song, nothing new is started by that press. */
-  private write<T>(work: () => Promise<T>) {
-    const held = this.record;
+    };
     return this.exclusive(async () => {
       if (held && !this.record) throw new SavedCopyGone();
       if (held && !held.editing && this.record?.editing)
@@ -834,17 +850,18 @@ export class CommunitySongController {
       if (this.record) this.reportUploadProgress(this.record);
       else this.progress({ completedFiles: 0, totalFiles: 3 });
       try {
+        if (!this.record || this.record.editing) await this.saveNew(input);
+        else if (input && !this.record.jobId && cover !== this.record.cover)
+          await this.save({ ...this.record, cover });
         return await work();
       } finally {
         this.progress(null);
       }
-    });
+    }, check);
   }
   prepare(input?: SongReleaseInput) {
-    return this.write(async () => {
-      await this.saveInput(input);
-      if (this.require().jobId) return this.require();
-      await this.prepareSaved();
+    return this.write("prepare", input, async () => {
+      if (!this.require().jobId) await this.prepareSaved();
       return this.require();
     });
   }
@@ -887,13 +904,22 @@ export class CommunitySongController {
   }
   /** Post: save, upload and publish under one lock, so that a stop at any
    * point before the publish request leaves the song unpublished. */
-  post(input?: SongReleaseInput, onPublishing?: () => void) {
-    return this.write(async () => {
-      if (!this.record?.jobId) {
-        await this.saveInput(input);
-        await this.publishSaved(onPublishing);
+  post(
+    input?: SongReleaseInput,
+    onPublishing?: () => void,
+    onReadFailure?: (accepted: CommunitySongDraft) => SongSubmissionView,
+  ) {
+    return this.write("post", input, async () => {
+      if (!this.require().jobId) await this.publishSaved(onPublishing);
+      // Only a lost look at this accepted job can fall back to observation.
+      try {
+        return await this.followPosting();
+      } catch (failure) {
+        this.assertActive();
+        const accepted = this.require();
+        if (!onReadFailure || !accepted.jobId || !accepted.submissionId) throw failure;
+        return onReadFailure(accepted);
       }
-      return this.followPosting();
     });
   }
   private async observeSaved(
