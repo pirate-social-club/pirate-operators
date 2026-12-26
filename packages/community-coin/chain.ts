@@ -172,7 +172,7 @@ export class Chain {
     const call = { address: rewards, abi: rewardsAbi, functionName: "send", args: [s.id, s.to, amount, signature], account } as const;
     try {
       await this.read.simulateContract(call as any); await mayPay();
-      const receipt = await this.read.waitForTransactionReceipt({ hash: await server.writeContract({ ...call, chain: server.chain } as any), timeout: 30_000 });
+      const receipt = await this.#mined(await server.writeContract({ ...call, chain: server.chain } as any), mayPay);
       if (receipt.status !== "success") throw new Error("send_reverted");
     } catch (e) {
       // It may have arrived all the same. Somebody else was faster, or this
@@ -189,6 +189,13 @@ export class Chain {
       throw has < DELIVERY_GAS * price ? new Error("fee_account_empty") : e;
     }
   }
+  /** Until a transaction is in a block. A stop ends the waiting at once, with
+   * its own error; what was sent stays open, and the next start looks again. */
+  async #mined(hash: Hex, mayPay: MayPay) {
+    let isOver = false;
+    const stopped = (async () => { while (!isOver) { await pause(300); if (!isOver) await mayPay(); } return new Promise<never>(() => {}); })();
+    try { return await Promise.race([this.read.waitForTransactionReceipt({ hash, timeout: 30_000 }), stopped]); } finally { isOver = true; }
+  }
   /** Brings the market's trading fees into the rewards: the coins can be given
    * out, the ETH waits there for the owner. Skipped while it is not worth the
    * trip. */
@@ -196,7 +203,7 @@ export class Chain {
     const account = accountOf(server), call = { address: starter, abi: starterAbi, functionName: "collect", args: [rewards], account } as const;
     const [coins, eth] = (await this.read.simulateContract(call as any)).result as unknown as [bigint, bigint];
     if (coins < wei(1000) && eth < FEES_WORTH_IT) return false; await mayPay();
-    const receipt = await this.read.waitForTransactionReceipt({ hash: await server.writeContract({ ...call, chain: server.chain } as any), timeout: 30_000 });
+    const receipt = await this.#mined(await server.writeContract({ ...call, chain: server.chain } as any), mayPay);
     if (receipt.status !== "success") throw new Error("collect_reverted");
     return true;
   }

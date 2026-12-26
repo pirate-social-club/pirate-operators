@@ -53,9 +53,13 @@ export {
   type Web2CoinView,
 };
 
+export const COIN_SHUTDOWN_DEADLINE_MS = 5_000;
+
 export interface CoinProgramOpenHooks {
   /** Checked before every signature and transaction submission. */
   beforeSend: () => Promise<void>;
+  /** Aborted as soon as shutdown starts so in-flight waits end promptly. */
+  shutdownSignal?: AbortSignal;
 }
 
 export interface CommunityCoinServiceInputs {
@@ -87,14 +91,14 @@ export interface CommunityCoinServiceInputs {
   prepareStandaloneSend?: (
     token: "usdm" | "eth",
     to: Address,
-    amount: number,
+    amount: number | string,
   ) => Promise<{ since: string; calls: Call[] }>;
   /** Optional USDm/ETH outcome check when storage has not been created yet. */
   checkStandaloneOutcome?: (input: {
     wallet: Address;
     token: "usdm" | "eth";
     to?: Address;
-    amount: number;
+    amount: number | string;
     since: bigint;
     priorEthWei?: bigint;
   }) => Promise<{ status: "confirmed" | "not_found"; txHash?: Hex }>;
@@ -112,8 +116,20 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
 
   let openedStorage: CoinStorageHandle | null = null;
   let openedProgram: CoinProgramPort | null = null;
+  let storageReady = false;
   let startedCatchUp = false;
+  let activeCatchUp: Promise<void> | null = null;
   let closed = false;
+  const shutdownController = new AbortController();
+
+  const beginShutdown = () => {
+    closed = true;
+    if (!shutdownController.signal.aborted) {
+      shutdownController.abort(
+        new CoinDeliveryAbortError("coin_stopping", 503),
+      );
+    }
+  };
 
   const delivery = createCoinDeliveryController({
     ...(input.configurationRoot
@@ -121,6 +137,7 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
       : {}),
     clock,
     isClosed: () => closed,
+    shutdownSignal: shutdownController.signal,
     ...(input.assertHeld ? { assertHeld: input.assertHeld } : {}),
   });
 
@@ -143,21 +160,39 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     startedCatchUp = true;
     // Call catchUp() once at start and let it fail quietly; any later payment
     // or balance read awaits it and retries automatically if it failed.
-    void program.catchUp().catch(() => {});
+    activeCatchUp = program
+      .catchUp()
+      .catch(() => {})
+      .finally(() => {
+        activeCatchUp = null;
+      });
+  }
+
+  async function ensureReady(): Promise<void> {
+    if (storageReady) return;
+    if (input.onStorageReady) {
+      await input.onStorageReady();
+    }
+    storageReady = true;
   }
 
   async function bindSession(storage: CoinStorageHandle) {
-    openedStorage = storage;
-    openedProgram = input.openProgram(storage, {
-      beforeSend: () => delivery.assertDeliveryAllowed(storage),
-    });
+    if (!openedStorage || !openedProgram) {
+      openedStorage = storage;
+      openedProgram = input.openProgram(storage, {
+        beforeSend: () => delivery.assertDeliveryAllowed(storage),
+        shutdownSignal: shutdownController.signal,
+      });
+    }
+    await ensureReady();
     maybeStartCatchUp(openedProgram);
-    if (input.onStorageReady) await input.onStorageReady();
     return { storage: openedStorage, program: openedProgram };
   }
 
   async function existingSession() {
     if (openedStorage && openedProgram) {
+      await ensureReady();
+      maybeStartCatchUp(openedProgram);
       return { storage: openedStorage, program: openedProgram };
     }
     const storage = await input.getExistingStorage();
@@ -167,6 +202,8 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
 
   async function ensureSession() {
     if (openedStorage && openedProgram) {
+      await ensureReady();
+      maybeStartCatchUp(openedProgram);
       return { storage: openedStorage, program: openedProgram };
     }
     const storage = await input.ensureStorage();
@@ -207,11 +244,9 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   return {
     dispatch,
     owner,
-    /** Marks shutdown immediately so any running sweep stops after its current
-     * in-flight payment while listeners close. */
-    beginShutdown() {
-      closed = true;
-    },
+    /** Marks shutdown immediately and aborts outstanding waits so any running
+     * sweep ends promptly, leaving an in-flight payment open for next start. */
+    beginShutdown,
     /** Opens existing storage (if any) and starts catchUp() once quietly
      * without creating any files, socket, or chain client when absent. */
     async warmup(): Promise<void> {
@@ -219,13 +254,36 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
       await existingSession().catch(() => null);
     },
     async close() {
-      closed = true;
-      // Stops any running sweep right after the single payment currently in
-      // flight; that send remains open and is settled on next start.
-      await delivery.waitForIdle();
-      await queue.catch(() => {});
-      openedProgram?.close();
-      openedStorage?.close();
+      beginShutdown();
+      // Ends any running sweep, startup catchUp, and queued operations promptly
+      // with a hard 5-second ceiling so an unresponsive provider never stalls stop.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, COIN_SHUTDOWN_DEADLINE_MS);
+        timer.unref?.();
+      });
+      try {
+        await Promise.race([
+          Promise.all([
+            delivery.waitForIdle(),
+            activeCatchUp?.catch(() => {}) ?? Promise.resolve(),
+            queue.catch(() => {}),
+          ]),
+          deadline,
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      try {
+        openedProgram?.close();
+      } catch {
+        // Ignore close errors if already closed.
+      }
+      try {
+        openedStorage?.close();
+      } catch {
+        // Ignore close errors if already closed.
+      }
       openedProgram = null;
       openedStorage = null;
     },
