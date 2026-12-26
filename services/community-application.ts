@@ -4152,11 +4152,28 @@ async function maintainWeb2Rewards(
       return;
     }
   }
+  const confirmedNow =
+    profile.mode === "quicknet-6343" &&
+    ports.publicReads?.client &&
+    typeof ports.publicReads.client.getChainId === "function" &&
+    typeof ports.publicReads.client.getBlock === "function"
+      ? () =>
+          confirmedRewardTimestamp(
+            {
+              chainId: () => ports.publicReads!.client.getChainId(),
+              safeTimestampSeconds: async () =>
+                (await ports.publicReads!.client.getBlock({ blockTag: "safe" })).timestamp,
+            },
+            profile.chainId,
+          )
+      : undefined;
   await reconcileRewardPayments(
     env.DB,
     profile,
     ports.rewards?.chain,
     ports.now,
+    "maintenance",
+    confirmedNow,
   );
 }
 /** Deletes what this server no longer keeps. What members practised, a Live's
