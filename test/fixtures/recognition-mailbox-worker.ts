@@ -1,5 +1,5 @@
 import { DurableObject } from "cloudflare:workers";
-import { canonical, CommunityError, hashJson, MAX_AUDIO_BYTES } from "../../packages/community/common.ts";
+import { canonical, CommunityError, hashJson, integer, MAX_AUDIO_BYTES, object } from "../../packages/community/common.ts";
 import type { CommunityConfig } from "../../packages/community/config-manifest.ts";
 import {
   authorizeCanonicalRequest, canonicalPath, canonicalRequestBody, readCanonicalBytes,
@@ -31,7 +31,7 @@ export class Mailbox extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS questions (
-      id TEXT PRIMARY KEY, wire TEXT, audio INTEGER, expiry INTEGER, deadline INTEGER,
+      id TEXT PRIMARY KEY, wire TEXT, audioBytes INTEGER, expiry INTEGER, deadline INTEGER,
       generation INTEGER DEFAULT 0, lease INTEGER DEFAULT 0, sent INTEGER DEFAULT 0
     )`);
     this.sql.exec("UPDATE questions SET wire = NULL WHERE wire IS NOT NULL");
@@ -50,20 +50,20 @@ export class Mailbox extends DurableObject<Env> {
     this.readers.get(id)?.(null);
   }
 
-  open(body: string, limit: number) {
+  open(body: string, limit: number, audioBytes: number) {
     const wire = JSON.parse(body) as CanonicalWireRequest;
     this.expire();
-    const id = hashJson(wire), audio = Number(wire.payload.action === "audio");
+    const id = hashJson(wire);
     const expiry = wire.payload.expiresAt * 1000;
     const deadline = Math.min(expiry, Date.now() + limit);
     if (deadline <= Date.now()) return 504;
     if (this.sql.exec("SELECT id FROM questions WHERE id = ?", id).toArray().length) return 409;
     const { total, streams } = this.sql.exec<{ total: number; streams: number }>(
-      "SELECT COUNT(*) AS total, COUNT(NULLIF(audio, 0)) AS streams FROM questions WHERE wire IS NOT NULL",
+      "SELECT COUNT(*) AS total, COUNT(NULLIF(audioBytes, 0)) AS streams FROM questions WHERE wire IS NOT NULL",
     ).one();
-    if (total >= 8 || (audio && streams >= 2)) return 503;
-    this.sql.exec("INSERT INTO questions(id, wire, audio, expiry, deadline) VALUES(?,?,?,?,?)",
-      id, body, audio, expiry, deadline);
+    if (total >= 8 || (audioBytes && streams >= 2)) return 503;
+    this.sql.exec("INSERT INTO questions(id, wire, audioBytes, expiry, deadline) VALUES(?,?,?,?,?)",
+      id, body, audioBytes, expiry, deadline);
     return 200;
   }
 
@@ -101,18 +101,20 @@ export class Mailbox extends DurableObject<Env> {
   // No await between testing the lease, advancing the offset and satisfying
   // demand. Once bytes start, only this generation can finish by the deadline.
   offer(id: string, generation: number, offset: number, frame: Frame) {
-    const [row] = this.sql.exec<{ audio: number }>(
-      `SELECT audio FROM questions WHERE id = ? AND wire IS NOT NULL AND generation = ?
+    const [row] = this.sql.exec<{ audioBytes: number }>(
+      `SELECT audioBytes FROM questions WHERE id = ? AND wire IS NOT NULL AND generation = ?
        AND sent = ? AND deadline > ? AND lease > ?`,
       id, generation, offset, Date.now(), Date.now(),
     ).toArray();
     if (!row || generation <= 0) return 409;
-    if (offset + frame.bytes.length > (row.audio ? MAX_AUDIO_BYTES : 1024 * 1024)) return 413;
+    const end = offset + frame.bytes.length;
+    if (end > (row.audioBytes || 1024 * 1024)) return 413;
+    if (row.audioBytes && frame.status < 300 && frame.last !== (end === row.audioBytes)) return 409;
     const accept = this.readers.get(id);
     if (!accept) return 429;
     this.sql.exec(`UPDATE questions SET sent = ?, lease = MIN(deadline, ?),
       wire = CASE WHEN ? THEN NULL ELSE wire END WHERE id = ?`,
-      offset + frame.bytes.length, Date.now() + Number(this.env.LEASE_MS), Number(frame.last), id);
+      end, Date.now() + Number(this.env.LEASE_MS), Number(frame.last), id);
     this.readers.delete(id);
     accept(frame);
     return 204;
@@ -124,7 +126,9 @@ async function wait(request: Request, site: CommunityConfig, box: DurableObjectS
   const id = hashJson(wire);
   const limit = Number(request.headers.get("x-wait-ms") ?? 30_000);
   if (!Number.isSafeInteger(limit) || limit <= 0 || limit > 30_000) return empty(400);
-  const status = await box.open(canonical(wire), limit);
+  const audioBytes = wire.payload.action === "audio"
+    ? integer(object(wire.body.source).audioBytes, 1, MAX_AUDIO_BYTES) : 0;
+  const status = await box.open(canonical(wire), limit, audioBytes);
   if (status !== 200) return empty(status);
   const first = await box.take(id);
   if (!first) return empty(504);
@@ -141,7 +145,11 @@ async function wait(request: Request, site: CommunityConfig, box: DurableObjectS
     },
     async cancel() { await box.cancel(id); },
   }, { highWaterMark: 0 });
-  return new Response(body, {
+  // A failed chunked response can look like clean EOF to the HTTP reader.
+  // Frame successful audio with the exact length from the signed source.
+  const fixed = audioBytes && first.status < 300 ? new FixedLengthStream(audioBytes) : undefined;
+  if (fixed) void body.pipeTo(fixed.writable).catch(() => box.cancel(id));
+  return new Response(fixed?.readable ?? body, {
     status: first.status, headers: { "content-type": first.mime, [receiptHeader]: first.receipt },
   });
 }

@@ -56,10 +56,19 @@ async function fixture(t: TestContext, lease = 5_000, secondCommunity = false) {
       ...inputs,
       async transport(request) {
         assert.equal(request.url, config.app.origin + canonicalPath);
-        const response = await post(canonicalPath, await request.text(), { "content-type": "application/json" });
-        return new Response(response.body as ReadableStream<Uint8Array> | null, {
-          status: response.status, headers: Object.fromEntries(response.headers),
-        });
+        const body = await request.text();
+        const stop = () => { void cancel(JSON.parse(body)).catch(() => {}); };
+        request.signal.throwIfAborted();
+        request.signal.addEventListener("abort", stop, { once: true });
+        try {
+          const response = await post(canonicalPath, body, { "content-type": "application/json" });
+          request.signal.throwIfAborted();
+          return new Response(response.body as ReadableStream<Uint8Array> | null, {
+            status: response.status, headers: Object.fromEntries(response.headers),
+          });
+        } finally {
+          request.signal.removeEventListener("abort", stop);
+        }
       },
     });
     async function poll() {
@@ -174,6 +183,14 @@ test("eight waiting questions fill the mailbox until one caller cancels", { time
   assert.equal((await admitted).status, 200);
   for (const wire of wires.slice(1)) await f.cancel(wire);
   assert.deepEqual((await Promise.all(pending.slice(1))).map(r => r.status), Array(7).fill(504));
+
+  const caller = new AbortController();
+  const audio = f.client.audio(f.intent, caller.signal);
+  const lost = await f.collect();
+  const reason = new Error("caller left before headers");
+  caller.abort(reason);
+  await assert.rejects(audio, error => error === reason);
+  assert.equal(await f.frame(lost, await f.produce(lost), f.audio.slice(0, 65_536), 0, false), 409);
 });
 
 test("a lease expires once, a racing collector wins once, and the question deadline still wins", { timeout: 60_000 }, async t => {
@@ -197,6 +214,7 @@ test("a lease expires once, a racing collector wins once, and the question deadl
   const late = await f.produce(orphan);
   assert.equal((await silent).status, 504);
   assert.equal(await f.frame(orphan, late, new Uint8Array([1])), 409);
+  assert.equal(await f.frame(orphan, late, f.audio.slice(0, 65_536), 0, false), 409);
   assert.equal(await f.poll(), undefined);
 });
 
@@ -211,8 +229,11 @@ test("two audio slots stay bounded through cancellation while a read and a full 
   const part = f.audio.slice(0, 65_536);
   assert.equal(await f.frame(q, reply, f.audio.slice(0, 65_537), 0, false), 413);
   assert.equal(await f.frame(q, reply, part, 1, false), 409);
+  assert.equal(await f.frame(q, reply, part, 0, true), 409);
   assert.equal(await f.frame(q, reply, part, 0, false), 204);
-  const reader = (await open).body!.getReader();
+  const response = await open;
+  assert.equal(response.headers.get("content-length"), String(f.intent.audioBytes));
+  const reader = response.body!.getReader();
   const first = await reader.read();
   assert.ok(first.value?.length);
   assert.deepEqual(new Uint8Array(first.value), part.slice(0, first.value.length));
@@ -228,6 +249,7 @@ test("two audio slots stay bounded through cancellation while a read and a full 
   assert.equal((await f.cancel(wire)).status, 204);
   await interrupted;
   assert.equal(await f.frame(q, reply, part, part.length), 409);
+  assert.equal(await f.frame(q, reply, f.audio.slice(part.length, 2 * part.length), part.length, false), 409);
   const full = await f.produce(r);
   await f.stream(r, full, f.audio.length);
   assert.deepEqual(await audio, f.audio);
@@ -251,6 +273,7 @@ test("a new Miniflare refuses a partial replay from disk and accepts only a fres
   assert.equal(await f.poll(), undefined);
   assert.equal((await f.ask(wire)).status, 409);
   assert.equal(await f.frame(old, lost, part, part.length), 409);
+  assert.equal(await f.frame(old, lost, f.audio.slice(part.length, 2 * part.length), part.length, false), 409);
   const fresh = f.client.audio(f.intent);
   const q = await f.collect();
   assert.notEqual(q.wire.payload.nonce, wire.payload.nonce);
