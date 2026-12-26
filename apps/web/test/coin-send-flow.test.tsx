@@ -2182,3 +2182,267 @@ test("recovery checks every saved payment in bounded requests before allowing an
   expect(findButton(document, "Next")).toBeDefined();
   expect(tab.approver).not.toHaveBeenCalled();
 });
+
+function interruptedWrites() {
+  const shared = makeMemoryStorage();
+  shared.setItem(sendKey, JSON.stringify({ seen: ZERO_HASH, presses: { [WHAT_1]: firstPress } }));
+  let blocked = false;
+  const flaky = { getItem: shared.getItem, setItem(key: string, value: string) {
+    if (blocked) throw new Error("storage_full");
+    shared.setItem(key, value);
+  } };
+  return { shared, flaky, block(value: boolean) { blocked = value; } };
+}
+
+test.each(["shared", "local"])("a %s Cancel survives interrupted writes across finality in either tab", async (side) => {
+  vi.useFakeTimers();
+  const { shared, flaky, block } = interruptedWrites();
+  let height = 201;
+  const status: typeof fetch = async (_, init) => Response.json(makeStatus({
+    blockNumber: String(height), results: JSON.parse(String(init?.body)).presses
+      ? { [WHAT_1]: height === 201 ? missing : absent } : {},
+  }));
+  const a = await openTab(flaky, status);
+  const first = sheet("not-sent");
+  await tick(500);
+  const b = await openTab(shared, status);
+  const second = document.querySelectorAll('[data-coin-send-state="not-sent"]')[1]!;
+  block(true);
+  height++;
+  await tick(1_498); // Only the first tab's timer has fired.
+  expect(savedSend(shared).maxBlock).toBe("201");
+  if (side === "shared") {
+    await clickSendAction(second, "Cancel");
+    block(false);
+    await clickSendAction(first, "Try again");
+    expect([...sheet("details").querySelectorAll("input")].map((input) => input.value)).toEqual(["", ""]);
+  } else {
+    height++;
+    await clickSendAction(first, "Cancel");
+    await tick(510);
+    expect(savedSend(shared).maxBlock).toBe("203");
+    disposers.pop()!();
+    block(false);
+    await a.controller.openSend();
+    await tick();
+    expect(sheet("details")).toBeTruthy();
+  }
+  a.controller.close();
+  await openTab(shared, status);
+  expect(sheet("not-sent")).toBeNull();
+  expect(savedSend(shared).presses).toEqual({});
+  expect(a.approver).not.toHaveBeenCalled();
+  expect(b.approver).not.toHaveBeenCalled();
+});
+
+test("a remote provisional receipt cannot advance the head after another tab observes its disappearance", async () => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  let vanished = false;
+  const status: typeof fetch = async () => Response.json(makeStatus(vanished
+    ? { blockNumber: "202" }
+    : { blockNumber: "201", lastHash: WHAT_1, head: { kind: "unseen", payment: provisional } }));
+  const a = await openTab(storage, status);
+  vanished = true;
+  const b = await openTab(storage, status);
+  b.controller.close();
+  await tick();
+  await clickSendAction(sheet("earlier"), "New send");
+  expect(savedSend(storage).seen).toBe(ZERO_HASH);
+  expect(sheet("details")).toBeTruthy();
+  expect(a.approver).not.toHaveBeenCalled();
+});
+
+test.each(["poll", "Cancel", "Try again"])("a remote head returning after provisional absence supersedes the old failure on %s", async (action) => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  let phase = 0;
+  const status: typeof fetch = async () => Response.json(makeStatus({
+    blockNumber: String(201 + phase), lastHash: phase === 1 ? ZERO_HASH : WHAT_1,
+    head: phase === 0 ? { kind: "unseen", payment: provisional }
+      : phase === 1 ? { kind: "none", finalized: false } : { kind: "ready" },
+  }));
+  const a = await openTab(storage, status);
+  await clickSendAction(sheet("earlier"), "New send");
+  a.controller.close();
+  phase++;
+  await a.controller.openSend();
+  await tick();
+  expect(sheet("not-sent")).toBeTruthy();
+  phase++;
+  if (action === "poll") await tick(2_010);
+  else {
+    const b = await openTab(storage, status);
+    b.controller.close();
+    await tick();
+    await clickSendAction(sheet("not-sent"), action);
+  }
+  expect(savedSend(storage).seen).toBe(WHAT_1);
+  expect(sheet("not-sent")).toBeNull();
+  if (action !== "Cancel") expect(sheet("details")).toBeTruthy();
+  expect(a.approver).not.toHaveBeenCalled();
+});
+
+test.each(["Done", "New send", "failed write", "unchanged"])("a suspended Sent screen accepts only the same final result on %s", async (action) => {
+  vi.useFakeTimers();
+  const { shared, flaky, block } = interruptedWrites();
+  let final = false;
+  const status: typeof fetch = async (_, init) => Response.json(makeStatus({
+    blockNumber: final ? "202" : "201", lastHash: WHAT_1,
+    results: JSON.parse(String(init?.body)).presses ? { [WHAT_1]: !final ? provisional
+      : action === "unchanged" ? went
+      : { status: "unclear", finalized: true, what: WHAT_1, txHash: null, blockNumber: "201", at: null } } : {},
+  }));
+  const a = await openTab(flaky, status);
+  const sent = sheet("sent");
+  if (action === "failed write") {
+    block(true);
+    await clickSendAction(sent, "Done");
+  }
+  final = true;
+  const b = await openTab(shared, status);
+  if (action !== "unchanged") expect(sheet("unclear").textContent).toContain("Block 201");
+  b.controller.close();
+  await tick();
+  if (action === "failed write") {
+    block(false);
+    await a.controller.openSend();
+    await tick();
+  } else await clickSendAction(sent, action === "New send" ? action : "Done");
+  if (action !== "unchanged") {
+    expect(savedSend(shared).seen).toBe(ZERO_HASH);
+    a.controller.close();
+    await tick();
+    await openTab(shared, status);
+    expect(sheet("unclear").textContent).toContain("Check your wallet’s history");
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await tick();
+    expect(sheet("unclear")).toBeNull();
+    expect(savedSend(shared).seen).toBe(ZERO_HASH);
+    await openTab(shared, status);
+    await clickSendAction(sheet("unclear"), "Done");
+  }
+  expect(savedSend(shared).seen).toBe(WHAT_1);
+  expect(savedSend(shared).presses).toEqual({});
+  expect(a.approver).not.toHaveBeenCalled();
+});
+
+test("equal failed amounts identify each original recipient across Try again and reload", async () => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  const prior = { ...firstPress, reported: "sent", acknowledged: true };
+  storage.setItem(sendKey, JSON.stringify({ seen: WHAT_2, presses: {
+    [WHAT_1]: prior, [WHAT_2]: { ...prior, what: WHAT_2, before: WHAT_1, to: RECIPIENT_2 },
+  } }));
+  const status: typeof fetch = async (_, init) => Response.json(makeStatus({
+    blockNumber: "202", head: JSON.parse(String(init?.body)).shown === ZERO_HASH
+      ? { kind: "ready" } : { kind: "none", finalized: true },
+    results: { [WHAT_1]: absent, [WHAT_2]: { what: WHAT_2, status: "replaced", finalized: true,
+      lastHash: ZERO_HASH, replacedBy: { status: "none", lastHash: ZERO_HASH } } },
+  }));
+  await openTab(storage, status);
+  expect(sheet("not-sent").textContent).toContain("0x7a3f…c21d");
+  await clickSendAction(sheet("not-sent"), "Try again");
+  expect(sheet("not-sent").textContent).toContain("0x9b4e…a912");
+  disposers.pop()!();
+  await openTab(storage, status);
+  expect(sheet("not-sent").textContent).toContain("0x9b4e…a912");
+  expect(sheet("not-sent").textContent).not.toContain("0x7a3f…c21d");
+  await clickSendAction(sheet("not-sent"), "Cancel");
+  expect(savedSend(storage).presses).toEqual({});
+});
+
+test("a later Checking read blocks stale Try again without forgetting a pending failure", async () => {
+  vi.useFakeTimers();
+  const { shared } = interruptedWrites();
+  let phase = 0;
+  const status: typeof fetch = async () => Response.json(makeStatus({
+    blockNumber: String(201 + phase), results: { [WHAT_1]: phase === 1
+      ? { status: "checking", finalized: false, what: WHAT_1, blockNumber: "202" } : missing },
+  }));
+  const a = await openTab(shared, status);
+  phase++;
+  const b = await openTab(shared, status);
+  b.controller.close();
+  await tick();
+  await clickSendAction(sheet("not-sent"), "Try again");
+  expect(sheet("checking")).toBeTruthy();
+  phase++;
+  await tick(2_010);
+  expect(sheet("not-sent").textContent).toContain("5,000");
+  expect(a.approver).not.toHaveBeenCalled();
+});
+
+test("an interrupted remote acknowledgement cannot overwrite a newer empty observation", async () => {
+  vi.useFakeTimers();
+  const { shared, flaky, block } = interruptedWrites();
+  shared.map.clear();
+  let vanished = false;
+  const requests: string[] = [];
+  const status: typeof fetch = async (_, init) => {
+    requests.push(JSON.parse(String(init?.body)).shown);
+    return Response.json(makeStatus(vanished
+      ? { blockNumber: "202" }
+      : { blockNumber: "201", lastHash: WHAT_1, head: { kind: "unseen", payment: provisional } }));
+  };
+  const a = await openTab(flaky, status);
+  block(true);
+  await clickSendAction(sheet("earlier"), "New send");
+  a.controller.close();
+  vanished = true;
+  await openTab(shared, status);
+  disposers.pop()!();
+  block(false);
+  await a.controller.openSend();
+  await tick();
+  expect(requests.at(-1)).toBe(ZERO_HASH);
+  expect(savedSend(shared).seen).toBe(ZERO_HASH);
+  expect(sheet("details")).toBeTruthy();
+});
+
+test("a replacement that becomes Unclear requires its own explicit confirmation", async () => {
+  vi.useFakeTimers();
+  const { shared } = interruptedWrites();
+  let changed = false;
+  const status: typeof fetch = async () => {
+    const payment = changed
+      ? { status: "unclear" as const, what: WHAT_0, finalized: true as const, blockNumber: "201", txHash: null, at: null }
+      : { ...winner, finalized: false };
+    return Response.json(makeStatus({
+      blockNumber: changed ? "202" : "201", lastHash: WHAT_0, head: { kind: "unseen", payment },
+      results: { [WHAT_1]: { what: WHAT_1, status: "replaced", finalized: changed,
+        lastHash: WHAT_0, replacedBy: payment } },
+    }));
+  };
+  await openTab(shared, status);
+  changed = true;
+  const b = await openTab(shared, status);
+  b.controller.close();
+  await tick();
+  await clickSendAction(sheet("earlier"), "New send");
+  expect(savedSend(shared).seen).toBe(ZERO_HASH);
+  expect(sheet("unclear").textContent).toContain("0x7a3f…c21d");
+  await clickSendAction(sheet("unclear"), "Done");
+  expect(savedSend(shared).seen).toBe(WHAT_0);
+  expect(savedSend(shared).presses).toEqual({});
+});
+
+test("a new remote receipt blocks a retry even when the final original is already retired", async () => {
+  vi.useFakeTimers();
+  const { shared } = interruptedWrites();
+  let changed = false;
+  const status: typeof fetch = async () => Response.json(makeStatus(changed
+    ? { blockNumber: "202", lastHash: WHAT_0, head: { kind: "unseen", payment: winner } }
+    : { blockNumber: "201", results: { [WHAT_1]: absent } }));
+  const a = await openTab(shared, status);
+  await clickSendAction(sheet("not-sent"), "Try again");
+  expect(sheet("details").querySelector("input")?.value).toBe(RECIPIENT);
+  changed = true;
+  const b = await openTab(shared, status);
+  b.controller.close();
+  await tick();
+  await clickSendAction(sheet("details"), "Next");
+  expect(sheet("review")).toBeNull();
+  expect(sheet("earlier").textContent).toContain("9,000");
+  expect(a.approver).not.toHaveBeenCalled();
+});
