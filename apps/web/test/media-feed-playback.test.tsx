@@ -987,11 +987,14 @@ test("a refused unmuted autoplay mutes that one video, and the next is asked to 
   )!;
   expect(more).not.toBeNull();
   more.click();
-  await settle();
-  const unmuteBtn = [
-    ...document.querySelectorAll<HTMLElement>('[data-media-more-row="mute"]'),
-  ].find((el) => el.textContent?.trim() === "Unmute")!;
-  expect(unmuteBtn).toBeDefined();
+  const unmuteBtn = await vi.waitFor(() => {
+    flush();
+    const found = [
+      ...document.querySelectorAll<HTMLElement>('[data-media-more-row="mute"]'),
+    ].find((el) => el.textContent?.trim() === "Unmute");
+    expect(found).toBeDefined();
+    return found!;
+  });
   unmuteBtn.click();
   await settle();
   expect(video1.muted).toBe(false);
@@ -1041,11 +1044,14 @@ test("a refused unmuted autoplay mutes that one video, and the next is asked to 
     `[data-media-post="${item3.id}"] [data-media-more="phone"] button`,
   )!;
   more3.click();
-  await settle();
-  const unmute3 = [
-    ...document.querySelectorAll<HTMLElement>('[data-media-more-row="mute"]'),
-  ].find((el) => el.textContent?.trim() === "Unmute")!;
-  expect(unmute3).toBeDefined();
+  const unmute3 = await vi.waitFor(() => {
+    flush();
+    const found = [
+      ...document.querySelectorAll<HTMLElement>('[data-media-more-row="mute"]'),
+    ].find((el) => el.textContent?.trim() === "Unmute");
+    expect(found).toBeDefined();
+    return found!;
+  });
   unmute3.click();
   await settle();
   expect(video3.muted).toBe(false);

@@ -64,6 +64,7 @@ export function MediaMoreDesktop(props: {
   readonly actions?: readonly MediaMoreAction[];
 }) {
   let triggerEl: HTMLButtonElement | undefined;
+  let focusTriggerOnClose = false;
   // Focus the real trigger right before Kobalte opens so Escape and menu
   // actions restore focus to the More button rather than document.body.
   const mounted = useMountedAfterSettled(() => {
@@ -82,6 +83,10 @@ export function MediaMoreDesktop(props: {
       onOpenChange={(open) => {
         props.onOpenChange(open);
         if (open) return;
+        if (focusTriggerOnClose && triggerEl?.isConnected) {
+          focusTriggerOnClose = false;
+          queueMicrotask(() => triggerEl?.focus({ preventScroll: true }));
+        }
         const action = pendingMenuAction;
         pendingMenuAction = undefined;
         runAfterClose(action);
@@ -97,7 +102,18 @@ export function MediaMoreDesktop(props: {
       >
         <IconDotsThree class="size-7" />
       </DropdownMenuTrigger>
-      <DropdownMenuContent class="w-[220px] min-w-0 rounded-[var(--radius-lg)] border-border-soft bg-card p-1 text-foreground shadow-none outline-none">
+      <DropdownMenuContent
+        onEscapeKeyDown={() => {
+          focusTriggerOnClose = true;
+        }}
+        onCloseAutoFocus={(event: Event) => {
+          if (!focusTriggerOnClose || !triggerEl?.isConnected) return;
+          focusTriggerOnClose = false;
+          event.preventDefault();
+          triggerEl.focus({ preventScroll: true });
+        }}
+        class="w-[220px] min-w-0 rounded-[var(--radius-lg)] border-border-soft bg-card p-1 text-foreground shadow-none outline-none"
+      >
         <For each={rowsOf(props.isMuted, props.onToggleMute, props.actions)}>
           {(row) => (
             <DropdownMenuItem

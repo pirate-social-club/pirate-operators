@@ -225,7 +225,9 @@ export const AppRoute: Story = {
   render: () => <ShellCompositionPreview scenario="song-detail-rewards" />,
   play: async ({ canvasElement }) => {
     const page = within(canvasElement);
-    const links = within(page.getByRole("navigation", { name: "Song activities" }));
+    const links = within(
+      await page.findByRole("navigation", { name: "Song activities" }),
+    );
     await expect(links.getByRole("link", { name: "Study" })).toHaveAttribute("href", "/?study=a");
     await expect(page.queryByRole("region", { name: "Karaoke draw" })).toBeNull();
     await userEvent.click(page.getByRole("button", { name: "Rewards, 1 activity" }));
@@ -247,7 +249,9 @@ export const AppRouteVisitor: Story = {
   render: () => <ShellCompositionPreview scenario="song-detail-rewards-visitor" />,
   play: async ({ canvasElement }) => {
     const page = within(canvasElement);
-    const activities = within(page.getByRole("navigation", { name: "Song activities" }));
+    const activities = within(
+      await page.findByRole("navigation", { name: "Song activities" }),
+    );
     await expect(activities.getByRole("link", { name: "Study" })).toHaveAttribute("href", "/?study=a");
     await expect(activities.getByRole("link", { name: "Karaoke" })).toHaveAttribute("href", "/?sing=a");
     await expect(page.queryByRole("button", { name: /^Rewards, / })).toBeNull();
@@ -259,7 +263,9 @@ export const AppRouteCheckingSession: Story = {
   render: () => <ShellCompositionPreview scenario="song-detail-rewards-pending" />,
   play: async ({ canvasElement }) => {
     const page = within(canvasElement);
-    await expect(page.getByRole("navigation", { name: "Song activities" })).toBeVisible();
+    await expect(
+      await page.findByRole("navigation", { name: "Song activities" }),
+    ).toBeVisible();
     await expect(page.queryByRole("button", { name: /^Rewards, / })).toBeNull();
   },
 };

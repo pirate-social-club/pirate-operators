@@ -114,20 +114,23 @@ export function FeedScroll(props: {
         onKeyDown={handleKeyDown}
       >
         <For each={props.posts} keyed={(post) => post.id}>
-          {(post, index) => (
-            <div class="h-[100dvh] w-full snap-start snap-always md:h-screen">
-              {props.renderPlaceholder(post().id, {
-                active: () => index() === activeIndex(),
-                autoplay: () =>
-                  props.autoplay !== false && index() === activeIndex(),
-                hasUserInteracted,
-                markUserInteracted,
-                muted: () => props.muted,
-                reportMuteToggle: (muted) =>
-                  props.onMuteToggle?.(post().id, muted),
-              })}
-            </div>
-          )}
+          {(post, index) => {
+            const id = untrack(post).id;
+            return (
+              <div class="h-[100dvh] w-full snap-start snap-always md:h-screen">
+                {props.renderPlaceholder(id, {
+                  active: () => index() === activeIndex(),
+                  autoplay: () =>
+                    props.autoplay !== false && index() === activeIndex(),
+                  hasUserInteracted,
+                  markUserInteracted,
+                  muted: () => props.muted,
+                  reportMuteToggle: (muted) =>
+                    props.onMuteToggle?.(id, muted),
+                })}
+              </div>
+            );
+          }}
         </For>
       </div>
     </Show>
