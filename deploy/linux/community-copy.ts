@@ -213,7 +213,7 @@ function notIndexed(application: string, index: Set<string>, now: number) {
 type InstalledPlan = () => Promise<ReturnMigrationPlan>;
 
 /** What a return reads from the community's database: the signed installation record,
- * the active upgrade record when present, the schema ledgers and both immutability triggers. */
+ * the active upgrade record when present, the release, schema, bindings, triggers and foreign keys. */
 async function installationRecordWhole(application: string, migrationPlan?: InstalledPlan) {
   const db = new DatabaseSync(application, { readOnly: true });
   try {
@@ -238,7 +238,13 @@ async function installationRecordWhole(application: string, migrationPlan?: Inst
     // Check the snapshot a return would receive. An unreadable release still leaves a recovery copy.
     const plan = await migrationPlan?.();
     if (!plan?.migrations.length || !await madeByRelease(sqliteD1(db) as unknown as D1Database, plan)) return false;
-    return ["native_original_no_update", "native_business_no_update"].every(name => has("trigger", name));
+    if (!["native_original_no_update", "native_business_no_update"].every(name => has("trigger", name))) return false;
+    // Compare every object. Unlike the return transaction, this read has no temporary guard to exclude.
+    return db.prepare(`SELECT 1 FROM _pirate_web2_schema WHERE singleton=1 AND schema_json=(
+      SELECT json_group_array(json_array(type,name,tbl_name,sql))
+      FROM (SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name,tbl_name))`).get() !== undefined &&
+      db.prepare("SELECT 1 FROM native_business_bindings WHERE original_digest IS NOT ?").get(original.original_digest) === undefined &&
+      db.prepare("PRAGMA foreign_key_check").get() === undefined;
   } catch { return false; } finally { db.close(); }
 }
 
