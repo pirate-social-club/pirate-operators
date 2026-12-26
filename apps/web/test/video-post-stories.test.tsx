@@ -876,10 +876,14 @@ test("Back and browser navigation confirm before discarding a recorded video in 
   await vi.waitFor(() => expect(liveHolds()).toBe(true));
   expect(findButton(host, "Post")).toBeUndefined();
   expect(askBeforeLeaving()).toBe(true);
-  await userEvent.click(await waitButton(document, "Keep"));
-  await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull());
+  const finishingDialog = () => document.querySelector<HTMLElement>('[role="dialog"][aria-label="Discard this video?"]');
+  await vi.waitFor(() => expect(finishingDialog()).toBeTruthy());
+  expect(findButton(finishingDialog()!, "Discard")?.disabled).toBe(false);
+  await userEvent.click(await waitButton(finishingDialog()!, "Keep"));
+  await vi.waitFor(() => expect(finishingDialog()).toBeNull());
   expect(liveHolds()).toBe(true);
   finish();
+  await waitButton(host, "Back to capture");
   await waitButton(host, "Post");
   expect(liveHolds()).toBe(true);
 
