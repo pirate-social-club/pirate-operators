@@ -17,11 +17,17 @@ import {
   coinMessage,
   type CoinLocale,
 } from "./coin-locale.ts";
+import type { CoinDeliverySummary } from "../../../../deploy/linux/community-coin-storage.ts";
+import type { Web2CoinHoldReason } from "../../server/web2-coin-upkeep.ts";
+import { coinUpkeepMessage } from "./coin-upkeep-locale.ts";
+import type { CoinReconcileResult } from "./coin-upkeep-page.tsx";
 import { AddressFact, SettingsFact, SettingsFacts } from "./settings-facts.tsx";
+import { backupCopyTime } from "./settings-values.ts";
 import { ApprovalSummary } from "./setup-pages.tsx";
 import {
   CopyButton,
   SetupAction,
+  SetupAlert,
   SetupErrorCode,
   SetupField,
   SetupHeading,
@@ -968,6 +974,10 @@ export interface CoinSettingsPageProps {
   stockDuration?: string | null;
   stockLoading?: boolean;
   deliveryPaused?: boolean;
+  deliveryHeld?: boolean;
+  deliveryHoldReason?: Web2CoinHoldReason | null;
+  copyNeededAfterLaunch?: boolean;
+  lastDelivery?: CoinDeliverySummary | null;
   onChainPaused?: boolean | null;
   feeAccountEmpty?: boolean | null;
   signerMatchesOnChain?: boolean | null;
@@ -976,15 +986,23 @@ export interface CoinSettingsPageProps {
   rulesError?: string;
   rulesSaved?: boolean;
   savingRules?: boolean;
+  upkeepBusy?: boolean;
+  reconciling?: boolean;
+  reconcileResult?: CoinReconcileResult | null;
+  upkeepError?: { message: string; code?: string };
   locale?: CoinLocale;
   onPerDayInput?: (value: string) => void;
   onStreakBonusChange?: (checked: boolean) => void;
   onSaveRules?: () => void;
+  onPause?: () => void;
+  onResume?: () => void;
+  onReconcile?: () => void;
   onBack?: () => void;
 }
 
-/** Settings detail page for a live coin: status, fee account notice, and daily
- * rewards rule updates (effective tomorrow). No refill or payment controls. */
+/** Settings detail page for a live coin: status, post-launch copy prompt,
+ * delivery hold/pause/reconcile upkeep controls, fee account notice, and daily
+ * rewards rule updates (effective tomorrow). */
 export function CoinSettingsPage(props: CoinSettingsPageProps) {
   const id = createUniqueId();
   const perDayId = `${id}-per-day`;
@@ -1000,8 +1018,41 @@ export function CoinSettingsPage(props: CoinSettingsPageProps) {
     if (props.deliveryPaused || props.onChainPaused) {
       return coinMessage(loc(), "settingsDeliveryPaused");
     }
+    if (props.deliveryHeld) {
+      if (props.deliveryHoldReason === "restore") {
+        return coinUpkeepMessage(loc(), "statusHeldRestore");
+      }
+      if (props.deliveryHoldReason === "return") {
+        return coinUpkeepMessage(loc(), "statusHeldReturn");
+      }
+      return coinUpkeepMessage(loc(), "statusHeldUpgrade");
+    }
     return coinMessage(loc(), "settingsDeliveryActive");
   };
+  const lastRunText = () => {
+    const last = props.lastDelivery;
+    if (!last) return coinUpkeepMessage(loc(), "lastRunNone");
+    return coinUpkeepMessage(loc(), "lastRunDetail", {
+      time: backupCopyTime(last.at * 1000),
+      waiting: String(last.waitingCount),
+      failed: String(last.failedCount),
+    });
+  };
+  const chainSummary = () => {
+    const result = props.reconcileResult;
+    if (!result) return undefined;
+    if (result.signerMatchesOnChain === false) {
+      return coinUpkeepMessage(loc(), "chainMismatch");
+    }
+    return coinUpkeepMessage(
+      loc(),
+      result.signerMatchesOnChain === true ? "chainMatched" : "chainUnchecked",
+      { open: String(result.openSends), settled: String(result.settledCount) },
+    );
+  };
+  const upkeepDisabled = () => Boolean(props.upkeepBusy || props.reconciling);
+  const hasUpkeepControls = () =>
+    Boolean(props.onPause || props.onResume || props.onReconcile);
   const stockText = () => {
     if (props.stockLoading) return "…";
     if (!props.stockHeadline) return coinMessage(loc(), "settingsStockUnavailable");
@@ -1017,10 +1068,26 @@ export function CoinSettingsPage(props: CoinSettingsPageProps) {
         lang={ar() ? "ar" : undefined}
       >
         <SetupHeading
+          error={props.upkeepError?.message}
           line={`${props.name} · $${props.symbol}`}
           onBack={props.onBack}
           title={coinMessage(loc(), "settingsLiveTitle")}
         />
+        <Show when={props.copyNeededAfterLaunch}>
+          <SetupAlert>
+            {coinUpkeepMessage(loc(), "copyNeededAlert", {
+              symbol: `$${props.symbol}`,
+            })}
+          </SetupAlert>
+        </Show>
+        <Show when={props.upkeepError?.code}>
+          {(code) => (
+            <SetupErrorCode
+              code={code()}
+              label={coinMessage(loc(), "errorCodeLabel")}
+            />
+          )}
+        </Show>
         <div class="setup-rows flex flex-col gap-5">
           <div class="flex items-center gap-4">
             <CoinPicture
@@ -1051,6 +1118,20 @@ export function CoinSettingsPage(props: CoinSettingsPageProps) {
               label={coinMessage(loc(), "settingsDelivery")}
               value={deliveryStatus()}
             />
+            <Show when={props.lastDelivery !== undefined}>
+              <SettingsFact
+                label={coinUpkeepMessage(loc(), "factLastRun")}
+                value={lastRunText()}
+              />
+            </Show>
+            <Show when={chainSummary()}>
+              {(text) => (
+                <SettingsFact
+                  label={coinUpkeepMessage(loc(), "factChain")}
+                  value={text()}
+                />
+              )}
+            </Show>
             <AddressFact
               address={props.ownerAddress}
               copiedAriaLabel={coinMessage(loc(), "copiedAddressAria")}
@@ -1157,6 +1238,68 @@ export function CoinSettingsPage(props: CoinSettingsPageProps) {
               </Button>
             </div>
           </section>
+
+          <Show when={hasUpkeepControls()}>
+            <div class="flex flex-col gap-3">
+              <Show
+                when={
+                  !props.deliveryPaused && (props.onPause || props.onResume)
+                }
+              >
+                <p class="text-sm leading-5 text-muted-foreground">
+                  {coinUpkeepMessage(loc(), "pauseScopeNote")}
+                </p>
+              </Show>
+              <div class="flex flex-wrap justify-end gap-3 pt-1">
+                <Show when={props.onReconcile}>
+                  <Button
+                    class="px-5"
+                    disabled={upkeepDisabled()}
+                    loading={props.reconciling}
+                    onClick={props.onReconcile}
+                    size="lg"
+                    type="button"
+                    variant="outline"
+                  >
+                    {coinUpkeepMessage(loc(), "checkChainButton")}
+                  </Button>
+                </Show>
+                <Show when={props.onPause || props.onResume}>
+                  <Show
+                    when={props.deliveryPaused}
+                    fallback={
+                      <Button
+                        class="px-6"
+                        disabled={upkeepDisabled()}
+                        loading={props.upkeepBusy}
+                        onClick={props.onPause}
+                        size="lg"
+                        type="button"
+                        variant="outline"
+                      >
+                        {props.upkeepBusy
+                          ? coinUpkeepMessage(loc(), "oneMoment")
+                          : coinUpkeepMessage(loc(), "pauseButton")}
+                      </Button>
+                    }
+                  >
+                    <Button
+                      class="px-6"
+                      disabled={upkeepDisabled()}
+                      loading={props.upkeepBusy}
+                      onClick={props.onResume}
+                      size="lg"
+                      type="button"
+                    >
+                      {props.upkeepBusy
+                        ? coinUpkeepMessage(loc(), "oneMoment")
+                        : coinUpkeepMessage(loc(), "resumeButton")}
+                    </Button>
+                  </Show>
+                </Show>
+              </div>
+            </div>
+          </Show>
         </div>
       </div>
     </SetupShell>

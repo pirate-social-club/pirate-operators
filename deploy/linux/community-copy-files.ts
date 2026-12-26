@@ -15,7 +15,26 @@ export const DATABASES = [
   /^data\/(db|objects|jobs|scheduler|operator|telegram|readiness|dance-renderer)\/([\w.-]+\/)*[\w.-]+\.sqlite$/,
   /^wizard\/community-pin-journal\/pin-journal\.sqlite$/,
   /^wizard\/web2-configuration-pins\/configuration-pins\.sqlite$/,
+  /^wizard\/community-coin\/(test|main)\/coin\.sqlite$/,
 ];
+
+export const COIN_NETWORKS = ["test", "main"] as const;
+export type CopiedCoinNetwork = (typeof COIN_NETWORKS)[number];
+export const COIN_NETWORK_RECORD = "wizard/community-coin/network.json";
+export const COIN_DATABASE_PATTERN = /^state\/wizard\/community-coin\/(test|main)\/coin\.sqlite$/;
+export const COIN_KEY_PATTERN = /^state\/wizard\/community-coin\/(test|main)\/signer\.hex$/;
+
+/** Validates `<wizardDirectory>/community-coin/network.json` as written by the coin service. */
+export function readCopiedCoinNetwork(raw: string): { schema: "pirate.community-coin-network/1"; network: CopiedCoinNetwork } {
+  const parsed = JSON.parse(raw) as unknown;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw new Error("coin_network_invalid");
+  const record = parsed as Record<string, unknown>;
+  const keys = Object.keys(record).sort();
+  if (keys.length !== 2 || keys[0] !== "network" || keys[1] !== "schema") throw new Error("coin_network_invalid");
+  if (record.schema !== "pirate.community-coin-network/1") throw new Error("coin_network_invalid");
+  if (record.network !== "test" && record.network !== "main") throw new Error("coin_network_invalid");
+  return { schema: "pirate.community-coin-network/1", network: record.network };
+}
 
 /** Setup makes these once, for every community. No other server can make them again, and
  * a return stops without them. The policy names the others, such as `publisher.hex`. */
@@ -69,6 +88,7 @@ export const FILES: Record<CopyRoot, RegExp[]> = {
     each("wizard/", "web2-(wizard-(original|initialized)|signing-(selection|initialized|accepted|sidecar)|renewal-[a-z0-9-]+|" +
       "activation-(sidecar|transaction)|ens-mirror-admission)\\.json"),
     each("wizard/", "dns-journal/web2-dns-original\\.json|ens-mirror/web2-ens-mirror-original\\.json|telegram-bot/state\\.json"),
+    each("wizard/", "community-coin/(network\\.json|(test|main)/signer\\.hex)"),
   ],
   keys: [
     each("roles/", "(channel|media|speech|publisher)\\.bin|service-auth\\.txt"),
@@ -103,6 +123,7 @@ const LEFT_OUT: Record<CopyRoot, [pattern: RegExp, reason: string][]> = {
     [/^data\/\.restore-db-[\w.-]+$/, "older database"],
     [/^(output|docker-config|native|ingress-data|control|pairing|resources|Caddyfile)$/, "made again"],
     [/^wizard\/dance-renderer$/, "made again"],
+    [/^wizard\/community-coin\/\.[^/]+\.tmp$/, "made again"],
     [/^inputs\/ingress-ca\.pem$/, "made again"],
     [/^plans\/web2-ingress-wait-observation\.json$/, "made again"],
   ],

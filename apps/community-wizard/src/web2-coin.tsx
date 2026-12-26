@@ -67,6 +67,7 @@ import {
   validateCoinRewards,
   type CoinAttemptScope,
 } from "./setup/coin-step.ts";
+import type { CoinReconcileResult } from "./setup/coin-upkeep-page.tsx";
 import { COMMUNITY_IMAGE_MAX_BYTES } from "./setup/community-images.tsx";
 import { isArabic, SetupNav } from "./setup/setup-shell.tsx";
 
@@ -165,6 +166,14 @@ export interface Web2CoinFlowProps {
   }) => void;
   /** Leaves an unresolved launch check without clearing the retained attempt. */
   onLeaveUnconfirmed: () => void;
+  /** Optional live-coin upkeep actions (pause, resume, reconcile) when coinUpkeep is present. */
+  upkeepBusy?: boolean;
+  reconciling?: boolean;
+  reconcileResult?: CoinReconcileResult | null;
+  upkeepError?: { message: string; code?: string };
+  onPauseDelivery?: () => void;
+  onResumeDelivery?: () => void;
+  onReconcileDelivery?: () => void;
 }
 
 export function Web2CoinFlow(props: Web2CoinFlowProps) {
@@ -1358,13 +1367,19 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
         <Match when={screen() === "settings-live" && liveCoin()}>
           {(live) => {
             const stock = () => refreshData()?.stock ?? null;
+            const upkeep = () => props.view.coinUpkeep ?? null;
             return (
               <CoinSettingsPage
+                copyNeededAfterLaunch={upkeep()?.copyNeededAfterLaunch}
+                deliveryHeld={upkeep()?.deliveryHeld}
+                deliveryHoldReason={upkeep()?.deliveryHoldReason}
                 deliveryPaused={
-                  refreshData()?.deliveryPaused ??
-                  currentCoinView()?.deliveryPaused
+                  upkeep()?.deliveryPaused ??
+                  currentCoinView()?.deliveryPaused ??
+                  refreshData()?.deliveryPaused
                 }
                 feeAccountEmpty={refreshData()?.feeAccountEmpty}
+                lastDelivery={upkeep() ? upkeep()!.lastDelivery : undefined}
                 locale={locale()}
                 name={live().name}
                 networkLabel={coinNetworkLabel(
@@ -1373,11 +1388,14 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
                 )}
                 onBack={props.onBackToSettings}
                 onChainPaused={refreshData()?.onChainPaused}
+                onPause={upkeep() ? props.onPauseDelivery : undefined}
                 onPerDayInput={(value) => {
                   setLivePerDay(value);
                   setRulesError(undefined);
                   setRulesSaved(false);
                 }}
+                onReconcile={upkeep() ? props.onReconcileDelivery : undefined}
+                onResume={upkeep() ? props.onResumeDelivery : undefined}
                 onSaveRules={() => void handleSaveRules()}
                 onStreakBonusChange={(checked) => {
                   setLiveStreak(checked);
@@ -1387,6 +1405,8 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
                 ownerAddress={live().owner}
                 perDay={livePerDay()}
                 pictureSrc={coinPictureUrl(live().pictureHash)}
+                reconcileResult={props.reconcileResult}
+                reconciling={props.reconciling}
                 rulesError={rulesError()}
                 rulesSaved={rulesSaved()}
                 savingRules={savingRules()}
@@ -1394,7 +1414,10 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
                   refreshData()?.signerAddress ??
                   currentCoinView()?.signerAddress
                 }
-                signerMatchesOnChain={refreshData()?.signerMatchesOnChain}
+                signerMatchesOnChain={
+                  props.reconcileResult?.signerMatchesOnChain ??
+                  refreshData()?.signerMatchesOnChain
+                }
                 stockDuration={
                   stock()
                     ? formatCoinDuration(stock()!.days, locale())
@@ -1412,6 +1435,8 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
                 stockLoading={refreshLoading()}
                 streakBonus={liveStreak()}
                 symbol={live().symbol}
+                upkeepBusy={props.upkeepBusy}
+                upkeepError={props.upkeepError}
               />
             );
           }}

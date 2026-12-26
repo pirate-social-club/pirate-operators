@@ -33,7 +33,7 @@ signal.signal(signal.SIGTERM, stop)
 # Bound to a path of their own and moved into place, as the real listeners do.
 os.chdir(state + "/inputs")
 listeners = []
-for name in ("telegram", "dance-renderer"):
+for name in ("telegram", "dance-renderer", "coin"):
     s = socket.socket(socket.AF_UNIX)
     s.bind(name + "-new.sock")
     s.listen()

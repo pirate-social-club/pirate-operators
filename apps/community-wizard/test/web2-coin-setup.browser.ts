@@ -34,6 +34,11 @@ import {
   verifyPreparedLaunchIdentity,
   type Web2CoinOwnerPort,
 } from "../server/web2-coin-setup.ts";
+import {
+  createWeb2CoinUpkeep,
+  type Web2CoinReturnedFound,
+  type Web2CoinUpkeepOutcome,
+} from "../server/web2-coin-upkeep.ts";
 import type { Web2ActionView, Web2Setup, Web2WizardView } from "../server/web2-setup.ts";
 import { pendingCoinAttemptStorageKey } from "../src/setup/coin-step.ts";
 import { setupLayoutProblems } from "./setup-layout.ts";
@@ -44,6 +49,10 @@ const OWNER = "0x4444444444444444444444444444444444444444" as Address;
 
 async function makeBrowserHarness(options: {
   mode: "none" | "degraded" | "live-service";
+  withUpkeep?: boolean;
+  returned?: boolean;
+  isLiveCoinCopied?: () => Promise<boolean>;
+  checkReturnedCoinLaunch?: () => Promise<Web2CoinReturnedFound | null>;
 }) {
   const dir = await realpath(await mkdtemp(join(tmpdir(), "wizard-coin-browser-")));
   await chmod(dir, 0o700);
@@ -102,6 +111,19 @@ async function makeBrowserHarness(options: {
   }
 
   const coinSetup = createWeb2CoinSetup(coinPort);
+  const coinUpkeep =
+    options.withUpkeep && coinPort
+      ? createWeb2CoinUpkeep({
+          coin: coinPort,
+          ...(options.returned ? { returned: true } : {}),
+          ...(options.isLiveCoinCopied
+            ? { isLiveCoinCopied: options.isLiveCoinCopied }
+            : {}),
+          ...(options.checkReturnedCoinLaunch
+            ? { checkReturnedCoinLaunch: options.checkReturnedCoinLaunch }
+            : {}),
+        })
+      : null;
   const wizardCoinState = coinSetup.configured
     ? await createWeb2CoinWizardState(dir)
     : null;
@@ -109,12 +131,19 @@ async function makeBrowserHarness(options: {
     v && v.available && v.status !== "live" && wizardCoinState?.isStepSkipped()
       ? { ...v, stepSkipped: true }
       : v;
-  let coinCache = applyWizardState(await coinSetup.readSafe());
+  let coinCache: Web2CoinView | null = null;
+  if (coinUpkeep) {
+    await coinUpkeep.refresh();
+    coinCache = applyWizardState(coinUpkeep.rawSnapshot());
+  } else {
+    coinCache = applyWizardState(await coinSetup.readSafe());
+  }
   const actions: string[] = [];
   const skipWaiters: Array<() => void> = [];
 
   const snapshot = (): Web2WizardView =>
     liveView({
+      ...(options.returned ? { returned: true as const } : {}),
       selection: {
         name: "Harbor",
         origin: "https://harbor.example",
@@ -125,14 +154,21 @@ async function makeBrowserHarness(options: {
         configurationUri: "ipfs://harbor-config",
       },
       activation: { live: true } as Web2WizardView["activation"],
-      coin: applyWizardState(coinCache),
+      coin: applyWizardState(
+        coinUpkeep ? coinUpkeep.rawSnapshot() : coinCache,
+      ),
+      ...(coinUpkeep ? { coinUpkeep: coinUpkeep.snapshot() } : {}),
     });
 
   const web2 = {
     snapshot,
-    async refreshCoin() {
-      if (coinSetup.configured) {
-        coinCache = applyWizardState(await coinSetup.readSafe());
+    triggerCoinUpkeepRefresh() {
+      if (coinUpkeep) {
+        coinUpkeep.triggerRefresh();
+      } else if (coinSetup.configured) {
+        void coinSetup.readSafe().then((next) => {
+          coinCache = applyWizardState(next);
+        });
       }
     },
     readCoinPicture: (hash: string) => coinSetup.readPicture(hash),
@@ -140,6 +176,30 @@ async function makeBrowserHarness(options: {
       actions.push(action);
       if (!action.startsWith("coin-")) {
         throw new Error(`unexpected action ${action}`);
+      }
+      if (
+        coinUpkeep &&
+        (action === "coin-delivery-pause" ||
+          action === "coin-delivery-resume" ||
+          action === "coin-delivery-reconcile" ||
+          action === "coin-return-check")
+      ) {
+        let outcome: Web2CoinUpkeepOutcome;
+        if (action === "coin-delivery-pause") {
+          const r = await coinUpkeep.setPaused(true);
+          outcome = { action, state: "paused", deliveryPaused: r.deliveryPaused };
+        } else if (action === "coin-delivery-resume") {
+          const r = await coinUpkeep.setPaused(false);
+          outcome = { action, state: "resumed", deliveryPaused: r.deliveryPaused };
+        } else if (action === "coin-delivery-reconcile") {
+          const r = await coinUpkeep.reconcile();
+          outcome = { action, state: "reconciled", ...r };
+        } else {
+          const r = await coinUpkeep.checkReturnLaunch();
+          outcome = { action, state: r.returnCheck, ...r };
+        }
+        coinCache = applyWizardState(coinUpkeep.rawSnapshot());
+        return Object.assign(snapshot(), { outcome });
       }
       if (action === "coin-skip") {
         // Persist skip in Wizard state BEFORE the coin service runs, matching web2-setup.ts.
@@ -161,7 +221,12 @@ async function makeBrowserHarness(options: {
       } else if (outcome.action === "coin-keep") {
         await wizardCoinState?.setStepSkipped(false);
       }
-      coinCache = applyWizardState(await coinSetup.readSafe());
+      if (coinUpkeep) {
+        await coinUpkeep.refresh(false, { fresh: true });
+        coinCache = applyWizardState(coinUpkeep.rawSnapshot());
+      } else {
+        coinCache = applyWizardState(await coinSetup.readSafe());
+      }
       if (action === "coin-skip") {
         while (skipWaiters.length) skipWaiters.shift()!();
       }
@@ -187,6 +252,12 @@ async function makeBrowserHarness(options: {
     chain,
     actions,
     ownerPort: coinPort,
+    refreshUpkeep: async () => {
+      if (coinUpkeep) {
+        await coinUpkeep.refresh(false, { fresh: true });
+        coinCache = applyWizardState(coinUpkeep.rawSnapshot());
+      }
+    },
     blockActions() {
       if (!actionGate) {
         actionGate = new Promise<void>((resolve) => {
@@ -880,6 +951,128 @@ test.describe("Community coin setup and Settings", () => {
       });
     } finally {
       await h.close();
+    }
+  });
+
+  test("unified coin setup + coin upkeep: single Rewards row, live Coin Settings rules + pause/reconcile/resume + copy alert, and returned key-missing blocks setup", async ({
+    page,
+  }, info) => {
+    // 1. Live coin with BOTH view.coin and view.coinUpkeep populated from one read:
+    //    only ONE Rewards group and ONE Coin row, copy-needed alert, rules save + pause/reconcile/resume.
+    let copied = false;
+    const hLive = await makeBrowserHarness({
+      mode: "live-service",
+      withUpkeep: true,
+      isLiveCoinCopied: async () => copied,
+    });
+    try {
+      hLive.chain.setOwnerDollars(OWNER, 60);
+      const prepared = await hLive.ownerPort!.prepareLaunch({
+        wish: {
+          name: "Harbor Lights",
+          symbol: "HARBOR",
+          picture: "",
+          dollars: 50,
+          perDay: 1000,
+          streak: true,
+        },
+      });
+      await hLive.chain.executeLaunchCalls(prepared.calls, OWNER);
+      await hLive.ownerPort!.confirmLaunch();
+      await hLive.refreshUpkeep();
+
+      await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto(`${hLive.origin}/?setup=linux-web2`);
+      // copyNeededAfterLaunch opens Settings automatically with ONE Rewards group and ONE Coin row.
+      await expect(heading(page, "Settings")).toBeVisible();
+      await expect(page.getByText("Rewards", { exact: true })).toHaveCount(1);
+      await expect(settingsRow(page, "Coin")).toHaveCount(1);
+      await expect(settingsRow(page, "Coin")).toContainText("Copy needed");
+
+      await settingsRow(page, "Coin").click();
+      await expect(heading(page, "Coin")).toBeVisible();
+      await expect(page.getByRole("alert")).toContainText(
+        "The latest backup doesn’t include $HARBOR yet.",
+      );
+      await expect(button(page, "Save")).toBeVisible();
+      await expect(button(page, "Pause payments")).toBeVisible();
+      await expect(button(page, "Check chain")).toBeVisible();
+
+      // Pause payments, check chain, resume payments, and save daily rules on the unified page.
+      await button(page, "Pause payments").click();
+      await expect(button(page, "Resume payments")).toBeVisible();
+      await button(page, "Check chain").click();
+      await expect(
+        page.getByText("Signer matches", { exact: false }),
+      ).toBeVisible();
+      await button(page, "Resume payments").click();
+      await expect(button(page, "Pause payments")).toBeVisible();
+
+      await page.getByLabel("Coins a day").fill("1,250");
+      await button(page, "Save").click();
+      await expect(
+        page.getByText("Changes apply from tomorrow.", { exact: true }),
+      ).toBeVisible();
+      await page.evaluate(() => window.scrollTo(0, 0));
+      expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+      await page.screenshot({
+        path: info.outputPath("coin-settings-unified-en-390.png"),
+        fullPage: true,
+      });
+
+      // Back to Settings after backup copy completes -> row says Live, Arabic layout clean.
+      copied = true;
+      await hLive.refreshUpkeep();
+      await page.goto(`${hLive.origin}/?setup=linux-web2&lang=ar`);
+      await openSettings(page);
+      await expect(settingsRow(page, "العملة")).toHaveCount(1);
+      await expect(settingsRow(page, "العملة")).toContainText("نشطة");
+      await settingsRow(page, "العملة").click();
+      await expect(button(page, "إيقاف المدفوعات مؤقتاً")).toBeVisible();
+      await expect(button(page, "التحقّق من السلسلة")).toBeVisible();
+      await expect(button(page, "حفظ")).toBeVisible();
+      await page.evaluate(() => window.scrollTo(0, 0));
+      expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+      await page.screenshot({
+        path: info.outputPath("coin-settings-unified-ar-390.png"),
+        fullPage: true,
+      });
+    } finally {
+      await hLive.close();
+    }
+
+    // 2. Returned server with BOTH view.coin and view.coinUpkeep where chain has a launch
+    //    and local key is missing: setup NEVER auto-opens; Settings opens with Key missing
+    //    and opens CoinUpkeepPage without any setup or second-launch action.
+    const hReturned = await makeBrowserHarness({
+      mode: "live-service",
+      withUpkeep: true,
+      returned: true,
+      checkReturnedCoinLaunch: async () => ({
+        address: "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+        rewards: "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+        starter: networks.test.starters[0]!,
+        signer: "0x1212121212121212121212121212121212121212",
+        name: "Harbor Lights",
+        symbol: "HARBOR",
+        launchedAt: 1_793_552_400,
+      }),
+    });
+    try {
+      await page.goto(`${hReturned.origin}/?setup=linux-web2`);
+      await expect(heading(page, "Settings")).toBeVisible();
+      await expect(page.getByText("Rewards", { exact: true })).toHaveCount(1);
+      await expect(settingsRow(page, "Coin")).toHaveCount(1);
+      await expect(settingsRow(page, "Coin")).toContainText("Key missing");
+      await settingsRow(page, "Coin").click();
+      await expect(
+        heading(page, "Coin found, its key is missing"),
+      ).toBeVisible();
+      await expect(button(page, "Continue")).toHaveCount(0);
+      await expect(button(page, "Pause payments")).toHaveCount(0);
+      expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+    } finally {
+      await hReturned.close();
     }
   });
 });

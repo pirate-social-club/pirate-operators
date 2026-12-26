@@ -2,9 +2,11 @@
 import type { BackupCopy, PostRoom } from "../../../../packages/community-media/room.ts";
 import { MAX_MEDIA_BYTES } from "../../../../packages/community-media/validation.ts";
 import type { Web2PostingWalletView } from "../../server/web2-posting-wallet.ts";
+import type { Web2CoinUpkeepView } from "../../server/web2-coin-upkeep.ts";
 import type { Web2WizardView } from "../../server/web2-setup.ts";
 import type { Web2MediaStorageView } from "../../server/web2-storage-setup.ts";
 import { coinSettingsValue } from "./coin-step.ts";
+import { coinUpkeepMessage } from "./coin-upkeep-locale.ts";
 import { ensRowProblem } from "./ens-mirror-model.ts";
 import { storageRowStatus } from "./storage-status.ts";
 
@@ -61,6 +63,24 @@ export function backupCopyValue({ at, overdue, unreadable }: BackupCopy): RowVal
   return { text: backupCopyTime(at), ...(overdue ? { warning: true } : {}) };
 }
 
+/** What is wrong with the last backup copy, if anything is. */
+export function backupCopyProblem({ overdue, unreadable, coinMissing }: BackupCopy, arabic = false): string | undefined {
+  if (unreadable) {
+    return arabic
+      ? "تعذّر التحقّق من آخر نسخة احتياطية. اسأل مشغّل الخادم."
+      : "Couldn’t check the last backup. Ask your server operator.";
+  }
+  if (coinMissing) {
+    return arabic
+      ? "لا تتضمن أحدث نسخة احتياطية عملتك بعد. اسأل مشغّل الخادم."
+      : "The latest backup doesn’t include your coin yet. Ask your server operator.";
+  }
+  if (!overdue) return undefined;
+  return arabic
+    ? "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم."
+    : "No backup for two days. Ask your server operator.";
+}
+
 /** Only the server's report about itself, so a running name claims nothing more. */
 export function handshakeValue(name: { redirectRunning?: boolean }): RowValue | undefined {
   return name.redirectRunning ? undefined : { text: "Not running", warning: true };
@@ -88,4 +108,31 @@ export function telegramValue(bot: NonNullable<Web2WizardView["telegram"]>): Row
   if (bot.state !== "connected") return notConnected;
   // Without a connected bot the row opens Connect Telegram, which says nothing of an earlier one.
   return bot.cleanupPending || !bot.username ? needsAttention : { text: botName(bot.username) };
+}
+
+export function coinUpkeepValue(coin: Web2CoinUpkeepView, arabic = false): RowValue {
+  const locale = arabic ? "ar" : "en";
+  if (coin.returnCheck === "chain-unreachable") {
+    // No notice in Settings about a coin nobody chose when no coin files exist on disk.
+    if (coin.hasLocalState === false) {
+      return { text: coinUpkeepMessage(locale, "rowNotSetUp") };
+    }
+    return { text: coinUpkeepMessage(locale, "rowCheckChain"), warning: true };
+  }
+  if (coin.status === "key-missing") return { text: coinUpkeepMessage(locale, "rowKeyMissing"), warning: true };
+  if (coin.returnCheck === "coin-found-key-matches") {
+    return { text: coinUpkeepMessage(locale, "rowFoundOnChain"), warning: true };
+  }
+  if (coin.status === "unknown") {
+    return coin.error
+      ? { text: coinUpkeepMessage(locale, "rowUnavailable"), warning: true }
+      : { text: coinUpkeepMessage(locale, "rowChecking") };
+  }
+  if (!coin.available) return { text: coinUpkeepMessage(locale, "rowUnavailable"), warning: true };
+  if (coin.status === "not-set-up") return { text: coinUpkeepMessage(locale, "rowNotSetUp") };
+  if (coin.status === "not-finished") return { text: coinUpkeepMessage(locale, "rowNotFinished") };
+  if (coin.deliveryPaused) return { text: coinUpkeepMessage(locale, "rowPaused"), warning: true };
+  if (coin.deliveryHeld) return { text: coinUpkeepMessage(locale, "rowOnHold"), warning: true };
+  if (coin.copyNeededAfterLaunch) return { text: coinUpkeepMessage(locale, "rowCopyNeeded"), warning: true };
+  return { text: coin.coin?.symbol ? `$${coin.coin.symbol}` : coinUpkeepMessage(locale, "rowLive") };
 }

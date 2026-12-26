@@ -12,7 +12,7 @@ import { createWeb2Journal } from "../../apps/community-wizard/server/web2-journ
 import { createWeb2SigningJournal } from "../../apps/community-wizard/server/web2-signing-journal.ts";
 import { savedTelegramState } from "../../apps/community-wizard/server/web2-telegram-setup.ts";
 import { parsePolicyDocument } from "../../packages/community/hosted-enrollment.ts";
-import { APPROVED_INPUTS, NEEDED_TO_POST } from "./community-copy-files.ts";
+import { APPROVED_INPUTS, NEEDED_TO_POST, readCopiedCoinNetwork } from "./community-copy-files.ts";
 import { CHANGED, returnedActivation, returnedHost, returnedPublishing } from "./community-return-files.ts";
 import { copiedEnsAdmission, type EnsAdmission } from "./community-return-names.ts";
 import { refusedApproval, type AttendedGate } from "./web2-attended-import.ts";
@@ -53,6 +53,7 @@ export const READ_ALONE: [name: RegExp, read: (body: Buffer, identities: HostIde
   [/^state\/wizard\/web2-activation-sidecar\.json$/, body => returnedActivation(body.toString("utf8"))],
   [/^state\/wizard\/ens-mirror\/web2-ens-mirror-original\.json$/, body => savedEnsMirror(json(body))],
   [/^state\/wizard\/telegram-bot\/state\.json$/, body => savedTelegramState(body.toString("utf8"))],
+  [/^state\/wizard\/community-coin\/network\.json$/, body => readCopiedCoinNetwork(body.toString("utf8"))],
   [/^setup\/public\/host-[a-f0-9]{16}\/provision\.json$/, body => returnedHost(body.toString("utf8"))],
   [/^keys\/issuer\/issuer-public\.json$/, body => web2HostIssuerPublic(json(body))],
   [/^keys\/roles\/service-auth\.txt$/, body => requireServiceCredential(body)],

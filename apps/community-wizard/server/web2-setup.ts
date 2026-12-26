@@ -43,6 +43,17 @@ import {
   type Web2ActivationHostPort,
   type Web2ActivationView,
 } from "./web2-activation-setup.ts";
+import type {
+  CommunityCoinOwnerPort,
+  Web2CoinView,
+} from "../../../deploy/linux/community-coin-port.ts";
+import {
+  createWeb2CoinUpkeep,
+  type Web2CoinHoldRoots,
+  type Web2CoinReturnedFound,
+  type Web2CoinUpkeepOutcome,
+  type Web2CoinUpkeepView,
+} from "./web2-coin-upkeep.ts";
 import type { BackupCopy, PostRoom } from "../../../packages/community-media/room.ts";
 import { createPostingWallet, type WaitingSongs, type Web2PostingWalletView } from "./web2-posting-wallet.ts";
 import {
@@ -66,9 +77,7 @@ import {
   verifyPreparedLaunchIdentity,
   type ExpectedCoinIdentity,
   type Web2CoinOutcome,
-  type Web2CoinOwnerPort,
 } from "./web2-coin-setup.ts";
-import type { Web2CoinView } from "../../../deploy/linux/community-coin-port.ts";
 import type {
   Web2EnsMirrorOutcome,
   Web2EnsMirrorSelection,
@@ -99,7 +108,7 @@ import type { D1Database as HostedD1Database } from "@cloudflare/workers-types";
 declare global {
   interface D1Database extends HostedD1Database {}
 }
-import { isAddress, type Hex } from "viem";
+import { isAddress, type Address, type Hex } from "viem";
 import {
   bytes32,
   canonical,
@@ -258,6 +267,8 @@ export interface Web2WizardView {
   postRoom?: PostRoom;
   /** When the last complete backup copy left this server. Present once publishing is live. */
   backupCopy?: BackupCopy;
+  /** Community coin upkeep view (pause/resume, holds, post-launch copy, return check). Present when the host has coin activities and publishing is live. */
+  coinUpkeep?: Web2CoinUpkeepView;
   /** Community-owned DNS verification state. Control proof and routing
    * observation are deliberately separate facts; null only where no DNS
    * module is configured. */
@@ -291,7 +302,8 @@ export type Web2ActionView = Web2WizardView & {
     | Web2SpeechOutcome
     | Web2TelegramOutcome
     | Web2EnsMirrorOutcome
-    | Web2CoinOutcome;
+    | Web2CoinOutcome
+    | Web2CoinUpkeepOutcome;
 };
 export interface Web2SetupInputs {
   /** Always a boolean on the installed service. Standalone adapters have no signed host. */
@@ -352,18 +364,28 @@ export interface Web2SetupInputs {
   speechCredential?: CommunitySpeechCredential;
   /** Community-owned Telegram bot connection and 0600 secret custody. */
   telegram?: Web2TelegramSetup;
-  /** Host-side community coin owner port. Absent when no coin activities exist. */
-  coin?: Web2CoinOwnerPort;
-  /** Bound in ms for non-blocking coin state reads (defaults to 3 000 ms). */
-  coinReadTimeoutMs?: number;
-  /** Bound in ms for any action toward the coin service (defaults to 30 000 ms). */
-  coinActionTimeoutMs?: number;
   /** Songs of this community that wait for funds, from the site's own tables. */
   waitingSongs?(communityId: Hex): Promise<WaitingSongs>;
   /** Room for new posts on this server's disk. */
   postRoom?(): Promise<PostRoom>;
   /** When the last complete backup copy left this server. */
   backupCopy?(): Promise<BackupCopy>;
+  /** Host-side community coin owner port. Absent when no coin activities are enabled. */
+  coin?: CommunityCoinOwnerPort;
+  /** Host directories checked for active upgrade, restore, and return-in-progress holds. */
+  coinHoldRoots?: Web2CoinHoldRoots;
+  /** Checks locally whether any coin directory exists on disk so coin-free sites ask nothing. */
+  hasCoinStateOnDisk?(): Promise<boolean>;
+  /** Checks whether a live coin's public signer address is recorded in a complete backup copy. */
+  isLiveCoinCopied?(signerAddress: Address): Promise<boolean>;
+  /** On a returned server with non-live coin state, checks the chain before any new key is created. */
+  checkReturnedCoinLaunch?(): Promise<Web2CoinReturnedFound | null>;
+  /** Deadline in ms for coin reads beside setup (capped at 3 s). */
+  coinReadLimitMs?: number;
+  /** Alias for coinReadLimitMs (capped at 3 s). */
+  coinReadTimeoutMs?: number;
+  /** Bound in ms for any setup action toward the coin service (defaults to 30 000 ms). */
+  coinActionTimeoutMs?: number;
   /** Optional additive ENS listener mirror adapter (ordinary Web2 only). */
   ensMirror?: Web2EnsMirrorSetup;
   ensMirrorDown?: boolean;
@@ -680,9 +702,10 @@ export async function createWeb2Setup(
   let telegramCache: Web2TelegramBotView | null = input.telegram
     ? await input.telegram.read()
     : null;
+  const coinReadLimitMs = input.coinReadLimitMs ?? input.coinReadTimeoutMs;
   const coinSetup = createWeb2CoinSetup(input.coin, {
-    ...(input.coinReadTimeoutMs !== undefined
-      ? { readTimeoutMs: input.coinReadTimeoutMs }
+    ...(coinReadLimitMs !== undefined
+      ? { readTimeoutMs: coinReadLimitMs }
       : {}),
     ...(input.coinActionTimeoutMs !== undefined
       ? { actionTimeoutMs: input.coinActionTimeoutMs }
@@ -695,22 +718,27 @@ export async function createWeb2Setup(
     view: Web2CoinView | null,
   ): Web2CoinView | null {
     if (!view) return null;
-    if (
+    const ownerAddress =
+      view.ownerAddress ??
+      (journal.request?.controller
+        ? (journal.request.controller.toLowerCase() as Address)
+        : null);
+    const stepSkipped =
       view.available &&
       view.status !== "live" &&
-      coinWizardState?.isStepSkipped()
-    ) {
-      return { ...view, stepSkipped: true };
+      Boolean(coinWizardState?.isStepSkipped())
+        ? true
+        : view.stepSkipped;
+    if (ownerAddress === view.ownerAddress && stepSkipped === view.stepSkipped) {
+      return view;
     }
-    return view;
+    return { ...view, ownerAddress, stepSkipped };
   }
   const isCommunityLiveForCoin = () =>
     Boolean(journal.request?.controller) &&
     journal.observation?.state === "running" &&
     (!input.publishing || Boolean(publishing.snapshot()?.live)) &&
     (!input.activation || Boolean(activation.snapshot()?.live));
-  let coinCache: Web2CoinView | null = null;
-  let coinReadInFlight: Promise<void> | null = null;
   const openCoinTasks = new Set<Promise<unknown>>();
   function trackCoinTask<T>(task: Promise<T>): Promise<T> {
     const done = task.then(
@@ -723,27 +751,6 @@ export async function createWeb2Setup(
     );
     openCoinTasks.add(done);
     return task;
-  }
-  function startCoinRead(): Promise<void> {
-    if (!coinSetup.configured) return Promise.resolve();
-    if (coinReadInFlight) return coinReadInFlight;
-    const read = coinSetup
-      .readSafe()
-      .then((next) => {
-        coinCache = coinViewWithWizardState(next);
-      })
-      .finally(() => {
-        if (coinReadInFlight === read) coinReadInFlight = null;
-      });
-    coinReadInFlight = read;
-    return read;
-  }
-  // Stand beside setup, never before it: kick off the bounded 3 s read in the
-  // background so startup and every state read answer at once with cached state.
-  if (coinSetup.configured) void startCoinRead();
-  async function refreshCoin() {
-    if (!coinSetup.configured) return;
-    void startCoinRead();
   }
   function handshakeView(name: Web2HandshakeRecords | null): Web2HandshakeView | null {
     if (!name) return null;
@@ -1053,6 +1060,35 @@ export async function createWeb2Setup(
   async function refreshBackupCopy() {
     if (publishing.snapshot()?.live) backupCopy = await input.backupCopy?.();
   }
+  // One single coin state reader beside setup (<= 3 s ceiling, non-blocking)
+  // feeds both `view.coin` (with Wizard plain-skip state) and `view.coinUpkeep`.
+  const coinUpkeep = input.coin
+    ? createWeb2CoinUpkeep({
+        coin: input.coin,
+        ...(input.coinHoldRoots ? { holdRoots: input.coinHoldRoots } : {}),
+        ...(input.returned ? { returned: true } : {}),
+        ...(input.hasCoinStateOnDisk ? { hasCoinStateOnDisk: input.hasCoinStateOnDisk } : {}),
+        ...(input.isLiveCoinCopied ? { isLiveCoinCopied: input.isLiveCoinCopied } : {}),
+        ...(input.backupCopy ? { backupCopy: input.backupCopy } : {}),
+        ...(input.checkReturnedCoinLaunch
+          ? { checkReturnedCoinLaunch: input.checkReturnedCoinLaunch }
+          : {}),
+        ...(coinReadLimitMs !== undefined ? { readLimitMs: coinReadLimitMs } : {}),
+      })
+    : null;
+  function triggerCoinUpkeepRefresh() {
+    if (coinUpkeep && publishing.snapshot()?.live) {
+      coinUpkeep.triggerRefresh();
+    }
+  }
+  async function refreshCoinUpkeep() {
+    if (coinUpkeep && publishing.snapshot()?.live) {
+      await coinUpkeep.refresh();
+    }
+  }
+  if (coinUpkeep && publishing.snapshot()?.live) {
+    coinUpkeep.triggerRefresh();
+  }
   const snapshotTimes = new WeakMap<Web2WizardView, number>();
   function snapshot(nowSeconds = clock()): Web2WizardView {
     const e = journal.prepared
@@ -1081,10 +1117,14 @@ export async function createWeb2Setup(
       mediaStorage: storageCache,
       speechCredential: speechCache,
       telegram: telegramCache,
-      coin: coinViewWithWizardState(coinCache),
+      coin:
+        publishingView?.live && coinUpkeep
+          ? coinViewWithWizardState(coinUpkeep.rawSnapshot())
+          : null,
       ...(publishingView?.live && postingWallet?.snapshot() ? { postingWallet: postingWallet.snapshot()! } : {}),
       ...(publishingView?.live && room ? { postRoom: room } : {}),
       ...(publishingView?.live && backupCopy ? { backupCopy } : {}),
+      ...(publishingView?.live && coinUpkeep ? { coinUpkeep: coinUpkeep.snapshot() } : {}),
       dns: input.dns?.snapshot() ?? null,
       ensMirror:
         input.ensMirror && ensMirrorCache
@@ -1967,6 +2007,9 @@ export async function createWeb2Setup(
       if (input.telegram)
         telegramCache = await input.telegram.read().catch(() => telegramCache);
       if (needsRegistrar()) await registrarOpen();
+      if (coinUpkeep && publishing.snapshot()?.live && coinUpkeep.rawSnapshot() === null) {
+        coinUpkeep.triggerRefresh();
+      }
       busy = false;
     }
     const view: Web2ActionView = snapshot();
@@ -2305,10 +2348,24 @@ export async function createWeb2Setup(
   // polling every few seconds never collides with or refuses other setup work.
   // Owner and community are always compared with the signed installation on
   // the host and never accepted from the browser.
-  async function runCoin(action: string, value: unknown) {
-    insist(coinSetup.configured, "coin_unavailable", 503);
+  async function runCoin(action: string, value: unknown): Promise<Web2ActionView> {
+    insist(coinSetup.configured && coinUpkeep !== null, "coin_unavailable", 503);
     insist(isCommunityLiveForCoin(), "coin_community_required", 409);
     const signed = signedCoinIdentity();
+    const rawBody =
+      value && typeof value === "object" && !Array.isArray(value)
+        ? (value as Record<string, unknown>)
+        : null;
+    const mayCreateCoinState =
+      action === "coin-keep" ||
+      action === "coin-funds" ||
+      action === "coin-prepare-launch" ||
+      (action === "coin-skip" && rawBody?.input !== undefined);
+    if (mayCreateCoinState) {
+      // On a returned server with non-live state, check the chain before
+      // initializing coin storage or creating a second key/launch.
+      await coinUpkeep.assertCreationAllowed();
+    }
     if (action === "coin-skip") {
       // Persist dismissal immediately in the Wizard's own state file BEFORE
       // contacting the coin service so Skip holds across reload for every draft
@@ -2336,13 +2393,49 @@ export async function createWeb2Setup(
       );
       await coinWizardState?.setStepSkipped(false);
     }
-    coinCache = coinViewWithWizardState(await coinSetup.readSafe());
+    if (action !== "coin-estimate" && action !== "coin-funds") {
+      await coinUpkeep.refresh(false, { fresh: true });
+    } else if (coinUpkeep.rawSnapshot() === null) {
+      triggerCoinUpkeepRefresh();
+    }
     const view: Web2ActionView = Object.assign(snapshot(), { outcome });
     return view;
+  }
+  async function runCoinUpkeep(action: string, value: unknown): Promise<Web2ActionView> {
+    const body = object(structuredClone(value));
+    delete body.revision;
+    exact(body, []);
+    insist(coinUpkeep !== null, "coin_unavailable", 503);
+    let outcome: Web2CoinUpkeepOutcome;
+    if (action === "coin-delivery-pause") {
+      const result = await coinUpkeep.setPaused(true);
+      outcome = { action: "coin-delivery-pause", state: "paused", deliveryPaused: result.deliveryPaused };
+    } else if (action === "coin-delivery-resume") {
+      const result = await coinUpkeep.setPaused(false);
+      outcome = { action: "coin-delivery-resume", state: "resumed", deliveryPaused: result.deliveryPaused };
+    } else if (action === "coin-delivery-reconcile") {
+      const result = await coinUpkeep.reconcile();
+      outcome = { action: "coin-delivery-reconcile", state: "reconciled", ...result };
+    } else if (action === "coin-return-check") {
+      const result = await coinUpkeep.checkReturnLaunch();
+      outcome = { action: "coin-return-check", state: result.returnCheck, ...result };
+    } else {
+      throw new CommunityError("unknown_web2_action", 404);
+    }
+    return { ...snapshot(), outcome };
   }
   const sendAction = (action: string, value: unknown) => {
     if (reopenRequired) return Promise.reject(new CommunityError("web2_original_unreadable", 503));
     if (action === "signing-preflight") return runSigningPreflight(value);
+    if (
+      action === "coin-delivery-pause" ||
+      action === "coin-delivery-resume" ||
+      action === "coin-delivery-reconcile" ||
+      action === "coin-return-check"
+    ) {
+      // Coin actions bypass setup's global busy lock and serialize in the coin service queue.
+      return trackCoinTask(runCoinUpkeep(action, value));
+    }
     if (action.startsWith("coin-")) {
       return trackCoinTask(runCoin(action, value));
     }
@@ -2369,7 +2462,8 @@ export async function createWeb2Setup(
     refreshPostingWallet,
     refreshPostRoom,
     refreshBackupCopy,
-    refreshCoin,
+    triggerCoinUpkeepRefresh,
+    refreshCoinUpkeep,
     readCoinPicture: (hash: string) => coinSetup.readPicture(hash),
     snapshotWithTime() {
       const serverTimeSeconds = clock();

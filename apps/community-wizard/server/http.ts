@@ -165,7 +165,13 @@ export function createWizardServer(
         await integrations.web2.refreshPostingWallet?.();
         await integrations.web2.refreshPostRoom?.();
         await integrations.web2.refreshBackupCopy?.();
-        await integrations.web2.refreshCoin?.();
+        // Never wait for the coin service on GET /api/web2/state: trigger a
+        // single bounded (<= 3 s) background read beside the Wizard and return immediately.
+        if (typeof integrations.web2.triggerCoinUpkeepRefresh === "function") {
+          integrations.web2.triggerCoinUpkeepRefresh();
+        } else {
+          void integrations.web2.refreshCoinUpkeep?.().catch(() => {});
+        }
         if (typeof integrations.web2.snapshotWithTime === "function") {
           const { view, serverTimeSeconds } = integrations.web2.snapshotWithTime();
           res.setHeader("X-Pirate-Server-Time-Seconds", String(serverTimeSeconds));
@@ -467,6 +473,20 @@ const web2Corrections: Record<string,string> = {
   web2_activation_onchain_effect_incomplete:"The network recorded only part of the approval. Stop and ask the administrator.",
   web2_activation_contracts_not_deployed:"Study, Karaoke and Dance aren’t on the network. Stop and ask the administrator.",
   web2_activation_learning_community_mismatch:"Study and Karaoke on this server belong to another community. Stop and ask the administrator.",
+  coin_not_live:"No live coin is set up on this server.",
+  coin_already_live:"A coin is already live for this community.",
+  coin_unavailable:"The coin service isn’t available right now. Try again.",
+  coin_delivery_paused:"Coin reward payments are paused.",
+  coin_delivery_held:"Coin reward payments are on hold while an update or return finishes.",
+  coin_key_missing:"The coin’s signing key is missing on this server. Ask the administrator.",
+  coin_key_invalid:"The coin’s signing key on this server is damaged. Ask the administrator.",
+  coin_key_mismatch:"The coin’s signing key doesn’t match its database. Ask the administrator.",
+  coin_key_missing_on_return:"A coin was found on the chain for this community, but its key is missing from this copy. Restore a newer copy.",
+  coin_db_missing:"The coin database is missing on this server. Ask the administrator.",
+  coin_db_corrupt:"The coin database is damaged on this server. Ask the administrator.",
+  coin_mainnet_refused:"The coin service accepts MegaETH testnet only in this release.",
+  fee_account_empty:"The server’s coin fee account has no test ETH left.",
+  no_connection:"Couldn’t reach the chain right now. Try again.",
   web2_activation_dance_community_mismatch:"Dance on this server belongs to another community. Stop and ask the administrator.",
   web2_activation_dance_learning_mismatch:"Dance on this server doesn’t match its Study and Karaoke. Stop and ask the administrator.",
   web2_activation_community_check_unavailable:"Couldn’t check Study, Karaoke and Dance on the network. Try again.",
@@ -529,17 +549,9 @@ const web2Corrections: Record<string,string> = {
   web2_waiting_network_confirmation: "Waiting for network confirmation.",
   web2_controller_not_selected: "This server is set up for a different wallet. Connect that wallet to continue.",
   web2_wallet_change_unavailable: "The wallet can’t be changed anymore. Continue with the wallet you connected.",
-  coin_unavailable: "The coin service isn’t available on this server right now.",
-  coin_mainnet_refused: "Main network coins aren’t enabled on this server yet.",
-  coin_key_missing: "The coin signing key is missing on this server. Ask the administrator.",
-  coin_key_invalid: "The coin signing key can’t be read on this server. Ask the administrator.",
-  coin_key_mismatch: "The coin signing key doesn’t match the saved database. Ask the administrator.",
-  coin_db_missing: "The coin database is missing on this server. Ask the administrator.",
-  coin_db_corrupt: "The coin database can’t be read on this server. Ask the administrator.",
   coin_community_required: "Your community must be live first.",
   coin_owner_required: "Connect the community owner wallet first.",
-  coin_not_live: "Your coin isn’t live yet.",
-  coin_already_live: "Your coin is already live.",
+  coin_draft_mismatch: "Your saved coin changed. Review the details and try again.",
   name_invalid: "Enter a name.",
   symbol_invalid: "2 to 10 letters or numbers.",
   picture_invalid: "The coin picture couldn’t be saved. Choose another picture.",
@@ -549,8 +561,6 @@ const web2Corrections: Record<string,string> = {
   price_changed: "The price changed.",
   launch_time_missing: "Waiting for the network to confirm your coin.",
   starter_missing: "Coin setup isn’t available on this network.",
-  no_connection: "Couldn’t reach the network. Try again.",
-  fee_account_empty: "The server’s delivery fee account is empty.",
   wrong_wallet: "Use the wallet that launched the coin.",
   try_again: "Try again in a moment.",
   failed: "That didn’t work. Try again.",

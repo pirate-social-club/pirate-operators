@@ -147,6 +147,16 @@ export async function hostedWizardFixture(
     /** Optional community coin owner port (absent by default so existing sites
      * without a coin behave identically). */
     coin?: Web2CoinOwnerPort;
+    /** Optional coin hold directories for upkeep tests. */
+    coinHoldRoots?: Web2SetupInputs["coinHoldRoots"];
+    /** Optional disk check so coin-free sites ask nothing of the coin service. */
+    hasCoinStateOnDisk?: Web2SetupInputs["hasCoinStateOnDisk"];
+    /** Optional backup copy check for a live coin signer. */
+    isLiveCoinCopied?: Web2SetupInputs["isLiveCoinCopied"];
+    /** Optional returned-server chain lookup before initializing coin storage. */
+    checkReturnedCoinLaunch?: Web2SetupInputs["checkReturnedCoinLaunch"];
+    /** Optional coin read deadline override (capped at 3 s). */
+    coinReadLimitMs?: number;
     /** Optional coin read timeout override for testing bounded silent reads. */
     coinReadTimeoutMs?: number;
     /** Optional coin action timeout override for testing bounded hung actions. */
@@ -855,6 +865,19 @@ export async function hostedWizardFixture(
       speechCredential: undefined as CommunitySpeechCredential | undefined,
       telegram: undefined as Web2TelegramSetup | undefined,
       coin: options.coin,
+      ...(options.coinHoldRoots ? { coinHoldRoots: options.coinHoldRoots } : {}),
+      ...(options.hasCoinStateOnDisk
+        ? { hasCoinStateOnDisk: options.hasCoinStateOnDisk }
+        : {}),
+      ...(options.isLiveCoinCopied
+        ? { isLiveCoinCopied: options.isLiveCoinCopied }
+        : {}),
+      ...(options.checkReturnedCoinLaunch
+        ? { checkReturnedCoinLaunch: options.checkReturnedCoinLaunch }
+        : {}),
+      ...(options.coinReadLimitMs !== undefined
+        ? { coinReadLimitMs: options.coinReadLimitMs }
+        : {}),
       ...(options.coinReadTimeoutMs !== undefined
         ? { coinReadTimeoutMs: options.coinReadTimeoutMs }
         : {}),

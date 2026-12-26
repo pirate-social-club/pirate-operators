@@ -10,6 +10,7 @@ import { createServer } from "node:tls";
 import { createServer as createHttp } from "node:http";
 import { createWriteStream } from "node:fs";
 import { copyWriter, readPublicKey, REPORT } from "../deploy/linux/community-copy-format.ts";
+import { LAST_COMPLETE_COPY, readBackupCopy } from "../deploy/linux/community-copy-status.ts";
 import { createKey } from "../harness/community-copy.ts";
 import { sendReturn } from "../harness/community-return.ts";
 import { runHostCompose } from "../deploy/linux/web2-host-compose-cli.ts";
@@ -417,4 +418,91 @@ test("an opened copy reaches the server whole and private, once, and nothing of 
   }
   await assert.rejects(send(works), /return_already_sent/);
   assert.equal(await readFile(join(target, "keys/roles/channel.bin"), "utf8"), "channel-key");
+});
+
+// Ways to fail: an older sender extracts a week-old copy today and its file mtime
+// hides the overdue notice for 50 hours; an old verified timestamp appears fresh;
+// or an unwritable backup marker aborts placing the community.
+test("returned copy age trusts only the archive timestamp, keeps unknown age overdue, and warns without stopping on marker write failure", async (t) => {
+  const top = await folder(t), at = (...path: string[]) => join(top, ...path);
+  const put = async (path: string, text: string) => {
+    await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+    await writeFile(path, text, { mode: 0o600 });
+  };
+  const makeTarget = async (name: string) => {
+    const base = at(name);
+    await mkdir(base, { mode: 0o700 });
+    for (const dir of [
+      "state",
+      "state/data",
+      "state/plans",
+      "state/wizard",
+      "state/service",
+      "state/maintenance",
+      "keys",
+      "setup",
+      "setup/public",
+    ]) {
+      await mkdir(join(base, dir), { mode: 0o700 });
+      await chmod(join(base, dir), 0o700);
+    }
+    return { state: join(base, "state"), keys: join(base, "keys"), setup: join(base, "setup") };
+  };
+  const makeOpened = async (name: string, createdAt?: string) => {
+    const dir = at(name);
+    await mkdir(dir, { mode: 0o700 });
+    await chmod(dir, 0o700);
+    const journal = {
+      schema: "pirate.web2-wizard-original/1",
+      revision: 1,
+      enrollment: { operations: [{ kind: "registration", state: "consumed" }] },
+    };
+    const identities = { schema: "pirate.web2-host-identities/1", hostname: "community.example" };
+    await put(join(dir, "state/wizard/web2-wizard-original.json"), JSON.stringify(journal));
+    await put(join(dir, "setup/public/identities.json"), JSON.stringify(identities));
+    await put(join(dir, "keys/roles/channel.bin"), "channel");
+    await put(join(dir, REPORT), JSON.stringify({ notComplete: [], leftOut: [] }));
+    if (createdAt !== undefined) await put(join(dir, "copy-created-at"), createdAt + "\n");
+    return dir;
+  };
+
+  // 1. Older sender: complete copy extracted today (copy-result.json mtime = now),
+  //    no copy-created-at file. Age is unknown: no marker written, and even with a
+  //    fresh plans/web2-original.json the missing-copy notice is NOT held back.
+  const olderOpened = await makeOpened("opened-older-sender");
+  const olderTarget = await makeTarget("target-older-sender");
+  const olderPlaced = await placeCommunityReturn({ opened: olderOpened, copySha256: "1".repeat(64), ...olderTarget });
+  assert.equal("copyMarkerFailed" in olderPlaced, false);
+  await assert.rejects(stat(join(olderTarget.state, LAST_COMPLETE_COPY)), { code: "ENOENT" });
+  await put(join(olderTarget.state, "plans/web2-original.json"), "{}");
+  assert.deepEqual(await readBackupCopy(olderTarget.state), { overdue: true });
+
+  // 2. Old copy with verified archive timestamp (7 days ago): carries that exact
+  //    timestamp and remains overdue immediately after return.
+  const sevenDaysAgo = Date.now() - 7 * 86_400_000;
+  const oldIso = new Date(sevenDaysAgo).toISOString();
+  const agedOpened = await makeOpened("opened-aged-copy", oldIso);
+  const agedTarget = await makeTarget("target-aged-copy");
+  await placeCommunityReturn({ opened: agedOpened, copySha256: "2".repeat(64), ...agedTarget });
+  assert.deepEqual(await readBackupCopy(agedTarget.state), { at: sevenDaysAgo, overdue: true });
+
+  // 3. Fresh copy with verified archive timestamp (5 minutes ago): carries over fresh.
+  const fiveMinutesAgo = Date.now() - 5 * 60_000;
+  const freshIso = new Date(fiveMinutesAgo).toISOString();
+  const freshOpened = await makeOpened("opened-fresh-copy", freshIso);
+  const freshTarget = await makeTarget("target-fresh-copy");
+  await placeCommunityReturn({ opened: freshOpened, copySha256: "3".repeat(64), ...freshTarget });
+  assert.deepEqual(await readBackupCopy(freshTarget.state), { at: fiveMinutesAgo, overdue: false });
+
+  // 4. Unwritable marker target (directory at last-complete-copy.json -> EISDIR
+  //    even under UID 0): placement still succeeds, reports copyMarkerFailed, and
+  //    backup status does not suppress the warning.
+  const blockedOpened = await makeOpened("opened-marker-blocked", freshIso);
+  const blockedTarget = await makeTarget("target-marker-blocked");
+  await mkdir(join(blockedTarget.state, "control"), { mode: 0o700 });
+  await chmod(join(blockedTarget.state, "control"), 0o700);
+  await mkdir(join(blockedTarget.state, LAST_COMPLETE_COPY, "blocker"), { recursive: true, mode: 0o700 });
+  const blockedPlaced = await placeCommunityReturn({ opened: blockedOpened, copySha256: "4".repeat(64), ...blockedTarget });
+  assert.equal(typeof blockedPlaced.copyMarkerFailed, "string");
+  assert.equal((await readBackupCopy(blockedTarget.state)).overdue, true);
 });

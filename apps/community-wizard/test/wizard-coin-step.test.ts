@@ -1005,7 +1005,7 @@ test("server coin adapter validates payloads strictly, bounds silent reads to ti
   let authorizedReads = 0;
   const web2 = {
     snapshot: () => ({ phase: "running" }) as unknown as Web2WizardView,
-    refreshCoin: async () => {},
+    triggerCoinUpkeepRefresh: () => {},
     readCoinPicture: (hash: string) => coinSetup.readPicture(hash),
     send: async () => ({}) as unknown as Web2ActionView,
     settled: async () => {},

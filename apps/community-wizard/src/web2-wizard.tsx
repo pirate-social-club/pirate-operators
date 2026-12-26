@@ -75,7 +75,7 @@ import { CommunityNameStep } from "./web2-identity.tsx";
 import { SpeechPage } from "./setup/speech-pages.tsx";
 import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
 import { askedActivationUntil, keepAskedActivation, keepSentActivation, sentActivation, type SentActivation } from "./setup/sent-activation.ts";
-import { SetupHeading, SetupNav, SetupShell, isArabic, type SetupStep } from "./setup/setup-shell.tsx";
+import { isArabic, SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setup-shell.tsx";
 import {
   ACTIVATION_OBSERVE_MS,
   ACTIVATION_SAFE_BLOCK_BUDGET_MS,
@@ -105,11 +105,13 @@ import {
 } from "./setup/session-status.ts";
 import { ownerNeeds, type OwnerNeed } from "./setup/owner-needs.ts";
 import { SettingsGroup, SettingsPage, SettingsRow } from "./setup/settings-page.tsx";
-import { backupCopyValue, coinValue, ensValue, handshakeValue, roomValue, speechValue, storageValue, telegramValue, walletValue } from "./setup/settings-values.ts";
+import { backupCopyValue, coinUpkeepValue, coinValue, ensValue, handshakeValue, roomValue, speechValue, storageValue, telegramValue, walletValue } from "./setup/settings-values.ts";
 import { PublishingWaitPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
 import { HandshakePage } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
 import { BackupCopyPage } from "./setup/backup-copy-page.tsx";
+import { CoinUpkeepPage, type CoinReconcileResult } from "./setup/coin-upkeep-page.tsx";
+import { coinUpkeepErrorMessage } from "./setup/coin-upkeep-locale.ts";
 import { PostingWalletPage } from "./setup/posting-wallet-page.tsx";
 import { PostRoomPage } from "./setup/post-room-page.tsx";
 import { StorageStatusPage } from "./setup/storage-status-page.tsx";
@@ -259,7 +261,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
   /** What waited for the owner when they left Settings. It does not open Settings again. */
   const [needsLeft, setNeedsLeft] = createSignal<readonly OwnerNeed[]>([]);
   /** The page open above Settings, for the rows that have no other state of their own. */
-  const [settingsDetail, setSettingsDetail] = createSignal<"storage" | "wallet" | "room" | "backup">();
+  const [settingsDetail, setSettingsDetail] = createSignal<"storage" | "wallet" | "room" | "backup" | "coin">();
+  const [coinUpkeepBusy, setCoinUpkeepBusy] = createSignal(false);
+  const [coinReconciling, setCoinReconciling] = createSignal(false);
+  const [coinUpkeepError, setCoinUpkeepError] = createSignal<{ message: string; code?: string }>();
+  const [coinReconcileResult, setCoinReconcileResult] = createSignal<CoinReconcileResult | null>(null);
   const [telegramScreen, setTelegramScreen] = createSignal<"auto" | "live" | "connect" | "bot">("auto");
   const [telegramReplacing, setTelegramReplacing] = createSignal(false);
   const [telegramToken, setTelegramToken] = createSignal("");
@@ -424,6 +430,107 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
   function leaveDetail() {
     setSettingsDetail(undefined);
     setSettingsOpen(true);
+  }
+  createEffect(
+    () => ({
+      active:
+        isLive() &&
+        !storageNeedsReturn() &&
+        !failure() &&
+        (settingsShown() || settingsDetail() === "coin" || !coin()),
+      checking:
+        view()?.coinUpkeep?.status === "unknown" &&
+        !view()?.coinUpkeep?.error &&
+        view()?.coinUpkeep?.returnCheck !== "chain-unreachable",
+    }),
+    ({ active, checking }) => {
+      if (!active || !checking) return;
+      const timer = window.setTimeout(() => {
+        void api.state().then(setSnapshot).catch(() => {});
+      }, 500);
+      return () => window.clearTimeout(timer);
+    },
+  );
+  async function setCoinDeliveryPaused(paused: boolean) {
+    if (coinUpkeepBusy() || coinReconciling()) return;
+    setCoinUpkeepError(undefined);
+    setCoinUpkeepBusy(true);
+    try {
+      const snap = await send(paused ? "coin-delivery-pause" : "coin-delivery-resume");
+      setSnapshot(snap);
+    } catch (e) {
+      if (isWeb2SessionEnded(e)) {
+        setFailure({ kind: "session-ended" });
+        return;
+      }
+      const stopped = stoppedFailureFromError(e);
+      setCoinUpkeepError({
+        message: coinUpkeepErrorMessage(
+          isArabic() ? "ar" : "en",
+          stopped.code,
+          "actionFailed",
+          stopped.detail,
+        ),
+        ...(stopped.code ? { code: stopped.code } : {}),
+      });
+    } finally {
+      setCoinUpkeepBusy(false);
+    }
+  }
+  async function reconcileCoinDelivery() {
+    if (coinUpkeepBusy() || coinReconciling()) return;
+    setCoinUpkeepError(undefined);
+    setCoinReconciling(true);
+    try {
+      const snap = await send("coin-delivery-reconcile");
+      setSnapshot(snap);
+      if (snap.view.outcome?.action === "coin-delivery-reconcile") {
+        setCoinReconcileResult(snap.view.outcome);
+      }
+    } catch (e) {
+      if (isWeb2SessionEnded(e)) {
+        setFailure({ kind: "session-ended" });
+        return;
+      }
+      const stopped = stoppedFailureFromError(e);
+      setCoinUpkeepError({
+        message: coinUpkeepErrorMessage(
+          isArabic() ? "ar" : "en",
+          stopped.code,
+          "reconcileFailed",
+          stopped.detail,
+        ),
+        ...(stopped.code ? { code: stopped.code } : {}),
+      });
+    } finally {
+      setCoinReconciling(false);
+    }
+  }
+  async function checkReturnedCoin() {
+    if (coinUpkeepBusy() || coinReconciling()) return;
+    setCoinUpkeepError(undefined);
+    setCoinReconciling(true);
+    try {
+      const snap = await send("coin-return-check");
+      setSnapshot(snap);
+    } catch (e) {
+      if (isWeb2SessionEnded(e)) {
+        setFailure({ kind: "session-ended" });
+        return;
+      }
+      const stopped = stoppedFailureFromError(e);
+      setCoinUpkeepError({
+        message: coinUpkeepErrorMessage(
+          isArabic() ? "ar" : "en",
+          stopped.code,
+          "reconcileFailed",
+          stopped.detail,
+        ),
+        ...(stopped.code ? { code: stopped.code } : {}),
+      });
+    } finally {
+      setCoinReconciling(false);
+    }
   }
   function closeSettings() {
     setNeedsLeft(ownerNeeds(view()));
@@ -1378,6 +1485,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
   /** The optional step before the finish page. */
   const telegramStep = () => offersTelegramStep({ telegram: telegram(), skipped: skippedTelegram(), returned: returning() });
   const coin = () => view()?.coin ?? null;
+  const coinUpkeep = () => view()?.coinUpkeep ?? null;
   const coinCommunityId = () => view()?.selection?.communityId;
   const coinOwnerAddress = () =>
     view()?.selection?.controller ?? coin()?.ownerAddress ?? undefined;
@@ -1396,8 +1504,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
   const coinOpen = () => {
     const c = coin();
     if (!c) return false;
+    // Never open coin setup while a returned server's chain check found a coin
+    // or has not confirmed absence yet.
+    if (coinUpkeep()?.creationBlocked) return false;
     if (coinScreen() === "open") return true;
     if (coinScreen() === "closed") return false;
+    if (settingsShown()) return false;
     return opensCoinFirst({
       coin: c,
       skipped: skippedCoin(),
@@ -1453,6 +1565,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
           stage().page === "live" &&
           settingsShown() &&
           !coinOpen() &&
+          !coinUpkeep()?.creationBlocked &&
           coin()?.available &&
           coin()?.status !== "live" &&
           (coin()?.draft !== null || coinHasPendingAttempt()) &&
@@ -2915,32 +3028,66 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
                           </Show>
                         </SettingsGroup>
                       </Show>
-                      <Show when={coin()}>
-                        {(c) => {
+                      <Show when={coin() || coinUpkeep()}>
+                        {(() => {
                           const loc = (): "ar" | "en" => (isArabic() ? "ar" : "en");
-                          const effectiveCoin = () =>
-                            coinOptimisticNotFinished() &&
-                            c().available &&
-                            c().status === "not-set-up"
-                              ? { ...c(), status: "not-finished" as const }
-                              : c();
+                          const effectiveCoin = () => {
+                            const c = coin();
+                            if (!c) return null;
+                            return coinOptimisticNotFinished() &&
+                              c.available &&
+                              c.status === "not-set-up"
+                              ? { ...c, status: "not-finished" as const }
+                              : c;
+                          };
+                          const opensUpkeepOnly = () => {
+                            const u = coinUpkeep();
+                            const c = effectiveCoin();
+                            if (!u) return false;
+                            if (!c) return true;
+                            if (u.creationBlocked) return true;
+                            if (u.status === "unknown" && !u.error) return true;
+                            return false;
+                          };
+                          const rowValue = () => {
+                            const u = coinUpkeep();
+                            const c = effectiveCoin();
+                            if (opensUpkeepOnly() && u) {
+                              return coinUpkeepValue(u, isArabic());
+                            }
+                            if (c) {
+                              if (
+                                c.available &&
+                                c.status === "live" &&
+                                u &&
+                                (u.deliveryPaused || u.deliveryHeld || u.copyNeededAfterLaunch)
+                              ) {
+                                return coinUpkeepValue(u, isArabic());
+                              }
+                              return coinValue(c, loc(), coinHasPendingAttempt());
+                            }
+                            return coinUpkeepValue(u!, isArabic());
+                          };
                           return (
                             <SettingsGroup label={coinMessage(loc(), "settingsGroupRewards")}>
                               <SettingsRow
                                 name={coinMessage(loc(), "settingsRowCoin")}
                                 onOpen={() => {
-                                  setCoinEntry("settings");
-                                  setCoinScreen("open");
+                                  setCoinUpkeepError(undefined);
+                                  setCoinReconcileResult(null);
+                                  if (opensUpkeepOnly()) {
+                                    setCoinScreen("closed");
+                                    setSettingsDetail("coin");
+                                  } else {
+                                    setCoinEntry("settings");
+                                    setCoinScreen("open");
+                                  }
                                 }}
-                                value={coinValue(
-                                  effectiveCoin(),
-                                  loc(),
-                                  coinHasPendingAttempt(),
-                                )}
+                                value={rowValue()}
                               />
                             </SettingsGroup>
                           );
-                        }}
+                        })()}
                       </Show>
                       <Show when={view()?.postingWallet || view()?.postRoom || view()?.backupCopy}>
                         <SettingsGroup label="Server">
@@ -2986,6 +3133,22 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
                 </Match>
                 <Match when={settingsDetail() === "backup" && view()?.backupCopy}>
                   {(copy) => <BackupCopyPage onBack={leaveDetail} copy={copy()} />}
+                </Match>
+                <Match when={settingsDetail() === "coin" && view()?.coinUpkeep}>
+                  {(coin) => (
+                    <CoinUpkeepPage
+                      busy={coinUpkeepBusy()}
+                      coin={coin()}
+                      error={coinUpkeepError()}
+                      onBack={leaveDetail}
+                      onCheckReturn={() => void checkReturnedCoin()}
+                      onPause={() => void setCoinDeliveryPaused(true)}
+                      onReconcile={() => void reconcileCoinDelivery()}
+                      onResume={() => void setCoinDeliveryPaused(false)}
+                      reconcileResult={coinReconcileResult()}
+                      reconciling={coinReconciling()}
+                    />
+                  )}
                 </Match>
                 <Match when={handshakeOpen() && handshake()}>
                   {(name) => (
@@ -3136,7 +3299,14 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
                         .catch(() => {})
                         .finally(() => setCoinOptimisticNotFinished(false));
                     }}
+                    onPauseDelivery={() => void setCoinDeliveryPaused(true)}
+                    onReconcileDelivery={() => void reconcileCoinDelivery()}
+                    onResumeDelivery={() => void setCoinDeliveryPaused(false)}
+                    reconcileResult={coinReconcileResult()}
+                    reconciling={coinReconciling()}
                     sendCoinAction={coinAct}
+                    upkeepBusy={coinUpkeepBusy()}
+                    upkeepError={coinUpkeepError()}
                     view={view()!}
                     wallet={props.coinWallet ?? UNREADY_COIN_LAUNCH_WALLET}
                   />

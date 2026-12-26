@@ -102,6 +102,21 @@ function makeClient(f: Awaited<ReturnType<typeof hostedWizardFixture>>) {
   );
 }
 
+/** Polls GET /api/web2/state briefly until the non-blocking beside-setup coin
+ * read settles (never blocks GET /api/web2/state itself). */
+async function waitForCoinState(
+  client: ReturnType<typeof createWeb2WizardClient>,
+  deadlineMs = 2_500,
+) {
+  const stop = Date.now() + deadlineMs;
+  let snap = await client.state();
+  while (snap.view.coin === null && Date.now() < stop) {
+    await new Promise((r) => setTimeout(r, 20));
+    snap = await client.state();
+  }
+  return snap;
+}
+
 function createServiceHarness(
   t: TestContext,
   coinDir: string,
@@ -183,11 +198,14 @@ test("a degraded or silent coin service never blocks startup, pre-live setup, or
 
   await goLive(fDegraded);
   const cDegraded = makeClient(fDegraded);
-  const snap = await cDegraded.state();
+  const snap = await waitForCoinState(cDegraded);
   assert.equal(snap.view.phase, "running");
   assert.equal(snap.view.publishing?.live, true);
   assert.equal(snap.view.coin?.available, false);
   assert.equal(snap.view.coin?.error, "coin_key_missing");
+  assert.equal(snap.view.coinUpkeep?.available, false);
+  assert.equal(snap.view.coinUpkeep?.status, "unknown");
+  assert.equal(snap.view.coinUpkeep?.error, "coin_key_missing");
 
   const refreshed = await cDegraded.send("coin-refresh", {}, snap);
   assert(refreshed.view.outcome?.action === "coin-refresh");
@@ -202,11 +220,16 @@ test("a degraded or silent coin service never blocks startup, pre-live setup, or
 
   // 2. Completely silent (hanging) port.read() never blocks startup, pre-live
   // state reads, or live state reads (served immediately from cache with
-  // background refresh), and hung actions time out without holding up shutdown.
+  // a single coalesced background refresh), and hung actions time out without
+  // holding up shutdown.
+  let silentReads = 0;
   const baseDegraded = degradedCoinOwnerPort("coin_unavailable", "test", TEST_CHAIN_ID);
   const silentPort = {
     ...baseDegraded,
-    read: () => new Promise<Web2CoinView>(() => {}),
+    read: () => {
+      silentReads++;
+      return new Promise<Web2CoinView>(() => {});
+    },
     estimate: () => new Promise<{ coins: number; days: number }>(() => {}),
   };
   const startMs = Date.now();
@@ -220,19 +243,33 @@ test("a degraded or silent coin service never blocks startup, pre-live setup, or
   });
   t.after(() => fSilent.close());
   assert.ok(Date.now() - startMs < 5_000, "startup must not wait on silent coin read");
+  assert.equal(silentReads, 0, "pre-live startup must not read coin service");
 
   const cSilent = makeClient(fSilent);
   const preStart = Date.now();
   const preState = await cSilent.state();
   assert.ok(Date.now() - preStart < 500, "pre-live state must answer immediately from cache");
   assert.equal(preState.view.phase, "empty");
+  assert.equal(silentReads, 0, "pre-live GET /api/web2/state must not read coin service");
 
   await goLive(fSilent);
   const liveStart = Date.now();
+  const immediateLive = await cSilent.state();
+  assert.ok(Date.now() - liveStart < 500, "live state must answer immediately without awaiting silent read");
+  assert.equal(immediateLive.view.coinUpkeep?.status, "unknown");
+  assert.equal(immediateLive.view.coinUpkeep?.available, false);
+  assert.equal(silentReads, 1, "one coalesced read of coin state, not two");
+
+  // Once the bounded 120 ms read deadline passes, both view.coin and
+  // view.coinUpkeep settle to unavailable without blocking GET /api/web2/state.
+  await new Promise((r) => setTimeout(r, 180));
+  const afterTimeoutStart = Date.now();
   const liveState = await cSilent.state();
-  assert.ok(Date.now() - liveStart < 500, "live state must answer immediately from cache");
+  assert.ok(Date.now() - afterTimeoutStart < 500, "post-timeout state must answer immediately from cache");
   assert.equal(liveState.view.coin?.available, false);
   assert.equal(liveState.view.coin?.error, "coin_unavailable");
+  assert.equal(liveState.view.coinUpkeep?.status, "unknown");
+  assert.equal(liveState.view.coinUpkeep?.error, "coin_unavailable");
 
   const actionStart = Date.now();
   const hungErr = await cSilent
@@ -395,10 +432,12 @@ test("full coin setup through real Wizard server + coin service + delayed single
   resolvedOwner = liveView.selection!.controller.toLowerCase() as Address;
   resolvedCommunity = liveView.selection!.communityId.toLowerCase() as Hex;
 
-  let snap = await client.state();
+  let snap = await waitForCoinState(client);
   assert.equal(snap.view.coin?.available, true);
   assert.equal(snap.view.coin?.status, "not-set-up");
   assert.equal(snap.view.coin?.stepSkipped, false);
+  assert.equal(snap.view.coinUpkeep?.available, true);
+  assert.equal(snap.view.coinUpkeep?.status, "not-set-up");
 
   // 1. Estimate uses real days.ts math (190 days) without creating coin storage.
   const est = await client.send(
@@ -423,7 +462,7 @@ test("full coin setup through real Wizard server + coin service + delayed single
 
   await f.restart();
   const afterRestartClient = makeClient(f);
-  const afterRestart = await afterRestartClient.state();
+  const afterRestart = await waitForCoinState(afterRestartClient);
   assert.equal(afterRestart.view.coin?.status, "not-set-up");
   assert.equal(afterRestart.view.coin?.stepSkipped, true);
   await assert.rejects(() => lstat(coinRootPath(coinDir)), /ENOENT/);
@@ -663,4 +702,144 @@ test("full coin setup through real Wizard server + coin service + delayed single
   assert.equal(rules.view.outcome.rules.streak, false);
   assert.equal(rules.view.coin?.coin?.perDay, 1500);
   assert.equal(rules.view.coin?.coin?.streakEnabled, false);
+  assert.equal(rules.view.coinUpkeep?.coin?.perDay, 1500);
+  assert.equal(rules.view.coinUpkeep?.coin?.streakEnabled, false);
+});
+
+test("single coin state read feeds both view.coin and view.coinUpkeep, coin-free asks nothing, and returned server blocks creation before touching disk", async (t) => {
+  // 1. Coin-free non-returned site with hasCoinStateOnDisk() === false never calls port.read()
+  //    yet populates both view.coin and view.coinUpkeep cleanly.
+  const freeDir = await makeTempDir(t, "wizard-coin-single-read-free-");
+  const freeChain = new TestCoinChain();
+  let freeOwner: Address | null = null;
+  let freeCommunity: Hex = FALLBACK_COMMUNITY;
+  const freeService = createServiceHarness(
+    t,
+    freeDir,
+    freeChain,
+    () => freeOwner,
+    () => freeCommunity,
+  );
+  let freeReadCalls = 0;
+  const countingFreePort = {
+    ...freeService.owner,
+    read: () => {
+      freeReadCalls++;
+      return freeService.owner.read();
+    },
+  };
+  const fFree = await hostedWizardFixture({
+    publishing: true,
+    scriptedInstallation: true,
+    telegram: false,
+    coin: countingFreePort,
+    hasCoinStateOnDisk: async () => false,
+  });
+  t.after(() => fFree.close());
+  const freeLive = await goLive(fFree);
+  freeOwner = freeLive.selection!.controller.toLowerCase() as Address;
+  freeCommunity = freeLive.selection!.communityId.toLowerCase() as Hex;
+  const freeClient = makeClient(fFree);
+  const freeSnap = await waitForCoinState(freeClient);
+  assert.equal(freeSnap.view.coin?.available, true);
+  assert.equal(freeSnap.view.coin?.status, "not-set-up");
+  assert.equal(freeSnap.view.coinUpkeep?.available, true);
+  assert.equal(freeSnap.view.coinUpkeep?.status, "not-set-up");
+  assert.equal(freeReadCalls, 0, "coin-free site must not call port.read()");
+
+  // 2. Returned server where chain already has a launch blocks coin-keep, coin-funds,
+  //    coin-prepare-launch, and coin-skip with input without writing coin files on disk,
+  //    while plain Skip still succeeds cleanly.
+  const retDir = await makeTempDir(t, "wizard-coin-returned-guard-");
+  const retChain = new TestCoinChain();
+  let retOwner: Address | null = null;
+  let retCommunity: Hex = FALLBACK_COMMUNITY;
+  const retService = createServiceHarness(
+    t,
+    retDir,
+    retChain,
+    () => retOwner,
+    () => retCommunity,
+  );
+  let retReadCalls = 0;
+  const countingRetPort = {
+    ...retService.owner,
+    read: () => {
+      retReadCalls++;
+      return retService.owner.read();
+    },
+  };
+  const fRet = await hostedWizardFixture({
+    publishing: true,
+    scriptedInstallation: true,
+    telegram: false,
+    returned: true,
+    coin: countingRetPort,
+    hasCoinStateOnDisk: async () =>
+      lstat(coinRootPath(retDir)).then(
+        () => true,
+        (e: NodeJS.ErrnoException) => e.code !== "ENOENT",
+      ),
+    checkReturnedCoinLaunch: async () => ({
+      address: "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+      rewards: "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+      starter: networks.test.starters[0]!,
+      signer: "0x1212121212121212121212121212121212121212",
+      name: "Harbor Lights",
+      symbol: "HARBOR",
+      launchedAt: 1_793_552_400,
+    }),
+  });
+  t.after(() => fRet.close());
+  const retLive = await goLive(fRet);
+  retOwner = retLive.selection!.controller.toLowerCase() as Address;
+  retCommunity = retLive.selection!.communityId.toLowerCase() as Hex;
+  const retClient = makeClient(fRet);
+  const retSnap = await waitForCoinState(retClient);
+  assert.equal(retSnap.view.coinUpkeep?.status, "key-missing");
+  assert.equal(retSnap.view.coinUpkeep?.creationBlocked, true);
+  assert.equal(retReadCalls, 0, "returned site without coin files must not call port.read()");
+
+  for (const [action, payload] of [
+    [
+      "coin-keep",
+      {
+        draft: {
+          name: "Second Coin",
+          symbol: "SECOND",
+          picture: "",
+          dollars: 50,
+          perDay: 1000,
+          streak: true,
+        },
+      },
+    ],
+    ["coin-funds", { dollars: 50, what: "launch" }],
+    [
+      "coin-prepare-launch",
+      {
+        wish: {
+          name: "Second Coin",
+          symbol: "SECOND",
+          picture: "",
+          dollars: 50,
+          perDay: 1000,
+          streak: true,
+        },
+      },
+    ],
+    ["coin-skip", { input: { name: "Second Draft" } }],
+  ] as const) {
+    const err = await retClient
+      .send(action, payload, retSnap)
+      .then(() => assert.fail(`expected refusal on ${action}`), (e) => e);
+    assert.equal((err as { status?: number }).status, 409);
+    assert.equal((err as { code?: string }).code, "coin_key_missing_on_return");
+  }
+  await assert.rejects(() => lstat(coinRootPath(retDir)), /ENOENT/);
+
+  // Plain Skip (no input) remains allowed and still creates zero coin files.
+  const plainRetSkip = await retClient.send("coin-skip", {}, retSnap);
+  assert.equal(plainRetSkip.view.coin?.stepSkipped, true);
+  await assert.rejects(() => lstat(coinRootPath(retDir)), /ENOENT/);
 });
