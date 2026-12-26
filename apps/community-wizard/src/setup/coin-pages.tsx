@@ -61,7 +61,9 @@ function CoinPicture(props: {
   const [broken, setBroken] = createSignal(false);
   createEffect(
     () => props.src,
-    () => setBroken(false),
+    () => {
+      setBroken(false);
+    },
   );
   const sizeClass = () =>
     props.size === "lg" ? "size-20 text-2xl" : "size-11 text-sm";
@@ -156,7 +158,7 @@ export function YourCoinPage(props: YourCoinPageProps) {
                 <IconCamera class="size-4" />
               </span>
             </button>
-            <Show when={props.pictureSrc && props.onRemovePicture}>
+            <Show when={props.pictureSrc ? props.onRemovePicture : undefined}>
               {(remove) => (
                 <button
                   class="cursor-pointer text-sm font-medium text-primary-text hover:underline"
@@ -486,7 +488,9 @@ export function AddMoneyPage(props: AddMoneyPageProps) {
   const [showWholeAddress, setShowWholeAddress] = createSignal(false);
   createEffect(
     () => props.address,
-    () => setShowWholeAddress(false),
+    () => {
+      setShowWholeAddress(false);
+    },
   );
   const { status, copy } = createClipboardCopy(
     () => props.address,

@@ -535,7 +535,7 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
             if (alive && gen === estimateGen) setEstimateLoading(false);
           });
       }, COIN_ESTIMATE_DEBOUNCE_MS);
-      onCleanup(() => window.clearTimeout(timer));
+      return () => window.clearTimeout(timer);
     },
   );
 
@@ -635,10 +635,10 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
         if (!document.hidden) void pollOnce();
       };
       document.addEventListener("visibilitychange", onVis);
-      onCleanup(() => {
+      return () => {
         window.clearInterval(timer);
         document.removeEventListener("visibilitychange", onVis);
-      });
+      };
     },
   );
 

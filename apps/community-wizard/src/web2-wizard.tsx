@@ -2869,7 +2869,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
                       </Show>
                       <Show when={coin()}>
                         {(c) => {
-                          const loc = () => (isArabic() ? "ar" : "en") as const;
+                          const loc = (): "ar" | "en" => (isArabic() ? "ar" : "en");
                           return (
                             <SettingsGroup label={coinMessage(loc(), "settingsGroupRewards")}>
                               <SettingsRow
