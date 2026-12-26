@@ -1,3 +1,4 @@
+import { fixtureOrdinaryChallenge, type OrdinaryFixture } from "./fixture-ordinary-challenge.ts";
 import { supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
 import { freeOutdatedNonce } from "./outdated-publisher-nonce.ts";
 import { earlierQuicknetPublisher, requireQuicknetAuthority } from "./quicknet-offchain-authority.ts";
@@ -418,6 +419,8 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold
   PIRATE_NAMES_PROXY_SIGNING_KEY_PEM?: string;
 }
 export interface CommunityDependencies {
+  /** Disposable Web2 requests only. No deployment or environment setting. */
+  ordinaryFixture?: OrdinaryFixture;
   deployment?: CommunityDeploymentProfile;
   /** Fresh canonical read for asynchronous publication fences; no request memo. */
   freshConfiguration?():Promise<CommunityConfig>;
@@ -1715,6 +1718,11 @@ async function communityFetchBusiness(
       checkedConfiguration(
         await (web2 && fresh ? freshAuthority(ports, deployment)() : ports.configuration()),
       );
+    if (web2 && providedPorts?.ordinaryFixture && !env.NATIVE_APPLICATION_ORIGINAL_JSON &&
+      url.pathname === "/api/auth/ordinary-challenge") {
+      return await fixtureOrdinaryChallenge(request, providedPorts.ordinaryFixture, env.DB, security,
+        () => configuration(true), ports.now ?? Date.now);
+    }
     // The bot keeps the message first and works on it later, so taking it does
     // not wait for the chain.
     if (url.pathname === "/api/telegram/webhook" && !url.search) {
