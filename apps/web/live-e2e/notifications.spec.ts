@@ -68,7 +68,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Your dance passed2hNew",
       "Your dance didn't pass1dNew",
       "The prize drawing isn’t working. The site keeps trying.2dNew",
-      "Removing old practice history isn’t working. The site keeps trying. Reason: practice_cleanup_unfinished_take_incomplete.2dNew",
+      "Removing old practice history isn’t working. The site keeps trying. An unfinished take is missing its ticket or song.2dNew",
       "2 dances to review. The first expires in 4 days.2dNew",
       "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.2dNew",
       "No backup for two days. Ask your server operator.2dNew",
@@ -97,7 +97,7 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
       "Your dance passed2h",
       "Your dance didn't pass1d",
       "The prize drawing isn’t working. The site keeps trying.2d",
-      "Removing old practice history isn’t working. The site keeps trying. Reason: practice_cleanup_unfinished_take_incomplete.2d",
+      "Removing old practice history isn’t working. The site keeps trying. An unfinished take is missing its ticket or song.2d",
       "2 dances to review. The first expires in 4 days.2d",
       "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.2d",
       "No backup for two days. Ask your server operator.2d",
@@ -185,6 +185,24 @@ test("the bell of a page that stays open gets its dot by itself", async ({ page 
   }));
   await page.clock.fastForward(5 * 60_000);
   await expect(dot).toBeVisible();
+});
+
+test("an open Notifications page reads again after five minutes and shows a new prize", async ({ page }) => {
+  await page.clock.install();
+  await serve(page, true, false, true, "strict-origin", { ...options(), notifications: [] });
+  const firstRead = page.waitForResponse(`${origin}/api/notifications`);
+  await page.goto(origin + "/#/notifications");
+  await (await firstRead).finished();
+  await expect(page.getByText("Nothing yet", { exact: true })).toBeVisible();
+  await page.route(`${origin}/api/notifications`, (route) => route.fulfill({
+    json: { schema: "pirate.community-notifications/1", communityId, items: [items()[0]!] },
+  }));
+  const secondRead = page.waitForResponse(`${origin}/api/notifications`);
+  await page.clock.fastForward(5 * 60_000);
+  await (await secondRead).finished();
+  await expect(page.getByRole("list", { name: "Activity" }).getByRole("listitem")).toHaveText([
+    "You won 12.5 test USDm1hNew",
+  ]);
 });
 
 test("dances that were already shown give no dot once the newest is judged", async ({ page }) => {

@@ -27,44 +27,16 @@ function hiddenRefs(authorId: string, body: Record<string, unknown>): MediaRefs 
     : undefined;
 }
 
-// Display only. The write checks fresh controller authority independently.
-async function isController(
-  communityId: string,
-  wallet: string,
-  signal: AbortSignal,
-) {
-  if (
-    typeof wallet !== "string" ||
-    !/^0x[0-9a-fA-F]{40}$/.test(wallet) ||
-    /^0x0{40}$/.test(wallet)
-  )
-    return false;
-  const response = await fetch("/.well-known/pirate-community.json", {
-    cache: "no-store",
-    credentials: "omit",
-    redirect: "error",
-    signal,
-  });
-  if (!response.ok) return false;
-  const config = await response.json();
-  return (
-    typeof config.schema === "string" &&
-    /^pirate\.community-config\/[1-4]$/.test(config.schema) &&
-    config.communityId === communityId &&
-    config.app?.origin === location.origin &&
-    typeof config.controller === "string" &&
-    config.controller.toLowerCase() === wallet.toLowerCase()
-  );
-}
-
-/** Keyed by the signed-in viewer and the public profile under review. */
+/** Keyed by the signed-in viewer and the public profile under review.
+ * Session operator is display-only; every operator route checks current
+ * controller authority live on the server. */
 export function ProfileModeration(props: {
-  session: { mossAddress: string; csrf: string };
+  session: { csrf: string; operator?: boolean };
   member: PublicProfile;
   client: ProfileClient;
   refresh: () => void;
 }) {
-  const [allowed, setAllowed] = createSignal(false);
+  const [allowed, setAllowed] = createSignal(props.session.operator === true);
   const [pending, setPending] = createSignal(false);
   const [selection, setSelection] = createSignal<{
     slot: Slot;
@@ -77,12 +49,6 @@ export function ProfileModeration(props: {
   const subject = () => (blocked() ? hidden() : undefined) ?? props.member;
   const abort = new AbortController();
   const { signal } = abort;
-  const checkRole = () =>
-    isController(
-      props.member.communityId,
-      props.session.mossAddress,
-      signal,
-    ).catch(() => false);
   onCleanup(() => abort.abort());
 
   // Signal updates are batched. Lock before a second click can dispatch.
@@ -122,15 +88,14 @@ export function ProfileModeration(props: {
   }
 
   onSettled(() => {
-    void checkRole().then(async (ok) => {
-      if (signal.aborted) return;
-      setAllowed(ok);
-      if (!ok) return;
-      const state = await block().catch(() => undefined);
-      if (signal.aborted || !state) return;
-      setBlocked(state.blocked);
-      setHidden(state.media);
-    });
+    if (!allowed()) return;
+    void block()
+      .then((state) => {
+        if (signal.aborted) return;
+        setBlocked(state.blocked);
+        setHidden(state.media);
+      })
+      .catch(() => undefined);
   });
 
   async function toggleBlock() {
@@ -156,18 +121,10 @@ export function ProfileModeration(props: {
     setBusy(true);
     try {
       const shown = subject();
-      const [current, fresh] = await Promise.all([
-        checkRole(),
-        blocked()
-          ? block().then((state) => (state.blocked ? state.media : undefined))
-          : props.client.public(shown.authorId, signal),
-      ]);
+      const fresh = blocked()
+        ? await block().then((state) => (state.blocked ? state.media : undefined))
+        : await props.client.public(shown.authorId, signal);
       if (signal.aborted) return;
-      if (!current) {
-        setAllowed(false);
-        toast.error("Couldn’t check your access");
-        return;
-      }
       const ref = fresh && target(fresh, slot);
       if (
         !fresh ||

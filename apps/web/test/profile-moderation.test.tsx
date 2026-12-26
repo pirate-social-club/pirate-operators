@@ -14,12 +14,7 @@ const viewer = {
   csrf: "fixture-session",
   publisher: true,
   liveHost: true,
-};
-const config = {
-  schema: "pirate.community-config/4",
-  communityId,
-  app: { origin: location.origin },
-  controller: viewer.mossAddress.toLowerCase(),
+  operator: true as const,
 };
 const path = "/api/public/authors/" + authorId;
 const avatar = path + "/media/avatar/" + "a".repeat(64) + ".png";
@@ -45,7 +40,7 @@ afterEach(() => {
 
 function mount(
   options: {
-    config?: typeof config;
+    operator?: boolean;
     profile?: typeof member;
     anonymous?: boolean;
     ownerId?: string;
@@ -54,7 +49,12 @@ function mount(
     blockRead?: () => Response | Promise<Response>;
   } = {},
 ) {
-  const [session, setSession] = createSignal(options.anonymous ? null : viewer);
+  const initialSession = options.anonymous
+    ? null
+    : options.operator === false
+      ? { ...viewer, operator: undefined }
+      : viewer;
+  const [session, setSession] = createSignal<typeof initialSession>(initialSession);
   const [refresh, setRefresh] = createSignal(0);
   const writes: (RequestInit & { url: string })[] = [];
   const state = {
@@ -77,8 +77,6 @@ function mount(
           profile: { ...member, authorId: options.ownerId ?? viewer.authorId },
           capabilities: { metadata: true, publicMedia: true, handles: false },
         });
-      case "/.well-known/pirate-community.json":
-        return Response.json(options.config ?? config);
       case "/api/profile/operator/block/" + authorId:
         return options.blockRead
           ? options.blockRead()
@@ -152,9 +150,7 @@ function mount(
 
 test.each([
   { anonymous: true },
-  { config: { ...config, controller: "0x" + "b".repeat(40) } },
-  { config: { ...config, communityId: viewer.authorId } },
-  { config: { ...config, app: { origin: "https://other.invalid" } } },
+  { operator: false },
   { ownerId: authorId },
   { profile: { ...member, revision: 0 } },
   {
@@ -300,7 +296,7 @@ test("Block and Unblock each send one command and show the state after it", asyn
 
 test("only the controller sees Block, and only for an account that can be blocked", async () => {
   const first = mount({
-    config: { ...config, controller: "0x" + "b".repeat(40) },
+    operator: false,
     blocked: false,
   });
   await vi.waitFor(() =>
