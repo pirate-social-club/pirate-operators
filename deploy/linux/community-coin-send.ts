@@ -196,11 +196,21 @@ export function createCoinSendController(
     return book;
   }
 
+  function hasMemberSendsTable(db: CoinStorageHandle["db"]): boolean {
+    const row = db
+      .prepare(
+        "select 1 as yes from sqlite_schema where type = 'table' and name = 'member_sends'",
+      )
+      .get();
+    return row !== undefined;
+  }
+
   async function runPeriodicTick(): Promise<number> {
     if (input.isClosed()) return 0;
     const session = await input.existingSession().catch(() => null);
     if (!session || session.program.coin()?.state !== "live") return 0;
     if (!session.program.sendChain) return 0;
+    if (!hasMemberSendsTable(session.storage.db)) return 0;
     const book = openBook(session.storage, session.program);
     // Avoid entering the queue or making any RPC call when nothing waits on finality.
     if (!book.hasUnfinalized()) return 0;
@@ -208,6 +218,7 @@ export function createCoinSendController(
       if (input.isClosed()) return 0;
       const fresh = await input.existingSession();
       if (!fresh || fresh.program.coin()?.state !== "live") return 0;
+      if (!hasMemberSendsTable(fresh.storage.db)) return 0;
       const activeBook = openBook(fresh.storage, fresh.program);
       if (!activeBook.hasUnfinalized()) return 0;
       return await activeBook.recheckAllUnfinalized();
@@ -339,6 +350,7 @@ export function createCoinSendController(
     async recheckOnView(storage, program, member, wallet) {
       if (input.isClosed() || !program.sendChain) return;
       if (program.coin()?.state !== "live") return;
+      if (!hasMemberSendsTable(storage.db)) return;
       const book = openBook(storage, program);
       if (!book.hasUnfinalized(member, wallet)) return;
       try {

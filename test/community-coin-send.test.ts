@@ -1682,7 +1682,8 @@ test("real Anvil 6343 with compiled OneAtATime, Coin, and Whole: exact batch, an
   assert.equal(expiredAfterReorg.finalized, false);
 
   // Advance finalizedHeight to current head -> expiredAfterReorg finalizes!
-  finalizedHeight = await pub.getBlockNumber();
+  finalizedHeight = await pub.getBlockNumber({ cacheTime: 0 });
+  assert.ok(finalizedHeight >= BigInt(expiredAfterReorg.resultBlock!));
   const finalizedNotSent = await book.press({
     member: MEMBER_1,
     wallet: memberWallet,
