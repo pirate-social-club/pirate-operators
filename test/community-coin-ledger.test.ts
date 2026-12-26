@@ -357,7 +357,7 @@ test("no day twice: replaying a day up to recovery day deducts from recovered fi
   for (let d = 0; d < 6; d++) b.complete(did(C, d), PLENTY);
   const c0 = b.next(C);
   b.takeOver([c0]);
-  b.markDone(c0.id, 9100 + 1600 + 5000);
+  b.markDone(c0.id, 7500 + 1600 + 5000);
   assert.deepEqual(b.settleReturn("ret-1", 6), [{ returnId: "ret-1", member: C, day: 6, coins: 6600 }]);
   const d6 = b.complete(did(C, 6), PLENTY);
   assert.deepEqual([d6.coins, d6.bonus, b.due(C)], [1600, 5000, 0]);

@@ -31,13 +31,13 @@
       "source": "test/program/ledger.test.ts",
       "sourceSha256": "e053f78e58b4f52499e212448bff714b0e7961c56bea60e51aeed6e203066da1",
       "destination": "test/community-coin-ledger.test.ts",
-      "sha256": "e30a34de672319fdd0912a1c673e63781b47bf6aa674370a4c5f8d922df719a5"
+      "sha256": "c024a7e59bc8a3e44648b4e574144f9b41483e8f05df6c68a8826360507b6aaf"
     },
     {
       "source": "test/program/coin.test.ts",
       "sourceSha256": "ca7842c080020435c10bb17622520abdfc7c336d7d2a0f1013ae34d6e3f89878",
       "destination": "test/community-coin-coin.test.ts",
-      "sha256": "7a3d7adb23323eab7c54aecd0a89ee9450f28e6d50313d7d5a15796e6b1edcc8"
+      "sha256": "1157f1bdcb3585da3d6263be8b42bceec3dfaf85d67fb04b19cb0950d78f7d9b"
     },
     {
       "source": "test/program/calls.test.ts",

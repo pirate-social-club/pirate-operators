@@ -404,18 +404,18 @@ test("returned site sequences: same-day replay brings nothing new, unsettled sen
     const d2 = await ret.complete({ member: A, activity: "study", source: "seq2b-d2", at: at(2) });
     assert.equal(d2.coins, 1000);
     assert.deepEqual(ret.ledger.recovered(A), [{ returnId: "ret-seq2b", member: A, day: 1, coins: 1100 }]);
-    ret.scanned(A, address(22), "palm of a", at(2));
-    assert.equal(await ret.deliver(A), true);
-    assert.equal(p.held_.get(address(22)), 3100);
-    ret.close();
-
-    // Re-scanning a DIFFERENT wallet is refused with send_taken.
+    // Re-scanning a DIFFERENT wallet is refused with send_taken (tested before ret adds n=1).
     const bad = make(`${file}.conflict`); bad.returnId = "ret-seq2b";
     await bad.complete({ member: A, activity: "study", source: "seq2b-d2-bad", at: at(2) });
     bad.scanned(A, address(33), "palm of a", at(2));
     await assert.rejects(bad.deliver(A), /send_taken/);
     assert.equal(p.held_.get(address(33)) ?? 0, 0);
     bad.close();
+
+    ret.scanned(A, address(22), "palm of a", at(2));
+    assert.equal(await ret.deliver(A), true);
+    assert.equal(p.held_.get(address(22)), 3100);
+    ret.close();
   }
 
   // Sequence 2c (DECISION #1): conflicting wallet leaves that member out alone,
