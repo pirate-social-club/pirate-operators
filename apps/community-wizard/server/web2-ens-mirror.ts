@@ -149,6 +149,15 @@ export type Web2EnsMirrorOutcome =
       checkedAt: number;
     };
 
+// Only the synthetic proposal can supply positive evidence of an empty key.
+// No provider error or missing path maps to this value.
+const ABSENT = "authoritative-absence";
+interface FirstObservation {
+  target: string;
+  pin: string;
+  conflict?: true;
+}
+
 interface PersistedEnsMirrorJournal {
   schema: "pirate.web2-ens-mirror-original/1";
   revision: number;
@@ -159,7 +168,7 @@ interface PersistedEnsMirrorJournal {
   publicationPin?: string;
   // Before the first switch there is no transition on which to record a hold.
   targetConflict?: true;
-  pendingWrite?: { ipns: string; rootCid: string; startedAt: number; refreshed?: true };
+  pendingWrite?: { ipns: string; rootCid: string; startedAt: number; refreshed?: true; first?: FirstObservation };
   // Each pin binds the signed admission (including name, receipt and archive),
   // installation, publisher custody, trust and IPNS key. Keep both after success.
   transition?: {
@@ -213,6 +222,11 @@ export interface Web2EnsMirrorInputs {
   mirrorAdmission?: MirrorAdmissionVerifier;
   verifyAdmission?: () => Promise<void>;
   provider?: EnsListenerProvider;
+  /** Disabled proposal. Only synthetic transports supply this observation.
+   * The installed host has no such input or provider mapping. */
+  syntheticFirstWrite?: {
+    authoritativeAbsence(ipns: string): Promise<{ kind: typeof ABSENT; ipns: string } | undefined>;
+  };
   fetcher?: typeof fetch;
   clock?: () => number;
   renewal?: EnsMirrorRenewalSchedulerOptions;
@@ -330,11 +344,23 @@ export function savedEnsMirror(raw: unknown): PersistedEnsMirrorJournal {
   let pendingWrite: PersistedEnsMirrorJournal["pendingWrite"];
   if (row.pendingWrite !== undefined) {
     const pending = object(row.pendingWrite);
-    exact(pending, ["ipns", "rootCid", "startedAt", ...(pending.refreshed === true ? ["refreshed"] : [])]);
+    exact(pending, ["ipns", "rootCid", "startedAt", ...(pending.refreshed === true ? ["refreshed"] : []),
+      ...(pending.first !== undefined ? ["first"] : [])]);
     const ipns = canonicalBareIpnsKey(pending.ipns, changed);
     insist(Number.isSafeInteger(pending.startedAt) && (pending.startedAt as number) > 0 &&
       ipns === (published?.ipns ?? createdIpns ?? ipns), changed, 503);
     pendingWrite = { ipns, rootCid: canonicalBareCid(pending.rootCid, changed), startedAt: pending.startedAt as number };
+    if (pending.first !== undefined) {
+      const first = object(pending.first);
+      exact(first, ["target", "pin", ...(first.conflict === true ? ["conflict"] : [])]);
+      insist(!published && ens && communityId && canonicalOrigin &&
+        typeof first.pin === "string" && SHA256_HEX_RE.test(first.pin) &&
+        (first.target !== ABSENT || createdIpns === ipns), changed, 503);
+      pendingWrite.first = {
+        target: first.target === ABSENT ? ABSENT : canonicalBareCid(first.target, changed),
+        pin: first.pin, ...(first.conflict === true ? { conflict: true as const } : {}),
+      };
+    }
     if (pending.refreshed === true) {
       insist(publicationPin && published?.rootCid === pendingWrite.rootCid, changed, 503);
       pendingWrite.refreshed = true;
@@ -512,7 +538,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
       writers.delete(directory);
     }
   }
-  const nameConflict = state.publicationPin && ensConfig.ens !== state.ens;
+  const nameConflict = (state.publicationPin || state.pendingWrite?.first) && ensConfig.ens !== state.ens;
   // The signed name wins over a saved one. An old check says nothing about it.
   if (ensConfig.ens !== undefined && state.ens !== ensConfig.ens)
     state = { ...state, ens: ensConfig.ens, check: null };
@@ -667,10 +693,25 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     return state.transition?.to === receipt.rootCid ? state.transition : undefined;
   }
 
+  const proposal = input.syntheticFirstWrite;
+  function proposingFirstWrite() {
+    return proposal && !state.published && (!state.pendingWrite || state.pendingWrite.first);
+  }
+
+  // Unlike normal renewals, a first retry must match even the policy generation.
+  function firstPin(pagePin: string, target: string) {
+    insist(input.listenerPolicies, INVALID_POLICY, 409);
+    return canonicalDigest({ pagePin, target, policy: input.listenerPolicies.installed.policy.body });
+  }
+
   // Only a publication made under its verified policy can authorize the
   // two-page path. Never derive the old pin from whatever is installed now.
   async function verifyPages(switching: boolean, checkArchive = false) {
     const pages = input.listenerPolicies;
+    const pending = state.pendingWrite;
+    if (pending?.first || proposingFirstWrite()) {
+      insist(proposal && pages && input.fetcher && ensConfig.ens, INVALID_POLICY, 409);
+    }
     if (!pages && !switching && !state.publicationPin) return;
     insist(pages && input.lease && !input.provider && !nameConflict, INVALID_POLICY, 409);
     // Load the host verifier only for the policy-backed path.
@@ -701,6 +742,12 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     insist(isDeepStrictEqual(current.admission.receipt, receipt) &&
       isDeepStrictEqual(current.admission.ensConfig, ensConfig), INVALID_POLICY, 409);
     const published = state.published;
+    if (proposingFirstWrite()) {
+      if (pending?.first) {
+        insist(pending.first.pin === firstPin(current.pin(pending.ipns), pending.first.target), INVALID_POLICY, 409);
+      }
+      await readAdmittedCar(current.admission);
+    }
     if (switching) {
       insist(published && retained && state.publicationPin &&
         ensConfig.expectedIpns === published.ipns && !ensConfig.allowCreate, INVALID_POLICY, 409);
@@ -775,7 +822,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
 
   // Reserve under the writer lock after provider preflight. A verified
   // refresh unlocks the owner's choice without erasing an earlier timeout.
-  function reserve(rootCid: string, destinationPin?: string) {
+  function reserve(rootCid: string, destinationPin?: string, first?: FirstObservation) {
     return async (ipns: string) => {
       const { published, pendingWrite, publicationPin } = state;
       const next = { ...state, revision: state.revision + 1 };
@@ -792,7 +839,11 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         if (!transition) next.pendingWrite = undefined;
       } else {
         insist(!pendingWrite || (pendingWrite.ipns === ipns && pendingWrite.rootCid === rootCid), UNCONFIRMED, 409);
-        next.pendingWrite = { ipns, rootCid, startedAt: pendingWrite?.startedAt ?? clock() };
+        next.pendingWrite = { ipns, rootCid, startedAt: pendingWrite?.startedAt ?? clock(), first };
+        if (first) {
+          next.communityId = receipt.expectedCommunityId;
+          next.canonicalOrigin = receipt.canonicalOrigin;
+        }
       }
       await persist(next);
       state = next;
@@ -800,11 +851,43 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     };
   }
 
+  // Reserve before a possible archive import, then check again immediately
+  // before dispatch. Never infer a starting point for an older reservation.
+  async function guardFirstWrite(token: string, ipns: string, pin: (ipns: string) => string) {
+    insist(proposal, INVALID_POLICY, 409);
+    const proof = state.createdIpns === ipns && ensConfig.allowCreate && !ensConfig.expectedIpns
+      ? await proposal.authoritativeAbsence(ipns) : undefined;
+    let target: string;
+    if (proof !== undefined) {
+      if (!isDeepStrictEqual(proof, { kind: ABSENT, ipns })) throw new Error("ens_filebase_invalid_response");
+      target = ABSENT;
+    } else {
+      const path = await readEnsListenerTarget({
+        token, expectedIpns: ipns, keyLabel: ensConfig.keyLabel, fetcher: input.fetcher,
+      });
+      if (!path.startsWith("/ipfs/")) throw new Error("ens_filebase_invalid_response");
+      try {
+        target = canonicalBareCid(path.slice(6));
+      } catch {
+        throw new Error("ens_filebase_invalid_response");
+      }
+    }
+    const pending = state.pendingWrite;
+    if (!pending) {
+      await reserve(receipt.rootCid, undefined, { target, pin: firstPin(pin(ipns), target) })(ipns);
+      return;
+    }
+    insist(pending.first && pending.ipns === ipns && pending.rootCid === receipt.rootCid, UNCONFIRMED, 409);
+    if (target !== receipt.rootCid && (pending.first.conflict || target !== pending.first.target)) {
+      throw new Error("ens_ipns_target_changed");
+    }
+  }
+
   // Keep the original timeout. Only a pinned publication can release the
   // hold on switching pages, even after a successful same-page refresh.
   function afterRefresh(prior: PersistedEnsMirrorJournal["pendingWrite"], rootCid: string, publicationPin?: string) {
     if (prior?.rootCid !== rootCid) return undefined;
-    return publicationPin ? { ...prior, refreshed: true as const } : prior;
+    return publicationPin ? { ...prior, first: undefined, refreshed: true as const } : prior;
   }
 
   function blocked(rootCid: string): boolean {
@@ -959,8 +1042,11 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         let effectivePinnedIpns = pinnedIpns;
         let result: unknown;
         try {
-          result = await input.ipnsCredential.useIpnsToken(async (token) =>
-            provider.publishEnsListener({
+          result = await input.ipnsCredential.useIpnsToken(async (token) => {
+            const guard = pin && proposingFirstWrite()
+              ? (ipns: string) => guardFirstWrite(token, ipns, pin) : undefined;
+            if (pinnedIpns) await guard?.(pinnedIpns);
+            return provider.publishEnsListener({
               token,
               car,
               carSha256: receipt.carSha256,
@@ -969,10 +1055,13 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
               ...(pinnedIpns !== undefined ? { expectedIpns: pinnedIpns } : {}),
               allowCreate,
               allowLostPublishRecovery: !pin && !isSamePointerRepublish,
-              expectedCurrentRootCid: needsBoth ? transition?.from ?? previous.rootCid :
+              expectedCurrentRootCid: guard ? undefined : needsBoth ? transition?.from ?? previous.rootCid :
                 pin || state.targetConflict || priorWrite ? previous?.rootCid ?? priorWrite?.rootCid : undefined,
               allowCurrentDestination: needsBoth && !!transition,
-              beforePublish: pin ? reserve(receipt.rootCid, switching ? pin(previous.ipns) : undefined) : assertCurrent,
+              beforePublish: guard ? async ipns => {
+                await guard(ipns);
+                await assertCurrent();
+              } : pin ? reserve(receipt.rootCid, switching ? pin(previous.ipns) : undefined) : assertCurrent,
               onKeyCreated: async (rawIpns) => {
                 let createdIpns: string;
                 try {
@@ -1007,13 +1096,22 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
                   await persist(nextCreated);
                   state = nextCreated;
                 }
+                await guard?.(createdIpns);
               },
               ...(input.fetcher ? { fetcher: input.fetcher } : {}),
-            }),
-          );
+            });
+          });
         } catch (error) {
-          // Before the first success the reservation itself guards the retry.
-          if (previous && targetChanged(error)) {
+          const pending = state.pendingWrite;
+          if (pending?.first && !pending.first.conflict && targetChanged(error)) {
+            // A disagreement (including a mismatched readback) permanently
+            // removes the starting target as an alternative to A.
+            const next = { ...state, revision: state.revision + 1, pendingWrite: {
+              ...pending, first: { ...pending.first, conflict: true as const },
+            } };
+            await persist(next);
+            state = next;
+          } else if (previous && targetChanged(error)) {
             targetIssue = "unconfirmed";
             await holdTargetConflict();
           }
