@@ -735,7 +735,7 @@ test("Study, Karaoke, and Dance qualification and atomic receipt insertion rules
   const seedActiveWithAssessedAttempt = async (opts: {
     requestId: string;
     attemptId: string;
-    lines: number;
+    remaining: 1 | 2;
     startedAt: number;
     expiresAt?: number;
     completedAt: number;
@@ -746,13 +746,27 @@ test("Study, Karaoke, and Dance qualification and atomic receipt insertion rules
     };
   }) => {
     const rawStore = new StudyLessonStore(db);
-    const items = Array.from({ length: opts.lines }, (_, i) => makeLine(i + 1));
-    const base = newLesson(song, items, opts.startedAt);
+    const fourLines = [1, 2, 3, 4].map(makeLine);
+    const resolvedCount = 4 - opts.remaining;
+    const base = newLesson(song, fourLines, opts.startedAt);
     const state: LessonState = {
       ...base,
+      items: base.items.map((item, idx) =>
+        idx < resolvedCount
+          ? {
+              ...item,
+              presentations: 1,
+              lastQueueOrdinal: idx,
+              mastered: true,
+              resolved: true,
+              firstPassOutcome: "correct" as const,
+            }
+          : item,
+      ),
+      presentationCount: resolvedCount,
       ...(opts.expiresAt !== undefined ? { expiresAt: opts.expiresAt } : {}),
       ...(opts.extraState ?? {}),
-      currentIndex: 0,
+      currentIndex: resolvedCount,
       currentAttemptId: opts.attemptId,
       takeNumber: 1,
     };
@@ -770,7 +784,7 @@ test("Study, Karaoke, and Dance qualification and atomic receipt insertion rules
         owner.accountId,
         owner.communityId,
         `req-${opts.attemptId}`,
-        JSON.stringify(items[0]),
+        JSON.stringify(fourLines[resolvedCount]),
         "script_aware_token_phonetic_v5",
         opts.startedAt,
         opts.completedAt,
@@ -778,7 +792,7 @@ test("Study, Karaoke, and Dance qualification and atomic receipt insertion rules
         "0x" + "aa".repeat(32),
         1200,
         row.lesson_id,
-        1,
+        resolvedCount + 1,
         1,
         JSON.stringify({ correct: true, scoreBps: 10000, rerecordReason: null }),
         null,
@@ -889,7 +903,7 @@ test("Study, Karaoke, and Dance qualification and atomic receipt insertion rules
   const v5Active = await seedActiveWithAssessedAttempt({
     requestId: "req-study-v5-active-01",
     attemptId: "att-v5-active-1",
-    lines: 2,
+    remaining: 2,
     startedAt: nowMs - 5000,
     completedAt: nowMs - 1000,
     extraState: v5Extra,
@@ -908,7 +922,7 @@ test("Study, Karaoke, and Dance qualification and atomic receipt insertion rules
   const v5Done = await seedActiveWithAssessedAttempt({
     requestId: "req-study-v5-done-0001",
     attemptId: "att-v5-done-1",
-    lines: 1,
+    remaining: 1,
     startedAt: nowMs - 5000,
     completedAt: nowMs,
     extraState: v5Extra,
@@ -959,7 +973,7 @@ test("Study, Karaoke, and Dance qualification and atomic receipt insertion rules
   const v4WebRow = await seedActiveWithAssessedAttempt({
     requestId: "req-study-v4-web-00001",
     attemptId: "att-v4-web-1",
-    lines: 1,
+    remaining: 1,
     startedAt: nowMs - 5000,
     completedAt: nowMs,
     publication: {
@@ -1004,7 +1018,7 @@ test("Study, Karaoke, and Dance qualification and atomic receipt insertion rules
   const tgRow = await seedActiveWithAssessedAttempt({
     requestId: "req-study-tg-linked-01",
     attemptId: "att-tg-linked-1",
-    lines: 1,
+    remaining: 1,
     startedAt: nowMs - 5000,
     completedAt: nowMs,
     extraState: {
@@ -1048,7 +1062,7 @@ test("Study, Karaoke, and Dance qualification and atomic receipt insertion rules
   const recWebRow = await seedActiveWithAssessedAttempt({
     requestId: "req-study-recover-web1",
     attemptId: "att-recover-web-1",
-    lines: 1,
+    remaining: 1,
     startedAt: nowMs - 10_000,
     expiresAt: nowMs - 1_000,
     completedAt: nowMs - 2_000,
@@ -1063,7 +1077,7 @@ test("Study, Karaoke, and Dance qualification and atomic receipt insertion rules
   const recTgRow = await seedActiveWithAssessedAttempt({
     requestId: "req-study-recover-tg01",
     attemptId: "att-recover-tg-1",
-    lines: 1,
+    remaining: 1,
     startedAt: nowMs - 10_000,
     expiresAt: nowMs - 1_000,
     completedAt: nowMs - 2_000,
@@ -1112,7 +1126,7 @@ test("Study, Karaoke, and Dance qualification and atomic receipt insertion rules
       return receipt ? coinReceiptInsertIfChangedStatement(db, receipt) : null;
     },
   });
-  const casBase = newLesson(song, [makeLine(1)], nowMs - 5000);
+  const casBase = newLesson(song, [1, 2, 3, 4].map(makeLine), nowMs - 5000);
   const casCreated = await casStore.create(
     owner,
     "req-study-cas-race-001",
