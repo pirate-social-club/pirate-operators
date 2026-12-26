@@ -625,6 +625,11 @@ export function MediaFeed(props: {
     setHasMore(cursor !== null);
     setReading("stopped");
   }
+  function retry() {
+    if (!stale()) return void read();
+    settled();
+    void renew(Math.max(0, keptUntil - performance.now()));
+  }
   /** Takes everything off the screen and out of memory. */
   function empty() {
     settled();
@@ -848,7 +853,7 @@ export function MediaFeed(props: {
             error
             tone="failed"
             title="Couldn’t load the feed"
-            primaryAction={{ label: "Try again", onClick: () => void read() }}
+            primaryAction={{ label: "Try again", onClick: retry }}
           />
         </div>
       </Show>
@@ -907,11 +912,7 @@ export function MediaFeed(props: {
             <Button
               size="sm"
               variant="secondary"
-              onClick={() => {
-                if (!stale()) return void read();
-                settled();
-                void renew(Math.max(0, keptUntil - performance.now()));
-              }}
+              onClick={retry}
             >
               {reading() === "failed" ? "Try again" : "Load more"}
             </Button>
