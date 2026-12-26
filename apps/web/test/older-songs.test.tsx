@@ -22,10 +22,11 @@ import { createCommunityVideoPorts } from "../src/media/community-video-ports.ts
 import { SongPicker } from "../src/media/reference/src/features/posts/post-composer/song-picker.tsx";
 import { ProfileActivity } from "../src/shell/reference/profile-activity.tsx";
 
+const connect = vi.hoisted(() => vi.fn());
 vi.mock("@megaeth-labs/wallet-sdk", () => ({ mega: {
   initialise: async () => {},
   status: async () => ({ status: "disconnected" }),
-  connect: async () => ({ status: "connected", address: "0x" + "4".repeat(40) }),
+  connect,
   signMessage: async () => ({ status: "success", signature: "simulated" }),
 } }));
 
@@ -156,6 +157,7 @@ const soon = (check: () => void) => vi.waitFor(check, { timeout: 30_000, interva
 const quiet = () => new Promise((done) => setTimeout(done, 300));
 
 beforeEach(() => {
+  connect.mockReset().mockResolvedValue({ status: "connected", address: "0x" + "4".repeat(40) });
   // jsdom has no scrollTo. A shared link scrolls to its opening video.
   HTMLElement.prototype.scrollTo = function (this: HTMLElement, options?: ScrollToOptions | number) {
     this.scrollTop = typeof options === "object" ? options.top ?? 0 : 0;
@@ -610,6 +612,54 @@ test.each([
     else expect(host.querySelector(`[data-media-post="${clipId(10)}"] video`)).toBeTruthy();
   }
   expect(lookedUpSongs).toEqual([postId(1)]);
+});
+
+// A delayed song must not reopen a separate connection after the listener cancels it.
+test.each(["study", "karaoke"])("signed-out Home practice after cancelling a separate sign-in (%s)", async (action) => {
+  prepareVideoHome();
+  clips = [1, 9];
+  clipSongPostId = (at) => postId(at);
+  let cancel!: () => void, releaseSong!: () => void;
+  const prompt = new Promise<void>((resolve) => { cancel = resolve; });
+  const older = new Promise<void>((resolve) => { releaseSong = resolve; });
+  connect.mockImplementation(async () => {
+    await prompt;
+    return { status: "cancelled" };
+  });
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
+    const response = await answer(input, init);
+    if (path === `/api/public/posts/${postId(1)}`) await older;
+    return response;
+  });
+  await open("/#/");
+  const clip = () => host.querySelector(`[role="region"][aria-label="Videos"] [data-media-post="${clipId(1)}"]`);
+  const playing = () => expect(clip()?.querySelector('[aria-label="Pause video"]')).toBeTruthy();
+  await soon(playing);
+  location.hash = "#/community";
+  await soon(() => expect(posts()).toContain(10));
+  refuseClips = "0";
+  location.hash = "#/";
+  await soon(() => expect(host.querySelector("[data-refresh-notice]")).toBeTruthy());
+  await soon(playing);
+
+  const retained = clip()!, home = location.href;
+  const pushed = vi.spyOn(history, "pushState");
+  retained.querySelector<HTMLButtonElement>(`[data-feed-action="${action}"]`)!.click();
+  await soon(() => expect(lookedUpSongs).toEqual([postId(1)]));
+  expect(connect).not.toHaveBeenCalled();
+  tab("Sign in").click();
+  await soon(() => expect(connect).toHaveBeenCalledTimes(1));
+  await soon(() => expect(retained.isConnected).toBe(false));
+  await soon(playing);
+  cancel();
+  await soon(() => expect(tab("Sign in").disabled).toBe(false));
+  releaseSong();
+  await quiet();
+  expect(connect).toHaveBeenCalledTimes(1);
+  expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+  expect(location.href).toBe(home);
+  expect(pushed).not.toHaveBeenCalled();
 });
 
 // The connection prompt has closed but the challenge is still on its way.
