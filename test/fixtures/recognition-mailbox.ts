@@ -5,6 +5,7 @@ import {
   canonicalPath,
   canonicalRequestBody,
 } from "../../packages/recognition/canonical-protocol.ts";
+import { collectorFrames, collectorRelay } from "../../packages/recognition/collector-stream.ts";
 
 interface Question {
   request: Request;
@@ -28,9 +29,11 @@ export function recognitionMailbox(site: CommunityConfig, channel: symbol, capac
   const pinned = structuredClone(site);
   const lifetime = new AbortController();
   const active = new Map<string, { audio: boolean; waiting?: Question }>();
+  const relay = collectorRelay();
   let busy = 0;
 
   return {
+    get stats() { return { ...relay.stats, active: busy }; },
     close() { lifetime.abort(); },
     async transport(request: Request): Promise<Response> {
       const signal = AbortSignal.any([request.signal, lifetime.signal]);
@@ -43,6 +46,11 @@ export function recognitionMailbox(site: CommunityConfig, channel: symbol, capac
       const reply = Promise.withResolvers<Response>();
       const abort = () => reply.reject(signal.reason);
       let admitted: string | undefined;
+      let answered = false;
+      function release() {
+        if (admitted) active.delete(admitted);
+        busy--;
+      }
       try {
         const wire = await canonicalRequestBody({ headers: request.headers, body: request.body, signal });
         const { payload } = await authorizeCanonicalRequest(wire, pinned);
@@ -56,11 +64,18 @@ export function recognitionMailbox(site: CommunityConfig, channel: symbol, capac
             headers: { "content-type": "application/json" }, body: canonical(wire),
           }),
           answer(peer, response) {
-            if (peer !== channel || signal.aborted || admitted !== id) return false;
+            if (peer !== channel || signal.aborted || answered || admitted !== id) return false;
             if (response.ok && replyTo(response) !== id) return false;
-            active.delete(id);
-            admitted = undefined;
-            reply.resolve(response);
+            // Keep both capacity limits in force until the receiver is done.
+            if (!response.body) {
+              release();
+              reply.resolve(response);
+            } else {
+              const sender = collectorFrames(response.body);
+              const body = relay.stream(sender, audio, signal, release);
+              reply.resolve(new Response(body, response));
+            }
+            answered = true;
             return true;
           },
         };
@@ -70,8 +85,7 @@ export function recognitionMailbox(site: CommunityConfig, channel: symbol, capac
         return await reply.promise;
       } finally {
         signal.removeEventListener("abort", abort);
-        if (admitted) active.delete(admitted);
-        busy--;
+        if (!answered) release();
       }
     },
     collect(peer: symbol) {
