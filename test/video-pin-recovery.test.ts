@@ -1736,3 +1736,106 @@ test("Filebase HTTP 402 surfaces storagePlanFullAt over the host socket across r
   assert.equal((await pins.video(await request(second, true), config, grant, async () => {})).status, 200);
   assert.equal((await askDisk())?.storagePlanFullAt, undefined);
 });
+
+// Ways to fail:
+// 1. A deleted (404/400) or suspended/full (402) bucket maps to "unavailable"
+//    ("Couldn't reach Filebase") instead of "declined" with its reason.
+// 2. hasStoredFiles in community-media-bootstrap.ts counts old rows from a
+//    given-up bucket, trapping an empty replacement bucket after oldStorageGone.
+test("deleted or suspended buckets are declined (not unreachable) and given-up buckets do not lock an empty replacement", async (t) => {
+  const key = (pair: string, bucket: string) => Buffer.from(`${pair}:secret-of-${pair}:${bucket}`).toString("base64");
+  const keyA = key("KEYA", "bucket-alpha");
+  const keyB = key("KEYB", "bucket-beta");
+  const keyC = key("KEYC", "bucket-gamma");
+
+  const host = await communityStorageHost(installationId);
+  t.after(() => host.close());
+  let pinLsStatus = 200;
+  const send = async (req: Request): Promise<Response> => {
+    const url = new URL(req.url);
+    if (url.pathname === "/api/v0/pin/ls") {
+      if (pinLsStatus === 200) return filebasePinLs(url, []);
+      if (pinLsStatus === 0) throw new Error("network_down");
+      return new Response(JSON.stringify({ Message: `status ${pinLsStatus}` }), { status: pinLsStatus });
+    }
+    return new Response(null, { status: 404 });
+  };
+  const stateRoot = join(host.root, "pins");
+  const vault = await openCommunityMediaVault({
+    stateRoot,
+    lease: host.lease,
+    channel: host.channel,
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId,
+    send,
+  });
+  t.after(() => vault.dispose());
+
+  // On save: 404/400 -> bucket-refused, 402 -> plan-full, 401/403 -> declined, 408/429/503/network -> unavailable.
+  for (const [status, expected] of [
+    [404, { state: "declined", reason: "bucket-refused" }],
+    [400, { state: "declined", reason: "bucket-refused" }],
+    [402, { state: "declined", reason: "plan-full" }],
+    [401, { state: "declined" }],
+    [403, { state: "declined" }],
+    [408, { state: "unavailable" }],
+    [429, { state: "unavailable" }],
+    [503, { state: "unavailable" }],
+    [0, { state: "unavailable" }],
+  ] as const) {
+    pinLsStatus = status;
+    assert.deepEqual(await save(vault, keyA, null), expected, `checkAndSave status ${status}`);
+  }
+
+  // Save a healthy key, then recheck against deleted (404), full (402), and unreachable (503).
+  pinLsStatus = 200;
+  assert.deepEqual(await save(vault, keyA, null), { state: "saved", generation: 1, recovered: false });
+
+  pinLsStatus = 404;
+  assert.deepEqual(await vault.recheckActive(), { state: "declined", reason: "bucket-refused" });
+  assert.equal((await vault.status())?.observation.outcome, "declined");
+
+  pinLsStatus = 402;
+  assert.deepEqual(await vault.recheckActive(), { state: "declined", reason: "plan-full" });
+  assert.equal((await vault.status())?.observation.outcome, "declined");
+
+  pinLsStatus = 503;
+  assert.deepEqual(await vault.recheckActive(), { state: "unavailable" });
+  assert.equal((await vault.status())?.observation.outcome, "unavailable");
+
+  // Returned site gives up bucket 1 (which has confirmed rows in funded_pins and setup_pins):
+  // the new empty bucket 2 must NOT be locked by gen 1's rows until gen 2 itself stores a file.
+  const f = await setup(t, bytes, keyA);
+  assert.equal((await f.run()).status, 200);
+  const ret = await comeBack(t, f, false);
+  // Seed gen 1 setup_pins in the returned state too, plus a gen 1 pin_credentials row for every funded_pins row.
+  const setupDir = join(ret.stateRoot, "web2-configuration-pins");
+  await mkdir(setupDir, { recursive: true, mode: 0o700 });
+  const setupDb = new DatabaseSync(join(setupDir, "configuration-pins.sqlite"));
+  setupDb.exec(
+    "CREATE TABLE setup_pins(operation_id TEXT PRIMARY KEY, uri TEXT, generation INTEGER, state TEXT, provider_receipt_json TEXT, result_json TEXT, created_at INTEGER)",
+  );
+  setupDb
+    .prepare("INSERT INTO setup_pins VALUES('rev1','ipfs://bafyrev1',1,'confirmed',NULL,'{\"retained\":true}',1)")
+    .run();
+  setupDb.close();
+  // Give up old bucket -> saves gen 2 (keyB) with oldBucketGone.
+  f.provider.retained = false;
+  f.provider.kept = [];
+  f.provider.accepted = keyB;
+  assert.equal((await save(ret.vault, keyB, null, true)).state, "saved");
+  assert.equal(await ret.vault.goneThrough(), 1);
+  // Replacing empty gen 2 (keyB) with a different bucket (keyC) must succeed because gen 1 was given up.
+  f.provider.accepted = keyC;
+  assert.deepEqual(await save(ret.vault, keyC, 2), { state: "saved", generation: 3, recovered: false });
+
+  // Once gen 3 actually stores a setup pin, the site locks to bucket-gamma (keyC) and refuses another bucket.
+  const setupDb2 = new DatabaseSync(join(setupDir, "configuration-pins.sqlite"));
+  setupDb2
+    .prepare("INSERT INTO setup_pins VALUES('rev2','ipfs://bafyrev2',3,'confirmed',NULL,'{\"retained\":true}',2)")
+    .run();
+  setupDb2.close();
+  f.provider.accepted = keyB;
+  assert.deepEqual(await save(ret.vault, keyB, 3), { state: "other-bucket", bucket: "bucket-gamma" });
+});

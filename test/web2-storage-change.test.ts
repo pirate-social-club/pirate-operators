@@ -2128,8 +2128,8 @@ test("Round 2 Point 1: during setup a pending rev 2 upload refused by the old st
   assert.equal(firstFail.body.code, "pin_provider_unavailable");
   assert.equal(
     firstFail.body.error,
-    "This storage bucket is full. Use another storage key, or free space and try again.",
-    "HTTP 402 full bucket must say so in plain words",
+    "This storage plan is full. Raise the plan in the same Filebase account.",
+    "HTTP 402 full plan must advise raising the plan in the same Filebase account",
   );
   assert.equal(f.setup.snapshot().activation?.prepared, false, "sidecar is not saved yet");
 
@@ -2141,7 +2141,7 @@ test("Round 2 Point 1: during setup a pending rev 2 upload refused by the old st
   assert.equal(partialSwitch.body.code, "pin_provider_unavailable");
   assert.equal(
     partialSwitch.body.error,
-    "This storage bucket is full. Use another storage key, or free space and try again.",
+    "This storage plan is full. Raise the plan in the same Filebase account.",
   );
   assert.equal(await f.vault.activeGeneration(), 1, "bucket 2 must NOT become active before pending rev 2 confirms");
   assert.equal(f.filebase.has(TOKEN_2, rev1Cid), true);

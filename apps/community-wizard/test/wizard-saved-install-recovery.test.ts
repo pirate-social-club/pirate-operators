@@ -120,10 +120,18 @@ test("stoppedStatusPresentation stays terse and validates code", () => {
   assert.equal(
     stoppedStatusPresentation({
       code: "pin_provider_unavailable",
+      detail: "This storage plan is full. Raise the plan in the same Filebase account.",
+      lang: "ar",
+    }).detail,
+    "خطة التخزين ممتلئة. ارفع الخطة في نفس حساب Filebase.",
+  );
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "pin_provider_unavailable",
       detail: "This storage bucket is full. Use another storage key, or free space and try again.",
       lang: "ar",
     }).detail,
-    "مساحة التخزين ممتلئة. استخدم مفتاح تخزين آخر أو أفرغ مساحة ثم حاول مرة أخرى.",
+    "خطة التخزين ممتلئة. ارفع الخطة في نفس حساب Filebase.",
   );
   assert.equal(
     stoppedStatusPresentation({
