@@ -80,8 +80,14 @@ export function createCoinDeliveryController(
         throw new CoinDeliveryAbortError(code, 503);
       }
     }
+    if (input.isClosed()) {
+      throw new CoinDeliveryAbortError("coin_stopping", 503);
+    }
     const reason = await blockReason(storage);
     if (reason) throw new CoinDeliveryAbortError(reason, 503);
+    if (input.isClosed()) {
+      throw new CoinDeliveryAbortError("coin_stopping", 503);
+    }
   }
 
   async function bringOnChain(
@@ -149,7 +155,6 @@ export function createCoinDeliveryController(
     storage: CoinStorageHandle,
     program: CoinProgramPort,
     manual: boolean,
-    nowSeconds?: number,
   ): {
     started: boolean;
     running: boolean;
@@ -158,7 +163,7 @@ export function createCoinDeliveryController(
   } {
     const meta = storage.readMeta();
     const lastDelivery = meta.lastDeliveryResult;
-    const now = nowSeconds ?? input.clock();
+    const now = input.clock();
     const nextDueAt = nextDeliveryDueAt(lastDelivery, now);
     if (activeSweep) {
       return { started: false, running: true, lastDelivery, nextDueAt };
@@ -172,6 +177,15 @@ export function createCoinDeliveryController(
     }
     activeSweep = (async () => {
       try {
+        await assertDeliveryAllowed(storage);
+        if (!manual) {
+          // Evaluate chain time inside the background run so /v1/delivery/run
+          // always answers immediately without blocking on RPC.
+          const chainNow = await program.chainTime();
+          const currentLast = storage.readMeta().lastDeliveryResult;
+          const chainDueAt = nextDeliveryDueAt(currentLast, chainNow);
+          if (chainNow < chainDueAt) return;
+        }
         await assertDeliveryAllowed(storage);
         const result = await program.deliverAll();
         await assertDeliveryAllowed(storage);

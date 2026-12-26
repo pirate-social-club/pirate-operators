@@ -22,10 +22,8 @@ import type { Web2RuntimeBindingInputs } from "./web2-runtime-binding.ts";
 import type { Web2InstallPlan } from "./web2-profile-authority.ts";
 import { web2PolicyHasCoinActivities } from "./community-coin-eligibility.ts";
 import {
-  checkStandaloneOutcome,
   createCoinEstimator,
   createCoinProgramAdapter,
-  prepareStandaloneSend,
 } from "./community-coin-program-adapter.ts";
 import {
   createCommunityCoinService,
@@ -42,6 +40,9 @@ import {
   type CoinStorageHandle,
 } from "./community-coin-storage.ts";
 
+export const COIN_SOCKET_RETRY_INITIAL_MS = 1_000;
+export const COIN_SOCKET_RETRY_MAX_MS = 60_000;
+
 export interface CommunityPackageCoin {
   network?: CoinNetworkName;
   communityId?: Hex;
@@ -57,6 +58,9 @@ export interface CommunityPackageCoin {
     perDay: number,
     streak: boolean,
   ) => Promise<{ coins: number; days: number }>;
+  listenSocket?: typeof listenCommunityCoin;
+  socketRetryInitialMs?: number;
+  socketRetryMaxMs?: number;
 }
 
 export interface OpenedCommunityCoin {
@@ -188,16 +192,42 @@ export async function openInstalledCommunityCoin(
     communityId,
   });
 
+  const listenSocket = coin.listenSocket ?? listenCommunityCoin;
+  const retryInitialMs =
+    coin.socketRetryInitialMs ?? COIN_SOCKET_RETRY_INITIAL_MS;
+  const retryMaxMs = coin.socketRetryMaxMs ?? COIN_SOCKET_RETRY_MAX_MS;
+
   let closed = false;
   let listener: Awaited<ReturnType<typeof listenCommunityCoin>> | null = null;
   let bindingSocket: Promise<void> | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryDelayMs = retryInitialMs;
   let storagePromise: CoinStorageHandle | null = initialStorage;
+
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
+  };
+
+  const scheduleSocketRetry = () => {
+    if (closed || listener || retryTimer !== null) return;
+    const delayMs = retryDelayMs;
+    retryDelayMs = Math.min(retryDelayMs * 2, retryMaxMs);
+    retryTimer = setTimeout(() => {
+      retryTimer = null;
+      if (closed || listener) return;
+      void tryBindSocket();
+    }, delayMs);
+    retryTimer.unref?.();
+  };
 
   const ensureSocketBound = async () => {
     if (listener || closed) return;
     if (!bindingSocket) {
       bindingSocket = (async () => {
-        const bound = await listenCommunityCoin(
+        const bound = await listenSocket(
           policy.graph.readbackKeyFile,
           service.dispatch,
         );
@@ -205,6 +235,8 @@ export async function openInstalledCommunityCoin(
           await bound.close();
           return;
         }
+        clearRetryTimer();
+        retryDelayMs = retryInitialMs;
         listener = bound;
       })().catch((error) => {
         bindingSocket = null;
@@ -214,7 +246,29 @@ export async function openInstalledCommunityCoin(
     await bindingSocket;
   };
 
+  const tryBindSocket = async (): Promise<void> => {
+    if (closed || listener) return;
+    try {
+      await ensureSocketBound();
+    } catch (error) {
+      if (closed) return;
+      const code =
+        error instanceof CommunityError
+          ? error.code
+          : "coin_socket_unavailable";
+      process.stderr.write(
+        JSON.stringify({
+          event: "community-coin-socket-retry",
+          error: code,
+          retryMs: retryDelayMs,
+        }) + "\n",
+      );
+      scheduleSocketRetry();
+    }
+  };
+
   const closeBoundListener = async () => {
+    clearRetryTimer();
     await bindingSocket?.catch(() => {});
     await listener?.close();
   };
@@ -249,31 +303,26 @@ export async function openInstalledCommunityCoin(
       return storagePromise;
     },
     openProgram,
-    onStorageReady: ensureSocketBound,
+    onStorageReady: async () => {
+      if (!listener && !closed && retryTimer === null) {
+        await tryBindSocket();
+      }
+    },
     estimateWithoutStorage:
       coin.estimateWithoutStorage ??
       ((dollars, perDay, streak) =>
         createCoinEstimator(net, getChain())(dollars, perDay, streak)),
-    prepareStandaloneSend: (token, to, amount) =>
-      prepareStandaloneSend(getChain(), token, to, amount),
-    checkStandaloneOutcome: (query) =>
-      checkStandaloneOutcome(getChain(), query),
   });
 
-  // Always bind the Unix socket on an eligible site so the Worker can tell
-  // "no coin configured" (status live: false / 409 coin_not_live) apart from
+  // Always attempt to bind the Unix socket on an eligible site so the Worker
+  // can tell "no coin" (status live: false / 409 coin_not_live) apart from
   // "service down" (no answer / 503), while still creating no coin files, no
-  // key, and no chain client when no coin exists on disk.
-  try {
-    if (initialStorage) {
-      await service.warmup();
-    }
-    await ensureSocketBound();
-  } catch (error) {
-    closed = true;
-    await closeBoundListener().catch(() => {});
-    await service.close();
-    throw error;
+  // key, and no chain client when no coin exists on disk. If binding fails
+  // transiently, keep the service alive and retry with exponential backoff
+  // (1 s, 2 s, 4 s, ..., max 60 s).
+  await tryBindSocket();
+  if (initialStorage) {
+    await service.warmup();
   }
 
   return {
@@ -284,10 +333,12 @@ export async function openInstalledCommunityCoin(
     },
     beginShutdown() {
       closed = true;
+      clearRetryTimer();
       service.beginShutdown();
     },
     async close() {
       closed = true;
+      clearRetryTimer();
       service.beginShutdown();
       try {
         await closeBoundListener();

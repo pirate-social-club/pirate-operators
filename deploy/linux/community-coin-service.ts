@@ -53,6 +53,8 @@ export {
   type Web2CoinView,
 };
 
+export const COIN_SHUTDOWN_DEADLINE_MS = 5_000;
+
 export interface CoinProgramOpenHooks {
   /** Checked before every signature and transaction submission. */
   beforeSend: () => Promise<void>;
@@ -116,6 +118,7 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   let openedProgram: CoinProgramPort | null = null;
   let storageReady = false;
   let startedCatchUp = false;
+  let activeCatchUp: Promise<void> | null = null;
   let closed = false;
   const shutdownController = new AbortController();
 
@@ -157,7 +160,12 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     startedCatchUp = true;
     // Call catchUp() once at start and let it fail quietly; any later payment
     // or balance read awaits it and retries automatically if it failed.
-    void program.catchUp().catch(() => {});
+    activeCatchUp = program
+      .catchUp()
+      .catch(() => {})
+      .finally(() => {
+        activeCatchUp = null;
+      });
   }
 
   async function ensureReady(): Promise<void> {
@@ -247,12 +255,35 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     },
     async close() {
       beginShutdown();
-      // Ends any running sweep right away; a payment already on its way
-      // stays open and is settled on next start.
-      await delivery.waitForIdle();
-      await queue.catch(() => {});
-      openedProgram?.close();
-      openedStorage?.close();
+      // Ends any running sweep, startup catchUp, and queued operations promptly
+      // with a hard 5-second ceiling so an unresponsive provider never stalls stop.
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, COIN_SHUTDOWN_DEADLINE_MS);
+        timer.unref?.();
+      });
+      try {
+        await Promise.race([
+          Promise.all([
+            delivery.waitForIdle(),
+            activeCatchUp?.catch(() => {}) ?? Promise.resolve(),
+            queue.catch(() => {}),
+          ]),
+          deadline,
+        ]);
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+      }
+      try {
+        openedProgram?.close();
+      } catch {
+        // Ignore close errors if already closed.
+      }
+      try {
+        openedStorage?.close();
+      } catch {
+        // Ignore close errors if already closed.
+      }
       openedProgram = null;
       openedStorage = null;
     },

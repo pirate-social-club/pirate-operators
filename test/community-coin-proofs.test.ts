@@ -2080,6 +2080,47 @@ test("an eligible site without a coin always binds the socket, answers coin_not_
   );
   assert.equal(completionBefore.status, 409);
   assert.deepEqual(await completionBefore.json(), { error: "coin_not_live" });
+
+  // Without a coin, ETH and USDm prepare/outcome also answer 409 coin_not_live
+  // before any chain client is created.
+  for (const token of ["eth", "usdm"] as const) {
+    const prepRes = await fetchCommunityCoinSocket(
+      opened.socketPath!,
+      new Request("https://coin.internal/v1/send/prepare", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          wallet: MEMBER_WALLET,
+          token,
+          to: RECIPIENT,
+          amount: "0.1",
+        }),
+      }),
+    );
+    assert.equal(prepRes.status, 409);
+    assert.deepEqual(await prepRes.json(), { error: "coin_not_live" });
+    const outRes = await fetchCommunityCoinSocket(
+      opened.socketPath!,
+      new Request("https://coin.internal/v1/member/outcome", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          wallet: MEMBER_WALLET,
+          token,
+          to: RECIPIENT,
+          amount: "0.1",
+          since: "1",
+          ...(token === "eth" ? { priorEthWei: "1000000000000000000" } : {}),
+        }),
+      }),
+    );
+    assert.equal(outRes.status, 409);
+    assert.deepEqual(await outRes.json(), { error: "coin_not_live" });
+  }
+
   const initialRead = await opened.owner.read();
   assert.equal(initialRead.status, "not-set-up");
   assert.equal(chainConstructed, 0);
@@ -3822,7 +3863,8 @@ test("future lastDelivery counts as due now and rewrites delivery time from chai
   });
 
   // 1. Sweep runs while the server clock is a month fast: lastDelivery is written
-  // from chain time (NOT serverNow), and a follow-up tick is NOT due early.
+  // from chain time (NOT serverNow). A follow-up tick answers immediately without
+  // blocking on RPC, and its background chain-time check skips early delivery.
   const firstRun = await host.post("/v1/delivery/run", {
     communityId: COMMUNITY_ID,
   });
@@ -3834,19 +3876,51 @@ test("future lastDelivery counts as due now and rewrites delivery time from chai
   }
   assert.equal((await host.service.owner.read()).lastDelivery?.at, chainNow);
   assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 1000);
+  const deliverCountAfterFirst = chain.deliverCount;
 
+  // Earn day 1 while clock is still a month fast: follow-up trigger answers at
+  // once and the background chain-time check does NOT run deliverAll() early.
+  await host.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    activity: "study",
+    source: "o-d1",
+    at: dayAt(1),
+  });
   chainNow += 60;
   serverNow += 60;
   chain.clock = chainNow;
+  const whileFast = await host.post("/v1/delivery/run", {
+    communityId: COMMUNITY_ID,
+  });
+  assert.equal(whileFast.status, 200);
+  await delay(60);
+  assert.equal(chain.deliverCount, deliverCountAfterFirst);
+  assert.equal((await host.service.owner.read()).lastDelivery?.at, dayAt(2));
+
+  // Once the server clock matches chain time, idle triggers return started: false
+  // immediately without awaiting any chain RPC, even if the chain never answers.
+  serverNow = chainNow;
+  const origTime = chain.time.bind(chain);
+  let timeCalls = 0;
+  chain.time = async () => {
+    timeCalls += 1;
+    return new Promise<number>(() => {});
+  };
+  const idleBegan = performance.now();
   const tooSoon = await host.post("/v1/delivery/run", {
     communityId: COMMUNITY_ID,
   });
   assert.equal(tooSoon.status, 200);
   assert.equal(tooSoon.body.started, false);
   assert.equal(tooSoon.body.nextDueAt, dayAt(2) + WEEK);
+  assert.equal(timeCalls, 0);
+  assert.ok(performance.now() - idleBegan < 500);
+  chain.time = origTime;
 
   // 2. Simulate a pre-existing DB whose last_delivery was recorded a month in
-  // the future, then correct the server clock back to real/chain time.
+  // the future, then check that a trigger answers immediately even if the chain
+  // never answers, and recovers when the chain does answer.
   const futureAt = chainNow + MONTH;
   const dbWrite = new DatabaseSync(coinDbPath(wizard, "test"));
   dbWrite
@@ -3860,17 +3934,8 @@ test("future lastDelivery counts as due now and rewrites delivery time from chai
   dbWrite.close();
   serverNow = chainNow;
 
-  // Earn day 1 so the recovery sweep actually delivers new coins.
-  await host.post("/v1/completions", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    activity: "study",
-    source: "o-d1",
-    at: dayAt(1),
-  });
-
-  // A last run lying in the future counts as "due now" (nextDueAt: 0) and
-  // rewrites lastDelivery from chain time.
+  // A last run lying in the future counts as "due now" (nextDueAt: 0), answers
+  // immediately, and rewrites lastDelivery from chain time in the background.
   const recovered = await host.post("/v1/delivery/run", {
     communityId: COMMUNITY_ID,
   });
@@ -3892,15 +3957,28 @@ test("future lastDelivery counts as due now and rewrites delivery time from chai
   assert.equal(afterRecovery.body.started, false);
   assert.equal(afterRecovery.body.nextDueAt, chainNow + WEEK);
 
-  // One week later, automatic delivery runs normally again.
+  // One week later, even if chain.time() hangs forever during an outage,
+  // /v1/delivery/run still returns immediately without blocking the caller.
   chainNow += WEEK;
   serverNow = chainNow;
   chain.clock = chainNow;
+  let releaseHungTime: (() => void) | undefined;
+  chain.time = () =>
+    new Promise<number>((resolve) => {
+      releaseHungTime = () => resolve(chainNow);
+    });
+  const trigBegan = performance.now();
   const nextWeek = await host.post("/v1/delivery/run", {
     communityId: COMMUNITY_ID,
   });
   assert.equal(nextWeek.status, 200);
   assert.equal(nextWeek.body.started, true);
+  assert.ok(
+    performance.now() - trigBegan < 500,
+    "/v1/delivery/run must not wait for chain.time()",
+  );
+  chain.time = origTime;
+  releaseHungTime!();
   for (let i = 0; i < 40; i++) {
     if ((await host.service.owner.read()).lastDelivery?.at === chainNow) break;
     await delay(25);
@@ -4725,4 +4803,453 @@ test("restored server after partial payment counts only the unpaid increase agai
   assert.equal(finishDeliver.status, 200);
   assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 1000);
   assert.equal(chain.held_.get(REWARDS_ADDR.toLowerCase()), 0);
+});
+
+test("shutdown finishes within 5s when the chain never answers and rechecks shutdown right before signing and sending", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-n-hang-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  const secrets = join(root, "secrets");
+  await mkdir(wizard, { mode: 0o700 });
+  await mkdir(secrets, { mode: 0o700 });
+  const readbackKey = join(secrets, "readback.key");
+  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+  // Seed a live coin and one scanned member with earned coins.
+  const seedChain = new PretendChain();
+  const now = dayAt(2);
+  seedChain.clock = now;
+  const seeder = await startRealCoinHost({
+    wizard,
+    readbackKeyFile: readbackKey,
+    chain: seedChain,
+    clock: () => now,
+  });
+  await launchCoinViaOwner(seeder, seedChain, 50_000);
+  await seeder.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    activity: "study",
+    source: "hang-d0",
+    at: dayAt(0),
+  });
+  await seeder.post("/v1/member/palm", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+    subjectHash: SUBJECT_A,
+  });
+  await seeder.close();
+
+  // Sub-case A: chain NEVER answers look, block, leftToday, paid, or time.
+  // Startup catchUp(), a background delivery sweep, and a queued /v1/member/deliver
+  // are all parked on hung RPCs; shutdown must finish well under 5 seconds.
+  const hungChain = new PretendChain();
+  let lookEntered = 0;
+  let notifyLook: (() => void) | undefined;
+  const sawLook = new Promise<void>((resolve) => {
+    notifyLook = resolve;
+  });
+  hungChain.look = () => {
+    lookEntered += 1;
+    notifyLook?.();
+    return new Promise(() => {});
+  };
+  hungChain.block = () => new Promise(() => {});
+  hungChain.leftToday = () => new Promise(() => {});
+  hungChain.paid = () => new Promise(() => {});
+  hungChain.time = () => new Promise(() => {});
+
+  const hungHost = await startRealCoinHost({
+    wizard,
+    readbackKeyFile: readbackKey,
+    chain: hungChain,
+    clock: () => now,
+  });
+  await sawLook;
+  assert.ok(lookEntered >= 1);
+
+  // Trigger a background sweep AND a queued member delivery while the chain never answers.
+  const sweepRes = await hungHost.post("/v1/delivery/run", {
+    communityId: COMMUNITY_ID,
+  });
+  assert.equal(sweepRes.status, 200);
+  const deliverPending = hungHost.post("/v1/member/deliver", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+  });
+  await delay(40);
+
+  const stopBegan = performance.now();
+  await hungHost.close();
+  const stopMs = performance.now() - stopBegan;
+  assert.ok(
+    stopMs < 5_000,
+    `shutdown with unresponsive chain must finish in <= 5s (took ${Math.round(stopMs)}ms)`,
+  );
+  await deliverPending.catch(() => {});
+
+  // Sub-case B: beginShutdown() fires while an async pre-sign / pre-send guard
+  // (e.g. lease check) is awaiting, and the guard resolves normally afterwards:
+  // synchronous recheck right before signTypedData and writeContract refuses both.
+  const storage = await openExistingCoinStorage({
+    wizardDirectory: wizard,
+    network: "test",
+    chainId: TEST_CHAIN_ID,
+    communityId: COMMUNITY_ID,
+  });
+  assert.ok(storage);
+  t.after(() => storage.close());
+
+  for (const stage of ["sign", "send"] as const) {
+    const ac = new AbortController();
+    let guardCalls = 0;
+    let signCalls = 0;
+    let writeCalls = 0;
+    const baseWallet = serverWallet(networks.test, storage.account);
+    const instrumentedWallet = new Proxy(baseWallet, {
+      get(target, prop) {
+        if (prop === "signTypedData") {
+          return async (...args: unknown[]) => {
+            signCalls += 1;
+            return (target.signTypedData as (...a: unknown[]) => Promise<Hex>)(
+              ...args,
+            );
+          };
+        }
+        if (prop === "writeContract") {
+          return async () => {
+            writeCalls += 1;
+            return ("0x" + "11".repeat(32)) as Hex;
+          };
+        }
+        const value = Reflect.get(target, prop, target);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+
+    const probeChain = new PretendChain();
+    probeChain.clock = now;
+    probeChain.held_.set(REWARDS_ADDR.toLowerCase(), 50_000);
+    // Exercise both signTypedData and writeContract on the wrapped server wallet.
+    probeChain.deliver = async (srv, rewards, s) => {
+      const w = srv as typeof baseWallet;
+      const sig = await w.signTypedData({
+        account: w.account!,
+        domain: {
+          name: "DailyRewards",
+          version: "1",
+          chainId: TEST_CHAIN_ID,
+          verifyingContract: rewards,
+        },
+        types: {
+          Send: [
+            { name: "id", type: "bytes32" },
+            { name: "to", type: "address" },
+            { name: "amount", type: "uint256" },
+          ],
+        },
+        primaryType: "Send",
+        message: {
+          id: s.id,
+          to: s.to,
+          amount: BigInt(s.coins) * E18,
+        },
+      });
+      await w.writeContract({
+        address: rewards,
+        abi: rewardsAbi,
+        functionName: "send",
+        args: [s.id, s.to, BigInt(s.coins) * E18, sig],
+        account: w.account!,
+        chain: w.chain,
+      } as any);
+    };
+
+    // Abort right before signTypedData (stage "sign") or right before writeContract
+    // (stage "send") WHILE the async beforeSend guard is resolving normally.
+    // Call order: 1 = #step mayPay, 2 = wrapChain.deliver beforeSend,
+    // 3 = wrapServer.signTypedData beforeSend, 4 = wrapServer.writeContract beforeSend.
+    const abortAtCall = stage === "sign" ? 3 : 4;
+    const adapter = createCoinProgramAdapter(storage, {
+      chain: probeChain as unknown as Chain,
+      server: instrumentedWallet,
+      shutdownSignal: ac.signal,
+      beforeSend: async () => {
+        guardCalls += 1;
+        if (guardCalls === abortAtCall) {
+          // Simulate shutdown arriving while the async guard is in flight, then
+          // the guard finishing without throwing on its own.
+          await Promise.resolve();
+          ac.abort();
+        }
+      },
+    });
+    await assert.rejects(() => adapter.deliver(MEMBER_1), /coin_stopping/);
+    adapter.close();
+    if (stage === "sign") {
+      assert.equal(signCalls, 0);
+      assert.equal(writeCalls, 0);
+    } else {
+      assert.equal(signCalls, 1);
+      assert.equal(writeCalls, 0);
+    }
+  }
+});
+
+test("installed coin start survives first socket bind failure and retries with 1s, 2s, 4s ... 60s backoff", async (t) => {
+  // Sub-case A: real openInstalledCommunityCoinOrDegrade + real listenCommunityCoin
+  // when the socket directory initially rejects binding (mode 0755), recovering
+  // automatically after the 1s retry once permissions are fixed.
+  {
+    const root = await realpath(
+      await mkdtemp(join(tmpdir(), "coin-bind-real-")),
+    );
+    await chmod(root, 0o700);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const wizard = join(root, "wizard");
+    const secrets = join(root, "secrets");
+    await mkdir(wizard, { mode: 0o700 });
+    await mkdir(secrets, { mode: 0o755 });
+    const readbackKey = join(secrets, "readback.key");
+    await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const trust: TrustAnchor = {
+      keyId: "bind-real-key",
+      spki: publicKey
+        .export({ type: "spki", format: "der" })
+        .toString("base64"),
+    };
+    const policyBody: Web2RuntimeBindingPolicy = {
+      schema: "pirate.web2-runtime-binding-policy/1",
+      bootstrapArtifactDigest: "0x" + "1".repeat(64),
+      bootstrapSourceDigest: "0x" + "2".repeat(64),
+      installationId: "inst-bind-real",
+      generation: 1,
+      issuedAt: 1_800_000_000_000,
+      expiresAt: 1_900_000_000_000,
+      origin: "https://community.example",
+      hostFingerprint: "fp-bind",
+      graph: {
+        installationId: "inst-bind-real",
+        durableScope: SCOPE,
+        releaseRoot: "/opt/pirate/release",
+        schemaPath: "/opt/pirate/release/workerd.capnp",
+        stateRoots: {
+          database: "/var/lib/pirate/db",
+          objects: "/var/lib/pirate/objects",
+          jobs: "/var/lib/pirate/jobs",
+          scheduler: "/var/lib/pirate/scheduler",
+          readiness: "/var/lib/pirate/readiness",
+        },
+        socket: "/run/pirate/startup.sock",
+        applicationBindings: [],
+        actors: [],
+        requiredRoles: [],
+        queueConfiguration: { scope: SCOPE },
+        maintenanceConfiguration: { scope: SCOPE },
+        allowedOrigins: [],
+        secretBindings: [],
+        listenAddress: "127.0.0.1:8443",
+        tls: { keyFile: "/run/tls.key", certificateFile: "/run/tls.crt" },
+        migrationPlanFile: "/opt/pirate/release/migration-plan.json",
+        probePlanFile: "/opt/pirate/release/probe.json",
+        readbackKeyFile: readbackKey,
+      },
+      target: {
+        schema: "pirate.linux-installed-target/1",
+        installationId: "inst-bind-real",
+        stateRoot: root,
+        containers: [],
+      } as unknown as Web2RuntimeBindingPolicy["target"],
+      ingress: {} as Web2RuntimeBindingPolicy["ingress"],
+      currentAdmissionFile: join(root, "admission.json"),
+      bindingDirectory: root,
+      privatePractice: { dance: {} as never } as never,
+      nativeRuntimeDirectory: root,
+    };
+    const signedPolicy = signRecord(
+      policyBody,
+      trust,
+      privateKey.export({ format: "der", type: "pkcs8" }),
+    );
+
+    const opened = await openInstalledCommunityCoinOrDegrade(
+      wizard,
+      {
+        policy: signedPolicy,
+        trust,
+        lease: {
+          installationId: "inst-bind-real",
+          assertHeld: async () => {},
+        } as never,
+      },
+      {
+        communityId: COMMUNITY_ID,
+        resolveOwner: () => OWNER,
+        createChain: () => new PretendChain() as unknown as Chain,
+      },
+    );
+    t.after(() => opened.close());
+
+    // Service stays alive (not permanently degraded) while the socket retries.
+    assert.equal(opened.degraded, false);
+    assert.equal(opened.socketPath, null);
+    assert.equal((await opened.owner.read()).available, true);
+
+    // Fix directory permissions; the scheduled 1s retry binds the real socket.
+    await chmod(secrets, 0o700);
+    for (let i = 0; i < 60 && opened.socketPath === null; i++) {
+      await delay(50);
+    }
+    assert.equal(opened.socketPath, communityCoinSocket(readbackKey));
+    const statusRes = await fetchCommunityCoinSocket(
+      opened.socketPath!,
+      new Request("https://coin.internal/v1/status", { method: "GET" }),
+    );
+    assert.equal(statusRes.status, 200);
+    assert.deepEqual(await statusRes.json(), {
+      live: false,
+      network: "test",
+      chainId: TEST_CHAIN_ID,
+    });
+  }
+
+  // Sub-case B: verify exact 1s, 2s, 4s, ..., max 60s exponential backoff
+  // schedule through openInstalledCommunityCoinOrDegrade.
+  {
+    const root = await realpath(
+      await mkdtemp(join(tmpdir(), "coin-bind-backoff-")),
+    );
+    await chmod(root, 0o700);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const wizard = join(root, "wizard");
+    const secrets = join(root, "secrets");
+    await mkdir(wizard, { mode: 0o700 });
+    await mkdir(secrets, { mode: 0o700 });
+    const readbackKey = join(secrets, "readback.key");
+    await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+    const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+    const trust: TrustAnchor = {
+      keyId: "bind-backoff-key",
+      spki: publicKey
+        .export({ type: "spki", format: "der" })
+        .toString("base64"),
+    };
+    const policyBody: Web2RuntimeBindingPolicy = {
+      schema: "pirate.web2-runtime-binding-policy/1",
+      bootstrapArtifactDigest: "0x" + "1".repeat(64),
+      bootstrapSourceDigest: "0x" + "2".repeat(64),
+      installationId: "inst-bind-backoff",
+      generation: 1,
+      issuedAt: 1_800_000_000_000,
+      expiresAt: 1_900_000_000_000,
+      origin: "https://community.example",
+      hostFingerprint: "fp-backoff",
+      graph: {
+        installationId: "inst-bind-backoff",
+        durableScope: SCOPE,
+        releaseRoot: "/opt/pirate/release",
+        schemaPath: "/opt/pirate/release/workerd.capnp",
+        stateRoots: {
+          database: "/var/lib/pirate/db",
+          objects: "/var/lib/pirate/objects",
+          jobs: "/var/lib/pirate/jobs",
+          scheduler: "/var/lib/pirate/scheduler",
+          readiness: "/var/lib/pirate/readiness",
+        },
+        socket: "/run/pirate/startup.sock",
+        applicationBindings: [],
+        actors: [],
+        requiredRoles: [],
+        queueConfiguration: { scope: SCOPE },
+        maintenanceConfiguration: { scope: SCOPE },
+        allowedOrigins: [],
+        secretBindings: [],
+        listenAddress: "127.0.0.1:8443",
+        tls: { keyFile: "/run/tls.key", certificateFile: "/run/tls.crt" },
+        migrationPlanFile: "/opt/pirate/release/migration-plan.json",
+        probePlanFile: "/opt/pirate/release/probe.json",
+        readbackKeyFile: readbackKey,
+      },
+      target: {
+        schema: "pirate.linux-installed-target/1",
+        installationId: "inst-bind-backoff",
+        stateRoot: root,
+        containers: [],
+      } as unknown as Web2RuntimeBindingPolicy["target"],
+      ingress: {} as Web2RuntimeBindingPolicy["ingress"],
+      currentAdmissionFile: join(root, "admission.json"),
+      bindingDirectory: root,
+      privatePractice: { dance: {} as never } as never,
+      nativeRuntimeDirectory: root,
+    };
+    const signedPolicy = signRecord(
+      policyBody,
+      trust,
+      privateKey.export({ format: "der", type: "pkcs8" }),
+    );
+
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    t.after(() => t.mock.timers.reset());
+    let elapsed = 0;
+    let lastAttemptAt = 0;
+    let attempts = 0;
+    const gaps: number[] = [];
+
+    const opened = await openInstalledCommunityCoinOrDegrade(
+      wizard,
+      {
+        policy: signedPolicy,
+        trust,
+        lease: {
+          installationId: "inst-bind-backoff",
+          assertHeld: async () => {},
+        } as never,
+      },
+      {
+        communityId: COMMUNITY_ID,
+        resolveOwner: () => OWNER,
+        createChain: () => new PretendChain() as unknown as Chain,
+        listenSocket: async (keyFile) => {
+          attempts += 1;
+          if (attempts > 1) gaps.push(elapsed - lastAttemptAt);
+          lastAttemptAt = elapsed;
+          if (attempts <= 8) throw new Error("transient_bind_error");
+          return {
+            socketPath: communityCoinSocket(keyFile),
+            close: async () => {},
+          };
+        },
+      },
+    );
+    t.after(() => opened.close());
+
+    assert.equal(opened.degraded, false);
+    assert.equal(opened.socketPath, null);
+    assert.equal(attempts, 1);
+
+    while (opened.socketPath === null && elapsed < 250_000) {
+      t.mock.timers.tick(500);
+      elapsed += 500;
+      await new Promise((resolve) => setImmediate(resolve));
+    }
+    assert.equal(opened.socketPath, communityCoinSocket(readbackKey));
+    assert.equal(attempts, 9);
+    assert.deepEqual(gaps, [
+      1_000,
+      2_000,
+      4_000,
+      8_000,
+      16_000,
+      32_000,
+      60_000,
+      60_000,
+    ]);
+    t.mock.timers.reset();
+  }
 });

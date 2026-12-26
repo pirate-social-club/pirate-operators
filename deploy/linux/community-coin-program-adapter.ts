@@ -229,14 +229,52 @@ function raceWithShutdown<T>(
   });
 }
 
+function wrapReadWithShutdown(
+  rawRead: Chain["read"],
+  shutdownSignal?: AbortSignal,
+): Chain["read"] {
+  if (!shutdownSignal || !rawRead) return rawRead;
+  return new Proxy(rawRead, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (typeof value === "function") {
+        return (...args: unknown[]) => {
+          if (shutdownSignal.aborted) {
+            return Promise.reject(abortError(shutdownSignal));
+          }
+          const result = (value as (...a: unknown[]) => unknown).apply(
+            target,
+            args,
+          );
+          if (
+            result &&
+            typeof (result as PromiseLike<unknown>).then === "function"
+          ) {
+            return raceWithShutdown(
+              result as Promise<unknown>,
+              shutdownSignal,
+            );
+          }
+          return result;
+        };
+      }
+      return value;
+    },
+  });
+}
+
 function wrapChainWithGuard(
   raw: Chain,
   beforeSend?: () => Promise<void>,
   shutdownSignal?: AbortSignal,
 ): Chain {
   if (!beforeSend && !shutdownSignal) return raw;
+  const guardedRead = wrapReadWithShutdown(raw.read, shutdownSignal);
   return new Proxy(raw, {
     get(target, prop) {
+      if (prop === "read") {
+        return guardedRead;
+      }
       if (prop === "deliver") {
         return async (
           server: WalletClient,
@@ -244,7 +282,11 @@ function wrapChainWithGuard(
           send: Parameters<Chain["deliver"]>[2],
           mayPay?: Parameters<Chain["deliver"]>[3],
         ) => {
-          if (beforeSend) await beforeSend();
+          if (shutdownSignal?.aborted) throw abortError(shutdownSignal);
+          if (beforeSend) {
+            await raceWithShutdown(beforeSend(), shutdownSignal);
+          }
+          if (shutdownSignal?.aborted) throw abortError(shutdownSignal);
           return raceWithShutdown(
             target.deliver(server, rewards, send, mayPay),
             shutdownSignal,
@@ -257,18 +299,43 @@ function wrapChainWithGuard(
           launched: Parameters<Chain["collect"]>[1],
           mayPay?: Parameters<Chain["collect"]>[2],
         ) => {
-          if (beforeSend) await beforeSend();
+          if (shutdownSignal?.aborted) throw abortError(shutdownSignal);
+          if (beforeSend) {
+            await raceWithShutdown(beforeSend(), shutdownSignal);
+          }
+          if (shutdownSignal?.aborted) throw abortError(shutdownSignal);
           return raceWithShutdown(
             target.collect(server, launched, mayPay),
             shutdownSignal,
           );
         };
       }
-      if (prop === "nextBlock" && shutdownSignal) {
-        return () => raceWithShutdown(target.nextBlock(), shutdownSignal);
-      }
       const value = Reflect.get(target, prop, target);
-      return typeof value === "function" ? value.bind(target) : value;
+      if (typeof value === "function") {
+        if (!shutdownSignal || prop === "swap") {
+          return value.bind(target);
+        }
+        return (...args: unknown[]) => {
+          if (shutdownSignal.aborted) {
+            return Promise.reject(abortError(shutdownSignal));
+          }
+          const result = (value as (...a: unknown[]) => unknown).apply(
+            target,
+            args,
+          );
+          if (
+            result &&
+            typeof (result as PromiseLike<unknown>).then === "function"
+          ) {
+            return raceWithShutdown(
+              result as Promise<unknown>,
+              shutdownSignal,
+            );
+          }
+          return result;
+        };
+      }
+      return value;
     },
   });
 }
@@ -283,7 +350,13 @@ function wrapServerWithGuard(
       if (prop === "signTypedData") {
         return async (...args: unknown[]) => {
           assertTestChainId(target.chain?.id);
-          if (beforeSend) await beforeSend();
+          if (shutdownSignal?.aborted) throw abortError(shutdownSignal);
+          if (beforeSend) {
+            await raceWithShutdown(beforeSend(), shutdownSignal);
+          }
+          // Recheck shutdown synchronously right before signing so an async
+          // guard finishing after beginShutdown() can never sign.
+          if (shutdownSignal?.aborted) throw abortError(shutdownSignal);
           return (target.signTypedData as (...a: unknown[]) => Promise<Hex>)(
             ...args,
           );
@@ -292,7 +365,12 @@ function wrapServerWithGuard(
       if (prop === "writeContract") {
         return async (...args: unknown[]) => {
           assertTestChainId(target.chain?.id);
-          if (beforeSend) await beforeSend();
+          if (shutdownSignal?.aborted) throw abortError(shutdownSignal);
+          if (beforeSend) {
+            await raceWithShutdown(beforeSend(), shutdownSignal);
+          }
+          // Recheck shutdown synchronously right before submitting on-chain.
+          if (shutdownSignal?.aborted) throw abortError(shutdownSignal);
           return raceWithShutdown(
             (target.writeContract as (...a: unknown[]) => Promise<Hex>)(
               ...args,
@@ -345,10 +423,20 @@ export function createCoinProgramAdapter(
     chain,
     server,
   );
-  if (options.beforeSend) {
-    community.mayPay = () => options.beforeSend!();
+  if (options.beforeSend || options.shutdownSignal) {
+    community.mayPay = async () => {
+      if (options.shutdownSignal?.aborted) {
+        throw abortError(options.shutdownSignal);
+      }
+      if (options.beforeSend) {
+        await raceWithShutdown(options.beforeSend(), options.shutdownSignal);
+      }
+      if (options.shutdownSignal?.aborted) {
+        throw abortError(options.shutdownSignal);
+      }
+    };
   }
-  const estimateFn = createCoinEstimator(net, rawChain);
+  const estimateFn = createCoinEstimator(net, chain);
 
   return {
     coin: () => community.coin(),
@@ -361,7 +449,7 @@ export function createCoinProgramAdapter(
     week: (member, now) => community.ledger.week(member, now),
     history: (member) => community.ledger.history(member),
     catchUp: () => community.catchUp(),
-    chainTime: () => raceWithShutdown(rawChain.time(), options.shutdownSignal),
+    chainTime: () => chain.time(),
     estimate: estimateFn,
     keep: (wish) => community.keep(wish),
     funds: (owner, dollars, what) => community.funds(owner, dollars, what),
@@ -371,7 +459,7 @@ export function createCoinProgramAdapter(
       const prepared = await community.prepare(owner, wish);
       const latest = community.coin();
       if (!latest) throw new CommunityError("failed", 503);
-      const feeInfo = await rawChain
+      const feeInfo = await chain
         .funds(owner, wish.dollars, GAS.launch)
         .catch(() => null);
       return {
@@ -418,26 +506,26 @@ export function createCoinProgramAdapter(
         ownerUsdmWei,
         ownerEthWei,
       ] = await Promise.all([
-        rawChain.read.getBalance({ address: storage.signerAddress }),
-        rawChain.read.getGasPrice(),
+        chain.read.getBalance({ address: storage.signerAddress }),
+        chain.read.getGasPrice(),
         live
-          ? (rawChain.read.readContract({
+          ? (chain.read.readContract({
               address: live.rewards,
               abi: rewardsAbi,
               functionName: "paused",
             }) as Promise<boolean>)
           : Promise.resolve(null),
         live
-          ? (rawChain.read.readContract({
+          ? (chain.read.readContract({
               address: live.rewards,
               abi: rewardsAbi,
               functionName: "signer",
             }) as Promise<Address>)
           : Promise.resolve(null),
-        rawChain.held(rawChain.net.usdm, owner),
-        rawChain.read.getBalance({ address: owner }),
+        chain.held(chain.net.usdm, owner),
+        chain.read.getBalance({ address: owner }),
       ]);
-      const ethWorth = await rawChain.ethWorth(ownerEthWei);
+      const ethWorth = await chain.ethWorth(ownerEthWei);
       const usdmFormatted = formatUnits(ownerUsdmWei, 18);
       const has =
         Math.floor((Number(usdmFormatted) + ethWorth) * 100 + 1e-6) / 100;
@@ -475,10 +563,10 @@ export function createCoinProgramAdapter(
         chainTime,
       ] = await Promise.all([
         community.balance(member, wallet),
-        rawChain.held(c.coin, wallet),
-        rawChain.held(rawChain.net.usdm, wallet),
-        rawChain.read.getBalance({ address: wallet }),
-        rawChain.read.readContract({
+        chain.held(c.coin, wallet),
+        chain.held(chain.net.usdm, wallet),
+        chain.read.getBalance({ address: wallet }),
+        chain.read.readContract({
           address: c.rewards,
           abi: rewardsAbi,
           functionName: "paused",
@@ -486,11 +574,11 @@ export function createCoinProgramAdapter(
         isWalletChecked
           ? community.ready(member, wallet)
           : Promise.resolve(null),
-        rawChain.time(),
+        chain.time(),
       ]);
       const [coinWorthUsd, ethWorthUsd] = await Promise.all([
-        rawChain.worth(c.coin, coins),
-        rawChain.ethWorth(ethWei),
+        chain.worth(c.coin, coins),
+        chain.ethWorth(ethWei),
       ]);
       return {
         coins,
@@ -507,12 +595,12 @@ export function createCoinProgramAdapter(
 
     async onChainCoinBalance(wallet) {
       const c = community.live();
-      return whole(await rawChain.held(c.coin, wallet));
+      return whole(await chain.held(c.coin, wallet));
     },
 
     async onChainPaused() {
       const c = community.live();
-      return (await rawChain.read.readContract({
+      return (await chain.read.readContract({
         address: c.rewards,
         abi: rewardsAbi,
         functionName: "paused",
@@ -523,7 +611,15 @@ export function createCoinProgramAdapter(
 
     async deliverAll() {
       const result = await community.deliverAll();
-      if (options.beforeSend) await options.beforeSend();
+      if (options.shutdownSignal?.aborted) {
+        throw abortError(options.shutdownSignal);
+      }
+      if (options.beforeSend) {
+        await raceWithShutdown(options.beforeSend(), options.shutdownSignal);
+      }
+      if (options.shutdownSignal?.aborted) {
+        throw abortError(options.shutdownSignal);
+      }
       return result;
     },
 
@@ -537,7 +633,7 @@ export function createCoinProgramAdapter(
       await community.settle();
       const after = community.ledger.sends("open").length;
       const onChainSigner = (
-        (await rawChain.read.readContract({
+        (await chain.read.readContract({
           address: c.rewards,
           abi: rewardsAbi,
           functionName: "signer",
@@ -552,7 +648,7 @@ export function createCoinProgramAdapter(
 
     async quoteSwap(coins) {
       const c = community.live();
-      const dollars = await rawChain.worth(c.coin, coins);
+      const dollars = await chain.worth(c.coin, coins);
       return { dollars, leastSwap: LEAST_SWAP };
     },
 
@@ -567,7 +663,7 @@ export function createCoinProgramAdapter(
       try {
         const [prepared, block] = await Promise.all([
           community.prepareSwap(wallet, coins, shownDollars),
-          rawChain.block(),
+          chain.block(),
         ]);
         return {
           since: String(block),
@@ -577,7 +673,7 @@ export function createCoinProgramAdapter(
         };
       } catch (error) {
         if (error instanceof Error && error.message === "price_changed") {
-          const currentDollars = await rawChain
+          const currentDollars = await chain
             .worth(c.coin, coins)
             .catch(() => 0);
           throw new CoinCodedError("price_changed", 409, { currentDollars });
@@ -588,7 +684,7 @@ export function createCoinProgramAdapter(
 
     async prepareSend(_wallet, token: CoinToken, to, amount) {
       if (token === "usdm" || token === "eth") {
-        return prepareStandaloneSend(rawChain, token, to, amount);
+        return prepareStandaloneSend(chain, token, to, amount);
       }
       const c = community.live();
       const wholeCoins =
@@ -600,7 +696,7 @@ export function createCoinProgramAdapter(
       if (!Number.isSafeInteger(wholeCoins) || wholeCoins < 1) {
         throw new CommunityError("amount_invalid", 400);
       }
-      const block = await rawChain.block();
+      const block = await chain.block();
       return {
         since: String(block),
         calls: [
@@ -619,7 +715,7 @@ export function createCoinProgramAdapter(
 
     async transfers(wallet, fromBlock) {
       const c = community.live();
-      const logs = await rawChain.read.getContractEvents({
+      const logs = await chain.read.getContractEvents({
         address: c.coin,
         abi: erc20Abi,
         eventName: "Transfer",
@@ -648,7 +744,7 @@ export function createCoinProgramAdapter(
 
     async outcome(input) {
       if (input.token === "usdm" || input.token === "eth") {
-        return checkStandaloneOutcome(rawChain, {
+        return checkStandaloneOutcome(chain, {
           wallet: input.wallet,
           token: input.token,
           ...(input.to ? { to: input.to } : {}),
@@ -671,7 +767,7 @@ export function createCoinProgramAdapter(
         throw new CommunityError("amount_invalid", 400);
       }
       const targetWei = wei(wholeCoins);
-      const logs = await rawChain.read.getContractEvents({
+      const logs = await chain.read.getContractEvents({
         address: c.coin,
         abi: erc20Abi,
         eventName: "Transfer",

@@ -624,24 +624,23 @@ export function createCommunityCoinSiteDispatcher(
         const amount = parseTokenAmount(token, body.amount);
         const result = await input.enqueue(async () => {
           const session = await input.existingSession();
+          if (!session || session.program.coin()?.state !== "live") {
+            throw new CommunityError("coin_not_live", 409);
+          }
+          const { storage, program } = session;
           if (token === "usdm" || token === "eth") {
-            const prepared = session
-              ? await session.program.prepareSend(wallet, token, to, amount)
-              : input.prepareStandaloneSend
-                ? await input.prepareStandaloneSend(token, to, amount)
-                : (() => {
-                    throw new CommunityError("coin_unavailable", 503);
-                  })();
+            const prepared = await program.prepareSend(
+              wallet,
+              token,
+              to,
+              amount,
+            );
             return {
               chainId: input.chainId,
               since: prepared.since,
               calls: prepared.calls,
             };
           }
-          if (!session || session.program.coin()?.state !== "live") {
-            throw new CommunityError("coin_not_live", 409);
-          }
-          const { storage, program } = session;
           const coinAmount = amount as number;
           const already = await program.onChainCoinBalance(wallet);
           if (already < coinAmount) {
@@ -705,28 +704,17 @@ export function createCommunityCoinSiteDispatcher(
           priorEthWei = BigInt(body.priorEthWei);
         }
         const session = await input.existingSession();
-        const query = {
+        if (!session || session.program.coin()?.state !== "live") {
+          throw new CommunityError("coin_not_live", 409);
+        }
+        const outcome = await session.program.outcome({
           wallet,
           token,
           ...(to ? { to } : {}),
           amount,
           since: BigInt(body.since),
           ...(priorEthWei !== undefined ? { priorEthWei } : {}),
-        };
-        if (token === "usdm" || token === "eth") {
-          const outcome = session
-            ? await session.program.outcome(query)
-            : input.checkStandaloneOutcome
-              ? await input.checkStandaloneOutcome({ ...query, token })
-              : (() => {
-                  throw new CommunityError("coin_unavailable", 503);
-                })();
-          return Response.json(outcome, { status: 200, headers: noStore });
-        }
-        if (!session || session.program.coin()?.state !== "live") {
-          throw new CommunityError("coin_not_live", 409);
-        }
-        const outcome = await session.program.outcome(query);
+        });
         return Response.json(outcome, { status: 200, headers: noStore });
       }
 
@@ -744,12 +732,7 @@ export function createCommunityCoinSiteDispatcher(
         const { storage, program } = session;
         const meta = storage.readMeta();
         const lastDelivery = meta.lastDeliveryResult;
-        const now =
-          lastDelivery !== null &&
-          !input.delivery.isRunning() &&
-          program.coin()?.state === "live"
-            ? (await program.chainTime().catch(() => null)) ?? input.clock()
-            : input.clock();
+        const now = input.clock();
         if ((await input.delivery.blockReason(storage)) !== null) {
           return Response.json(
             {
@@ -765,7 +748,6 @@ export function createCommunityCoinSiteDispatcher(
           storage,
           program,
           false,
-          now,
         );
         return Response.json(started, { status: 200, headers: noStore });
       }
