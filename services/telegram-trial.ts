@@ -265,7 +265,10 @@ export class TelegramTrialLessons {
     const id = this.grants.store.get<string>(
       `trial-request:${actorKey(actor)}:${requestId}`,
     );
-    return id ? (this.record(actor, id).replaced ?? null) : null;
+    if (!id) return null;
+    const record = this.record(actor, id);
+    // A selection that finished this lesson did not replace another one.
+    return record.state.status === "completed" ? null : (record.replaced ?? null);
   }
   get(actor: ChatActor, id: string) {
     return this.view(this.reconcile(this.record(actor, id)));
@@ -415,7 +418,7 @@ export class TelegramTrialLessons {
       return this.get(actor, id);
     });
   }
-  apply(job: TelegramSpeechJob) {
+  apply(job: TelegramSpeechJob, songRequestId?: string) {
     const {
       actor,
       lessonId: id,
@@ -445,6 +448,14 @@ export class TelegramTrialLessons {
         durationMs,
         finishedAt,
       );
+      // If the reply is interrupted, the same tap must find this ending
+      // even though there is no longer an open lesson to resume.
+      if (songRequestId !== undefined && next.state.status === "completed") {
+        const key = `trial-request:${actorKey(actor)}:${songRequestId}`;
+        const previous = this.grants.store.get<string>(key);
+        telegramCheck(previous === undefined || previous === id, "telegram_request_conflict", 409);
+        this.grants.store.set(key, id);
+      }
       this.grants.store.set(this.key(actor, id), next);
       return this.view(this.reconcile(next));
     });
