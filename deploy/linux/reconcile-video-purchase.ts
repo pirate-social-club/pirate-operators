@@ -19,6 +19,7 @@ import type { videoPinScope } from "../../packages/community-media/video-pin.ts"
 import { fundedPin } from "../../packages/release/pin-operations.ts";
 import type { OperationLease } from "./backend-state.ts";
 import type { CommunityMediaStorage } from "./community-media-storage.ts";
+import { pinRefusalStatus } from "./pin-refusal.ts";
 
 interface Hold {
   reservation_id: string;
@@ -192,6 +193,12 @@ export async function reconcileVideoPurchase(
   }
   if (row.state === "confirmed" && saved.every((r) => r.status === "settled"))
     return { state: "already_confirmed" } as const;
+  // Matching bytes can belong to a different purchase outside this journal.
+  if (
+    row.result_json === null &&
+    pinRefusalStatus(row.provider_receipt_json) !== null
+  )
+    return { state: "refused" } as const;
   // Visibility cannot attribute a shared root to this specific add.
   if (
     await db
