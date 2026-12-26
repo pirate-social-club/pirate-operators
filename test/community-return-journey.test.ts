@@ -35,7 +35,7 @@ import { createKey, openCopy } from "../harness/community-copy.ts";
 import { OLD_LARGEST_LIMITS } from "./fixtures/old-publishing-limits.ts";
 import { createBranchBInstallation } from "./fixtures/web2-branch-b-installation.ts";
 import { newLesson } from "../packages/study/lesson.ts";
-import { composedPractice, nobodyAnswers } from "./fixtures/returned-community.ts";
+import { composedPractice, copyReleaseFrom, nobodyAnswers } from "./fixtures/returned-community.ts";
 import { siteAddresses, siteKeys } from "./fixtures/site-keys.ts";
 import { runOperatorCli } from "./fixtures/web2-upgrade-installation.ts";
 
@@ -124,6 +124,7 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
   const { privateKey, publicKey } = await createKey(join(root, "copy-key")), copy = join(root, "a.copy"), opened = join(root, "opened");
   const written = await writeCommunityCopy({ site: f.installationId, publicKey: readPublicKey(await readFile(publicKey)),
     out: createWriteStream(copy), state: lost("state"), keys: lost("keys"), setup: lost("setup"), steps: Buffer.from("{}"),
+    ...copyReleaseFrom(f.gen5PolicyBody.graph.migrationPlanFile),
     policy: { keys: [], tokens: [] }, readSpace: async () => ({ device: 1, free: 2 ** 50 }) });
   assert.deepEqual(written.notComplete, []);
   await rm(lost(), { recursive: true });
@@ -496,6 +497,7 @@ test(destroyed ? "a destroyed host with an unreachable former address allows pla
   await run("chmod", ["-R", "go-rwx", next]);
   await writeCommunityCopy({ site: f.installationId, publicKey: readPublicKey(await readFile(publicKey)), out: createWriteStream(again),
     state: join(next, "state"), keys: join(next, "keys"), setup: join(next, "setup"), steps: Buffer.from("{}"),
+    ...copyReleaseFrom(f.gen5PolicyBody.graph.migrationPlanFile),
     policy: { keys: [], tokens: [] }, readSpace: async () => ({ device: 1, free: 2 ** 50 }) });
   await openCopy({ copy: again, privateKeyFile: privateKey, folder: join(root, "opened-again") });
   const copied = openSqliteD1(await returnedDatabase(join(root, "opened-again/state/data/db")));

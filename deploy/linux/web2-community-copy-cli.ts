@@ -4,20 +4,51 @@
  * Standard output is the encrypted copy. The result, or the refusal, is one line
  * of JSON on standard error. Standard input is setup's `steps.json`, which only
  * root can read. */
+import assert from "node:assert/strict";
+import { constants } from "node:fs";
+import { open, realpath } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { buffer } from "node:stream/consumers";
 import { pathToFileURL } from "node:url";
 import { CopyRefused, copyWork, removeCopyWork, writeCommunityCopy } from "./community-copy.ts";
 import { policyFiles } from "./community-copy-files.ts";
 import { readPublicKey, SITE } from "./community-copy-format.ts";
-import { readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
+import { hash } from "./backend-state.ts";
+import type { Web2BootstrapRelease } from "./installed-release.ts";
+import { canonicalDigest, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 const MAX = 16 * 1024 ** 2;
 
+/** Read only the plan pinned by this installed program's release and binding policy. */
+async function installedPlan(release: Web2BootstrapRelease, policy: Web2RuntimeBindingPolicy) {
+  const root = join(import.meta.dirname, "../../.."), path = join(root, "migration-plan.json");
+  assert(release.schema === "pirate.linux-web2-bootstrap-release/1" && release.root === root &&
+    policy.graph.releaseRoot === root && policy.graph.migrationPlanFile === path &&
+    /^0x[a-f0-9]{64}$/.test(release.sourceDigest) && policy.bootstrapSourceDigest === release.sourceDigest &&
+    policy.bootstrapArtifactDigest === release.artifactDigest &&
+    release.artifactDigest === "0x" + canonicalDigest(release.files));
+  assert(await realpath(path) === path);
+  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const info = await file.stat();
+    assert(info.isFile() && !(info.mode & 0o222) && info.size > 0 && info.size <= MAX);
+    const bytes = await file.readFile();
+    assert(hash(bytes) === release.files["migration-plan.json"]);
+    const plan = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    assert(plan?.schema === "pirate.linux-migration-plan/1" && plan.qualificationOnly === true &&
+      typeof plan.releaseSha256 === "string" && /^[a-f0-9]{64}$/.test(plan.releaseSha256) && Array.isArray(plan.migrations));
+    for (const row of plan.migrations)
+      assert(typeof row?.name === "string" && row.name && typeof row.sql === "string" && hash(row.sql) === row.sha256 &&
+        Array.isArray(row.statements) && row.statements.length && row.statements.every((s: unknown) => typeof s === "string" && s.trim()) &&
+        row.statements.join("") === row.sql);
+    return plan;
+  } finally { await file.close(); }
+}
+
 async function main([site = "", service = "", keys = "", setup = "", publicKey = ""]: string[]) {
   if (!SITE.test(site) || ![service, keys, setup].every(path => path.startsWith("/")) || !publicKey) throw new CopyRefused("copy_arguments_invalid");
-  const { trust } = await readPrivateJSON<{ trust: TrustAnchor }>(service, MAX);
+  const { trust, release } = await readPrivateJSON<{ trust: TrustAnchor; release: SignedRecord<Web2BootstrapRelease> }>(service, MAX);
   const { bindingPolicy, wizard, managedInputsFile, managedInputsTrust, ensMirrorAdmissionFile } = await readPrivateJSON<{ bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>;
     wizard?: { policy?: unknown }; managedInputsFile?: string; managedInputsTrust?: TrustAnchor; ensMirrorAdmissionFile?: string }>(
     join(dirname(service), "service-secrets/backend.json"), MAX);
@@ -33,6 +64,7 @@ async function main([site = "", service = "", keys = "", setup = "", publicKey =
     void removeCopyWork(join(state, copyWork())).finally(() => process.exit(1));
   });
   return writeCommunityCopy({ site, publicKey: readPublicKey(publicKey), out: process.stdout, state, keys, setup, steps,
+    migrationPlan: () => installedPlan(verifyRecord(release, trust), policy),
     policy: policyFiles(policy), about: { installationId: policy.installationId, origin: policy.origin, wizardPolicy: wizard?.policy,
       ens: { trust, policy, ...(ensMirrorAdmissionFile ? { configured: ensMirrorAdmissionFile } : {}) },
       ...(managedInputsFile && managedInputsTrust ? { approval: { managedInputsFile, inputsTrust: managedInputsTrust } } : {}) } });
