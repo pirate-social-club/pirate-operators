@@ -2,16 +2,29 @@
  * The unchanged font and license are preserved under ./fonts/.
  *
  * The full file is 351 kB, so it loads only when a page shows a character from
- * the second list. InterVariable-core.woff2 (94 kB) is cut from it with the same
- * weights, optical sizes and tabular figures, for Latin languages including
- * Turkish and Vietnamese. To cut it again (fontTools 4.46), pass the first list:
- *   python3 -m fontTools.subset InterVariable.woff2 --unicodes="<first list>" \
- *     --layout-features+=tnum --name-IDs=0,1,2,3,4,5,6,13,14 --flavor=woff2 \
- *     --output-file=InterVariable-core.woff2
- * The names 13 and 14 are the license, which has to travel inside the file.
- * The lists must not overlap. Keep the file above 64 kB or the setup app's build
- * writes it into its stylesheet. Inter has no Arabic or Hebrew: the system font
- * shows them. */
+ * the third list. The previous 95 kB Latin subset is split into two files cut
+ * from InterVariable.woff2 with the same outlines, weights (wght 100..900),
+ * optical sizes (opsz 14..32) and tabular figures (tnum), omitting unused
+ * fraction features (dnom, frac, numr):
+ *   - InterVariable-core.woff2 (42,432 B,
+ *     sha256 05dff81231e1f472b354d0fd5a5f9187c8ba331233bff6fda39dc2a6c0d5fb6e):
+ *     Basic Latin and the signs the app and setup pages actually use.
+ *   - InterVariable-latin-ext.woff2 (56,680 B,
+ *     sha256 d78126bd7f02303a6852238bcb3f61059b7ef702f57e3c72246ef54273a7eb45):
+ *     accented Latin languages (including Turkish and Vietnamese) and the
+ *     remaining symbols from the previous core range.
+ *
+ * To cut either file again on Ubuntu 24.04 with python3 3.12.3,
+ * fontTools 4.46.0 (python3-fonttools 4.46.0-1build2) and
+ * brotli 1.1.0 (python3-brotli 1.1.0-2ubuntu0.1), pass its unicode-range list:
+ *   python3 -m fontTools.subset InterVariable.woff2 --unicodes="<list>" \
+ *     --layout-features=kern,liga,calt,ccmp,locl,mark,mkmk,rvrn,tnum \
+ *     --name-IDs=0,1,2,3,4,5,6,13,14 --flavor=woff2 \
+ *     --output-file=<output>.woff2
+ * The names 13 and 14 are the license, which has to travel inside each file.
+ * The three lists must not overlap. apps/community-wizard/vite.config.ts keeps
+ * WOFF2 files out of assetsInlineLimit so the smaller core file stays external.
+ * Inter has no Arabic or Hebrew: the system font shows them. */
 @font-face {
   font-family: "Inter";
   src: url("./fonts/InterVariable-core.woff2") format("woff2");
@@ -19,11 +32,24 @@
   font-weight: 100 900;
   font-display: swap;
   unicode-range:
-    U+20-7E, U+A0-17F, U+18F, U+192, U+1A0-1A1, U+1AF-1B0, U+218-21B, U+259, U+2BB-2BC,
-    U+2C6-2C7, U+2D8-2DD, U+300-304, U+306-30C, U+31B, U+323, U+326-328, U+1E9E,
-    U+1EA0-1EF9, U+2002-2027, U+202F, U+2030, U+2032-2033, U+2039-203A, U+2044, U+20AB-20AC,
-    U+20BA, U+20BF, U+2116, U+2122, U+2190-2199, U+2212, U+2248, U+2260, U+2264-2265,
-    U+25CB, U+25CF, U+2713, U+2717, U+FEFF;
+    U+20-7E, U+A0, U+A3, U+AB, U+B7, U+BB, U+D7, U+2013-2014, U+2018-2019, U+201C-201D,
+    U+2022, U+2026, U+202F, U+2039-203A, U+20AC, U+2190-2193, U+2197, U+2212, U+25CB,
+    U+2713, U+FEFF;
+}
+
+@font-face {
+  font-family: "Inter";
+  src: url("./fonts/InterVariable-latin-ext.woff2") format("woff2");
+  font-style: normal;
+  font-weight: 100 900;
+  font-display: swap;
+  unicode-range:
+    U+A1-A2, U+A4-AA, U+AC, U+AE-B6, U+B8-BA, U+BC-D6, U+D8-148, U+14A-17F, U+18F, U+192,
+    U+1A0-1A1, U+1AF-1B0, U+218-21B, U+259, U+2BB-2BC, U+2C6-2C7, U+2D8-2DD, U+300-304,
+    U+306-30A, U+30C, U+31B, U+323, U+326-328, U+1E9E, U+1EA0-1EF9, U+2002-200B,
+    U+2010-2012, U+2015-2017, U+201A-201B, U+201E-2021, U+2023-2025, U+2027, U+2030,
+    U+2032-2033, U+2044, U+20AB, U+20BA, U+20BF, U+2116, U+2122, U+2194-2196, U+2198-2199,
+    U+2248, U+2260, U+2264-2265, U+25CF, U+2717;
 }
 
 @font-face {

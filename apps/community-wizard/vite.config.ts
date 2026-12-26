@@ -33,9 +33,11 @@ export default defineConfig({
   ],
   resolve: { alias, dedupe },
   // The runner serves only JS, CSS and WOFF2 assets, so images (the kit brand
-  // mark) are inlined.
+  // mark) stay inlined while WOFF2 font subsets remain external files under CSP.
   build: {
-    assetsInlineLimit: 65536,
+    assetsInlineLimit(filePath, content) {
+      return !/\.woff2(?:$|\?)/i.test(filePath) && content.byteLength < 65536;
+    },
     sourcemap: false,
     manifest: true,
     rollupOptions: {
