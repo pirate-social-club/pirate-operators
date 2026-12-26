@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setImmediate } from "node:timers/promises";
 import { Effect } from "effect";
-import { communityCanonicalFetch } from "../services/community-canonical.ts";
+import { catalogObligation } from "../packages/community/catalog-outbox.ts";
 import { hashJson } from "../packages/community/common.ts";
 import { publicationStep } from "../packages/community/publication.ts";
 import { loadJob, resumeUncertainJob } from "../packages/community/publication-store.ts";
@@ -10,7 +10,7 @@ import type { CanonicalWireRequest } from "../packages/recognition/canonical-pro
 import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
 import { originalOperationId, reservationId } from "../packages/recognition/intent.ts";
 import { verifyReservation } from "../packages/recognition/reservation-receipt.ts";
-import { communityFetch } from "../services/community-application.ts";
+import { communityCanonicalFetch } from "../services/community-canonical.ts";
 import { firstSongDriver } from "../services/first-song-driver.ts";
 import { recognitionMailbox } from "./fixtures/recognition-mailbox.ts";
 import { sealSong, song } from "./fixtures/recognition-songs.ts";
@@ -22,7 +22,6 @@ type Delivery = { wire: CanonicalWireRequest; response: Response; answer(reply: 
 // The site polls even while a lease, a handler or an earlier answer is waiting.
 // A restart drops all waiters. Only the ordinary databases and queue survive.
 function collectSite({ service, host, inputs }: Fixture, channel: symbol) {
-  const app = service.apps[0]!;
   const mailbox = recognitionMailbox(host.configuration, channel);
   const lifetime = new AbortController();
   const failed = Promise.withResolvers<never>();
@@ -40,7 +39,9 @@ function collectSite({ service, host, inputs }: Fixture, channel: symbol) {
     const question = mailbox.collect(channel);
     if (!question) return;
     const wire = await question.request.clone().json() as CanonicalWireRequest;
-    const response = await communityFetch(question.request, app.env, app.ports);
+    // Use the same canonical handler as the single-slot control. The
+    // reservation fixture's historical deployment has no Web2 router.
+    const response = await communityCanonicalFetch(question.request, host.ports.catalog!);
     assert.equal(response.status, 200, `site refused ${wire.payload.action}`);
     const answer = (reply: Response) => question.answer(channel, reply);
     const hold = holds.get(wire.payload.action);
@@ -55,7 +56,7 @@ function collectSite({ service, host, inputs }: Fixture, channel: symbol) {
     hold(action: "read" | "authorize", run: Promise<unknown>) {
       const next = Promise.withResolvers<Delivery>();
       holds.set(action, next.resolve);
-      return Promise.race([next.promise, failed.promise, run.then(() => {
+      return Promise.race([next.promise, failed.promise, run.then<never>(() => {
         assert.fail(`caller finished before the site collected ${action}`);
       })]);
     },
@@ -95,7 +96,7 @@ test("two open reserves collect in reverse order and a lost allowance answer rec
     const overlapping = await site.hold("read", second);
     assert.deepEqual(overlapping.wire.body, { jobId: b.jobId });
     assert.deepEqual(service.requests.map(r => new URL(r.url).pathname), ["/v1/reservations", "/v1/reservations"]);
-    assert.deepEqual(service.responses, []);
+    assert.equal(service.responses.length, 0);
     assert.deepEqual(await central("reservations"), []);
     assert.equal(opening.answer(overlapping.response), false);
     service.flags.loseReserveAck = true;
@@ -105,6 +106,17 @@ test("two open reserves collect in reverse order and a lost allowance answer rec
     assert.ok(opening.answer(opening.response));
     assert.equal(await first, "uncertain");
     assert.deepEqual(service.responses.map(r => r.status), [202, 202]);
+    for (const [i, { intent }] of [a, b].entries()) {
+      const request = service.requests[i]!;
+      assert.ok(!request.signal.aborted);
+      const payload = await verifyReservation(JSON.parse(service.responses[1 - i]!.body).receipt, service.profile, {
+        requestSha256: hashJson(await request.clone().json()), purpose: "accepted_intent",
+        intentSha256: hashJson(intent), reservationId: reservationId(intent),
+        communityId: intent.communityId, configurationRevision: intent.configurationRevision,
+      }, Math.floor(Date.now() / 1000));
+      assert.equal(payload.state, "queued");
+      assert.equal((await catalogObligation(db, intent.jobId)).state, "pending");
+    }
     assert.deepEqual((await central("reservations")).map(r => [r.job_id, r.state]), [[b.jobId, "queued"], [a.jobId, "queued"]]);
 
     const id = reservationId(b.intent), operation = originalOperationId(id);
@@ -170,6 +182,7 @@ test("two open reserves collect in reverse order and a lost allowance answer rec
       }
       const operations = (await rows(db, "external_operations")).filter(r => r.job_id === jobId);
       assert.deepEqual(operations.map(r => [r.step, r.status]), [["catalog_reserve", item === a ? "confirmed" : "failed"]]);
+      if (item === a) assert.equal((await catalogObligation(db, jobId)).state, "reserved");
       const saved = JSON.parse(String(operations[0]!.result_json));
       const result = item === a ? saved : saved.value;
       assert.deepEqual([result.state, result.reservationId, result.intentSha256], [state, reservation, intentSha256]);
@@ -177,6 +190,8 @@ test("two open reserves collect in reverse order and a lost allowance answer rec
         .map(r => [r.asset, r.request_hash, r.amount, r.status, r.actual]),
         [["recognition_requests", intentSha256, "1", "settled", "1"]]);
     }
+    assert.equal((await central("quota_charges")).filter(r => String(r.scope).endsWith(":original")).length, 4);
+    assert.equal((await central("quota_charges")).filter(r => String(r.scope).endsWith(":effects")).length, 4);
     assert.equal(host.posts.broadcasts(), 0);
     assert.equal(offline.mock.callCount(), 0);
   } finally {
