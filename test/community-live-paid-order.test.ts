@@ -1041,6 +1041,37 @@ test("private Live publishes once through Bee and reads verified pointers and me
   assert.deepEqual(p.outside,[]);
 });
 
+test("private Live retries an explicit refusal but keeps a redirected POST outstanding until readback",async t=>{
+  const f=await start(t), p=await privateCaller(f);
+  for(const path of ["init.m4s",segment(1)]) {
+    const {writer,jobs}=p.open();
+    await f.put(path,path,writer);
+    await Promise.all(jobs);
+  }
+  let sent=0;
+  f.bee.control.soc=async(_signal,commit)=>{
+    if(++sent===1) return new Response(null,{status:503});
+    await commit();
+    f.bee.control.hideChunks=true;
+    return Response.redirect("https://other.invalid",307);
+  };
+  const request=p.open();
+  await f.put("live.m3u8",manifest(1),request.writer);
+  await Promise.all(request.jobs);
+  assert.equal(sent,2);
+  assert.equal(f.bee.wire[0],f.bee.wire[1]);
+  const pending=(await snapshots(f)).at(-1)!;
+  assert.equal(pending.status,"uploading");
+  assert.equal(pending.feedIndex,index(0));
+  assert.equal(pending.attempts,2);
+  assert.equal((await f.state()).admission,"preparing");
+  f.bee.control.hideChunks=false;
+  await p.open().writer.drain(f.view);
+  assert.equal((await snapshots(f)).at(-1)?.status,"confirmed");
+  assert.equal(sent,2);
+  assert.equal(f.bee.control.external,0);
+});
+
 test("paid pointer: immutable playlist POST before SOC, exact pointer and corrupted gateway refusal",async t=>{
   const f=await start(t);
   await f.put("init.m4s");

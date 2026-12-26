@@ -56,13 +56,7 @@ export function bindPrivateWriter(selection: PrivateLiveWriter | undefined, writ
       const request = new Request(url, { ...init, redirect: "manual", credentials: "omit" });
       if (new URL(request.url).origin !== writer.nodeUrl || request.signal.aborted ||
           request.headers.has("origin") || request.headers.has("cookie") || !permitted(request) || !current()) invalidPaidWriter();
-      // An exception, including a lost reply, is never an explicit HTTP refusal.
-      let response: Response;
-      try {
-        response = await send.call(binding, request);
-      } catch {
-        throw new Error("live_writer_unavailable");
-      }
+      const response = await send.call(binding, request);
       if (request.signal.aborted || !current() || response.redirected || (response.status >= 300 && response.status < 400)) {
         void response.body?.cancel().catch(() => {});
         invalidPaidWriter();
@@ -79,7 +73,10 @@ export type BoundPrivateWriter = ReturnType<typeof bindPrivateWriter>;
 export function privateBee(bee: Bee, key: PrivateKey, writer: BoundPrivateWriter, auth?: Record<string, string>) {
   const owner = key.publicKey().address();
   async function call(path: string, signal: AbortSignal, init?: RequestInit) {
-    const response = await writer.fetch(writer.binding.nodeUrl + path, { headers: auth, ...init, signal });
+    // Only a response from the paired writer can carry a refusal status.
+    // A local 503 after dispatch must leave the journal's SOC intent armed.
+    const response = await writer.fetch(writer.binding.nodeUrl + path, { headers: auth, ...init, signal })
+      .catch(() => { throw new Error("live_writer_unavailable"); });
     if (!response.ok) {
       void response.body?.cancel().catch(() => {});
       throw Object.assign(new Error("live_writer_refused"), { status: response.status });
@@ -91,7 +88,7 @@ export function privateBee(bee: Bee, key: PrivateKey, writer: BoundPrivateWriter
       method: "POST", body: new Uint8Array(bytes),
       headers: { ...auth, "swarm-postage-batch-id": batch, "content-type": mime },
     });
-    const result = await response.json() as { reference?: unknown };
+    const result = await response.json().catch(() => null) as { reference?: unknown } | null;
     if (typeof result?.reference !== "string") throw new Error("invalid_swarm_reference");
     return { reference: new Reference(result.reference) };
   }
