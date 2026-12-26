@@ -10,6 +10,7 @@ import {
   readDeliveryHoldOnDisk,
   type CoinDeliveryHoldReason,
   type CoinDeliverySummary,
+  type CoinReturnMarkerState,
   type CoinStorageHandle,
 } from "./community-coin-storage.ts";
 
@@ -18,7 +19,8 @@ export const COIN_WEEK_SECONDS = 7 * COIN_DAY_SECONDS;
 export type DeliveryBlockReason =
   | "coin_stopping"
   | "coin_delivery_paused"
-  | "coin_delivery_held";
+  | "coin_delivery_held"
+  | "coin_return_marker_unreadable";
 
 export function nextDeliveryDueAt(
   last: CoinDeliverySummary | null,
@@ -36,6 +38,7 @@ export function nextDeliveryDueAt(
 export interface CoinDeliveryControllerInputs {
   configurationRoot?: string;
   maintenanceRoot?: string;
+  readReturnMarker?: () => Promise<CoinReturnMarkerState>;
   clock: () => number;
   isClosed: () => boolean;
   shutdownSignal?: AbortSignal;
@@ -62,6 +65,12 @@ export function createCoinDeliveryController(
     storage: CoinStorageHandle,
   ): Promise<DeliveryBlockReason | null> {
     if (input.isClosed()) return "coin_stopping";
+    if (input.readReturnMarker) {
+      const marker = await input.readReturnMarker();
+      if (marker.state === "unreadable") {
+        return "coin_return_marker_unreadable";
+      }
+    }
     const meta = storage.readMeta();
     if (meta.deliveryPaused) return "coin_delivery_paused";
     if ((await holdReason()) !== null) {

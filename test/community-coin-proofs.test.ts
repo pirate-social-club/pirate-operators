@@ -6138,13 +6138,19 @@ test("service return from an older copy recovers once after final taken-over sen
   await primary.close();
   chain.now += 20n;
 
-  // 1. Returned site (<plans>/web2-return.json present): recovers 1100 ONCE,
+  // 1. Returned site (<plans>/web2-return.json present): settles on day 1
+  // (recovering 1100 ONCE), same-day replay on day 1 brings nothing new,
   // repeating changes nothing, and day 2 counts in full (total 3100).
   await writeFile(
     join(returnedPlans, "web2-return.json"),
-    JSON.stringify({ schema: "pirate.web2-community-return/1" }),
+    JSON.stringify({
+      schema: "pirate.web2-community-return/1",
+      copySha256: "1".repeat(64),
+    }),
     { mode: 0o600 },
   );
+  let retClock = dayAt(1);
+  chain.clock = dayAt(1);
   const retHost = await openInstalledCommunityCoin(
     returnedWizard,
     createSignedCoinTestBinding({
@@ -6157,7 +6163,7 @@ test("service return from an older copy recovers once after final taken-over sen
     {
       communityId: COMMUNITY_ID,
       resolveOwner: () => OWNER,
-      clock: () => dayAt(2),
+      clock: () => retClock,
       createChain: () => chain as unknown as Chain,
     },
   );
@@ -6168,6 +6174,40 @@ test("service return from an older copy recovers once after final taken-over sen
   const rec2 = await retHost.owner.reconcile();
   assert.equal(rec2.openSends, 0);
 
+  // Replaying day 1 on day 1 deducts from recovered and pays nothing new.
+  const day1Replay = await fetchCommunityCoinSocket(
+    retHost.socketPath!,
+    new Request("https://coin.internal/v1/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        communityId: COMMUNITY_ID,
+        member: MEMBER_1,
+        activity: "study",
+        source: "rl-d1-replay",
+        at: dayAt(1),
+      }),
+    }),
+  );
+  assert.equal(day1Replay.status, 200);
+  const day1Deliver = await fetchCommunityCoinSocket(
+    retHost.socketPath!,
+    new Request("https://coin.internal/v1/member/deliver", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        communityId: COMMUNITY_ID,
+        member: MEMBER_1,
+        wallet: MEMBER_WALLET,
+      }),
+    }),
+  );
+  assert.equal(day1Deliver.status, 200);
+  assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 2100);
+
+  // Day 2 (day after return) counts in full (1200 on streak 3 -> 3300).
+  retClock = dayAt(2);
+  chain.clock = dayAt(2);
   const day2Comp = await fetchCommunityCoinSocket(
     retHost.socketPath!,
     new Request("https://coin.internal/v1/completions", {
@@ -6183,7 +6223,7 @@ test("service return from an older copy recovers once after final taken-over sen
     }),
   );
   assert.equal(day2Comp.status, 200);
-  assert.equal(((await day2Comp.json()) as { coins: number }).coins, 1000);
+  assert.equal(((await day2Comp.json()) as { coins: number }).coins, 1200);
   const day2Deliver = await fetchCommunityCoinSocket(
     retHost.socketPath!,
     new Request("https://coin.internal/v1/member/deliver", {
@@ -6197,10 +6237,10 @@ test("service return from an older copy recovers once after final taken-over sen
     }),
   );
   assert.equal(day2Deliver.status, 200);
-  assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 3100);
+  assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 3300);
 
   // 2. Non-returned site (no return marker on disk): paid > earned is REFUSED
-  // and reported as paid_more_than_earned, never recovered.
+  // on reconcile, deliver, AND completions (cannot absorb excess), never recovered.
   const normHost = await openInstalledCommunityCoin(
     normalWizard,
     createSignedCoinTestBinding({
@@ -6223,6 +6263,24 @@ test("service return from an older copy recovers once after final taken-over sen
     /paid_more_than_earned/,
   );
   assert.equal((await normHost.owner.read()).error, "paid_more_than_earned");
+  const normComp = await fetchCommunityCoinSocket(
+    normHost.socketPath!,
+    new Request("https://coin.internal/v1/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        communityId: COMMUNITY_ID,
+        member: MEMBER_1,
+        activity: "study",
+        source: "rl-norm-d1",
+        at: dayAt(1),
+      }),
+    }),
+  );
+  assert.equal(normComp.status, 503);
+  assert.deepEqual(await normComp.json(), {
+    error: "paid_more_than_earned",
+  });
   const normDeliver = await fetchCommunityCoinSocket(
     normHost.socketPath!,
     new Request("https://coin.internal/v1/member/deliver", {
@@ -6489,5 +6547,481 @@ test("queued mutating orders (resume, pause, deliverNow, setRules, keep, skip) t
       /coin_order_expired/,
     );
     await assert.rejects(() => lstat(coinRootPath(wizard)), { code: "ENOENT" });
+  }
+});
+
+test("unreadable return marker blocks recovery/counting/payment until readable, cached absence rechecks chain before creation or final 409, and write deadlines hold through launch preparation, funds, and Unix socket cancellation", async (t) => {
+  const wish = {
+    name: "Harbor Lights",
+    symbol: "HARBOR",
+    picture: "",
+    dollars: 50,
+    perDay: 1000,
+    streak: true,
+  };
+
+  // Part 1 (DECISION #4): unreadable return marker is "not known" — nothing is
+  // recovered, counted, or paid until it can be read, and the owner sees the fault.
+  {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "coin-bad-marker-")));
+    await chmod(root, 0o700);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const primaryWizard = join(root, "primary");
+    const retWizard = join(root, "returned");
+    const primarySecrets = join(root, "primary-s");
+    const retSecrets = join(root, "ret-s");
+    const retPlans = join(root, "ret-plans");
+    const retMaint = join(root, "ret-maint");
+    for (const d of [
+      primaryWizard,
+      retWizard,
+      primarySecrets,
+      retSecrets,
+      retPlans,
+      retMaint,
+    ]) {
+      await mkdir(d, { mode: 0o700 });
+    }
+    const primaryKey = join(primarySecrets, "readback.key");
+    const retKey = join(retSecrets, "readback.key");
+    await writeFile(primaryKey, "0".repeat(64), { mode: 0o600 });
+    await writeFile(retKey, "0".repeat(64), { mode: 0o600 });
+
+    const chain = new PretendChain();
+    chain.clock = dayAt(1);
+    const primary = await startRealCoinHost({
+      wizard: primaryWizard,
+      readbackKeyFile: primaryKey,
+      chain,
+      clock: () => dayAt(1),
+    });
+    await launchCoinViaOwner(primary, chain, 50_000);
+    await primary.post("/v1/completions", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      activity: "study",
+      source: "bm-d0",
+      at: dayAt(0),
+    });
+    await primary.post("/v1/member/palm", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      wallet: MEMBER_WALLET,
+      subjectHash: SUBJECT_A,
+    });
+    await snapshotLiveCoinBackup(primaryWizard, retWizard);
+    await primary.post("/v1/completions", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      activity: "study",
+      source: "bm-d1",
+      at: dayAt(1),
+    });
+    await primary.post("/v1/member/deliver", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      wallet: MEMBER_WALLET,
+    });
+    await primary.close();
+    chain.now += 20n;
+    const deliveriesBefore = chain.deliverCount;
+
+    // Place a corrupt (unreadable) return marker on disk.
+    await writeFile(join(retPlans, "web2-return.json"), "{corrupt-json", {
+      mode: 0o600,
+    });
+    let hostClock = dayAt(1);
+    const opened = await openInstalledCommunityCoin(
+      retWizard,
+      createSignedCoinTestBinding({
+        root: join(root, "ret-root"),
+        plansDir: retPlans,
+        maintenanceDir: retMaint,
+        readbackKeyFile: retKey,
+        installationId: "inst-bad-marker",
+      }),
+      {
+        communityId: COMMUNITY_ID,
+        resolveOwner: () => OWNER,
+        clock: () => hostClock,
+        createChain: () => chain as unknown as Chain,
+      },
+    );
+    t.after(() => opened.close());
+
+    const readFault = await opened.owner.read();
+    assert.equal(readFault.available, false);
+    assert.equal(readFault.error, "coin_return_marker_unreadable");
+    const refreshFault = await opened.owner.refresh();
+    assert.equal(refreshFault.available, false);
+    assert.equal(refreshFault.error, "coin_return_marker_unreadable");
+    for (const req of [
+      new Request("https://coin.internal/v1/status", { method: "GET" }),
+      new Request("https://coin.internal/v1/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          activity: "study",
+          source: "bm-blocked-d2",
+          at: dayAt(1),
+        }),
+      }),
+      new Request("https://coin.internal/v1/member/deliver", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          wallet: MEMBER_WALLET,
+        }),
+      }),
+      new Request("https://coin.internal/v1/delivery/run", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ communityId: COMMUNITY_ID }),
+      }),
+    ]) {
+      const res = await fetchCommunityCoinSocket(opened.socketPath!, req);
+      assert.equal(res.status, 503);
+      assert.deepEqual(await res.json(), {
+        error: "coin_return_marker_unreadable",
+      });
+    }
+    assert.equal(chain.deliverCount, deliveriesBefore);
+    // Zero recovered rows written while marker was unreadable.
+    {
+      const db = new DatabaseSync(coinDbPath(retWizard, "test"), {
+        readOnly: true,
+      });
+      const recTable = db
+        .prepare(
+          "SELECT 1 AS yes FROM sqlite_schema WHERE type = 'table' AND name = 'recovered'",
+        )
+        .get();
+      if (recTable) {
+        const rows = db.prepare("SELECT * FROM recovered").all();
+        assert.equal(rows.length, 0);
+      }
+      db.close();
+    }
+
+    // Repair marker -> recovery, day 2 counting, and delivery succeed cleanly.
+    await writeFile(
+      join(retPlans, "web2-return.json"),
+      JSON.stringify({
+        schema: "pirate.web2-community-return/1",
+        copySha256: "2".repeat(64),
+      }),
+      { mode: 0o600 },
+    );
+    await opened.owner.reconcile();
+    hostClock = dayAt(2);
+    chain.clock = dayAt(2);
+    const compAfterFix = await fetchCommunityCoinSocket(
+      opened.socketPath!,
+      new Request("https://coin.internal/v1/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          activity: "study",
+          source: "bm-after-d2",
+          at: dayAt(2),
+        }),
+      }),
+    );
+    assert.equal(compAfterFix.status, 200);
+    const delAfterFix = await fetchCommunityCoinSocket(
+      opened.socketPath!,
+      new Request("https://coin.internal/v1/member/deliver", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          wallet: MEMBER_WALLET,
+        }),
+      }),
+    );
+    assert.equal(delAfterFix.status, 200);
+    assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 3100);
+  }
+
+  // Part 2 (DECISION #5): cached absence NEVER survives a late launch before
+  // creation or before a receipt gets its final 409.
+  {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "coin-ret-recheck-")));
+    await chmod(root, 0o700);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const wizard = join(root, "wizard");
+    const plans = join(root, "plans");
+    const maintenance = join(root, "maintenance");
+    const secrets = join(root, "secrets");
+    for (const d of [wizard, plans, maintenance, secrets]) {
+      await mkdir(d, { mode: 0o700 });
+    }
+    const readbackKey = join(secrets, "readback.key");
+    await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+    await writeFile(
+      join(plans, "web2-return.json"),
+      JSON.stringify({
+        schema: "pirate.web2-community-return/1",
+        copySha256: "3".repeat(64),
+      }),
+      { mode: 0o600 },
+    );
+
+    const chain = new PretendChain();
+    chain.launchedResult = null;
+    const opened = await openInstalledCommunityCoin(
+      wizard,
+      createSignedCoinTestBinding({
+        root,
+        plansDir: plans,
+        maintenanceDir: maintenance,
+        readbackKeyFile: readbackKey,
+        installationId: "inst-ret-recheck",
+      }),
+      {
+        communityId: COMMUNITY_ID,
+        resolveOwner: () => OWNER,
+        clock: () => dayAt(2),
+        createChain: () => chain as unknown as Chain,
+      },
+    );
+    t.after(() => opened.close());
+
+    // First refresh sees null (caches confirmed-absent).
+    const first = await opened.owner.refresh();
+    assert.equal(first.status, "not-set-up");
+    assert.equal(first.returnCheckNeeded, false);
+
+    // Late launch now appears on chain.
+    chain.onChainSigner = ("0x" + "99".repeat(20)) as Address;
+    chain.launchedResult = {
+      starter: STARTER_ADDR,
+      attempt: ("0x" + "88".repeat(32)) as Hex,
+      coin: COIN_ADDR,
+      rewards: REWARDS_ADDR,
+      name: wish.name,
+      symbol: wish.symbol,
+      at: EPOCH,
+    };
+
+    // Receipt MUST re-query chain and get 503 coin_key_missing_on_return (never final 409!).
+    const compRes = await fetchCommunityCoinSocket(
+      opened.socketPath!,
+      new Request("https://coin.internal/v1/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          activity: "study",
+          source: "late-launch-receipt",
+          at: dayAt(0),
+        }),
+      }),
+    );
+    assert.equal(compRes.status, 503);
+    assert.deepEqual(await compRes.json(), {
+      error: "coin_key_missing_on_return",
+    });
+
+    // Creation MUST re-query chain and refuse 409 coin_key_missing_on_return with ZERO files created.
+    await assert.rejects(
+      () => opened.owner.keep({ draft: wish }),
+      /coin_key_missing_on_return/,
+    );
+    await assert.rejects(
+      () => opened.owner.prepareLaunch({ wish }),
+      /coin_key_missing_on_return/,
+    );
+    await assert.rejects(() => lstat(coinRootPath(wizard)), { code: "ENOENT" });
+  }
+
+  // Part 3 (DECISION #6): write deadlines in prepareLaunch and funds AFTER async
+  // RPC completes, plus real Unix socket cancellation aborting a queued write.
+  {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "coin-deadline-sock-")));
+    await chmod(root, 0o700);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const wizard = join(root, "wizard");
+    const plans = join(root, "plans");
+    const maintenance = join(root, "maintenance");
+    const secrets = join(root, "secrets");
+    for (const d of [wizard, plans, maintenance, secrets]) {
+      await mkdir(d, { mode: 0o700 });
+    }
+    const readbackKey = join(secrets, "readback.key");
+    await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+    let virtualNowMs = 1_800_000_000_000;
+    const chain = new PretendChain();
+    chain.clock = dayAt(2);
+    let enteredPalm!: () => void;
+    let sawPalmAbort!: () => void;
+    const palmEntered = new Promise<void>((resolve) => {
+      enteredPalm = resolve;
+    });
+    const palmAborted = new Promise<void>((resolve) => {
+      sawPalmAbort = resolve;
+    });
+
+    const opened = await openInstalledCommunityCoin(
+      wizard,
+      createSignedCoinTestBinding({
+        root,
+        plansDir: plans,
+        maintenanceDir: maintenance,
+        readbackKeyFile: readbackKey,
+        installationId: "inst-deadline-sock",
+      }),
+      {
+        communityId: COMMUNITY_ID,
+        resolveOwner: () => OWNER,
+        clock: () => dayAt(2),
+        nowMs: () => virtualNowMs,
+        createChain: () => chain as unknown as Chain,
+        listenSocket: (keyFile, dispatch) =>
+          listenCommunityCoin(keyFile, (req) => {
+            if (new URL(req.url).pathname === "/v1/member/palm") {
+              enteredPalm();
+              req.signal.addEventListener("abort", () => sawPalmAbort(), {
+                once: true,
+              });
+            }
+            return dispatch(req);
+          }),
+      },
+    );
+    t.after(() => opened.close());
+
+    // 3a. prepareLaunch expires DURING async chain.launch RPC -> writes ZERO attempts.
+    const origLaunch = chain.launch.bind(chain);
+    chain.launch = async (args) => {
+      virtualNowMs += 3_001;
+      return origLaunch(args);
+    };
+    await assert.rejects(
+      () => opened.owner.prepareLaunch({ wish }),
+      /coin_order_expired/,
+    );
+    chain.launch = origLaunch;
+    assert.equal((await opened.owner.read()).status, "not-set-up");
+
+    // 3b. funds expires DURING async chain.funds RPC -> writes ZERO rows to asked.
+    const origFunds = chain.funds.bind(chain);
+    chain.ownerDollars = 47;
+    chain.funds = async (payer, dollars) => {
+      virtualNowMs += 3_001;
+      return origFunds(payer, dollars);
+    };
+    await assert.rejects(
+      () => opened.owner.funds({ dollars: 50, what: "launch" }),
+      /coin_order_expired/,
+    );
+    chain.funds = origFunds;
+    // Verify asked table has no row written by the expired funds call.
+    {
+      const db = new DatabaseSync(coinDbPath(wizard, "test"), {
+        readOnly: true,
+      });
+      const askedRows = db.prepare("SELECT * FROM asked").all();
+      assert.equal(askedRows.length, 0);
+      db.close();
+    }
+
+    // Launch cleanly so we can test Unix socket cancellation on a queued write.
+    chain.ownerDollars = 100;
+    const kept = await opened.owner.keep({ draft: wish });
+    const prepared = await opened.owner.prepareLaunch({ wish });
+    chain.onChainSigner = kept.signerAddress;
+    chain.held_.set(REWARDS_ADDR.toLowerCase(), 50_000_000);
+    chain.launchedResult = {
+      starter: prepared.starter,
+      attempt: prepared.attempt,
+      coin: COIN_ADDR,
+      rewards: REWARDS_ADDR,
+      name: wish.name,
+      symbol: wish.symbol,
+      at: EPOCH,
+    };
+    assert.equal((await opened.owner.confirmLaunch()).live, true);
+
+    // 3c. Park a slow refresh at the head of the queue; send POST /v1/member/palm
+    // over the real Unix socket, cancel it while queued, and confirm NO palm
+    // scan is written after the queue resumes.
+    const origGetBalance = chain.read.getBalance;
+    let enteredSlow!: () => void;
+    let releaseSlow!: () => void;
+    const sawSlow = new Promise<void>((resolve) => {
+      enteredSlow = resolve;
+    });
+    const slowGate = new Promise<void>((resolve) => {
+      releaseSlow = resolve;
+    });
+    chain.read.getBalance = async (arg) => {
+      enteredSlow();
+      await slowGate;
+      return origGetBalance(arg);
+    };
+    const slowRefresh = opened.owner.refresh();
+    await sawSlow;
+
+    const palmAc = new AbortController();
+    const abortedPalmReq = fetchCommunityCoinSocket(
+      opened.socketPath!,
+      new Request("https://coin.internal/v1/member/palm", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        signal: palmAc.signal,
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_2,
+          wallet: RECIPIENT,
+          subjectHash: SUBJECT_B,
+        }),
+      }),
+    );
+    const palmRejectCheck = assert.rejects(
+      abortedPalmReq,
+      /community_coin_socket_aborted/,
+    );
+    await palmEntered;
+    palmAc.abort();
+    await palmRejectCheck;
+    await palmAborted;
+
+    chain.read.getBalance = origGetBalance;
+    releaseSlow();
+    await slowRefresh;
+    // Drain the serial queue behind the aborted palm request so we prove the
+    // queued task actually ran and refused rather than reading before it woke.
+    await opened.owner.reconcile();
+
+    // MEMBER_2 MUST NOT be scanned because the Unix socket request was cancelled while queued.
+    const viewAfterAbort = await fetchCommunityCoinSocket(
+      opened.socketPath!,
+      new Request("https://coin.internal/v1/member/view", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_2,
+          wallet: RECIPIENT,
+        }),
+      }),
+    );
+    assert.equal(viewAfterAbort.status, 200);
+    const viewBody = (await viewAfterAbort.json()) as {
+      scanned: boolean;
+      checkedWallet: string | null;
+    };
+    assert.equal(viewBody.scanned, false);
+    assert.equal(viewBody.checkedWallet, null);
   }
 });

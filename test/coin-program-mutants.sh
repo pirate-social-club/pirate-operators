@@ -147,13 +147,17 @@ try starts-after-a-stop $C "Promise<boolean | null> {
     await this.mayPay();" "Promise<boolean | null> {"
 try stop-not-passed-on $C "this.chain.deliver(this.#server, c.rewards, s, () => this.mayPay())" "this.chain.deliver(this.#server, c.rewards, s)"
 try stop-unknown-to-fees $C "this.chain.collect(this.#server, coin, () => this.mayPay())" "this.chain.collect(this.#server, coin)"
-try no-return-recovery $L 'for (const r of rows) this.#db.prepare("insert into recovered values (?,?)").run(r.member, r.excess);' ''
-try recovers-without-return $L 'if (!isReturned) {' 'if (false) {'
-try recovers-before-final $L "and not exists (select 1 from sends o where o.member = s.member and o.state = 'open')" ""
+try no-return-recovery $L 'for (const r of rows) this.#db.prepare("insert into recovered values (?,?,?,?)").run(returnId, r.member, day, r.excess);' ''
+try recovers-without-return $L 'if (!returnId) {' 'if (false) {'
 try recovers-non-taken-over $L "and exists (select 1 from sends x join taken_over t on t.id = x.id where x.member = s.member and x.state = 'done')" ""
-try repeats-recovery $L "and not exists (select 1 from recovered r where r.member = s.member)" ""
+try repeats-return-settlement $L 'if (this.isReturnSettled(returnId)) {' 'if (false) {'
 try recovered-ignored-in-due $L 'select member, coins as n from recovered ${only}' 'select member, 0 as n from recovered ${only}'
-try paid-zero-due-missed-on-return $C "if (isPurse && this.returned) for (const m of this.ledger.checkedMembers()) who.add(m);" ""
-try no-settle-recovery $C "this.ledger.recover(this.returned);" ""
+try same-day-paid-twice $L 'const take = Math.min(r.coins, left);' 'const take = 0;'
+try same-day-boundary-off $L 'where member = ? and day >= ? and coins > 0' 'where member = ? and day > ? and coins > 0'
+try ignores-conflicting-wallet-on-deliver $L 'if (this.conflicts(member).length || ' 'if (false && this.conflicts(member).length || '
+try counts-before-return-final $C 'if (pending) throw new Error("try_again");' ''
+try no-return-settlement-before-complete $C 'await this.#ensureReturnSettled();
+      await this.#settleMemberOnReturn(done.member);' ''
+try non-returned-absorbs-overpaid $C 'if (this.ledger.overpaid(done.member).length) {' 'if (false) {'
 wait; cp "$UNIT_DIR"/logs/* "$logs/" 2>/dev/null
 ! grep -qvE ': (noticed|placed)$' "$UNIT_DIR/said"

@@ -1,7 +1,7 @@
 {
   "repository": "pirate-community-coin",
   "commit": "76df59df41a812d922590edb29911d152b2a301f",
-  "changes": "days.ts and chain.ts copied verbatim; ledger.ts and coin.ts extended for one-time return recovery of final taken-over overpayments (`recovered` / `taken_over`, `paid_more_than_earned` refusal without return, and `adoptReturned`); program/network.ts replaced by pinned packages/community-coin/network.ts + abi.ts without setDefaultAutoSelectFamilyAttemptTimeout or out/*.json reads and with every network other than 6343 refused in code; test/program/ files and program-mutants.sh adapted for repository paths, TMPDIR, and return-recovery tests/faults.",
+  "changes": "days.ts and chain.ts copied verbatim; ledger.ts and coin.ts extended for per-return settlement before new earnings (`returns`, `return_settled`, `recovered` with return identity and day-bounded no-day-twice deduction, `taken_over`, isolated `conflicts`, `paid_more_than_earned` refusal without return including on completions, `adoptVerified`, and `mayWrite` write-time deadline guards); program/network.ts replaced by pinned packages/community-coin/network.ts + abi.ts without setDefaultAutoSelectFamilyAttemptTimeout or out/*.json reads and with every network other than 6343 refused in code; test/program/ files and program-mutants.sh adapted for repository paths, TMPDIR, and return-recovery tests/faults.",
   "files": [
     {
       "source": "program/days.ts",
@@ -13,7 +13,7 @@
       "source": "program/ledger.ts",
       "sourceSha256": "c39acce7b2ef3a234db7fde68eb6008c2cff7a1b126736eb0d8945b72df4acc0",
       "destination": "packages/community-coin/ledger.ts",
-      "sha256": "2e4fb436ef463a73e2d1b352265fe81bf60d2ef365395956804d471b47385ccd"
+      "sha256": "900cbf9f82edfc5fd2b428b6ac7045a718b075bfa37bceda65cc74c8135b93a6"
     },
     {
       "source": "program/chain.ts",
@@ -25,19 +25,19 @@
       "source": "program/coin.ts",
       "sourceSha256": "6f8ab808974f1eee958f876d7ac368fa1c1c2bb3d597dce9dd8b8eb39e197536",
       "destination": "packages/community-coin/coin.ts",
-      "sha256": "39b004fa79913a29620dbb6605b69e2323eb4403456b2cd7e560f3a116006641"
+      "sha256": "17e6a96d6965fab9a0c5645985406d1fcb6c77f27fac2a32d4300a9976cb3aca"
     },
     {
       "source": "test/program/ledger.test.ts",
       "sourceSha256": "e053f78e58b4f52499e212448bff714b0e7961c56bea60e51aeed6e203066da1",
       "destination": "test/community-coin-ledger.test.ts",
-      "sha256": "beb7fe8595d41b56d51c82df91211fb95455c4de79c80348a4bf3da0e323b8cc"
+      "sha256": "e30a34de672319fdd0912a1c673e63781b47bf6aa674370a4c5f8d922df719a5"
     },
     {
       "source": "test/program/coin.test.ts",
       "sourceSha256": "ca7842c080020435c10bb17622520abdfc7c336d7d2a0f1013ae34d6e3f89878",
       "destination": "test/community-coin-coin.test.ts",
-      "sha256": "8d21e9f69957cecca99b418e6d0d654ef634fe8875b7cf10389b74f3ff65d635"
+      "sha256": "7a3d7adb23323eab7c54aecd0a89ee9450f28e6d50313d7d5a15796e6b1edcc8"
     },
     {
       "source": "test/program/calls.test.ts",
@@ -73,7 +73,7 @@
       "source": "test/program-mutants.sh",
       "sourceSha256": "17b7e93826b7e8ebe17fe6ce64ae0fe9c5ec20bdd0f9e64c5a1d95efe50722d4",
       "destination": "test/coin-program-mutants.sh",
-      "sha256": "8908e1b7a42cff756bc8821f368390ca863384268a6bcf64a20ce5994a8c1bc5"
+      "sha256": "bcf215bd86a14b65a2aecfc64558b27e08e1ccbd6e3d4c8d8eaea043934ae44e"
     }
   ]
 }

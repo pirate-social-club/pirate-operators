@@ -40,6 +40,11 @@ import { RETURN_GUARD } from "./maintenance-guard.ts";
 
 export type CoinDeliveryHoldReason = "upgrade" | "restore" | "return";
 
+export type CoinReturnMarkerState =
+  | { state: "none" }
+  | { state: "returned"; returnId: string }
+  | { state: "unreadable"; error: string };
+
 export const COIN_ROOT_DIR = "community-coin";
 export const COIN_NETWORK_FILE = "network.json";
 export const COIN_KEY_FILE = "signer.hex";
@@ -346,25 +351,80 @@ export async function readDeliveryHoldOnDisk(
   return null;
 }
 
+/** Reads `<plans>/web2-return.json` and `<stateRoot>/returned/placed.json`
+ * without modifying anything on disk. Returns `{ state: "none" }` when neither
+ * exists, `{ state: "returned", returnId }` when readable with a stable identity
+ * for this return, and `{ state: "unreadable", error }` on any non-ENOENT read
+ * error or invalid JSON so an unreadable marker is never treated as a return. */
+export async function readReturnMarkerOnDisk(
+  plansRoot: string | undefined,
+  stateRoot: string | undefined,
+): Promise<CoinReturnMarkerState> {
+  const candidates: Array<{ label: string; path: string }> = [];
+  if (plansRoot) {
+    candidates.push({
+      label: "permit",
+      path: join(plansRoot, "web2-return.json"),
+    });
+  }
+  if (stateRoot) {
+    candidates.push({
+      label: "placed",
+      path: join(stateRoot, "returned", "placed.json"),
+    });
+  }
+  const parts: string[] = [];
+  for (const candidate of candidates) {
+    let raw: Buffer;
+    try {
+      raw = await readFile(candidate.path);
+    } catch (error) {
+      if (isEnoent(error)) continue;
+      return { state: "unreadable", error: "coin_return_marker_unreadable" };
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(raw.toString("utf8"));
+    } catch {
+      return { state: "unreadable", error: "coin_return_marker_unreadable" };
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { state: "unreadable", error: "coin_return_marker_unreadable" };
+    }
+    const obj = parsed as Record<string, unknown>;
+    const body =
+      obj.body && typeof obj.body === "object" && !Array.isArray(obj.body)
+        ? (obj.body as Record<string, unknown>)
+        : obj;
+    const copySha =
+      typeof body.copySha256 === "string" &&
+      /^[0-9a-f]{64}$/i.test(body.copySha256)
+        ? body.copySha256.toLowerCase()
+        : null;
+    if (copySha) {
+      parts.push(`copy:${copySha}`);
+    } else {
+      const digest = createHash("sha256").update(raw).digest("hex");
+      parts.push(`${candidate.label}:${digest}`);
+    }
+  }
+  if (parts.length === 0) return { state: "none" };
+  const unique = [...new Set(parts)].sort();
+  const returnId =
+    unique.length === 1
+      ? unique[0]!
+      : createHash("sha256").update(unique.join("|")).digest("hex");
+  return { state: "returned", returnId };
+}
+
 /** Detects whether this installation returned from a backup copy by checking
  * `<plans>/web2-return.json` and `<stateRoot>/returned/placed.json` without
- * modifying anything on disk. */
+ * modifying anything on disk. Returns false if unreadable. */
 export async function hasReturnMarkerOnDisk(
   plansRoot: string | undefined,
   stateRoot: string | undefined,
 ): Promise<boolean> {
-  const candidates: string[] = [];
-  if (plansRoot) candidates.push(join(plansRoot, "web2-return.json"));
-  if (stateRoot) candidates.push(join(stateRoot, "returned", "placed.json"));
-  for (const candidate of candidates) {
-    try {
-      await lstat(candidate);
-      return true;
-    } catch (error) {
-      if (!isEnoent(error)) return true;
-    }
-  }
-  return false;
+  return (await readReturnMarkerOnDisk(plansRoot, stateRoot)).state === "returned";
 }
 
 async function readPrivateCoinKey(

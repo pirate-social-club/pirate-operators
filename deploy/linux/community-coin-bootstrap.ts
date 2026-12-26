@@ -36,9 +36,10 @@ import {
 import { listenCommunityCoin } from "./community-coin-socket.ts";
 import {
   ensureCoinStorage,
-  hasReturnMarkerOnDisk,
   openExistingCoinStorage,
   readCoinNetworkChoice,
+  readReturnMarkerOnDisk,
+  type CoinReturnMarkerState,
   type CoinStorageHandle,
 } from "./community-coin-storage.ts";
 
@@ -63,7 +64,8 @@ export interface CommunityPackageCoin {
   listenSocket?: typeof listenCommunityCoin;
   socketRetryInitialMs?: number;
   socketRetryMaxMs?: number;
-  returned?: boolean;
+  returned?: boolean | string;
+  readReturnMarker?: () => Promise<CoinReturnMarkerState> | CoinReturnMarkerState;
   nowMs?: () => number;
   ownerOrderMaxWaitMs?: number;
 }
@@ -186,7 +188,7 @@ export async function openInstalledCommunityCoin(
         ...(hooks.shutdownSignal
           ? { shutdownSignal: hooks.shutdownSignal }
           : {}),
-        ...(hooks.returned ? { returned: true } : {}),
+        ...(hooks.returnId ? { returnId: hooks.returnId } : {}),
       }));
 
   // Verify existing storage/key custody eagerly on start (returns null without
@@ -282,14 +284,26 @@ export async function openInstalledCommunityCoin(
   const maintenanceRoot =
     policy.target.maintenanceDirectory ??
     join(policy.target.stateRoot, "maintenance");
-  const isReturned =
-    coin.returned !== undefined
-      ? () => Boolean(coin.returned)
+  const readReturnMarker: () =>
+    | Promise<CoinReturnMarkerState>
+    | CoinReturnMarkerState =
+    coin.readReturnMarker ??
+    (coin.returned !== undefined
+      ? () =>
+          coin.returned
+            ? {
+                state: "returned",
+                returnId:
+                  typeof coin.returned === "string"
+                    ? coin.returned
+                    : "override",
+              }
+            : { state: "none" }
       : () =>
-          hasReturnMarkerOnDisk(
+          readReturnMarkerOnDisk(
             policy.bindingDirectory,
             policy.target.stateRoot,
-          );
+          ));
 
   const service = createCommunityCoinService({
     network: networkName,
@@ -297,7 +311,7 @@ export async function openInstalledCommunityCoin(
     communityId,
     configurationRoot: policy.graph.stateRoots.configuration,
     maintenanceRoot,
-    isReturned,
+    readReturnMarker,
     checkReturnedLaunch: (owner, shutdownSignal) =>
       probeReturnedCoinLaunch(getChain(), owner, communityId, shutdownSignal),
     ...(coin.clock ? { clock: coin.clock } : {}),
@@ -347,7 +361,16 @@ export async function openInstalledCommunityCoin(
   // transiently, keep the service alive and retry with exponential backoff
   // (1 s, 2 s, 4 s, ..., max 60 s).
   await tryBindSocket();
-  if (initialStorage || (await isReturned())) {
+  const initialMarker = await Promise.resolve(readReturnMarker()).catch(
+    (): CoinReturnMarkerState => ({
+      state: "unreadable",
+      error: "coin_return_marker_unreadable",
+    }),
+  );
+  if (
+    initialMarker.state !== "unreadable" &&
+    (initialStorage || initialMarker.state === "returned")
+  ) {
     await service.warmup();
   }
 

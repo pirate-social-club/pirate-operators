@@ -306,12 +306,15 @@ export function createCommunityCoinSiteDispatcher(
               chainTime,
             );
             assertFresh();
-            const shown = await program.complete({
-              member,
-              activity,
-              source: body.source as string,
-              at: effectiveAt,
-            });
+            const shown = await program.complete(
+              {
+                member,
+                activity,
+                source: body.source as string,
+                at: effectiveAt,
+              },
+              assertFresh,
+            );
             const live = program.coin();
             if (live?.state !== "live") {
               throw new CommunityError("coin_not_live", 409);

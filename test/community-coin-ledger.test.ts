@@ -252,7 +252,7 @@ test("a bonus that can still be reached today follows today's rules", () => {
   assert.equal(l.streak(A, at(6)).nextBonus, null);
 });
 
-test("after a return, final taken-over sends write one recovered row so the next day counts in full, and never without a return", () => {
+test("after a return, final taken-over sends write one recovered row per return so the next day counts in full, and never without a return", () => {
   const l = fresh();
   l.complete(did(A, 0), PLENTY);
   l.setChecked(A, wallet(1), "palm of a", 0);
@@ -261,56 +261,133 @@ test("after a return, final taken-over sends write one recovered row so the next
   const s1 = l.next(A);
   l.takeOver([s1]);
 
-  // While open sends are not yet final, recovery writes nothing.
-  assert.deepEqual(l.recover(true), []);
-  assert.deepEqual(l.recovered(), []);
-
-  // First send becomes final while second is still open: still waits for all to be final.
+  // First send becomes final while second is still open: without a return, final paid > earned is refused.
   l.markDone(s0.id, 1500);
-  assert.deepEqual(l.recover(true), []);
-  assert.deepEqual(l.recovered(), []);
-
-  // Without a return, final paid > earned is refused and writes no recovered row.
-  assert.throws(() => l.recover(false), /paid_more_than_earned/);
+  assert.throws(() => l.settleReturn(null, 1), /paid_more_than_earned/);
   assert.deepEqual(l.recovered(), []);
 
   // Once all taken-over sends are final after a return, writes ONE recovered row
-  // for the exact difference (1500 + 600 - 1000 = 1100), with no streak or day.
+  // per (returnId, member) for the exact difference (1500 + 600 - 1000 = 1100),
+  // remembering the day written, with no streak or day entry.
   l.markDone(s1.id, 600);
-  assert.deepEqual(l.recover(true), [{ member: A, coins: 1100 }]);
-  assert.deepEqual(l.recovered(A), [{ member: A, coins: 1100 }]);
+  assert.deepEqual(l.settleReturn("ret-1", 1), [{ returnId: "ret-1", member: A, day: 1, coins: 1100 }]);
+  assert.deepEqual(l.recovered(A), [{ returnId: "ret-1", member: A, day: 1, coins: 1100 }]);
   assert.equal(l.due(A), 0);
   assert.equal(l.history(A).length, 1);
   assert.deepEqual(l.streak(A, at(2)), { days: 0, doneToday: false, nextBonus: { day: 7, coins: 5000 } });
   assert.deepEqual(l.week(A, at(0)), [true, false, false, false, false, false, false]);
 
-  // Repeating recovery changes nothing.
-  assert.deepEqual(l.recover(true), []);
-  assert.deepEqual(l.recovered(A), [{ member: A, coins: 1100 }]);
+  // Repeating the same return writes nothing.
+  assert.deepEqual(l.settleReturn("ret-1", 1), []);
+  assert.deepEqual(l.recovered(A), [{ returnId: "ret-1", member: A, day: 1, coins: 1100 }]);
 
-  // The next day counts in full instead of working off the missing 1100.
+  // The next day (day 2 > return day 1) counts in full instead of working off the missing 1100.
   const nextDay = l.complete(did(A, 2), PLENTY);
   assert.equal(nextDay.coins, 1000);
   assert.equal(l.due(A), 1000);
   assert.equal(l.deliver(A)!.coins, 1000);
 
-  // Member with zero local days (joined after copy) also recovers once when final.
+  // Member with zero local days (joined after copy) also recovers once via recoverLateMember.
   l.setChecked(B, wallet(2), "palm of b", 0);
   const b0 = l.next(B);
   l.takeOver([b0]);
   l.markDone(b0.id, 1000);
-  assert.deepEqual(l.recover(true), [{ member: B, coins: 1000 }]);
+  assert.deepEqual(l.recoverLateMember("ret-1", B, 1), { returnId: "ret-1", member: B, day: 1, coins: 1000 });
+  assert.equal(l.recoverLateMember("ret-1", B, 1), null);
   assert.equal(l.due(B), 0);
   assert.equal(l.history(B).length, 0);
   assert.equal(l.streak(B, at(2)).days, 0);
   assert.equal(l.complete(did(B, 2), PLENTY).coins, 1000);
   assert.equal(l.due(B), 1000);
 
-  // A locally created send that is not taken over is never silently recovered even on a returned site.
+  // A locally created send that is not taken over is never silently recovered even on a new return.
   l.complete(did(C, 0), PLENTY);
   l.setChecked(C, wallet(3), "palm of c", 0);
   const c0 = l.deliver(C)!;
   l.markDone(c0.id, 2500);
-  assert.throws(() => l.recover(true), /paid_more_than_earned/);
+  assert.throws(() => l.settleReturn("ret-2", 3), /paid_more_than_earned/);
   assert.deepEqual(l.recovered(C), []);
+});
+
+test("no day twice: replaying a day up to recovery day deducts from recovered first, and a second return adds only its own further difference", () => {
+  // 1. Same-day return: paid 1000 on day 0, return settles on day 0 -> replaying day 0
+  // drops recovered 1000 -> 0 in the same transaction, leaves due = 0, pays nothing,
+  // and day 1 counts in full.
+  const l = fresh();
+  l.setChecked(A, wallet(1), "palm of a", 0);
+  const a0 = l.next(A);
+  l.takeOver([a0]);
+  l.markDone(a0.id, 1000);
+  assert.deepEqual(l.settleReturn("ret-1", 0), [{ returnId: "ret-1", member: A, day: 0, coins: 1000 }]);
+  const replay = l.complete(did(A, 0), 0);
+  assert.deepEqual([replay.coins, replay.empty, l.due(A)], [1000, false, 0]);
+  assert.deepEqual(l.recovered(A), [{ returnId: "ret-1", member: A, day: 0, coins: 0 }]);
+  assert.equal(l.deliver(A), null);
+  const d1 = l.complete(did(A, 1), PLENTY);
+  assert.deepEqual([d1.coins, l.due(A)], [1100, 1100]);
+  assert.equal(l.deliver(A)!.coins, 1100);
+
+  // 2. Partial same-day pre-return payment (400) deducts 400 and owes only the remaining 600;
+  // when purse cannot cover the remaining 600, recovered is restored so paid <= earned holds.
+  const p = fresh();
+  p.setChecked(B, wallet(2), "palm of b", 0);
+  const b0 = p.next(B);
+  p.takeOver([b0]);
+  p.markDone(b0.id, 400);
+  p.settleReturn("ret-1", 0);
+  const emptyTry = p.complete(did(B, 0), 500);
+  assert.deepEqual([emptyTry.empty, emptyTry.coins, p.due(B)], [true, 0, 0]);
+  assert.deepEqual(p.recovered(B), [{ returnId: "ret-1", member: B, day: 0, coins: 400 }]);
+  assert.deepEqual(p.overpaid(B), []);
+
+  const q = fresh();
+  q.setChecked(B, wallet(2), "palm of b", 0);
+  const qb0 = q.next(B);
+  q.takeOver([qb0]);
+  q.markDone(qb0.id, 400);
+  q.settleReturn("ret-1", 0);
+  const partialReplay = q.complete(did(B, 0), PLENTY);
+  assert.deepEqual([partialReplay.coins, partialReplay.empty, q.due(B)], [1000, false, 600]);
+  assert.deepEqual(q.recovered(B), [{ returnId: "ret-1", member: B, day: 0, coins: 0 }]);
+  assert.equal(q.deliver(B)!.coins, 600);
+
+  // 3. Seventh-day bonus (coins + bonus) is deducted together from recovered on same-day replay.
+  const b = fresh();
+  b.setChecked(C, wallet(3), "palm of c", 0);
+  for (let d = 0; d < 6; d++) b.complete(did(C, d), PLENTY);
+  const c0 = b.next(C);
+  b.takeOver([c0]);
+  b.markDone(c0.id, 9100 + 1600 + 5000);
+  assert.deepEqual(b.settleReturn("ret-1", 6), [{ returnId: "ret-1", member: C, day: 6, coins: 6600 }]);
+  const d6 = b.complete(did(C, 6), PLENTY);
+  assert.deepEqual([d6.coins, d6.bonus, b.due(C)], [1600, 5000, 0]);
+  assert.deepEqual(b.recovered(C), [{ returnId: "ret-1", member: C, day: 6, coins: 0 }]);
+  assert.equal(b.deliver(C), null);
+
+  // 4. Second return adds ONLY its own further difference, and repeating it writes nothing.
+  const r = fresh();
+  r.complete(did(A, 0), PLENTY);
+  r.setChecked(A, wallet(1), "palm of a", 0);
+  const r0 = r.next(A); r.takeOver([r0]); r.markDone(r0.id, 2100);
+  assert.deepEqual(r.settleReturn("ret-1", 1), [{ returnId: "ret-1", member: A, day: 1, coins: 1100 }]);
+  const r1 = r.next(A); r.takeOver([r1]); r.markDone(r1.id, 1500);
+  assert.deepEqual(r.settleReturn("ret-2", 4), [{ returnId: "ret-2", member: A, day: 4, coins: 1500 }]);
+  assert.deepEqual(r.settleReturn("ret-2", 4), []);
+  assert.deepEqual(r.recovered(A), [
+    { returnId: "ret-1", member: A, day: 1, coins: 1100 },
+    { returnId: "ret-2", member: A, day: 4, coins: 1500 },
+  ]);
+  assert.equal(r.due(A), 0);
+  assert.equal(r.complete(did(A, 5), PLENTY).coins, 1000);
+  assert.equal(r.due(A), 1000);
+
+  // 5. A recorded wallet conflict refuses delivery for that member alone while
+  // excluding them from overpaid so nobody else is blocked.
+  r.complete(did(B, 0), PLENTY);
+  r.setChecked(B, wallet(2), "palm of b", 0);
+  const bConf = r.next(B);
+  r.recordConflict(bConf.id, B, wallet(99), 1000);
+  assert.equal(r.conflicts(B).length, 1);
+  assert.throws(() => r.deliver(B), /send_taken/);
+  assert.deepEqual(r.overpaid(B), []);
 });

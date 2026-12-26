@@ -1,6 +1,6 @@
 import type { Address, Hex } from "viem";
 import { CommunityError } from "../../packages/community/common.ts";
-import type { Call } from "../../packages/community-coin/chain.ts";
+import type { Call, Launched } from "../../packages/community-coin/chain.ts";
 import {
   LEAST_SWAP as COIN_LEAST_SWAP,
   type Attempt,
@@ -18,10 +18,11 @@ import type { CoinNetworkName } from "../../packages/community-coin/network.ts";
 import type {
   CoinDeliveryHoldReason,
   CoinDeliverySummary,
+  CoinReturnMarkerState,
   CoinSkippedInput,
 } from "./community-coin-storage.ts";
 
-export type { CoinDeliveryHoldReason };
+export type { CoinDeliveryHoldReason, CoinReturnMarkerState };
 
 export interface CoinReturnedLaunchFound {
   address: Address;
@@ -101,11 +102,13 @@ export interface CoinProgramPort {
     owner: Address,
     dollars: number,
     what: "launch" | "add",
+    mayWrite?: () => void,
   ): Promise<CoinFundsResult>;
   forget(what: "launch" | "add"): void;
   prepareLaunch(
     owner: Address,
     wish: Setup,
+    mayWrite?: () => void,
   ): Promise<{
     starter: Address;
     attempt: Hex;
@@ -115,8 +118,9 @@ export interface CoinProgramPort {
     calls: Call[];
   }>;
   confirmLaunch(): Promise<{ live: boolean; coin: Coin | null }>;
-  adoptReturned(owner: Address, fallback: Setup): Promise<boolean>;
-  recovered(): { member: string; coins: number }[];
+  adoptVerified(owner: Address, launched: Launched, fallback: Setup): Promise<Coin>;
+  recovered(): { returnId: string; member: string; day: number; coins: number }[];
+  conflicts(): { id: Hex; member: string; paidTo: Address; coins: number }[];
   overpaid(): { member: string; excess: number }[];
   setRules(
     perDay: number,
@@ -126,17 +130,21 @@ export interface CoinProgramPort {
   prepareAddMore(
     owner: Address,
     dollars: number,
+    mayWrite?: () => void,
   ): Promise<{ coins: number; calls: Call[]; note: string | null }>;
   acknowledgeAdded(note: string): void;
   came(): Promise<{ came: number; note: string | null }>;
   stock(members?: number): Promise<{ left: number; days: number; of: number }>;
   ownerChainView(owner: Address): Promise<CoinOwnerChainView>;
-  complete(input: {
-    member: string;
-    activity: Activity;
-    source: string;
-    at: number;
-  }): Promise<Shown>;
+  complete(
+    input: {
+      member: string;
+      activity: Activity;
+      source: string;
+      at: number;
+    },
+    mayWrite?: () => void,
+  ): Promise<Shown>;
   memberBalance(member: string, wallet: Address): Promise<number>;
   memberChainView(member: string, wallet: Address): Promise<CoinMemberChainView>;
   onChainCoinBalance(wallet: Address): Promise<number>;
@@ -209,6 +217,7 @@ export interface Web2CoinView {
   coin: LiveCoinSummary | null;
   foundOnChain?: CoinReturnedLaunchFound | null;
   returnCheckNeeded?: boolean;
+  conflictingSends?: { id: Hex; member: string; paidTo: Address; coins: number }[];
   deliveryPaused: boolean;
   deliveryHeld: boolean;
   deliveryHoldReason: CoinDeliveryHoldReason | null;
@@ -361,6 +370,7 @@ const STATUS_503 = new Set([
   "coin_db_corrupt",
   "coin_delivery_paused",
   "coin_delivery_held",
+  "coin_return_marker_unreadable",
   "paid_more_than_earned",
   "fee_account_empty",
   "launch_time_missing",

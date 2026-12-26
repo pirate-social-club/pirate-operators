@@ -2,7 +2,7 @@
 import { DatabaseSync } from "node:sqlite";
 import { keccak256, toHex, type Address, type Hex, type WalletClient } from "viem";
 import { CEILING_PART, GAS, onlyTest, whole, type Call, type Chain, type Launched, type MayPay, type Paid } from "./chain.ts";
-import { lasts } from "./days.ts";
+import { dayOf, lasts } from "./days.ts";
 import { Ledger, type Arrived, type Completion, type Send, type Shown } from "./ledger.ts";
 
 export interface Setup { name: string; symbol: string; picture: string; dollars: number; perDay: number; streak: boolean }
@@ -36,8 +36,8 @@ export class Community {
   /** Asked before anything is signed or sent for members. If it throws, nothing
    * more goes out, and what was under way stays open until the next start. */
   mayPay: MayPay = () => {};
-  /** True only on a site returned from an older backup copy. */
-  returned = false;
+  /** Identity of the active return from its marker, or null if not returned. */
+  returnId: string | null = null;
   constructor(file: string, id: string, chain: Chain, server: WalletClient) {
     onlyTest(chain.net.chainId); onlyTest(server.chain?.id);
     this.chain = chain; this.#server = server; this.#id = keccak256(toHex(id));
@@ -69,7 +69,7 @@ export class Community {
    * `came` are the coins of an earlier approval that went through although its
    * answer got lost. The wallet is empty then, and without this look the owner
    * would be asked to fill it and pay again. */
-  async funds(payer: Address, dollars: number, what: keyof typeof GAS) {
+  async funds(payer: Address, dollars: number, what: keyof typeof GAS, mayWrite: () => void = () => {}) {
     if (!isAmount(dollars)) throw new Error("amount_invalid");
     if (what === "add") this.#mustOwn(payer);
     const { came, note } = what === "add" ? await this.came() : { came: (await this.#isLive(payer, this.draft())) ? this.live().coins : 0, note: null };
@@ -77,6 +77,7 @@ export class Community {
     const f = await this.chain.funds(payer, dollars, GAS[what]), id = `${payer.toLowerCase()} ${dollars}`;
     const row = this.#db.prepare("select id, usdm, eth from asked where what = ?").get(what) as { id: string; usdm: string; eth: string } | undefined;
     const least = (holds: bigint, held?: string) => row?.id === id && BigInt(held!) < holds ? BigInt(held!) : holds, usdm = least(f.usdm, row?.usdm), eth = least(f.eth, row?.eth);
+    mayWrite();
     this.#db.prepare("insert into asked values (?, ?, ?, ?) on conflict (what) do update set id = excluded.id, usdm = excluded.usdm, eth = excluded.eth").run(what, id, String(usdm), String(eth));
     const moneyCame = f.usdm > usdm || f.eth > eth;
     const less = f.missing > 0 && moneyCame && f.most >= 1 && f.most >= dollars * 0.9;
@@ -87,7 +88,7 @@ export class Community {
 
   /** Everything the owner approves, as one list. Preparing again is harmless:
    * the contract lets only one attempt per community through. */
-  async prepare(owner: Address, wish: Setup): Promise<{ coins: number; days: number; calls: Call[] }> {
+  async prepare(owner: Address, wish: Setup, mayWrite: () => void = () => {}): Promise<{ coins: number; days: number; calls: Call[] }> {
     const s = clean(wish);
     if (await this.#isLive(owner, s)) throw new Error("coin_already_live");
     const attempt = toHex(crypto.getRandomValues(new Uint8Array(32)));
@@ -96,6 +97,7 @@ export class Community {
     // listed, or an approval left open in some tab could launch, and cost, a
     // second time.
     const l = await this.chain.launch({ community: this.#id, attempt, owner, name: s.name, symbol: s.symbol, signer: this.#server.account!.address, dollars: s.dollars, starters: this.#attempts().map((a) => a.starter) });
+    mayWrite();
     this.#save({ ...s, state: "prepared", attempt, starter: l.starter, owner });
     return { coins: l.coins, days: lasts(l.coins, 100, s), calls: l.calls };
   }
@@ -109,10 +111,24 @@ export class Community {
     this.#save({ ...wish, state: "prepared", attempt: l.attempt, starter: l.starter, owner });
     return this.confirm();
   }
-  /** Adopts a live launch found on chain after a return when the local key
-   * matches the contract's signer, even if the copy held only a draft or key. */
-  async adoptReturned(owner: Address, fallback: Setup): Promise<boolean> {
-    return this.#isLive(owner, this.draft() ?? fallback);
+  /** Adopts a specific verified on-chain launch (whose owner, community, and
+   * signer key were already verified against this server's key) by its own
+   * attempt number, without re-searching unrelated saved attempts. */
+  async adoptVerified(owner: Address, l: Launched, fallback: Setup): Promise<Coin> {
+    const existing = this.coin();
+    if (existing?.state === "live") return existing;
+    const all = this.#attempts();
+    const base =
+      all.find((x) => x.attempt === l.attempt && isSame(x.owner, owner)) ??
+      this.draft() ??
+      fallback;
+    const coins = whole(await this.chain.held(l.coin, l.rewards));
+    const liveNow = this.coin();
+    if (liveNow?.state === "live") return liveNow;
+    if (!this.ledger.rules().length) this.ledger.setRules(base.perDay, base.streak, l.at);
+    const adopted: Coin = { ...base, ...l, state: "live", owner, coins };
+    this.#save(adopted);
+    return adopted;
   }
   /** Looks at the chain, so a closed browser, a lost answer or an earlier
    * attempt that arrives late does no harm. An older backup may not know the
@@ -148,12 +164,13 @@ export class Community {
   async came() { const note = this.#note(); return { came: note === null ? 0 : this.#risen(note, await this.chain.dailyCeiling(this.live().rewards)), note }; }
   /** The owner's calls for more coins. None if an earlier approval turns out to
    * have gone through: then `coins` are the ones that came. */
-  async prepareMore(owner: Address, dollars: number): Promise<{ coins: number; calls: Call[]; note: string | null }> {
+  async prepareMore(owner: Address, dollars: number, mayWrite: () => void = () => {}): Promise<{ coins: number; calls: Call[]; note: string | null }> {
     if (!isAmount(dollars)) throw new Error("amount_invalid");
     this.#mustOwn(owner);
     const c = this.live(), last = this.#note(), ceiling = await this.chain.dailyCeiling(c.rewards), came = this.#risen(last, ceiling);
     if (came) return { coins: came, calls: [], note: last };
     const more = await this.chain.addMore(owner, c, dollars), note = String(ceiling);
+    mayWrite();
     this.#db.prepare("insert into adding values (1, ?) on conflict (one) do update set ceiling = excluded.ceiling").run(note);
     this.forget("add");
     return { ...more, note };
@@ -171,19 +188,110 @@ export class Community {
    * a send started or ended meanwhile: counted twice or not at all, coins would
    * cost a member their day or show a wrong balance.
    * About the rewards it asks for everybody, about a wallet for its member. */
+  async #settleOpenOnReturn(c: Coin, open: Send[], extraConflicts: ReturnType<Ledger["next"]>[] = []) {
+    if (!open.length && !extraConflicts.length) return;
+    const latestBlock = await this.chain.block(), finalBlock = latestBlock - DEPTH;
+    const allIds = [...open.map((s) => s.id), ...extraConflicts.map((s) => s.id)];
+    const [latestLook, finalLook] = await Promise.all([
+      this.chain.look(c.rewards, c.rewards, allIds, latestBlock),
+      this.chain.look(c.rewards, c.rewards, allIds, finalBlock),
+    ]);
+    let pending = false;
+    const doneToMark: { id: Hex; coins: number }[] = [];
+    const conflictsToRecord: { id: Hex; member: string; to: Address; coins: number }[] = [];
+    for (let i = 0; i < open.length; i++) {
+      const s = open[i]!, latestP = latestLook.was[i], finalP = finalLook.was[i];
+      if (finalP) {
+        if (!isSame(finalP.to, s.to) && this.ledger.isCurrent(s)) conflictsToRecord.push({ id: s.id, member: s.member, to: finalP.to, coins: finalP.coins });
+        else doneToMark.push({ id: s.id, coins: isSame(finalP.to, s.to) ? finalP.coins : 0 });
+      } else if (latestP) {
+        pending = true;
+      }
+    }
+    for (let j = 0; j < extraConflicts.length; j++) {
+      const s = extraConflicts[j]!, latestP = latestLook.was[open.length + j], finalP = finalLook.was[open.length + j];
+      if (finalP) {
+        conflictsToRecord.push({ id: s.id, member: s.member, to: finalP.to, coins: finalP.coins });
+      } else if (latestP) {
+        pending = true;
+      }
+    }
+    if (pending) throw new Error("try_again");
+    for (const x of conflictsToRecord) this.ledger.recordConflict(x.id, x.member, x.to, x.coins);
+    for (const d of doneToMark) this.ledger.markDone(d.id, d.coins);
+  }
+  /** First the books, then new earnings: on a returned site, settles THIS return
+   * once (every known chain send taken over and final, recovered rows written)
+   * before any completion is counted or anything is paid. */
+  async #ensureReturnSettled() {
+    if (!this.returnId || this.ledger.isReturnSettled(this.returnId)) return;
+    const c = this.live();
+    const extraConflicts = new Map<Hex, ReturnType<Ledger["next"]>>();
+    for (let pass = 0; pass < 10_000; pass++) {
+      const members = this.ledger.knownMembers();
+      if (!members.length) break;
+      const next = members.map((m) => this.ledger.next(m));
+      const { was } = await this.chain.look(c.rewards, c.rewards, next.map((s) => s.id));
+      const found: ReturnType<Ledger["next"]>[] = [];
+      for (let k = 0; k < next.length; k++) {
+        const s = next[k]!, p = was[k];
+        if (!p) continue;
+        if (isSame(p.to, s.to)) {
+          found.push(s);
+        } else if (!this.ledger.isChecked(s.member) && this.ledger.isCurrent(s)) {
+          const prior = this.ledger.sends(undefined, s.member).find((x) => this.ledger.isCurrent(x));
+          if (!prior || isSame(p.to, prior.to)) found.push({ ...s, to: p.to.toLowerCase() as Address });
+          else extraConflicts.set(s.id, s);
+        } else if (this.ledger.isCurrent(s)) {
+          extraConflicts.set(s.id, s);
+        }
+      }
+      if (!found.length) break;
+      this.ledger.takeOver(found);
+    }
+    await this.#settleOpenOnReturn(c, this.ledger.sends("open"), [...extraConflicts.values()]);
+    const returnDay = dayOf(await this.chain.time());
+    this.ledger.settleReturn(this.returnId, returnDay);
+  }
+  /** For a post-copy member not present in the copy, takes over and settles
+   * their pre-return sends (throwing `try_again` while not final) and writes
+   * their `(returnId, member)` recovery row before any new day is credited. */
+  async #settleMemberOnReturn(member: string) {
+    if (!this.returnId || this.ledger.isMemberReturnSettled(this.returnId, member)) return;
+    const c = this.live();
+    const extraConflicts: ReturnType<Ledger["next"]>[] = [];
+    for (let pass = 0; pass < 10_000; pass++) {
+      const s = this.ledger.next(member);
+      const { was } = await this.chain.look(c.rewards, c.rewards, [s.id]);
+      const p = was[0];
+      if (!p) break;
+      if (isSame(p.to, s.to)) {
+        this.ledger.takeOver([s]);
+      } else if (!this.ledger.isChecked(member) && this.ledger.isCurrent(s)) {
+        const prior = this.ledger.sends(undefined, member).find((x) => this.ledger.isCurrent(x));
+        if (!prior || isSame(p.to, prior.to)) this.ledger.takeOver([{ ...s, to: p.to.toLowerCase() as Address }]);
+        else { extraConflicts.push(s); break; }
+      } else if (this.ledger.isCurrent(s)) {
+        extraConflicts.push(s);
+        break;
+      } else {
+        break;
+      }
+    }
+    await this.#settleOpenOnReturn(c, this.ledger.sends("open", member), extraConflicts);
+    const rDay = this.ledger.returnDay(this.returnId) ?? dayOf(await this.chain.time());
+    this.ledger.recoverLateMember(this.returnId, member, rDay);
+  }
   async #now<T>(of: Address, use: (there: number, arrived: Arrived[]) => T, member?: string): Promise<T> {
     const { rewards } = this.live(), isPurse = of === rewards;
-    let tookOver = false;
     for (let i = 0; i < 12; i++) {
       const stamp = this.ledger.stamp(), open = this.ledger.sends("open", isPurse ? undefined : member);
       const who = new Set(isPurse ? this.ledger.inTurn() : []); if (member) who.add(member);
-      if (isPurse && this.returned) for (const m of this.ledger.checkedMembers()) who.add(m);
       const next = [...who].map((m) => this.ledger.next(m)), { there, was } = await this.chain.look(rewards, of, [...open, ...next].map((s) => s.id));
       if (this.ledger.stamp() !== stamp) continue;
       const found = next.filter((s, k) => { const p = was[open.length + k]; return p && isSame(p.to, s.to); });
-      if (!found.length && tookOver && this.returned) { tookOver = false; const before = this.ledger.stamp(); await this.settle(); if (this.ledger.stamp() !== before) continue; }
       if (!found.length) return use(there, this.#arrived(open, was));
-      tookOver = true; this.ledger.takeOver(found); i = 0;
+      this.ledger.takeOver(found); i = 0;
     }
     throw new Error("try_again");
   }
@@ -197,7 +305,7 @@ export class Community {
   /** Compares the books with the chain, for everybody. Everything that counts
    * or pays does that for itself, at that moment; this one is for the start and
    * for the week. */
-  async catchUp() { await this.#now(this.live().rewards, () => {}); await this.settle(); }
+  async catchUp() { await this.#ensureReturnSettled(); await this.#now(this.live().rewards, () => {}); await this.settle(); }
   /** After the palm scan. */
   scanned(member: string, wallet: Address, palm: string, at: number) { this.ledger.setChecked(member, wallet, palm, at); }
   held() { const c = this.live(); return this.chain.held(c.coin, c.rewards).then(whole); }
@@ -211,9 +319,16 @@ export class Community {
    * `coin_not_started` for an activity from before it, and `coin_not_live`
    * when there is no coin that it could count for. After any other the same
    * activity can be sent again. */
-  async complete(done: Completion): Promise<Shown> {
+  async complete(done: Completion, mayWrite: () => void = () => {}): Promise<Shown> {
     await this.#liveSince(done.at);
-    return this.#now(this.live().rewards, (there, arrived) => this.ledger.complete(done, there, arrived), done.member);
+    if (this.returnId) {
+      await this.#ensureReturnSettled();
+      await this.#settleMemberOnReturn(done.member);
+    }
+    if (this.ledger.overpaid(done.member).length) {
+      throw new Error("paid_more_than_earned");
+    }
+    return this.#now(this.live().rewards, (there, arrived) => { mayWrite(); return this.ledger.complete(done, there, arrived); }, done.member);
   }
 
   async #liveSince(at: number) {
@@ -250,6 +365,11 @@ export class Community {
   async deliver(member: string): Promise<boolean> {
     const c = this.live();
     if (!this.ledger.isChecked(member)) throw new Error("palm_scan_needed");
+    if (this.returnId) {
+      await this.#ensureReturnSettled();
+      await this.#settleMemberOnReturn(member);
+    }
+    if (this.ledger.conflicts(member).length) throw new Error("send_taken");
     for (let i = 0; i < 200; i++) { const isAll = await this.#inLine(() => this.#step(c, member)); if (isAll !== null) return isAll; }
     throw new Error("try_again");
   }
@@ -291,9 +411,18 @@ export class Community {
     const c = this.live(), open = this.ledger.sends("open");
     if (open.length) {
       const { was } = await this.chain.look(c.rewards, c.rewards, open.map((s) => s.id), (await this.chain.block()) - DEPTH);
+      for (let i = 0; i < open.length; i++) {
+        const s = open[i]!, p = was[i];
+        if (p && !isSame(p.to, s.to) && this.ledger.isCurrent(s)) this.ledger.recordConflict(s.id, s.member, p.to, p.coins);
+      }
       for (const a of this.#arrived(open, was)) this.ledger.markDone(a.id, a.coins);
     }
-    this.ledger.recover(this.returned);
+    if (this.returnId) {
+      if (!this.ledger.isReturnSettled(this.returnId)) await this.#ensureReturnSettled();
+      else if (this.ledger.overpaid().length) throw new Error("paid_more_than_earned");
+    } else {
+      this.ledger.settleReturn(null, 0);
+    }
   }
   /** Weekly, and after a restart for whatever was under way. `waiting` are the
    * members for whom something had to stay, mostly because of today's ceiling.

@@ -18,6 +18,7 @@ import {
   wei,
   whole,
   type Call,
+  type Launched,
 } from "../../packages/community-coin/chain.ts";
 import {
   Community,
@@ -394,12 +395,13 @@ export interface CoinProgramAdapterOptions {
   server?: WalletClient;
   beforeSend?: () => Promise<void>;
   shutdownSignal?: AbortSignal;
-  returned?: boolean;
+  returnId?: string | null;
 }
 
 export interface CoinReturnedLaunchProbe {
   found: CoinReturnedLaunchFound;
   onChainSigner: Address;
+  raw: Launched;
 }
 
 /** Queries the chain for an already-launched coin for `(owner, communityId)`
@@ -436,6 +438,7 @@ export async function probeReturnedCoinLaunch(
       launchedAt: launched.at,
     },
     onChainSigner: signerLower,
+    raw: launched,
   };
 }
 
@@ -469,8 +472,8 @@ export function createCoinProgramAdapter(
     chain,
     server,
   );
-  if (options.returned) {
-    community.returned = true;
+  if (options.returnId) {
+    community.returnId = options.returnId;
   }
   if (options.beforeSend || options.shutdownSignal) {
     community.mayPay = async () => {
@@ -501,11 +504,12 @@ export function createCoinProgramAdapter(
     chainTime: () => chain.time(),
     estimate: estimateFn,
     keep: (wish) => community.keep(wish),
-    funds: (owner, dollars, what) => community.funds(owner, dollars, what),
+    funds: (owner, dollars, what, mayWrite) =>
+      community.funds(owner, dollars, what, mayWrite),
     forget: (what) => community.forget(what),
 
-    async prepareLaunch(owner, wish) {
-      const prepared = await community.prepare(owner, wish);
+    async prepareLaunch(owner, wish, mayWrite) {
+      const prepared = await community.prepare(owner, wish, mayWrite);
       const latest = community.coin();
       if (!latest) throw new CommunityError("failed", 503);
       const feeInfo = await chain
@@ -527,9 +531,10 @@ export function createCoinProgramAdapter(
       return { live, coin: live && c?.state === "live" ? c : null };
     },
 
-    adoptReturned: (owner, fallback) =>
-      community.adoptReturned(owner, fallback),
+    adoptVerified: (owner, launched, fallback) =>
+      community.adoptVerified(owner, launched, fallback),
     recovered: () => community.ledger.recovered(),
+    conflicts: () => community.ledger.conflicts(),
     overpaid: () => community.ledger.overpaid(),
 
     setRules(perDay, streak, now) {
@@ -544,7 +549,8 @@ export function createCoinProgramAdapter(
       };
     },
 
-    prepareAddMore: (owner, dollars) => community.prepareMore(owner, dollars),
+    prepareAddMore: (owner, dollars, mayWrite) =>
+      community.prepareMore(owner, dollars, mayWrite),
     acknowledgeAdded: (note) => community.added(note),
     came: () => community.came(),
     stock: (members) => community.stock(members),
@@ -599,7 +605,7 @@ export function createCoinProgramAdapter(
       };
     },
 
-    complete: (done) => community.complete(done),
+    complete: (done, mayWrite) => community.complete(done, mayWrite),
     memberBalance: (member, wallet) => community.balance(member, wallet),
 
     async memberChainView(member, wallet) {

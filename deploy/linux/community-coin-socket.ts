@@ -116,15 +116,32 @@ export async function listenCommunityCoin(
           const val = req.headers[name];
           if (typeof val === "string") headers.set(name, val);
         }
-        const response = await dispatch(
-          new Request(`https://coin.internal${parsed.pathname}`, {
-            method,
-            headers,
-            ...(method === "POST" && chunks.length > 0
-              ? { body: Buffer.concat(chunks) }
-              : {}),
-          }),
-        );
+        const reqAbort = new AbortController();
+        const onClientClose = () => {
+          if (!res.writableEnded) reqAbort.abort();
+        };
+        req.on("aborted", onClientClose);
+        res.on("close", onClientClose);
+        if (res.destroyed || req.aborted) reqAbort.abort();
+        let response: Response;
+        try {
+          response = await dispatch(
+            new Request(`https://coin.internal${parsed.pathname}`, {
+              method,
+              headers,
+              signal: reqAbort.signal,
+              ...(method === "POST" && chunks.length > 0
+                ? { body: Buffer.concat(chunks) }
+                : {}),
+            }),
+          );
+        } finally {
+          req.off("aborted", onClientClose);
+          res.off("close", onClientClose);
+        }
+        if (res.writableEnded || res.destroyed || reqAbort.signal.aborted) {
+          return;
+        }
         const replyHeaders: Record<string, string> = Object.fromEntries(
           response.headers,
         );
@@ -188,7 +205,13 @@ export async function fetchCommunityCoinSocket(
     if (val) headers[name] = val;
   }
 
+  if (request.signal?.aborted) {
+    return Promise.reject(new Error("community_coin_socket_aborted"));
+  }
   return new Promise<Response>((resolve, reject) => {
+    const cleanupSignal = () => {
+      request.signal?.removeEventListener("abort", onAbort);
+    };
     const req = httpRequest(
       {
         // A replacement listener can take over this path between requests.
@@ -204,6 +227,7 @@ export async function fetchCommunityCoinSocket(
         const chunks: Buffer[] = [];
         res.on("data", (chunk: Buffer) => chunks.push(chunk));
         res.on("end", () => {
+          cleanupSignal();
           const replyHeaders = new Headers();
           for (const [k, v] of Object.entries(res.headers)) {
             if (typeof v === "string") replyHeaders.set(k, v);
@@ -216,11 +240,23 @@ export async function fetchCommunityCoinSocket(
             }),
           );
         });
-        res.on("error", reject);
+        res.on("error", (err) => {
+          cleanupSignal();
+          reject(err);
+        });
       },
     );
-    req.on("error", reject);
+    const onAbort = () => {
+      cleanupSignal();
+      req.destroy(new Error("community_coin_socket_aborted"));
+    };
+    request.signal?.addEventListener("abort", onAbort, { once: true });
+    req.on("error", (err) => {
+      cleanupSignal();
+      reject(err);
+    });
     req.on("timeout", () => {
+      cleanupSignal();
       req.destroy(new Error("community_coin_socket_timeout"));
     });
     if (request.method === "POST" && body.byteLength > 0) {

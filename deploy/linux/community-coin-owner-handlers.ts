@@ -12,6 +12,7 @@ import {
   type CoinOrderWaitOptions,
   type CoinOwnerChainView,
   type CoinReturnedLaunchFound,
+  type CoinReturnMarkerState,
   type CommunityCoinOwnerPort,
   type Web2CoinView,
 } from "./community-coin-port.ts";
@@ -40,7 +41,7 @@ export interface CoinOwnerHandlersInputs {
   existingSession: () => Promise<CoinSiteSession | null>;
   ensureSession: () => Promise<CoinSiteSession>;
   delivery: ReturnType<typeof createCoinDeliveryController>;
-  isReturned?: () => Promise<boolean>;
+  readReturnMarker?: () => Promise<CoinReturnMarkerState>;
   readReturnLaunchState?: () => CoinReturnLaunchSnapshot;
   checkReturnedLaunch?: (force?: boolean) => Promise<CoinReturnLaunchSnapshot>;
   assertReturnCreationAllowed?: () => Promise<void>;
@@ -93,13 +94,42 @@ export function createCommunityCoinOwnerPort(
     return resolved.toLowerCase() as Address;
   }
 
+  async function getMarker(): Promise<CoinReturnMarkerState> {
+    if (!input.readReturnMarker) return { state: "none" };
+    try {
+      return await input.readReturnMarker();
+    } catch {
+      return { state: "unreadable", error: "coin_return_marker_unreadable" };
+    }
+  }
+
   async function readViewInternal(): Promise<Web2CoinView> {
-    const [session, deliveryHoldReason, returned] = await Promise.all([
-      input.existingSession(),
+    const [marker, deliveryHoldReason] = await Promise.all([
+      getMarker(),
       input.delivery.holdReason(),
-      input.isReturned ? input.isReturned() : Promise.resolve(false),
     ]);
     const deliveryHeld = deliveryHoldReason !== null;
+    if (marker.state === "unreadable") {
+      return {
+        available: false,
+        error: marker.error,
+        network: input.network,
+        chainId: input.chainId,
+        status: "not-set-up",
+        stepSkipped: false,
+        signerAddress: null,
+        ownerAddress: null,
+        draft: null,
+        skippedInput: null,
+        coin: null,
+        deliveryPaused: false,
+        deliveryHeld,
+        deliveryHoldReason,
+        lastDelivery: null,
+      };
+    }
+    const returned = marker.state === "returned";
+    const session = await input.existingSession();
     const retState = returned ? input.readReturnLaunchState?.() : undefined;
     if (!session) {
       if (returned && retState?.kind === "key-missing" && retState.found) {
@@ -183,13 +213,14 @@ export function createCommunityCoinOwnerPort(
         : draft !== null || skippedInput !== null || coin !== null
           ? "not-finished"
           : "not-set-up";
+    const conflicts = program.conflicts();
     const overpaidError =
-      !returned && program.overpaid().length > 0
-        ? "paid_more_than_earned"
-        : undefined;
+      program.overpaid().length > 0 ? "paid_more_than_earned" : undefined;
+    const viewError =
+      overpaidError ?? (conflicts.length > 0 ? "send_taken" : undefined);
     return {
       available: true,
-      ...(overpaidError ? { error: overpaidError } : {}),
+      ...(viewError ? { error: viewError } : {}),
       network: input.network,
       chainId: input.chainId,
       status,
@@ -206,6 +237,7 @@ export function createCommunityCoinOwnerPort(
             returnCheckNeeded: retState?.kind !== "confirmed-absent",
           }
         : {}),
+      ...(conflicts.length > 0 ? { conflictingSends: conflicts } : {}),
       deliveryPaused: meta.deliveryPaused,
       deliveryHeld,
       deliveryHoldReason,
@@ -224,10 +256,24 @@ export function createCommunityCoinOwnerPort(
 
     refresh: () =>
       input.enqueue(async () => {
+        const marker = await getMarker();
+        if (marker.state === "unreadable") {
+          const base = await readViewInternal();
+          return {
+            ...base,
+            stock: null,
+            came: 0,
+            note: null,
+            onChainPaused: null,
+            onChainSigner: null,
+            signerMatchesOnChain: null,
+            signerEth: null,
+            feeAccountEmpty: null,
+            ownerFunds: null,
+          };
+        }
+        const returned = marker.state === "returned";
         let session = await input.existingSession();
-        const returned = Boolean(
-          input.isReturned ? await input.isReturned() : false,
-        );
         if (returned && (!session || session.program.coin()?.state !== "live")) {
           await input.checkReturnedLaunch?.(true);
           session = await input.existingSession();
@@ -335,9 +381,19 @@ export function createCommunityCoinOwnerPort(
         storage.clearSkippedInput();
         let funds: CoinFundsResult | null = null;
         try {
-          funds = await program.funds(ownerAddress, saved.dollars, "launch");
+          funds = await program.funds(
+            ownerAddress,
+            saved.dollars,
+            "launch",
+            assertFresh,
+          );
         } catch (error) {
-          if (!isCoinNetworkUnavailable(error)) throw error;
+          if (
+            !isCoinNetworkUnavailable(error) &&
+            !(error instanceof CommunityError && error.code === "coin_order_expired")
+          ) {
+            throw error;
+          }
           funds = null;
         }
         return {
@@ -385,14 +441,19 @@ export function createCommunityCoinOwnerPort(
         assertFresh();
         const { program } = await input.ensureSession();
         assertFresh();
-        const result = await program.funds(ownerAddress, dollars, what);
+        const result = await program.funds(
+          ownerAddress,
+          dollars,
+          what,
+          assertFresh,
+        );
         return {
           ...result,
           address: ownerAddress,
           network: input.network,
           chainId: input.chainId,
         };
-      }, waitOpts(wait, false)),
+      }, waitOpts(wait, true)),
 
     forget: ({ what, ...wait }) =>
       input.enqueue(async (assertFresh) => {
@@ -418,7 +479,11 @@ export function createCommunityCoinOwnerPort(
         assertFresh();
         const pictureHash = storage.storePicture(wish.picture ?? "");
         const cleanWish: Setup = { ...wish, picture: pictureHash };
-        const prepared = await program.prepareLaunch(ownerAddress, cleanWish);
+        const prepared = await program.prepareLaunch(
+          ownerAddress,
+          cleanWish,
+          assertFresh,
+        );
         return {
           network: input.network,
           chainId: input.chainId,
@@ -489,6 +554,7 @@ export function createCommunityCoinOwnerPort(
         const prepared = await session.program.prepareAddMore(
           ownerAddress,
           dollars,
+          assertFresh,
         );
         return {
           came: prepared.calls.length === 0,
