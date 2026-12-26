@@ -5,9 +5,12 @@ import type { Web2PostingWalletView } from "../../server/web2-posting-wallet.ts"
 import type { Web2CoinUpkeepView } from "../../server/web2-coin-upkeep.ts";
 import type { Web2WizardView } from "../../server/web2-setup.ts";
 import type { Web2MediaStorageView } from "../../server/web2-storage-setup.ts";
+import { coinSettingsValue } from "./coin-step.ts";
 import { coinUpkeepMessage } from "./coin-upkeep-locale.ts";
 import { ensRowProblem } from "./ens-mirror-model.ts";
 import { storageRowStatus } from "./storage-status.ts";
+
+export { coinSettingsValue as coinValue };
 
 export interface RowValue {
   text: string;

@@ -36,6 +36,11 @@ export function web2RequestTimeoutMs(method: string, path: string) {
     case "/api/web2/reconcile":
     case "/api/web2/topup":
       return 60_000;
+    // Coin launch confirmation can wait up to 20 s for Started event indexing.
+    case "/api/web2/coin-confirm-launch":
+    case "/api/web2/coin-prepare-launch":
+    case "/api/web2/coin-refresh":
+      return 45_000;
     default:
       return 30_000;
   }
