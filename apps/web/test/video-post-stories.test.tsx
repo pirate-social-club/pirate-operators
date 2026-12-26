@@ -770,6 +770,77 @@ test("mobile composer preview and Use each issue one proof via readMobileSong an
   expect(fallbackGuide).not.toHaveBeenCalled();
 }, 20_000);
 
+const RECORDED_SONG = { postId: "0x" + "3".repeat(64), title: "Midnight Waves" };
+const RECORDED_COMMUNITY = { id: "0x" + "2".repeat(64), name: "Harbor Collective" };
+
+/** Phone ports whose capture session and take alignment work in jsdom without WebCodecs. */
+function jsdomPhonePorts(
+  overrides: Partial<VideoComposerPorts> = {},
+): VideoComposerPorts {
+  return {
+    storage: {
+      exclusive: (work) => work(),
+      load: async () => null,
+      save: async () => {},
+      remove: async () => {},
+    },
+    songPicker: async () => ({ nextCursor: null, songs: [] }),
+    songReader: async () => ({
+      ...RECORDED_SONG,
+      audioUrl: "blob:song",
+      readBytes: async () => new Blob([new Uint8Array(8)]),
+    }),
+    songPreflight: async (request) => ({
+      state: "ready",
+      song_post_id: request.body.song_post_id,
+      audio_revision: 1,
+      canonical_duration_samples: 214 * 48_000,
+      interval_policy: {
+        policy_revision: 1,
+        sample_rate_hz: 48_000,
+        min_clip_duration_samples: 3 * 48_000,
+        max_clip_duration_samples: 15 * 48_000,
+      },
+      interval: request.body.interval ? { accepted: true } : null,
+    }),
+    prepareGuideSource: async () => ({
+      url: "blob:song",
+      blob: new Blob([new Uint8Array(8)]),
+      release: () => {},
+    }),
+    resolveSong: async () => {
+      throw new Error("unused");
+    },
+    device: {
+      createGuideAudio: () => storyGuide(),
+      openPreview: async () => canvasStream(),
+      startCapture: async (input) => {
+        const stream = input.stream ?? canvasStream();
+        return {
+          stream,
+          captureOriginMs: performance.now(),
+          stop: async () =>
+            new File([new Uint8Array(8)], "recorded-take.mp4", {
+              type: "video/mp4",
+            }),
+          cancel: async () => {
+            for (const track of stream.getTracks()) track.stop();
+          },
+        };
+      },
+      alignTake: async (file, requestedMs) => ({
+        file,
+        trimmedMs: 0,
+        requestedMs,
+        aligned: true,
+      }),
+      inspectFile: async (file) => file,
+      measureDuration: async () => 12_000,
+    },
+    ...overrides,
+  };
+}
+
 test("Back and browser navigation confirm before discarding a recorded video in English and Arabic", async () => {
   const findButton = (root: ParentNode, label: string) =>
     [...root.querySelectorAll("button")].find(
@@ -788,18 +859,36 @@ test("Back and browser navigation confirm before discarding a recorded video in 
     await waitButton(host, "Back to capture");
     await waitButton(host, "Post");
   };
+  const mountPhone = (onExit: () => void = () => {}) => {
+    const el = document.createElement("div");
+    document.body.append(el);
+    const dispose = render(() => (
+      <CommunityPostComposer
+        open
+        onOpenChange={(open) => {
+          if (!open) onExit();
+        }}
+        community={RECORDED_COMMUNITY}
+        accountId="22222222-2222-4222-8222-222222222222"
+        client={mediaClient(() => "csrf-1", async () => {
+          throw new Error("unused");
+        })}
+        video={jsdomPhonePorts()}
+        initialMode="video"
+        initialVideo={{
+          song: { postId: RECORDED_SONG.postId, communityId: RECORDED_COMMUNITY.id },
+        }}
+      />
+    ), el);
+    disposers.push(dispose);
+    return { el, dispose };
+  };
 
   // English: UI Back and browser Back (askBeforeLeaving) keep the take until Discard.
-  const recordingStory = stories.Recording as {
-    beforeEach: () => () => void;
-    render: () => ReturnType<typeof document.createElement>;
-  };
+  const recordingStory = stories.Recording as { beforeEach: () => () => void };
   const restorePhone = recordingStory.beforeEach();
   disposers.push(restorePhone);
-  const host = document.createElement("div");
-  document.body.append(host);
-  const disposeEn = render(() => recordingStory.render(), host);
-  disposers.push(disposeEn);
+  const { el: host, dispose: disposeEn } = mountPhone();
 
   await recordIntoReview(host);
   expect(liveHolds()).toBe(true);
@@ -848,10 +937,10 @@ test("Back and browser navigation confirm before discarding a recorded video in 
   const originalHref = location.href;
   history.replaceState(null, "", "/?lang=ar");
   try {
-    const arHost = document.createElement("div");
-    document.body.append(arHost);
-    const disposeAr = render(() => recordingStory.render(), arHost);
-    disposers.push(disposeAr);
+    let exits = 0;
+    const { el: arHost, dispose: disposeAr } = mountPhone(() => {
+      exits += 1;
+    });
 
     await recordIntoReview(arHost);
     expect(liveHolds()).toBe(true);
@@ -879,6 +968,7 @@ test("Back and browser navigation confirm before discarding a recorded video in 
     }, { timeout: 5_000 });
     await userEvent.click(findButton(arExitDialog, "تجاهل")!);
     await vi.waitFor(() => expect(liveHolds()).toBe(false), { timeout: 5_000 });
+    expect(exits).toBe(1);
     disposeAr();
     arHost.remove();
   } finally {
@@ -897,53 +987,6 @@ test("Back while posting opens nothing, and an upload after a failed recording i
       expect(found, `button ${label}`).toBeTruthy();
       return found!;
     }, { timeout: 5_000 });
-  const song = { postId: "0x" + "3".repeat(64), title: "Midnight Waves" };
-  const community = { id: "0x" + "2".repeat(64), name: "Harbor Collective" };
-  const basePorts = (
-    overrides: Partial<VideoComposerPorts> = {},
-  ): VideoComposerPorts => ({
-    storage: {
-      exclusive: (work) => work(),
-      load: async () => null,
-      save: async () => {},
-      remove: async () => {},
-    },
-    songPicker: async () => ({ nextCursor: null, songs: [] }),
-    songReader: async () => ({
-      ...song,
-      audioUrl: "blob:song",
-      readBytes: async () => new Blob([new Uint8Array(8)]),
-    }),
-    songPreflight: async (request) => ({
-      state: "ready",
-      song_post_id: request.body.song_post_id,
-      audio_revision: 1,
-      canonical_duration_samples: 214 * 48_000,
-      interval_policy: {
-        policy_revision: 1,
-        sample_rate_hz: 48_000,
-        min_clip_duration_samples: 3 * 48_000,
-        max_clip_duration_samples: 15 * 48_000,
-      },
-      interval: request.body.interval ? { accepted: true } : null,
-    }),
-    prepareGuideSource: async () => ({
-      url: "blob:song",
-      blob: new Blob([new Uint8Array(8)]),
-      release: () => {},
-    }),
-    resolveSong: async () => {
-      throw new Error("unused");
-    },
-    device: {
-      createGuideAudio: () => storyGuide(),
-      openPreview: async () => canvasStream(),
-      startCapture: captureDouble(),
-      inspectFile: async (file) => file,
-      measureDuration: async () => 12_000,
-    },
-    ...overrides,
-  });
 
   const recordingStory = stories.Recording as { beforeEach: () => () => void };
   const restorePhone = recordingStory.beforeEach();
@@ -962,12 +1005,12 @@ test("Back while posting opens nothing, and an upload after a failed recording i
     <CommunityPostComposer
       open
       onOpenChange={() => {}}
-      community={community}
+      community={RECORDED_COMMUNITY}
       accountId="22222222-2222-4222-8222-222222222222"
       client={mediaClient(() => "csrf-1", async () => {
         throw new Error("unused");
       })}
-      video={basePorts({
+      video={jsdomPhonePorts({
         resolveSong: async (_selection, signal) => {
           resolving = true;
           signal.addEventListener("abort", () => releaseResolve(), { once: true });
@@ -975,7 +1018,9 @@ test("Back while posting opens nothing, and an upload after a failed recording i
         },
       })}
       initialMode="video"
-      initialVideo={{ song: { postId: song.postId, communityId: community.id } }}
+      initialVideo={{
+        song: { postId: RECORDED_SONG.postId, communityId: RECORDED_COMMUNITY.id },
+      }}
     />
   ), postHost);
   disposers.push(disposePost);
@@ -1004,12 +1049,12 @@ test("Back while posting opens nothing, and an upload after a failed recording i
     <CommunityPostComposer
       open
       onOpenChange={() => {}}
-      community={community}
+      community={RECORDED_COMMUNITY}
       accountId="22222222-2222-4222-8222-222222222222"
       client={mediaClient(() => "csrf-1", async () => {
         throw new Error("unused");
       })}
-      video={basePorts({
+      video={jsdomPhonePorts({
         device: {
           createGuideAudio: () => storyGuide(),
           openPreview: async () => canvasStream(),
@@ -1024,7 +1069,9 @@ test("Back while posting opens nothing, and an upload after a failed recording i
         },
       })}
       initialMode="video"
-      initialVideo={{ song: { postId: song.postId, communityId: community.id } }}
+      initialVideo={{
+        song: { postId: RECORDED_SONG.postId, communityId: RECORDED_COMMUNITY.id },
+      }}
     />
   ), uploadHost);
   disposers.push(disposeUpload);
