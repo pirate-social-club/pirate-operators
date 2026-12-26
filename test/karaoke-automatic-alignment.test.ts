@@ -351,7 +351,7 @@ test(
 
     // When private Karaoke runtime verification fails, posting steps omit timing, matching /api/capabilities.
     const savedMode = f.application.env.KARAOKE_SERVICE_MODE;
-    f.application.env.KARAOKE_SERVICE_MODE = "disabled";
+    f.application.env.KARAOKE_SERVICE_MODE = undefined;
     try {
       assert.equal(await timing(f, owner.cookie, jobId), undefined);
     } finally {
