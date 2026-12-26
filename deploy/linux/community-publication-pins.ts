@@ -694,9 +694,7 @@ export async function openCommunityPinExecutor(
               if (isAdd) {
                 if (response.status === 402) {
                   await noteStorageWait(operationId, true);
-                } else if (response.ok) {
-                  await clearStorageWait(operationId);
-                } else {
+                } else if (!response.ok) {
                   await noteStorageWait(operationId, false);
                 }
               } else if (isFilebaseRpc) {
@@ -705,6 +703,9 @@ export async function openCommunityPinExecutor(
                 } else if (
                   response.status === 401 ||
                   response.status === 403 ||
+                  response.status === 404 ||
+                  response.status === 408 ||
+                  response.status === 429 ||
                   response.status >= 500
                 ) {
                   await noteStorageWait(operationId, false);

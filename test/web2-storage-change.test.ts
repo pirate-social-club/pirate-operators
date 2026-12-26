@@ -2323,4 +2323,33 @@ test("startup repairWeb2ConfigurationPins recovers an unavailable observation be
   assert.deepEqual(declinedRes, { checked: 2, repaired: 0 });
   assert.equal(f.filebase.calls, callsWhenDeclined, "declined observation must not auto-probe on startup");
   assert.equal((await f.vault.status())?.observation.outcome, "declined");
+
+  // HTTP 402 at Check again persists "unavailable" (not "declined"), so after
+  // the plan is raised and the service restarts, startup recovers to "ok" automatically.
+  const fullVault = await openCommunityMediaVault({
+    stateRoot: join(f.root, "wizard"),
+    lease: f.lease,
+    channel: f.key,
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId: f.installationId,
+    send: async () => new Response("plan full", { status: 402 }),
+  });
+  t.after(() => fullVault.dispose());
+  assert.deepEqual(await fullVault.recheckActive(), { state: "declined", reason: "plan-full" });
+  assert.equal((await fullVault.status())?.observation.outcome, "unavailable");
+  fullVault.dispose();
+
+  await f.reopenStorageAndSetup();
+  const callsAfterPlanRaise = f.filebase.calls;
+  const afterPlanRaiseRes = await repairWeb2ConfigurationPins({
+    wizardDirectory: join(f.root, "wizard"),
+    vault: f.vault,
+    lease: f.lease,
+    installationId: f.installationId,
+    send: f.filebase.send,
+  });
+  assert.deepEqual(afterPlanRaiseRes, { checked: 2, repaired: 0 });
+  assert.equal(f.filebase.calls, callsAfterPlanRaise + 1);
+  assert.equal((await f.vault.status())?.observation.outcome, "ok");
 });

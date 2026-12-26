@@ -1798,7 +1798,7 @@ test("deleted or suspended buckets are declined (not unreachable) and given-up b
 
   pinLsStatus = 402;
   assert.deepEqual(await vault.recheckActive(), { state: "declined", reason: "plan-full" });
-  assert.equal((await vault.status())?.observation.outcome, "declined");
+  assert.equal((await vault.status())?.observation.outcome, "unavailable");
 
   pinLsStatus = 503;
   assert.deepEqual(await vault.recheckActive(), { state: "unavailable" });
@@ -2142,42 +2142,85 @@ test("unavailable observation probes at most once a minute outside locks, writes
   // Wrong bucket replacement is still refused.
   assert.deepEqual(await save(vault, keyBeta, 1), { state: "other-bucket", bucket: "bucket-alpha" });
 
-  // Unavailable -> Filebase answers 404 (wrong/deleted bucket) -> saved as "declined",
-  // and subsequent waiting posts stay refused with ZERO Filebase calls even after 2 minutes.
+  // One 403 and one 404 between two 503 outages during automatic probing must
+  // write NO observation file and leave "unavailable" (posting stays blocked
+  // meanwhile), so returning to 200 recovers without a Check press or restart.
   pinLsStatus = 503;
   assert.deepEqual(await vault.recheckActive(), { state: "unavailable" });
   assert.equal((await observationFiles()).length, 3);
 
+  pinLsCalls = 0;
+  const transientWaitAt = nowMs;
+  for (const [index, status] of ([403, 404, 503] as const).entries()) {
+    pinLsStatus = status;
+    if (index > 0) nowMs += 60_000;
+    await assert.rejects(
+      pins.pin(
+        waitingSongs[1]!.op,
+        waitingSongs[1]!.grant,
+        waitingSongs[1]!.intent,
+        waitingSongs[1]!.bytes,
+        "execute",
+      ),
+      /community_storage_access_unconfirmed/,
+      `status ${status} must stay refused during auto-probe`,
+    );
+    assert.equal(pinLsCalls, index + 1);
+    assert.equal((await vault.status())?.observation.outcome, "unavailable", `status ${status} must not write declined`);
+    assert.equal((await observationFiles()).length, 3, `status ${status} must write no observation file`);
+    assert.equal((await askDisk())?.storageWaitingAt, transientWaitAt);
+  }
+  // Storage answers 200 again after 503 -> 403 -> 404 -> 503: waiting song recovers automatically.
+  nowMs += 60_000;
+  pinLsStatus = 200;
+  assert.equal(
+    (
+      await pins.pin(
+        waitingSongs[1]!.op,
+        waitingSongs[1]!.grant,
+        waitingSongs[1]!.intent,
+        waitingSongs[1]!.bytes,
+        "execute",
+      )
+    ).state,
+    "confirmed",
+  );
+  assert.equal((await vault.status())?.observation.outcome, "ok");
+  assert.equal((await observationFiles()).length, 4);
+  assert.equal((await askDisk())?.storageWaitingAt, undefined);
+
+  // Explicit owner "Check again" on 404 DOES save "declined", and "declined"
+  // stays refused with ZERO auto-probes even after 2 minutes and a restart.
   pinLsStatus = 404;
+  assert.deepEqual(await vault.recheckActive(), { state: "declined", reason: "bucket-refused" });
+  assert.equal((await vault.status())?.observation.outcome, "declined");
+  assert.equal((await observationFiles()).length, 5);
+
+  pinLsStatus = 200;
   pinLsCalls = 0;
   const declinedWaitAt = nowMs;
   await assert.rejects(
     pins.pin(
-      waitingSongs[1]!.op,
-      waitingSongs[1]!.grant,
-      waitingSongs[1]!.intent,
-      waitingSongs[1]!.bytes,
+      waitingSongs[2]!.op,
+      waitingSongs[2]!.grant,
+      waitingSongs[2]!.intent,
+      waitingSongs[2]!.bytes,
       "execute",
     ),
     /community_storage_access_unconfirmed/,
   );
-  assert.equal(pinLsCalls, 1);
-  assert.equal((await vault.status())?.observation.outcome, "declined");
-  assert.equal((await observationFiles()).length, 4);
   assert.equal((await askDisk())?.storageWaitingAt, declinedWaitAt);
 
-  // Even if Filebase would answer 200 later, "declined" stays refused with zero probes and survives restart.
-  pinLsStatus = 200;
   nowMs += 120_000;
   await pins.close();
   pins = await openPins();
   assert.equal((await askDisk())?.storageWaitingAt, declinedWaitAt);
   await assert.rejects(
     pins.pin(
-      waitingSongs[1]!.op,
-      waitingSongs[1]!.grant,
-      waitingSongs[1]!.intent,
-      waitingSongs[1]!.bytes,
+      waitingSongs[2]!.op,
+      waitingSongs[2]!.grant,
+      waitingSongs[2]!.intent,
+      waitingSongs[2]!.bytes,
       "execute",
     ),
     /community_storage_access_unconfirmed/,
@@ -2198,7 +2241,293 @@ test("unavailable observation probes at most once a minute outside locks, writes
     ),
     /community_storage_access_unconfirmed/,
   );
-  assert.equal(pinLsCalls, 1, "declined observation must never auto-probe Filebase");
+  assert.equal(pinLsCalls, 0, "declined observation must never auto-probe Filebase");
+});
+
+// Ways to fail:
+// 1. HTTP 402 at Check saves "declined" on disk so raising the plan never
+//    resumes posting without pressing Check again, with or without a restart.
+// 2. When owner Check or startup saw 402 first, waiting posts get plan_full = 0
+//    instead of 1 and never surface storagePlanFullAt.
+// 3. Clearing a storage wait on /api/v0/add HTTP 200 before confirmation resets
+//    or drops the wait when reconcilePin fails, or misses 404/408/429 on pin/ls.
+test("HTTP 402 at Check saves unavailable, surfaces storagePlanFullAt when Check saw it first, resumes posting after plan raise with and without restart, and keeps waits until confirmation", async (t) => {
+  const { listenCommunityRelease } = await import("../deploy/linux/community-release-socket.ts");
+  const { communityPinSocket } = await import("../deploy/linux/community-release-path.ts");
+  const { readMediaDisk } = await import("../packages/community-media/room.ts");
+  const { socketFetch } = await import("./fixtures/community-pin-socket.ts");
+
+  const host = await communityStorageHost(installationId);
+  t.after(() => host.close());
+
+  let nowMs = Date.now();
+  let pinLsStatus = 200;
+  let pinLsArgStatus = 200;
+  let pinLsCalls = 0;
+  const storedPins = new Map<string, Uint8Array>();
+
+  const send = async (req: Request): Promise<Response> => {
+    const url = new URL(req.url);
+    if (url.origin === "https://rpc.filebase.io") {
+      if (url.pathname === "/api/v0/pin/ls") {
+        if (url.searchParams.has("arg")) {
+          if (pinLsArgStatus !== 200) {
+            return new Response(JSON.stringify({ Message: `reconcile ${pinLsArgStatus}` }), { status: pinLsArgStatus });
+          }
+          return filebasePinLs(url, storedPins.keys());
+        }
+        pinLsCalls++;
+        if (pinLsStatus !== 200) {
+          return new Response(JSON.stringify({ Message: `pin/ls ${pinLsStatus}` }), { status: pinLsStatus });
+        }
+        return filebasePinLs(url, storedPins.keys());
+      }
+      if (url.pathname === "/api/v0/add") {
+        const file = (await req.formData()).get("file") as File;
+        const buf = new Uint8Array(await file.arrayBuffer());
+        const mediaType = (file.type || "application/json") as "audio/mpeg" | "video/mp4" | "application/json";
+        const addedCid = (await preparePin(buf, mediaType)).uri.slice(7);
+        storedPins.set(addedCid, buf);
+        return Response.json({ Hash: addedCid });
+      }
+    }
+    const target = url.pathname.slice(6);
+    const data = storedPins.get(target);
+    return data ? new Response(Uint8Array.from(data)) : new Response(null, { status: 404 });
+  };
+
+  const stateRoot = join(host.root, "pins");
+  const openVault = () =>
+    openCommunityMediaVault({
+      stateRoot,
+      lease: host.lease,
+      channel: host.channel,
+      keyRef: "community-media",
+      keyGeneration: 1,
+      installationId,
+      send,
+      now: () => Math.floor(nowMs / 1000),
+    });
+  let vault = await openVault();
+  t.after(() => vault.dispose());
+  assert.deepEqual(await save(vault, "check-402-token", null), { state: "saved", generation: 1, recovered: false });
+
+  const openPins = () =>
+    openCommunityPinExecutor({
+      stateRoot,
+      lease: host.lease,
+      vault,
+      installationId,
+      send,
+      now: () => nowMs,
+    });
+  let pins = await openPins();
+  t.after(() => pins.close());
+
+  const socketKey = join(host.root, "readback-check-402");
+  const listener = await listenCommunityRelease(
+    socketKey,
+    config.app.origin,
+    async () => new Response(null, { status: 404 }),
+    undefined,
+    host.root,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => pins.storagePlanFull(),
+    () => pins.storageWaiting(),
+  );
+  t.after(() => listener.close());
+  const askDisk = () =>
+    readMediaDisk(
+      { fetch: (req: Request) => socketFetch(communityPinSocket(socketKey), req) } as Fetcher,
+      config.app.origin,
+    );
+
+  const realNowSec = Math.floor(Date.now() / 1000);
+  const bigGrant: OwnerBudgetGrant = {
+    schema: "pirate.owner-publishing-grant/1",
+    sha256: "",
+    communityId: config.communityId,
+    communityOrigin: config.app.origin,
+    ownerWallet,
+    policy,
+    destination: {
+      chainId: 6343,
+      postsContract: config.postsContract,
+      publisher: config.publisher,
+    },
+    validFrom: realNowSec - 60,
+    expiresAt: realNowSec + 7200,
+    limits: {
+      songs: 10,
+      pinAdds: 30,
+      pinBytes: "200000",
+      recognitionRequests: 10,
+      postFeeWei: "1",
+    },
+  };
+  bigGrant.sha256 = ownerGrantDigest(bigGrant);
+
+  // 1. Owner presses Check first when Filebase answers 402: reply says plan-full,
+  //    saved observation is "unavailable", and waiting posts get plan_full = 1.
+  pinLsStatus = 402;
+  assert.deepEqual(await vault.recheckActive(), { state: "declined", reason: "plan-full" });
+  assert.equal((await vault.status())?.observation.outcome, "unavailable");
+
+  pinLsCalls = 0;
+  const fullCheckAt = nowMs;
+  const song1Bytes = new TextEncoder().encode("check-402-song-1");
+  const song1Intent = await preparePin(song1Bytes, "audio/mpeg");
+  const song1Op = hashText("check-402-song-1-op");
+  const song1Grant = { sha256: hashText("check-402-song-1-grant"), period: "2026-12", maximumAdds: 4 };
+  await assert.rejects(
+    pins.pin(song1Op, song1Grant, song1Intent, song1Bytes, "execute"),
+    /community_storage_access_unconfirmed/,
+  );
+  assert.equal(pinLsCalls, 1);
+  assert.equal((await askDisk())?.storagePlanFullAt, fullCheckAt, "waiting post after Check 402 must surface storagePlanFullAt");
+  assert.equal((await askDisk())?.storageWaitingAt, undefined);
+
+  // A second post within the same minute also gets plan_full = 1 without another probe.
+  const vid1Bytes = new TextEncoder().encode("check-402-video-1");
+  const vid1Intent = await preparePin(vid1Bytes, "video/mp4");
+  const vid1Post = hashText("check-402-video-1-post");
+  await assert.rejects(
+    pins.video(
+      await videoPinRequest(config, publisher, vid1Post, "video", vid1Intent, vid1Bytes),
+      config,
+      bigGrant,
+      async () => {},
+    ),
+    /community_storage_access_unconfirmed/,
+  );
+  assert.equal(pinLsCalls, 1);
+  assert.equal((await askDisk())?.storagePlanFullAt, fullCheckAt);
+
+  // Plan is raised WITHOUT restart and WITHOUT pressing Check again: within a minute, posts go on.
+  pinLsStatus = 200;
+  nowMs += 60_000;
+  assert.equal((await pins.pin(song1Op, song1Grant, song1Intent, song1Bytes, "execute")).state, "confirmed");
+  assert.equal(
+    (
+      await pins.video(
+        await videoPinRequest(config, publisher, vid1Post, "video", vid1Intent, vid1Bytes),
+        config,
+        bigGrant,
+        async () => {},
+      )
+    ).status,
+    200,
+  );
+  assert.equal((await vault.status())?.observation.outcome, "ok");
+  assert.equal((await askDisk())?.storagePlanFullAt, undefined);
+
+  // 2. Check sees 402, service restarts while still 402 (startup probe runs first),
+  //    waiting post still gets plan_full = 1 during cooldown, then plan is raised + restart -> recovers.
+  nowMs += 60_000;
+  pinLsStatus = 402;
+  assert.deepEqual(await vault.recheckActive(), { state: "declined", reason: "plan-full" });
+  assert.equal((await vault.status())?.observation.outcome, "unavailable");
+
+  await pins.close();
+  vault.dispose();
+  vault = await openVault();
+  pins = await openPins();
+
+  // Startup probe runs before any waiting post arrives and sees 402 (discards reason like repairWeb2ConfigurationPins).
+  pinLsCalls = 0;
+  await vault.recheckIfUnavailable(nowMs);
+  assert.equal(pinLsCalls, 1);
+  assert.equal((await vault.status())?.observation.outcome, "unavailable");
+
+  const fullAfterStartupAt = nowMs;
+  const vid2Bytes = new TextEncoder().encode("check-402-video-2");
+  const vid2Intent = await preparePin(vid2Bytes, "video/mp4");
+  const vid2Post = hashText("check-402-video-2-post");
+  await assert.rejects(
+    pins.video(
+      await videoPinRequest(config, publisher, vid2Post, "video", vid2Intent, vid2Bytes),
+      config,
+      bigGrant,
+      async () => {},
+    ),
+    /community_storage_access_unconfirmed/,
+  );
+  assert.equal(pinLsCalls, 1, "post within cooldown must reuse startup probe's plan-full reason");
+  assert.equal((await askDisk())?.storagePlanFullAt, fullAfterStartupAt);
+  assert.equal((await askDisk())?.storageWaitingAt, undefined);
+
+  // Plan is raised and host restarts: startup recheckIfUnavailable recovers to "ok" and post goes on without Check.
+  pinLsStatus = 200;
+  await pins.close();
+  vault.dispose();
+  vault = await openVault();
+  pins = await openPins();
+  await vault.recheckIfUnavailable(nowMs);
+  assert.equal((await vault.status())?.observation.outcome, "ok");
+  assert.equal(
+    (
+      await pins.video(
+        await videoPinRequest(config, publisher, vid2Post, "video", vid2Intent, vid2Bytes),
+        config,
+        bigGrant,
+        async () => {},
+      )
+    ).status,
+    200,
+  );
+  assert.equal((await askDisk())?.storagePlanFullAt, undefined);
+
+  // 3. Note 1: a wait clears ONLY on confirmation (not on /api/v0/add 200 before reconcilePin),
+  //    and 404, 408, 429 on reconcilePin's pin/ls count as waiting.
+  nowMs += 60_000;
+  const keepWaitAt = nowMs;
+  const keepBytes = new TextEncoder().encode("reconcile-keeps-original-wait-at");
+  const keepIntent = await preparePin(keepBytes, "audio/mpeg");
+  const keepOp = hashText("reconcile-keeps-original-wait-op");
+  const keepGrant = { sha256: hashText("reconcile-keeps-original-wait-grant"), period: "2026-12", maximumAdds: 4 };
+  pinLsStatus = 503;
+  await assert.rejects(
+    pins.pin(keepOp, keepGrant, keepIntent, keepBytes, "execute"),
+    /community_storage_access_unconfirmed/,
+  );
+  assert.equal((await askDisk())?.storageWaitingAt, keepWaitAt);
+
+  // Add succeeds with HTTP 200, but reconcilePin fails with 404: wait must NOT clear or reset its timestamp.
+  nowMs += 60_000;
+  pinLsStatus = 200;
+  pinLsArgStatus = 404;
+  assert.deepEqual(await pins.pin(keepOp, keepGrant, keepIntent, keepBytes, "execute"), { state: "uncertain" });
+  assert.equal((await askDisk())?.storageWaitingAt, keepWaitAt, "add 200 before confirmation must not clear or reset wait timestamp");
+
+  pinLsArgStatus = 200;
+  assert.equal((await pins.pin(keepOp, keepGrant, keepIntent, keepBytes, "reconcile")).state, "confirmed");
+  assert.equal((await askDisk())?.storageWaitingAt, undefined);
+
+  for (const status of [404, 408, 429] as const) {
+    nowMs += 60_000;
+    const waitAt = nowMs;
+    const recBytes = new TextEncoder().encode(`reconcile-status-${status}`);
+    const recIntent = await preparePin(recBytes, "audio/mpeg");
+    const recOp = hashText(`reconcile-status-op-${status}`);
+    const recGrant = { sha256: hashText(`reconcile-status-grant-${status}`), period: "2026-12", maximumAdds: 4 };
+    pinLsArgStatus = status;
+    assert.deepEqual(await pins.pin(recOp, recGrant, recIntent, recBytes, "execute"), { state: "uncertain" });
+    assert.equal((await askDisk())?.storageWaitingAt, waitAt, `reconcilePin HTTP ${status} must count as waiting`);
+
+    // A later retry that still fails keeps the original timestamp.
+    nowMs += 60_000;
+    assert.deepEqual(await pins.pin(recOp, recGrant, recIntent, recBytes, "reconcile"), { state: "uncertain" });
+    assert.equal((await askDisk())?.storageWaitingAt, waitAt);
+
+    // Confirming clears the wait.
+    pinLsArgStatus = 200;
+    assert.equal((await pins.pin(recOp, recGrant, recIntent, recBytes, "reconcile")).state, "confirmed");
+    assert.equal((await askDisk())?.storageWaitingAt, undefined);
+  }
 });
 
 // Ways to fail:

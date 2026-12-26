@@ -22,7 +22,7 @@ export function storageRowStatus(
     };
   }
   const outcome = media.observation?.outcome;
-  if (outcome === "declined") {
+  if (outcome === "declined" || (outcome === "unavailable" && reason === "plan-full")) {
     const detail =
       reason === "plan-full"
         ? arabic
