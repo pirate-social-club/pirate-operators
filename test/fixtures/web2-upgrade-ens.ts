@@ -80,12 +80,18 @@ export async function firstPublish(backendFile: string, communityId: Hex, rootCi
       assert.equal(writes(), 1);
       assert.equal(await act(), "published");
       assert.equal(writes(), 2);
-      assert.equal(JSON.parse(await journal()).pendingWrite, undefined);
+      // A confirmed refresh keeps the original timeout, without first-write authority.
+      const confirmed = JSON.parse(await journal());
+      assert.equal(confirmed.published.rootCid, rootCid);
+      assert.equal(confirmed.published.ipns, ipns);
+      assert.ok(confirmed.publicationPin);
+      assert.deepEqual(confirmed.pendingWrite, { ipns, rootCid, startedAt: 1_797_900_000, refreshed: true });
     },
     async loseRenewal() {
       now += 86_400;
       provider.dropReply();
       assert.equal(await act(true), "failed");
+      assert.equal(writes(), 3);
       const state = JSON.parse(await journal());
       assert.ok(state.published && state.pendingWrite && !state.pendingWrite.first);
     },
