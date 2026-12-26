@@ -8,26 +8,30 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash, X509Certificate } from "node:crypto";
-import { cp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { base36 } from "multiformats/bases/base36";
 import { CID } from "multiformats/cid";
 import { identity } from "multiformats/hashes/identity";
-import { createWeb2EnsMirrorSetup } from "../apps/community-wizard/server/web2-ens-mirror.ts";
+import { createWeb2EnsMirrorSetup, type EnsMirrorRenewalTickResult } from "../apps/community-wizard/server/web2-ens-mirror.ts";
 import type { EnsListenerProvider } from "../apps/community-wizard/server/web2-ens-mirror-admission.ts";
-import { hash } from "../deploy/linux/backend-state.ts";
+import { acquireOperation, hash, processIdentity } from "../deploy/linux/backend-state.ts";
 import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
 import { copiedNames, returnedRedirect } from "../deploy/linux/community-return-names.ts";
-import { signRecord } from "../deploy/linux/installed-records.ts";
+import { canonicalDigest, signRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
 import { startPublicIngress } from "../deploy/linux/public-ingress.ts";
-import { readAdmittedCar, readSignedWeb2EnsMirrorAdmission } from "../deploy/linux/web2-ens-mirror.ts";
+import { openInstalledCommunityEnsMirror, readAdmittedCar, readSignedWeb2EnsMirrorAdmission } from "../deploy/linux/web2-ens-mirror.ts";
 import { hostEnsMirror } from "../deploy/linux/web2-host-ens-mirror.ts";
 import { hostEnsName } from "../deploy/linux/web2-host-ens-name.ts";
 import { prepareHostEns } from "../deploy/linux/web2-host-ens-setup.ts";
 import { readWeb2HostIssuerPublic, withIssuerKey } from "../deploy/linux/web2-host-issuer.ts";
 import { createRedirectLeaf, hostRedirect } from "../deploy/linux/web2-host-keys.ts";
+import { permitHostReturn } from "../deploy/linux/web2-host-return.ts";
+import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
+import { ipns as providerKey, syntheticProvider } from "./fixtures/web2-ens-provider.ts";
 import { ingressFixture } from "./fixtures/linux-web2-installation.ts";
 import { communityId, ensHost, hostname, installationId, sourceHead } from "./fixtures/web2-host-ens.ts";
 
@@ -278,3 +282,140 @@ test("a name that would be missing, or needs a new record, is said before anybod
   await rm(join(opened, backend));
   await assert.rejects(copiedNames(opened), /community_return_copy_incomplete/);
 });
+
+// The older two-name case has no installed policy. A real first Publish pins
+// the creation admission. Return must prove its one change, never mint a new
+// approval from a matching root, a different publisher or an unsettled write.
+async function returnPublished(t: TestContext, change: "created" | "explicit" | "custody" | "archive" | "pending" | "rpc") {
+  const { at, request, trust, rootCid, files } = await ensHost(t);
+  const label = "pirate-" + installationId, explicit = change === "explicit";
+  const { calls, fetcher, dropReply } = syntheticProvider(rootCid, rootCid, label, !explicit);
+  const selection = { communityId, origin }, opened = at("opened");
+  const put = async (file: string, value: unknown) => {
+    await mkdir(dirname(file), { recursive: true, mode: 0o700 });
+    await writeFile(file, JSON.stringify(value), { mode: 0o600 });
+  };
+  async function sign<T>(body: T) {
+    let record!: SignedRecord<T>;
+    await withIssuerKey(request.issuerDir, await readWeb2HostIssuerPublic(request.issuerDir),
+      async key => { record = signRecord(body, trust, key); });
+    return record;
+  }
+  const bootstrap = { schema: "pirate.linux-web2-bootstrap-release/1", root: request.release, sourceHead, files,
+    artifactDigest: "0x" + canonicalDigest(files), sourceDigest: "0x" + canonicalDigest({}) };
+  const custody = { publisher: "0x" + "1".repeat(40), keyReference: "publisher", generation: 1 };
+  const policy = async (admissionFile: string, returned: boolean) => sign({
+    schema: "pirate.web2-runtime-binding-policy/1", installationId, origin, generation: 1,
+    publisherCustody: returned && change === "custody" ? { ...custody, generation: 2 } : custody,
+    hostFingerprint: (returned ? "2" : "1").repeat(64), bindingDirectory: at("state/plans"),
+    bootstrapArtifactDigest: bootstrap.artifactDigest, bootstrapSourceDigest: bootstrap.sourceDigest,
+    graph: { installationId, durableScope: "e".repeat(64), applicationBindings: [
+      { name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify([rootCid]) }] },
+    ensMirrorAdmissionSha256: hash(await readFile(admissionFile)),
+  } as unknown as Web2RuntimeBindingPolicy);
+  const page = await prepareHostEns({ ...request, ...(explicit ? { ensKey: { label, ipns: providerKey } } : {}) },
+    input => hostEnsName(input, async () => ({ kind: "none" })));
+  assert(page.state === "ready");
+  const old = await policy(page.admissionFile, false), self = await processIdentity(process.pid);
+  assert(self);
+  let now = 1_800_000_000, connected = true;
+  async function open(signed: typeof old, admissionFile: string, phase: string) {
+    await mkdir(at(phase), { mode: 0o700 });
+    const lease = await acquireOperation(at(phase), phase, installationId, {}, self!.pidNamespace);
+    const tick = Promise.withResolvers<EnsMirrorRenewalTickResult>();
+    const mirror = await openInstalledCommunityEnsMirror(at("state/wizard"), { policy: signed, trust, lease }, {
+      admissionFile, canonicalIngress: { port: 443, caFile: at("unused") }, fetcher, clock: () => now,
+      renewal: { onTick: tick.resolve }, clientBootstrapTransport: async () => Response.json({
+        schema: "pirate.community-client-config/1", canonicalOrigin: origin, communityId, mirrors: [rootCid] }),
+    }, {
+      status: async () => connected ? { generation: 1, savedAt: now, check: { checkedAt: now },
+        observation: { outcome: "ok", checkedAt: now } } : null,
+      async useToken(use) { assert(connected); return use("synthetic-token"); },
+    });
+    assert(mirror);
+    return { ...mirror, tick: tick.promise, publish: () => mirror.setup.act("ens-publish", {
+      confirmPublish: true, expectedEns: ENS, expectedRootCid: rootCid, expectedCarSha256: hash("invented archive"),
+    }, selection) };
+  }
+  await put(at("state/wizard/web2-wizard-original.json"), { schema: "pirate.web2-wizard-original/1", revision: 1,
+    enrollment: { operations: [{ kind: "registration", state: "consumed" }] } });
+  const first = await open(old, page.admissionFile, "first");
+  assert.equal((await first.publish()).state, "published");
+  assert.equal(calls.filter(call => call === "key/gen").length, explicit ? 0 : 1);
+  if (change === "pending") {
+    dropReply();
+    assert.equal((await first.publish()).state, "unavailable");
+  }
+  await first.close();
+  const journal = () => readFile(at("state/wizard/ens-mirror/web2-ens-mirror-original.json"), "utf8");
+  const before = await journal(), saved = JSON.parse(before);
+  assert(saved.publicationPin);
+  if (!explicit) assert.equal(saved.createdIpns, providerKey);
+  if (change === "pending") assert(saved.pendingWrite);
+  calls.length = 0;
+  await put(at("state/service/service-secrets/backend.json"), { bindingPolicy: old, ensMirrorAdmissionFile: page.admissionFile });
+  await put(at("state/service/web2-local-installation.json"), { release: await sign(bootstrap) });
+  await put(at("opened/setup/public/identities.json"), { hostname, communityId });
+  await mkdir(at("state/data/db"), { recursive: true, mode: 0o700 });
+  const db = new DatabaseSync(at("state/data/db/community.sqlite"));
+  db.exec("CREATE TABLE application_identity(id INTEGER); CREATE TABLE native_application_original(singleton INTEGER,original_digest TEXT,original_json TEXT)");
+  db.prepare("INSERT INTO native_application_original VALUES(1,?,?)").run("d".repeat(64),
+    JSON.stringify({ record: { body: { draft: { enrollment: { communityId } } } } }));
+  db.close();
+  for (const root of ["keys", "state"]) await rename(at(root), join(opened, root));
+  const names = await copiedNames(opened);
+  const { choice } = await setup(at("run"), { names });
+  assert.deepEqual(choice.ensKey, { label, ipns: providerKey });
+  for (const path of ["state/maintenance", "state/data", "state/plans", "state/service", "state/wizard", "keys", "setup/public"])
+    await mkdir(at(path), { recursive: true, mode: 0o700 });
+  await placeCommunityReturn({ opened, copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup") });
+  await rm(opened, { recursive: true });
+  assert.equal(await journal(), before);
+  await mkdir(request.directory, { mode: 0o700 });
+  const next = await prepareHostEns({ ...request, ...choice, ...(change === "rpc" ? { ensRpcUrl: "https://other.example" } : {}) },
+    input => hostEnsName(input, async () => ({ kind: "ipns", ipns: providerKey })));
+  assert(next.state === "ready");
+  const current = await policy(next.admissionFile, true);
+  assert.equal(current.body.ensMirrorAdmissionSha256 === old.body.ensMirrorAdmissionSha256, explicit);
+  if (change === "archive") await writeFile(join(at("state/returned/keys/ens"), dirname(page.admissionFile).split("/").at(-1)!,
+    "page/car/site.car"), "changed");
+  await put(at("keys/signed/binding-policy.json"), current);
+  await put(at("keys/signed/bootstrap.json"), await sign(bootstrap));
+  await put(at("provision.json"), { bindingPolicyBody: current.body, bootstrapBody: bootstrap, ensMirrorAdmissionFile: next.admissionFile });
+  const permit = () => permitHostReturn({ state: at("state"), plans: at("state/plans"), issuerDir: request.issuerDir, provision: at("provision.json") });
+  await permit();
+  const placed = await journal();
+  await permit();
+  assert.equal(await journal(), placed);
+  assert.deepEqual(calls, []);
+  connected = false;
+  now += 3 * DAY;
+  const site = await open(current, next.admissionFile, "returned");
+  assert.equal((await site.setup.read(selection)).storageReady, false);
+  connected = true;
+  assert.deepEqual(await site.setup.act("ens-refresh", {}, selection), { action: "ens-refresh", state: "refreshed", storageReady: true });
+  assert.deepEqual(calls, []);
+  site.start();
+  const renewal = await site.tick;
+  await site.close();
+  const again = await open(current, next.admissionFile, "reopened");
+  const publish = await again.publish().catch((error: Error) => error.message);
+  await again.close();
+  if (change !== "created" && !explicit) {
+    assert.equal(await journal(), before);
+    assert.deepEqual(calls, []);
+    assert.deepEqual(renewal, { outcome: "skipped", reason: "admission_invalid" });
+    assert.equal(publish, "ens_mirror_verify_published_admission");
+    return;
+  }
+  assert.deepEqual([renewal.outcome === "renewed" ? renewal.ipns : renewal,
+    typeof publish === "string" || !("ipns" in publish) ? publish : publish.ipns], [providerKey, providerKey]);
+  assert.deepEqual(calls.filter(call => call === "name/publish" || call === "key/gen"), ["name/publish", "name/publish"]);
+  const identity = canonicalDigest({ trust, installationId, origin, publisherCustody: custody });
+  const pin = canonicalDigest({ identity, ensMirrorAdmissionSha256: current.body.ensMirrorAdmissionSha256, ipns: providerKey });
+  assert.equal(JSON.parse(await journal()).publicationPin, pin);
+  if (explicit) assert.equal(placed, before);
+}
+
+for (const change of ["created", "explicit", "custody", "archive", "pending", "rpc"] as const)
+  test("installed ENS same-release return with " + change, t => returnPublished(t, change));

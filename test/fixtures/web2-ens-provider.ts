@@ -7,7 +7,8 @@ import { filebasePinLs } from "./filebase-pin-ls.ts";
 export const ipns = CID.createV1(0x72, identity.digest(Uint8Array.from([8, 1, 18, 32, ...Array(32).fill(7)]))).toString(base36);
 export const keyLabel = "rehearsal-listener";
 
-export function syntheticProvider(rootCid: string, older: string) {
+export function syntheticProvider(rootCid: string, older: string, label = keyLabel, create = false) {
+  let hasKey = !create;
   const calls: string[] = [];
   let target = "/ipfs/" + older, pinned = false, loseReply = false, apply = true;
   const fault = { unresolved: false, changeAfterWrite: false, targetOnImport: "" };
@@ -17,7 +18,13 @@ export function syntheticProvider(rootCid: string, older: string) {
     assert.equal(url.origin, "https://rpc.filebase.io", "unexpected request to " + url.origin);
     const call = url.pathname.replace("/api/v0/", "");
     calls.push(call);
-    if (call === "key/list") return Response.json({ Keys: [{ Name: keyLabel, Id: ipns }] });
+    if (call === "key/list") return Response.json({ Keys: hasKey ? [{ Name: label, Id: ipns }] : [] });
+    if (call === "key/gen") {
+      assert(!hasKey);
+      assert.equal(url.searchParams.get("arg"), label);
+      hasKey = true;
+      return Response.json({ Name: label, Id: ipns });
+    }
     if (call === "pin/ls") return filebasePinLs(url, pinned ? [rootCid] : []);
     if (call === "dag/import") {
       pinned = true;
@@ -28,7 +35,7 @@ export function syntheticProvider(rootCid: string, older: string) {
       ? Response.json({ Type: "error", Message: "could not resolve name" }, { status: 500 })
       : Response.json({ Path: target });
     assert.equal(call, "name/publish");
-    assert.equal(url.searchParams.get("key"), keyLabel);
+    assert.equal(url.searchParams.get("key"), label);
     if (!loseReply || apply) target = url.searchParams.get("arg")!;
     if (loseReply) {
       loseReply = false;
