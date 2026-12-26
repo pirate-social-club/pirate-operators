@@ -17,6 +17,137 @@ const PAGE_CODE = {
   profile: "./src/shell/profiles/profile-pages.tsx",
 };
 
+/** Exports available from src/design-system-home.ts so Wave 1 never pulls the
+ * off-Home UI primitives in src/design-system.ts. */
+const HOME_UI_SYMBOLS = new Set([
+  "AppHeader",
+  "Avatar",
+  "Button",
+  "CommunityAvatar",
+  "DropdownMenu",
+  "DropdownMenuContent",
+  "DropdownMenuItem",
+  "DropdownMenuTrigger",
+  "IconArrowLeft",
+  "IconBell",
+  "IconBroadcast",
+  "IconButton",
+  "IconChatCircleDots",
+  "IconCheck",
+  "IconDotsThree",
+  "IconGearSix",
+  "IconGift",
+  "IconHouse",
+  "IconList",
+  "IconMicrophoneStage",
+  "IconMusicNote",
+  "IconPlay",
+  "IconPlaylist",
+  "IconShareNetwork",
+  "IconUploadSimple",
+  "IconVideoCamera",
+  "IconWallet",
+  "IconWarningCircle",
+  "IconX",
+  "MediaMore",
+  "MobilePageHeader",
+  "Modal",
+  "ModalContent",
+  "ModalDescription",
+  "ModalFooter",
+  "ModalHeader",
+  "ModalTitle",
+  "Sheet",
+  "SheetContent",
+  "SheetHeader",
+  "SheetTitle",
+  "SheetTrigger",
+  "Skeleton",
+  "Spinner",
+  "Toaster",
+  "Type",
+  "VerticalFeed",
+  "VerticalFeedPlaceholderContext",
+  "buttonVariants",
+  "cn",
+  "createMediaQuery",
+  "toast",
+]);
+
+const APP_SHARED = [
+  "/apps/web/src/live/api.ts",
+  "/apps/web/src/ui/error-state.tsx",
+  "/apps/web/src/shell/routing.ts",
+  "/apps/web/src/shell/reference/profile-avatar.tsx",
+  "/apps/web/src/shell/playback-access.ts",
+  "/apps/web/src/shell/fallback-name.ts",
+  "/packages/community-media/contracts.ts",
+  "/apps/web/src/ui/readable-error.ts",
+  "/apps/web/src/live/session-recheck.ts",
+  "/apps/web/src/live/chain-wait.ts",
+  "/apps/web/src/ui/list-skeleton.tsx",
+  "/apps/web/src/live/early-read.ts",
+];
+
+const HOME_SHARED = [
+  "/apps/web/src/media/client.ts",
+  "/packages/community/public-report.ts",
+  "/apps/web/src/shell/reference/community-more-menu.tsx",
+  "/apps/web/src/shell/live-post-card.tsx",
+  "/apps/web/src/media/posted-video.tsx",
+  "/apps/web/src/media/video-moderation.tsx",
+];
+
+/** Redirects Wave-1 symbols imported through design-system.ts to
+ * design-system-home.ts during the live build so off-Home kit modules stay in
+ * lazy chunks without rewriting every caller. */
+function splitDesignSystem(): Plugin {
+  return {
+    name: "pirate-split-design-system",
+    apply: "build",
+    enforce: "pre",
+    transform(code, id) {
+      if (
+        !code.includes("design-system.ts") ||
+        id.endsWith("/design-system.ts") ||
+        id.endsWith("/design-system-home.ts")
+      )
+        return null;
+      let changed = false;
+      const next = code.replace(
+        /import\s*\{([^}]+)\}\s*from\s*(["'])([^"']*\/design-system\.ts)\2\s*;?/g,
+        (full, rawSpecs: string, quote: string, specPath: string) => {
+          const homeSpecs: string[] = [];
+          const extraSpecs: string[] = [];
+          for (const part of rawSpecs.split(",")) {
+            const trimmed = part.trim();
+            if (!trimmed) continue;
+            const noType = trimmed.replace(/^type\s+/, "");
+            const imported = noType.split(/\s+as\s+/)[0]!.trim();
+            if (HOME_UI_SYMBOLS.has(imported)) homeSpecs.push(trimmed);
+            else extraSpecs.push(trimmed);
+          }
+          if (!homeSpecs.length) return full;
+          changed = true;
+          const homePath = specPath.replace(
+            /design-system\.ts$/,
+            "design-system-home.ts",
+          );
+          const lines = [
+            `import { ${homeSpecs.join(", ")} } from ${quote}${homePath}${quote};`,
+          ];
+          if (extraSpecs.length)
+            lines.push(
+              `import { ${extraSpecs.join(", ")} } from ${quote}${specPath}${quote};`,
+            );
+          return lines.join("\n");
+        },
+      );
+      return changed ? { code: next, map: null } : null;
+    },
+  };
+}
+
 /** Builds early-reads.ts as a file of its own and names it first in the page,
  * so that it runs without waiting for the application. The files of those pages
  * stand on it, less the ones the application brings itself. */
@@ -58,7 +189,7 @@ function earlyReads(): Plugin {
 export default defineConfig({
   root: "src/live",
   base: "/",
-  plugins: [tailwindcss(), solid(), earlyReads(), buildNamedFiles()],
+  plugins: [splitDesignSystem(), tailwindcss(), solid(), earlyReads(), buildNamedFiles()],
   resolve: { alias, dedupe },
   build: {
     outDir: "../../dist/live",
@@ -74,6 +205,14 @@ export default defineConfig({
             {
               name: "output",
               test: /node_modules[\\/]mediabunny[\\/]/,
+            },
+            {
+              name: "app-shared",
+              test: (id: string) => APP_SHARED.some((suffix) => id.endsWith(suffix)),
+            },
+            {
+              name: "home-shared",
+              test: (id: string) => HOME_SHARED.some((suffix) => id.endsWith(suffix)),
             },
           ],
         },
