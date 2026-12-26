@@ -23,17 +23,10 @@ type Delivery = { wire: CanonicalWireRequest; response: Response; answer(reply: 
 // A restart drops all waiters. Only the ordinary databases and queue survive.
 function collectSite({ service, host, inputs }: Fixture, channel: symbol) {
   const mailbox = recognitionMailbox(host.configuration, channel);
-  const lifetime = new AbortController();
   const failed = Promise.withResolvers<never>();
   const holds = new Map<string, (delivery: Delivery) => void>();
   service.communityOverrides.set(host.configuration.communityId, canonicalCommunityClient({
-    ...inputs,
-    async transport(request) {
-      return mailbox.transport(new Request(request.url, {
-        method: request.method, redirect: request.redirect, headers: request.headers,
-        signal: AbortSignal.any([request.signal, lifetime.signal]), body: await request.text(),
-      }));
-    },
+    ...inputs, transport: mailbox.transport,
   }));
   async function poll() {
     const question = mailbox.collect(channel);
@@ -52,7 +45,7 @@ function collectSite({ service, host, inputs }: Fixture, channel: symbol) {
   }
   const timer = setInterval(() => { void poll().catch(failed.reject); }, 2);
   return {
-    stop() { clearInterval(timer); lifetime.abort(); },
+    stop() { clearInterval(timer); mailbox.close(); },
     hold(action: "read" | "authorize", run: Promise<unknown>) {
       const next = Promise.withResolvers<Delivery>();
       holds.set(action, next.resolve);

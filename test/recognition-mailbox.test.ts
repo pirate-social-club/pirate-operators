@@ -26,10 +26,10 @@ test("default recognition needs the origin for both the snapshot and audio", asy
   }
 });
 
-async function disconnected(t: TestContext) {
+async function disconnected(t: TestContext, capacity: 1 | 8 = 8) {
   const f = await song(t);
   const channel = Symbol("authenticated site");
-  const mailbox = recognitionMailbox(f.host.configuration, channel);
+  const mailbox = recognitionMailbox(f.host.configuration, channel, capacity);
   const client = canonicalCommunityClient({ ...f.inputs, transport: mailbox.transport });
   const handle = (request: Request) => communityCanonicalFetch(request, f.host.ports.catalog!);
   const collect = async () => {
@@ -99,7 +99,7 @@ test("the site still checks the signed body and the sealed source before releasi
 });
 
 test("a modified receipt, changed audio, replayed reply or changed closing authority cannot satisfy a question", async (t) => {
-  const { client, deliver, jobId, intent, host } = await disconnected(t);
+  const { client, deliver, jobId, intent, host, inputs, mailbox } = await disconnected(t);
   const scope = { code: "canonical_response_scope_changed" };
   await assert.rejects(deliver(client.read(jobId), async (reply) => {
     const key = "x-pirate-canonical-receipt";
@@ -114,7 +114,15 @@ test("a modified receipt, changed audio, replayed reply or changed closing autho
   }), scope);
   let previous: Response;
   await deliver(client.read(jobId), async (reply) => { previous = reply.clone(); return reply; });
-  await assert.rejects(deliver(client.read(jobId), async () => previous), scope);
+  // Also inject a replay after routing to exercise the client's own check.
+  const replay = canonicalCommunityClient({
+    ...inputs,
+    async transport(request) {
+      await mailbox.transport(request);
+      return previous;
+    },
+  });
+  await assert.rejects(deliver(replay.read(jobId)), scope);
   await assert.rejects(deliver(client.read(jobId), async (reply) => {
     host.changeConfiguration({ ...host.configuration, configurationRevision: host.configuration.configurationRevision + 1 });
     return reply;
@@ -122,7 +130,7 @@ test("a modified receipt, changed audio, replayed reply or changed closing autho
 });
 
 test("one outstanding question is retained until cancellation, then even its real answer is too late", async (t) => {
-  const { client, jobId, intent, collect, handle, channel, deliver } = await disconnected(t);
+  const { client, jobId, intent, collect, handle, channel, deliver } = await disconnected(t, 1);
   const caller = new AbortController();
   const pending = client.audio(intent, caller.signal);
   const question = await collect();
