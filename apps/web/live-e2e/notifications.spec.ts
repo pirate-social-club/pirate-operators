@@ -164,8 +164,10 @@ for (const [name, width, height] of [["phone", 390, 844], ["computer", 1440, 900
     await bell.click();
     await expect(page.getByRole("list", { name: "Activity" })).toBeVisible();
     await expect(dot).toHaveCount(0);
-    const read = page.waitForResponse(`${origin}/api/notifications`);
+    const onLeave = page.waitForResponse(`${origin}/api/notifications`);
     await page.goto(origin + "/#/songs");
+    await (await onLeave).finished();
+    const read = page.waitForResponse(`${origin}/api/notifications`);
     await page.reload();
     await read;
     await expect(bell).toBeVisible();
@@ -216,7 +218,9 @@ test("dances that were already shown give no dot once the newest is judged", asy
   }));
   await page.goto(origin + "/#/notifications");
   await expect(page.getByText("2 dances to review.")).toBeVisible();
+  const onLeave = page.waitForResponse(`${origin}/api/notifications`);
   await page.goto(origin + "/#/songs");
+  await (await onLeave).finished();
   const dot = page.getByRole("link", { name: "Notifications" }).locator(".bg-primary");
   const readAgain = async () => {
     const read = page.waitForResponse(`${origin}/api/notifications`);
@@ -332,4 +336,102 @@ test("notifications after sign-in ended asks to sign in again instead of Couldn'
   await expect(page.getByRole("list", { name: "Activity" }).getByRole("listitem")).toHaveText([
     "You won 12.5 test USDm1hNew",
   ]);
+});
+
+test("leaving Notifications after a failed load or unacknowledged quiet refresh puts the bell dot back at once", async ({ page }) => {
+  await page.clock.install();
+  let mode: "empty" | "fail" | "prize" = "fail";
+  await serve(page, true, false, true, "strict-origin", { ...options(), notifications: [] });
+  await page.route(`${origin}/api/notifications`, (route) => {
+    if (mode === "fail") {
+      return route.fulfill({ status: 503, contentType: "application/json", body: '{"error":"fixture_outage"}' });
+    }
+    return route.fulfill({
+      json: {
+        schema: "pirate.community-notifications/1",
+        communityId,
+        items: mode === "empty" ? [] : [items()[0]!],
+      },
+    });
+  });
+
+  const bell = page.getByRole("link", { name: "Notifications" });
+  const dot = bell.locator(".bg-primary");
+
+  // 1. Failed load on Notifications: leaving restores the dot at once when the server answers.
+  await page.goto(origin + "/#/songs");
+  await expect(bell).toBeVisible();
+  await bell.click();
+  await expect(page.getByRole("alert")).toHaveText("Couldn’t load notifications");
+  mode = "prize";
+  const restoreOnLeave = page.waitForResponse(`${origin}/api/notifications`);
+  await page.goBack();
+  await (await restoreOnLeave).finished();
+  await expect(dot).toBeVisible();
+
+  // 2. Unacknowledged 5-minute quiet refresh on Notifications: leaving via Back puts the dot back at once.
+  mode = "empty";
+  await bell.click();
+  await expect(page.getByText("Nothing yet", { exact: true })).toBeVisible();
+  mode = "prize";
+  const quietRead = page.waitForResponse(`${origin}/api/notifications`);
+  await page.clock.fastForward(5 * 60_000);
+  await (await quietRead).finished();
+  await expect(page.getByRole("list", { name: "Activity" }).getByRole("listitem")).toHaveText([
+    "You won 12.5 test USDm1hNew",
+  ]);
+  const exitRead = page.waitForResponse(`${origin}/api/notifications`);
+  await page.goBack();
+  await (await exitRead).finished();
+  await expect(dot).toBeVisible();
+});
+
+test("switching away before Notifications replies leaves notices unseen and restores the bell dot on exit", async ({ page }) => {
+  await page.addInitScript(() => {
+    let hidden = false;
+    Object.defineProperty(document, "visibilityState", {
+      configurable: true,
+      get: () => (hidden ? "hidden" : "visible"),
+    });
+    Object.assign(window, {
+      __setHidden: (next: boolean) => {
+        hidden = next;
+        document.dispatchEvent(new Event("visibilitychange"));
+      },
+    });
+  });
+  let requestArrived!: () => void;
+  const arrived = new Promise<void>((resolve) => { requestArrived = resolve; });
+  let releaseLoad!: () => void;
+  let holdNext = false;
+  await serve(page, true, false, true, "strict-origin", { ...options(), notifications: [items()[0]!] });
+  await page.route(`${origin}/api/notifications`, async (route) => {
+    if (holdNext) {
+      holdNext = false;
+      requestArrived();
+      await new Promise<void>((resolve) => { releaseLoad = resolve; });
+    }
+    await route.fallback();
+  });
+
+  await page.goto(origin + "/#/songs");
+  const bell = page.getByRole("link", { name: "Notifications" });
+  const dot = bell.locator(".bg-primary");
+  await expect(dot).toBeVisible();
+
+  holdNext = true;
+  const hiddenResponse = page.waitForResponse(`${origin}/api/notifications`);
+  await bell.click();
+  await arrived;
+  await page.evaluate(() => (window as unknown as { __setHidden(next: boolean): void }).__setHidden(true));
+  releaseLoad();
+  await (await hiddenResponse).finished();
+  await expect(page.getByRole("list", { name: "Activity" }).getByRole("listitem")).toHaveText([
+    "You won 12.5 test USDm1hNew",
+  ]);
+
+  const exitRead = page.waitForResponse(`${origin}/api/notifications`);
+  await page.goBack();
+  await (await exitRead).finished();
+  await expect(dot).toBeVisible();
 });
