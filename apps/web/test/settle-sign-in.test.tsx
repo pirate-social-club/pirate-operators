@@ -1,3 +1,4 @@
+// @vitest-environment-options {"url":"https://community.example/"}
 // Settling sign-in through the real app entry with HTTP and the MOSS SDK stubbed.
 // Ways this can fail:
 //  1. A normal sign-in re-reads the community config, feed, capabilities,
@@ -385,6 +386,77 @@ afterEach(() => {
   vi.unstubAllGlobals();
   document.body.replaceChildren();
   history.replaceState(null, "", "/");
+});
+
+const listenerQuery = () => new URLSearchParams({
+  listenerCommunity: COMMUNITY_A,
+  listenerOrigin: location.origin,
+}).toString();
+
+function expectNoWallet() {
+  expect(wallet.initialiseCalls).toBe(0);
+  expect(wallet.signMessageCalls).toBe(0);
+  expect(times("/api/auth/challenge")).toBe(0);
+  expect(times("/api/auth/verify")).toBe(0);
+}
+
+test("a listener song refuses a replacement community and retry keeps the song without signing in", async () => {
+  const path = `/?${listenerQuery()}#song-${SONG_ID}`;
+  await open({ communityId: COMMUNITY_B, posts: [SAMPLE_SONG] }, path);
+  const retry = await until(() => button("Try again"));
+  expect(bodyText()).toContain("Check the link");
+  expect(button("Sign in")).toBeUndefined();
+  expectNoWallet();
+
+  server.communityId = COMMUNITY_A;
+  server.sessionQueue.push(401);
+  retry.click();
+  await until(() => bodyText().includes("Harbor Song") && button("Sign in"));
+  expect(location.search + location.hash).toBe(path.slice(1));
+  expect(bodyText()).toContain(location.host);
+  expect(bodyText()).toContain(COMMUNITY_A);
+  expectNoWallet();
+});
+
+test("sign-in checks the listener community again before reaching the wallet", async () => {
+  await open({}, `/?${listenerQuery()}#/community`);
+  const signIn = await until(() => button("Sign in"));
+  server.communityId = COMMUNITY_B;
+  signIn.click();
+  await until(() => times(CONFIG) === 2 || wallet.initialiseCalls > 0);
+  expectNoWallet();
+  await until(() => button("Try again"));
+  expect(button("Sign in")).toBeUndefined();
+  expect(times("/api/public/community")).toBe(2);
+  expectNoWallet();
+});
+
+test.each([
+  "listenerOrigin=https%3A%2F%2Fcommunity.example",
+  `listenerCommunity=${COMMUNITY_A}`,
+  `listenerCommunity=${COMMUNITY_A}&listenerOrigin=https%3A%2F%2Fcommunity.example%3A9000`,
+  `listenerCommunity=${COMMUNITY_A}&listenerOrigin=https%3A%2F%2Fcommunity.example%2F`,
+  "listenerCommunity=bad&listenerOrigin=https%3A%2F%2Fcommunity.example",
+  `${listenerQuery()}&listenerCommunity=${COMMUNITY_A}`,
+  `${listenerQuery()}&listenerOrigin=${encodeURIComponent(location.origin)}`,
+])("rejects an invalid listener arrival %s", async (query) => {
+  await open({}, `/?${query}#/community`);
+  await until(() => button("Try again") || button("Sign in"));
+  expect(bodyText()).toContain("Check the link");
+  expect(button("Sign in")).toBeUndefined();
+  expectNoWallet();
+});
+
+test("matching listener sign-in checks both public answers twice and signs once", async () => {
+  await open({}, `/?${listenerQuery()}#/community`);
+  (await until(() => button("Sign in"))).click();
+  await until(() => bodyText().includes("Signed in"));
+  expect(times(CONFIG)).toBe(2);
+  expect(times("/api/public/community")).toBe(2);
+  expect(times("/api/feed")).toBe(0);
+  expect(times("/api/auth/challenge")).toBe(1);
+  expect(wallet.signMessageCalls).toBe(1);
+  expect(times("/api/auth/verify")).toBe(1);
 });
 
 test("matching Web2 sign-in skips redundant refresh, clears earlyVideos, and reads offers once", async () => {
