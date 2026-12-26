@@ -347,6 +347,8 @@ export function MediaFeed(props: {
   onVideo?: (id: string) => void;
   /** The first video has a frame to show, or there is none to wait for. */
   onShown?: () => void;
+  /** The first active video has started advancing frames. */
+  onMoving?: () => void;
   activities?: (item: MediaFeedItem) => readonly FeedActivity[];
   authorOf?: (item: MediaFeedItem) => FeedAuthor | undefined;
   onShare: (item: MediaFeedItem) => void;
@@ -405,6 +407,7 @@ export function MediaFeed(props: {
   onCleanup(() => {
     gone = true;
     settled();
+    root?.removeEventListener("timeupdate", onMoving, true);
     leavePicture();
   });
   /** One small frame of the video being left. */
@@ -684,6 +687,18 @@ export function MediaFeed(props: {
     const video = videoOf(id);
     return !!video && (video.readyState >= 2 || !!video.error);
   };
+  let moved = false;
+  function onMoving(event: Event) {
+    if (moved || !(event.target instanceof HTMLVideoElement) || event.target.currentTime <= 0)
+      return;
+    const id = event.target.closest<HTMLElement>("[data-media-post]")?.dataset
+      .mediaPost;
+    if (id && id === active()) {
+      moved = true;
+      root?.removeEventListener("timeupdate", onMoving, true);
+      props.onMoving?.();
+    }
+  }
   function onFirstFrame(event: Event) {
     if (!(event.target instanceof HTMLVideoElement)) return;
     const id = event.target.closest<HTMLElement>("[data-media-post]")?.dataset
@@ -743,6 +758,7 @@ export function MediaFeed(props: {
         // Neither of these bubbles.
         for (const kind of ["loadeddata", "error"])
           element.addEventListener(kind, onFirstFrame, true);
+        element.addEventListener("timeupdate", onMoving, true);
       }}
       class="relative h-[100dvh] bg-background text-foreground md:h-[var(--feed-height,100vh)]"
       data-video-feed={state()}

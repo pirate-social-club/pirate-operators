@@ -33,6 +33,8 @@ export function HomeFeed(props: {
   onVideo?: (id: string) => void;
   /** The first video has a frame to show, or there is none to wait for. */
   onShown?: () => void;
+  /** The first active video has started advancing frames. */
+  onMoving?: () => void;
   moreBelowHeader?: boolean;
   moderation?: VideoModerationSession | null;
   onRevoked?: (id: string) => void;
@@ -103,6 +105,7 @@ export function HomeFeed(props: {
         kept={props.kept}
         onVideo={props.onVideo}
         onShown={props.onShown}
+        onMoving={props.onMoving}
         activities={(item) => {
           const postId = posts().get(item.songKey);
           return postId ? props.activities(postId) : [];

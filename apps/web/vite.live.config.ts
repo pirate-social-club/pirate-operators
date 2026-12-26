@@ -10,6 +10,11 @@ const PAGE_CODE = {
   dance: "./src/live/dance-pages.tsx",
   wallet: "./src/live/rewards.tsx",
   home: "./src/media/home-feed.tsx",
+  community: "./src/shell/community-feed-page.tsx",
+  songs: "./src/shell/songs-page.tsx",
+  song: "./src/shell/song-page.tsx",
+  notifications: "./src/shell/live-notifications-page.tsx",
+  profile: "./src/shell/profiles/profile-pages.tsx",
 };
 
 /** Builds early-reads.ts as a file of its own and names it first in the page,

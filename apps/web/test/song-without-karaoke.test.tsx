@@ -28,7 +28,7 @@ const song = {
   transactionHash: "0x" + "c".repeat(64),
 } as unknown as PublicSongView;
 
-function songPage(without: string[] | undefined, viewer: string | null) {
+async function songPage(without: string[] | undefined, viewer: string | null) {
   const root = document.createElement("div");
   document.body.append(root);
   dispose.push(
@@ -48,6 +48,9 @@ function songPage(without: string[] | undefined, viewer: string | null) {
       root,
     ),
   );
+  await vi.waitFor(() =>
+    expect(root.querySelector('[data-public-post-state="content"]')).not.toBeNull(),
+  );
   return {
     root,
     links: () => [...root.querySelectorAll("a")].map((a) => a.textContent?.trim()),
@@ -55,24 +58,24 @@ function songPage(without: string[] | undefined, viewer: string | null) {
 }
 const notice = "Karaoke isn’t available for this song.";
 
-test("a song that can be sung offers Karaoke and says nothing", () => {
-  const page = songPage(undefined, author);
+test("a song that can be sung offers Karaoke and says nothing", async () => {
+  const page = await songPage(undefined, author);
   expect(page.links()).toContain("Karaoke");
   expect(page.root.textContent).not.toContain(notice);
 });
 
-test("a song without Karaoke offers only Study, and only its author reads why", () => {
+test("a song without Karaoke offers only Study, and only its author reads why", async () => {
   for (const viewer of [null, "0x" + "d".repeat(64), author]) {
-    const page = songPage([postId], viewer);
+    const page = await songPage([postId], viewer);
     expect(page.links()).toContain("Study");
     expect(page.links()).not.toContain("Karaoke");
     expect(page.root.textContent?.includes(notice)).toBe(viewer === author);
   }
 });
 
-test("the author reads it in Arabic, from right to left", () => {
+test("the author reads it in Arabic, from right to left", async () => {
   history.replaceState(null, "", "/?lang=ar");
-  const page = songPage([postId], author);
+  const page = await songPage([postId], author);
   const words = page.root.querySelector('p[lang="ar"]');
   expect(words?.getAttribute("dir")).toBe("rtl");
   expect(words?.textContent).toContain("الكاريوكي غير متاح لهذه الأغنية.");

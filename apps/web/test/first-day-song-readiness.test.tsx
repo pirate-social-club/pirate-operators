@@ -781,6 +781,9 @@ test("a song with fewer than four lyric lines does not offer Study on its page o
       host,
     );
     disposers.push(stop);
+    await vi.waitFor(() =>
+      expect(host.querySelector('[data-public-post-state="content"]')).not.toBeNull(),
+    );
     const links = [...host.querySelectorAll("a")].map((a) => a.textContent?.trim());
     expect(links.includes("Study")).toBe(expectsStudy);
     expect(links).toContain("Karaoke");

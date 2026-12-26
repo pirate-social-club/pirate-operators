@@ -7,9 +7,10 @@ import { FeedWithLivestream } from "../shell/your-livestream.tsx";
 import { createSavedStudyHistory } from "../study/saved-history.ts";
 import { createSavedKaraokeHistory } from "../karaoke/saved-history.ts";
 import { createCommunityProfileIntegration } from "../shell/profiles/integration.ts";
-import { MountedCommunityProfiles } from "../shell/profiles/mounted-routes.tsx";
-import { BlockedAccounts } from "../shell/profiles/blocked-accounts.tsx";
-import { publicProfileAuthor } from "../shell/profiles/pages.tsx";
+import {
+  loadProfilePages,
+  MountedCommunityProfiles,
+} from "../shell/profiles/mounted-routes.tsx";
 import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, setAccountRestricted, setRestrictedSessionCheck } from "./account-restricted.ts";
 import { setSessionRecheck } from "./session-recheck.ts";
 import { render } from "@solidjs/web";
@@ -85,16 +86,17 @@ import { renewFeed } from "../shell/renew-feed.ts";
 import { createOlderSongs } from "../shell/older-songs.ts";
 import {
   authorJoinResolver,
+  createPostProjector,
   feedAuthorIds,
   songOffersStudy,
 } from "../shell/decentralized-adapter.ts";
 import { createKeptFeed } from "../media/kept-feed.ts";
-import { OwnerVideos } from "../media/owner-videos.tsx";
 import { HomeWaiting } from "../media/home-waiting.tsx";
 import type { FeedActivity } from "../media/MediaFeed.tsx";
 import {
   appView,
   linkedVideo,
+  publicProfileAuthor,
   activityRoute,
   activityUrl,
   withoutActivity,
@@ -102,8 +104,19 @@ import {
   danceRoute,
   danceUrl,
 } from "../shell/routing.ts";
-import { CommunityPages } from "../shell/community-pages.tsx";
-import { SongDetailScreen } from "../shell/song-detail-screen.tsx";
+import {
+  CommunityPages,
+  loadCommunityPage,
+  loadNotificationsPage,
+  loadSongPage,
+  loadSongsPage,
+} from "../shell/community-pages.tsx";
+import { SongPlaybackProvider } from "../shell/player/playback-context.tsx";
+import { SongDetailLoading } from "../shell/song-detail-loading.tsx";
+import {
+  mayPrefetchPages,
+  prefetchPagesSequentially,
+} from "./prefetch-pages.ts";
 import {
   acceptedJoin, createCommunityMembership, type MembershipState,
 } from "../shell/community-membership.ts";
@@ -1925,6 +1938,19 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   if (location.pathname === "/wallet") early(loadRewardWallet);
   else if (initialDance.kind === "dance") early(dancePages);
   else if (opening()) early(learningPages);
+  else if (location.pathname === "/") {
+    if (
+      publicProfileAuthor(fragment()) ||
+      view() === "account" ||
+      view() === "settings"
+    )
+      early(loadProfilePages);
+    else if (view() === "community" || view() === "publish")
+      early(loadCommunityPage);
+    else if (view() === "songs") early(loadSongsPage);
+    else if (view() === "song") early(loadSongPage);
+    else if (view() === "notifications") early(loadNotificationsPage);
+  }
   // Initial boot does not hold the user-action busy flag so startup never spins Post.
   // It starts once the page is built: a read writes state as it begins.
   queueMicrotask(() => void refresh());
@@ -2397,6 +2423,51 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (open) void LazyComposerHost.preload().catch(() => {});
     },
   );
+  const [homeMoved, setHomeMoved] = createSignal(false, { ownedWrite: true });
+  let pagesPrefetched = false;
+  let prefetchDisposed = false;
+  onCleanup(() => {
+    prefetchDisposed = true;
+  });
+  // Once Home's first video moves, or after 3 seconds of quiet, fetch the main
+  // off-Home tabs one after another unless Data Saver or a 2g link is active.
+  createEffect(
+    () => {
+      if (pagesPrefetched || walletPage || practiceOpen() || notOpen() || !boot())
+        return "no";
+      if (view() === "home" && videoHome() && homeMoved()) return "now";
+      return "quiet";
+    },
+    (when) => {
+      if (when === "no") return;
+      const start = () => {
+        if (prefetchDisposed || pagesPrefetched || !mayPrefetchPages()) return;
+        pagesPrefetched = true;
+        void prefetchPagesSequentially(
+          [loadCommunityPage, loadSongsPage, loadProfilePages],
+          () => !prefetchDisposed && !walletPage && !practiceOpen(),
+        );
+      };
+      if (when === "now") {
+        start();
+        return;
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const arm = () => {
+        clearTimeout(timer);
+        timer = setTimeout(start, 3_000);
+      };
+      const quietEvents = ["pointerdown", "keydown"] as const;
+      for (const kind of quietEvents)
+        window.addEventListener(kind, arm, { passive: true });
+      arm();
+      return () => {
+        clearTimeout(timer);
+        for (const kind of quietEvents)
+          window.removeEventListener(kind, arm);
+      };
+    },
+  );
   const closeComposer = () => {
     setComposerInitialVideo(undefined);
     navigateInApp("/#/community");
@@ -2701,14 +2772,22 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     keptVideos.drop(id);
     setVideoFeedVersion((value) => value + 1);
   };
-  const ownerVideos = () => (
-    <OwnerVideos
-      authorityKey={`${boot()?.communityId}:${profileIntegration.authorityKey()}`}
-      accountId={profileIntegration.ownerAccountId() ?? ""}
-      csrf={() => session()?.csrf ?? ""}
-      onWithdrawn={onVideoRemoved}
-    />
-  );
+  const projectPosts = createPostProjector();
+  const ownerVideosConfig = () =>
+    showOwnerVideos()
+      ? {
+          authorityKey: `${boot()?.communityId}:${profileIntegration.authorityKey()}`,
+          accountId: profileIntegration.ownerAccountId() ?? "",
+          csrf: () => session()?.csrf ?? "",
+          onWithdrawn: onVideoRemoved,
+        }
+      : undefined;
+  const blockedAccountsKey = () => {
+    const current = boot() && !settling() ? session() : null;
+    return current?.operator === true
+      ? `${boot()?.communityId}:${current.authorId}:${current.csrf}`
+      : undefined;
+  };
   const settingsServices = {
     get returnRelease() {
       const current = boot() && !settling() ? session() : null;
@@ -2725,12 +2804,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           )
         : undefined;
     },
-    get blockedAccounts() {
-      const current = boot() && !settling() ? session() : null;
-      return current?.operator === true
-        ? () => <BlockedAccounts authorityKey={`${boot()?.communityId}:${current.authorId}:${current.csrf}`} />
-        : undefined;
-    },
     get privateHistory() {
       return savedKaraokeHistory.available()
         ? savedKaraokeHistory.download
@@ -2742,9 +2815,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       return props.integrations?.accountSettings
         ? () => props.integrations!.accountSettings!(featureContext())
         : undefined;
-    },
-    get recordings() {
-      return showOwnerVideos() ? ownerVideos : undefined;
     },
   };
   const openDraws = createOpenDraws(() => (session() && capabilities()?.rewards ? rewardOffers() : null));
@@ -2792,6 +2862,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             kept={keptVideos}
             transport={videoTransport}
             onShown={() => setHomeShown(true)}
+            onMoving={() => setHomeMoved(true)}
             onVideo={(id) => { lastVideo = { id, linked: linkedVideo(fragment()) }; }}
             moreBelowHeader={!session() && signInAvailable()}
             moderation={videoModeration()}
@@ -2901,6 +2972,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       composing={view() === "publish" && (gate().kind === "signed-out" || canOpenComposer() || Boolean(boot() && !settling() && session()?.liveHost === true))}
       onSignIn={() => void startFreshSignIn()}
     >
+      <SongPlaybackProvider scopeKey={boot()?.communityId || "anonymous"}>
       <Show when={handleState().mode !== null || chooseHandleLoaded()}>
         <DeferredFeatureBoundary
           feature="Handle picker"
@@ -3178,6 +3250,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           learningPolicy={shownCapabilities()?.learningPolicy}
           onProfileSaved={() => setAuthorProfileRefresh((value) => value + 1)}
           services={settingsServices}
+          ownerVideos={ownerVideosConfig()}
+          blockedAccountsKey={blockedAccountsKey()}
           privateDance={() =>
             session() && !settling()
               ? props.integrations?.privateDance?.(featureContext())
@@ -3198,6 +3272,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
               telegramBot={telegramBot()}
               communityId={boot()?.communityId ?? ""}
               feed={feed()}
+              projectPosts={projectPosts}
               onSongsEnd={loadOlderSongs}
               liveWatch={liveWatchPostId() !== undefined}
               session={session()}
@@ -3415,8 +3490,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             feature="Live watch"
             // The same wait as before the feed was there.
             loadingFallback={
-              <SongDetailScreen
-                loading
+              <SongDetailLoading
                 communityName={name()}
                 onBack={backFromSong}
                 onOpenCommunity={() => navigateInApp("/#/community")}
@@ -3443,6 +3517,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         onRetry={() => void run(signIn)}
         onClose={cancelSignIn}
       />
+      </SongPlaybackProvider>
     </CommunityAppShell>
   );
   return (
