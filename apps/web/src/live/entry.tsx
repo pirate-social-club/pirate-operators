@@ -1001,7 +1001,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       stampNavState(navDepth, true);
     }
     lastLocation = location.href;
-    if (settling() || signInSheet() !== null) abortSignIn();
     const nextView = appView(location.hash);
     if (view() === "publish" && nextView !== "publish") {
       setComposerInitialVideo(undefined);

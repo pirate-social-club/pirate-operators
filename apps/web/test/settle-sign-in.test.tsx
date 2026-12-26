@@ -22,6 +22,7 @@ const AUTHOR = "0x" + "3".repeat(64);
 const AUTHOR_B = "0x" + "6".repeat(64);
 const WALLET_A = ("0x" + "4".repeat(40)) as `0x${string}`;
 const WALLET_B = ("0x" + "5".repeat(40)) as `0x${string}`;
+const STUDY_POST_ID = "0x" + "7".repeat(64);
 const CONFIG = "/.well-known/pirate-client.json";
 
 type SessionReply =
@@ -88,6 +89,7 @@ let server: {
   communityName: string;
   publicVideo: boolean;
   rewards: boolean;
+  studySong?: boolean;
   capabilitiesQueue: CapabilitiesReply[];
   defaultCapabilities: CapabilitiesReply;
   sessionQueue: SessionReply[];
@@ -126,11 +128,30 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
       ...(server.publicVideo ? { publicVideo: true } : {}),
     });
   }
+  const studyPosts = () =>
+    server.studySong
+      ? [
+          {
+            manifest: {
+              schema: "pirate.community-post/3",
+              postId: STUDY_POST_ID,
+              authorId: AUTHOR,
+              title: "Harbor Song",
+              language: "en",
+              rating: "general",
+            },
+            audioUrl: "/fixture.mp3",
+            postUrl: `/#song-${STUDY_POST_ID}`,
+            transactionHash: "0x" + "8".repeat(64),
+            lyricsText: "Meet me by the harbor",
+          },
+        ]
+      : [];
   if (url.pathname === "/api/public/community") {
     return Response.json({
       communityId: server.communityId,
       name: server.communityName,
-      posts: [],
+      posts: studyPosts(),
       livePosts: [],
     });
   }
@@ -145,7 +166,7 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
     return Response.json({
       schema: "pirate.community-feed/1",
       communityId: server.communityId,
-      posts: [],
+      posts: studyPosts(),
       livePosts: [],
     });
   }
@@ -165,7 +186,7 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
       upload: true,
       publication: true,
       membership: false,
-      study: false,
+      study: server.studySong ?? false,
       rewards: reply.rewards ?? server.rewards,
       ...(reply.waiting ? { waiting: true } : {}),
       policyVersion: "pirate-owner-catalog/2026-11-13/1",
@@ -868,20 +889,28 @@ test("a hung /api/auth/challenge times out after 20 s into a retryable failed sh
   expect(times("/api/auth/verify")).toBe(1);
 });
 
-test("navigating away while sign-in is pending aborts it so a late answer never signs in", async () => {
-  let releaseStaleChallenge!: () => void;
-  await open({
-    challengeGate: () =>
-      new Promise<void>((resolve) => {
-        releaseStaleChallenge = resolve;
-      }),
-  });
-  const signIn = await until(() => button("Sign in"));
+test("going back while a sign-in request is pending still signs in, keeps the shown page, and opens no exercise", async () => {
+  let releaseChallenge!: () => void;
+  await open(
+    {
+      studySong: true,
+      challengeGate: () =>
+        new Promise<void>((resolve) => {
+          releaseChallenge = resolve;
+        }),
+    },
+    `/#song-${STUDY_POST_ID}`,
+  );
+  const studyLink = await until(() =>
+    [...document.querySelectorAll<HTMLAnchorElement>("a")].find(
+      (node) => node.textContent?.trim() === "Study",
+    ),
+  );
   await until(() => times("/api/capabilities") === 1);
   await new Promise((resolve) => setTimeout(resolve, 50));
 
   vi.useFakeTimers();
-  signIn.click();
+  studyLink.click();
   await vi.advanceTimersByTimeAsync(1);
   expect(times("/api/auth/challenge")).toBe(1);
   expect(server.challengeSignals[0]?.aborted).toBe(false);
@@ -889,14 +918,19 @@ test("navigating away while sign-in is pending aborts it so a late answer never 
   history.pushState(null, "", "/#/songs");
   window.dispatchEvent(new Event("popstate"));
   await vi.advanceTimersByTimeAsync(50);
-  expect(server.challengeSignals[0]?.aborted).toBe(true);
+  expect(server.challengeSignals[0]?.aborted).toBe(false);
+  expect(location.hash).toBe("#/songs");
 
-  releaseStaleChallenge();
+  releaseChallenge();
   await vi.advanceTimersByTimeAsync(50);
-  expect(wallet.signMessageCalls).toBe(0);
-  expect(times("/api/auth/verify")).toBe(0);
-  expect(times("/api/session")).toBe(1);
-  expect(bodyText()).not.toContain("Signed in");
+  expect(wallet.signMessageCalls).toBe(1);
+  expect(times("/api/auth/verify")).toBe(1);
+  expect(times("/api/session")).toBe(2);
+  expect(bodyText()).toContain("Signed in");
+  expect(location.hash).toBe("#/songs");
+  expect(new URL(location.href).searchParams.get("study")).toBeNull();
+  expect(document.querySelector(".live-study-overlay")).toBeNull();
+  expect(asked.some((path) => path.includes("/study"))).toBe(false);
 });
 
 test("timed-out sign-in shows Arabic copy with RTL direction on ?lang=ar", async () => {
