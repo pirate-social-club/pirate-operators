@@ -227,6 +227,8 @@ export interface StoredCoinPress {
   readonly amount: number;
   readonly calls: readonly CoinSendCall[];
   readonly reported: CoinSendReportedState;
+  readonly noticePending?: boolean;
+  readonly replacement?: string;
   readonly finalized?: boolean;
   readonly acknowledged?: boolean;
 }
@@ -240,6 +242,7 @@ export interface StoredCoinSendState {
 export interface CoinSendStorageLike {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
+  hasPendingWrite?(key: string): boolean;
 }
 
 /** Injectable wallet approval double. Production does not open MOSS yet; tests
@@ -644,6 +647,9 @@ function validStoredPress(raw: unknown): StoredCoinPress | null {
     amount: r.amount,
     calls: validCalls(r.calls),
     reported: r.reported,
+    ...(r.noticePending === true ? { noticePending: true } : {}),
+    ...(typeof r.replacement === "string" && BYTES32_RE.test(r.replacement)
+      ? { replacement: r.replacement.toLowerCase() } : {}),
     ...(r.finalized === true ? { finalized: true } : {}),
     ...(r.acknowledged === true ? { acknowledged: true } : {}),
   };
@@ -654,15 +660,21 @@ export function readStoredCoinSend(
   coinAddress: string,
   storage: CoinSendStorageLike | null = defaultStorage(),
 ): StoredCoinSendState {
+  try {
+    return parseStoredCoinSend(storage?.getItem(storageKey(wallet, coinAddress)) ??
+      storage?.getItem(legacyStorageKey(wallet, coinAddress)));
+  } catch {
+    return parseStoredCoinSend(null);
+  }
+}
+
+function parseStoredCoinSend(raw: string | null | undefined): StoredCoinSendState {
   const empty: StoredCoinSendState = {
     seen: ZERO_HASH,
     maxBlock: "0",
     presses: {},
   };
-  if (!storage) return empty;
   try {
-    const raw = storage.getItem(storageKey(wallet, coinAddress)) ??
-      storage.getItem(legacyStorageKey(wallet, coinAddress));
     if (!raw) return empty;
     const parsed = JSON.parse(raw) as Record<string, unknown>;
     const seen =
@@ -700,28 +712,60 @@ export function readStoredCoinSend(
   }
 }
 
-// A denied write must survive closing the sheet or leaving the detail view.
-// A healthy store is always read afresh, so separate tabs share the same records.
+// Replay only this tab's unsaved changes. A record removed by another tab
+// stays removed, and newer shared observations win concurrent edits.
+function recoverCoinSend(base: StoredCoinSendState, local: StoredCoinSendState, shared: StoredCoinSendState) {
+  const presses = { ...shared.presses };
+  const sharedNewer = BigInt(shared.maxBlock) > BigInt(local.maxBlock);
+  for (const what of new Set([...Object.keys(base.presses), ...Object.keys(local.presses)])) {
+    const prior = base.presses[what];
+    const pending = local.presses[what];
+    const current = shared.presses[what];
+    if (JSON.stringify(prior) === JSON.stringify(pending)) continue;
+    if (prior && !current) continue;
+    if (current && (sharedNewer || (JSON.stringify(current) !== JSON.stringify(prior) &&
+        (current.finalized || current.acknowledged || shared.maxBlock === local.maxBlock)))) continue;
+    if (pending) presses[what] = pending;
+    else delete presses[what];
+  }
+  return JSON.stringify({
+    seen: shared.seen === base.seen ? local.seen : shared.seen,
+    maxBlock: sharedNewer ? shared.maxBlock : local.maxBlock,
+    presses,
+  });
+}
+
 export function coinSendStorage(
   storage: CoinSendStorageLike | null = defaultStorage(),
   onChange?: () => void,
 ): CoinSendStorageLike {
+  // The wallet already wraps its store so the fallback survives sheet disposal.
+  if (storage?.hasPendingWrite) return storage;
   const fallback = new Map<string, string>();
-  const lastRead = new Map<string, string>();
+  const lastRead = new Map<string, string | null>();
+  const unreadable = new Set<string>();
   return {
+    hasPendingWrite: (key) => fallback.has(key),
     getItem(key) {
-      if (fallback.has(key)) return fallback.get(key)!;
       try {
         const value = storage?.getItem(key) ?? null;
-        if (value !== null) lastRead.set(key, value);
-        else lastRead.delete(key);
-        return value;
+        unreadable.delete(key);
+        const pending = fallback.get(key);
+        const base = lastRead.get(key);
+        if (pending && value !== base) {
+          fallback.set(key, recoverCoinSend(
+            parseStoredCoinSend(base), parseStoredCoinSend(pending), parseStoredCoinSend(value),
+          ));
+        }
+        lastRead.set(key, value);
+        return fallback.get(key) ?? value;
       } catch {
-        return lastRead.get(key) ?? null;
+        unreadable.add(key);
+        return fallback.get(key) ?? lastRead.get(key) ?? null;
       }
     },
     setItem(key, value) {
-      if (storage) {
+      if (storage && !unreadable.has(key)) {
         try {
           storage.setItem(key, value);
           lastRead.set(key, value);
@@ -750,7 +794,7 @@ export async function updateStoredCoinSend(
   const commit = () => {
     const current = readStoredCoinSend(wallet, coin, storage);
     const next = update(current);
-    if (next && JSON.stringify(next) !== JSON.stringify(current)) {
+    if (next && (storage.hasPendingWrite?.(key) || JSON.stringify(next) !== JSON.stringify(current))) {
       storage.setItem(key, JSON.stringify(next));
     }
   };

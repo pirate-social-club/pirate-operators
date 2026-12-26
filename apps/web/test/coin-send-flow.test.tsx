@@ -1723,7 +1723,7 @@ const sheet = (state: string) => document.querySelector(`[data-coin-send-state="
 const tick = (ms = 1) => vi.advanceTimersByTimeAsync(ms);
 
 async function sendFive() {
-  const inputs = document.querySelectorAll('[role="dialog"] input');
+  const inputs = document.querySelectorAll<HTMLInputElement>('[role="dialog"] input');
   setInputValue(inputs[0]!, RECIPIENT);
   setInputValue(inputs[1]!, "5000");
   await tick();
@@ -1918,4 +1918,31 @@ test.each(["opening", "preparing", "after handoff"])("a stalled response body wh
   expect(tab.approver).toHaveBeenCalledTimes(phase === "after handoff" ? 1 : 0);
   if (phase === "after handoff") expect(sheet("sent").textContent).toContain("5,000");
   else expect(findButton(document, "Next")).toBeDefined();
+});
+
+test("recovery checks every saved payment in bounded requests before allowing another send", async () => {
+  vi.useFakeTimers();
+  const storage = makeMemoryStorage();
+  const payments = Array.from({ length: 11 }, (_, i) => ({
+    ...firstPress, what: "0x" + String(i + 1).padStart(64, "0"), reported: "not_sent",
+  }));
+  storage.setItem(sendKey, JSON.stringify({ seen: ZERO_HASH, maxBlock: "200",
+    presses: Object.fromEntries(payments.map((p) => [p.what, p])) }));
+  const batches: string[][] = [];
+  const tab = mountSendTab(storage, async (_, init) => {
+    const body = JSON.parse(String(init?.body));
+    const ids = body.presses.map(({ what }: { what: string }) => what) as string[];
+    batches.push(ids);
+    if (ids.length > 10) return new Response(null, { status: 400 });
+    return Response.json(makeStatus({
+      results: Object.fromEntries(ids.map((what) => [what, { ...absent, what }])),
+    }));
+  });
+  await tab.controller.openSend();
+  await tick(2_010);
+  expect(batches.every((ids) => ids.length <= 10)).toBe(true);
+  expect(new Set(batches.flat())).toEqual(new Set(payments.map((p) => p.what)));
+  expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).presses).toEqual({});
+  expect(findButton(document, "Next")).toBeDefined();
+  expect(tab.approver).not.toHaveBeenCalled();
 });
