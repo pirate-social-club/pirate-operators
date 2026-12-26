@@ -11,7 +11,7 @@ import {
 import type { KaraokeRecognizedWord } from "../packages/scoring/scoring.ts";
 import { encodeKaraokeBinaryFrame } from "../packages/karaoke/binary-codec.ts";
 import { KaraokeOperatorAudioClient } from "../packages/karaoke/operator-audio-client.ts";
-import { post } from "../harness/karaoke-client.ts";
+import { openAttempt, post } from "../harness/karaoke-client.ts";
 import { startChain, stopChain, type Chain } from "./payments-fixture.ts";
 import {
   audioCommunity,
@@ -116,7 +116,22 @@ test("a dropped provider stream reconnects and replays audio; its unacknowledged
   try {
     const a = await c.attempt();
     await c.payAll(a);
-    await c.sing(a.socket, a, 0, 22500);
+    await c.sing(a.socket, a, 0, 5000);
+    // Establish that stream 1's drop at 5 s reached the relay before line-03
+    // audio begins, so chunk 51 is buffered for stream 2 rather than lost.
+    await c.waitForProviderChunks(50);
+    let line2Failed = false;
+    for (let i = 0; i < 100; i++) {
+      const relay = (await c.state(`audioRelay:${a.ticket.body.ticketId}`))[0]
+        ?.value as { failedLineIds?: string[] } | undefined;
+      if (relay?.failedLineIds?.includes("line-02")) {
+        line2Failed = true;
+        break;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    assert.ok(line2Failed, "line-02 failure did not arrive after stream drop");
+    await c.sing(a.socket, a, 5000, 22500);
     const result = await finish(c, a);
     assert.deepEqual(
       result.lines.map((l) => l.status),
@@ -650,6 +665,261 @@ test(`${code} when the stream reconnects during a pause is told at once, and onc
       code: "operator_transcription_only",
     });
     assert.equal((await c.simulator()).minted, 1);
+  } finally {
+    await c.dispose();
+  }
+});
+
+async function nextErrorCode(socket: {
+  next: () => Promise<{ type: string; code?: string }>;
+}) {
+  for (let i = 0; i < 40; i++) {
+    const frame = await socket.next();
+    if (frame.type === "error") return frame.code;
+  }
+  throw new Error("expected_error_frame");
+}
+
+async function waitDisconnected(
+  c: Awaited<ReturnType<typeof audioCommunity>>,
+  ticketId: string,
+) {
+  for (let i = 0; i < 100; i++) {
+    const attempt = (await c.state(`attempt:${ticketId}`))[0]?.value as
+      | { disconnectedAt: number | null }
+      | undefined;
+    if (attempt && attempt.disconnectedAt !== null) return attempt.disconnectedAt;
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+  throw new Error("attempt_did_not_disconnect");
+}
+
+test("refused five times ends at disconnect, settles after payment grace, and lets a new take score", async () => {
+  const refuse429 = { words: [], refuseStatus: 429 };
+  const c = await audioCommunity(
+    evm,
+    "refused-five-retry",
+    [
+      refuse429,
+      refuse429,
+      refuse429,
+      refuse429,
+      refuse429,
+      { words: sung(manifest, ALL) },
+    ],
+    undefined,
+    { serviceMode: "internal" },
+  );
+  try {
+    const a1 = await c.attempt(5);
+    const t1 = a1.ticket.body.ticketId;
+    await c.sing(a1.socket, a1, 0, 300);
+    assert.equal(await nextErrorCode(a1.socket), "stt_reconnect_failed");
+    const log1 = await c.simulator();
+    assert.equal(log1.minted, 5);
+    assert.equal(log1.streams.length, 0);
+
+    await c.at(a1.start.body.startedAt + 3);
+    a1.socket.close();
+    const disconnectedAt = await waitDisconnected(c, t1);
+    assert.equal(disconnectedAt, a1.start.body.startedAt + 3);
+
+    // Ends at once on disconnect, not after the 30 s reconnect window.
+    assert.deepEqual(await openAttempt(c.runtime.mf, t1, a1.wallet), {
+      refused: { error: "attempt_closed" },
+    });
+    const pending = await c.result(t1);
+    assert.deepEqual([pending.status, pending.value.error], [400, "result_not_final"]);
+
+    await c.at(disconnectedAt + PAYMENT_GRACE_S);
+    const r1 = await c.result(t1);
+    assert.equal(r1.status, 200, JSON.stringify(r1.value));
+    assert.equal(r1.value.body.status, "abandoned");
+    assert.equal(r1.value.body.endedAt, disconnectedAt);
+    assert.equal(r1.value.body.performanceEndedAt, disconnectedAt);
+    assert.deepEqual(
+      r1.value.body.lines.map((l) => l.status),
+      ["unmeasured", "unmeasured", "unattempted", "unattempted"],
+    );
+
+    const handedIn = await post<{ error?: string }>(
+      c.runtime.mf,
+      "community",
+      "/qualify",
+      { result: r1.value },
+      a1.session,
+    );
+    assert.deepEqual(
+      [handedIn.status, handedIn.value.error],
+      [400, "not_qualified"],
+    );
+
+    // Provider is well again: the next take opens a fresh ticket and scores.
+    const a2 = await c.attempt(5);
+    assert.notEqual(a2.ticket.body.ticketId, t1);
+    await c.sing(a2.socket, a2, 0, 22500);
+    const r2 = await finish(c, a2);
+    assert.equal(r2.status, "completed");
+    assert.deepEqual(
+      r2.lines.map((l) => l.status),
+      ["assessed", "assessed", "assessed", "assessed"],
+    );
+    const log2 = await c.simulator();
+    assert.equal(log2.minted, 6);
+    assert.equal(log2.streams.length, 1);
+  } finally {
+    await c.dispose();
+  }
+});
+
+test("stt_reconnect_failed keeps heard words before nominal end and stays completed after nominal end", async () => {
+  // Before nominal end: ends at disconnect, but already-heard words stay scored.
+  const beforeEnd = await audioCommunity(
+    evm,
+    "heard-before-stop",
+    [
+      { words: sung(manifest, ["line-01"]), dropAfterChunks: 25 },
+      { words: [], refuseStatus: 401 },
+    ],
+    undefined,
+    { serviceMode: "internal" },
+  );
+  try {
+    const a = await beforeEnd.attempt(5);
+    const t = a.ticket.body.ticketId;
+    await beforeEnd.sing(a.socket, a, 0, 2100);
+    for (let i = 0; i < 100; i++) {
+      if ((await storedWords(beforeEnd, a)).length >= 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal((await storedWords(beforeEnd, a)).length, 2);
+    await beforeEnd.sing(a.socket, a, 2100, 2600);
+    assert.equal(await nextErrorCode(a.socket), "stt_reconnect_failed");
+    await beforeEnd.at(a.start.body.startedAt + 5);
+    a.socket.close();
+    const disconnectedAt = await waitDisconnected(beforeEnd, t);
+    assert.deepEqual(await openAttempt(beforeEnd.runtime.mf, t, a.wallet), {
+      refused: { error: "attempt_closed" },
+    });
+    await beforeEnd.at(disconnectedAt + PAYMENT_GRACE_S);
+    const r = await beforeEnd.result(t);
+    assert.equal(r.status, 200, JSON.stringify(r.value));
+    assert.equal(r.value.body.status, "abandoned");
+    assert.equal(r.value.body.endedAt, disconnectedAt);
+    assert.equal(r.value.body.performanceEndedAt, disconnectedAt);
+    assert.deepEqual(
+      r.value.body.lines.map((l) => l.status),
+      ["assessed", "unmeasured", "unattempted", "unattempted"],
+    );
+  } finally {
+    await beforeEnd.dispose();
+  }
+
+  // At or after nominal end: stays completed with already-heard words scored.
+  const afterEnd = await audioCommunity(
+    evm,
+    "stop-after-nominal",
+    [
+      { words: sung(manifest, ["line-01"]), dropAfterChunks: 25 },
+      { words: [], refuseStatus: 401 },
+    ],
+    undefined,
+    { serviceMode: "internal" },
+  );
+  try {
+    const a = await afterEnd.attempt(5);
+    const t = a.ticket.body.ticketId;
+    const nominalEnd =
+      a.start.body.startedAt + Math.ceil(songEndMs(a.manifest) / 1000);
+    await afterEnd.sing(a.socket, a, 0, 2100);
+    for (let i = 0; i < 100; i++) {
+      if ((await storedWords(afterEnd, a)).length >= 2) break;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.equal((await storedWords(afterEnd, a)).length, 2);
+    await afterEnd.sing(a.socket, a, 2100, 2600);
+    assert.equal(await nextErrorCode(a.socket), "stt_reconnect_failed");
+    await afterEnd.at(nominalEnd);
+    a.socket.close();
+    const disconnectedAt = await waitDisconnected(afterEnd, t);
+    assert.equal(disconnectedAt, nominalEnd);
+    await afterEnd.at(nominalEnd + 2);
+    const mid = (await afterEnd.state(`attempt:${t}`))[0]?.value as {
+      ended?: { status: string } | null;
+    };
+    assert.equal(mid?.ended?.status, "completed");
+    await afterEnd.at(nominalEnd + PAYMENT_GRACE_S);
+    const r = await afterEnd.result(t);
+    assert.equal(r.status, 200, JSON.stringify(r.value));
+    assert.equal(r.value.body.status, "completed");
+    assert.equal(r.value.body.performanceEndedAt, nominalEnd);
+    assert.deepEqual(
+      r.value.body.lines.map((l) => l.status),
+      ["assessed", "unmeasured", "unmeasured", "unmeasured"],
+    );
+  } finally {
+    await afterEnd.dispose();
+  }
+});
+
+test("a take with a day limit terminal still waits after disconnect", async () => {
+  const c = await audioCommunity(
+    evm,
+    "day-limit-stays-open",
+    [{ words: [], dropAfterChunks: 3 }],
+    undefined,
+    {
+      speechAdmission: JSON.stringify({
+        communityId: "0x" + "a".repeat(64),
+        keyGeneration: "fixture-1",
+        dailyUnits: 10,
+        websiteStudyReservedUnits: 1,
+        telegramTrialUnits: 0,
+        perAccountDailyUnits: 1,
+      }),
+    },
+  );
+  try {
+    const a = await c.attempt(5);
+    await c.payAll(a);
+    const t = a.ticket.body.ticketId;
+    const nominalEnd =
+      a.start.body.startedAt + Math.ceil(songEndMs(a.manifest) / 1000);
+    await c.sing(a.socket, a, 0, 300);
+    a.socket.send({ type: "audio_pause" });
+    assert.equal(
+      await nextErrorCode(a.socket),
+      "speech_member_daily_limit_reached",
+    );
+    const closedAt = c.now();
+    assert.ok(closedAt < nominalEnd);
+    a.socket.close();
+    const disconnectedAt = await waitDisconnected(c, t);
+    assert.equal(disconnectedAt, closedAt);
+
+    // Unlike stt_reconnect_failed, a day limit does not end at disconnect.
+    await c.at(disconnectedAt + PAYMENT_GRACE_S);
+    const state = (await c.state(`attempt:${t}`))[0]?.value as {
+      ended?: unknown;
+    };
+    assert.equal(state.ended, null);
+    const pending = await c.result(t);
+    assert.deepEqual(
+      [pending.status, pending.value.error],
+      [400, "result_not_final"],
+    );
+    const reopened = await openAttempt(c.runtime.mf, t, a.wallet);
+    assert.equal("refused" in reopened, false, JSON.stringify(reopened));
+    if ("refused" in reopened) throw new Error("unexpected_refusal");
+    assert.equal(reopened.ready.resumed, true);
+    reopened.close();
+    await waitDisconnected(c, t);
+
+    await c.at(nominalEnd + PAYMENT_GRACE_S);
+    const r = await c.result(t);
+    assert.equal(r.status, 200, JSON.stringify(r.value));
+    assert.equal(r.value.body.status, "abandoned");
+    assert.equal(r.value.body.endedAt, nominalEnd);
   } finally {
     await c.dispose();
   }

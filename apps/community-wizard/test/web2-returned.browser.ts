@@ -165,7 +165,7 @@ test("a returned community completes setup on the page alone from speech through
     const boot = await f.state();
     expect(boot.returned).toBe(true);
     expect(boot.speechCredential).toEqual({ state: "empty" });
-    expect(boot.mediaStorage).toEqual({ state: "empty" });
+    expect(boot.mediaStorage).toEqual({ state: "empty", returning: true });
     expect(boot.installPlan).toBeNull();
     expect(boot.observation).toBeNull();
     expect(boot.publishing).toMatchObject({ authorized: true, grantAttached: true, attached: false, pending: true, activationPending: true });

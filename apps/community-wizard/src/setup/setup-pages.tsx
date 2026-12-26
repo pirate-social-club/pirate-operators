@@ -280,6 +280,7 @@ const STORAGE_ERRORS = {
   rejected: "That key didn’t work. Copy it again.",
   "other-bucket": "That key can’t see your community’s files. Use a key of the same bucket as before. If the old storage is gone, use this one: songs that aren’t posted yet then have to start again.",
   unreachable: "Couldn’t reach Filebase. Try again.",
+  unreadable: "Couldn’t check your current storage key. Try again.",
   "saved-unchecked": "Key saved. Couldn’t reach Filebase.",
   "missing-config": "Key saved. Community files aren’t confirmed in this storage yet.",
 } as const;
@@ -287,6 +288,12 @@ const STORAGE_ERRORS = {
 export function StoragePage(
   props: FieldPageProps & {
     error?: keyof typeof STORAGE_ERRORS;
+    /** Present bucket name when a running site refuses a key for another bucket. */
+    bucket?: string;
+    /** True when replacing an existing key on a site that already has storage. */
+    replacing?: boolean;
+    /** True on a returned site before its first storage key has been saved. */
+    returning?: boolean;
     filebaseUrl?: string;
     onBack?: () => void;
     /** The second choice after "other-bucket". */
@@ -321,13 +328,27 @@ export function StoragePage(
                 : "Save"
             }
             busy={props.busy}
-            error={inField() ? STORAGE_ERRORS[props.error!] : undefined}
+            error={
+              inField()
+                ? props.error === "other-bucket" && props.bucket
+                  ? `This site’s files are in ${props.bucket}. Use a key for that bucket.`
+                  : STORAGE_ERRORS[props.error!]
+                : undefined
+            }
             label="Filebase key"
-            line={{
-              before: "Create a bucket in ",
-              link: { label: "Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" },
-              after: ", then copy its key from Access Keys.",
-            }}
+            line={
+              props.replacing || props.returning
+                ? {
+                    before: "Copy a key for your community’s bucket from ",
+                    link: { label: "Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" },
+                    after: ".",
+                  }
+                : {
+                    before: "Create a bucket in ",
+                    link: { label: "Filebase", href: props.filebaseUrl ?? "https://console.filebase.com/keys/api" },
+                    after: ", then copy its key from Access Keys.",
+                  }
+            }
             note={props.error && !inField() ? STORAGE_ERRORS[props.error] : undefined}
             onAction={props.onContinue}
             onBack={props.onBack}

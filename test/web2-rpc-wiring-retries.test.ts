@@ -12,11 +12,22 @@ import { signRecord } from "../deploy/linux/installed-records.ts";
 import { startManagedKeyAgent } from "../deploy/linux/managed-key-channel.ts";
 import type { OperationLease } from "../deploy/linux/backend-state.ts";
 import { createProductionWeb2BootstrapInputs } from "../deploy/linux/web2-production-bootstrap.ts";
-import { canonical, hashText } from "../packages/community/common.ts";
-import type { LegacyCommunityConfig } from "../packages/community/config-manifest.ts";
+import { proofsAtOnce } from "../packages/community/chain.ts";
+import { canonical, hashJson, hashText } from "../packages/community/common.ts";
+import { validateConfig, type LegacyCommunityConfig } from "../packages/community/config-manifest.ts";
 import { policyDocument, type HostedPolicy } from "../packages/community/hosted-enrollment.ts";
 import { communityId } from "../packages/community/manifest-core.ts";
+import {
+  UNREGISTERED_OWNER_POLICY_HASH,
+  UNREGISTERED_OWNER_POLICY_VERSION,
+} from "../packages/community/owner-policy.ts";
 import { directoryV3Build } from "../packages/community/web2-directory.ts";
+import { ownerGrantDigest, validateOwnerGrant } from "../packages/release/owner-grant.ts";
+import { privateKeyToAccount } from "viem/accounts";
+import { firstSong } from "../services/first-song-profile.ts";
+import { firstSongRuntime } from "../services/first-song-runtime.ts";
+import { configuration as baselineConfiguration } from "./fixtures/release-admission.ts";
+import { ownerController } from "./fixtures/owner-song-job.ts";
 import {
   communityFetch,
   communityScheduled,
@@ -655,5 +666,476 @@ test("createProductionWeb2BootstrapInputs retries transient 503 on read-only JSO
     await new Promise<void>((resolve) => socketServer.close(() => resolve()));
     await new Promise<void>((resolve) => rpcServer.close(() => resolve()));
     await rm(work, { recursive: true, force: true });
+  }
+});
+
+test("createProductionWeb2BootstrapInputs batches concurrent reads through fixtureTransport with rate-limit retry, error isolation, batch refusal fallback, and single-shot broadcast", async () => {
+  type RpcCall = { id: number; method: string; params?: unknown[] };
+  let mode: "reversed" | "partial-error" | "rate-limit-once" | "refuse-400" | "broadcast-drop" = "reversed";
+  let rateLimitAttempts = 0;
+  let broadcastAttempts = 0;
+  const recorded: { batch: boolean; methods: string[] }[] = [];
+
+  const answerOne = (call: RpcCall) => ({
+    jsonrpc: "2.0",
+    id: call.id,
+    result:
+      call.method === "eth_chainId"
+        ? "0x18c7"
+        : call.method === "eth_getBlockByNumber"
+          ? null
+          : call.method === "eth_call"
+            ? "0x1234"
+            : call.method === "eth_getLogs"
+              ? []
+              : "0x1",
+  });
+
+  const rpcServer = createHttpServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as RpcCall | RpcCall[];
+    const isBatch = Array.isArray(parsed);
+    const calls = isBatch ? parsed : [parsed];
+    recorded.push({ batch: isBatch, methods: calls.map((c) => c.method) });
+
+    if (calls.some((c) => c.method === "eth_sendRawTransaction")) {
+      broadcastAttempts++;
+      if (mode === "broadcast-drop") {
+        req.socket.destroy();
+        return;
+      }
+      res.writeHead(503, { "content-type": "text/plain" });
+      res.end("service unavailable");
+      return;
+    }
+    if (isBatch && mode === "refuse-400") {
+      res.writeHead(400, { "content-type": "text/plain" });
+      res.end("batch requests not supported");
+      return;
+    }
+    if (isBatch && mode === "rate-limit-once") {
+      rateLimitAttempts++;
+      if (rateLimitAttempts === 1) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32005, message: "Rate limit exceeded" } }));
+        return;
+      }
+    }
+    if (isBatch && mode === "partial-error") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify(
+          calls.map((call) =>
+            call.method === "eth_call"
+              ? { jsonrpc: "2.0", id: call.id, error: { code: -32000, message: "execution error" } }
+              : answerOne(call),
+          ),
+        ),
+      );
+      return;
+    }
+    const out = isBatch ? calls.map(answerOne).reverse() : answerOne(calls[0]!);
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(out));
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    rpcServer.once("error", reject);
+    rpcServer.listen(0, "127.0.0.1", () => resolve());
+  });
+  const rpcAddress = rpcServer.address();
+  assert.ok(rpcAddress && typeof rpcAddress === "object");
+  const upstreamOrigin = `http://127.0.0.1:${rpcAddress.port}`;
+
+  const work = await realpath(await mkdtemp(join(tmpdir(), "web2-rpc-batch-")));
+  const controlDirectory = join(work, "control");
+  const wizardDirectory = join(work, "wizard");
+  const signingDirectory = join(work, "signing");
+  const agentSock = join(work, "agent.sock");
+  const authKeyFile = join(work, "auth.key");
+  const configPath = join(work, "backend.json");
+  const socketServer = createNetServer();
+  let inputs: Awaited<ReturnType<typeof createProductionWeb2BootstrapInputs>> | undefined;
+  let refusalInputs: Awaited<ReturnType<typeof createProductionWeb2BootstrapInputs>> | undefined;
+
+  try {
+    await mkdir(controlDirectory, { recursive: true, mode: 0o700 });
+    const maintenanceDirectory = join(work, "maintenance");
+    await mkdir(maintenanceDirectory, { mode: 0o700 });
+    await mkdir(wizardDirectory, { recursive: true, mode: 0o700 });
+    await mkdir(signingDirectory, { recursive: true, mode: 0o700 });
+    await writeFile(authKeyFile, randomBytes(32), { mode: 0o600 });
+    await new Promise<void>((resolve, reject) => {
+      socketServer.once("error", reject);
+      socketServer.listen(agentSock, () => resolve());
+    });
+    await chmod(agentSock, 0o600);
+
+    const { publicKey, privateKey } = generateKeyPairSync("ed25519");
+    const spkiDer = publicKey.export({ format: "der", type: "spki" });
+    const trust = {
+      keyId: createHash("sha256").update(spkiDer).digest("hex"),
+      spki: spkiDer.toString("base64"),
+    };
+    const pkcs8 = privateKey.export({ format: "der", type: "pkcs8" });
+    const installationId = "rpc-batch-install-1";
+    const artifactDigest = hashText("rpc batch test artifact");
+    const sourceDigest = hashText("rpc batch test source");
+    const fixtureOrigin = "https://rpc.fixture.example";
+    const rpcTransportUrl = `${fixtureOrigin}/rpc`;
+    const hostedPolicy = makeHostedPolicy();
+
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        schema: "pirate.production-web2-bootstrap/1",
+        installationId,
+        controlDirectory,
+        trust,
+        bootstrap: signRecord(
+          { schema: "pirate.linux-web2-bootstrap-release/1", artifactDigest, sourceDigest },
+          trust,
+          pkcs8,
+        ),
+        bindingPolicy: signRecord(
+          {
+            schema: "pirate.web2-runtime-binding-policy/1",
+            bootstrapArtifactDigest: artifactDigest,
+            bootstrapSourceDigest: sourceDigest,
+            installationId,
+            generation: 1,
+            origin: "https://community.example",
+            publisherCustody: {
+              keyReference: "community-publisher",
+              generation: 1,
+              publisher: "0x00000000000000000000000000000000000000c2",
+            },
+            target: { installationId, maintenanceDirectory },
+            graph: {
+              installationId,
+              applicationBindings: [], secretBindings: [], actors: [],
+              allowedOrigins: [fixtureOrigin],
+              fixtureTransport: {
+                schema: "pirate.linux-local-fixture-transport/1",
+                peer: "10.0.0.2",
+                routes: [{ origin: fixtureOrigin, upstream: upstreamOrigin }],
+              },
+            },
+            currentAdmissionFile: join(work, "admission.json"),
+            bindingDirectory: work,
+          },
+          trust,
+          pkcs8,
+        ),
+        keyAuthenticationFile: authKeyFile,
+        keyAgent: { socket: agentSock, web2SigningDirectory: signingDirectory },
+        managedInputsFile: join(work, "unused-managed-inputs.json"),
+        managedInputsTrust: trust,
+        rpcTransportUrl,
+        signingOrigin: "https://signing.example",
+        wizardDirectory,
+        media: { keyRef: "community-media", keyGeneration: 1 },
+        speech: { keyRef: "community-speech", keyGeneration: 1 },
+        dns: { serverIpv4: "203.0.113.10" },
+        canonicalIngress: { port: 443, caFile: join(work, "unused-ca.pem") },
+        wizard: {
+          notice: "rpc batch test notice",
+          deployment: { rpcUrl: rpcTransportUrl, ipfsGateways: [] },
+          configuration: {},
+          policy: policyDocument(hostedPolicy),
+        },
+      }),
+      { mode: 0o600 },
+    );
+
+    inputs = await createProductionWeb2BootstrapInputs(configPath, {}, undefined, { serviceStart: true });
+    const client = inputs.binding.chain.client;
+    assert.equal(client.cacheTime, 0);
+    assert.equal(proofsAtOnce(client, 8), 1);
+
+    // 1. Concurrent reads arrive as one JSON array through fixtureTransport; eth_getLogs stays separate.
+    const [chainId, block, callResult, logs] = await Promise.all([
+      client.getChainId(),
+      client.request({ method: "eth_getBlockByNumber", params: ["latest", false] }),
+      client.request({ method: "eth_call", params: [{ to: "0x0000000000000000000000000000000000000001", data: "0x" }, "latest"] }),
+      client.getLogs({ fromBlock: 1n, toBlock: 2n }),
+    ]);
+    assert.equal(chainId, 6343);
+    assert.equal(block, null);
+    assert.equal(callResult, "0x1234");
+    assert.deepEqual(logs, []);
+    assert.equal(recorded.length, 2);
+    assert.deepEqual(
+      recorded.find((r) => r.batch)?.methods.slice().sort(),
+      ["eth_call", "eth_chainId", "eth_getBlockByNumber"],
+    );
+    assert.deepEqual(recorded.find((r) => !r.batch)?.methods, ["eth_getLogs"]);
+
+    // 2. Single item error inside a 200 batch rejects only that caller.
+    recorded.length = 0;
+    mode = "partial-error";
+    const [okChain, badCall, okBlock] = await Promise.allSettled([
+      client.getChainId(),
+      client.request({ method: "eth_call", params: [{ to: "0x0000000000000000000000000000000000000001", data: "0x" }, "latest"] }),
+      client.request({ method: "eth_getBlockByNumber", params: ["latest", false] }),
+    ]);
+    assert.deepEqual(okChain, { status: "fulfilled", value: 6343 });
+    assert.deepEqual(okBlock, { status: "fulfilled", value: null });
+    assert.equal(badCall.status, "rejected");
+    assert.match(String((badCall as PromiseRejectedResult).reason), /execution error/);
+    assert.deepEqual(recorded.map((r) => r.batch), [true]);
+
+    // 3. Whole-batch HTTP 200 -32005 rate limit retries as a batch without splitting.
+    recorded.length = 0;
+    mode = "rate-limit-once";
+    const retried = await Promise.all([
+      client.getChainId(),
+      client.request({ method: "eth_call", params: [{ to: "0x0000000000000000000000000000000000000001", data: "0x" }, "latest"] }),
+    ]);
+    assert.deepEqual(retried, [6343, "0x1234"]);
+    assert.deepEqual(recorded.map((r) => r.batch), [true, true]);
+
+    // 4. Broadcast with dropped response stays single-shot and never joins a batch.
+    recorded.length = 0;
+    mode = "broadcast-drop";
+    const [txRes, cRes, bRes] = await Promise.allSettled([
+      client.sendRawTransaction({ serializedTransaction: "0x01" }),
+      client.getChainId(),
+      client.request({ method: "eth_getBlockByNumber", params: ["latest", false] }),
+    ]);
+    assert.equal(txRes.status, "rejected");
+    assert.equal(broadcastAttempts, 1);
+    assert.deepEqual(cRes, { status: "fulfilled", value: 6343 });
+    assert.deepEqual(bRes, { status: "fulfilled", value: null });
+    assert.deepEqual(recorded.filter((r) => !r.batch).map((r) => r.methods), [["eth_sendRawTransaction"]]);
+    assert.equal(recorded.filter((r) => r.batch).length, 1);
+
+    // 5. Batch refusal falls back to single reads and remembers refusal on a fresh client.
+    await inputs.closeControl();
+    inputs = undefined;
+    recorded.length = 0;
+    mode = "refuse-400";
+    refusalInputs = await createProductionWeb2BootstrapInputs(configPath, {}, undefined, { serviceStart: true });
+    const fallbackClient = refusalInputs.binding.chain.client;
+    assert.deepEqual(await Promise.all([fallbackClient.getChainId(), fallbackClient.request({ method: "eth_call", params: [{ to: "0x0000000000000000000000000000000000000001", data: "0x" }, "latest"] })]), [6343, "0x1234"]);
+    assert.deepEqual(await Promise.all([fallbackClient.getChainId(), fallbackClient.request({ method: "eth_call", params: [{ to: "0x0000000000000000000000000000000000000001", data: "0x" }, "latest"] })]), [6343, "0x1234"]);
+    assert.equal(recorded.filter((r) => r.batch).length, 1);
+    assert.equal(recorded.length, 5);
+  } finally {
+    if (inputs) await inputs.closeControl();
+    if (refusalInputs) await refusalInputs.closeControl();
+    await new Promise<void>((resolve) => socketServer.close(() => resolve()));
+    await new Promise<void>((resolve) => rpcServer.close(() => resolve()));
+    await rm(work, { recursive: true, force: true });
+  }
+});
+
+test("firstSongRuntime batches concurrent reads, reports single methods to observe, isolates logs and broadcasts, and keeps proofsAtOnce at 1", async () => {
+  type RpcCall = { id: number; method: string; params?: unknown[] };
+  let mode: "normal" | "partial-error" | "rate-limit-once" | "refuse-400" = "normal";
+  let rateLimitAttempts = 0;
+  let broadcastAttempts = 0;
+  const recorded: { batch: boolean; methods: string[] }[] = [];
+
+  const answerOne = (call: RpcCall) => ({
+    jsonrpc: "2.0",
+    id: call.id,
+    result:
+      call.method === "eth_chainId"
+        ? "0x18c7"
+        : call.method === "eth_blockNumber"
+          ? "0x2a"
+          : call.method === "eth_getTransactionCount"
+            ? "0x7"
+            : call.method === "eth_gasPrice"
+              ? "0x3b9aca00"
+              : call.method === "eth_getLogs"
+                ? []
+                : "0x1",
+  });
+
+  const rpcServer = createHttpServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as RpcCall | RpcCall[];
+    const isBatch = Array.isArray(parsed);
+    const calls = isBatch ? parsed : [parsed];
+    recorded.push({ batch: isBatch, methods: calls.map((c) => c.method) });
+
+    if (calls.some((c) => c.method === "eth_sendRawTransaction")) {
+      broadcastAttempts++;
+      res.writeHead(503, { "content-type": "text/plain" });
+      res.end("service unavailable");
+      return;
+    }
+    if (isBatch && mode === "refuse-400") {
+      res.writeHead(400, { "content-type": "text/plain" });
+      res.end("batch not supported");
+      return;
+    }
+    if (isBatch && mode === "rate-limit-once") {
+      rateLimitAttempts++;
+      if (rateLimitAttempts === 1) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: -32005, message: "Rate limit exceeded" } }));
+        return;
+      }
+    }
+    if (isBatch && mode === "partial-error") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify(
+          calls.map((call) =>
+            call.method === "eth_gasPrice"
+              ? { jsonrpc: "2.0", id: call.id, error: { code: -32000, message: "fee unavailable" } }
+              : answerOne(call),
+          ),
+        ),
+      );
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify(isBatch ? calls.map(answerOne).reverse() : answerOne(calls[0]!)));
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    rpcServer.once("error", reject);
+    rpcServer.listen(0, "127.0.0.1", () => resolve());
+  });
+  const rpcAddress = rpcServer.address();
+  assert.ok(rpcAddress && typeof rpcAddress === "object");
+  const rpcUrl = `http://127.0.0.1:${rpcAddress.port}`;
+
+  try {
+    const owner = privateKeyToAccount(`0x${"51".repeat(32)}`);
+    const publisherKey = `0x${"12".repeat(32)}` as Hex;
+    const publisher = privateKeyToAccount(publisherKey);
+    const configuration = validateConfig({
+      ...baselineConfiguration,
+      controller: ownerController.address.toLowerCase(),
+      publisher: publisher.address.toLowerCase(),
+      app: { ...baselineConfiguration.app, origin: firstSong.origin },
+      feed: { ...baselineConfiguration.feed, endpoint: firstSong.origin + "/api/feed" },
+      policies: {
+        ...baselineConfiguration.policies,
+        admission: {
+          version: UNREGISTERED_OWNER_POLICY_VERSION,
+          sha256: UNREGISTERED_OWNER_POLICY_HASH,
+        },
+      },
+    });
+    const now = Math.floor(Date.now() / 1000);
+    const draft = {
+      schema: "pirate.owner-publishing-grant/1" as const,
+      sha256: "0x" + "00".repeat(32),
+      communityId: configuration.communityId,
+      communityOrigin: configuration.app.origin,
+      ownerWallet: owner.address.toLowerCase(),
+      policy: configuration.policies.admission,
+      destination: {
+        chainId: configuration.chainId,
+        postsContract: configuration.postsContract,
+        publisher: configuration.publisher,
+      },
+      validFrom: now - 60,
+      expiresAt: now + 3600,
+      limits: {
+        songs: 3,
+        pinAdds: 15,
+        pinBytes: "67108864",
+        recognitionRequests: 12,
+        postFeeWei: "90000000000000",
+      },
+    };
+    const grant = validateOwnerGrant({ ...draft, sha256: ownerGrantDigest(draft) });
+    const body = {
+      schema: "pirate.owner-publishing-authorization/1",
+      communityId: configuration.communityId,
+      ownerWallet: owner.address.toLowerCase(),
+      policy: configuration.policies.admission,
+      validFrom: now - 60,
+      expiresAt: now + 3600,
+    };
+    const authorization = {
+      authorization: body,
+      signature: await ownerController.signMessage({ message: { raw: hashJson(body) as Hex } }),
+    };
+    const env = {
+      DB: {} as D1Database,
+      MEDIA: {} as R2Bucket,
+      COMMUNITY_PUBLISHER_PRIVATE_KEY: publisherKey,
+      MANAGED_PROFILE_HASH: `0x${"c".repeat(64)}`,
+      OWNER_GRANT_JSON: JSON.stringify(grant),
+      OWNER_AUTHORIZATION_JSON: JSON.stringify(authorization),
+    };
+    const deployment = { ...firstSong, rpcUrl };
+    const observed: string[] = [];
+    const runtime = firstSongRuntime(env, configuration, async () => configuration, deployment, (method) => observed.push(method));
+    const client = runtime.posting.client;
+    assert.equal(proofsAtOnce(client, 8), 1);
+
+    const [chainId, blockNum, nonce, gasPrice, logs, sent] = await Promise.allSettled([
+      client.getChainId(),
+      client.getBlockNumber({ cacheTime: 0 }),
+      client.getTransactionCount({ address: publisher.address }),
+      client.getGasPrice(),
+      client.getLogs({ fromBlock: 1n, toBlock: 2n }),
+      client.sendRawTransaction({ serializedTransaction: "0x01" }),
+    ]);
+    assert.deepEqual(chainId, { status: "fulfilled", value: 6343 });
+    assert.deepEqual(blockNum, { status: "fulfilled", value: 42n });
+    assert.deepEqual(nonce, { status: "fulfilled", value: 7 });
+    assert.deepEqual(gasPrice, { status: "fulfilled", value: 1_000_000_000n });
+    assert.deepEqual(logs, { status: "fulfilled", value: [] });
+    assert.equal(sent.status, "rejected");
+    assert.equal(broadcastAttempts, 1);
+    assert.equal(recorded.filter((r) => r.batch).length, 1);
+    assert.deepEqual(
+      recorded.find((r) => r.batch)?.methods.slice().sort(),
+      ["eth_blockNumber", "eth_chainId", "eth_gasPrice", "eth_getTransactionCount"],
+    );
+    assert.deepEqual(
+      observed.slice().sort(),
+      ["eth_blockNumber", "eth_chainId", "eth_gasPrice", "eth_getLogs", "eth_getTransactionCount", "eth_sendRawTransaction"],
+    );
+
+    // Partial error isolation + whole-batch -32005 retry.
+    recorded.length = 0;
+    mode = "partial-error";
+    const [okNum, badFee] = await Promise.allSettled([
+      client.getBlockNumber({ cacheTime: 0 }),
+      client.getGasPrice(),
+    ]);
+    assert.deepEqual(okNum, { status: "fulfilled", value: 42n });
+    assert.equal(badFee.status, "rejected");
+    assert.match(String((badFee as PromiseRejectedResult).reason), /fee unavailable/);
+    assert.deepEqual(recorded.map((r) => r.batch), [true]);
+    assert.deepEqual(recorded[0]!.methods.slice().sort(), ["eth_blockNumber", "eth_gasPrice"]);
+
+    recorded.length = 0;
+    mode = "rate-limit-once";
+    assert.deepEqual(
+      await Promise.all([client.getChainId(), client.getBlockNumber({ cacheTime: 0 })]),
+      [6343, 42n],
+    );
+    assert.deepEqual(recorded.map((r) => r.batch), [true, true]);
+
+    // Refusal fallback on a fresh runtime instance.
+    recorded.length = 0;
+    mode = "refuse-400";
+    const fallbackClient = firstSongRuntime(env, configuration, async () => configuration, deployment).posting.client;
+    assert.deepEqual(
+      await Promise.all([fallbackClient.getChainId(), fallbackClient.getBlockNumber({ cacheTime: 0 })]),
+      [6343, 42n],
+    );
+    assert.deepEqual(
+      await Promise.all([fallbackClient.getChainId(), fallbackClient.getBlockNumber({ cacheTime: 0 })]),
+      [6343, 42n],
+    );
+    assert.equal(recorded.filter((r) => r.batch).length, 1);
+    assert.equal(recorded.length, 5);
+  } finally {
+    await new Promise<void>((resolve) => rpcServer.close(() => resolve()));
   }
 });

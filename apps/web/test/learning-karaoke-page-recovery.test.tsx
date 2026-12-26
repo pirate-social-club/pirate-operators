@@ -8,6 +8,7 @@ import type {
   KaraokeAttemptView,
 } from "../src/karaoke/operator-karaoke-adapter.ts";
 import { KARAOKE_START_UNKNOWN_MESSAGE } from "../src/karaoke/operator-karaoke-adapter.ts";
+import { LearningServiceError } from "../src/karaoke/operator-learning-http.ts";
 import { ShownError } from "../src/ui/readable-error.ts";
 import type {
   UseKaraokeCaptureOptions,
@@ -82,6 +83,7 @@ function port(): OperatorKaraokePort {
 }
 function captureDouble(initialStatus: "idle" | "error" = "error") {
   const started = vi.fn<() => "refused" | void>(),
+    startedTickets: string[] = [],
     disposed = vi.fn();
   let updateState: (state: KaraokeCaptureState) => void = () => {};
   let receive: UseKaraokeCaptureOptions["onMessage"];
@@ -116,6 +118,7 @@ function captureDouble(initialStatus: "idle" | "error" = "error") {
       readyFor: (id) => options.enabled && id === options.ticketId,
       controls: {
         start: async () => {
+          startedTickets.push(options.ticketId);
           if (started() === "refused") return refuseMicrophone();
           if (refusals > 0) {
             refusals--;
@@ -133,7 +136,14 @@ function captureDouble(initialStatus: "idle" | "error" = "error") {
             error: null,
           });
         },
-        abort() {},
+        abort(code: string) {
+          setState({
+            status: "error",
+            phase: "aborted",
+            micError: null,
+            error: { code, message: "Karaoke take aborted" },
+          });
+        },
         stop() {},
         reconnect: () => true,
         send: () => false,
@@ -150,13 +160,14 @@ function captureDouble(initialStatus: "idle" | "error" = "error") {
   return {
     createCapture,
     started,
+    startedTickets,
     disposed,
     /** The host turns the next connections away, as it does for a take that has
      * ended and is not settled yet. */
     refuse: (times: number) => { refusals = times; },
     fail: () => updateState(errored()),
     refuseMicrophone,
-    message: (value: { type: string; code?: string }) => receive?.(value as never),
+    message: (value: Record<string, unknown>) => receive?.(value),
   };
 }
 function mount(service: OperatorKaraokePort, initialStatus: "idle" | "error" = "error") {
@@ -165,25 +176,31 @@ function mount(service: OperatorKaraokePort, initialStatus: "idle" | "error" = "
   const capture = captureDouble(initialStatus),
     host = document.createElement("div");
   document.body.append(host);
-  cleanup.push(
-    render(
-      () => (
-        <KaraokePage
-          account="fixture-account"
-          csrf="fixture-csrf"
-          postId="fixture-post"
-          title="Fixture song"
-          serviceMode="internal"
-          signInPermission
-          onExit={() => {}}
-          port={service}
-          createCapture={capture.createCapture}
-        />
-      ),
-      host,
+  let tornDown = false;
+  const teardown = render(
+    () => (
+      <KaraokePage
+        account="fixture-account"
+        csrf="fixture-csrf"
+        postId="fixture-post"
+        title="Fixture song"
+        serviceMode="internal"
+        signInPermission
+        onExit={() => {}}
+        port={service}
+        createCapture={capture.createCapture}
+      />
     ),
+    host,
   );
-  return { host, capture };
+  const dispose = () => {
+    if (tornDown) return;
+    tornDown = true;
+    teardown();
+    host.remove();
+  };
+  cleanup.push(dispose);
+  return { host, capture, dispose };
 }
 async function start(host: HTMLElement, name = "Start") {
   const button = await vi.waitFor(() => {
@@ -657,7 +674,7 @@ test("Sing again shows that it is working while the next take is requested", asy
   });
   await vi.waitFor(() => expect(host.textContent).not.toContain("Great work!"));
 });
-test.each(["speech_member_daily_limit_reached", "speech_budget_exhausted"])("a singer is told in plain words that the day is used up: %s", async (code) => {
+test.each(["speech_member_daily_limit_reached", "speech_budget_exhausted"])("a singer is told in plain words that the day is used up without Try again: %s", async (code) => {
   const { host, capture } = mount(port(), "idle");
   await start(host);
   await vi.waitFor(() => expect(capture.started).toHaveBeenCalled());
@@ -668,4 +685,282 @@ test.each(["speech_member_daily_limit_reached", "speech_budget_exhausted"])("a s
     ),
   );
   expect(host.textContent).not.toContain(code);
+  expect(buttonNamed(host, "Try again")).toBeUndefined();
+});
+
+test.each(["speech_member_daily_limit_reached", "speech_budget_exhausted"])("a day-limit refusal before a take opens shows no Try again: %s", async (code) => {
+  const service = port();
+  vi.mocked(service.attempt).mockResolvedValue({ state: "none" });
+  vi.mocked(service.ticket).mockRejectedValueOnce(
+    new LearningServiceError(
+      409,
+      code,
+      "Practice is used up today. Try again tomorrow.",
+    ),
+  );
+  const { host } = mount(service, "idle");
+  await start(host);
+  await vi.waitFor(() =>
+    expect(host.textContent).toContain(
+      "Practice is used up today. Try again tomorrow.",
+    ),
+  );
+  expect(buttonNamed(host, "Try again")).toBeUndefined();
+});
+
+test("non-day-limit scoring failure keeps Try again", async () => {
+  const { host, capture } = mount(port(), "idle");
+  await start(host);
+  await vi.waitFor(() => expect(capture.started).toHaveBeenCalled());
+  capture.message({ type: "error", code: "stt_reconnect_failed" });
+  await vi.waitFor(() =>
+    expect(host.textContent).toContain("Scoring stopped. Start again."),
+  );
+  expect(buttonNamed(host, "Try again")).toBeDefined();
+});
+
+const abandonedTake = (ticketId: string): KaraokeAttemptView => ({
+  state: "finished",
+  result: {
+    body: {
+      ticketId,
+      status: "abandoned",
+      summary: { scoreBps: 0 },
+      lines: [],
+      unmeasuredCount: 1,
+      presentation: {
+        finalScore: 0,
+        lyricsScore: 0,
+        timingScore: null,
+        timingTrend: "on_time",
+        scoredLineCount: 0,
+        uncertainLineCount: 1,
+        bestCombo: 0,
+      },
+    },
+  },
+  record: { consented: true, consent: null, publication: null },
+});
+
+const openTakeFor = (
+  ticketId: string,
+  elapsedMs: number | null,
+): KaraokeAttemptView => ({
+  state: "open",
+  ticket: { body: { ticketId } },
+  socketUrl: "wss://fixture.invalid/unused",
+  proof: `proof-${ticketId}`,
+  elapsedMs,
+});
+
+const completedTake = (ticketId: string): KaraokeAttemptView => ({
+  state: "finished",
+  result: {
+    body: {
+      ticketId,
+      status: "completed",
+      summary: { scoreBps: 9200 },
+      lines: [],
+      unmeasuredCount: 0,
+      presentation: {
+        finalScore: 0.92,
+        lyricsScore: 0.95,
+        timingScore: null,
+        timingTrend: "on_time",
+        scoredLineCount: 1,
+        uncertainLineCount: 0,
+        bestCombo: 1,
+      },
+    },
+  },
+  record: { consented: true, consent: null, publication: { state: "published" } },
+});
+
+test("Try again after Scoring stopped waits through attempt_closed, settles, and starts a new scored take", async () => {
+  const service = port();
+  vi.mocked(service.attempt).mockResolvedValue({ state: "none" });
+  vi.mocked(service.ticket)
+    .mockResolvedValueOnce({
+      ticketId: "take-1",
+      socketUrl: "wss://fixture.invalid/unused",
+      proof: "proof-1",
+    })
+    .mockResolvedValueOnce({
+      ticketId: "take-2",
+      socketUrl: "wss://fixture.invalid/unused",
+      proof: "proof-2",
+    });
+  const { host, capture } = mount(service, "idle");
+  await start(host);
+  await vi.waitFor(() => expect(capture.startedTickets).toEqual(["take-1"]));
+  expect(service.ticket).toHaveBeenCalledTimes(1);
+
+  vi.useFakeTimers();
+  capture.message({ type: "error", code: "stt_reconnect_failed" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(host.textContent).toContain("Scoring stopped. Start again.");
+  const retry = buttonNamed(host, "Try again");
+  expect(retry).toBeDefined();
+
+  vi.mocked(service.attempt)
+    .mockResolvedValueOnce(openTakeFor("take-1", 3000))
+    .mockResolvedValueOnce(openTakeFor("take-1", 5000))
+    .mockResolvedValue(abandonedTake("take-1"));
+  capture.refuse(100);
+
+  retry!.click();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(host.textContent).toContain("Checking your last take…");
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+  expect(buttonNamed(host, "Try again")).toBeUndefined();
+
+  await vi.advanceTimersByTimeAsync(2100);
+  expect(host.textContent).toContain("Checking your last take…");
+
+  await vi.advanceTimersByTimeAsync(2100);
+  expect(host.textContent).not.toContain("Checking your last take…");
+  expect(host.textContent).toContain("Take didn’t count");
+  expect(service.ticket).toHaveBeenCalledTimes(1);
+
+  capture.refuse(0);
+  const again = singAgain(host);
+  expect(again).toBeDefined();
+  again!.click();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(service.ticket).toHaveBeenCalledTimes(2);
+  expect(capture.startedTickets.at(-1)).toBe("take-2");
+
+  capture.message({
+    type: "line_scores",
+    lineScores: [
+      { lineId: "line", scoredLineIndex: 0, score: 0.92, uncertain: false },
+    ],
+    latestLineId: "line",
+  });
+  vi.mocked(service.attempt).mockResolvedValue(completedTake("take-2"));
+  host.querySelector("audio")!.dispatchEvent(new Event("ended"));
+  await vi.advanceTimersByTimeAsync(100);
+  expect(host.textContent).toContain("Outstanding!");
+  expect(host.textContent).toContain("92%");
+});
+
+test("Try again when the provider still refuses on the new take shows the same message without looping", async () => {
+  const service = port();
+  vi.mocked(service.attempt).mockResolvedValue({ state: "none" });
+  vi.mocked(service.ticket)
+    .mockResolvedValueOnce({
+      ticketId: "take-1",
+      socketUrl: "wss://fixture.invalid/unused",
+      proof: "proof-1",
+    })
+    .mockResolvedValueOnce({
+      ticketId: "take-2",
+      socketUrl: "wss://fixture.invalid/unused",
+      proof: "proof-2",
+    });
+  const { host, capture } = mount(service, "idle");
+  await start(host);
+  await vi.waitFor(() => expect(capture.startedTickets).toEqual(["take-1"]));
+
+  vi.useFakeTimers();
+  capture.message({ type: "error", code: "stt_reconnect_failed" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(host.textContent).toContain("Scoring stopped. Start again.");
+
+  // Even when elapsedMs is null, Try again enters the closing-take wait.
+  vi.mocked(service.attempt)
+    .mockResolvedValueOnce(openTakeFor("take-1", null))
+    .mockResolvedValue(abandonedTake("take-1"));
+  capture.refuse(100);
+
+  buttonNamed(host, "Try again")!.click();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(host.textContent).toContain("Checking your last take…");
+
+  await vi.advanceTimersByTimeAsync(2100);
+  expect(host.textContent).toContain("Take didn’t count");
+
+  capture.refuse(0);
+  singAgain(host)!.click();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(service.ticket).toHaveBeenCalledTimes(2);
+  expect(capture.startedTickets.at(-1)).toBe("take-2");
+
+  const startsBeforeRefusal = capture.startedTickets.length;
+  capture.message({ type: "error", code: "stt_reconnect_failed" });
+  await vi.advanceTimersByTimeAsync(0);
+  expect(host.textContent).toContain("Scoring stopped. Start again.");
+  expect(buttonNamed(host, "Try again")).toBeDefined();
+  expect(host.textContent).not.toContain("Checking your last take…");
+
+  await vi.advanceTimersByTimeAsync(10_000);
+  expect(service.ticket).toHaveBeenCalledTimes(2);
+  expect(capture.startedTickets.length).toBe(startsBeforeRefusal);
+});
+
+test("a reload after Scoring stopped settles a closing take or starts a fresh one", async () => {
+  const service = port();
+  vi.mocked(service.attempt).mockResolvedValue({ state: "none" });
+  vi.mocked(service.ticket)
+    .mockResolvedValueOnce({
+      ticketId: "take-1",
+      socketUrl: "wss://fixture.invalid/unused",
+      proof: "proof-1",
+    })
+    .mockResolvedValueOnce({
+      ticketId: "take-2",
+      socketUrl: "wss://fixture.invalid/unused",
+      proof: "proof-2",
+    })
+    .mockResolvedValueOnce({
+      ticketId: "take-3",
+      socketUrl: "wss://fixture.invalid/unused",
+      proof: "proof-3",
+    });
+
+  // 1. Take starts and scoring stops, then the singer reloads instead of tapping Try again.
+  const first = mount(service, "idle");
+  await start(first.host);
+  await vi.waitFor(() => expect(first.capture.startedTickets).toEqual(["take-1"]));
+  first.capture.message({ type: "error", code: "stt_reconnect_failed" });
+  await vi.waitFor(() =>
+    expect(first.host.textContent).toContain("Scoring stopped. Start again."),
+  );
+  first.dispose();
+
+  // 2. Reload while the dead take is still inside payment grace: Resume -> wait -> Sing again -> take-2.
+  vi.mocked(service.attempt)
+    .mockResolvedValueOnce(openTakeFor("take-1", 3000))
+    .mockResolvedValueOnce(openTakeFor("take-1", 5000))
+    .mockResolvedValue(abandonedTake("take-1"));
+  const second = mount(service, "idle");
+  second.capture.refuse(100);
+  const resumeBtn = await vi.waitFor(() => {
+    const value = buttonNamed(second.host, "Resume");
+    expect(value).toBeDefined();
+    return value!;
+  });
+  vi.useFakeTimers();
+  resumeBtn.click();
+  await vi.advanceTimersByTimeAsync(100);
+  expect(second.host.textContent).toContain("Checking your last take…");
+  await vi.advanceTimersByTimeAsync(4500);
+  expect(second.host.textContent).toContain("Take didn’t count");
+  expect(service.ticket).toHaveBeenCalledTimes(1);
+
+  second.capture.refuse(0);
+  singAgain(second.host)!.click();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(service.ticket).toHaveBeenCalledTimes(2);
+  expect(second.capture.startedTickets.at(-1)).toBe("take-2");
+  second.dispose();
+  vi.useRealTimers();
+
+  // 3. Reload after the dead take has already settled: Start opens take-3 directly.
+  vi.mocked(service.attempt).mockResolvedValue(abandonedTake("take-2"));
+  const third = mount(service, "idle");
+  await start(third.host, "Start");
+  await vi.waitFor(() => expect(third.capture.startedTickets).toEqual(["take-3"]));
+  expect(service.ticket).toHaveBeenCalledTimes(3);
+  third.dispose();
 });

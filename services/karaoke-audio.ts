@@ -109,7 +109,16 @@ export class KaraokeAudioState extends ServiceState {
     if (ticketId && attempt?.generation === generation) {
       // Words heard so far reach the scorer even if the learner never returns.
       if (!relay) this.forwardStored(ticketId);
-      else {
+      else if (relay.terminal === "stt_reconnect_failed") {
+        clearTimeout(this.idle.get(ticketId));
+        this.idle.delete(ticketId);
+        this.relays.delete(ticketId);
+        this.forward(ticketId, relay);
+        void relay
+          .finish()
+          .catch(() => relay.close())
+          .then(() => this.forward(ticketId, relay));
+      } else {
         this.forward(ticketId, relay);
         this.idle.set(
           ticketId,
@@ -150,8 +159,11 @@ export class KaraokeAudioState extends ServiceState {
    * drops and reconnects, so this cannot wait for the next frame.
    */
   private tellLimit(ticketId: string, relay: KaraokeAudioRelay) {
-    const code = relay.terminal?.replace(/^stt_/, "");
-    if (!isSpeechDayLimit(code)) return;
+    if (!relay.terminal) return;
+    const stripped = relay.terminal.replace(/^stt_/, "");
+    const code = isSpeechDayLimit(stripped)
+      ? stripped
+      : "stt_reconnect_failed";
     for (const socket of this.ctx.getWebSockets(ticketId)) {
       if (this.toldLimit.has(socket)) continue;
       this.toldLimit.add(socket);

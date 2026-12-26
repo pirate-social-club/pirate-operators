@@ -52,6 +52,7 @@ import {
   createPreparePoller,
   isKaraokeComingTomorrow,
   isKaraokeUnavailable,
+  isTransientPrepareError,
   songPrepareWords,
   waitsForKaraokeSong,
 } from "../live/song-prepare-wait.ts";
@@ -86,6 +87,7 @@ export const PURCHASE_LEAD_MS = 12000;
 /** A short, bounded wait for a just-made sign-in to be recorded. */
 const AUTHORIZATION_RETRIES = 5,
   AUTHORIZATION_RETRY_MS = 2000;
+const DAY_LIMIT_NOTICE = "Practice is used up today. Try again tomorrow.";
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export interface KaraokePageProps {
@@ -463,7 +465,10 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         loseAuthority(error);
         return;
       }
-      if (waitsForKaraokeSong(error)) {
+      if (
+        waitsForKaraokeSong(error) ||
+        (quiet && wasWaiting && isTransientPrepareError(error))
+      ) {
         wasWaiting = true;
         setWaitState("preparing");
         setSong(null);
@@ -544,7 +549,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
           stopFailedScoring(
             message.code === "speech_member_daily_limit_reached" ||
               message.code === "speech_budget_exhausted"
-              ? "Practice is used up today. Try again tomorrow."
+              ? DAY_LIMIT_NOTICE
               : "Scoring stopped. Start again.",
           );
       }
@@ -597,7 +602,12 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
   );
   createEffect(
     () => capture.state()?.status === "active",
-    (active) => { if (active) sung = true; },
+    (active) => {
+      if (active) {
+        sung = true;
+        setResumedTake(null);
+      }
+    },
   );
   function refusedTake() {
     const ticketId = resumedTake();
@@ -785,6 +795,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     setStartPhase("idle");
     try {
       let currentTake = take();
+      let reused = currentTake !== null;
       if (currentTake && capture.state()?.status === "error") {
         const current = await attemptView();
         if (!isCurrentOwner()) return;
@@ -815,6 +826,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
           }
           setTake(null);
           currentTake = null;
+          reused = false;
           setFinished(null);
           setFeedback(null);
           setResume(null);
@@ -872,7 +884,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         };
         setTake(currentTake);
       }
-      setResumedTake(resume() ? currentTake.ticketId : null);
+      setResumedTake(reused || resume() ? currentTake.ticketId : null);
       await openCapture(currentTake.ticketId, fromMs);
     } catch (failure) {
       if (!isCurrentOwner()) return;
@@ -1189,13 +1201,19 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                       : resultPhase() === "unavailable"
                         ? { title: "Couldn’t load your result", tone: "failed", error: true }
                         : notice() && !finished() && take()
-                          ? { title: notice()!, tone: "retryable", error: true }
-                          : undefined
+                          ? {
+                              title: notice()!,
+                              tone: notice() === DAY_LIMIT_NOTICE ? "calm" : "retryable",
+                              error: notice() !== DAY_LIMIT_NOTICE,
+                            }
+                          : startError() === DAY_LIMIT_NOTICE && !finished()
+                            ? { title: DAY_LIMIT_NOTICE, tone: "calm", error: false }
+                            : undefined
                   }
                   centeredStatusAction={
                     resultPhase() === "unavailable"
                       ? { label: "Check again", onClick: () => void checkResult() }
-                      : notice() && !finished() && take()
+                      : notice() && !finished() && take() && notice() !== DAY_LIMIT_NOTICE
                         ? { label: "Try again", armsPlayback: true }
                         : undefined
                   }

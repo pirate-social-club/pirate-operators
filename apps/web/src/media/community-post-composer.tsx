@@ -377,6 +377,9 @@ function CommunityVideoSession(
   // verified song for mobile previews, including playback on the review page.
   const ports = props.video;
   const readSong: VideoComposerPorts["songReader"] = async (request, signal) => {
+    if (flow.mobile && signal && ports.readMobileSong) {
+      return ports.readMobileSong(request, signal);
+    }
     const song = await ports.songReader(request, signal);
     if (!song.audioUrl.startsWith("https:")) return song;
     if (!flow.mobile || !signal)

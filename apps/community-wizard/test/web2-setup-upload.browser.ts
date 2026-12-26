@@ -75,6 +75,16 @@ const SIGNING_ORIGIN = "https://signing.example";
 const REG_TX = h("2");
 const REG_BLOCK_HASH = h("3");
 const SAFE_BLOCK_HASH = h("a");
+const fbKey = (id: string, bucket = "community-a") =>
+  Buffer.from(`${id}:secret-${id}:${bucket}`).toString("base64");
+const TOKEN_1 = fbKey("k1");
+const TOKEN_1B = fbKey("k1b");
+const TOKEN_2 = fbKey("k2");
+const TOKEN_OTHER_BUCKET = fbKey("other", "community-b");
+const TOKEN_TAB1 = fbKey("tab1");
+const TOKEN_TAB2 = fbKey("tab2");
+const TOKEN_TIMEOUT = fbKey("timeout");
+const TOKEN_BUSY = fbKey("busy");
 
 type AddFault = "refused" | "lost-before" | "lost-after";
 
@@ -207,7 +217,7 @@ test.afterEach(async () => {
   for (let cleanup = cleanups.pop(); cleanup; cleanup = cleanups.pop()) await cleanup();
 });
 
-async function setupFixture() {
+async function setupFixture(initialToken = TOKEN_1) {
   const root = await mkdtemp(join(tmpdir(), "web2-setup-upload-"));
   await privateDirectory(root);
   for (const name of ["lease", "keys", "handoff", "pins", "wizard", "dns"])
@@ -247,7 +257,7 @@ async function setupFixture() {
     web2SigningDirectory: join(root, "handoff"),
   });
   const filebase = makeFilebase();
-  filebase.key("token-1");
+  filebase.key(initialToken);
   let vault = await openCommunityMediaVault({
     stateRoot: join(root, "pins"),
     lease,
@@ -264,15 +274,16 @@ async function setupFixture() {
     installationId,
     send: filebase.send,
   });
+  let agentClosed = false;
   cleanups.push(async () => {
     await pins.close();
     vault.dispose();
     key.dispose();
-    await agent.close();
+    if (!agentClosed) await agent.close();
     await rm(root, { recursive: true, force: true });
   });
 
-  const saved = await vault.checkAndSave({ requestId: "11".repeat(16), token: "token-1", baseGeneration: null });
+  const saved = await vault.checkAndSave({ requestId: "11".repeat(16), token: initialToken, baseGeneration: null });
   assert.equal(saved.state, "saved");
 
   let txt = "";
@@ -686,6 +697,7 @@ async function setupFixture() {
     rev1Pin: () => rev1Pin!,
     rev2Pin: () => rev2Pin!,
     failRegistrarPrepare: (fail: boolean) => { failRegistrarPrepare = fail; },
+    stopAgent: async () => { if (!agentClosed) { agentClosed = true; await agent.close(); } },
     /** Simulates a returned live community whose vault has no saved key yet and
      * returned-tokens.json expects the old bucket's root. */
     async stageReturnedLiveWithoutKey(oldRoots: string[]) {
@@ -886,8 +898,8 @@ for (const cfg of configurations) {
     expect(rotated.filebase.adds).toBe(rotatedAdds + 1);
     await expect(button(page, "Change storage key")).toHaveCount(0);
 
-    rotated.filebase.key("token-1b", "token-1");
-    rotated.filebase.revoke("token-1");
+    rotated.filebase.key(TOKEN_1B, TOKEN_1);
+    rotated.filebase.revoke(TOKEN_1);
 
     await button(page, "Try again").click();
     await shown(button(page, "Change storage key"));
@@ -901,7 +913,7 @@ for (const cfg of configurations) {
 
     await button(page, "Change storage key").click();
     await shown(heading(page, "Connect storage"));
-    await page.getByLabel("Filebase key").fill("token-1b");
+    await page.getByLabel("Filebase key").fill(TOKEN_1B);
     await button(page, "Save").click();
 
     await shown(heading(page, cfg.nextHeading));
@@ -915,7 +927,7 @@ for (const cfg of configurations) {
     const f = await setupFixture();
     await cfg.stage(f);
     const addsBefore = f.filebase.adds;
-    f.filebase.setFull("token-1", true);
+    f.filebase.setFull(TOKEN_1, true);
 
     const posts = await openWizard(page, f.setup);
     await shown(heading(page, "Setup stopped"));
@@ -947,11 +959,12 @@ for (const cfg of configurations) {
     await expect(page.locator('[data-error-code="pin_provider_unavailable"]')).toBeVisible();
     expect(f.filebase.adds).toBe(addsBefore + 2);
 
-    // Bucket 1 stays full; the owner enters a new key for a fresh bucket through the button and setup continues.
-    f.filebase.key("token-2");
+    // Bucket 1 stays full; before anything is stored (rev 1) another bucket works, and after rev 1 a working key of the same bucket continues setup.
+    const replacement = cfg.retryAction === "resume-prepare" ? TOKEN_OTHER_BUCKET : TOKEN_2;
+    f.filebase.key(replacement);
     await button(page, "Change storage key").click();
     await shown(heading(page, "Connect storage"));
-    await page.getByLabel("Filebase key").fill("token-2");
+    await page.getByLabel("Filebase key").fill(replacement);
     await button(page, "Save").click();
 
     await shown(heading(page, cfg.nextHeading));
@@ -961,13 +974,13 @@ for (const cfg of configurations) {
     const journal = await f.pins.journal(pin.operationId);
     expect(journal?.state).toBe("confirmed");
     expect(journal?.generation).toBe(2);
-    expect(f.filebase.has("token-2", pin.uri.slice(7))).toBe(true);
-    expect(f.filebase.has("token-2", f.rev1Pin().uri.slice(7))).toBe(true);
+    expect(f.filebase.has(replacement, pin.uri.slice(7))).toBe(true);
+    expect(f.filebase.has(replacement, f.rev1Pin().uri.slice(7))).toBe(true);
   });
-  test(`${cfg.name}: refusing gateway shows Change storage key on Setup stopped and switches to a fresh bucket`, async ({ page }) => {
+  test(`${cfg.name}: refusing gateway shows Change storage key on Setup stopped and confirms with a working key`, async ({ page }) => {
     const f = await setupFixture();
     await cfg.stage(f);
-    f.filebase.setGatewayRefused("token-1", true);
+    f.filebase.setGatewayRefused(TOKEN_1, true);
 
     await openWizard(page, f.setup);
     await shown(heading(page, "Setup stopped"));
@@ -979,10 +992,10 @@ for (const cfg of configurations) {
     await page.evaluate(() => document.fonts.ready);
     expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
 
-    f.filebase.key("token-2");
+    f.filebase.key(TOKEN_2);
     await button(page, "Change storage key").click();
     await shown(heading(page, "Connect storage"));
-    await page.getByLabel("Filebase key").fill("token-2");
+    await page.getByLabel("Filebase key").fill(TOKEN_2);
     await button(page, "Save").click();
 
     await shown(heading(page, cfg.nextHeading));
@@ -990,8 +1003,8 @@ for (const cfg of configurations) {
     const journal = await f.pins.journal(pin.operationId);
     expect(journal?.state).toBe("confirmed");
     expect(journal?.generation).toBe(2);
-    expect(f.filebase.has("token-2", pin.uri.slice(7))).toBe(true);
-    expect(f.filebase.has("token-2", f.rev1Pin().uri.slice(7))).toBe(true);
+    expect(f.filebase.has(TOKEN_2, pin.uri.slice(7))).toBe(true);
+    expect(f.filebase.has(TOKEN_2, f.rev1Pin().uri.slice(7))).toBe(true);
   });
 }
 
@@ -1003,8 +1016,8 @@ test("confirmed upload whose old key was revoked shows coded Setup stopped with 
   expect((await f.pins.journal(f.rev1Pin().operationId))?.state).toBe("confirmed");
   const addsAfterConfirm = f.filebase.adds;
 
-  f.filebase.key("token-1b", "token-1");
-  f.filebase.revoke("token-1");
+  f.filebase.key(TOKEN_1B, TOKEN_1);
+  f.filebase.revoke(TOKEN_1);
 
   await openWizard(page, f.setup);
   await shown(heading(page, "Setup stopped"));
@@ -1013,7 +1026,7 @@ test("confirmed upload whose old key was revoked shows coded Setup stopped with 
 
   await button(page, "Change storage key").click();
   await shown(heading(page, "Connect storage"));
-  await page.getByLabel("Filebase key").fill("token-1b");
+  await page.getByLabel("Filebase key").fill(TOKEN_1B);
   await button(page, "Save").click();
 
   await shown(heading(page, "Register your community"));
@@ -1021,44 +1034,7 @@ test("confirmed upload whose old key was revoked shows coded Setup stopped with 
   expect((await f.pins.journal(f.rev1Pin().operationId))?.generation).toBe(2);
 });
 
-test("replacing the storage key from Settings on a live site puts both configurations into a new bucket and never sends twice for the same bucket", async ({ page }) => {
-  const f = await setupFixture();
-  await f.stageLive();
-  const rev1Cid = f.rev1Pin().uri.slice(7);
-  const rev2Cid = f.rev2Pin().uri.slice(7);
-  const addsBefore = f.filebase.adds;
-
-  await openWizard(page, f.setup);
-  await shown(heading(page, "Your community is live"));
-  await button(page, "Settings").click();
-  await shown(heading(page, "Settings"));
-  await page.getByRole("button", { name: /Storage/ }).click();
-  await shown(heading(page, "Storage"));
-  await button(page, "Replace key").click();
-  await shown(heading(page, "Connect storage"));
-
-  f.filebase.key("token-2");
-  await page.getByLabel("Filebase key").fill("token-2");
-  await button(page, "Save").click();
-
-  await shown(heading(page, "Storage"));
-  expect(f.filebase.has("token-2", rev1Cid)).toBe(true);
-  expect(f.filebase.has("token-2", rev2Cid)).toBe(true);
-  expect(f.filebase.has("token-1", rev1Cid)).toBe(true);
-  expect(f.filebase.has("token-1", rev2Cid)).toBe(true);
-  expect(f.filebase.adds).toBe(addsBefore + 2);
-
-  // Rotating to another key for the same bucket 2 sends neither file twice.
-  f.filebase.key("token-2b", "token-2");
-  await button(page, "Replace key").click();
-  await shown(heading(page, "Connect storage"));
-  await page.getByLabel("Filebase key").fill("token-2b");
-  await button(page, "Save").click();
-  await shown(heading(page, "Storage"));
-  expect(f.filebase.adds).toBe(addsBefore + 2);
-});
-
-test("replacing with a bucket that fills up after rev 1 keeps the old key active, does not auto-reconcile, and retries without duplicating rev 1", async ({ page }) => {
+test("replacing with a key whose storage fills up after rev 1 keeps the old key active, does not auto-reconcile, and retries without duplicating rev 1", async ({ page }) => {
   const f = await setupFixture();
   await f.stageLive();
   const rev1Cid = f.rev1Pin().uri.slice(7);
@@ -1074,10 +1050,10 @@ test("replacing with a bucket that fills up after rev 1 keeps the old key active
   await button(page, "Replace key").click();
   await shown(heading(page, "Connect storage"));
 
-  // Bucket 2 accepts rev 1 and fills up (HTTP 402) on rev 2.
-  f.filebase.key("token-2");
-  f.filebase.setMaxAdds("token-2", 1);
-  await page.getByLabel("Filebase key").fill("token-2");
+  // Replacement key accepts rev 1 and fills up (HTTP 402) on rev 2.
+  f.filebase.key(TOKEN_2);
+  f.filebase.setMaxAdds(TOKEN_2, 1);
+  await page.getByLabel("Filebase key").fill(TOKEN_2);
   await button(page, "Save").click();
 
   await shown(heading(page, "Setup stopped"));
@@ -1111,25 +1087,65 @@ test("replacing with a bucket that fills up after rev 1 keeps the old key active
   await shown(heading(page, "Your community is live"));
   expect(f.setup.snapshot().mediaStorage?.generation).toBe(1);
 
-  // Try token-2 again (still full on rev 2 -> rev 1 is NOT uploaded twice), then free space and click Try again.
+  // Try TOKEN_2 again (still full on rev 2 -> rev 1 is NOT uploaded twice), then free space and click Try again.
   await button(page, "Settings").click();
   await page.getByRole("button", { name: /Storage/ }).click();
   await button(page, "Replace key").click();
-  await page.getByLabel("Filebase key").fill("token-2");
+  await page.getByLabel("Filebase key").fill(TOKEN_2);
   await button(page, "Save").click();
   await shown(heading(page, "Setup stopped"));
   expect(posts.filter((p) => p === "storage-reconcile")).toHaveLength(0);
   // First try: +2 (rev1 ok, rev2 402); second try: +1 (rev1 held so skipped, rev2 402).
   expect(f.filebase.adds).toBe(addsBefore + 3);
 
-  f.filebase.setMaxAdds("token-2", undefined);
+  f.filebase.setMaxAdds(TOKEN_2, undefined);
   await button(page, "Try again").click();
   await shown(heading(page, "Storage"));
   await expect(page.getByText("Connected", { exact: true })).toBeVisible();
   expect(f.setup.snapshot().mediaStorage?.generation).toBe(2);
-  expect(f.filebase.has("token-2", rev1Cid)).toBe(true);
-  expect(f.filebase.has("token-2", rev2Cid)).toBe(true);
+  expect(f.filebase.has(TOKEN_2, rev1Cid)).toBe(true);
+  expect(f.filebase.has(TOKEN_2, rev2Cid)).toBe(true);
   expect(f.filebase.adds).toBe(addsBefore + 4);
+});
+
+test("returned site with oldStorageGone on a full bucket repeats cleanly with Try again after freeing space", async ({ page }) => {
+  const f = await setupFixture();
+  await f.stageLive();
+  const rev1Cid = f.rev1Pin().uri.slice(7);
+  const rev2Cid = f.rev2Pin().uri.slice(7);
+  await f.stageReturnedLiveWithoutKey([rev1Cid]);
+
+  await openWizard(page, f.setup);
+  await shown(heading(page, "Your community is live"));
+  await button(page, "Settings").click();
+  await page.getByRole("button", { name: /Storage/ }).click();
+  await button(page, "Replace key").click();
+  await shown(heading(page, "Connect storage"));
+  await expect(page.getByText("Copy a key for your community’s bucket from", { exact: false })).toBeVisible();
+  await expect(page.getByText("Create a bucket in", { exact: false })).toHaveCount(0);
+
+  f.filebase.key(TOKEN_OTHER_BUCKET);
+  f.filebase.setFull(TOKEN_OTHER_BUCKET, true);
+  await page.getByLabel("Filebase key").fill(TOKEN_OTHER_BUCKET);
+  await button(page, "Save").click();
+  await button(page, "Old storage is gone, use this one").click();
+  await shown(heading(page, "Use this storage instead?"));
+  await button(page, "Use this storage").click();
+
+  await shown(heading(page, "Setup stopped"));
+  await expect(page.locator('[data-error-code="pin_provider_unavailable"]')).toBeVisible();
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(2);
+  expect(f.setup.snapshot().mediaStorage?.configurationMissing).toBe(true);
+
+  // Freeing space and clicking Try again directly preserves baseGeneration: null and recovers the committed request.
+  f.filebase.setFull(TOKEN_OTHER_BUCKET, false);
+  await button(page, "Try again").click();
+  await shown(heading(page, "Storage"));
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(2);
+  expect(f.setup.snapshot().mediaStorage?.configurationMissing).toBeUndefined();
+  expect(f.filebase.has(TOKEN_OTHER_BUCKET, rev1Cid)).toBe(true);
+  expect(f.filebase.has(TOKEN_OTHER_BUCKET, rev2Cid)).toBe(true);
 });
 
 test("returned site with oldStorageGone on a full bucket shows Needs attention in Settings until Check again confirms both files", async ({ page }) => {
@@ -1146,9 +1162,9 @@ test("returned site with oldStorageGone on a full bucket shows Needs attention i
   await button(page, "Replace key").click();
   await shown(heading(page, "Connect storage"));
 
-  f.filebase.key("token-2");
-  f.filebase.setFull("token-2", true);
-  await page.getByLabel("Filebase key").fill("token-2");
+  f.filebase.key(TOKEN_OTHER_BUCKET);
+  f.filebase.setFull(TOKEN_OTHER_BUCKET, true);
+  await page.getByLabel("Filebase key").fill(TOKEN_OTHER_BUCKET);
   await button(page, "Save").click();
   await button(page, "Old storage is gone, use this one").click();
   await shown(heading(page, "Use this storage instead?"));
@@ -1168,12 +1184,12 @@ test("returned site with oldStorageGone on a full bucket shows Needs attention i
   await expect(page.getByText("Community files aren’t confirmed in this storage yet.", { exact: true })).toBeVisible();
 
   // Freeing the bucket and clicking Check again confirms both files and switches Storage to Connected.
-  f.filebase.setFull("token-2", false);
+  f.filebase.setFull(TOKEN_OTHER_BUCKET, false);
   await button(page, "Check again").click();
   await expect(page.getByText("Connected", { exact: true })).toBeVisible();
   expect(f.setup.snapshot().mediaStorage?.configurationMissing).toBeUndefined();
-  expect(f.filebase.has("token-2", rev1Cid)).toBe(true);
-  expect(f.filebase.has("token-2", rev2Cid)).toBe(true);
+  expect(f.filebase.has(TOKEN_OTHER_BUCKET, rev1Cid)).toBe(true);
+  expect(f.filebase.has(TOKEN_OTHER_BUCKET, rev2Cid)).toBe(true);
 });
 
 test("a storage save and reconcile timeout still offers Change storage key on Setup stopped", async ({ page }) => {
@@ -1189,7 +1205,7 @@ test("a storage save and reconcile timeout still offers Change storage key on Se
 
   await page.route("**/api/web2/storage-save", (route) => route.abort("timedout"), { times: 1 });
   await page.route("**/api/web2/storage-reconcile", (route) => route.abort("timedout"), { times: 1 });
-  await page.getByLabel("Filebase key").fill("token-timeout");
+  await page.getByLabel("Filebase key").fill(TOKEN_TIMEOUT);
   await button(page, "Save").click();
 
   await shown(heading(page, "Setup stopped"));
@@ -1221,7 +1237,7 @@ test("when the server stays busy after a lost storage reply, polling continues u
     await route.fulfill({ response: res, body: JSON.stringify(json) });
   });
 
-  await page.getByLabel("Filebase key").fill("token-busy");
+  await page.getByLabel("Filebase key").fill(TOKEN_BUSY);
   await button(page, "Save").click();
 
   await shown(heading(page, "Setup stopped"));
@@ -1243,12 +1259,12 @@ test("a 409 storage generation conflict shows plain text and Try again uses the 
   await shown(heading(page, "Connect storage"));
 
   // Another tab rotates storage from gen 1 to gen 2 before this tab clicks Save.
-  f.filebase.key("token-tab2", "token-1");
-  await f.send("storage-save", { token: "token-tab2", requestId: "cc".repeat(16), baseGeneration: 1 });
+  f.filebase.key(TOKEN_TAB2, TOKEN_1);
+  await f.send("storage-save", { token: TOKEN_TAB2, requestId: "cc".repeat(16), baseGeneration: 1 });
   expect(f.setup.snapshot().mediaStorage?.generation).toBe(2);
 
-  f.filebase.key("token-tab1");
-  await page.getByLabel("Filebase key").fill("token-tab1");
+  f.filebase.key(TOKEN_TAB1);
+  await page.getByLabel("Filebase key").fill(TOKEN_TAB1);
   await button(page, "Save").click();
 
   await shown(heading(page, "Setup stopped"));
@@ -1274,4 +1290,71 @@ test("Setup stopped for a non-storage reason does not show Change storage key", 
   await expect(page.locator('[data-error-code="hosted_request_refused"]')).toBeVisible();
   await shown(button(page, "Try again"));
   await expect(button(page, "Change storage key")).toHaveCount(0);
+});
+
+test("live site refuses another bucket naming the current bucket without Old storage is gone, accepts same-bucket rotation, and says try again if key agent is silent", async ({ page }) => {
+  const b64 = (s: string) => Buffer.from(s, "latin1").toString("base64");
+  const keyA1 = b64("ak1:as1:community-a");
+  const keyA2 = b64("ak2:as2:community-a");
+  const keyB = b64("bk1:bs1:other-bucket");
+  const f = await setupFixture(keyA1);
+  await f.stageLive();
+
+  await openWizard(page, f.setup);
+  await shown(heading(page, "Your community is live"));
+  await button(page, "Settings").click();
+  await page.getByRole("button", { name: /Storage/ }).click();
+  await button(page, "Replace key").click();
+  await shown(heading(page, "Connect storage"));
+  await expect(page.getByText("Copy a key for your community’s bucket from", { exact: false })).toBeVisible();
+  await expect(page.getByText("Create a bucket in", { exact: false })).toHaveCount(0);
+
+  // Entering a key of another bucket refuses before writing anything and never offers Old storage is gone.
+  f.filebase.key(keyB);
+  const addsBefore = f.filebase.adds;
+  await page.getByLabel("Filebase key").fill(keyB);
+  await button(page, "Save").click();
+  await expect(
+    page.getByText("This site’s files are in community-a. Use a key for that bucket.", { exact: true }),
+  ).toBeVisible();
+  await expect(button(page, "Old storage is gone, use this one")).toHaveCount(0);
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(1);
+  expect(f.filebase.adds).toBe(addsBefore);
+
+  // Entering a new key of the same bucket succeeds without re-uploading either configuration file.
+  f.filebase.key(keyA2, keyA1);
+  await page.getByLabel("Filebase key").fill(keyA2);
+  await button(page, "Save").click();
+  await shown(heading(page, "Storage"));
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(2);
+  expect(f.filebase.adds).toBe(addsBefore);
+
+  // With the key agent silent, replacing says "Try again", not wrong bucket.
+  await button(page, "Replace key").click();
+  await shown(heading(page, "Connect storage"));
+  await f.stopAgent();
+  await page.getByLabel("Filebase key").fill(keyB);
+  await button(page, "Save").click();
+  await expect(page.getByText("Couldn’t check your current storage key. Try again.", { exact: true })).toBeVisible();
+  await expect(button(page, "Old storage is gone, use this one")).toHaveCount(0);
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(2);
+
+  // If the saved key itself has an unreadable shape on a live site, replacing also says "Try again" and writes nothing.
+  const opaque = await setupFixture("opaque-saved-key");
+  await opaque.stageLive();
+  const opaqueAdds = opaque.filebase.adds;
+  opaque.filebase.key(keyB);
+  await openWizard(page, opaque.setup);
+  await shown(heading(page, "Your community is live"));
+  await button(page, "Settings").click();
+  await page.getByRole("button", { name: /Storage/ }).click();
+  await button(page, "Replace key").click();
+  await shown(heading(page, "Connect storage"));
+  await page.getByLabel("Filebase key").fill(keyB);
+  await button(page, "Save").click();
+  await expect(page.getByText("Couldn’t check your current storage key. Try again.", { exact: true })).toBeVisible();
+  await expect(button(page, "Old storage is gone, use this one")).toHaveCount(0);
+  expect(opaque.setup.snapshot().mediaStorage?.generation).toBe(1);
+  expect(opaque.filebase.adds).toBe(opaqueAdds);
 });

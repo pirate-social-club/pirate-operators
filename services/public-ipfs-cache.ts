@@ -35,9 +35,23 @@ interface DownloadSlot<T = unknown> {
 }
 
 const downloadsByBucket = new WeakMap<R2Bucket, Map<string, DownloadSlot>>();
+let completedSharedDownloads = 0;
 
 const within = (now: number, from: number, until: number) =>
   now >= from && now < until;
+
+/** Whether an active shared download or write-back is already running for this key. */
+export function hasSharedBucketDownload(bucket: R2Bucket, key: string): boolean {
+  const slot = downloadsByBucket.get(bucket)?.get(key);
+  return Boolean(
+    slot && !slot.done && within(Date.now(), slot.startedAtMs, slot.deadlineMs),
+  );
+}
+
+/** Monotonic count of completed shared downloads across buckets. */
+export function sharedDownloadCompletions(): number {
+  return completedSharedDownloads;
+}
 
 /** Counts waiting requests currently attached to in-flight shared downloads on `bucket`. */
 export function sharedDownloadWaiters(bucket: R2Bucket): number {
@@ -233,6 +247,7 @@ export async function shareBucketDownload<T>(input: {
         await input.after(value);
       }
       own.result = { value };
+      completedSharedDownloads++;
       own.done = true;
       if (slots.get(key) === own) slots.delete(key);
       return value;
