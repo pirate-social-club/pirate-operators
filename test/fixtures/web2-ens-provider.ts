@@ -10,7 +10,7 @@ export const keyLabel = "rehearsal-listener";
 export function syntheticProvider(rootCid: string, older: string) {
   const calls: string[] = [];
   let target = "/ipfs/" + older, pinned = false, loseReply = false, apply = true;
-  const fault = { unresolved: false, changeAfterWrite: false };
+  const fault = { unresolved: false, changeAfterWrite: false, targetOnImport: "" };
   // A synthetic provider. Any other address, including the ENS RPC, fails.
   const fetcher: typeof fetch = async input => {
     const url = new URL(input instanceof Request ? input.url : input);
@@ -21,6 +21,7 @@ export function syntheticProvider(rootCid: string, older: string) {
     if (call === "pin/ls") return filebasePinLs(url, pinned ? [rootCid] : []);
     if (call === "dag/import") {
       pinned = true;
+      if (fault.targetOnImport) target = "/ipfs/" + fault.targetOnImport;
       return new Response(JSON.stringify({ Root: { Cid: { "/": rootCid }, PinErrorMsg: "" } }) + "\n");
     }
     if (call === "name/resolve") return fault.unresolved

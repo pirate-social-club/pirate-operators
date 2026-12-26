@@ -2697,20 +2697,28 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
     await writePrivateFile(fx.pairedBuild.buildInputsFile, origInputs);
   });
 
-  // A first publication binds even the generation. Preparation must leave the
-  // old site available for confirmation, without treating renewal as a first write.
-  for (const applied of [false, true]) it(`retained ENS first Publish before preparation (${applied ? "A visible" : "not applied"})`, async t => {
+  // A site update may advance generation while preserving the signed page.
+  for (const applied of [false, true, "conflict"] as const) it(`retained ENS first Publish before preparation (${applied === "conflict" ? applied : applied ? "A visible" : "not applied"})`, async t => {
     const fx = await createSyntheticFixture({ retainedEns: true, listener: { prior: true, candidate: "listed" } });
     t.after(() => fx.cleanup());
     const prepare = () => prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
     const page = await firstPublish(join(fx.serviceDir, "service-secrets/backend.json"), COMMUNITY_ID, QUALIFIED_MIRROR_CID, applied);
-    await assert.rejects(prepare(), /web2_upgrade_ens_first_publish_pending/);
-    await assert.rejects(lstat(fx.outputDir), { code: "ENOENT" });
-    await page.resolve();
-    assert.equal((await prepare()).targetGeneration, 2);
+    const prepared = await prepare();
+    assert.equal(prepared.targetGeneration, 2);
+    const request = await readPrivateJSON<Web2UpgradeSigningRequest>(prepared.outputPaths.signingRequestFile);
+    const successor = signRecord(request.successorPolicyBody, fx.hostIssuer.trust, fx.hostIssuer.privateKey);
+    await page.checkHeld();
+    if (applied === "conflict") {
+      assert.equal(await page.publish(successor), "unavailable");
+      assert.equal(page.writes(), 0);
+      assert.equal(await page.journal(), page.saved);
+    } else {
+      assert.equal(await page.publish(successor), "published");
+      assert.equal(page.writes(), 2);
+    }
   });
 
-  it("retained ENS first Publish after preparation needs the original policy and a readable journal", async t => {
+  it("retained ENS first Publish after preparation needs unchanged custody and a readable journal", async t => {
     const fx = await createSyntheticFixture({ retainedEns: true, listener: { prior: true, candidate: "listed" } });
     t.after(() => fx.cleanup());
     const prepare = () => prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
@@ -2719,8 +2727,10 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
     const request = await readPrivateJSON<Web2UpgradeSigningRequest>(fresh.outputPaths.signingRequestFile);
     assert.equal(request.successorPolicyBody.ensMirrorAdmissionSha256, fx.priorPolicyBody.ensMirrorAdmissionSha256);
     const page = await firstPublish(join(fx.serviceDir, "service-secrets/backend.json"), COMMUNITY_ID, QUALIFIED_MIRROR_CID, true);
-    const successor = signRecord(request.successorPolicyBody, fx.hostIssuer.trust, fx.hostIssuer.privateKey);
-    await assert.rejects(page.publish(successor), /ens_mirror_verify_published_admission/);
+    const body = request.successorPolicyBody;
+    const changed = signRecord({ ...body, publisherCustody: { ...body.publisherCustody!, generation: body.publisherCustody!.generation + 1 } },
+      fx.hostIssuer.trust, fx.hostIssuer.privateKey);
+    await assert.rejects(page.publish(changed), /ens_mirror_verify_published_admission/);
     await writePrivateFile(fx.configFile, JSON.stringify({ ...fx.config, outputs: { outputDirectory: join(fx.root, "second") } }));
     const broken = JSON.parse(page.saved);
     broken.pendingWrite.first.pin = "bad";

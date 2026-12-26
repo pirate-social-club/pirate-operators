@@ -5,7 +5,7 @@ import { CID } from "multiformats/cid";
 import { create as digest } from "multiformats/hashes/digest";
 import type { Hex } from "viem";
 import { hash } from "../../deploy/linux/backend-state.ts";
-import { readPrivateJSON, signRecord, type SignedRecord, type TrustAnchor } from "../../deploy/linux/installed-records.ts";
+import { canonicalDigest, readPrivateJSON, signRecord, type SignedRecord, type TrustAnchor } from "../../deploy/linux/installed-records.ts";
 import { openInstalledCommunityEnsMirror } from "../../deploy/linux/web2-ens-mirror.ts";
 import type { Web2RuntimeBindingPolicy } from "../../deploy/linux/web2-runtime-binding.ts";
 import { acquireWeb2ServiceControl } from "../../deploy/linux/web2-service-lease.ts";
@@ -33,7 +33,7 @@ export async function installEnsPage(root: string, policy: Web2RuntimeBindingPol
   return file;
 }
 
-export async function firstPublish(backendFile: string, communityId: Hex, rootCid: string, applied: boolean) {
+export async function firstPublish(backendFile: string, communityId: Hex, rootCid: string, applied: boolean | "conflict" | "legacy") {
   const backend = () => readPrivateJSON<{
     installationId: string; controlDirectory: string; wizardDirectory: string; trust: TrustAnchor;
     bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>; ensMirrorAdmissionFile: string;
@@ -46,7 +46,7 @@ export async function firstPublish(backendFile: string, communityId: Hex, rootCi
   const provider = syntheticProvider(rootCid, older);
   const writes = () => provider.calls.filter(call => call === "name/publish").length;
   let now = 1_797_900_000;
-  async function act(renew = false, candidate?: SignedRecord<Web2RuntimeBindingPolicy>) {
+  async function act(renew = false, candidate?: SignedRecord<Web2RuntimeBindingPolicy>, confirmPublish = true) {
     const service = await backend(), policy = candidate ?? service.bindingPolicy, origin = policy.body.origin;
     const control = await acquireWeb2ServiceControl(service.controlDirectory, service.installationId);
     try {
@@ -60,20 +60,43 @@ export async function firstPublish(backendFile: string, communityId: Hex, rootCi
       assert(mirror);
       try {
         if (renew) return (await mirror.setup.renewIfDue()).outcome;
-        return (await mirror.setup.act("ens-publish", { confirmPublish: true, expectedEns: ens,
+        return (await mirror.setup.act("ens-publish", { confirmPublish, expectedEns: ens,
           expectedRootCid: rootCid, expectedCarSha256: carSha256 }, { communityId, origin })).state;
       } finally { await mirror.close(); }
     } finally { await control.closeControl(); }
   }
-  provider.dropReply(applied);
+  const conflict = applied === "conflict";
+  if (conflict) provider.fault.targetOnImport = CID.createV1(0x70, digest(0x12, Buffer.from(hash("third"), "hex"))).toString();
+  else provider.dropReply(applied === true);
   assert.equal(await act(), "unavailable");
-  assert.equal(writes(), 1);
-  assert.equal(provider.target(), "/ipfs/" + (applied ? rootCid : older));
+  assert.equal(writes(), conflict ? 0 : 1);
+  if (conflict) {
+    assert.equal(provider.target(), "/ipfs/" + provider.fault.targetOnImport);
+    assert.equal(JSON.parse(await journal()).pendingWrite.first.conflict, true);
+    provider.changeTarget();
+  }
+  assert.equal(provider.target(), "/ipfs/" + (applied === true ? rootCid : older));
+  if (applied === "legacy") {
+    // Reproduce the previous journal format, bound to the complete signed policy body.
+    const policy = prior.bindingPolicy.body;
+    const { installationId, origin, publisherCustody, ensMirrorAdmissionSha256 } = policy;
+    const identity = canonicalDigest({ trust: prior.trust, installationId, origin, publisherCustody });
+    const pagePin = canonicalDigest({ identity, ensMirrorAdmissionSha256, ipns });
+    const old = JSON.parse(await journal());
+    old.pendingWrite.first = { target: older, pin: canonicalDigest({ pagePin, target: older, policy, installedKey: ipns }) };
+    await writeFile(path, JSON.stringify(old));
+  }
   const saved = await journal();
   assert.equal(JSON.parse(saved).pendingWrite.first.target, older);
   assert.equal(await act(true), "skipped");
   return {
-    path, journal, saved,
+    path, journal, saved, writes,
+    async checkHeld() {
+      assert.equal(await act(true), "skipped");
+      await assert.rejects(act(false, undefined, false), /confirmation_required/);
+      assert.equal(await journal(), saved);
+      assert.equal(writes(), conflict ? 0 : 1);
+    },
     publish: (policy?: SignedRecord<Web2RuntimeBindingPolicy>) => act(false, policy),
     async resolve() {
       assert.equal(await journal(), saved);
