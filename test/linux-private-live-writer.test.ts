@@ -113,7 +113,21 @@ test("private Live installed media read, restart, replacement and retirement thr
         export * from "./services/community-application.ts";
         import { communityFetch as serve } from "./services/community-application.ts";
         export async function communityFetch(request, env, ...rest) {
+          let atVersion;
+          if (request.headers.has("x-fixture-overlap")) {
+            const bucket = env.MEDIA;
+            env = { ...env, MEDIA: { async get(key) {
+              if (key.endsWith("/swarm-version/00000002/live.m3u8")) {
+                await env.VERSION_GATE.fetch("https://fixture.invalid/version");
+                const version = await bucket.get(key);
+                atVersion = env.LIVE_PRIVATE_WRITER.current() ? "current" : "retired";
+                return version;
+              }
+              return bucket.get(key);
+            } } };
+          }
           const answer = await serve(request, env, ...rest);
+          if (atVersion) answer.headers.set("x-fixture-at-version", atVersion);
           if (request.headers.get("accept") === "text/html" &&
               ["COMMUNITY_LIVE_WRITER_SERVICE", "NATIVE_LIVE_WRITER_JSON", "LIVE_PRIVATE_WRITER"]
                 .some(name => name in env)) answer.headers.set("x-fixture-writer", "present");
@@ -138,6 +152,8 @@ test("private Live installed media read, restart, replacement and retirement thr
   let feedPath = "", status = 200, feedReads = 0, probes = 0;
   let delay: "headers" | "body" | undefined;
   let arrived = Promise.withResolvers<void>(), hold = Promise.withResolvers<void>();
+  let versionRead = Promise.withResolvers<void>(), releaseVersion = Promise.withResolvers<void>();
+  let finalProbe: (() => void) | undefined;
   async function peer(request: LocalRequest) {
     const path = new URL(request.url).pathname;
     if (["authorization", "cookie", "origin", header].some(key => request.headers.has(key)) ||
@@ -146,7 +162,7 @@ test("private Live installed media read, restart, replacement and retirement thr
       return new LocalResponse(null, { status: 403 });
     }
     const headers: Record<string, string> = { [header]: active };
-    if (path === probe) { probes++; return new LocalResponse(null, { status: 204, headers }); }
+    if (path === probe) { probes++; finalProbe?.(); return new LocalResponse(null, { status: 204, headers }); }
     const body = path === feedPath ? rewritten : "piece";
     if (path === feedPath) {
       feedReads++;
@@ -184,6 +200,11 @@ test("private Live installed media read, restart, replacement and retirement thr
       bindings: { ...bindings, ...override },
       serviceBindings: {
         ...(serviceBound && mode !== "missing" ? { COMMUNITY_LIVE_WRITER_SERVICE: peer } : {}),
+        VERSION_GATE: async () => {
+          versionRead.resolve();
+          await releaseVersion.promise;
+          return new LocalResponse(null, { status: 204 });
+        },
         ASSETS: async (request: LocalRequest) => {
           const path = new URL(request.url).pathname;
           // The installed handler must still map a known broadcast slug to root.
@@ -296,6 +317,58 @@ test("private Live installed media read, restart, replacement and retirement thr
       active = "retired";
       hold.resolve();
       try { await pending; } finally { active = current; delay = undefined; }
+    });
+  }
+  // Keep the first body open until the slow-feed retry passes its own EOF
+  // checks. Hold the retry's R2 read across the first body's identity probe.
+  for (const method of ["GET", "HEAD"]) for (const lifetime of ["current", "retired"]) {
+    await t.test(method + " overlapping playlist reads with writer " + lifetime, async () => {
+      const before = feedReads, initialProbes = probes;
+      arrived = Promise.withResolvers<void>(); hold = Promise.withResolvers<void>();
+      versionRead = Promise.withResolvers<void>(); releaseVersion = Promise.withResolvers<void>();
+      delay = "body";
+      const pending = worker!.dispatchFetch(origin + manifest, { method, headers: { "x-fixture-overlap": "1" } });
+      const early = pending.then(() => assert.fail("playlist finished before overlap"));
+      try {
+        await Promise.race([arrived.promise, early]);
+        delay = undefined;
+        await Promise.race([versionRead.promise, early]);
+        assert.equal(feedReads - before, 2);
+        assert.equal(probes - initialProbes, 3);
+        if (lifetime === "retired") active = "retired";
+        finalProbe = releaseVersion.resolve;
+        hold.resolve();
+        const response = await pending;
+        const body = await response.text();
+        assert.equal(probes - initialProbes, 4);
+        assert.equal(response.headers.get("x-fixture-at-version"), lifetime);
+        assert.equal(response.status, lifetime === "retired" ? 503 : 200, body);
+        if (method === "HEAD") assert.equal(body, "");
+        else if (lifetime === "current") assert.equal(body, rewritten);
+        else assert(!body.includes("#EXTM3U") && !body.includes(reference));
+      } finally {
+        hold.resolve(); releaseVersion.resolve();
+        finalProbe = undefined; delay = undefined;
+        active = current;
+      }
+    });
+  }
+  const admission = db.prepare("UPDATE live_broadcasts SET admission_state=?,broadcast_json=? WHERE broadcast_id=?");
+  for (const [state, expected, method] of [["unpublished", 404, "GET"], ["ended", 410, "HEAD"]] as const) {
+    await t.test(method + " rechecks " + state + " broadcast after playlist read", async () => {
+      delay = "body";
+      arrived = Promise.withResolvers<void>(); hold = Promise.withResolvers<void>();
+      const pending = read(expected, "", manifest, method);
+      try {
+        await Promise.race([arrived.promise, pending.then(() => assert.fail("feed not reached"))]);
+        const changed = state === "ended" ? { ...broadcast, state, endedAtMs: now, replayUntilMs: now } : broadcast;
+        await admission.bind(state, JSON.stringify(changed), broadcast.id).run();
+        hold.resolve();
+        await pending;
+      } finally {
+        hold.resolve(); delay = undefined;
+        await admission.bind("live", JSON.stringify(broadcast), broadcast.id).run();
+      }
     });
   }
   await boot("2");
