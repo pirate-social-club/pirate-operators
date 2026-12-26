@@ -251,6 +251,31 @@ export class TelegramStudyService {
       const settled = await this.options.speech.work(result.id);
       if (settled.state === "settling")
         throw new TelegramReceiptPending(result.id, settled.nextAt);
+      // The receipt can finish at the open limit. Speech cancels the grade,
+      // so reconcile this attempt before treating the answer as pending.
+      if (attemptId && settled.id === attemptId && settled.state === "cancelled" &&
+          settled.failure === "telegram_authority_changed" && sameActor(settled.actor, actor) &&
+          grants.now() >= session.view.startedAt + TELEGRAM_OPEN_MS) {
+        const { trial } = this.options, { store } = grants;
+        const owner = actorKey(actor), lesson = session.view.id;
+        const closed = store.transaction(() => {
+          const record = trial.record(actor, lesson);
+          telegramCheck(
+            (record.state.currentAttemptId === attemptId || record.closedReceiptAttemptId === attemptId) &&
+              store.get(`lesson-pending:${owner}:${lesson}`) === attemptId &&
+              store.get(`return-assessed:${attemptId}`) === `trial:${owner}:${lesson}`,
+            "telegram_answer_pending", 409,
+          );
+          const view = trial.view(trial.reconcile(record));
+          telegramCheck(view.status === "abandoned", "telegram_answer_pending", 409);
+          store.delete(`return-assessed:${attemptId}`);
+          // A newer control owns the session and its reply.
+          if (controlId !== undefined && store.get(`control:${owner}`) !== controlId) return null;
+          return this.save(actor, { ...this.currentWorkSession(result), view });
+        });
+        telegramCheck(closed, "telegram_control_stale", 409);
+        return closed;
+      }
       telegramCheck(settled.state === "assessed" || settled.state === "applied",
         "telegram_answer_pending", 409);
       const after = resume();
