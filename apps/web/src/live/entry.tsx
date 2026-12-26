@@ -1263,22 +1263,22 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     let unread = false;
     // An unanswered first read must not leave the page waiting. A practice link
     // brings its own signal, and a known session is never dropped for being slow.
-    const budget =
-      timeoutMs ??
-      (!opening() && !before && sessionStatus() !== "ready"
-        ? readBudgetMs
-        : undefined);
-    const readOnce = () => budget === undefined
-      ? get<CommunitySessionView>("/api/session", opening() ? firstRead : undefined)
-      : limitedRequest((signal) => get<CommunitySessionView>("/api/session", { signal }), budget, signal);
+    const limit = timeoutMs === undefined && !opening() && !before && sessionStatus() !== "ready"
+      ? new AbortController() : undefined;
+    const timer = limit && setTimeout(() => limit.abort(), readBudgetMs);
     const timedOut = (failure: unknown) => failure instanceof DOMException && failure.name === "TimeoutError";
     let expired = false;
     try {
-      const result = await readOnce().catch((failure) => {
-        if (retryOnTimeout && timedOut(failure) && request === sessionRead && !signal?.aborted)
-          return readOnce();
-        throw failure;
-      });
+      const readVerified = () => limitedRequest(
+        (signal) => get<CommunitySessionView>("/api/session", { signal }), timeoutMs, signal,
+      );
+      const result = timeoutMs === undefined
+        ? await get<CommunitySessionView>("/api/session", opening() ? firstRead : limit && { signal: limit.signal })
+        : await readVerified().catch((failure) => {
+            if (retryOnTimeout && timedOut(failure) && request === sessionRead && !signal?.aborted)
+              return readVerified();
+            throw failure;
+          });
       if (result?.authenticated === true) next = result;
     } catch (failure) {
       if (signal?.aborted) return;
@@ -1288,6 +1288,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       // headers alone, so the body's code is never read.
       confirmedAnonymous = status === 401 || status === 403;
       unread = !confirmedAnonymous;
+    } finally {
+      clearTimeout(timer);
     }
     if (signal?.aborted) return;
     if (request !== sessionRead) {
@@ -3333,7 +3335,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           settings={gateRoute() === "settings"}
           offline={offline()}
           detail={identityProblem() ?? (chainWaiting() ? loadError() ?? undefined : undefined)}
-          busy={publicRefreshing() || busy() || settling()}
+          // A failed community read can be retried while its session is still
+          // pending. The retry starts a new session read that supersedes it.
+          busy={(error() && !boot() ? bootPending() : publicRefreshing()) || busy() || settling()}
           ended={sessionEnded()}
           titleInHeader={!walletPage || location.pathname === "/wallet"}
           onRetry={() => void refresh()}
