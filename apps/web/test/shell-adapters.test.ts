@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { CommunityFeed } from "../src/api-contract.ts";
+import type { ShellPublicVideo } from "../src/shell/interfaces.ts";
 import { communityChrome } from "../src/shell/chrome-adapter.ts";
 import {
   handleInitial,
@@ -163,6 +164,87 @@ test("only an unambiguous bound public projection supplies an author display ide
     const unknown = projectSongPosts(feed, unavailable);
     assert.equal(unknown[0]!.authorHandle, "User B58AJA");
     assert.equal(unknown[0]!.authorHref, undefined);
+  }
+});
+
+test("an unnamed member keeps their profile link without an avatar across song, live and video posts", () => {
+  const unnamedId = "0x" + "8".repeat(64);
+  const profileHref = `/#profile-${unnamedId}`;
+  const avatarRef = `/api/public/authors/${unnamedId}/media/avatar/${"a".repeat(64)}.png`;
+  const authors = {
+    communityId: "community-a",
+    rows: [
+      {
+        authorId: unnamedId,
+        displayName: "   ",
+        avatarRef,
+        profileHref,
+      },
+    ],
+  };
+  const mixedFeed = {
+    schema: "pirate.community-feed/1",
+    communityId: "community-a",
+    posts: [
+      {
+        manifest: {
+          schema: "pirate.community-post/4",
+          postId: "0x" + "1".repeat(64),
+          authorId: unnamedId,
+          title: "Unnamed Song",
+          language: "en",
+          rating: "general",
+        },
+        audioUrl: `/api/public/posts/${"0x" + "1".repeat(64)}/audio`,
+        postUrl: `/#song-${"0x" + "1".repeat(64)}`,
+        transactionHash: "0x" + "2".repeat(64),
+      },
+    ],
+    livePosts: [
+      {
+        schema: "pirate.community-live-post/1",
+        postId: "0x" + "3".repeat(64),
+        slug: "unnamed-live",
+        title: "Unnamed Live",
+        authorId: unnamedId,
+        state: "live",
+        postUrl: "/posts/unnamed-live/",
+        startedAtMs: Date.UTC(2026, 11, 25),
+        replayUntilMs: Date.UTC(2026, 11, 26),
+      },
+    ],
+  } as CommunityFeed;
+  const video = {
+    id: "00000000-0000-4000-8000-000000000001",
+    authorId: unnamedId,
+    title: "Unnamed Video",
+    readyAt: Date.UTC(2026, 11, 25, 1),
+    picture: () => undefined,
+    menuActions: () => [],
+  } as unknown as ShellPublicVideo;
+
+  const projected = createPostProjector()(mixedFeed, authors, [video]);
+  const live = projected.find((post) => post.id === "0x" + "3".repeat(64))!;
+  const song = projected.find((post) => post.id === "0x" + "1".repeat(64))!;
+  const clip = projected.find((post) => post.id === video.id)!;
+  for (const post of [live, song, clip]) {
+    assert.match(post.authorHandle ?? "", /^User [0-9A-Z]{6}$/);
+    assert.equal(post.authorAvatarSrc, undefined);
+    assert.equal(post.authorHref, profileHref);
+  }
+  const pureSong = projectSongPosts(mixedFeed, authors).find(
+    (post) => post.id === "0x" + "1".repeat(64),
+  )!;
+  assert.equal(pureSong.authorAvatarSrc, undefined);
+  assert.equal(pureSong.authorHref, profileHref);
+
+  // Unsafe profile paths stay rejected even for an unambiguous row.
+  for (const unsafe of ["//evil.example/p", "https://evil.example/p", "/a\\b"]) {
+    const [rejected] = projectSongPosts(mixedFeed, {
+      communityId: "community-a",
+      rows: [{ authorId: unnamedId, profileHref: unsafe }],
+    });
+    assert.equal(rejected!.authorHref, undefined);
   }
 });
 

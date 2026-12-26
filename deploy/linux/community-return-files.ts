@@ -142,12 +142,35 @@ export const CHANGED: Record<string, (raw: string) => object> = {
   [JOURNAL]: returnedJournal, [SIGNING]: returnedPublishing, [ACTIVATION]: returnedActivation,
 };
 
+export type CopiedReleaseNote =
+  | { state: "ok"; commit: string }
+  | { state: "missing"; commit: null }
+  | { state: "damaged"; commit: null };
+
+/** The commit of the release that the lost server ran, distinguishing a missing
+ * note from an unreadable or malformed one. Every upgrade writes this file anew. */
+export async function copiedReleaseNote(opened: string): Promise<CopiedReleaseNote> {
+  let text: string;
+  try {
+    text = await readFile(join(opened, "state/service/web2-local-installation.json"), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "missing", commit: null };
+    return { state: "damaged", commit: null };
+  }
+  try {
+    const { release } = JSON.parse(text) as { release?: { body?: { sourceHead?: unknown } } };
+    const commit = release?.body?.sourceHead;
+    return typeof commit === "string" && /^[a-f0-9]{40}$/.test(commit)
+      ? { state: "ok", commit }
+      : { state: "damaged", commit: null };
+  } catch {
+    return { state: "damaged", commit: null };
+  }
+}
+
 /** The commit of the release that the lost server ran. Every upgrade writes this file anew. */
 export async function copiedRelease(opened: string) {
-  const text = await readOr(join(opened, "state/service/web2-local-installation.json"));
-  if (text === undefined) return null;
-  const { release } = JSON.parse(text) as { release?: { body?: { sourceHead?: unknown } } }, commit = release?.body?.sourceHead;
-  return typeof commit === "string" && /^[a-f0-9]{40}$/.test(commit) ? commit : null;
+  return (await copiedReleaseNote(opened)).commit;
 }
 
 async function files(root: string, folder = root): Promise<string[]> {

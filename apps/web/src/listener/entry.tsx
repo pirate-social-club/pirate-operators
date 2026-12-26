@@ -68,7 +68,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     | { readonly kind: "loading" }
     | { readonly kind: "error" }
     | { readonly kind: "ready"; readonly snapshot: ListenerSnapshot }
-  >({ kind: "loading" });
+  >({ kind: "loading" }, { ownedWrite: true });
   /** What was read behind the first list, and the authors that came with it. */
   const [older, setOlder] = createSignal<{
     readonly rows: ListenerRows;
@@ -85,7 +85,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
     readonly song?: PublicSongView;
   }>();
   const [avatarSrc, setAvatarSrc] = createSignal<string>();
-  const [coverFailed, setCoverFailed] = createSignal(false);
+  const [coverFailed, setCoverFailed] = createSignal(false, { ownedWrite: true });
 
   let inflight: AbortController | undefined;
   let linkRead: AbortController | undefined;
@@ -273,6 +273,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
   const ListenerSong = (props: { song: PublicSongView; detail?: boolean }) => {
     const manifest = () => props.song.manifest;
     const author = () => authors().get(manifest().authorId);
+    const artist = () => props.song.artist?.trim() || undefined;
     const name = () => author()?.displayName?.trim() || "Unknown author";
     const href = () => canonicalSongHref(canonicalOrigin, manifest().postId);
     const readPlayback = async () =>
@@ -288,21 +289,23 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
         class="relative flex min-w-0 flex-col gap-3 border-b border-border-soft py-5"
       >
         <div class="flex items-center gap-2 text-sm">
-          <CommunityAvatar
-            communityId={manifest().authorId}
-            displayName={name()}
-            size="xs"
-          />
-          <Show when={author()?.profileHref} fallback={name()}>
-            {(link) => (
-              <a
-                class="relative z-10 truncate hover:underline"
-                href={link()}
-                rel="external"
-              >
-                {name()}
-              </a>
-            )}
+          <Show when={!artist()}>
+            <CommunityAvatar
+              communityId={manifest().authorId}
+              displayName={name()}
+              size="xs"
+            />
+            <Show when={author()?.profileHref} fallback={name()}>
+              {(link) => (
+                <a
+                  class="relative z-10 truncate hover:underline"
+                  href={link()}
+                  rel="external"
+                >
+                  {name()}
+                </a>
+              )}
+            </Show>
           </Show>
           <a
             class="relative z-10 ml-auto shrink-0 text-xs text-muted-foreground hover:underline"
@@ -314,6 +317,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
         </div>
         <SongContentFrame
           title={manifest().title}
+          artist={artist()}
           titleHref={href()}
           nativeNavigation
           detail={props.detail}
@@ -345,6 +349,7 @@ function ListenerApp(props: { readonly config: ListenerEntranceConfig }) {
                   compact
                   postId={manifest().postId}
                   title={manifest().title}
+                  artist={artist()}
                   cacheAccess={false}
                   crossOrigin="anonymous"
                   readAccess={readPlayback}

@@ -75,7 +75,7 @@ export interface CommunityAccountProps {
   };
   session?: Pick<
     CommunitySessionView,
-    "authenticated" | "authorId" | "mossAddress" | "csrf" | "blocked"
+    "authenticated" | "authorId" | "mossAddress" | "csrf" | "blocked" | "operator"
   > | null;
   /** Invalidate the public profile and the feed's author projections. */
   onProfileSaved?: () => void;
@@ -292,6 +292,7 @@ export function CommunityProfilePage(
       !client ||
       !props.onProfileSaved ||
       session?.authenticated !== true ||
+      session.operator !== true ||
       !session.csrf ||
       view.kind !== "ready" ||
       view.owner.profile.authorId !== session.authorId ||

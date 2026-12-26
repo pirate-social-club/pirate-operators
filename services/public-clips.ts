@@ -98,6 +98,12 @@ export function heldClips(
   });
 }
 
+/** Ids of rows this process judged and refused on this exact database state. */
+export function heldRefusedClipIds(store: PublicResultStore, communityId: string, rows: readonly MediaRecord[], songs: string) {
+  const key = keys(communityId);
+  return new Set(rows.filter((r) => { const f = store.peek<Refused>(key.refused(r.id)); return f && !f.opened && same(f, r, songs); }).map((r) => r.id));
+}
+
 /** Fills the first page from a saved state, as of `at`. A listed clip without a
  * proof is left out of it until the full check behind it has ended. */
 export function openClips(
@@ -109,13 +115,15 @@ export function openClips(
     readonly record: MediaRecord;
     readonly proof?: ProvedClip;
     readonly provedAt?: number;
+    readonly refused?: true;
   }[],
   at: number,
   provedAt?: number,
 ) {
   const key = keys(config.communityId),
-    verifiedAt = at - OPENED_AGE_MS;
-  for (const { record, proof, provedAt: clipProvedAt } of clips) {
+    verifiedAt = at - OPENED_AGE_MS,
+    complete = clips.some(({ proof }) => proof) && clips.every(({ proof, refused }) => proof || refused);
+  for (const { record, proof, provedAt: clipProvedAt, refused } of clips) {
     const known: Refused = { config, record: canonical(withoutTrimNote(record)), songs, opened: true };
     if (proof)
       store.putOpened(
@@ -124,13 +132,12 @@ export function openClips(
         verifiedAt,
         clipProvedAt ?? provedAt,
       );
-    else if (!store.peek(key.clip(record.id)))
+    else if (complete && refused && !store.peek(key.clip(record.id)))
       store.putOpened(key.refused(record.id), known, verifiedAt, provedAt);
   }
   const page: Page = { config, whole: false };
-  // An empty page would say that there are no videos. That needs a real check.
-  if (clips.some(({ proof }) => proof))
-    store.putOpened(key.page(limit), page, verifiedAt, provedAt);
+  // An empty or incomplete page needs a real check.
+  if (complete) store.putOpened(key.page(limit), page, verifiedAt, provedAt);
 }
 
 /** Whether the chain has refused this clip and not proved it again since. */

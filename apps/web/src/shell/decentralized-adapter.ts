@@ -25,8 +25,9 @@ const sameJoin = (a: AuthorJoin, b: AuthorJoin) =>
 
 /** Shared pure author-join resolution for every projection flavor. An
  * ambiguous authors projection is not an authoritative public identity, and
- * no avatar or profile link is asserted without a public label. Without one
- * the author reads as "User" plus six characters from the author id. */
+ * no avatar is asserted without a public label. Without one the author reads
+ * as "User" plus six characters from the author id and keeps their profile
+ * link. */
 export function authorJoinResolver(
   feed: Pick<CommunityFeed, "communityId">,
   authors?: ShellPostAuthors,
@@ -42,7 +43,7 @@ export function authorJoinResolver(
     return {
       handle: label || fallbackUserName(authorId),
       avatarSrc: label ? publicProfilePath(profile?.avatarRef) : undefined,
-      href: label ? publicProfilePath(profile?.profileHref) : undefined,
+      href: publicProfilePath(profile?.profileHref),
     };
   };
 }

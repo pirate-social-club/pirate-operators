@@ -1,6 +1,10 @@
 import { dirname, join } from "node:path";
 import { exact, insist } from "../../packages/community/common.ts";
-import { verifyTelegramGeneration, type Web2TelegramBotView } from "../../apps/community-wizard/server/web2-telegram-setup.ts";
+import {
+  hasValidTelegramGeneration,
+  verifyTelegramGeneration,
+  type Web2TelegramBotView,
+} from "../../apps/community-wizard/server/web2-telegram-setup.ts";
 import { privateDirectory, type OperationLease } from "./backend-state.ts";
 import { openInstalledCommunityTelegram, type CommunityPackageTelegram } from "./community-telegram-bootstrap.ts";
 import { waitForCommunityTelegramSocket } from "./community-telegram-socket.ts";
@@ -45,9 +49,9 @@ export function checkTelegramSelection(
 }
 
 /** The bot as it is now. The owner approves an upgrade that keeps exactly this
- * one. A connection begun or ended but not confirmed by Telegram has no live bot:
- * the upgrade leaves it as it is, to be finished in setup afterwards. A connected
- * bot with missing files is refused here, while the site still runs. */
+ * one. A connection begun or ended but not confirmed by Telegram, or one whose
+ * secret file is missing, empty or wrong for the saved bot, has no live bot:
+ * the upgrade treats it as not connected and leaves it for setup afterwards. */
 export async function installedTelegram(wizardDirectory: string): Promise<TelegramExpectation> {
   const folder = join(wizardDirectory, "telegram-bot");
   let state: Web2TelegramBotView & { schema: string };
@@ -59,8 +63,9 @@ export async function installedTelegram(wizardDirectory: string): Promise<Telegr
   }
   insist(state.schema === "pirate.web2-telegram-setup/1" && ["connected", "disconnected", "disconnecting"].includes(state.state),
     "web2_upgrade_telegram_setup_unfinished", 409);
-  if (state.state !== "connected") return { disconnected: true, generation: state.generation };
-  await verifyTelegramGeneration(folder, state);
+  if (state.state !== "connected" || !(await hasValidTelegramGeneration(folder, state))) {
+    return { disconnected: true, generation: state.generation };
+  }
   return { botId: state.botId!, generation: state.generation };
 }
 
@@ -79,7 +84,7 @@ async function checkCustody(folder: string, expected: TelegramExpectation) {
     insist(state.botId === expected.botId, custody, 409);
     await verifyTelegramGeneration(folder, state);
   } else {
-    insist(state.state !== "connected", custody, 409);
+    insist(state.state !== "connected" || !(await hasValidTelegramGeneration(folder, state)), custody, 409);
   }
 }
 

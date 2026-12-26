@@ -18,6 +18,33 @@ import {
   Type,
 } from "../design-system.ts";
 import { mediaClient, MediaHttpError } from "./client.ts";
+import {
+  liveStatusLocale,
+  liveStatusLocaleAttrs,
+  type LocaleCode,
+} from "../live-status-locale.ts";
+
+export function videoRevokeCopy(
+  title: string | null | undefined,
+  locale: LocaleCode = liveStatusLocale(),
+) {
+  if (locale === "ar") {
+    const name = title ?? "هذا الفيديو";
+    return {
+      title: "إزالة الفيديو",
+      description: `إزالة «${name}» من هذا المجتمع؟ سيختفي من الخلاصة ولن يمكن تشغيله هنا بعد الآن. قد يبقى السجل العام والنسخ المستقلة. لا يمكنك التراجع عن هذا.`,
+      cancel: "إلغاء",
+      confirm: "تأكيد الإزالة",
+    };
+  }
+  const name = title ?? "this video";
+  return {
+    title: "Remove video",
+    description: `Remove “${name}” from this community? It will disappear from the feed and can no longer be played here. The public record and independent copies may remain. You can’t undo this.`,
+    cancel: "Cancel",
+    confirm: "Confirm removal",
+  };
+}
 
 export interface VideoModerationSession {
   readonly communityId: string;
@@ -192,6 +219,9 @@ export function VideoRevokeDialog(props: {
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  const locale = () => liveStatusLocale();
+  const copy = () => videoRevokeCopy(props.target?.title, locale());
+  const attrs = () => (locale() === "ar" ? liveStatusLocaleAttrs("ar") : {});
   return (
     <Modal
       open={Boolean(props.target)}
@@ -199,13 +229,14 @@ export function VideoRevokeDialog(props: {
         if (!open && !props.pending) props.onCancel();
       }}
     >
-      <ModalContent closeButtonDisabled={props.pending}>
+      <ModalContent
+        closeButtonDisabled={props.pending}
+        dir={locale() === "ar" ? "rtl" : undefined}
+      >
         <ModalHeader>
-          <ModalTitle>Remove video</ModalTitle>
+          <ModalTitle {...attrs()}>{copy().title}</ModalTitle>
           <ModalDescription>
-            Remove “{props.target?.title ?? "this video"}” from this community?
-            It will disappear from the feed and can no longer be played here.
-            You can’t undo this.
+            <span {...attrs()}>{copy().description}</span>
           </ModalDescription>
           <Show when={props.error}>
             <Type role="alert" class="text-destructive-text">
@@ -217,17 +248,19 @@ export function VideoRevokeDialog(props: {
           <Button
             variant="outline"
             disabled={props.pending}
+            {...attrs()}
             onClick={() => props.onCancel()}
           >
-            Cancel
+            {copy().cancel}
           </Button>
           <Button
             variant="destructive"
             loading={props.pending}
             disabled={props.pending}
+            {...attrs()}
             onClick={() => props.onConfirm()}
           >
-            Confirm removal
+            {copy().confirm}
           </Button>
         </ModalFooter>
       </ModalContent>

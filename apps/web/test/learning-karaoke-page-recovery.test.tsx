@@ -22,6 +22,7 @@ afterEach(() => {
   cleanup.splice(0).forEach((dispose) => dispose());
   vi.restoreAllMocks();
   vi.useRealTimers();
+  history.replaceState(null, "", "/");
   document.body.replaceChildren();
 });
 const opened: KaraokeAttemptView = {
@@ -963,4 +964,89 @@ test("a reload after Scoring stopped settles a closing take or starts a fresh on
   await vi.waitFor(() => expect(third.capture.startedTickets).toEqual(["take-3"]));
   expect(service.ticket).toHaveBeenCalledTimes(3);
   third.dispose();
+});
+
+test("a finished take the server no longer knows (state: none) stops waiting and returns to start", async () => {
+  const service = port();
+  vi.mocked(service.attempt)
+    .mockResolvedValueOnce(opened)
+    .mockResolvedValue({ state: "none" });
+  const { host, capture } = mount(service, "idle");
+  await start(host);
+  await vi.waitFor(() => expect(capture.started).toHaveBeenCalledOnce());
+  const audio = host.querySelector("audio")!;
+  const readsBeforeEnd = vi.mocked(service.attempt).mock.calls.length;
+
+  vi.useFakeTimers();
+  audio.dispatchEvent(new Event("ended"));
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(vi.mocked(service.attempt).mock.calls.length).toBe(readsBeforeEnd + 1);
+  await vi.advanceTimersByTimeAsync(5_000);
+  expect(vi.mocked(service.attempt).mock.calls.length).toBe(readsBeforeEnd + 1);
+  expect(host.textContent).not.toContain("Checking your result…");
+  expect(host.textContent).not.toContain("Couldn’t load your result");
+  expect(checkAgain(host)).toBeUndefined();
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe(
+    "This take wasn’t saved.",
+  );
+
+  const retry = buttonNamed(host, "Try again");
+  expect(retry).toBeDefined();
+  retry!.click();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(service.ticket).toHaveBeenCalledOnce();
+  expect(capture.startedTickets.at(-1)).toBe("new-ticket");
+});
+
+test("Check again stops waiting and returns to start when the server reports state: none", async () => {
+  const service = port();
+  vi.mocked(service.attempt).mockResolvedValue(opened);
+  const { host, capture } = mount(service, "idle");
+  await start(host);
+  await vi.waitFor(() => expect(capture.started).toHaveBeenCalledOnce());
+  const audio = host.querySelector("audio")!;
+
+  vi.useFakeTimers();
+  audio.dispatchEvent(new Event("ended"));
+  await vi.advanceTimersByTimeAsync(90_000);
+  expect(host.textContent).toContain("Couldn’t load your result");
+  const check = checkAgain(host);
+  expect(check).toBeDefined();
+
+  vi.mocked(service.attempt).mockResolvedValue({ state: "none" });
+  check!.click();
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(host.textContent).not.toContain("Couldn’t load your result");
+  expect(checkAgain(host)).toBeUndefined();
+  expect(host.querySelector('[role="alert"]')?.textContent).toBe(
+    "This take wasn’t saved.",
+  );
+  const retry = buttonNamed(host, "Try again");
+  expect(retry).toBeDefined();
+  retry!.click();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(service.ticket).toHaveBeenCalledOnce();
+});
+
+test("a take the server no longer knows shows Arabic copy with RTL attributes on ?lang=ar", async () => {
+  history.replaceState(null, "", "/?lang=ar");
+  const service = port();
+  vi.mocked(service.attempt)
+    .mockResolvedValueOnce(opened)
+    .mockResolvedValue({ state: "none" });
+  const { host, capture } = mount(service, "idle");
+  await start(host);
+  await vi.waitFor(() => expect(capture.started).toHaveBeenCalledOnce());
+  const audio = host.querySelector("audio")!;
+
+  vi.useFakeTimers();
+  audio.dispatchEvent(new Event("ended"));
+  await vi.advanceTimersByTimeAsync(0);
+
+  const alert = host.querySelector('[role="alert"]');
+  expect(alert?.textContent).toBe("لم تُحفظ هذه المحاولة.");
+  expect(alert?.getAttribute("lang")).toBe("ar");
+  expect(alert?.getAttribute("dir")).toBe("rtl");
 });

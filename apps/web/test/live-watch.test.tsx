@@ -1058,3 +1058,61 @@ test.each(["hls", "native"] as const)("clearing the %s player removes its return
   expect(viewer.ui.attribute("data-live-watch-state")).toBe("expired");
   for (const listener of listeners(add.mock.calls)) expect(listeners(remove.mock.calls)).toContain(listener);
 });
+
+test("an unnamed live host keeps a link to their profile without showing a picture on a phone", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(async () => {});
+  const communityId = "0x" + "1".repeat(64);
+  const authorId = "0x" + "8".repeat(64);
+  const avatarRef = `/api/public/authors/${authorId}/media/avatar/${"a".repeat(64)}.png`;
+  const navigated: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.startsWith("/api/public/authors?ids=")) {
+      return Response.json({
+        schema: "pirate.community-profile-list/1",
+        communityId,
+        profiles: [
+          {
+            schema: "pirate.community-profile/1",
+            communityId,
+            authorId,
+            revision: 1,
+            displayName: null,
+            bio: null,
+            avatarRef,
+            coverRef: null,
+          },
+        ],
+      });
+    }
+    return Response.json({
+      broadcast: {
+        schema: "pirate.community-live-broadcast/1",
+        communityId,
+        postId: firstPost,
+        slug: "unnamed-host-live",
+        title: "Watch unnamed host",
+        authorId,
+        state: "live",
+        startedAtMs: Date.now() - 10_000,
+        replayUntilMs: Number.MAX_SAFE_INTEGER,
+        playlistPath: "live.m3u8",
+      },
+    });
+  }));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(
+    () => <LiveWatchPage postId={firstPost} onNavigate={(href) => navigated.push(href)} />,
+    host,
+  );
+  await advance();
+  await advance();
+  const link = host.querySelector<HTMLAnchorElement>("[data-live-host] a");
+  expect(link).not.toBeNull();
+  expect(link!.textContent).toMatch(/^User [0-9A-Z]{6}$/);
+  expect(link!.getAttribute("href")).toBe(`/#profile-${authorId}`);
+  expect(host.querySelector(`img[src="${avatarRef}"]`)).toBeNull();
+  link!.click();
+  expect(navigated).toEqual([`/#profile-${authorId}`]);
+});

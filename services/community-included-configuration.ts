@@ -7,6 +7,7 @@ import { parseWeb2ProfileDocument } from "../packages/community/web2-directory.t
 import { readWeb2Community } from "../packages/community/web2-directory-reader.ts";
 import { recoverableWeb2Registration } from "../packages/community-setup/linux-web2-profile.ts";
 import { web2ApplicationOriginal } from "./application-native-readback.ts";
+import { decodeRefusal } from "./public-chain-watch.ts";
 import { isWeb2Deployment, type CommunityDeploymentProfile } from "./community-deployment-profile.ts";
 import { requirePrivateKaraoke, requirePrivateStudy } from "./community-private-practice.ts";
 import type { PrivatePracticeProfile } from "./community-private-practice-profile.ts";
@@ -76,7 +77,7 @@ export async function includedWeb2Configuration(input: {
     { now: () => BigInt(Math.floor(Date.now() / 1000)),
       maxSafeBlockAgeSeconds: BigInt(deployment.freshness.maxSafeBlockAgeSeconds) },
     input.transport, input.cache, undefined, "latest", anchor,
-  );
+  ).catch(decodeRefusal("invalid_directory_configuration"));
   if (observed.eligibility.status !== "available") return;
   const { config, history, configurationEvidence: { log } } = observed;
   const approved = plan.draft.configuration;

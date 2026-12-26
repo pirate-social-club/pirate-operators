@@ -338,6 +338,8 @@ test("public pages stay open while the chain is only slow, and nothing else does
     assert.ok((await statuses()).every((status) => status === 200));
   });
 
+  let slowMember: { authorId: string; coverRef: string } | undefined;
+
   await t.test("the author and the community owner take away while it is slow", async () => {
     await f.chain.holdSafe();
     await pass(700);
@@ -376,6 +378,97 @@ test("public pages stay open while the chain is only slow, and nothing else does
     const gone = await f.application.fetch(`/api/public/posts/${song}`),
       { posts } = (await (await f.application.fetch("/api/feed")).json()) as { posts: unknown[] };
     assert.deepEqual([gone.status, await gone.json(), posts], [404, { error: "public_song_not_found" }, []]);
+
+    // Blocking, listing blocked accounts and removing profile pictures stay usable while slow.
+    const profilesSql = await readFile(
+      new URL("../apps/community-wizard/infra/migrations/0019_community_profiles.sql", import.meta.url),
+      "utf8",
+    );
+    await db.batch(
+      profilesSql
+        .replace(/--[^\n]*/g, "")
+        .split(";")
+        .map((s) => s.trim())
+        .filter(Boolean)
+        .map((s) => db.prepare(s)),
+    );
+    const member = await f.login("other");
+    const rgba = { publicConsent: true, width: 1, height: 2, rgbaBase64: "AQID/wQFBv8=" };
+    const saved = await member.write(
+      "/api/profile/owner",
+      "PUT",
+      JSON.stringify({
+        mutationId: crypto.randomUUID(),
+        expectedRevision: 0,
+        displayName: "Slow chain member",
+        bio: null,
+        avatarRef: null,
+        coverRef: null,
+        uploads: { avatar: rgba, cover: { ...rgba, width: 2, height: 1 } },
+      }),
+      json,
+    );
+    assert.equal(saved.status, 200, await saved.clone().text());
+    const { profile: memberProfile } = (await saved.json()) as {
+      profile: { authorId: string; revision: number; avatarRef: string; coverRef: string };
+    };
+    const memberAuthorId = memberProfile.authorId;
+    slowMember = { authorId: memberAuthorId, coverRef: memberProfile.coverRef };
+
+    // A non-controller is still refused on every operator profile route.
+    for (const denied of [
+      await f.application.fetch("/api/profile/operator/blocked", { headers: { cookie: owner.cookie } }),
+      await f.application.fetch(`/api/profile/operator/block/${memberAuthorId}`, { headers: { cookie: owner.cookie } }),
+      await owner.write(`/api/profile/operator/block/${memberAuthorId}`, "POST", JSON.stringify({ blocked: true }), json),
+      await owner.write(
+        "/api/profile/operator/remove-media",
+        "POST",
+        JSON.stringify({ mediaRef: memberProfile.avatarRef, expectedRevision: 1 }),
+        json,
+      ),
+    ]) {
+      assert.deepEqual([denied.status, await denied.json()], [403, { error: "profile_operator_required" }]);
+    }
+
+    assert.deepEqual(
+      await ask(`/api/profile/operator/block/${memberAuthorId}`, controller),
+      { blocked: false },
+    );
+    const blockedRes = await controller.write(
+      `/api/profile/operator/block/${memberAuthorId}`,
+      "POST",
+      JSON.stringify({ blocked: true }),
+      json,
+    );
+    assert.deepEqual([blockedRes.status, await blockedRes.json()], [200, { blocked: true }]);
+    assert.deepEqual(
+      await ask("/api/profile/operator/blocked", controller),
+      { accounts: [{ authorId: memberAuthorId, displayName: "Slow chain member" }] },
+    );
+    assert.deepEqual(
+      await ask(`/api/profile/operator/block/${memberAuthorId}`, controller),
+      {
+        blocked: true,
+        revision: 1,
+        avatarRef: memberProfile.avatarRef,
+        coverRef: memberProfile.coverRef,
+      },
+    );
+    const removedAvatar = await controller.write(
+      "/api/profile/operator/remove-media",
+      "POST",
+      JSON.stringify({ mediaRef: memberProfile.avatarRef, expectedRevision: 1 }),
+      json,
+    );
+    assert.deepEqual([removedAvatar.status, await removedAvatar.json()], [200, { revision: 2 }]);
+    const unblockedRes = await controller.write(
+      `/api/profile/operator/block/${memberAuthorId}`,
+      "POST",
+      JSON.stringify({ blocked: false }),
+      json,
+    );
+    assert.deepEqual([unblockedRes.status, await unblockedRes.json()], [200, { blocked: false }]);
+    assert.deepEqual(await ask("/api/profile/operator/blocked", controller), { accounts: [] });
   });
 
   await t.test("the community owner still reads that the chain cannot be read, and nobody else does", async () => {
@@ -390,6 +483,27 @@ test("public pages stay open while the chain is only slow, and nothing else does
     assert.deepEqual(await jobs(controller), ["authority"]);
     assert.deepEqual(await jobs(owner), []);
     assert.equal((await f.application.fetch("/api/notifications")).status, 401);
+  });
+
+  await t.test("operator profile moderation checks current authority live when configuration changes while slow", async () => {
+    assert.ok(slowMember);
+    const json = { "content-type": "application/json" };
+    await f.chain.nextRevision();
+    await pass(20);
+    for (const refusedRes of [
+      await f.application.fetch("/api/profile/operator/blocked", { headers: { cookie: controller.cookie } }),
+      await f.application.fetch(`/api/profile/operator/block/${slowMember.authorId}`, { headers: { cookie: controller.cookie } }),
+      await controller.write(`/api/profile/operator/block/${slowMember.authorId}`, "POST", JSON.stringify({ blocked: true }), json),
+      await controller.write(
+        "/api/profile/operator/remove-media",
+        "POST",
+        JSON.stringify({ mediaRef: slowMember.coverRef, expectedRevision: 2 }),
+        json,
+      ),
+    ]) {
+      assert.equal(refusedRes.status, 503);
+      assert.deepEqual(await refusedRes.json(), { error: "community_configuration_changed" });
+    }
   });
 
   await t.test("once the safe block is young again, stored broadcasts are looked after", async () => {

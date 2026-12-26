@@ -368,7 +368,15 @@ export function createKaraokeCaptureController(
           await capture.suspendCapture();
         } finally {
           await capture.teardownCapture();
-          if (!disposed && client === current && live()) current.finish();
+          const phase = current.getPhase();
+          if (
+            !disposed &&
+            client === current &&
+            phase !== "idle" &&
+            phase !== "closed" &&
+            phase !== "aborted"
+          )
+            current.finish();
         }
       });
     },

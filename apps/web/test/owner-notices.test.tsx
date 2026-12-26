@@ -4,8 +4,11 @@
 //    or breaks into multiple sentences, or drops Arabic RTL rendering.
 // 3. The speech notice fails to mention ElevenLabs credits or limit before asking the server operator.
 import { render } from "@solidjs/web";
+import { flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import { LiveNotifications } from "../src/live/notifications.tsx";
+import { unseenNotifications } from "../src/live/notifications-seen.ts";
+import type { CommunityNotification } from "../src/api-contract.ts";
 
 const communityId = "0x" + "1".repeat(64);
 const authorId = "0x" + "2".repeat(64);
@@ -15,9 +18,11 @@ let dispose: (() => void) | undefined;
 afterEach(() => {
   dispose?.();
   dispose = undefined;
+  delete (document as unknown as { visibilityState?: unknown }).visibilityState;
   localStorage.clear();
   document.body.replaceChildren();
   history.replaceState(null, "", originalUrl);
+  vi.useRealTimers();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
 });
@@ -103,4 +108,239 @@ test("owner notices also render in one Arabic RTL sentence each without Settings
   }
   const speech = texts[1]!;
   expect(speech.indexOf("ElevenLabs")).toBeLessThan(speech.indexOf("اطلب من مشغّل الخادم"));
+});
+
+test("owner bell shows words for known job failure reasons and keeps raw code for unknown ones in English and Arabic", async () => {
+  const reasonItems = () => [
+    {
+      kind: "site_job_failing",
+      id: "practice_cleanup:1",
+      at: Date.now() - 60_000,
+      job: "practice_cleanup",
+      reason: "practice_cleanup_unfinished_take_incomplete",
+    },
+    {
+      kind: "site_job_failing",
+      id: "practice_cleanup:2",
+      at: Date.now() - 120_000,
+      job: "practice_cleanup",
+      reason: "practice_cleanup_unfinished_history_retention_unconfigured",
+    },
+    {
+      kind: "site_job_failing",
+      id: "practice_cleanup:3",
+      at: Date.now() - 180_000,
+      job: "practice_cleanup",
+      reason: "practice_cleanup_unfinished_unknown",
+    },
+    {
+      kind: "site_job_failing",
+      id: "practice_cleanup:4",
+      at: Date.now() - 240_000,
+      job: "practice_cleanup",
+      reason: "future_unmapped_code",
+    },
+    {
+      kind: "site_job_failing",
+      id: "authority:1",
+      at: Date.now() - 300_000,
+      job: "authority",
+    },
+    {
+      kind: "site_job_failing",
+      id: "song_manifests:1",
+      at: Date.now() - 360_000,
+      job: "song_manifests",
+    },
+  ];
+  vi.stubGlobal("fetch", async () => Response.json({ items: reasonItems() }));
+
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(6));
+  const enTexts = Array.from(host.querySelectorAll("li"), (li) =>
+    li.querySelector("span.flex-1")!.textContent!.trim(),
+  );
+  expect(enTexts).toEqual([
+    "Removing old practice history isn’t working. The site keeps trying. An unfinished take is missing its ticket or song.",
+    "Removing old practice history isn’t working. The site keeps trying. The history retention setting is missing.",
+    "Removing old practice history isn’t working. The site keeps trying. An unfinished take couldn’t be finished.",
+    "Removing old practice history isn’t working. The site keeps trying. Reason: future_unmapped_code.",
+    "Reading the community from the chain isn’t working. The site keeps trying.",
+    "Recovering songs isn’t working. The site keeps trying.",
+  ]);
+  for (const text of enTexts.slice(0, 3)) {
+    expect(text).not.toContain("practice_cleanup_");
+    expect(text).not.toContain("Reason:");
+  }
+
+  dispose();
+  dispose = undefined;
+  host.replaceChildren();
+  history.replaceState(null, "", "/?lang=ar");
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(6));
+  const arLabels = Array.from(host.querySelectorAll('li span[lang="ar"][dir="rtl"]'));
+  expect(arLabels.length).toBe(6);
+  const arTexts = arLabels.map((el) => el.textContent!.trim());
+  expect(arTexts).toEqual([
+    "مسح سجل التمرين القديم لا يعمل. يواصل الموقع المحاولة. محاولة غير مكتملة تفتقد تذكرتها أو أغنيتها.",
+    "مسح سجل التمرين القديم لا يعمل. يواصل الموقع المحاولة. مدة الاحتفاظ بالسجل غير مضبوطة.",
+    "مسح سجل التمرين القديم لا يعمل. يواصل الموقع المحاولة. تعذّر إنهاء محاولة غير مكتملة.",
+    "مسح سجل التمرين القديم لا يعمل. يواصل الموقع المحاولة. السبب: future_unmapped_code.",
+    "قراءة المجتمع من السلسلة لا تعمل. يواصل الموقع المحاولة.",
+    "استعادة الأغاني لا تعمل. يواصل الموقع المحاولة.",
+  ]);
+  for (const text of arTexts.slice(0, 3)) {
+    expect(text).not.toContain("practice_cleanup_");
+    expect(text).not.toContain("السبب:");
+  }
+});
+
+test("Notifications refreshes when seen again and every five minutes while open, without marking quiet refreshes seen or redrawing unchanged rows", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+  let visibility: DocumentVisibilityState = "visible";
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => visibility,
+  });
+
+  let serverItems: CommunityNotification[] = [];
+  let reads = 0;
+  vi.stubGlobal("fetch", async () => {
+    reads++;
+    return Response.json({ items: serverItems });
+  });
+
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.advanceTimersByTimeAsync(0);
+  flush();
+  expect(reads).toBe(1);
+  expect(host.textContent).toContain("Nothing yet");
+
+  // No second reading within 60 s on rapid tab switches.
+  visibility = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.advanceTimersByTimeAsync(30_000);
+  visibility = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.advanceTimersByTimeAsync(0);
+  flush();
+  expect(reads).toBe(1);
+
+  // Hiding the tab suppresses interval polling; returning after >= 60 s reads again and marks seen.
+  const firstPrize: CommunityNotification = {
+    kind: "claim_ready",
+    id: "credit_1",
+    at: Date.now() + 60_000,
+    amountAtomic: "5000000",
+    tokenDecimals: 6,
+  };
+  serverItems = [firstPrize];
+  visibility = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.advanceTimersByTimeAsync(5 * 60_000);
+  flush();
+  expect(reads).toBe(1);
+
+  visibility = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.advanceTimersByTimeAsync(0);
+  flush();
+  expect(reads).toBe(2);
+  expect(host.textContent).toContain("You won 5 test USDm");
+  expect(unseenNotifications(communityId, authorId, serverItems).size).toBe(0);
+
+  // Unchanged quiet refresh skips redraw and keeps the same DOM node and keyboard focus.
+  const firstLink = host.querySelector<HTMLAnchorElement>('ul[aria-label="Activity"] li a')!;
+  firstLink.focus();
+  expect(document.activeElement).toBe(firstLink);
+  await vi.advanceTimersByTimeAsync(5 * 60_000);
+  flush();
+  expect(reads).toBe(3);
+  expect(host.querySelector('ul[aria-label="Activity"] li a')).toBe(firstLink);
+  expect(document.activeElement).toBe(firstLink);
+
+  // A quiet 5-minute refresh shows a new prize with New, preserves existing row DOM nodes,
+  // and does NOT mark the new prize as seen in localStorage.
+  const secondPrize: CommunityNotification = {
+    kind: "claim_ready",
+    id: "credit_2",
+    at: Date.now() + 1_000,
+    amountAtomic: "7500000",
+    tokenDecimals: 6,
+  };
+  serverItems = [secondPrize, firstPrize];
+  await vi.advanceTimersByTimeAsync(5 * 60_000);
+  flush();
+  expect(reads).toBe(4);
+  expect(host.textContent).toContain("You won 7.5 test USDm");
+  expect(unseenNotifications(communityId, authorId, serverItems).has("claim_ready:credit_2")).toBe(true);
+  const rowsAfterQuiet1 = [...host.querySelectorAll('ul[aria-label="Activity"] > li')];
+  expect(rowsAfterQuiet1[0]!.textContent).toContain("New");
+  expect(rowsAfterQuiet1[1]!.querySelector("a")).toBe(firstLink);
+  expect(document.activeElement).toBe(firstLink);
+
+  // A subsequent quiet refresh while still unattended keeps credit_2 unseen and keeps its New dot.
+  const thirdPrize: CommunityNotification = {
+    kind: "claim_ready",
+    id: "credit_3",
+    at: Date.now() + 2_000,
+    amountAtomic: "2000000",
+    tokenDecimals: 6,
+  };
+  serverItems = [thirdPrize, secondPrize, firstPrize];
+  await vi.advanceTimersByTimeAsync(5 * 60_000);
+  flush();
+  expect(reads).toBe(5);
+  expect(unseenNotifications(communityId, authorId, serverItems).has("claim_ready:credit_2")).toBe(true);
+  expect(unseenNotifications(communityId, authorId, serverItems).has("claim_ready:credit_3")).toBe(true);
+  const rowsAfterQuiet2 = [...host.querySelectorAll('ul[aria-label="Activity"] > li')];
+  expect(rowsAfterQuiet2[0]!.textContent).toContain("New");
+  expect(rowsAfterQuiet2[1]!.textContent).toContain("New");
+  expect(rowsAfterQuiet2[1]).toBe(rowsAfterQuiet1[0]);
+  expect(rowsAfterQuiet2[2]!.querySelector("a")).toBe(firstLink);
+
+  // Touch, scroll, key or returning to view acknowledges the quietly-arrived entries as seen.
+  for (const [label, interact] of [
+    ["pointerdown", () => window.dispatchEvent(new Event("pointerdown"))],
+    ["touchstart", () => window.dispatchEvent(new Event("touchstart"))],
+    ["scroll", () => window.dispatchEvent(new Event("scroll"))],
+    ["keydown", () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" }))],
+    [
+      "visibilitychange",
+      () => {
+        visibility = "hidden";
+        document.dispatchEvent(new Event("visibilitychange"));
+        visibility = "visible";
+        document.dispatchEvent(new Event("visibilitychange"));
+      },
+    ],
+  ] as const) {
+    // Queue another quiet entry for each interaction path.
+    const nextPrize: CommunityNotification = {
+      kind: "claim_ready",
+      id: `credit_ack_${label}`,
+      at: Date.now() + reads * 1_000,
+      amountAtomic: "1000000",
+      tokenDecimals: 6,
+    };
+    serverItems = [nextPrize, ...serverItems];
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    flush();
+    const readsBeforeInteract = reads;
+    expect(unseenNotifications(communityId, authorId, serverItems).has(`claim_ready:${nextPrize.id}`)).toBe(true);
+    interact();
+    expect(unseenNotifications(communityId, authorId, serverItems).size).toBe(0);
+    expect(reads).toBe(readsBeforeInteract);
+  }
+
+  // Leaving the page stops polling, visibility refreshes and interaction listeners.
+  const readsBeforeDispose = reads;
+  dispose();
+  dispose = undefined;
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.advanceTimersByTimeAsync(10 * 60_000);
+  expect(reads).toBe(readsBeforeDispose);
 });

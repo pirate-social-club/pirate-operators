@@ -66,7 +66,17 @@ import type {
   Web2EnsMirrorSetup,
   Web2EnsMirrorView,
 } from "./web2-ens-mirror.ts";
-import type { Web2HandshakeRecords, Web2HandshakeView } from "./web2-handshake-records.ts";
+import type {
+  Web2HandshakeCheckResult,
+  Web2HandshakeOutcome,
+  Web2HandshakeRecords,
+  Web2HandshakeView,
+} from "./web2-handshake-records.ts";
+import {
+  checkHandshakeRecords,
+  validateHandshakeResolver,
+  type HandshakeDnsResolver,
+} from "./web2-handshake-check.ts";
 import type { CommunityMediaStorage } from "../../../deploy/linux/community-media-storage.ts";
 import type { Web2ConfigurationPins } from "../../../deploy/linux/web2-configuration-pins.ts";
 import type { CommunitySpeechCredential } from "../../../deploy/linux/community-speech-credential.ts";
@@ -278,7 +288,8 @@ export type Web2ActionView = Web2WizardView & {
     | Web2StorageOutcome
     | Web2SpeechOutcome
     | Web2TelegramOutcome
-    | Web2EnsMirrorOutcome;
+    | Web2EnsMirrorOutcome
+    | Web2HandshakeOutcome;
 };
 export interface Web2SetupInputs {
   /** Always a boolean on the installed service. Standalone adapters have no signed host. */
@@ -350,6 +361,8 @@ export interface Web2SetupInputs {
   ensMirrorDown?: boolean;
   /** From the signed policy, never from the browser. */
   handshake?: Web2HandshakeRecords | null;
+  /** Explicitly configured Handshake-capable DNS resolver for read-only zone checks. */
+  handshakeResolver?: HandshakeDnsResolver;
   dns?: Web2DnsSetup;
   /** Trusted host adapters, never supplied by the paired browser. */
   hostedOrigin?: HostedOriginPorts;
@@ -423,6 +436,10 @@ export async function createWeb2Setup(
   const requiredController =
     input.controller === undefined ? undefined : inputAddress(input.controller, "controller");
   const signingOrigin=input.signingOrigin === undefined ? null : httpsOrigin(input.signingOrigin);
+  const handshakeResolver =
+    input.handshakeResolver === undefined
+      ? undefined
+      : validateHandshakeResolver(input.handshakeResolver);
   const ports = ownHostedOriginPorts(input.hostedOrigin);
   const store =
     await createWeb2Journal(
@@ -661,10 +678,16 @@ export async function createWeb2Setup(
   let telegramCache: Web2TelegramBotView | null = input.telegram
     ? await input.telegram.read()
     : null;
+  let handshakeCheckCache: Web2HandshakeCheckResult | undefined;
   function handshakeView(name: Web2HandshakeRecords | null): Web2HandshakeView | null {
     if (!name) return null;
     const redirectRunning = input.installation?.handshakeRedirectServed?.();
-    return { ...name, ...(redirectRunning === undefined ? {} : { redirectRunning }) };
+    return {
+      ...name,
+      ...(redirectRunning === undefined ? {} : { redirectRunning }),
+      ...(handshakeResolver ? { checkAvailable: true } : {}),
+      ...(handshakeCheckCache ? { check: structuredClone(handshakeCheckCache) } : {}),
+    };
   }
   function ensMirrorSelection(): Web2EnsMirrorSelection | null {
     if (input.hostedOrigin || journal.hostedOrigin) return null;
@@ -968,6 +991,10 @@ export async function createWeb2Setup(
   let backupCopy: BackupCopy | undefined;
   async function refreshBackupCopy() {
     if (publishing.snapshot()?.live) backupCopy = await input.backupCopy?.();
+  }
+  async function refreshTelegram() {
+    if (input.telegram)
+      telegramCache = await input.telegram.read().catch(() => telegramCache);
   }
   const snapshotTimes = new WeakMap<Web2WizardView, number>();
   function snapshot(nowSeconds = clock()): Web2WizardView {
@@ -2000,6 +2027,7 @@ export async function createWeb2Setup(
     delete body.revision;
     busy = true;
     let outcome: Web2TelegramOutcome;
+    let refreshed = false;
     try {
       if (action === "telegram-connect" || action === "telegram-check") {
         const liveOrigin =
@@ -2016,7 +2044,10 @@ export async function createWeb2Setup(
         });
       }
       telegramCache = await telegram.read();
+      refreshed = true;
     } finally {
+      if (!refreshed)
+        telegramCache = await telegram.read().catch(() => telegramCache);
       busy = false;
     }
     const view: Web2ActionView = Object.assign(snapshot(), { outcome });
@@ -2075,6 +2106,23 @@ export async function createWeb2Setup(
       busy = false;
     }
     return snapshot();
+  }
+  // Handshake zone check is strictly read-only and never modifies any journal.
+  async function runHandshakeCheck(value: unknown): Promise<Web2ActionView> {
+    insist(input.handshake, "web2_handshake_unavailable", 409);
+    const body = object(structuredClone(value));
+    delete body.revision;
+    exact(body, []);
+    busy = true;
+    let result: Web2HandshakeCheckResult;
+    try {
+      result = await checkHandshakeRecords(input.handshake, handshakeResolver, clock);
+      handshakeCheckCache = result;
+    } finally {
+      busy = false;
+    }
+    const outcome: Web2HandshakeOutcome = { action: "handshake-check", ...result };
+    return Object.assign(snapshot(), { outcome });
   }
   async function readBoundedUtf8(response: Response, maxBytes: number): Promise<string> {
     if (!response.body) throw new CommunityError("web2_signing_unavailable", 503);
@@ -2190,9 +2238,11 @@ export async function createWeb2Setup(
           ? runTelegram(action, value)
           : action.startsWith("dns-")
             ? runDns(action, value)
-            : action.startsWith("ens-")
-              ? runEnsMirror(action, value)
-              : run(action, value);
+            : action === "handshake-check"
+              ? runHandshakeCheck(value)
+              : action.startsWith("ens-")
+                ? runEnsMirror(action, value)
+                : run(action, value);
     active = task.catch(() => {});
     return task;
   };
@@ -2203,6 +2253,7 @@ export async function createWeb2Setup(
     refreshPostingWallet,
     refreshPostRoom,
     refreshBackupCopy,
+    refreshTelegram,
     snapshotWithTime() {
       const serverTimeSeconds = clock();
       return { view: snapshot(serverTimeSeconds), serverTimeSeconds };

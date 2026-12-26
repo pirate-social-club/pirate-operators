@@ -95,7 +95,7 @@ import { ownerNeeds, type OwnerNeed } from "./setup/owner-needs.ts";
 import { SettingsGroup, SettingsPage, SettingsRow } from "./setup/settings-page.tsx";
 import { backupCopyValue, ensValue, handshakeValue, roomValue, speechValue, storageValue, telegramValue, walletValue } from "./setup/settings-values.ts";
 import { PublishingWaitPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
-import { HandshakePage } from "./setup/handshake-pages.tsx";
+import { ConnectHandshakePage, HandshakePage, type HandshakeConnectRecord } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
 import { BackupCopyPage } from "./setup/backup-copy-page.tsx";
 import { PostingWalletPage } from "./setup/posting-wallet-page.tsx";
@@ -125,7 +125,7 @@ import "./setup/setup.css";
  * once on their own. A failed step stops on "Setup stopped" with Try again,
  * which re-derives the page from a fresh snapshot. */
 
-type Screen = "name" | "addresses" | "add-domain" | NameKind | "records" | "storage" | "speech" | "wallet";
+type Screen = "name" | "addresses" | "add-domain" | NameKind | "records" | "handshake-records" | "storage" | "speech" | "wallet";
 type ApprovalError = "failed" | "not-finished" | "popup-blocked" | "signing-unavailable" | "wrong-wallet" | "expired";
 /** A connected account that the services file does not name. */
 const DIFFERENT_WALLET = "web2_controller_not_selected";
@@ -236,6 +236,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [domainDraft, setDomainDraft] = createSignal("");
   const [domainError, setDomainError] = createSignal<"invalid" | "other-server">();
   const [dnsCheckFailed, setDnsCheckFailed] = createSignal(false);
+  const [handshakeCheckFailed, setHandshakeCheckFailed] = createSignal(false);
   const [token, setToken] = createSignal("");
   const [addressDraft, setAddressDraft] = createSignal<CommunityAddress>();
   const [addressError, setAddressError] = createSignal<string>();
@@ -912,6 +913,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setFailure(null);
     setDomainError(undefined);
     setDnsCheckFailed(false);
+    setHandshakeCheckFailed(false);
     if (addressDraft() && !supportedDraft()) {
       setAddressDraft(undefined);
       if (next === "wallet" || next === "speech") next = "addresses";
@@ -1008,6 +1010,25 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       // Ownership is shown, but members would not reach this server yet.
       if (!pointsAway()) go("addresses");
     } else setDnsCheckFailed(control === "unavailable");
+  }
+  const handshakeConnectRecords = (): readonly HandshakeConnectRecord[] => {
+    const h = handshake();
+    if (!h) return [];
+    if (h.check && h.check.state !== "unavailable") {
+      return h.check.records;
+    }
+    return h.records;
+  };
+  const handshakeStatus = (): "matched" | "unconfirmed" | "not-found" | "wrong" | undefined => {
+    const state = handshake()?.check?.state;
+    return state && state !== "unavailable" ? state : undefined;
+  };
+  async function checkHandshake() {
+    setHandshakeCheckFailed(false);
+    if (!(await perform(() => send("handshake-check")))) return;
+    const outcome = view()?.outcome;
+    const state = outcome?.action === "handshake-check" ? outcome.state : handshake()?.check?.state;
+    setHandshakeCheckFailed(state === "unavailable");
   }
   async function removeDomain() {
     const challenge = dns()?.challenge?.value;
@@ -1477,14 +1498,17 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const entered = telegramToken().trim();
     const tg = telegram();
     const pendingId = pendingTelegram();
-    const confirming = confirmsTelegramSave(telegramSave());
+    const confirming = confirmsTelegramSave(telegramSave()) || (takeOver && !entered && telegramPending());
     // The optional step ends on the finished page, any other save in Settings.
     if (!telegramStep()) setSettingsOpen(true);
     setTelegramError(undefined);
     // Only an answer leaves this page, whatever a fresh state says.
     setTelegramScreen("connect");
     if (confirming) {
-      const outcome = await telegramAct("telegram-check", pendingId ? { requestId: pendingId } : {});
+      const outcome = await telegramAct("telegram-check", {
+        ...(pendingId ? { requestId: pendingId } : {}),
+        ...(takeOver ? { takeOver: true } : {}),
+      });
       if (!outcome) return;
       if (outcome.state === "connected") {
         clearPendingTelegramRequest();
@@ -1496,6 +1520,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         } else {
           setTelegramScreen("live");
         }
+      } else if (outcome.state === "in-use") {
+        setTelegramError({ message: "", settled: true, otherWebhook: outcome.otherWebhook });
       } else if (outcome.state === "not-saved") {
         clearPendingTelegramRequest();
         setPendingTelegram(null);
@@ -1556,11 +1582,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setTelegramError(undefined);
     setTelegramDisconnectFailed(false);
     const outcome = await telegramAct("telegram-disconnect", { baseGeneration: tg.generation });
-    if (!outcome || outcome.state === "unconfirmed") {
-      setTelegramDisconnectFailed(true);
-      return;
-    }
-    if (outcome.state === "disconnected") {
+    if (outcome?.state === "disconnected" || telegram()?.state === "disconnected") {
       clearPendingTelegramRequest();
       setPendingTelegram(null);
       setTelegramReplacing(false);
@@ -1569,6 +1591,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       setTelegramDisconnectFailed(false);
       setTelegramScreen("live");
       setSettingsOpen(true);
+      return;
+    }
+    if (!outcome || outcome.state === "unconfirmed") {
+      setTelegramDisconnectFailed(true);
+      return;
     }
   }
   // Saves made on this page settle in saveStorage instead.
@@ -2575,16 +2602,33 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
               <Match when={activeScreen() === "addresses" && !dns()}>
                 <StatusPage kind="cant-continue" />
               </Match>
-              <Match when={activeScreen() === "addresses"}>
+              <Match when={activeScreen() === "addresses" || (activeScreen() === "handshake-records" && !handshake())}>
                 <AddressesPage
                   domain={dnsVerified() ? hostname() : undefined}
                   domainStatus={pointsAway()}
                   handshakeName={handshake()?.hostname}
+                  handshakeStatus={handshakeStatus()}
+                  onOpenHandshake={handshake() ? () => go("handshake-records") : undefined}
                   onAdd={() => go(dns()?.selection ? "records" : "add-domain")}
                   onEdit={() => go(pointsAway() ? "records" : "add-domain")}
                   onBack={() => nav.open("storage")}
                   onContinue={() => void leaveAddresses()}
                 />
+              </Match>
+              <Match when={activeScreen() === "handshake-records" && handshake()}>
+                {(name) => (
+                  <ConnectHandshakePage
+                    checkFailed={handshakeCheckFailed()}
+                    checking={busy()}
+                    kind="hostname"
+                    name={name().hostname}
+                    onBack={() => go("addresses")}
+                    onCheck={name().checkAvailable ? () => void checkHandshake() : undefined}
+                    onContinue={() => go("addresses")}
+                    records={handshakeConnectRecords()}
+                    unconfirmed={handshake()?.check?.state === "unconfirmed"}
+                  />
+                )}
               </Match>
               <Match when={activeScreen() === "add-domain"}>
                 <AddDomainPage

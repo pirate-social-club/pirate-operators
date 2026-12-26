@@ -69,3 +69,20 @@ test("cancel() during pending sign-in rejects immediately and suppresses late re
   await new Promise((r) => setTimeout(r, 20));
   assert.deepEqual(verified, []);
 });
+
+test("signal(attempt) aborts on cancel or superseding start and is already aborted for stale attempts", () => {
+  const guard = createSignInAttemptGuard();
+  const attempt1 = guard.start();
+  const signal1 = guard.signal(attempt1);
+  assert.equal(signal1.aborted, false);
+
+  const attempt2 = guard.start();
+  assert.equal(signal1.aborted, true);
+  assert.equal(guard.signal(attempt1).aborted, true);
+
+  const signal2 = guard.signal(attempt2);
+  assert.equal(signal2.aborted, false);
+  guard.cancel();
+  assert.equal(signal2.aborted, true);
+  assert.equal(guard.signal(attempt2).aborted, true);
+});
