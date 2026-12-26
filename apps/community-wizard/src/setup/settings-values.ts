@@ -110,6 +110,10 @@ export function telegramValue(bot: NonNullable<Web2WizardView["telegram"]>): Row
 export function coinUpkeepValue(coin: Web2CoinUpkeepView, arabic = false): RowValue {
   const locale = arabic ? "ar" : "en";
   if (coin.returnCheck === "chain-unreachable") {
+    // No notice in Settings about a coin nobody chose when no coin files exist on disk.
+    if (coin.hasLocalState === false) {
+      return { text: coinUpkeepMessage(locale, "rowNotSetUp") };
+    }
     return { text: coinUpkeepMessage(locale, "rowCheckChain"), warning: true };
   }
   if (coin.status === "key-missing") return { text: coinUpkeepMessage(locale, "rowKeyMissing"), warning: true };

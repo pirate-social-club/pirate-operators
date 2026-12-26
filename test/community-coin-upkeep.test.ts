@@ -1178,7 +1178,9 @@ test("full copy -> wipe -> return -> boot: returned service holds offline and as
   await rm(fixture.state, { recursive: true, force: true });
 
   const openedCopy = join(fixture.root, "opened-return-flow");
-  await openCopy({ copy: copyPath, privateKeyFile: fixture.privateKey, folder: openedCopy });
+  const openedInfo = await openCopy({ copy: copyPath, privateKeyFile: fixture.privateKey, folder: openedCopy });
+  // sendReturn's receiving script writes copy-created-at from the verified archive header.
+  await writeFile(join(openedCopy, "copy-created-at"), openedInfo.createdAt + "\n", { mode: 0o600 });
   const fresh = await makeEmptyReturnTarget(fixture.root, "fresh-server");
   await placeCommunityReturn({
     opened: openedCopy,
@@ -1208,9 +1210,10 @@ test("full copy -> wipe -> return -> boot: returned service holds offline and as
     "restored copy marker must keep the returned copy's timestamp",
   );
 
-  // Boot the returned coin service while the chain is unreachable: it must hold
-  // payments and counts and report null chain balances without paying anything.
-  chain.rpcFails = true;
+  // Boot the returned coin service while maintenance-guard.json STILL stands and
+  // the chain IS ANSWERING: deliveries must stay held under the return guard even
+  // when the chain responds normally.
+  chain.rpcFails = false;
   const freshBinding = createSignedBinding(
     fresh.state,
     join(fresh.state, "plans"),
@@ -1225,8 +1228,6 @@ test("full copy -> wipe -> return -> boot: returned service holds offline and as
   t.after(() => returned.close());
   assert(returned.socketPath, "returned coin service must bind socket on existing coin");
 
-  // While maintenance-guard.json is still present (before finishCommunityReturn),
-  // upkeep holds deliveries with reason "return" and pays nothing even if the chain answers.
   const holdRoots = {
     configurationRoot: join(fresh.state, "plans"),
     maintenanceRoot: join(fresh.state, "maintenance"),
@@ -1237,6 +1238,15 @@ test("full copy -> wipe -> return -> boot: returned service holds offline and as
     returnedUpkeep.deliverNow(),
     (error: unknown) => error instanceof CommunityError && error.code === "coin_delivery_held",
   );
+  assert.equal(
+    chain.deliverCount,
+    deliversAfterOld,
+    "nothing may be paid while the return maintenance guard stands, even when the chain answers",
+  );
+
+  // Now simulate an unreachable chain: returned service reports null chain balances
+  // and refuses counts and deliveries without paying anything.
+  chain.rpcFails = true;
 
   const offlineView = await coinSocketJson(returned.socketPath, "/v1/member/view", {
     communityId: COMMUNITY_ID,

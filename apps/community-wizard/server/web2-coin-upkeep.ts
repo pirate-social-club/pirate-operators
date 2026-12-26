@@ -1,17 +1,20 @@
 // Host-side community coin upkeep adapter for the paired Wizard:
-// - Reads local coin status beside the Wizard with a strict 3 s deadline so a
-//   silent coin service or silent chain never delays GET /api/web2/state or setup.
+// - Reads coin status beside the Wizard with a strict 3 s deadline so a silent
+//   coin service or silent chain never delays GET /api/web2/state or setup.
 // - Keeps "unknown" as an explicit state of its own before a read settles or
 //   when the service does not answer in time.
 // - A non-returned site with no coin files on disk asks nothing of the coin
 //   service or chain.
+// - On a returned site with no coin files on disk, looks at the chain at most
+//   once per start completely apart from the coin service, and places no
+//   Settings warning about an unselected coin when the chain is unreachable.
 // - Enforces update, restore, and return-in-progress disk holds (never
 //   return-hold.ts) and operator delivery pause/resume without materializing
 //   storage on coin-free sites.
 // - Flags when a live coin has not yet been included in a complete backup copy.
-// - After a return, checks EVERY non-live state (no files, bare key, draft, or
-//   prepared attempt) against the chain, comparing any existing key on disk
-//   against the on-chain rewards signer before calling the key missing.
+// - After a return with local non-live coin files (bare key, draft, or attempt),
+//   checks the chain and compares the local signer key against on-chain
+//   rewards.signer() before declaring the key missing.
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Address } from "viem";
@@ -62,6 +65,8 @@ export interface Web2CoinUpkeepView {
   network: CoinNetworkName;
   chainId: number;
   status: "unknown" | "not-set-up" | "not-finished" | "live" | "key-missing";
+  /** False when no coin files exist on disk (an unselected coin). */
+  hasLocalState?: boolean;
   coin: {
     address: Address;
     rewards: Address;
@@ -117,8 +122,9 @@ export interface Web2CoinUpkeepInputs {
   coin: CommunityCoinOwnerPort;
   holdRoots?: Web2CoinHoldRoots;
   returned?: boolean;
-  /** Checks locally on disk whether any coin directory exists; when false on a
-   * non-returned site, upkeep asks nothing of the coin service or chain. */
+  /** Checks locally on disk whether any coin directory exists; when false,
+   * upkeep never calls the coin service (and on non-returned sites asks nothing
+   * of the chain either). */
   hasCoinStateOnDisk?: () => Promise<boolean>;
   /** Checks whether a live coin's public signer address is already recorded in a complete copy. */
   isLiveCoinCopied?: (signerAddress: Address) => Promise<boolean>;
@@ -241,6 +247,7 @@ function unknownView(
     deliveryHoldReason?: Web2CoinHoldReason | null;
     returnCheck?: Web2CoinReturnCheck;
     creationBlocked?: boolean;
+    hasLocalState?: boolean;
   } = {},
 ): Web2CoinUpkeepView {
   const deliveryHoldReason = options.deliveryHoldReason ?? null;
@@ -250,6 +257,7 @@ function unknownView(
     network: "test",
     chainId: 6343,
     status: "unknown",
+    ...(options.hasLocalState !== undefined ? { hasLocalState: options.hasLocalState } : {}),
     coin: null,
     foundOnChain: null,
     returnCheck: options.returnCheck ?? "not-applicable",
@@ -258,6 +266,23 @@ function unknownView(
     deliveryHeld: deliveryHoldReason !== null,
     deliveryHoldReason,
     copyNeededAfterLaunch: false,
+    lastDelivery: null,
+  };
+}
+
+function emptyCoinView(): Web2CoinView {
+  return {
+    available: true,
+    network: "test",
+    chainId: 6343,
+    status: "not-set-up",
+    stepSkipped: false,
+    signerAddress: null,
+    ownerAddress: null,
+    draft: null,
+    skippedInput: null,
+    coin: null,
+    deliveryPaused: false,
     lastDelivery: null,
   };
 }
@@ -273,6 +298,8 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
   let cached: Web2CoinUpkeepView = unknownView();
   let returnCheck: Web2CoinReturnCheck = "not-applicable";
   let foundOnChain: Web2CoinReturnedFound | null = null;
+  /** At most one automatic chain discovery per start on a returned site. */
+  let returnChainLooked = false;
   let inFlight: Promise<Web2CoinUpkeepView> | null = null;
 
   const remaining = (deadline: number) => Math.max(0, deadline - Date.now());
@@ -288,19 +315,9 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
       const code =
         error instanceof CommunityError ? error.code : "coin_unavailable";
       return {
+        ...emptyCoinView(),
         available: false,
         error: code,
-        network: "test",
-        chainId: 6343,
-        status: "not-set-up",
-        stepSkipped: false,
-        signerAddress: null,
-        ownerAddress: null,
-        draft: null,
-        skippedInput: null,
-        coin: null,
-        deliveryPaused: false,
-        lastDelivery: null,
       };
     }
   }
@@ -309,6 +326,7 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
     raw: Web2CoinView,
     deadline: number,
   ): Promise<Web2CoinView> {
+    returnChainLooked = true;
     if (!input.checkReturnedCoinLaunch) {
       returnCheck = "chain-unreachable";
       foundOnChain = null;
@@ -363,6 +381,7 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
     initialRaw: Web2CoinView,
     forceReturnRecheck: boolean,
     deadline: number,
+    hasLocalState: boolean,
   ): Promise<Web2CoinUpkeepView> {
     const deliveryHoldReason = await readCoinDeliveryHold(input.holdRoots).catch(
       () => "upgrade" as const,
@@ -373,6 +392,7 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
       const view = unknownView({
         error: initialRaw.error ?? "coin_unavailable",
         deliveryHoldReason,
+        hasLocalState,
       });
       cached = view;
       return view;
@@ -383,15 +403,10 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
     let error = raw.error;
     let creationBlocked = false;
 
-    // After a return, check EVERY non-live state against the chain (not-set-up
-    // with no files, not-set-up with an initialized key, and not-finished with
-    // a draft or attempt).
+    // After a return, check EVERY non-live state against the chain (no files,
+    // bare key, draft, or attempt), at most once per start unless forced.
     if (input.returned && raw.status !== "live") {
-      const settledReturn =
-        returnCheck === "confirmed-absent" ||
-        returnCheck === "coin-found-key-missing" ||
-        returnCheck === "coin-found-key-matches";
-      if (forceReturnRecheck || !settledReturn) {
+      if (forceReturnRecheck || !returnChainLooked) {
         raw = await inspectReturnedNonLive(raw, deadline);
       }
       if (raw.status === "live") {
@@ -406,7 +421,10 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
         status = "not-finished";
         creationBlocked = true;
       } else if (returnCheck === "chain-unreachable") {
-        status = "unknown";
+        // Without local coin files, nobody chose a coin on this copy: keep
+        // creationBlocked true, but report not-set-up with hasLocalState: false
+        // so Settings shows no warning about an unselected coin.
+        status = hasLocalState ? "unknown" : "not-set-up";
         creationBlocked = true;
       } else {
         status = raw.status;
@@ -444,6 +462,7 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
       network: raw.network,
       chainId: raw.chainId,
       status,
+      hasLocalState: hasLocalState || raw.status === "live",
       coin: raw.coin
         ? {
             address: raw.coin.address,
@@ -471,36 +490,19 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
   async function runRefresh(forceReturnRecheck: boolean): Promise<Web2CoinUpkeepView> {
     const deadline = Date.now() + limitMs;
     try {
-      // A non-returned site with no coin files on disk asks nothing of the coin
-      // service or chain.
-      if (!input.returned && input.hasCoinStateOnDisk) {
+      if (input.hasCoinStateOnDisk) {
         const hasDisk = await input.hasCoinStateOnDisk().catch(() => true);
         if (!hasDisk) {
-          const deliveryHoldReason = await readCoinDeliveryHold(input.holdRoots).catch(
-            () => "upgrade" as const,
-          );
-          returnCheck = "not-applicable";
-          foundOnChain = null;
-          cached = {
-            available: true,
-            network: "test",
-            chainId: 6343,
-            status: "not-set-up",
-            coin: null,
-            foundOnChain: null,
-            returnCheck: "not-applicable",
-            creationBlocked: false,
-            deliveryPaused: false,
-            deliveryHeld: deliveryHoldReason !== null,
-            deliveryHoldReason,
-            copyNeededAfterLaunch: false,
-            lastDelivery: null,
-          };
-          return cached;
+          // Without coin files on disk, never ask the coin service.
+          // Non-returned sites ask nothing of the chain either; returned sites
+          // perform at most one independent chain look per start.
+          return await compose(emptyCoinView(), forceReturnRecheck, deadline, false);
         }
       }
       const raw = await readSafeCoin(deadline);
-      return await compose(raw, forceReturnRecheck, deadline);
+      const hasLocal =
+        raw.available && (raw.signerAddress !== null || raw.status !== "not-set-up");
+      return await compose(raw, forceReturnRecheck, deadline, hasLocal);
     } catch {
       const deliveryHoldReason = await readCoinDeliveryHold(input.holdRoots).catch(
         () => null,
@@ -543,15 +545,21 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
   async function assertCreationAllowed(): Promise<void> {
     if (!input.returned) return;
     const deadline = Date.now() + limitMs;
-    const raw = await readSafeCoin(deadline);
+    const hasDisk = input.hasCoinStateOnDisk
+      ? await input.hasCoinStateOnDisk().catch(() => true)
+      : true;
+    const raw = hasDisk ? await readSafeCoin(deadline) : emptyCoinView();
     if (!raw.available) {
       throw new CommunityError(raw.error ?? "coin_unavailable", 503);
     }
     if (raw.status === "live") return;
+    const hasLocal =
+      hasDisk && (raw.signerAddress !== null || raw.status !== "not-set-up");
     const view = await compose(
       raw,
       returnCheck !== "confirmed-absent",
       deadline,
+      hasLocal,
     );
     if (view.status === "live") {
       throw new CommunityError("coin_already_live", 409);

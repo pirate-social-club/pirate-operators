@@ -17,19 +17,29 @@ import { join } from "node:path";
 import test from "node:test";
 import type { Address } from "viem";
 import { CommunityError } from "../../../packages/community/common.ts";
+import {
+  UNREGISTERED_OWNER_POLICY_HASH,
+  UNREGISTERED_OWNER_POLICY_VERSION,
+} from "../../../packages/community/owner-policy.ts";
 import type {
   CommunityCoinOwnerPort,
   Web2CoinView,
 } from "../../../deploy/linux/community-coin-port.ts";
 import { RETURN_GUARD } from "../../../deploy/linux/maintenance-guard.ts";
+import type { Web2ChainAuthority } from "../../../deploy/linux/web2-profile-authority.ts";
 import { RETURN_HOLD } from "../../../services/return-hold-file.ts";
+import { wizardInputs } from "../../../test/fixtures/web2-wizard-inputs.ts";
 import { createWizardServer } from "../server/http.ts";
 import {
   createWeb2CoinUpkeep,
   readCoinDeliveryHold,
   type Web2CoinReturnedFound,
 } from "../server/web2-coin-upkeep.ts";
-import type { Web2Setup, Web2WizardView } from "../server/web2-setup.ts";
+import {
+  createWeb2Setup,
+  type Web2Setup,
+  type Web2WizardView,
+} from "../server/web2-setup.ts";
 import {
   coinUpkeepErrorMessage,
   coinUpkeepMessage,
@@ -322,9 +332,10 @@ test("after a return, EVERY non-live state checks the chain and compares any exi
   assert.equal(viewWrongKey.status, "key-missing");
   assert.equal(viewWrongKey.returnCheck, "coin-found-key-missing");
 
-  // 6. Chain does not answer -> explicit "unknown" state, nothing created until chain answers cleanly.
+  // 6. Chain does not answer on a returned site WITH local coin state -> explicit
+  //    "unknown" state and Check chain warning, nothing created until chain answers.
   let chainUp = false;
-  const dblSilentChain = coinDouble({ status: "not-set-up" });
+  const dblSilentChain = coinDouble({ status: "not-finished", signerAddress: SIGNER });
   const upkeepSilentChain = createWeb2CoinUpkeep({
     coin: dblSilentChain.port,
     returned: true,
@@ -337,6 +348,7 @@ test("after a return, EVERY non-live state checks the chain and compares any exi
   assert.equal(viewSilentChain.status, "unknown");
   assert.equal(viewSilentChain.returnCheck, "chain-unreachable");
   assert.equal(viewSilentChain.creationBlocked, true);
+  assert.deepEqual(coinUpkeepValue(viewSilentChain, false), { text: "Check chain", warning: true });
   await assert.rejects(
     upkeepSilentChain.assertCreationAllowed(),
     (e: unknown) => e instanceof CommunityError && e.code === "no_connection",
@@ -346,12 +358,89 @@ test("after a return, EVERY non-live state checks the chain and compares any exi
   const checked = await upkeepSilentChain.checkReturnLaunch();
   assert.equal(checked.returnCheck, "confirmed-absent");
   assert.equal(checked.foundOnChain, null);
-  assert.equal(upkeepSilentChain.snapshot().status, "not-set-up");
+  assert.equal(upkeepSilentChain.snapshot().status, "not-finished");
   assert.equal(upkeepSilentChain.snapshot().creationBlocked, false);
   await upkeepSilentChain.assertCreationAllowed();
 });
 
-test("a silent coin service never delays GET /api/web2/state, times out to explicit unknown, and a coin-free site asks nothing", async (t) => {
+test("returned site without coin files looks at the chain once per start apart from the coin service, with no Settings warning for an unselected coin", async () => {
+  const foundCoin: Web2CoinReturnedFound = {
+    address: COIN,
+    rewards: REWARDS,
+    starter: STARTER,
+    signer: SIGNER,
+    name: "Harbor Lights",
+    symbol: "HARBOR",
+    launchedAt: 1_793_552_400,
+  };
+
+  // 1. Chain outage on a returned site without coin files: coin service is NEVER called,
+  //    chain is checked only ONCE per start, creation stays blocked, and Settings shows
+  //    "Not set up" with NO warning about a coin nobody chose.
+  let outageChainCalls = 0;
+  const hungService = coinDouble();
+  hungService.setReadHangs(true);
+  const upkeepOutage = createWeb2CoinUpkeep({
+    coin: hungService.port,
+    returned: true,
+    hasCoinStateOnDisk: async () => false,
+    checkReturnedCoinLaunch: async () => {
+      outageChainCalls++;
+      throw new Error("rpc_down");
+    },
+    readLimitMs: 120,
+  });
+  const firstOutage = await upkeepOutage.refresh();
+  const secondOutage = await upkeepOutage.refresh();
+  assert.equal(hungService.counts().readCalls, 0, "must stay completely apart from the coin service");
+  assert.equal(outageChainCalls, 1, "one look at the chain per start is enough");
+  assert.equal(firstOutage.returnCheck, "chain-unreachable");
+  assert.equal(secondOutage.returnCheck, "chain-unreachable");
+  assert.equal(firstOutage.hasLocalState, false);
+  assert.equal(firstOutage.creationBlocked, true);
+  assert.deepEqual(ownerNeeds({ coinUpkeep: firstOutage } as never), []);
+  assert.deepEqual(coinUpkeepValue(firstOutage, false), { text: "Not set up" });
+  assert.deepEqual(coinUpkeepValue(firstOutage, true), { text: "غير مُعدّة" });
+  await assert.rejects(
+    upkeepOutage.assertCreationAllowed(),
+    (e: unknown) => e instanceof CommunityError && e.code === "no_connection",
+  );
+
+  // 2. Chain answers cleanly with null: coin service never called, chain checked once.
+  let absentChainCalls = 0;
+  const upkeepAbsent = createWeb2CoinUpkeep({
+    coin: hungService.port,
+    returned: true,
+    hasCoinStateOnDisk: async () => false,
+    checkReturnedCoinLaunch: async () => {
+      absentChainCalls++;
+      return null;
+    },
+  });
+  const absentView = await upkeepAbsent.refresh();
+  await upkeepAbsent.refresh();
+  assert.equal(hungService.counts().readCalls, 0);
+  assert.equal(absentChainCalls, 1);
+  assert.equal(absentView.status, "not-set-up");
+  assert.equal(absentView.creationBlocked, false);
+  assert.deepEqual(coinUpkeepValue(absentView, false), { text: "Not set up" });
+
+  // 3. Chain finds a real launch without local files: coin service never called,
+  //    Settings warns Key missing because this community DID launch a coin.
+  const upkeepFound = createWeb2CoinUpkeep({
+    coin: hungService.port,
+    returned: true,
+    hasCoinStateOnDisk: async () => false,
+    checkReturnedCoinLaunch: async () => foundCoin,
+  });
+  const foundView = await upkeepFound.refresh();
+  assert.equal(hungService.counts().readCalls, 0);
+  assert.equal(foundView.status, "key-missing");
+  assert.deepEqual(ownerNeeds({ coinUpkeep: foundView } as never), ["coin-upkeep"]);
+  assert.deepEqual(coinUpkeepValue(foundView, false), { text: "Key missing", warning: true });
+});
+
+test("real createWeb2Setup + createWizardServer never waits for a silent coin service on GET /api/web2/state, times out to unknown, and coin-free asks nothing", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "wizard-coin-silent-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
@@ -374,44 +463,71 @@ test("a silent coin service never delays GET /api/web2/state, times out to expli
   assert.equal(silentCoinFree.counts().readCalls, 0);
   assert.equal(chainAsked, 0);
 
-  // 2. Live/present site with a completely silent (never-resolving) coin service:
-  //    GET /api/web2/state returns immediately without waiting for the 1.5 s deadline,
-  //    and a bounded refresh settles to explicit status "unknown" within readLimitMs.
+  // 2. Real createWeb2Setup (exposing both triggerCoinUpkeepRefresh and refreshCoinUpkeep)
+  //    mounted on the real createWizardServer with a completely silent (never-resolving)
+  //    coin service: GET /api/web2/state returns immediately without waiting for the 1.5 s
+  //    deadline, proving http.ts uses the non-blocking refresh path.
+  const wizardDir = join(dir, "wizard-live");
+  await mkdir(wizardDir, { mode: 0o700 });
+  const communityId = `0x${"bb".repeat(32)}` as const;
+  const selectionDigest = `0x${"aa".repeat(32)}` as const;
+  const sidecar = {
+    schema: "pirate.web2-signing-sidecar/1",
+    selection: {
+      grant: { schema: "pirate.owner-budget-grant/1" },
+      selectionDigest,
+      scope: { chainId: 6343, communityId, ownerWallet: OWNER },
+    },
+    custodyBindingDigest: `0x${"cc".repeat(32)}`,
+    authorization: {
+      schema: "pirate.owner-publishing-authorization/2",
+      communityId,
+      ownerWallet: OWNER,
+      policy: {
+        version: UNREGISTERED_OWNER_POLICY_VERSION,
+        sha256: UNREGISTERED_OWNER_POLICY_HASH,
+      },
+      validFrom: 1,
+      expiresAt: 9_999_999_999,
+    },
+    accepted: null,
+    attachmentPending: false,
+    attachment: null,
+  };
+  await writeFile(join(wizardDir, "web2-signing-selection.json"), JSON.stringify(sidecar) + "\n", { mode: 0o600 });
+  await writeFile(join(wizardDir, "web2-signing-sidecar.json"), JSON.stringify(sidecar) + "\n", { mode: 0o600 });
+
   const silentLive = coinDouble({ status: "live", signerAddress: SIGNER, coin: liveCoinSummary });
   silentLive.setReadHangs(true);
-  const upkeep = createWeb2CoinUpkeep({
+  const baseInputs = await wizardInputs();
+  const chainAuthority: Web2ChainAuthority = {
+    client: {} as Web2ChainAuthority["client"],
+    deployment: {
+      ...baseInputs.policy.deployment,
+      deploymentBlock: String(baseInputs.policy.deployment.deploymentBlock),
+    },
+    registrar: baseInputs.policy.registrar,
+    registrarRevision: 3n,
+    maxSafeBlockAgeSeconds: 600n,
+    now: () => BigInt(Math.floor(Date.now() / 1000)),
+    send: async () => {
+      throw new Error("unexpected_rpc");
+    },
+  };
+  const realWeb2 = await createWeb2Setup(wizardDir, {
+    ...baseInputs,
+    publishing: { chain: chainAuthority, grants: {} as never },
     coin: silentLive.port,
     hasCoinStateOnDisk: async () => true,
-    readLimitMs: 1_500,
+    coinReadLimitMs: 1_500,
   });
-
-  const makeView = (): Web2WizardView =>
-    ({
-      schema: "pirate.web2-wizard-view/1",
-      revision: 1,
-      phase: "running",
-      busy: false,
-      recipients: [],
-      coinUpkeep: upkeep.snapshot(),
-    }) as unknown as Web2WizardView;
-
-  const web2 = {
-    snapshot: () => makeView(),
-    triggerCoinUpkeepRefresh: () => upkeep.triggerRefresh(),
-    send: async (action: string) => {
-      if (action === "coin-delivery-pause") {
-        const res = await upkeep.setPaused(true);
-        return { ...makeView(), outcome: { action: "coin-delivery-pause", state: "paused", deliveryPaused: res.deliveryPaused } };
-      }
-      throw new CommunityError("unknown_web2_action", 404);
-    },
-  } as unknown as Web2Setup;
+  assert.equal(realWeb2.snapshot().publishing?.live, true);
 
   const server = createWizardServer(
     undefined,
     dir,
     { infisical: false, cloudflare: false },
-    { web2, authorizeWeb2: async () => {} },
+    { web2: realWeb2, authorizeWeb2: async () => {} },
   );
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(() => new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }));
@@ -425,13 +541,14 @@ test("a silent coin service never delays GET /api/web2/state, times out to expli
     }),
   );
 
-  // GET /api/web2/state must return immediately without waiting for the hung coin service.
+  // GET /api/web2/state must return immediately without awaiting the 1.5 s hung coin read.
   const started = Date.now();
   const immediate = await client.state();
   const elapsedMs = Date.now() - started;
   assert.ok(elapsedMs < 500, `GET /api/web2/state waited ${elapsedMs}ms for a silent coin service`);
   assert.equal(immediate.view.coinUpkeep?.status, "unknown");
   assert.equal(immediate.view.coinUpkeep?.available, false);
+  assert.ok(silentLive.counts().readCalls >= 1, "beside-it refresh must have started against the silent service");
 
   // A bounded beside-it refresh and operator actions time out cleanly to explicit "unknown" / coin_unavailable.
   const fastTimeout = createWeb2CoinUpkeep({

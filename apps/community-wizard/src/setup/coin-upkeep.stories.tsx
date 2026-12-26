@@ -175,6 +175,7 @@ export const ChainUnreachableOnReturn: Story = {
       coin={{
         ...baseLive,
         status: "unknown",
+        hasLocalState: true,
         coin: null,
         returnCheck: "chain-unreachable",
         creationBlocked: true,
