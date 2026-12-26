@@ -265,15 +265,20 @@ class PretendWorld implements CoinSendChain {
     account: Address,
     line: Hex,
     what: Hex,
+    blockNumber?: bigint,
   ): Promise<OneAtATimeLook> {
     if (this.rpcFails) throw new Error("HTTP request failed");
     const acc = account.toLowerCase();
     const ln = line.toLowerCase();
     const w = what.toLowerCase();
+    const maxBlock = blockNumber ?? this.head.number;
+    let tip = this.blocks[0]!;
     let last: Hex = zeroHash;
     let lastAt = 0n;
     let at = 0n;
     for (const b of this.blocks) {
+      if (b.number > maxBlock) break;
+      tip = b;
       for (const e of b.entries) {
         if (e.account === acc && e.line === ln) {
           last = e.what;
@@ -282,7 +287,7 @@ class PretendWorld implements CoinSendChain {
         }
       }
     }
-    return { last, lastAt, at, number: this.head.number, time: this.head.time };
+    return { last, lastAt, at, number: tip.number, time: tip.time };
   }
 
   async inspectWent(
@@ -689,7 +694,13 @@ async function seedSession(
 
 async function createEndToEndFixture(
   t: TestContext,
-  options: { coinActive?: boolean; existingDir?: string; world?: PretendWorld; very?: ReturnType<typeof createVeryHttpDouble> } = {},
+  options: {
+    coinActive?: boolean;
+    existingDir?: string;
+    world?: PretendWorld;
+    very?: ReturnType<typeof createVeryHttpDouble>;
+    deliverRateLimit?: { maxRequests: number; windowSeconds: number };
+  } = {},
 ) {
   const world = options.world ?? new PretendWorld();
   const very = options.very ?? createVeryHttpDouble();
@@ -741,6 +752,9 @@ async function createEndToEndFixture(
         sendChain: world,
       }),
     sendRecheckIntervalMs: 0,
+    ...(options.deliverRateLimit
+      ? { deliverRateLimit: options.deliverRateLimit }
+      : {}),
     veryFetch: very.fetcher,
     veryEndpoints: very.endpoints,
     palmPollPauseMs: 0,
@@ -1388,4 +1402,82 @@ test("delivery to checked wallet: on-demand, daily ceiling, pause/upgrade hold, 
     } as unknown as Pick<Fetcher, "fetch">,
   };
   await communityScheduled(downEnv, fReturned.ports);
+});
+
+test("repair 8 (worker + deliver): all five POST routes enforce 8 KiB jsonBody cap and deliver enforces per-member rate limit", { timeout: 30_000 }, async (t) => {
+  const f = await createEndToEndFixture(t, {
+    coinActive: true,
+    deliverRateLimit: { maxRequests: 2, windowSeconds: 60 },
+  });
+  await f.launchLive();
+  const s1 = await seedSession(f.db, "acct-cap-1", MEMBER_1, f.world.clock * 1000);
+  const s2 = await seedSession(f.db, "acct-cap-2", MEMBER_2, f.world.clock * 1000);
+
+  const routes = [
+    "/api/coin/palm/intents",
+    "/api/coin/palm/intents/intent_12345678/complete",
+    "/api/coin/deliver",
+    "/api/coin/send/press",
+    "/api/coin/send/status",
+  ];
+  const oversized = JSON.stringify({ pad: "x".repeat(9 * 1024) });
+
+  for (const path of routes) {
+    // > 8 KiB body -> 413 body_too_large via streaming jsonBody before reaching host socket!
+    const tooBigRes = await communityFetch(
+      new Request(`${ORIGIN}${path}`, {
+        method: "POST",
+        headers: {
+          origin: ORIGIN,
+          "content-type": "application/json",
+          cookie: s1.cookie,
+          "x-csrf-token": s1.csrf,
+        },
+        body: oversized,
+      }),
+      f.env,
+      f.ports,
+    );
+    assert.equal(tooBigRes.status, 413, `${path} must reject >8 KiB with 413`);
+    const tooBigJson = (await tooBigRes.json()) as { error: string };
+    assert.equal(tooBigJson.error, "body_too_large");
+
+    // Non-JSON content-type -> 415 json_required.
+    const wrongTypeRes = await communityFetch(
+      new Request(`${ORIGIN}${path}`, {
+        method: "POST",
+        headers: {
+          origin: ORIGIN,
+          "content-type": "text/plain",
+          cookie: s1.cookie,
+          "x-csrf-token": s1.csrf,
+        },
+        body: "{}",
+      }),
+      f.env,
+      f.ports,
+    );
+    assert.equal(wrongTypeRes.status, 415, `${path} must reject text/plain with 415`);
+    const wrongTypeJson = (await wrongTypeRes.json()) as { error: string };
+    assert.equal(wrongTypeJson.error, "json_required");
+  }
+
+  // Per-member rate limit on /api/coin/deliver: 3rd attempt in 60s returns 429
+  // coin_delivery_rate_limited with retryAfterSeconds; Member 2 stays unaffected.
+  assert.equal((await f.api("POST", "/api/coin/deliver", s1, {})).status, 409);
+  assert.equal((await f.api("POST", "/api/coin/deliver", s1, {})).status, 409);
+  const limitedDeliver = await f.api("POST", "/api/coin/deliver", s1, {});
+  assert.equal(limitedDeliver.status, 429);
+  assert.equal(limitedDeliver.body.error, "coin_delivery_rate_limited");
+  assert.ok(limitedDeliver.body.retryAfterSeconds >= 1);
+
+  const member2Deliver = await f.api("POST", "/api/coin/deliver", s2, {});
+  assert.equal(member2Deliver.status, 409);
+  assert.equal(member2Deliver.body.error, "palm_scan_needed");
+
+  // Window elapses -> Member 1 is allowed again.
+  f.world.mine(61);
+  const afterWindow = await f.api("POST", "/api/coin/deliver", s1, {});
+  assert.equal(afterWindow.status, 409);
+  assert.equal(afterWindow.body.error, "palm_scan_needed");
 });

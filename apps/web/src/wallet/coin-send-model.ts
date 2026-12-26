@@ -19,7 +19,7 @@ export interface CoinSendCall {
   readonly data: string;
 }
 
-export type CoinSendStatusKind = "checking" | "sent" | "not_sent";
+export type CoinSendStatusKind = "checking" | "sent" | "not_sent" | "unclear";
 
 export interface CoinSendRecordView {
   readonly press: string;
@@ -38,7 +38,7 @@ export interface CoinSendRecordView {
   readonly sentAt: number | null;
   readonly resultBlock: string | null;
   readonly finalized: boolean;
-  readonly changedFrom: "sent" | "not_sent" | null;
+  readonly changedFrom: "sent" | "not_sent" | "unclear" | null;
 }
 
 export interface CoinSendUnseenView {
@@ -48,6 +48,7 @@ export interface CoinSendUnseenView {
   readonly at: number;
   readonly txHash: string;
   readonly blockNumber: string;
+  readonly unclear?: boolean;
 }
 
 export interface CoinSendStatusResponse {

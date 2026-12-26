@@ -65,6 +65,8 @@ export function CoinSendFlow(props: CoinSendFlowProps) {
           onSubmitReview={() => void props.controller.submitReview()}
           onToChange={props.controller.setTo}
           onTryAgain={props.controller.tryAgainAfterNotSent}
+          onUnclearDone={props.controller.markUnclearSeenAndDone}
+          onUnclearNewSend={props.controller.markUnclearSeenAndNewSend}
           readyToday={readyToday()}
           senderAddress={props.walletAddress}
           settled={props.controller.settled()}
@@ -72,6 +74,7 @@ export function CoinSendFlow(props: CoinSendFlowProps) {
           submitting={props.controller.submitting()}
           to={props.controller.to()}
           tokens={coinOption()}
+          unclear={props.controller.unclear()}
         />
       </Show>
 

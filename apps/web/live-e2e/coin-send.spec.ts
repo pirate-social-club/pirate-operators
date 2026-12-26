@@ -389,3 +389,114 @@ test("coin Send Not sent state renders in Arabic RTL with ?lang=ar", async ({
   ).toBeVisible();
   await noHorizontalOverflow(page);
 });
+
+for (const lang of ["en", "ar"] as const) {
+  test(`coin Send unclear state renders in ${lang} at 390 px, keeps unseen on Escape, and unlocks on confirm`, async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 390, height: 844 });
+    await setupCoinPage(page);
+
+    const nowSec = Math.floor(Date.now() / 1000);
+    const unclearPress = {
+      press: `e2e-unclear-${lang}`,
+      status: "unclear",
+      chainId: 6343,
+      contract: contractAddress,
+      line: lineHash,
+      wallet: address,
+      to: recipientAddress,
+      amount: 5_000,
+      before: "0x" + "0".repeat(64),
+      what: whatChecking,
+      until: nowSec - 10,
+      calls: [],
+      txHash,
+      sentAt: nowSec - 60,
+      resultBlock: "155",
+      finalized: true,
+      changedFrom: null,
+    };
+
+    await page.route(origin + "/api/coin/**", async (route) => {
+      const url = new URL(route.request().url());
+      if (url.pathname === "/api/coin/wallet") {
+        return route.fulfill({ json: makeWallet(48_000) });
+      }
+      if (url.pathname === "/api/coin/transfers") {
+        return route.fulfill({ json: { transfers: [] } });
+      }
+      if (url.pathname === `/api/coin/picture/${pictureHash}`) {
+        return route.fulfill({
+          status: 200,
+          contentType: "image/jpeg",
+          body: tinyJpeg,
+        });
+      }
+      if (url.pathname === "/api/coin/send/status") {
+        return route.fulfill({
+          json: {
+            chainId: 6343,
+            contract: contractAddress,
+            line: lineHash,
+            open: null,
+            press: null,
+            recent: [unclearPress],
+            lastHash: whatChecking,
+            last: {
+              what: whatChecking,
+              to: null,
+              amount: null,
+              at: nowSec - 60,
+              txHash,
+              blockNumber: "155",
+              unclear: true,
+            },
+          },
+        });
+      }
+      return route.fulfill({ status: 404, json: { error: "not_found" } });
+    });
+
+    await page.goto(origin + (lang === "ar" ? "/wallet?lang=ar" : "/wallet"));
+    await page.getByRole("button", { name: /HARBOR/ }).click();
+    await page
+      .getByRole("button", { name: lang === "ar" ? "إرسال" : "Send", exact: true })
+      .click();
+
+    const dialog = page.getByRole("dialog");
+    const heading =
+      lang === "ar" ? "تحقّق من سجل محفظتك" : "Check your wallet’s history";
+    const txLine =
+      lang === "ar"
+        ? "المعاملة \u20680xeeee…eeee\u2069"
+        : "Transaction 0xeeee…eeee";
+    await expect(
+      dialog.getByRole("heading", { name: heading, exact: true }),
+    ).toBeVisible();
+    await expect(dialog.getByText(txLine, { exact: true })).toBeVisible();
+    await noHorizontalOverflow(page);
+
+    // Escape dismisses without confirming -> reopening still shows unclear.
+    await page.keyboard.press("Escape");
+    await expect(dialog).toHaveCount(0);
+    await page
+      .getByRole("button", { name: lang === "ar" ? "إرسال" : "Send", exact: true })
+      .click();
+    await expect(
+      dialog.getByRole("heading", { name: heading, exact: true }),
+    ).toBeVisible();
+
+    // Confirming with New send marks seen and opens the Send form!
+    await dialog
+      .getByRole("button", {
+        name: lang === "ar" ? "إرسال جديد" : "New send",
+        exact: true,
+      })
+      .click();
+    await expect(
+      dialog.locator('[data-coin-send-state="details"]'),
+    ).toBeVisible();
+    await noHorizontalOverflow(page);
+  });
+}

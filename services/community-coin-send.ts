@@ -8,10 +8,13 @@ import {
   authenticatedWrite,
   type AuthContext,
 } from "../packages/community/accounts.ts";
-import { exact, insist, object } from "../packages/community/common.ts";
+import { exact, insist, jsonBody } from "../packages/community/common.ts";
 
 /** Stays false on installed sites until the coin launch is approved. */
 export const COMMUNITY_COIN_SEND_ACTIVE = false;
+
+/** Maximum JSON body size accepted on all five coin-send / palm / deliver POST routes. */
+export const COIN_SEND_MAX_BODY_BYTES = 8 * 1024;
 
 const COIN_SERVICE_ORIGIN = "https://coin.internal";
 const COIN_MUTATE_TIMEOUT_MS = 35_000;
@@ -47,20 +50,6 @@ export function isCoinSendRoute(pathname: string): boolean {
     pathname === "/api/coin/send/press" ||
     pathname === "/api/coin/send/status"
   );
-}
-
-async function readOptionalJsonObject(
-  request: Request,
-): Promise<Record<string, unknown>> {
-  const text = await request.text();
-  if (text.trim() === "") return {};
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(text);
-  } catch {
-    insist(false, "invalid_json", 400);
-  }
-  return object(parsed);
 }
 
 async function callCoinService(
@@ -127,7 +116,7 @@ export async function handleCoinSendRoute(
     insist(request.method === "POST", "method_not_allowed", 405);
     const session = await authenticatedWrite(request, env.DB, context);
     assertExpectedAccount(request, session.wallet);
-    const body = await readOptionalJsonObject(request);
+    const body = await jsonBody(request, COIN_SEND_MAX_BODY_BYTES);
     exact(body, []);
     const member = session.wallet.toLowerCase();
     return await callCoinService(
@@ -145,7 +134,7 @@ export async function handleCoinSendRoute(
       insist(request.method === "POST", "method_not_allowed", 405);
       const session = await authenticatedWrite(request, env.DB, context);
       assertExpectedAccount(request, session.wallet);
-      const body = await readOptionalJsonObject(request);
+      const body = await jsonBody(request, COIN_SEND_MAX_BODY_BYTES);
       exact(body, []);
       const member = session.wallet.toLowerCase();
       return await callCoinService(
@@ -183,7 +172,7 @@ export async function handleCoinSendRoute(
     insist(request.method === "POST", "method_not_allowed", 405);
     const session = await authenticatedWrite(request, env.DB, context);
     assertExpectedAccount(request, session.wallet);
-    const body = await readOptionalJsonObject(request);
+    const body = await jsonBody(request, COIN_SEND_MAX_BODY_BYTES);
     const allowed = Object.hasOwn(body, "minCoins") ? ["minCoins"] : [];
     exact(body, allowed);
     const member = session.wallet.toLowerCase();
@@ -204,7 +193,7 @@ export async function handleCoinSendRoute(
     insist(request.method === "POST", "method_not_allowed", 405);
     const session = await authenticatedWrite(request, env.DB, context);
     assertExpectedAccount(request, session.wallet);
-    const body = await readOptionalJsonObject(request);
+    const body = await jsonBody(request, COIN_SEND_MAX_BODY_BYTES);
     const allowed = ["press", "to", "amount", "seen"];
     if (Object.hasOwn(body, "recovery")) allowed.push("recovery");
     exact(body, allowed);
@@ -230,7 +219,7 @@ export async function handleCoinSendRoute(
     insist(request.method === "POST", "method_not_allowed", 405);
     const session = await authenticatedWrite(request, env.DB, context);
     assertExpectedAccount(request, session.wallet);
-    const body = await readOptionalJsonObject(request);
+    const body = await jsonBody(request, COIN_SEND_MAX_BODY_BYTES);
     const allowed: string[] = [];
     if (Object.hasOwn(body, "press")) allowed.push("press");
     if (Object.hasOwn(body, "recovery")) allowed.push("recovery");

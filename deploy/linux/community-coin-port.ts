@@ -349,6 +349,51 @@ export class CoinCodedError extends CommunityError {
   }
 }
 
+export interface MemberRateLimit {
+  readonly maxRequests: number;
+  readonly windowSeconds: number;
+}
+
+/** Deterministic per-member sliding-window rate limiter keyed by lowercase
+ * member address and backed by the service clock (seconds). */
+export function createMemberRateLimiter(
+  limit: MemberRateLimit,
+  clock: () => number,
+  errorCode: string,
+): (member: string) => void {
+  const hits = new Map<string, number[]>();
+  return function check(member: string): void {
+    if (limit.maxRequests <= 0 || limit.windowSeconds <= 0) return;
+    const now = clock();
+    const cutoff = now - limit.windowSeconds;
+    const key = member.toLowerCase();
+    const prev = hits.get(key) ?? [];
+    let firstValid = 0;
+    while (firstValid < prev.length && prev[firstValid]! <= cutoff) {
+      firstValid++;
+    }
+    const active = firstValid > 0 ? prev.slice(firstValid) : prev;
+    if (active.length >= limit.maxRequests) {
+      hits.set(key, active);
+      const oldest = active[0]!;
+      const retryAfterSeconds = Math.max(
+        1,
+        oldest + limit.windowSeconds - now,
+      );
+      throw new CoinCodedError(errorCode, 429, { retryAfterSeconds });
+    }
+    active.push(now);
+    hits.set(key, active);
+    if (hits.size > 1024) {
+      for (const [k, entries] of hits) {
+        if (entries.length === 0 || entries[entries.length - 1]! <= cutoff) {
+          hits.delete(k);
+        }
+      }
+    }
+  };
+}
+
 /** Raised by the pre-sign / pre-send guard when delivery must abort immediately
  * (shutdown, lease loss, local pause, or upgrade hold). */
 export class CoinDeliveryAbortError extends CommunityError {

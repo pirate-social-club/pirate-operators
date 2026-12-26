@@ -25,6 +25,7 @@ import {
   type CoinTransferItem,
   type CommunityCoinOwnerPort,
   type LiveCoinSummary,
+  type MemberRateLimit,
   type Web2CoinView,
 } from "./community-coin-port.ts";
 import {
@@ -118,6 +119,16 @@ export interface CommunityCoinServiceInputs {
   oneAtATimeAddress?: Address;
   /** Optional interval for periodic unfinalized send re-checks (defaults to 5 min). */
   sendRecheckIntervalMs?: number;
+  /** Optional per-pass row cap for periodic send re-checks. */
+  sendRecheckMaxRows?: number;
+  /** Optional per-pass time budget (ms) for periodic send re-checks. */
+  sendRecheckMaxMs?: number;
+  /** Optional ms clock for deterministic periodic recheck budget tests. */
+  nowMs?: () => number;
+  /** Optional per-member rate limits (defaults match production caps). */
+  sendPressRateLimit?: MemberRateLimit;
+  sendStatusRateLimit?: MemberRateLimit;
+  deliverRateLimit?: MemberRateLimit;
   /** Optional Very configuration for coin palm verification (separate from Rewards). */
   veryAppId?: string;
   veryProvider?: RewardVerificationProvider;
@@ -241,6 +252,7 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     chainId: input.chainId,
     communityId,
     clock,
+    ...(input.nowMs ? { nowMs: input.nowMs } : {}),
     isClosed: () => closed,
     enqueue,
     existingSession,
@@ -250,6 +262,18 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
       : {}),
     ...(input.sendRecheckIntervalMs !== undefined
       ? { recheckIntervalMs: input.sendRecheckIntervalMs }
+      : {}),
+    ...(input.sendRecheckMaxRows !== undefined
+      ? { recheckMaxRows: input.sendRecheckMaxRows }
+      : {}),
+    ...(input.sendRecheckMaxMs !== undefined
+      ? { recheckMaxMs: input.sendRecheckMaxMs }
+      : {}),
+    ...(input.sendPressRateLimit
+      ? { pressRateLimit: input.sendPressRateLimit }
+      : {}),
+    ...(input.sendStatusRateLimit
+      ? { statusRateLimit: input.sendStatusRateLimit }
       : {}),
   });
   coinSend = sendController;
@@ -279,6 +303,9 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     enqueue,
     existingSession,
     delivery,
+    ...(input.deliverRateLimit
+      ? { deliverRateLimit: input.deliverRateLimit }
+      : {}),
     coinSend: sendController,
     coinPalm: palmController,
     ...(input.prepareStandaloneSend

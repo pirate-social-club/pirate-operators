@@ -48,7 +48,8 @@ export type CoinSendSheetStep =
   | "review"
   | "checking"
   | "sent"
-  | "not-sent";
+  | "not-sent"
+  | "unclear";
 
 export interface CoinSendEarlierProps {
   readonly amount: number;
@@ -59,6 +60,10 @@ export interface CoinSendEarlierProps {
 export interface CoinSendSettledProps {
   readonly amount: number;
   readonly to: string;
+}
+
+export interface CoinSendUnclearProps {
+  readonly txHash: string;
 }
 
 export interface CoinSendSheetProps {
@@ -75,6 +80,7 @@ export interface CoinSendSheetProps {
   readonly onAmountChange?: (value: string) => void;
   readonly earlier?: CoinSendEarlierProps | null;
   readonly settled?: CoinSendSettledProps | null;
+  readonly unclear?: CoinSendUnclearProps | null;
   readonly notSentAmount?: number;
   readonly notice?: string;
   readonly submitting?: boolean;
@@ -91,6 +97,8 @@ export interface CoinSendSheetProps {
   readonly onSentDone?: () => void;
   readonly onSentNewSend?: () => void;
   readonly onTryAgain?: () => void;
+  readonly onUnclearDone?: () => void;
+  readonly onUnclearNewSend?: () => void;
 }
 
 function parseNumericAmount(raw: string): number {
@@ -189,7 +197,8 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
     step() === "earlier" ||
     step() === "checking" ||
     step() === "sent" ||
-    step() === "not-sent";
+    step() === "not-sent" ||
+    step() === "unclear";
 
   return (
     <Modal
@@ -611,6 +620,49 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                   </Button>
                 </div>
               </div>
+            </Match>
+
+            <Match when={step() === "unclear" && props.unclear}>
+              {(item) => (
+                <div
+                  class="flex flex-col gap-5 py-2"
+                  data-coin-send-state="unclear"
+                  data-coin-send-tx={item().txHash}
+                >
+                  <ErrorState
+                    centered
+                    description={t("unclearSendLine", {
+                      tx: shortAddress(item().txHash),
+                    })}
+                    headingLevel="h2"
+                    title={t("unclearSend")}
+                    tone="recoverable"
+                  />
+                  <div class="flex flex-col gap-3">
+                    <Button
+                      class="w-full"
+                      onClick={() => {
+                        if (props.onUnclearNewSend) props.onUnclearNewSend();
+                        else setLocalStep("details");
+                      }}
+                      size="lg"
+                    >
+                      {t("newSend")}
+                    </Button>
+                    <Button
+                      class="w-full"
+                      onClick={() => {
+                        if (props.onUnclearDone) props.onUnclearDone();
+                        else props.onClose?.();
+                      }}
+                      size="lg"
+                      variant="outline"
+                    >
+                      {t("done")}
+                    </Button>
+                  </div>
+                </div>
+              )}
             </Match>
           </Switch>
         </div>

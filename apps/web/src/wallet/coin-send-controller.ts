@@ -33,7 +33,8 @@ export type CoinSendFlowStep =
   | "review"
   | "checking"
   | "sent"
-  | "not-sent";
+  | "not-sent"
+  | "unclear";
 
 export interface EarlierSendView {
   readonly what: string;
@@ -46,6 +47,11 @@ export interface SettledSendView {
   readonly what: string;
   readonly to: string;
   readonly amount: number;
+}
+
+export interface UnclearSendView {
+  readonly what: string;
+  readonly txHash: string;
 }
 
 export interface CoinSendControllerOptions {
@@ -74,6 +80,9 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     ownedWrite: true,
   });
   const [settled, setSettled] = createSignal<SettledSendView | null>(null, {
+    ownedWrite: true,
+  });
+  const [unclear, setUnclear] = createSignal<UnclearSendView | null>(null, {
     ownedWrite: true,
   });
   const [notSentAmount, setNotSentAmount] = createSignal<number>(0, {
@@ -129,6 +138,29 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     activeRequest = undefined;
   }
 
+  function extractUnclearView(
+    data: CoinSendStatusResponse,
+    seenHash: string,
+  ): UnclearSendView | null {
+    const lastHash = data.lastHash.toLowerCase();
+    if (lastHash === ZERO_HASH || lastHash === seenHash.toLowerCase()) {
+      return null;
+    }
+    const recentMatch = data.recent.find(
+      (r) => r.what.toLowerCase() === lastHash,
+    );
+    const isUnclear =
+      data.last?.unclear === true ||
+      (data.last !== null &&
+        (data.last.to === null || data.last.amount === null)) ||
+      recentMatch?.status === "unclear";
+    if (!isUnclear) return null;
+    return {
+      what: lastHash,
+      txHash: data.last?.txHash ?? recentMatch?.txHash ?? lastHash,
+    };
+  }
+
   function extractEarlierView(
     data: CoinSendStatusResponse,
     seenHash: string,
@@ -137,9 +169,12 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     if (lastHash === ZERO_HASH || lastHash === seenHash.toLowerCase()) {
       return null;
     }
-    const recentMatch = data.recent.find(
-      (r) => r.what.toLowerCase() === lastHash && r.status === "sent",
+    if (data.last?.unclear === true) return null;
+    const recentExact = data.recent.find(
+      (r) => r.what.toLowerCase() === lastHash,
     );
+    if (recentExact?.status === "unclear") return null;
+    const recentMatch = recentExact?.status === "sent" ? recentExact : undefined;
     const toAddr = data.last?.to ?? recentMatch?.to ?? null;
     const coins = data.last?.amount ?? recentMatch?.amount ?? null;
     const at = data.last?.at ?? recentMatch?.sentAt ?? Math.floor(nowMs() / 1000);
@@ -211,6 +246,17 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
         setStep("not-sent");
         return;
       }
+      if (tracked.status === "unclear") {
+        activeRecovery = null;
+        saveStorage({ activePress: null });
+        setUnclear({
+          what: tracked.what.toLowerCase(),
+          txHash: tracked.txHash ?? tracked.what.toLowerCase(),
+        });
+        setStep("unclear");
+        options.onRefreshWallet();
+        return;
+      }
     }
 
     // If we were polling an active press and the server didn't return a record
@@ -220,8 +266,20 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
         const done = activeRecovery;
         activeRecovery = null;
         saveStorage({ activePress: null });
-        setSettled({ what: done.what, to: done.to, amount: done.amount });
-        setStep("sent");
+        if (
+          data.last?.unclear === true ||
+          (data.last !== null &&
+            (data.last.to === null || data.last.amount === null))
+        ) {
+          setUnclear({
+            what: done.what,
+            txHash: data.last?.txHash ?? done.what,
+          });
+          setStep("unclear");
+        } else {
+          setSettled({ what: done.what, to: done.to, amount: done.amount });
+          setStep("sent");
+        }
         options.onRefreshWallet();
         return;
       }
@@ -229,7 +287,18 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
       return;
     }
 
-    // 3. No open send: if this device has not shown the latest completed send yet,
+    // 3. No open send: if this device has not confirmed an unclear finalized
+    // transaction yet, show "Check your wallet’s history" before allowing a new send.
+    const unseenUnclear = extractUnclearView(data, stored.seen);
+    if (unseenUnclear) {
+      activeRecovery = null;
+      saveStorage({ activePress: null });
+      setUnclear(unseenUnclear);
+      setStep("unclear");
+      return;
+    }
+
+    // Otherwise if this device has not shown the latest completed send yet,
     // show Screen 1 ("Sent earlier") first.
     const unseen = extractEarlierView(data, stored.seen);
     if (unseen) {
@@ -247,11 +316,11 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     setStep("details");
   }
 
-  function schedulePoll(gen: number) {
+  function schedulePoll(gen: number, delayMs?: number) {
     clearTimeout(pollTimer);
     pollTimer = setTimeout(() => {
       void pollStatus(gen);
-    }, pollMs());
+    }, delayMs ?? pollMs());
   }
 
   async function pollStatus(gen: number) {
@@ -284,8 +353,12 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
         options.onAccountChanged?.();
         return;
       }
-      // Network hiccup while checking: keep waiting and ask again.
-      schedulePoll(gen);
+      // Network hiccup or rate limit while checking: keep waiting and ask again.
+      const backoff =
+        res.retryAfterSeconds !== undefined
+          ? Math.max(pollMs(), res.retryAfterSeconds * 1000)
+          : undefined;
+      schedulePoll(gen, backoff);
       return;
     }
     applyStatusResponse(gen, res.data, "poll");
@@ -324,6 +397,7 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     setSubmitting(false);
     setEarlier(null);
     setSettled(null);
+    setUnclear(null);
 
     const stored = readStorage();
     activeRecovery = stored.activePress;
@@ -422,6 +496,30 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
       saveStorage({ seen: done.what, activePress: null });
     }
     setSettled(null);
+    setTo("");
+    setAmount("");
+    setNotice("");
+    currentPressId = newCoinSendPressId();
+    setStep("details");
+  }
+
+  function markUnclearSeenAndDone() {
+    const item = unclear();
+    if (item) {
+      saveStorage({ seen: item.what, activePress: null });
+    }
+    serial += 1;
+    clearPolling();
+    setUnclear(null);
+    setStep("closed");
+  }
+
+  function markUnclearSeenAndNewSend() {
+    const item = unclear();
+    if (item) {
+      saveStorage({ seen: item.what, activePress: null });
+    }
+    setUnclear(null);
     setTo("");
     setAmount("");
     setNotice("");
@@ -538,6 +636,17 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
       setStep("not-sent");
       return;
     }
+    if (record.status === "unclear") {
+      activeRecovery = null;
+      saveStorage({ activePress: null });
+      setUnclear({
+        what: record.what.toLowerCase(),
+        txHash: record.txHash ?? record.what.toLowerCase(),
+      });
+      setStep("unclear");
+      options.onRefreshWallet();
+      return;
+    }
 
     // Store recovery tuple BEFORE handing calls to the wallet/MOSS double.
     // From this point on, ONLY look() (/api/coin/send/status) judges Sent vs Not sent.
@@ -582,6 +691,7 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     submitting,
     earlier,
     settled,
+    unclear,
     notSentAmount,
     palm,
     openSend,
@@ -595,6 +705,8 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     markEarlierSeenAndNewSend,
     markSentSeenAndDone,
     markSentSeenAndNewSend,
+    markUnclearSeenAndDone,
+    markUnclearSeenAndNewSend,
     tryAgainAfterNotSent,
   };
 }

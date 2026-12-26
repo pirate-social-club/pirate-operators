@@ -16,10 +16,12 @@ import {
 } from "./community-coin-delivery.ts";
 import {
   classifyCoinError,
+  createMemberRateLimiter,
   isCoinNetworkUnavailable,
   liveCoinSummaryOf,
   type CoinProgramPort,
   type CoinToken,
+  type MemberRateLimit,
 } from "./community-coin-port.ts";
 import { parseDecimalWei } from "./community-coin-program-adapter.ts";
 import type { CoinPalmController } from "./community-coin-palm.ts";
@@ -27,6 +29,11 @@ import type { CoinSendController } from "./community-coin-send.ts";
 import type { CoinStorageHandle } from "./community-coin-storage.ts";
 
 export const COIN_MAX_FUTURE_SKEW_SECONDS = 600;
+
+export const COIN_DELIVER_RATE_LIMIT: MemberRateLimit = {
+  maxRequests: 10,
+  windowSeconds: 60,
+};
 
 const VALID_ACTIVITIES = new Set<Activity>(["study", "karaoke", "dance"]);
 const VALID_TOKENS = new Set<CoinToken>(["coin", "usdm", "eth"]);
@@ -139,6 +146,7 @@ export interface CoinSiteHandlersInputs {
   enqueue: <T>(fn: () => Promise<T>) => Promise<T>;
   existingSession: () => Promise<CoinSiteSession | null>;
   delivery: ReturnType<typeof createCoinDeliveryController>;
+  deliverRateLimit?: MemberRateLimit;
   coinSend?: CoinSendController;
   coinPalm?: CoinPalmController;
   prepareStandaloneSend?: (
@@ -161,6 +169,11 @@ export function createCommunityCoinSiteDispatcher(
   input: CoinSiteHandlersInputs,
 ) {
   const communityId = input.communityId.toLowerCase() as Hex;
+  const checkDeliverLimit = createMemberRateLimiter(
+    input.deliverRateLimit ?? COIN_DELIVER_RATE_LIMIT,
+    input.clock,
+    "coin_delivery_rate_limited",
+  );
 
   function assertMatchingCommunity(body: Record<string, unknown>) {
     if (
@@ -491,6 +504,7 @@ export function createCommunityCoinSiteDispatcher(
         ) {
           throw new CommunityError("amount_invalid", 400);
         }
+        checkDeliverLimit(member);
         const result = await input.enqueue(async () => {
           const session = await input.existingSession();
           if (!session || session.program.coin()?.state !== "live") {

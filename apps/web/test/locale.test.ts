@@ -131,6 +131,19 @@ test("live status locale switches to Arabic only for explicit ?lang=ar", () => {
     coinWalletMessage("ar", "notSentLine", { amount: "5,000", symbol: "HARBOR" }),
     "لم يتحرّك رصيدك من \u20685,000 $HARBOR\u2069.",
   );
+  assert.equal(
+    coinWalletMessage("en", "unclearSend"),
+    "Check your wallet’s history",
+  );
+  assert.equal(coinWalletMessage("ar", "unclearSend"), "تحقّق من سجل محفظتك");
+  assert.equal(
+    coinWalletMessage("en", "unclearSendLine", { tx: "0x1234…abcd" }),
+    "Transaction 0x1234…abcd",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "unclearSendLine", { tx: "0x1234…abcd" }),
+    "المعاملة \u20680x1234…abcd\u2069",
+  );
   assert.equal(coinWeekDays("en").length, 7);
   assert.equal(coinWeekDays("ar").length, 7);
   assert.ok(accountRestrictedSentence("ar").trim().length > 0);

@@ -768,3 +768,119 @@ test("without a MOSS double, Review never calls window.open or /api/coin/send/pr
     openSpy.mockRestore();
   }
 });
+
+test("unclear finalized transaction shows Check your wallet’s history with tx (never Sent or Not sent), requires explicit confirmation, and unlocks sending (EN and AR)", async () => {
+  const storage = makeMemoryStorage();
+  const unclearRecord = makeRecord({
+    press: "press-unclear",
+    status: "unclear",
+    what: WHAT_1,
+    calls: [],
+    txHash: TX_HASH_1,
+    sentAt: 1_794_000_050,
+    resultBlock: "155",
+    finalized: true,
+  });
+  let phase: "checking" | "unclear" = "checking";
+
+  const fetcher = vi.fn<typeof fetch>(async (input) => {
+    const url = String(input);
+    if (url === "/api/coin/wallet") return Response.json(makeWallet());
+    if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
+    if (url === "/api/coin/send/status") {
+      if (phase === "checking") {
+        const openRec = { ...unclearRecord, status: "checking" as const, finalized: false, txHash: null };
+        return Response.json(makeStatus({ open: openRec, press: openRec, recent: [openRec] }));
+      }
+      return Response.json(
+        makeStatus({
+          open: null,
+          press: unclearRecord,
+          recent: [unclearRecord],
+          lastHash: WHAT_1,
+          last: {
+            what: WHAT_1,
+            to: null,
+            amount: null,
+            at: 1_794_000_050,
+            txHash: TX_HASH_1,
+            blockNumber: "155",
+            unclear: true,
+          },
+        }),
+      );
+    }
+    return new Response("not found", { status: 404 });
+  });
+
+  const host = mount(() => (
+    <MemberWallet
+      address={ADDRESS}
+      coin={liveCoin}
+      coinFetcher={fetcher}
+      coinSendPollMs={15}
+      coinSendStorage={storage}
+      csrf="csrf-token"
+      locale="en"
+    />
+  ));
+  await flushUi();
+  await openCoinDetail(host);
+  findButton(host, "Send")!.click();
+  await flushUi();
+
+  // Checking -> unclear after finality.
+  phase = "unclear";
+  await new Promise((r) => setTimeout(r, 50));
+  await flushUi();
+
+  let dialog = document.body.querySelector('[role="dialog"]')!;
+  const stateEl = dialog.querySelector('[data-coin-send-state="unclear"]');
+  expect(stateEl).not.toBeNull();
+  expect(stateEl?.getAttribute("data-coin-send-tx")).toBe(TX_HASH_1);
+  expect(dialog.textContent).toContain("Check your wallet’s history");
+  expect(dialog.textContent).toContain("Transaction 0xcccc…cccc");
+  expect(dialog.textContent).not.toContain("Not sent");
+  expect(dialog.textContent).not.toContain("Sent earlier");
+  expect(dialog.querySelector("h2")?.textContent).toBe("Check your wallet’s history");
+
+  // Closing without confirming (Escape) does NOT mark seen!
+  expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).seen).toBe(ZERO_HASH);
+
+  // Clicking "New send" marks WHAT_1 seen and opens the Send form!
+  findButton(dialog, "New send")!.click();
+  await flushUi();
+  expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).seen).toBe(WHAT_1);
+  dialog = document.body.querySelector('[role="dialog"]')!;
+  expect(dialog.querySelector('[data-coin-send-state="details"]')).not.toBeNull();
+
+  // Arabic RTL on a fresh device (seen = 0x0) sees unseen unclear from status.last!
+  disposers.splice(0).forEach((d) => d());
+  document.body.replaceChildren();
+  const storageAr = makeMemoryStorage();
+  const hostAr = mount(() => (
+    <MemberWallet
+      address={ADDRESS}
+      coin={liveCoin}
+      coinFetcher={fetcher}
+      coinSendPollMs={15}
+      coinSendStorage={storageAr}
+      csrf="csrf-token"
+      locale="ar"
+    />
+  ));
+  await flushUi();
+  await openCoinDetail(hostAr);
+  findButton(hostAr, "إرسال")!.click();
+  await flushUi();
+
+  const dialogAr = document.body.querySelector('[role="dialog"]')!;
+  expect(dialogAr.querySelector('[data-coin-send-state="unclear"]')).not.toBeNull();
+  expect(dialogAr.textContent).toContain("تحقّق من سجل محفظتك");
+  expect(dialogAr.textContent).toContain("المعاملة \u20680xcccc…cccc\u2069");
+  expect(dialogAr.textContent).not.toContain("تم الإرسال");
+  expect(dialogAr.textContent).not.toContain("لم يتم الإرسال");
+  findButton(dialogAr, "تم")!.click();
+  await flushUi();
+  expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storageAr).seen).toBe(WHAT_1);
+});
