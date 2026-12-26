@@ -83,6 +83,24 @@ export function admittedKaraokeAdapter(options: {
     ...(options.websocketUrl ? { websocketUrl: options.websocketUrl } : {}),
     connect,
   });
+  if (options.speechService) {
+    const report = (body: object) =>
+      options.speechService!.fetch(new Request("https://api.elevenlabs.io/upgrade", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: AbortSignal.timeout(2_000),
+      })).catch(() => undefined);
+    const rawStart = adapter.start.bind(adapter);
+    adapter.start = async (input) => {
+      try { await rawStart(input); } catch (error) {
+        if (error instanceof KaraokeTokenRefusal && error.evidence.phase === "upgrade")
+          await report({ httpStatus: error.evidence.httpStatus, ...(error.evidence.code ? { code: error.evidence.code } : {}) });
+        throw error;
+      }
+      await report({ ok: true });
+    };
+  }
   if (!options.admissionRequired) return adapter;
   const start = adapter.start.bind(adapter);
   adapter.start = async (input) => {

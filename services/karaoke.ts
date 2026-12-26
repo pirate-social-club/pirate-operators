@@ -221,8 +221,16 @@ export function settle(store: Store, env: Env, ticketId: string) {
   const internal = env.SERVICE_MODE === "internal";
   if (!attempt.ended) {
     const events: [number, Status][] = [];
-    if (attempt.disconnectedAt !== null)
-      events.push([attempt.disconnectedAt + RECONNECT_WINDOW_S, "abandoned"]);
+    if (attempt.disconnectedAt !== null) {
+      const relay = store.get<KaraokeRelaySnapshot>(`audioRelay:${ticketId}`);
+      events.push([
+        relay?.terminal === "stt_reconnect_failed" &&
+        attempt.disconnectedAt < nominalEnd
+          ? attempt.disconnectedAt
+          : attempt.disconnectedAt + RECONNECT_WINDOW_S,
+        "abandoned",
+      ]);
+    }
     const stayed =
       attempt.connected ||
       (internal &&

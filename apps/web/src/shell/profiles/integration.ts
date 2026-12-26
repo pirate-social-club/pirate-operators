@@ -42,16 +42,10 @@ export function createCommunityProfileIntegration(options: {
   );
   let community = "";
   createEffect(
-    () =>
-      [
-        options.ready(),
-        options.communityId(),
-        options.identity()?.scopeKey,
-        options.identity()?.authorId,
-        options.identity()?.csrf,
-      ] as const,
-    ([ready, id]) => {
-      if (!ready || !id) {
+    () => (options.ready() && options.communityId() ? key() : ""),
+    (currentKey) => {
+      const id = options.communityId();
+      if (!currentKey || !id) {
         active?.dispose();
         active = undefined;
         setClient(undefined);
