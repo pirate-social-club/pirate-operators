@@ -972,7 +972,8 @@ for (const [screen, viewport] of Object.entries(screens)) {
       });
       const index = test.info().repeatEachIndex;
       const cdp = await page.context().newCDPSession(page);
-      await cdp.send("Emulation.setCPUThrottlingRate", { rate: 2 + index % 3 });
+      const touch = index % 2 === 1;
+      if (touch) await cdp.send("Emulation.setTouchEmulationEnabled", { enabled: true });
       const timeline: string[] = [];
       page.on("request", req => {
         if (req.url().includes("media-more-menu")) timeline.push("request More");
@@ -1004,14 +1005,31 @@ for (const [screen, viewport] of Object.entries(screens)) {
         new MutationObserver(() => state()).observe(document, { subtree: true, childList: true, attributeFilter: ["aria-expanded"] });
       });
       const remove = async (n: number) => {
-        await post(page, n).getByRole("button", { name: "More options" }).filter({ visible: true }).click();
+        const more = post(page,n).locator('[data-media-more="phone"] button');
+        if (n === 1) {
+          const {x,y} = await more.evaluate(button => new Promise<{x:number,y:number}>(resolve => {
+            const frame = () => {
+              const box = button.getBoundingClientRect();
+              const post = button.closest("article")!;
+              const video = post.querySelector("video");
+              if (post.getBoundingClientRect().top <= innerHeight * .01 && video && !video.paused && video.currentTime > 0) {
+                resolve({x:box.x + box.width/2,y:box.y + box.height/2});
+              } else requestAnimationFrame(frame);
+            };
+            frame();
+          }));
+          if (touch) {
+            await cdp.send("Input.dispatchTouchEvent",{type:"touchStart",touchPoints:[{x,y}]});
+            await cdp.send("Input.dispatchTouchEvent",{type:"touchEnd",touchPoints:[]});
+          } else await page.mouse.click(x,y);
+        } else await more.click();
         try {
           await expect(page.locator('[data-media-more-row="revoke"]').filter({ visible: true })).toBeVisible();
         } catch (error) {
-          console.log("miss", index, n, timeline.join("\n"));
+          console.log("miss", index, n, timeline.slice(-12).join("\n"));
           throw error;
         }
-        if (n === 1) console.log("first-click", index, timeline.filter(line => /scrollend|click 1 |playing 1 |pause 1 /.test(line)).map(line => line.split("{")[0]).join("; "));
+        if (n === 1) console.log("first-click", index, timeline.filter(line => /scrollend|click 1 |pointerdown 1 /.test(line)).map(line => line.split(",")[0]).join("; "));
         await page.locator('[data-media-more-row="revoke"]').filter({ visible: true }).click();
         await page.getByRole("dialog").getByRole("button", { name: "Confirm removal", exact: true }).click();
         await expect(page.getByRole("dialog")).toBeHidden();
@@ -1019,7 +1037,8 @@ for (const [screen, viewport] of Object.entries(screens)) {
       };
       await page.goto(`${site.origin}/#video-${VIDEOS[4]!.id}`);
       await plays(page, 5).toBe(true);
-      await swipe(page, 1);
+      await expect(post(page, 1)).toBeAttached();
+      await videos(page).press("ArrowDown");
       await remove(1);
       await expect(post(page, 5)).toBeInViewport({ ratio: 0.99 });
       await plays(page, 5).toBe(true);
