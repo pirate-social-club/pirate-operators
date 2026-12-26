@@ -1733,8 +1733,8 @@ test("Review 2: normal return without a saved storage key proceeds through insta
   assert.ok(planned.installPlan?.planId, "installation-prepare must succeed on a returned site before storage is connected");
 });
 
-test("Review 3: returned bucket verification requires media files when the site has media and uses config files alone only when it has none", { timeout: 60_000 }, async (t) => {
-  const makeReturnVault = async (withMedia: boolean) => {
+test("Review 3: returned bucket verification samples setup and media files across kinds and ages, excludes given-up buckets, and still recognizes the bucket when the newest videos were removed since the copy", { timeout: 60_000 }, async (t) => {
+  const makeReturnVault = async (mode: "with-media" | "no-media" | "after-gone") => {
     const dir = await mkdtemp(join(tmpdir(), "pirate-return-roots-"));
     t.after(() => rm(dir, { recursive: true, force: true }));
     await privateDirectory(dir);
@@ -1764,23 +1764,39 @@ test("Review 3: returned bucket verification requires media files when the site 
     }
     const rev1 = await preparePin(new TextEncoder().encode('{"rev":1}'), "application/json");
     const rev2 = await preparePin(new TextEncoder().encode('{"rev":2}'), "application/json");
-    const song = await preparePin(new TextEncoder().encode("song-audio-bytes"), "application/json");
+    const song = await preparePin(new TextEncoder().encode("song-audio-bytes"), "audio/mpeg");
+    const newestVideo1 = await preparePin(new TextEncoder().encode("newest-video-1"), "video/mp4");
+    const newestManifest1 = await preparePin(new TextEncoder().encode('{"video":1}'), "application/json");
+    const newestVideo2 = await preparePin(new TextEncoder().encode("newest-video-2"), "video/mp4");
+    const newestManifest2 = await preparePin(new TextEncoder().encode('{"video":2}'), "application/json");
 
     const setupDb = new DatabaseSync(join(dir, "opened/state/wizard/web2-configuration-pins/configuration-pins.sqlite"));
     setupDb.exec("CREATE TABLE setup_pins(operation_id TEXT, uri TEXT, generation INTEGER, state TEXT, created_at INTEGER)");
-    setupDb.prepare("INSERT INTO setup_pins VALUES(?,?,?,?,?)").run("rev1", rev1.uri, 2, "confirmed", 10);
+    setupDb.prepare("INSERT INTO setup_pins VALUES(?,?,?,?,?)").run("rev1", rev1.uri, 1, "confirmed", 10);
     setupDb.prepare("INSERT INTO setup_pins VALUES(?,?,?,?,?)").run("rev2", rev2.uri, 2, "confirmed", 20);
     setupDb.close();
 
-    if (withMedia) {
+    if (mode !== "no-media") {
       const pinDb = new DatabaseSync(join(dir, "opened/state/wizard/community-pin-journal/pin-journal.sqlite"));
       pinDb.exec(
         "CREATE TABLE funded_pins(operation_id TEXT PRIMARY KEY, intent_json TEXT, state TEXT, created_at INTEGER);" +
           "CREATE TABLE pin_credentials(operation_id TEXT PRIMARY KEY, generation INTEGER);" +
+          "CREATE TABLE pin_buckets_gone(through INTEGER PRIMARY KEY, noted_at INTEGER);" +
           "CREATE TABLE video_pin_removals(operation_id TEXT PRIMARY KEY, completed INTEGER);",
       );
       pinDb.prepare("INSERT INTO funded_pins VALUES(?,?,?,?)").run("song1", JSON.stringify(song), "confirmed", 5);
       pinDb.prepare("INSERT INTO pin_credentials VALUES(?,?)").run("song1", 1);
+      pinDb.prepare("INSERT INTO funded_pins VALUES(?,?,?,?)").run("vid1", JSON.stringify(newestVideo1), "confirmed", 30);
+      pinDb.prepare("INSERT INTO pin_credentials VALUES(?,?)").run("vid1", 2);
+      pinDb.prepare("INSERT INTO funded_pins VALUES(?,?,?,?)").run("man1", JSON.stringify(newestManifest1), "confirmed", 31);
+      pinDb.prepare("INSERT INTO pin_credentials VALUES(?,?)").run("man1", 2);
+      pinDb.prepare("INSERT INTO funded_pins VALUES(?,?,?,?)").run("vid2", JSON.stringify(newestVideo2), "confirmed", 40);
+      pinDb.prepare("INSERT INTO pin_credentials VALUES(?,?)").run("vid2", 2);
+      pinDb.prepare("INSERT INTO funded_pins VALUES(?,?,?,?)").run("man2", JSON.stringify(newestManifest2), "confirmed", 41);
+      pinDb.prepare("INSERT INTO pin_credentials VALUES(?,?)").run("man2", 2);
+      if (mode === "after-gone") {
+        pinDb.prepare("INSERT INTO pin_buckets_gone VALUES(?,?)").run(1, 15);
+      }
       pinDb.close();
     }
     await writeFile(
@@ -1851,31 +1867,65 @@ test("Review 3: returned bucket verification requires media files when the site 
       channel.dispose();
       await agent.close();
     });
-    return { vault, filebase, returnedTokens, rev1Cid: rev1.uri.slice(7), rev2Cid: rev2.uri.slice(7), songCid: song.uri.slice(7) };
+    return {
+      vault,
+      filebase,
+      returnedTokens,
+      rev1Cid: rev1.uri.slice(7),
+      rev2Cid: rev2.uri.slice(7),
+      songCid: song.uri.slice(7),
+      newestVideo1Cid: newestVideo1.uri.slice(7),
+      newestManifest2Cid: newestManifest2.uri.slice(7),
+    };
   };
 
-  // Site with media: songs in Bucket A, configuration files moved to Bucket B.
-  // Bucket B MUST be refused as other-bucket even though it holds both config files; Bucket A MUST pass.
-  const withMedia = await makeReturnVault(true);
-  assert.deepEqual(withMedia.returnedTokens.roots, [withMedia.songCid], "media roots alone must prove old bucket when media exists");
+  // Site with media: setup files, oldest media and newest media are all sampled.
+  // Removing the two newest videos (four pins) after the copy still recognizes the right bucket,
+  // while another bucket holding none of the site's files is refused as other-bucket.
+  const withMedia = await makeReturnVault("with-media");
+  const roots = new Set(withMedia.returnedTokens.roots ?? []);
+  assert.ok(roots.has(withMedia.rev2Cid), "setup files must be sampled alongside media");
+  assert.ok(roots.has(withMedia.songCid), "oldest song must be sampled alongside newest videos");
+  assert.ok(roots.has(withMedia.newestManifest2Cid), "newest media must still be sampled");
   withMedia.filebase.key("bucket-A");
-  withMedia.filebase.seed("bucket-A", withMedia.songCid, new TextEncoder().encode("song-audio-bytes"));
   withMedia.filebase.seed("bucket-A", withMedia.rev1Cid, new TextEncoder().encode('{"rev":1}'));
   withMedia.filebase.seed("bucket-A", withMedia.rev2Cid, new TextEncoder().encode('{"rev":2}'));
-  withMedia.filebase.key("bucket-B");
-  withMedia.filebase.seed("bucket-B", withMedia.rev1Cid, new TextEncoder().encode('{"rev":1}'));
-  withMedia.filebase.seed("bucket-B", withMedia.rev2Cid, new TextEncoder().encode('{"rev":2}'));
+  withMedia.filebase.seed("bucket-A", withMedia.songCid, new TextEncoder().encode("song-audio-bytes"));
+  // Newest two videos (vid1/man1/vid2/man2) were removed after the copy, so bucket-A no longer holds them.
+  withMedia.filebase.key("bucket-empty");
 
   assert.deepEqual(
-    await withMedia.vault.checkAndSave({ requestId: "b1".repeat(16), token: "bucket-B", baseGeneration: null }),
+    await withMedia.vault.checkAndSave({ requestId: "b1".repeat(16), token: "bucket-empty", baseGeneration: null }),
     { state: "other-bucket" },
-    "bucket B with only config files must not pass as bucket A when the site has media",
+    "another bucket with none of the site's files must be refused",
   );
   const okA = await withMedia.vault.checkAndSave({ requestId: "b2".repeat(16), token: "bucket-A", baseGeneration: null });
-  assert.equal(okA.state, "saved");
+  assert.equal(okA.state, "saved", "the real bucket must pass even when the two newest videos were removed since the copy");
+
+  // After a prior bucket (gen 1) was given up, neither gen 1 funded_pins nor gen 1 setup_pins enter roots.
+  const afterGone = await makeReturnVault("after-gone");
+  const liveRoots = new Set(afterGone.returnedTokens.roots ?? []);
+  assert.equal(liveRoots.has(afterGone.rev1Cid), false, "given-up gen 1 setup file must be excluded");
+  assert.equal(liveRoots.has(afterGone.songCid), false, "given-up gen 1 media must be excluded");
+  assert.ok(liveRoots.has(afterGone.rev2Cid), "live gen 2 setup file must be sampled");
+  assert.ok(liveRoots.has(afterGone.newestVideo1Cid), "live gen 2 media must be sampled");
+  afterGone.filebase.key("bucket-gone");
+  afterGone.filebase.seed("bucket-gone", afterGone.rev1Cid, new TextEncoder().encode('{"rev":1}'));
+  afterGone.filebase.seed("bucket-gone", afterGone.songCid, new TextEncoder().encode("song-audio-bytes"));
+  afterGone.filebase.key("bucket-live");
+  afterGone.filebase.seed("bucket-live", afterGone.rev2Cid, new TextEncoder().encode('{"rev":2}'));
+  assert.deepEqual(
+    await afterGone.vault.checkAndSave({ requestId: "b5".repeat(16), token: "bucket-gone", baseGeneration: null }),
+    { state: "other-bucket" },
+    "a given-up bucket must not match through old setup or media pins",
+  );
+  assert.equal(
+    (await afterGone.vault.checkAndSave({ requestId: "b6".repeat(16), token: "bucket-live", baseGeneration: null })).state,
+    "saved",
+  );
 
   // Site without media: config files alone prove the bucket.
-  const noMedia = await makeReturnVault(false);
+  const noMedia = await makeReturnVault("no-media");
   assert.deepEqual(new Set(noMedia.returnedTokens.roots), new Set([noMedia.rev1Cid, noMedia.rev2Cid]));
   noMedia.filebase.key("bucket-empty");
   noMedia.filebase.key("bucket-configs");

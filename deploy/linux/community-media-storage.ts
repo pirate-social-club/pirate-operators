@@ -95,6 +95,7 @@ function bucketOf(token: string) {
   return /^[!-9;-~]+:[!-9;-~]+:([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])$/.exec(text)?.[1];
 }
 const CREDENTIAL_ID = "filebase-ipfs-rpc";
+const RETURN_CHECK_BATCH_SIZE = 3;
 const fileName = (generation: number) =>
   evidenceId(CREDENTIAL_ID) + "-" + generation + ".json";
 /** Written by a return. The pin journals came back with token numbers up to
@@ -315,10 +316,17 @@ export async function createCommunityMediaStorage(
       let oldBucketGone: CipherRecord["oldBucketGone"];
       if (!list.length && lostRoots.length) {
         let seen = false;
-        for (const root of lostRoots) {
-          const held = await holdsPin(root, token, send);
-          if (held === "unavailable") return { state: "unavailable" };
-          if ((seen = held === "held")) break;
+        for (let at = 0; at < lostRoots.length; at += RETURN_CHECK_BATCH_SIZE) {
+          const results = await Promise.all(
+            lostRoots
+              .slice(at, at + RETURN_CHECK_BATCH_SIZE)
+              .map((root) => holdsPin(root, token, send)),
+          );
+          if (results.includes("held")) {
+            seen = true;
+            break;
+          }
+          if (results.includes("unavailable")) return { state: "unavailable" };
         }
         if (!seen && !oldStorageGone) return { state: "other-bucket" };
         if (!seen) oldBucketGone = { notRemoved: input.openRemovals?.() ?? [] };

@@ -1465,3 +1465,146 @@ test("a removal that was already sent ends by itself with the real answer for a 
   assert.equal((await f.run(post, true)).status, 200);
   assert.equal(f.provider.lookups, lookups);
 });
+
+// Ways to fail: a returned site samples only the newest three rows so removing
+// the two newest videos after the copy falsely refuses its own bucket; it asks
+// for roots one by one or all at once; or an unanswered provider check is
+// treated as "other-bucket" and offers "Old storage is gone".
+test("after a return the site samples across kinds and ages, checks a few at a time, and treats an unanswered provider as try again", async (t) => {
+  const f = await setup(t);
+  const root = dirname(dirname(dirname(f.journalPath)));
+  const at = (...parts: string[]) => join(root, "return-sampled", ...parts);
+  for (const sub of [
+    "opened/state/wizard/community-pin-journal",
+    "opened/keys",
+    "opened/setup/public",
+    "state/maintenance",
+    "state/data",
+    "state/plans",
+    "state/wizard",
+    "state/service",
+    "keys",
+    "setup/public",
+  ]) {
+    await mkdir(at(sub), { recursive: true, mode: 0o700 });
+  }
+  const db = new DatabaseSync(at("opened/state/wizard/community-pin-journal/pin-journal.sqlite"));
+  db.exec(
+    "CREATE TABLE funded_pins(operation_id TEXT PRIMARY KEY, intent_json TEXT, state TEXT, created_at INTEGER);" +
+      "CREATE TABLE pin_credentials(operation_id TEXT PRIMARY KEY, generation INTEGER);" +
+      "CREATE TABLE video_pin_removals(operation_id TEXT PRIMARY KEY, completed INTEGER);",
+  );
+  const videos: { videoCid: string; manifestCid: string }[] = [];
+  for (let i = 1; i <= 6; i++) {
+    const vid = await preparePin(new TextEncoder().encode(`video-bytes-${i}`), "video/mp4");
+    const man = await preparePin(new TextEncoder().encode(JSON.stringify({ video: i })), "application/json");
+    db.prepare("INSERT INTO funded_pins VALUES(?,?,?,?)").run(`vid-${i}`, JSON.stringify(vid), "confirmed", i * 10);
+    db.prepare("INSERT INTO pin_credentials VALUES(?,?)").run(`vid-${i}`, 1);
+    db.prepare("INSERT INTO funded_pins VALUES(?,?,?,?)").run(`man-${i}`, JSON.stringify(man), "confirmed", i * 10 + 1);
+    db.prepare("INSERT INTO pin_credentials VALUES(?,?)").run(`man-${i}`, 1);
+    videos.push({ videoCid: vid.uri.slice(7), manifestCid: man.uri.slice(7) });
+  }
+  db.close();
+  await writeFile(
+    at("opened/state/wizard/web2-wizard-original.json"),
+    JSON.stringify({
+      schema: "pirate.web2-wizard-original/1",
+      revision: 1,
+      phase: "running",
+      enrollment: { operations: [{ kind: "registration", state: "consumed" }] },
+    }),
+    { mode: 0o600 },
+  );
+  await writeFile(at("opened/setup/public/identities.json"), "{}", { mode: 0o600 });
+  await placeCommunityReturn({
+    opened: at("opened"),
+    copySha256: "b".repeat(64),
+    state: at("state"),
+    keys: at("keys"),
+    setup: at("setup"),
+  });
+
+  const returnedTokens = JSON.parse(
+    await readFile(at("state/wizard/community-media-vault/returned-tokens.json"), "utf8"),
+  ) as { roots: string[] };
+  assert.equal(returnedTokens.roots.length, 12, "a fair number of files across kinds and ages must be sampled");
+  assert.ok(returnedTokens.roots.includes(videos[0]!.videoCid), "oldest video must be sampled");
+  assert.ok(returnedTokens.roots.includes(videos[0]!.manifestCid), "oldest manifest must be sampled");
+  assert.ok(returnedTokens.roots.includes(videos[5]!.videoCid), "newest video must be sampled");
+  assert.ok(returnedTokens.roots.includes(videos[5]!.manifestCid), "newest manifest must be sampled");
+
+  // Simulate removing the two newest videos (4 pins) after the copy.
+  const surviving = new Set(
+    videos.slice(0, 4).flatMap((v) => [v.videoCid, v.manifestCid]),
+  );
+  let active = 0;
+  let maxConcurrent = 0;
+  let askedRoots: string[] = [];
+  let failOnCall = 0;
+  const resetTrace = (failAt = 0) => {
+    active = 0;
+    maxConcurrent = 0;
+    askedRoots = [];
+    failOnCall = failAt;
+  };
+  const send = async (request: Request): Promise<Response> => {
+    const url = new URL(request.url);
+    const token = request.headers.get("authorization")?.slice("Bearer ".length) ?? "";
+    if (url.pathname === "/api/v0/pin/ls" && !url.searchParams.has("arg")) {
+      return filebasePinLs(url, []);
+    }
+    const arg = url.searchParams.get("arg") ?? "";
+    askedRoots.push(arg);
+    const callNo = askedRoots.length;
+    active++;
+    maxConcurrent = Math.max(maxConcurrent, active);
+    try {
+      // Yield across a microtask + timer so concurrent batch calls overlap deterministically without waiting in real time.
+      await Promise.resolve();
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      if (failOnCall > 0 && callNo === failOnCall) {
+        return new Response("provider down", { status: 503 });
+      }
+      if (token === "same-bucket" && surviving.has(arg)) {
+        return filebasePinLs(url, [arg]);
+      }
+      return filebaseMissing(arg);
+    } finally {
+      active--;
+    }
+  };
+
+  const vault = await openCommunityMediaVault({
+    stateRoot: at("state/wizard"),
+    lease: f.lease,
+    channel: f.channel,
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId,
+    send,
+  });
+  t.after(() => vault.dispose());
+
+  // Provider outage on a later batch (after batch 1 returned missing) must say "unavailable" (try again), never "other-bucket".
+  resetTrace(5);
+  assert.deepEqual(await save(vault, "wrong-bucket", null), { state: "unavailable" });
+  assert.equal(askedRoots.length, 6, "must stop after the batch where the provider failed");
+  assert.ok(maxConcurrent > 1 && maxConcurrent <= 3, `expected small batch concurrency 2..3, got ${maxConcurrent}`);
+
+  // Even with oldStorageGone=true, an unanswered provider must never commit oldBucketGone.
+  resetTrace(5);
+  assert.deepEqual(await save(vault, "wrong-bucket", null, true), { state: "unavailable" });
+  assert.equal(await vault.activeGeneration(), null);
+
+  // Only when all 12 sampled files definitely report missing does the site return "other-bucket".
+  resetTrace(0);
+  assert.deepEqual(await save(vault, "wrong-bucket", null), { state: "other-bucket" });
+  assert.equal(askedRoots.length, 12, "must check every sampled root before refusing as other-bucket");
+  assert.ok(maxConcurrent > 1 && maxConcurrent <= 3, `expected small batch concurrency 2..3, got ${maxConcurrent}`);
+  assert.equal(await vault.activeGeneration(), null);
+
+  // The real bucket (missing the two newest videos removed after the copy) succeeds on the first small batch.
+  resetTrace(0);
+  assert.deepEqual(await save(vault, "same-bucket", null), { state: "saved", generation: 1, recovered: false });
+  assert.equal(askedRoots.length, 3, "must stop after the first small batch finds a surviving file");
+});
