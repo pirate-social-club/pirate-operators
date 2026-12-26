@@ -6,6 +6,7 @@ import { flush } from "solid-js";
 import { userEvent } from "storybook/test";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { mediaClient } from "../src/media/client.ts";
+import { askBeforeLeaving, liveHolds } from "../src/live/live-hold.ts";
 import {
   captureCommunityOwner,
   fileHash,
@@ -700,3 +701,119 @@ test("mobile composer preview and Use each issue one proof via readMobileSong an
   expect(fallbackSongReader).not.toHaveBeenCalled();
   expect(fallbackGuide).not.toHaveBeenCalled();
 }, 20_000);
+
+test("Back and browser navigation confirm before discarding a recorded video in English and Arabic", async () => {
+  const findButton = (root: ParentNode, label: string) =>
+    [...root.querySelectorAll("button")].find(
+      (b) => b.getAttribute("aria-label") === label || b.textContent?.trim() === label,
+    );
+  const waitButton = (root: ParentNode, label: string) =>
+    vi.waitFor(() => {
+      const found = findButton(root, label);
+      expect(found, `button ${label}`).toBeTruthy();
+      return found!;
+    }, { timeout: 5_000 });
+  const recordIntoReview = async (host: HTMLElement) => {
+    await userEvent.click(await waitButton(host, "Next"));
+    await userEvent.click(await waitButton(host, "Start recording"));
+    await userEvent.click(await waitButton(host, "Stop recording"));
+    await waitButton(host, "Back to capture");
+    await waitButton(host, "Post");
+  };
+
+  // English: UI Back and browser Back (askBeforeLeaving) keep the take until Discard.
+  const recordingStory = stories.Recording as {
+    beforeEach: () => () => void;
+    render: () => ReturnType<typeof document.createElement>;
+  };
+  const restorePhone = recordingStory.beforeEach();
+  disposers.push(restorePhone);
+  const host = document.createElement("div");
+  document.body.append(host);
+  const disposeEn = render(() => recordingStory.render(), host);
+  disposers.push(disposeEn);
+
+  await recordIntoReview(host);
+  expect(liveHolds()).toBe(true);
+
+  await userEvent.click(await waitButton(host, "Back to capture"));
+  const enDialog = await vi.waitFor(() => {
+    const node = document.querySelector<HTMLElement>('[role="dialog"][aria-label="Discard this video?"]');
+    expect(node).toBeTruthy();
+    return node!;
+  }, { timeout: 5_000 });
+  expect(enDialog.textContent).toContain("Discard this video?");
+  expect(findButton(enDialog, "Keep")).toBeTruthy();
+  expect(findButton(enDialog, "Discard")).toBeTruthy();
+
+  // Keep leaves the recorded video on Review.
+  await userEvent.click(findButton(enDialog, "Keep")!);
+  await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="Discard this video?"]')).toBeNull(), { timeout: 5_000 });
+  expect(findButton(host, "Post")).toBeTruthy();
+  expect(liveHolds()).toBe(true);
+
+  // Browser Back / in-app navigation goes through the same confirmation dialog.
+  expect(askBeforeLeaving()).toBe(true);
+  const navDialog = await vi.waitFor(() => {
+    const node = document.querySelector<HTMLElement>('[role="dialog"][aria-label="Discard this video?"]');
+    expect(node).toBeTruthy();
+    return node!;
+  }, { timeout: 5_000 });
+  await userEvent.click(findButton(navDialog, "Keep")!);
+  await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="Discard this video?"]')).toBeNull(), { timeout: 5_000 });
+  expect(findButton(host, "Post")).toBeTruthy();
+
+  // Discard returns to capture and drops the hold.
+  await userEvent.click(await waitButton(host, "Back to capture"));
+  const confirmDialog = await vi.waitFor(() => {
+    const node = document.querySelector<HTMLElement>('[role="dialog"][aria-label="Discard this video?"]');
+    expect(node).toBeTruthy();
+    return node!;
+  }, { timeout: 5_000 });
+  await userEvent.click(findButton(confirmDialog, "Discard")!);
+  await waitButton(host, "Start recording");
+  expect(liveHolds()).toBe(false);
+  disposeEn();
+  host.remove();
+
+  // Arabic: ?lang=ar renders RTL confirmation copy and Discard on browser Back releases hold.
+  const originalHref = location.href;
+  history.replaceState(null, "", "/?lang=ar");
+  try {
+    const arHost = document.createElement("div");
+    document.body.append(arHost);
+    const disposeAr = render(() => recordingStory.render(), arHost);
+    disposers.push(disposeAr);
+
+    await recordIntoReview(arHost);
+    expect(liveHolds()).toBe(true);
+
+    expect(askBeforeLeaving()).toBe(true);
+    const arDialog = await vi.waitFor(() => {
+      const node = document.querySelector<HTMLElement>('[role="dialog"][aria-label="تجاهل هذا الفيديو؟"]');
+      expect(node).toBeTruthy();
+      return node!;
+    }, { timeout: 5_000 });
+    expect(arDialog.getAttribute("dir")).toBe("rtl");
+    expect(arDialog.querySelector('[lang="ar"]')).toBeTruthy();
+    expect(findButton(arDialog, "إبقاء")).toBeTruthy();
+    expect(findButton(arDialog, "تجاهل")).toBeTruthy();
+
+    await userEvent.click(findButton(arDialog, "إبقاء")!);
+    await vi.waitFor(() => expect(document.querySelector('[role="dialog"][aria-label="تجاهل هذا الفيديو؟"]')).toBeNull(), { timeout: 5_000 });
+    expect(findButton(arHost, "Post")).toBeTruthy();
+
+    expect(askBeforeLeaving()).toBe(true);
+    const arExitDialog = await vi.waitFor(() => {
+      const node = document.querySelector<HTMLElement>('[role="dialog"][aria-label="تجاهل هذا الفيديو؟"]');
+      expect(node).toBeTruthy();
+      return node!;
+    }, { timeout: 5_000 });
+    await userEvent.click(findButton(arExitDialog, "تجاهل")!);
+    await vi.waitFor(() => expect(liveHolds()).toBe(false), { timeout: 5_000 });
+    disposeAr();
+    arHost.remove();
+  } finally {
+    history.replaceState(null, "", originalHref);
+  }
+}, 25_000);

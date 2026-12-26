@@ -529,6 +529,7 @@ export function useCommunityVideoFlow(props: VideoFlowProps) {
     playLive,
     record,
     file,
+    recorded: () => model().takeSoundtrack !== null,
     submittedFromReview: () => model().submittedFromReview,
     busy,
     error: () => model().error,

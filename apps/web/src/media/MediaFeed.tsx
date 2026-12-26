@@ -436,10 +436,23 @@ export function MediaFeed(props: {
     const seen = reset ? new Set<string>() : new Set(items().map(({ id }) => id));
     let found: readonly MediaFeedItem[] = [],
       linked: MediaFeedItem | undefined,
+      placed: MediaFeedItem | undefined,
+      feedDone = false,
       end: "stopped" | "failed" = "stopped";
     // Both leave at once; the list alone does not stand in for a lost answer.
     const link = first && unlinked && props.linked ? readLinked(props.linked) : undefined;
-    link?.catch(() => undefined);
+    const earlyLink = Boolean(link && (!openAt || openAt === props.linked));
+    link?.then(
+      (got) => {
+        const one = got[0];
+        if (!earlyLink || !one || gone || readGen !== generation || feedDone) return;
+        placed = one;
+        unlinked = false;
+        linkSeen = true;
+        setItems([one]);
+      },
+      () => undefined,
+    );
     try {
       for (let n = 0; n < PAGES && cursor !== null && !found.length; n++) {
         const page = await props.client.feed(cursor);
@@ -451,6 +464,7 @@ export function MediaFeed(props: {
       if (gone || readGen !== generation) return;
       end = "failed";
     }
+    feedDone = true;
     try {
       linked = (await link)?.[0];
       if (gone || readGen !== generation) return;
@@ -475,12 +489,20 @@ export function MediaFeed(props: {
       }
     }
     busy = false;
-    const next = linked ? [linked, ...found.filter(({ id }) => id !== linked.id)] : found;
-    setItems((before) => (reset ? next : [...before, ...next]));
+    let rest: readonly MediaFeedItem[] = [];
+    if (placed) {
+      rest = found.filter(({ id }) => id !== placed!.id);
+      if (rest.length) setItems((before) => [...before, ...rest]);
+    } else {
+      const next = linked ? [linked, ...found.filter(({ id }) => id !== linked.id)] : found;
+      setItems((before) => (reset ? next : [...before, ...next]));
+    }
     setHasMore(cursor !== null);
     setReading(end);
     if (first && asked && end !== "failed" && cursor !== undefined)
       props.kept?.keep(asked, { items: found, cursor });
+    if (placed && !rest.length && end !== "failed" && cursor !== null)
+      void read();
   }
   /** The linked video, or nothing if it cannot be watched: then this says so,
    * and the others are there. Any other failure is thrown. */

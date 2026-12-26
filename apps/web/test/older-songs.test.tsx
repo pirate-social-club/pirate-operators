@@ -40,6 +40,8 @@ let all: number[], pages: string[], failing: boolean, signedIn: boolean, operato
 let withdrawVideos: number | "fail", withdrawReads: number;
 /** Videos by the time of the songs around them, newest first, two on a page. */
 let clips: number[], clipPages: string[], refuseClips: string | undefined;
+let videoHome: boolean, studyEnabled: boolean, lookedUpSongs: string[];
+let clipSongPostId: ((at: number) => string | undefined) | undefined;
 const clipId = (at: number) => `00000000-0000-4000-8000-${String(at * 10).padStart(12, "0")}`;
 let dispose: (() => void) | undefined, host: HTMLElement;
 const ends = new Set<{ node: Element; tell: (near: boolean) => void }>();
@@ -75,6 +77,14 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
     all = all.filter((n) => postId(n) !== withdrawn[1]);
     return Response.json({});
   }
+  const oneSong = /^\/api\/public\/posts\/(0x[0-9a-f]{64})$/.exec(url.pathname);
+  if (oneSong) {
+    lookedUpSongs.push(oneSong[1]!);
+    const found = all.find((n) => postId(n) === oneSong[1]);
+    return found !== undefined
+      ? Response.json(song(found))
+      : Response.json({ error: "not_found" }, { status: 404 });
+  }
   if (url.pathname === "/api/public/authors") {
     const ids = url.searchParams.get("ids")!.split(",");
     asked.push(ids);
@@ -91,11 +101,12 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
         creator: null, pendingConnection: null, publicResults: "on", publisher: false, operator }) : Response.json({ error: "session_required" }, { status: 401 });
     case "/.well-known/pirate-client.json":
       return Response.json({ schema: "pirate.community-client-config/1", communityId: id, canonicalOrigin: location.origin,
-        apiBase: "/api", protocolVersions: [5], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [] });
+        apiBase: "/api", protocolVersions: [5], defaultLanguage: "en", supportedLanguages: ["en"], mirrors: [],
+        ...(videoHome ? { publicVideo: true } : {}) });
     case "/api/public/community": return Response.json(feed);
     case "/api/feed": return Response.json({ schema: "pirate.community-feed/1", ...feed });
     case "/api/capabilities":
-      return Response.json({ schema: "pirate.community-capabilities/1", signIn: true, ...(clips.length ? { publicVideo: true } : {}), learningServiceMode: "internal", policyVersion: "x" });
+      return Response.json({ schema: "pirate.community-capabilities/1", signIn: true, ...(clips.length ? { publicVideo: true } : {}), ...(studyEnabled ? { study: true } : {}), learningServiceMode: "internal", policyVersion: "x" });
     case "/api/media/feed": {
       const cursor = url.searchParams.get("cursor") ?? "0", from = Number(cursor);
       clipPages.push(cursor);
@@ -105,6 +116,7 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
       }
       return Response.json({ version: MEDIA_VERSION, items: clips.slice(from, from + 2).map((at) => ({
         id: clipId(at), authorId: author, songKey: id, songRevision: 1, title: `Clip at ${at}`, durationMs: 4000,
+        ...(clipSongPostId?.(at) ? { songPostId: clipSongPostId(at) } : {}),
         readyAt: at * 1_000_000, playbackUrl: `/api/media/${clipId(at)}/playback` })),
         cursor: from + 2 < clips.length ? String(from + 2) : null });
     }
@@ -142,6 +154,10 @@ beforeEach(() => {
   clips = [];
   clipPages = [];
   refuseClips = undefined;
+  videoHome = false;
+  studyEnabled = false;
+  lookedUpSongs = [];
+  clipSongPostId = undefined;
   failing = signedIn = operator = false;
   withdrawVideos = 0;
   withdrawReads = 0;
@@ -154,7 +170,9 @@ afterEach(() => {
   dispose = undefined;
   ends.clear();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   document.body.replaceChildren();
+  history.replaceState(null, "", "/");
 });
 
 test("the community page goes on when somebody scrolls to its end", async () => {
@@ -438,4 +456,59 @@ test("the author's page reads on by itself", async () => {
   expect(asked).toEqual([null]);
   scroll(true);
   await soon(() => expect(asked).toEqual([null, "2", "4"]));
+});
+
+test("an older video on Home shows practice buttons without pre-fetching and looks up its one song on tap", async () => {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: false,
+    media: query,
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+
+  videoHome = true;
+  studyEnabled = true;
+  clips = [2, 1];
+  clipSongPostId = (at) => postId(at);
+  await open("/#/");
+
+  await soon(() => {
+    expect(host.querySelector(`[data-media-post="${clipId(2)}"]`)).toBeTruthy();
+    expect(host.querySelector(`[data-media-post="${clipId(2)}"] button[data-feed-action="study"]`)).toBeTruthy();
+    expect(host.querySelector(`[data-media-post="${clipId(2)}"] button[data-feed-action="karaoke"]`)).toBeTruthy();
+  });
+  // No per-video lookup runs before a tap.
+  await quiet();
+  expect(lookedUpSongs).toEqual([]);
+
+  // Tapping the song opens that song via the single-song lookup instead of Community.
+  host.querySelector<HTMLButtonElement>(`[data-media-post="${clipId(2)}"] button[data-feed-action="song"]`)!.click();
+  await soon(() => {
+    expect(location.hash).toBe(`#song-${postId(2)}`);
+    expect(lookedUpSongs).toEqual([postId(2)]);
+    expect(host.textContent).toContain("Song number 2.");
+  });
+
+  // Tapping Study on another older song looks up only that song and opens Study.
+  dispose?.();
+  dispose = undefined;
+  document.body.replaceChildren();
+  signedIn = true;
+  lookedUpSongs = [];
+  clips = [1];
+  clipSongPostId = () => postId(1);
+  await open("/#/");
+
+  await soon(() => {
+    expect(host.querySelector(`[data-media-post="${clipId(1)}"] button[data-feed-action="study"]`)).toBeTruthy();
+  });
+  expect(lookedUpSongs).toEqual([]);
+  host.querySelector<HTMLButtonElement>(`[data-media-post="${clipId(1)}"] button[data-feed-action="study"]`)!.click();
+  await soon(() => {
+    expect(lookedUpSongs).toEqual([postId(1)]);
+    expect(new URL(location.href).searchParams.get("study")).toBe(postId(1));
+  });
 });

@@ -476,9 +476,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   let lastLocation = location.href;
   let pendingLearning: { href: string; from: string } | undefined;
   let pendingSignInLearning: { href: string; from: string } | undefined;
+  let learningLookup = 0;
   function clearPendingLearning() {
     pendingLearning = undefined;
     pendingSignInLearning = undefined;
+    learningLookup++;
   }
   const sessionReady = () => sessionStatus() !== "pending";
   // A changed route disposes the old order and wallet listeners. Who is signed
@@ -691,7 +693,19 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setStudying(null); setSinging(null); setStudyLesson(undefined); setOpening(false);
     const next = withoutActivity(new URL(location.href));
     next.hash = "#/publish";
-    history.pushState(null, "", next);
+    navDepth += 1;
+    history.pushState(
+      {
+        pirateNav: {
+          version: 1,
+          origin: location.origin,
+          index: navDepth,
+          canBackInApp: true,
+        } satisfies PirateNavState,
+      },
+      "",
+      next,
+    );
     lastLocation = location.href;
     setFragment(location.hash);
     setView("publish");
@@ -1032,14 +1046,21 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       location.assign(fragmentNavigationHref(href, new URL(location.href)));
       return;
     }
+    const tap = ++learningLookup;
     const song = feed()?.posts.find(
       (item) => item.manifest.postId === requested.postId,
     );
     if (!song && feed() && mayBeOlderSong(requested.postId)) {
       const from = location.href;
       void readLinkedSong(requested.postId).then(
-        (shown) => { if (shown && from === location.href) navigateLearning(href); },
-        () => {},
+        (shown) => {
+          if (shown && tap === learningLookup && from === location.href)
+            navigateLearning(href);
+        },
+        () => {
+          if (tap === learningLookup && from === location.href)
+            toast.error("Couldn’t open that song. Try again.");
+        },
       );
       return;
     }
@@ -1134,12 +1155,28 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const [accountInDoubt, setAccountInDoubt] = createSignal(false);
   /** A later read takes the place of this one, so whoever waits, waits for it.
    * `keep: false` is for a sign-in that has just replaced the old session. */
-  async function refreshSession(options?: { keep?: boolean }) {
+  async function refreshSession(options?: {
+    keep?: boolean;
+    timeoutMs?: number;
+    retryOnTimeout?: boolean;
+    signal?: AbortSignal;
+  }) {
     let read = (newestRead = readSession(options));
     await read;
     while (read !== newestRead) await (read = newestRead);
   }
-  async function readSession({ keep = true } = {}) {
+  async function readSession({
+    keep = true,
+    timeoutMs,
+    retryOnTimeout = false,
+    signal,
+  }: {
+    keep?: boolean;
+    timeoutMs?: number;
+    retryOnTimeout?: boolean;
+    signal?: AbortSignal;
+  } = {}) {
+    if (signal?.aborted) return;
     const request = ++sessionRead;
     const before = session();
     let next: CommunitySessionView | null = null;
@@ -1148,22 +1185,82 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     let unread = false;
     // An unanswered first read must not leave the page waiting. A practice link
     // brings its own signal, and a known session is never dropped for being slow.
-    const limit = !opening() && !before && sessionStatus() !== "ready"
-      ? new AbortController() : undefined;
-    const timer = limit && setTimeout(() => limit.abort(), readBudgetMs);
+    const budget =
+      timeoutMs ??
+      (!opening() && !before && sessionStatus() !== "ready"
+        ? readBudgetMs
+        : undefined);
+    const readOnce = async (): Promise<"ok" | "timeout"> => {
+      if (opening() && timeoutMs === undefined) {
+        const result = await get<CommunitySessionView>("/api/session", firstRead);
+        if (result?.authenticated === true) next = result;
+        return "ok";
+      }
+      if (budget === undefined) {
+        const result = await get<CommunitySessionView>("/api/session");
+        if (result?.authenticated === true) next = result;
+        return "ok";
+      }
+      const limit = new AbortController();
+      let timedOut = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      let onCancel: (() => void) | undefined;
+      const stopped = new Promise<never>((_, reject) => {
+        if (signal) {
+          onCancel = () => {
+            limit.abort(signal.reason);
+            reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+          };
+          if (signal.aborted) {
+            onCancel();
+            return;
+          }
+          signal.addEventListener("abort", onCancel, { once: true });
+        }
+        timer = setTimeout(() => {
+          timedOut = true;
+          const error = new DOMException("The request timed out.", "TimeoutError");
+          limit.abort(error);
+          reject(error);
+        }, budget);
+      });
+      const pending = get<CommunitySessionView>("/api/session", {
+        signal: limit.signal,
+      });
+      pending.catch(() => undefined);
+      try {
+        const result = await Promise.race([pending, stopped]);
+        if (result?.authenticated === true) next = result;
+        return "ok";
+      } catch (failure) {
+        if (!limit.signal.aborted) limit.abort();
+        if (timedOut && !signal?.aborted) return "timeout";
+        throw failure;
+      } finally {
+        clearTimeout(timer);
+        if (signal && onCancel) signal.removeEventListener("abort", onCancel);
+      }
+    };
     try {
-      const result = await get<CommunitySessionView>("/api/session",
-        opening() ? firstRead : limit && { signal: limit.signal });
-      if (result?.authenticated === true) next = result;
+      let outcome = await readOnce();
+      if (
+        outcome === "timeout" &&
+        retryOnTimeout &&
+        request === sessionRead &&
+        !signal?.aborted
+      ) {
+        outcome = await readOnce();
+      }
+      if (outcome === "timeout") unread = true;
     } catch (failure) {
+      if (signal?.aborted) return;
       const status = failure instanceof CommunityRequestError ? failure.status : 0;
       // A refused session is a signed-out one. The refusal is decided from the
       // headers alone, so the body's code is never read.
       confirmedAnonymous = status === 401 || status === 403;
       unread = !confirmedAnonymous;
-    } finally {
-      clearTimeout(timer);
     }
+    if (signal?.aborted) return;
     if (request !== sessionRead) {
       if (next && before && request > appliedRead &&
         (next.authorId !== before.authorId || next.mossAddress !== before.mossAddress))
@@ -1577,7 +1674,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setError(false);
     setLoadError(null);
     if (!capabilities()) setCapabilitiesReady(false);
-    const sessionTask = refreshSession();
+    const sessionTask = refreshSession(
+      settling()
+        ? { timeoutMs: SIGN_IN_REQUEST_TIMEOUT_MS, retryOnTimeout: true }
+        : undefined,
+    );
     void refreshCapabilities(gen);
     if (!capabilities()) void readOpeningCapabilities(gen);
     try {
@@ -1809,7 +1910,15 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const minAppliedRead = sessionRead + 1;
     const chainWaitingAtRead = chainWaiting();
     const chainRecoveriesAtRead = chainRecoveries;
-    await signInGuard.awaitActive(attempt, refreshSession({ keep: false }));
+    await signInGuard.awaitActive(
+      attempt,
+      refreshSession({
+        keep: false,
+        timeoutMs: SIGN_IN_REQUEST_TIMEOUT_MS,
+        retryOnTimeout: true,
+        signal: signInGuard.signal(attempt),
+      }),
+    );
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     const current = session();
     if (!current) throw new Error("Couldn’t sign in. Try again.");

@@ -1158,7 +1158,7 @@ test(
           assert.equal(feed.version, MEDIA_VERSION);
           assert.deepEqual(feed.items.map(item => item.id).sort(), ids.slice().sort());
           assert.deepEqual(feed.items.filter(item => item.id === id), [{
-            id, songKey: receipt.songKey, songRevision: receipt.songRevision,
+            id, songPostId: blockedSong.post.postId, songKey: receipt.songKey, songRevision: receipt.songRevision,
             title: blockedSong.post.title, readyAt: receipt.readyAt,
             durationMs: receipt.rendition.durationMs,
             playbackUrl: `/api/media/${id}/playback`,

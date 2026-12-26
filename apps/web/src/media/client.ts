@@ -192,7 +192,7 @@ export function mediaClient(
     retryPath?: string,
   ): Promise<T> {
     const outer = bound(init.signal ?? undefined);
-    if (credentials !== "same-origin" || init.method === "PUT")
+    if (init.method === "PUT")
       return send(path, { ...init, signal: outer }, credentials);
     let timedOut = false;
     const once = async (target: string, req: RequestInit) => {
@@ -207,7 +207,7 @@ export function mediaClient(
     };
     try { return await once(path, init); }
     catch (error) {
-      if (timedOut && !outer?.aborted)
+      if (credentials === "same-origin" && timedOut && !outer?.aborted)
         return once(retryPath ?? path, retryPath ? { headers: init.headers } : init);
       throw error;
     }

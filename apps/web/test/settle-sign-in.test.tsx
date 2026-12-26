@@ -116,6 +116,7 @@ let server: {
   defaultCapabilities: CapabilitiesReply;
   sessionQueue: SessionReply[];
   defaultSession: SessionReply;
+  sessionSignals: (AbortSignal | null | undefined)[];
   challengeQueue: Array<{ status: number; error: string }>;
   challengeAddresses: string[];
   challengeSignals: (AbortSignal | null | undefined)[];
@@ -200,6 +201,7 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
     return Response.json({ schema: "pirate.reward-offers/1", offers: [] });
   }
   if (url.pathname === "/api/session") {
+    server.sessionSignals.push(init?.signal);
     const reply = server.sessionQueue.shift() ?? server.defaultSession;
     if (typeof reply === "number") {
       return Response.json({ error: "session_error" }, { status: reply });
@@ -314,6 +316,7 @@ async function open(
     defaultCapabilities: {},
     sessionQueue: [401],
     defaultSession: { communityId: COMMUNITY_A, mossAddress: WALLET_A, publicResults: "unavailable" },
+    sessionSignals: [],
     challengeQueue: [],
     challengeAddresses: [],
     challengeSignals: [],
@@ -1259,4 +1262,99 @@ test("timed-out sign-in shows Arabic copy with RTL direction on ?lang=ar", async
   expect(retry).toBeDefined();
   expect(retry?.getAttribute("lang")).toBe("ar");
   expect(retry?.getAttribute("dir")).toBe("rtl");
+});
+
+test("a hung post-verify /api/session on a signed-out browser times out after 20 s and recovers on its single automatic retry without another signature", async () => {
+  let releaseHung!: () => void;
+  const hung = new Promise<void>((resolve) => {
+    releaseHung = resolve;
+  });
+  await open({
+    sessionQueue: [
+      401,
+      { gate: hung },
+      { communityId: COMMUNITY_A, mossAddress: WALLET_A, publicResults: "unavailable" },
+    ],
+  });
+  const signIn = await until(() => button("Sign in"));
+  await until(() => times("/api/capabilities") === 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  vi.useFakeTimers();
+  signIn.click();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(document.querySelector('[data-sign-in-state="working"]')).not.toBeNull();
+  expect(times("/api/session")).toBe(2);
+  expect(wallet.signMessageCalls).toBe(1);
+  expect(server.sessionSignals[1]?.aborted).toBe(false);
+
+  // Just before 20 s, still waiting on the first post-verify session read.
+  await vi.advanceTimersByTimeAsync(19_998);
+  expect(times("/api/session")).toBe(2);
+  expect(server.sessionSignals[1]?.aborted).toBe(false);
+
+  // At 20 s it aborts and automatically retries once, signing in with no second signature.
+  await vi.advanceTimersByTimeAsync(1);
+  expect(server.sessionSignals[1]?.aborted).toBe(true);
+  await vi.advanceTimersByTimeAsync(50);
+  expect(times("/api/session")).toBe(3);
+  expect(bodyText()).toContain("Signed in");
+  expect(wallet.signMessageCalls).toBe(1);
+  expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+  releaseHung();
+});
+
+test("two hung post-verify /api/session reads fall back to the closable failed sheet and Try again signs in without a new signature", async () => {
+  let releaseFirst!: () => void;
+  let releaseSecond!: () => void;
+  const firstHung = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+  const secondHung = new Promise<void>((resolve) => {
+    releaseSecond = resolve;
+  });
+  await open({
+    sessionQueue: [
+      401,
+      { gate: firstHung },
+      { gate: secondHung },
+      { communityId: COMMUNITY_A, mossAddress: WALLET_A, publicResults: "unavailable" },
+    ],
+  });
+  const signIn = await until(() => button("Sign in"));
+  await until(() => times("/api/capabilities") === 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  vi.useFakeTimers();
+  signIn.click();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(times("/api/session")).toBe(2);
+  expect(wallet.signMessageCalls).toBe(1);
+
+  // First 20 s timeout triggers the single automatic retry while keeping working locked.
+  await vi.advanceTimersByTimeAsync(20_000);
+  expect(server.sessionSignals[1]?.aborted).toBe(true);
+  expect(times("/api/session")).toBe(3);
+  expect(document.querySelector('[data-sign-in-state="working"]')).not.toBeNull();
+  pressEscape(document.querySelector('[role="dialog"]')!);
+  await vi.advanceTimersByTimeAsync(50);
+  expect(document.querySelector('[data-sign-in-state="working"]')).not.toBeNull();
+
+  // Second 20 s timeout lands on the existing failed state with Try again.
+  await vi.advanceTimersByTimeAsync(19_950);
+  expect(server.sessionSignals[2]?.aborted).toBe(true);
+  const failed = document.querySelector('[data-sign-in-state="failed"]');
+  expect(failed?.textContent).toContain("Couldn’t sign in");
+  expect(button("Try again")).toBeDefined();
+
+  // Try again reads the session without requesting a new wallet signature.
+  button("Try again")!.click();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(times("/api/session")).toBe(4);
+  expect(wallet.signMessageCalls).toBe(1);
+  expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+  expect(button("Sign in")).toBeUndefined();
+
+  releaseFirst();
+  releaseSecond();
 });

@@ -44,9 +44,14 @@ export function HomeFeed(props: {
   const transport: typeof fetch = (input, init) =>
     (props.transport ?? fetch)(input, init);
   const client = mediaClient(() => "", transport);
+  const BYTES32 = /^0x[0-9a-f]{64}$/;
   const [identity, setIdentity] = createSignal<SongIdentity | null>(null);
   const [localRefresh, setLocalRefresh] = createSignal(0);
   const posts = createMemo(() => postsBySongKey(identity(), props.songs));
+  const directSongPostId = (item: MediaFeedItem) => {
+    const normalized = item.songPostId?.toLowerCase();
+    return normalized && BYTES32.test(normalized) ? normalized : undefined;
+  };
   const moderation = createVideoModeration({
     session: () => props.moderation,
     transport,
@@ -76,9 +81,10 @@ export function HomeFeed(props: {
 
   async function openSong(item: MediaFeedItem) {
     const tap = ++taps;
-    const known = posts().get(item.songKey);
     const postId =
-      known ?? postsBySongKey(await identify(), props.songs).get(item.songKey);
+      directSongPostId(item) ??
+      posts().get(item.songKey) ??
+      postsBySongKey(await identify(), props.songs).get(item.songKey);
     // Whoever has left, or tapped something else since, is not sent anywhere.
     if (!live || tap !== taps) return;
     props.navigate(postId ? `/#song-${postId}` : "/#/community");
@@ -104,7 +110,7 @@ export function HomeFeed(props: {
         onVideo={props.onVideo}
         onShown={props.onShown}
         activities={(item) => {
-          const postId = posts().get(item.songKey);
+          const postId = directSongPostId(item) ?? posts().get(item.songKey);
           return postId ? props.activities(postId) : [];
         }}
         onSong={(item) => void openSong(item)}
