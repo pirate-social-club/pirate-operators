@@ -7,10 +7,6 @@ export {
   Avatar,
   Button,
   CommunityAvatar,
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
   IconArrowLeft,
   IconBell,
   IconBroadcast,
@@ -32,23 +28,15 @@ export {
   IconWallet,
   IconWarningCircle,
   IconX,
-  MediaMore,
   MobilePageHeader,
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-  SheetTrigger,
   Skeleton,
   Spinner,
   Toaster,
   Type,
-  VerticalFeed,
   buttonVariants,
   cn,
   createMediaQuery,
   toast,
-  type VerticalFeedPlaceholderContext,
 } from "./design-system-home.ts";
 
 export { Chip } from "@/components/actions/chip/chip";
@@ -125,6 +113,12 @@ export {
 } from "@/components/media/web3-icons";
 
 export {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from "@/components/overlays/dropdown-menu/dropdown-menu";
+export {
   Modal,
   ModalContent,
   ModalDescription,
@@ -132,8 +126,20 @@ export {
   ModalHeader,
   ModalTitle,
 } from "@/patterns/overlays/modal/modal";
-export { SheetDescription } from "@/components/overlays/sheet/sheet";
+export {
+  Sheet,
+  SheetContent,
+  SheetDescription,
+  SheetHeader,
+  SheetTitle,
+  SheetTrigger,
+} from "@/components/overlays/sheet/sheet";
 export { ActionFooterShell } from "@/patterns/layout/action-footer-shell/action-footer-shell";
+export { MediaMore } from "@/patterns/engagement/vertical-feed/media-more";
+export {
+  VerticalFeed,
+  type VerticalFeedPlaceholderContext,
+} from "@/patterns/engagement/vertical-feed/vertical-feed";
 export { VideoPlayer } from "@/patterns/engagement/vertical-feed/video-player";
 export {
   FlatTabBar,

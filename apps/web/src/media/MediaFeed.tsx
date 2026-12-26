@@ -15,9 +15,6 @@ import type { JSX } from "@solidjs/web";
 import {
   Avatar,
   toast,
-  VerticalFeed,
-  type VerticalFeedPlaceholderContext,
-  MediaMore,
   Button,
   IconChatCircleDots,
   IconMicrophoneStage,
@@ -29,6 +26,8 @@ import {
 import { ErrorState } from "../ui/error-state.tsx";
 import type { PublicLivePostView } from "../api-contract.ts";
 import { FeedLive } from "./feed-live.tsx";
+import { FeedScroll, type FeedRowContext } from "./feed-scroll.tsx";
+import { LazyMediaMore } from "./lazy-media-more.tsx";
 import {
   MediaHttpError,
   type MediaClient,
@@ -99,7 +98,7 @@ function RailButton(props: {
  * stands beside the title when the community names one. */
 function FeedVideo(props: {
   item: MediaFeedItem;
-  context: VerticalFeedPlaceholderContext;
+  context: FeedRowContext;
   /** Loaded ahead of the swipe that reaches it. */
   near: boolean;
   /** Whether its video is asked for, or held. */
@@ -244,7 +243,7 @@ function FeedVideo(props: {
             aria-hidden="true"
             class="pointer-events-none absolute inset-x-0 bottom-0 z-30 h-48 bg-gradient-to-t from-background/85 via-background/40 to-transparent"
           />
-          <MediaMore
+          <LazyMediaMore
             isMuted={muted()}
             belowHeader={props.moreBelowHeader}
             actions={[
@@ -720,7 +719,7 @@ export function MediaFeed(props: {
     hasMore() &&
     shown() &&
     active() === posts().at(-1)?.id;
-  const row = (id: string, context: VerticalFeedPlaceholderContext) => (
+  const row = (id: string, context: FeedRowContext) => (
     <Show
       when={items().find((item) => item.id === id)}
       fallback={
@@ -792,7 +791,7 @@ export function MediaFeed(props: {
         </div>
       </Show>
       <Show when={shown()}>
-        <VerticalFeed
+        <FeedScroll
           posts={posts()}
           initialPostId={openOn()}
           autoplay
@@ -807,7 +806,6 @@ export function MediaFeed(props: {
           }}
           feedLabel="Videos"
           class="md:h-full md:[&>div]:h-full"
-          hasMobileFooter
           renderPlaceholder={row}
         />
       </Show>

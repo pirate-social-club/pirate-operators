@@ -1,6 +1,6 @@
 import { createEffect, createMemo, createSignal, lazy, onCleanup, Show } from "solid-js";
 import { publicReport } from "../../../../packages/community/public-report.ts";
-import { reportContent, shareCommunityLink } from "../shell/reference/community-more-menu.tsx";
+import { reportContent, shareCommunityLink } from "../shell/reference/community-share.ts";
 import type { PublicLivePostView, PublicSongView } from "../api-contract.ts";
 import { loadOnce } from "../live/load-once.ts";
 import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";

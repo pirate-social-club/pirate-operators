@@ -6,7 +6,7 @@ import {
 } from "../../../../packages/community-media/contracts.ts";
 import type { ShellPublicVideo } from "../shell/interfaces.ts";
 import { publicReport } from "../../../../packages/community/public-report.ts";
-import { reportContent } from "../shell/reference/community-more-menu.tsx";
+import { reportContent } from "../shell/reference/community-share.ts";
 import { PostedVideo } from "./posted-video.tsx";
 import {
   createVideoModeration,

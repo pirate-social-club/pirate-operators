@@ -34,26 +34,8 @@ export const IconPlay = /*#__PURE__*/ filledByDefault(KitIconPlay);
 
 export { Skeleton } from "@/components/feedback/skeleton/skeleton";
 export { Spinner } from "@/components/feedback/spinner/spinner";
-export {
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-} from "@/components/overlays/dropdown-menu/dropdown-menu";
-export {
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
-  SheetTrigger,
-} from "@/components/overlays/sheet/sheet";
 export { Toaster, toast } from "@/components/overlays/toast/toast";
 
-export { MediaMore } from "@/patterns/engagement/vertical-feed/media-more";
-export {
-  VerticalFeed,
-  type VerticalFeedPlaceholderContext,
-} from "@/patterns/engagement/vertical-feed/vertical-feed";
 export { AppHeader } from "@/patterns/navigation/app-header/app-header";
 export { CommunityAvatar } from "@/patterns/engagement/community-avatar/community-avatar";
 export { MobilePageHeader } from "@/patterns/navigation/mobile-page-header/mobile-page-header";
