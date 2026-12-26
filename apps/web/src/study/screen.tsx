@@ -1,6 +1,7 @@
 import type { JSX } from "@solidjs/web";
 import { createMemo, createSignal, onCleanup, Show } from "solid-js";
 import type { StudyLesson } from "../../../../packages/study/lesson.ts";
+import type { CommunityCoinCapability } from "../api-contract.ts";
 import { Type } from "../design-system.ts";
 import type { StudyClient } from "./client.ts";
 import { createOperatorStudyingClient } from "./operator-studying-adapter.ts";
@@ -26,6 +27,8 @@ export interface StudyScreenProps {
   lessonId?: string;
   onLessonCleared?: () => void;
   completionCapability?: StudyCompletionCapability;
+  coin?: CommunityCoinCapability | null;
+  coinFetcher?: typeof fetch;
 }
 export function StudyScreen(props: StudyScreenProps) {
   const scope = createMemo(() => ({
@@ -121,6 +124,8 @@ function OwnedStudyScreen(
                       lessonId: lesson().lessonId,
                     }}
                     result={result}
+                    coin={props.coin}
+                    coinFetcher={props.coinFetcher}
                     capability={
                       props.completionCapability ?? {
                         state: "unavailable",

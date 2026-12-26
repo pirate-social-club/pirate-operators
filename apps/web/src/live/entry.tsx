@@ -3004,6 +3004,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                 })
               }
               onAccessLost={danceAccessLost}
+              coin={activityCapabilities()?.coin ?? null}
+              coinAccount={session()?.mossAddress ?? null}
             />
           </DancePublicationAvailable>
           </DanceCommunityName>
@@ -3067,6 +3069,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             }
             studyRuntime={activityCapabilities()?.studyRuntime}
             signInPermission={learningPermission()}
+            coin={activityCapabilities()?.coin ?? null}
             actions={actionOwner}
             historyGeneration={historyGeneration()}
             onKaraokeHistory={(ticket, generation) => {

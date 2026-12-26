@@ -514,7 +514,7 @@ function sampleKaraokeResult(
     participant: MEMBER_A,
     songHash: ("0x" + "93".repeat(32)) as Hex,
     manifestSha256: ("0x" + "94".repeat(32)) as Hex,
-    quoteId: "q1",
+    quoteId: ("0x" + "98".repeat(32)) as Hex,
     community: OWNER,
     mode: "performance",
     status: "completed",
@@ -524,8 +524,8 @@ function sampleKaraokeResult(
     lastAudioAt: dayAt(0, 95),
     performanceEndedAt: dayAt(0, 100),
     endedAt: dayAt(0, 105),
-    closedAtBlock: "100",
-    summary: { scoreBps: 0, coverageBps: 10000, scoringVersion: "v1" },
+    closedAtBlock: 100,
+    summary: { scoreBps: 0, coverageBps: 10000, scoringVersion: 1 },
     presentation: {
       finalScore: 0,
       lyricsScore: 0,
@@ -533,7 +533,6 @@ function sampleKaraokeResult(
       timingTrend: "on_time",
       scoredLineCount: 1,
       uncertainLineCount: 0,
-      totalLineCount: 1,
       bestCombo: 0,
     },
     summaryHash: ("0x" + "95".repeat(32)) as Hex,
@@ -716,7 +715,7 @@ test("Study, Karaoke, and Dance qualification and atomic receipt insertion rules
   const zeroScore = karaokeCoinReceipt(
     COMMUNITY_ID,
     MEMBER_A,
-    sampleKaraokeResult({ summary: { scoreBps: 0, coverageBps: 10000, scoringVersion: "v1" } }),
+    sampleKaraokeResult({ summary: { scoreBps: 0, coverageBps: 10000, scoringVersion: 1 } }),
     nowMs,
   );
   assert.ok(zeroScore);

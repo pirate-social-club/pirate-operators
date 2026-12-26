@@ -1,5 +1,4 @@
-// Community coin wallet, coin detail, streak, send and swap copy (English and Arabic).
-// Planned display module; production does not import this file yet.
+// Community coin wallet, post-activity, coin detail, streak, send and swap copy (English and Arabic).
 import {
   message,
   type LocaleCode,
@@ -16,13 +15,32 @@ const coinWalletEn = {
   activity: "Activity",
   streak: "Streak",
   back: "Back",
+  continue: "Continue",
   dayStreak: "day streak",
+  streakAria: "{count} day streak",
   daySingle: "1 day",
   daysCount: "{count} days",
   everyDay: "Every day",
+  everyDayFixed: "{amount} per day",
   dayRange: "{min} to {max}",
   dayNumber: "Day {day}",
+  dayBonus: "Day {day}: {amount} ${symbol}",
   earned: "Earned",
+  coinsEarnedAria: "Coins earned",
+  symbolEarned: "${symbol} earned",
+  earnedAria: "{amount} ${symbol} earned",
+  tomorrowAmount: "Tomorrow: {amount}",
+  noCoinsLeftToday: "No coins left today",
+  streakGoesOn: "Your streak goes on.",
+  alreadyEarnedToday: "You already earned today’s ${symbol}.",
+  coinsPending: "Your ${symbol} is on the way.",
+  weekProgress: "{count} of 7 days this week",
+  studyAgain: "Study again",
+  singAgain: "Sing again",
+  noActivityYet: "No activity yet.",
+  noTokensYet: "No tokens yet.",
+  underCent: "Less than $0.01",
+  balancesUnavailable: "Balances aren’t showing right now.",
   missDayNote: "Miss a day and the streak starts again.",
   to: "To",
   amount: "Amount",
@@ -77,13 +95,32 @@ const coinWalletAr: MessageCatalog<CoinWalletKey> = {
   activity: "النشاط",
   streak: "السلسلة",
   back: "رجوع",
+  continue: "متابعة",
   dayStreak: "أيام متتالية",
+  streakAria: "{count} أيام متتالية",
   daySingle: "يوم واحد",
   daysCount: "{count} أيام",
   everyDay: "كل يوم",
+  everyDayFixed: "\u2068{amount}\u2069 كل يوم",
   dayRange: "\u2068{min}\u2069 إلى \u2068{max}\u2069",
   dayNumber: "اليوم {day}",
+  dayBonus: "اليوم {day}: \u2068{amount} ${symbol}\u2069",
   earned: "مكتسبة",
+  coinsEarnedAria: "العملات المكتسبة",
+  symbolEarned: "\u2068${symbol}\u2069 مكتسبة",
+  earnedAria: "\u2068{amount} ${symbol}\u2069 مكتسبة",
+  tomorrowAmount: "غداً: \u2068{amount}\u2069",
+  noCoinsLeftToday: "لم تبقَ عملات لليوم",
+  streakGoesOn: "سلسلتك مستمرة.",
+  alreadyEarnedToday: "لقد حصلت على \u2068${symbol}\u2069 اليوم بالفعل.",
+  coinsPending: "\u2068${symbol}\u2069 في الطريق.",
+  weekProgress: "{count} من 7 أيام هذا الأسبوع",
+  studyAgain: "ادرس مجدداً",
+  singAgain: "غنِّ مجدداً",
+  noActivityYet: "لا يوجد نشاط بعد.",
+  noTokensYet: "لا توجد عملات بعد.",
+  underCent: "أقل من \u2068$0.01\u2069",
+  balancesUnavailable: "الأرصدة غير ظاهرة الآن.",
   missDayNote: "إن فاتك يوم تبدأ السلسلة من جديد.",
   to: "إلى",
   amount: "المبلغ",
@@ -126,10 +163,21 @@ const coinWalletAr: MessageCatalog<CoinWalletKey> = {
   yesterday: "أمس",
 };
 
+const WEEK_DAYS_EN = ["M", "T", "W", "T", "F", "S", "S"] as const;
+const WEEK_DAYS_AR = ["ن", "ث", "ر", "خ", "ج", "س", "ح"] as const;
+
+export function coinWalletCatalog(locale: LocaleCode): MessageCatalog<CoinWalletKey> {
+  return locale === "ar" ? coinWalletAr : coinWalletEn;
+}
+
+export function coinWeekDays(locale: LocaleCode): readonly string[] {
+  return locale === "ar" ? WEEK_DAYS_AR : WEEK_DAYS_EN;
+}
+
 export function coinWalletMessage(
   locale: LocaleCode,
   key: CoinWalletKey,
   values?: Record<string, string>,
 ): string {
-  return message(locale === "ar" ? coinWalletAr : coinWalletEn, key, values);
+  return message(coinWalletCatalog(locale), key, values);
 }

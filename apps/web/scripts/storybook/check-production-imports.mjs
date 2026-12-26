@@ -65,9 +65,7 @@ const supportPaths = [
   "src/shell/management/reward-payment.tsx",
   "src/shell/management/rewards-pages.tsx",
   "src/shell/management/settings-pages.tsx",
-  // Community coin screens in Storybook; production does not import them yet.
-  "src/ui/coin-activity-reward.tsx",
-  "src/wallet/established/coin-wallet-locale.ts",
+  // Community coin wallet/send/swap screens not yet imported by production.
   "src/wallet/established/coin-wallet-view.tsx",
   "src/wallet/established/coin-send-swap-sheets.tsx",
 ];
