@@ -149,9 +149,11 @@ const INSTALLATION = await (async () => {
   };
   const upgradeJson = nativeCanonical(upgrade), upgradeDigest = nativeDigest(upgrade);
   await web2NativeUpgrade(upgradeJson, originalJson);
+  const { communityId } = draft.enrollment, { origin } = draft;
+  const identity = `INSERT INTO application_identity(id,community_id,community_origin) VALUES(1,${sqlString(communityId)},${sqlString(origin)})`;
   const sql = [
     "CREATE TABLE native_application_original(singleton INTEGER PRIMARY KEY,original_digest TEXT NOT NULL,original_json TEXT NOT NULL)",
-    "CREATE TABLE application_identity(id INTEGER PRIMARY KEY)",
+    "CREATE TABLE application_identity(id INTEGER PRIMARY KEY CHECK(id=1),community_id TEXT NOT NULL,community_origin TEXT NOT NULL)", identity,
     // Keep the digest check independent of foreign keys so either failure can be detected alone.
     "CREATE TABLE native_business_bindings(kind TEXT NOT NULL,record_id TEXT PRIMARY KEY,original_digest TEXT NOT NULL)",
     `INSERT INTO native_business_bindings VALUES('media','first',${sqlString(originalDigest)})`,
@@ -163,7 +165,7 @@ const INSTALLATION = await (async () => {
     ...copyPlan.migrations.map(({ name, sha256 }, i) => `INSERT INTO _pirate_linux_migrations VALUES(${i + 1},'${name}','${sha256}')`),
     `INSERT INTO _pirate_web2_schema VALUES(1,'${manifest}','[]')`, recordSchema,
   ];
-  return { originalDigest, originalJson, upgradeDigest, upgradeJson, releaseSha256, sql };
+  return { originalDigest, originalJson, upgradeDigest, upgradeJson, releaseSha256, communityId, origin, identity, sql };
 })();
 
 async function put(folder: string, files: Record<string, string | Buffer>) {
@@ -1080,8 +1082,7 @@ test("a copy names a missing song cover or profile picture, and ignores replaced
   const one = "state/data/db/one.sqlite";
   const index = "state/data/objects/miniflare-R2BucketObject/index.sqlite";
   const migration = (name: string) => readFile(join(root, "apps/community-wizard/infra/migrations", name), "utf8");
-  const communityId = `0x${"11".repeat(32)}` as const;
-  const origin = "https://community.example";
+  const { communityId, origin, identity } = INSTALLATION;
   const ownerWallet = `0x${"22".repeat(20)}` as const;
   const memberWallet = `0x${"33".repeat(20)}` as const;
   const ownerAuthor = `0x${"44".repeat(32)}` as const;
@@ -1092,7 +1093,7 @@ test("a copy names a missing song cover or profile picture, and ignores replaced
   await database(one, [
     "DROP TABLE application_identity;",
     ...await Promise.all(["0001_setup.sql", "0002_first_song.sql", "0008_karaoke.sql", "0019_community_profiles.sql"].map(migration)), recordSchema + ";",
-    `INSERT INTO application_identity(id,community_id,community_origin) VALUES(1,'${communityId}','${origin}');`,
+    identity + ";",
     `INSERT INTO community_accounts(account_id,author_id,created_at) VALUES('acct-owner','${ownerAuthor}',1),('acct-member','${memberAuthor}',1);`,
     `INSERT INTO credential_bindings(binding_id,account_id,namespace,network,subject,created_at) VALUES('bind-owner','acct-owner','moss',6343,'${ownerWallet}',1),('bind-member','acct-member','moss',6343,'${memberWallet}',1);`,
     `INSERT INTO community_sessions(session_hash,community_id,community_origin,account_id,binding_id,csrf_token,expires_at) VALUES('${hashText(sessionToken)}','${communityId}','${origin}','acct-owner','bind-owner','${csrf}',9999999999999),('${hashText("cc".repeat(32))}','${communityId}','${origin}','acct-member','bind-member','${"dd".repeat(32)}',9999999999999);`,
@@ -1265,6 +1266,7 @@ test("a copy names a missing song cover or profile picture, and ignores replaced
   await onlyProfile.database(one, [
     "DROP TABLE application_identity;",
     ...await Promise.all(["0001_setup.sql", "0002_first_song.sql", "0019_community_profiles.sql"].map(migration)), recordSchema + ";",
+    identity + ";",
     `INSERT INTO community_accounts(account_id,author_id,created_at) VALUES('acct-owner','${ownerAuthor}',1);`,
     `INSERT INTO community_profiles(community_id,account_id,revision,avatar_ref,cover_ref) VALUES('${communityId}','acct-owner',1,'${second.profile.avatarRef}',NULL);`,
   ].join("\n"));
@@ -1523,10 +1525,30 @@ test("a writer without a release plan keeps the database but records no success"
   assert(existsSync(join(opened, one)));
 });
 
+function addUpgrade(db: DatabaseSync) {
+  db.exec("CREATE TABLE _pirate_web2_active_release(singleton INTEGER PRIMARY KEY,original_digest TEXT,generation INTEGER,upgrade_digest TEXT,release_sha256 TEXT,upgrade_json TEXT)");
+  db.prepare("INSERT INTO _pirate_web2_active_release VALUES(1,?,2,?,?,?)")
+    .run(INSTALLATION.originalDigest, INSTALLATION.upgradeDigest, INSTALLATION.releaseSha256, INSTALLATION.upgradeJson);
+}
+
 // Both the person pulling a copy and the daily command must keep the incomplete file,
 // name the database on opening it, and leave the last complete copy alone.
 for (const scheduled of [false, true]) for (const [check, changes] of copyChecks)
-test(`${scheduled ? "scheduled" : "manual"} copies ${check}`, { timeout: 120_000 }, async t => {
+test(`${scheduled ? "scheduled" : "manual"} copies ${check}`, { timeout: 120_000 }, t => checkCopies(t, scheduled, changes));
+
+// A valid schema and signed installation do not prove that the application still belongs to it.
+for (const scheduled of [false, true]) for (const upgraded of [false, true])
+for (const [label, change, reason] of [
+  ["different community ID", `UPDATE application_identity SET community_id='${h("1")}' WHERE id=1`, /community ID/],
+  ["different community origin", "UPDATE application_identity SET community_origin='https://other.example' WHERE id=1", /community origin/],
+  ["missing identity", "DELETE FROM application_identity", /community identity is missing or unreadable/],
+  ["unreadable identity", `DROP TABLE application_identity; CREATE TABLE application_identity(id INTEGER PRIMARY KEY); ${recordSchema}`,
+    /community identity is missing or unreadable/],
+] as const)
+test(`${scheduled ? "scheduled" : "manual"} copies flag ${label} on ${upgraded ? "an upgraded" : "a fresh"} site`,
+  { timeout: 120_000 }, t => checkCopies(t, scheduled, [["matching", ""], [label, change]], reason, upgraded));
+
+async function checkCopies(t: TestContext, scheduled: boolean, changes: readonly (readonly [string, string])[], reason?: RegExp, upgraded = false) {
   const { folder } = await smallSite(t);
   const one = "state/data/db/one.sqlite", path = join(folder, one), original = await readFile(path);
   const marker = join(folder, "state", LAST_COMPLETE_COPY);
@@ -1542,6 +1564,7 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
     await writeFile(path, original);
     const db = new DatabaseSync(path);
     try {
+      if (upgraded) addUpgrade(db);
       db.exec(`CREATE TABLE recovery(value TEXT,binding TEXT REFERENCES native_business_bindings(record_id));
         CREATE INDEX recovery_value ON recovery(value);
         INSERT INTO recovery VALUES('kept','first'); ${recordSchema}`);
@@ -1564,6 +1587,7 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
     } else result = await pull({ server: "fixture", site: SITE, publicKeyFile: publicKey, folder: place, ssh });
     assert(Array.isArray(result.notComplete) && typeof result.copy === "string");
     assert.deepEqual(result.notComplete.map((row: { object: string }) => row.object), change ? [one] : [], label);
+    if (change && reason) assert.match(result.notComplete[0].reason, reason, label);
     const opened = join(place, "opened");
     const report = await openCopy({ copy: result.copy, privateKeyFile: privateKey, folder: opened });
     assert.deepEqual(report.notComplete, result.notComplete, label);
@@ -1574,7 +1598,7 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
       const source = new DatabaseSync(path, { readOnly: true });
       try {
         for (const query of ["SELECT sql FROM sqlite_schema WHERE name='recovery_value'",
-          "SELECT * FROM native_business_bindings ORDER BY record_id", "SELECT * FROM recovery", "PRAGMA foreign_key_check"])
+          "SELECT * FROM application_identity", "SELECT * FROM native_business_bindings ORDER BY record_id", "SELECT * FROM recovery", "PRAGMA foreign_key_check"])
           assert.deepEqual(retained.prepare(query).all(), source.prepare(query).all(), label);
       } finally { source.close(); }
     } finally { retained.close(); }
@@ -1588,7 +1612,7 @@ exec "${process.execPath}" "${root}/test/fixtures/community-copy-server.ts" "${f
       assert.equal(JSON.parse(await readFile(marker, "utf8")).createdAt, result.createdAt);
     }
   }
-});
+}
 
 // Ways to fail: a copy whose database lacks the installation record, active upgrade row,
 // schema ledgers or immutability triggers is called complete, or records a complete copy.
@@ -1631,9 +1655,7 @@ test("a copy without the record of the installation is not called complete and n
   // A valid upgraded site is called complete and notes when the complete copy left.
   const { folder, notComplete } = await smallSite(t);
   const db = new DatabaseSync(join(folder, one));
-  db.exec("CREATE TABLE _pirate_web2_active_release(singleton INTEGER PRIMARY KEY,original_digest TEXT,generation INTEGER,upgrade_digest TEXT,release_sha256 TEXT,upgrade_json TEXT)");
-  db.prepare("INSERT INTO _pirate_web2_active_release VALUES(1,?,2,?,?,?)")
-    .run(INSTALLATION.originalDigest, INSTALLATION.upgradeDigest, INSTALLATION.releaseSha256, INSTALLATION.upgradeJson);
+  addUpgrade(db);
   db.exec(recordSchema);
   db.close();
   assert.deepEqual(await notComplete(), []);
