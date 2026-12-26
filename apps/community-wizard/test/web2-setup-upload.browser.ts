@@ -1059,7 +1059,7 @@ test("replacing with a key whose storage fills up after rev 1 keeps the old key 
   await shown(heading(page, "Setup stopped"));
   await expect(page.locator('[data-error-code="pin_provider_unavailable"]')).toBeVisible();
   await expect(
-    page.getByText("This storage bucket is full. Use another storage key, or free space and try again.", { exact: true }),
+    page.getByText("This storage plan is full. Raise the plan in the same Filebase account.", { exact: true }),
   ).toBeVisible();
   await shown(button(page, "Try again"));
   await shown(button(page, "Change storage key"));

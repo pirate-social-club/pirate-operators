@@ -179,4 +179,34 @@ test("storageRowStatus projects saved observations, errors, and empty state with
     storageCurrentStatusLine({ state: "empty" }, true),
     "التخزين الحالي: غير متّصل",
   );
+
+  const declined = {
+    state: "saved" as const,
+    generation: 1,
+    observation: { outcome: "declined" as const, checkedAt: 1000 },
+  };
+  assert.deepEqual(storageRowStatus(declined, "plan-full"), {
+    connected: false,
+    warning: true,
+    detail: "This storage plan is full. Raise the plan in the same Filebase account.",
+    canCheck: true,
+  });
+  assert.deepEqual(storageRowStatus(declined, "plan-full", true), {
+    connected: false,
+    warning: true,
+    detail: "خطة التخزين ممتلئة. ارفع الخطة في نفس حساب Filebase.",
+    canCheck: true,
+  });
+  assert.deepEqual(storageRowStatus(declined, "bucket-refused"), {
+    connected: false,
+    warning: true,
+    detail: "Filebase refused this bucket. Check in Filebase that it still exists and is active.",
+    canCheck: true,
+  });
+  assert.deepEqual(storageRowStatus(declined, "bucket-refused", true), {
+    connected: false,
+    warning: true,
+    detail: "رفض Filebase هذا المخزن. تحقّق في Filebase من أنه ما زال موجودًا ونشطًا.",
+    canCheck: true,
+  });
 });

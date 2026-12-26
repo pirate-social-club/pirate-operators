@@ -412,7 +412,7 @@ function codedAssertionError(error: unknown): string | null {
 const UNKNOWN_FAULT = "This step didn’t finish. Try again. If this message returns, ask the administrator.";
 const storageUploadMessage = (details?: Readonly<Record<string, unknown>>) =>
   details?.status === 402
-    ? "This storage bucket is full. Use another storage key, or free space and try again."
+    ? "This storage plan is full. Raise the plan in the same Filebase account."
     : web2Corrections.pin_provider_unavailable;
 const RELEASE_TAG = /^(?:[a-f0-9]{40}|missing|damaged|unknown)$/;
 const otherReleaseMessage = (details?: Readonly<Record<string, unknown>>) => {

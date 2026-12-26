@@ -160,7 +160,7 @@ const GENERIC_RUNNER_DETAILS = new Set([
   "This step did not complete.",
 ]);
 
-const AR_BUCKET_FULL = "مساحة التخزين ممتلئة. استخدم مفتاح تخزين آخر أو أفرغ مساحة ثم حاول مرة أخرى.";
+const AR_BUCKET_FULL = "خطة التخزين ممتلئة. ارفع الخطة في نفس حساب Filebase.";
 const AR_STORAGE_CHECK = "تعذّر التحقّق من تخزين Filebase. حاول مرة أخرى أو غيّر مفتاح التخزين.";
 const AR_APPROVAL_EXPIRED = "انتهت صلاحية هذه الموافقة.";
 const AR_PUBLISHING_EXPIRED = "انتهت صلاحية النشر. اسأل المسؤول لتجديدها.";
@@ -254,7 +254,7 @@ export function stoppedStatusPresentation(input: {
   if (code) {
     if (input.lang === "ar") {
       detail =
-        (code === "pin_provider_unavailable" && raw?.includes("bucket is full")
+        (code === "pin_provider_unavailable" && (raw?.includes("plan is full") || raw?.includes("bucket is full"))
           ? AR_BUCKET_FULL
           : code === "community_return_other_release"
             ? arabicOtherRelease(raw)

@@ -240,7 +240,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const [token, setToken] = createSignal("");
   const [addressDraft, setAddressDraft] = createSignal<CommunityAddress>();
   const [addressError, setAddressError] = createSignal<string>();
-  const [storageError, setStorageError] = createSignal<"empty" | "not-saved" | "rejected" | "other-bucket" | "unreachable" | "unreadable" | "changed">();
+  const [storageError, setStorageError] = createSignal<"empty" | "not-saved" | "rejected" | "plan-full" | "bucket-refused" | "other-bucket" | "unreachable" | "unreadable" | "changed">();
   /** Files left in a storage that was given up, until the owner has read it. */
   const [storageLeft, setStorageLeft] = createSignal<readonly string[]>();
   const [pending, setPending] = createSignal(pendingRequest());
@@ -1138,7 +1138,14 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         if (await perform(() => send("storage-check"), { storageAction: true })) {
           const outcome = storageOutcome();
           if (outcome?.state === "ok" && !media()?.configurationMissing) storageDone();
-          else if (outcome?.state === "declined") setStorageError("rejected");
+          else if (outcome?.state === "declined")
+            setStorageError(
+              outcome.reason === "plan-full"
+                ? "plan-full"
+                : outcome.reason === "bucket-refused"
+                  ? "bucket-refused"
+                  : "rejected",
+            );
           else if (outcome?.state === "unavailable") setStorageError("unreachable");
         }
         return;
@@ -1218,7 +1225,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       setToken(entered);
       setStorageError(
         outcome?.state === "declined"
-          ? "rejected"
+          ? outcome.reason === "plan-full"
+            ? "plan-full"
+            : outcome.reason === "bucket-refused"
+              ? "bucket-refused"
+              : "rejected"
           : outcome?.state === "other-bucket"
             ? "other-bucket"
             : outcome?.action === "storage-save" && outcome.state === "unavailable" && outcome.unreadable
@@ -1657,6 +1668,10 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   const storageExpectedBucket = () => {
     const outcome = storageOutcome();
     return outcome?.action === "storage-save" && outcome.state === "other-bucket" ? outcome.bucket : undefined;
+  };
+  const storageCheckReason = () => {
+    const outcome = storageOutcome();
+    return outcome?.action === "storage-check" && outcome.state === "declined" ? outcome.reason : undefined;
   };
   const storagePageError = () =>
     storageError() ??
@@ -2947,6 +2962,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                       onBack={leaveDetail}
                       onCheck={() => void checkLiveStorage()}
                       onReplace={openStorageDetour}
+                      reason={storageCheckReason()}
                     />
                   )}
                 </Match>

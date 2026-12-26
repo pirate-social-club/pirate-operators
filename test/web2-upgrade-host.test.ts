@@ -214,12 +214,21 @@ m.main([str(base / "release"), sys.argv[3]])`, join(linux, cli), base, digest]),
   assert.equal(await readFile(join(target, "web2-upgrade-host/base.py"), "utf8"), program["web2-upgrade-host/base.py"]);
   await assert.rejects(readFile(join(target, "web2-upgrade-host/extra.py")), { code: "ENOENT" });
 
-  // A repeat keeps the same copy, and never replaces one that was changed.
+  // A repeat keeps the same copy, restores a missing or stale command link, and never links or replaces one that was changed.
   const { ino } = await stat(join(target, cli));
+  await rm(join(base, "sbin/community-upgrade"));
   await install();
   assert.equal((await stat(join(target, cli))).ino, ino);
+  assert.equal(await readlink(join(base, "sbin/community-upgrade")), join(target, cli));
+  await rm(join(base, "sbin/community-upgrade"));
+  await symlink(join(base, "library/older", cli), join(base, "sbin/community-upgrade"));
+  await install();
+  assert.equal((await stat(join(target, cli))).ino, ino);
+  assert.equal(await readlink(join(base, "sbin/community-upgrade")), join(target, cli));
+  await rm(join(base, "sbin/community-upgrade"));
   await writeFile(join(target, "web2-upgrade-host/base.py"), "x = 2\n");
   await refused("installed_program_changed");
+  await assert.rejects(readlink(join(base, "sbin/community-upgrade")), { code: "ENOENT" });
   await writeFile(join(target, "web2-upgrade-host/base.py"), program["web2-upgrade-host/base.py"]);
 
   await chmod(join(release, "image.tar"), 0o666);

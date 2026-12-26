@@ -196,6 +196,9 @@ def install(folder, digest):
         for path, pin in pins.items():
             if hashlib.sha256(owned(target / path.removeprefix(SOURCE)).read_bytes()).hexdigest() != pin:
                 refuse("installed_program_changed", file=path)
+        point(COMMAND, target / NAME)
+        for path in (LIBRARY, LIBRARY.parent, COMMAND.parent):
+            sync(path)
         return target / NAME
     shutil.rmtree(stage, ignore_errors=True)  # From a run that was killed.
     missing = dict(pins)
