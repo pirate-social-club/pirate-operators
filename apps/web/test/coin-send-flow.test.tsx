@@ -2315,7 +2315,11 @@ test.each(["Done", "New send", "failed write", "unchanged"])("a suspended Sent s
     await tick();
     await openTab(shared, status);
     expect(sheet("unclear").textContent).toContain("Check your wallet’s history");
-    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    const done = findButton(sheet("unclear"), "Done")!;
+    done.focus();
+    for (const type of ["keydown", "keyup"]) {
+      done.dispatchEvent(new KeyboardEvent(type, { key: "Escape", bubbles: true, cancelable: true }));
+    }
     await tick();
     expect(sheet("unclear")).toBeNull();
     expect(savedSend(shared).seen).toBe(ZERO_HASH);
