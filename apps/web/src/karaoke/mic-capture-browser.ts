@@ -12,7 +12,18 @@
  * build wiring verified — neither can run in this (headless/bun) environment.
  */
 
-import type { KaraokeMicCaptureDeps, MicAudioContext } from "../../../../packages/karaoke/mic-capture.ts";
+import {
+  KaraokeMicError,
+  type KaraokeMicCaptureDeps,
+  type MicAudioContext,
+} from "../../../../packages/karaoke/mic-capture.ts";
+
+export function hasBrowserMicCapture(): boolean {
+  return (
+    typeof globalThis.navigator !== "undefined" &&
+    typeof globalThis.navigator.mediaDevices?.getUserMedia === "function"
+  );
+}
 
 const WORKLET_PROCESSOR_NAME = "karaoke-capture-processor";
 
@@ -41,9 +52,18 @@ export function createBrowserMicCaptureDeps(workletModuleUrl: URL | string, shar
       new AudioWorkletNode(context as unknown as BaseAudioContext, WORKLET_PROCESSOR_NAME) as unknown as ReturnType<
         KaraokeMicCaptureDeps["createWorkletNode"]
       >,
-    getUserMedia: (constraints) =>
-      navigator.mediaDevices.getUserMedia(constraints as MediaStreamConstraints) as unknown as ReturnType<
+    getUserMedia: (constraints) => {
+      if (!hasBrowserMicCapture()) {
+        return Promise.reject(
+          new KaraokeMicError(
+            "unsupported_browser",
+            "This browser can’t record. Try another browser.",
+          ),
+        );
+      }
+      return navigator.mediaDevices.getUserMedia(constraints as MediaStreamConstraints) as unknown as ReturnType<
         KaraokeMicCaptureDeps["getUserMedia"]
-      >,
+      >;
+    },
   };
 }

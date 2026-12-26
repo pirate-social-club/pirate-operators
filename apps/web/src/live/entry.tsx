@@ -40,6 +40,7 @@ import {
   createSignInAttemptGuard,
   SignInCancelledByUser,
 } from "./sign-in-attempt.ts";
+import { watchHiddenMossFrame } from "./moss-frame-watch.ts";
 import type { ComposerUnavailableState } from "../media/community-host.tsx";
 import {
   DeferredFeatureBoundary,
@@ -123,6 +124,15 @@ import { DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
 const NOT_OPEN = "community_registration_confirming";
 /** Limit for the sign-in requests before and after the wallet prompt. */
 const SIGN_IN_REQUEST_TIMEOUT_MS = 20_000;
+/** Wait before offering browser advice while reaching the wallet. */
+const WALLET_OPEN_SLOW_MS = 8_000;
+
+class WalletOpenError extends Error {
+  constructor(cause?: unknown) {
+    super("Couldn’t sign in. Try again.", cause === undefined ? undefined : { cause });
+    this.name = "WalletOpenError";
+  }
+}
 
 const learningPages = loadOnce(() => import("./learning-pages.tsx"));
 const dancePages = loadOnce(() => import("./dance-pages.tsx"));
@@ -158,15 +168,27 @@ const LazyLiveBroadcastMount = lazy(() => import("./live-broadcast-mount.tsx"), 
   export: "LiveBroadcastMount",
 });
 
-async function moss() {
-  const { mega } = await import("@megaeth-labs/wallet-sdk");
-  await mega.initialise({
-    network: "testnet",
-    logging: "error",
-    debug: false,
-    handshakeTimeoutMs: 45000,
-  });
-  return mega;
+type MossWalletSdk = (typeof import("@megaeth-labs/wallet-sdk"))["mega"];
+let mossPending: Promise<MossWalletSdk> | null = null;
+function moss(): Promise<MossWalletSdk> {
+  if (!mossPending) {
+    const task = (async () => {
+      const { mega } = await import("@megaeth-labs/wallet-sdk");
+      await mega.initialise({
+        network: "testnet",
+        logging: "error",
+        debug: false,
+        handshakeTimeoutMs: 45000,
+      });
+      return mega;
+    })();
+    mossPending = task;
+    const clear = () => {
+      if (mossPending === task) mossPending = null;
+    };
+    void task.then(clear, clear);
+  }
+  return mossPending;
 }
 /** The learner's consent, signed by their MOSS account. */
 const mossWallet: KaraokeWallet = {
@@ -1001,6 +1023,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       stampNavState(navDepth, true);
     }
     lastLocation = location.href;
+    // Back or Forward closes a closable sign-in sheet just like Cancel/Close,
+    // without cutting an open wallet prompt or an in-flight server check.
+    if (signInSheet() !== null && signInSheet() !== "working") {
+      cancelSignIn();
+    }
     const nextView = appView(location.hash);
     if (view() === "publish" && nextView !== "publish") {
       setComposerInitialVideo(undefined);
@@ -1653,14 +1680,80 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setBusy(false);
     }
   }
+  async function walletStep<T>(attempt: number, task: Promise<T>): Promise<T> {
+    try {
+      return await signInGuard.awaitActive(attempt, task);
+    } catch (failure) {
+      if (
+        failure instanceof SignInCancelledByUser ||
+        failure instanceof WalletBusyError ||
+        !signInGuard.isActive(attempt)
+      ) {
+        throw failure;
+      }
+      throw new WalletOpenError(failure);
+    }
+  }
+  /** Keeps a cancellable waiting sheet while reaching the wallet and reading
+   * its status, adding browser advice after 8 s without cutting a slow sign-in. */
+  async function reachWallet(attempt: number) {
+    if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+    setSignInSheet("opening");
+    const slowTimer = setTimeout(() => {
+      if (signInGuard.isActive(attempt) && signInSheet() === "opening") {
+        setSignInSheet("opening-slow");
+      }
+    }, WALLET_OPEN_SLOW_MS);
+    try {
+      const mega = await walletStep(attempt, moss());
+      const status = await walletStep(
+        attempt,
+        Promise.resolve().then(() => mega.status()),
+      );
+      return { mega, status };
+    } finally {
+      clearTimeout(slowTimer);
+    }
+  }
+  /** Runs an interactive wallet prompt (disconnect, connect, signMessage) with
+   * our sheet hidden so MOSS owns pointer events once visible, surfacing
+   * "opening-slow" only if the MOSS iframe stays hidden for 8 s in a row. */
+  async function walletPrompt<T>(attempt: number, task: () => Promise<T>): Promise<T> {
+    if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+    setSignInSheet(null);
+    const stopWatch = watchHiddenMossFrame({
+      delayMs: WALLET_OPEN_SLOW_MS,
+      onHiddenTooLong: () => {
+        if (signInGuard.isActive(attempt) && signInSheet() === null) {
+          setSignInSheet("opening-slow");
+        }
+      },
+      onVisible: () => {
+        if (signInGuard.isActive(attempt) && signInSheet() === "opening-slow") {
+          setSignInSheet(null);
+        }
+      },
+    });
+    try {
+      return await walletStep(attempt, Promise.resolve().then(task));
+    } finally {
+      stopWatch();
+      if (signInGuard.isActive(attempt) && signInSheet() === "opening-slow") {
+        setSignInSheet(null);
+      }
+    }
+  }
   /**
    * The wallet remembers one account per site, also the one that paid a prize,
    * and can sign with it unasked. So when it is not the account that signed in
    * here last, or someone signed out, name it first and offer another.
    * Otherwise, and for anyone new here, nothing is asked.
    */
-  async function accountForSignIn(mega: Awaited<ReturnType<typeof moss>>, attempt: number) {
-    const known = await signInGuard.awaitActive(attempt, Promise.resolve(mega.status()));
+  async function accountForSignIn(
+    mega: Awaited<ReturnType<typeof moss>>,
+    known: Awaited<ReturnType<Awaited<ReturnType<typeof moss>>["status"]>>,
+    attempt: number,
+  ) {
     if (known.status !== "connected" || !known.address) return undefined;
     if (!asksWhichAccount(known.address)) return known.address;
     setKnownAccount(known.address);
@@ -1671,9 +1764,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     );
     setSignInSheet(null);
     if (keep) return known.address;
-    const ended = await signInGuard.awaitActive(
-      attempt,
-      holdWallet("shared", () => mega.disconnect()),
+    const ended = await holdWallet("shared", () =>
+      walletPrompt(attempt, () => mega.disconnect()),
     );
     if (ended.status !== "disconnected") throw new SignInCancelledByUser();
     return undefined;
@@ -1767,13 +1859,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     onVerified?: (address: string) => void,
   ) {
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
-    setSignInSheet(null);
-    const account = await signInGuard.awaitActive(
-      attempt,
+    const account = await walletPrompt(attempt, () =>
       known ? mega.connect({ address: known }) : mega.connect(),
     );
     if (account?.status === "cancelled") throw new SignInCancelledByUser();
-    if (!account?.address) throw new Error("Couldn’t sign in. Try again.");
+    if (!account?.address) throw new WalletOpenError();
     let waitedForChain = false;
     const onWait = () => { waitedForChain = true; };
     // Plain SIWE, or the V4 sign-in: one SIWE text that is both the sign-in
@@ -1787,14 +1877,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       onWait,
     );
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
-    setSignInSheet(null);
-    const signed = await signInGuard.awaitActive(
-      attempt,
+    const signed = await walletPrompt(attempt, () =>
       mega.signMessage(challenge.message),
     );
     if (signed.status === "cancelled") throw new SignInCancelledByUser();
     if (signed.status !== "success" || !signed.signature)
-      throw new Error("Couldn’t sign in. Try again.");
+      throw new WalletOpenError();
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     setSignInSheet("working");
     await onceChainAnswers(attempt, "working", () =>
@@ -1864,7 +1952,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     invalidateDance();
     composerRuntime.invalidate();
     toast.clear();
-    setSignInSheet(null);
     setSettling(true);
     membership.sync();
     try {
@@ -1889,7 +1976,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       setSettling(false);
       membership.sync();
       setSignInSheet(
-        !(failure instanceof WalletBusyError) ? "failed" : failure.here ? "held" : "busy",
+        failure instanceof WalletBusyError
+          ? failure.here ? "held" : "busy"
+          : failure instanceof WalletOpenError
+            ? "open-failed"
+            : "failed",
       );
       return;
     } finally {
@@ -1905,9 +1996,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
   }
   async function settleSignIn(attempt: number) {
-    setSignInSheet(null);
-    const mega = await signInGuard.awaitActive(attempt, moss());
-    const known = await accountForSignIn(mega, attempt);
+    const { mega, status } = await reachWallet(attempt);
+    const known = await accountForSignIn(mega, status, attempt);
     const firstAttempt = await holdWallet("shared", () => signInOnce(mega, attempt, known));
     // Results are always public. A session still reads "off" when an old
     // withdrawal is on record, or when a slow check meant this sign-in was not

@@ -3,6 +3,8 @@ import { render } from "@solidjs/web";
 import { createSignal, onCleanup } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import { KaraokePage } from "../src/karaoke/page.tsx";
+import { createBrowserMicCaptureDeps } from "../src/karaoke/mic-capture-browser.ts";
+import { KaraokeMicCapture, KaraokeMicError } from "../../../packages/karaoke/mic-capture.ts";
 import type {
   OperatorKaraokePort,
   KaraokeAttemptView,
@@ -1049,4 +1051,150 @@ test("a take the server no longer knows shows Arabic copy with RTL attributes on
   expect(alert?.textContent).toBe("لم تُحفظ هذه المحاولة.");
   expect(alert?.getAttribute("lang")).toBe("ar");
   expect(alert?.getAttribute("dir")).toBe("rtl");
+});
+
+test("createBrowserMicCaptureDeps reports unsupported_browser when mediaDevices is absent", async () => {
+  const previous = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
+  Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: undefined });
+  try {
+    const errors: { code: string; message: string }[] = [];
+    const capture = new KaraokeMicCapture({
+      deps: createBrowserMicCaptureDeps("/capture-processor.js"),
+      onChunk: () => {},
+      onError: (error) => errors.push(error),
+    });
+    let thrown: unknown;
+    try {
+      await capture.start();
+    } catch (error) {
+      thrown = error;
+    }
+    expect(thrown).toBeInstanceOf(KaraokeMicError);
+    expect((thrown as KaraokeMicError).code).toBe("unsupported_browser");
+    expect((thrown as KaraokeMicError).message).toBe("This browser can’t record. Try another browser.");
+    expect(errors).toEqual([
+      { code: "unsupported_browser", message: "This browser can’t record. Try another browser." },
+    ]);
+  } finally {
+    if (previous) Object.defineProperty(navigator, "mediaDevices", previous);
+    else Reflect.deleteProperty(navigator, "mediaDevices");
+  }
+});
+
+test.each([
+  ["", "This browser can’t record. Try another browser.", null],
+  ["/?lang=ar", "لا يمكن لهذا المتصفح التسجيل. جرّب متصفحًا آخر.", "rtl"],
+] as const)(
+  "Karaoke without mediaDevices gives Study's advice instead of Try again (%s)",
+  async (path, expected, dir) => {
+    const previous = Object.getOwnPropertyDescriptor(navigator, "mediaDevices");
+    Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: undefined });
+    if (path) history.replaceState(null, "", path);
+    try {
+      const service = port();
+      service.playbackUrl = () => "/never-ready.mp3";
+      vi.mocked(service.attempt).mockResolvedValue({ state: "none" });
+      const host = document.createElement("div");
+      document.body.append(host);
+      cleanup.push(
+        render(
+          () => (
+            <KaraokePage
+              account="fixture-account"
+              csrf="fixture-csrf"
+              postId="fixture-post"
+              title="Fixture song"
+              serviceMode="internal"
+              signInPermission
+              onExit={() => {}}
+              port={service}
+            />
+          ),
+          host,
+        ),
+      );
+
+      // Lyrics are readable before Start even though audio never fired canplay.
+      await vi.waitFor(() => expect(host.textContent).toContain("Meet me by the old harbor"));
+      await start(host);
+
+      const alert = await vi.waitFor(() => {
+        const node = host.querySelector('[role="alert"]');
+        expect(node?.textContent).toBe(expected);
+        return node!;
+      });
+      if (dir) {
+        expect(alert.getAttribute("lang")).toBe("ar");
+        expect(alert.getAttribute("dir")).toBe("rtl");
+      }
+      expect(host.textContent).toContain("Meet me by the old harbor");
+      expect(host.textContent).not.toContain("Try again");
+      expect(buttonNamed(host, "Try again")).toBeUndefined();
+      expect(service.ticket).not.toHaveBeenCalled();
+    } finally {
+      if (previous) Object.defineProperty(navigator, "mediaDevices", previous);
+      else Reflect.deleteProperty(navigator, "mediaDevices");
+    }
+  },
+);
+
+test("Karaoke capture unsupported_browser micError shows Study's advice without Try again", async () => {
+  const service = port();
+  vi.mocked(service.attempt).mockResolvedValue({ state: "none" });
+  const capture = captureDouble("idle");
+  const originalCreate = capture.createCapture;
+  const host = document.createElement("div");
+  document.body.append(host);
+  cleanup.push(
+    render(
+      () => (
+        <KaraokePage
+          account="fixture-account"
+          csrf="fixture-csrf"
+          postId="fixture-post"
+          title="Fixture song"
+          serviceMode="internal"
+          signInPermission
+          onExit={() => {}}
+          port={service}
+          createCapture={(options) => {
+            const inner = originalCreate(options);
+            const [state, setState] = createSignal<KaraokeCaptureState>({
+              status: "idle",
+              phase: "idle",
+              micError: null,
+              error: null,
+            });
+            return {
+              ...inner,
+              state,
+              controls: {
+                ...inner.controls,
+                start: async () => {
+                  setState({
+                    status: "error",
+                    phase: "aborted",
+                    micError: {
+                      code: "unsupported_browser",
+                      message: "This browser can’t record. Try another browser.",
+                    },
+                    error: null,
+                  });
+                },
+              },
+            };
+          }}
+        />
+      ),
+      host,
+    ),
+  );
+  await start(host);
+  await vi.waitFor(() =>
+    expect(host.querySelector('[role="alert"]')?.textContent).toBe(
+      "This browser can’t record. Try another browser.",
+    ),
+  );
+  expect(host.textContent).not.toContain("Try again");
+  expect(buttonNamed(host, "Try again")).toBeUndefined();
 });

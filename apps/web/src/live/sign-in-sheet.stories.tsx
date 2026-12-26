@@ -5,6 +5,7 @@ import { CommunityAppShell } from "./app-shell.tsx";
 import { CommunityPages } from "../shell/community-pages.tsx";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
 import type { CommunityFeed } from "../api-contract.ts";
+import { inArabic } from "../../test/story-language.ts";
 
 const meta = {
   title: "Community/Flows/Sign in",
@@ -96,6 +97,7 @@ function SignInPreview(props: {
       <SignInSheet
         state={state()}
         account={"0x" + "4".repeat(40)}
+        pageUrl="https://community.example/#/community"
         onAccount={props.onAccount}
         onRetry={() => setState("working")}
         onClose={() => setState(null)}
@@ -164,5 +166,69 @@ export const RememberedAccount: Story = {
     await expect(account).toHaveBeenLastCalledWith(false);
     await userEvent.click(keep!);
     await expect(account).toHaveBeenLastCalledWith(true);
+  },
+};
+
+export const Opening: Story = {
+  render: () => <SignInPreview initialState="opening" />,
+  play: async ({ canvasElement }) => {
+    const dialog = await sheet(canvasElement, "Signing in…");
+    await expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeEnabled();
+  },
+};
+
+export const OpeningArabic: Story = {
+  render: () => <SignInPreview initialState="opening" />,
+  beforeEach: inArabic,
+  play: async ({ canvasElement }) => {
+    const dialog = await sheet(canvasElement, "جارٍ تسجيل الدخول…");
+    await expect(within(dialog).getByRole("status")).toHaveAttribute("dir", "rtl");
+    await expect(within(dialog).getByRole("button", { name: "إلغاء" })).toBeEnabled();
+  },
+};
+
+export const OpeningSlow: Story = {
+  render: () => <SignInPreview initialState="opening-slow" />,
+  play: async ({ canvasElement }) => {
+    const dialog = await within(canvasElement.ownerDocument.body).findByRole("dialog", { name: "Signing in…" });
+    await expect(within(dialog).getByText("If sign-in doesn’t open, open this page in Safari or Chrome.")).toBeVisible();
+    await expect(within(dialog).getByRole("button", { name: "Copy link" })).toBeEnabled();
+    await expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeEnabled();
+    await expect(dialog.offsetHeight).toBeGreaterThanOrEqual(220);
+  },
+};
+
+export const OpeningSlowArabic: Story = {
+  render: () => <SignInPreview initialState="opening-slow" />,
+  beforeEach: inArabic,
+  play: async ({ canvasElement }) => {
+    const dialog = await within(canvasElement.ownerDocument.body).findByRole("dialog", { name: "جارٍ تسجيل الدخول…" });
+    await expect(within(dialog).getByRole("status")).toHaveAttribute("dir", "rtl");
+    await expect(within(dialog).getByRole("button", { name: "نسخ الرابط" })).toBeEnabled();
+    await expect(within(dialog).getByRole("button", { name: "إلغاء" })).toBeEnabled();
+    await expect(dialog.offsetHeight).toBeGreaterThanOrEqual(220);
+  },
+};
+
+export const OpenFailed: Story = {
+  render: () => <SignInPreview initialState="open-failed" />,
+  play: async ({ canvasElement }) => {
+    const dialog = await within(canvasElement.ownerDocument.body).findByRole("dialog", { name: "Couldn’t sign in" });
+    await expect(within(dialog).getByText("Open this page in Safari or Chrome to sign in.")).toBeVisible();
+    await expect(within(dialog).getByRole("button", { name: "Copy link" })).toBeEnabled();
+    await expect(within(dialog).getByRole("button", { name: "Try again" })).toBeEnabled();
+    await expect(dialog.offsetHeight).toBeGreaterThanOrEqual(220);
+  },
+};
+
+export const OpenFailedArabic: Story = {
+  render: () => <SignInPreview initialState="open-failed" />,
+  beforeEach: inArabic,
+  play: async ({ canvasElement }) => {
+    const dialog = await within(canvasElement.ownerDocument.body).findByRole("dialog", { name: "تعذّر تسجيل الدخول" });
+    await expect(within(dialog).getByRole("alert")).toHaveAttribute("dir", "rtl");
+    await expect(within(dialog).getByRole("button", { name: "نسخ الرابط" })).toBeEnabled();
+    await expect(within(dialog).getByRole("button", { name: "حاول مرة أخرى" })).toBeEnabled();
+    await expect(dialog.offsetHeight).toBeGreaterThanOrEqual(220);
   },
 };

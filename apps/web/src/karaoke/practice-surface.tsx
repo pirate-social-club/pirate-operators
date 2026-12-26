@@ -100,9 +100,6 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
     untrack(() => props.initialDurationMs ?? getLyricDurationMs(props.lines)),
   );
   const [isPlaying, setIsPlaying] = createSignal(false);
-  const [isLoading, setIsLoading] = createSignal(
-    untrack(() => Boolean(props.instrumentalAudioUrl)),
-  );
   let pendingPlay = false;
   let disposed = false;
   let playRequest = 0;
@@ -169,12 +166,6 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
     props.onTimeChange?.(songMs);
     return songMs;
   };
-  createEffect(
-    () => props.instrumentalAudioUrl,
-    (instrumentalAudioUrl) => {
-      if (!instrumentalAudioUrl) setIsLoading(false);
-    },
-  );
   createEffect(
     () => props.singingStatus,
     (singingStatus) => {
@@ -315,7 +306,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
           secondaryLabel={footerKind() === "start" && resultsFooter() ? "Sing again" : undefined}
           secondaryLoading={resultsFooter() && (busy() || Boolean(props.restarting))}
           topSlot={props.statusSlot ?? (footerKind() === "start" && !ended() && !busy() && props.microphoneError ? (
-            <p role="alert" class="rounded-lg bg-card p-4 text-center">{props.microphoneError}</p>
+            <p role="alert" class="rounded-lg bg-card p-4 text-center" {...wordsAttrs(props.microphoneError)}>{props.microphoneError}</p>
           ) : undefined)}
         />
       ) : undefined}
@@ -351,7 +342,7 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
             );
           }}
         </Show>
-        <Show when={!ended() && (!isLoading() || Boolean(centeredStatus()))} fallback={<Show when={!ended()}><div class="grid flex-1 place-items-center"><Spinner class="size-14" /></div></Show>}>
+        <Show when={!ended()}>
           <Show
             when={centeredStatus()}
             fallback={
@@ -400,7 +391,6 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
         preload="auto"
         src={props.instrumentalAudioUrl}
         onLoadedMetadata={() => playbackRenewal?.metadata()}
-        onCanPlay={() => setIsLoading(false)}
         onDurationChange={(event) => {
           const nextDurationMs = event.currentTarget.duration * 1000;
           if (Number.isFinite(nextDurationMs) && nextDurationMs > 0) {
@@ -409,7 +399,6 @@ export function KaraokePracticeSurface(props: KaraokePracticeSurfaceProps) {
         }}
         onEnded={() => { setIsPlaying(false); props.onFinish?.(syncTime()); }}
         onError={() => {
-          setIsLoading(false);
           if (playbackRenewal) { playbackRenewal.error(); return; }
           // While scoring reconnects the song plays on, so it can fail then too.
           if (props.singingStatus !== "active" && props.singingStatus !== "reconnecting") return;
