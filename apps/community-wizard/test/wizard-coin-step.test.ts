@@ -1,26 +1,41 @@
-// Behavioral tests for community coin setup decisions, English/Arabic copy,
-// CoinLaunchWallet coordination (attempt saved before wallet opens, closed
-// sheet abort, price-changed second press, launch_time_missing retry, chain
-// check before asking again, installed-site unready refusal), and the Wizard
-// HTTP layer (coin-picture serving, non-collision with busy, safe error codes).
+// Unit, coordinator, and HTTP tests for community coin setup (Part 2).
+// Server/HTTP tests run against the real createCommunityCoinService + SQLite
+// and an identity-aware, delayed, single-launch chain double (no static toy
+// port, no MOSS window, no live network or money).
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { chmod, lstat, mkdtemp, realpath, rm } from "node:fs/promises";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import test from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import { test } from "node:test";
 import type { Address, Hex } from "viem";
-import { CommunityError } from "../../../packages/community/common.ts";
-import type {
-  LiveCoinSummary,
-  Web2CoinView,
-} from "../../../deploy/linux/community-coin-port.ts";
+import {
+  createCoinEstimator,
+  createCoinProgramAdapter,
+} from "../../../deploy/linux/community-coin-program-adapter.ts";
+import { createCommunityCoinService } from "../../../deploy/linux/community-coin-service.ts";
+import {
+  coinDbPath,
+  coinRootPath,
+  ensureCoinStorage,
+  openExistingCoinStorage,
+  type CoinStorageHandle,
+} from "../../../deploy/linux/community-coin-storage.ts";
+import type { Web2CoinView } from "../../../deploy/linux/community-coin-port.ts";
+import { networks, TEST_CHAIN_ID } from "../../../packages/community-coin/network.ts";
+import {
+  TestCoinChain,
+  TEST_STARTER_ADDR,
+} from "../../../test/fixtures/community-coin-test-chain.ts";
+import { jpeg } from "../../../test/fixtures/community-image.ts";
 import { createWizardServer } from "../server/http.ts";
 import {
   createWeb2CoinSetup,
-  type Web2CoinOwnerPort,
-  type Web2CoinPrepareLaunchResult,
+  verifyPreparedLaunchIdentity,
 } from "../server/web2-coin-setup.ts";
-import type { Web2Setup, Web2WizardView } from "../server/web2-setup.ts";
+import type { Web2ActionView, Web2Setup, Web2WizardView } from "../server/web2-setup.ts";
 import {
   coinMessage,
   coinNetworkLabel,
@@ -31,46 +46,59 @@ import {
   formatCoinUsd,
 } from "../src/setup/coin-locale.ts";
 import {
+  clearLocalCoinSkipped,
   clearPendingCoinAttempt,
   coinApprovalCount,
-  coinBonusAmounts,
   coinFormFromView,
   coinPictureUrl,
   coinSettingsValue,
   hasLaunchPriceChanged,
+  isKnownCoinFee,
+  loadLocalCoinSkipped,
   loadPendingCoinAttempt,
   offersCoinStep,
   opensCoinFirst,
   parseCoinDollars,
   parseCoinPerDay,
   resumesAtFunding,
+  retainLocalCoinSkipped,
   retainPendingCoinAttempt,
   suggestCoinSymbol,
   validateCoinIdentity,
   validateCoinRewards,
+  type KeyValueStorage,
 } from "../src/setup/coin-step.ts";
-import { isWeb2SessionEnded } from "../src/setup/setup-failure.ts";
-import { createWeb2WizardClient } from "../src/web2-api.ts";
 import {
-  runCoinLaunchApproval,
   UNREADY_COIN_LAUNCH_WALLET,
-  type CoinLaunchApprovalRequest,
+  pollCoinLaunchConfirmation,
+  runCoinLaunchApproval,
   type CoinLaunchWallet,
 } from "../src/web2-coin-wallet.ts";
 
-const OWNER = "0x4444444444444444444444444444444444444444" as Address;
-const STARTER = "0x85a24c57519ff931c7e3704d625b80db26ef2383" as Address;
-const COIN_ADDR = "0xcccccccccccccccccccccccccccccccccccccccc" as Address;
-const REWARDS_ADDR = "0xdddddddddddddddddddddddddddddddddddddddd" as Address;
-const ATTEMPT_1 = ("0x" + "11".repeat(32)) as Hex;
-const COMMUNITY_ID = ("0x" + "ab".repeat(32)) as Hex;
-const PIC_HASH = "a".repeat(64);
+const COMMUNITY_A = ("0x" + "aa".repeat(32)) as Hex;
+const COMMUNITY_B = ("0x" + "bb".repeat(32)) as Hex;
+const OWNER_A = "0x1111111111111111111111111111111111111111" as Address;
+const OWNER_B = "0x2222222222222222222222222222222222222222" as Address;
+const ATTEMPT_1 = ("0x" + "77".repeat(32)) as Hex;
 
-function makeCoinView(part: Partial<Web2CoinView> = {}): Web2CoinView {
+function memoryStorage(): KeyValueStorage {
+  const map = new Map<string, string>();
+  return {
+    getItem: (k) => map.get(k) ?? null,
+    setItem: (k, v) => {
+      map.set(k, v);
+    },
+    removeItem: (k) => {
+      map.delete(k);
+    },
+  };
+}
+
+function baseCoinView(overrides: Partial<Web2CoinView> = {}): Web2CoinView {
   return {
     available: true,
     network: "test",
-    chainId: 6343,
+    chainId: TEST_CHAIN_ID,
     status: "not-set-up",
     stepSkipped: false,
     signerAddress: null,
@@ -80,311 +108,183 @@ function makeCoinView(part: Partial<Web2CoinView> = {}): Web2CoinView {
     coin: null,
     deliveryPaused: false,
     lastDelivery: null,
-    ...part,
+    ...overrides,
   };
 }
 
-function makeLiveCoin(part: Partial<LiveCoinSummary> = {}): LiveCoinSummary {
-  return {
-    address: COIN_ADDR,
-    rewards: REWARDS_ADDR,
-    starter: STARTER,
-    owner: OWNER,
-    name: "Harbor Lights",
-    symbol: "HARBOR",
-    pictureHash: PIC_HASH,
-    dollars: 50,
-    perDay: 1000,
-    streakEnabled: true,
-    dailyMin: 1000,
-    dailyMax: 2000,
-    leastSwap: 10_000,
-    coins: 50_000_000,
-    launchedAt: 1_793_552_500,
-    ...part,
-  };
-}
-
-function makePrepared(
-  part: Partial<Web2CoinPrepareLaunchResult> = {},
-): Web2CoinPrepareLaunchResult {
-  return {
-    network: "test",
-    chainId: 6343,
-    starter: STARTER,
-    attempt: ATTEMPT_1,
-    coins: 50_000_000,
-    days: 185,
-    dollars: 50,
-    fee: 0.6,
-    calls: [{ to: STARTER, value: "1000000000000000", data: "0x1234" }],
-    ...part,
-  };
-}
-
-function memoryStorage() {
-  const data = new Map<string, string>();
-  return {
-    getItem: (k: string) => data.get(k) ?? null,
-    setItem: (k: string, v: string) => void data.set(k, v),
-    removeItem: (k: string) => void data.delete(k),
-  };
-}
-
-test("coin setup validation, formatting, and English/Arabic copy cover all states", () => {
+test("coin form validation, parsing, formatting, and unknown-fee guards in English and Arabic", () => {
   assert.equal(suggestCoinSymbol("Harbor Lights"), "HARBOR");
-  assert.equal(suggestCoinSymbol("A Club"), "ACLUB");
-  assert.equal(suggestCoinSymbol("أهلاً"), "");
+  assert.equal(suggestCoinSymbol("A B"), "AB");
+  assert.equal(suggestCoinSymbol("X"), "");
 
   assert.equal(parseCoinDollars("$50"), 50);
   assert.equal(parseCoinDollars("1,250.50"), 1250.5);
   assert.equal(parseCoinDollars("$0"), null);
-  assert.equal(parseCoinDollars("50.123"), null);
   assert.equal(parseCoinDollars("10001"), null);
+  assert.equal(parseCoinDollars("50.123"), null);
 
   assert.equal(parseCoinPerDay("1,000"), 1000);
   assert.equal(parseCoinPerDay("0"), null);
-  assert.equal(parseCoinPerDay("1000.5"), null);
-  assert.equal(parseCoinPerDay("1000001"), null);
+  assert.equal(parseCoinPerDay("1,000,001"), null);
+  assert.equal(parseCoinPerDay("10.5"), null);
 
-  assert.deepEqual(validateCoinIdentity({ name: "", symbol: "H" }), {
+  assert.deepEqual(validateCoinIdentity({ name: "  ", symbol: "H" }), {
     nameError: "empty",
     symbolError: "invalid",
   });
   assert.deepEqual(
-    validateCoinIdentity({ name: "x".repeat(41), symbol: "HARBOR" }),
+    validateCoinIdentity({ name: "a".repeat(41), symbol: "HARBOR" }),
     { nameError: "long" },
   );
   assert.deepEqual(
-    validateCoinIdentity({ name: "Harbor Lights", symbol: "harbor1" }),
+    validateCoinIdentity({ name: "Harbor Lights", symbol: "harbor" }),
     {},
   );
   assert.equal(validateCoinRewards({ dollars: "$0", perDay: "1,000" }), "amount");
   assert.equal(validateCoinRewards({ dollars: "$50", perDay: "0" }), "perDay");
   assert.equal(validateCoinRewards({ dollars: "$50", perDay: "1,000" }), undefined);
-  assert.deepEqual(coinBonusAmounts(1000), { day7: 5000, day30: 20_000 });
-  assert.deepEqual(coinBonusAmounts(250), { day7: 1250, day30: 5000 });
 
   assert.equal(formatCoinUsd(50), "$50.00");
+  assert.equal(isKnownCoinFee(0.6), true);
+  assert.equal(isKnownCoinFee(0.004), true);
+  assert.equal(isKnownCoinFee(0), false);
+  assert.equal(isKnownCoinFee(null), false);
+  assert.equal(formatCoinFee(0, "en"), "Couldn’t check");
+  assert.equal(formatCoinFee(null, "en"), "Couldn’t check");
+  assert.equal(formatCoinFee(0, "ar"), "تعذّر التحقّق");
   assert.equal(formatCoinFee(0.004, "en"), "Less than $0.01");
   assert.equal(formatCoinFee(0.6, "en"), "About $0.60");
-  assert.equal(formatCoinFee(0.004, "ar"), "أقل من \u2068$0.01\u2069");
   assert.equal(formatCoinMillions(50_000_000, "en"), "50 million");
   assert.equal(formatCoinMillions(1_500_000, "en"), "1.5 million");
-  assert.equal(formatCoinMillions(48_000, "en"), "48,000");
-  assert.equal(
-    formatCoinEstimateHeadline(50_000_000, "harbor", "en"),
-    "50 million $HARBOR",
-  );
-  assert.equal(
-    formatCoinDuration(185, "en"),
-    "Lasts 100 daily members about 6 months",
-  );
-  assert.equal(formatCoinDuration(45, "en"), "Lasts 100 daily members 45 days");
+  assert.equal(formatCoinEstimateHeadline(50_000_000, "harbor", "en"), "50 million $HARBOR");
   assert.equal(formatCoinDuration(1, "en"), "Lasts 100 daily members 1 day");
+  assert.equal(formatCoinDuration(45, "en"), "Lasts 100 daily members 45 days");
+  assert.equal(formatCoinDuration(190, "en"), "Lasts 100 daily members about 6 months");
+  assert.equal(formatCoinDuration(500, "en"), "Lasts 100 daily members about 16 months");
   assert.equal(coinNetworkLabel("test", "en"), "MegaETH testnet");
+  assert.equal(coinNetworkLabel("main", "en"), "MegaETH");
   assert.equal(coinNetworkLabel("test", "ar"), "شبكة MegaETH التجريبية");
   assert.equal(coinApprovalCount(true, "en"), "5 of 5");
   assert.equal(coinApprovalCount(false, "en"), "4 of 4");
-  assert.equal(
-    coinMessage("en", "errorNotReady"),
-    "This step isn’t ready yet. Nothing can be paid.",
-  );
-  assert.equal(
-    coinMessage("ar", "errorNotReady"),
-    "هذه الخطوة غير جاهزة بعد. لم يُدفع شيء.",
-  );
-  assert.equal(coinPictureUrl(PIC_HASH), `/api/web2/coin-picture/${PIC_HASH}`);
-  assert.equal(coinPictureUrl(""), undefined);
+
+  // Approval permanence sentence names all five fixed items in EN and AR.
+  const enLine = coinMessage("en", "createCoinLine");
+  assert.match(enLine, /Name, symbol, picture, first purchase and owner/);
+  const arLine = coinMessage("ar", "createCoinLine");
+  assert.match(arLine, /الاسم/);
+  assert.match(arLine, /المالك/);
+  assert.equal(coinMessage("ar", "yourCoinTitle"), "عملتك");
+  assert.equal(coinMessage("ar", "approve"), "موافقة");
+  assert.equal(coinMessage("ar", "checkAgain"), "تحقّق مرة أخرى");
 });
 
-test("coin step visibility, Settings values, and draft hydration distinguish absent, degraded, skipped, unfinished, and live", () => {
-  // Absent coin service: never offered.
+test("step visibility, Settings values, emptied-field Skip preservation, and scoped pending attempt storage", () => {
   assert.equal(offersCoinStep({ coin: null, skipped: false }), false);
-  // Degraded coin service: never blocks setup, Settings shows Needs attention.
-  const degraded = makeCoinView({ available: false, error: "coin_key_missing" });
-  assert.equal(offersCoinStep({ coin: degraded, skipped: false }), false);
-  assert.deepEqual(coinSettingsValue(degraded, "en"), {
+  assert.equal(offersCoinStep({ coin: baseCoinView({ available: false }), skipped: false }), false);
+  assert.equal(offersCoinStep({ coin: baseCoinView({ status: "live" }), skipped: false }), false);
+  assert.equal(offersCoinStep({ coin: baseCoinView(), skipped: false }), true);
+  assert.equal(offersCoinStep({ coin: baseCoinView(), skipped: true }), false);
+  assert.equal(offersCoinStep({ coin: baseCoinView(), skipped: false, returned: true }), false);
+  assert.equal(
+    offersCoinStep({ coin: baseCoinView({ status: "not-finished" }), skipped: false, returned: true }),
+    true,
+  );
+  assert.equal(
+    opensCoinFirst({ coin: baseCoinView({ stepSkipped: true }), skipped: true, hasPendingAttempt: true }),
+    true,
+  );
+  assert.equal(resumesAtFunding(baseCoinView(), false), false);
+  assert.equal(
+    resumesAtFunding(
+      baseCoinView({
+        status: "not-finished",
+        draft: { name: "Harbor", symbol: "HARBOR", picture: "", dollars: 50, perDay: 1000, streak: true },
+      }),
+      false,
+    ),
+    true,
+  );
+  assert.equal(resumesAtFunding(baseCoinView(), true), true);
+
+  assert.deepEqual(coinSettingsValue(baseCoinView(), "en"), { text: "Not set up" });
+  assert.deepEqual(coinSettingsValue(baseCoinView({ status: "not-finished" }), "en"), { text: "Not finished" });
+  assert.deepEqual(coinSettingsValue(baseCoinView({ status: "live" }), "en"), { text: "Live" });
+  assert.deepEqual(coinSettingsValue(baseCoinView({ available: false }), "en"), {
     text: "Needs attention",
     warning: true,
   });
+  assert.deepEqual(coinSettingsValue(baseCoinView({ status: "live" }), "ar"), { text: "نشطة" });
 
-  // Fresh setup: offered until skipped or live; not offered on returned site without draft.
-  const fresh = makeCoinView();
-  assert.equal(offersCoinStep({ coin: fresh, skipped: false }), true);
-  assert.equal(offersCoinStep({ coin: fresh, skipped: true }), false);
-  assert.equal(
-    offersCoinStep({ coin: fresh, skipped: false, returned: true }),
-    false,
+  // Emptied fields after a saved draft MUST stay empty when restored via skippedInput.
+  const pictureHash = "a".repeat(64);
+  assert.equal(coinPictureUrl(pictureHash), `/api/web2/coin-picture/${pictureHash}`);
+  const restoredCleared = coinFormFromView(
+    baseCoinView({
+      status: "not-finished",
+      draft: {
+        name: "Harbor Lights",
+        symbol: "HARBOR",
+        picture: pictureHash,
+        dollars: 50,
+        perDay: 1000,
+        streak: true,
+      },
+      skippedInput: {
+        name: "",
+        symbol: "",
+        pictureHash: "",
+        dollars: "$25",
+        perDay: "500",
+        streak: false,
+      },
+    }),
+    "Fallback Name",
   );
-  assert.deepEqual(coinSettingsValue(fresh, "en"), { text: "Not set up" });
-  assert.deepEqual(coinSettingsValue(fresh, "ar"), { text: "غير مُعدّة" });
+  assert.equal(restoredCleared.name, "");
+  assert.equal(restoredCleared.symbol, "");
+  assert.equal(restoredCleared.picture, "");
+  assert.equal(restoredCleared.pictureSrc, undefined);
+  assert.equal(restoredCleared.dollars, "$25");
+  assert.equal(restoredCleared.perDay, "500");
+  assert.equal(restoredCleared.streak, false);
 
-  // Partial skipped input preserves what was entered without jumping straight to funding.
-  const partialSkipped = makeCoinView({
-    status: "not-finished",
-    stepSkipped: true,
-    skippedInput: { name: "Harbor Half", pictureHash: PIC_HASH },
-  });
+  // Price-change detection catches $0.60 -> $0.64, unknown fees, and coin shifts.
   assert.equal(
-    opensCoinFirst({
-      coin: partialSkipped,
-      skipped: true,
-      hasPendingAttempt: false,
+    hasLaunchPriceChanged({
+      shownCoins: 50_000_000,
+      preparedCoins: 50_000_000,
+      shownFee: 0.6,
+      preparedFee: 0.6,
     }),
     false,
   );
-  assert.equal(resumesAtFunding(partialSkipped, false), false);
-  assert.deepEqual(coinSettingsValue(partialSkipped, "en"), {
-    text: "Not finished",
-  });
-  const hydratedPartial = coinFormFromView(partialSkipped, "Ignored Name");
-  assert.equal(hydratedPartial.name, "Harbor Half");
-  assert.equal(hydratedPartial.picture, PIC_HASH);
-  assert.equal(hydratedPartial.pictureSrc, `/api/web2/coin-picture/${PIC_HASH}`);
-
-  // Saved draft (skipped on Add money) resumes directly at funding check.
-  const withDraft = makeCoinView({
-    status: "not-finished",
-    stepSkipped: true,
-    draft: {
-      name: "Harbor Lights",
-      symbol: "HARBOR",
-      picture: PIC_HASH,
-      dollars: 50,
-      perDay: 1000,
-      streak: true,
-    },
-  });
-  assert.equal(resumesAtFunding(withDraft, false), true);
   assert.equal(
-    opensCoinFirst({ coin: withDraft, skipped: true, hasPendingAttempt: true }),
+    hasLaunchPriceChanged({
+      shownCoins: 50_000_000,
+      preparedCoins: 50_000_000,
+      shownFee: 0.6,
+      preparedFee: 0.64,
+    }),
     true,
   );
-
-  const live = makeCoinView({ status: "live", coin: makeLiveCoin() });
-  assert.equal(offersCoinStep({ coin: live, skipped: false }), false);
-  assert.deepEqual(coinSettingsValue(live, "en"), { text: "Live" });
-  assert.deepEqual(coinSettingsValue(live, "ar"), { text: "نشطة" });
-
-  // Pending attempt storage stores only non-secret identifiers and round-trips cleanly.
-  const store = memoryStorage();
-  retainPendingCoinAttempt(
-    {
-      attempt: ATTEMPT_1,
-      communityId: COMMUNITY_ID,
-      dollars: 50,
-      coins: 50_000_000,
-      symbol: "HARBOR",
-    },
-    store,
+  assert.equal(
+    hasLaunchPriceChanged({
+      shownCoins: 50_000_000,
+      preparedCoins: 50_000_000,
+      shownFee: 0.6,
+      preparedFee: 0,
+    }),
+    true,
   );
-  assert.deepEqual(loadPendingCoinAttempt(store), {
-    attempt: ATTEMPT_1,
-    communityId: COMMUNITY_ID,
-    dollars: 50,
-    coins: 50_000_000,
-    symbol: "HARBOR",
-  });
-  clearPendingCoinAttempt(store);
-  assert.equal(loadPendingCoinAttempt(store), null);
-});
-
-test("installed-site CoinLaunchWallet refuses payment with not-ready and never creates an attempt", async () => {
-  let prepareCalls = 0;
-  let confirmCalls = 0;
-  const result = await runCoinLaunchApproval({
-    wallet: UNREADY_COIN_LAUNCH_WALLET,
-    ownerAddress: OWNER,
-    wish: {
-      name: "Harbor Lights",
-      symbol: "HARBOR",
-      picture: "",
-      dollars: 50,
-      perDay: 1000,
-      streak: true,
-    },
-    shownCoins: 50_000_000,
-    shownFee: 0.6,
-    isStillOpen: () => true,
-    prepareLaunch: async () => {
-      prepareCalls++;
-      return makePrepared();
-    },
-    confirmLaunch: async () => {
-      confirmCalls++;
-      return { live: false, coin: null };
-    },
-  });
-  assert.deepEqual(result, { status: "not-ready" });
-  assert.equal(UNREADY_COIN_LAUNCH_WALLET.canOpenDeposit, false);
-  assert.equal(confirmCalls, 1);
-  assert.equal(prepareCalls, 0);
-});
-
-test("launch approval persists attempt before wallet opens, respects closed page, re-asks on price change, and retries launch_time_missing", async () => {
-  const wish = {
-    name: "Harbor Lights",
-    symbol: "HARBOR",
-    picture: PIC_HASH,
-    dollars: 50,
-    perDay: 1000,
-    streak: true,
-  };
-
-  // 1. Happy path with wallet double: prepareLaunch runs BEFORE approveLaunch,
-  // then confirmLaunch tolerates launch_time_missing before returning live.
-  const order: string[] = [];
-  let walletSeen: CoinLaunchApprovalRequest | null = null;
-  let confirmAttempt = 0;
-  let now = 1_000;
-  const walletDouble: CoinLaunchWallet = {
-    canOpenDeposit: true,
-    ready: true,
-    async approveLaunch(req) {
-      order.push("wallet");
-      walletSeen = req;
-      return { status: "approved", transactionHash: ("0x" + "22".repeat(32)) as Hex };
-    },
-  };
-  const liveCoin = makeLiveCoin();
-  const happy = await runCoinLaunchApproval({
-    wallet: walletDouble,
-    ownerAddress: OWNER,
-    communityId: COMMUNITY_ID,
-    wish,
-    shownCoins: 50_000_000,
-    shownFee: 0.6,
-    isStillOpen: () => true,
-    prepareLaunch: async () => {
-      order.push("prepare");
-      return makePrepared();
-    },
-    onAttemptPrepared: () => order.push("recorded"),
-    onAttemptSettled: () => order.push("settled"),
-    confirmLaunch: async () => {
-      confirmAttempt++;
-      if (confirmAttempt === 1) return { live: false, coin: null };
-      if (confirmAttempt === 2) throw new CommunityError("launch_time_missing", 503);
-      return { live: true, coin: liveCoin };
-    },
-    sleep: async (ms) => {
-      now += ms;
-    },
-    nowMs: () => now,
-    confirmPollMs: 500,
-    confirmTimeoutMs: 5_000,
-  });
-  assert.deepEqual(happy, { status: "live", coin: liveCoin });
-  assert.deepEqual(order, ["prepare", "recorded", "wallet", "settled"]);
-  const seen = walletSeen as CoinLaunchApprovalRequest | null;
-  assert.ok(seen);
-  assert.equal(seen.ownerAddress, OWNER);
-  assert.equal(seen.attempt, ATTEMPT_1);
-  assert.equal(seen.calls.length, 1);
-
-  // 2. Price moved between shown estimate (50M) and prepareLaunch (49M):
-  // wallet MUST NOT open; caller displays updated amount and waits for a second press.
+  assert.equal(
+    hasLaunchPriceChanged({
+      shownCoins: 50_000_000,
+      preparedCoins: 50_000_000,
+      shownFee: null,
+      preparedFee: 0.6,
+    }),
+    true,
+  );
   assert.equal(
     hasLaunchPriceChanged({
       shownCoins: 50_000_000,
@@ -394,268 +294,527 @@ test("launch approval persists attempt before wallet opens, respects closed page
     }),
     true,
   );
-  let walletOpenedOnPriceChange = false;
-  const priceChanged = await runCoinLaunchApproval({
-    wallet: {
-      canOpenDeposit: false,
-      ready: true,
-      async approveLaunch() {
-        walletOpenedOnPriceChange = true;
-        return { status: "approved" };
-      },
-    },
-    ownerAddress: OWNER,
-    wish,
-    shownCoins: 50_000_000,
-    shownFee: 0.6,
-    isStillOpen: () => true,
-    prepareLaunch: async () => makePrepared({ coins: 49_000_000, fee: 0.62 }),
-    confirmLaunch: async () => ({ live: false, coin: null }),
-  });
-  assert.deepEqual(priceChanged, {
-    status: "price-changed",
-    coins: 49_000_000,
-    fee: 0.62,
-  });
-  assert.equal(walletOpenedOnPriceChange, false);
 
-  // 3. Sheet/page closed while prepareLaunch was in flight: wallet MUST NOT open.
-  let open = true;
-  let walletOpenedAfterClose = false;
-  const closedDuringPrepare = await runCoinLaunchApproval({
-    wallet: {
-      canOpenDeposit: false,
-      ready: true,
-      async approveLaunch() {
-        walletOpenedAfterClose = true;
-        return { status: "approved" };
-      },
+  // Pending attempt storage is strictly scoped per (communityId, ownerAddress).
+  const storage = memoryStorage();
+  retainPendingCoinAttempt(
+    {
+      attempt: ATTEMPT_1,
+      communityId: COMMUNITY_A,
+      ownerAddress: OWNER_A,
+      dollars: 50,
+      coins: 50_000_000,
+      symbol: "HARBOR",
     },
-    ownerAddress: OWNER,
-    wish,
-    shownCoins: 50_000_000,
-    shownFee: 0.6,
-    isStillOpen: () => open,
-    prepareLaunch: async () => {
-      open = false;
-      return makePrepared();
-    },
-    confirmLaunch: async () => ({ live: false, coin: null }),
-  });
-  assert.deepEqual(closedDuringPrepare, { status: "left" });
-  assert.equal(walletOpenedAfterClose, false);
+    storage,
+  );
+  assert.equal(
+    loadPendingCoinAttempt({ communityId: COMMUNITY_A, ownerAddress: OWNER_A }, storage)?.attempt,
+    ATTEMPT_1,
+  );
+  assert.equal(
+    loadPendingCoinAttempt({ communityId: COMMUNITY_B, ownerAddress: OWNER_A }, storage),
+    null,
+  );
+  assert.equal(
+    loadPendingCoinAttempt({ communityId: COMMUNITY_A, ownerAddress: OWNER_B }, storage),
+    null,
+  );
+  clearPendingCoinAttempt({ communityId: COMMUNITY_A, ownerAddress: OWNER_A }, storage);
+  assert.equal(
+    loadPendingCoinAttempt({ communityId: COMMUNITY_A, ownerAddress: OWNER_A }, storage),
+    null,
+  );
 
-  // 4. Earlier attempt already succeeded on chain: confirmLaunch resolves to live
-  // BEFORE prepareLaunch or wallet is ever called again (nothing paid twice).
-  let secondPrepareCalled = false;
-  let secondWalletCalled = false;
-  const alreadyLive = await runCoinLaunchApproval({
-    wallet: {
-      canOpenDeposit: false,
-      ready: true,
-      async approveLaunch() {
-        secondWalletCalled = true;
-        return { status: "approved" };
-      },
-    },
-    ownerAddress: OWNER,
-    wish,
-    shownCoins: 50_000_000,
-    shownFee: 0.6,
-    isStillOpen: () => true,
-    prepareLaunch: async () => {
-      secondPrepareCalled = true;
-      return makePrepared();
-    },
-    confirmLaunch: async () => ({ live: true, coin: liveCoin }),
-  });
-  assert.deepEqual(alreadyLive, { status: "live", coin: liveCoin });
-  assert.equal(secondPrepareCalled, false);
-  assert.equal(secondWalletCalled, false);
-
-  // 5. Lost answer from wallet ("failed") checks chain first and discovers live launch.
-  let checkCount = 0;
-  const recoveredLostAnswer = await runCoinLaunchApproval({
-    wallet: {
-      canOpenDeposit: false,
-      ready: true,
-      async approveLaunch() {
-        return { status: "failed", code: "web2_wallet_unavailable" };
-      },
-    },
-    ownerAddress: OWNER,
-    wish,
-    shownCoins: 50_000_000,
-    shownFee: 0.6,
-    isStillOpen: () => true,
-    prepareLaunch: async () => makePrepared(),
-    confirmLaunch: async () => {
-      checkCount++;
-      return checkCount === 1
-        ? { live: false, coin: null }
-        : { live: true, coin: liveCoin };
-    },
-  });
-  assert.deepEqual(recoveredLostAnswer, { status: "live", coin: liveCoin });
+  // Local plain-skip mirror is scoped per communityId.
+  retainLocalCoinSkipped(COMMUNITY_A, storage);
+  assert.equal(loadLocalCoinSkipped(COMMUNITY_A, storage), true);
+  assert.equal(loadLocalCoinSkipped(COMMUNITY_B, storage), false);
+  clearLocalCoinSkipped(COMMUNITY_A, storage);
+  assert.equal(loadLocalCoinSkipped(COMMUNITY_A, storage), false);
 });
 
-test("Wizard HTTP server serves coin pictures by hash, validates coin payloads strictly, and returns coded coin errors", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "wizard-coin-http-"));
-  t.after(() => rm(dir, { recursive: true, force: true }));
-  const sampleJpegBytes = new Uint8Array([0xff, 0xd8, 0xff, 0xd9]);
-  const pictures = new Map<string, Uint8Array>([[PIC_HASH, sampleJpegBytes]]);
+test("pollCoinLaunchConfirmation retries transient transport/service errors and launch_time_missing before returning unconfirmed", async () => {
+  let now = 0;
+  let calls = 0;
+  const liveCoin = {
+    address: ("0x" + "12".repeat(20)) as Address,
+    rewards: ("0x" + "34".repeat(20)) as Address,
+    starter: TEST_STARTER_ADDR,
+    owner: OWNER_A,
+    name: "Harbor",
+    symbol: "HARBOR",
+    pictureHash: "",
+    dollars: 50,
+    perDay: 1000,
+    streakEnabled: true,
+    dailyMin: 1,
+    dailyMax: 1_000_000,
+    leastSwap: 1,
+    coins: 50_000_000,
+    launchedAt: 1700000000,
+  };
+  const recovered = await pollCoinLaunchConfirmation({
+    confirmLaunch: async () => {
+      calls++;
+      if (calls === 1) throw Object.assign(new Error("coin_unavailable"), { code: "coin_unavailable" });
+      if (calls === 2) throw Object.assign(new Error("coin_stopping"), { code: "coin_stopping" });
+      if (calls === 3) throw new Error("fetch failed"); // transport error without .code
+      if (calls === 4) throw Object.assign(new Error("launch_time_missing"), { code: "launch_time_missing" });
+      return { live: true, coin: liveCoin };
+    },
+    isStillOpen: () => true,
+    nowMs: () => now,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    pollMs: 1000,
+    timeoutMs: 10_000,
+  });
+  assert.equal(recovered.status, "live");
+  assert.equal(calls, 5);
 
-  const coinPort: Web2CoinOwnerPort = {
-    async read() {
-      return makeCoinView();
+  // Timeout always returns unconfirmed, never throws.
+  now = 0;
+  const timedOut = await pollCoinLaunchConfirmation({
+    confirmLaunch: async () => {
+      throw Object.assign(new Error("coin_unavailable"), { code: "coin_unavailable" });
     },
-    async refresh() {
-      return {
-        ...makeCoinView(),
-        stock: null,
-        came: 0,
-        note: null,
-        onChainPaused: null,
-        onChainSigner: null,
-        signerMatchesOnChain: null,
-        signerEth: null,
-        feeAccountEmpty: null,
-        ownerFunds: null,
-      };
+    isStillOpen: () => true,
+    nowMs: () => now,
+    sleep: async (ms) => {
+      now += ms;
     },
-    async estimate({ dollars }) {
-      return { coins: dollars * 1_000_000, days: 180 };
-    },
-    async keep({ draft }) {
-      return {
-        draft: { ...draft, picture: PIC_HASH },
-        owner: OWNER,
-        signerAddress: "0x1111111111111111111111111111111111111111" as Address,
+    pollMs: 1000,
+    timeoutMs: 3000,
+  });
+  assert.equal(timedOut.status, "unconfirmed");
+  assert.equal(timedOut.code, "coin_unavailable");
+});
+
+test("runCoinLaunchApproval against real service + delayed single-launch chain: unconfirmed lost answers, second-window lock, fee changes, unknown fee, and external SQLite attempt verification", async (t) => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "wizard-coin-unit-")));
+  await chmod(dir, 0o700);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const chain = new TestCoinChain();
+  chain.delayMs = 5;
+  chain.setOwnerDollars(OWNER_A, 100);
+  let storageHandle: CoinStorageHandle | null = null;
+  const service = createCommunityCoinService({
+    network: "test",
+    chainId: TEST_CHAIN_ID,
+    communityId: COMMUNITY_A,
+    clock: () => chain.clock,
+    resolveOwner: () => OWNER_A,
+    async getExistingStorage() {
+      if (storageHandle) return storageHandle;
+      storageHandle = await openExistingCoinStorage({
+        wizardDirectory: dir,
         network: "test",
-        chainId: 6343,
-        funds: { came: 0, note: null, has: 0, fee: 0.6, missing: 51, pays: 0 },
-      };
+        chainId: TEST_CHAIN_ID,
+        communityId: COMMUNITY_A,
+      });
+      return storageHandle;
     },
-    async skip() {
-      return { status: "not-finished", stepSkipped: true };
+    async ensureStorage() {
+      if (storageHandle) return storageHandle;
+      storageHandle = await ensureCoinStorage({
+        wizardDirectory: dir,
+        network: "test",
+        chainId: TEST_CHAIN_ID,
+        communityId: COMMUNITY_A,
+      });
+      return storageHandle;
     },
-    async funds() {
-      throw new CommunityError("no_connection", 503);
+    openProgram(storage, hooks) {
+      chain.onChainSigner = storage.signerAddress;
+      return createCoinProgramAdapter(storage, {
+        net: networks.test,
+        chain: chain.asChain(),
+        beforeSend: hooks.beforeSend,
+      });
     },
-    async forget() {
-      return { ok: true };
-    },
-    async prepareLaunch() {
-      return makePrepared();
-    },
-    async confirmLaunch() {
-      return { live: false, coin: null };
-    },
-    async setRules({ perDay, streak }) {
-      return { effectiveFromDay: 2, perDay, streak };
-    },
-    async prepareAddMore() {
-      throw new CommunityError("coin_not_live", 409);
-    },
-    async acknowledgeAdded() {
-      return { ok: true };
-    },
-    async setDeliveryPaused() {
-      return { deliveryPaused: false };
-    },
-    async deliverNow() {
-      return { started: false, running: false, lastDelivery: null };
-    },
-    async reconcile() {
-      return {
-        signerAddress: null,
-        onChainSigner: null,
-        signerMatchesOnChain: null,
-        openSends: 0,
-        settledCount: 0,
-      };
-    },
-    async readPicture(hash) {
-      return pictures.get(hash) ?? null;
-    },
+    estimateWithoutStorage: (dollars, perDay, streak) =>
+      createCoinEstimator(networks.test, chain.asChain())(dollars, perDay, streak),
+  });
+  t.after(() => service.close());
+
+  // Real days.ts estimate: 50M coins at 1,000/day with streaks ON = 190 days.
+  const est = await service.owner.estimate({
+    dollars: 50,
+    perDay: 1000,
+    streak: true,
+  });
+  assert.equal(est.coins, 50_000_000);
+  assert.equal(est.days, 190);
+
+  const wish = {
+    name: "Harbor Lights",
+    symbol: "HARBOR",
+    picture: jpeg,
+    dollars: 50,
+    perDay: 1000,
+    streak: true,
   };
 
-  const coinSetup = createWeb2CoinSetup(coinPort);
-  const baseView = {
-    schema: "pirate.web2-wizard-view/1",
-    revision: 1,
-    phase: "running",
-    busy: false,
-    recipients: [],
-    coin: makeCoinView(),
-  } as unknown as Web2WizardView;
-  const web2 = {
-    snapshot: () => baseView,
-    readCoinPicture: (hash: string) => coinSetup.readPicture(hash),
-    async send(action: string, payload: unknown) {
-      const outcome = await coinSetup.act(action, payload);
-      return Object.assign(baseView, { outcome });
+  // 1. Installed-site UNREADY wallet refuses payment and creates zero files on disk.
+  const notReady = await runCoinLaunchApproval({
+    wallet: UNREADY_COIN_LAUNCH_WALLET,
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.6,
+    isStillOpen: () => true,
+    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
+    confirmLaunch: () => service.owner.confirmLaunch(),
+  });
+  assert.equal(notReady.status, "not-ready");
+  await assert.rejects(() => lstat(coinRootPath(dir)), /ENOENT/);
+
+  // 2. Fee rising from $0.60 to $0.64 stops before wallet handoff and re-displays.
+  chain.feeDollars = 0.64;
+  let walletCalls = 0;
+  const walletDouble = (
+    behavior: (req: Parameters<CoinLaunchWallet["approveLaunch"]>[0]) => ReturnType<CoinLaunchWallet["approveLaunch"]>,
+  ): CoinLaunchWallet => ({
+    canOpenDeposit: false,
+    ready: true,
+    approveLaunch(req) {
+      walletCalls++;
+      return behavior(req);
     },
-    async settled() {},
+  });
+  const feeChanged = await runCoinLaunchApproval({
+    wallet: walletDouble(async () => ({ status: "approved" })),
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.6,
+    isStillOpen: () => true,
+    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
+    confirmLaunch: () => service.owner.confirmLaunch(),
+  });
+  assert.equal(feeChanged.status, "price-changed");
+  if (feeChanged.status === "price-changed") {
+    assert.equal(feeChanged.fee, 0.64);
+  }
+  assert.equal(walletCalls, 0);
+
+  // 3. Unknown fee from failed fee lookup inside prepareLaunch blocks wallet handoff.
+  chain.feeLookupFails = true;
+  const unknownFee = await runCoinLaunchApproval({
+    wallet: walletDouble(async () => ({ status: "approved" })),
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.64,
+    isStillOpen: () => true,
+    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
+    confirmLaunch: () => service.owner.confirmLaunch(),
+  });
+  assert.equal(unknownFee.status, "terms-unknown");
+  assert.equal(walletCalls, 0);
+  chain.feeLookupFails = false;
+
+  // 4. Lost wallet answer after prepareLaunch persists the attempt in SQLite
+  // (verified externally via node:sqlite), enters unconfirmed (never failed!),
+  // and keeps the scoped pending attempt so a second window cannot approve again.
+  const sharedStorage = memoryStorage();
+  let sqliteAttemptSeenBeforeWallet: string | null = null;
+  let clockMs = 0;
+  const lostOutcome = await runCoinLaunchApproval({
+    wallet: walletDouble(async (req) => {
+      // Read the persisted attempt from outside the service BEFORE signing.
+      const ro = new DatabaseSync(coinDbPath(dir, "test"), { readOnly: true });
+      try {
+        const row = ro
+          .prepare("select attempt, data from attempts where attempt = ?")
+          .get(req.attempt) as { attempt?: string; data?: string } | undefined;
+        sqliteAttemptSeenBeforeWallet = row?.attempt ?? null;
+        if (row?.data) {
+          const parsed = JSON.parse(row.data) as {
+            owner?: string;
+            symbol?: string;
+            dollars?: number;
+          };
+          assert.equal(parsed.owner?.toLowerCase(), OWNER_A.toLowerCase());
+          assert.equal(parsed.symbol, "HARBOR");
+          assert.equal(parsed.dollars, 50);
+        }
+      } finally {
+        ro.close();
+      }
+      // Verify real CoinStarter.start calldata targets OWNER_A + COMMUNITY_A.
+      verifyPreparedLaunchIdentity(
+        {
+          network: req.network,
+          chainId: req.chainId,
+          starter: req.starter,
+          attempt: req.attempt,
+          coins: req.coins,
+          days: 190,
+          dollars: req.dollars,
+          fee: req.fee,
+          calls: [...req.calls],
+        },
+        { owner: OWNER_A, communityId: COMMUNITY_A },
+      );
+      // Simulate tx submitted on chain with indexing lag, while popup answer is lost.
+      await chain.executeLaunchCalls(req.calls, OWNER_A);
+      chain.launchTimeMissingRemaining = 10;
+      return { status: "failed", code: "popup_closed" };
+    }),
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.64,
+    isStillOpen: () => true,
+    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
+    confirmLaunch: () => service.owner.confirmLaunch(),
+    onAttemptPrepared: (a) => retainPendingCoinAttempt(a, sharedStorage),
+    onAttemptSettled: () =>
+      clearPendingCoinAttempt(
+        { communityId: COMMUNITY_A, ownerAddress: OWNER_A },
+        sharedStorage,
+      ),
+    nowMs: () => clockMs,
+    sleep: async (ms) => {
+      clockMs += ms;
+    },
+    confirmPollMs: 1000,
+    lostAnswerTimeoutMs: 2000,
+  });
+  assert.ok(sqliteAttemptSeenBeforeWallet, "attempt must be persisted in coin.sqlite before wallet opens");
+  assert.equal(lostOutcome.status, "unconfirmed");
+  const retained = loadPendingCoinAttempt(
+    { communityId: COMMUNITY_A, ownerAddress: OWNER_A },
+    sharedStorage,
+  );
+  assert.equal(retained?.attempt, sqliteAttemptSeenBeforeWallet);
+
+  // 5. A second window seeing the retained attempt refuses to prepare or approve again.
+  let prepareCallsSecondWindow = 0;
+  clockMs = 0;
+  const secondWindow = await runCoinLaunchApproval({
+    wallet: walletDouble(async () => ({ status: "approved" })),
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.64,
+    existingPendingAttempt: retained,
+    isStillOpen: () => true,
+    prepareLaunch: async (w) => {
+      prepareCallsSecondWindow++;
+      return service.owner.prepareLaunch({ wish: w });
+    },
+    confirmLaunch: () => service.owner.confirmLaunch(),
+    onAttemptSettled: () =>
+      clearPendingCoinAttempt(
+        { communityId: COMMUNITY_A, ownerAddress: OWNER_A },
+        sharedStorage,
+      ),
+    nowMs: () => clockMs,
+    sleep: async (ms) => {
+      clockMs += ms;
+    },
+    confirmPollMs: 1000,
+    lostAnswerTimeoutMs: 1000,
+  });
+  assert.equal(secondWindow.status, "unconfirmed");
+  assert.equal(prepareCallsSecondWindow, 0);
+  assert.equal(walletCalls, 1);
+
+  // 6. Once Started event finishes indexing, confirmLaunch settles to live and
+  // clears the retained pending attempt with exactly one chain launch total.
+  chain.launchTimeMissingRemaining = 0;
+  const settled = await runCoinLaunchApproval({
+    wallet: walletDouble(async () => ({ status: "approved" })),
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.64,
+    existingPendingAttempt: retained,
+    isStillOpen: () => true,
+    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
+    confirmLaunch: () => service.owner.confirmLaunch(),
+    onAttemptSettled: () =>
+      clearPendingCoinAttempt(
+        { communityId: COMMUNITY_A, ownerAddress: OWNER_A },
+        sharedStorage,
+      ),
+  });
+  assert.equal(settled.status, "live");
+  assert.equal(chain.executedLaunchCount, 1);
+  assert.equal(
+    loadPendingCoinAttempt(
+      { communityId: COMMUNITY_A, ownerAddress: OWNER_A },
+      sharedStorage,
+    ),
+    null,
+  );
+});
+
+test("server coin adapter validates payloads strictly, bounds silent reads to timeout, and serves real stored JPEGs", async (t) => {
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "wizard-coin-http-")));
+  await chmod(dir, 0o700);
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const chain = new TestCoinChain();
+  chain.setOwnerDollars(OWNER_A, 100);
+  let storageHandle: CoinStorageHandle | null = null;
+  const service = createCommunityCoinService({
+    network: "test",
+    chainId: TEST_CHAIN_ID,
+    communityId: COMMUNITY_A,
+    clock: () => chain.clock,
+    resolveOwner: () => OWNER_A,
+    async getExistingStorage() {
+      if (storageHandle) return storageHandle;
+      storageHandle = await openExistingCoinStorage({
+        wizardDirectory: dir,
+        network: "test",
+        chainId: TEST_CHAIN_ID,
+        communityId: COMMUNITY_A,
+      });
+      return storageHandle;
+    },
+    async ensureStorage() {
+      if (storageHandle) return storageHandle;
+      storageHandle = await ensureCoinStorage({
+        wizardDirectory: dir,
+        network: "test",
+        chainId: TEST_CHAIN_ID,
+        communityId: COMMUNITY_A,
+      });
+      return storageHandle;
+    },
+    openProgram(storage, hooks) {
+      chain.onChainSigner = storage.signerAddress;
+      return createCoinProgramAdapter(storage, {
+        net: networks.test,
+        chain: chain.asChain(),
+        beforeSend: hooks.beforeSend,
+      });
+    },
+    estimateWithoutStorage: (dollars, perDay, streak) =>
+      createCoinEstimator(networks.test, chain.asChain())(dollars, perDay, streak),
+  });
+  t.after(() => service.close());
+
+  // Bounded readSafe degrades cleanly when port.read() hangs forever.
+  const hangingSetup = createWeb2CoinSetup(
+    {
+      ...service.owner,
+      read: () => new Promise<Web2CoinView>(() => {}),
+    },
+    { readTimeoutMs: 50 },
+  );
+  const started = Date.now();
+  const degraded = await hangingSetup.readSafe();
+  assert.ok(Date.now() - started < 1000);
+  assert.equal(degraded?.available, false);
+  assert.equal(degraded?.error, "coin_unavailable");
+
+  // Strict payload validation rejects browser-supplied owner/communityId.
+  const coinSetup = createWeb2CoinSetup(service.owner);
+  await assert.rejects(
+    () =>
+      coinSetup.act("coin-funds", {
+        dollars: 50,
+        what: "launch",
+        owner: OWNER_B,
+      }),
+    (err: { code?: string; status?: number }) =>
+      err.code === "invalid_json" && err.status === 400,
+  );
+  await assert.rejects(
+    () => coinSetup.act("coin-funds", { dollars: 50, what: "add" }),
+    (err: { code?: string; status?: number }) =>
+      err.code === "invalid_json" && err.status === 400,
+  );
+  await assert.rejects(
+    () =>
+      coinSetup.act("coin-prepare-launch", {
+        wish: {
+          name: "Harbor",
+          symbol: "HARBOR",
+          picture: "",
+          dollars: 50,
+          perDay: 1000,
+          streak: true,
+        },
+        owner: OWNER_B,
+      }),
+    (err: { code?: string; status?: number }) =>
+      err.code === "invalid_json" && err.status === 400,
+  );
+
+  // Store real JPEG via coin-keep and verify GET /api/web2/coin-picture/<hash>
+  // reads it back through the real service.owner.readPicture.
+  const kept = await coinSetup.act("coin-keep", {
+    draft: {
+      name: "Harbor Lights",
+      symbol: "HARBOR",
+      picture: jpeg,
+      dollars: 50,
+      perDay: 1000,
+      streak: true,
+    },
+  });
+  assert(kept.action === "coin-keep");
+  const storedHash = kept.keep.draft.picture;
+  assert.match(storedHash, /^[0-9a-f]{64}$/);
+
+  let authorizedReads = 0;
+  const web2 = {
+    snapshot: () => ({ phase: "running" }) as unknown as Web2WizardView,
+    refreshCoin: async () => {},
+    readCoinPicture: (hash: string) => coinSetup.readPicture(hash),
+    send: async () => ({}) as unknown as Web2ActionView,
+    settled: async () => {},
   } as unknown as Web2Setup;
 
   const server = createWizardServer(
     undefined,
     dir,
     { infisical: false, cloudflare: false },
-    { web2, authorizeWeb2: async () => {} },
+    {
+      web2,
+      authorizeWeb2: async (_req, mode) => {
+        if (mode === "read") authorizedReads++;
+      },
+    },
   );
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  t.after(() => new Promise<void>((resolve) => server.close(() => resolve())));
-  const address = server.address();
-  assert.ok(address && typeof address !== "string");
-  const origin = `http://127.0.0.1:${address.port}`;
-  const client = createWeb2WizardClient((input, init) =>
-    fetch(`${origin}${String(input)}`, {
-      ...init,
-      headers: { ...(init?.headers as Record<string, string>), Origin: origin },
-    }),
+  t.after(
+    () =>
+      new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        server.closeAllConnections();
+      }),
   );
+  const { port } = server.address() as AddressInfo;
+  const origin = `http://127.0.0.1:${port}`;
 
-  // Stored picture serves raw JPEG with nosniff; unknown or invalid hashes return 404.
-  const picRes = await fetch(`${origin}/api/web2/coin-picture/${PIC_HASH}`);
-  assert.equal(picRes.status, 200);
-  assert.equal(picRes.headers.get("content-type"), "image/jpeg");
-  assert.equal(picRes.headers.get("x-content-type-options"), "nosniff");
-  assert.deepEqual(new Uint8Array(await picRes.arrayBuffer()), sampleJpegBytes);
+  const hit = await fetch(`${origin}/api/web2/coin-picture/${storedHash}`);
+  assert.equal(hit.status, 200);
+  assert.equal(hit.headers.get("content-type"), "image/jpeg");
+  assert.equal(hit.headers.get("x-content-type-options"), "nosniff");
   assert.equal(
-    (await fetch(`${origin}/api/web2/coin-picture/${"0".repeat(64)}`)).status,
-    404,
+    hit.headers.get("cache-control"),
+    "private, max-age=31536000, immutable",
   );
-  assert.equal(
-    (await fetch(`${origin}/api/web2/coin-picture/not-a-hash`)).status,
-    404,
-  );
+  const body = new Uint8Array(await hit.arrayBuffer());
+  assert.equal(createHash("sha256").update(body).digest("hex"), storedHash);
+  assert.equal(authorizedReads, 1);
 
-  const snap = await client.state();
-  const est = await client.send(
-    "coin-estimate",
-    { dollars: 50, perDay: 1000, streak: true },
-    snap,
-  );
-  assert.deepEqual(est.view.outcome, {
-    action: "coin-estimate",
-    state: "estimated",
-    estimate: { coins: 50_000_000, days: 180 },
-  });
-
-  // Browser cannot supply an owner address in coin payloads (strict exact schema).
-  const rejectedOwner = await client
-    .send("coin-funds", { dollars: 50, what: "launch", owner: OWNER }, snap)
-    .then(() => assert.fail("browser owner field must be rejected"), (e) => e);
-  assert.equal(isWeb2SessionEnded(rejectedOwner), false);
-  assert.equal((rejectedOwner as { status?: number }).status, 400);
-
-  // Coin 503 error returns coded message and never triggers session-ended.
-  const noConn = await client
-    .send("coin-funds", { dollars: 50, what: "launch" }, snap)
-    .then(() => assert.fail("expected 503"), (e) => e);
-  assert.equal(isWeb2SessionEnded(noConn), false);
-  assert.equal((noConn as { status?: number }).status, 503);
-  assert.equal((noConn as { code?: string }).code, "no_connection");
+  const missing = await fetch(`${origin}/api/web2/coin-picture/${"f".repeat(64)}`);
+  assert.equal(missing.status, 404);
 });

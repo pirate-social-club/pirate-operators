@@ -7,6 +7,7 @@ import {
   COIN_SETUP_STEPS,
   CoinLivePage,
   CoinSettingsPage,
+  CoinUnconfirmedPage,
   CoinUnavailablePage,
   CreateCoinApprovalPage,
   DailyRewardsPage,
@@ -229,8 +230,10 @@ export const CreateCoinReady: Story = {
     <CreateCoinApprovalPage
       feeLabel="About $0.60"
       name="Harbor Lights"
+      networkLabel="MegaETH testnet"
       onApprove={noop}
       onBack={noop}
+      ownerAddress={sampleAddress}
       putInLabel="$50.00"
       rewardsLabel="50 million $HARBOR"
       symbol="HARBOR"
@@ -245,8 +248,10 @@ export const CreateCoinOneMoment: Story = {
       approving
       feeLabel="About $0.60"
       name="Harbor Lights"
+      networkLabel="MegaETH testnet"
       onApprove={noop}
       onBack={noop}
+      ownerAddress={sampleAddress}
       putInLabel="$50.00"
       rewardsLabel="50 million $HARBOR"
       symbol="HARBOR"
@@ -261,8 +266,10 @@ export const CreateCoinNotApproved: Story = {
       error="not-approved"
       feeLabel="About $0.60"
       name="Harbor Lights"
+      networkLabel="MegaETH testnet"
       onApprove={noop}
       onBack={noop}
+      ownerAddress={sampleAddress}
       putInLabel="$50.00"
       rewardsLabel="50 million $HARBOR"
       symbol="HARBOR"
@@ -275,10 +282,12 @@ export const CreateCoinPriceChanged: Story = {
   render: withCoinRail(() => (
     <CreateCoinApprovalPage
       error="price-changed"
-      feeLabel="About $0.60"
+      feeLabel="About $0.64"
       name="Harbor Lights"
+      networkLabel="MegaETH testnet"
       onApprove={noop}
       onBack={noop}
+      ownerAddress={sampleAddress}
       putInLabel="$50.00"
       rewardsLabel="49 million $HARBOR"
       symbol="HARBOR"
@@ -293,8 +302,10 @@ export const CreateCoinNotReady: Story = {
       error="not-ready"
       feeLabel="About $0.60"
       name="Harbor Lights"
+      networkLabel="MegaETH testnet"
       onApprove={noop}
       onBack={noop}
+      ownerAddress={sampleAddress}
       putInLabel="$50.00"
       rewardsLabel="50 million $HARBOR"
       symbol="HARBOR"
@@ -309,13 +320,75 @@ export const CreateCoinFailed: Story = {
       error="failed"
       feeLabel="About $0.60"
       name="Harbor Lights"
+      networkLabel="MegaETH testnet"
       onApprove={noop}
       onBack={noop}
+      ownerAddress={sampleAddress}
       putInLabel="$50.00"
       rewardsLabel="50 million $HARBOR"
       symbol="HARBOR"
     />
   )),
+};
+
+export const CreateCoinTermsUnknown: Story = {
+  name: "Create your coin, fee or estimate unknown",
+  render: withCoinRail(() => (
+    <CreateCoinApprovalPage
+      feeLabel="Couldn’t check"
+      name="Harbor Lights"
+      networkLabel="MegaETH testnet"
+      onBack={noop}
+      onRetryTerms={noop}
+      ownerAddress={sampleAddress}
+      putInLabel="$50.00"
+      rewardsLabel="Couldn’t check"
+      symbol="HARBOR"
+      termsUnknown
+    />
+  )),
+};
+
+export const CreateCoinArabic: Story = {
+  name: "Create your coin, Arabic",
+  render: withCoinRail(() => (
+    <CreateCoinApprovalPage
+      count="5 من 5"
+      feeLabel="نحو $0.60"
+      locale="ar"
+      name="أضواء الميناء"
+      networkLabel="شبكة MegaETH التجريبية"
+      onApprove={noop}
+      onBack={noop}
+      ownerAddress={sampleAddress}
+      putInLabel="$50.00"
+      rewardsLabel="50 مليون $HARBOR"
+      symbol="HARBOR"
+    />
+  )),
+};
+
+export const CoinUnconfirmed: Story = {
+  name: "Checking your coin, unresolved attempt",
+  render: () => (
+    <CoinUnconfirmedPage
+      code="launch_time_missing"
+      onCheckAgain={noop}
+      onLeave={noop}
+    />
+  ),
+};
+
+export const CoinUnconfirmedArabic: Story = {
+  name: "Checking your coin, Arabic",
+  render: () => (
+    <CoinUnconfirmedPage
+      code="coin_unavailable"
+      locale="ar"
+      onCheckAgain={noop}
+      onLeave={noop}
+    />
+  ),
 };
 
 export const CoinIsLive: Story = {
@@ -370,9 +443,38 @@ export const CoinSettingsFeeEmpty: Story = {
   ),
 };
 
+export const CoinSettingsLiveArabic: Story = {
+  name: "Coin settings, live Arabic",
+  render: () => (
+    <CoinSettingsPage
+      feeAccountEmpty
+      locale="ar"
+      name="أضواء الميناء"
+      networkLabel="شبكة MegaETH التجريبية"
+      onBack={noop}
+      onSaveRules={noop}
+      ownerAddress={sampleAddress}
+      perDay="1,000"
+      pictureSrc={harborCoinUrl}
+      signerAddress={sampleSigner}
+      stockDuration="تكفي 100 عضو يومياً لنحو 6 شهراً"
+      stockHeadline="50 مليون $HARBOR"
+      streakBonus
+      symbol="HARBOR"
+    />
+  ),
+};
+
 export const CoinSettingsUnavailable: Story = {
   name: "Coin settings, unavailable",
   render: () => (
     <CoinUnavailablePage code="coin_key_missing" onBack={noop} />
+  ),
+};
+
+export const CoinSettingsUnavailableArabic: Story = {
+  name: "Coin settings, unavailable Arabic",
+  render: () => (
+    <CoinUnavailablePage code="coin_key_missing" locale="ar" onBack={noop} />
   ),
 };

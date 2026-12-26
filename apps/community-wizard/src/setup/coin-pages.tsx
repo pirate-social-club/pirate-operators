@@ -575,6 +575,9 @@ export function AddMoneyPage(props: AddMoneyPageProps) {
                 </span>
               </Show>
               <CopyButton
+                copiedAriaLabel={coinMessage(loc(), "copiedAddressAria")}
+                copyAriaLabel={coinMessage(loc(), "copyAddressAria")}
+                failedMessage={coinMessage(loc(), "copyAddressFailed")}
                 label="address"
                 onFailed={() => setShowWholeAddress(true)}
                 value={props.address}
@@ -660,14 +663,19 @@ export interface CreateCoinApprovalPageProps {
   rewardsLabel: string;
   putInLabel: string;
   feeLabel: string;
+  ownerAddress?: string;
+  networkLabel?: string;
   count?: string;
   step?: RailStep | false;
   approving?: boolean;
   approveDisabled?: boolean;
+  termsLoading?: boolean;
+  termsUnknown?: boolean;
   error?: CreateCoinError;
   locale?: CoinLocale;
   onBack?: () => void;
   onApprove?: () => void;
+  onRetryTerms?: () => void;
 }
 
 export function CreateCoinApprovalPage(props: CreateCoinApprovalPageProps) {
@@ -677,6 +685,36 @@ export function CreateCoinApprovalPage(props: CreateCoinApprovalPageProps) {
     props.step === false ? undefined : props.step ?? "approve";
   const count = () =>
     props.count ?? (props.step === false ? undefined : "5 of 5");
+  const rows = () => {
+    const items: Array<{ label: string; value: string; detail?: string }> = [
+      {
+        label: coinMessage(loc(), "rowCoin"),
+        value: `${props.name} · $${props.symbol}`,
+      },
+      { label: coinMessage(loc(), "rowRewards"), value: props.rewardsLabel },
+      { label: coinMessage(loc(), "rowYouPutIn"), value: props.putInLabel },
+      { label: coinMessage(loc(), "rowFee"), value: props.feeLabel },
+    ];
+    if (props.ownerAddress) {
+      items.push({
+        label: coinMessage(loc(), "rowWallet"),
+        value: shortAddress(props.ownerAddress),
+        detail: props.ownerAddress,
+      });
+    }
+    if (props.networkLabel) {
+      items.push({
+        label: coinMessage(loc(), "rowNetwork"),
+        value: props.networkLabel,
+      });
+    }
+    return items;
+  };
+  const headingError = () => {
+    if (props.error) return createCoinErrorText(props.error, loc());
+    if (props.termsUnknown) return coinMessage(loc(), "termsFailed");
+    return undefined;
+  };
   return (
     <SetupShell step={shellStep()}>
       <div
@@ -686,34 +724,46 @@ export function CreateCoinApprovalPage(props: CreateCoinApprovalPageProps) {
       >
         <SetupHeading
           count={count()}
-          error={
-            props.error ? createCoinErrorText(props.error, loc()) : undefined
-          }
+          error={headingError()}
           line={coinMessage(loc(), "createCoinLine")}
           onBack={props.approving ? undefined : props.onBack}
           title={coinMessage(loc(), "createCoinTitle")}
         />
-        <ApprovalSummary
-          rows={[
-            {
-              label: coinMessage(loc(), "rowCoin"),
-              value: `${props.name} · $${props.symbol}`,
-            },
-            { label: coinMessage(loc(), "rowRewards"), value: props.rewardsLabel },
-            { label: coinMessage(loc(), "rowYouPutIn"), value: props.putInLabel },
-            { label: coinMessage(loc(), "rowFee"), value: props.feeLabel },
-          ]}
-        />
-        <SetupAction
-          disabled={props.approveDisabled}
-          label={
-            props.approving
-              ? coinMessage(loc(), "oneMoment")
-              : coinMessage(loc(), "approve")
+        <ApprovalSummary compact rows={rows()} />
+        <Show
+          when={!props.termsUnknown && !props.termsLoading}
+          fallback={
+            <Show
+              when={props.termsUnknown && props.onRetryTerms}
+              fallback={
+                <SetupAction
+                  disabled
+                  label={coinMessage(loc(), "oneMoment")}
+                  loading={props.termsLoading}
+                />
+              }
+            >
+              {(retry) => (
+                <SetupAction
+                  label={coinMessage(loc(), "tryAgain")}
+                  loading={props.termsLoading}
+                  onClick={retry()}
+                />
+              )}
+            </Show>
           }
-          loading={props.approving}
-          onClick={props.onApprove}
-        />
+        >
+          <SetupAction
+            disabled={props.approveDisabled}
+            label={
+              props.approving
+                ? coinMessage(loc(), "oneMoment")
+                : coinMessage(loc(), "approve")
+            }
+            loading={props.approving}
+            onClick={props.onApprove}
+          />
+        </Show>
       </div>
     </SetupShell>
   );
@@ -791,6 +841,18 @@ export function CoinCheckingPage(props: CoinCheckingPageProps) {
                     : coinMessage(loc(), "checkingCoin")
                 }
               />
+              <Show when={props.onSkip}>
+                {(skip) => (
+                  <Button
+                    onClick={skip()}
+                    size="lg"
+                    type="button"
+                    variant="outline"
+                  >
+                    {coinMessage(loc(), "skip")}
+                  </Button>
+                )}
+              </Show>
             </section>
           }
         >
@@ -830,6 +892,69 @@ export function CoinCheckingPage(props: CoinCheckingPageProps) {
             </>
           )}
         </Show>
+      </div>
+    </SetupShell>
+  );
+}
+
+export interface CoinUnconfirmedPageProps {
+  checking?: boolean;
+  code?: string;
+  locale?: CoinLocale;
+  onCheckAgain?: () => void;
+  onLeave?: () => void;
+  leaveLabel?: string;
+}
+
+/** Read-only state for an unresolved launch attempt (lost answer, timeout,
+ * transient service outage, launch_time_missing, reload, or second window).
+ * Never offers Approve or lets the owner edit the coin while status is unknown. */
+export function CoinUnconfirmedPage(props: CoinUnconfirmedPageProps) {
+  const loc = () => resolveLocale(props.locale);
+  const ar = () => loc() === "ar";
+  return (
+    <SetupShell>
+      <div
+        class="flex flex-col gap-5"
+        dir={ar() ? "rtl" : undefined}
+        lang={ar() ? "ar" : undefined}
+      >
+        <SetupHeading
+          line={coinMessage(loc(), "unconfirmedLine")}
+          title={coinMessage(loc(), "unconfirmedTitle")}
+        />
+        <Show when={props.code}>
+          {(code) => (
+            <SetupErrorCode
+              code={code()}
+              label={coinMessage(loc(), "errorCodeLabel")}
+            />
+          )}
+        </Show>
+        <div class="flex flex-wrap justify-end gap-3 pt-2">
+          <Show when={props.onLeave}>
+            {(leave) => (
+              <Button
+                disabled={props.checking}
+                onClick={leave()}
+                size="lg"
+                type="button"
+                variant="outline"
+              >
+                {props.leaveLabel ?? coinMessage(loc(), "skip")}
+              </Button>
+            )}
+          </Show>
+          <Button
+            class="px-7"
+            loading={props.checking}
+            onClick={props.onCheckAgain}
+            size="lg"
+            type="button"
+          >
+            {coinMessage(loc(), "checkAgain")}
+          </Button>
+        </div>
       </div>
     </SetupShell>
   );
@@ -929,7 +1054,13 @@ export function CoinSettingsPage(props: CoinSettingsPageProps) {
               label={coinMessage(loc(), "settingsDelivery")}
               value={deliveryStatus()}
             />
-            <AddressFact address={props.ownerAddress} />
+            <AddressFact
+              address={props.ownerAddress}
+              copiedAriaLabel={coinMessage(loc(), "copiedAddressAria")}
+              copyAriaLabel={coinMessage(loc(), "copyAddressAria")}
+              copyFailedMessage={coinMessage(loc(), "copyAddressFailed")}
+              label={coinMessage(loc(), "settingsOwnerWallet")}
+            />
           </SettingsFacts>
 
           <Show when={props.feeAccountEmpty && props.signerAddress}>
@@ -941,7 +1072,13 @@ export function CoinSettingsPage(props: CoinSettingsPageProps) {
                 <SettingsFacts
                   label={coinMessage(loc(), "settingsFeeAccountAddress")}
                 >
-                  <AddressFact address={signer()} />
+                  <AddressFact
+                    address={signer()}
+                    copiedAriaLabel={coinMessage(loc(), "copiedAddressAria")}
+                    copyAriaLabel={coinMessage(loc(), "copyAddressAria")}
+                    copyFailedMessage={coinMessage(loc(), "copyAddressFailed")}
+                    label={coinMessage(loc(), "addressLabel")}
+                  />
                 </SettingsFacts>
               </div>
             )}
@@ -1064,7 +1201,12 @@ export function CoinUnavailablePage(props: CoinUnavailablePageProps) {
               </span>
             }
           >
-            {(code) => <SetupErrorCode code={code()} />}
+            {(code) => (
+              <SetupErrorCode
+                code={code()}
+                label={coinMessage(loc(), "errorCodeLabel")}
+              />
+            )}
           </Show>
         </div>
       </div>

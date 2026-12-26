@@ -2,12 +2,17 @@
 // Validates browser payloads strictly, never accepts a browser-supplied owner
 // address, classifies coin errors without leaking paths or keys, and degrades
 // cleanly when the coin service is unavailable so setup never stalls.
+import { randomUUID } from "node:crypto";
+import { lstat, open, readFile, rename, unlink } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { decodeFunctionData, type Address, type Hex } from "viem";
 import {
   CommunityError,
   exact,
   insist,
   object,
 } from "../../../packages/community/common.ts";
+import { starterAbi } from "../../../packages/community-coin/abi.ts";
 import type { Setup } from "../../../packages/community-coin/coin.ts";
 import {
   CoinCodedError,
@@ -17,8 +22,17 @@ import {
 } from "../../../deploy/linux/community-coin-port.ts";
 import type { CoinSkippedInput } from "../../../deploy/linux/community-coin-storage.ts";
 
+/** Hard bound on non-blocking coin state and picture reads so a silent coin
+ * service never stalls setup, Settings, or shutdown. */
+export const COIN_READ_TIMEOUT_MS = 3_000;
+
 /** Owner port supplied by the host coin service (#724). */
 export type Web2CoinOwnerPort = CommunityCoinOwnerPort;
+
+export interface ExpectedCoinIdentity {
+  owner: Address;
+  communityId: Hex;
+}
 
 export type Web2CoinAction =
   | "coin-refresh"
@@ -183,31 +197,193 @@ function degradedFallback(error: unknown): Web2CoinView {
   };
 }
 
-export function createWeb2CoinSetup(port?: Web2CoinOwnerPort) {
+function raceWithTimeout<T>(
+  work: Promise<T>,
+  timeoutMs: number,
+  onTimeout: () => T,
+): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<T>((resolve) => {
+    timer = setTimeout(() => resolve(onTimeout()), timeoutMs);
+    timer.unref?.();
+  });
+  return Promise.race([
+    work.finally(() => {
+      if (timer !== undefined) clearTimeout(timer);
+    }),
+    timeout,
+  ]);
+}
+
+/** Verifies that a prepared launch returned by the coin service targets the
+ * exact signed installation owner and community ID (decoding the actual
+ * CoinStarter.start call, plus any top-level owner/communityId fields). */
+export function verifyPreparedLaunchIdentity(
+  prepared: Web2CoinPrepareLaunchResult & {
+    owner?: Address;
+    communityId?: Hex;
+  },
+  expected: ExpectedCoinIdentity,
+): void {
+  const expectedOwner = expected.owner.toLowerCase();
+  const expectedCommunity = expected.communityId.toLowerCase();
+  if (typeof prepared.owner === "string") {
+    insist(prepared.owner.toLowerCase() === expectedOwner, "wrong_wallet", 409);
+  }
+  if (typeof prepared.communityId === "string") {
+    insist(
+      prepared.communityId.toLowerCase() === expectedCommunity,
+      "community_mismatch",
+      400,
+    );
+  }
+  const starter = prepared.starter.toLowerCase();
+  let matchedStart = false;
+  for (const call of prepared.calls) {
+    if (call.to.toLowerCase() !== starter) continue;
+    let decoded: ReturnType<typeof decodeFunctionData>;
+    try {
+      decoded = decodeFunctionData({ abi: starterAbi, data: call.data });
+    } catch {
+      continue;
+    }
+    if (decoded.functionName !== "start") continue;
+    const arg = (decoded.args as readonly unknown[] | undefined)?.[0] as
+      | { owner?: unknown; community?: unknown; attempt?: unknown }
+      | undefined;
+    insist(
+      arg &&
+        typeof arg.owner === "string" &&
+        typeof arg.community === "string" &&
+        typeof arg.attempt === "string",
+      "coin_unavailable",
+      503,
+    );
+    insist(arg.owner.toLowerCase() === expectedOwner, "wrong_wallet", 409);
+    insist(
+      arg.community.toLowerCase() === expectedCommunity,
+      "community_mismatch",
+      400,
+    );
+    insist(
+      arg.attempt.toLowerCase() === prepared.attempt.toLowerCase(),
+      "coin_unavailable",
+      503,
+    );
+    matchedStart = true;
+  }
+  insist(matchedStart, "coin_unavailable", 503);
+}
+
+const WIZARD_COIN_STATE_FILE = "web2-coin-wizard.json";
+const WIZARD_COIN_STATE_SCHEMA = "pirate.web2-coin-wizard/1";
+
+/** Persists plain-Skip dismissal in the Wizard's own state directory so plain
+ * Skip survives reloads and restarts without writing any file under
+ * `community-coin/`. Never creates a file until the owner skips. */
+export async function createWeb2CoinWizardState(directoryInput: string) {
+  const directory = resolve(directoryInput);
+  const path = join(directory, WIZARD_COIN_STATE_FILE);
+  let stepSkipped = false;
+  try {
+    const meta = await lstat(path);
+    if (
+      meta.isFile() &&
+      !meta.isSymbolicLink() &&
+      meta.nlink === 1 &&
+      meta.uid === process.getuid!() &&
+      !(meta.mode & 0o077) &&
+      meta.size < 4096
+    ) {
+      const parsed = JSON.parse(await readFile(path, "utf8")) as {
+        schema?: unknown;
+        stepSkipped?: unknown;
+      };
+      if (
+        parsed.schema === WIZARD_COIN_STATE_SCHEMA &&
+        parsed.stepSkipped === true
+      ) {
+        stepSkipped = true;
+      }
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      stepSkipped = false;
+    }
+  }
+
+  return {
+    isStepSkipped: () => stepSkipped,
+    async setStepSkipped(next: boolean): Promise<void> {
+      if (next === stepSkipped) return;
+      if (!next) {
+        stepSkipped = false;
+        try {
+          await unlink(path);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        return;
+      }
+      const tmp = `${path}.${randomUUID()}.tmp`;
+      const body =
+        JSON.stringify({
+          schema: WIZARD_COIN_STATE_SCHEMA,
+          stepSkipped: true,
+        }) + "\n";
+      const handle = await open(tmp, "wx", 0o600);
+      try {
+        await handle.writeFile(body, "utf8");
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      await rename(tmp, path);
+      stepSkipped = true;
+    },
+  };
+}
+
+export function createWeb2CoinSetup(
+  port?: Web2CoinOwnerPort,
+  options?: { readTimeoutMs?: number },
+) {
+  const defaultReadTimeoutMs = options?.readTimeoutMs ?? COIN_READ_TIMEOUT_MS;
   return {
     configured: Boolean(port),
 
-    /** Local-only read that never throws and never holds up setup or state. */
-    async readSafe(): Promise<Web2CoinView | null> {
+    /** Local-only read bounded to 3 s that never throws and never holds up setup. */
+    async readSafe(
+      timeoutMs = defaultReadTimeoutMs,
+    ): Promise<Web2CoinView | null> {
       if (!port) return null;
-      try {
-        return await port.read();
-      } catch (error) {
-        return degradedFallback(error);
-      }
+      const work = Promise.resolve()
+        .then(() => port.read())
+        .catch((error) => degradedFallback(error));
+      return raceWithTimeout(work, timeoutMs, () =>
+        degradedFallback(new CommunityError("coin_unavailable", 503)),
+      );
     },
 
-    async readPicture(hash: string): Promise<Uint8Array | null> {
+    async readPicture(
+      hash: string,
+      timeoutMs = defaultReadTimeoutMs,
+    ): Promise<Uint8Array | null> {
       if (!port || !PICTURE_HASH_RE.test(hash)) return null;
-      try {
-        const bytes = await port.readPicture(hash);
-        return bytes && bytes.byteLength > 0 ? bytes : null;
-      } catch {
-        return null;
-      }
+      const work = Promise.resolve()
+        .then(async () => {
+          const bytes = await port.readPicture(hash);
+          return bytes && bytes.byteLength > 0 ? bytes : null;
+        })
+        .catch(() => null);
+      return raceWithTimeout(work, timeoutMs, () => null);
     },
 
-    async act(action: string, rawBody: unknown): Promise<Web2CoinOutcome> {
+    async act(
+      action: string,
+      rawBody: unknown,
+      expected?: ExpectedCoinIdentity,
+    ): Promise<Web2CoinOutcome> {
       insist(port, "coin_unavailable", 503);
       const body = object(structuredClone(rawBody));
       delete body.revision;
@@ -259,9 +435,12 @@ export function createWeb2CoinSetup(port?: Web2CoinOwnerPort) {
           }
           case "coin-prepare-launch": {
             exact(body, ["wish"]);
-            const prepared = await port.prepareLaunch({
-              wish: parseSetupPayload(body.wish),
-            });
+            const prepareInput = expected
+              ? ({ wish: parseSetupPayload(body.wish), expected } as {
+                  wish: Setup;
+                })
+              : { wish: parseSetupPayload(body.wish) };
+            const prepared = await port.prepareLaunch(prepareInput);
             return { action: "coin-prepare-launch", state: "prepared", prepared };
           }
           case "coin-confirm-launch": {

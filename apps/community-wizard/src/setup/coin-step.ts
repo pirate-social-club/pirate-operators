@@ -1,7 +1,7 @@
 // Pure decisions, validation, formatting, and non-secret launch-attempt
 // recovery helpers for community coin setup. Zero SolidJS or DOM imports so
 // Node unit tests can exercise every rule directly.
-import type { Hex } from "viem";
+import type { Address, Hex } from "viem";
 import type { Web2CoinView } from "../../../../deploy/linux/community-coin-port.ts";
 import {
   coinMessage,
@@ -17,29 +17,24 @@ export const COIN_DOLLARS_MIN = 1;
 export const COIN_DOLLARS_MAX = 10_000;
 export const COIN_PER_DAY_MIN = 1;
 export const COIN_PER_DAY_MAX = 1_000_000;
-export const COIN_DAY_7_BONUS_MULTIPLIER = 5;
-export const COIN_DAY_30_BONUS_MULTIPLIER = 20;
 export const DEFAULT_COIN_DOLLARS = "50";
-
-/** Milestone bonuses scale with daily coins (5x on day 7, 20x every 30 days). */
-export function coinBonusAmounts(perDay: number): {
-  day7: number;
-  day30: number;
-} {
-  const safe = Number.isSafeInteger(perDay) && perDay > 0 ? perDay : 0;
-  return {
-    day7: safe * COIN_DAY_7_BONUS_MULTIPLIER,
-    day30: safe * COIN_DAY_30_BONUS_MULTIPLIER,
-  };
-}
 export const DEFAULT_COIN_PER_DAY = "1,000";
 export const COIN_FUNDS_POLL_MS = 3_000;
 export const COIN_ESTIMATE_DEBOUNCE_MS = 300;
 export const COIN_CONFIRM_POLL_MS = 1_000;
 export const COIN_CONFIRM_TIMEOUT_MS = 30_000;
+export const COIN_LOST_ANSWER_TIMEOUT_MS = 5_000;
 
 const PICTURE_HASH_RE = /^[0-9a-f]{64}$/;
-const PENDING_ATTEMPT_KEY = "pirate.web2-coin-launch-attempt";
+const HEX32_RE = /^0x[0-9a-f]{64}$/i;
+const ADDRESS_RE = /^0x[0-9a-f]{40}$/i;
+const PENDING_ATTEMPT_PREFIX = "pirate.web2-coin-launch-attempt:";
+const LOCAL_SKIP_PREFIX = "pirate.web2-coin-skipped:";
+
+export interface CoinAttemptScope {
+  communityId?: Hex | null;
+  ownerAddress?: Address | null;
+}
 
 export interface CoinFormValues {
   name: string;
@@ -55,10 +50,18 @@ export interface CoinFormValues {
 
 export interface PendingCoinAttempt {
   attempt: Hex;
-  communityId?: Hex;
+  communityId: Hex;
+  ownerAddress: Address;
   dollars: number;
   coins: number;
   symbol: string;
+}
+
+/** True only for a real, positive, finite fee estimate (never 0 or null). */
+export function isKnownCoinFee(
+  fee: number | null | undefined,
+): fee is number {
+  return typeof fee === "number" && Number.isFinite(fee) && fee > 0;
 }
 
 /** Suggests a valid uppercase 2..10 char symbol from a community name, or "". */
@@ -143,18 +146,32 @@ export function coinFormFromView(
   const skipped = coin?.skippedInput;
   const draft = coin?.draft;
   if (skipped) {
-    const picture = skipped.pictureHash ?? draft?.picture ?? "";
+    const picture =
+      skipped.pictureHash !== undefined
+        ? skipped.pictureHash
+        : (draft?.picture ?? "");
     const pictureSrc = coinPictureUrl(picture);
     return {
-      name: skipped.name ?? draft?.name ?? "",
-      symbol: (skipped.symbol ?? draft?.symbol ?? "").toUpperCase(),
+      name: skipped.name !== undefined ? skipped.name : (draft?.name ?? ""),
+      symbol: (
+        skipped.symbol !== undefined ? skipped.symbol : (draft?.symbol ?? "")
+      ).toUpperCase(),
       picture,
       ...(pictureSrc ? { pictureSrc } : {}),
-      dollars: skipped.dollars ?? (draft ? `$${draft.dollars}` : `$${DEFAULT_COIN_DOLLARS}`),
+      dollars:
+        skipped.dollars !== undefined
+          ? skipped.dollars
+          : draft
+            ? `$${draft.dollars}`
+            : `$${DEFAULT_COIN_DOLLARS}`,
       perDay:
-        skipped.perDay ??
-        (draft ? draft.perDay.toLocaleString("en-US") : DEFAULT_COIN_PER_DAY),
-      streak: skipped.streak ?? draft?.streak ?? true,
+        skipped.perDay !== undefined
+          ? skipped.perDay
+          : draft
+            ? draft.perDay.toLocaleString("en-US")
+            : DEFAULT_COIN_PER_DAY,
+      streak:
+        skipped.streak !== undefined ? skipped.streak : (draft?.streak ?? true),
     };
   }
   if (draft) {
@@ -249,19 +266,28 @@ export function coinApprovalCount(
   return coinMessage(locale, "countOf", { n: total, total });
 }
 
-/** True when the newly simulated launch rewards or fee changed materially from
- * what was displayed on CreateCoinApprovalPage, requiring the owner to see the
- * updated amount and press Approve again before opening any wallet window. */
+/** True when the newly simulated launch rewards or fee changed from what was
+ * displayed on CreateCoinApprovalPage (or either is unknown), requiring the
+ * owner to see the updated terms and press Approve again before wallet handoff. */
 export function hasLaunchPriceChanged(input: {
   shownCoins: number | null;
   preparedCoins: number;
   shownFee: number | null;
-  preparedFee: number;
+  preparedFee: number | null;
   locale?: CoinLocale;
 }): boolean {
   const { shownCoins, preparedCoins, shownFee, preparedFee } = input;
   const locale = input.locale ?? "en";
-  if (shownCoins === null || !Number.isFinite(shownCoins) || shownCoins <= 0) {
+  if (
+    shownCoins === null ||
+    !Number.isFinite(shownCoins) ||
+    shownCoins <= 0 ||
+    !Number.isFinite(preparedCoins) ||
+    preparedCoins <= 0
+  ) {
+    return true;
+  }
+  if (!isKnownCoinFee(shownFee) || !isKnownCoinFee(preparedFee)) {
     return true;
   }
   const relativeDiff = Math.abs(preparedCoins - shownCoins) / shownCoins;
@@ -273,10 +299,7 @@ export function hasLaunchPriceChanged(input: {
     return true;
   }
   if (
-    shownFee !== null &&
-    Number.isFinite(shownFee) &&
-    Number.isFinite(preparedFee) &&
-    preparedFee > shownFee + 0.05 &&
+    Math.abs(preparedFee - shownFee) >= 0.01 ||
     formatCoinFee(preparedFee, locale) !== formatCoinFee(shownFee, locale)
   ) {
     return true;
@@ -290,24 +313,53 @@ export interface KeyValueStorage {
   removeItem(key: string): void;
 }
 
-function defaultSessionStorage(): KeyValueStorage | undefined {
-  const g = globalThis as { sessionStorage?: KeyValueStorage };
-  return g.sessionStorage;
+function defaultLocalStorage(): KeyValueStorage | undefined {
+  const g = globalThis as { localStorage?: KeyValueStorage };
+  return g.localStorage;
 }
 
-/** Non-secret pending launch attempt storage (so a reload right after Approve
- * reconciles the chain before asking again). */
+function normalizedScope(
+  scope: CoinAttemptScope | undefined,
+): { communityId: Hex; ownerAddress: Address; key: string } | null {
+  if (!scope?.communityId || !scope?.ownerAddress) return null;
+  if (!HEX32_RE.test(scope.communityId) || !ADDRESS_RE.test(scope.ownerAddress)) {
+    return null;
+  }
+  const communityId = scope.communityId.toLowerCase() as Hex;
+  const ownerAddress = scope.ownerAddress.toLowerCase() as Address;
+  return {
+    communityId,
+    ownerAddress,
+    key: `${PENDING_ATTEMPT_PREFIX}${communityId}:${ownerAddress}`,
+  };
+}
+
+export function pendingCoinAttemptStorageKey(
+  scope: CoinAttemptScope | undefined,
+): string | null {
+  return normalizedScope(scope)?.key ?? null;
+}
+
+/** Non-secret pending launch attempt storage scoped per (communityId, owner) in
+ * localStorage so reloads and second windows check the chain before asking
+ * again, while never reading another community's or another owner's attempt. */
 export function loadPendingCoinAttempt(
-  storage: Pick<KeyValueStorage, "getItem"> | undefined = defaultSessionStorage(),
+  scope: CoinAttemptScope | undefined,
+  storage: Pick<KeyValueStorage, "getItem"> | undefined = defaultLocalStorage(),
 ): PendingCoinAttempt | null {
-  if (!storage) return null;
+  const resolved = normalizedScope(scope);
+  if (!resolved || !storage) return null;
   try {
-    const raw = storage.getItem(PENDING_ATTEMPT_KEY);
+    const raw = storage.getItem(resolved.key);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PendingCoinAttempt>;
     if (
       typeof parsed.attempt !== "string" ||
-      !/^0x[0-9a-f]{64}$/i.test(parsed.attempt) ||
+      !HEX32_RE.test(parsed.attempt) ||
+      typeof parsed.communityId !== "string" ||
+      parsed.communityId.toLowerCase() !== resolved.communityId ||
+      typeof parsed.ownerAddress !== "string" ||
+      parsed.ownerAddress.toLowerCase() !== resolved.ownerAddress ||
       typeof parsed.dollars !== "number" ||
       !Number.isFinite(parsed.dollars) ||
       typeof parsed.coins !== "number" ||
@@ -318,10 +370,8 @@ export function loadPendingCoinAttempt(
     }
     return {
       attempt: parsed.attempt.toLowerCase() as Hex,
-      ...(typeof parsed.communityId === "string" &&
-      /^0x[0-9a-f]{64}$/i.test(parsed.communityId)
-        ? { communityId: parsed.communityId.toLowerCase() as Hex }
-        : {}),
+      communityId: resolved.communityId,
+      ownerAddress: resolved.ownerAddress,
       dollars: parsed.dollars,
       coins: parsed.coins,
       symbol: parsed.symbol,
@@ -333,23 +383,82 @@ export function loadPendingCoinAttempt(
 
 export function retainPendingCoinAttempt(
   attempt: PendingCoinAttempt,
-  storage: Pick<KeyValueStorage, "setItem"> | undefined = defaultSessionStorage(),
+  storage: Pick<KeyValueStorage, "setItem"> | undefined = defaultLocalStorage(),
 ): void {
-  if (!storage) return;
+  const resolved = normalizedScope(attempt);
+  if (!resolved || !storage) return;
   try {
-    storage.setItem(PENDING_ATTEMPT_KEY, JSON.stringify(attempt));
+    storage.setItem(
+      resolved.key,
+      JSON.stringify({
+        attempt: attempt.attempt.toLowerCase(),
+        communityId: resolved.communityId,
+        ownerAddress: resolved.ownerAddress,
+        dollars: attempt.dollars,
+        coins: attempt.coins,
+        symbol: attempt.symbol,
+      }),
+    );
   } catch {
     // Storage quota/privacy errors never block setup.
   }
 }
 
 export function clearPendingCoinAttempt(
-  storage: Pick<KeyValueStorage, "removeItem"> | undefined = defaultSessionStorage(),
+  scope: CoinAttemptScope | undefined,
+  storage: Pick<KeyValueStorage, "removeItem"> | undefined = defaultLocalStorage(),
 ): void {
-  if (!storage) return;
+  const resolved = normalizedScope(scope);
+  if (!resolved || !storage) return;
   try {
-    storage.removeItem(PENDING_ATTEMPT_KEY);
+    storage.removeItem(resolved.key);
   } catch {
     // Best-effort cleanup.
+  }
+}
+
+function localSkipKey(communityId: Hex | null | undefined): string | null {
+  if (!communityId || !HEX32_RE.test(communityId)) return null;
+  return `${LOCAL_SKIP_PREFIX}${communityId.toLowerCase()}`;
+}
+
+/** Browser-side mirror of plain Skip keyed by communityId so an immediate
+ * reload while background coin-skip saves still stays skipped. */
+export function loadLocalCoinSkipped(
+  communityId: Hex | null | undefined,
+  storage: Pick<KeyValueStorage, "getItem"> | undefined = defaultLocalStorage(),
+): boolean {
+  const key = localSkipKey(communityId);
+  if (!key || !storage) return false;
+  try {
+    return storage.getItem(key) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function retainLocalCoinSkipped(
+  communityId: Hex | null | undefined,
+  storage: Pick<KeyValueStorage, "setItem"> | undefined = defaultLocalStorage(),
+): void {
+  const key = localSkipKey(communityId);
+  if (!key || !storage) return;
+  try {
+    storage.setItem(key, "1");
+  } catch {
+    // Best-effort mirror.
+  }
+}
+
+export function clearLocalCoinSkipped(
+  communityId: Hex | null | undefined,
+  storage: Pick<KeyValueStorage, "removeItem"> | undefined = defaultLocalStorage(),
+): void {
+  const key = localSkipKey(communityId);
+  if (!key || !storage) return;
+  try {
+    storage.removeItem(key);
+  } catch {
+    // Best-effort mirror.
   }
 }

@@ -14,7 +14,7 @@ const coinEn = {
   statusLive: "Live",
   statusNeedsAttention: "Needs attention",
   yourCoinTitle: "Your coin",
-  yourCoinLine: "Name and symbol can’t be changed later.",
+  yourCoinLine: "Name, symbol and picture can’t be changed later.",
   choosePicture: "Choose a picture",
   uploadPicture: "Upload coin picture",
   removePicture: "Remove picture",
@@ -55,11 +55,15 @@ const coinEn = {
   copied: "Copied",
   countOf: "{n} of {total}",
   createCoinTitle: "Create your coin",
-  createCoinLine: "Creates the coin and buys the rewards.",
+  createCoinLine: "Name, symbol, picture, first purchase and owner can’t be changed later.",
   rowCoin: "Coin",
   rowRewards: "Rewards",
   rowYouPutIn: "You put in",
   rowFee: "Fee",
+  rowWallet: "Wallet",
+  rowNetwork: "Network",
+  termsUnavailable: "Couldn’t check",
+  termsFailed: "Couldn’t check the latest amount or fee. Try again.",
   feeUnderCent: "Less than $0.01",
   feeAbout: "About {amount}",
   approve: "Approve",
@@ -69,6 +73,15 @@ const coinEn = {
   errorNotReady: "This step isn’t ready yet. Nothing can be paid.",
   errorFailed: "That didn’t work. Try again.",
   errorUnavailable: "Couldn’t reach the coin service. Try again.",
+  unconfirmedTitle: "Checking your coin",
+  unconfirmedLine: "We couldn’t confirm whether your coin launched yet. Check again before doing anything else.",
+  checkAgain: "Check again",
+  backLabel: "Back",
+  addressLabel: "Address",
+  copyAddressAria: "Copy address",
+  copiedAddressAria: "Address copied",
+  copyAddressFailed: "Couldn’t copy. Copy the address manually.",
+  errorCodeLabel: "Error code:",
   coinLiveTitle: "{symbol} is live",
   coinLiveLine: "{coins} coins for your members",
   done: "Done",
@@ -108,7 +121,7 @@ const coinAr: Record<CoinMessageKey, string> = {
   statusLive: "نشطة",
   statusNeedsAttention: "تحتاج انتباهاً",
   yourCoinTitle: "عملتك",
-  yourCoinLine: "لا يمكن تغيير الاسم والرمز لاحقاً.",
+  yourCoinLine: "لا يمكن تغيير الاسم أو الرمز أو الصورة لاحقاً.",
   choosePicture: "اختر صورة",
   uploadPicture: "رفع صورة العملة",
   removePicture: "إزالة الصورة",
@@ -149,11 +162,15 @@ const coinAr: Record<CoinMessageKey, string> = {
   copied: "تم النسخ",
   countOf: "\u2068{n}\u2069 من \u2068{total}\u2069",
   createCoinTitle: "أنشئ عملتك",
-  createCoinLine: "تُنشئ العملة وتشتري المكافآت.",
+  createCoinLine: "لا يمكن تغيير الاسم أو الرمز أو الصورة أو الشراء الأول أو المالك لاحقاً.",
   rowCoin: "العملة",
   rowRewards: "المكافآت",
   rowYouPutIn: "المبلغ الذي تضعه",
   rowFee: "الرسوم",
+  rowWallet: "المحفظة",
+  rowNetwork: "الشبكة",
+  termsUnavailable: "تعذّر التحقّق",
+  termsFailed: "تعذّر التحقّق من أحدث مبلغ أو رسوم. حاول مرة أخرى.",
   feeUnderCent: "أقل من \u2068$0.01\u2069",
   feeAbout: "نحو \u2068{amount}\u2069",
   approve: "موافقة",
@@ -163,6 +180,15 @@ const coinAr: Record<CoinMessageKey, string> = {
   errorNotReady: "هذه الخطوة غير جاهزة بعد. لم يُدفع شيء.",
   errorFailed: "لم ينجح ذلك. حاول مرة أخرى.",
   errorUnavailable: "تعذّر الوصول إلى خدمة العملة. حاول مرة أخرى.",
+  unconfirmedTitle: "جارٍ التحقّق من عملتك",
+  unconfirmedLine: "لم نتمكّن من تأكيد إطلاق عملتك بعد. تحقّق مرة أخرى قبل القيام بأي شيء آخر.",
+  checkAgain: "تحقّق مرة أخرى",
+  backLabel: "رجوع",
+  addressLabel: "العنوان",
+  copyAddressAria: "نسخ العنوان",
+  copiedAddressAria: "تم نسخ العنوان",
+  copyAddressFailed: "تعذّر النسخ. انسخ العنوان يدوياً.",
+  errorCodeLabel: "رمز الخطأ:",
   coinLiveTitle: "\u2068{symbol}\u2069 نشطة الآن",
   coinLiveLine: "\u2068{coins}\u2069 عملة لأعضائك",
   done: "تم",
@@ -212,9 +238,16 @@ export function formatCoinUsd(dollars: number): string {
   })}`;
 }
 
-/** Formats fee display matching site/page.ts and #705: "Less than $0.01" or "About $0.60". */
-export function formatCoinFee(fee: number, locale: CoinLocale = "en"): string {
-  if (!Number.isFinite(fee) || fee < 0.01) {
+/** Formats a known positive fee ("Less than $0.01" or "About $0.60");
+ * an unknown, null, or non-positive fee is never rendered as zero. */
+export function formatCoinFee(
+  fee: number | null | undefined,
+  locale: CoinLocale = "en",
+): string {
+  if (typeof fee !== "number" || !Number.isFinite(fee) || fee <= 0) {
+    return coinMessage(locale, "termsUnavailable");
+  }
+  if (fee < 0.01) {
     return coinMessage(locale, "feeUnderCent");
   }
   return coinMessage(locale, "feeAbout", { amount: formatCoinUsd(fee) });

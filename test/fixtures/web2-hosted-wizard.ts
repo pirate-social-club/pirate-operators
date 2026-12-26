@@ -147,6 +147,8 @@ export async function hostedWizardFixture(
     /** Optional community coin owner port (absent by default so existing sites
      * without a coin behave identically). */
     coin?: Web2CoinOwnerPort;
+    /** Optional coin read timeout override for testing bounded silent reads. */
+    coinReadTimeoutMs?: number;
     activation?(attachment: Web2PublishingAttachment): Promise<void | string>;
     checkPublishingActivation?: LinuxWeb2Installation["checkPublishingActivation"];
     activatePublishing?: LinuxWeb2Installation["activatePublishing"];
@@ -851,6 +853,9 @@ export async function hostedWizardFixture(
       speechCredential: undefined as CommunitySpeechCredential | undefined,
       telegram: undefined as Web2TelegramSetup | undefined,
       coin: options.coin,
+      ...(options.coinReadTimeoutMs !== undefined
+        ? { coinReadTimeoutMs: options.coinReadTimeoutMs }
+        : {}),
       dns: undefined as import("../../apps/community-wizard/server/web2-dns-setup.ts").Web2DnsSetup | undefined,
       async pinConfiguration(value: { uri: string; bytes: Uint8Array }) {
         chain.contents.set(value.uri.slice(7), value.bytes);
