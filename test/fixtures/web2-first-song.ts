@@ -115,7 +115,7 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
   let storage: Awaited<ReturnType<typeof communityStorageHost>> | undefined;
   let listener: Awaited<ReturnType<typeof listenCommunityRelease>> | undefined;
   let startLocal: (() => Promise<void>) | undefined;
-  let replaceStorage: ((again?: { last: number }) => Promise<void>) | undefined;
+  let replaceStorage: ((again?: { last: number; legacy?: true }) => Promise<void>) | undefined;
   const close = async () => {
     await listener?.close();
     await local?.close();
@@ -740,7 +740,7 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
         const directory = host.root + "/community-media-vault";
         await rename(directory, directory + "-lost" + (again?.last ?? ""));
         await mkdir(directory, { mode: 0o700 });
-        await writeFile(directory + "/returned-tokens.json", JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: again?.last ?? 0, bucket: "community-bucket", roots: [again ? [...c.contents.keys()][0] : "bafyold"] }), { mode: 0o600 });
+        await writeFile(directory + "/returned-tokens.json", JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: again?.last ?? 0, ...(again?.legacy ? {} : { bucket: "community-bucket" }), roots: [again ? [...c.contents.keys()][0] : "bafyold"] }), { mode: 0o600 });
         vault = await openVault();
         token = storageKey();
         tokens.add(token);
@@ -1080,7 +1080,7 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
       publish,
       reserve,
       restartLocalPinner: startLocal,
-      replaceStorage: async (again?: { last: number }) => { assert(replaceStorage); await replaceStorage(again); },
+      replaceStorage: async (again?: { last: number; legacy?: true }) => { assert(replaceStorage); await replaceStorage(again); },
       rotateStorage: async () => { assert(rotateStorage); return rotateStorage(); },
       /** Installs a permission for another window everywhere the first one was,
        * as a renewal does. The owner signs it for the present configuration. */

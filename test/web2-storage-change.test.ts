@@ -38,6 +38,7 @@ import {
   type PublicClient,
 } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { storageRowStatus } from "../apps/community-wizard/src/setup/storage-status.ts";
 import { createWizardServer } from "../apps/community-wizard/server/http.ts";
 import { createWeb2DnsSetup } from "../apps/community-wizard/server/web2-dns-setup.ts";
 import { createWeb2Setup, type Web2ActionView } from "../apps/community-wizard/server/web2-setup.ts";
@@ -835,6 +836,47 @@ async function createSetupHarness(t: TestContext) {
     },
   };
 }
+
+// A provisional choice may repin setup documents. That must not lock the
+// Wizard to the wrong bucket or make the next copy trust its name.
+test("Replace key corrects a legacy return after configuration repair and restart", { timeout: 60_000 }, async (t) => {
+  const f = await createSetupHarness(t);
+  await f.reachRev2Prepared();
+  const wizard = join(f.root, "wizard"), directory = join(wizard, "community-media-vault");
+  const file = join(wizard, "web2-configuration-pins/configuration-pins.sqlite");
+  const db = new DatabaseSync(file);
+  db.exec("DROP TABLE pin_bucket_names");
+  db.close();
+  await rm(directory, { recursive: true });
+  await mkdir(directory, { mode: 0o700 });
+  const root = f.rev1.uri.slice(7);
+  await writeFile(join(directory, "returned-tokens.json"), JSON.stringify({
+    schema: "pirate.community-media-returned-tokens/1", last: 0, roots: [root],
+  }), { mode: 0o600 });
+  await f.reopenStorageAndSetup();
+  f.filebase.key(TOKEN_RET_2);
+  f.filebase.seed(TOKEN_RET_2, root, f.bucket1.pins.get(root)!);
+  const choose = (token: string, id: string, baseGeneration: number | null) =>
+    f.send("storage-save", { token, requestId: id.repeat(16), baseGeneration });
+  const saved = await choose(TOKEN_RET_2, "d1", null);
+  assert.equal(saved.mediaStorage?.generation, 2);
+  assert.equal((await f.pins.journal(f.rev2.operationId))?.generation, 2);
+  await f.reopenStorageAndSetup();
+  const status = storageRowStatus(f.setup.snapshot().mediaStorage!);
+  assert.equal(status.warning, true);
+  assert.match(status.detail, /Replace key/);
+  const copy = new DatabaseSync(file, { readOnly: true });
+  try { assert.equal(copy.prepare("SELECT count(*) AS n FROM pin_bucket_names").get()!.n, 0); }
+  finally { copy.close(); }
+  f.filebase.key(TOKEN_RET_FULL);
+  assert.equal((await choose(TOKEN_RET_FULL, "d2", 2)).outcome?.state, "other-bucket");
+  assert.equal(await f.vault.activeGeneration(), 2);
+  const corrected = await choose(TOKEN_1, "d3", 2);
+  assert.equal(corrected.mediaStorage?.generation, 3);
+  assert.equal(corrected.mediaStorage?.unverified, true);
+  assert.equal((await f.pins.journal(f.rev2.operationId))?.generation, 3);
+  assert.equal(f.filebase.removals, 0);
+});
 
 test("Point 1: saving a new storage key during setup, on a running site, and on a returned site puts missing configuration files into the active bucket without duplicates or deletions", { timeout: 60_000 }, async (t) => {
   const f = await createSetupHarness(t);

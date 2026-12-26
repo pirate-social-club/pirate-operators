@@ -22,6 +22,7 @@ import {
   ownerGrantDigest,
   type OwnerBudgetGrant,
 } from "../packages/release/owner-grant.ts";
+import { createWeb2StorageSetup } from "../apps/community-wizard/server/web2-storage-setup.ts";
 import { openCommunityMediaVault } from "../deploy/linux/community-media-bootstrap.ts";
 import { openCommunityPinExecutor } from "../deploy/linux/community-publication-pins.ts";
 import { openWeb2ConfigurationPins } from "../deploy/linux/web2-configuration-pins.ts";
@@ -423,15 +424,148 @@ test("an unavailable video lookup leaves a shared-root return open for correctio
   assert.deepEqual([f.provider.removals, f.provider.retained], [1, false]);
 });
 
+// On upgrade no new purchase may happen before the next copy. Both numbers
+// must be learned from their own retained records, even when the latest differs.
+test("opening an upgraded journal learns both pre-upgrade generations before another post", async (t) => {
+  const f = await setup(t, bytes, fixtureBucket("first"));
+  assert.equal((await f.run()).status, 200);
+  f.provider.accepted = fixtureBucket("rotated");
+  assert.equal((await save(f.vault, f.provider.accepted, 1)).state, "saved");
+  assert.equal((await f.run(second)).status, 200);
+  const journal = new DatabaseSync(f.journalPath);
+  t.after(() => journal.close());
+  journal.exec("DROP TABLE pin_bucket_names");
+  const before = [f.provider.lookups, f.provider.adds];
+  await f.restart();
+  assert.deepEqual([f.provider.lookups, f.provider.adds], before);
+  assert.deepEqual(journal.prepare("SELECT * FROM pin_bucket_names ORDER BY generation").all().map(r => ({ ...r })),
+    [1, 2].map(generation => ({ generation, bucket: "community-files" })));
+  const restored = await comeBack(t, f, false);
+  f.provider.elsewhere = f.provider.kept[0]!;
+  assert.equal((await save(restored.vault, otherKey, null)).state, "other-bucket");
+  assert.equal((await save(restored.vault, f.provider.accepted, null)).state, "saved");
+  // An existing contradiction stays a contradiction on another start.
+  journal.exec("UPDATE pin_bucket_names SET bucket=NULL WHERE generation=1");
+  await f.restart();
+  assert.equal(journal.prepare("SELECT bucket FROM pin_bucket_names WHERE generation=1").get()!.bucket, null);
+});
+
+test("backfill never substitutes the active name for a different retained generation", async (t) => {
+  const f = await setup(t, bytes, otherKey);
+  f.provider.accepted = fixtureBucket("active");
+  assert.equal((await save(f.vault, f.provider.accepted, 1)).state, "saved");
+  assert.equal((await f.run()).status, 200);
+  const db = new DatabaseSync(f.journalPath);
+  t.after(() => db.close());
+  db.exec("DROP TABLE pin_bucket_names; INSERT INTO pin_credentials VALUES('old',1)");
+  await f.restart();
+  assert.deepEqual(db.prepare("SELECT bucket FROM pin_bucket_names ORDER BY generation").all().map(row => row.bucket),
+    ["other-files", "community-files"]);
+  const ret = await comeBack(t, f, false);
+  for (const gone of [false, true])
+    assert.deepEqual(await save(ret.vault, f.provider.accepted, null, gone), { state: "unavailable", unreadable: true });
+});
+
+test("a legacy shared root allows correction and a second return without verifying old removals", async (t) => {
+  const f = await setup(t, bytes, fixtureBucket("original"));
+  assert.equal((await f.run()).status, 200);
+  const send = secondBucket(f, otherKey);
+  const first = await comeBack(t, { ...f, send }, false, { edit(db) { db.exec("DROP TABLE pin_bucket_names"); } });
+  assert.equal((await save(first.vault, otherKey, null)).state, "saved");
+  await assert.rejects(first.run(true), /video_pin_outcome_unknown/);
+  const view = await createWeb2StorageSetup({ storage: first.vault }).read();
+  assert.equal(view?.unverified, true);
+  assert.deepEqual(view?.pendingRemovals, [intent.uri]);
+  const generation = await first.vault.activeGeneration();
+  assert.equal(generation, 2);
+  const original = f.provider.accepted;
+  const shared = f.provider.kept;
+  f.provider.retained = false;
+  f.provider.kept = [];
+  assert.equal((await save(first.vault, original, generation)).state, "other-bucket");
+  assert.equal(await first.vault.activeGeneration(), generation);
+  f.provider.kept = shared;
+  assert.equal((await save(first.vault, original, generation)).state, "saved");
+  await first.vault.useToken(async token => { assert.ok(token === original); }, 1);
+  await assert.rejects(first.run(true), /video_pin_outcome_unknown/);
+  await first.pins.close();
+  const stateRoot = first.stateRoot, journalPath = join(stateRoot, "community-pin-journal/pin-journal.sqlite");
+  const vault = await openCommunityMediaVault({ ...f, stateRoot, installationId, keyRef: "community-media", keyGeneration: 1 });
+  await (await openCommunityPinExecutor({ ...f, stateRoot, vault, installationId })).close();
+  const journal = new DatabaseSync(journalPath, { readOnly: true });
+  try {
+    assert.equal(journal.prepare("SELECT bucket FROM pin_bucket_names WHERE generation=1").get(), undefined);
+    assert.equal(journal.prepare("SELECT count(*) AS n FROM video_pin_removals WHERE completed=0").get()!.n, 1);
+  } finally { journal.close(); }
+  const again = await comeBack(t, { ...f, journalPath }, false);
+  assert.equal((await save(again.vault, original, null)).state, "saved");
+  await assert.rejects(again.run(true), /video_pin_outcome_unknown/);
+  assert.equal(f.provider.removals, 0);
+});
+
+test("a legacy return with an opaque original resumes posting and protects the new media", async (t) => {
+  const f = await setup(t, bytes, "opaque");
+  assert.equal((await f.run()).status, 200);
+  f.provider.accepted = fixtureBucket("replacement");
+  const ret = await comeBack(t, f, false);
+  assert.equal((await save(ret.vault, f.provider.accepted, null)).state, "saved");
+  await assert.rejects(ret.run(true), /video_pin_outcome_unknown/);
+  assert.equal((await ret.pins.video(await request(second), config, f.grant, async () => {})).status, 200);
+  f.provider.elsewhere = f.provider.kept[0]!;
+  assert.equal((await save(ret.vault, otherKey, 2)).state, "other-bucket");
+  assert.deepEqual(await (await ret.pins.video(await request(second, true), config, f.grant, async () => {})).json(), { removed: true });
+  assert.equal(f.provider.removals, 1);
+});
+
+test("one missing name cannot erase setup evidence or verify a video in another generation", async (t) => {
+  const f = await setup(t, bytes, fixtureBucket("original"));
+  assert.equal((await f.run()).status, 200);
+  const ret = await comeBack(t, f, true, { edit(db) { db.exec("DROP TABLE pin_bucket_names"); } });
+  f.provider.elsewhere = f.provider.kept[0]!;
+  for (const gone of [false, true]) assert.equal((await save(ret.vault, otherKey, null, gone)).state, "other-bucket");
+  assert.equal((await save(ret.vault, f.provider.accepted, null)).state, "saved");
+  await assert.rejects(ret.run(true), /video_pin_outcome_unknown/);
+  assert.equal(f.provider.removals, 0);
+});
+
+test("legacy abandonment needs definite misses and survives an immediate second copy", async (t) => {
+  const f = await setup(t, bytes, fixtureBucket("original"));
+  assert.equal((await f.run()).status, 200);
+  const ret = await comeBack(t, f, false, { edit(db) { db.exec("DROP TABLE pin_bucket_names"); } });
+  f.provider.list = () => new Response(null, { status: 503 });
+  assert.deepEqual(await save(ret.vault, f.provider.accepted, null, true), { state: "unavailable" });
+  assert.equal((await save(ret.vault, otherKey, null)).state, "other-bucket");
+  assert.deepEqual(await save(ret.vault, otherKey, null, true), { state: "saved", generation: 2, recovered: false });
+  const journalPath = join(ret.stateRoot, "community-pin-journal/pin-journal.sqlite");
+  const again = await comeBack(t, { ...f, journalPath }, false);
+  assert.deepEqual(await save(again.vault, otherKey, null), { state: "saved", generation: 3, recovered: false });
+  assert.deepEqual(await (await again.run(true)).json(), { removed: false, impossible: true });
+  assert.equal(f.provider.removals, 0);
+});
+
+// The old bucket was emptied and deleted. Only the shared file was put back
+// in a new bucket of the same name. A negative lookup cannot prove continuity.
+test("a reused name after deletion cannot settle a missing video from the copy", async (t) => {
+  const f = await setup(t, bytes, fixtureBucket("initial"));
+  assert.equal((await f.run()).status, 200);
+  const ret = await comeBack(t, f, false);
+  f.provider.retained = false;
+  f.provider.accepted = fixtureBucket("recreated");
+  assert.equal((await save(ret.vault, f.provider.accepted, null)).state, "saved");
+  await assert.rejects(ret.run(true), /video_pin_outcome_unknown/);
+  assert.deepEqual((await createWeb2StorageSetup({ storage: ret.vault }).read())?.pendingRemovals, [intent.uri]);
+  assert.equal(f.provider.removals, 0);
+});
+
 // A shared root cannot fill a missing generation, override a conflict with
 // setup, or establish the original name from a returning credential.
-for (const fault of ["legacy", "unknown", "conflict", "missing generation", "invalid"]) {
+for (const fault of ["recorded conflict", "conflict", "missing generation", "invalid"]) {
   test(`a return stays unbound with ${fault} bucket evidence`, async (t) => {
-    const f = await setup(t, bytes, fault === "unknown" ? "opaque" : fixtureBucket("initial"));
+    const f = await setup(t, bytes, fixtureBucket("initial"));
     assert.equal((await f.run()).status, 200);
     f.provider.accepted = fixtureBucket("rotation");
     const { vault, run } = await comeBack(t, f, true, { edit(db) {
-      if (fault === "legacy") db.exec("DROP TABLE pin_bucket_names");
+      if (fault === "recorded conflict") db.exec("UPDATE pin_bucket_names SET bucket=NULL");
       if (fault === "conflict") db.exec("UPDATE pin_bucket_names SET bucket='other-files'");
       if (fault === "invalid") db.exec("UPDATE pin_bucket_names SET bucket='bad name'");
       if (fault === "missing generation") db.exec("DELETE FROM pin_credentials");
@@ -453,8 +587,14 @@ test("a setup-only copy binds its highest generation and refuses an opaque token
   t.after(() => setupPins.close());
   assert.equal((await save(f.vault, f.provider.accepted, 1)).state, "saved");
   await setupPins.pin({ operationId: post, uri: pin.uri, sha256: pin.sha256, bytes: body });
+  await setupPins.close();
+  const setupPath = join(stateRoot, "web2-configuration-pins/configuration-pins.sqlite");
+  const old = new DatabaseSync(setupPath);
+  old.exec("DROP TABLE pin_bucket_names");
+  old.close();
+  await (await openWeb2ConfigurationPins({ ...f, stateRoot, installationId })).close();
   const { vault } = await comeBack(t, f, false, {
-    includeKept: false, setupPath: join(stateRoot, "web2-configuration-pins/configuration-pins.sqlite"),
+    includeKept: false, setupPath,
   });
   for (const candidate of ["opaque", fixtureBucket("wrong", "different-files")]) {
     f.provider.accepted = candidate;
@@ -484,11 +624,17 @@ test("a previously bound legacy return cannot confirm a missing video", async (t
   await pins.close();
   await writeFile(join(stateRoot, "community-media-vault/returned-tokens.json"),
     JSON.stringify({ schema: "pirate.community-media-returned-tokens/1", last: 0, roots: f.provider.kept }));
+  const journal = new DatabaseSync(join(stateRoot, "community-pin-journal/pin-journal.sqlite"));
+  journal.exec("DROP TABLE pin_bucket_names");
+  journal.close();
   const send = secondBucket(f, f.provider.accepted);
   const reopened = await openCommunityMediaVault({ stateRoot, lease: f.lease, channel: f.channel,
     keyRef: "community-media", keyGeneration: 1, installationId, send });
   const retry = await openCommunityPinExecutor({ stateRoot, lease: f.lease, vault: reopened, installationId, send });
   t.after(() => retry.close());
+  const after = new DatabaseSync(join(stateRoot, "community-pin-journal/pin-journal.sqlite"), { readOnly: true });
+  try { assert.equal(after.prepare("SELECT * FROM pin_bucket_names WHERE generation=1").get(), undefined); }
+  finally { after.close(); }
   for (let n = 0; n < 2; n++)
     await assert.rejects(retry.video(await request(post, true), config, f.grant, async () => {}), /video_pin_outcome_unknown/);
   assert.deepEqual([f.provider.retained, f.provider.removals], [true, 0]);
