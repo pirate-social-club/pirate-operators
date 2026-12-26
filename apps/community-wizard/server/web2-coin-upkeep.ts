@@ -72,9 +72,19 @@ export interface Web2CoinUpkeepView {
 }
 
 export type Web2CoinUpkeepOutcome =
-  | { action: "coin-delivery-pause" | "coin-delivery-resume"; deliveryPaused: boolean }
+  | {
+      action: "coin-delivery-pause";
+      state: "paused";
+      deliveryPaused: boolean;
+    }
+  | {
+      action: "coin-delivery-resume";
+      state: "resumed";
+      deliveryPaused: boolean;
+    }
   | {
       action: "coin-delivery-reconcile";
+      state: "reconciled";
       signerAddress: Address | null;
       onChainSigner: Address | null;
       signerMatchesOnChain: boolean | null;
@@ -83,6 +93,7 @@ export type Web2CoinUpkeepOutcome =
     }
   | {
       action: "coin-return-check";
+      state: Web2CoinReturnCheck;
       returnCheck: Web2CoinReturnCheck;
       foundOnChain: Web2CoinReturnedFound | null;
     };

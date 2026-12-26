@@ -120,17 +120,18 @@ for (const lang of ["en", "ar"] as const) {
       (action) => {
         if (action === "coin-delivery-pause") {
           coin = { ...coin, deliveryPaused: true };
-          return { ...liveView({ coinUpkeep: coin }), outcome: { action: "coin-delivery-pause", deliveryPaused: true } };
+          return { ...liveView({ coinUpkeep: coin }), outcome: { action: "coin-delivery-pause", state: "paused", deliveryPaused: true } };
         }
         if (action === "coin-delivery-resume") {
           coin = { ...coin, deliveryPaused: false };
-          return { ...liveView({ coinUpkeep: coin }), outcome: { action: "coin-delivery-resume", deliveryPaused: false } };
+          return { ...liveView({ coinUpkeep: coin }), outcome: { action: "coin-delivery-resume", state: "resumed", deliveryPaused: false } };
         }
         if (action === "coin-delivery-reconcile") {
           return {
             ...liveView({ coinUpkeep: coin }),
             outcome: {
               action: "coin-delivery-reconcile",
+              state: "reconciled",
               signerAddress: "0x1212121212121212121212121212121212121212",
               onChainSigner: "0x1212121212121212121212121212121212121212",
               signerMatchesOnChain: true,

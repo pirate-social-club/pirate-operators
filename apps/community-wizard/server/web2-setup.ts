@@ -2222,16 +2222,16 @@ export async function createWeb2Setup(
     let outcome: Web2CoinUpkeepOutcome;
     if (action === "coin-delivery-pause") {
       const result = await coinUpkeep.setPaused(true);
-      outcome = { action: "coin-delivery-pause", deliveryPaused: result.deliveryPaused };
+      outcome = { action: "coin-delivery-pause", state: "paused", deliveryPaused: result.deliveryPaused };
     } else if (action === "coin-delivery-resume") {
       const result = await coinUpkeep.setPaused(false);
-      outcome = { action: "coin-delivery-resume", deliveryPaused: result.deliveryPaused };
+      outcome = { action: "coin-delivery-resume", state: "resumed", deliveryPaused: result.deliveryPaused };
     } else if (action === "coin-delivery-reconcile") {
       const result = await coinUpkeep.reconcile();
-      outcome = { action: "coin-delivery-reconcile", ...result };
+      outcome = { action: "coin-delivery-reconcile", state: "reconciled", ...result };
     } else if (action === "coin-return-check") {
       const result = await coinUpkeep.checkReturnLaunch();
-      outcome = { action: "coin-return-check", ...result };
+      outcome = { action: "coin-return-check", state: result.returnCheck, ...result };
     } else {
       throw new CommunityError("unknown_web2_action", 404);
     }

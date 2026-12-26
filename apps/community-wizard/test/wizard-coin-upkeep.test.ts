@@ -303,15 +303,15 @@ test("a broken coin service degrades cleanly without blocking GET /api/web2/stat
     send: async (action: string) => {
       if (action === "coin-delivery-pause") {
         const res = await upkeep.setPaused(true);
-        return { ...makeView(), outcome: { action: "coin-delivery-pause", deliveryPaused: res.deliveryPaused } };
+        return { ...makeView(), outcome: { action: "coin-delivery-pause", state: "paused", deliveryPaused: res.deliveryPaused } };
       }
       if (action === "coin-delivery-resume") {
         const res = await upkeep.setPaused(false);
-        return { ...makeView(), outcome: { action: "coin-delivery-resume", deliveryPaused: res.deliveryPaused } };
+        return { ...makeView(), outcome: { action: "coin-delivery-resume", state: "resumed", deliveryPaused: res.deliveryPaused } };
       }
       if (action === "coin-delivery-reconcile") {
         const res = await upkeep.reconcile();
-        return { ...makeView(), outcome: { action: "coin-delivery-reconcile", ...res } };
+        return { ...makeView(), outcome: { action: "coin-delivery-reconcile", state: "reconciled", ...res } };
       }
       throw new CommunityError("unknown_web2_action", 404);
     },
