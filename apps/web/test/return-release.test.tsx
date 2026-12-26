@@ -14,6 +14,7 @@ afterEach(() => {
   dispose?.();
   dispose = undefined;
   vi.unstubAllGlobals();
+  history.replaceState(null, "", "/");
   document.body.replaceChildren();
 });
 const button = (name: string) =>
@@ -51,6 +52,17 @@ test("the owner reads which paid Live was lost with its writer", async () => {
   expect(document.body.textContent).toContain(`A Live that ${payer} reserved`);
   expect(document.body.textContent).toContain("earlier returns");
   expect(document.body.textContent).toContain("Don’t ask anyone to pay again.");
+});
+
+test("Arabic Live notices keep the full order and payer left to right after release", async () => {
+  history.replaceState(null, "", "/?lang=ar");
+  const payer = "0x" + "ab".repeat(20), orderRef = "cd".repeat(32);
+  open([{ held: [], drawings: [], lostLives: [{ payer, paid: false, orderRef }] }]);
+  await vi.waitFor(() => expect(document.body.textContent).toContain("لا تطلب من أحد الدفع مرة أخرى"));
+  const orders = document.querySelector('[lang="ar"][dir="rtl"]');
+  expect(orders?.textContent).toContain("لا تؤكد النسخة");
+  const values = [...orders!.querySelectorAll('[dir="ltr"]')].map(node => node.textContent);
+  expect(values).toEqual(expect.arrayContaining([payer, orderRef]));
 });
 
 test("a page from before says why drawings cannot start", async () => {
