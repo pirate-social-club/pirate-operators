@@ -41,13 +41,15 @@ for (const [host, available] of [
     const request = (path: string, init?: RequestInit) => communityFetch(
       new Request(origin + path, init), env, {
         configuration: async () => config,
+        freshConfiguration: async () => config,
         verifyLogin: async () => assert.fail("no verification expected"),
         creatorHealth: async () => assert.fail("no creator service expected"),
       },
     );
     const count = () => db.prepare("SELECT COUNT(*) AS n FROM login_challenges").first("n");
     const health = await request("/health");
-    assert.equal(health.status, 200);
+    const report = await health.json() as { signIn: string };
+    assert.equal(health.status, 200, JSON.stringify(report));
     assert.equal(await count(), 0);
     const address = a("7");
     const challenge = await request("/api/auth/challenge", {
@@ -64,9 +66,10 @@ for (const [host, available] of [
       assert.equal(await count(), 1);
     } else {
       assert.equal(challenge.status, 503);
+      assert.deepEqual(await challenge.json(), { error: "community_service_unavailable" });
       assert.equal(await count(), 0);
     }
-    assert.equal((await health.json() as { signIn: string }).signIn, available ? "available" : "unavailable");
+    assert.equal(report.signIn, available ? "available" : "unavailable");
   });
 }
 
@@ -112,6 +115,7 @@ test("a previously verified incompatible selection stops before wallet or enroll
 test("provisioning checks the bound sign-in origin independently of a matching DNS answer", async () => {
   for (const [origin, status] of [
     ["https://site.hns-test", "REFUSE_MISMATCH"],
+    ["https://site-test.example/path", "REFUSE_MISMATCH"],
     ["https://site-test.example", "PASS"],
   ]) {
     const report = await evaluateProvisioningInputsPreflight({
