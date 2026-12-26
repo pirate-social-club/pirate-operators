@@ -18,6 +18,7 @@ import { ipfsUri } from "../../packages/community/manifest-core.ts";
 import type { videoPinScope } from "../../packages/community-media/video-pin.ts";
 import { fundedPin } from "../../packages/release/pin-operations.ts";
 import type { OperationLease } from "./backend-state.ts";
+import { pinRefusalStatus } from "./pin-refusal.ts";
 import type { CommunityMediaStorage } from "./community-media-storage.ts";
 
 interface Hold {
@@ -192,6 +193,13 @@ export async function reconcileVideoPurchase(
   }
   if (row.state === "confirmed" && saved.every((r) => r.status === "settled"))
     return { state: "already_confirmed" } as const;
+  // A definite refusal cannot be fulfilled by another upload of the same
+  // bytes, even if that purchase is absent from this copy of the journal.
+  if (
+    row.result_json === null &&
+    pinRefusalStatus(row.provider_receipt_json) !== null
+  )
+    return { state: "refused" } as const;
   // Visibility cannot attribute a shared root to this specific add.
   if (
     await db

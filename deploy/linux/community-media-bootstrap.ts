@@ -78,17 +78,23 @@ function hasStoredFiles(root: string, vaultGoneThrough = 0, mediaOnly = false): 
       const receipt = cols.has("provider_receipt_json") ? "provider_receipt_json" : "NULL";
       const result = cols.has("result_json") ? "result_json" : "NULL";
       let rows: Array<{ provider_receipt_json: string | null; result_json: string | null }>;
-      if (gone > 0 && table === "funded_pins") {
-        if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pin_credentials'").get()) continue;
-        rows = db
-          .prepare(
-            `SELECT ${receipt} AS provider_receipt_json, ${result} AS result_json
-             FROM funded_pins f
-             LEFT JOIN pin_credentials c ON c.operation_id = f.operation_id
-             WHERE f.state<>'prepared' AND COALESCE(c.generation, 0) > ?`,
-          )
-          .all(gone) as Array<{ provider_receipt_json: string | null; result_json: string | null }>;
-      } else if (gone > 0 && table === "setup_pins") {
+      if (table === "funded_pins") {
+        if (db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pin_credentials'").get()) {
+          // A retry can be prepared and still bound, even after withdrawal.
+          // Match placement by exempting only the add that was refused.
+          const receiptForBinding = cols.has("result_json") && cols.has("provider_receipt_json")
+            ? "CASE WHEN f.state IN ('running','uncertain') AND f.result_json IS NULL THEN f.provider_receipt_json END"
+            : "NULL";
+          const bindings = db.prepare(`SELECT ${receiptForBinding} AS refusal
+            FROM pin_credentials c LEFT JOIN funded_pins f USING(operation_id)
+            WHERE c.generation > ?`);
+          for (const { refusal } of bindings.iterate(gone))
+            if (typeof refusal !== "string" || pinRefusalStatus(refusal) === null) return true;
+        }
+        // Before any abandonment, protect legacy dispatches without a binding too.
+        if (gone > 0) continue;
+      }
+      if (gone > 0 && table === "setup_pins") {
         if (!cols.has("generation")) continue;
         rows = db
           .prepare(
