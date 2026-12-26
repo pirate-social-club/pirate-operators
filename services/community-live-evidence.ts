@@ -27,6 +27,7 @@ interface EvidenceSource {
   observe(order: Readonly<Order>, pinnedTx: string | null): Promise<Snapshot | null>;
   checkLocal(claim: Readonly<Claim>, observation: Readonly<Snapshot>): Promise<boolean>;
   unpaid?: LiveStartAdmission["unpaid"];
+  noncePassed?: LiveStartAdmission["noncePassed"];
 }
 function requireEvidence(ok: unknown): asserts ok {
   if (!ok) throw new Error("live_order_unavailable");
@@ -436,6 +437,7 @@ export function liveOrders(db: D1Database, owner: string, source: EvidenceSource
   const admission: LiveStartAdmission = {
     owner,
     ...(source.unpaid ? { unpaid: source.unpaid } : {}),
+    ...(source.noncePassed ? { noncePassed: source.noncePassed } : {}),
     async confirm(b, order, actor, accountId) {
       const stored = await load(b);
       if (
@@ -463,7 +465,11 @@ export function liveOrders(db: D1Database, owner: string, source: EvidenceSource
           now() < validUntilMs &&
           latest.row.tx === (phase === "confirming" ? null : tx),
       );
-      return { phase, tx, validUntilMs, ...("short" in observed ? { short: observed.short } : {}) };
+      return {
+        phase, tx, validUntilMs,
+        ...("purchase" in observed ? { fundedUntilMs: observed.purchase.fundedUntilMs } : {}),
+        ...("short" in observed ? { short: observed.short } : {}),
+      };
     },
     async read(binding) {
       const result = await refresh(binding);

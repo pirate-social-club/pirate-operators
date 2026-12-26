@@ -37,7 +37,7 @@ export interface LiveOrderShortfall {
 }
 export type LiveConfirmation =
   | { phase: "waiting" | "expired" }
-  | { phase: "confirming" | "preparing" | "ready"; tx: string; validUntilMs: number; short?: LiveOrderShortfall };
+  | { phase: "confirming" | "preparing" | "ready"; tx: string; validUntilMs: number; fundedUntilMs?: number; short?: LiveOrderShortfall };
 
 export interface LiveStartAdmission {
   canOffer?(binding: Readonly<Binding>, order: Readonly<Order>): Promise<boolean>;
@@ -45,6 +45,9 @@ export interface LiveStartAdmission {
   /** Which of these orders both providers know to be unpaid, asked all at once.
    * An order that is missing from the answer is unknown and needs confirm. */
   unpaid?(orders: readonly Pick<Order, "order" | "payer">[]): Promise<ReadonlySet<string>>;
+  /** True only when both providers agree at a finalized block that `payer`'s
+   * transaction `nonce` has passed and the contract holds no batch for `order`. */
+  noncePassed?(payment: Readonly<Pick<Order, "order" | "payer"> & { nonce: bigint }>): Promise<boolean>;
   readonly owner: string;
   read(binding: Readonly<Binding>): Promise<Purchase | null>;
 }

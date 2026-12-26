@@ -62,7 +62,7 @@ type Auth = { cookie: string; csrf: string };
 
 type Community = Pick<Awaited<ReturnType<typeof communityRuntime>>, "db" | "media" | "dispose">;
 async function site(runtime?: Miniflare, returned?: { community: Community; owner: string; now: number }) {
-  const hold = { on: false, quoting: (): void | Promise<void> => {} }, owner = returned?.owner ?? firstOwner;
+  const hold = { on: false, quoting: (): void | Promise<void> => {}, nonceFinalized: (_nonce: bigint) => false }, owner = returned?.owner ?? firstOwner;
   const community: Community = returned?.community ?? await communityRuntime({ installed: true, runtime });
   const { db } = community;
   const env = {
@@ -92,16 +92,20 @@ async function site(runtime?: Miniflare, returned?: { community: Community; owne
     verifyLogin: verifyLoginOffline, creatorHealth: async () => false,
     publicReads: { client: posts.client, profile: posts.profile },
     liveStartAdmission: { ...liveOrders(db, owner, { observe: async () => null, checkLocal: async () => true }, () => clock.now).admission,
-      unpaid: async orders => new Set(orders.map(order => order.order)) },
+      unpaid: async orders => new Set(orders.map(order => order.order)),
+      noncePassed: async payment => hold.nonceFinalized(payment.nonce) },
     liveOrderQuote: async () => { await hold.quoting(); return { chainId: 100, order: "0x" + String(++quotes).padStart(64, "5"), pricePerBlock: "209528",
       perChunk: String(209528n * 138240n), first: 10, last: 30, observedAtMs: clock.now, expiresAtMs: clock.now + 600_000 }; },
     releaseRuntime: () => ({ liveTransport: writer }) as ReturnType<NonNullable<CommunityDependencies["releaseRuntime"]>>,
   };
-  const call = (path: string, options: { method?: string; body?: unknown; cookie?: string; csrf?: string; payer?: boolean; from?: string } = {}) => {
+  const call = (path: string, options: { method?: string; body?: unknown; cookie?: string; csrf?: string; payer?: boolean; from?: string; extraHeaders?: Record<string, string> } = {}) => {
     const headers = new Headers({ origin: options.from ?? origin });
     if (options.cookie) headers.set("cookie", options.cookie);
     if (options.csrf) headers.set("x-csrf-token", options.csrf);
     if (options.payer) headers.set("x-live-payer", "1");
+    if (options.extraHeaders) {
+      for (const [k, v] of Object.entries(options.extraHeaders)) headers.set(k, v);
+    }
     if (options.body) headers.set("content-type", "application/json");
     return communityFetch(new Request(origin + path, { method: options.method ?? "GET", headers,
       body: options.body ? JSON.stringify(options.body) : undefined }), env, ports);
@@ -671,4 +675,81 @@ test("a restored database keeps no session or challenge of a payer", { timeout: 
   const { results } = await s.db.prepare("SELECT challenge_id FROM login_challenges").all();
   assert.deepEqual(results, [{ challenge_id: "other" }]);
   await s.read(await s.call("/api/live/payer/" + paying, session), 401);
+});
+
+test("saving a sent payment's nonce ends the 30-minute hold once the chain is final, never before", { timeout: 120_000 }, async t => {
+  const s = await site(), hostAuth = await s.member(), minute = 60_000;
+  t.after(() => s.community.dispose());
+  let made = 0;
+  async function makeOrder() {
+    const invited = await s.invitation(hostAuth, "nonce-setup-00000" + ++made);
+    return {
+      ...invited,
+      reserve: async (account = wallet) => s.post(invited.path, { payer: true, ...await s.payer(invited.link, account) }),
+    };
+  }
+  const link = async (id: string) =>
+    (await s.read(await s.post(`/api/live/setup/${id}/payment-link`, hostAuth))).sponsorUrl!.split("/").at(-1)!;
+  const tell = (handle: string, step: string, who: Auth, nonce?: string) =>
+    s.post(`/api/live/payment-progress/${handle}/${step}`, {
+      payer: true, ...who, ...(nonce === undefined ? {} : { extraHeaders: { "x-live-payment-nonce": nonce } }),
+    });
+
+  // Case 1: Single browser opens, sends with nonce 4, then cancels in wallet.
+  const first = await makeOrder();
+  assert.deepEqual(await s.read(await first.reserve()), { reserved: true });
+  const second = await makeOrder();
+  const handle = await link(first.id), paying = await s.payer("live-payment/" + handle);
+  const ends = s.clock.now + 10 * minute;
+  assert.deepEqual(await s.read(await tell(handle, "opened", paying)), { recorded: true });
+  // Malformed nonces are refused.
+  for (const bad of ["", "0x4", "-1", "abc", "04"]) {
+    await s.read(await tell(handle, "sent", paying, bad), 400);
+  }
+  // Initial /sent without nonce locks the hold; follow-up with nonce 4 saves it once.
+  const sentAt = s.clock.now;
+  assert.deepEqual(await s.read(await tell(handle, "sent", paying)), { recorded: true });
+  assert.deepEqual(await s.read(await tell(handle, "sent", paying, "4")), { recorded: true });
+  // A later spoofed lower nonce cannot overwrite nonce 4.
+  assert.deepEqual(await s.read(await tell(handle, "sent", paying, "0")), { recorded: true });
+
+  // After quote expires, while finalized count is still <= 4, the 30-minute hold stands.
+  s.clock.now = ends + minute;
+  let finalizedCount = 4n;
+  s.hold.nonceFinalized = nonce => finalizedCount > nonce;
+  assert.deepEqual(await s.read(await second.reserve(stranger), 409),
+    { error: "live_payment_on_its_way", untilMs: sentAt + 30 * minute });
+  assert.equal((await s.read(await s.call("/api/live/reserved-setup", hostAuth))).heldUntilMs, sentAt + 30 * minute);
+
+  // As soon as the chain is final past nonce 4 (cancel tx finalized), the hold ends at once.
+  finalizedCount = 5n;
+  const cleared = await s.read(await s.call("/api/live/reserved-setup", hostAuth));
+  assert.equal(cleared.heldUntilMs, undefined);
+  const confirmed = await s.read(await s.post("/api/live/payment-confirmation/" + handle, { payer: true, ...paying }));
+  assert.deepEqual(confirmed, { handle, chainId: 100, phase: "expired" });
+  assert.deepEqual(await s.read(await second.reserve(stranger)), { reserved: true });
+
+  // Case 2: Two different sessions open the wallet before one sends and cancels.
+  // The 30-minute sent hold ends on finality, while the 10-minute open-wallet hold stays for the second browser.
+  const third = await makeOrder();
+  const handle2 = await link(second.id);
+  const browserA = await s.payer("live-payment/" + handle2, stranger);
+  const browserB = await s.payer("live-payment/" + handle2, stranger);
+  const ends2 = s.clock.now + 10 * minute;
+  assert.deepEqual(await s.read(await tell(handle2, "opened", browserA)), { recorded: true });
+  assert.deepEqual(await s.read(await tell(handle2, "opened", browserB)), { recorded: true });
+  s.clock.now = ends2 - minute;
+  const sentAt2 = s.clock.now;
+  assert.deepEqual(await s.read(await tell(handle2, "sent", browserA, "7")), { recorded: true });
+  s.clock.now = ends2 + minute;
+  finalizedCount = 7n;
+  assert.deepEqual(await s.read(await third.reserve(wallet), 409),
+    { error: "live_payment_on_its_way", untilMs: sentAt2 + 30 * minute });
+  // Finalize cancel of nonce 7: the 30-min hold drops to the 10-min open-wallet hold (ends2 + 10m), not 0!
+  finalizedCount = 8n;
+  assert.deepEqual(await s.read(await third.reserve(wallet), 409),
+    { error: "live_payment_on_its_way", untilMs: ends2 + 10 * minute });
+  // Once the 10-min open-wallet window passes (still well before sentAt2 + 30m), reserving succeeds.
+  s.clock.now = ends2 + 10 * minute;
+  assert.deepEqual(await s.read(await third.reserve(wallet)), { reserved: true });
 });

@@ -22,7 +22,7 @@ type Settling = keyof typeof settling;
 export class CheckoutUnavailable extends Error {
   constructor(readonly status = 0,
     readonly code?: "live_quote_settling" | "live_quote_changed" | "live_disk_full" | "live_disk_unknown" | "community_return_broadcasts_held" | "community_registration_confirming" |
-      "live_payment_on_its_way" | "live_price_ending" | "live_session_expiring",
+      "live_payment_on_its_way" | "live_price_ending" | "live_session_expiring" | "live_payer_smart_account" | "live_other_purchase",
     readonly waitingFor?: Settling, readonly untilMs?: number) {
     super("live_checkout_unavailable");
   }
@@ -32,7 +32,8 @@ export class CheckoutUnavailable extends Error {
 async function refusal(response: Response) {
   const body: unknown = await response.json().catch(() => null);
   const { error, waitingFor, untilMs } = (body && typeof body === "object" ? body : {}) as Record<string, unknown>;
-  if (response.status === 409 && (error === "live_quote_changed" || error === "community_return_broadcasts_held")) return new CheckoutUnavailable(409, error);
+  if (response.status === 409 && (error === "live_quote_changed" || error === "community_return_broadcasts_held" ||
+      error === "live_payer_smart_account" || error === "live_other_purchase")) return new CheckoutUnavailable(409, error);
   if (response.status === 409 && error === "live_price_ending") return new CheckoutUnavailable(409, error);
   if (response.status === 409 && error === "live_payment_on_its_way")
     return new CheckoutUnavailable(409, error, undefined, Number.isSafeInteger(untilMs) ? untilMs as number : undefined);
@@ -82,6 +83,12 @@ export const liveHeld = (error: unknown) =>
 /** A payment for an earlier price may still arrive, so nobody should pay for another. */
 export const paymentOnItsWay = (error: unknown) =>
   error instanceof CheckoutUnavailable && error.code === "live_payment_on_its_way" ? error : undefined;
+/** The payer address has EIP-7702 smart-account code on Gnosis and cannot reserve or pay. */
+export const smartAccount = (error: unknown) =>
+  error instanceof CheckoutUnavailable && error.code === "live_payer_smart_account";
+/** Another purchase reached the chain under this order's batch id and cannot count. */
+export const otherPurchaseError = (error: unknown) =>
+  error instanceof CheckoutUnavailable && error.code === "live_other_purchase";
 /** The first full minute after that wait. */
 export const waitOver = (untilMs: number) => new Intl.DateTimeFormat("en-GB", { hour: "2-digit", minute: "2-digit" })
   .format(Math.ceil(untilMs / 60_000) * 60_000);
@@ -107,7 +114,7 @@ function parseLink(prefix: string, value: unknown) {
 
 export type Observation = {
   /** "live" and "ended": the live it paid for has begun, or is over. Only a payer is told. */
-  phase: "waiting" | "expired" | "confirming" | "preparing" | "released" | "ready" | "live" | "ended";
+  phase: "waiting" | "expired" | "confirming" | "preparing" | "released" | "ready" | "live" | "ended" | "other_purchase";
   tx?: string;
   validUntilMs?: number;
   /** How long this answer holds from arrival, capped locally to one minute. */
@@ -137,6 +144,7 @@ export function liveCheckout(
 ) {
   async function request<T>(path: string, options: {
     post?: boolean; body?: string; public?: boolean; signal?: AbortSignal; durations?: boolean;
+    extraHeaders?: Record<string, string>;
   } = {}): Promise<{ body: T; receivedAt: number; dateMs?: number }> {
     const signal = AbortSignal.any([lifetime, AbortSignal.timeout(30_000), ...(options.signal ? [options.signal] : [])]);
     signal.throwIfAborted();
@@ -148,6 +156,9 @@ export function liveCheckout(
       if (payer) headers.set("x-live-payer", "1");
     }
     if (options.durations) headers.set("x-live-durations", "1");
+    if (options.extraHeaders) {
+      for (const [name, value] of Object.entries(options.extraHeaders)) headers.set(name, value);
+    }
     if (options.body) headers.set("content-type", "application/json");
     const sentAt = performance.now();
     const response = await fetch(path, {
@@ -187,16 +198,20 @@ export function liveCheckout(
      * The order that waits, or else the invitation that nobody has used yet.
      * `held` learns until when an earlier payment may still arrive, if one may.
      */
-    async reserved(held?: (untilMs?: number, untilMono?: number) => void) {
-      const { body: { setupId, invitation, heldUntilMs, heldForMs }, receivedAt, dateMs } = await request<{
+    async reserved(
+      held?: (untilMs?: number, untilMono?: number) => void,
+      onOtherPurchase?: (seen: boolean) => void,
+    ) {
+      const { body: { setupId, invitation, heldUntilMs, heldForMs, otherPurchase }, receivedAt, dateMs } = await request<{
         setupId: string | null; invitation?: { title: string; reservationPath: string };
-        heldUntilMs?: number; heldForMs?: number;
+        heldUntilMs?: number; heldForMs?: number; otherPurchase?: boolean;
       }>("/api/live/reserved-setup");
       const until = Number.isSafeInteger(heldUntilMs) ? heldUntilMs : undefined;
       const left = until !== undefined
         ? remainingDurationMs(Number.isSafeInteger(heldForMs) ? heldForMs : undefined, until, dateMs)
         : undefined;
       held?.(until, left !== undefined ? receivedAt + left : undefined);
+      onOtherPurchase?.(otherPurchase === true);
       if (setupId === null) {
         if (!invitation) return null;
         check(typeof invitation.title === "string" && invitation.title.trim());
@@ -242,9 +257,12 @@ export function liveCheckout(
       return order;
     },
     /** Before the wallet is asked to pay, and once it has sent the payment. */
-    async progress(handle: string, step: "opened" | "sent", signal?: AbortSignal) {
+    async progress(handle: string, step: "opened" | "sent", signal?: AbortSignal, nonce?: string) {
       check(key.test(handle));
-      const { body: reply } = await request<{ recorded: boolean }>("/api/live/payment-progress/" + handle + "/" + step, { post: true, signal });
+      const extraHeaders = step === "sent" && nonce !== undefined && /^(?:0|[1-9][0-9]{0,15})$/.test(nonce)
+        ? { "x-live-payment-nonce": nonce } : undefined;
+      const { body: reply } = await request<{ recorded: boolean }>(
+        "/api/live/payment-progress/" + handle + "/" + step, { post: true, signal, extraHeaders });
       check(reply.recorded === true);
     },
     async confirm(handle: string, known?: string, signal?: AbortSignal): Promise<Observation> {
@@ -253,6 +271,20 @@ export function liveCheckout(
         "/api/live/payment-confirmation/" + handle, { post: true, signal, durations: true });
       check(body.handle === handle && body.chainId === 100);
       const { phase, tx, validUntilMs, validForMs, second, heldUntilMs, heldForMs, reported } = body;
+      if (phase === "other_purchase") {
+        check(!known &&
+          (tx === undefined || (typeof tx === "string" && hash.test(tx))) &&
+          Object.keys(body).length === 3 + Number(tx !== undefined) + Number(heldUntilMs !== undefined) + Number(heldForMs !== undefined) &&
+          (heldUntilMs === undefined || Number.isSafeInteger(heldUntilMs)) &&
+          (heldForMs === undefined || (heldUntilMs !== undefined && Number.isSafeInteger(heldForMs) && heldForMs >= 0)));
+        const heldLeft = heldUntilMs !== undefined ? remainingDurationMs(heldForMs, heldUntilMs, dateMs) : undefined;
+        return {
+          phase,
+          ...(tx ? { tx } : {}),
+          ...(heldUntilMs === undefined ? {} : { heldUntilMs }),
+          ...(heldLeft === undefined ? {} : { heldForMs: heldLeft, heldUntilMono: receivedAt + heldLeft }),
+        };
+      }
       if (phase === "waiting" || phase === "expired") {
         check(!known &&
           Object.keys(body).length === 3 + Number(heldUntilMs !== undefined) + Number(heldForMs !== undefined) + Number(reported !== undefined) &&

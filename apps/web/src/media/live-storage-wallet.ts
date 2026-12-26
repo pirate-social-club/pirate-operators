@@ -26,6 +26,8 @@ export interface WalletOptions {
   opening?(signal: AbortSignal): Promise<void>;
   /** The wallet sent the purchase, even if this page has stopped waiting for it. */
   sent?(): void;
+  /** The transaction nonce observed for the sent purchase, once known. */
+  sentNonce?(nonce: string): void;
   signal: AbortSignal;
 }
 
@@ -38,7 +40,7 @@ type Estimate = {
 };
 type Submission = { state: "pending" | "unknown"; action: Action; hash?: string };
 type Block = "cancelled" | "hidden" | "stale" | "expired" | "changed" | "check_required" |
-  "account" | "chain" | "not_eoa" | "token_balance" | "allowance" | "gas_balance" |
+  "account" | "chain" | "not_eoa" | "other_purchase" | "token_balance" | "allowance" | "gas_balance" |
   "unavailable" | "rejected" | "approval_failed" | "approval_replaced" | "ending" | "on_its_way" | "settling" | "price_changed" | "disk_full" | "disk_unknown" | "live_held";
 
 export type WalletResult = Estimate | Submission |
@@ -200,6 +202,8 @@ export function createLiveStorageWallet(options: WalletOptions) {
         if (code === "live_disk_unknown") throw new Stop("disk_unknown");
         if (code === "live_payment_on_its_way") throw new Stop("on_its_way");
         if (code === "live_price_ending") throw new Stop("ending");
+        if (code === "live_payer_smart_account") throw new Stop("not_eoa");
+        if (code === "live_other_purchase") throw new Stop("other_purchase");
         throw error;
       });
     }

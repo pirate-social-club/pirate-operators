@@ -57,6 +57,11 @@ function answer(call: Call) {
     return "0x" + [order.owner.slice(2), "15", "10", "1", "6be752001", "14"].map((s) => s.padStart(64, "0")).join("");
   switch (method) {
     case "eth_chainId": return "0x64";
+    case "eth_getCode":
+      assert.deepEqual(params, [order.payer, head.number]);
+      return "0x";
+    case "eth_getTransactionCount":
+      return "0x5";
     case "eth_call": {
       assert.equal(params[1], head.number);
       const value = terms.get((params[0] as { data: `0x${string}` }).data);
@@ -495,4 +500,72 @@ test("a stalled body times out and aborts both requests", async (t) => {
   await pending;
   assert.equal(signals.length, 2);
   assert.ok(signals.every((signal) => signal.aborted));
+});
+
+test("quote refuses EIP-7702 smart accounts before reserving", async () => {
+  const { quote, state } = fixture();
+  const delegated = "0xef0100" + "cd".repeat(20);
+  state.view = (_url, c) => c.method === "eth_getCode" ? delegated : answer(c);
+  await assert.rejects(quote(scope), { code: "live_payer_smart_account", status: 409 });
+  state.view = (url, c) => url === left && c.method === "eth_getCode" ? delegated : answer(c);
+  await assert.rejects(quote(scope), badQuote);
+});
+
+test("noncePassed returns true only once both providers agree at a finalized block with no batch", async () => {
+  const { source, state } = fixture();
+  const payment = { order: order.order, payer: order.payer, nonce: 4n };
+  const makeView = (overrides: {
+    leftFinal?: number; rightFinal?: number; rightHash?: string;
+    leftCount?: string; rightCount?: string;
+    finalBatch?: string; latestBatch?: string; chain?: string;
+  } = {}) => {
+    const lf = overrides.leftFinal ?? 21, rf = overrides.rightFinal ?? 21;
+    const min = Math.min(lf, rf), minTag = "0x" + min.toString(16);
+    const hashOf = (n: number, url: string) =>
+      n === min && url === right && overrides.rightHash ? overrides.rightHash : hex("d");
+    state.view = (url, c) => {
+      if (c.method === "eth_chainId") return url === right && overrides.chain ? overrides.chain : "0x64";
+      if (c.method === "eth_getBlockByNumber") {
+        if (c.params[0] === "finalized") {
+          const n = url === left ? lf : rf;
+          return { number: "0x" + n.toString(16), hash: hashOf(n, url) };
+        }
+        assert.equal(c.params[0], minTag);
+        return { number: minTag, hash: hashOf(min, url) };
+      }
+      if (c.method === "eth_getTransactionCount") {
+        assert.deepEqual(c.params, [order.payer, minTag]);
+        return url === left ? (overrides.leftCount ?? "0x5") : (overrides.rightCount ?? "0x5");
+      }
+      if (c.method === "eth_call") {
+        const tag = c.params[1];
+        if (tag === minTag) return overrides.finalBatch ?? unpaid;
+        if (tag === "latest") return overrides.latestBatch ?? unpaid;
+      }
+      return answer(c);
+    };
+  };
+
+  makeView();
+  assert.equal(await source.noncePassed!(payment), true);
+  // Different finalized heights pin to the lower agreed block and still pass.
+  makeView({ leftFinal: 25, rightFinal: 21 });
+  assert.equal(await source.noncePassed!(payment), true);
+
+  // Never end the hold while the nonce is not yet finalized, disagrees, or a batch exists.
+  const paidBatch = "0x" + [order.owner.slice(2), "15", "10", "1", "6be752001", "14"]
+    .map((s) => s.padStart(64, "0")).join("");
+  for (const [label, opts] of [
+    ["nonce still equal to finalized count", { leftCount: "0x4", rightCount: "0x4" }],
+    ["nonce above finalized count", { leftCount: "0x3", rightCount: "0x3" }],
+    ["providers disagree on count", { leftCount: "0x5", rightCount: "0x4" }],
+    ["providers disagree on finalized block hash", { rightHash: hex("e") }],
+    ["batch exists at latest (sped-up payment)", { latestBatch: paidBatch }],
+    ["batch exists at finalized", { finalBatch: paidBatch }],
+    ["wrong chain on one provider", { chain: "0x1" }],
+    ["malformed count", { rightCount: "not-hex" }],
+  ] as const) {
+    makeView(opts);
+    assert.equal(await source.noncePassed!(payment), false, label);
+  }
 });

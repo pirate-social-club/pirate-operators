@@ -360,6 +360,7 @@ async function liveHarness(
         return "0x" + BigInt(value).toString(16).padStart(64, "0");
       }
       case "eth_getLogs": return mined ? [event] : [];
+      case "eth_getCode": return "0x";
       case "eth_getTransactionByHash":
         assert.ok(mined);
         return { ...where, hash: mined.tx, chainId: "0x64", from: sponsorWallet, to: mined.buy.to, input: mined.buy.data, value: "0x0" };

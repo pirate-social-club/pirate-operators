@@ -9,6 +9,7 @@ import {
   type CommunityEnv,
 } from "../../services/community-application.ts";
 import { liveOrders, type LiveOrderQuote } from "../../services/community-live-evidence.ts";
+import { SECOND_STORAGE_MARGIN_MS } from "../../services/live-payment-hold.ts";
 import { batchCall, batchCreatedTopic, request, type Order } from "../../services/community-live-receipt.ts";
 import { publicationConfiguration, createSwarmLiveTransport } from "../../services/community-live-swarm.ts";
 
@@ -131,6 +132,7 @@ function remoteCheckout(
     "minimumInitialBalancePerChunk()": String(17280 * 210000) };
   const requests: string[] = [], unsafe: string[] = [];
   let stamps = 0, skew = 0;
+  let payerCode: { value: string; origin?: string } = { value: "0x" };
   const clock = () => at() + skew;
   // What the chain holds under an order's batch id, for every provider or one.
   let foreign: { data: string; batch: string; event: { blockNumber: string }; tx: { hash: string }; origin?: string } | undefined;
@@ -149,6 +151,8 @@ function remoteCheckout(
     }
     switch (method) {
       case "eth_chainId": return "0x64";
+      case "eth_getCode":
+        return !payerCode.origin || payerCode.origin === origin ? payerCode.value : "0x";
       case "eth_call": {
         const data = (params[0] as { data: `0x${string}` }).data;
         if (data === batchCall(order).data) return "0x" + (mined ? [BigInt(owner), 21n, 16n, 1n, BigInt(perChunk) + 1n, 20n]
@@ -242,6 +246,12 @@ function remoteCheckout(
         assert.deepEqual(await refusal(), [503, { error: "live_disk_unknown" }], "a wait never hides an unwritable binding store");
       }
       faults.clear();
+      // EIP-7702 smart-account code is refused before any reservation is saved.
+      payerCode = { value: "0xef0100" + "11".repeat(20) };
+      assert.deepEqual(await refusal(), [409, { error: "live_payer_smart_account" }], "EIP-7702 rejected before reserve");
+      payerCode = { value: "0xef0100" + "11".repeat(20), origin: b };
+      assert.deepEqual(await refusal(), unavailable, "smart-account disagreement fails closed");
+      payerCode = { value: "0x" };
       settle({ ...moved, ...backlog });
       const reserved = await call(invite, sponsor, "POST");
       assert.deepEqual([reserved.status, await reserved.json()], [200, { reserved: true }]);
@@ -290,6 +300,29 @@ function remoteCheckout(
         return [response.status, order];
       };
       settle();
+      // Issue the payment link for the open order so both review and confirm can be checked.
+      const issued = await call("/api/live/setup/" + String(saved.setup_id) + "/payment-link", host, "POST");
+      assert.equal(issued.status, 200);
+      const { sponsorUrl } = (await issued.json()) as { sponsorUrl: string };
+      const savedHandle = sponsorUrl.split("/").at(-1)!;
+      const savedReview = "/api/live/payment-review/" + savedHandle;
+      const savedConfirm = "/api/live/payment-confirmation/" + savedHandle;
+      // While the quote is still open, OtherPurchase is named explicitly on both confirm and review (never 503).
+      other({ to: "0x" + "12".repeat(20) }, b);
+      assert.equal((await call(savedConfirm, host, "POST")).status, 503, "one provider fails closed on confirm");
+      assert.equal((await call(savedReview, sponsor)).status, 503, "one provider fails closed on review");
+      other({ to: "0x" + "12".repeat(20) });
+      const openConfirm = await call(savedConfirm, host, "POST");
+      assert.deepEqual([openConfirm.status, await openConfirm.json()],
+        [200, { handle: savedHandle, chainId: 100, phase: "other_purchase", tx: hash("4") }]);
+      const openReview = await call(savedReview, sponsor);
+      assert.deepEqual([openReview.status, await openReview.json()], [409, { error: "live_other_purchase" }]);
+      other({ owner: payer });
+      const batchConfirm = await call(savedConfirm, host, "POST");
+      assert.deepEqual([batchConfirm.status, await batchConfirm.json()],
+        [200, { handle: savedHandle, chainId: 100, phase: "other_purchase" }]);
+      const batchReview = await call(savedReview, sponsor);
+      assert.deepEqual([batchReview.status, await batchReview.json()], [409, { error: "live_other_purchase" }]);
       skew = Number(saved.expires_ms) - at() + 1;
       const cases = { owner: { owner: payer }, depth: { depth: 17n }, amount: { amount: BigInt(per) - 1n },
         "calling contract": { to: "0x" + "12".repeat(20) } };
@@ -300,7 +333,10 @@ function remoteCheckout(
         assert.equal((await call(spare, sponsor, "POST")).status, 503, name);
         assert.deepEqual(await rows(), [saved], name);
         other(terms);
-        assert.deepEqual(await reserved(), [200, { setupId: null }], name);
+        assert.deepEqual(await reserved(), [200, { setupId: null, otherPurchase: true }], name);
+        const expiredConfirm = await call(savedConfirm, host, "POST");
+        assert.equal(expiredConfirm.status, 200, name);
+        assert.equal(((await expiredConfirm.json()) as { phase: string }).phase, "other_purchase", name);
         const next = await call(spare, sponsor, "POST");
         assert.deepEqual([next.status, await next.json()], [200, { reserved: true }], name);
         assert.equal((await rows()).length, 2, name);
@@ -550,6 +586,7 @@ export async function checkPaidOrders(
   const unmined = new Set<string>([hash("e")]);
   const paidBy = new Map<string, `0x${string}`>([[hash("d"), hash("a")], [hash("f"), hash("b")],
     [hash("c"), hash("e")], [hash("b"), hash("9")]]);
+  const ttlBy = new Map<string, number>();
   const mount = () =>
     liveOrders(
       db,
@@ -560,7 +597,7 @@ export async function checkPaidOrders(
           const paidTx = paidBy.get(q.order) ?? tx;
           if (issuer === "down") throw new Error("live_order_unavailable");
           if (finalized === 0 || unmined.has(q.order)) return null;
-          const { bee, ...chain } = snapshot(q, now, finalized, syncedBlock, paidTx, ttl);
+          const { bee, ...chain } = snapshot(q, now, finalized, syncedBlock, paidTx, ttlBy.get(q.order) ?? ttl);
           if (issuer === "missing") return { ...chain, observedAt: 0 };
           return { ...chain, bee: { ...bee, healthy: issuer === "up" } };
         },
@@ -1155,23 +1192,48 @@ export async function checkPaidOrders(
     const both = [[hash("b"), hash("9")], [hash("c"), hash("e")]];
     assert.deepEqual(await paid(), both);
     // Host and payer learn that two storages are paid, which one waits and until
-    // when: four of the eight days after block 20, the eleventh from the quote.
+    // when, from what the target storage really has left on Bee less a safety margin.
     const extraUrl = ((await (await post(setup + "/" + extra.setup.id + "/payment-link", host)).json()) as
       { sponsorUrl: string }).sponsorUrl;
-    const ledgerRows = await rows();
-    const until = (digit: string) =>
-      Number(ledgerRows.find(row => row.nonce === hash(digit))!.expires_ms) - 600_000 + 55_000 + 4 * 86_400_000;
+    const ttlC = minimum + 3 * 86_400; // 7 days total -> 3 days above start minimum
+    const ttlB = minimum + 2 * 86_400; // 6 days total (e.g. after a price rise) -> 2 days above minimum
+    ttlBy.set(hash("c"), ttlC);
+    ttlBy.set(hash("b"), ttlB);
+    const expectedUntil = (measuredTtl: number) => {
+      const startLimitMs = now + (measuredTtl - 5 - minimum) * 1000;
+      const safeMs = startLimitMs - SECOND_STORAGE_MARGIN_MS;
+      return safeMs > now ? Math.floor(safeMs / 60_000) * 60_000 : Math.min(startLimitMs, now);
+    };
     for (const [url, forHost, forPayer] of [
-      [extraUrl, { own: false, untilMs: until("b") }, { own: false, untilMs: until("b") }],
-      [otherUrl, { own: false, untilMs: until("c") }, { own: true, untilMs: until("b") }],
+      [extraUrl, { own: false, untilMs: expectedUntil(ttlB) }, { own: false, untilMs: expectedUntil(ttlB) }],
+      [otherUrl, { own: false, untilMs: expectedUntil(ttlC) }, { own: true, untilMs: expectedUntil(ttlB) }],
     ] as const) {
       const path = "/api/live/payment-confirmation/" + url.split("/").at(-1);
       const paying = await onPayerLink("/api/live/payment-review/" + url.split("/").at(-1), sponsor,
         (link, sent) => call(link, undefined, "POST", sent));
-      const seen = async (response: Response) => (await privateReply(response) as { second?: unknown }).second;
-      assert.deepEqual(await seen(await post(path, host)), forHost);
-      assert.deepEqual(await seen(await call(path, paying, "POST", undefined, quote, true)), forPayer);
+      const seen = async (response: Response) => (await privateReply(response) as { second?: { own: boolean; untilMs: number } }).second;
+      const hostSecond = await seen(await post(path, host));
+      const payerSecond = await seen(await call(path, paying, "POST", undefined, quote, true));
+      assert.deepEqual(hostSecond, forHost);
+      assert.deepEqual(payerSecond, forPayer);
+      // Never promises more than `go-live` will accept (strictly below raw startLimitMs by the margin).
+      assert.ok(hostSecond!.untilMs < now + ((url === extraUrl ? ttlB : ttlC) - 5 - minimum) * 1000);
+      assert.ok(payerSecond!.untilMs < now + (ttlB - 5 - minimum) * 1000);
     }
+    // When the second storage has less than the safety margin left (e.g. 1 hour above minimum),
+    // never promise a future cutoff beyond what start will accept.
+    ttlBy.set(hash("b"), minimum + 3_600);
+    const tightHost = ((await privateReply(
+      await post("/api/live/payment-confirmation/" + extraUrl.split("/").at(-1), host),
+    )) as { second?: { own: boolean; untilMs: number } }).second;
+    assert.deepEqual(tightHost, { own: false, untilMs: now });
+    // Even at exact minimum (0 seconds above start cutoff), untilMs never exceeds startLimitMs.
+    ttlBy.set(hash("b"), minimum);
+    const zeroMargin = ((await privateReply(
+      await post("/api/live/payment-confirmation/" + extraUrl.split("/").at(-1), host),
+    )) as { second?: { own: boolean; untilMs: number } }).second;
+    assert.deepEqual(zeroMargin, { own: false, untilMs: now - 5_000 });
+    ttlBy.clear();
     for (const { setup: turn } of [extra, other]) {
       assert.deepEqual(await privateReply(await call(reservedPath, host)), { setupId: turn.id });
       const response = await post(setup + "/" + turn.id + "/go-live", host);

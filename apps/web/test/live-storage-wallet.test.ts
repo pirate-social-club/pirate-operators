@@ -224,7 +224,8 @@ test("a different allowance is replaced only by an explicit exact approval of th
 
 test("a settling or changed price or a full or silent server stops before the wallet opens and needs another check", async () => {
   for (const [code, expected] of [["live_quote_settling", "settling"], ["live_quote_changed", "price_changed"],
-    ["live_disk_full", "disk_full"], ["live_disk_unknown", "disk_unknown"], ["community_return_broadcasts_held", "live_held"]] as const) {
+    ["live_disk_full", "disk_full"], ["live_disk_unknown", "disk_unknown"], ["community_return_broadcasts_held", "live_held"],
+    ["live_payer_smart_account", "not_eoa"], ["live_other_purchase", "other_purchase"]] as const) {
     for (const buy of [false, true]) {
       const { wallet, state, sends } = fixture();
       state.allowance = buy ? total : 0n;

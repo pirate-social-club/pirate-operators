@@ -153,6 +153,7 @@ function PaidLiveHost(props: HostProps) {
     return props.host.expiresAt - Date.now() < LIVE_MIN_SESSION_MS;
   };
   const [releaseNotice, setReleaseNotice] = createSignal("");
+  const [otherPurchaseNotice, setOtherPurchaseNotice] = createSignal(false);
   const [released, setReleased] = createSignal<string>();
   const [loaded, setLoaded] = createSignal(false);
   const [invitation, setInvitation] = createSignal<string>();
@@ -207,9 +208,12 @@ function PaidLiveHost(props: HostProps) {
       setCapture({active});
       return;
     }
-    const waiting = await client.reserved((untilMs, untilMono) =>
-      setHeldUntil(untilMs === undefined ? undefined : { untilMs, untilMono }));
+    const waiting = await client.reserved(
+      (untilMs, untilMono) => setHeldUntil(untilMs === undefined ? undefined : { untilMs, untilMono }),
+      seen => setOtherPurchaseNotice(seen),
+    );
     if (waiting?.setup) {
+      setOtherPurchaseNotice(false);
       const { setup } = waiting;
       const handle = await client.paymentLink(setup, false).catch((e: unknown) => {
         // A reservation can exist before its host issues the public link.
@@ -285,6 +289,7 @@ function PaidLiveHost(props: HostProps) {
     currentToken();
     setInvitation(created.invitation);
     setReleaseNotice("");
+    setOtherPurchaseNotice(false);
   }
   function camera(allowed: Capture) {
     // A resume never reserves a new order. A new capture rechecks readiness
@@ -319,7 +324,7 @@ function PaidLiveHost(props: HostProps) {
 
   /** Not while the host has to sign in, or while the next price has to wait. */
   const canPayHere = () => hasWallet() && !signedOut() && !expiring() && !heldUntil();
-  const notices = () => [releaseNotice(), heldNotice(), clockOff() ? words.clockWrong : "", captureNotice()].filter(Boolean);
+  const notices = () => [releaseNotice(), otherPurchaseNotice() ? words.otherPurchaseNotice : "", heldNotice(), clockOff() ? words.clockWrong : "", captureNotice()].filter(Boolean);
   // A released order stays known until the server has been asked again.
   const unread = () => !busy() && (!loaded() || !!reservation());
   const signInBeforePay = () => !busy() && loaded() && !reservation() && expiring();
