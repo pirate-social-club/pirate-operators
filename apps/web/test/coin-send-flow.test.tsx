@@ -842,7 +842,9 @@ test("unclear finalized transaction shows Check your wallet’s history with tx 
   expect(dialog.textContent).toContain("Transaction 0xcccc…cccc");
   expect(dialog.textContent).not.toContain("Not sent");
   expect(dialog.textContent).not.toContain("Sent earlier");
-  expect(dialog.querySelector("h2")?.textContent).toBe("Check your wallet’s history");
+  expect(stateEl?.querySelector("h2")?.textContent).toBe(
+    "Check your wallet’s history",
+  );
 
   // Closing without confirming (Escape) does NOT mark seen!
   expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).seen).toBe(ZERO_HASH);

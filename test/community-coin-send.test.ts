@@ -2279,10 +2279,13 @@ test("repair 4: already-seen sent payment stays sent with unchanged blockHash an
   assert.equal(whileBlockHashMisses.body.txHash, mined.txHash);
   assert.equal(whileBlockHashMisses.body.changedFrom, null);
 
-  // Only a genuine chain reorg flips status and sets changedFrom = "sent".
+  // Only a genuine chain reorg (a replacement branch reaching >= previous head
+  // height) flips status and sets changedFrom = "sent".
   world.blockHashReturnsNull = false;
   world.inspectWentReturnsNull = false;
   world.reorgDropFrom(mined.block.number, mined.block.time);
+  world.mine(1);
+  world.mine(1);
   const afterRealReorg = await host.post("/v1/coin-send/press", {
     communityId: COMMUNITY_ID,
     member: MEMBER_1,
@@ -2642,8 +2645,8 @@ test("repair 7: periodic recheck isolates failures, bounds passes with a cursor,
   const slowMined = worldB.executeBatch(WALLET_1, pSlow.body.calls as Call[]);
   worldB.finalizeUpTo(slowMined.block.number);
 
-  let releaseSlowLook: (() => void) | null = null;
-  t.after(() => releaseSlowLook?.());
+  let releaseSlowLook = () => {};
+  t.after(() => releaseSlowLook());
   let periodicLookStarted!: () => void;
   const periodicStartedPromise = new Promise<void>((resolve) => {
     periodicLookStarted = resolve;
@@ -2682,7 +2685,7 @@ test("repair 7: periodic recheck isolates failures, bounds passes with a cursor,
   });
   assert.equal(statusWhilePeriodicBlocked.status, 200);
 
-  releaseSlowLook?.();
+  releaseSlowLook();
   await host.close();
 });
 
