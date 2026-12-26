@@ -406,7 +406,7 @@ const roomy = async () => ({ device: 1, free: 2 ** 50 });
 // An unused pair must not replace the signed primary. Moving the copy must keep
 // the name and pins, even though setup cannot install a primary yet.
 async function primarySite(t: TestContext) {
-  const folder = await realpath(await mkdtemp(join(tmpdir(), "community-copy-")));
+  const folder = await realpath(await mkdtemp(join(tmpdir(), "h-")));
   t.after(() => rm(folder, { recursive: true, force: true }));
   const name = "site.hns-test", origin = "https://" + name, backend = BACKEND;
   const sign = (body: object) => JSON.stringify({ bindingPolicy: signRecord(body, TRUST, ISSUER[ISSUER_KEY]) });
@@ -506,7 +506,8 @@ spec = importlib.util.spec_from_file_location("setup", sys.argv[1])
 m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 r, answer, resume = json.loads(sys.argv[2])
 class Machine(m.Host):
-    setup = keys = library = Path(r["setup"])
+    setup = library = Path(r["setup"])
+    keys = setup.parent / "k"  # Leave room for the agent socket under a long temporary path.
     def interactive(self): return True
     def ask(self, prompt): return r["oldServer"]
     def own(self, path): pass
