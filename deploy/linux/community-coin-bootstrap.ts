@@ -278,12 +278,6 @@ export async function openInstalledCommunityCoin(
     }
   };
 
-  const closeBoundListener = async () => {
-    clearRetryTimer();
-    await bindingSocket?.catch(() => {});
-    await listener?.close();
-  };
-
   const maintenanceRoot =
     policy.target.maintenanceDirectory ??
     join(policy.target.stateRoot, "maintenance");
@@ -377,6 +371,21 @@ export async function openInstalledCommunityCoin(
     await service.warmup();
   }
 
+  let closing: Promise<void> | undefined;
+  const shutdown = async () => {
+    closed = true;
+    clearRetryTimer();
+    service.beginShutdown();
+    try {
+      await bindingSocket?.catch(() => {});
+      const active = listener;
+      listener = null;
+      await active?.close();
+    } finally {
+      await service.close();
+    }
+  };
+
   return {
     degraded: false,
     owner: service.owner,
@@ -388,16 +397,7 @@ export async function openInstalledCommunityCoin(
       clearRetryTimer();
       service.beginShutdown();
     },
-    async close() {
-      closed = true;
-      clearRetryTimer();
-      service.beginShutdown();
-      try {
-        await closeBoundListener();
-      } finally {
-        await service.close();
-      }
-    },
+    close: () => (closing ??= shutdown()),
   };
 }
 

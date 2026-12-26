@@ -356,7 +356,7 @@ test("coin socket enforces custody, framing, and clean reconnect after service r
   assert.equal(tooBig.status, 413);
 
   // Stop the service: socket path remains on disk refusing connections.
-  await first.close();
+  await Promise.all([first.close(), first.close()]);
   activeClose = undefined;
   await assert.rejects(() =>
     fetchCommunityCoinSocket(
@@ -369,6 +369,7 @@ test("coin socket enforces custody, framing, and clean reconnect after service r
   generation = 2;
   const second = await listenCommunityCoin(readbackKey, dispatch);
   activeClose = () => second.close();
+  await first.close();
 
   const status2 = await fetchCommunityCoinSocket(
     verified,

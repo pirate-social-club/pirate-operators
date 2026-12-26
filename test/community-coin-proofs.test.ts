@@ -5129,6 +5129,8 @@ test("installed coin start survives first socket bind failure and retries with 1
       network: "test",
       chainId: TEST_CHAIN_ID,
     });
+    await Promise.all([opened.close(), opened.close()]);
+    assert.equal(opened.socketPath, null);
   }
 
   // Sub-case B: verify exact 1s, 2s, 4s, ..., max 60s exponential backoff

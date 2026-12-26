@@ -172,13 +172,15 @@ export async function listenCommunityCoin(
     throw error;
   }
 
+  let closing: Promise<void> | undefined;
   return {
     socketPath: file,
-    close: async () => {
-      server.closeAllConnections();
-      await new Promise<void>((resolve, reject) =>
-        server.close((error) => (error ? reject(error) : resolve())),
-      );
+    close: () => {
+      closing ??= new Promise<void>((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+        server.closeAllConnections();
+      });
+      return closing;
     },
   };
 }
