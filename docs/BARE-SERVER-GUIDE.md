@@ -2,6 +2,8 @@
 
 This guide takes one community from an empty Linux server to a public HTTPS site on MegaETH testnet, chain `6343`. Read it from top to bottom. Every command, value and file format for a first installation is on this page, and each operator command runs from an unpacked archive instead of a source checkout. Whether a command has been shown to start that way is stated [near the end](#the-26-operator-commands). Optional features and incidents have their own chapters in the [reference](BARE-SERVER-REFERENCE.md). Release building is in the [builder document](BARE-SERVER-BUILDER.md).
 
+Once the HTTPS site serves a playable song, you can [try a branded Android listener](../mobile/README.md) on a phone. Build it on the operator machine. The app uses the public site, so this optional step requires no server login or deployment change.
+
 ## What you receive and from whom
 
 A release can be a public download, but there is no public contact for outside teams. Continue only if you already work with someone who can act as `release_builder`, `service_operator` and `reviewer`. Ask them for the release, the operator tools, the signing site, room in the registrar, sponsorship and the review, all before you pay for anything.

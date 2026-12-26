@@ -1,0 +1,48 @@
+{
+  "revision": "e28a81e1d34ffd2751411a68f54863cadb699454",
+  "frames": [
+    "9S5-0",
+    "9ZQ-0",
+    "BWD-0",
+    "a1TR7",
+    "91B-0",
+    "1UF-0",
+    "225-0",
+    "4FA-0",
+    "4G5-0",
+    "4GJ-0",
+    "DHZ-0",
+    "A4L-0",
+    "AMU-0",
+    "a2E8K"
+  ],
+  "sources": [
+    "apps/web/src/styles/fonts/InterVariable.woff2",
+    "apps/web/src/telegram/guest-trial-audio",
+    "mobile/templates/android",
+    "mobile/fixtures/communities/alpha",
+    "apps/web/src/shell/notifications-content.stories.tsx",
+    "apps/web/src/verification/verify-sheet.tsx",
+    "apps/web/src/karaoke/practice-surface.tsx",
+    "@pirate/web-solid-ui/src/components/media/icons.tsx",
+    "apps/web/src/telegram/guest-trial-audio/manifest.json"
+  ],
+  "processing": "Variable Inter at optical sizes 14, 16, 20, 24 and 32. Converted Paper paths to vector drawables and joined six existing speech clips for the longer sample.",
+  "video": "Six local 360 by 720 silent H.264 motion gradients made with the ffmpeg gradients filter.",
+  "version": "0.5.0",
+  "rewardDesign": {
+    "revision": "7ff92c19edc139d0f52d6a76c69769b50a8c6e62",
+    "sources": [
+      "packages/community-coin/days.ts",
+      "apps/web/src/ui/coin-activity-reward.tsx",
+      "apps/web/src/ui/coin-activity-flow.ts",
+      "apps/web/src/wallet/established/assets/harbor-coin.svg",
+      "apps/web/src/karaoke/activity-results.tsx"
+    ],
+    "scope": "Local, illustrative rewards. No real scoring, identity, payment or ledger integration."
+  },
+  "listenerUi": {
+    "source": "mobile/templates/android",
+    "scope": "Library, saves, cover art, expanded player and playback service. Local activities and media remain debug-only."
+  }
+}

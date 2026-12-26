@@ -99,7 +99,7 @@ import {
   type SignedServiceRequest,
 } from "../../packages/moderation/pairing.ts";
 
-export async function web2FirstSongFixture(options: { runtime?: Miniflare; localStorage?: boolean; song?: {title:string; audio:Uint8Array<ArrayBuffer>; instrumental:Uint8Array<ArrayBuffer>; vocals:Uint8Array<ArrayBuffer>}; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; historyLimit?:number; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean; allowsDerivatives?: boolean; limits?: OwnerBudgetGrant["limits"] } = {}) {
+export async function web2FirstSongFixture(options: { runtime?: Miniflare; localStorage?: boolean; song?: {title:string; audio:Uint8Array<ArrayBuffer>; instrumental:Uint8Array<ArrayBuffer>; vocals:Uint8Array<ArrayBuffer>}; http?: boolean; authorizationVersion?: 1 | 2; contractController?: boolean; ownerWindowSeconds?:number; managedGate?:boolean; historyLimit?:number; evidenceDirectory?:string; lyrics?:string; nativeOriginal?: boolean; allowsDerivatives?: boolean; limits?: OwnerBudgetGrant["limits"]; origin?: string; label?: string; seed?: string; disableIntervalMining?: boolean; mobileAppClientsJson?: string } = {}) {
   const evidenceDirectory=options.evidenceDirectory ?? ".local/web2-owner-signing-implementation/completion";
   const community = await communityRuntime({ runtime: options.runtime }),
     mf = new Miniflare({
@@ -213,8 +213,8 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
         journal.restoreAnchorSha256,
       )
       .run();
-    chain = await web2SongChain(recognition,{contractController:options.contractController,historyLimit:options.historyLimit,evidenceDirectory:evidenceDirectory+"/first-song"});
-    if (options.song) await chain.rpc("evm_setIntervalMining", [1]);
+    chain = await web2SongChain(recognition,{contractController:options.contractController,historyLimit:options.historyLimit,evidenceDirectory:evidenceDirectory+"/first-song",origin:options.origin,label:options.label,seed:options.seed});
+    if (options.song && !options.disableIntervalMining) await chain.rpc("evm_setIntervalMining", [1]);
     const c = chain;
     const deployment = c.deployment,
       now = Math.floor(Date.now() / 1000),
@@ -576,6 +576,9 @@ export async function web2FirstSongFixture(options: { runtime?: Miniflare; local
       CATALOG_TRANSPORT: (request: Request) =>
         options.http ? http!.transport(request) : catalog.fetch(request),
       COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
+      ...(options.mobileAppClientsJson !== undefined
+        ? { MOBILE_APP_CLIENTS_JSON: options.mobileAppClientsJson }
+        : {}),
       CLOCK_NOW: clockNow,
     } as unknown as CommunityEnv;
     // The private registry delegates to actual persisted community inputs and fresh chain reads.

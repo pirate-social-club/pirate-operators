@@ -16,6 +16,7 @@ export async function postNewer(
   /** With it each song also has its finished catalogue entry, and is listed.
    * Without, it is on the chain and still waits for one. */
   listedIn?: D1Database,
+  options?: { seed?: string; titleFor?: (index: number) => string },
 ) {
   const { client, contents } = chain,
     wallet = createWalletClient({
@@ -25,7 +26,7 @@ export async function postNewer(
   let nonce = await client.getTransactionCount({ address: web2Publisher.address }),
     last: Hex | undefined;
   for (let index = 0; index < count; index++) {
-    const postId = hashJson(["newer song", index]) as Hex,
+    const postId = hashJson(options?.seed ? ["newer song", options.seed, index] : ["newer song", index]) as Hex,
       // Lyrics name their song, so each one brings its own.
       media = await Promise.all(like.media.map(async (file) => {
         if (file.role !== "lyrics") return file;
@@ -35,9 +36,11 @@ export async function postNewer(
         contents.set(own.uri.slice(7), text);
         return { ...file, uri: own.uri, sha256: own.sha256, byteLength: text.length };
       })),
-      post = { ...like, postId, title: `Newer song ${index}`, media,
+      title = options?.titleFor ? options.titleFor(index) : `Newer song ${index}`,
+      post = { ...like, postId, title, media,
         ...(like.recognition ? { recognition: { ...like.recognition,
-          reservationId: hashJson(["newer reservation", index]) as Hex, intentSha256: hashJson(["newer intent", index]) as Hex } } : {}) },
+          reservationId: hashJson(options?.seed ? ["newer reservation", options.seed, index] : ["newer reservation", index]) as Hex,
+          intentSha256: hashJson(options?.seed ? ["newer intent", options.seed, index] : ["newer intent", index]) as Hex } } : {}) },
       bytes = new TextEncoder().encode(canonical(post)),
       pin = await preparePin(bytes, "application/json");
     contents.set(pin.uri.slice(7), bytes);

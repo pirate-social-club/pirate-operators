@@ -1,0 +1,11 @@
+// Generated per community by mobile/scripts/scaffold-community-app.ts.
+// Do not store signing certificates, provisioning profiles, or API keys here.
+PRODUCT_BUNDLE_IDENTIFIER = {{PIRATE_IOS_BUNDLE_ID}}
+MARKETING_VERSION = {{PIRATE_IOS_MARKETING_VERSION}}
+CURRENT_PROJECT_VERSION = {{PIRATE_IOS_BUILD_NUMBER}}
+INFOPLIST_KEY_CFBundleDisplayName = {{PIRATE_DISPLAY_NAME}}
+INFOPLIST_KEY_CFBundleName = {{PIRATE_SHORT_NAME}}
+DEVELOPMENT_TEAM = {{PIRATE_IOS_TEAM_ID}}
+CODE_SIGN_STYLE = Automatic
+SWIFT_VERSION = 5.0
+IPHONEOS_DEPLOYMENT_TARGET = 17.0

@@ -36,6 +36,8 @@ jobs:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    outputs:
+      mobile: ${{ steps.near.outputs.mobile }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -77,6 +79,12 @@ jobs:
         if: steps.near.outputs.creator == 'true'
         working-directory: apps/creator-spike
         run: npm run check
+  mobile:
+    needs: [types]
+    if: github.event_name == 'pull_request' && needs.types.outputs.mobile == 'true'
+    uses: ./.github/workflows/mobile.yml
+    with:
+      always_run: true
   near-tests:
     name: ${{ inputs.lane && format('Types and named tests {0}', matrix.machine) || 'Root tests near the change' }}
     runs-on: ubuntu-24.04

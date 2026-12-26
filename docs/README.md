@@ -65,6 +65,10 @@ Start here. When another document conflicts with these, the release plan wins.
 
 The remaining files in `docs/contracts/` are narrower specifications for retained directories, media publication, feed indexing, governance accounts, listing authority, migration, learning records, assessments, rewards, and historical source boundaries. Read the inventory first so retained and inactive contracts are not mistaken for selected deployments.
 
+## Mobile apps
+
+For a community with a working HTTPS site, follow the [Android phone, signing and update guide](../mobile/README.md). The [native launch guide](mobile/community-app-launch-guide.md) covers packaging the standalone kit and generating iOS projects. See [native scope and release gates](mobile/per-community-native-apps.md) for the boundary between the signed listener and internal previews.
+
 ## Browser application
 
 - [Community web client and deployment contract](community-web-client.md) — browser session, mirror, static publishing, localization, and deployment contract. Its service-custody and second-community acceptance rows are older design context; the release plan and current Wizard documents govern the present pilot.

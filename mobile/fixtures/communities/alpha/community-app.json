@@ -1,0 +1,41 @@
+{
+  "schema": "pirate.community-app-input/1",
+  "communityId": "0x1111111111111111111111111111111111111111111111111111111111111111",
+  "canonicalOrigin": "https://alpha.example.club",
+  "sourceCommit": "5f686caf7f87669ad3b0fda1333cd3aa5b2b32f9",
+  "displayName": "Alpha Sound Club",
+  "shortName": "Alpha Sound",
+  "ios": {
+    "bundleId": "club.example.alpha.listener",
+    "marketingVersion": "0.1.0",
+    "buildNumber": 1
+  },
+  "android": {
+    "applicationId": "club.example.alpha.listener",
+    "versionName": "0.1.0",
+    "versionCode": 1
+  },
+  "branding": {
+    "accentHex": "#E85D04",
+    "backgroundHex": "#0A0A0A",
+    "surfaceHex": "#161616",
+    "foregroundHex": "#F5F5F5",
+    "iconPath": "icon-1024.png",
+    "adaptiveForegroundPath": "adaptive-foreground.png",
+    "adaptiveBackgroundHex": "#0A0A0A"
+  },
+  "legal": {
+    "supportUrl": "https://alpha.example.club/support",
+    "privacyPolicyUrl": "https://alpha.example.club/privacy"
+  },
+  "features": {
+    "songsListener": true,
+    "publicVideo": false,
+    "live": false,
+    "study": false,
+    "karaoke": false,
+    "dance": false,
+    "wallet": false,
+    "rewards": false
+  }
+}
