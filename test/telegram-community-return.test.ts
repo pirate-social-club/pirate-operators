@@ -7,7 +7,7 @@ import { settleTelegram } from "../deploy/linux/community-return-settle.ts";
 import { actorKey, TELEGRAM_HISTORY_MS, TELEGRAM_OPEN_MS } from "../packages/telegram/contracts.ts";
 import type { TelegramStudyWork } from "../packages/telegram/work.ts";
 import { telegramRuntime } from "../services/telegram-runtime.ts";
-import { TelegramBot } from "../services/telegram-bot.ts";
+import { TelegramBot, type UpdateReceipt } from "../services/telegram-bot.ts";
 import { keepTelegramChats } from "../services/telegram-token-change.ts";
 import { telegramTrialRetention } from "../services/telegram-retention.ts";
 import type { TelegramOutbound } from "../services/telegram-outbox.ts";
@@ -289,6 +289,60 @@ function songButton(f: Fixture, id: number) {
     },
   };
 }
+
+test("replaying a song selection after a restored final grade recovers just the ending", async (t) => {
+  const { source, lesson } = await guestLesson(t);
+  for (let i = 1; i < lesson.progress.total; i++) await source.answer();
+  const job = await record(source);
+  assert.equal(job.state, "assessed");
+  assert.ok(job.grade?.correct);
+  const { f, receive } = await restore(t, source, 1);
+  const selection = songButton(f, 11);
+  const key = `update:${guest.communityId}:${guest.botId}:${selection.update_id}`;
+  const receipt = () => f.store.get<UpdateReceipt>(key)!;
+  const from = f.sent.length;
+  const debits = f.store.entries("trial-quota-debit:");
+  assert.equal(debits.length, lesson.progress.total);
+
+  // Interrupt the reply transaction after the restored grade has committed.
+  const enqueue = f.outbox.enqueue;
+  f.outbox.enqueue = () => { throw new Error("fixture_interrupted_before_reply"); };
+  await receive(selection);
+  f.outbox.enqueue = enqueue;
+  const completed = f.trial.record(guest, lesson.id);
+  assert.equal(completed.state.status, "completed");
+  assert.equal(completed.state.lastAttemptId, job.id);
+  assert.equal(f.store.get<TelegramStudyWork>("speech-job:" + job.id)?.state, "applied");
+  assert.equal(receipt().state, "processing");
+  assert.equal(receipt().returnedAttemptId, undefined);
+  assert.equal(receipt().retryAt, f.now() + 30_000);
+  assert.equal(f.sent.length, from);
+
+  f.advance(30_001);
+  await receive(selection);
+  await receive(selection);
+  assert.equal(receipt().state, "complete");
+  assert.deepEqual(f.sent.slice(from).map(({ message }) =>
+    message.kind === "text" ? message.text : message.kind),
+    ["This lesson has ended. Use /songs to start another."]);
+  assert.equal(f.study.session(guest).view.id, lesson.id);
+  assert.equal(f.store.entries("trial:").length, 1);
+
+  await receive(songButton(f, 12));
+  const fresh = f.study.session(guest).view;
+  assert.notEqual(fresh.id, lesson.id);
+  assert.equal(fresh.songKey, lesson.songKey);
+  assert.equal(fresh.progress.resolved, 0);
+  assert.equal(f.sent.length, from + 2);
+  const prompt = f.sent.at(-1)!.message;
+  assert.ok(prompt.kind === "voice" && prompt.promptKey === fresh.prompt!.key);
+  assert.deepEqual(f.trial.record(guest, lesson.id), completed);
+  assert.deepEqual(f.store.entries<{ presentations: number }>("trial-practice:").map(r => r.value.presentations),
+    Array(lesson.progress.total).fill(1));
+  assert.equal(f.speechCalls() + f.linkedCalls() + f.reservations.size, 0);
+  assert.deepEqual(f.store.entries("trial-quota:"), source.store.entries("trial-quota:"));
+  assert.deepEqual(f.store.entries("trial-quota-debit:"), debits);
+});
 
 async function secondReturn(t: TestContext, waiting: boolean, delayed = false) {
   const { source, lesson } = await guestLesson(t);
