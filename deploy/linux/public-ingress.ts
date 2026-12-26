@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { constants, readFileSync } from "node:fs";
+import {
+  closeSync, constants, mkdtempSync, openSync, readFileSync, rmdirSync, unlinkSync,
+} from "node:fs";
 import { lstat, open, readFile, realpath } from "node:fs/promises";
 import { dirname, isAbsolute, normalize, join } from "node:path";
 import { spawn } from "node:child_process";
@@ -208,6 +210,53 @@ export function publicIngressFrom(value: unknown): PublicIngress {
   return ingress;
 }
 
+// The primary has five pinned inputs on descriptors 3..7. Each new launch
+// also gets its own empty directory on 8. Only the two local readbacks may
+// reach the app before this child's authority and served identity agree.
+const primaryWait = [
+  "  @starting expression `!file({'root': '/proc/self/fd/8', 'try_files': ['ready']})" +
+    " && !(remote_ip('127.0.0.1') && method('GET') && path('/.well-known/pirate-client.json', '/.well-known/pirate-community.json'))`",
+  "  handle @starting {",
+  "    respond 503",
+  "  }",
+  "",
+].join("\n");
+
+/** Per-start state only. A previous child's marker, including one left by
+ * a power cut, can never release another listener. Use the same open directory
+ * as the child and never walk a replacement directory to create the marker. */
+export function primaryStartupGate(directory: string) {
+  const path = mkdtempSync(join(directory, ".primary-"));
+  let fd: number;
+  try {
+    fd = openSync(path, constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  } catch (failure) {
+    rmdirSync(path);
+    throw failure;
+  }
+  const ready = `/proc/self/fd/${fd}/ready`;
+  let released = false, disposed = false;
+  return {
+    fd,
+    release() {
+      assert(!disposed && !released, "primary_start_already_settled");
+      const marker = openSync(ready, "wx", 0o600);
+      released = true;
+      closeSync(marker);
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      try {
+        if (released) unlinkSync(ready);
+      } finally {
+        closeSync(fd);
+        rmdirSync(path);
+      }
+    },
+  };
+}
+
 export function renderPublicIngress(value: unknown): string {
   const p = publicIngressFrom(value),
     q = JSON.stringify;
@@ -255,7 +304,7 @@ ${siteTls}${guard}  @private path /_operator /_operator/*
   handle @private {
     respond 404
   }
-  map {http.request.remote.host} {setup_peer} {
+${primary ? primaryWait : ""}  map {http.request.remote.host} {setup_peer} {
     127.0.0.1 loopback
     default external
   }
@@ -417,6 +466,7 @@ async function launchPublicIngress(
   const [command, ...args] = shared
     ? withoutCapabilities("/proc/self/fd/7", ["run", "--config", "/proc/self/fd/6", "--adapter", "caddyfile"])
     : [p.executable, "run", "--config", p.configurationFile, "--adapter", "caddyfile"] as const;
+  let gate: ReturnType<typeof primaryStartupGate> | undefined;
   const launch = () => spawn(
     command,
     args,
@@ -429,14 +479,19 @@ async function launchPublicIngress(
         XDG_CONFIG_HOME: p.dataDirectory,
         TZ: "UTC",
       },
-      stdio: ["ignore", "inherit", "inherit", ...files.map(file => file.fd)],
+      stdio: ["ignore", "inherit", "inherit", ...files.map(file => file.fd), ...(gate ? [gate.fd] : [])],
     },
   );
   let child: ReturnType<typeof launch>;
   try {
+    if (p.tls.kind === "hns-primary") {
+      assert.equal(files.length, 5);
+      gate = primaryStartupGate(lease.directory);
+    }
     child = launch();
   } catch (error) {
-    await closeFiles();
+    try { gate?.dispose(); }
+    finally { await closeFiles(); }
     throw p.hnsRedirect ? new HnsRedirectFault(error) : error;
   }
   // Capture errors without an unhandled rejection while startup is journalling.
@@ -445,6 +500,12 @@ async function launchPublicIngress(
     child.once("error", (error) =>
       resolve({ code: null, signal: null, error }),
     );
+  });
+  if (gate) void terminal.then(() => {
+    // Only a proven process exit can release its startup directory. A cleanup
+    // failure leaves a private, never reused directory for the operator.
+    try { gate?.dispose(); }
+    catch { console.error("primary_start_directory_cleanup_failed"); }
   });
   let identity: Awaited<ReturnType<typeof processIdentity>> = null;
   let birth: { pid: number; start: string; parent: number } | undefined;
@@ -542,6 +603,11 @@ async function launchPublicIngress(
       child.exitCode === null && child.signalCode === null,
       "ingress_start_failed",
     );
+    if (gate) {
+      // No yield between checking the final lifetime and releasing this child.
+      assertOwnedChild();
+      gate.release();
+    }
   } catch (error) {
     // Start intent stays durable on every failure. Clean only the child whose
     // actual lifetime was observed; uncertainty is retained, never retried here.

@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, open, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { request } from "node:http";
@@ -11,7 +11,7 @@ import test from "node:test";
 import { hash, type OperationLease } from "../deploy/linux/backend-state.ts";
 import {
   type CommunityIngressInstallationProbe, inspectCommunityCapabilities, inspectCommunityHealth, inspectCommunityIngress,
-  primaryReadback, publicIngressFrom, renderPublicIngress, retainPublicIngress, startPublicIngress,
+  primaryReadback, primaryStartupGate, publicIngressFrom, renderPublicIngress, retainPublicIngress, startPublicIngress,
 } from "../deploy/linux/public-ingress.ts";
 import {
   checkPrimaryIngress, requirePrimaryAnswer, verifySharedBinding, HnsRedirectFault,
@@ -49,9 +49,11 @@ test("the same primary listener stays closed to members until its own readback s
   assert(guards.includes("respond 404"));
   const client = "/.well-known/pirate-client.json";
   const installation = "/.well-known/pirate-community.json?nonce=fixture";
+  const previous = primaryStartupGate(root);
+  previous.release();
+  t.after(() => previous.dispose());
   for (const interrupted of [true, false]) {
-    const dir = await mkdtemp(join(root, "start-"));
-    const gate = await open(dir, "r");
+    const gate = primaryStartupGate(root);
     const reservation = createServer().listen(0, "127.0.0.1");
     await once(reservation, "listening");
     const port = (reservation.address() as AddressInfo).port;
@@ -96,18 +98,22 @@ ${guards}  handle {
       assert.equal(await read("/", "127.0.0.1"), 503);
       assert.equal(await read(client, "127.0.0.1", "POST"), 503);
       if (interrupted) continue;
-      await writeFile(join(dir, "ready"), "", { flag: "wx" });
+      gate.release();
+      assert.throws(() => gate.release(), /primary_start_already_settled/);
       assert.equal(await read("/"), 204);
       assert.equal(await read("/api/feed"), 204);
       assert.equal(await read("/_operator"), 404);
-      await rm(join(dir, "ready"));
+      gate.dispose();
       assert.equal(await read("/"), 503);
     } finally {
       if (child.exitCode === null) child.kill("SIGKILL");
       await exited;
-      await gate.close();
+      gate.dispose();
+      assert.throws(() => gate.release(), /primary_start_already_settled/);
     }
   }
+  previous.dispose();
+  assert.deepEqual((await readdir(root)).filter(name => name.startsWith(".primary-")), []);
 });
 
 test("the host must explicitly select one primary and preserve both redirect inequalities", () => {
