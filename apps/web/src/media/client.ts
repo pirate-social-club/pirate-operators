@@ -192,22 +192,37 @@ export function mediaClient(
     retryPath?: string,
   ): Promise<T> {
     const outer = bound(init.signal ?? undefined);
-    if (credentials !== "same-origin" || init.method === "PUT")
+    if (init.method === "PUT")
       return send(path, { ...init, signal: outer }, credentials);
     let timedOut = false;
     const once = async (target: string, req: RequestInit) => {
       if (outer?.aborted) throw outer.reason ?? new DOMException("Aborted", "AbortError");
       const limit = new AbortController();
       const timer = setTimeout(() => limit.abort(new DOMException("media_request_timeout", "TimeoutError")), timeoutMs);
+      const signal = outer ? AbortSignal.any([outer, limit.signal]) : limit.signal;
       const stop = () => clearTimeout(timer);
       outer?.addEventListener("abort", stop, { once: true });
-      try { return await send<T>(target, { ...req, signal: outer ? AbortSignal.any([outer, limit.signal]) : limit.signal }, credentials); }
-      catch (error) { timedOut = limit.signal.aborted; throw error; }
-      finally { stop(); outer?.removeEventListener("abort", stop); }
+      try {
+        const answer = send<T>(target, { ...req, signal }, credentials);
+        // Author operations still save late receipts after the owner leaves.
+        if (credentials === "same-origin") return await answer;
+        // A public read may have started before this call and ignore its signal.
+        const stopped = new Promise<never>((_, reject) => {
+          if (signal.aborted) reject(signal.reason);
+          else signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+        });
+        return await Promise.race([answer, stopped]);
+      } catch (error) {
+        timedOut = limit.signal.aborted;
+        throw error;
+      } finally {
+        stop();
+        outer?.removeEventListener("abort", stop);
+      }
     };
     try { return await once(path, init); }
     catch (error) {
-      if (timedOut && !outer?.aborted)
+      if (credentials === "same-origin" && timedOut && !outer?.aborted)
         return once(retryPath ?? path, retryPath ? { headers: init.headers } : init);
       throw error;
     }

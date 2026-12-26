@@ -777,6 +777,14 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await plays(page, 1).toBe(true);
     });
 
+    async function failedContinuation(page: Page) {
+      const response = await page.waitForResponse((res) =>
+        res.url().endsWith("/api/media/feed?cursor=1"),
+      );
+      expect(response.status()).toBe(503);
+      expect(await response.finished()).toBeNull();
+    }
+
     test("failing to load more videos keeps the ones already here", async ({
       page,
     }) => {
@@ -785,14 +793,22 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await page.goto(site.origin);
       await plays(page, 1).toBe(true);
       down.add("/api/media/feed");
+      const failed = failedContinuation(page);
       await videos(page).press("ArrowDown");
       await expect
         .poll(() => site.requests.includes("/api/media/feed?cursor=1"))
         .toBe(true);
+      await failed;
+      await expect(post(page, 2)).toBeInViewport({ ratio: 0.99 });
       await plays(page, 2).toBe(true);
+      const reads = () => site.requests.filter((url) => url.startsWith("/api/media/feed?cursor="));
+      const next = "/api/media/feed?cursor=1";
+      expect(reads()).toEqual([next]);
       down.clear();
       await videos(page).press("ArrowDown");
       await expect(post(page, 4)).toHaveCount(1);
+      await expect(post(page, 3)).toBeInViewport({ ratio: 0.99 });
+      expect(reads()).toEqual([next, next]);
     });
 
     test("the only video so far offers to try again when the next cannot be read", async ({
@@ -829,13 +845,16 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await page.goto(site.origin);
       await plays(page, 1).toBe(true);
       const again = page.getByRole("button", { name: "Try again" });
+      const failed = failedContinuation(page);
       await swipe(page, 2);
       await expect
         .poll(() => site.requests.includes("/api/media/feed?cursor=1"))
         .toBe(true);
+      await failed;
       await expect(again).toHaveCount(0);
       await swipe(page, 3);
       await expect(again).toBeVisible();
+      expect(site.requests.filter((url) => url === "/api/media/feed?cursor=1")).toHaveLength(2);
       await swipe(page, 2, "ArrowUp");
       await expect(again).toHaveCount(0);
     });
@@ -950,6 +969,116 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await expect(post(page, 6)).toHaveCount(0);
       await expect(videos(page)).toBeVisible();
     });
+
+    test("Home keeps the first page recovered after a shared video outlasts a timeout", async ({ page }) => {
+      const path = "/api/media/feed";
+      const down = new Set<string>();
+      let answer!: () => void;
+      const until = new Promise<void>((done) => (answer = done));
+      await using site = await home({ hold: { path, until }, down });
+      await page.clock.install();
+      try {
+        await page.goto(`${site.origin}/#video-${VIDEOS[1]!.id}`);
+        await plays(page, 2).toBe(true);
+        await page.clock.fastForward(16_000);
+        await expect(page.getByText("Couldn’t load more.")).toBeVisible();
+        expect(site.requests.filter((url) => url === path)).toHaveLength(1);
+      } finally {
+        answer();
+      }
+      await page.getByRole("button", { name: "Try again" }).click();
+      await expect(post(page, 3)).toBeAttached();
+      expect(site.requests.filter((url) => url === path)).toHaveLength(2);
+      await expect(post(page, 2)).toHaveCount(1);
+      await plays(page, 2).toBe(true);
+      await go(page, "#/community");
+      await expect(videos(page)).toHaveCount(0);
+      down.add(path);
+      await go(page, "#/");
+      await expect(page.locator("[data-refresh-notice]")).toContainText("Couldn’t refresh");
+      await expect(post(page, 2)).toHaveCount(1);
+      await expect(post(page, 2)).toBeInViewport({ ratio: 0.99 });
+      await plays(page, 2).toBe(true);
+      await swipe(page, 1, "ArrowUp");
+    });
+
+    for (const continuation of ["held", "failed"]) {
+      test(`Community returns Home to the only listed shared video with the next page ${continuation}`, async ({ page }) => {
+        const path = "/api/media/feed", next = path + "?cursor=1";
+        let list!: () => void, more!: () => void;
+        const down = new Set<string>();
+        const options: Home = {
+          pages: [[VIDEOS[1]!], [VIDEOS[2]!]],
+          hold: { path, until: new Promise((done) => (list = done)) },
+          down,
+        };
+        await using site = await home(options);
+        try {
+          await page.goto(`${site.origin}/#video-${VIDEOS[1]!.id}`);
+          await plays(page, 2).toBe(true);
+          await expect.poll(() => site.requests.includes(path)).toBe(true);
+          if (continuation === "held")
+            options.hold = { path: next, until: new Promise((done) => (more = done)) };
+          else down.add(next);
+          list();
+          await expect.poll(() => site.requests.includes(next)).toBe(true);
+          if (continuation === "failed")
+            await expect(page.getByText("Couldn’t load more.")).toBeVisible();
+          await expect(post(page, 2)).toHaveCount(1);
+          await plays(page, 2).toBe(true);
+          await go(page, "#/community");
+          await expect(videos(page)).toHaveCount(0);
+          down.add(path);
+          if (screen === "phone")
+            await page.getByRole("button", { name: "Go back", exact: true }).click();
+          else await forYou(page).click();
+          await expect(page).toHaveURL(`${site.origin}/#/`);
+          await expect(page.locator("[data-refresh-notice]")).toContainText("Couldn’t refresh");
+          await expect(post(page, 2)).toHaveCount(1);
+          await expect(post(page, 2)).toBeInViewport({ ratio: 0.99 });
+          await plays(page, 2).toBe(true);
+          await expect(post(page, 3)).toHaveCount(0);
+          expect(site.requests.filter((url) => url === next)).toHaveLength(1);
+        } finally {
+          list();
+          more?.();
+        }
+      });
+    }
+
+    for (const refresh of ["fails", "succeeds"]) {
+      test(`Community returns Home to the shared video when refresh ${refresh}`, async ({ page }) => {
+        const path = "/api/media/feed";
+        const down = new Set<string>();
+        let answer!: () => void;
+        const until = new Promise<void>((done) => (answer = done));
+        await using site = await home({ hold: { path, until }, down });
+        try {
+          await page.goto(`${site.origin}/#video-${VIDEOS[1]!.id}`);
+          await plays(page, 2).toBe(true);
+          await expect(post(page, 1)).toHaveCount(0);
+        } finally {
+          answer();
+        }
+        await expect(post(page, 3)).toBeAttached();
+        await expect(post(page, 2)).toHaveCount(1);
+        await go(page, "#/community");
+        await expect(videos(page)).toHaveCount(0);
+
+        if (refresh === "fails") down.add(path);
+        else site.pages[0] = [VIDEOS[0]!, VIDEOS[1]!, VIDEOS[3]!];
+        if (screen === "phone")
+          await page.getByRole("button", { name: "Go back", exact: true }).click();
+        else await forYou(page).click();
+        await expect(page).toHaveURL(`${site.origin}/#/`);
+        if (refresh === "fails")
+          await expect(page.locator("[data-refresh-notice]")).toContainText("Couldn’t refresh");
+        else await expect(post(page, 4)).toBeAttached();
+        await expect(post(page, 2)).toBeInViewport({ ratio: 0.99 });
+        await plays(page, 2).toBe(true);
+        await swipe(page, 1, "ArrowUp");
+      });
+    }
 
     test("Back to a shared link shows the video that was left, a new link its own", async ({ page }) => {
       await using site = await home();
@@ -1344,6 +1473,9 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await plays(page, 1).toBe(true);
       const stale = page.locator("[data-refresh-notice]");
       await expect(stale).toContainText("Couldn’t refresh");
+      await swipe(page, 2);
+      await swipe(page, 1, "ArrowUp");
+      expect(site.requests).not.toContain("/api/media/feed?cursor=1");
       options.down!.clear();
       await stale.getByRole("button", { name: "Try again" }).click();
       await expect(stale).toHaveCount(0);

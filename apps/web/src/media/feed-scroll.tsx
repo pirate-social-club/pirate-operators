@@ -35,11 +35,18 @@ export function FeedScroll(props: {
   readonly feedLabel?: string;
   readonly class?: string;
   readonly onActivePostChange?: (postId: string, index: number) => void;
-  readonly onEndReached?: () => void;
+  readonly onEndReached?: (fromSwipe: boolean) => void;
   readonly onMuteToggle?: (postId: string, muted: boolean) => void;
 }) {
   let containerRef: HTMLDivElement | undefined;
   const [activeIndex, setActiveIndex] = createSignal(0, { ownedWrite: true });
+  // Opening at the remembered row is not a swipe.
+  let fromSwipe = false;
+  let scrollingByKey = false;
+  function moveTo(index: number) {
+    fromSwipe = true;
+    setActiveIndex(index);
+  }
   const [hasUserInteracted, setHasUserInteracted] = createSignal(false);
   const markUserInteracted = () => {
     if (!hasUserInteracted()) setHasUserInteracted(true);
@@ -52,7 +59,7 @@ export function FeedScroll(props: {
         const post = props.posts[index];
         if (post) props.onActivePostChange?.(post.id, index);
         if (props.hasMore && index >= props.posts.length - 2) {
-          props.onEndReached?.();
+          props.onEndReached?.(fromSwipe);
         }
       });
     },
@@ -68,20 +75,34 @@ export function FeedScroll(props: {
     }
   });
 
+  // An interruption may be the last event. Read the visible row even if
+  // the browser sends neither another scroll nor scrollend.
+  function interruptKeyScroll() {
+    if (!scrollingByKey) return;
+    scrollingByKey = false;
+    queueMicrotask(handleScroll);
+  }
+
   const handleScroll = () => {
     const el = containerRef;
     if (!el || el.clientHeight === 0) return;
     const newIndex = Math.round(el.scrollTop / el.clientHeight);
+    // The key already selected its destination. Frames still showing the
+    // previous row aren't another swipe back and forth.
+    if (scrollingByKey && newIndex !== activeIndex()) return;
+    scrollingByKey = false;
     if (
       newIndex !== activeIndex() &&
       newIndex >= 0 &&
       newIndex < props.posts.length
     ) {
-      setActiveIndex(newIndex);
+      moveTo(newIndex);
     }
   };
 
   const handleKeyDown = (event: KeyboardEvent) => {
+    if (["PageUp", "PageDown", "Home", "End", " "].includes(event.key))
+      return interruptKeyScroll();
     let nextIndex: number | undefined;
     if (event.key === "ArrowDown" && activeIndex() < props.posts.length - 1) {
       nextIndex = activeIndex() + 1;
@@ -90,7 +111,8 @@ export function FeedScroll(props: {
     }
     if (nextIndex === undefined) return;
     event.preventDefault();
-    setActiveIndex(nextIndex);
+    scrollingByKey = true;
+    moveTo(nextIndex);
     containerRef?.scrollTo({
       top: nextIndex * containerRef.clientHeight,
       behavior: "smooth",
@@ -102,6 +124,7 @@ export function FeedScroll(props: {
       <div
         ref={(el) => {
           containerRef = el;
+          el.onscrollend = interruptKeyScroll;
         }}
         role="region"
         aria-label={props.feedLabel ?? "Media feed"}
@@ -110,6 +133,9 @@ export function FeedScroll(props: {
           "h-[100dvh] w-full snap-y snap-mandatory overflow-y-scroll [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:h-screen",
           props.class,
         )}
+        onWheel={interruptKeyScroll}
+        onTouchStart={interruptKeyScroll}
+        onPointerDown={interruptKeyScroll}
         onScroll={handleScroll}
         onKeyDown={handleKeyDown}
       >

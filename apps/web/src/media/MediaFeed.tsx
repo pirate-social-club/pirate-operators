@@ -34,15 +34,18 @@ import {
   type MediaFeedItem,
 } from "./client.ts";
 import { MEDIA_VERSION } from "../../../../packages/community-media/contracts.ts";
-import type { KeptFeed, KeptPicture } from "./kept-feed.ts";
+import type { KeptFeed, KeptPage, KeptPicture } from "./kept-feed.ts";
 import { FeedSkeleton, frameClass } from "./feed-skeleton.tsx";
 import { FeedVideoPlayer } from "./feed-video-player.tsx";
 import { songLine } from "./posted-video.tsx";
 
+export type WhenSelected = (resume: () => void) => void;
+
 export interface FeedActivity {
   readonly id: "study" | "karaoke" | "dance";
   readonly label: string;
-  readonly open: () => void;
+  /** Returns a cancellation for a choice still waiting when this clip is left. */
+  readonly open: (whenSelected: WhenSelected) => void | (() => void);
   /** What it can win now. */
   readonly rewards?: readonly { readonly label: string }[];
 }
@@ -104,6 +107,8 @@ function FeedVideo(props: {
   /** Whether its video is asked for, or held. */
   load: boolean;
   activities: readonly FeedActivity[];
+  onActivity: (activity: FeedActivity) => void;
+  onLeave: () => void;
   /** Not known for a video from before authors were recorded. */
   author?: FeedAuthor;
   onShare: () => void;
@@ -120,11 +125,14 @@ function FeedVideo(props: {
   // A browser may refuse sound for one video. That one plays muted and says so;
   // the person's choice stays, and it is asked for again on the next video.
   const [refused, setRefused] = createSignal(false, { ownedWrite: true });
+  // A broadcast deactivates this row. Removal can dispose it while still active.
+  onCleanup(() => props.onLeave());
   // Swiping back to a video plays it, whoever paused it before.
   createEffect(
     () => props.context.active(),
     (active) => {
       if (active) return;
+      props.onLeave();
       setPaused(false);
       setRefused(false);
     },
@@ -189,7 +197,7 @@ function FeedVideo(props: {
               label={activity.label}
               text={activity.label}
               id={activity.id}
-              onClick={activity.open}
+              onClick={() => props.onActivity(activity)}
             >
               <Icon class="size-8 text-foreground md:size-7" />
             </RailButton>
@@ -385,7 +393,9 @@ export function MediaFeed(props: {
   /** Where to read on from: undefined before the first page, null after the
    * last. Each page moves it, so a failed one is all that is read again. */
   let cursor: string | null | undefined = kept?.cursor;
-  let busy = false,
+  // A restored row can reach the end on mount, before renew starts.
+  // Reserve the first read for refreshing the page that owns the cursor.
+  let busy = kept !== undefined,
     gone = false,
     retried = false,
     generation = 0,
@@ -400,12 +410,28 @@ export function MediaFeed(props: {
   /** Set while what is on show has not been read again since it was kept. */
   let unread: ReturnType<typeof setTimeout> | undefined;
   let keptUntil = 0;
+  // The account change clears retained rows immediately. Keep only the tap
+  // until the fresh page confirms which clip is actually on screen.
+  let choice: { id: string; cancel: () => void; restoring?: boolean; resume?: () => void } | undefined;
+  function cancelChoice() {
+    choice?.cancel();
+    choice = undefined;
+  }
+  function choose(id: string, activity: FeedActivity) {
+    const cancel = activity.open((resume) => {
+      if (choice?.restoring) choice.resume = resume;
+      else resume();
+    });
+    // A rejected Dance tap has no cancellation of its own.
+    if (cancel) choice = { id, cancel };
+  }
   function settled() {
     clearTimeout(unread);
     unread = undefined;
   }
   onCleanup(() => {
     gone = true;
+    cancelChoice();
     settled();
     root?.removeEventListener("timeupdate", onMoving, true);
     leavePicture();
@@ -433,27 +459,53 @@ export function MediaFeed(props: {
     if (busy || (!reset && cursor === null)) return;
     const readGen = generation;
     const first = reset || !items().length;
-    const asked = props.kept?.reading();
+    // A link can be playing when the first ordinary page is retried.
+    let asked = first || cursor === undefined ? props.kept?.reading() : undefined;
     busy = true;
     setReading("now");
     const seen = reset ? new Set<string>() : new Set(items().map(({ id }) => id));
-    let found: readonly MediaFeedItem[] = [],
+    let ordinary: KeptPage | undefined,
+      found: readonly MediaFeedItem[] = [],
       linked: MediaFeedItem | undefined,
+      placed: MediaFeedItem | undefined,
+      feedDone = false,
       end: "stopped" | "failed" = "stopped";
     // Both leave at once; the list alone does not stand in for a lost answer.
     const link = first && unlinked && props.linked ? readLinked(props.linked) : undefined;
-    link?.catch(() => undefined);
+    const earlyLink = Boolean(link && (!openAt || openAt === props.linked));
+    link?.then(
+      (got) => {
+        const one = got[0];
+        if (!earlyLink || !one || gone || readGen !== generation || feedDone) return;
+        placed = one;
+        seen.add(one.id);
+        unlinked = false;
+        linkSeen = true;
+        setItems([one]);
+      },
+      () => undefined,
+    );
     try {
       for (let n = 0; n < PAGES && cursor !== null && !found.length; n++) {
         const page = await props.client.feed(cursor);
         if (gone || readGen !== generation) return;
         cursor = page.cursor;
         found = page.items.filter(({ id }) => !seen.has(id));
+        if (asked) {
+          ordinary = { items: page.items, cursor };
+          // The only listed video is already playing. Save its page once,
+          // before reading ahead for another video to show.
+          if (page.items.length && !found.length && cursor !== null) {
+            props.kept?.keep(asked, ordinary);
+            asked = undefined;
+          }
+        }
       }
     } catch {
       if (gone || readGen !== generation) return;
       end = "failed";
     }
+    feedDone = true;
     try {
       linked = (await link)?.[0];
       if (gone || readGen !== generation) return;
@@ -478,12 +530,16 @@ export function MediaFeed(props: {
       }
     }
     busy = false;
-    const next = linked ? [linked, ...found.filter(({ id }) => id !== linked.id)] : found;
-    setItems((before) => (reset ? next : [...before, ...next]));
+    if (placed) {
+      if (found.length) setItems((before) => [...before, ...found]);
+    } else {
+      const next = linked ? [linked, ...found.filter(({ id }) => id !== linked.id)] : found;
+      setItems((before) => (reset ? next : [...before, ...next]));
+    }
     setHasMore(cursor !== null);
     setReading(end);
-    if (first && asked && end !== "failed" && cursor !== undefined)
-      props.kept?.keep(asked, { items: found, cursor });
+    if (choice?.restoring && !linked && !found.length) cancelChoice();
+    if (asked && end !== "failed" && ordinary) props.kept?.keep(asked, ordinary);
   }
   /** The linked video, or nothing if it cannot be watched: then this says so,
    * and the others are there. Any other failure is thrown. */
@@ -569,7 +625,9 @@ export function MediaFeed(props: {
     setHasMore(true);
     props.kept?.clear();
   }
-  function reload() {
+  function reload(restore = false) {
+    if (restore && choice) choice.restoring = true;
+    else cancelChoice();
     settled();
     setPicture(undefined);
     generation++;
@@ -589,7 +647,7 @@ export function MediaFeed(props: {
   createEffect(
     () => props.kept?.version(),
     (next, prev) => {
-      if (prev !== undefined && next !== prev && unread !== undefined) reload();
+      if (prev !== undefined && next !== prev && unread !== undefined) reload(true);
     },
   );
   // Another link opened on the same page, or the way back to Home from one.
@@ -650,8 +708,8 @@ export function MediaFeed(props: {
   // A broadcast waits for the first videos, which settle where it goes.
   const shown = () =>
     items().length > 0 || (!!props.live && reading() !== "now");
-  // Beside a broadcast alone, a failed read is only tried again when asked.
-  const readsOn = () => items().length > 0 && hasMore();
+  // A stale page must refresh before its cursor can be used.
+  const readsOn = () => items().length > 0 && hasMore() && !stale();
   // Counted in rows, so the videos on both sides of a broadcast load ahead.
   const place = (id: string | undefined) =>
     posts().findIndex((post) => post.id === id);
@@ -737,6 +795,10 @@ export function MediaFeed(props: {
           load={held().has(id)}
           picture={picture()?.id === id ? picture()?.canvas : undefined}
           activities={props.activities?.(item()) ?? []}
+          onActivity={(activity) => choose(id, activity)}
+          onLeave={() => {
+            if (choice?.id === id && !choice.restoring) cancelChoice();
+          }}
           author={props.authorOf?.(item())}
           onShare={() => props.onShare(item())}
           onSong={() => props.onSong(item())}
@@ -799,11 +861,22 @@ export function MediaFeed(props: {
           muted={muted()}
           onMuteToggle={(_id, next) => setMuted(next)}
           hasMore={readsOn()}
-          onEndReached={() => void read()}
-          onActivePostChange={(id) => {
+          onEndReached={(fromSwipe) => {
+            if (reading() !== "failed" || (fromSwipe && cursor !== undefined)) void read();
+          }}
+          onActivePostChange={(id, row) => {
             setActive(id);
             setBegun(hasFrame(id) ? id : undefined);
             if (index(id) >= 0) props.onVideo?.(id);
+            if (!choice?.restoring) return;
+            // FeedScroll reports zero before scrolling to a remembered row.
+            // Zero is final when the opening clip is gone or Live comes first.
+            if (row === 0 && place(openOn()) > 0) return;
+            if (choice.id !== id) return cancelChoice();
+            const { resume } = choice;
+            choice.restoring = false;
+            choice.resume = undefined;
+            resume?.();
           }}
           feedLabel="Videos"
           class="md:h-full md:[&>div]:h-full"

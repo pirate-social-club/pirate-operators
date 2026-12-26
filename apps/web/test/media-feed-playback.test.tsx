@@ -3,11 +3,12 @@
 // rejection fencing, visibly recoverable blocked autoplay, source changes,
 // single play() per activation, and preserving user pause and teardown.
 import { render } from "@solidjs/web";
-import { createSignal, flush } from "solid-js";
+import { createRoot, createSignal, flush } from "solid-js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
-import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
+import { MEDIA_VERSION, type MediaFeedPage } from "../../../packages/community-media/contracts.ts";
 import type { MediaClient, MediaFeedItem } from "../src/media/client.ts";
 import { FeedVideoPlayer } from "../src/media/feed-video-player.tsx";
+import { createKeptFeed, type KeptFeed } from "../src/media/kept-feed.ts";
 import { MediaFeed } from "../src/media/MediaFeed.tsx";
 
 function deferred<T>() {
@@ -61,6 +62,10 @@ function surfaceButton(host: HTMLElement): HTMLButtonElement {
 const disposers: (() => void)[] = [];
 
 beforeEach(() => {
+  // jsdom has no scrollTo. A shared link scrolls to its opening video.
+  HTMLElement.prototype.scrollTo = function (this: HTMLElement, options?: ScrollToOptions | number) {
+    this.scrollTop = typeof options === "object" ? options.top ?? 0 : 0;
+  } as typeof HTMLElement.prototype.scrollTo;
   vi.useFakeTimers({
     toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval"],
   });
@@ -83,13 +88,15 @@ beforeEach(() => {
 afterEach(() => {
   for (const dispose of disposers.splice(0)) dispose();
   vi.useRealTimers();
+  delete (HTMLElement.prototype as Partial<HTMLElement>).scrollTo;
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   document.body.replaceChildren();
 });
 
 function mountFeed(
-  client: Pick<MediaClient, "feed">,
+  client: Pick<MediaClient, "feed"> & Partial<Pick<MediaClient, "linked">>,
+  extra?: { linked?: string; startAt?: string; kept?: KeptFeed },
 ): { host: HTMLDivElement; dispose: () => void } {
   const host = document.createElement("div");
   document.body.append(host);
@@ -97,6 +104,9 @@ function mountFeed(
     () => (
       <MediaFeed
         client={client}
+        kept={extra?.kept}
+        linked={extra?.linked}
+        startAt={extra?.startAt}
         onShare={() => {}}
         onSong={() => {}}
         onBrowse={() => {}}
@@ -1205,4 +1215,281 @@ test("failed feed video can be tapped to try again in English and Arabic and aut
   } finally {
     history.replaceState(null, "", original);
   }
+});
+
+for (const first of ["link", "feed"]) {
+  for (const result of ["listed", "only row", "link only", "missing"]) {
+    test(`Home keeps the ordinary page when the ${first} finishes first (${result})`, async () => {
+      vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+      vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+      const kept = createRoot((dispose) => {
+        disposers.push(dispose);
+        return createKeptFeed(() => "visitor");
+      });
+      const one = makeItem(1), two = makeItem(2), three = makeItem(3);
+      const items = result === "listed" ? [one, two, three]
+        : result === "only row" ? [two] : [one, three];
+      const page = deferred<MediaFeedPage>();
+      const link = deferred<MediaFeedPage>();
+      const { host } = mountFeed({
+        feed: (cursor) => cursor
+          ? Promise.resolve({ version: MEDIA_VERSION, items: [makeItem(4)], cursor: null })
+          : page.promise,
+        linked: () => link.promise,
+      }, { linked: two.id, kept });
+      const answerLink = () => link.resolve({
+        version: MEDIA_VERSION,
+        items: result === "missing" ? [] : [{ ...two, title: "Shared" }],
+        cursor: null,
+      });
+      const answerFeed = () => page.resolve({ version: MEDIA_VERSION, items, cursor: "next" });
+      await settle();
+      const replies = first === "link" ? [answerLink, answerFeed] : [answerFeed, answerLink];
+      for (const reply of replies) {
+        reply();
+        await settle();
+      }
+
+      expect(kept.take()).toMatchObject({ items, cursor: "next" });
+      expect(host.querySelectorAll(`[data-media-post="${two.id}"]`))
+        .toHaveLength(result === "missing" ? 0 : 1);
+    });
+  }
+}
+
+for (const continuation of ["held", "failed"]) {
+  test(`Home keeps the only listed shared video with the next page ${continuation}`, async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    const kept = createRoot((dispose) => {
+      disposers.push(dispose);
+      return createKeptFeed(() => "visitor");
+    });
+    const one = makeItem(1), two = makeItem(2);
+    const first = deferred<MediaFeedPage>(), next = deferred<MediaFeedPage>();
+    const reads: (string | undefined)[] = [];
+    const later: MediaFeedPage = { version: MEDIA_VERSION, items: [two], cursor: null };
+    const { host } = mountFeed({
+      linked: async () => ({ version: MEDIA_VERSION, items: [{ ...one, title: "Shared" }], cursor: null }),
+      feed: async (cursor) => {
+        reads.push(cursor);
+        if (!cursor) return first.promise;
+        return reads.length === 2 ? next.promise : later;
+      },
+    }, { linked: one.id, kept });
+    await settle();
+    const row = `[data-media-post="${one.id}"]`;
+    expect(host.querySelectorAll(row)).toHaveLength(1);
+    expect(kept.take()).toBeUndefined();
+
+    first.resolve({ version: MEDIA_VERSION, items: [one], cursor: "next" });
+    await settle();
+    expect(reads).toEqual([undefined, "next"]);
+    if (continuation === "failed") {
+      next.reject(new Error("Unavailable"));
+      await settle();
+    }
+    expect(kept.take()).toMatchObject({ items: [one], cursor: "next" });
+
+    if (continuation === "held") {
+      kept.keep(kept.reading(), { items: [makeItem(3)], cursor: "newer" });
+      next.resolve(later);
+    } else {
+      kept.drop(one.id);
+      const again = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Try again");
+      expect(again).toBeDefined();
+      again!.click();
+    }
+    await settle();
+    expect(host.querySelectorAll(row)).toHaveLength(1);
+    expect(host.querySelectorAll(`[data-media-post="${two.id}"]`)).toHaveLength(1);
+    if (continuation === "held") {
+      expect(kept.take()).toMatchObject({ items: [makeItem(3)], cursor: "newer" });
+    } else {
+      expect(reads).toEqual([undefined, "next", "next"]);
+      expect(kept.take()).toMatchObject({ items: [], cursor: "next" });
+    }
+  });
+}
+
+test("a shared video renders and plays before the feed list arrives, without jumping, duplicating, or double-playing", async () => {
+  const item5 = makeItem(5);
+  const item1 = makeItem(1);
+  const item2 = makeItem(2);
+  const feedPage = deferred<{
+    version: typeof MEDIA_VERSION;
+    items: MediaFeedItem[];
+    cursor: string | null;
+  }>();
+  const stateByEl = new WeakMap<HTMLMediaElement, MediaState>();
+  const stateOf = (el: HTMLMediaElement) => {
+    let state = stateByEl.get(el);
+    if (!state) {
+      state = { paused: true };
+      stateByEl.set(el, state);
+    }
+    return state;
+  };
+  const loadLog: Array<{ src: string | null; muted: boolean }> = [];
+  const playLog: Array<{ src: string | null; muted: boolean }> = [];
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    stateOf(this).paused = true;
+    loadLog.push({ src: this.getAttribute("src"), muted: this.muted });
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    playLog.push({ src: this.getAttribute("src"), muted: this.muted });
+    stateOf(this).paused = false;
+    return Promise.resolve();
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    stateOf(this).paused = true;
+  });
+
+  const { host } = mountFeed(
+    {
+      feed: () => feedPage.promise,
+      linked: async () => ({ version: MEDIA_VERSION, items: [item5], cursor: null }),
+    },
+    { linked: item5.id },
+  );
+  await settle();
+
+  // Linked video renders and plays while the feed list request is still pending.
+  const video5 = host.querySelector<HTMLVideoElement>(
+    `[data-media-post="${item5.id}"] video`,
+  )!;
+  expect(video5).not.toBeNull();
+  installPausedGetter(video5, stateOf(video5));
+  expect(loadLog).toEqual([{ src: item5.playbackUrl, muted: true }]);
+
+  video5.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+  expect(playLog).toEqual([{ src: item5.playbackUrl, muted: true }]);
+  expect(video5.paused).toBe(false);
+
+  // Feed list arrives (including item5): item5 stays in place, appears once, and is never reloaded or replayed.
+  feedPage.resolve({
+    version: MEDIA_VERSION,
+    items: [item1, item5, item2],
+    cursor: null,
+  });
+  await settle();
+
+  const ids = [...host.querySelectorAll<HTMLElement>("[data-media-post]")].map(
+    (node) => node.dataset.mediaPost,
+  );
+  expect(ids).toEqual([item5.id, item1.id, item2.id]);
+  expect(host.querySelector(`[data-media-post="${item5.id}"] video`)).toBe(video5);
+  expect(loadLog.filter((entry) => entry.src === item5.playbackUrl)).toHaveLength(1);
+  expect(playLog.filter((entry) => entry.src === item5.playbackUrl)).toHaveLength(1);
+});
+
+test("a shared video stays playing when the feed list fails, Try again appends the rest, and Back to another video waits for the list", async () => {
+  const item5 = makeItem(5);
+  const item1 = makeItem(1);
+  const item2 = makeItem(2);
+  let loads = 0;
+  let plays = 0;
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    if (this.getAttribute("src") === item5.playbackUrl) loads += 1;
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "play").mockImplementation(function (
+    this: HTMLMediaElement,
+  ) {
+    if (this.getAttribute("src") === item5.playbackUrl) plays += 1;
+    return Promise.resolve();
+  });
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+
+  const kept = createRoot((dispose) => {
+    disposers.push(dispose);
+    return createKeptFeed(() => "visitor");
+  });
+  let feedCalls = 0;
+  const first = mountFeed(
+    {
+      feed: async () => {
+        feedCalls += 1;
+        if (feedCalls === 1) throw new Error("feed_down");
+        return { version: MEDIA_VERSION, items: [item1, item5, item2], cursor: "next" };
+      },
+      linked: async () => ({ version: MEDIA_VERSION, items: [item5], cursor: null }),
+    },
+    { linked: item5.id, kept },
+  );
+  await settle();
+
+  const video5 = first.host.querySelector<HTMLVideoElement>(
+    `[data-media-post="${item5.id}"] video`,
+  )!;
+  expect(video5).not.toBeNull();
+  video5.dispatchEvent(new Event("loadedmetadata"));
+  await settle();
+  expect(loads).toBe(1);
+  expect(plays).toBe(1);
+  expect(first.host.textContent).toContain("Couldn’t load more.");
+  expect(kept.take()).toBeUndefined();
+
+  const retry = [...first.host.querySelectorAll("button")].find(
+    (b) => b.textContent?.trim() === "Try again",
+  );
+  expect(retry).toBeTruthy();
+  retry!.click();
+  await settle();
+
+  const ids = [...first.host.querySelectorAll<HTMLElement>("[data-media-post]")].map(
+    (node) => node.dataset.mediaPost,
+  );
+  expect(ids).toEqual([item5.id, item1.id, item2.id]);
+  expect(loads).toBe(1);
+  expect(plays).toBe(1);
+  expect(kept.take()).toMatchObject({ items: [item1, item5, item2], cursor: "next" });
+  first.dispose();
+
+  // Returning via Back to a different video (startAt !== linked) waits for the list.
+  const backFeed = deferred<{
+    version: typeof MEDIA_VERSION;
+    items: MediaFeedItem[];
+    cursor: string | null;
+  }>();
+  const second = mountFeed(
+    {
+      feed: () => backFeed.promise,
+      linked: async () => ({ version: MEDIA_VERSION, items: [item5], cursor: null }),
+    },
+    { linked: item5.id, startAt: item2.id },
+  );
+  await settle();
+  expect(second.host.querySelector(`[data-media-post="${item5.id}"]`)).toBeNull();
+
+  backFeed.resolve({ version: MEDIA_VERSION, items: [item1, item2], cursor: null });
+  await settle();
+  const backIds = [...second.host.querySelectorAll<HTMLElement>("[data-media-post]")].map(
+    (node) => node.dataset.mediaPost,
+  );
+  expect(backIds).toEqual([item5.id, item1.id, item2.id]);
+});
+
+test("a shared video stops after five empty pages until the viewer asks for more", async () => {
+  const video = makeItem(5);
+  let reads = 0;
+  const { host } = mountFeed({
+    linked: async () => ({ version: MEDIA_VERSION, items: [video], cursor: null }),
+    feed: async () => {
+      await Promise.resolve();
+      return { version: MEDIA_VERSION, items: [], cursor: String(++reads) };
+    },
+  }, { linked: video.id });
+  await settle();
+  expect(reads).toBe(5);
+  expect(host.querySelectorAll("[data-media-post]")).toHaveLength(1);
+  expect(host.textContent).toContain("Load more");
 });

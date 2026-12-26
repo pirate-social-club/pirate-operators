@@ -94,7 +94,7 @@ import {
 } from "../shell/decentralized-adapter.ts";
 import { createKeptFeed } from "../media/kept-feed.ts";
 import { HomeWaiting } from "../media/home-waiting.tsx";
-import type { FeedActivity } from "../media/MediaFeed.tsx";
+import type { FeedActivity, WhenSelected } from "../media/MediaFeed.tsx";
 import {
   appView,
   linkedVideo,
@@ -357,6 +357,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   let useKnownAccount: ((known: boolean) => void) | undefined;
   const signInGuard = createSignInAttemptGuard();
   function abortSignIn() {
+    pendingVerification = undefined;
     pendingSignInLearning = undefined;
     signInGuard.cancel();
     setSignInSheet(null);
@@ -378,7 +379,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   });
   let sessionRead = 0;
   let bootGeneration = 0;
-  let earlyVideos: { answer: Promise<Response>; at: number } | undefined;
+  let earlyVideos: { answer: Promise<Response>; at: number; stop: AbortController } | undefined;
   /** The settings and the community, asked for while the page was built. */
   let earlyPublic: ReturnType<typeof readPublic> | undefined;
   /** The first list may be on its way already. It is used once, soon, and
@@ -387,8 +388,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (input === "/api/media/feed") {
       const early = earlyVideos;
       earlyVideos = undefined;
-      if (early && bootGeneration === 1 && performance.now() - early.at < 30_000)
+      const signal = init?.signal;
+      if (early && bootGeneration === 1 && performance.now() - early.at < 30_000 && !signal?.aborted) {
+        signal?.addEventListener("abort", () => early.stop.abort(signal.reason), { once: true });
         return early.answer;
+      }
+      early?.stop.abort();
     }
     return fetch(input, init);
   };
@@ -520,9 +525,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   let lastLocation = location.href;
   let pendingLearning: { href: string; from: string } | undefined;
   let pendingSignInLearning: { href: string; from: string } | undefined;
+  let whenSelected: WhenSelected | undefined;
+  let learningLookup = 0;
   function clearPendingLearning() {
     pendingLearning = undefined;
     pendingSignInLearning = undefined;
+    whenSelected = undefined;
+    learningLookup++;
   }
   const sessionReady = () => sessionStatus() !== "pending";
   // A changed route disposes the old order and wallet listeners. Who is signed
@@ -898,9 +907,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       older: shown!.older !== undefined,
     };
   };
-  const notSongs = new Set<string>();
+  const [notSongs, setNotSongs] = createSignal(new Set<string>());
   const mayBeOlderSong = (postId: string) =>
-    /^0x[0-9a-f]{64}$/.test(postId) && !notSongs.has(postId);
+    /^0x[0-9a-f]{64}$/.test(postId) && !notSongs().has(postId);
   const linkReads = new Map<string, Promise<CommunityFeed | undefined>>();
   /** The feed with the song in it, or nothing if there is no such song. */
   function readLinkedSong(postId: string) {
@@ -919,7 +928,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       song = await get<unknown>(`/api/public/posts/${postId}`, { timeoutMs: 20_000 });
     } catch (failure) {
       if (!(failure instanceof CommunityRequestError && failure.status === 404)) throw failure;
-      notSongs.add(postId);
+      if (boot()?.communityId === communityId) setNotSongs((ids) => new Set(ids).add(postId));
       return;
     }
     const found = [song];
@@ -1087,7 +1096,20 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     window.removeEventListener("hashchange", syncLocation);
     window.removeEventListener("popstate", syncLocation);
   });
-  function navigateLearning(href: string) {
+  function navigateLearning(href: string, selected?: WhenSelected) {
+    // One tap owns the choice through song lookup, session checks and sign-in.
+    clearPendingLearning();
+    const tap = learningLookup;
+    whenSelected = selected;
+    // A later Home tap shares the current sign-in. Check the song and its
+    // availability when that account has settled, just like the first tap.
+    if (selected && settling()) pendingSignInLearning = { href, from: location.href };
+    else resumeLearning(href);
+    return () => {
+      if (tap === learningLookup) clearPendingLearning();
+    };
+  }
+  function resumeLearning(href: string) {
     const requested = activityRoute(new URL(href, location.origin));
     if (requested.kind !== "study" && requested.kind !== "sing") {
       location.assign(fragmentNavigationHref(href, new URL(location.href)));
@@ -1097,20 +1119,31 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       (item) => item.manifest.postId === requested.postId,
     );
     if (!song && feed() && mayBeOlderSong(requested.postId)) {
+      const tap = learningLookup;
       const from = location.href;
       void readLinkedSong(requested.postId).then(
-        (shown) => { if (shown && from === location.href) navigateLearning(href); },
-        () => {},
+        (shown) => {
+          if (tap !== learningLookup || from !== location.href) return;
+          if (shown) resumeLearning(href);
+          else toast.error("This song isn’t here.");
+        },
+        () => {
+          if (tap === learningLookup && from === location.href)
+            toast.error("Couldn’t open that song. Try again.");
+        },
       );
       return;
     }
     const caps = shownCapabilities();
-    if (
-      !song ||
-      !(requested.kind === "study" ? studyAvailable(caps, song) : karaokeAvailable(caps, requested.postId)) ||
-      settling()
-    )
+    if (!song) {
+      toast.error("This song isn’t here.");
       return;
+    }
+    if (!(requested.kind === "study" ? studyAvailable(caps, song) : karaokeAvailable(caps, requested.postId))) {
+      toast.error("Not available here.");
+      return;
+    }
+    if (settling()) return;
     if (sessionStatus() !== "ready") {
       if (busy()) return;
       pendingLearning = { href, from: location.href };
@@ -1147,7 +1180,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       const pending = pendingLearning;
       pendingLearning = undefined;
       // The browser can change the address before its navigation event runs.
-      if (pending?.from === location.href) navigateLearning(pending.href);
+      if (pending?.from === location.href) resumeLearning(pending.href);
     },
   );
   function navigateInApp(href: string) {
@@ -1189,18 +1222,54 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     navigateInApp("/#/");
   }
-  let newestRead: Promise<void> | undefined;
+  // Bound the whole response, including its body and transports that ignore abort.
+  async function limitedRequest<T>(
+    send: (signal: AbortSignal) => Promise<T>,
+    budget = SIGN_IN_REQUEST_TIMEOUT_MS,
+    parent?: AbortSignal,
+  ): Promise<T> {
+    if (parent?.aborted) throw parent.reason;
+    const limit = new AbortController();
+    const cancel = () => limit.abort(parent?.reason);
+    parent?.addEventListener("abort", cancel, { once: true });
+    const timer = setTimeout(() => {
+      limit.abort(new DOMException("The request timed out.", "TimeoutError"));
+    }, budget);
+    const stopped = new Promise<never>((_, reject) => {
+      limit.signal.addEventListener("abort", () => reject(limit.signal.reason), { once: true });
+    });
+    try {
+      return await Promise.race([send(limit.signal), stopped]);
+    } finally {
+      clearTimeout(timer);
+      parent?.removeEventListener("abort", cancel);
+    }
+  }
+  let newestRead: ReturnType<typeof readSession> | undefined;
   let appliedRead = 0;
   // An answer named another account, and no later one has said who it is.
   const [accountInDoubt, setAccountInDoubt] = createSignal(false);
   /** A later read takes the place of this one, so whoever waits, waits for it.
    * `keep: false` is for a sign-in that has just replaced the old session. */
-  async function refreshSession(options?: { keep?: boolean }) {
+  type SessionReadOptions = {
+    keep?: boolean;
+    timeoutMs?: number;
+    retryOnTimeout?: boolean;
+    signal?: AbortSignal;
+  };
+  async function refreshSession(options?: SessionReadOptions) {
     let read = (newestRead = readSession(options));
-    await read;
-    while (read !== newestRead) await (read = newestRead);
+    let timedOut = await read;
+    while (read !== newestRead) timedOut = await (read = newestRead);
+    return timedOut;
   }
-  async function readSession({ keep = true } = {}) {
+  async function readSession({
+    keep = true,
+    timeoutMs = settling() ? SIGN_IN_REQUEST_TIMEOUT_MS : undefined,
+    retryOnTimeout = false,
+    signal,
+  }: SessionReadOptions = {}) {
+    if (signal?.aborted) return;
     const request = ++sessionRead;
     const before = session();
     let next: CommunitySessionView | null = null;
@@ -1209,14 +1278,29 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     let unread = false;
     // An unanswered first read must not leave the page waiting. A practice link
     // brings its own signal, and a known session is never dropped for being slow.
-    const limit = !opening() && !before && sessionStatus() !== "ready"
+    const limit = timeoutMs === undefined && !opening() && !before && sessionStatus() !== "ready"
       ? new AbortController() : undefined;
     const timer = limit && setTimeout(() => limit.abort(), readBudgetMs);
+    const timedOut = (failure: unknown) => failure instanceof DOMException && failure.name === "TimeoutError";
+    let expired = false;
     try {
-      const result = await get<CommunitySessionView>("/api/session",
-        opening() ? firstRead : limit && { signal: limit.signal });
+      // A manual recheck can finish on its own deadline after dismissal.
+      // The attempt signal still excludes its answer and any further retry.
+      const parent = signInSheet() === "failed" ? undefined : signal;
+      const readVerified = () => limitedRequest(
+        (signal) => get<CommunitySessionView>("/api/session", { signal }), timeoutMs, parent,
+      );
+      const result = timeoutMs === undefined
+        ? await get<CommunitySessionView>("/api/session", opening() ? firstRead : limit && { signal: limit.signal })
+        : await readVerified().catch((failure) => {
+            if (retryOnTimeout && timedOut(failure) && request === sessionRead && !signal?.aborted)
+              return readVerified();
+            throw failure;
+          });
       if (result?.authenticated === true) next = result;
     } catch (failure) {
+      if (signal?.aborted) return;
+      expired = timedOut(failure);
       const status = failure instanceof CommunityRequestError ? failure.status : 0;
       // A refused session is a signed-out one. The refusal is decided from the
       // headers alone, so the body's code is never read.
@@ -1225,6 +1309,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     } finally {
       clearTimeout(timer);
     }
+    if (signal?.aborted) return;
     if (request !== sessionRead) {
       if (next && before && request > appliedRead &&
         (next.authorId !== before.authorId || next.mossAddress !== before.mossAddress))
@@ -1268,6 +1353,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       offersRequest++;
       setRewardOffers(null);
     }
+    return expired;
   }
   class IdentityValidationError extends Error {
     constructor(message: string) {
@@ -1472,7 +1558,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const chainTimer = setInterval(() => {
     if (!chainWaiting() || bootPending() || document.visibilityState === "hidden") return;
     if (error()) {
-      void refresh();
+      if (!settling()) void refresh();
       return;
     }
     void refreshCapabilities(bootGeneration).then(() => {
@@ -1525,12 +1611,16 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (gen === bootGeneration && !capabilitiesReady() && caps?.schema === "pirate.community-capabilities/1")
       setOpeningCapabilities(caps);
   }
+  function publicRead<T>(path: string) {
+    return settling()
+      ? limitedRequest((signal) => get<T>(path, { signal }))
+      : get<T>(path, opening() ? firstRead : undefined);
+  }
   /** The two reads every load of the public community starts with. */
   function readPublic() {
-    const options = opening() ? firstRead : undefined;
     return [
-      get<CommunityClientConfig>("/.well-known/pirate-client.json", options),
-      get<PublicCommunityPayload>("/api/public/community", options),
+      publicRead<CommunityClientConfig>("/.well-known/pirate-client.json"),
+      publicRead<PublicCommunityPayload>("/api/public/community"),
     ] as const;
   }
   async function loadPublicCommunity(gen: number) {
@@ -1570,7 +1660,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         );
       posts = openingFeed(config.communityId, community.posts, community);
     } else {
-      const rawFeed = await get<CommunityFeed>("/api/feed", opening() ? firstRead : undefined);
+      const rawFeed = await publicRead<CommunityFeed>("/api/feed");
       if (
         !rawFeed ||
         typeof rawFeed !== "object" ||
@@ -1593,7 +1683,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       stagedCapabilities.ready;
     if (switched) {
       olderSongs.clear();
-      notSongs.clear();
+      setNotSongs(new Set<string>());
       clearScopedState({
         clearPublic: false,
         clearCapabilities: !stagedReady,
@@ -1638,7 +1728,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setError(false);
     setLoadError(null);
     if (!capabilities()) setCapabilitiesReady(false);
-    const sessionTask = refreshSession();
+    const sessionTask = refreshSession(
+      settling()
+        ? { timeoutMs: SIGN_IN_REQUEST_TIMEOUT_MS, retryOnTimeout: true }
+        : undefined,
+    );
     void refreshCapabilities(gen);
     if (!capabilities()) void readOpeningCapabilities(gen);
     try {
@@ -1834,63 +1928,29 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     liveStatusLocale() === "ar"
       ? "تم تسجيل الدخول بحساب آخر."
       : "Another account is signed in.";
-  /** Sends one sign-in request with a 20 s limit and cancels it if the attempt ends. */
-  function postSignIn<T>(
-    attempt: number,
-    path: string,
-    body: unknown,
-  ): Promise<T> {
-    const attemptSignal = signInGuard.signal(attempt);
-    if (attemptSignal.aborted)
-      return Promise.reject(new SignInCancelledByUser());
-    const controller = new AbortController();
-    let timedOut = false;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    let onAttemptAbort: (() => void) | undefined;
-    const stopped = new Promise<never>((_, reject) => {
-      onAttemptAbort = () => {
-        controller.abort(attemptSignal.reason);
-        reject(new SignInCancelledByUser());
-      };
-      attemptSignal.addEventListener("abort", onAttemptAbort, { once: true });
-      timer = setTimeout(() => {
-        timedOut = true;
-        const error = new DOMException(
-          "The request timed out.",
-          "TimeoutError",
-        );
-        controller.abort(error);
-        reject(error);
-      }, SIGN_IN_REQUEST_TIMEOUT_MS);
-    });
-    const request = post<T>(
-      path,
-      body,
-      undefined,
-      undefined,
-      undefined,
-      controller.signal,
+  function postSignIn<T>(attempt: number, path: string, body: unknown, csrf?: string) {
+    return limitedRequest(
+      (signal) => post<T>(path, body, csrf, undefined, undefined, signal),
+      SIGN_IN_REQUEST_TIMEOUT_MS,
+      signInGuard.signal(attempt),
     );
-    request.catch(() => undefined);
-    return Promise.race([request, stopped])
-      .catch((error) => {
-        if (!controller.signal.aborted) controller.abort();
-        if (attemptSignal.aborted) throw new SignInCancelledByUser();
-        if (timedOut)
-          throw new DOMException("The request timed out.", "TimeoutError");
-        throw error;
-      })
-      .finally(() => {
-        clearTimeout(timer);
-        if (onAttemptAbort)
-          attemptSignal.removeEventListener("abort", onAttemptAbort);
-      });
   }
+  // The server may already have changed the cookie when the session read fails.
+  // Keep the wallet's answer only for a retry of that sign-in.
+  type Verification = {
+    address: string;
+    waitedForChain: boolean;
+    second: boolean;
+    mega: MossWalletSdk;
+    known?: `0x${string}`;
+  };
+  let pendingVerification: Verification | undefined;
+  class SessionTimeout extends Error {}
   async function signInOnce(
     mega: Awaited<ReturnType<typeof moss>>,
     attempt: number,
     known?: `0x${string}`,
-    onVerified?: (address: string) => void,
+    second = false,
   ) {
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     const account = await walletPrompt(attempt, () =>
@@ -1925,35 +1985,49 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         signature: signed.signature,
       }), onWait);
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
-    onVerified?.(account.address);
+    pendingVerification = { address: account.address, waitedForChain, mega, known, second };
+    return checkVerification(attempt, pendingVerification);
+  }
+  async function checkVerification(attempt: number, verification: Verification) {
     // Only the session here: the page (and any Study link) opens once, after
     // the permission below is settled.
     const minAppliedRead = sessionRead + 1;
     const chainWaitingAtRead = chainWaiting();
     const chainRecoveriesAtRead = chainRecoveries;
-    await signInGuard.awaitActive(attempt, refreshSession({ keep: false }));
+    const expired = await signInGuard.awaitActive(
+      attempt,
+      refreshSession({
+        keep: false,
+        timeoutMs: SIGN_IN_REQUEST_TIMEOUT_MS,
+        retryOnTimeout: true,
+        signal: signInGuard.signal(attempt),
+      }),
+    );
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+    if (expired) throw new SessionTimeout();
     const current = session();
-    if (!current) throw new Error("Couldn’t sign in. Try again.");
-    if (current.mossAddress.toLowerCase() !== account.address.toLowerCase()) {
-      throw new SignInAccountChangedError();
+    if (!current) {
+      if (sessionStatus() === "ready") pendingVerification = undefined;
+      throw new Error("Couldn’t sign in. Try again.");
     }
-    return {
-      address: account.address,
-      minAppliedRead,
-      chainWaitingAtRead,
-      chainRecoveriesAtRead,
-      waitedForChain,
-    };
+    if (current.mossAddress.toLowerCase() !== verification.address.toLowerCase())
+      throw new SignInAccountChangedError();
+    return { ...verification, minAppliedRead, chainWaitingAtRead, chainRecoveriesAtRead };
   }
   function openPendingSignInLearning() {
     const target = pendingSignInLearning;
     pendingSignInLearning = undefined;
-    if (target?.from === location.href) navigateLearning(target.href);
+    const tap = learningLookup, verified = session();
+    const open = () => {
+      if (tap === learningLookup && session() === verified && target?.from === location.href)
+        resumeLearning(target.href);
+    };
+    if (whenSelected) whenSelected(open);
+    else open();
   }
   function startFreshSignIn() {
     return run(async () => {
-      pendingSignInLearning = undefined;
+      clearPendingLearning();
       await signIn();
     });
   }
@@ -1972,22 +2046,10 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       return;
     }
     const attempt = signInGuard.start();
-    if (sessionStatus() === "unavailable") {
-      try {
-        await signInGuard.awaitActive(attempt, refreshSession());
-      } catch (failure) {
-        if (failure instanceof SignInCancelledByUser) return;
-        throw failure;
-      }
-      if (sessionStatus() !== "ready") throw new Error(sessionRetryMessage);
-      if (session()) {
-        setSignInSheet(null);
-        openPendingSignInLearning();
-        return;
-      }
-    }
+    if (signInSheet() !== "failed") pendingVerification = undefined;
     sessionRead++;
     forgetEarlyReads();
+    earlyVideos?.stop.abort();
     earlyVideos = undefined;
     invalidateDance();
     composerRuntime.invalidate();
@@ -1996,12 +2058,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     membership.sync();
     try {
       await settleSignIn(attempt);
+      pendingVerification = undefined;
     } catch (failure) {
       if (failure instanceof SignInCancelledByUser || !signInGuard.isActive(attempt)) {
         pendingSignInLearning = undefined;
         return;
       }
       if (failure instanceof SignInAccountChangedError) {
+        pendingVerification = undefined;
         joinIntent++;
         pendingSignInLearning = undefined;
         if (learningRoute()) closeStudy();
@@ -2035,24 +2099,46 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       openPendingSignInLearning();
     }
   }
-  async function settleSignIn(attempt: number) {
+  async function startOrResume(attempt: number) {
+    if (signInSheet() !== "failed" && (pendingVerification || sessionStatus() === "unavailable"))
+      setSignInSheet("working");
+    if (pendingVerification) {
+      return checkVerification(attempt, pendingVerification);
+    }
+    if (sessionStatus() === "unavailable") {
+      await signInGuard.awaitActive(attempt, refreshSession({
+        timeoutMs: SIGN_IN_REQUEST_TIMEOUT_MS,
+        signal: signInGuard.signal(attempt),
+      }));
+      if (sessionStatus() !== "ready") throw new Error(sessionRetryMessage);
+      const existing = session();
+      if (existing) {
+        rememberSession(existing.mossAddress);
+        setSignInSheet(null);
+        return;
+      }
+    }
     const { mega, status } = await reachWallet(attempt);
     const known = await accountForSignIn(mega, status, attempt);
-    const firstAttempt = await holdWallet("shared", () => signInOnce(mega, attempt, known));
+    return holdWallet("shared", () => signInOnce(mega, attempt, known));
+  }
+  async function settleSignIn(attempt: number) {
+    const firstAttempt = await startOrResume(attempt);
+    if (!firstAttempt) return;
+    setSignInSheet("working");
     // Results are always public. A session still reads "off" when an old
     // withdrawal is on record, or when a slow check meant this sign-in was not
     // yet recorded as the publication permission. Either way, clear any old
     // withdrawal and sign the same text once more. If that check is still
     // unavailable, stay signed in; signing in again later completes it.
     const current = session();
-    let signedAddress: string = firstAttempt.address;
     let declined = false;
-    let secondAttempt = false;
-    if (current?.publicResults === "off") {
+    let secondAttempt = firstAttempt.second;
+    if (!secondAttempt && current?.publicResults === "off") {
       secondAttempt = true;
       const cleared = await signInGuard.awaitActive(
         attempt,
-        post("/api/learning/public-results/on", {}, current.csrf).then(
+        postSignIn(attempt, "/api/learning/public-results/on", {}, current.csrf).then(
           () => true,
           () => false,
         ),
@@ -2064,18 +2150,17 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         setSignInSheet(null);
         try {
           await holdWallet("shared", () =>
-            signInOnce(mega, attempt, known, (address) => {
-              signedAddress = address;
-            }),
+            signInOnce(firstAttempt.mega, attempt, firstAttempt.known, true),
           );
         } catch (error) {
           if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
-          if (error instanceof SignInAccountChangedError) throw error;
+          if (error instanceof SignInAccountChangedError || error instanceof SessionTimeout) throw error;
           declined = error instanceof SignInCancelledByUser;
         }
       }
     }
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
+    const signedAddress = pendingVerification?.address ?? firstAttempt.address;
     const verified = session();
     const shownBoot = boot();
     const shownFeed = feed();
@@ -2136,9 +2221,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     location.pathname === "/" && view() === "home"
   ) {
     void import("../media/home-feed.tsx").catch(() => undefined);
-    const answer = earlyRead("/api/media/feed") ?? fetch("/api/media/feed", { credentials: "same-origin" });
+    const stop = new AbortController();
+    const answer = earlyRead("/api/media/feed", stop.signal) ??
+      fetch("/api/media/feed", { credentials: "same-origin", signal: stop.signal });
     answer.catch(() => undefined);
-    earlyVideos = { answer, at: performance.now() };
+    earlyVideos = { answer, stop, at: performance.now() };
   }
   // Home shows nothing until the settings and the community are in, so these
   // leave now too, not once the page is built. The first refresh awaits them
@@ -2856,6 +2943,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     try {
       toast.clear();
       // Before the answer: it can be lost although the server signed out.
+      pendingVerification = undefined;
       forgetSignIn();
       forgetEarlyReads();
       await post("/api/logout", {}, current.csrf);
@@ -3088,12 +3176,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const feedActivities = (postId: string): readonly FeedActivity[] => {
     const dance = danceNavigation();
     const song = feed()?.posts.find((item) => item.manifest.postId === postId);
+    if (!song && notSongs().has(postId)) return [];
     return [
       ...(studyAvailable(shownCapabilities(), song)
-        ? [{ id: "study" as const, label: "Study", open: () => navigateLearning(`/?study=${postId}`) }]
+        ? [{ id: "study" as const, label: "Study", open: (selected: WhenSelected) => navigateLearning(`/?study=${postId}`, selected) }]
         : []),
       ...(karaokeAvailable(shownCapabilities(), postId)
-        ? [{ id: "karaoke" as const, label: "Karaoke", open: () => navigateLearning(`/?sing=${postId}`), rewards: openDraws(postId) && [LOTTERY] }]
+        ? [{ id: "karaoke" as const, label: "Karaoke", open: (selected: WhenSelected) => navigateLearning(`/?sing=${postId}`, selected), rewards: openDraws(postId) && [LOTTERY] }]
         : []),
       ...(dance && dance.available(postId)
         ? [{ id: "dance" as const, label: "Dance", open: () => dance.open(dance.postHref(postId)) }]
@@ -3130,7 +3219,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             transport={videoTransport}
             onShown={() => setHomeShown(true)}
             onMoving={() => setHomeMoved(true)}
-            onVideo={(id) => { lastVideo = { id, linked: linkedVideo(fragment()) }; }}
+            onVideo={(id) => {
+              lastVideo = { id, linked: linkedVideo(fragment()) };
+            }}
             moreBelowHeader={!session() && signInAvailable()}
             moderation={videoModeration()}
             onRevoked={onVideoRemoved}
@@ -3272,7 +3363,9 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           settings={gateRoute() === "settings"}
           offline={offline()}
           detail={identityProblem() ?? (chainWaiting() ? loadError() ?? undefined : undefined)}
-          busy={publicRefreshing() || busy() || settling()}
+          // A failed community read can be retried while its session is still
+          // pending. The retry starts a new session read that supersedes it.
+          busy={(error() && !boot() ? bootPending() : publicRefreshing()) || busy() || settling()}
           ended={sessionEnded()}
           titleInHeader={!walletPage || location.pathname === "/wallet"}
           onRetry={() => void refresh()}
@@ -3614,6 +3707,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   setRewardOffers(null);
                   savedKaraokeHistory.clear();
                   toast.clear();
+                  pendingVerification = undefined;
                   forgetSignIn();
                   forgetEarlyReads();
                   await post("/api/logout", {}, current.csrf);
@@ -3799,6 +3893,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         >
           <LazySignInSheet
             state={signInSheet()}
+            rechecking={signInSheet() === "failed" && settling()}
             account={knownAccount()}
             returnFocus={() =>
               signInReturnFocus?.isConnected ? signInReturnFocus : undefined

@@ -19,13 +19,14 @@ import { createCommunityVideoPorts } from "../src/media/community-video-ports.ts
 import type { MediaAttempt } from "../src/media/media-attempt.ts";
 import type { VideoComposerPorts } from "../src/media/video-flow.ts";
 import meta, * as stories from "../src/media/video-post.stories.tsx";
-import { canvasStream, captureDouble, storyGuide } from "./media-reference/story-doubles.ts";
+import { canvasStream, captureDouble, recordedDevice, storyGuide } from "./media-reference/story-doubles.ts";
 
 const disposers: (() => void)[] = [];
 const HEADINGS: Record<string, string> = {
   ChooseSong: "Song",
   ChooseStart: "Start",
   Camera: "New video",
+  KeepThenDiscard: "New video",
   Recording: "New video",
   Review: "Review",
   ChooseFileComputer: "New post",
@@ -811,33 +812,7 @@ function jsdomPhonePorts(
     resolveSong: async () => {
       throw new Error("unused");
     },
-    device: {
-      createGuideAudio: () => storyGuide(),
-      openPreview: async () => canvasStream(),
-      startCapture: async (input) => {
-        const stream = input.stream ?? canvasStream();
-        return {
-          stream,
-          captureOriginMs: performance.now(),
-          stop: async () =>
-            new File([new Uint8Array(8)], "recorded-take.mp4", {
-              type: "video/mp4",
-            }),
-          cancel: async () => {
-            for (const track of stream.getTracks()) track.stop();
-          },
-        };
-      },
-      alignTake: async (file, requestedMs) => ({
-        file,
-        trimmedMs: 0,
-        requestedMs,
-        aligned: true,
-      }),
-      inspectFile: async (file) => file,
-      // A take covers the whole part of the song (15 s) and a little more, or Post stays off.
-      measureDuration: async () => 15_100,
-    },
+    device: recordedDevice(),
     ...overrides,
   };
 }
@@ -860,7 +835,7 @@ test("Back and browser navigation confirm before discarding a recorded video in 
     await waitButton(host, "Back to capture");
     await waitButton(host, "Post");
   };
-  const mountPhone = (onExit: () => void = () => {}) => {
+  const mountPhone = (onExit: () => void = () => {}, video = jsdomPhonePorts()) => {
     const el = document.createElement("div");
     document.body.append(el);
     const dispose = render(() => (
@@ -874,7 +849,7 @@ test("Back and browser navigation confirm before discarding a recorded video in 
         client={mediaClient(() => "csrf-1", async () => {
           throw new Error("unused");
         })}
-        video={jsdomPhonePorts()}
+        video={video}
         initialMode="video"
         initialVideo={{
           song: { postId: RECORDED_SONG.postId, communityId: RECORDED_COMMUNITY.id },
@@ -889,9 +864,27 @@ test("Back and browser navigation confirm before discarding a recorded video in 
   const recordingStory = stories.Recording as { beforeEach: () => () => void };
   const restorePhone = recordingStory.beforeEach();
   disposers.push(restorePhone);
-  const { el: host, dispose: disposeEn } = mountPhone();
-
-  await recordIntoReview(host);
+  // Stop has started finishing the take, but the file is not ready yet.
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  const { el: host, dispose: disposeEn } = mountPhone(undefined, jsdomPhonePorts({
+    device: { ...recordedDevice(), measureDuration: async () => { await pending; return 15_100; } },
+  }));
+  await userEvent.click(await waitButton(host, "Next"));
+  await userEvent.click(await waitButton(host, "Start recording"));
+  await userEvent.click(await waitButton(host, "Stop recording"));
+  await vi.waitFor(() => expect(liveHolds()).toBe(true));
+  expect(findButton(host, "Post")).toBeUndefined();
+  expect(askBeforeLeaving()).toBe(true);
+  const finishingDialog = () => document.querySelector<HTMLElement>('[role="dialog"][aria-label="Discard this video?"]');
+  await vi.waitFor(() => expect(finishingDialog()).toBeTruthy());
+  expect(findButton(finishingDialog()!, "Discard")?.disabled).toBe(false);
+  await userEvent.click(await waitButton(finishingDialog()!, "Keep"));
+  await vi.waitFor(() => expect(finishingDialog()).toBeNull());
+  expect(liveHolds()).toBe(true);
+  finish();
+  await waitButton(host, "Back to capture");
+  await waitButton(host, "Post");
   expect(liveHolds()).toBe(true);
 
   await userEvent.click(await waitButton(host, "Back to capture"));

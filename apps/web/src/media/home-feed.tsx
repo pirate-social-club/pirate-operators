@@ -62,9 +62,6 @@ export function HomeFeed(props: {
     readonly identity: SongIdentity;
   } | null>(null);
   const [localRefresh, setLocalRefresh] = createSignal(0);
-  const songIds = createMemo(
-    () => new Set(props.songs.map((song) => song.manifest.postId)),
-  );
   const legacyPosts = createMemo(() => {
     const loaded = fallbackSong();
     return loaded
@@ -134,11 +131,10 @@ export function HomeFeed(props: {
 
   async function openSong(item: MediaFeedItem) {
     const tap = ++taps;
-    const direct = directSongPostId(item);
-    const postId = direct
-      ? (songIds().has(direct) ? direct : undefined)
-      : (legacyPosts().get(item.songKey) ??
-          (await identify()).get(item.songKey));
+    const postId =
+      directSongPostId(item) ??
+      legacyPosts().get(item.songKey) ??
+      (await identify()).get(item.songKey);
     // Whoever has left, or tapped something else since, is not sent anywhere.
     if (!live || tap !== taps) return;
     props.navigate(postId ? `/#song-${postId}` : "/#/community");
@@ -174,10 +170,7 @@ export function HomeFeed(props: {
         onShown={props.onShown}
         onMoving={props.onMoving}
         activities={(item) => {
-          const direct = directSongPostId(item);
-          const postId = direct
-            ? (songIds().has(direct) ? direct : undefined)
-            : legacyPosts().get(item.songKey);
+          const postId = directSongPostId(item) ?? legacyPosts().get(item.songKey);
           return postId ? props.activities(postId) : [];
         }}
         onSong={(item) => void openSong(item)}
