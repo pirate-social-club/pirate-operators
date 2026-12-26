@@ -761,9 +761,15 @@ for (const uploaded of [false, true])
     if (uploaded) assert.equal((await first.pins.video(await request(second), config, f.grant, async () => {})).status, 200);
     await first.pins.close();
     const journalPath = join(first.stateRoot, "community-pin-journal/pin-journal.sqlite");
-    const again = await comeBack(t, { ...f, journalPath }, false, { includeKept: false, setupPath, settle: true });
+    const send = async (req: Request) => new URL(req.url).pathname === "/ipfs/" + video.uri.slice(7)
+      ? new Response(body) : f.send(req);
+    const again = await comeBack(t, { ...f, journalPath, send }, false, { includeKept: false, setupPath, settle: true });
     f.provider.kept = ["bafyshared"];
     assert.deepEqual(await save(again.vault, original, null), { state: "saved", generation: uploaded ? 4 : 3, recovered: false });
+    // A matching file in the corrected bucket cannot confirm the refused add.
+    f.provider.kept.push(video.uri.slice(7));
+    const replay = await again.pins.video(await refusedRequest(), config, f.grant, async () => {});
+    assert.deepEqual(await replay.json(), { state: "refused" });
     const history = new DatabaseSync(join(again.stateRoot, "community-pin-journal/pin-journal.sqlite"), { readOnly: true });
     try {
       assert.deepEqual({ ...history.prepare(`SELECT generation,bucket,json_extract(provider_receipt_json,'$.status') AS status
