@@ -88,6 +88,7 @@ export type Web2TelegramOutcome =
   | { action: "telegram-check"; state: "not-saved" }
   | { action: "telegram-check"; state: "declined" }
   | { action: "telegram-check"; state: "unavailable" }
+  | { action: "telegram-check"; state: "in-use"; botId: string; username: string; otherWebhook: string }
   | {
       action: "telegram-disconnect";
       state: "disconnected";
@@ -277,24 +278,66 @@ async function readOptionalSecret(path: string): Promise<Buffer | null> {
   }
 }
 
-/** Read the immutable generation before startup can rewrite delivery files.
- * This checks local consistency without calling the provider. */
-export async function verifyTelegramGeneration(directory: string, view: Web2TelegramBotView) {
-  const refusal = "web2_upgrade_telegram_custody";
-  insist(view.state === "connected" && view.username?.startsWith("@") && USERNAME_PATTERN.test(view.username.slice(1)) &&
-    view.botId && Number.isSafeInteger(view.generation) && view.generation > 0, refusal, 409);
-  const credential = await readOptionalSecret(join(directory, generationTokenName(view.generation)));
+const WEBHOOK_SECRET_PATTERN = /^[A-Za-z0-9_-]{43}$/;
+
+/** One shared check for Settings, `/v1/active`, and upgrades: a connected
+ * generation counts as live only when both its bot token (for the saved botId)
+ * and webhook secret exist, are non-empty, and match the expected format. */
+export async function hasValidTelegramGenerationFiles(input: {
+  state: Web2TelegramBotView["state"];
+  botId?: string;
+  username?: string;
+  generation: number;
+  tokenPath: string;
+  secretPath: string;
+}): Promise<boolean> {
+  if (
+    input.state !== "connected" ||
+    !input.username?.startsWith("@") ||
+    !USERNAME_PATTERN.test(input.username.slice(1)) ||
+    !input.botId ||
+    !Number.isSafeInteger(input.generation) ||
+    input.generation <= 0
+  ) {
+    return false;
+  }
+  const credential = await readOptionalSecret(input.tokenPath);
   try {
-    insist(credential && BOT_TOKEN_PATTERN.exec(credential.toString("utf8"))?.[1] === view.botId, refusal, 409);
-    const webhook = await readOptionalSecret(join(directory, generationSecretName(view.generation)));
+    if (
+      !credential ||
+      BOT_TOKEN_PATTERN.exec(credential.toString("utf8"))?.[1] !== input.botId
+    ) {
+      return false;
+    }
+    const webhook = await readOptionalSecret(input.secretPath);
     try {
-      insist(webhook && /^[A-Za-z0-9_-]{43}$/.test(webhook.toString("utf8")), refusal, 409);
+      return Boolean(
+        webhook && WEBHOOK_SECRET_PATTERN.test(webhook.toString("utf8")),
+      );
     } finally {
       webhook?.fill(0);
     }
   } finally {
     credential?.fill(0);
   }
+}
+
+export async function hasValidTelegramGeneration(
+  directory: string,
+  view: Pick<Web2TelegramBotView, "state" | "botId" | "username" | "generation">,
+): Promise<boolean> {
+  if (!Number.isSafeInteger(view.generation) || view.generation <= 0) return false;
+  return hasValidTelegramGenerationFiles({
+    ...view,
+    tokenPath: join(directory, generationTokenName(view.generation)),
+    secretPath: join(directory, generationSecretName(view.generation)),
+  });
+}
+
+/** Read the immutable generation before startup can rewrite delivery files.
+ * This checks local consistency without calling the provider. */
+export async function verifyTelegramGeneration(directory: string, view: Web2TelegramBotView) {
+  insist(await hasValidTelegramGeneration(directory, view), "web2_upgrade_telegram_custody", 409);
 }
 
 export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
@@ -328,22 +371,24 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     await syncDirectory(input.directory);
   }
 
+  async function readValidGenerationToken(
+    generation: number,
+    botId?: string,
+  ): Promise<Buffer | null> {
+    if (!botId) return null;
+    const tokenBuf = await readOptionalSecret(generationTokenPath(generation));
+    if (!tokenBuf) return null;
+    if (BOT_TOKEN_PATTERN.exec(tokenBuf.toString("utf8"))?.[1] !== botId) {
+      tokenBuf.fill(0);
+      return null;
+    }
+    return tokenBuf;
+  }
+
   async function hasActiveSecrets(
     state: PersistedTelegramState,
   ): Promise<boolean> {
-    if (state.state !== "connected" || state.generation <= 0) return false;
-    const genToken = await readOptionalSecret(
-      generationTokenPath(state.generation),
-    );
-    const genSecret = await readOptionalSecret(
-      generationSecretPath(state.generation),
-    );
-    try {
-      return Boolean(genToken && genSecret);
-    } finally {
-      genToken?.fill(0);
-      genSecret?.fill(0);
-    }
+    return hasValidTelegramGeneration(input.directory, state);
   }
 
   /** Reconciles the active runtime delivery files (`bot-token.secret` and
@@ -354,7 +399,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
   async function syncActiveDeliveryFiles(
     state: PersistedTelegramState,
   ): Promise<void> {
-    if (state.state === "connected" && state.generation > 0) {
+    if (await hasActiveSecrets(state)) {
       const genToken = await readOptionalSecret(
         generationTokenPath(state.generation),
       );
@@ -607,8 +652,9 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         unlinkGenerations.push(entry.generation);
         continue;
       }
-      const retiring = await readOptionalSecret(
-        generationTokenPath(entry.generation),
+      const retiring = await readValidGenerationToken(
+        entry.generation,
+        entry.botId,
       );
       if (!retiring) {
         // Never treat missing local token custody as confirmed remote deletion.
@@ -666,24 +712,30 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
   async function promotePendingCandidate(
     current: PersistedTelegramState,
     fallbackWebhookUrl?: string,
+    options?: { checkOwnership?: boolean; takeOver?: boolean },
   ): Promise<
     | {
         state: "connected";
         persisted: PersistedTelegramState;
       }
     | { state: "unconfirmed"; candidate: StagedCandidate }
+    | { state: "in-use"; candidate: StagedCandidate; otherWebhook: string }
     | { state: "declined" }
     | { state: "not-saved" }
   > {
     const candidate = current.pendingCandidate;
     if (!candidate) return { state: "not-saved" };
-    const tokenBuf = await readOptionalSecret(
-      generationTokenPath(candidate.generation),
+    const tokenBuf = await readValidGenerationToken(
+      candidate.generation,
+      candidate.botId,
     );
     const secretBuf = await readOptionalSecret(
       generationSecretPath(candidate.generation),
     );
-    if (!tokenBuf || !secretBuf) {
+    const secretValid = Boolean(
+      secretBuf && WEBHOOK_SECRET_PATTERN.test(secretBuf.toString("utf8")),
+    );
+    if (!tokenBuf || !secretBuf || !secretValid) {
       tokenBuf?.fill(0);
       secretBuf?.fill(0);
       const cleared: PersistedTelegramState = {
@@ -693,11 +745,39 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
       };
       delete cleared.pendingCandidate;
       await saveState(cleared);
+      await removeGenerationFiles(candidate.generation);
       return { state: "not-saved" };
     }
     const webhookUrl = candidate.webhookUrl || fallbackWebhookUrl;
     insist(webhookUrl, "web2_telegram_origin_required", 409);
     try {
+      if (options?.checkOwnership && !options.takeOver) {
+        const hook = await getWebhookUrl(tokenBuf.toString("utf8"));
+        if (hook.state === "declined") {
+          secretBuf.fill(0);
+          const cleared: PersistedTelegramState = {
+            ...current,
+            pendingCandidate: undefined,
+            updatedAt: clock(),
+          };
+          delete cleared.pendingCandidate;
+          await saveState(cleared);
+          await removeGenerationFiles(candidate.generation);
+          return { state: "declined" };
+        }
+        if (hook.state === "unavailable") {
+          secretBuf.fill(0);
+          return { state: "unconfirmed", candidate };
+        }
+        if (hook.url && hook.url !== webhookUrl) {
+          secretBuf.fill(0);
+          return {
+            state: "in-use",
+            candidate,
+            otherWebhook: webhookPlace(hook.url, new URL(webhookUrl).origin),
+          };
+        }
+      }
       let hooked: "ok" | "declined" | "unavailable";
       try {
         hooked = await registerWebhook(
@@ -748,7 +828,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         ].filter((g) => g !== candidate.generation);
         if (current.botId !== candidate.botId) {
           for (const gen of priorGens) {
-            const priorToken = await readOptionalSecret(generationTokenPath(gen));
+            const priorToken = await readValidGenerationToken(gen, current.botId);
             const hasToken = Boolean(priorToken);
             priorToken?.fill(0);
             if (hasToken) {
@@ -928,7 +1008,10 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
 
       // Idempotent replay for a staged candidate whose setWebhook was unconfirmed.
       if (current.pendingCandidate?.requestId === requestId) {
-        const promoted = await promotePendingCandidate(current, webhookUrl);
+        const promoted = await promotePendingCandidate(current, webhookUrl, {
+          checkOwnership: true,
+          takeOver: body.takeOver === true,
+        });
         if (promoted.state === "connected") {
           return {
             action,
@@ -938,6 +1021,15 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
             generation: promoted.persisted.generation,
             recovered: true,
             cleanupPending: hasCleanupPending(promoted.persisted),
+          };
+        }
+        if (promoted.state === "in-use") {
+          return {
+            action,
+            state: "in-use",
+            botId: promoted.candidate.botId,
+            username: promoted.candidate.username,
+            otherWebhook: promoted.otherWebhook,
           };
         }
         if (promoted.state === "unconfirmed") {
@@ -1101,7 +1193,10 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
     }
 
     if (action === "telegram-check") {
-      exact(body, Object.hasOwn(body, "requestId") ? ["requestId"] : []);
+      exact(body, [
+        ...(Object.hasOwn(body, "requestId") ? ["requestId"] : []),
+        ...(Object.hasOwn(body, "takeOver") ? ["takeOver"] : []),
+      ]);
       const requestId = Object.hasOwn(body, "requestId")
         ? body.requestId
         : undefined;
@@ -1110,6 +1205,9 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
           typeof requestId === "string" && REQUEST_ID_PATTERN.test(requestId),
           "web2_telegram_input_invalid",
         );
+      }
+      if (body.takeOver !== undefined) {
+        insist(typeof body.takeOver === "boolean", "web2_telegram_input_invalid");
       }
 
       if (current.pendingCandidate) {
@@ -1121,7 +1219,8 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
             current.state === "connected" &&
             current.requestId === requestId &&
             current.botId &&
-            current.username
+            current.username &&
+            (await hasActiveSecrets(current))
           ) {
             current = await drainPendingCleanups(
               current,
@@ -1147,6 +1246,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         const promoted = await promotePendingCandidate(
           current,
           `${httpsOrigin(context.origin)}/api/telegram/webhook`,
+          { checkOwnership: true, takeOver: body.takeOver === true },
         );
         if (promoted.state === "connected") {
           return {
@@ -1156,6 +1256,15 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
             username: promoted.persisted.username!,
             generation: promoted.persisted.generation,
             cleanupPending: hasCleanupPending(promoted.persisted),
+          };
+        }
+        if (promoted.state === "in-use") {
+          return {
+            action,
+            state: "in-use",
+            botId: promoted.candidate.botId,
+            username: promoted.candidate.username,
+            otherWebhook: promoted.otherWebhook,
           };
         }
         if (promoted.state === "unconfirmed") {
@@ -1280,7 +1389,7 @@ export async function createWeb2TelegramSetup(input: Web2TelegramSetupInputs) {
         let sawDeclined = false;
         let foundAnyToken = false;
         for (const gen of activeGenerations) {
-          const tokenBuf = await readOptionalSecret(generationTokenPath(gen));
+          const tokenBuf = await readValidGenerationToken(gen, drained.botId);
           if (!tokenBuf) continue;
           foundAnyToken = true;
           let res: "ok" | "skipped" | "declined" | "unavailable";

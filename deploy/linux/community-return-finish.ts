@@ -8,9 +8,9 @@ import type { D1Database } from "@cloudflare/workers-types";
 import { web2NativeOriginal, type Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
 import { createJSON, privateDirectory, syncDirectory } from "./backend-state.ts";
 import { RETURN_HOLD, type ReturnHold } from "../../services/return-hold-file.ts";
-import { copiedRelease } from "./community-return-files.ts";
+import { copiedReleaseNote } from "./community-return-files.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
-import { checkReturnRelease, readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan, type ReturnReleaseWarning } from "./community-return-plan.ts";
+import { checkReturnRelease, otherReleaseError, readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan, type ReturnReleaseWarning } from "./community-return-plan.ts";
 import { closedPaidOrders } from "./web2-live-paid-release.ts";
 import { settleCommunity, settleOperator, settlePinJournal, settleTelegram } from "./community-return-settle.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
@@ -128,13 +128,19 @@ export async function finishCommunityReturn(input: {
   assert(now - site.readAt >= APART, "community_return_too_early");
   await input.assertStopped();
   const migrationPlan = await input.migrationPlan();
-  const copyRelease = await copiedRelease(returned);
+  const releaseNote = await copiedReleaseNote(returned);
+  const copyReleaseState = releaseNote.state === "ok" ? undefined : releaseNote.state;
 
   const own = await returnedDatabase(input.stores.database), db = openSqliteD1(own);
   try {
     // Kept before anything changes, and never written again.
     const d1 = db as unknown as D1Database, keptFile = join(returned, "plan.json");
-    assert((await checkReturnRelease(d1, migrationPlan, { copyRelease, thisRelease: input.sourceHead })).ok, "community_return_other_release");
+    const release = await checkReturnRelease(d1, migrationPlan, {
+      copyRelease: releaseNote.commit,
+      copyReleaseState,
+      thisRelease: input.sourceHead,
+    });
+    if (!release.ok) throw otherReleaseError(release);
     if (!await optional(readFile(keptFile))) await createJSON(returned, "plan", await readReturnedPlan(d1));
     const kept = JSON.parse(await readPrivateText(keptFile, 16 * 1024 ** 2)) as { digest: string; original: string };
     const checked = async () => {
@@ -161,7 +167,7 @@ export async function finishCommunityReturn(input: {
     if (existsSync(pinJournal)) settlePinJournal(pinJournal);
     const botDisconnected = await disconnectBot(state, now);
     const { replaced, releaseWarning } = await replaceReturnedPlan({ db: d1, permit, plan: input.plan, migrationPlan,
-      copyRelease, thisRelease: input.sourceHead,
+      copyRelease: releaseNote.commit, copyReleaseState, thisRelease: input.sourceHead,
       hostFingerprint: input.hostFingerprint, kept, assertStopped: input.assertStopped,
       assertApproved: async (plan) => { await input.assertApproved(plan); await checked(); } });
     const hold: ReturnHold = { schema: "pirate.community-return-hold/1", copySha256: guard.copySha256,

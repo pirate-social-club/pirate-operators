@@ -1266,6 +1266,7 @@ export async function hostedWizardFixture(
       communityName,
       communityHostname,
       raw,
+      cachedSnapshot: () => setup!.snapshot(),
       state,
       post,
       send,

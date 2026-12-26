@@ -1564,13 +1564,12 @@ test("missing Telegram generation token custody disables local delivery without 
     assert.equal(reconnected.telegram?.generation, 2);
     assert.equal(reconnected.telegram?.cleanupPending, undefined);
 
-    // Missing webhook secret alone also counts as not connected everywhere.
+    // Missing, empty, or foreign secret files all count as not connected everywhere,
+    // and Disconnect ends cleanly without calling Telegram with invalid/foreign tokens.
     await unlink(f1.telegramDirectory + "/webhook-secret-g2.secret");
     assert.equal((await f1.state()).telegram?.state, "disconnected");
 
-    // Reconnecting B cleanly restores gen 3, then an external state.json disconnect
-    // (as finishCommunityReturn does) refreshes telegramCache on 409 so Settings
-    // shows disconnected and one connect succeeds.
+    // Reconnecting B cleanly restores gen 3, then test empty and foreign token files.
     const gen3 = await f1.send("telegram-connect", {
       botToken: botBToken,
       requestId: "e".repeat(32),
@@ -1578,6 +1577,42 @@ test("missing Telegram generation token custody disables local delivery without 
     });
     assert.equal(gen3.telegram?.state, "connected");
     assert.equal(gen3.telegram?.generation, 3);
+    const gen3TokenPath = f1.telegramDirectory + "/bot-token-g3.secret";
+    const gen3SecretPath = f1.telegramDirectory + "/webhook-secret-g3.secret";
+    const savedGen3Token = await readFile(gen3TokenPath, "utf8");
+    const savedGen3Secret = await readFile(gen3SecretPath, "utf8");
+    for (const [path, bad] of [
+      [gen3TokenPath, ""],
+      [gen3TokenPath, "9999999999:ForeignTokenFixture_0123456789abcdef\n"],
+      [gen3SecretPath, ""],
+      [gen3SecretPath, "wrong-secret\n"],
+    ] as const) {
+      await writeFile(path, bad, { mode: 0o600 });
+      assert.equal((await f1.state()).telegram?.state, "disconnected");
+      await writeFile(path, path === gen3TokenPath ? savedGen3Token : savedGen3Secret, { mode: 0o600 });
+    }
+    // Foreign token on disk: Disconnect still finishes cleanly with zero remote
+    // deleteWebhook calls and removes the foreign generation files.
+    await writeFile(gen3TokenPath, "9999999999:ForeignTokenFixture_0123456789abcdef\n", { mode: 0o600 });
+    const callsBeforeForeign = f1.telegram.calls.filter((c) => c.method === "deleteWebhook").length;
+    const discForeign = await f1.send("telegram-disconnect", { baseGeneration: 3 });
+    assert.equal(discForeign.outcome?.state, "disconnected");
+    assert.equal(discForeign.outcome?.webhookDeleted, false);
+    assert.equal(discForeign.telegram?.state, "disconnected");
+    assert.equal(f1.telegram.calls.filter((c) => c.method === "deleteWebhook").length, callsBeforeForeign);
+    await assert.rejects(lstat(gen3TokenPath), /ENOENT/);
+    await assert.rejects(lstat(gen3SecretPath), /ENOENT/);
+
+    // Reconnect gen 4, then externally rewrite state.json to disconnected (as
+    // finishCommunityReturn does): the 409 itself refreshes cachedSnapshot BEFORE
+    // any later GET /api/web2/state, and one connect immediately succeeds.
+    const gen4 = await f1.send("telegram-connect", {
+      botToken: botBToken,
+      requestId: "1".repeat(32),
+      baseGeneration: 3,
+    });
+    assert.equal(gen4.telegram?.state, "connected");
+    assert.equal(gen4.telegram?.generation, 4);
     const cur = await f1.state();
     const stateFile = f1.telegramDirectory + "/state.json";
     await writeFile(
@@ -1585,29 +1620,84 @@ test("missing Telegram generation token custody disables local delivery without 
       JSON.stringify({
         schema: "pirate.web2-telegram-setup/1",
         state: "disconnected",
-        generation: 3,
-        lastAllocatedGeneration: 3,
+        generation: 4,
+        lastAllocatedGeneration: 4,
         updatedAt: Math.floor(Date.now() / 1000),
       }) + "\n",
       { mode: 0o600 },
     );
+    // Before any GET, the cached snapshot is still stale "connected".
+    assert.equal(f1.cachedSnapshot().telegram?.state, "connected");
     const conflict = await f1.raw("POST", "/api/web2/telegram-disconnect", {
-      baseGeneration: 3,
+      baseGeneration: 4,
       revision: cur.revision,
     });
     assert.equal(conflict.status, 409);
     assert.equal(conflict.body.code, "web2_telegram_not_connected");
     assert.equal(conflict.body.error, "No Telegram bot is connected.");
-    assert.equal((await f1.state()).telegram?.state, "disconnected");
+    // Immediately after the 409, BEFORE any later GET, the cached snapshot is already disconnected.
+    assert.equal(f1.cachedSnapshot().telegram?.state, "disconnected");
     const after409 = await f1.send("telegram-connect", {
       botToken: botAToken,
       requestId: "f".repeat(32),
-      baseGeneration: 3,
+      baseGeneration: 4,
     });
     assert.equal(after409.telegram?.state, "connected");
-    assert.equal(after409.telegram?.generation, 4);
+    assert.equal(after409.telegram?.generation, 5);
   } finally {
     await f1.close();
+  }
+
+  // 1b. "Check again" after a cut connection checks whether the bot now serves
+  //     another site and refuses to overwrite that webhook without explicit takeOver.
+  const fCut = await hostedWizardFixture({ publishing: true, scriptedInstallation: true });
+  fCut.telegram.bots.set(botAToken, { id: "9611969577", username: "missing_alpha" });
+  try {
+    await driveToLive(fCut);
+    const reqId = "2".repeat(32);
+    fCut.telegram.setWebhookFailOnce = true;
+    const cut = await fCut.send("telegram-connect", {
+      botToken: botAToken,
+      requestId: reqId,
+      baseGeneration: 0,
+    });
+    assert.equal(cut.outcome?.state, "unconfirmed");
+    assert.equal(cut.telegram?.state, "pending");
+
+    // Meanwhile the bot was connected to another community.
+    const otherWebhook = "https://other-site.example/api/telegram/webhook";
+    fCut.telegram.webhooks.set("9611969577", otherWebhook);
+    const setsBeforeCheck = fCut.telegram.calls.filter((c) => c.method === "setWebhook").length;
+
+    const checked = await fCut.send("telegram-check", { requestId: reqId });
+    assert.equal(checked.outcome?.action, "telegram-check");
+    assert.equal(checked.outcome?.state, "in-use");
+    assert.equal((checked.outcome as { otherWebhook?: string }).otherWebhook, "other-site.example");
+    assert.equal(fCut.telegram.calls.filter((c) => c.method === "setWebhook").length, setsBeforeCheck);
+    assert.equal(fCut.telegram.webhooks.get("9611969577"), otherWebhook);
+
+    // Replaying telegram-connect without takeOver also refuses without overwriting.
+    const replay = await fCut.send("telegram-connect", {
+      botToken: botAToken,
+      requestId: reqId,
+      baseGeneration: 0,
+    });
+    assert.equal(replay.outcome?.state, "in-use");
+    assert.equal(fCut.telegram.calls.filter((c) => c.method === "setWebhook").length, setsBeforeCheck);
+    assert.equal(fCut.telegram.webhooks.get("9611969577"), otherWebhook);
+
+    // Only with the owner's explicit takeOver does Check again take over the webhook.
+    const taken = await fCut.send("telegram-check", { requestId: reqId, takeOver: true });
+    assert.equal(taken.outcome?.action, "telegram-check");
+    assert.equal(taken.outcome?.state, "connected");
+    assert.equal(taken.telegram?.state, "connected");
+    assert.equal(fCut.telegram.calls.filter((c) => c.method === "setWebhook").length, setsBeforeCheck + 1);
+    assert.equal(
+      fCut.telegram.webhooks.get("9611969577"),
+      `https://${fCut.communityHostname}/api/telegram/webhook`,
+    );
+  } finally {
+    await fCut.close();
   }
 
   // 2. drainPendingCleanups with a retired generation's token file missing:

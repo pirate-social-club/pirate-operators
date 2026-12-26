@@ -42,15 +42,21 @@ class ComposeSteps(WriterSteps):
                 size += (Path(folder) / name).lstat().st_size
         manifest = self.inbox / "release-build-manifest.json"
         this_release = json.loads(manifest.read_bytes())["sourceHead"] if manifest.is_file() else None
-        done = self.node("web2-host-compose-cli.ts", "--action", "return-place", "--request", self.request("return-place", {
-            "opened": str(opened), "copySha256": self.c["returning"]["copySha256"], "state": str(self.state), "keys": str(self.keys),
-            "setup": str(self.root), "hostname": self.c["hostname"], "serverIpv4": self.c["serverIpv4"], "oldServer": typed,
-            "migrationPlan": str(Path(self.done["tools"]) / "migration-plan.json"),
-            **({"sourceHead": this_release} if this_release else {}),
-            **({"rpcUrl": self.c["returning"]["rpcUrl"]} if "rpcUrl" in self.c["returning"] else {}),
-            **({"hnsHostname": self.c["hnsHostname"]} if "hnsHostname" in self.c else {})}), seconds=900 + size // SLOWEST_DISK)
+        try:
+            done = self.node("web2-host-compose-cli.ts", "--action", "return-place", "--request", self.request("return-place", {
+                "opened": str(opened), "copySha256": self.c["returning"]["copySha256"], "state": str(self.state), "keys": str(self.keys),
+                "setup": str(self.root), "hostname": self.c["hostname"], "serverIpv4": self.c["serverIpv4"], "oldServer": typed,
+                "migrationPlan": str(Path(self.done["tools"]) / "migration-plan.json"),
+                **({"sourceHead": this_release} if this_release else {}),
+                **({"hnsHostname": self.c["hnsHostname"]} if "hnsHostname" in self.c else {})}), seconds=900 + size // SLOWEST_DISK)
+        except Stop as stop:
+            if stop.report.get("reason") == "community_return_chain_unreadable":
+                raise Stop("return_chain_unreadable",
+                           next="The site's chain provider did not answer for network 6343; nothing was placed and the opened copy was kept.")
+            raise
         if "otherRelease" in done:
-            raise Stop("return_other_release", copyRelease=done["otherRelease"]["copy"] or "unknown",
+            raise Stop("return_other_release",
+                       copyRelease=done["otherRelease"]["copy"] or done["otherRelease"].get("copyState") or "missing",
                        thisRelease=this_release or "unknown",
                        remedy="Nothing is in place yet. The opened copy, with every key of the community in the clear, is still on this server. "
                               "Delete it with the command in deleteCopy. Then send the copy to an empty server and run setup there with the "

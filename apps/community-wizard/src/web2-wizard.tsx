@@ -1465,14 +1465,17 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const entered = telegramToken().trim();
     const tg = telegram();
     const pendingId = pendingTelegram();
-    const confirming = confirmsTelegramSave(telegramSave());
+    const confirming = confirmsTelegramSave(telegramSave()) || (takeOver && !entered && telegramPending());
     // The optional step ends on the finished page, any other save in Settings.
     if (!telegramStep()) setSettingsOpen(true);
     setTelegramError(undefined);
     // Only an answer leaves this page, whatever a fresh state says.
     setTelegramScreen("connect");
     if (confirming) {
-      const outcome = await telegramAct("telegram-check", pendingId ? { requestId: pendingId } : {});
+      const outcome = await telegramAct("telegram-check", {
+        ...(pendingId ? { requestId: pendingId } : {}),
+        ...(takeOver ? { takeOver: true } : {}),
+      });
       if (!outcome) return;
       if (outcome.state === "connected") {
         clearPendingTelegramRequest();
@@ -1484,6 +1487,8 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
         } else {
           setTelegramScreen("live");
         }
+      } else if (outcome.state === "in-use") {
+        setTelegramError({ message: "", settled: true, otherWebhook: outcome.otherWebhook });
       } else if (outcome.state === "not-saved") {
         clearPendingTelegramRequest();
         setPendingTelegram(null);

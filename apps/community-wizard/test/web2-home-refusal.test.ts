@@ -17,6 +17,7 @@ import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { runOwnedCommand, type OwnedCommandInput } from "../../../deploy/linux/backend-command.ts";
 import { otherSites } from "../../../deploy/linux/community-return-other-site.ts";
+import { CommunityError } from "../../../packages/community/common.ts";
 import { createWizardServer } from "../server/http.ts";
 import type { Web2Setup } from "../server/web2-setup.ts";
 
@@ -112,4 +113,34 @@ test("the refusals of a return say what to do about the old server", async (t) =
     refusal = async () => assert.fail(code);
     assert.match(await said(code), text);
   }
+  refusal = async () => {
+    throw new CommunityError("community_return_other_release", 409, {
+      copyRelease: "4".repeat(40),
+      thisRelease: "5".repeat(40),
+    });
+  };
+  assert.equal(
+    await said("community_return_other_release"),
+    `This server runs release ${"5".repeat(40)}, not the lost server’s ${"4".repeat(40)}. Nothing changed. Stop and ask the administrator.`,
+  );
+  refusal = async () => {
+    throw new CommunityError("community_return_other_release", 409, {
+      copyRelease: "missing",
+      thisRelease: "5".repeat(40),
+    });
+  };
+  assert.equal(
+    await said("community_return_other_release"),
+    `This server runs release ${"5".repeat(40)}, and the copy’s release note is missing. Nothing changed. Stop and ask the administrator.`,
+  );
+  refusal = async () => {
+    throw new CommunityError("community_return_other_release", 409, {
+      copyRelease: "damaged",
+      thisRelease: "5".repeat(40),
+    });
+  };
+  assert.equal(
+    await said("community_return_other_release"),
+    `This server runs release ${"5".repeat(40)}, and the copy’s release note is damaged. Nothing changed. Stop and ask the administrator.`,
+  );
 });

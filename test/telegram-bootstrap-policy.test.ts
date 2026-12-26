@@ -650,13 +650,46 @@ test("an upgrade passes over a bot connection Telegram has not confirmed, and ke
   await act("telegram-connect", connection);
   const connected = await upgrade("connected");
   assert("botId" in connected && connected.botId === TEST_BOT_ID);
-  // Missing bot files stop the upgrade before the owner is asked.
+  // Missing, empty, or foreign secret files count as not connected across
+  // Settings, /v1/active, and the upgrade so an update is not refused.
   const site = await openInstalledCommunityTelegram(f.stateRoot, f.binding, { transport });
-  const file = site.setup.generationTokenPath(connected.generation);
+  const tokenFile = site.setup.generationTokenPath(connected.generation);
+  const secretFile = site.setup.generationSecretPath(connected.generation);
   await site.close();
-  await rename(file, file + ".aside");
-  await assert.rejects(installedTelegram(f.stateRoot), /web2_upgrade_telegram_custody/);
-  await rename(file + ".aside", file);
+  const savedToken = await readFile(tokenFile);
+  const savedSecret = await readFile(secretFile);
+  for (const [file, bad, restore] of [
+    [tokenFile, null, savedToken],
+    [tokenFile, "", savedToken],
+    [tokenFile, TEST_BOT_CREDENTIAL.replace(TEST_BOT_ID, "1234567") + "\n", savedToken],
+    [secretFile, null, savedSecret],
+    [secretFile, "", savedSecret],
+    [secretFile, "wrong\n", savedSecret],
+  ] as const) {
+    if (bad === null) await rename(file, file + ".aside");
+    else await writeFile(file, bad, { mode: 0o600 });
+    try {
+      const expected = await installedTelegram(f.stateRoot);
+      assert.deepEqual(expected, { disconnected: true, generation: connected.generation });
+      const opened = await openUpgradeTelegram(
+        { serviceConfigurationFile, controlDirectory, lease, trust, policies: [policy], expected },
+        { transport },
+      );
+      assert(opened);
+      try {
+        const active = await fetchCommunityTelegramSocket(
+          opened.socketPath,
+          new Request("https://telegram.internal/v1/active"),
+        );
+        assert.equal(active.status, 404);
+      } finally {
+        await opened.close();
+      }
+    } finally {
+      if (bad === null) await rename(file + ".aside", file);
+      else await writeFile(file, restore, { mode: 0o600 });
+    }
+  }
   down = true;
   await act("telegram-disconnect", { baseGeneration: connected.generation });
   assert.deepEqual(await upgrade("disconnecting"), { disconnected: true, generation: connected.generation });

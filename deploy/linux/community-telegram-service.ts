@@ -1,7 +1,10 @@
 import { timingSafeEqual } from "node:crypto";
 import { httpsOrigin } from "../../packages/community/manifest-core.ts";
 import { privateFile } from "./backend-state.ts";
-import type { Web2TelegramSetup } from "../../apps/community-wizard/server/web2-telegram-setup.ts";
+import {
+  hasValidTelegramGenerationFiles,
+  type Web2TelegramSetup,
+} from "../../apps/community-wizard/server/web2-telegram-setup.ts";
 
 export const DEFAULT_TELEGRAM_UPSTREAM_ORIGIN = "https://api.telegram.org";
 export const TELEGRAM_PROXY_ERROR_HEADER = "x-pirate-telegram-proxy-error";
@@ -91,28 +94,21 @@ export function communityTelegramService(input: CommunityTelegramServiceInputs) 
       ) {
         return localRefusal("telegram_not_connected", 404);
       }
-      let tokenBuf: Buffer | null = null;
-      let secretBuf: Buffer | null = null;
+      let valid = false;
       try {
-        try {
-          tokenBuf = await readPrivateSecret(
-            input.setup.generationTokenPath(view.generation),
-          );
-          secretBuf = await readPrivateSecret(
-            input.setup.generationSecretPath(view.generation),
-          );
-        } catch {
-          return localRefusal("telegram_proxy_unavailable", 503);
-        }
-        if (!tokenBuf || !secretBuf) {
-          return localRefusal("telegram_not_connected", 404);
-        }
-        if (!tokenBuf.toString("utf8").startsWith(`${view.botId}:`)) {
-          return localRefusal("telegram_proxy_unavailable", 503);
-        }
-      } finally {
-        tokenBuf?.fill(0);
-        secretBuf?.fill(0);
+        valid = await hasValidTelegramGenerationFiles({
+          state: view.state,
+          botId: view.botId,
+          username: view.username,
+          generation: view.generation,
+          tokenPath: input.setup.generationTokenPath(view.generation),
+          secretPath: input.setup.generationSecretPath(view.generation),
+        });
+      } catch {
+        return localRefusal("telegram_proxy_unavailable", 503);
+      }
+      if (!valid) {
+        return localRefusal("telegram_not_connected", 404);
       }
       return Response.json(
         {

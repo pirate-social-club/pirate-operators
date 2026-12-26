@@ -1334,10 +1334,16 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
       await keep("returned/site.json", site);
     }
     // Cut after settling, before the plan.
-    // Same tables, different recorded release commit in state/returned: refused before settling or changing Telegram.
+    // Same tables, different recorded release commit in state/returned: refused before settling or changing Telegram, naming both releases.
     await mkdir(join(state, "returned/state/service"), { recursive: true, mode: 0o700 });
     await keep("returned/state/service/web2-local-installation.json", { release: { body: { sourceHead: "4".repeat(40) } } });
-    await assert.rejects(finish({ sourceHead: "5".repeat(40) }), /community_return_other_release/);
+    await assert.rejects(finish({ sourceHead: "5".repeat(40) }), (error: unknown) => {
+      const err = error as { code?: string; status?: number; details?: Record<string, unknown> };
+      assert.equal(err.code, "community_return_other_release");
+      assert.equal(err.status, 409);
+      assert.deepEqual(err.details, { copyRelease: "4".repeat(40), thisRelease: "5".repeat(40) });
+      return true;
+    });
     assert.deepEqual(digests(), oldDigests);
     assert.equal(await readFile(botFile, "utf8"), bot);
     await blocked();
@@ -1369,7 +1375,7 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     assert.equal(replacedWithWarn.digest, nativeDigest(JSON.parse(firstPlan)));
     assert.equal(replacedWithWarn.replaced, true);
     assert.deepEqual(replacedWithWarn.releaseWarning, {
-      copyRelease: "unknown",
+      copyRelease: "missing",
       thisRelease: "5".repeat(40),
       copyReleaseSha256: livePlan.releaseSha256,
       thisReleaseSha256: returnedPlan.releaseSha256,

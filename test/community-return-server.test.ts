@@ -45,12 +45,13 @@ test("setup brings a copy back as root and the service account, in the folders t
   await once(names, "listening");
   t.after(() => names.close());
   await writeFile(join(top, "resolv.conf"), "nameserver 127.0.0.77\n");
+  let chain = 6343;
   const rpc = createServer(async (request, response) => {
     let text = "";
     for await (const part of request) text += part;
     const { id, method } = JSON.parse(text) as { id: number; method: string };
     response.setHeader("content-type", "application/json");
-    response.end(JSON.stringify({ jsonrpc: "2.0", id, result: "0x" + (method === "eth_chainId" ? 6343 : 5).toString(16) }));
+    response.end(JSON.stringify({ jsonrpc: "2.0", id, result: "0x" + (method === "eth_chainId" ? chain : 5).toString(16) }));
   });
   await new Promise<void>((done) => rpc.listen(0, "127.0.0.1", done));
   t.after(() => { rpc.close(); rpc.closeAllConnections(); });
@@ -147,6 +148,13 @@ exec unshare --mount bash -ec '
   assert.deepEqual([named.error, named.old, named.chosen], ["return_other_name", "club.18p", "other.18p"]);
   assert.deepEqual(await next.setup(choices, "203.0.113.6"),
     { error: "command_failed", command: "web2-host-compose-cli.ts", exit: 1, reason: "community_return_old_server_not_confirmed" });
+  chain = 1;
+  const chainStopped = await next.setup(choices, OLD);
+  assert.equal(chainStopped.error, "return_chain_unreadable");
+  assert.match(String(chainStopped.next), /6343.*opened copy was kept/);
+  assert.deepEqual([await readdir(join(next.state, "maintenance")), await readdir(join(next.root, "public")), await readdir(join(next.keys, "roles"))], [[], [], []]);
+  assert.deepEqual(await readdir(join(next.lib, "pirate-web2-return")), [SITE], "the opened copy stays when the chain provider fails");
+  chain = 6343;
   assert.deepEqual(await next.setup(choices, OLD), reached, "the same opened copy, with the right address");
   assert.deepEqual(await readdir(join(next.lib, "pirate-web2-return")), [], "the opened copy is gone");
 

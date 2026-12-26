@@ -3,11 +3,11 @@ import { readdir, readFile } from "node:fs/promises";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
 import type { D1Database } from "@cloudflare/workers-types";
-import { createPublicClient, http, keccak256, type Address } from "viem";
+import { createPublicClient, http, type Address } from "viem";
 import { createJSON, privateDirectory } from "./backend-state.ts";
-import { copiedRelease, placeCommunityReturn, returnedHost } from "./community-return-files.ts";
+import { copiedReleaseNote, placeCommunityReturn, returnedHost } from "./community-return-files.ts";
 import { returnedDatabase, type ReturnedSite } from "./community-return-finish.ts";
-import { copiedContracts, copiedLearning, copiedNames, copiedSpeechUnits, returnedRedirect } from "./community-return-names.ts";
+import { copiedLearning, copiedNames, copiedSpeechUnits, returnedRedirect } from "./community-return-names.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { checkReturnRelease, readReturnedPlan, type CommunityReturn, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
@@ -25,8 +25,6 @@ export interface PlaceReturn {
   migrationPlan: string;
   /** The commit of the release that setup installs. */
   sourceHead?: string;
-  /** Optional alternate chain RPC provider for the same network when the lost site's is gone. */
-  rpcUrl?: string;
   /** The Handshake name in the choices file. */
   hnsHostname?: string;
 }
@@ -34,34 +32,30 @@ export interface PlaceReturn {
 const SENT = "copy-sha256";
 const LIMIT = 16 * 1024 ** 2;
 
-function returnRpcUrl(raw: string): string {
-  let url: URL;
-  try { url = new URL(raw); } catch { assert.fail("community_return_rpc_invalid"); }
-  const local = url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-  assert((url.protocol === "https:" || local) && !url.username && !url.password && !url.search && !url.hash,
-    "community_return_rpc_invalid");
-  return raw;
-}
-
 export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, "addresses" | "port" | "timeoutMs"> = {}) {
   // The receiving script wrote it. A choices file of an earlier return names another one.
   const sent = await readFile(join(input.opened, SENT), "utf8").catch(() => "");
   assert(sent.trim() === input.copySha256, "community_return_other_copy");
-  const copyRelease = await copiedRelease(input.opened);
+  const releaseNote = await copiedReleaseNote(input.opened);
+  const copyReleaseState = releaseNote.state === "ok" ? undefined : releaseNote.state;
   const db = openSqliteD1(await returnedDatabase(join(input.opened, "state/data/db")));
   let release;
-  let returnedOriginal: string | undefined;
   try {
     const d1 = db as unknown as D1Database;
     release = await checkReturnRelease(
       d1,
       JSON.parse(await readFile(input.migrationPlan, "utf8")) as ReturnMigrationPlan,
-      { copyRelease, thisRelease: input.sourceHead },
+      { copyRelease: releaseNote.commit, copyReleaseState, thisRelease: input.sourceHead },
     );
-    if (!release.ok) return { otherRelease: { copy: copyRelease } };
-    if (input.rpcUrl !== undefined) returnedOriginal = (await readReturnedPlan(d1)).original;
+    if (!release.ok) {
+      return {
+        otherRelease: {
+          copy: releaseNote.commit,
+          ...(copyReleaseState ? { copyState: copyReleaseState } : {}),
+        },
+      };
+    }
   } finally { db.close(); }
-  const overrideRpcUrl = input.rpcUrl !== undefined ? returnRpcUrl(input.rpcUrl) : undefined;
   const names = await copiedNames(input.opened), speechUnits = await copiedSpeechUnits(input.opened),
     learning = await copiedLearning(input.opened);
   if (names.hns && input.hnsHostname !== undefined && input.hnsHostname !== names.hns.name) return { otherName: names.hns.name };
@@ -85,29 +79,17 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   let site = saved;
   // Before anything is placed, so that the counts are compared after some time.
   if (!site) {
-    const contracts = overrideRpcUrl ? await copiedContracts(input.opened, returnedOriginal!) : [];
-    const client = createPublicClient({ transport: http(overrideRpcUrl ?? host.rpcTransportUrl, { timeout: 20_000, retryCount: 2 }) });
+    const client = createPublicClient({ transport: http(host.rpcTransportUrl, { timeout: 20_000, retryCount: 2 }) });
     const drawing = await drawingAddress(join(input.opened, "keys"));
     let accounts: ReturnedSite["accounts"];
-    let contractsOk = true;
     try {
       assert(await client.getChainId() === 6343);
-      for (const contract of contracts) {
-        const code = await client.getCode({ address: contract.address });
-        if (!code || code === "0x" || (contract.codeHash && keccak256(code).toLowerCase() !== contract.codeHash.toLowerCase())) {
-          contractsOk = false;
-          break;
-        }
-      }
-      if (contractsOk) {
-        accounts = Object.fromEntries(await Promise.all(Object.entries({ ...identities.addresses, ...(drawing ? { drawing } : {}) })
-          .map(async ([name, address]) => [name, { address, transactions: await client.getTransactionCount({ address: address as Address }) }])));
-      }
+      accounts = Object.fromEntries(await Promise.all(Object.entries({ ...identities.addresses, ...(drawing ? { drawing } : {}) })
+        .map(async ([name, address]) => [name, { address, transactions: await client.getTransactionCount({ address: address as Address }) }])));
     } catch {
       throw new Error("community_return_chain_unreadable"); // An RPC error can quote its address.
     }
-    assert(contractsOk, "community_return_chain_contracts_mismatch");
-    site = { schema: "pirate.community-return-site/1", hostname: input.hostname, own, old, readAt: Date.now(), accounts: accounts! };
+    site = { schema: "pirate.community-return-site/1", hostname: input.hostname, own, old, readAt: Date.now(), accounts };
   }
   const placed = await placeCommunityReturn(input);
   await privateDirectory(returned);

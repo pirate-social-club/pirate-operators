@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import type { D1Database } from "@cloudflare/workers-types";
+import { CommunityError } from "../../packages/community/common.ts";
 import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { web2NativeOriginal, type Web2NativeOriginal } from "../../packages/community/web2-native-business-binding.ts";
 import { join } from "node:path";
@@ -39,8 +40,9 @@ export interface ReturnMigrationPlan {
   migrations: { name: string; sha256: string }[];
   web2Schema: Web2SchemaPlan;
 }
+export type CopyReleaseNoteState = "missing" | "damaged";
 export interface ReturnReleaseWarning {
-  copyRelease: string;
+  copyRelease: CopyReleaseNoteState;
   thisRelease: string;
   copyReleaseSha256?: string;
   thisReleaseSha256?: string;
@@ -48,8 +50,15 @@ export interface ReturnReleaseWarning {
 export interface ReturnReleaseCheck {
   ok: boolean;
   copyRelease: string | null;
+  copyReleaseState?: CopyReleaseNoteState;
   thisRelease: string | null;
   warning?: ReturnReleaseWarning;
+}
+export function otherReleaseError(check: Pick<ReturnReleaseCheck, "copyRelease" | "copyReleaseState" | "thisRelease">) {
+  return new CommunityError("community_return_other_release", 409, {
+    copyRelease: check.copyRelease ?? check.copyReleaseState ?? "missing",
+    thisRelease: check.thisRelease ?? "unknown",
+  });
 }
 const COMMIT = /^[a-f0-9]{40}$/;
 const commitOrNull = (value: string | null | undefined) =>
@@ -118,38 +127,42 @@ export async function madeByRelease(db: D1Database, plan: ReturnMigrationPlan) {
 }
 
 /** Both host setup and the final cutover use this check. Another release is
- * refused also when both have the same tables. A copy without the release
- * note is not refused for that; it warns and names both releases. */
+ * refused also when both have the same tables. A copy with a missing or damaged
+ * release note is not refused for that; it warns and names both releases. */
 export async function checkReturnRelease(
   db: D1Database,
   plan: ReturnMigrationPlan,
-  releases?: { copyRelease?: string | null; thisRelease?: string | null },
+  releases?: { copyRelease?: string | null; copyReleaseState?: CopyReleaseNoteState; thisRelease?: string | null },
 ): Promise<ReturnReleaseCheck> {
   const copyRelease = commitOrNull(releases?.copyRelease);
+  const copyReleaseState: CopyReleaseNoteState | undefined =
+    copyRelease === null ? (releases?.copyReleaseState ?? "missing") : undefined;
   const thisRelease = commitOrNull(releases?.thisRelease);
   if (releases?.thisRelease !== undefined && releases.thisRelease !== null && thisRelease === null) {
-    return { ok: false, copyRelease, thisRelease: null };
+    return { ok: false, copyRelease, ...(copyReleaseState ? { copyReleaseState } : {}), thisRelease: null };
   }
   if (!await madeByRelease(db, plan)) {
-    return { ok: false, copyRelease, thisRelease };
+    return { ok: false, copyRelease, ...(copyReleaseState ? { copyReleaseState } : {}), thisRelease };
   }
   if (copyRelease !== null && thisRelease !== null && copyRelease !== thisRelease) {
     return { ok: false, copyRelease, thisRelease };
   }
   if (copyRelease === null && thisRelease !== null) {
     const copyReleaseSha256 = await storedReleaseSha256(db);
+    const noteState = copyReleaseState!;
     return {
       ok: true,
       copyRelease: null,
+      copyReleaseState: noteState,
       thisRelease,
       warning: {
-        copyRelease: "unknown",
+        copyRelease: noteState,
         thisRelease,
         ...(copyReleaseSha256 ? { copyReleaseSha256, thisReleaseSha256: plan.releaseSha256 } : {}),
       },
     };
   }
-  return { ok: true, copyRelease, thisRelease };
+  return { ok: true, copyRelease, ...(copyReleaseState ? { copyReleaseState } : {}), thisRelease };
 }
 
 /** Put the plan that the owner just signed in the place of the old machine's.
@@ -161,8 +174,10 @@ export async function replaceReturnedPlan(input: {
   /** The original that this machine's setup wrote and signed. */
   plan: string;
   migrationPlan: ReturnMigrationPlan;
-  /** The commit recorded in the copy, or null if the copy lacked the note. */
+  /** The commit recorded in the copy, or null if the copy lacked a readable note. */
   copyRelease?: string | null;
+  /** Whether a missing commit came from an absent or damaged note. */
+  copyReleaseState?: CopyReleaseNoteState;
   /** The commit of this server's release. */
   thisRelease?: string | null;
   hostFingerprint: string;
@@ -200,9 +215,10 @@ export async function replaceReturnedPlan(input: {
   // Setup compared this before it placed the copy. The first start does too, but by then the old plan would be gone.
   const release = await checkReturnRelease(db, migrationPlan, {
     copyRelease: input.copyRelease,
+    copyReleaseState: input.copyReleaseState,
     thisRelease: input.thisRelease,
   });
-  assert(release.ok, "community_return_other_release");
+  if (!release.ok) throw otherReleaseError(release);
 
   const triggers = (await db.prepare(`SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND name IN (?,?) ORDER BY name`)
     .bind(...TRIGGERS).all<{ name: string; sql: string }>()).results;

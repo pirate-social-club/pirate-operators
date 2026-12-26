@@ -191,18 +191,29 @@ test("public report metadata is opt-in for community, post and slug reads", asyn
         return ((await response.json()) as { telegramBot?: string }).telegramBot;
       };
       assert.equal(await feedBot(), "@harborlightsbot");
-      // If state.json says connected while either secret file is missing, /v1/active
-      // returns 404 and the site hides the bot everywhere.
-      await unlink(secretPath(7));
-      assert.equal((await host(new Request("https://telegram.internal/v1/active"))).status, 404);
-      assert.equal(await community(telegram), plain);
-      assert.equal(await feedBot(), undefined);
-      await writeFile(secretPath(7), "PublicReportWebhookSecret_0123456789abcdef0\n", { mode: 0o600 });
-      await chmod(secretPath(7), 0o600);
-      await unlink(tokenPath(7));
-      assert.equal((await host(new Request("https://telegram.internal/v1/active"))).status, 404);
-      assert.equal(await community(telegram), plain);
-      assert.equal(await feedBot(), undefined);
+      // If state.json says connected while either secret file is missing, empty, or
+      // foreign/invalid, /v1/active returns 404 and the site hides the bot everywhere.
+      const goodToken = "9121969577:PublicReportFixtureToken_0123456789\n";
+      const goodSecret = "PublicReportWebhookSecret_0123456789abcdef0\n";
+      for (const [path, bad, restore] of [
+        [secretPath(7), null, goodSecret],
+        [secretPath(7), "", goodSecret],
+        [secretPath(7), "wrong-secret\n", goodSecret],
+        [tokenPath(7), null, goodToken],
+        [tokenPath(7), "", goodToken],
+        [tokenPath(7), "9999999999:ForeignReportFixtureToken_0123456789\n", goodToken],
+      ] as const) {
+        if (bad === null) await unlink(path);
+        else {
+          await writeFile(path, bad, { mode: 0o600 });
+          await chmod(path, 0o600);
+        }
+        assert.equal((await host(new Request("https://telegram.internal/v1/active"))).status, 404);
+        assert.equal(await community(telegram), plain);
+        assert.equal(await feedBot(), undefined);
+        await writeFile(path, restore, { mode: 0o600 });
+        await chmod(path, 0o600);
+      }
       bot = { ...bot, state: "disconnecting" };
       assert.equal(await community(telegram), plain);
       bot = { state: "disconnected", generation: 7 };

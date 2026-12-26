@@ -2,10 +2,9 @@ import assert from "node:assert/strict";
 import { X509Certificate } from "node:crypto";
 import { lstat, mkdir, readdir, readFile, rm } from "node:fs/promises";
 import { join } from "node:path";
-import type { Address, Hex } from "viem";
 import { hash } from "./backend-state.ts";
 import { spkiSha256OfCertificate } from "./hns-redirect-entrance.ts";
-import { canonicalPublicKeyIdentity, readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
+import { readPrivateJSON, verifyRecord, type SignedRecord, type TrustAnchor } from "./installed-records.ts";
 import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 import { certificateFits, createRedirectLeaf, hostRedirect, redirectRecords } from "./web2-host-keys.ts";
 import { readWeb2HostIssuerPublic } from "./web2-host-issuer.ts";
@@ -42,72 +41,6 @@ async function copiedPolicy(opened: string) {
 
 /** The speech units that upgrades raised. Setup's own files know only the first ones. */
 export const copiedSpeechUnits = async (opened: string) => policySpeechUnits((await copiedPolicy(opened)).policy);
-
-export interface CopiedContract {
-  address: Address;
-  codeHash?: Hex;
-}
-const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
-const ZERO_ADDRESS = /^0x0{40}$/;
-const HASH32 = /^0x[0-9a-fA-F]{64}$/;
-const ZERO_HASH32 = /^0x0{64}$/;
-const validAddress = (value: unknown): Address | undefined =>
-  typeof value === "string" && ADDRESS.test(value) && !ZERO_ADDRESS.test(value)
-    ? (value.toLowerCase() as Address) : undefined;
-const validHash = (value: unknown): Hex | undefined =>
-  typeof value === "string" && HASH32.test(value) && !ZERO_HASH32.test(value)
-    ? (value.toLowerCase() as Hex) : undefined;
-
-/** The signed contract addresses and runtime code hashes that an alternate
- * chain provider must serve before a copy is placed. */
-export async function copiedContracts(opened: string, originalJson: string): Promise<CopiedContract[]> {
-  const { trust, policy } = await copiedPolicy(opened);
-  let parsed: { record?: SignedRecord<unknown>; trust?: TrustAnchor };
-  try {
-    parsed = JSON.parse(originalJson) as { record?: SignedRecord<unknown>; trust?: TrustAnchor };
-  } catch {
-    assert.fail("community_return_copy_incomplete");
-  }
-  assert(parsed?.record && typeof parsed.record === "object", "community_return_copy_incomplete");
-  if (parsed.trust) {
-    assert(canonicalPublicKeyIdentity(parsed.trust) === canonicalPublicKeyIdentity(trust), "community_return_copy_incomplete");
-  }
-  const verified = verifyRecord(parsed.record, trust) as {
-    draft?: {
-      deployment?: {
-        directoryProfile?: { chainId?: unknown; directory?: unknown; directoryCodeHash?: unknown };
-        posts?: { address?: unknown; runtimeCodeHash?: unknown };
-      };
-    };
-  };
-  const deployment = verified?.draft?.deployment;
-  const directory = validAddress(deployment?.directoryProfile?.directory);
-  const directoryCodeHash = validHash(deployment?.directoryProfile?.directoryCodeHash);
-  const posts = validAddress(deployment?.posts?.address);
-  const postsCodeHash = validHash(deployment?.posts?.runtimeCodeHash);
-  assert(
-    deployment?.directoryProfile?.chainId === 6343 && directory && directoryCodeHash && posts && postsCodeHash,
-    "community_return_copy_incomplete",
-  );
-  const byAddress = new Map<Address, Hex | undefined>();
-  const add = (addr: Address | undefined, codeHash?: Hex) => {
-    if (!addr) return;
-    if (!byAddress.has(addr) || (codeHash && !byAddress.get(addr))) byAddress.set(addr, codeHash);
-  };
-  add(directory, directoryCodeHash);
-  add(posts, postsCodeHash);
-  const practice = policy.privatePractice ?? policy.privatePracticeTemplate;
-  const danceSource = practice?.dance?.source;
-  if (danceSource) {
-    add(validAddress(danceSource.domain?.verifier), validHash(danceSource.pin?.runtimeCodeHash));
-    add(validAddress(danceSource.pin?.learningRecords), validHash(danceSource.pin?.learningRecordsRuntimeHash));
-    add(validAddress(danceSource.capturePolicy), validHash(danceSource.capturePolicyRuntimeHash));
-  }
-  add(validAddress(practice?.learning?.contract));
-  add(validAddress(practice?.learning?.karaokeOperator?.paymentToken));
-  add(validAddress(practice?.rewards?.profile?.token));
-  return [...byAddress.entries()].map(([address, codeHash]) => (codeHash ? { address, codeHash } : { address }));
-}
 
 /** What setup makes new for each site, although stored practice names a digest of it.
  * A Study lesson and its result name the release that the site had first. A Karaoke
