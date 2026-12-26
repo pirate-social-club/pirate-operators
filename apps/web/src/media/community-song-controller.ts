@@ -1215,6 +1215,13 @@ export class CommunitySongController {
         pending: null,
         editing: true,
       });
+    }, async (saved) => {
+      // Check before exclusive adopts the saved version, even on a second
+      // press. The form's chosen file may itself be a local replacement.
+      if (held && held.requestId === saved?.requestId && held.cover?.sha256 !== saved.cover?.sha256)
+        throw new SongFormError(
+          "The cover changed in another tab. Your choice is still here. Reopen the song to see the saved cover.",
+        );
     });
   }
   close() {
