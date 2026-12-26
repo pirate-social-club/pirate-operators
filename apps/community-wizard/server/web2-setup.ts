@@ -1,3 +1,4 @@
+import { requireRedirectName } from "../../../deploy/linux/shared-ingress.ts";
 import { supportsOrdinarySignIn } from "../../../packages/community/ordinary-sign-in.ts";
 import type { RenewalConsentView } from "./web2-renewal-consent.ts";
 import {
@@ -169,6 +170,32 @@ function inputAddress(value: unknown, role: "controller" | "publisher") {
   );
   return address(value.trim().toLowerCase());
 }
+function selectionRoles(body: Record<string, unknown>) {
+  return {
+    controller: inputAddress(body.controller, "controller"),
+    publisher: inputAddress(body.publisher, "publisher"),
+  };
+}
+
+// A partial primary choice must never fall through to a different origin.
+function hasPrimaryChoice(action: string, value: unknown) {
+  return value !== null && typeof value === "object" && (
+    Object.hasOwn(value, "hostnameMode") ||
+    ((action === "prepare" || action === "resume-prepare") && Object.hasOwn(value, "hostname"))
+  );
+}
+
+function primaryOrigin(body: Record<string, unknown>) {
+  insist(body.hostnameMode === "hns-primary", "hns_primary_selection_invalid");
+  try {
+    // Primary and redirect ingress use the same strict two-label name rules.
+    const hostname = requireRedirectName(body.hostname);
+    return { hostname, origin: httpsOrigin("https://" + hostname) };
+  } catch {
+    throw new CommunityError("hns_primary_selection_invalid");
+  }
+}
+
 export interface Web2WizardView {
   schema: "pirate.web2-wizard-view/1";
   revision: number;
@@ -1196,6 +1223,32 @@ export async function createWeb2Setup(
     delete body.revision;
     if (action === "selection-clear") return clearSelection(body);
     requireSelectedController(action, body);
+    // Check intent before any preflight or the error path that saves the journal.
+    if (action === "prepare" && hasPrimaryChoice(action, body)) {
+      exact(body, ["controller", "publisher", "noticeAccepted", "hostnameMode", "hostname"]);
+      insist(body.noticeAccepted === true, "pilot_notice_required", 409);
+      const { hostname, origin } = primaryOrigin(body);
+      const roles = selectionRoles(body);
+      const dns = input.dns?.snapshot();
+      // No existing request records primary evidence, even at the same URL.
+      insist(
+        !journal.request && !journal.hostedOrigin && !input.handshake &&
+          (ports?.expectedOrigin === undefined || ports.expectedOrigin === origin) &&
+          (dns?.serverHostname == null || dns.serverHostname === hostname) &&
+          (dns?.selection == null || dns.selection.hostname === hostname) &&
+          (dns?.verifiedHostname == null || dns.verifiedHostname === hostname),
+        "web2_original_selection_changed",
+        409,
+      );
+      insist(
+        roles.controller !== roles.publisher && (!serverPublisher || roles.publisher === serverPublisher.address),
+        "web2_server_publisher_changed",
+        409,
+      );
+      // Only independent primary proof for this origin and community could
+      // admit preparation. Neither DNS control nor a hosted receipt supplies it.
+      throw new CommunityError("hns_primary_trust_unavailable", 503);
+    }
     if (action === "identity-save") {
       insist(!journal.request && !Object.hasOwn(journal, "hostedOrigin") && journal.phase === "empty",
         "web2_original_selection_changed", 409);
@@ -1301,10 +1354,7 @@ export async function createWeb2Setup(
             origin: httpsOrigin(`https://${dnsState.verifiedHostname}`),
           };
         }
-        const roles = {
-          controller: inputAddress(body.controller, "controller"),
-          publisher: inputAddress(body.publisher, "publisher"),
-        };
+        const roles = selectionRoles(body);
         await requireVerifiedSpeech();
         await requireApprovalInputs();
         if (!journal.request) {
@@ -2254,6 +2304,8 @@ export async function createWeb2Setup(
   }
   const sendAction = (action: string, value: unknown) => {
     if (reopenRequired) return Promise.reject(new CommunityError("web2_original_unreadable", 503));
+    if (action !== "prepare" && hasPrimaryChoice(action, value))
+      return Promise.reject(new CommunityError("invalid_fields"));
     if (action === "signing-preflight") return runSigningPreflight(value);
     if (busy)
       return Promise.reject(new CommunityError("web2_revision_changed", 409));
@@ -2289,7 +2341,7 @@ export async function createWeb2Setup(
     publishingAttachment: publishing.attachment,
     send: sendAction,
     async sendWithTime(action: string, value: unknown) {
-      await refreshPublishingDelivery();
+      if (!hasPrimaryChoice(action, value)) await refreshPublishingDelivery();
       const view = await sendAction(action, value);
       return { view, serverTimeSeconds: snapshotTimes.get(view) ?? clock() };
     },

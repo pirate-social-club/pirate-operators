@@ -532,6 +532,8 @@ const web2Corrections: Record<string,string> = {
   web2_controller_not_selected: "This server is set up for a different wallet. Connect that wallet to continue.",
   web2_wallet_change_unavailable: "The wallet can’t be changed anymore. Continue with the wallet you connected.",
   web2_handshake_unavailable: "This site has no Handshake name configured.",
+  hns_primary_selection_invalid: "Choose a two-label Handshake name in lowercase.",
+  hns_primary_trust_unavailable: "Setup stopped because this server can’t independently verify the primary Handshake name.",
 };
 async function asset(res: ServerResponse, path: string, type: string) {
   const contents = await readFile(path);
