@@ -242,7 +242,7 @@ export class PublicResultStore {
       held = this.held(key, PUBLIC_RESULT_MAX_MS);
     if (held && !held.opened) return;
     const stamp = provedAt ?? verifiedAt,
-      floor = this.floors.get(key);
+      floor = this.floorOf(key, now);
     if (floor !== undefined && floor <= now && (stamp > now || floor > stamp)) return;
     if (
       held?.opened &&
@@ -365,6 +365,13 @@ export class PublicResultStore {
     return entry && age >= 0 && age <= max ? entry : undefined;
   }
 
+  private floorOf(key: string, now: number) {
+    const floor = this.floors.get(key);
+    if (floor === undefined || now - floor <= PUBLIC_RESULT_MAX_MS + LOST_MS) return floor;
+    this.floors.delete(key);
+    return undefined;
+  }
+
   private keep(key: string, entry: Entry) {
     // The second of two checks may end after a newer one.
     const now = this.now(),
@@ -372,7 +379,7 @@ export class PublicResultStore {
       existingTime = existing?.opened
         ? existing.provedAt ?? existing.verifiedAt
         : existing?.verifiedAt;
-    for (const time of [existingTime, this.floors.get(key)])
+    for (const time of [existingTime, this.floorOf(key, now)])
       // A time still to come is from before the clock went back.
       if (time !== undefined && time <= now && time > entry.verifiedAt) return;
     this.refusals.delete(key);

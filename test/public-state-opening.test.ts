@@ -8,10 +8,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { encodeFunctionData, getAbiItem, keccak256, toFunctionSelector, type Hex } from "viem";
+import { canonical, hashText } from "../packages/community/common.ts";
+import { preparePin } from "../packages/community/ipfs.ts";
 import { postsAbi } from "../packages/community/post-chain.ts";
 import { directoryV3Abi } from "../packages/community/web2-directory.ts";
 import { openPublicPage } from "../services/community-application.ts";
-import { loadCheckedState, saveCheckedState, type CheckedState } from "../services/public-checked-state.ts";
+import { loadCheckedState, lookedSongs, saveCheckedState, type CheckedState } from "../services/public-checked-state.ts";
+import { localSongs } from "../services/public-result-local.ts";
 import type { PublicResultStore } from "../services/public-result-store.ts";
 import { createPublicResults } from "../services/public-song-feed.ts";
 import { publishedClips } from "./fixtures/published-clips.ts";
@@ -25,7 +28,7 @@ const STATE_READS: string[] = [
 ];
 
 test("a restart opens on the saved page only as far as the chain confirms it", { timeout: 420_000 }, async (t) => {
-  const { f, ids, renewPolicy } = await publishedClips(4);
+  const { f, ids, owner, renewPolicy } = await publishedClips(4);
   t.after(f.close);
   const { env, db } = f.application,
     { communityId, postsContract, configurationRevision } = f.application.configuration(),
@@ -248,18 +251,61 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     await write(good);
   });
 
-  await t.test("a clip whose block this node does not have yet is left out but not forgotten", async () => {
+  await t.test("a clip whose block this node does not have yet checks afresh instead of hiding it, and is not forgotten", async () => {
     const good = await file(),
       ahead = { number: "9000000000", hash: `0x${"ab".repeat(32)}` as Hex };
     await write({ ...good, clips: [{ ...good.clips[0]!, block: ahead }, ...good.clips.slice(1)] });
     restart();
     assert.equal(await openPublicPage(env), "opened");
-    assert.deepEqual((await fromMemory()).clips, ids.slice(1));
+    assert.equal(store.peek(`clips:${communityId}:20`), undefined, "unknown clip block checks clips afresh");
+    assert.equal(store.peek(`refused:${communityId}:${ids[0]}`), undefined, "unknown clip block is never hidden");
+    const mem = await fromMemory();
+    assert.equal(mem.songs, 1);
+    assert.equal(mem.clips, undefined);
     await check();
     store.drop(`playback:${communityId}:${ids[0]}`);
     assert.equal(await save(), "saved");
     assert.deepEqual(listed(await file()), ids);
     await write(good);
+  });
+
+  await t.test("a saved state without looked lists or with shorter looked song entries is readable but checked afresh once", async () => {
+    const good = await file();
+    assert.ok(good.looked);
+    const { looked: _, ...legacy } = good;
+    await write(legacy);
+    assert.ok(await loadCheckedState(bucket, communityId, () => {}), "legacy state loads without fault");
+    restart();
+    assert.equal(await openPublicPage(env), "nothing");
+    await refused();
+    await check();
+    now += 10 * MINUTE;
+    await check();
+    assert.equal(await save(), "saved");
+    const withLooked = await file();
+    assert.ok(withLooked.looked);
+    restart();
+    assert.equal(await openPublicPage(env), "opened");
+    assert.deepEqual(await fromMemory(), { status: [200, 200, 200], songs: 1, clips: ids });
+    // Shorter `<postId>:<revision>` entries (without the local row hash) load without fault and check songs afresh once.
+    const shorter = {
+      ...withLooked,
+      looked: {
+        ...withLooked.looked,
+        songs: withLooked.looked.songs.map((entry) => entry.split(":").slice(0, 2).join(":")),
+      },
+    };
+    await write(shorter);
+    assert.ok(await loadCheckedState(bucket, communityId, () => {}), "shorter looked.songs entries load without fault");
+    restart();
+    await openPublicPage(env);
+    assert.equal(store.peek(`songs:${communityId}`), undefined, "shorter looked.songs entries check songs afresh once");
+    assert.equal((await fromMemory()).songs, undefined);
+    await check();
+    assert.equal(await save(), "saved");
+    restart();
+    assert.equal(await openPublicPage(env), "opened");
+    assert.deepEqual(await fromMemory(), { status: [200, 200, 200], songs: 1, clips: ids });
   });
 
   await t.test("without its full check an opened page is gone after 45 s", async () => {
@@ -352,6 +398,481 @@ test("a restart opens on the saved page only as far as the chain confirms it", {
     await db.prepare("UPDATE community_media SET state='withdrawn',body=json_set(body,'$.state','withdrawn') WHERE id=?").bind(id).run();
     assert.deepEqual((await fromMemory()).clips, ids.slice(0, 3));
     await db.prepare("UPDATE community_media SET state=?,body=? WHERE id=?").bind(row.state, row.body, id).run();
+  });
+
+  await t.test("a saved page that lacks a new song or video is not opened as complete after a restart or quiet night", async () => {
+    await check();
+    now += 10 * MINUTE;
+    await check();
+    assert.equal(await save(), "saved");
+    const baseline = await file();
+    assert.equal(baseline.songs.posts.length, 1);
+    assert.deepEqual(listed(baseline), ids);
+
+    // 1. A new song published before restart or quiet night (both indexed and unindexed).
+    const published = await f.publish(owner),
+      secondSong = (await db
+        .prepare("SELECT post_id FROM media_submissions WHERE submission_id=?")
+        .bind(published.submissionId)
+        .first<{ post_id: Hex }>())!.post_id;
+    const indexedCount = async () =>
+      (await db.prepare("SELECT COUNT(*) AS n FROM public_post_revisions WHERE post_id=?").bind(secondSong).first<{ n: number }>())!.n;
+    const feedPosts = async () => {
+      const res = await f.application.fetch("/api/feed");
+      assert.equal(res.status, 200);
+      const posts = ((await res.json()) as { posts: { manifest: { postId: string; title: string } }[] }).posts;
+      await settle();
+      return posts;
+    };
+    const feedIds = async () => (await feedPosts()).map((p) => p.manifest.postId);
+    // Indexed in D1 while R2 CheckedState still has only the first song.
+    assert.equal(await indexedCount(), 1);
+    restart();
+    await openPublicPage(env);
+    assert.equal(store.peek(`songs:${communityId}`), undefined, "indexed new song blocks opening songs");
+    assert.ok((await feedIds()).includes(secondSong), "first visit after restart shows indexed new song");
+    // Published in publication_jobs before the song index caught up.
+    await db.prepare("DELETE FROM public_post_revisions WHERE post_id=?").bind(secondSong).run();
+    await db.prepare("DELETE FROM chain_scan_state").run();
+    assert.equal(await indexedCount(), 0);
+    restart();
+    await openPublicPage(env);
+    assert.equal(store.peek(`songs:${communityId}`), undefined, "unindexed new song blocks opening songs");
+    assert.ok((await feedIds()).includes(secondSong), "first visit after restart shows unindexed new song");
+    assert.equal(await indexedCount(), 1);
+    // Quiet night (>10 min idle, same store) triggers wakePublicPage on first visit.
+    now += 15 * MINUTE;
+    assert.equal(store.peek(`songs:${communityId}`), undefined);
+    assert.ok((await feedIds()).includes(secondSong), "first visit after quiet night shows new song");
+
+    // 1a(i). Sequence (a): a v4 song indexed in public_post_revisions while held
+    // back by its catalogue check opens fast while held, then checks afresh once cleared.
+    await db.prepare("UPDATE publication_jobs SET phase='held' WHERE job_id=?").bind(published.jobId).run();
+    try {
+      now += 10 * MINUTE;
+      await check();
+      assert.equal(await save(), "saved");
+      const heldState = await file();
+      assert.equal(heldState.songs.posts.length, 1, "held v4 song is omitted from saved songs");
+      assert.ok(
+        heldState.looked?.songs.some((entry) => entry.startsWith(`${secondSong}:1:`)),
+        "held v4 song is recorded in looked.songs with its local row hash",
+      );
+      restart();
+      assert.equal(await openPublicPage(env), "opened");
+      assert.equal((await fromMemory()).songs, 1, "opens fast while held");
+      await db.prepare("UPDATE publication_jobs SET phase='catalog_confirm' WHERE job_id=?").bind(published.jobId).run();
+      restart();
+      await openPublicPage(env);
+      assert.equal(store.peek(`songs:${communityId}`), undefined, "newly cleared v4 song blocks opening songs");
+      assert.equal((await fromMemory()).songs, undefined);
+      const clearedIds = await feedIds();
+      assert.equal(clearedIds.length, 2);
+      assert.ok(clearedIds.includes(secondSong), "first visit after restart shows newly cleared song");
+
+      // 1a(ii). Sequence (b) part 1: a visible v4 song moving from catalog_confirm (open: 1)
+      // to published changes its local row hash; opening checks afresh instead of dropping it.
+      now += 10 * MINUTE;
+      await check();
+      assert.equal(await save(), "saved");
+      assert.equal((await file()).songs.posts.length, 2);
+      await db.prepare("UPDATE publication_jobs SET phase='published' WHERE job_id=?").bind(published.jobId).run();
+      restart();
+      await openPublicPage(env);
+      assert.equal(store.peek(`songs:${communityId}`), undefined, "catalog_confirm -> published blocks opening songs");
+      assert.equal((await fromMemory()).songs, undefined);
+      const publishedIds = await feedIds();
+      assert.equal(publishedIds.length, 2);
+      assert.ok(publishedIds.includes(secondSong), "first visit after restart keeps newly completed song");
+    } finally {
+      await db.prepare("UPDATE publication_jobs SET phase='published' WHERE job_id=?").bind(published.jobId).run();
+    }
+
+    // 1a(iii). Sequence (b) part 2: renaming a song on a two-song site changes its
+    // local row hash; opening checks afresh instead of dropping the renamed song.
+    now += 10 * MINUTE;
+    await check();
+    assert.equal(await save(), "saved");
+    assert.equal((await file()).songs.posts.length, 2);
+    await db
+      .prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,?)")
+      .bind(`publicSong:${communityId}:${secondSong}`, JSON.stringify({ title: "Renamed Song", titledAt: now }))
+      .run();
+    try {
+      restart();
+      await openPublicPage(env);
+      assert.equal(store.peek(`songs:${communityId}`), undefined, "renamed song blocks opening songs");
+      assert.equal((await fromMemory()).songs, undefined);
+      const renamedPosts = await feedPosts();
+      assert.equal(renamedPosts.length, 2);
+      assert.equal(
+        renamedPosts.find((p) => p.manifest.postId === secondSong)?.manifest.title,
+        "Renamed Song",
+        "first visit after restart shows the renamed song",
+      );
+    } finally {
+      await db.prepare("DELETE FROM karaoke_state WHERE key=?").bind(`publicSong:${communityId}:${secondSong}`).run();
+    }
+
+    // 1a(iv). Sequence (c): a saved song whose on-chain revision advances before D1
+    // indexes it is judged changed; opening checks afresh instead of dropping it.
+    now += 10 * MINUTE;
+    await check();
+    assert.equal(await save(), "saved");
+    assert.equal((await file()).songs.posts.length, 2);
+    const rev1Row = (await db
+        .prepare("SELECT author_id,manifest_json FROM public_post_revisions WHERE community_id=? AND post_id=? ORDER BY revision DESC LIMIT 1")
+        .bind(communityId, secondSong)
+        .first<{ author_id: Hex; manifest_json: string }>())!,
+      rev2Manifest = new TextEncoder().encode(
+        canonical({ ...(JSON.parse(rev1Row.manifest_json) as Record<string, unknown>), revision: 2, title: "Updated On Chain" }),
+      ),
+      rev2Pin = await preparePin(rev2Manifest, "application/json");
+    f.chain.contents.set(rev2Pin.uri.slice(7), rev2Manifest);
+    await send(web2Publisher, postsContract, encodeFunctionData({
+      abi: postsAbi,
+      functionName: "publishRevision",
+      args: [
+        communityId,
+        secondSong,
+        1n,
+        BigInt(configurationRevision),
+        rev1Row.author_id,
+        0,
+        rev2Pin.sha256,
+        rev2Pin.uri,
+      ],
+    }));
+    restart();
+    await openPublicPage(env);
+    assert.equal(store.peek(`songs:${communityId}`), undefined, "on-chain revision advance blocks opening songs");
+    assert.equal((await fromMemory()).songs, undefined);
+    const updatedPosts = await feedPosts();
+    assert.equal(updatedPosts.length, 2);
+    assert.equal(
+      updatedPosts.find((p) => p.manifest.postId === secondSong)?.manifest.title,
+      "Updated On Chain",
+      "first visit after restart shows the updated on-chain revision",
+    );
+
+    // Once withdrawn in D1, re-saving records it in looked; a ready on-chain video
+    // of the withdrawn song also opens fast after a restart without showing that clip.
+    await db
+      .prepare("INSERT OR REPLACE INTO karaoke_state(key,value) VALUES(?,?)")
+      .bind(`publicSong:${communityId}:${secondSong}`, JSON.stringify({ withdrawnAt: now }))
+      .run();
+    const sampleRow = (await db
+        .prepare("SELECT account_id,body FROM community_media WHERE id=?")
+        .bind(ids[0]!)
+        .first<{ account_id: string; body: string }>())!,
+      sample = JSON.parse(sampleRow.body) as {
+        readyAt: number;
+        expiresAt: number;
+        songKey: string;
+        publicSong: { postId: Hex; manifestSha256: Hex; durationSamples: number };
+        videoPost: { postId: Hex; authorId: Hex; manifest: { uri: string; sha256: Hex } };
+      },
+      sampleManifest = JSON.parse(
+        new TextDecoder().decode(f.chain.contents.get(sample.videoPost.manifest.uri.slice(7))!),
+      ) as Record<string, unknown>,
+      secondSongRow = (await db
+        .prepare("SELECT revision,manifest_sha256 FROM public_post_revisions WHERE community_id=? AND post_id=? ORDER BY revision DESC LIMIT 1")
+        .bind(communityId, secondSong)
+        .first<{ revision: number; manifest_sha256: Hex }>())!,
+      withdrawnClipId = crypto.randomUUID(),
+      withdrawnClipBytes = new TextEncoder().encode(`withdrawn song clip ${withdrawnClipId}`),
+      withdrawnClipPin = await preparePin(withdrawnClipBytes, "video/mp4"),
+      withdrawnClipVideo = {
+        uri: withdrawnClipPin.uri,
+        sha256: withdrawnClipPin.sha256,
+        byteLength: withdrawnClipPin.byteLength,
+        mediaType: "video/mp4" as const,
+      },
+      withdrawnClipPostId = hashText(`withdrawn song clip ${withdrawnClipId}`),
+      withdrawnClipManifest = new TextEncoder().encode(
+        canonical({
+          ...sampleManifest,
+          postId: withdrawnClipPostId,
+          video: withdrawnClipVideo,
+          song: {
+            ...(sampleManifest.song as Record<string, unknown>),
+            postId: secondSong,
+            revision: secondSongRow.revision,
+            manifestSha256: secondSongRow.manifest_sha256,
+          },
+        }),
+      ),
+      withdrawnClipManifestPin = await preparePin(withdrawnClipManifest, "application/json");
+    f.chain.contents.set(withdrawnClipManifestPin.uri.slice(7), withdrawnClipManifest);
+    const withdrawnTxHash = await f.chain.client.sendRawTransaction({
+      serializedTransaction: await web2Publisher.signTransaction({
+        chainId: 6343,
+        type: "eip1559",
+        nonce: await f.chain.client.getTransactionCount({ address: web2Publisher.address, blockTag: "pending" }),
+        gas: 1_000_000n,
+        maxFeePerGas: 10_000_000_000n,
+        maxPriorityFeePerGas: 0n,
+        to: postsContract,
+        data: encodeFunctionData({
+          abi: postsAbi,
+          functionName: "publishRevision",
+          args: [
+            communityId,
+            withdrawnClipPostId,
+            0n,
+            BigInt(configurationRevision),
+            sample.videoPost.authorId,
+            1,
+            withdrawnClipManifestPin.sha256,
+            withdrawnClipManifestPin.uri,
+          ],
+        }),
+      }),
+    });
+    assert.equal((await f.chain.client.waitForTransactionReceipt({ hash: withdrawnTxHash })).status, "success");
+    await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
+    const withdrawnClipRecord = {
+      ...sample,
+      id: withdrawnClipId,
+      requestId: `feed_clip_withdrawn_${withdrawnClipId}`,
+      songKey: sample.songKey.replace(sample.publicSong.postId, secondSong),
+      recordingSha256: withdrawnClipPin.sha256.slice(2),
+      sourceBytes: withdrawnClipPin.byteLength,
+      readyAt: sample.readyAt + 50,
+      rendition: {
+        sha256: withdrawnClipPin.sha256.slice(2),
+        bytes: withdrawnClipPin.byteLength,
+        durationMs: 6000,
+        width: 320,
+        height: 240,
+        videoCodec: "h264",
+        audioCodec: "aac",
+      },
+      songRevision: secondSongRow.revision,
+      publicSong: { ...sample.publicSong, postId: secondSong, manifestSha256: secondSongRow.manifest_sha256 },
+      videoPost: {
+        ...sample.videoPost,
+        postId: withdrawnClipPostId,
+        video: withdrawnClipVideo,
+        manifest: withdrawnClipManifestPin,
+        transactionHash: withdrawnTxHash,
+      },
+    };
+    await db
+      .prepare(
+        `INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body)
+         VALUES(?,?,?,?,1,'ready','public-feed',?,?,?)`,
+      )
+      .bind(
+        withdrawnClipId,
+        communityId,
+        sampleRow.account_id,
+        withdrawnClipRecord.requestId,
+        sample.expiresAt,
+        withdrawnClipRecord.readyAt,
+        JSON.stringify(withdrawnClipRecord),
+      )
+      .run();
+    try {
+      now += 10 * MINUTE;
+      await check();
+      assert.equal(await save(), "saved");
+      assert.ok((await file()).looked?.clips.includes(withdrawnClipId));
+      restart();
+      assert.equal(await openPublicPage(env), "opened");
+      assert.deepEqual(await fromMemory(), { status: [200, 200, 200], songs: 1, clips: ids });
+    } finally {
+      await db.prepare("DELETE FROM community_media WHERE id=?").bind(withdrawnClipId).run();
+    }
+
+    // 1b. A lost-file song (unresolved:<communityId> with a published job) still opens fast.
+    const firstSongRow = (await db
+        .prepare("SELECT post_id,block_number FROM public_post_revisions WHERE community_id=? AND post_id<>? LIMIT 1")
+        .bind(communityId, secondSong)
+        .first<{ post_id: Hex; block_number: string }>())!,
+      lostPostId = hashText("lost-file-song-opening"),
+      lostSubId = "sub-lost-opening-1";
+    await db
+      .prepare(
+        `INSERT INTO media_submissions(
+          submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+          metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
+          object_key,upload_state,created_at,sealed_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .bind(
+        lostSubId,
+        sampleRow.account_id,
+        sample.videoPost.authorId,
+        lostPostId,
+        "idem-lost-opening-1",
+        hashText("req-lost-opening-1"),
+        "{}",
+        owner.session.mossAddress,
+        "{}",
+        hashText("lost-audio"),
+        1024,
+        "uploads/lost.mp3",
+        "sealed",
+        1,
+        1,
+      )
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO publication_jobs(job_id,submission_id,input_hash,authority_json,phase,due_at,created_at,updated_at)
+         VALUES('job-lost-opening-1',?,?,?,'published',1,1,1)`,
+      )
+      .bind(lostSubId, hashText("in-lost-opening-1"), JSON.stringify({ communityId }))
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO public_post_revisions(community_id,post_id,revision,author_id,configuration_revision,manifest_uri,manifest_sha256,manifest_json,block_number,block_hash,transaction_hash,log_index,quarantined)
+         SELECT ?,?,1,author_id,configuration_revision,manifest_uri,manifest_sha256,'{"unresolved":true}',block_number,block_hash,?,log_index,1
+         FROM public_post_revisions WHERE community_id=? AND post_id=? LIMIT 1`,
+      )
+      .bind(`unresolved:${communityId}`, lostPostId, lostPostId, communityId, firstSongRow.post_id)
+      .run();
+    try {
+      now += 10 * MINUTE;
+      await check();
+      assert.equal(await save(), "saved");
+      assert.ok((await file()).looked?.songs.some((entry) => entry.startsWith(`${lostPostId}:0:`)));
+      restart();
+      assert.equal(await openPublicPage(env), "opened");
+      assert.deepEqual(await fromMemory(), { status: [200, 200, 200], songs: 1, clips: ids });
+    } finally {
+      await db.prepare("DELETE FROM publication_jobs WHERE job_id='job-lost-opening-1'").run();
+      await db.prepare("DELETE FROM media_submissions WHERE submission_id=?").bind(lostSubId).run();
+      await db.prepare("DELETE FROM public_post_revisions WHERE post_id=?").bind(lostPostId).run();
+    }
+
+    // 1c. A site with 101 songs opens fast when the newest 100 were looked at,
+    // and checks afresh as soon as song 102 arrives at the top of the page.
+    const savedBefore101 = await file(),
+      olderIds = Array.from({ length: 100 }, (_, index) => hashText(`older-song-${index}`)),
+      song102Id = hashText("song-102-top");
+    await db.batch(
+      olderIds.map((postId, index) =>
+        db
+          .prepare(
+            `INSERT INTO public_post_revisions(community_id,post_id,revision,author_id,configuration_revision,manifest_uri,manifest_sha256,manifest_json,block_number,block_hash,transaction_hash,log_index,quarantined)
+             SELECT community_id,?,1,author_id,configuration_revision,manifest_uri,manifest_sha256,manifest_json,'1',block_hash,?,?,0
+             FROM public_post_revisions WHERE community_id=? AND post_id=? LIMIT 1`,
+          )
+          .bind(postId, postId, index + 1, communityId, firstSongRow.post_id),
+      ),
+    );
+    try {
+      const top100 = lookedSongs(await localSongs(db, communityId));
+      assert.equal(top100.length, 100);
+      assert.ok(top100.some((entry) => entry.startsWith(`${firstSongRow.post_id}:1:`)));
+      assert.ok(!top100.some((entry) => entry.startsWith(`${olderIds[0]}:1:`)), "oldest song #101 sits outside the top 100");
+      await write({
+        ...savedBefore101,
+        looked: { ...savedBefore101.looked!, songs: top100 },
+      });
+      restart();
+      assert.equal(await openPublicPage(env), "opened");
+      assert.equal((await fromMemory()).songs, 1, "101-song site opens fast");
+      // Adding song #102 above the top 100 blocks opening songs so it checks afresh.
+      await db
+        .prepare(
+          `INSERT INTO public_post_revisions(community_id,post_id,revision,author_id,configuration_revision,manifest_uri,manifest_sha256,manifest_json,block_number,block_hash,transaction_hash,log_index,quarantined)
+           SELECT community_id,?,1,author_id,configuration_revision,manifest_uri,manifest_sha256,manifest_json,?,block_hash,?,0,0
+           FROM public_post_revisions WHERE community_id=? AND post_id=? LIMIT 1`,
+        )
+        .bind(song102Id, (BigInt(firstSongRow.block_number) + 1n).toString(), song102Id, communityId, firstSongRow.post_id)
+        .run();
+      restart();
+      await openPublicPage(env);
+      assert.equal(store.peek(`songs:${communityId}`), undefined, "new song #102 forces a fresh check");
+    } finally {
+      await db.batch(
+        [song102Id, ...olderIds].map((postId) =>
+          db.prepare("DELETE FROM public_post_revisions WHERE post_id=?").bind(postId),
+        ),
+      );
+      await write(savedBefore101);
+    }
+
+    // 2. A new video published before restart or quiet night.
+    const extraId = crypto.randomUUID(),
+      extraBytes = new TextEncoder().encode(`new clip after save ${extraId}`),
+      extraPin = await preparePin(extraBytes, "video/mp4"),
+      extraVideo = { uri: extraPin.uri, sha256: extraPin.sha256, byteLength: extraPin.byteLength, mediaType: "video/mp4" as const },
+      extraPostId = hashText(`new clip post ${extraId}`),
+      extraManifest = new TextEncoder().encode(canonical({ ...sampleManifest, postId: extraPostId, video: extraVideo })),
+      extraManifestPin = await preparePin(extraManifest, "application/json");
+    f.chain.contents.set(extraManifestPin.uri.slice(7), extraManifest);
+    const txHash = await f.chain.client.sendRawTransaction({
+      serializedTransaction: await web2Publisher.signTransaction({
+        chainId: 6343,
+        type: "eip1559",
+        nonce: await f.chain.client.getTransactionCount({ address: web2Publisher.address, blockTag: "pending" }),
+        gas: 1_000_000n,
+        maxFeePerGas: 10_000_000_000n,
+        maxPriorityFeePerGas: 0n,
+        to: postsContract,
+        data: encodeFunctionData({
+          abi: postsAbi,
+          functionName: "publishRevision",
+          args: [communityId, extraPostId, 0n, BigInt(configurationRevision),
+            sample.videoPost.authorId, 1, extraManifestPin.sha256, extraManifestPin.uri],
+        }),
+      }),
+    });
+    assert.equal((await f.chain.client.waitForTransactionReceipt({ hash: txHash })).status, "success");
+    await f.chain.rpc("anvil_mine", ["0x2", "0x0"]);
+    const extraKey = `community-media/${encodeURIComponent(communityId)}/${extraId}/rendition`,
+      extraReadyAt = sample.readyAt + 100,
+      extraRecord = {
+        ...sample,
+        id: extraId,
+        requestId: `feed_clip_extra_${extraId}`,
+        recordingSha256: extraPin.sha256.slice(2),
+        sourceBytes: extraPin.byteLength,
+        renditionKey: extraKey,
+        readyAt: extraReadyAt,
+        rendition: { sha256: extraPin.sha256.slice(2), bytes: extraPin.byteLength, durationMs: 6000,
+          width: 320, height: 240, videoCodec: "h264", audioCodec: "aac" },
+        videoPost: {
+          ...sample.videoPost,
+          postId: extraPostId,
+          video: extraVideo,
+          manifest: extraManifestPin,
+          transactionHash: txHash,
+        },
+      };
+    await bucket.put(extraKey, extraBytes);
+    await db
+      .prepare(
+        `INSERT INTO community_media(id,community_id,account_id,request_id,revision,state,purpose,expires_at,ready_at,body)
+         VALUES(?,?,?,?,1,'ready','public-feed',?,?,?)`,
+      )
+      .bind(extraId, communityId, sampleRow.account_id, extraRecord.requestId, sample.expiresAt, extraReadyAt, JSON.stringify(extraRecord))
+      .run();
+    const clipIds = async () => {
+      const res = await f.application.fetch("/api/media/feed");
+      assert.equal(res.status, 200);
+      const out = ((await res.json()) as { items: { id: string }[] }).items.map((item) => item.id);
+      await settle();
+      return out;
+    };
+    try {
+      restart();
+      await openPublicPage(env);
+      assert.equal(store.peek(`clips:${communityId}:20`), undefined, "new video blocks opening clips page as complete");
+      assert.equal(store.peek(`refused:${communityId}:${extraId}`), undefined, "new video is not marked refused");
+      assert.deepEqual(await clipIds(), [extraId, ...ids], "first visit after restart shows new video");
+      // Quiet night (>10 min idle, same store) triggers wakePublicPage on first visit.
+      now += 15 * MINUTE;
+      assert.equal(store.peek(`clips:${communityId}:20`), undefined);
+      assert.deepEqual(await clipIds(), [extraId, ...ids], "first visit after quiet night shows new video");
+    } finally {
+      await db.prepare("DELETE FROM community_media WHERE id=?").bind(extraId).run();
+      await bucket.delete(extraKey);
+    }
   });
 
   // The full check reads the listing and the verification but refuses no public

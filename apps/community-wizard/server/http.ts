@@ -411,7 +411,7 @@ function codedAssertionError(error: unknown): string | null {
 const UNKNOWN_FAULT = "This step didn’t finish. Try again. If this message returns, ask the administrator.";
 const storageUploadMessage = (details?: Readonly<Record<string, unknown>>) =>
   details?.status === 402
-    ? "This storage bucket is full. Use another storage key, or free space and try again."
+    ? "This storage plan is full. Raise the plan in the same Filebase account."
     : web2Corrections.pin_provider_unavailable;
 const RELEASE_TAG = /^(?:[a-f0-9]{40}|missing|damaged|unknown)$/;
 const otherReleaseMessage = (details?: Readonly<Record<string, unknown>>) => {
@@ -529,6 +529,7 @@ const web2Corrections: Record<string,string> = {
   web2_waiting_network_confirmation: "Waiting for network confirmation.",
   web2_controller_not_selected: "This server is set up for a different wallet. Connect that wallet to continue.",
   web2_wallet_change_unavailable: "The wallet can’t be changed anymore. Continue with the wallet you connected.",
+  web2_handshake_unavailable: "This site has no Handshake name configured.",
 };
 async function asset(res: ServerResponse, path: string, type: string) {
   const contents = await readFile(path);

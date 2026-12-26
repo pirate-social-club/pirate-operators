@@ -1,6 +1,6 @@
 # Web Storybook coverage
 
-The web catalog contains 549 stories. The app owns 310 and the shared kit supplies 239. The wizard has its own [setup preview and run instructions](../../../community-wizard/src/catalog/README.md).
+The web catalog contains 549 stories. The app owns 310 and the shared kit supplies 239. The wizard has its own Storybook in `apps/community-wizard` (`npm run storybook`).
 
 ## App stories
 
@@ -33,7 +33,7 @@ Paper groups sheets by tier. App stories group examples by feature, then tier. A
 | Shared controls | Look up the component name in the link map. For example, `ActivityProgressHeader` lives under `Components/Feedback`. |
 | `Flows/Live/Broadcast` | `Live/Flows/Broadcast` for the camera, broadcast and ending. `Live/Flows/Storage payment` for checkout and verification. |
 | `Flows/Live/Watch` | `Live/Screens/Watch` for replay preparation, expiry, an unavailable post and manual retry recovery |
-| Community setup | Open the wizard catalog. Preview screens and flows carry the prototype label. Installed screens live under `Wizard/Screens/Installed Web2`. |
+| Community setup | Open the wizard catalog. Setup screens live under `Wizard/Screens/Setup`. |
 
 The resize and recovery cases under `Dance/Flows/Regressions` reproduce past bugs. The planned marker in Paper covers Stage, JoinStage, Boost, the names store and Management. Management examples live on a separate branch.
 

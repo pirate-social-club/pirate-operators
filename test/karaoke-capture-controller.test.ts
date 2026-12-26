@@ -64,10 +64,11 @@ function harness(options: { micFails?: boolean } = {}) {
       };
     },
   });
-  const goLive = () => {
-    phase = "live";
-    hooks!.onPhaseChange!("live");
+  const setPhase = (next: KaraokeOperatorPhase) => {
+    phase = next;
+    hooks!.onPhaseChange!(next);
   };
+  const goLive = () => setPhase("live");
   const play = (at: number) => {
     songMs = at;
     controller.notePlay(at);
@@ -83,6 +84,7 @@ function harness(options: { micFails?: boolean } = {}) {
     controller,
     log,
     goLive,
+    setPhase,
     play,
     advance,
     chunk,
@@ -163,6 +165,27 @@ test("finish flushes, releases the microphone and then finishes on the open sock
   const tail = h.log.slice(h.log.indexOf("flush"));
   assert.deepEqual(tail, ["flush", "audio", "clear", "stop", "finish"]);
   assert.equal(h.controller.getState().status, "finishing");
+});
+
+test("finish during reconnection hands finish to the operator client once capture stops and stays finishing on live", async () => {
+  const h = harness();
+  await h.controller.start(0);
+  h.goLive();
+  h.play(0);
+  await tick();
+  h.advance(1_000);
+  h.setPhase("reconnecting");
+  await h.controller.noteFinish(1_000);
+  assert.deepEqual(h.log.slice(h.log.indexOf("stop")), ["stop", "finish"]);
+  assert.equal(h.controller.getState().status, "finishing");
+  const activatesBefore = h.log.filter((entry) => entry === "activate").length;
+  h.goLive();
+  await tick();
+  assert.equal(h.controller.getState().status, "finishing");
+  assert.equal(
+    h.log.filter((entry) => entry === "activate").length,
+    activatesBefore,
+  );
 });
 
 test("a chunk the playback clock cannot map aborts the take", async () => {

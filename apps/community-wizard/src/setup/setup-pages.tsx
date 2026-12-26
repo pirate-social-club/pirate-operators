@@ -2,10 +2,11 @@
 // errors by kind; the copy lives here so Storybook and the Wizard agree.
 // Reference: Paper "Proposed · Simple setup", flow and recovery rows.
 import { For, Show, createEffect, createSignal } from "solid-js";
-import { Button, IconCheckCircle, IconGlobe, Spinner, cn } from "../design-system.ts";
+import { Button, IconCaretRight, IconCheckCircle, IconGlobe, Spinner, cn } from "../design-system.ts";
 import { HandshakeLogo } from "./setup-marks.tsx";
 import {
   CopyButton,
+  isArabic,
   SetupAction,
   SetupField,
   SetupHeading,
@@ -66,6 +67,10 @@ export interface AddressesPageProps {
   domainStatus?: DomainStatus;
   /** The Handshake name chosen in host setup, if there is one. */
   handshakeName?: string;
+  /** Public-zone check status for the Handshake name. Omit until checked. */
+  handshakeStatus?: "matched" | "unconfirmed" | "not-found" | "wrong";
+  /** Open the Handshake records page. Omit for read-only display. */
+  onOpenHandshake?: () => void;
   onAdd?: () => void;
   /** Change a connected domain; the domain name becomes a button. */
   onEdit?: () => void;
@@ -74,6 +79,8 @@ export interface AddressesPageProps {
 }
 
 export function AddressesPage(props: AddressesPageProps) {
+  const ar = () => isArabic();
+  const arLang = () => (ar() ? "ar" : undefined);
   return (
     <SetupShell step="addresses">
       <SetupHeading onBack={props.onBack} title="Domains" />
@@ -97,7 +104,78 @@ export function AddressesPage(props: AddressesPageProps) {
             <span aria-hidden="true" class="flex size-10 shrink-0 items-center justify-center rounded-lg bg-secondary">
               <HandshakeLogo class="size-5" />
             </span>
-            <p class="min-w-0 flex-1 text-base font-semibold leading-6 [overflow-wrap:anywhere]">{name()}</p>
+            <Show
+              when={Boolean(props.onOpenHandshake)}
+              fallback={
+                <p class="min-w-0 flex-1 text-base font-semibold leading-6 [overflow-wrap:anywhere]">
+                  <bdi dir="ltr">{name()}</bdi>
+                </p>
+              }
+            >
+              <>
+                <button
+                  aria-label={
+                    ar()
+                      ? `افتح سجلات Handshake للاسم ${name()}`
+                      : `Open Handshake records for ${name()}`
+                  }
+                  class="min-w-0 flex-1 cursor-pointer text-start text-base font-semibold leading-6 underline-offset-4 hover:underline [overflow-wrap:anywhere]"
+                  lang={arLang()}
+                  onClick={() => props.onOpenHandshake?.()}
+                  type="button"
+                >
+                  <bdi dir="ltr">{name()}</bdi>
+                </button>
+                <Show
+                  when={props.handshakeStatus === "matched"}
+                  fallback={
+                    <Show
+                      when={props.handshakeStatus}
+                      fallback={
+                        <IconCaretRight
+                          aria-hidden="true"
+                          class="size-5 shrink-0 text-muted-foreground rtl:rotate-180"
+                        />
+                      }
+                    >
+                      {(status) => (
+                        <span
+                          class={cn(
+                            "shrink-0 text-sm font-medium",
+                            status() === "wrong"
+                              ? "text-destructive-text"
+                              : status() === "not-found"
+                                ? "text-warning"
+                                : "text-muted-foreground",
+                          )}
+                          lang={arLang()}
+                        >
+                          {status() === "wrong"
+                            ? ar()
+                              ? "غير مطابق"
+                              : "Doesn’t match"
+                            : status() === "not-found"
+                              ? ar()
+                                ? "غير موجود بعد"
+                                : "Not found yet"
+                              : ar()
+                                ? "لم يُؤكَّد بعد"
+                                : "Not confirmed yet"}
+                        </span>
+                      )}
+                    </Show>
+                  }
+                >
+                  <IconCheckCircle
+                    aria-hidden="false"
+                    aria-label={ar() ? "مطابق" : "Matches"}
+                    class="size-6 shrink-0 text-success"
+                    lang={arLang()}
+                    role="img"
+                  />
+                </Show>
+              </>
+            </Show>
           </section>
         )}
       </Show>
@@ -278,12 +356,22 @@ const STORAGE_ERRORS = {
   empty: "Enter a key.",
   "not-saved": "Not saved. Enter the key again.",
   rejected: "That key didn’t work. Copy it again.",
+  "plan-full": "This storage plan is full. Raise the plan in the same Filebase account.",
+  "bucket-refused": "Filebase refused this bucket. Check in Filebase that it still exists and is active.",
   "other-bucket": "That key can’t see your community’s files. Use a key of the same bucket as before. If the old storage is gone, use this one: songs that aren’t posted yet then have to start again.",
   unreachable: "Couldn’t reach Filebase. Try again.",
   unreadable: "Couldn’t check your current storage key. Try again.",
   "saved-unchecked": "Key saved. Couldn’t reach Filebase.",
   "missing-config": "Key saved. Community files aren’t confirmed in this storage yet.",
 } as const;
+
+const STORAGE_ERRORS_AR: Partial<Record<keyof typeof STORAGE_ERRORS, string>> = {
+  "plan-full": "خطة التخزين ممتلئة. ارفع الخطة في نفس حساب Filebase.",
+  "bucket-refused": "رفض Filebase هذا المخزن. تحقّق في Filebase من أنه ما زال موجودًا ونشطًا.",
+};
+
+const storageErrorText = (error: keyof typeof STORAGE_ERRORS) =>
+  (isArabic() && STORAGE_ERRORS_AR[error]) || STORAGE_ERRORS[error];
 
 export function StoragePage(
   props: FieldPageProps & {
@@ -315,7 +403,7 @@ export function StoragePage(
     restoreTriggerFocus = true;
     setConfirmingGone(false);
   };
-  const inField = () => ["empty", "not-saved", "rejected", "other-bucket"].includes(props.error ?? "");
+  const inField = () => ["empty", "not-saved", "rejected", "plan-full", "bucket-refused", "other-bucket"].includes(props.error ?? "");
   return (
     <SetupShell step="storage">
       <Show
@@ -332,7 +420,7 @@ export function StoragePage(
               inField()
                 ? props.error === "other-bucket" && props.bucket
                   ? `This site’s files are in ${props.bucket}. Use a key for that bucket.`
-                  : STORAGE_ERRORS[props.error!]
+                  : storageErrorText(props.error!)
                 : undefined
             }
             label="Filebase key"

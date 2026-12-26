@@ -1,0 +1,79 @@
+// Ways first-week owner bell notices can fail:
+// 1. A claimed prize does not link to /operator/rewards or drops its amount.
+// 2. Low drawing ETH falls back to generic "isn't working" or raw error codes.
+// 3. Full Filebase storage plan omits "Raise the plan in the same Filebase account."
+// 4. A song waiting over an hour for its check or any other notice lacks short
+//    English and Arabic RTL wording, or mentions "Settings" or "Pirate".
+import { render } from "@solidjs/web";
+import { afterEach, expect, test, vi } from "vitest";
+import { LiveNotifications } from "../src/live/notifications.tsx";
+
+const communityId = "0x" + "1".repeat(64);
+const authorId = "0x" + "2".repeat(64);
+const originalUrl = location.href;
+let dispose: (() => void) | undefined;
+
+afterEach(() => {
+  dispose?.();
+  dispose = undefined;
+  localStorage.clear();
+  document.body.replaceChildren();
+  history.replaceState(null, "", originalUrl);
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+const items = () => [
+  { kind: "prize_claimed", id: "credit-1", at: Date.now() - 60_000, amountAtomic: "5000000", tokenDecimals: 6 },
+  {
+    kind: "site_job_failing",
+    id: "drawing:1:drawing_balance_low",
+    at: Date.now() - 120_000,
+    job: "drawing",
+    reason: "drawing_balance_low",
+  },
+  { kind: "storage_plan_full", id: "3", at: Date.now() - 180_000 },
+  { kind: "song_check_waiting", id: "4", at: Date.now() - 240_000 },
+];
+
+test("first-week owner bell notices render clearly in English with rewards link and no raw codes", async () => {
+  vi.stubGlobal("fetch", async () => Response.json({ items: items() }));
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(4));
+
+  const rows = Array.from(host.querySelectorAll("li"));
+  const texts = rows.map((li) => li.querySelector("span.flex-1")!.textContent!.trim());
+  expect(texts).toEqual([
+    "A 5 test USDm prize was claimed and is waiting for payment. 1m",
+    "The drawing account has too little ETH for the prize drawing; ask your server operator to add funds. 2m",
+    "Your Filebase storage plan is full, so new posts are waiting. Raise the plan in the same Filebase account. 3m",
+    "A song has waited over an hour for its check; ask your server operator to look into it. 4m",
+  ]);
+  expect(rows[0]!.querySelector("a")?.getAttribute("href")).toBe("/operator/rewards");
+  for (const text of texts) {
+    expect(text).not.toMatch(/drawing_balance_low|Reason:|Settings|pirate/i);
+  }
+});
+
+test("first-week owner bell notices render cleanly in Arabic RTL", async () => {
+  vi.stubGlobal("fetch", async () => Response.json({ items: items() }));
+  history.replaceState(null, "", "/?lang=ar");
+  const host = document.body.appendChild(document.createElement("div"));
+  dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(4));
+
+  const labels = Array.from(host.querySelectorAll('li span[lang="ar"][dir="rtl"]'));
+  expect(labels.length).toBe(4);
+  const texts = labels.map((el) => el.textContent!.trim());
+  expect(texts).toEqual([
+    "طولب بجائزة بقيمة 5 test USDm وهي بانتظار الدفع. 1m",
+    "حساب السحب لا يملك ما يكفي من ETH لسحب الجوائز؛ اطلب من مشغّل الخادم إضافة رصيد. 2m",
+    "خطة التخزين في Filebase ممتلئة، لذا تنتظر المنشورات الجديدة. ارفع الخطة في نفس حساب Filebase. 3m",
+    "تنتظر أغنية فحصها منذ أكثر من ساعة؛ اطلب من مشغّل الخادم التحقّق من ذلك. 4m",
+  ]);
+  expect(host.querySelector("li a")?.getAttribute("href")).toBe("/operator/rewards");
+  for (const text of texts) {
+    expect(text).not.toMatch(/drawing_balance_low|Reason:|Settings|pirate/i);
+  }
+});

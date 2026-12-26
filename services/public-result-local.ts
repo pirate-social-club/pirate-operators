@@ -16,7 +16,7 @@ export async function localSongs(db: D1Database, communityId: string) {
       session
         .prepare(
           `SELECT p.post_id,p.revision,p.quarantined,p.manifest_sha256,p.transaction_hash,p.block_hash,
-        json_extract(p.manifest_json,'$.schema') AS schema,k.value AS change
+        p.block_number,p.log_index,json_extract(p.manifest_json,'$.schema') AS schema,k.value AS change
        FROM public_post_revisions p LEFT JOIN karaoke_state k ON k.key=${songChangeKey("p.community_id", "p.post_id")}
        WHERE p.community_id=? ORDER BY p.post_id,p.revision`,
         )

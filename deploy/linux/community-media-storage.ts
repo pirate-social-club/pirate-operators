@@ -39,7 +39,7 @@ export interface CommunityMediaStorageInputs {
   /** Files that were to be removed and are not known to be gone. */
   openRemovals?: () => string[];
   /** Whether this site has already stored files in its current bucket. */
-  hasStoredFiles?: () => boolean;
+  hasStoredFiles?: (goneThrough: number) => boolean;
   now?: () => number;
 }
 export interface CommunityMediaGeneration {
@@ -94,7 +94,26 @@ function bucketOf(token: string) {
   if (Buffer.from(text, "latin1").toString("base64").replace(/=+$/, "") !== token.replace(/=+$/, "")) return undefined;
   return /^[!-9;-~]+:[!-9;-~]+:([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])$/.exec(text)?.[1];
 }
+export type StorageDeclineReason = "plan-full" | "bucket-refused";
+/** Any 4xx refusal other than 408 (timeout) and 429 (rate limit) means
+ * Filebase answered and refused the key, bucket or plan, never that
+ * Filebase could not be reached. */
+function declinedReason(status: number | null): StorageDeclineReason | undefined {
+  if (status === 402) return "plan-full";
+  if (
+    status !== null &&
+    status >= 400 &&
+    status < 500 &&
+    status !== 401 &&
+    status !== 403 &&
+    status !== 408 &&
+    status !== 429
+  )
+    return "bucket-refused";
+  return undefined;
+}
 const CREDENTIAL_ID = "filebase-ipfs-rpc";
+const RETURN_CHECK_BATCH_SIZE = 3;
 const fileName = (generation: number) =>
   evidenceId(CREDENTIAL_ID) + "-" + generation + ".json";
 /** Written by a return. The pin journals came back with token numbers up to
@@ -262,7 +281,7 @@ export async function createCommunityMediaStorage(
       beforeCommit?: (candidate: { token: string; generation: number }) => Promise<void>;
     }): Promise<
       | { state: "saved"; generation: number; recovered: boolean; notRemoved?: string[] }
-      | { state: "declined" }
+      | { state: "declined"; reason?: StorageDeclineReason }
       | { state: "unavailable"; unreadable?: true }
       | { state: "other-bucket"; bucket?: string }
     > {
@@ -291,14 +310,17 @@ export async function createCommunityMediaStorage(
       insist(!oldStorageGone || activeGeneration === null, "media_storage_input_invalid");
       const outcome = await checkPinListAccess(token, send);
       if (outcome.state === "declined") return { state: "declined" };
-      if (outcome.state === "unavailable") return { state: "unavailable" };
+      if (outcome.state === "unavailable") {
+        const reason = declinedReason(outcome.status);
+        return reason ? { state: "declined", reason } : { state: "unavailable" };
+      }
       // A running site that has stored files stays in one bucket: same-bucket key
       // rotation works, another bucket is refused before anything is written.
       if (activeGeneration !== null) {
         let stored = false;
         let currentBucket: string | undefined;
         try {
-          stored = Boolean(input.hasStoredFiles?.());
+          stored = Boolean(input.hasStoredFiles?.(await api.goneThrough()));
           if (stored) {
             currentBucket = await api.useToken(async (current) => bucketOf(current), activeGeneration);
           }
@@ -315,10 +337,17 @@ export async function createCommunityMediaStorage(
       let oldBucketGone: CipherRecord["oldBucketGone"];
       if (!list.length && lostRoots.length) {
         let seen = false;
-        for (const root of lostRoots) {
-          const held = await holdsPin(root, token, send);
-          if (held === "unavailable") return { state: "unavailable" };
-          if ((seen = held === "held")) break;
+        for (let at = 0; at < lostRoots.length; at += RETURN_CHECK_BATCH_SIZE) {
+          const results = await Promise.all(
+            lostRoots
+              .slice(at, at + RETURN_CHECK_BATCH_SIZE)
+              .map((root) => holdsPin(root, token, send)),
+          );
+          if (results.includes("held")) {
+            seen = true;
+            break;
+          }
+          if (results.includes("unavailable")) return { state: "unavailable" };
         }
         if (!seen && !oldStorageGone) return { state: "other-bucket" };
         if (!seen) oldBucketGone = { notRemoved: input.openRemovals?.() ?? [] };
@@ -459,7 +488,7 @@ export async function createCommunityMediaStorage(
     async recheckActive(): Promise<
       | { state: "missing" }
       | { state: "ok"; pinCount?: number }
-      | { state: "declined" }
+      | { state: "declined"; reason?: StorageDeclineReason }
       | { state: "unavailable" }
     > {
       assert(!disposed);
@@ -468,14 +497,19 @@ export async function createCommunityMediaStorage(
       if (!record) return { state: "missing" };
       const outcome = await api.useToken(async (token) => {
         const probe = await checkPinListAccess(token, send);
-        return probe.state === "ok"
-          ? {
-              state: "ok" as const,
-              ...counted(probe),
-            }
-          : probe.state === "declined"
-            ? { state: "declined" as const }
-            : { state: "unavailable" as const };
+        if (probe.state === "ok") {
+          return {
+            state: "ok" as const,
+            ...counted(probe),
+          };
+        }
+        if (probe.state === "declined") {
+          return { state: "declined" as const };
+        }
+        const reason = declinedReason(probe.status);
+        return reason
+          ? { state: "declined" as const, reason }
+          : { state: "unavailable" as const };
       }, record.generation);
       // The observation is durable: after a restart the display still knows
       // the stored credential was declined or unverifiable, rather than
@@ -502,7 +536,7 @@ export async function createCommunityMediaStorage(
               : { pinCount: outcome.pinCount }),
           }
         : outcome.state === "declined"
-          ? { state: "declined" }
+          ? { state: "declined", ...(outcome.reason ? { reason: outcome.reason } : {}) }
           : { state: "unavailable" };
     },
     /** Current active generation number, for journal binding without any

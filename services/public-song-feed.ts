@@ -1,4 +1,3 @@
-import { CommunityError } from "../packages/community/common.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
 import { songArtworkUrl } from "../packages/community/song-artwork.ts";
 import type { VideoHead } from "../packages/community-media/video-post.ts";
@@ -25,11 +24,8 @@ export const createPublicResults = (
 ) =>
   new PublicResultStore({
     now,
-    // An index that is still reading has refused nothing either. What was proved
-    // before is served for its 90 s, unless a song row changes meanwhile.
-    unreachable: (error) =>
-      chainUnreachable(error) ||
-      (error instanceof CommunityError && error.code === "public_index_catching_up"),
+    // Only a real refusal drops kept answers; outages and a stalled chain keep them for 90 s.
+    unreachable: chainUnreachable,
     // Page sizes share their places: a caller chooses the size freely.
     places: { playback: 8, clips: 2, authorclips: 2, song: 8, songaudio: 8, songfacts: 8, songdance: 8 },
     ...(wait ? { wait } : {}),
@@ -135,14 +131,14 @@ export function heldSongs(store: PublicResultStore, communityId: string) {
 export function openSongs(
   store: PublicResultStore,
   opening: Omit<KeptConfiguration, "opened">,
-  feed: Omit<SongFeed, "opened" | "config">,
+  feed: Omit<SongFeed, "opened" | "config"> | undefined,
   at: number,
   provedAt?: number,
 ) {
   const { config } = opening,
     verifiedAt = at - OPENED_AGE_MS;
   store.putOpened(configurationKey(config.communityId), { ...opening, opened: true }, verifiedAt, provedAt);
-  store.putOpened(songsKey(config.communityId), { ...feed, config, opened: true }, verifiedAt, provedAt);
+  if (feed) store.putOpened(songsKey(config.communityId), { ...feed, config, opened: true }, verifiedAt, provedAt);
 }
 
 /** The songs of the public feed. What the chain proved may be reused; the

@@ -496,7 +496,11 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
     return props.sessionExpiresAt !== undefined &&
       props.sessionExpiresAt - (ports.now?.() ?? Date.now()) < LIVE_MIN_SESSION_MS;
   };
-  createEffect(() => naming() || sessionExpiring(), (wait) => {
+  // Memoize so `setAsked(true)` or `broadcast()` updating without changing the
+  // boolean wait state does not re-run `openPreview()` under Solid 2's
+  // non-deduplicating `createEffect`.
+  const waitCamera = createMemo(() => naming() || sessionExpiring());
+  createEffect(waitCamera, (wait) => {
     if (!wait) return void openPreview();
     // Also when a live that could be resumed has ended meanwhile.
     previews++;

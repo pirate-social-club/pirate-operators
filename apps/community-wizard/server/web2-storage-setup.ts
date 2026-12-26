@@ -1,5 +1,10 @@
 import { exact, insist } from "../../../packages/community/common.ts";
-import type { CommunityMediaStorage } from "../../../deploy/linux/community-media-storage.ts";
+import type {
+  CommunityMediaStorage,
+  StorageDeclineReason,
+} from "../../../deploy/linux/community-media-storage.ts";
+
+export type { StorageDeclineReason } from "../../../deploy/linux/community-media-storage.ts";
 
 /** Wizard-facing orchestration of the community media credential vault. The
  * vault is the durable record, so this module keeps no journal of its own:
@@ -28,13 +33,13 @@ export interface Web2MediaStorageView {
  * The browser reads it without casts; no secret material is ever present. */
 export type Web2StorageOutcome =
   | { action: "storage-save"; state: "saved"; generation: number; recovered: boolean; notRemoved?: string[] }
-  | { action: "storage-save"; state: "declined" }
+  | { action: "storage-save"; state: "declined"; reason?: StorageDeclineReason }
   | { action: "storage-save"; state: "unavailable"; unreadable?: true }
   | { action: "storage-save"; state: "other-bucket"; bucket?: string }
   | { action: "storage-reconcile"; state: "saved"; generation: number; notRemoved?: string[] }
   | { action: "storage-reconcile"; state: "not-saved" }
   | { action: "storage-check"; state: "ok"; pinCount?: number }
-  | { action: "storage-check"; state: "declined" }
+  | { action: "storage-check"; state: "declined"; reason?: StorageDeclineReason }
   | { action: "storage-check"; state: "unavailable" };
 
 export function createWeb2StorageSetup(input: {

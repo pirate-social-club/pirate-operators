@@ -16,6 +16,7 @@ import { danceUrl } from "../shell/routing.ts";
 import { POST_ROOM_LOW } from "../../../../packages/community-media/room.ts";
 import { CommunityRequestError, get } from "./api.ts";
 import { isAccountRestricted, restrictedVideoFailedText } from "./account-restricted.ts";
+import { firstWeekNoticeRow } from "./first-week-notices.ts";
 import { notificationMark as mark, rememberNotifications, unseenNotifications } from "./notifications-seen.ts";
 import { recheckSessionOn401 } from "./session-recheck.ts";
 
@@ -213,6 +214,8 @@ export function LiveNotifications(props: {
       age: compactRelativeTime(new Date(item.at).toISOString()) ?? "",
       unread,
     };
+    const firstWeek = firstWeekNoticeRow(item, shared, liveStatusLocale());
+    if (firstWeek) return firstWeek;
     if (item.kind === "claim_ready")
       return {
         ...shared,
