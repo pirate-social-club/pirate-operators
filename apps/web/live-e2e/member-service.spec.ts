@@ -45,6 +45,8 @@ const opening = ["/.well-known/pirate-client.json", "/api/public/community", "/a
 const site = "https://member.invalid";
 // Documentation address, intercepted in memory. Never a page destination.
 const alternate = "https://192.0.2.44";
+test.use({ trace: "retain-on-failure" });
+
 function staticPage(html: string, service: string, expected: string | null) {
   const pin = expected === null ? "" : ` data-community-id="${expected}"`;
   return html.replace("<html ", `<html data-community-service="${service}"${pin} `);
@@ -113,7 +115,7 @@ for (const first of ["early", "entry"] as const) {
 // waiting on Playwright interception. Hold the selected script at its source.
 // Only this file uses the throwaway certificates of the two loopback listeners.
 test.describe(() => {
-  test.use({ trace: "retain-on-failure", ignoreHTTPSErrors: true });
+  test.use({ ignoreHTTPSErrors: true });
   for (const first of ["early", "entry"] as const) {
     memberCase(false, first);
     memberCase(true, first);
