@@ -38,6 +38,8 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
     | Readonly<{ kind: "prize_claimed"; amountAtomic: string; tokenDecimals: number }>
     /** Only for the operator: the Filebase storage plan is full (HTTP 402), so posts wait. */
     | Readonly<{ kind: "storage_plan_full" }>
+    /** Only for the operator: posts have waited over 30 minutes for Filebase storage. */
+    | Readonly<{ kind: "storage_waiting" }>
     /** Only for the operator: a song has waited longer than an hour for its check. */
     | Readonly<{ kind: "song_check_waiting" }>
   );

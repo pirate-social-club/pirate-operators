@@ -81,6 +81,11 @@ CREATE TABLE IF NOT EXISTS pin_returned_doubt (
 CREATE TABLE IF NOT EXISTS pin_buckets_gone (
   through INTEGER PRIMARY KEY CHECK(through>0), noted_at INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS pin_storage_waits (
+  operation_id TEXT PRIMARY KEY,
+  at INTEGER NOT NULL,
+  plan_full INTEGER NOT NULL DEFAULT 0 CHECK(plan_full IN (0, 1))
+);
 CREATE TABLE IF NOT EXISTS pin_installation (
   id INTEGER PRIMARY KEY CHECK(id=1), installation_id TEXT NOT NULL
 );
@@ -184,8 +189,12 @@ export interface CommunityPinExecutor {
   /** Whether a file of a song was in a bucket that is gone. */
   lost(request: Request, authority: EarlyPinAuthority): Promise<Response>;
   /** Whether a song or video pin was refused with HTTP 402 (storage plan full)
-   * and posts are still waiting. Null once a pin succeeds or nothing waits. */
+   * and a refused post still waits. Null once no refused post waits. */
   storagePlanFull(): Promise<number | null>;
+  /** Earliest time a song or video pin began waiting on storage that does not
+   * answer, refuses the key/bucket, or refuses an add (non-402). Null once no
+   * waiting post remains. */
+  storageWaiting(): Promise<number | null>;
   /** Non-secret journal observation for evidence and service readback. */
   journal(operationId: string): Promise<CommunityPinJournalView | null>;
   close(): Promise<void>;
@@ -238,25 +247,112 @@ export async function openCommunityPinExecutor(
   const inFlight = new Map<string, number>();
   const nowMs = () => (input.now ?? Date.now)();
   const d1 = db as unknown as D1Database;
-  let storagePlanFullAt: number | null | undefined;
-  const readStoragePlanFull = async (): Promise<number | null> => {
-    const row = await db
+  const noteStorageWait = async (
+    operationId: string,
+    planFull: boolean,
+    at = nowMs(),
+  ) => {
+    if (planFull) {
+      await db
+        .prepare(
+          `INSERT INTO pin_storage_waits(operation_id, at, plan_full) VALUES(?, ?, 1)
+           ON CONFLICT(operation_id) DO UPDATE SET plan_full = 1`,
+        )
+        .bind(operationId, at)
+        .run();
+    } else {
+      await db
+        .prepare(
+          `INSERT INTO pin_storage_waits(operation_id, at, plan_full) VALUES(?, ?, 0)
+           ON CONFLICT(operation_id) DO NOTHING`,
+        )
+        .bind(operationId, at)
+        .run();
+    }
+  };
+  const clearStorageWait = async (operationId: string) => {
+    await db
+      .prepare("DELETE FROM pin_storage_waits WHERE operation_id = ?")
+      .bind(operationId)
+      .run();
+  };
+  const readStorageWait = async (planFull: boolean): Promise<number | null> => {
+    if (closed) return null;
+    const flag = planFull ? 1 : 0;
+    const activeCondition = planFull
+      ? "(w.plan_full = 1 OR json_extract(f.provider_receipt_json, '$.status') = 402)"
+      : "w.plan_full = 0";
+    const backed = await db
       .prepare(
-        `SELECT MIN(COALESCE(s.sent_at, f.created_at)) AS at
+        `SELECT MIN(COALESCE(w.at, s.sent_at, f.created_at)) AS at
          FROM funded_pins f
+         LEFT JOIN pin_storage_waits w ON w.operation_id = f.operation_id
          LEFT JOIN pin_adds_sent s ON s.operation_id = f.operation_id
-         WHERE f.state IN ('running', 'uncertain')
+         WHERE f.state IN ('prepared', 'running', 'uncertain')
            AND f.result_json IS NULL
-           AND json_extract(f.provider_receipt_json, '$.status') = 402
+           AND ${activeCondition}
            AND NOT EXISTS (SELECT 1 FROM video_pin_removals r WHERE r.operation_id = f.operation_id)
            AND NOT EXISTS (SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id = f.operation_id)
            AND NOT EXISTS (SELECT 1 FROM pin_credentials c WHERE c.operation_id = f.operation_id AND c.generation <= COALESCE((SELECT max(through) FROM pin_buckets_gone), 0))`,
       )
       .first<{ at: number | null }>();
-    return typeof row?.at === "number" && Number.isSafeInteger(row.at) && row.at > 0 ? row.at : null;
+    let earliest =
+      typeof backed?.at === "number" &&
+      Number.isSafeInteger(backed.at) &&
+      backed.at > 0
+        ? backed.at
+        : null;
+    const preJournal = await db
+      .prepare(
+        `SELECT MIN(w.at) AS at
+         FROM pin_storage_waits w
+         WHERE w.plan_full = ?
+           AND NOT EXISTS (SELECT 1 FROM funded_pins f WHERE f.operation_id = w.operation_id)
+           AND NOT EXISTS (SELECT 1 FROM video_pin_removals r WHERE r.operation_id = w.operation_id)
+           AND NOT EXISTS (SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id = w.operation_id)`,
+      )
+      .bind(flag)
+      .first<{ at: number | null }>();
+    if (
+      typeof preJournal?.at === "number" &&
+      Number.isSafeInteger(preJournal.at) &&
+      preJournal.at > 0
+    ) {
+      const current = await input.vault.status().catch(() => null);
+      if (current !== null && current.observation.outcome !== "ok") {
+        earliest =
+          earliest === null
+            ? preJournal.at
+            : Math.min(earliest, preJournal.at);
+      } else {
+        await db
+          .prepare(
+            `DELETE FROM pin_storage_waits
+             WHERE plan_full = ?
+               AND NOT EXISTS (SELECT 1 FROM funded_pins f WHERE f.operation_id = pin_storage_waits.operation_id)`,
+          )
+          .bind(flag)
+          .run();
+      }
+    }
+    return earliest;
+  };
+  const refreshUnavailableStorage = async (operationId?: string) => {
+    if (closed) return;
+    const checked = await input.vault.recheckIfUnavailable(
+      input.now ? input.now() : undefined,
+    );
+    if (checked.reason === "plan-full" && operationId) {
+      await noteStorageWait(operationId, true);
+    }
   };
   const pinFor = (role?: VideoRole): VideoPinDispatch =>
     async (...args) => {
+      // Re-probe an "unavailable" observation before entering the add/remove
+      // gate so a slow outage check never blocks song removals with
+      // early_pin_removal_busy. Video requests probe before entering videoPins'
+      // serialization tail.
+      if (role === undefined) await refreshUnavailableStorage(args[0]);
       while (removing) await removing.catch(() => {});
       adding++;
       try {
@@ -361,11 +457,12 @@ export async function openCommunityPinExecutor(
       // A definite 4xx refusal (non-empty body, not 408) stored nothing. After
       // REFUSAL_PAUSE_MS it returns to prepared and drops its old credential
       // binding so a later wake may send with the site's active key.
+      const priorRefusal = priorMatches && prior.result_json === null
+        ? pinRefusalStatus(prior.provider_receipt_json)
+        : null;
       if (
         !returnedDoubt &&
-        priorMatches &&
-        prior.result_json === null &&
-        pinRefusalStatus(prior.provider_receipt_json) !== null &&
+        priorRefusal !== null &&
         (prior.state === "uncertain" ||
           (!inFlight.has(operationId) && prior.state === "running"))
       ) {
@@ -375,6 +472,9 @@ export async function openCommunityPinExecutor(
           sentAt !== null &&
           nowMs() - sentAt >= REFUSAL_PAUSE_MS
         ) {
+          // Preserve full-plan / refusal wait history across the 10-minute reset
+          // and restarts, including rows created by earlier versions.
+          await noteStorageWait(operationId, priorRefusal === 402, sentAt);
           const freed = await freeRefusedPin(
             d1,
             operationId,
@@ -405,17 +505,24 @@ export async function openCommunityPinExecutor(
           active.observation.outcome !== "ok" ||
           active.generation !== storedGeneration ||
           (goneThrough > 0 && storedGeneration <= goneThrough)
-        )
+        ) {
+          if (active && active.observation.outcome !== "ok")
+            await noteStorageWait(operationId, false);
           return { state: "uncertain" };
+        }
       }
       if (mode === "reconcile" && (!prior || prior.state === "prepared"))
         return { state: "absent" };
-      if (!prior || prior.state === "prepared")
+      if (!prior || prior.state === "prepared") {
+        if (active && active.observation.outcome !== "ok") {
+          await noteStorageWait(operationId, false);
+        }
         insist(
           active?.observation.outcome === "ok",
           "community_storage_access_unconfirmed",
           503,
         );
+      }
       // A dispatched operation from the older journal has no generation column.
       // It can only be attributed if this vault has never rotated.
       if (prior && prior.state !== "prepared" && storedGeneration === null)
@@ -533,12 +640,17 @@ export async function openCommunityPinExecutor(
             bytes,
             token,
             async (request) => {
-              const isAdd = new URL(request.url).pathname === "/api/v0/add";
+              const url = new URL(request.url);
+              const isAdd = url.pathname === "/api/v0/add";
+              const isFilebaseRpc = url.origin === "https://rpc.filebase.io";
               if (isAdd) {
                 try {
                   const checkGeneration = async () => {
                     await input.lease.assertHeld();
                     const live = await input.vault.status();
+                    if (live && live.observation.outcome !== "ok") {
+                      await noteStorageWait(operationId, false);
+                    }
                     insist(
                       live?.generation === generation &&
                         live.observation.outcome === "ok",
@@ -568,13 +680,32 @@ export async function openCommunityPinExecutor(
                   throw error;
                 }
               }
-              const response = await send(request);
+              let response: Response;
+              try {
+                response = await send(request);
+              } catch (error) {
+                if (isAdd || isFilebaseRpc) {
+                  await noteStorageWait(operationId, false);
+                }
+                throw error;
+              }
               if (isAdd) {
                 if (response.status === 402) {
-                  if (storagePlanFullAt === undefined) storagePlanFullAt = await readStoragePlanFull();
-                  storagePlanFullAt ??= nowMs();
+                  await noteStorageWait(operationId, true);
                 } else if (response.ok) {
-                  storagePlanFullAt = null;
+                  await clearStorageWait(operationId);
+                } else {
+                  await noteStorageWait(operationId, false);
+                }
+              } else if (isFilebaseRpc) {
+                if (response.status === 402) {
+                  await noteStorageWait(operationId, true);
+                } else if (
+                  response.status === 401 ||
+                  response.status === 403 ||
+                  response.status >= 500
+                ) {
+                  await noteStorageWait(operationId, false);
                 }
               }
               return response;
@@ -589,10 +720,24 @@ export async function openCommunityPinExecutor(
                 503,
               );
               const live = await input.vault.status();
+              if (live && live.observation.outcome !== "ok") {
+                await noteStorageWait(operationId, false);
+              }
               insist(
                 live?.generation === generation &&
-                  live.observation.outcome === "ok" &&
-                  (await checkPinListAccess(token, send)).state === "ok",
+                  live.observation.outcome === "ok",
+                "community_storage_access_unconfirmed",
+                503,
+              );
+              const access = await checkPinListAccess(token, send);
+              if (access.state !== "ok") {
+                await noteStorageWait(
+                  operationId,
+                  access.state === "unavailable" && access.status === 402,
+                );
+              }
+              insist(
+                access.state === "ok",
                 "community_storage_access_unconfirmed",
                 503,
               );
@@ -672,6 +817,9 @@ export async function openCommunityPinExecutor(
           }
           throw refusal.error;
         }
+        if (result.state === "confirmed") {
+          await clearStorageWait(operationId);
+        }
         if (!returnedDoubt && result.state === "uncertain") {
           const current = await db
             .prepare(
@@ -694,7 +842,13 @@ export async function openCommunityPinExecutor(
       }, generation);
     };
   const executor: CommunityPinExecutor = {
-    video: videoPins(db as unknown as D1Database, input, send, pinFor),
+    video: videoPins(
+      db as unknown as D1Database,
+      input,
+      send,
+      pinFor,
+      refreshUnavailableStorage,
+    ),
     held: (request, config) => videoHeld(input, send, request, config),
     pin: pinFor(),
     async release(request, authority, beforePurchase) {
@@ -724,25 +878,10 @@ export async function openCommunityPinExecutor(
       return songFilesLost(db as unknown as D1Database, input, request, authority);
     },
     async storagePlanFull() {
-      if (closed) return null;
-      if (storagePlanFullAt === undefined) storagePlanFullAt = await readStoragePlanFull();
-      if (storagePlanFullAt === null) return null;
-      const waiting = await db
-        .prepare(
-          `SELECT 1 AS one FROM funded_pins f
-           WHERE f.state IN ('prepared', 'running', 'uncertain')
-             AND f.result_json IS NULL
-             AND NOT EXISTS (SELECT 1 FROM video_pin_removals r WHERE r.operation_id = f.operation_id)
-             AND NOT EXISTS (SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id = f.operation_id)
-             AND NOT EXISTS (SELECT 1 FROM pin_credentials c WHERE c.operation_id = f.operation_id AND c.generation <= COALESCE((SELECT max(through) FROM pin_buckets_gone), 0))
-           LIMIT 1`,
-        )
-        .first<{ one: number }>();
-      if (!waiting) {
-        storagePlanFullAt = null;
-        return null;
-      }
-      return storagePlanFullAt;
+      return readStorageWait(true);
+    },
+    async storageWaiting() {
+      return readStorageWait(false);
     },
     async journal(operationId) {
       await input.lease.assertHeld();

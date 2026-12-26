@@ -14,6 +14,9 @@ const WAIT_LATE_MS = 10 * 60_000;
 /** A song's recognition check normally finishes in minutes. After an hour the
  * operator is told so they can ask the server operator to check it. */
 export const SONG_CHECK_LATE_MS = 60 * 60_000;
+/** Posts waiting on unreachable or refusing Filebase storage notify the owner
+ * after half an hour and clear automatically once they move on. */
+export const STORAGE_WAIT_LATE_MS = 30 * 60_000;
 /** The operator is told a second time when a dance has less than this left. */
 const DANCE_ENDS_SOON_MS = 2 * 86_400_000;
 
@@ -80,6 +83,8 @@ export async function communityNotificationsApi(
     speechRefused?: () => Promise<number | null>;
     /** When Filebase began returning HTTP 402 while posts still wait. */
     storagePlanFull?: () => Promise<number | null>;
+    /** Earliest time posts began waiting on unreachable or refusing storage. */
+    storageWaiting?: () => Promise<number | null>;
     controller?: () => Promise<string>;
     now?: () => number;
   },
@@ -93,10 +98,11 @@ export async function communityNotificationsApi(
     now = (ports.now ?? Date.now)(),
     late = now - WAIT_LATE_MS,
     checkLate = now - SONG_CHECK_LATE_MS,
+    storageLate = now - STORAGE_WAIT_LATE_MS,
     media = ports.dance ? new MediaRepository(db, context.communityId) : null,
     rewardStore = ports.rewards ? new RewardStore(db, ports.rewards) : null,
     rewardsOperator = ports.rewards !== null && wallet === ports.rewards.operatorWallet.toLowerCase();
-  const [prizes, claimedPrizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt, storageFullAt, songCheckAt] =
+  const [prizes, claimedPrizes, dances, videos, removals, waiting, songFunds, videoFunds, speechAt, storageFullAt, rawStorageWaitAt, songCheckAt] =
     await Promise.all([
       rewardStore ? rewardStore.claimable(session.account_id, wallet, now, LIMIT) : [],
       rewardStore && rewardsOperator ? rewardStore.claimedUnpaid(LIMIT) : [],
@@ -110,12 +116,18 @@ export async function communityNotificationsApi(
       media ? media.waitingForFunds(late) : null,
       ports.speechRefused ? ports.speechRefused().catch(() => null) : null,
       ports.storagePlanFull ? ports.storagePlanFull().catch(() => null) : null,
+      ports.storageWaiting ? ports.storageWaiting().catch(() => null) : null,
       songsWaitingForCheck(db, context.communityId, checkLate),
     ]);
+  const storageWaitAt =
+    rawStorageWaitAt !== null && rawStorageWaitAt < storageLate
+      ? rawStorageWaitAt
+      : null;
   const fundsAt = earliest(songFunds, videoFunds),
     failing = ports.failing?.() ?? [],
     operator = (failing.length + removals.length > 0 || waiting !== null ||
-      fundsAt !== null || speechAt !== null || storageFullAt !== null || songCheckAt !== null) &&
+      fundsAt !== null || speechAt !== null || storageFullAt !== null ||
+      storageWaitAt !== null || songCheckAt !== null) &&
       (await ports.controller?.().catch(() => undefined))?.toLowerCase() === wallet;
   // The first two kinds are the ones Telegram notices already use.
   const items: CommunityNotification[] = [
@@ -179,6 +191,11 @@ export async function communityNotificationsApi(
       kind: "storage_plan_full" as const,
       id: String(storageFullAt),
       at: storageFullAt,
+    }] : []),
+    ...(operator && storageWaitAt !== null ? [{
+      kind: "storage_waiting" as const,
+      id: String(storageWaitAt),
+      at: storageWaitAt,
     }] : []),
     ...(operator && songCheckAt !== null ? [{
       kind: "song_check_waiting" as const,

@@ -12,6 +12,8 @@ const copy = {
       "The drawing account has too little ETH for the prize drawing; ask your server operator to add funds.",
     storage_plan_full:
       "Your Filebase storage plan is full, so new posts are waiting. Raise the plan in the same Filebase account.",
+    storage_waiting:
+      "New posts have waited over 30 minutes for Filebase storage; check your Filebase account or ask your server operator.",
     song_check_waiting:
       "A song has waited over an hour for its check; ask your server operator to look into it.",
   },
@@ -22,6 +24,8 @@ const copy = {
       "حساب السحب لا يملك ما يكفي من ETH لسحب الجوائز؛ اطلب من مشغّل الخادم إضافة رصيد.",
     storage_plan_full:
       "خطة التخزين في Filebase ممتلئة، لذا تنتظر المنشورات الجديدة. ارفع الخطة في نفس حساب Filebase.",
+    storage_waiting:
+      "تنتظر المنشورات الجديدة تخزين Filebase منذ أكثر من 30 دقيقة؛ راجع حسابك في Filebase أو اطلب من مشغّل الخادم التحقّق من ذلك.",
     song_check_waiting:
       "تنتظر أغنية فحصها منذ أكثر من ساعة؛ اطلب من مشغّل الخادم التحقّق من ذلك.",
   },
@@ -41,6 +45,8 @@ export function firstWeekNoticeRow(
     return { ...shared, tone: "problem", text: text.drawing_balance_low };
   if (item.kind === "storage_plan_full")
     return { ...shared, tone: "problem", text: text.storage_plan_full };
+  if (item.kind === "storage_waiting")
+    return { ...shared, tone: "problem", text: text.storage_waiting };
   if (item.kind === "song_check_waiting")
     return { ...shared, tone: "problem", text: text.song_check_waiting };
   return null;

@@ -218,6 +218,7 @@ export async function openInstalledCommunityStorage(
         : () => ensRenewalOverdue(join(policy.target.stateRoot, "wizard/ens-mirror")),
       () => backupCopyOverdue(policy.target.stateRoot),
       () => pins.storagePlanFull(),
+      () => pins.storageWaiting(),
     );
     return {
       vault,

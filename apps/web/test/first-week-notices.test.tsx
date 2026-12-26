@@ -33,6 +33,7 @@ const items = () => [
     reason: "drawing_balance_low",
   },
   { kind: "storage_plan_full", id: "3", at: Date.now() - 180_000 },
+  { kind: "storage_waiting", id: "5", at: Date.now() - 210_000 },
   { kind: "song_check_waiting", id: "4", at: Date.now() - 240_000 },
 ];
 
@@ -40,7 +41,7 @@ test("first-week owner bell notices render clearly in English with rewards link 
   vi.stubGlobal("fetch", async () => Response.json({ items: items() }));
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
-  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(4));
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(5));
 
   const rows = Array.from(host.querySelectorAll("li"));
   const texts = rows.map((li) => li.querySelector("span.flex-1")!.textContent!.trim());
@@ -48,6 +49,7 @@ test("first-week owner bell notices render clearly in English with rewards link 
     "A 5 test USDm prize was claimed and is waiting for payment.",
     "The drawing account has too little ETH for the prize drawing; ask your server operator to add funds.",
     "Your Filebase storage plan is full, so new posts are waiting. Raise the plan in the same Filebase account.",
+    "New posts have waited over 30 minutes for Filebase storage; check your Filebase account or ask your server operator.",
     "A song has waited over an hour for its check; ask your server operator to look into it.",
   ]);
   expect(rows[0]!.querySelector("a")?.getAttribute("href")).toBe("/operator/rewards");
@@ -61,15 +63,16 @@ test("first-week owner bell notices render cleanly in Arabic RTL", async () => {
   history.replaceState(null, "", "/?lang=ar");
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
-  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(4));
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(5));
 
   const labels = Array.from(host.querySelectorAll('li span[lang="ar"][dir="rtl"]'));
-  expect(labels.length).toBe(4);
+  expect(labels.length).toBe(5);
   const texts = labels.map((el) => el.textContent!.trim());
   expect(texts).toEqual([
     "طولب بجائزة بقيمة 5 test USDm وهي بانتظار الدفع.",
     "حساب السحب لا يملك ما يكفي من ETH لسحب الجوائز؛ اطلب من مشغّل الخادم إضافة رصيد.",
     "خطة التخزين في Filebase ممتلئة، لذا تنتظر المنشورات الجديدة. ارفع الخطة في نفس حساب Filebase.",
+    "تنتظر المنشورات الجديدة تخزين Filebase منذ أكثر من 30 دقيقة؛ راجع حسابك في Filebase أو اطلب من مشغّل الخادم التحقّق من ذلك.",
     "تنتظر أغنية فحصها منذ أكثر من ساعة؛ اطلب من مشغّل الخادم التحقّق من ذلك.",
   ]);
   expect(host.querySelector("li a")?.getAttribute("href")).toBe("/operator/rewards");
