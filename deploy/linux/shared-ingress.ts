@@ -9,9 +9,11 @@ import {
   parseEntranceHostname,
   validateEntranceLeafCertificate,
 } from "../../packages/community-names/hns-entrance-records.ts";
-import { hash, privateDirectory, privateFile } from "./backend-state.ts";
+import { canonical as canonicalJson, object } from "../../packages/community/common.ts";
+import { hash, privateDirectory, privateFile, rawDigest } from "./backend-state.ts";
 import {
-  hnsRedirectTlsFrom, openRegularNoSymlinkFile, probeEntranceHttps, validateHnsHostname, type HnsRedirectTls,
+  hnsRedirectTlsFrom, openRegularNoSymlinkFile, probeEntranceHttps, requireDestinationIdentity,
+  validateHnsHostname, type HnsRedirectTls,
 } from "./hns-redirect-entrance.ts";
 import type { PublicIngress } from "./public-ingress.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
@@ -71,6 +73,29 @@ export function sharedRedirectFrom(value: unknown, p: PublicIngress): HnsRedirec
     "shared_ingress_address_invalid",
   );
 
+  requireEntrancePaths(p, h);
+  return h;
+}
+
+export function hasManualEntrance(p: PublicIngress) {
+  return p.tls?.kind === "hns-primary" || Object.hasOwn(p, "hnsRedirect");
+}
+
+export function manualEntrance(p: PublicIngress) {
+  return p.tls?.kind === "hns-primary" ? p.tls.entrance : p.hnsRedirect;
+}
+
+export function requirePrimarySelection(p: PublicIngress) {
+  assert(p.tls.kind === "hns-primary");
+  const h = p.tls.entrance, name = requireRedirectName(h.hnsHostname);
+  assert(p.origin === "https://" + name && name === p.upstreamServerName &&
+    p.httpPort === 80 && p.httpsPort === 443 && !p.writer && !p.hnsRedirect,
+    "hns_primary_selection_invalid");
+  requireEntrancePaths(p, h);
+}
+
+function requireEntrancePaths(p: PublicIngress, h: HnsRedirectTls) {
+  const name = h.hnsHostname;
   // Caddy expands environment references before parsing even quoted tokens.
   const files = [p.executable, p.configurationFile, p.upstreamCaFile, h.tlsCertFile, h.tlsKeyFile];
   assert(
@@ -92,7 +117,6 @@ export function sharedRedirectFrom(value: unknown, p: PublicIngress): HnsRedirec
     for (const path of [p.dataDirectory, p.configurationFile, p.upstreamCaFile, p.executable])
       requireDisjoint(dir, path);
   }
-  return h;
 }
 
 const limit = 65536;
@@ -158,11 +182,33 @@ export async function verifyRedirectLeaf(h: HnsRedirectTls) {
 export async function verifySharedInputs(p: PublicIngress) {
   const files: FileHandle[] = [];
   try {
-    assert(p.hnsRedirect);
-    await openLeaf(p.hnsRedirect, files);
+    await openEntrance(p, files);
     await openUpstreamTrust(p, files);
   } finally {
     await Promise.all(files.map(file => file.close()));
+  }
+}
+
+function openEntrance(p: PublicIngress, files: FileHandle[]) {
+  if (p.tls.kind === "hns-primary") return readLeaf(p.tls.entrance, files);
+  assert(p.hnsRedirect);
+  return openLeaf(p.hnsRedirect, files);
+}
+
+// A local leaf and operator pins do not prove control of the primary name.
+// No reviewed delegation or canonical client trust path exists yet.
+export function requireCanonicalTrust(p: PublicIngress) {
+  assert(p.tls.kind === "public-acme" || p.tls.kind === "local-fixture-ca", "hns_primary_trust_unavailable");
+}
+
+export async function checkPrimaryIngress(p: PublicIngress, stopOwned?: () => Promise<void>) {
+  try {
+    requirePrimarySelection(p);
+    await verifySharedInputs(p);
+    requireCanonicalTrust(p);
+  } catch (error) {
+    await stopOwned?.();
+    throw error;
   }
 }
 
@@ -201,9 +247,8 @@ export async function assertSharedDirectories(h: HnsRedirectTls, roots: readonly
   }
 }
 
-/** The policy is available before the issuer supplies its validity window. A
- * new selection needs a sound leaf. An installed one ("restart") passes with a
- * faulty leaf, because Web2 must still start. The caller gets the reason. */
+/** Only a retained optional redirect may fail on restart without blocking
+ * Web2. A primary always needs fresh inputs and independent authority. */
 export async function verifySharedBinding(
   p: PublicIngress,
   policy: Omit<Web2RuntimeBindingPolicy, "issuedAt" | "expiresAt">,
@@ -211,11 +256,13 @@ export async function verifySharedBinding(
   hostRoots: readonly string[] = [],
   leaf: "required" | "restart" = "required",
 ): Promise<string | undefined> {
-  const h = p.hnsRedirect;
+  const primary = p.tls.kind === "hns-primary", h = manualEntrance(p);
+  if (primary || policy.ingress?.tls?.kind === "hns-primary")
+    assert(primary && h && canonicalJson(p) === canonicalJson(policy.ingress), "hns_primary_binding_changed");
   if (!h) return undefined;
   assert(
     p.origin === policy.origin && (!canonical ||
-      (canonical.port === p.httpsPort && p.tls.kind === "public-acme")),
+      (canonical.port === p.httpsPort && (primary || p.tls.kind === "public-acme"))),
     "shared_ingress_binding_changed",
   );
   const { graph, target, telegram, live, pirateNames } = policy;
@@ -255,6 +302,10 @@ export async function verifySharedBinding(
       telegram.stateRoot, telegram.selectedPostFile, telegram.referenceAudioFile,
     ] : []),
   ]);
+  if (primary) {
+    await checkPrimaryIngress(p);
+    return undefined;
+  }
   try {
     await verifySharedInputs(p);
     return undefined;
@@ -269,8 +320,7 @@ export async function verifySharedBinding(
 export async function openSharedIngressFiles(p: PublicIngress, configuration: string) {
   const files: FileHandle[] = [];
   try {
-    assert(p.hnsRedirect);
-    const peerCertSha256 = await openLeaf(p.hnsRedirect, files);
+    const peerCertSha256 = await openEntrance(p, files);
     await openUpstreamTrust(p, files);
     const config = await privateFile(p.configurationFile, limit);
     files.push(config);
@@ -285,13 +335,15 @@ export async function openSharedIngressFiles(p: PublicIngress, configuration: st
   }
 }
 
-export async function requireSharedPortAccess() {
+export async function requireSharedPortAccess(primary = false) {
   const floor = (await readFile("/proc/sys/net/ipv4/ip_unprivileged_port_start", "utf8")).trim();
   assert(process.geteuid!() !== 0, "shared_ingress_nonroot_required");
   // The floor can rise at a reboot. Web2 alone still starts then, with the
   // capability that its unit has for this case.
-  if (!/^\d+$/.test(floor) || Number(floor) > 80)
-    throw new HnsRedirectFault(Error("shared_ingress_unprivileged_port_start"));
+  if (!/^\d+$/.test(floor) || Number(floor) > 80) {
+    const error = Error("shared_ingress_unprivileged_port_start");
+    throw primary ? error : new HnsRedirectFault(error);
+  }
 }
 
 /** The service can hold CAP_NET_BIND_SERVICE for a start without the redirect.
@@ -305,7 +357,7 @@ export const withoutCapabilities = (command: string, args: readonly string[]) =>
 export async function verifySharedListeners(p: PublicIngress, pid: number) {
   const proc = "/proc/" + pid;
   // A local fixture may run as root. The public path never does.
-  if (p.tls.kind === "public-acme" || process.geteuid!() !== 0) {
+  if (p.tls.kind !== "local-fixture-ca" || process.geteuid!() !== 0) {
     const status = await readFile(proc + "/status", "utf8");
     const uid = /^Uid:\s+\d+\s+(\d+)/m.exec(status);
     assert(uid && Number(uid[1]) === process.geteuid!(), "shared_ingress_child_uid_changed");
@@ -356,7 +408,7 @@ async function checkListeners(p: PublicIngress, pid: number, ports: readonly num
   // could appear to belong to another process during a normal startup.
   const listeners = await portListeners(proc, ports);
   for (const { address, port } of listeners)
-    if (p.tls.kind !== "public-acme" || /^0+$/.test(address)) pending.delete(port);
+    if (p.tls.kind === "local-fixture-ca" || /^0+$/.test(address)) pending.delete(port);
   if (!listeners.length) return false;
   const sockets = new Set<string>();
   for (const fd of await readdir(proc + "/fd")) {
@@ -371,6 +423,28 @@ async function checkListeners(p: PublicIngress, pid: number, ports: readonly num
   for (const {port, socket} of listeners)
     assert(sockets.has(socket), "ingress_listener_not_owned_port_" + port);
   return pending.size === 0;
+}
+
+// This verifies what the pinned daemon served. It cannot authorize a name.
+export function requirePrimaryAnswer(
+  p: PublicIngress, communityId: string, peer: string,
+  answer: Pick<Awaited<ReturnType<typeof probeEntranceHttps>>, "status" | "headers" | "body" | "peerCertSha256">,
+) {
+  assert(p.tls.kind === "hns-primary" && answer.status === 200 && answer.headers.location === undefined &&
+    rawDigest(peer) && answer.peerCertSha256 === peer, "hns_primary_readback_failed");
+  requireDestinationIdentity(object(JSON.parse(answer.body)), communityId, p.origin);
+}
+
+export async function confirmPrimary(p: PublicIngress, communityId: string, peer: string, signal: AbortSignal) {
+  assert(p.tls.kind === "hns-primary");
+  requireCanonicalTrust(p);
+  const { hnsHostname, allowedSpkiSha256 } = p.tls.entrance;
+  const answer = await probeEntranceHttps({
+    connectHost: "127.0.0.1", connectPort: p.httpsPort, servername: hnsHostname, hostHeader: hnsHostname,
+    path: "/.well-known/pirate-client.json", timeoutMs: INGRESS_START_MS, signal,
+    enforceTls13AndPin: { expectedSan: hnsHostname, allowedSpkiPins: allowedSpkiSha256 },
+  });
+  requirePrimaryAnswer(p, communityId, peer, answer);
 }
 
 /** Process creation alone does not prove which leaf Caddy actually selected.
@@ -418,6 +492,11 @@ export function authorityGuard(name: string, port: number): string {
     name.replaceAll(".", "[.]") + '$") || !' + authorityMatch(name, port, port === 443) + '`\n';
 }
 
+export const manualTls = `  tls /proc/self/fd/3 /proc/self/fd/4 {
+    protocols tls1.3
+  }
+`;
+
 export function redirectSites(p: PublicIngress, h: HnsRedirectTls): string {
   const address = h.hnsHostname + (p.httpsPort === 443 ? "" : ":" + p.httpsPort);
   // Disable automatic HTTP redirects globally for this pair. Only the
@@ -428,10 +507,7 @@ export function redirectSites(p: PublicIngress, h: HnsRedirectTls): string {
   respond 421
 }
 https://${address} {
-  tls /proc/self/fd/3 /proc/self/fd/4 {
-    protocols tls1.3
-  }
-${authorityGuard(h.hnsHostname, p.httpsPort)}  route {
+${manualTls}${authorityGuard(h.hnsHostname, p.httpsPort)}  route {
     respond @wrongAuthority 421
     header {
       Cache-Control "no-store"

@@ -60,7 +60,7 @@ import {
 import { web2PublishingActivationBody } from "../../packages/community/web2-publishing-activation.ts";
 import { web2PrivatePracticeActivationBody } from "../../packages/community/web2-private-practice-activation.ts";
 import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
-import { reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";
+import { hasManualEntrance, reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";
 import {
   readVerifiedCompletedWeb2Upgrade,
   type VerifiedCompletedWeb2Upgrade,
@@ -344,7 +344,7 @@ export async function validateWeb2PolicyFeatures(
   redirectLeaf: "required" | "restart" = "required",
 ): Promise<string | undefined> {
   let redirectFault: string | undefined;
-  if (policy.ingress && Object.hasOwn(policy.ingress, "hnsRedirect")) {
+  if (policy.ingress && hasManualEntrance(policy.ingress)) {
     redirectFault = await verifySharedBinding(publicIngressFrom(policy.ingress), policy, undefined, [], redirectLeaf);
   }
   policyMaintenance(policy);
@@ -460,6 +460,8 @@ export async function validateWeb2SuccessorFeatures(
   bootstrap: Web2BootstrapRelease,
   archivePlan?: Buffer,
 ) {
+  if (prior.ingress?.tls?.kind === "hns-primary")
+    assert(successor.ingress?.tls?.kind === "hns-primary", "hns_primary_downgrade_refused");
   const redirect = successor.ingress?.hnsRedirect;
   const kept = redirect !== undefined && prior.ingress?.hnsRedirect !== undefined &&
     canonical(redirect) === canonical(prior.ingress.hnsRedirect);

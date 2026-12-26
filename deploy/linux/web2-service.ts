@@ -29,7 +29,7 @@ import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts
 import { privateDirectory } from "./backend-state.ts";
 import { acceptStartHandover, scopeAfterStart } from "./web2-start-handover.ts";
 import { readOwnerLinkRequest } from "./web2-owner-link.ts";
-import { assertSharedDirectories } from "./shared-ingress.ts";
+import { assertSharedDirectories, manualEntrance } from "./shared-ingress.ts";
 import { requireBootParent } from "./local-installation.ts";
 import {
   startPairedOperator,
@@ -514,7 +514,9 @@ export async function createWeb2BootstrapInstallation(
                   scope,
                 );
               }
-              await installation.resumeOriginal(scope);
+              const observed = await installation.resumeOriginal(scope);
+              if (host.ingress?.tls?.kind === "hns-primary")
+                assert(observed?.state === "running", "hns_primary_resume_refused");
             }
           }),
         {
@@ -646,9 +648,10 @@ export async function openWeb2ServiceInputs(
         canonicalDigest(inputs.binding.policy) === guardedPolicyDigest,
         "web2_service_policy_changed",
       );
-    const redirect = inputs.binding.policy?.body?.ingress?.hnsRedirect;
-    if (redirect) {
-      await assertSharedDirectories(redirect, [
+    const ingress = inputs.binding.policy?.body?.ingress;
+    const entrance = ingress && manualEntrance(ingress);
+    if (entrance) {
+      await assertSharedDirectories(entrance, [
         dirname(configurationFile), dirname(config.runtimeProfileFile),
         runtime.wizardDirectory, runtime.pairingNonceDirectory,
       ]);

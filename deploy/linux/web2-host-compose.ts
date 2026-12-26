@@ -17,10 +17,10 @@ import { parseCanonicalDanceSourceV2 } from "../../services/dance-canonical-verd
 import { parseSpeechAdmissionPolicy } from "../../services/study-speech-admission.ts";
 import { hash } from "./backend-state.ts";
 import type { CopiedLearning } from "./community-return-names.ts";
-import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
+import { hnsEntranceTlsFrom, type HnsRedirectTls } from "./hns-redirect-entrance.ts";
 import { canonicalDigest } from "./installed-records.ts";
 import type { Web2BootstrapRelease } from "./installed-release.ts";
-import { publicIngressFrom } from "./public-ingress.ts";
+import { publicIngressFrom, type PublicIngress } from "./public-ingress.ts";
 import type { Web2HostAgentConfig } from "./web2-host-agent.ts";
 import { hostEnsMirror, hostMirrors, type HostEnsMirror } from "./web2-host-ens-mirror.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
@@ -66,6 +66,8 @@ export interface HostFacts {
   reportUrl?: string;
   /** The optional Handshake name that redirects to this site. */
   redirect?: HnsRedirectTls;
+  /** Private host selection only. No setup input supplies or admits this yet. */
+  primary?: HnsRedirectTls;
   /** The amounts that upgrades of a community that comes back had raised. */
   speechUnits?: SpeechRaises;
   /** What the lost site's lessons and Karaoke takes name. They go on only with the same values. */
@@ -256,11 +258,20 @@ export async function composeLayout(facts: HostFacts, bootstrap: Web2BootstrapRe
   };
 }
 
+export function selectHostTls(facts: Pick<HostFacts, "primary" | "redirect" | "writer">): PublicIngress["tls"] {
+  if (!Object.hasOwn(facts, "primary")) return { kind: "public-acme", directory: "https://acme-v02.api.letsencrypt.org/directory" };
+  assert(!Object.hasOwn(facts, "redirect") && !Object.hasOwn(facts, "writer"), "hns_primary_selection_invalid");
+  return { kind: "hns-primary", entrance: hnsEntranceTlsFrom(facts.primary) };
+}
+
 export async function composeHost(input: {
   facts: HostFacts; services: unknown; identities: HostIdentities; issuer: HostIssuer;
   bootstrap: Web2BootstrapRelease; now: number;
 }): Promise<HostFiles> {
   const { facts, identities, issuer, bootstrap } = input;
+  // Do not accept a manual route or certificate from a live setup file.
+  const tls = selectHostTls(facts);
+  assert(tls.kind !== "hns-primary", "hns_primary_trust_unavailable");
   const { paths, ports, installationId, hostname } = facts;
   insist(facts.schema === "pirate.web2-host-facts/1" && identities.hostname === hostname, "host_setup_facts_invalid");
   refusePlaceholders(input.services);
@@ -380,7 +391,7 @@ export async function composeHost(input: {
     upstreamServerName: hostname, upstreamCaFile: input_("upstream-ca.crt"), upstreamCaSha256: identities.upstreamCaSha256,
     executable: paths.caddy, executableSha256: await fileDigest(paths.caddy), configurationFile: at("Caddyfile"),
     dataDirectory: at("ingress-data"), httpPort: 80, httpsPort: 443,
-    tls: { kind: "public-acme", directory: "https://acme-v02.api.letsencrypt.org/directory" },
+    tls,
     ...(facts.redirect ? { hnsRedirect: facts.redirect } : {}),
     ...(facts.writer ? { writer: { writerHost: facts.writer.writerHost, gatewayHost: facts.writer.gatewayHost,
       siteNetwork: facts.writer.siteNetwork, siteIpv4: facts.serverIpv4 } } : {}),

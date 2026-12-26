@@ -40,7 +40,7 @@ import {
 import { requireBootParentPath } from "./local-installation.ts";
 import { createManagedKeyClient, startManagedKeyAgent } from "./managed-key-channel.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
-import { reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";
+import { hasManualEntrance, reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";
 import { assertDockerSocketGid, readDockerSocketGid } from "./web2-docker-socket.ts";
 import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "./web2-production-bootstrap.ts";
@@ -1146,7 +1146,7 @@ async function preflight(
   }
   requireNativeRuntimeMount(cfg);
   // Reject overlap before creating even an empty service or state directory.
-  const sharedIngress = Object.hasOwn(cfg.bindingPolicyBody.ingress, "hnsRedirect")
+  const sharedIngress = hasManualEntrance(cfg.bindingPolicyBody.ingress)
     ? publicIngressFrom(cfg.bindingPolicyBody.ingress) : undefined;
   if (sharedIngress) {
     const channel = resolveTemporaryAgentTarget(cfg, options.temporaryAgent);
@@ -1322,6 +1322,7 @@ async function preflight(
   const bindingPolicyCandidateDigest = canonicalDigest(resolvedBindingPolicyBody);
   const tlsBindingDigest = canonicalDigest({
     origin: ingress.origin,
+    ...(ingress.tls.kind === "hns-primary" ? { tls: ingress.tls } : {}),
     ...(ingress.hnsRedirect ? { hnsRedirect: ingress.hnsRedirect } : {}),
     upstreamCaSha256: upstreamCaActual,
     canonicalIngressCaSha256: canonicalCaActual,

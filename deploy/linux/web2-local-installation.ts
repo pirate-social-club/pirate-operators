@@ -104,6 +104,7 @@ import {
 } from "./web2-private-practice-release.ts";
 import { appFailureReason, createAppRounds, createWeb2AppWatch, logAppEvent } from "./web2-app-watch.ts";
 import { readConfirmedPendingPrivatePracticeActivation } from "./web2-pending-private-practice.ts";
+import { checkPrimaryIngress } from "./shared-ingress.ts";
 import { waitForPrivatePracticeCapabilities } from "./public-ingress.ts";
 import {
   assertNoInProgressWeb2Upgrade,
@@ -334,6 +335,8 @@ export async function createWeb2Installation(
   });
   const chain = ownWeb2ChainAuthority(input.chain),
     ingress = publicIngressFrom(input.ingress);
+  const primary = ingress.tls.kind === "hns-primary";
+  if (primary) await checkPrimaryIngress(ingress);
   const release = await verifyInstalledRelease(
     selected.release,
     selected.trust,
@@ -719,6 +722,12 @@ export async function createWeb2Installation(
     watcherWorks = false,
     edge: Awaited<ReturnType<typeof startPublicIngress>> | undefined;
   let ingressFailure: IngressStartupFailure | undefined;
+  async function stopPrimary() {
+    if (!primary || !edge) return;
+    // Keep custody until the original child is proven absent.
+    await edge.stop();
+    edge = undefined;
+  }
   let inFlightActivation:
     | { key: string; promise: Promise<LinuxWeb2Observation> }
     | undefined;
@@ -748,6 +757,9 @@ export async function createWeb2Installation(
     });
     try {
       return await action();
+    } catch (error) {
+      if (primary) await stopPrimary();
+      throw error;
     } finally {
       busy = false;
       watcherWorks = false;
@@ -804,6 +816,7 @@ export async function createWeb2Installation(
    * a restore cannot be under way: each needs the lease that this service holds.
    * Its journal and its maintenance guard would still refuse here. */
   async function repairStoppedApp() {
+    if (primary) await checkPrimaryIngress(ingress);
     await open();
     await assertNoInProgressWeb2Upgrade(selected.planDirectory);
     for (const intent of [restartIntentPath, privatePracticeRestartIntentPath])
@@ -842,13 +855,17 @@ export async function createWeb2Installation(
       if (byHand) return "stopped_by_hand" as const;
     }
     const scope = createInstalledArtifactVerificationScope();
-    const { body } = selected.activeUpgrade
+    const { body, originalBody } = selected.activeUpgrade
       ? await loadActiveUpgrade()
       : await load(selectionFor(verifyRecord(
           await readPrivateJSON<SignedRecord<Web2InstallPlan>>(originalPath), selected.trust)));
     const current = async () =>
       (await authorize(body.draft, body.planId, body.generation, false, scope, own)).host;
     const after = await own.start(serviceStop, current);
+    if (primary) {
+      await waitForUpstreamReadiness(body, originalBody, current);
+      await ensurePublicIngress(body, current);
+    }
     appWatch.watch(after.resources);
     await appRuns(true, round);
     return "started" as const;
@@ -1251,6 +1268,7 @@ export async function createWeb2Installation(
     const { body, originalBody, selectedBody } = await load(structuredClone(selection));
     const base = { ...selectionFor(selectedBody), installationId: body.installationId };
     try {
+      if (primary) await checkPrimaryIngress(ingress);
       const state = checked ??
         (await authorize(body.draft, body.planId, body.generation, false, verificationScope)).host;
       if (!selected.activeUpgrade) {
@@ -1262,10 +1280,12 @@ export async function createWeb2Installation(
             state.resources.every((r) => r.actual === null),
             "unrecorded_installation_effect",
           );
+          if (primary) await stopPrimary();
           return { ...base, state: "prepared" };
         }
       }
       if (!state.resources.every((r) => r.actual?.State.Running)) {
+        if (primary) await stopPrimary();
         if (finalActivation) report("original_resources_not_running", null);
         return {
           ...base,
@@ -1281,6 +1301,7 @@ export async function createWeb2Installation(
           ),
         "original_ingress_not_running",
       );
+      if (primary) await edge.recheckPrimary(body.draft.enrollment.communityId);
       step = "expectation";
       const probe = await installationProbe(body, originalBody);
       step = "proof";
@@ -1311,6 +1332,7 @@ export async function createWeb2Installation(
       );
       return { ...base, state: "running" };
     } catch (error) {
+      if (primary) await stopPrimary();
       if (finalActivation) {
         if (step === "proof" && error instanceof CommunityError && error.code === "web2_activation_readback_pending")
           throw error;
@@ -1329,10 +1351,16 @@ export async function createWeb2Installation(
    * the caller made with nothing in between. It serves as the one before the
    * first start, and never after it or for a second try. Returns the last one. */
   async function ensurePublicIngress(
+    body: Web2InstallPlan,
     current: () => Promise<HostCheck>,
     whileRunning = current,
     justMade?: HostCheck,
   ) {
+    if (primary) {
+      await checkPrimaryIngress(ingress);
+      justMade = undefined;
+    }
+    const communityId = body.draft.enrollment.communityId;
     let last: HostCheck | undefined;
     const check = async () => {
       last = justMade ?? await current();
@@ -1349,9 +1377,10 @@ export async function createWeb2Installation(
           "original_ingress_identity_unavailable",
         );
     }
+    if (edge && primary) await edge.recheckPrimary(communityId);
     if (!edge) {
       try {
-        edge = await startPublicIngress(ingress, lease, check);
+        edge = await startPublicIngress(ingress, lease, check, communityId);
       } catch (error) {
         if (error instanceof IngressStartupFailure) ingressFailure = error;
         throw error;
@@ -1496,10 +1525,10 @@ export async function createWeb2Installation(
         const scope =
           verificationScope ?? createInstalledArtifactVerificationScope();
         const { body } = await load(structuredClone(selection));
-        if (selected.activeUpgrade || checkVacancy || ingressFailure ||
+        if (primary || selected.activeUpgrade || checkVacancy || ingressFailure ||
             (await readdir(selected.planDirectory)).includes("web2-start-intent.json")) return false;
         try {
-          await ensurePublicIngress(async () =>
+          await ensurePublicIngress(body, async () =>
             (await authorize(body.draft, body.planId, body.generation, false, scope)).host);
           return true;
         } catch (error) {
@@ -1614,10 +1643,10 @@ export async function createWeb2Installation(
           else if (answered) atAnswer = await current();
           else await here();
         });
-        checked = await ensurePublicIngress(current, current, atAnswer);
+        checked = await ensurePublicIngress(body, current, current, atAnswer);
         // A running reply lets the Wizard register in this same request.
         // An address that stays unavailable gets the ordinary observation.
-        if (neverStarted && !selected.activeUpgrade) {
+        if (!primary && neverStarted && !selected.activeUpgrade) {
           await waitForFirstPublicAddress(ingress, body.draft.enrollment.communityId, probe);
           checked = undefined;
         }
@@ -1914,7 +1943,7 @@ export async function createWeb2Installation(
           );
         }
         await waitForUpstreamReadiness(body, originalBody, (answered) => answered ? current() : here());
-        await ensurePublicIngress(current, here);
+        await ensurePublicIngress(body, current, here);
         if (companion) {
           const practice = companion.body.privatePractice;
           await waitForPrivatePracticeCapabilities(
@@ -2313,7 +2342,7 @@ export async function createWeb2Installation(
           if (answered) atAnswer = await current();
           else await here();
         });
-        await ensurePublicIngress(current, here, atAnswer);
+        await ensurePublicIngress(body, current, here, atAnswer);
         const pp = signedActivation.body.privatePractice;
         await waitForPrivatePracticeCapabilities(
           ingress,
@@ -2432,9 +2461,12 @@ export async function createWeb2Installation(
       inFlightPrivatePracticeActivation = { key, promise: run };
       return run;
     },
-    status: (selection, verificationScope) =>
-      observation(structuredClone(selection), verificationScope),
+    status: (selection, verificationScope) => {
+      const read = () => observation(structuredClone(selection), verificationScope);
+      return primary ? exclusive(read) : read();
+    },
     async resumeOriginal(verificationScope?: InstalledArtifactVerificationScope) {
+      if (primary) await checkPrimaryIngress(ingress, stopPrimary);
       await open();
       await removeUnfinishedUpgradeRecords(
         selected.planDirectory, selected.target.maintenanceDirectory,
@@ -2497,7 +2529,7 @@ export async function createWeb2Installation(
             ).host;
           const state = await current();
           if (state.resources.every((r) => r.actual?.State.Running)) {
-            await ensurePublicIngress(current);
+            await ensurePublicIngress(active, current);
           }
           await lease.record("web2-publishing-activation-intent-superseded", {
             planId: active.planId,
@@ -2540,7 +2572,7 @@ export async function createWeb2Installation(
             ).host;
           const state = await current();
           if (state.resources.every((r) => r.actual?.State.Running)) {
-            await ensurePublicIngress(current);
+            await ensurePublicIngress(active, current);
           }
           await lease.record(
             "web2-private-practice-activation-intent-superseded",
@@ -2575,7 +2607,7 @@ export async function createWeb2Installation(
             const state = await current();
             assert(state.resources.every((r) => r.actual !== null), "original_start_effect_uncertain");
             await controller.start(serviceStop, current, state);
-            await ensurePublicIngress(current);
+            await ensurePublicIngress(active, current);
             return observation(selection, scope);
           });
         }
