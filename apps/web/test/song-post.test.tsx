@@ -838,6 +838,53 @@ describe("what the form says and offers", () => {
     });
   }
 
+  for (const revert of [true, false]) {
+    test(`after an intervening published song, confirmation checks the open copy: ${revert ? "reverted" : "changed"}`, async () => {
+      const { server, store, first, second } = await editingInTwoTabs();
+      const original = store.saved() as CommunitySongDraft;
+      second.type("song-lyrics", "Another verse");
+      server.state.phase = "published";
+      for (const intervening of [false, true]) {
+        if (intervening) await first.fill("Unrelated song");
+        await first.tap("Post");
+        await until(() => first.host.querySelector('a[href^="/#song-"]'), "the published song");
+        const posted = store.saved();
+        const before = server.requests.length;
+        if (intervening) {
+          await second.tap("Post");
+          await until(() => second.alert().includes("different song"), "the intervening conflict");
+          expect(store.saved()).toBe(posted);
+        }
+        await first.reopen();
+        await until(() => !store.saved() && first.title() === "", "the published song to be cleared");
+        await second.tap("Post");
+        await until(() => second.alert().includes("new song"), "a fresh review prompt");
+        expect(second.host.querySelector<HTMLTextAreaElement>("#song-lyrics")?.value).toBe("Another verse");
+        expect(store.saved()).toBeNull();
+        expect(server.requests.slice(before)).toEqual([]);
+      }
+
+      second.type("song-lyrics", revert ? original.body.lyrics : "Final edit");
+      const before = server.requests.length;
+      server.fail("reserve", 503);
+      await second.tap("Post");
+      await until(() => second.alert(), "the confirmation result");
+      if (revert) {
+        expect(server.requests.slice(before)).toEqual([]);
+        expect(store.saved()).toBeNull();
+        expect(second.title()).toBe("");
+      } else {
+        expect(server.requests.slice(before)).toEqual(["POST /api/uploads"]);
+        const next = store.saved() as CommunitySongDraft;
+        expect(next.requestId).not.toBe(original.requestId);
+        expect(next.body).toMatchObject({ title: "Edited twice", lyrics: "Final edit" });
+        expect(next.hashes).toEqual(original.hashes);
+      }
+      expect(server.publishes()).toBe(2);
+      expect(server.jobs()).toBe(2);
+    });
+  }
+
   test("a song open for editing in two tabs is posted once", async () => {
     const { server, store, first, second } = await editingInTwoTabs();
     server.state.phase = "published";
