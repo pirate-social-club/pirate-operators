@@ -85,8 +85,10 @@ import {
 import { startHostedAnvil } from "./fixtures/hosted-anvil.ts";
 import { availablePorts } from "./fixtures/linux-web2-installation.ts";
 import { pairBrowser } from "./fixtures/wizard-pairing.ts";
+import { firstPublish, installEnsPage } from "./fixtures/web2-upgrade-ens.ts";
 import { shipRelease } from "./fixtures/web2-synthetic-shipment.ts";
 import {
+  QUALIFIED_MIRROR_CID,
   FIRST_RELEASE_SCHEMA,
   GEN1_SOURCE_HEAD,
   GEN2_SOURCE_HEAD,
@@ -475,6 +477,7 @@ interface SyntheticFixtureOptions {
   restartDeadlineAt?: number;
   appendMigration?: boolean | "live";
   includeSpeechInBackend?: boolean;
+  retainedEns?: boolean;
   ensMirrorAdmissionFile?: unknown;
   gzipArchive?: boolean;
   candidateLegacy17Key?: boolean;
@@ -760,6 +763,8 @@ async function createSyntheticFixture(
       checkPeerSha256: "a".repeat(64), identityManifestSha256: "b".repeat(64),
     };
   }
+  if (opts.retainedEns) opts.ensMirrorAdmissionFile = await installEnsPage(root, priorPolicyBody,
+    hostIssuer.trust, hostIssuer.privateKey, COMMUNITY_ID, GEN1_SOURCE_HEAD, QUALIFIED_MIRROR_CID);
   const signedPriorPolicy = signRecord(
     priorPolicyBody,
     hostIssuer.trust,
@@ -2689,6 +2694,43 @@ describe("Web2 offline upgrade candidate preparation and reproducible build veri
       /web2_prepare_build_inputs_digest_mismatch/,
     );
     await writePrivateFile(fx.pairedBuild.buildInputsFile, origInputs);
+  });
+
+  // A first publication binds even the generation. Preparation must leave the
+  // old site available for confirmation, without treating renewal as a first write.
+  for (const applied of [false, true]) it(`retained ENS first Publish before preparation (${applied ? "A visible" : "not applied"})`, async t => {
+    const fx = await createSyntheticFixture({ retainedEns: true, listener: { prior: true, candidate: "listed" } });
+    t.after(() => fx.cleanup());
+    const prepare = () => prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+    const page = await firstPublish(join(fx.serviceDir, "service-secrets/backend.json"), COMMUNITY_ID, QUALIFIED_MIRROR_CID, applied);
+    await assert.rejects(prepare(), /web2_upgrade_ens_first_publish_pending/);
+    await assert.rejects(lstat(fx.outputDir), { code: "ENOENT" });
+    await page.resolve();
+    assert.equal((await prepare()).targetGeneration, 2);
+  });
+
+  it("retained ENS first Publish after preparation needs the original policy and a readable journal", async t => {
+    const fx = await createSyntheticFixture({ retainedEns: true, listener: { prior: true, candidate: "listed" } });
+    t.after(() => fx.cleanup());
+    const prepare = () => prepareWeb2UpgradeCandidate(fx.configFile, { now: () => BASE_TIME });
+    const fresh = await prepare();
+    await assert.rejects(lstat(join(fx.root, "wizard-data/ens-mirror")), { code: "ENOENT" });
+    const request = await readPrivateJSON<Web2UpgradeSigningRequest>(fresh.outputPaths.signingRequestFile);
+    assert.equal(request.successorPolicyBody.ensMirrorAdmissionSha256, fx.priorPolicyBody.ensMirrorAdmissionSha256);
+    const page = await firstPublish(join(fx.serviceDir, "service-secrets/backend.json"), COMMUNITY_ID, QUALIFIED_MIRROR_CID, true);
+    const successor = signRecord(request.successorPolicyBody, fx.hostIssuer.trust, fx.hostIssuer.privateKey);
+    await assert.rejects(page.publish(successor), /ens_mirror_verify_published_admission/);
+    await writePrivateFile(fx.configFile, JSON.stringify({ ...fx.config, outputs: { outputDirectory: join(fx.root, "second") } }));
+    const broken = JSON.parse(page.saved);
+    broken.pendingWrite.first.pin = "bad";
+    await writeFile(page.path, JSON.stringify(broken));
+    await assert.rejects(prepare(), /web2_upgrade_ens_journal_invalid/);
+    await writeFile(page.path, page.saved);
+    await page.resolve();
+    await page.loseRenewal();
+    const renewal = await page.journal();
+    assert.equal((await prepare()).targetGeneration, 2);
+    assert.equal(await page.journal(), renewal);
   });
 
   it("upgrades a site to its first release with the ENS page and counts every page file", async (t) => {

@@ -1,0 +1,45 @@
+// A signed, ready-to-apply site upgrade can outlive a later first Publish.
+// It must not stop the application, change the policy or consume that attempt.
+// The CLI and service control are real. The installation and IPNS are disposable.
+import assert from "node:assert/strict";
+import { lstat, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import test from "node:test";
+import { createInstalledBootEntry } from "./fixtures/web2-upgrade-boot-entry.ts";
+import { firstPublish } from "./fixtures/web2-upgrade-ens.ts";
+import { createDisposableInstallationFixture, QUALIFIED_MIRROR_CID, runOperatorCli } from "./fixtures/web2-upgrade-installation.ts";
+
+for (const applied of [false, true]) test(`retained ENS first Publish after site upgrade approval (${applied ? "A visible" : "not applied"})`, async t => {
+  const f = await createDisposableInstallationFixture(t, { retainedEns: true });
+  const boot = await createInstalledBootEntry(f);
+  Object.assign(boot.gen1BackendConfigObj, {
+    speech: { keyRef: "speech-vault-v1", keyGeneration: 1 }, ensMirrorAdmissionFile: f.ensMirrorAdmissionFile,
+  });
+  await boot.writeGen1BootEntry();
+  const config = await f.writeCliConfig({ serviceConfigurationFile: boot.serviceConfigPath });
+  const upgrade = () => runOperatorCli(config, "upgrade");
+  const backend = () => readFile(boot.backendConfigPath, "utf8");
+  const original = await backend(), before = await f.docker.readState();
+  const page = await firstPublish(boot.backendConfigPath, f.gen1OriginalPlanBody.draft.enrollment.communityId, QUALIFIED_MIRROR_CID, applied);
+  const refused = await upgrade();
+  if (refused.exitCode === 0) {
+    assert.deepEqual(JSON.parse(await backend()).bindingPolicy, f.successorPolicy);
+    await assert.rejects(page.publish(), /ens_mirror_verify_published_admission/);
+    assert.fail("site upgrade advanced the policy and stranded first Publish");
+  }
+  assert.match(refused.stderr, /web2_upgrade_ens_first_publish_pending/);
+  assert.equal(await page.journal(), page.saved);
+  await writeFile(page.path, "{");
+  assert.match((await upgrade()).stderr, /web2_upgrade_ens_journal_invalid/);
+  assert.equal(await page.journal(), "{");
+  await writeFile(page.path, page.saved);
+  assert.equal((await f.docker.readState()).counts.stop, before.counts.stop);
+  await assert.rejects(lstat(join(f.dirs.plan, "web2-upgrade-journal.json")), { code: "ENOENT" });
+  assert.equal(await backend(), original);
+  await page.resolve();
+  if (applied) await page.loseRenewal();
+  const settled = await page.journal(), upgraded = await upgrade();
+  assert.equal(upgraded.exitCode, 0, upgraded.stderr);
+  assert.deepEqual(JSON.parse(await backend()).bindingPolicy, f.successorPolicy);
+  assert.equal(await page.journal(), settled);
+});

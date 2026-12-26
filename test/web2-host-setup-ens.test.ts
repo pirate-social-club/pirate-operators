@@ -17,12 +17,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
-import { base36 } from "multiformats/bases/base36";
 import { CID } from "multiformats/cid";
-import { identity } from "multiformats/hashes/identity";
 import { sha256 } from "multiformats/hashes/sha2";
 import type { EnsMirrorRenewalTickResult } from "../apps/community-wizard/server/web2-ens-mirror.ts";
-import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
+import { ipns, keyLabel, syntheticProvider } from "./fixtures/web2-ens-provider.ts";
 import type { OperationLease } from "../deploy/linux/backend-state.ts";
 import { acquireOperation, hash, processIdentity } from "../deploy/linux/backend-state.ts";
 import { canonicalDigest, signRecord } from "../deploy/linux/installed-records.ts";
@@ -39,9 +37,8 @@ import { h, hostServicesFixture } from "./fixtures/web2-host-setup.ts";
 
 const run = promisify(execFile), program = join(import.meta.dirname, "../deploy/linux/web2-host-setup-cli.py");
 const hostname = "a.community.example", origin = "https://" + hostname, installationId = "a-community-example";
-const ens = "community-test.eth", keyLabel = "rehearsal-listener", rpcUrl = "https://ens-rpc.example";
+const ens = "community-test.eth", rpcUrl = "https://ens-rpc.example";
 const cid = async (text: string) => CID.createV1(0x70, await sha256.digest(new TextEncoder().encode(text))).toString();
-const ipns = CID.createV1(0x72, identity.digest(Uint8Array.from([8, 1, 18, 32, ...Array(32).fill(7)]))).toString(base36);
 
 async function root(t: TestContext) {
   const base = await mkdtemp(join(tmpdir(), "ens-"));
@@ -199,40 +196,6 @@ test("the mirror list and the signed admission reach the host file, and unusable
   await refused(ensMirrorAdmissionFile, /backend_private_file_required/);
   assert.equal(identities.communityId, signed.body.receipt.expectedCommunityId);
 });
-
-function syntheticProvider(rootCid: string, older: string) {
-  const calls: string[] = [];
-  let target = "/ipfs/" + older, pinned = false, loseReply = false;
-  const fault = { unresolved: false, changeAfterWrite: false };
-  // A synthetic provider. Any other address, including the ENS RPC, fails.
-  const fetcher: typeof fetch = async input => {
-    const url = new URL(input instanceof Request ? input.url : input);
-    assert.equal(url.origin, "https://rpc.filebase.io", "unexpected request to " + url.origin);
-    const call = url.pathname.replace("/api/v0/", "");
-    calls.push(call);
-    if (call === "key/list") return Response.json({ Keys: [{ Name: keyLabel, Id: ipns }] });
-    if (call === "pin/ls") return filebasePinLs(url, pinned ? [rootCid] : []);
-    if (call === "dag/import") {
-      pinned = true;
-      return new Response(JSON.stringify({ Root: { Cid: { "/": rootCid }, PinErrorMsg: "" } }) + "\n");
-    }
-    if (call === "name/resolve") return fault.unresolved
-      ? Response.json({ Type: "error", Message: "could not resolve name" }, { status: 500 })
-      : Response.json({ Path: target });
-    assert.equal(call, "name/publish");
-    assert.equal(url.searchParams.get("key"), keyLabel);
-    target = url.searchParams.get("arg")!;
-    if (loseReply) {
-      loseReply = false;
-      throw new Error("lost publish reply");
-    }
-    const reply = Response.json({ Name: ipns, Value: target });
-    if (fault.changeAfterWrite) target = "/ipfs/" + older;
-    return reply;
-  };
-  return { fetcher, calls, target: () => target, dropReply: () => { loseReply = true; },
-    fault, changeTarget: () => { target = "/ipfs/" + older; }, restore: () => { target = "/ipfs/" + rootCid; } };
-}
 
 // Losing the signed policy at the installed boundary leaves no pin. A stale
 // admission, different publisher or unproved predecessor must never reach IPNS.
