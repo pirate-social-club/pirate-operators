@@ -312,6 +312,9 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
   );
   const now = input.now ?? Date.now;
   let cached: Web2CoinUpkeepView = unknownView();
+  let cachedRaw: Web2CoinView | null = null;
+  let refreshGen = 0;
+  let appliedGen = 0;
   let returnCheck: Web2CoinReturnCheck = "not-applicable";
   let foundOnChain: Web2CoinReturnedFound | null = null;
   /** True once a returned-site chain look produced a definitive answer. */
@@ -369,14 +372,33 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
       const localSigner = raw.signerAddress?.toLowerCase();
       const chainSigner = found.signer.toLowerCase();
       if (localSigner && localSigner === chainSigner) {
-        // If the copy already had a prepared attempt with the matching key, let
-        // confirmLaunch promote it to live within the same 3 s budget.
+        // 1. If the copy already had a prepared attempt with the matching key,
+        //    let confirmLaunch promote it to live within the same 3 s budget.
         const confirmed = await withDeadline(
           () => input.coin.confirmLaunch(),
           remaining(deadline),
           "no_connection",
         ).catch(() => null);
-        if (confirmed?.live) {
+        // 2. If the copy was taken between saving the draft and launching (so
+        //    draft exists but attempts is empty), invoke coin.ts:102-108
+        //    (#isLive) via funds(draft.dollars, "launch") so the existing
+        //    recognition takes over the live coin and nobody stays stuck.
+        let promoted = Boolean(confirmed?.live);
+        if (!promoted && raw.draft !== null) {
+          const recovered = await withDeadline(
+            () =>
+              input.coin.funds({
+                dollars: raw.draft!.dollars,
+                what: "launch",
+              }),
+            remaining(deadline),
+            "no_connection",
+          ).catch(() => null);
+          if (recovered && recovered.came > 0) {
+            promoted = true;
+          }
+        }
+        if (promoted) {
           const updated = await readSafeCoin(deadline);
           if (updated.available && updated.status === "live") {
             returnCheck = "not-applicable";
@@ -411,6 +433,7 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
     forceReturnRecheck: boolean,
     deadline: number,
     hasLocalState: boolean,
+    gen: number,
   ): Promise<Web2CoinUpkeepView> {
     const deliveryHoldReason = await readCoinDeliveryHold(input.holdRoots).catch(
       () => "upgrade" as const,
@@ -423,7 +446,11 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
         deliveryHoldReason,
         hasLocalState,
       });
-      cached = view;
+      if (gen >= appliedGen) {
+        appliedGen = gen;
+        cached = view;
+        cachedRaw = initialRaw;
+      }
       return view;
     }
 
@@ -519,11 +546,18 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
       copyNeededAfterLaunch,
       lastDelivery: raw.lastDelivery,
     };
-    cached = view;
+    if (gen >= appliedGen) {
+      appliedGen = gen;
+      cached = view;
+      cachedRaw = raw;
+    }
     return view;
   }
 
-  async function runRefresh(forceReturnRecheck: boolean): Promise<Web2CoinUpkeepView> {
+  async function runRefresh(
+    forceReturnRecheck: boolean,
+    gen: number,
+  ): Promise<Web2CoinUpkeepView> {
     const deadline = Date.now() + limitMs;
     try {
       if (input.hasCoinStateOnDisk) {
@@ -532,25 +566,44 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
           // Without coin files on disk, never ask the coin service.
           // Non-returned sites ask nothing of the chain either; returned sites
           // perform at most one independent chain look per start.
-          return await compose(emptyCoinView(), forceReturnRecheck, deadline, false);
+          return await compose(
+            emptyCoinView(),
+            forceReturnRecheck,
+            deadline,
+            false,
+            gen,
+          );
         }
       }
       const raw = await readSafeCoin(deadline);
       const hasLocal =
         raw.available && (raw.signerAddress !== null || raw.status !== "not-set-up");
-      return await compose(raw, forceReturnRecheck, deadline, hasLocal);
+      return await compose(raw, forceReturnRecheck, deadline, hasLocal, gen);
     } catch {
       const deliveryHoldReason = await readCoinDeliveryHold(input.holdRoots).catch(
         () => null,
       );
-      cached = unknownView({ error: "coin_unavailable", deliveryHoldReason });
-      return cached;
+      const fallback = unknownView({ error: "coin_unavailable", deliveryHoldReason });
+      if (gen >= appliedGen) {
+        appliedGen = gen;
+        cached = fallback;
+        cachedRaw = {
+          ...emptyCoinView(),
+          available: false,
+          error: "coin_unavailable",
+        };
+      }
+      return fallback;
     }
   }
 
-  function refresh(forceReturnRecheck = false): Promise<Web2CoinUpkeepView> {
-    if (!forceReturnRecheck && inFlight) return inFlight;
-    const task = runRefresh(forceReturnRecheck).finally(() => {
+  function refresh(
+    forceReturnRecheck = false,
+    options?: { fresh?: boolean },
+  ): Promise<Web2CoinUpkeepView> {
+    if (!forceReturnRecheck && !options?.fresh && inFlight) return inFlight;
+    const gen = ++refreshGen;
+    const task = runRefresh(forceReturnRecheck, gen).finally(() => {
       if (inFlight === task) inFlight = null;
     });
     inFlight = task;
@@ -596,6 +649,7 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
       returnCheck !== "confirmed-absent",
       deadline,
       hasLocal,
+      ++refreshGen,
     );
     if (view.status === "live") {
       throw new CommunityError("coin_already_live", 409);
@@ -621,7 +675,7 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
       remaining(deadline),
       "coin_unavailable",
     );
-    await refresh(false);
+    await refresh(false, { fresh: true });
     return { deliveryPaused: result.deliveryPaused };
   }
 
@@ -633,7 +687,7 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
       remaining(deadline),
       "coin_unavailable",
     );
-    await refresh(false);
+    await refresh(false, { fresh: true });
     return result;
   }
 
@@ -651,7 +705,7 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
       remaining(deadline),
       "coin_unavailable",
     );
-    await refresh(false);
+    await refresh(false, { fresh: true });
     return result;
   }
 
@@ -668,6 +722,7 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
 
   return {
     snapshot: () => cached,
+    rawSnapshot: () => cachedRaw,
     triggerRefresh,
     refresh,
     assertCreationAllowed,

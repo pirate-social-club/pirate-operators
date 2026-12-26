@@ -116,7 +116,7 @@ export const FeesAndFull: Story = {
   }),
 };
 
-const settingsWithCoin = (coinText: "Not set up" | "Not finished") => () => (
+const settingsWithCoin = (coinText: "Not set up" | "Not finished" | "Live") => () => (
   <SettingsPage onBack={act}>
     <SettingsGroup label="Addresses">
       <SettingsRow kind="Handshake" name="club.example-name" onOpen={act} value={handshakeValue({ redirectRunning: true })} />
@@ -138,12 +138,16 @@ const settingsWithCoin = (coinText: "Not set up" | "Not finished") => () => (
 );
 
 export const CoinNotSetUp: Story = {
-  name: "Coin not set up (planned)",
+  name: "Coin not set up",
   render: settingsWithCoin("Not set up"),
 };
 export const CoinNotFinished: Story = {
-  name: "Coin not finished (planned)",
+  name: "Coin not finished",
   render: settingsWithCoin("Not finished"),
+};
+export const CoinLive: Story = {
+  name: "Coin live",
+  render: settingsWithCoin("Live"),
 };
 
 const walletPage = (view: Web2PostingWalletView) => () => <PostingWalletPage onBack={act} wallet={view} />;

@@ -68,6 +68,15 @@ export type Web2Action =
   | "ens-select"
   | "ens-publish"
   | "ens-check"
+  | "coin-refresh"
+  | "coin-estimate"
+  | "coin-keep"
+  | "coin-skip"
+  | "coin-funds"
+  | "coin-forget"
+  | "coin-prepare-launch"
+  | "coin-confirm-launch"
+  | "coin-set-rules"
   | "coin-delivery-pause"
   | "coin-delivery-resume"
   | "coin-delivery-reconcile"
@@ -119,6 +128,15 @@ const actions: readonly string[] = [
   "ens-select",
   "ens-publish",
   "ens-check",
+  "coin-refresh",
+  "coin-estimate",
+  "coin-keep",
+  "coin-skip",
+  "coin-funds",
+  "coin-forget",
+  "coin-prepare-launch",
+  "coin-confirm-launch",
+  "coin-set-rules",
   "coin-delivery-pause",
   "coin-delivery-resume",
   "coin-delivery-reconcile",

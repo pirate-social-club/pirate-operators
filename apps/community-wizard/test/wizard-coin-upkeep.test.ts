@@ -43,6 +43,7 @@ import {
 import {
   coinUpkeepErrorMessage,
   coinUpkeepMessage,
+  formatCoinChainSummary,
 } from "../src/setup/coin-upkeep-locale.ts";
 import { ownerNeeds } from "../src/setup/owner-needs.ts";
 import { backupCopyProblem, coinUpkeepValue } from "../src/setup/settings-values.ts";
@@ -75,7 +76,7 @@ const liveCoinSummary: NonNullable<Web2CoinView["coin"]> = {
 
 function coinDouble(
   initial: Partial<Web2CoinView> = {},
-  options: { confirmPromotesToLive?: boolean } = {},
+  options: { confirmPromotesToLive?: boolean; fundsPromotesToLive?: boolean } = {},
 ) {
   let state: Web2CoinView = {
     available: true,
@@ -112,7 +113,22 @@ function coinDouble(
     estimate: fail,
     keep: fail,
     skip: fail,
-    funds: fail,
+    funds: options.fundsPromotesToLive
+      ? async () => {
+          state = { ...state, status: "live", coin: liveCoinSummary };
+          return {
+            came: liveCoinSummary.coins,
+            note: null,
+            has: 0,
+            fee: 0,
+            missing: 0,
+            pays: 0,
+            address: OWNER,
+            network: "test",
+            chainId: 6343,
+          };
+        }
+      : fail,
     forget: fail,
     prepareLaunch: fail,
     confirmLaunch: async () => {
@@ -295,6 +311,28 @@ test("after a return, EVERY non-live state checks the chain and compares any exi
     upkeepDraftMatch.assertCreationAllowed(),
     (e: unknown) => e instanceof CommunityError && e.code === "coin_already_live",
   );
+
+  // 2b. Returned copy made between saving the draft and launching (matching
+  //     signer, draft present, no attempts row): existing coin.ts:102-108
+  //     recognition via funds(draft.dollars, "launch") promotes directly to live!
+  const dblDraftTakeover = coinDouble(
+    {
+      status: "not-finished",
+      signerAddress: SIGNER,
+      draft: { name: "Harbor Lights", symbol: "HARBOR", picture: "", dollars: 50, perDay: 1000, streak: true },
+    },
+    { fundsPromotesToLive: true },
+  );
+  const upkeepDraftTakeover = createWeb2CoinUpkeep({
+    coin: dblDraftTakeover.port,
+    returned: true,
+    isLiveCoinCopied: async () => true,
+    checkReturnedCoinLaunch: async () => foundCoin,
+  });
+  const viewDraftTakeover = await upkeepDraftTakeover.refresh();
+  assert.equal(viewDraftTakeover.status, "live");
+  assert.equal(viewDraftTakeover.returnCheck, "not-applicable");
+  assert.equal(viewDraftTakeover.creationBlocked, false);
 
   // 3. Returned copy with bare initialized key (no draft) AND matching signer -> NOT called key-missing!
   const dblBareKeyMatch = coinDouble({ status: "not-set-up", signerAddress: SIGNER });
@@ -746,5 +784,23 @@ test("ownerNeeds, BackupCopy coinMissing reason, and Arabic error localization b
   assert.equal(
     coinUpkeepErrorMessage("en", "coin_unavailable", "actionFailed", "The coin service isn’t available right now. Try again."),
     "The coin service isn’t available right now. Try again.",
+  );
+
+  // Chain reconciliation summary uses plain owner-facing words in EN and AR.
+  assert.equal(
+    formatCoinChainSummary({ signerMatchesOnChain: true, openSends: 0 }, "en"),
+    "Everything matches",
+  );
+  assert.equal(
+    formatCoinChainSummary({ signerMatchesOnChain: true, openSends: 0 }, "ar"),
+    "كل شيء متطابق",
+  );
+  assert.equal(
+    formatCoinChainSummary({ signerMatchesOnChain: false, openSends: 0 }, "en"),
+    "This server’s key doesn’t match the coin. Restore a newer backup copy or ask your server operator.",
+  );
+  assert.equal(
+    formatCoinChainSummary({ signerMatchesOnChain: false, openSends: 0 }, "ar"),
+    "مفتاح هذا الخادم لا يطابق العملة. استعد نسخة احتياطية أحدث أو اسأل مشغّل الخادم.",
   );
 });

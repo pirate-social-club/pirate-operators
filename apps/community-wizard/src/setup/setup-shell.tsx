@@ -442,10 +442,14 @@ export function SetupAlert(props: ParentProps) {
 }
 
 /** The runner's error code, for reporting a problem. */
-export function SetupErrorCode(props: { code: string; class?: string }) {
+export function SetupErrorCode(props: {
+  code: string;
+  class?: string;
+  label?: string;
+}) {
   return (
     <p class={cn("text-xs text-muted-foreground", props.class)}>
-      Error code:{" "}
+      {props.label ?? "Error code:"}{" "}
       <code class="rounded bg-muted px-1.5 py-0.5 font-mono text-foreground" data-error-code={props.code}>
         {props.code}
       </code>
@@ -560,12 +564,19 @@ export function CopyButton(props: {
   class?: string;
   /** The owner has to copy it by hand, so a shortened value must be shown whole. */
   onFailed?: () => void;
+  copyAriaLabel?: string;
+  copiedAriaLabel?: string;
+  failedMessage?: string;
 }) {
   const { status, copy } = createClipboardCopy(() => props.value, () => props.onFailed?.());
   return (
     <span class={props.class ?? "inline-grid min-w-0 justify-items-start"}>
       <Button
-        aria-label={status() === "copied" ? `${props.label} copied` : `Copy ${props.label}`}
+        aria-label={
+          status() === "copied"
+            ? (props.copiedAriaLabel ?? `${props.label} copied`)
+            : (props.copyAriaLabel ?? `Copy ${props.label}`)
+        }
         class="size-9 text-muted-foreground"
         disabled={status() === "pending"}
         onClick={copy}
@@ -578,7 +589,7 @@ export function CopyButton(props: {
       </Button>
       <Show when={status() === "failed"}>
         <span class="col-span-full block text-sm text-destructive-text" role="alert">
-          Couldn’t copy. Copy the {props.label} manually.
+          {props.failedMessage ?? `Couldn’t copy. Copy the ${props.label} manually.`}
         </span>
       </Show>
     </span>
