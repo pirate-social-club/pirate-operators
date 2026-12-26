@@ -31,6 +31,7 @@ import { createWizardServer } from "../server/http.ts";
 import {
   createWeb2CoinSetup,
   createWeb2CoinWizardState,
+  readStoredCoinAttemptPicture,
   verifyPreparedLaunchIdentity,
   type Web2CoinOwnerPort,
 } from "../server/web2-coin-setup.ts";
@@ -51,6 +52,7 @@ async function makeBrowserHarness(options: {
   mode: "none" | "degraded" | "live-service";
   withUpkeep?: boolean;
   returned?: boolean;
+  hasCoinStateOnDisk?: () => Promise<boolean>;
   isLiveCoinCopied?: () => Promise<boolean>;
   checkReturnedCoinLaunch?: () => Promise<Web2CoinReturnedFound | null>;
 }) {
@@ -110,12 +112,18 @@ async function makeBrowserHarness(options: {
     coinPort = coinService.owner;
   }
 
-  const coinSetup = createWeb2CoinSetup(coinPort);
+  const coinSetup = createWeb2CoinSetup(coinPort, {
+    readAttemptPicture: readStoredCoinAttemptPicture(dir),
+    readChainTime: async () => chain.time(),
+  });
   const coinUpkeep =
     options.withUpkeep && coinPort
       ? createWeb2CoinUpkeep({
           coin: coinPort,
           ...(options.returned ? { returned: true } : {}),
+          ...(options.hasCoinStateOnDisk
+            ? { hasCoinStateOnDisk: options.hasCoinStateOnDisk }
+            : {}),
           ...(options.isLiveCoinCopied
             ? { isLiveCoinCopied: options.isLiveCoinCopied }
             : {}),
@@ -720,6 +728,7 @@ test.describe("Community coin setup and Settings", () => {
           dollars: 45,
           coins: prepared.coins,
           symbol: "HARBOR",
+          preparedChainTime: h.chain.clock,
         });
         await page.evaluate(
           ([k, payload]) => localStorage.setItem(k, payload),
@@ -770,13 +779,41 @@ test.describe("Community coin setup and Settings", () => {
         await expect(heading(page, "Checking your coin")).toBeVisible();
         await expect(button(page, "Approve")).toHaveCount(0);
 
-        // Clean chain answer { live: false } on Check again leads out cleanly
-        // (never traps the owner forever once the chain answers).
+        // Clean chain answer { live: false } BEFORE 5 minutes by chain block
+        // time does NOT clear the attempt: stays on Checking your coin with no Approve.
         h.chain.rpcFails = false;
+        h.chain.clock += 120;
+        await button(page, "Check again").click();
+        await expect(
+          page.getByText(
+            "Not confirmed on the network yet. Check again in a moment.",
+            { exact: true },
+          ),
+        ).toBeVisible({ timeout: 5_000 });
+        await expect(heading(page, "Checking your coin")).toBeVisible();
+        await expect(button(page, "Approve")).toHaveCount(0);
+
+        // After 5 minutes by the chain's own block time with a clean { live: false },
+        // Check again exits to Create your coin AND warns that an earlier approval
+        // may still go through and costs only its fee.
+        h.chain.clock += 180;
         await button(page, "Check again").click();
         await expect(heading(page, "Create your coin")).toBeVisible({
           timeout: 10_000,
         });
+        await expect(
+          page.getByText(
+            "An earlier approval may still go through. Only one coin can launch; an extra transaction costs only its fee.",
+            { exact: true },
+          ),
+        ).toBeVisible();
+        await page.setViewportSize({ width: 390, height: 844 });
+        expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+        await page.screenshot({
+          path: info.outputPath("create-coin-after-wait-en-390.png"),
+          fullPage: true,
+        });
+        await page.setViewportSize({ width: 1280, height: 720 });
 
         // Re-record pending attempt, simulate late inclusion on chain, and
         // confirm Check again transitions straight to "HARBOR is live".
@@ -804,6 +841,8 @@ test.describe("Community coin setup and Settings", () => {
       await expect(settingsRow(page, "Coin")).toContainText("Live");
       await settingsRow(page, "Coin").click();
       await expect(heading(page, "Coin")).toBeVisible();
+      // Coin name and symbol stand once in Settings, not duplicated under the heading.
+      await expect(page.getByText("Harbor Lights", { exact: false })).toHaveCount(1);
       await expect(
         page.getByText("Fee account is empty", { exact: true }),
       ).toBeVisible();
@@ -866,6 +905,11 @@ test.describe("Community coin setup and Settings", () => {
       ).toBeVisible();
       await expect(page.getByText("المحفظة", { exact: true })).toBeVisible();
       await expect(page.getByText("الشبكة", { exact: true })).toBeVisible();
+      await expect(
+        page.getByText("\u2068أضواء الميناء\u2069 · \u2066$HARBOR\u2069", {
+          exact: true,
+        }),
+      ).toBeVisible();
       await expect(button(page, "موافقة")).toBeVisible();
       expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
       await page.screenshot({
@@ -1003,8 +1047,9 @@ test.describe("Community coin setup and Settings", () => {
       await expect(button(page, "Resume payments")).toBeVisible();
       await button(page, "Check chain").click();
       await expect(
-        page.getByText("Signer matches", { exact: false }),
+        page.getByText("Everything matches", { exact: true }),
       ).toBeVisible();
+      await expect(page.getByText("Harbor Lights", { exact: false })).toHaveCount(1);
       await button(page, "Resume payments").click();
       await expect(button(page, "Pause payments")).toBeVisible();
 
@@ -1031,6 +1076,9 @@ test.describe("Community coin setup and Settings", () => {
       await expect(button(page, "إيقاف المدفوعات مؤقتاً")).toBeVisible();
       await expect(button(page, "التحقّق من السلسلة")).toBeVisible();
       await expect(button(page, "حفظ")).toBeVisible();
+      await button(page, "التحقّق من السلسلة").click();
+      await expect(page.getByText("كل شيء متطابق", { exact: true })).toBeVisible();
+      await expect(page.getByText("Harbor Lights", { exact: false })).toHaveCount(1);
       await page.evaluate(() => window.scrollTo(0, 0));
       expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
       await page.screenshot({
@@ -1073,6 +1121,70 @@ test.describe("Community coin setup and Settings", () => {
       expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
     } finally {
       await hReturned.close();
+    }
+
+    // 3. Returned server without coin files during a chain outage offers "Try again"
+    //    and unlocks setup once the chain recovers without needing a restart.
+    let returnChainUp = false;
+    const hOutage = await makeBrowserHarness({
+      mode: "live-service",
+      withUpkeep: true,
+      returned: true,
+      hasCoinStateOnDisk: async () => false,
+      checkReturnedCoinLaunch: async () => {
+        if (!returnChainUp) throw new Error("rpc_down");
+        return null;
+      },
+    });
+    try {
+      await page.goto(`${hOutage.origin}/?setup=linux-web2`);
+      await expect(heading(page, "Your community is live")).toBeVisible();
+      await openSettings(page);
+      await expect(settingsRow(page, "Coin")).toContainText("Not set up");
+      await settingsRow(page, "Coin").click();
+      await expect(button(page, "Try again")).toBeVisible();
+      await expect(page.getByRole("alert")).toHaveCount(0);
+      returnChainUp = true;
+      await button(page, "Try again").click();
+      await expect(heading(page, "Your coin")).toBeVisible({ timeout: 10_000 });
+    } finally {
+      await hOutage.close();
+    }
+
+    // 4. Browser without Web Locks API withholds Approve and shows one line
+    //    saying to use another browser.
+    const hNoLock = await makeBrowserHarness({ mode: "live-service" });
+    hNoLock.chain.setOwnerDollars(OWNER, 60);
+    const noLockPage = await page.context().newPage();
+    try {
+      await noLockPage.addInitScript(() => {
+        Object.defineProperty(navigator, "locks", {
+          configurable: true,
+          value: undefined,
+        });
+      });
+      await noLockPage.setViewportSize({ width: 390, height: 844 });
+      await noLockPage.goto(`${hNoLock.origin}/?setup=linux-web2`);
+      await expect(heading(noLockPage, "Your coin")).toBeVisible();
+      await button(noLockPage, "Continue").click();
+      await expect(heading(noLockPage, "Daily rewards")).toBeVisible();
+      await button(noLockPage, "Continue").click();
+      await expect(heading(noLockPage, "Create your coin")).toBeVisible();
+      await expect(
+        noLockPage.getByText("Use another browser to create your coin.", {
+          exact: true,
+        }),
+      ).toBeVisible();
+      await expect(button(noLockPage, "Approve")).toHaveCount(0);
+      await expect(button(noLockPage, "Try again")).toHaveCount(0);
+      expect(await noLockPage.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+      await noLockPage.screenshot({
+        path: info.outputPath("create-coin-no-lock-en-390.png"),
+        fullPage: true,
+      });
+    } finally {
+      await noLockPage.close();
+      await hNoLock.close();
     }
   });
 });

@@ -6,7 +6,7 @@
 // window, no live network, no real keys or funds).
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { chmod, lstat, mkdtemp, realpath, rm } from "node:fs/promises";
+import { chmod, cp, lstat, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -30,6 +30,7 @@ import {
 } from "../deploy/linux/community-coin-storage.ts";
 import { networks, TEST_CHAIN_ID } from "../packages/community-coin/network.ts";
 import { createWeb2WizardClient } from "../apps/community-wizard/src/web2-api.ts";
+import { readStoredCoinAttemptPicture } from "../apps/community-wizard/server/web2-coin-setup.ts";
 import {
   clearPendingCoinAttempt,
   loadPendingCoinAttempt,
@@ -47,6 +48,24 @@ import { hostedWizardFixture } from "./fixtures/web2-hosted-wizard.ts";
 const FALLBACK_COMMUNITY = ("0x" + "ab".repeat(32)) as Hex;
 const OTHER_COMMUNITY = ("0x" + "de".repeat(32)) as Hex;
 const OTHER_OWNER = "0x9999999999999999999999999999999999999999" as Address;
+
+function createTestLock() {
+  let held = false;
+  return async <T>(
+    fn: () => Promise<T>,
+  ): Promise<
+    | { acquired: true; value: T }
+    | { acquired: false; reason: "busy" | "no-browser-lock" }
+  > => {
+    if (held) return { acquired: false, reason: "busy" };
+    held = true;
+    try {
+      return { acquired: true, value: await fn() };
+    } finally {
+      held = false;
+    }
+  };
+}
 
 function memoryStorage(): KeyValueStorage {
   const m = new Map<string, string>();
@@ -424,6 +443,8 @@ test("full coin setup through real Wizard server + coin service + delayed single
     scriptedInstallation: true,
     telegram: false,
     coin: coinService.owner,
+    readCoinAttemptPicture: readStoredCoinAttemptPicture(coinDir),
+    readCoinChainTime: () => chain.time(),
   });
   t.after(() => f.close());
 
@@ -584,6 +605,7 @@ test("full coin setup through real Wizard server + coin service + delayed single
     },
   };
 
+  const testLock = createTestLock();
   const lostOutcome = await runCoinLaunchApproval({
     wallet,
     ownerAddress: resolvedOwner,
@@ -598,10 +620,13 @@ test("full coin setup through real Wizard server + coin service + delayed single
     },
     shownCoins: 45_000_000,
     shownFee: 0.6,
+    acquireLock: testLock,
     isStillOpen: () => true,
     prepareLaunch: async (wish) => {
       snap = await afterRestartClient.send("coin-prepare-launch", { wish }, snap);
       assert(snap.view.outcome?.action === "coin-prepare-launch");
+      assert.equal(snap.view.outcome.prepared.picture, picHash);
+      assert.equal(snap.view.outcome.prepared.chainTime, chain.clock);
       return snap.view.outcome.prepared;
     },
     confirmLaunch: async () => {
@@ -610,6 +635,11 @@ test("full coin setup through real Wizard server + coin service + delayed single
       return snap.view.outcome.confirmed;
     },
     onAttemptPrepared: (a) => retainPendingCoinAttempt(a, attemptStore),
+    readPendingAttempt: () =>
+      loadPendingCoinAttempt(
+        { communityId: resolvedCommunity, ownerAddress: resolvedOwner! },
+        attemptStore,
+      ),
     onAttemptSettled: () =>
       clearPendingCoinAttempt(
         { communityId: resolvedCommunity, ownerAddress: resolvedOwner! },
@@ -643,6 +673,7 @@ test("full coin setup through real Wizard server + coin service + delayed single
     attemptStore,
   );
   assert.equal(retained?.attempt, sqliteAttemptRow!.attempt);
+  assert.equal(retained?.preparedChainTime, chain.clock);
 
   // Now the previously sent tx lands LATE on chain (first hitting launch_time_missing
   // indexing lag, then confirming live on Check again!).
@@ -664,6 +695,7 @@ test("full coin setup through real Wizard server + coin service + delayed single
     },
     shownCoins: 45_000_000,
     shownFee: 0.6,
+    acquireLock: testLock,
     existingPendingAttempt: retained,
     isStillOpen: () => true,
     prepareLaunch: async () => assert.fail("must not prepare a second launch"),
@@ -911,4 +943,172 @@ test("single coin state read feeds both view.coin and view.coinUpkeep, coin-free
   const plainRetSkip = await retClient.send("coin-skip", {}, retSnap);
   assert.equal(plainRetSkip.view.coin?.stepSkipped, true);
   await assert.rejects(() => lstat(coinRootPath(retDir)), /ENOENT/);
+
+  // 3. Returned server from a copy made BETWEEN saving the draft and launching
+  //    (matching signer key, draft present, attempts table empty): existing
+  //    recognition (coin.ts:102-108) takes over the live coin automatically so
+  //    nobody is stuck.
+  const draftOrigDir = await makeTempDir(t, "wizard-coin-draft-orig-");
+  const draftReturnedDir = await makeTempDir(t, "wizard-coin-draft-returned-");
+  const draftChain = new TestCoinChain();
+  let draftOwner: Address | null = null;
+  let draftCommunity: Hex = FALLBACK_COMMUNITY;
+  let returnedCopyService: ReturnType<typeof createCommunityCoinService> | null = null;
+  let draftCoinLaunchedOnChain = false;
+  const fDraftRet = await hostedWizardFixture({
+    publishing: true,
+    scriptedInstallation: true,
+    telegram: false,
+    returned: true,
+    coin: {
+      read: () => returnedCopyService!.owner.read(),
+      readPicture: (h) => returnedCopyService!.owner.readPicture(h),
+      refresh: () => returnedCopyService!.owner.refresh(),
+      estimate: (i) => returnedCopyService!.owner.estimate(i),
+      keep: (i) => returnedCopyService!.owner.keep(i),
+      skip: (i) => returnedCopyService!.owner.skip(i),
+      funds: (i) => returnedCopyService!.owner.funds(i),
+      forget: (i) => returnedCopyService!.owner.forget(i),
+      prepareLaunch: (i) => returnedCopyService!.owner.prepareLaunch(i),
+      confirmLaunch: () => returnedCopyService!.owner.confirmLaunch(),
+      setRules: (i) => returnedCopyService!.owner.setRules(i),
+      prepareAddMore: (i) => returnedCopyService!.owner.prepareAddMore(i),
+      acknowledgeAdded: (i) => returnedCopyService!.owner.acknowledgeAdded(i),
+      setDeliveryPaused: (i) => returnedCopyService!.owner.setDeliveryPaused(i),
+      deliverNow: () => returnedCopyService!.owner.deliverNow(),
+      reconcile: () => returnedCopyService!.owner.reconcile(),
+    },
+    hasCoinStateOnDisk: async () => Boolean(returnedCopyService),
+    isLiveCoinCopied: async () => true,
+    checkReturnedCoinLaunch: async () =>
+      draftCoinLaunchedOnChain
+        ? {
+            address: "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1",
+            rewards: "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2",
+            starter: networks.test.starters[0]!,
+            signer: draftChain.onChainSigner,
+            name: "Harbor Lights",
+            symbol: "HARBOR",
+            launchedAt: draftChain.clock,
+          }
+        : null,
+  });
+  t.after(() => fDraftRet.close());
+  const draftLive = await goLive(fDraftRet);
+  draftOwner = draftLive.selection!.controller.toLowerCase() as Address;
+  draftCommunity = draftLive.selection!.communityId.toLowerCase() as Hex;
+  draftChain.setOwnerDollars(draftOwner, 60);
+
+  // Step A: Original server saves the draft (no attempt yet) and gets copied.
+  const stepAService = createServiceHarness(
+    t,
+    draftOrigDir,
+    draftChain,
+    () => draftOwner,
+    () => draftCommunity,
+  );
+  await stepAService.owner.keep({
+    draft: {
+      name: "Harbor Lights",
+      symbol: "HARBOR",
+      picture: "",
+      dollars: 50,
+      perDay: 1000,
+      streak: true,
+    },
+  });
+  const savedSigner = (await stepAService.owner.read()).signerAddress!;
+  await stepAService.close();
+  await cp(coinRootPath(draftOrigDir), coinRootPath(draftReturnedDir), {
+    recursive: true,
+  });
+
+  // Step B: Original server later prepares & launches the coin on chain.
+  const stepBService = createServiceHarness(
+    t,
+    draftOrigDir,
+    draftChain,
+    () => draftOwner,
+    () => draftCommunity,
+  );
+  const launchedPrep = await stepBService.owner.prepareLaunch({
+    wish: {
+      name: "Harbor Lights",
+      symbol: "HARBOR",
+      picture: "",
+      dollars: 50,
+      perDay: 1000,
+      streak: true,
+    },
+  });
+  await draftChain.executeLaunchCalls(launchedPrep.calls, draftOwner);
+  draftCoinLaunchedOnChain = true;
+  await stepBService.close();
+
+  // Step C: Returned server boots with the pre-launch draft copy (same signer,
+  // zero attempts rows): coin-return-check takes it over into live via coin.ts:102-108!
+  returnedCopyService = createServiceHarness(
+    t,
+    draftReturnedDir,
+    draftChain,
+    () => draftOwner,
+    () => draftCommunity,
+  );
+  const preTakeoverView = await returnedCopyService.owner.read();
+  assert.equal(preTakeoverView.status, "not-finished");
+  assert.equal(preTakeoverView.signerAddress, savedSigner);
+
+  const draftRetClient = makeClient(fDraftRet);
+  const draftInitial = await draftRetClient.state();
+  const takenOver = await draftRetClient.send("coin-return-check", {}, draftInitial);
+  assert.equal(takenOver.view.coinUpkeep?.status, "live");
+  assert.equal(takenOver.view.coinUpkeep?.creationBlocked, false);
+  assert.equal(takenOver.view.coinUpkeep?.returnCheck, "not-applicable");
+  assert.equal(takenOver.view.coin?.status, "live");
+  assert.equal(takenOver.view.coin?.coin?.symbol, "HARBOR");
+
+  // 4. Returned server without coin files during an outage remembers the outage
+  //    automatically, and recovers cleanly via explicit coin-return-check
+  //    ("Try again") without needing a server restart.
+  const outageDir = await makeTempDir(t, "wizard-coin-return-outage-");
+  const outageChain = new TestCoinChain();
+  let outageOwner: Address | null = null;
+  let outageCommunity: Hex = FALLBACK_COMMUNITY;
+  const outageService = createServiceHarness(
+    t,
+    outageDir,
+    outageChain,
+    () => outageOwner,
+    () => outageCommunity,
+  );
+  let returnChainUp = false;
+  let returnChainLooks = 0;
+  const fOutage = await hostedWizardFixture({
+    publishing: true,
+    scriptedInstallation: true,
+    telegram: false,
+    returned: true,
+    coin: outageService.owner,
+    hasCoinStateOnDisk: async () => false,
+    checkReturnedCoinLaunch: async () => {
+      returnChainLooks++;
+      if (!returnChainUp) throw new Error("rpc_down");
+      return null;
+    },
+  });
+  t.after(() => fOutage.close());
+  const outageLive = await goLive(fOutage);
+  outageOwner = outageLive.selection!.controller.toLowerCase() as Address;
+  outageCommunity = outageLive.selection!.communityId.toLowerCase() as Hex;
+  const outageClient = makeClient(fOutage);
+  const outageSnap = await waitForCoinState(outageClient);
+  assert.equal(outageSnap.view.coinUpkeep?.returnCheck, "chain-unreachable");
+  assert.equal(outageSnap.view.coinUpkeep?.creationBlocked, true);
+  assert.equal(returnChainLooks, 1);
+
+  returnChainUp = true;
+  const retriedSnap = await outageClient.send("coin-return-check", {}, outageSnap);
+  assert.equal(retriedSnap.view.coinUpkeep?.returnCheck, "confirmed-absent");
+  assert.equal(retriedSnap.view.coinUpkeep?.creationBlocked, false);
+  assert.equal(returnChainLooks, 2);
 });

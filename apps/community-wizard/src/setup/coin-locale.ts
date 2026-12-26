@@ -74,8 +74,11 @@ const coinEn = {
   errorNotReady: "This step isn’t ready yet. Nothing can be paid.",
   errorFailed: "That didn’t work. Try again.",
   errorUnavailable: "Couldn’t reach the coin service. Try again.",
+  browserLockRequired: "Use another browser to create your coin.",
+  earlierApprovalNotice: "An earlier approval may still go through. Only one coin can launch; an extra transaction costs only its fee.",
   unconfirmedTitle: "Checking your coin",
   unconfirmedLine: "We couldn’t confirm whether your coin launched yet. Check again before doing anything else.",
+  unconfirmedNotYet: "Not confirmed on the network yet. Check again in a moment.",
   checkAgain: "Check again",
   backLabel: "Back",
   addressLabel: "Address",
@@ -103,7 +106,7 @@ const coinEn = {
   settingsFeeAccountEmpty: "Fee account is empty",
   settingsFeeAccountNote: "Add test ETH to this server address so member deliveries can go out.",
   settingsFeeAccountAddress: "Delivery fee address",
-  settingsSignerMismatch: "Server signing key doesn’t match the contract.",
+  settingsSignerMismatch: "This server’s key doesn’t match the coin. Restore a newer backup copy or ask your server operator.",
   settingsRulesTitle: "Daily rewards",
   settingsRulesSave: "Save",
   settingsRulesSaved: "Changes apply from tomorrow.",
@@ -149,12 +152,12 @@ const coinAr: Record<CoinMessageKey, string> = {
   perDayError: "تحقّق من عدد العملات يومياً.",
   estimating: "جارٍ تقدير المكافآت…",
   estimateUnavailable: "تعذّر حساب التقدير الآن.",
-  estimateCoins: "\u2068{coins}\u2069 \u2068${symbol}\u2069",
+  estimateCoins: "\u2068{coins}\u2069 \u2066${symbol}\u2069",
   million: "\u2068{count}\u2069 مليون",
   lastsDayOne: "تكفي 100 عضو يومياً لمدة يوم واحد",
   lastsDays: "تكفي 100 عضو يومياً لمدة \u2068{days}\u2069 يوماً",
   lastsMonths: "تكفي 100 عضو يومياً لنحو \u2068{months}\u2069 شهراً",
-  addTitle: "أضف \u2068${dollars}\u2069",
+  addTitle: "أضف \u2066${dollars}\u2069",
   addLine: "\u2068USDm\u2069 أو \u2068ETH\u2069 على \u2068{network}\u2069، شاملة الرسوم.",
   qrAlt: "عنوانك كرمز QR",
   yourAddress: "عنوانك",
@@ -173,8 +176,8 @@ const coinAr: Record<CoinMessageKey, string> = {
   rowNetwork: "الشبكة",
   termsUnavailable: "تعذّر التحقّق",
   termsFailed: "تعذّر التحقّق من أحدث مبلغ أو رسوم. حاول مرة أخرى.",
-  feeUnderCent: "أقل من \u2068$0.01\u2069",
-  feeAbout: "نحو \u2068{amount}\u2069",
+  feeUnderCent: "أقل من \u2066$0.01\u2069",
+  feeAbout: "نحو \u2066{amount}\u2069",
   approve: "موافقة",
   oneMoment: "لحظة واحدة",
   errorNotApproved: "لم تتم الموافقة.",
@@ -182,8 +185,11 @@ const coinAr: Record<CoinMessageKey, string> = {
   errorNotReady: "هذه الخطوة غير جاهزة بعد. لم يُدفع شيء.",
   errorFailed: "لم ينجح ذلك. حاول مرة أخرى.",
   errorUnavailable: "تعذّر الوصول إلى خدمة العملة. حاول مرة أخرى.",
+  browserLockRequired: "استخدم متصفّحاً آخر لإنشاء عملتك.",
+  earlierApprovalNotice: "قد لا تزال موافقة سابقة قيد التنفيذ. يمكن إطلاق عملة واحدة فقط، وأي معاملة إضافية تكلّف رسوم الشبكة فقط.",
   unconfirmedTitle: "جارٍ التحقّق من عملتك",
   unconfirmedLine: "لم نتمكّن من تأكيد إطلاق عملتك بعد. تحقّق مرة أخرى قبل القيام بأي شيء آخر.",
+  unconfirmedNotYet: "لم يُؤكَّد على الشبكة بعد. تحقّق مرة أخرى بعد قليل.",
   checkAgain: "تحقّق مرة أخرى",
   backLabel: "رجوع",
   addressLabel: "العنوان",
@@ -202,7 +208,7 @@ const coinAr: Record<CoinMessageKey, string> = {
   settingsLiveTitle: "العملة",
   settingsNetwork: "الشبكة",
   settingsStock: "المكافآت المتبقّية",
-  settingsStockValue: "\u2068{coins}\u2069 \u2068${symbol}\u2069",
+  settingsStockValue: "\u2068{coins}\u2069 \u2066${symbol}\u2069",
   settingsStockUnavailable: "تعذّر التحقّق",
   settingsOwnerWallet: "محفظة المالك",
   settingsDelivery: "التسليم",
@@ -211,7 +217,7 @@ const coinAr: Record<CoinMessageKey, string> = {
   settingsFeeAccountEmpty: "حساب الرسوم فارغ",
   settingsFeeAccountNote: "أضف ETH تجريبي إلى عنوان الخادم هذا حتى تصل مكافآت الأعضاء.",
   settingsFeeAccountAddress: "عنوان رسوم التسليم",
-  settingsSignerMismatch: "مفتاح التوقيع على الخادم لا يطابق العقد.",
+  settingsSignerMismatch: "مفتاح هذا الخادم لا يطابق العملة. استعد نسخة احتياطية أحدث أو اسأل مشغّل الخادم.",
   settingsRulesTitle: "المكافآت اليومية",
   settingsRulesSave: "حفظ",
   settingsRulesSaved: "تُطبّق التغييرات بدءاً من الغد.",
@@ -298,6 +304,21 @@ export function formatCoinDuration(
   return coinMessage(locale, "lastsMonths", {
     months: months.toLocaleString("en-US"),
   });
+}
+
+/** Formats a coin's name and `$SYMBOL` label, isolating LTR direction on
+ * `$SYMBOL` in Arabic so the dollar sign always stays in front. */
+export function formatCoinLabel(
+  name: string,
+  symbol: string,
+  locale: CoinLocale = "en",
+): string {
+  const cleanName = name.trim();
+  const cleanSymbol = symbol.trim().toUpperCase();
+  if (locale === "ar") {
+    return `\u2068${cleanName}\u2069 · \u2066$${cleanSymbol}\u2069`;
+  }
+  return `${cleanName} · $${cleanSymbol}`;
 }
 
 export function coinNetworkLabel(

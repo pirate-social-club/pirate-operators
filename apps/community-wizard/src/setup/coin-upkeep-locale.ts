@@ -28,7 +28,8 @@ const coinUpkeepEn = {
   keyMissingTitle: "Coin found, its key is missing",
   keyMissingLine: "This returned backup was made before {symbol} went live. No new key or second coin was created. Restore a newer copy made after launch to resume payments.",
   keyMatchesOnReturnLine: "{symbol} is already live on the chain, and this server holds its matching key. No second coin was created.",
-  returnUnreachableLine: "Couldn’t check the chain for an existing coin after return. Nothing was created. Check the chain before setting up a coin.",
+  returnUnreachableLine: "Couldn’t check the chain for an existing coin after return. Nothing was created. Try again before setting up a coin.",
+  returnQuietUnreachableNote: "Couldn’t check the chain after return yet. Try again before setting up a coin.",
   unavailableLine: "The coin service isn’t available right now. Setup, the site and activities keep working without it.",
   copyNeededAlert: "The latest backup doesn’t include {symbol} yet. Pull a backup copy now so losing this server cannot lose its key.",
   pauseScopeNote: "Pausing stops outgoing reward deliveries only. Members can still send or swap coins already in their wallet, or send USDm or ETH.",
@@ -51,13 +52,16 @@ const coinUpkeepEn = {
   statusUnavailable: "Unavailable",
   lastRunNone: "None yet",
   lastRunDetail: "{time} ({waiting} waiting, {failed} failed)",
-  chainMatched: "Signer matches ({open} open, {settled} settled)",
-  chainMismatch: "Signer does not match on-chain rewards contract",
-  chainUnchecked: "Signer checked ({open} open, {settled} settled)",
+  chainMatched: "Everything matches",
+  chainMatchedOpenOne: "Everything matches. 1 payment is still confirming.",
+  chainMatchedOpenMany: "Everything matches. {open} payments are still confirming.",
+  chainMismatch: "This server’s key doesn’t match the coin. Restore a newer backup copy or ask your server operator.",
+  chainUnchecked: "Couldn’t confirm this server’s key on the chain. Try again.",
 
   pauseButton: "Pause payments",
   resumeButton: "Resume payments",
   checkChainButton: "Check chain",
+  tryAgainButton: "Try again",
   oneMoment: "One moment",
   actionFailed: "That didn’t work. Try again.",
   reconcileFailed: "Couldn’t reach the chain right now. Try again.",
@@ -82,7 +86,7 @@ const coinUpkeepAr: Record<CoinUpkeepKey, string> = {
   rowUnavailable: "تعذّر التحقّق",
 
   pageTitle: "العملة",
-  liveLine: "يكسب الأعضاء \u2068{symbol}\u2069 مقابل الدراسة أو الكاريوكي أو الرقص يومياً.",
+  liveLine: "يكسب الأعضاء \u2066{symbol}\u2069 مقابل الدراسة أو الكاريوكي أو الرقص يومياً.",
   pausedLine: "مدفوعات المكافآت الصادرة متوقّفة مؤقتاً. لا يزال بإمكان الأعضاء إرسال أو مبادلة العملات الموجودة في محافظهم، وإرسال \u2068USDm\u2069 أو \u2068ETH\u2069.",
   heldUpgradeLine: "مدفوعات المكافآت معلّقة أثناء التحديث، وتُستأنف تلقائياً عند انتهائه.",
   heldRestoreLine: "مدفوعات المكافآت معلّقة أثناء الاستعادة.",
@@ -91,11 +95,12 @@ const coinUpkeepAr: Record<CoinUpkeepKey, string> = {
   notFinishedLine: "لم يكتمل إعداد العملة بعد.",
   unknownCheckingLine: "جارٍ التحقّق من خدمة العملة. يواصل الإعداد والموقع والأنشطة العمل أثناء ذلك.",
   keyMissingTitle: "تم العثور على العملة، لكن مفتاحها مفقود",
-  keyMissingLine: "أُخذت هذه النسخة الاحتياطية قبل إطلاق \u2068{symbol}\u2069. لم يُنشأ مفتاح جديد ولا عملة ثانية. استعد نسخة أحدث أُخذت بعد الإطلاق لاستئناف المدفوعات.",
-  keyMatchesOnReturnLine: "العملة \u2068{symbol}\u2069 نشطة بالفعل على السلسلة، وهذا الخادم يحتفظ بمفتاحها المطابق. لم تُنشأ عملة ثانية.",
-  returnUnreachableLine: "تعذّر التحقّق من السلسلة بحثاً عن عملة قائمة بعد الاستعادة. لم يُنشأ شيء. تحقّق من السلسلة قبل إعداد عملة.",
+  keyMissingLine: "أُخذت هذه النسخة الاحتياطية قبل إطلاق \u2066{symbol}\u2069. لم يُنشأ مفتاح جديد ولا عملة ثانية. استعد نسخة أحدث أُخذت بعد الإطلاق لاستئناف المدفوعات.",
+  keyMatchesOnReturnLine: "العملة \u2066{symbol}\u2069 نشطة بالفعل على السلسلة، وهذا الخادم يحتفظ بمفتاحها المطابق. لم تُنشأ عملة ثانية.",
+  returnUnreachableLine: "تعذّر التحقّق من السلسلة بحثاً عن عملة قائمة بعد الاستعادة. لم يُنشأ شيء. حاول مرة أخرى قبل إعداد عملة.",
+  returnQuietUnreachableNote: "تعذّر التحقّق من السلسلة بعد الاستعادة بعد. حاول مرة أخرى قبل إعداد عملة.",
   unavailableLine: "خدمة العملة غير متاحة الآن. يواصل الإعداد والموقع والأنشطة العمل من دونها.",
-  copyNeededAlert: "لا تتضمن أحدث نسخة احتياطية \u2068{symbol}\u2069 بعد. اسحب نسخة احتياطية الآن حتى لا يضيع مفتاحها إذا تعطل هذا الخادم.",
+  copyNeededAlert: "لا تتضمن أحدث نسخة احتياطية \u2066{symbol}\u2069 بعد. اسحب نسخة احتياطية الآن حتى لا يضيع مفتاحها إذا تعطل هذا الخادم.",
   pauseScopeNote: "الإيقاف المؤقت يوقف تسليم المكافآت الصادرة فقط. لا يزال بإمكان الأعضاء إرسال أو مبادلة العملات الموجودة في محافظهم، أو إرسال \u2068USDm\u2069 أو \u2068ETH\u2069.",
 
   factsLabel: "تفاصيل العملة",
@@ -116,13 +121,16 @@ const coinUpkeepAr: Record<CoinUpkeepKey, string> = {
   statusUnavailable: "غير متاحة",
   lastRunNone: "لا توجد بعد",
   lastRunDetail: "\u2068{time}\u2069 (\u2068{waiting}\u2069 بالانتظار، \u2068{failed}\u2069 فشلت)",
-  chainMatched: "الموقّع مطابق (\u2068{open}\u2069 مفتوحة، \u2068{settled}\u2069 مسوّاة)",
-  chainMismatch: "الموقّع لا يطابق عقد المكافآت على السلسلة",
-  chainUnchecked: "تم فحص السلسلة (\u2068{open}\u2069 مفتوحة، \u2068{settled}\u2069 مسوّاة)",
+  chainMatched: "كل شيء متطابق",
+  chainMatchedOpenOne: "كل شيء متطابق. هناك دفعة واحدة قيد التأكيد.",
+  chainMatchedOpenMany: "كل شيء متطابق. هناك \u2068{open}\u2069 دفعات قيد التأكيد.",
+  chainMismatch: "مفتاح هذا الخادم لا يطابق العملة. استعد نسخة احتياطية أحدث أو اسأل مشغّل الخادم.",
+  chainUnchecked: "تعذّر تأكيد مفتاح هذا الخادم على السلسلة. حاول مرة أخرى.",
 
   pauseButton: "إيقاف المدفوعات مؤقتاً",
   resumeButton: "استئناف المدفوعات",
   checkChainButton: "التحقّق من السلسلة",
+  tryAgainButton: "حاول مرة أخرى",
   oneMoment: "لحظة واحدة",
   actionFailed: "لم ينجح ذلك. حاول مرة أخرى.",
   reconcileFailed: "تعذّر الوصول إلى السلسلة الآن. حاول مرة أخرى.",
@@ -159,6 +167,28 @@ export function coinUpkeepMessage(
     }
   }
   return text;
+}
+
+/** Formats a chain reconciliation result in plain owner-facing words. */
+export function formatCoinChainSummary(
+  result: { signerMatchesOnChain: boolean | null; openSends: number },
+  locale: CoinUpkeepLocale,
+): string {
+  if (result.signerMatchesOnChain === false) {
+    return coinUpkeepMessage(locale, "chainMismatch");
+  }
+  if (result.signerMatchesOnChain === true) {
+    if (result.openSends <= 0) {
+      return coinUpkeepMessage(locale, "chainMatched");
+    }
+    if (result.openSends === 1) {
+      return coinUpkeepMessage(locale, "chainMatchedOpenOne");
+    }
+    return coinUpkeepMessage(locale, "chainMatchedOpenMany", {
+      open: String(result.openSends),
+    });
+  }
+  return coinUpkeepMessage(locale, "chainUnchecked");
 }
 
 /** Resolves an error message for CoinUpkeepPage without letting English server

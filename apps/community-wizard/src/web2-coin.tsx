@@ -56,6 +56,8 @@ import {
   coinApprovalCount,
   coinFormFromView,
   coinPictureUrl,
+  evaluatePendingCoinExpiry,
+  hasSharedBrowserLock,
   isKnownCoinFee,
   loadPendingCoinAttempt,
   parseCoinDollars,
@@ -166,6 +168,9 @@ export interface Web2CoinFlowProps {
   }) => void;
   /** Leaves an unresolved launch check without clearing the retained attempt. */
   onLeaveUnconfirmed: () => void;
+  /** Notifies parent when the retained pending attempt changes (including late
+   * refusal settlement after leaving the page). */
+  onPendingChanged?: () => void;
   /** Optional live-coin upkeep actions (pause, resume, reconcile) when coinUpkeep is present. */
   upkeepBusy?: boolean;
   reconciling?: boolean;
@@ -244,7 +249,12 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
   );
   const [checkingError, setCheckingError] = createSignal<string>();
   const [unconfirmedCode, setUnconfirmedCode] = createSignal<string>();
+  const [unconfirmedNotYet, setUnconfirmedNotYet] = createSignal(false);
   const [unconfirmedChecking, setUnconfirmedChecking] = createSignal(false);
+  const [earlierApprovalNotice, setEarlierApprovalNotice] = createSignal(false);
+  const [browserLockMissing, setBrowserLockMissing] = createSignal(
+    !hasSharedBrowserLock(),
+  );
 
   const [fundingMissing, setFundingMissing] = createSignal(0);
   const [fundingHas, setFundingHas] = createSignal(0);
@@ -339,6 +349,8 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
     pictureHash: string;
   }) => {
     clearPendingCoinAttempt(attemptScope());
+    props.onPendingChanged?.();
+    setEarlierApprovalNotice(false);
     const resolvedSrc = coinPictureUrl(live.pictureHash) ?? pictureSrc();
     setLiveResult({
       symbol: live.symbol,
@@ -350,6 +362,7 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
 
   const enterUnconfirmed = (code?: string) => {
     setUnconfirmedCode(code);
+    setUnconfirmedNotYet(false);
     setUnconfirmedChecking(false);
     setScreen("unconfirmed");
   };
@@ -507,6 +520,7 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
     const myGen = screenGen;
     setUnconfirmedChecking(true);
     setUnconfirmedCode(undefined);
+    setUnconfirmedNotYet(false);
     try {
       const polled = await pollCoinLaunchConfirmation({
         confirmLaunch: async () => {
@@ -528,10 +542,31 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
         return;
       }
       if (polled.status === "not-found") {
-        // The chain answered cleanly that no coin launched; end the pending
-        // lock and return to the funding/approval check so the owner is never
-        // trapped once the chain has answered.
+        const pending = currentPendingAttempt();
+        if (!pending) {
+          await reconcileAndCheckFunding();
+          return;
+        }
+        // One "not there" never clears an attempt: it ends only when a
+        // call-embedded deadline has passed on chain, or after five minutes by
+        // the chain's own block time when the call carries no deadline.
+        const expiry = evaluatePendingCoinExpiry(pending, polled.chainTime);
+        if (!expiry.expired) {
+          if (expiry.anchorChainTime !== undefined) {
+            retainPendingCoinAttempt({
+              ...pending,
+              preparedChainTime: expiry.anchorChainTime,
+            });
+          }
+          setUnconfirmedChecking(false);
+          setUnconfirmedNotYet(true);
+          return;
+        }
         clearPendingCoinAttempt(attemptScope());
+        props.onPendingChanged?.();
+        if (expiry.mayStillGoThrough) {
+          setEarlierApprovalNotice(true);
+        }
         await reconcileAndCheckFunding();
         return;
       }
@@ -1021,6 +1056,7 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
       return;
     }
     const myGen = screenGen;
+    const lockedScope = attemptScope();
     setApproving(true);
     setApprovalError(undefined);
     const parsedPerDay = parseCoinPerDay(perDay()) ?? 1000;
@@ -1040,7 +1076,7 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
         shownCoins: approvalCoins(),
         shownFee: approvalFee(),
         existingPendingAttempt: currentPendingAttempt(),
-        readPendingAttempt: currentPendingAttempt,
+        readPendingAttempt: () => loadPendingCoinAttempt(lockedScope),
         locale: locale(),
         isStillOpen: () => alive && screen() === "approve" && screenGen === myGen,
         prepareLaunch: async (wish) => {
@@ -1063,8 +1099,15 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
             code: "coin_unavailable",
           });
         },
-        onAttemptPrepared: retainPendingCoinAttempt,
-        onAttemptSettled: () => clearPendingCoinAttempt(attemptScope()),
+        onAttemptPrepared: (attempt) => {
+          const written = retainPendingCoinAttempt(attempt);
+          if (written) props.onPendingChanged?.();
+          return written;
+        },
+        onAttemptSettled: () => {
+          clearPendingCoinAttempt(lockedScope);
+          props.onPendingChanged?.();
+        },
       });
       if (!alive || screenGen !== myGen) return;
       switch (outcome.status) {
@@ -1073,6 +1116,9 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
           break;
         case "unconfirmed":
           enterUnconfirmed(outcome.code);
+          break;
+        case "browser-unsupported":
+          setBrowserLockMissing(true);
           break;
         case "not-ready":
           setApprovalError("not-ready");
@@ -1278,6 +1324,7 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
             address={fundingAddress()}
             canAddMoney={props.wallet.canOpenDeposit}
             count={approvalCountText()}
+            earlierApprovalNotice={earlierApprovalNotice()}
             error={addMoneyError()}
             inWallet={formatCoinUsd(fundingHas())}
             locale={locale()}
@@ -1293,7 +1340,9 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
         <Match when={screen() === "approve"}>
           <CreateCoinApprovalPage
             approving={approving()}
+            browserUnsupported={browserLockMissing()}
             count={approvalCountText()}
+            earlierApprovalNotice={earlierApprovalNotice()}
             error={approvalError()}
             feeLabel={
               approvalEstimateLoading() && !isKnownCoinFee(approvalFee())
@@ -1345,6 +1394,7 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
                 : coinMessage(locale(), "backLabel")
             }
             locale={locale()}
+            notYetConfirmed={unconfirmedNotYet()}
             onCheckAgain={() => void checkUnconfirmedAgain()}
             onLeave={
               isSetupStep() ? props.onLeaveUnconfirmed : props.onBackToSettings

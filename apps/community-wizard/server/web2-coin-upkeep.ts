@@ -372,14 +372,33 @@ export function createWeb2CoinUpkeep(input: Web2CoinUpkeepInputs) {
       const localSigner = raw.signerAddress?.toLowerCase();
       const chainSigner = found.signer.toLowerCase();
       if (localSigner && localSigner === chainSigner) {
-        // If the copy already had a prepared attempt with the matching key, let
-        // confirmLaunch promote it to live within the same 3 s budget.
+        // 1. If the copy already had a prepared attempt with the matching key,
+        //    let confirmLaunch promote it to live within the same 3 s budget.
         const confirmed = await withDeadline(
           () => input.coin.confirmLaunch(),
           remaining(deadline),
           "no_connection",
         ).catch(() => null);
-        if (confirmed?.live) {
+        // 2. If the copy was taken between saving the draft and launching (so
+        //    draft exists but attempts is empty), invoke coin.ts:102-108
+        //    (#isLive) via funds(draft.dollars, "launch") so the existing
+        //    recognition takes over the live coin and nobody stays stuck.
+        let promoted = Boolean(confirmed?.live);
+        if (!promoted && raw.draft !== null) {
+          const recovered = await withDeadline(
+            () =>
+              input.coin.funds({
+                dollars: raw.draft!.dollars,
+                what: "launch",
+              }),
+            remaining(deadline),
+            "no_connection",
+          ).catch(() => null);
+          if (recovered && recovered.came > 0) {
+            promoted = true;
+          }
+        }
+        if (promoted) {
           const updated = await readSafeCoin(deadline);
           if (updated.available && updated.status === "live") {
             returnCheck = "not-applicable";

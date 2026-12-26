@@ -513,6 +513,16 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
     try {
       const snap = await send("coin-return-check");
       setSnapshot(snap);
+      if (
+        snap.view.coin &&
+        snap.view.coinUpkeep &&
+        (!snap.view.coinUpkeep.creationBlocked ||
+          snap.view.coin.status === "live")
+      ) {
+        setSettingsDetail(undefined);
+        setCoinEntry("settings");
+        setCoinScreen("open");
+      }
     } catch (e) {
       if (isWeb2SessionEnded(e)) {
         setFailure({ kind: "session-ended" });
@@ -3300,6 +3310,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; coinWallet?: CoinLaun
                         .finally(() => setCoinOptimisticNotFinished(false));
                     }}
                     onPauseDelivery={() => void setCoinDeliveryPaused(true)}
+                    onPendingChanged={() => setCoinPendingTick((n) => n + 1)}
                     onReconcileDelivery={() => void reconcileCoinDelivery()}
                     onResumeDelivery={() => void setCoinDeliveryPaused(false)}
                     reconcileResult={coinReconcileResult()}

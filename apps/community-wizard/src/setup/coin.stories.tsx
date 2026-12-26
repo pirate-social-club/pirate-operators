@@ -3,6 +3,10 @@ import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import coinAddressQrUrl from "./coin-address-qr.svg";
 import harborCoinUrl from "./coin-harbor.svg";
 import {
+  formatCoinEstimateHeadline,
+  formatCoinFee,
+} from "./coin-locale.ts";
+import {
   AddMoneyPage,
   COIN_SETUP_STEPS,
   CoinLivePage,
@@ -354,7 +358,7 @@ export const CreateCoinArabic: Story = {
   render: withCoinRail(() => (
     <CreateCoinApprovalPage
       count="5 من 5"
-      feeLabel="نحو $0.60"
+      feeLabel={formatCoinFee(0.6, "ar")}
       locale="ar"
       name="أضواء الميناء"
       networkLabel="شبكة MegaETH التجريبية"
@@ -362,7 +366,7 @@ export const CreateCoinArabic: Story = {
       onBack={noop}
       ownerAddress={sampleAddress}
       putInLabel="$50.00"
-      rewardsLabel="50 مليون $HARBOR"
+      rewardsLabel={formatCoinEstimateHeadline(50_000_000, "HARBOR", "ar")}
       symbol="HARBOR"
     />
   )),
@@ -458,7 +462,7 @@ export const CoinSettingsLiveArabic: Story = {
       pictureSrc={harborCoinUrl}
       signerAddress={sampleSigner}
       stockDuration="تكفي 100 عضو يومياً لنحو 6 شهراً"
-      stockHeadline="50 مليون $HARBOR"
+      stockHeadline={formatCoinEstimateHeadline(50_000_000, "HARBOR", "ar")}
       streakBonus
       symbol="HARBOR"
     />

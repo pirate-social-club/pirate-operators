@@ -164,7 +164,7 @@ for (const lang of ["en", "ar"] as const) {
 
       await page.getByRole("button", { name: checkLabel, exact: true }).click();
       await expect(
-        page.getByText(lang === "ar" ? "الموقّع مطابق" : "Signer matches", { exact: false }),
+        page.getByText(lang === "ar" ? "كل شيء متطابق" : "Everything matches", { exact: false }),
       ).toBeVisible();
 
       await page.getByRole("button", { name: resumeLabel, exact: true }).click();
@@ -256,8 +256,8 @@ test("Arabic coin upkeep error stays in Arabic (not English server correction), 
   }
 });
 
-test("returned site without coin files stays quiet on both Settings and Coin detail page during a chain outage", async ({ page }) => {
-  const quiet = baseUpkeep({
+test("returned site without coin files stays quiet in Settings during a chain outage and offers Try again on the Coin page", async ({ page }) => {
+  let quiet = baseUpkeep({
     status: "not-set-up",
     hasLocalState: false,
     coin: null,
@@ -265,7 +265,33 @@ test("returned site without coin files stays quiet on both Settings and Coin det
     creationBlocked: true,
     lastDelivery: null,
   });
-  const w = await openWizard(page, liveView({ returned: true, coinUpkeep: quiet }));
+  const w = await openWizard(
+    page,
+    liveView({ returned: true, coinUpkeep: quiet }),
+    "",
+    (action) => {
+      if (action === "coin-return-check") {
+        quiet = baseUpkeep({
+          status: "not-set-up",
+          hasLocalState: false,
+          coin: null,
+          returnCheck: "confirmed-absent",
+          creationBlocked: false,
+          lastDelivery: null,
+        });
+        return {
+          ...liveView({ returned: true, coinUpkeep: quiet }),
+          outcome: {
+            action: "coin-return-check",
+            state: "confirmed-absent",
+            returnCheck: "confirmed-absent",
+            foundOnChain: null,
+          },
+        };
+      }
+      throw new Error(`unexpected action ${action}`);
+    },
+  );
   try {
     await openSettings(page);
     const row = settingsRow(page, "Coin");
@@ -275,7 +301,13 @@ test("returned site without coin files stays quiet on both Settings and Coin det
     await expect(page.getByText("No coin is set up on this server yet.", { exact: false })).toBeVisible();
     await expect(page.getByRole("alert")).toHaveCount(0);
     await expect(page.getByRole("button", { name: "Check chain" })).toHaveCount(0);
+    await expect(page.getByRole("button", { name: "Try again", exact: true })).toBeVisible();
     expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+    await page.getByRole("button", { name: "Try again", exact: true }).click();
+    await expect(
+      page.getByText("No earlier coin was found on the chain for this community.", { exact: true }),
+    ).toBeVisible();
+    expect(w.actions).toEqual(["coin-return-check"]);
   } finally {
     await w.close();
   }

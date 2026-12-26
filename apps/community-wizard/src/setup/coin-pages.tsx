@@ -15,11 +15,15 @@ import {
 } from "../design-system.ts";
 import {
   coinMessage,
+  formatCoinLabel,
   type CoinLocale,
 } from "./coin-locale.ts";
 import type { CoinDeliverySummary } from "../../../../deploy/linux/community-coin-storage.ts";
 import type { Web2CoinHoldReason } from "../../server/web2-coin-upkeep.ts";
-import { coinUpkeepMessage } from "./coin-upkeep-locale.ts";
+import {
+  coinUpkeepMessage,
+  formatCoinChainSummary,
+} from "./coin-upkeep-locale.ts";
 import type { CoinReconcileResult } from "./coin-upkeep-page.tsx";
 import { AddressFact, SettingsFact, SettingsFacts } from "./settings-facts.tsx";
 import { backupCopyTime } from "./settings-values.ts";
@@ -499,6 +503,7 @@ export interface AddMoneyPageProps {
   /** Generated QR code data URL for `address`. Omit when unavailable; never
    * falls back to an example QR code. */
   qrSrc?: string;
+  earlierApprovalNotice?: boolean;
   error?: string;
   locale?: CoinLocale;
   onBack?: () => void;
@@ -541,6 +546,9 @@ export function AddMoneyPage(props: AddMoneyPageProps) {
             dollars: props.missingDollars.toLocaleString("en-US"),
           })}
         />
+        <Show when={props.earlierApprovalNotice}>
+          <SetupAlert>{coinMessage(loc(), "earlierApprovalNotice")}</SetupAlert>
+        </Show>
         <Show when={props.qrSrc}>
           {(src) => (
             <div class="self-center overflow-hidden rounded-xl bg-white">
@@ -675,6 +683,8 @@ export interface CreateCoinApprovalPageProps {
   approveDisabled?: boolean;
   termsLoading?: boolean;
   termsUnknown?: boolean;
+  browserUnsupported?: boolean;
+  earlierApprovalNotice?: boolean;
   error?: CreateCoinError;
   locale?: CoinLocale;
   onBack?: () => void;
@@ -693,7 +703,7 @@ export function CreateCoinApprovalPage(props: CreateCoinApprovalPageProps) {
     const items: Array<{ label: string; value: string; detail?: string }> = [
       {
         label: coinMessage(loc(), "rowCoin"),
-        value: `${props.name} · $${props.symbol}`,
+        value: formatCoinLabel(props.name, props.symbol, loc()),
       },
       { label: coinMessage(loc(), "rowRewards"), value: props.rewardsLabel },
       { label: coinMessage(loc(), "rowYouPutIn"), value: props.putInLabel },
@@ -715,6 +725,7 @@ export function CreateCoinApprovalPage(props: CreateCoinApprovalPageProps) {
     return items;
   };
   const headingError = () => {
+    if (props.browserUnsupported) return coinMessage(loc(), "browserLockRequired");
     if (props.error) return createCoinErrorText(props.error, loc());
     if (props.termsUnknown) return coinMessage(loc(), "termsFailed");
     return undefined;
@@ -733,40 +744,45 @@ export function CreateCoinApprovalPage(props: CreateCoinApprovalPageProps) {
           onBack={props.onBack}
           title={coinMessage(loc(), "createCoinTitle")}
         />
+        <Show when={props.earlierApprovalNotice && !props.browserUnsupported}>
+          <SetupAlert>{coinMessage(loc(), "earlierApprovalNotice")}</SetupAlert>
+        </Show>
         <ApprovalSummary compact rows={rows()} />
-        <Show
-          when={!props.termsUnknown && !props.termsLoading}
-          fallback={
-            <Show
-              when={props.termsUnknown && props.onRetryTerms}
-              fallback={
-                <SetupAction
-                  disabled
-                  label={coinMessage(loc(), "oneMoment")}
-                  loading={props.termsLoading}
-                />
-              }
-            >
-              {(retry) => (
-                <SetupAction
-                  label={coinMessage(loc(), "tryAgain")}
-                  loading={props.termsLoading}
-                  onClick={retry()}
-                />
-              )}
-            </Show>
-          }
-        >
-          <SetupAction
-            disabled={props.approveDisabled}
-            label={
-              props.approving
-                ? coinMessage(loc(), "oneMoment")
-                : coinMessage(loc(), "approve")
+        <Show when={!props.browserUnsupported}>
+          <Show
+            when={!props.termsUnknown && !props.termsLoading}
+            fallback={
+              <Show
+                when={props.termsUnknown && props.onRetryTerms}
+                fallback={
+                  <SetupAction
+                    disabled
+                    label={coinMessage(loc(), "oneMoment")}
+                    loading={props.termsLoading}
+                  />
+                }
+              >
+                {(retry) => (
+                  <SetupAction
+                    label={coinMessage(loc(), "tryAgain")}
+                    loading={props.termsLoading}
+                    onClick={retry()}
+                  />
+                )}
+              </Show>
             }
-            loading={props.approving}
-            onClick={props.onApprove}
-          />
+          >
+            <SetupAction
+              disabled={props.approveDisabled}
+              label={
+                props.approving
+                  ? coinMessage(loc(), "oneMoment")
+                  : coinMessage(loc(), "approve")
+              }
+              loading={props.approving}
+              onClick={props.onApprove}
+            />
+          </Show>
         </Show>
       </div>
     </SetupShell>
@@ -904,6 +920,7 @@ export function CoinCheckingPage(props: CoinCheckingPageProps) {
 export interface CoinUnconfirmedPageProps {
   checking?: boolean;
   code?: string;
+  notYetConfirmed?: boolean;
   locale?: CoinLocale;
   onCheckAgain?: () => void;
   onLeave?: () => void;
@@ -934,6 +951,11 @@ export function CoinUnconfirmedPage(props: CoinUnconfirmedPageProps) {
               label={coinMessage(loc(), "errorCodeLabel")}
             />
           )}
+        </Show>
+        <Show when={props.notYetConfirmed && !props.code}>
+          <p class="text-sm leading-5 text-muted-foreground" role="status">
+            {coinMessage(loc(), "unconfirmedNotYet")}
+          </p>
         </Show>
         <div class="flex flex-wrap justify-end gap-3 pt-2">
           <Show when={props.onLeave}>
@@ -1042,14 +1064,7 @@ export function CoinSettingsPage(props: CoinSettingsPageProps) {
   const chainSummary = () => {
     const result = props.reconcileResult;
     if (!result) return undefined;
-    if (result.signerMatchesOnChain === false) {
-      return coinUpkeepMessage(loc(), "chainMismatch");
-    }
-    return coinUpkeepMessage(
-      loc(),
-      result.signerMatchesOnChain === true ? "chainMatched" : "chainUnchecked",
-      { open: String(result.openSends), settled: String(result.settledCount) },
-    );
+    return formatCoinChainSummary(result, loc());
   };
   const upkeepDisabled = () => Boolean(props.upkeepBusy || props.reconciling);
   const hasUpkeepControls = () =>
@@ -1070,7 +1085,6 @@ export function CoinSettingsPage(props: CoinSettingsPageProps) {
       >
         <SetupHeading
           error={props.upkeepError?.message}
-          line={`${props.name} · $${props.symbol}`}
           onBack={props.onBack}
           title={coinMessage(loc(), "settingsLiveTitle")}
         />
@@ -1096,11 +1110,11 @@ export function CoinSettingsPage(props: CoinSettingsPageProps) {
               src={props.pictureSrc}
               symbol={props.symbol}
             />
-            <div class="flex min-w-0 flex-1 flex-col">
-              <span class="truncate font-semibold text-foreground">
+            <div class="flex min-w-0 flex-1 flex-col items-start">
+              <span class="max-w-full truncate font-semibold text-foreground">
                 {props.name}
               </span>
-              <span class="text-sm text-muted-foreground" dir="ltr">
+              <span class="w-fit text-sm text-muted-foreground" dir="ltr">
                 ${props.symbol}
               </span>
             </div>

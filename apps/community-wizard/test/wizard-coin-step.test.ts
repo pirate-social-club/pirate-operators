@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
-import type { Address, Hex } from "viem";
+import { encodeFunctionData, parseAbi, type Address, type Hex } from "viem";
 import {
   createCoinEstimator,
   createCoinProgramAdapter,
@@ -33,6 +33,7 @@ import { jpeg } from "../../../test/fixtures/community-image.ts";
 import { createWizardServer } from "../server/http.ts";
 import {
   createWeb2CoinSetup,
+  readStoredCoinAttemptPicture,
   verifyPreparedLaunchIdentity,
 } from "../server/web2-coin-setup.ts";
 import type { Web2ActionView, Web2Setup, Web2WizardView } from "../server/web2-setup.ts";
@@ -42,17 +43,21 @@ import {
   formatCoinDuration,
   formatCoinEstimateHeadline,
   formatCoinFee,
+  formatCoinLabel,
   formatCoinMillions,
   formatCoinUsd,
 } from "../src/setup/coin-locale.ts";
 import {
+  COIN_PENDING_NO_DEADLINE_WAIT_SECONDS,
   clearLocalCoinSkipped,
   clearPendingCoinAttempt,
   coinApprovalCount,
   coinFormFromView,
   coinPictureUrl,
   coinSettingsValue,
+  evaluatePendingCoinExpiry,
   hasLaunchPriceChanged,
+  hasSharedBrowserLock,
   isKnownCoinFee,
   loadLocalCoinSkipped,
   loadPendingCoinAttempt,
@@ -66,10 +71,12 @@ import {
   suggestCoinSymbol,
   validateCoinIdentity,
   validateCoinRewards,
+  withCoinLaunchLock,
   type KeyValueStorage,
 } from "../src/setup/coin-step.ts";
 import {
   UNREADY_COIN_LAUNCH_WALLET,
+  extractCoinCallDeadline,
   pollCoinLaunchConfirmation,
   runCoinLaunchApproval,
   type CoinLaunchWallet,
@@ -80,6 +87,24 @@ const COMMUNITY_B = ("0x" + "bb".repeat(32)) as Hex;
 const OWNER_A = "0x1111111111111111111111111111111111111111" as Address;
 const OWNER_B = "0x2222222222222222222222222222222222222222" as Address;
 const ATTEMPT_1 = ("0x" + "77".repeat(32)) as Hex;
+
+function createTestLock() {
+  let held = false;
+  return async <T>(
+    fn: () => Promise<T>,
+  ): Promise<
+    | { acquired: true; value: T }
+    | { acquired: false; reason: "busy" | "no-browser-lock" }
+  > => {
+    if (held) return { acquired: false, reason: "busy" };
+    held = true;
+    try {
+      return { acquired: true, value: await fn() };
+    } finally {
+      held = false;
+    }
+  };
+}
 
 function memoryStorage(): KeyValueStorage {
   const map = new Map<string, string>();
@@ -179,7 +204,7 @@ test("coin form validation, parsing, formatting, and unknown-fee guards in Engli
   assert.equal(coinMessage("ar", "checkAgain"), "تحقّق مرة أخرى");
 });
 
-test("step visibility, Settings values, emptied-field Skip preservation, and scoped pending attempt storage", () => {
+test("step visibility, Settings values, emptied-field Skip preservation, and scoped pending attempt storage", async () => {
   assert.equal(offersCoinStep({ coin: null, skipped: false }), false);
   assert.equal(offersCoinStep({ coin: baseCoinView({ available: false }), skipped: false }), false);
   assert.equal(offersCoinStep({ coin: baseCoinView({ status: "live" }), skipped: false }), false);
@@ -290,6 +315,86 @@ test("step visibility, Settings values, emptied-field Skip preservation, and sco
       preparedFee: 0.64,
     }),
     true,
+  );
+  // Exact fee unit comparison catches $0.600 -> $0.604 even though both format to $0.60.
+  assert.equal(
+    hasLaunchPriceChanged({
+      shownCoins: 50_000_000,
+      preparedCoins: 50_000_000,
+      shownFee: 0.6,
+      preparedFee: 0.604,
+    }),
+    true,
+  );
+  // Arabic coin label explicitly isolates LTR direction on $SYMBOL so $ stays in front.
+  assert.equal(
+    formatCoinLabel("Harbor Lights", "HARBOR", "en"),
+    "Harbor Lights · $HARBOR",
+  );
+  assert.equal(
+    formatCoinLabel("أضواء الميناء", "HARBOR", "ar"),
+    "\u2068أضواء الميناء\u2069 · \u2066$HARBOR\u2069",
+  );
+  // Shared browser lock requires Web Locks API (never silently falls back per window).
+  assert.equal(hasSharedBrowserLock({}), false);
+  const noLock = await withCoinLaunchLock(
+    { communityId: COMMUNITY_A, ownerAddress: OWNER_A },
+    async () => "never",
+    {},
+  );
+  assert.deepEqual(noLock, { acquired: false, reason: "no-browser-lock" });
+
+  // Pending attempt expiry rules: call-embedded deadline OR 5 min by chain block time.
+  const basePending = {
+    attempt: ATTEMPT_1,
+    communityId: COMMUNITY_A,
+    ownerAddress: OWNER_A,
+    dollars: 50,
+    coins: 50_000_000,
+    symbol: "HARBOR",
+    preparedChainTime: 1_700_000_000,
+  };
+  assert.deepEqual(evaluatePendingCoinExpiry(basePending, null), { expired: false });
+  assert.deepEqual(
+    evaluatePendingCoinExpiry(basePending, 1_700_000_000 + COIN_PENDING_NO_DEADLINE_WAIT_SECONDS - 1),
+    { expired: false },
+  );
+  assert.deepEqual(
+    evaluatePendingCoinExpiry(basePending, 1_700_000_000 + COIN_PENDING_NO_DEADLINE_WAIT_SECONDS),
+    { expired: true, mayStillGoThrough: true },
+  );
+  assert.deepEqual(
+    evaluatePendingCoinExpiry(
+      { ...basePending, preparedChainTime: undefined },
+      1_700_000_500,
+    ),
+    { expired: false, anchorChainTime: 1_700_000_500 },
+  );
+  const withDeadline = { ...basePending, callDeadline: 1_700_000_120 };
+  assert.deepEqual(evaluatePendingCoinExpiry(withDeadline, 1_700_000_120), {
+    expired: false,
+  });
+  assert.deepEqual(evaluatePendingCoinExpiry(withDeadline, 1_700_000_121), {
+    expired: true,
+    mayStillGoThrough: false,
+  });
+  const routerDeadlineAbi = parseAbi([
+    "function multicall(uint256 deadline, bytes[] data) payable returns (bytes[])",
+  ]);
+  const deadlineCallData = encodeFunctionData({
+    abi: routerDeadlineAbi,
+    functionName: "multicall",
+    args: [1_700_000_120n, []],
+  });
+  assert.equal(
+    extractCoinCallDeadline([
+      { to: TEST_STARTER_ADDR, value: "0", data: deadlineCallData },
+    ]),
+    1_700_000_120,
+  );
+  assert.equal(
+    extractCoinCallDeadline([{ to: TEST_STARTER_ADDR, value: "0", data: "0x1234" }]),
+    null,
   );
   assert.equal(
     hasLaunchPriceChanged({
@@ -521,32 +626,105 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
   assert.equal(est.coins, 50_000_000);
   assert.equal(est.days, 190);
 
+  const coinSetup = createWeb2CoinSetup(service.owner, {
+    readAttemptPicture: readStoredCoinAttemptPicture(dir),
+    readChainTime: async () => chain.time(),
+  });
+  const sharedLock = createTestLock();
+  const initialWish = {
+    name: "Harbor Lights",
+    symbol: "HARBOR",
+    picture: "",
+    dollars: 50,
+    perDay: 1000,
+    streak: true,
+  };
+  const prepareViaSetup = async (w: typeof initialWish) => {
+    const out = await coinSetup.act(
+      "coin-prepare-launch",
+      { wish: w },
+      { owner: OWNER_A, communityId: COMMUNITY_A },
+    );
+    assert(out.action === "coin-prepare-launch");
+    return out.prepared;
+  };
+  const confirmViaSetup = async () => {
+    const out = await coinSetup.act(
+      "coin-confirm-launch",
+      {},
+      { owner: OWNER_A, communityId: COMMUNITY_A },
+    );
+    assert(out.action === "coin-confirm-launch");
+    return out.confirmed;
+  };
+
+  // 0. Without a browser-wide Web Lock, approval is refused before touching the server or wallet.
+  let noLockPrepares = 0;
+  const noBrowserLock = await runCoinLaunchApproval({
+    wallet: {
+      canOpenDeposit: false,
+      ready: true,
+      approveLaunch: async () => ({ status: "approved" }),
+    },
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish: initialWish,
+    shownCoins: 50_000_000,
+    shownFee: 0.6,
+    isStillOpen: () => true,
+    prepareLaunch: async (w) => {
+      noLockPrepares++;
+      return prepareViaSetup(w);
+    },
+    confirmLaunch: confirmViaSetup,
+  });
+  assert.equal(noBrowserLock.status, "browser-unsupported");
+  assert.equal(noLockPrepares, 0);
+  await assert.rejects(() => lstat(coinRootPath(dir)), /ENOENT/);
+
+  // 1. Installed-site UNREADY wallet refuses payment and creates zero files on disk.
+  let notReadyPrepares = 0;
+  const notReady = await runCoinLaunchApproval({
+    wallet: UNREADY_COIN_LAUNCH_WALLET,
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish: initialWish,
+    shownCoins: 50_000_000,
+    shownFee: 0.6,
+    acquireLock: sharedLock,
+    isStillOpen: () => true,
+    prepareLaunch: async (w) => {
+      notReadyPrepares++;
+      return prepareViaSetup(w);
+    },
+    confirmLaunch: confirmViaSetup,
+  });
+  assert.equal(notReady.status, "not-ready");
+  assert.equal(notReadyPrepares, 0);
+  await assert.rejects(() => lstat(coinRootPath(dir)), /ENOENT/);
+
+  const keptDraft = await service.owner.keep({
+    draft: {
+      name: "Harbor Lights",
+      symbol: "HARBOR",
+      picture: jpeg,
+      dollars: 50,
+      perDay: 1000,
+      streak: true,
+    },
+  });
+  const storedPicHash = keptDraft.draft.picture;
   const wish = {
     name: "Harbor Lights",
     symbol: "HARBOR",
-    picture: jpeg,
+    picture: storedPicHash,
     dollars: 50,
     perDay: 1000,
     streak: true,
   };
 
-  // 1. Installed-site UNREADY wallet refuses payment and creates zero files on disk.
-  const notReady = await runCoinLaunchApproval({
-    wallet: UNREADY_COIN_LAUNCH_WALLET,
-    ownerAddress: OWNER_A,
-    communityId: COMMUNITY_A,
-    wish,
-    shownCoins: 50_000_000,
-    shownFee: 0.6,
-    isStillOpen: () => true,
-    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
-    confirmLaunch: () => service.owner.confirmLaunch(),
-  });
-  assert.equal(notReady.status, "not-ready");
-  await assert.rejects(() => lstat(coinRootPath(dir)), /ENOENT/);
-
-  // 2. Fee rising from $0.60 to $0.64 stops before wallet handoff and re-displays.
-  chain.feeDollars = 0.64;
+  // 2. Fee rising from $0.600 to $0.604 (sub-cent drift!) stops before wallet handoff.
+  chain.feeDollars = 0.604;
   let walletCalls = 0;
   const walletDouble = (
     behavior: (req: Parameters<CoinLaunchWallet["approveLaunch"]>[0]) => ReturnType<CoinLaunchWallet["approveLaunch"]>,
@@ -558,6 +736,25 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
       return behavior(req);
     },
   });
+  const subCentFeeChanged = await runCoinLaunchApproval({
+    wallet: walletDouble(async () => ({ status: "approved" })),
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.6,
+    acquireLock: sharedLock,
+    isStillOpen: () => true,
+    prepareLaunch: prepareViaSetup,
+    confirmLaunch: confirmViaSetup,
+  });
+  assert.equal(subCentFeeChanged.status, "price-changed");
+  if (subCentFeeChanged.status === "price-changed") {
+    assert.equal(subCentFeeChanged.fee, 0.604);
+  }
+  assert.equal(walletCalls, 0);
+
+  chain.feeDollars = 0.64;
   const feeChanged = await runCoinLaunchApproval({
     wallet: walletDouble(async () => ({ status: "approved" })),
     ownerAddress: OWNER_A,
@@ -565,9 +762,10 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
     wish,
     shownCoins: 50_000_000,
     shownFee: 0.6,
+    acquireLock: sharedLock,
     isStillOpen: () => true,
-    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
-    confirmLaunch: () => service.owner.confirmLaunch(),
+    prepareLaunch: prepareViaSetup,
+    confirmLaunch: confirmViaSetup,
   });
   assert.equal(feeChanged.status, "price-changed");
   if (feeChanged.status === "price-changed") {
@@ -584,16 +782,17 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
     wish,
     shownCoins: 50_000_000,
     shownFee: 0.64,
+    acquireLock: sharedLock,
     isStillOpen: () => true,
-    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
-    confirmLaunch: () => service.owner.confirmLaunch(),
+    prepareLaunch: prepareViaSetup,
+    confirmLaunch: confirmViaSetup,
   });
   assert.equal(unknownFee.status, "terms-unknown");
   assert.equal(walletCalls, 0);
   chain.feeLookupFails = false;
 
   // 3b. Exact 6-field verification: 50M -> 49.8M stops before wallet opens;
-  // mismatched name/symbol/dollars/picture returns draft-mismatch with zero wallet calls.
+  // omitted picture fails closed (never echoed from request); mismatched dollars/picture returns draft-mismatch.
   chain.coinsPerDollar = 996_000; // 50 * 996,000 = 49,800,000
   const slightCoinShift = await runCoinLaunchApproval({
     wallet: walletDouble(async () => ({ status: "approved" })),
@@ -602,13 +801,41 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
     wish,
     shownCoins: 50_000_000,
     shownFee: 0.64,
+    acquireLock: sharedLock,
     isStillOpen: () => true,
-    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
-    confirmLaunch: () => service.owner.confirmLaunch(),
+    prepareLaunch: prepareViaSetup,
+    confirmLaunch: confirmViaSetup,
   });
   assert.equal(slightCoinShift.status, "price-changed");
   assert.equal(walletCalls, 0);
   chain.coinsPerDollar = 1_000_000;
+
+  // Omitting picture on prepared (no stored attempt hash) fails closed.
+  const noStoredPictureSetup = createWeb2CoinSetup(service.owner);
+  await assert.rejects(
+    () =>
+      noStoredPictureSetup.act(
+        "coin-prepare-launch",
+        { wish },
+        { owner: OWNER_A, communityId: COMMUNITY_A },
+      ),
+    (err: { code?: string; status?: number }) =>
+      err.code === "coin_draft_mismatch" && err.status === 409,
+  );
+  const missingPictureInBrowser = await runCoinLaunchApproval({
+    wallet: walletDouble(async () => ({ status: "approved" })),
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.64,
+    acquireLock: sharedLock,
+    isStillOpen: () => true,
+    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
+    confirmLaunch: confirmViaSetup,
+  });
+  assert.equal(missingPictureInBrowser.status, "terms-unknown");
+  assert.equal(walletCalls, 0);
 
   const draftMismatch = await runCoinLaunchApproval({
     wallet: walletDouble(async () => ({ status: "approved" })),
@@ -617,12 +844,13 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
     wish,
     shownCoins: 50_000_000,
     shownFee: 0.64,
+    acquireLock: sharedLock,
     isStillOpen: () => true,
     prepareLaunch: async (w) => ({
-      ...(await service.owner.prepareLaunch({ wish: w })),
+      ...(await prepareViaSetup(w)),
       dollars: 49,
     }),
-    confirmLaunch: () => service.owner.confirmLaunch(),
+    confirmLaunch: confirmViaSetup,
   });
   assert.equal(draftMismatch.status, "draft-mismatch");
   assert.equal(walletCalls, 0);
@@ -638,13 +866,14 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
     wish,
     shownCoins: 50_000_000,
     shownFee: 0.64,
+    acquireLock: sharedLock,
     isStillOpen: () => pageOpen,
     prepareLaunch: async (w) => {
-      const prepared = await service.owner.prepareLaunch({ wish: w });
+      const prepared = await prepareViaSetup(w);
       pageOpen = false;
       return prepared;
     },
-    confirmLaunch: () => service.owner.confirmLaunch(),
+    confirmLaunch: confirmViaSetup,
     onAttemptPrepared: (a) => retainPendingCoinAttempt(a, closedStore),
   });
   assert.equal(closedResult.status, "left");
@@ -669,9 +898,10 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
     wish,
     shownCoins: 50_000_000,
     shownFee: 0.64,
+    acquireLock: sharedLock,
     isStillOpen: () => true,
-    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
-    confirmLaunch: () => service.owner.confirmLaunch(),
+    prepareLaunch: prepareViaSetup,
+    confirmLaunch: confirmViaSetup,
     onAttemptPrepared: (a) => retainPendingCoinAttempt(a, brokenStorage),
   });
   assert.equal(storageBlocked.status, "unavailable");
@@ -681,7 +911,7 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
   assert.equal(walletCalls, 0);
 
   // 3e. Clear refusal in the wallet ends the attempt at once even if
-  // confirmLaunch transiently fails, never locking the owner in "checking".
+  // confirmLaunch transiently fails, AND even when the page was already left.
   const cancelStore = memoryStorage();
   let confirmShouldFail = false;
   const cancelledOutcome = await runCoinLaunchApproval({
@@ -694,15 +924,18 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
     wish,
     shownCoins: 50_000_000,
     shownFee: 0.64,
+    acquireLock: sharedLock,
     isStillOpen: () => true,
-    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
+    prepareLaunch: prepareViaSetup,
     confirmLaunch: async () => {
       if (confirmShouldFail) {
         throw Object.assign(new Error("coin_unavailable"), { code: "coin_unavailable" });
       }
-      return service.owner.confirmLaunch();
+      return confirmViaSetup();
     },
     onAttemptPrepared: (a) => retainPendingCoinAttempt(a, cancelStore),
+    readPendingAttempt: () =>
+      loadPendingCoinAttempt({ communityId: COMMUNITY_A, ownerAddress: OWNER_A }, cancelStore),
     onAttemptSettled: () =>
       clearPendingCoinAttempt(
         { communityId: COMMUNITY_A, ownerAddress: OWNER_A },
@@ -715,6 +948,90 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
     null,
   );
   assert.equal(walletCalls, 1);
+
+  // Clear refusal after the owner leaves the page still clears the pending attempt.
+  let leftDuringWallet = true;
+  const leftCancelStore = memoryStorage();
+  const leftCancelOutcome = await runCoinLaunchApproval({
+    wallet: walletDouble(async () => {
+      leftDuringWallet = false;
+      return { status: "cancelled" };
+    }),
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.64,
+    acquireLock: sharedLock,
+    isStillOpen: () => leftDuringWallet,
+    prepareLaunch: prepareViaSetup,
+    confirmLaunch: confirmViaSetup,
+    onAttemptPrepared: (a) => retainPendingCoinAttempt(a, leftCancelStore),
+    readPendingAttempt: () =>
+      loadPendingCoinAttempt({ communityId: COMMUNITY_A, ownerAddress: OWNER_A }, leftCancelStore),
+    onAttemptSettled: () =>
+      clearPendingCoinAttempt(
+        { communityId: COMMUNITY_A, ownerAddress: OWNER_A },
+        leftCancelStore,
+      ),
+  });
+  assert.equal(leftCancelOutcome.status, "left");
+  assert.equal(
+    loadPendingCoinAttempt({ communityId: COMMUNITY_A, ownerAddress: OWNER_A }, leftCancelStore),
+    null,
+  );
+  assert.equal(walletCalls, 2);
+
+  // 3e-bis. Wallet that never answers: browser lock is given back after
+  // walletTimeoutMs while the attempt stays "being checked"; a late clear
+  // refusal still clears it.
+  const hangStore = memoryStorage();
+  let resolveHungWallet!: (res: { status: "cancelled" }) => void;
+  const hungOutcome = await runCoinLaunchApproval({
+    wallet: walletDouble(
+      () =>
+        new Promise<{ status: "cancelled" }>((resolve) => {
+          resolveHungWallet = resolve;
+        }),
+    ),
+    ownerAddress: OWNER_A,
+    communityId: COMMUNITY_A,
+    wish,
+    shownCoins: 50_000_000,
+    shownFee: 0.64,
+    acquireLock: sharedLock,
+    walletTimeoutMs: 40,
+    isStillOpen: () => true,
+    prepareLaunch: prepareViaSetup,
+    confirmLaunch: confirmViaSetup,
+    onAttemptPrepared: (a) => retainPendingCoinAttempt(a, hangStore),
+    readPendingAttempt: () =>
+      loadPendingCoinAttempt({ communityId: COMMUNITY_A, ownerAddress: OWNER_A }, hangStore),
+    onAttemptSettled: () =>
+      clearPendingCoinAttempt(
+        { communityId: COMMUNITY_A, ownerAddress: OWNER_A },
+        hangStore,
+      ),
+  });
+  assert.equal(hungOutcome.status, "unconfirmed");
+  if (hungOutcome.status === "unconfirmed") {
+    assert.equal(hungOutcome.code, "wallet_timeout");
+  }
+  assert.ok(
+    loadPendingCoinAttempt({ communityId: COMMUNITY_A, ownerAddress: OWNER_A }, hangStore),
+    "attempt must stay pending after wallet timeout",
+  );
+  // Confirm the shared browser lock was given back!
+  const reacquired = await sharedLock(async () => "free");
+  assert.deepEqual(reacquired, { acquired: true, value: "free" });
+  // Late clear refusal from the slow wallet still clears the retained attempt.
+  resolveHungWallet({ status: "cancelled" });
+  await new Promise((r) => setTimeout(r, 30));
+  assert.equal(
+    loadPendingCoinAttempt({ communityId: COMMUNITY_A, ownerAddress: OWNER_A }, hangStore),
+    null,
+  );
+  assert.equal(walletCalls, 3);
 
   // 3f. Two concurrent windows BEFORE execution: shared browser lock admits
   // only Window 1; Window 2 returns unconfirmed immediately with 0 prepares
@@ -736,14 +1053,17 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
     wish,
     shownCoins: 50_000_000,
     shownFee: 0.64,
+    acquireLock: sharedLock,
     isStillOpen: () => true,
     prepareLaunch: async (w) => {
       window1InPrepare();
       await window1Hold;
-      return service.owner.prepareLaunch({ wish: w });
+      return prepareViaSetup(w);
     },
-    confirmLaunch: () => service.owner.confirmLaunch(),
+    confirmLaunch: confirmViaSetup,
     onAttemptPrepared: (a) => retainPendingCoinAttempt(a, concurrentStore),
+    readPendingAttempt: () =>
+      loadPendingCoinAttempt({ communityId: COMMUNITY_A, ownerAddress: OWNER_A }, concurrentStore),
     onAttemptSettled: () =>
       clearPendingCoinAttempt(
         { communityId: COMMUNITY_A, ownerAddress: OWNER_A },
@@ -758,23 +1078,25 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
     wish,
     shownCoins: 50_000_000,
     shownFee: 0.64,
+    acquireLock: sharedLock,
     isStillOpen: () => true,
     prepareLaunch: async (w) => {
       window2Prepares++;
-      return service.owner.prepareLaunch({ wish: w });
+      return prepareViaSetup(w);
     },
-    confirmLaunch: () => service.owner.confirmLaunch(),
+    confirmLaunch: confirmViaSetup,
   });
   assert.equal(win2Result.status, "unconfirmed");
   assert.equal(window2Prepares, 0);
   releaseWindow1Prepare();
   const win1Result = await win1Promise;
   assert.equal(win1Result.status, "not-approved");
-  assert.equal(walletCalls, 2);
+  assert.equal(walletCalls, 4);
 
   // 4. Lost wallet answer after prepareLaunch persists the attempt in SQLite
   // (verified externally via node:sqlite), enters unconfirmed (never failed!),
-  // and keeps the scoped pending attempt so a second window cannot approve again.
+  // records preparedChainTime, and keeps the scoped pending attempt so a second
+  // window cannot approve again.
   const sharedStorage = memoryStorage();
   let sqliteAttemptSeenBeforeWallet: string | null = null;
   let clockMs = 0;
@@ -825,10 +1147,13 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
     wish,
     shownCoins: 50_000_000,
     shownFee: 0.64,
+    acquireLock: sharedLock,
     isStillOpen: () => true,
-    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
-    confirmLaunch: () => service.owner.confirmLaunch(),
+    prepareLaunch: prepareViaSetup,
+    confirmLaunch: confirmViaSetup,
     onAttemptPrepared: (a) => retainPendingCoinAttempt(a, sharedStorage),
+    readPendingAttempt: () =>
+      loadPendingCoinAttempt({ communityId: COMMUNITY_A, ownerAddress: OWNER_A }, sharedStorage),
     onAttemptSettled: () =>
       clearPendingCoinAttempt(
         { communityId: COMMUNITY_A, ownerAddress: OWNER_A },
@@ -848,6 +1173,7 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
     sharedStorage,
   );
   assert.equal(retained?.attempt, sqliteAttemptSeenBeforeWallet);
+  assert.equal(retained?.preparedChainTime, chain.clock);
 
   // 5. A second window seeing the retained attempt refuses to prepare or approve again.
   let prepareCallsSecondWindow = 0;
@@ -859,13 +1185,14 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
     wish,
     shownCoins: 50_000_000,
     shownFee: 0.64,
+    acquireLock: sharedLock,
     existingPendingAttempt: retained,
     isStillOpen: () => true,
     prepareLaunch: async (w) => {
       prepareCallsSecondWindow++;
-      return service.owner.prepareLaunch({ wish: w });
+      return prepareViaSetup(w);
     },
-    confirmLaunch: () => service.owner.confirmLaunch(),
+    confirmLaunch: confirmViaSetup,
     onAttemptSettled: () =>
       clearPendingCoinAttempt(
         { communityId: COMMUNITY_A, ownerAddress: OWNER_A },
@@ -880,7 +1207,7 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
   });
   assert.equal(secondWindow.status, "unconfirmed");
   assert.equal(prepareCallsSecondWindow, 0);
-  assert.equal(walletCalls, 3);
+  assert.equal(walletCalls, 5);
 
   // 6. Once Started event finishes indexing, confirmLaunch settles to live and
   // clears the retained pending attempt with exactly one chain launch total.
@@ -892,10 +1219,11 @@ test("runCoinLaunchApproval against real service + delayed single-launch chain: 
     wish,
     shownCoins: 50_000_000,
     shownFee: 0.64,
+    acquireLock: sharedLock,
     existingPendingAttempt: retained,
     isStillOpen: () => true,
-    prepareLaunch: (w) => service.owner.prepareLaunch({ wish: w }),
-    confirmLaunch: () => service.owner.confirmLaunch(),
+    prepareLaunch: prepareViaSetup,
+    confirmLaunch: confirmViaSetup,
     onAttemptSettled: () =>
       clearPendingCoinAttempt(
         { communityId: COMMUNITY_A, ownerAddress: OWNER_A },

@@ -24,6 +24,11 @@ export const COIN_ESTIMATE_DEBOUNCE_MS = 300;
 export const COIN_CONFIRM_POLL_MS = 1_000;
 export const COIN_CONFIRM_TIMEOUT_MS = 30_000;
 export const COIN_LOST_ANSWER_TIMEOUT_MS = 5_000;
+/** How long the browser launch lock stays held while a wallet never answers. */
+export const COIN_WALLET_WAIT_TIMEOUT_MS = 2 * 60 * 1_000;
+/** Chain-time wait before an unresolved launch call with no embedded deadline
+ * can be tried again (five minutes by the chain's own block time). */
+export const COIN_PENDING_NO_DEADLINE_WAIT_SECONDS = 5 * 60;
 
 const PICTURE_HASH_RE = /^[0-9a-f]{64}$/;
 const HEX32_RE = /^0x[0-9a-f]{64}$/i;
@@ -55,6 +60,51 @@ export interface PendingCoinAttempt {
   dollars: number;
   coins: number;
   symbol: string;
+  /** Chain block timestamp (Unix seconds) when this attempt was prepared or first checked. */
+  preparedChainTime?: number;
+  /** Expiry timestamp (Unix seconds) encoded inside the prepared call, if any. */
+  callDeadline?: number;
+}
+
+/** Evaluates whether a retained pending attempt can end after a clean
+ * `{ live: false }` chain check at `chainTime` (chain block Unix seconds).
+ * One "not there" never clears an attempt: it ends only when a call-embedded
+ * deadline has passed on chain, or (when no deadline exists in the call) after
+ * five minutes by the chain's own block time. */
+export function evaluatePendingCoinExpiry(
+  attempt: PendingCoinAttempt,
+  chainTime: number | null | undefined,
+):
+  | { expired: false; anchorChainTime?: number }
+  | { expired: true; mayStillGoThrough: boolean } {
+  if (
+    typeof chainTime !== "number" ||
+    !Number.isFinite(chainTime) ||
+    chainTime <= 0
+  ) {
+    return { expired: false };
+  }
+  const nowSec = Math.floor(chainTime);
+  if (
+    typeof attempt.callDeadline === "number" &&
+    Number.isFinite(attempt.callDeadline) &&
+    attempt.callDeadline > 0
+  ) {
+    return nowSec > attempt.callDeadline
+      ? { expired: true, mayStillGoThrough: false }
+      : { expired: false };
+  }
+  if (
+    typeof attempt.preparedChainTime !== "number" ||
+    !Number.isFinite(attempt.preparedChainTime) ||
+    attempt.preparedChainTime <= 0
+  ) {
+    return { expired: false, anchorChainTime: nowSec };
+  }
+  return nowSec >=
+    attempt.preparedChainTime + COIN_PENDING_NO_DEADLINE_WAIT_SECONDS
+    ? { expired: true, mayStillGoThrough: true }
+    : { expired: false };
 }
 
 /** True only for a real, positive, finite fee estimate (never 0 or null). */
@@ -331,11 +381,10 @@ export function hasLaunchPriceChanged(input: {
   ) {
     return true;
   }
-  // Exact coin match (catches even 50,000,000 -> 49,800,000).
+  // Exact coin and exact fee unit match (catches 50M -> 49.8M and $0.600 -> $0.604).
   if (Math.floor(preparedCoins) !== Math.floor(shownCoins)) return true;
   if (
-    Math.round(preparedFee * 100) !== Math.round(shownFee * 100) ||
-    Math.abs(preparedFee - shownFee) >= 0.005 ||
+    preparedFee !== shownFee ||
     formatCoinFee(preparedFee, locale) !== formatCoinFee(shownFee, locale)
   ) {
     return true;
@@ -404,6 +453,18 @@ export function loadPendingCoinAttempt(
     ) {
       return null;
     }
+    const preparedChainTime =
+      typeof parsed.preparedChainTime === "number" &&
+      Number.isFinite(parsed.preparedChainTime) &&
+      parsed.preparedChainTime > 0
+        ? Math.floor(parsed.preparedChainTime)
+        : undefined;
+    const callDeadline =
+      typeof parsed.callDeadline === "number" &&
+      Number.isFinite(parsed.callDeadline) &&
+      parsed.callDeadline > 0
+        ? Math.floor(parsed.callDeadline)
+        : undefined;
     return {
       attempt: parsed.attempt.toLowerCase() as Hex,
       communityId: resolved.communityId,
@@ -411,6 +472,8 @@ export function loadPendingCoinAttempt(
       dollars: parsed.dollars,
       coins: parsed.coins,
       symbol: parsed.symbol,
+      ...(preparedChainTime !== undefined ? { preparedChainTime } : {}),
+      ...(callDeadline !== undefined ? { callDeadline } : {}),
     };
   } catch {
     return null;
@@ -433,6 +496,16 @@ export function retainPendingCoinAttempt(
     dollars: attempt.dollars,
     coins: attempt.coins,
     symbol: attempt.symbol,
+    ...(typeof attempt.preparedChainTime === "number" &&
+    Number.isFinite(attempt.preparedChainTime) &&
+    attempt.preparedChainTime > 0
+      ? { preparedChainTime: Math.floor(attempt.preparedChainTime) }
+      : {}),
+    ...(typeof attempt.callDeadline === "number" &&
+    Number.isFinite(attempt.callDeadline) &&
+    attempt.callDeadline > 0
+      ? { callDeadline: Math.floor(attempt.callDeadline) }
+      : {}),
   });
   try {
     storage.setItem(resolved.key, serialized);
@@ -459,48 +532,62 @@ export function canPersistCoinAttempt(
   }
 }
 
-const inProcessLaunchLocks = new Set<string>();
+/** True only when this browser exposes the cross-window Web Locks API
+ * (`navigator.locks.request`). Without a shared browser lock, Approve is
+ * withheld so two windows cannot launch concurrently. */
+export function hasSharedBrowserLock(
+  nav: { locks?: { request?: unknown } } | undefined = (
+    globalThis as { navigator?: { locks?: { request?: unknown } } }
+  ).navigator,
+): boolean {
+  return typeof nav?.locks?.request === "function";
+}
 
-/** Acquires an exclusive cross-window browser lock (via Web Locks API when
- * present, with an in-process fallback) for (communityId, ownerAddress) so
- * two windows of this browser cannot both prepare and open a launch at once. */
+/** Acquires an exclusive cross-window browser lock via the Web Locks API for
+ * `(communityId, ownerAddress)`. Never falls back to a per-window set: without
+ * a browser-wide lock, callers refuse to open Approve. */
 export async function withCoinLaunchLock<T>(
   scope: CoinAttemptScope | undefined,
   fn: () => Promise<T>,
-): Promise<{ acquired: true; value: T } | { acquired: false }> {
-  const resolved = normalizedScope(scope);
-  if (!resolved) return { acquired: false };
-  const lockName = `pirate.web2-coin-launch-lock:${resolved.communityId}:${resolved.ownerAddress}`;
-  const nav = globalThis as {
-    navigator?: {
-      locks?: {
-        request<R>(
-          name: string,
-          options: { ifAvailable: true },
-          callback: (lock: unknown | null) => Promise<R>,
-        ): Promise<R>;
-      };
+  nav: {
+    locks?: {
+      request<R>(
+        name: string,
+        options: { ifAvailable: true },
+        callback: (lock: unknown | null) => Promise<R>,
+      ): Promise<R>;
     };
-  };
-  if (typeof nav.navigator?.locks?.request === "function") {
-    return nav.navigator.locks.request(
-      lockName,
-      { ifAvailable: true },
-      async (lock) => {
-        if (!lock) return { acquired: false as const };
-        return { acquired: true as const, value: await fn() };
-      },
-    );
+  } | undefined = (
+    globalThis as {
+      navigator?: {
+        locks?: {
+          request<R>(
+            name: string,
+            options: { ifAvailable: true },
+            callback: (lock: unknown | null) => Promise<R>,
+          ): Promise<R>;
+        };
+      };
+    }
+  ).navigator,
+): Promise<
+  | { acquired: true; value: T }
+  | { acquired: false; reason: "busy" | "no-browser-lock" }
+> {
+  const resolved = normalizedScope(scope);
+  if (!resolved) return { acquired: false, reason: "busy" };
+  if (!hasSharedBrowserLock(nav)) {
+    return { acquired: false, reason: "no-browser-lock" };
   }
-  if (inProcessLaunchLocks.has(lockName)) {
-    return { acquired: false };
-  }
-  inProcessLaunchLocks.add(lockName);
-  try {
-    return { acquired: true, value: await fn() };
-  } finally {
-    inProcessLaunchLocks.delete(lockName);
-  }
+  const lockName = `pirate.web2-coin-launch-lock:${resolved.communityId}:${resolved.ownerAddress}`;
+  return nav!.locks!.request(
+    lockName,
+    { ifAvailable: true },
+    async (lock) => {
+      if (!lock) return { acquired: false as const, reason: "busy" as const };
+      return { acquired: true as const, value: await fn() };
+    },
+  );
 }
 
 export function clearPendingCoinAttempt(

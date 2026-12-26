@@ -74,6 +74,7 @@ import type {
 import {
   createWeb2CoinSetup,
   createWeb2CoinWizardState,
+  readStoredCoinAttemptPicture,
   verifyPreparedLaunchIdentity,
   type ExpectedCoinIdentity,
   type Web2CoinOutcome,
@@ -380,6 +381,13 @@ export interface Web2SetupInputs {
   isLiveCoinCopied?(signerAddress: Address): Promise<boolean>;
   /** On a returned server with non-live coin state, checks the chain before any new key is created. */
   checkReturnedCoinLaunch?(): Promise<Web2CoinReturnedFound | null>;
+  /** Reads the coin chain's latest block timestamp (Unix seconds) for launch-attempt expiry checks. */
+  readCoinChainTime?(): Promise<number | null>;
+  /** Reads the stored attempt's persisted picture hash (defaults to read-only SQLite in this directory). */
+  readCoinAttemptPicture?(
+    attempt: Hex,
+    network: "test" | "main",
+  ): Promise<string | null>;
   /** Deadline in ms for coin reads beside setup (capped at 3 s). */
   coinReadLimitMs?: number;
   /** Alias for coinReadLimitMs (capped at 3 s). */
@@ -703,6 +711,21 @@ export async function createWeb2Setup(
     ? await input.telegram.read()
     : null;
   const coinReadLimitMs = input.coinReadLimitMs ?? input.coinReadTimeoutMs;
+  const readCoinChainTime =
+    input.readCoinChainTime ??
+    (input.publishing?.chain?.client &&
+    typeof input.publishing.chain.client.getBlock === "function"
+      ? async () => {
+          const block = await input.publishing!.chain.client.getBlock({
+            blockTag: "latest",
+          });
+          const ts =
+            typeof block?.timestamp === "bigint"
+              ? Number(block.timestamp)
+              : Number(block?.timestamp);
+          return Number.isSafeInteger(ts) && ts > 0 ? ts : null;
+        }
+      : undefined);
   const coinSetup = createWeb2CoinSetup(input.coin, {
     ...(coinReadLimitMs !== undefined
       ? { readTimeoutMs: coinReadLimitMs }
@@ -710,6 +733,9 @@ export async function createWeb2Setup(
     ...(input.coinActionTimeoutMs !== undefined
       ? { actionTimeoutMs: input.coinActionTimeoutMs }
       : {}),
+    readAttemptPicture:
+      input.readCoinAttemptPicture ?? readStoredCoinAttemptPicture(directoryInput),
+    ...(readCoinChainTime ? { readChainTime: readCoinChainTime } : {}),
   });
   const coinWizardState = coinSetup.configured
     ? await createWeb2CoinWizardState(directoryInput)

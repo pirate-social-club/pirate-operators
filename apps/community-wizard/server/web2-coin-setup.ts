@@ -5,6 +5,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, open, readFile, rename, unlink } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { decodeFunctionData, keccak256, toHex, type Address, type Hex } from "viem";
 import {
   CommunityError,
@@ -14,13 +15,17 @@ import {
 } from "../../../packages/community/common.ts";
 import { starterAbi } from "../../../packages/community-coin/abi.ts";
 import type { Setup } from "../../../packages/community-coin/coin.ts";
+import type { CoinNetworkName } from "../../../packages/community-coin/network.ts";
 import {
   CoinCodedError,
   classifyCoinError,
   type CommunityCoinOwnerPort,
   type Web2CoinView,
 } from "../../../deploy/linux/community-coin-port.ts";
-import type { CoinSkippedInput } from "../../../deploy/linux/community-coin-storage.ts";
+import {
+  coinDbPath,
+  type CoinSkippedInput,
+} from "../../../deploy/linux/community-coin-storage.ts";
 
 /** Hard bound on non-blocking coin state and picture reads so a silent coin
  * service never stalls setup, Settings, or shutdown. */
@@ -68,10 +73,14 @@ export type Web2CoinPrepareLaunchResult = Awaited<
   name?: string;
   symbol?: string;
   picture?: string;
+  chainTime?: number;
+  deadline?: number;
 };
 export type Web2CoinConfirmLaunchResult = Awaited<
   ReturnType<CommunityCoinOwnerPort["confirmLaunch"]>
->;
+> & {
+  chainTime?: number;
+};
 export type Web2CoinSetRulesResult = Awaited<
   ReturnType<CommunityCoinOwnerPort["setRules"]>
 >;
@@ -331,13 +340,13 @@ export function verifyPreparedLaunchIdentity(
     );
     insist(prepared.dollars === expectedWish.dollars, "coin_draft_mismatch", 409);
     const expectedPicHash = normalizedPictureHashOf(expectedWish.picture);
-    if (typeof prepared.picture === "string") {
-      insist(prepared.picture === expectedPicHash, "coin_draft_mismatch", 409);
-    }
+    // The picture hash must come from the stored attempt, never echoed from the request.
+    insist(typeof prepared.picture === "string", "coin_draft_mismatch", 409);
+    insist(prepared.picture === expectedPicHash, "coin_draft_mismatch", 409);
     return {
       name: verifiedName,
       symbol: verifiedSymbol,
-      picture: expectedPicHash,
+      picture: prepared.picture,
     };
   }
   return { name: verifiedName, symbol: verifiedSymbol };
@@ -412,13 +421,63 @@ export async function createWeb2CoinWizardState(directoryInput: string) {
   };
 }
 
+/** Reads the persisted picture hash from the stored `attempts` row in
+ * `coin.sqlite` (read-only) so launch verification never echoes the browser's
+ * request when `CommunityCoinOwnerPort.prepareLaunch` omits `picture`. */
+export function readStoredCoinAttemptPicture(
+  wizardDirectory: string,
+): (attempt: Hex, network: CoinNetworkName) => Promise<string | null> {
+  const root = resolve(wizardDirectory);
+  return async (attempt, network) => {
+    const dbPath = coinDbPath(root, network);
+    let db: DatabaseSync | null = null;
+    try {
+      db = new DatabaseSync(dbPath, { readOnly: true });
+      const stmt = db.prepare("select data from attempts where attempt = ?");
+      const row = (stmt.get(attempt) ??
+        (attempt.toLowerCase() !== attempt
+          ? stmt.get(attempt.toLowerCase())
+          : undefined)) as { data?: unknown } | undefined;
+      if (typeof row?.data !== "string") return null;
+      const parsed = JSON.parse(row.data) as { picture?: unknown };
+      return typeof parsed.picture === "string" ? parsed.picture : null;
+    } catch {
+      return null;
+    } finally {
+      db?.close();
+    }
+  };
+}
+
+function validChainTime(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) && value > 0
+    ? Math.floor(value)
+    : null;
+}
+
 export function createWeb2CoinSetup(
   port?: Web2CoinOwnerPort,
-  options?: { readTimeoutMs?: number; actionTimeoutMs?: number },
+  options?: {
+    readTimeoutMs?: number;
+    actionTimeoutMs?: number;
+    readAttemptPicture?: (
+      attempt: Hex,
+      network: CoinNetworkName,
+    ) => Promise<string | null>;
+    readChainTime?: () => Promise<number | null>;
+  },
 ) {
   const defaultReadTimeoutMs = options?.readTimeoutMs ?? COIN_READ_TIMEOUT_MS;
   const defaultActionTimeoutMs =
     options?.actionTimeoutMs ?? COIN_ACTION_TIMEOUT_MS;
+  async function readChainTimeSafe(): Promise<number | null> {
+    if (!options?.readChainTime) return null;
+    const work = Promise.resolve()
+      .then(() => options.readChainTime!())
+      .then((ts) => validChainTime(ts))
+      .catch(() => null);
+    return raceWithTimeout(work, defaultReadTimeoutMs, () => null);
+  }
   return {
     configured: Boolean(port),
 
@@ -527,10 +586,30 @@ export function createWeb2CoinSetup(
             const prepareInput = expected
               ? ({ wish: parsedWish, expected } as { wish: Setup })
               : { wish: parsedWish };
-            const prepared = await bound(port.prepareLaunch(prepareInput));
+            const rawPrepared = (await bound(
+              port.prepareLaunch(prepareInput),
+            )) as Web2CoinPrepareLaunchResult;
+            const storedPicture =
+              typeof rawPrepared.picture === "string"
+                ? rawPrepared.picture
+                : options?.readAttemptPicture
+                  ? await bound(
+                      options.readAttemptPicture(
+                        rawPrepared.attempt,
+                        rawPrepared.network,
+                      ),
+                    )
+                  : null;
+            const preparedWithStored: Web2CoinPrepareLaunchResult =
+              storedPicture !== null
+                ? { ...rawPrepared, picture: storedPicture }
+                : rawPrepared;
+            const chainTime =
+              validChainTime(rawPrepared.chainTime) ??
+              (await readChainTimeSafe());
             if (expected) {
               const verified = verifyPreparedLaunchIdentity(
-                prepared,
+                preparedWithStored,
                 expected,
                 parsedWish,
               );
@@ -546,21 +625,40 @@ export function createWeb2CoinSetup(
                 action: "coin-prepare-launch",
                 state: "prepared",
                 prepared: {
-                  ...prepared,
+                  ...preparedWithStored,
                   name: verified.name,
                   symbol: verified.symbol,
                   ...(verified.picture !== undefined
                     ? { picture: verified.picture }
                     : {}),
+                  ...(chainTime !== null ? { chainTime } : {}),
                 },
               };
             }
-            return { action: "coin-prepare-launch", state: "prepared", prepared };
+            return {
+              action: "coin-prepare-launch",
+              state: "prepared",
+              prepared: {
+                ...preparedWithStored,
+                ...(chainTime !== null ? { chainTime } : {}),
+              },
+            };
           }
           case "coin-confirm-launch": {
             exact(body, []);
-            const confirmed = await bound(port.confirmLaunch());
-            return { action: "coin-confirm-launch", state: "confirmed", confirmed };
+            const confirmed = (await bound(
+              port.confirmLaunch(),
+            )) as Web2CoinConfirmLaunchResult;
+            const chainTime = confirmed.live
+              ? null
+              : validChainTime(confirmed.chainTime) ??
+                (await readChainTimeSafe());
+            return {
+              action: "coin-confirm-launch",
+              state: "confirmed",
+              confirmed:
+                chainTime !== null ? { ...confirmed, chainTime } : confirmed,
+            };
           }
           case "coin-set-rules": {
             exact(body, ["perDay", "streak"]);

@@ -155,6 +155,10 @@ export async function hostedWizardFixture(
     isLiveCoinCopied?: Web2SetupInputs["isLiveCoinCopied"];
     /** Optional returned-server chain lookup before initializing coin storage. */
     checkReturnedCoinLaunch?: Web2SetupInputs["checkReturnedCoinLaunch"];
+    /** Optional coin chain latest block time reader for launch-attempt expiry checks. */
+    readCoinChainTime?: Web2SetupInputs["readCoinChainTime"];
+    /** Optional stored attempt picture reader when coin storage lives in a separate test directory. */
+    readCoinAttemptPicture?: Web2SetupInputs["readCoinAttemptPicture"];
     /** Optional coin read deadline override (capped at 3 s). */
     coinReadLimitMs?: number;
     /** Optional coin read timeout override for testing bounded silent reads. */
@@ -874,6 +878,12 @@ export async function hostedWizardFixture(
         : {}),
       ...(options.checkReturnedCoinLaunch
         ? { checkReturnedCoinLaunch: options.checkReturnedCoinLaunch }
+        : {}),
+      ...(options.readCoinChainTime
+        ? { readCoinChainTime: options.readCoinChainTime }
+        : {}),
+      ...(options.readCoinAttemptPicture
+        ? { readCoinAttemptPicture: options.readCoinAttemptPicture }
         : {}),
       ...(options.coinReadLimitMs !== undefined
         ? { coinReadLimitMs: options.coinReadLimitMs }

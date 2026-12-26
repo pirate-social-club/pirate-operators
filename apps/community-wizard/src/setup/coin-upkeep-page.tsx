@@ -9,9 +9,11 @@ import type {
 } from "../../server/web2-coin-upkeep.ts";
 import {
   coinUpkeepMessage,
+  formatCoinChainSummary,
   type CoinUpkeepKey,
   type CoinUpkeepLocale,
 } from "./coin-upkeep-locale.ts";
+import { formatCoinLabel } from "./coin-locale.ts";
 import { AddressFact, SettingsFact, SettingsFacts } from "./settings-facts.tsx";
 import { backupCopyTime } from "./settings-values.ts";
 import {
@@ -137,20 +139,20 @@ export function CoinUpkeepPage(props: CoinUpkeepPageProps) {
   const chainSummary = () => {
     const result = props.reconcileResult;
     if (!result) return undefined;
-    if (result.signerMatchesOnChain === false) return t("chainMismatch");
-    return t(
-      result.signerMatchesOnChain === true ? "chainMatched" : "chainUnchecked",
-      { open: String(result.openSends), settled: String(result.settledCount) },
-    );
+    return formatCoinChainSummary(result, locale());
   };
 
   const isLive = () => props.coin.available && props.coin.status === "live";
   const showReturnCheckButton = () =>
     Boolean(
       props.onCheckReturn &&
-        ((props.coin.returnCheck === "chain-unreachable" && !quietUnselectedReturn()) ||
+        (props.coin.returnCheck === "chain-unreachable" ||
           props.coin.returnCheck === "coin-found-key-matches"),
     );
+  const returnCheckButtonLabel = () =>
+    props.coin.returnCheck === "chain-unreachable"
+      ? t("tryAgainButton")
+      : t("checkChainButton");
   const disabled = () => Boolean(props.busy || props.reconciling);
 
   return (
@@ -182,7 +184,7 @@ export function CoinUpkeepPage(props: CoinUpkeepPageProps) {
             {(meta) => (
               <SettingsFact
                 label={t("factCoin")}
-                value={`${meta().name} · $${meta().symbol}`}
+                value={formatCoinLabel(meta().name, meta().symbol, locale())}
               />
             )}
           </Show>
@@ -248,6 +250,11 @@ export function CoinUpkeepPage(props: CoinUpkeepPageProps) {
         </Show>
 
         <Show when={showReturnCheckButton()}>
+          <Show when={quietUnselectedReturn()}>
+            <p class="text-sm leading-5 text-muted-foreground">
+              {t("returnQuietUnreachableNote")}
+            </p>
+          </Show>
           <div class="flex justify-end pt-1">
             <Button
               class="px-6"
@@ -257,7 +264,7 @@ export function CoinUpkeepPage(props: CoinUpkeepPageProps) {
               size="lg"
               type="button"
             >
-              {t("checkChainButton")}
+              {returnCheckButtonLabel()}
             </Button>
           </div>
         </Show>
