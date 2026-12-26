@@ -80,6 +80,8 @@ export interface TelegramTrialRecord {
   revision: number;
   policy: StudyTranscriptGraderPolicyRevision;
   historyDeletedAt: number | null;
+  /** Returned grade verified at closure, still awaiting its budget receipt. */
+  closedReceiptAttemptId?: string;
   /** Set when starting this lesson ended another one. */
   replaced?: TelegramEndedLesson;
 }
