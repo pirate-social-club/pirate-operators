@@ -17,6 +17,7 @@ test("only a person at a terminal can bring a copy back, and the opened copy goe
   await mkdir(join(opened, "keys"), { recursive: true, mode: 0o700 });
   await writeFile(join(opened, "keys/a"), "key", { mode: 0o600 });
   const copySha256 = "a".repeat(64);
+  await writeFile(join(opened, "copy-sha256"), copySha256 + "\n", { mode: 0o600 });
   const setup = async (returning: object, way: { terminal?: boolean; fail?: boolean | string; sourceHead?: string; reply?: object } = {}) => {
     await writeFile(choices, JSON.stringify({ schema: "pirate.web2-host-setup/1", hostname: "a.example", serverIpv4: "203.0.113.10",
       features: [], serviceUser: "u", shipment: { directory: "/srv/x", sha256: "1".repeat(64) }, returning }));
@@ -50,7 +51,7 @@ try:
         s.inbox.mkdir(parents=True, exist_ok=True)
         (s.inbox / "release-build-manifest.json").write_text(json.dumps({"sourceHead": way["sourceHead"]}))
     with redirect_stdout(said):
-        s.step("returned", s.returned)
+        s.step("returned", lambda: s.placement(s.returned()))
     s.remove_opened()
     lines = [json.loads(line) for line in said.getvalue().splitlines() if line.strip()]
     print(json.dumps({"fixed": s.fixed["returning"], "sent": sent, "lines": lines}))
@@ -85,7 +86,7 @@ except m.Stop as stop: print(json.dumps(stop.report))`, program, choices, base, 
   const done = await setup(good, {
     terminal: true,
     sourceHead: "4".repeat(40),
-    reply: { releaseWarning: { copyRelease: "missing", thisRelease: "4".repeat(40) } },
+    reply: { placed: 1, accounts: {}, names: {}, releaseWarning: { copyRelease: "missing", thisRelease: "4".repeat(40) } },
   });
   assert.equal(done.fixed, copySha256);
   assert.equal(done.sent[0][0], "return-place");
@@ -95,6 +96,72 @@ except m.Stop as stop: print(json.dumps(stop.report))`, program, choices, base, 
   assert.deepEqual(done.lines.find((row: { warning?: string }) => row.warning === "return_release_unknown"),
     { warning: "return_release_unknown", copyRelease: "missing", thisRelease: "4".repeat(40) });
   assert(!(await readdir(base)).includes("opened"));
+});
+
+// A restart could delete a later delivery, accept a different path with the
+// same digest, follow a linked marker or block after cleanup already finished.
+test("resumed setup removes only the opened copy it placed", async (t) => {
+  const base = await realpath(await mkdtemp(join(tmpdir(), "setup-resume-")));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const opened = join(base, "opened"), other = join(base, "other"), digest = "a".repeat(64);
+  const deliver = async (directory: string, marker: string) => {
+    await mkdir(directory, { mode: 0o700 });
+    await writeFile(join(directory, "copy-sha256"), marker + "\n", { mode: 0o600 });
+    await writeFile(join(directory, "payload"), "synthetic");
+  };
+  const resume = async (directory = opened, copySha256 = digest) => {
+    const { stdout } = await run("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, json, sys
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("setup", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+base = Path(sys.argv[2])
+class Machine(m.Host):
+    setup = keys = library = base
+    def account(self, *args): pass
+    def interactive(self): return True
+    def ask(self, prompt): return "203.0.113.5"
+    def own(self, path): pass
+class Setup(m.Setup):
+    def space(self): pass
+    def together(self, *args): pass
+    def place(self, *args): self.state = base
+    def directory(self, *args): pass
+    def node(self, *args, **kwargs):
+        return {"placed": 1, "accounts": {}, "names": {"hns": {"name": "site.hns-test"}}}
+    def save(self, name, value):
+        super().save(name, value)
+        if name == "returned": raise m.Stop("interrupted_after_placement")
+    def issuer(self): raise m.Stop("issuer_reached")
+s = Setup(Machine(), {"hostname": "a.example", "serverIpv4": "203.0.113.10", "hnsHostname": "site.hns-test",
+    "features": [], "ports": {}, "drawingSender": False, "serviceUser": "u", "shipment": {"sha256": "1" * 64},
+    "returning": {"directory": sys.argv[3], "copySha256": sys.argv[4]}})
+(s.root / "requests").mkdir(parents=True, exist_ok=True)
+s.done = {"verify": {}, "clear": True, "tools": str(base)}
+try:
+    s.recorded()
+    s.steps()
+except m.Stop as stop: print(stop.report["error"])
+`, program, base, directory, copySha256]);
+    return stdout.trim().split("\n").at(-1);
+  };
+  await deliver(opened, digest);
+  assert.equal(await resume(), "interrupted_after_placement");
+  assert.equal(await resume(), "issuer_reached");
+  assert(!(await readdir(base)).includes("opened"));
+  assert.equal(await resume(), "issuer_reached", "already cleaned up");
+  await deliver(opened, "b".repeat(64));
+  assert.deepEqual([await resume(), (await readdir(base)).includes("opened")], ["community_return_other_copy", true]);
+  assert.deepEqual((await readdir(opened)).sort(), ["copy-sha256", "payload"]);
+  assert.equal(await resume(opened, "b".repeat(64)), "choices_changed");
+  await deliver(other, digest);
+  assert.equal(await resume(other), "choices_changed");
+  await rm(join(opened, "copy-sha256"));
+  assert.equal(await resume(), "community_return_other_copy");
+  await symlink(join(other, "copy-sha256"), join(opened, "copy-sha256"));
+  assert.equal(await resume(), "community_return_other_copy");
+  assert.deepEqual((await readdir(opened)).sort(), ["copy-sha256", "payload"]);
+  assert.deepEqual((await readdir(other)).sort(), ["copy-sha256", "payload"]);
 });
 
 // Way to fail: somebody answers, the copy is placed, and only then setup stops for a writer that still reads the chain.
