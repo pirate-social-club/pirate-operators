@@ -79,6 +79,8 @@ export class KaraokeOperatorAudioClient implements CaptureAnchorSink {
   private captureSuspendPending = false;
   private captureSuspendOk = true;
   private feedbackRecovery: object | null = null;
+  private finishPending = false;
+  private finishSent = false;
 
   constructor(options: KaraokeOperatorClientOptions) {
     this.options = options;
@@ -120,7 +122,13 @@ export class KaraokeOperatorAudioClient implements CaptureAnchorSink {
     capturedAtMs: number,
     songRange?: { songStartMs: number; songEndMs: number },
   ): void {
-    if (this.phase !== "live" || !this.socket || this.attemptId === null)
+    if (
+      this.phase !== "live" ||
+      !this.socket ||
+      this.attemptId === null ||
+      this.finishPending ||
+      this.finishSent
+    )
       return;
     const anchor = this.anchor;
     if (!anchor || !Number.isFinite(capturedAtMs)) return;
@@ -152,10 +160,19 @@ export class KaraokeOperatorAudioClient implements CaptureAnchorSink {
     });
   }
   finish(): void {
-    this.sendControl({ type: "finish" });
+    if (this.finishSent || this.isTerminal() || this.phase === "idle") return;
+    if (this.phase === "live" && this.socket) {
+      this.sendFinish();
+      return;
+    }
+    this.finishPending = true;
   }
   /** Any other operator frame, such as a segment purchase. */
   send(frame: Record<string, unknown>): void {
+    if (frame.type === "finish") {
+      this.finish();
+      return;
+    }
     this.sendControl(frame);
   }
 
@@ -165,7 +182,13 @@ export class KaraokeOperatorAudioClient implements CaptureAnchorSink {
 
   /** Recover a stalled response on the same ticket, with a finite ready wait. */
   reconnect(): boolean {
-    if (this.phase !== "live" || !this.socket) return false;
+    if (
+      this.phase !== "live" ||
+      !this.socket ||
+      this.finishPending ||
+      this.finishSent
+    )
+      return false;
     const old = this.socket;
     this.socket = null;
     const recovery = {};
@@ -199,6 +222,19 @@ export class KaraokeOperatorAudioClient implements CaptureAnchorSink {
   private sendControl(frame: Record<string, unknown>): void {
     if (this.phase !== "live" || !this.socket) return;
     this.socket.send(JSON.stringify(frame));
+  }
+
+  private sendFinish(): void {
+    if (this.finishSent || this.phase !== "live" || !this.socket) return;
+    this.finishPending = false;
+    this.finishSent = true;
+    try {
+      this.socket.send(JSON.stringify({ type: "finish" }));
+    } catch (error) {
+      this.finishSent = false;
+      this.finishPending = true;
+      throw error;
+    }
   }
 
   private sendBinary(
@@ -302,14 +338,20 @@ export class KaraokeOperatorAudioClient implements CaptureAnchorSink {
         const reconnect = this.everLive;
         this.everLive = true;
         this.setPhase("live");
+        if (this.finishPending) this.sendFinish();
         // A reconnect resumes capture on a fresh anchor; audio is never replayed.
-        if (reconnect) this.resumeCaptureAfterReconnect(socket);
+        else if (reconnect && !this.finishSent)
+          this.resumeCaptureAfterReconnect(socket);
       }
       this.options.onMessage?.(message);
     });
     socket.addEventListener("close", (event) => {
       if (this.socket !== socket) return;
       this.socket = null;
+      if (this.finishSent) {
+        this.shutdown("closed");
+        return;
+      }
       if (event.code === KARAOKE_SUPERSEDED_CLOSE_CODE) {
         this.requestCaptureSuspension();
         this.options.onError?.({
@@ -438,6 +480,7 @@ export class KaraokeOperatorAudioClient implements CaptureAnchorSink {
     this.clearCaptureAnchor();
     const socket = this.socket;
     this.socket = null;
+    this.finishPending = false;
     this.feedbackRecovery = null;
     try {
       this.setPhase(phase);

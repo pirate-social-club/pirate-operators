@@ -121,6 +121,8 @@ import { DancePageLoading, danceLoadingKind } from "../dance/dance-page.tsx";
 
 /** The server's code while a new community waits to open. */
 const NOT_OPEN = "community_registration_confirming";
+/** Limit for the sign-in requests before and after the wallet prompt. */
+const SIGN_IN_REQUEST_TIMEOUT_MS = 20_000;
 
 const learningPages = loadOnce(() => import("./learning-pages.tsx"));
 const dancePages = loadOnce(() => import("./dance-pages.tsx"));
@@ -310,15 +312,19 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const [knownAccount, setKnownAccount] = createSignal("");
   let useKnownAccount: ((known: boolean) => void) | undefined;
   const signInGuard = createSignInAttemptGuard();
-  function cancelSignIn() {
-    if (signInSheet() === "working") return;
+  function abortSignIn() {
     pendingSignInLearning = undefined;
     signInGuard.cancel();
     setSignInSheet(null);
     if (settling()) {
+      sessionRead++;
       setSettling(false);
       membership.sync();
     }
+  }
+  function cancelSignIn() {
+    if (signInSheet() === "working") return;
+    abortSignIn();
   }
   const { actions: learningActions, owner: actionOwner } = createLearningActionState();
   onCleanup(() => {
@@ -995,6 +1001,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       stampNavState(navDepth, true);
     }
     lastLocation = location.href;
+    if (settling() || signInSheet() !== null) abortSignIn();
     const nextView = appView(location.hash);
     if (view() === "publish" && nextView !== "publish") {
       setComposerInitialVideo(undefined);
@@ -1702,6 +1709,58 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     liveStatusLocale() === "ar"
       ? "تم تسجيل الدخول بحساب آخر."
       : "Another account is signed in.";
+  /** Sends one sign-in request with a 20 s limit and cancels it if the attempt ends. */
+  function postSignIn<T>(
+    attempt: number,
+    path: string,
+    body: unknown,
+  ): Promise<T> {
+    const attemptSignal = signInGuard.signal(attempt);
+    if (attemptSignal.aborted)
+      return Promise.reject(new SignInCancelledByUser());
+    const controller = new AbortController();
+    let timedOut = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let onAttemptAbort: (() => void) | undefined;
+    const stopped = new Promise<never>((_, reject) => {
+      onAttemptAbort = () => {
+        controller.abort(attemptSignal.reason);
+        reject(new SignInCancelledByUser());
+      };
+      attemptSignal.addEventListener("abort", onAttemptAbort, { once: true });
+      timer = setTimeout(() => {
+        timedOut = true;
+        const error = new DOMException(
+          "The request timed out.",
+          "TimeoutError",
+        );
+        controller.abort(error);
+        reject(error);
+      }, SIGN_IN_REQUEST_TIMEOUT_MS);
+    });
+    const request = post<T>(
+      path,
+      body,
+      undefined,
+      undefined,
+      undefined,
+      controller.signal,
+    );
+    request.catch(() => undefined);
+    return Promise.race([request, stopped])
+      .catch((error) => {
+        if (!controller.signal.aborted) controller.abort();
+        if (attemptSignal.aborted) throw new SignInCancelledByUser();
+        if (timedOut)
+          throw new DOMException("The request timed out.", "TimeoutError");
+        throw error;
+      })
+      .finally(() => {
+        clearTimeout(timer);
+        if (onAttemptAbort)
+          attemptSignal.removeEventListener("abort", onAttemptAbort);
+      });
+  }
   async function signInOnce(
     mega: Awaited<ReturnType<typeof moss>>,
     attempt: number,
@@ -1721,11 +1780,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     // Plain SIWE, or the V4 sign-in: one SIWE text that is both the sign-in
     // and the standing publication permission. Either is signed as text.
     const challenge = await onceChainAnswers(attempt, null, () =>
-      post<{
+      postSignIn<{
         id: string;
         message: string;
         kind?: "sign-in-v4";
-      }>("/api/auth/challenge", { address: account.address }),
+      }>(attempt, "/api/auth/challenge", { address: account.address }),
       onWait,
     );
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
@@ -1740,7 +1799,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     setSignInSheet("working");
     await onceChainAnswers(attempt, "working", () =>
-      post("/api/auth/verify", {
+      postSignIn(attempt, "/api/auth/verify", {
         id: challenge.id,
         signature: signed.signature,
       }), onWait);
@@ -1751,7 +1810,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const minAppliedRead = sessionRead + 1;
     const chainWaitingAtRead = chainWaiting();
     const chainRecoveriesAtRead = chainRecoveries;
-    await refreshSession({ keep: false });
+    await signInGuard.awaitActive(attempt, refreshSession({ keep: false }));
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     const current = session();
     if (!current) throw new Error("Couldn’t sign in. Try again.");
@@ -1820,10 +1879,16 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         joinIntent++;
         pendingSignInLearning = undefined;
         if (learningRoute()) closeStudy();
+        signInGuard.cancel();
+        setSettling(false);
+        membership.sync();
         setSignInSheet(null);
         toast.error(otherAccountSignedIn());
         return;
       }
+      signInGuard.cancel();
+      setSettling(false);
+      membership.sync();
       setSignInSheet(
         !(failure instanceof WalletBusyError) ? "failed" : failure.here ? "held" : "busy",
       );
@@ -1918,7 +1983,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       }
     } else {
       if (!declined) setSignInSheet("working");
-      await refresh();
+      await signInGuard.awaitActive(attempt, refresh());
     }
     if (!signInGuard.isActive(attempt)) throw new SignInCancelledByUser();
     const settled = session();

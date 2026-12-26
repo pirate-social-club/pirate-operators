@@ -63,6 +63,7 @@ let wallet: {
   connected: `0x${string}` | null;
   connectAddress: `0x${string}`;
   signOutcomes: Array<"success" | "cancelled">;
+  signMessageCalls: number;
 };
 
 const walletStub = {
@@ -81,6 +82,7 @@ const walletStub = {
     return { status: "connected" as const, address, network: "testnet" as const };
   },
   signMessage: async () => {
+    wallet.signMessageCalls++;
     const outcome = wallet.signOutcomes.shift() ?? "success";
     if (outcome === "cancelled") return { status: "cancelled" as const };
     return { status: "success" as const, signature: ("0x" + "a".repeat(130)) as `0x${string}` };
@@ -116,7 +118,11 @@ let server: {
   defaultSession: SessionReply;
   challengeQueue: Array<{ status: number; error: string }>;
   challengeAddresses: string[];
+  challengeSignals: (AbortSignal | null | undefined)[];
+  challengeGate?: () => Promise<void> | undefined;
   verifyQueue: number[];
+  verifySignals: (AbortSignal | null | undefined)[];
+  verifyGate?: () => Promise<void> | undefined;
   publicResultsOnCalls: number;
   joinPostCalls: number;
   challengeCount: number;
@@ -236,6 +242,9 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
     return Response.json({ uploads: [] });
   }
   if (url.pathname === "/api/auth/challenge") {
+    server.challengeSignals.push(init?.signal);
+    const gate = server.challengeGate?.();
+    if (gate) await gate;
     const body = init?.body ? (JSON.parse(String(init.body)) as { address?: string }) : {};
     if (body.address) server.challengeAddresses.push(body.address);
     const queued = server.challengeQueue.shift();
@@ -246,6 +255,9 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
     return Response.json({ id: `challenge-${n}`, message: `Sign in #${n}` });
   }
   if (url.pathname === "/api/auth/verify") {
+    server.verifySignals.push(init?.signal);
+    const gate = server.verifyGate?.();
+    if (gate) await gate;
     const status = server.verifyQueue.shift() ?? 200;
     if (status !== 200) {
       return Response.json({ error: "verify_failed" }, { status });
@@ -304,7 +316,9 @@ async function open(
     defaultSession: { communityId: COMMUNITY_A, mossAddress: WALLET_A, publicResults: "unavailable" },
     challengeQueue: [],
     challengeAddresses: [],
+    challengeSignals: [],
     verifyQueue: [],
+    verifySignals: [],
     publicResultsOnCalls: 0,
     joinPostCalls: 0,
     challengeCount: 0,
@@ -341,10 +355,11 @@ beforeEach(() => {
   Object.defineProperty(navigator, "locks", { configurable: true, value: platform.locks });
   localStorage.clear();
   asked = [];
-  wallet = { connected: null, connectAddress: WALLET_A, signOutcomes: [] };
+  wallet = { connected: null, connectAddress: WALLET_A, signOutcomes: [], signMessageCalls: 0 };
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   dispose?.();
   dispose = undefined;
   Reflect.deleteProperty(navigator, "locks");
@@ -1058,4 +1073,176 @@ test("waiting on chain during challenge forces full refresh instead of fast path
   expect(times("/api/public/community")).toBe(2);
   expect(times("/api/capabilities")).toBe(2);
   expect(times("/api/session")).toBe(3);
+});
+
+function pressEscape(target: Element) {
+  for (const type of ["keydown", "keyup"])
+    target.dispatchEvent(
+      new KeyboardEvent(type, { key: "Escape", bubbles: true, cancelable: true }),
+    );
+}
+
+test("a hung /api/auth/verify times out after 20 s into a closable, retryable failed sheet, and a late answer never signs in", async () => {
+  let releaseStaleVerify!: () => void;
+  let holdFirstVerify = true;
+  await open({
+    verifyGate: () => {
+      if (!holdFirstVerify) return undefined;
+      holdFirstVerify = false;
+      return new Promise<void>((resolve) => {
+        releaseStaleVerify = resolve;
+      });
+    },
+  });
+  const signIn = await until(() => button("Sign in"));
+  await until(() => times("/api/capabilities") === 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  vi.useFakeTimers();
+  signIn.click();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(document.querySelector('[data-sign-in-state="working"]')).not.toBeNull();
+  expect(times("/api/auth/verify")).toBe(1);
+  expect(server.verifySignals[0]?.aborted).toBe(false);
+
+  // Escape still cannot close while actively working before the 20 s limit.
+  pressEscape(document.querySelector('[role="dialog"]')!);
+  await vi.advanceTimersByTimeAsync(50);
+  expect(document.querySelector('[data-sign-in-state="working"]')).not.toBeNull();
+
+  await vi.advanceTimersByTimeAsync(19_948);
+  expect(document.querySelector('[data-sign-in-state="working"]')).not.toBeNull();
+  expect(server.verifySignals[0]?.aborted).toBe(false);
+
+  await vi.advanceTimersByTimeAsync(1);
+  expect(server.verifySignals[0]?.aborted).toBe(true);
+  const failed = document.querySelector('[data-sign-in-state="failed"]');
+  expect(failed?.textContent).toContain("Couldn’t sign in");
+  expect(button("Try again")).toBeDefined();
+
+  // Closing the failed sheet lets the user move on; a late verify answer never signs in.
+  pressEscape(document.querySelector('[role="dialog"]')!);
+  await vi.advanceTimersByTimeAsync(50);
+  expect(document.querySelector("[data-sign-in-state]")).toBeNull();
+
+  releaseStaleVerify();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(bodyText()).not.toContain("Signed in");
+  expect(button("Sign in")).toBeDefined();
+  expect(times("/api/session")).toBe(1);
+
+  // Trying again afterwards signs in cleanly.
+  button("Sign in")!.click();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(bodyText()).toContain("Signed in");
+  expect(times("/api/auth/verify")).toBe(2);
+  expect(times("/api/session")).toBe(2);
+});
+
+test("a hung /api/auth/challenge times out after 20 s into a retryable failed sheet, and a late answer never prompts or signs in", async () => {
+  let releaseStaleChallenge!: () => void;
+  let holdFirstChallenge = true;
+  await open({
+    challengeGate: () => {
+      if (!holdFirstChallenge) return undefined;
+      holdFirstChallenge = false;
+      return new Promise<void>((resolve) => {
+        releaseStaleChallenge = resolve;
+      });
+    },
+  });
+  const signIn = await until(() => button("Sign in"));
+  await until(() => times("/api/capabilities") === 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  vi.useFakeTimers();
+  signIn.click();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(times("/api/auth/challenge")).toBe(1);
+  expect(server.challengeSignals[0]?.aborted).toBe(false);
+  expect(wallet.signMessageCalls).toBe(0);
+
+  await vi.advanceTimersByTimeAsync(19_998);
+  expect(document.querySelector('[data-sign-in-state="failed"]')).toBeNull();
+  expect(server.challengeSignals[0]?.aborted).toBe(false);
+
+  await vi.advanceTimersByTimeAsync(1);
+  expect(server.challengeSignals[0]?.aborted).toBe(true);
+  expect(document.querySelector('[data-sign-in-state="failed"]')?.textContent).toContain(
+    "Couldn’t sign in",
+  );
+  const retry = button("Try again");
+  expect(retry).toBeDefined();
+
+  // Resolving the stale challenge late never calls signMessage or verify.
+  releaseStaleChallenge();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(wallet.signMessageCalls).toBe(0);
+  expect(times("/api/auth/verify")).toBe(0);
+  expect(bodyText()).not.toContain("Signed in");
+
+  // Try again right from the failed sheet succeeds.
+  retry!.click();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(bodyText()).toContain("Signed in");
+  expect(wallet.signMessageCalls).toBe(1);
+  expect(times("/api/auth/challenge")).toBe(2);
+  expect(times("/api/auth/verify")).toBe(1);
+});
+
+test("navigating away while sign-in is pending aborts it so a late answer never signs in", async () => {
+  let releaseStaleChallenge!: () => void;
+  await open({
+    challengeGate: () =>
+      new Promise<void>((resolve) => {
+        releaseStaleChallenge = resolve;
+      }),
+  });
+  const signIn = await until(() => button("Sign in"));
+  await until(() => times("/api/capabilities") === 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  vi.useFakeTimers();
+  signIn.click();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(times("/api/auth/challenge")).toBe(1);
+  expect(server.challengeSignals[0]?.aborted).toBe(false);
+
+  history.pushState(null, "", "/#/songs");
+  window.dispatchEvent(new Event("popstate"));
+  await vi.advanceTimersByTimeAsync(50);
+  expect(server.challengeSignals[0]?.aborted).toBe(true);
+
+  releaseStaleChallenge();
+  await vi.advanceTimersByTimeAsync(50);
+  expect(wallet.signMessageCalls).toBe(0);
+  expect(times("/api/auth/verify")).toBe(0);
+  expect(times("/api/session")).toBe(1);
+  expect(bodyText()).not.toContain("Signed in");
+});
+
+test("timed-out sign-in shows Arabic copy with RTL direction on ?lang=ar", async () => {
+  await open(
+    {
+      verifyGate: () => new Promise<void>(() => {}),
+    },
+    "/?lang=ar#/community",
+  );
+  const signIn = await until(() => button("Sign in"));
+  await until(() => times("/api/capabilities") === 1);
+  await new Promise((resolve) => setTimeout(resolve, 50));
+
+  vi.useFakeTimers();
+  signIn.click();
+  await vi.advanceTimersByTimeAsync(20_000);
+  await vi.advanceTimersByTimeAsync(0);
+
+  const failed = document.querySelector('[data-sign-in-state="failed"]');
+  expect(failed?.getAttribute("lang")).toBe("ar");
+  expect(failed?.getAttribute("dir")).toBe("rtl");
+  expect(failed?.textContent).toContain("تعذّر تسجيل الدخول");
+  const retry = button("حاول مرة أخرى");
+  expect(retry).toBeDefined();
+  expect(retry?.getAttribute("lang")).toBe("ar");
+  expect(retry?.getAttribute("dir")).toBe("rtl");
 });
