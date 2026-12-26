@@ -2,7 +2,7 @@
 // moving or the page has been quiet, skipping hidden/offline tabs, Data Saver,
 // and 2g connections. Uses plain fetch() when early-reads exposes the built
 // chunk URLs so a failed background fetch never poisons the browser's ESM
-// module map (whatwg/html#6768).
+// module map (whatwg/html issue 6768).
 
 interface NetworkInformationLike {
   readonly saveData?: boolean;
