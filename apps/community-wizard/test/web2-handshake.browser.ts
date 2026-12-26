@@ -128,21 +128,17 @@ test("Status gives both Handshake records to copy and only the server's own redi
   }
 });
 
-test("Domains opens one Handshake records page, checks the public zone and keeps wrong, unavailable and matched states on one page", async ({ page, context }, info) => {
+test("Domains opens one Handshake records page, checks the public zone and keeps calm, wrong, unconfirmed, unavailable and matched states on one page", async ({ page, context }, info) => {
   test.setTimeout(120_000);
   const previous = process.cwd();
   process.chdir(fileURLToPath(new URL("../../../", import.meta.url)));
-  const hnsDns = await startWireDnsFixture(({ name, type }) => {
-    if (name === "club.hns-test." && type === DNS_TYPE_CODES.A) {
-      return { answers: [{ name, type: "A", value: "203.0.113.10" }] };
+  const OTHER_SPKI = "ff".repeat(32);
+  // Start with empty/NXDOMAIN public zone (fresh setup before records propagate).
+  const hnsDns = await startWireDnsFixture(({ type }) => {
+    if (type === DNS_TYPE_CODES.A || type === DNS_TYPE_CODES.TLSA) {
+      return { rcode: 3, ad: true, answers: [] };
     }
-    if (name === "club.hns-test." && type === DNS_TYPE_CODES.AAAA) {
-      return { answers: [{ name, type: "AAAA", value: "2001:db8::1" }] };
-    }
-    if (name === "_443._tcp.club.hns-test." && type === DNS_TYPE_CODES.TLSA) {
-      return { rcode: 3, answers: [] };
-    }
-    return { rcode: 0, answers: [] };
+    return { rcode: 0, ad: true, answers: [] };
   });
   const f = await hostedWizardFixture({
     signingOrigin: "https://signing.fixture.example",
@@ -169,6 +165,7 @@ test("Domains opens one Handshake records page, checks the public zone and keeps
     await row.getByRole("button", { name: "Open Handshake records for club.hns-test", exact: true }).click();
 
     await expect(heading(page, "Connect your Handshake name")).toBeVisible();
+    await expect(page.locator('main bdi[dir="ltr"]')).toHaveText("club.hns-test");
     // Before Check runs, no tick is shown.
     await expect(page.getByRole("img", { name: "Matches" })).toHaveCount(0);
     const copyAllBtn = page.getByRole("button", { name: "Copy all", exact: true });
@@ -176,26 +173,62 @@ test("Domains opens one Handshake records page, checks the public zone and keeps
     const copyBoxDesktop = (await copyAllBtn.boundingBox())!;
     const checkBoxDesktop = (await checkBtn.boundingBox())!;
     expect(copyBoxDesktop.x).toBeLessThan(checkBoxDesktop.x);
+    // Desktop DOM/Tab order matches visual order: Copy all before Check.
+    expect(
+      await page.evaluate(() => {
+        const buttons = [...document.querySelectorAll("main button")].map((el) => el.textContent?.trim());
+        return buttons.indexOf("Copy all") < buttons.indexOf("Check");
+      }),
+    ).toBe(true);
     expect(await page.evaluate(setupLayoutProblems, { rail: true })).toEqual([]);
 
+    // Copy all writes full FQDNs with trailing dots.
     await copyAllBtn.click();
     await expect(page.getByRole("button", { name: "Copied", exact: true })).toBeVisible();
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
-      `club.hns-test A 203.0.113.10\n_443._tcp.club.hns-test TLSA 3 1 1 ${SPKI}`,
+      `club.hns-test. A 203.0.113.10\n_443._tcp.club.hns-test. TLSA 3 1 1 ${SPKI}`,
     );
 
-    // Phone layout stacks buttons with Check first.
+    // Phone layout stacks buttons with Check first both visually AND in DOM/Tab order.
     await page.setViewportSize({ width: 390, height: 844 });
     const copyBoxPhone = (await page.getByRole("button", { name: /Copy all|Copied/ }).boundingBox())!;
     const checkBoxPhone = (await checkBtn.boundingBox())!;
     expect(checkBoxPhone.y).toBeLessThan(copyBoxPhone.y);
+    expect(
+      await page.evaluate(() => {
+        const buttons = [...document.querySelectorAll("main button")].map((el) => el.textContent?.trim());
+        const checkIdx = buttons.indexOf("Check");
+        const copyIdx = buttons.findIndex((text) => text === "Copy all" || text === "Copied");
+        return checkIdx >= 0 && copyIdx > checkIdx;
+      }),
+    ).toBe(true);
     expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
 
-    // First Check: A matches, TLSA is missing (Doesn't match), extra AAAA must be removed.
+    // First Check (NXDOMAIN): calm "Not found yet", NO red border, NO error alert.
     await checkBtn.click();
-    await expect(page.getByRole("alert")).toHaveText(
-      "The marked records are wrong. Save the whole list again.",
-    );
+    await expect(page.getByRole("status")).toHaveText("Not found yet.");
+    await expect(page.getByRole("alert")).toHaveCount(0);
+    await expect(page.getByText("Not found yet", { exact: true })).toHaveCount(2);
+    await expect(page.getByText("Doesn’t match", { exact: true })).toHaveCount(0);
+    await expect(page.locator("section.border-destructive")).toHaveCount(0);
+
+    // Second Check: A matches (AD=1), TLSA is different (Doesn't match), extra AAAA must be removed.
+    hnsDns.setHandler(({ name, type }) => {
+      if (name === "club.hns-test." && type === DNS_TYPE_CODES.A) {
+        return { ad: true, answers: [{ name, type: "A", value: "203.0.113.10" }] };
+      }
+      if (name === "club.hns-test." && type === DNS_TYPE_CODES.AAAA) {
+        return { ad: true, answers: [{ name, type: "AAAA", value: "2001:db8::1" }] };
+      }
+      if (name === "_443._tcp.club.hns-test." && type === DNS_TYPE_CODES.TLSA) {
+        return { ad: true, answers: [{ name, type: "TLSA", value: `3 1 1 ${OTHER_SPKI}` }] };
+      }
+      return { rcode: 0, ad: true, answers: [] };
+    });
+    await checkBtn.click();
+    await expect(page.getByRole("alert")).toHaveText("Correct the marked records.");
+    await expect(page.getByText(/Save the whole list again/i)).toHaveCount(0);
+    await expect(page.locator("section.border-destructive")).toHaveCount(1);
     await expect(page.getByRole("img", { name: "Matches" })).toHaveCount(1);
     await expect(page.getByText("Doesn’t match", { exact: true })).toBeVisible();
     await expect(page.getByText("Remove", { exact: true })).toBeVisible();
@@ -209,38 +242,87 @@ test("Domains opens one Handshake records page, checks the public zone and keeps
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.screenshot({ path: info.outputPath("installed-handshake-wrong-1440.png") });
 
-    // Resolver outage: never claims a tick it has not seen.
-    hnsDns.setHandler(() => ({ rcode: 2 }));
-    await checkBtn.click();
-    await expect(page.getByRole("alert")).toHaveText("Couldn’t check right now.");
-    await expect(page.getByRole("img", { name: "Matches" })).toHaveCount(0);
-
-    // Public zone now serves exact A and TLSA with no extra records.
+    // Third Check: unsigned (AD=0) matching records stay without ticks and say "Not confirmed yet."
     hnsDns.setHandler(({ name, type }) => {
       if (name === "club.hns-test." && type === DNS_TYPE_CODES.A) {
-        return { answers: [{ name, type: "A", value: "203.0.113.10" }] };
+        return { ad: false, answers: [{ name, type: "A", value: "203.0.113.10" }] };
       }
       if (name === "_443._tcp.club.hns-test." && type === DNS_TYPE_CODES.TLSA) {
-        return { answers: [{ name, type: "TLSA", value: `3 1 1 ${SPKI}` }] };
+        return { ad: false, answers: [{ name, type: "TLSA", value: `3 1 1 ${SPKI}` }] };
       }
-      return { rcode: 0, answers: [] };
+      return { rcode: 0, ad: false, answers: [] };
     });
     await checkBtn.click();
-    await expect(page.getByText("Handshake takes a few hours to confirm it.")).toBeVisible();
+    await expect(page.getByRole("status")).toHaveText("Not confirmed yet.");
+    await expect(page.getByRole("img", { name: "Matches" })).toHaveCount(0);
+    await expect(page.locator("section.border-destructive")).toHaveCount(0);
+
+    // Clipboard failure expands full TLSA value with select-all so it can be copied manually.
+    await page.evaluate(() => {
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: () => Promise.reject(new Error("clipboard blocked")),
+        },
+      });
+    });
+    await expect(page.getByText(`3 1 1 ${SPKI}`, { exact: true })).toHaveCount(0);
+    await page.getByRole("button", { name: /Copy TLSA/ }).click();
+    const expandedTlsa = page.getByText(`3 1 1 ${SPKI}`, { exact: true });
+    await expect(expandedTlsa).toBeVisible();
+    await expect(expandedTlsa).toHaveClass(/select-all/);
+
+    // Resolver outage: never claims a tick it has not seen.
+    hnsDns.setHandler(() => ({ rcode: 2, ad: true }));
+    await checkBtn.click();
+    await expect(page.getByRole("alert").first()).toHaveText("Couldn’t check right now.");
+    await expect(page.getByRole("img", { name: "Matches" })).toHaveCount(0);
+
+    // Public zone now serves DNSSEC-validated (AD=1) exact A and TLSA with no extra records.
+    hnsDns.setHandler(({ name, type }) => {
+      if (name === "club.hns-test." && type === DNS_TYPE_CODES.A) {
+        return { ad: true, answers: [{ name, type: "A", value: "203.0.113.10" }] };
+      }
+      if (name === "_443._tcp.club.hns-test." && type === DNS_TYPE_CODES.TLSA) {
+        return { ad: true, answers: [{ name, type: "TLSA", value: `3 1 1 ${SPKI}` }] };
+      }
+      return { rcode: 0, ad: true, answers: [] };
+    });
+    await checkBtn.focus();
+    await page.keyboard.press("Enter");
+    await expect(page.getByRole("status")).toHaveText("Your records are right.");
+    await expect(page.getByText(/takes a few hours/i)).toHaveCount(0);
     await expect(page.getByRole("img", { name: "Matches" })).toHaveCount(2);
-    await expect(page.getByRole("button", { name: "Continue", exact: true })).toBeVisible();
+    const continueBtn = page.getByRole("button", { name: "Continue", exact: true });
+    await expect(continueBtn).toBeVisible();
+    // Focus moves to Continue instead of dropping to document.body when Check unmounts.
+    await expect(continueBtn).toBeFocused();
     await page.screenshot({ path: info.outputPath("installed-handshake-matched-1440.png") });
 
-    await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await continueBtn.click();
     await expect(heading(page, "Domains")).toBeVisible();
     await expect(row.getByRole("img", { name: "Matches" })).toBeVisible();
 
-    // Arabic copy on the same page.
+    // Arabic copy: lang="ar" only on Arabic text (never on English shell chrome), name inside <bdi dir="ltr">.
     await page.goto(f.origin + "/?setup=linux-web2&lang=ar");
     await expect(heading(page, "Domains")).toBeVisible();
-    await page.getByRole("button", { name: "افتح سجلات Handshake للاسم club.hns-test", exact: true }).click();
+    const arOpenBtn = page.getByRole("button", { name: "افتح سجلات Handshake للاسم club.hns-test", exact: true });
+    await expect(arOpenBtn).toHaveAttribute("lang", "ar");
+    await expect(arOpenBtn.locator('bdi[dir="ltr"]')).toHaveText("club.hns-test");
+    await arOpenBtn.click();
     await expect(heading(page, "اربط اسم Handshake الخاص بك")).toBeVisible();
-    await expect(page.getByText("يستغرق Handshake بضع ساعات لتأكيد ذلك.")).toBeVisible();
+    await expect(page.getByRole("status")).toHaveText("سجلاتك صحيحة.");
+    expect(
+      await page.locator("header").evaluate((el) => el.closest("[lang]")?.getAttribute("lang") ?? null),
+    ).toBe("en");
+    expect(
+      await page
+        .locator('nav[aria-label="Setup steps"]')
+        .evaluate((el) => el.closest("[lang]")?.getAttribute("lang") ?? null),
+    ).toBe("en");
+    expect(
+      await page.locator("main h1").evaluate((el) => el.closest("[lang]")?.getAttribute("lang") ?? null),
+    ).toBe("ar");
     await expect(page.getByRole("button", { name: "متابعة", exact: true })).toBeVisible();
     await page.getByRole("button", { name: "متابعة", exact: true }).click();
 
@@ -346,6 +428,9 @@ test("Built Storybook Handshake screens match layout and produce phone and deskt
     ["Wizard/Screens/Handshake name", "handshake-record-mismatch", "handshake-record-mismatch"],
     ["Wizard/Screens/Handshake name", "connect-handshake-arabic", "connect-handshake-arabic"],
     ["Wizard/Screens/Handshake name", "connect-handshake-server-records", "connect-handshake-server-records"],
+    ["Wizard/Screens/Handshake name", "handshake-not-found", "handshake-not-found"],
+    ["Wizard/Screens/Handshake name", "handshake-unconfirmed", "handshake-unconfirmed"],
+    ["Wizard/Screens/Handshake name", "handshake-server-matched", "handshake-server-matched"],
     ["Wizard/Screens/Handshake name", "handshake-check-failed", "handshake-check-failed"],
     ["Wizard/Screens/Setup", "addresses-handshake-name", "addresses-handshake-name"],
     ["Wizard/Screens/Setup", "connect-wallet", "connect-wallet"],

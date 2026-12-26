@@ -15,6 +15,9 @@ export interface TestDnsAnswer {
 
 export interface TestDnsReply {
   rcode?: number;
+  qr?: boolean;
+  ra?: boolean;
+  ad?: boolean;
   tc?: boolean;
   answers?: readonly TestDnsAnswer[];
 }
@@ -89,10 +92,13 @@ function buildReply(query: Uint8Array, qEnd: number, reply: TestDnsReply): Uint8
   const view = new DataView(out.buffer);
   const reqView = new DataView(query.buffer, query.byteOffset, query.byteLength);
   view.setUint16(0, reqView.getUint16(0));
+  const qr = reply.qr === false ? 0 : 0x8000;
   const rd = reqView.getUint16(2) & 0x0100;
+  const ra = reply.ra === false ? 0 : 0x0080;
+  const ad = reply.ad ? 0x0020 : 0;
   const tc = reply.tc ? 0x0200 : 0;
   const rcode = (reply.rcode ?? 0) & 0x0f;
-  view.setUint16(2, 0x8000 | rd | 0x0080 | tc | rcode);
+  view.setUint16(2, qr | rd | ra | ad | tc | rcode);
   view.setUint16(4, 1);
   view.setUint16(6, answers.length);
   out.set(question, 12);
@@ -104,7 +110,11 @@ function buildReply(query: Uint8Array, qEnd: number, reply: TestDnsReply): Uint8
   return out;
 }
 
-export async function startWireDnsFixture(initial: TestDnsHandler) {
+export async function startWireDnsFixture(
+  initial: TestDnsHandler,
+  options?: { bindHost?: "127.0.0.1" | "::1" },
+) {
+  const bindHost = options?.bindHost ?? "127.0.0.1";
   let handler = initial;
   const calls: Array<{ name: string; type: number; transport: "udp" | "tcp" }> = [];
 
@@ -135,14 +145,14 @@ export async function startWireDnsFixture(initial: TestDnsHandler) {
     });
     await new Promise<void>((resolve, reject) => {
       tcp.once("error", reject);
-      tcp.listen(0, "127.0.0.1", resolve);
+      tcp.listen(0, bindHost, resolve);
     });
     const port = (tcp.address() as AddressInfo).port;
-    const udp = dgram.createSocket("udp4");
+    const udp = dgram.createSocket(bindHost === "::1" ? "udp6" : "udp4");
     try {
       await new Promise<void>((resolve, reject) => {
         udp.once("error", reject);
-        udp.bind(port, "127.0.0.1", () => {
+        udp.bind(port, bindHost, () => {
           udp.removeListener("error", reject);
           resolve();
         });
@@ -162,7 +172,7 @@ export async function startWireDnsFixture(initial: TestDnsHandler) {
       udp.send(wire, rinfo.port, rinfo.address);
     });
     return {
-      host: "127.0.0.1",
+      host: bindHost,
       port,
       calls,
       setHandler(next: TestDnsHandler) {
