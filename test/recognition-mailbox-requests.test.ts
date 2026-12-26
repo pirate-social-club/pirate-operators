@@ -12,10 +12,11 @@ import {
 import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
 import { collectorFrames } from "../packages/recognition/collector-stream.ts";
 import { communityCanonicalFetch } from "../services/community-canonical.ts";
-import { sealSong, song } from "./fixtures/recognition-songs.ts";
+import { prepareSong, sealSong } from "./fixtures/recognition-songs.ts";
+import { reservationFixture } from "./recognition-reservation-fixture.ts";
 
 type Claim = { wire: CanonicalWireRequest; generation: number };
-type Host = Awaited<ReturnType<typeof song>>["host"];
+type Site = Awaited<ReturnType<typeof prepareSong>>;
 const receipt = "x-pirate-canonical-receipt";
 
 async function fixture(t: TestContext, lease = 5_000, secondCommunity = false) {
@@ -24,8 +25,9 @@ async function fixture(t: TestContext, lease = 5_000, secondCommunity = false) {
     bundle: true, write: false, format: "esm", platform: "browser", target: "es2024",
     external: ["cloudflare:workers", "node:*"],
   });
-  const f = await song(t, { secondCommunity });
-  f.offline.mock.restore();
+  const service = await reservationFixture({ secondCommunity });
+  t.after(() => service.dispose());
+  const f = await prepareSong(service.apps[0]!.f);
   const root = await mkdtemp(join(process.cwd(), ".local/recognition-requests-"));
   const start = () => new Miniflare({
     modules: true, script: compiled.outputFiles[0].text,
@@ -33,7 +35,7 @@ async function fixture(t: TestContext, lease = 5_000, secondCommunity = false) {
     durableObjects: { MAIL: { className: "Mailbox", useSQLite: true } },
     durableObjectsPersist: root,
     bindings: {
-      SITES: JSON.stringify(f.service.apps.map(({ f }) => f.configuration)),
+      SITES: JSON.stringify(service.apps.map(({ f }) => f.configuration)),
       LEASE_MS: String(lease),
     },
   });
@@ -44,15 +46,14 @@ async function fixture(t: TestContext, lease = 5_000, secondCommunity = false) {
   });
   await runtime.ready;
 
-  function site(host: Host) {
+  function site({ host, inputs, intent }: Site) {
     const config = host.configuration;
     const post = (path: string, body?: string | Uint8Array<ArrayBuffer>, headers?: Record<string, string>) =>
       runtime.dispatchFetch(config.app.origin + path, { method: "POST", headers, body });
     const ask = (wire: CanonicalWireRequest, limit = 30_000) =>
       post(canonicalPath, canonical(wire), { "content-type": "application/json", "x-wait-ms": String(limit) });
     const client = canonicalCommunityClient({
-      ...f.inputs, currentConfiguration: host.current,
-      chain: { client: host.posts.client, posts: host.posts.profile },
+      ...inputs,
       async transport(request) {
         assert.equal(request.url, config.app.origin + canonicalPath);
         const response = await post(canonicalPath, await request.text(), { "content-type": "application/json" });
@@ -88,10 +89,18 @@ async function fixture(t: TestContext, lease = 5_000, secondCommunity = false) {
     }
     async function frame({ wire, generation }: Claim, reply: Response, bytes: Uint8Array<ArrayBuffer>, offset = 0, last = true) {
       const url = `/answer/${hashJson(wire)}/${generation}/${offset}/${Number(last)}`;
-      return (await post(url, bytes, {
+      const send = async () => (await post(url, bytes, {
         [receipt]: reply.headers.get(receipt)!, "content-type": reply.headers.get("content-type")!,
         "x-answer-status": String(reply.status),
       })).status;
+      // A busy reader has no outstanding pull yet. Retry only this frame.
+      const until = Date.now() + 2_000;
+      let status = await send();
+      while (status === 429 && Date.now() < until) {
+        await delay(5);
+        status = await send();
+      }
+      return status;
     }
     async function answer(question: Claim, reply: Response) {
       return frame(question, reply, new Uint8Array(await reply.arrayBuffer()));
@@ -106,11 +115,11 @@ async function fixture(t: TestContext, lease = 5_000, secondCommunity = false) {
       frames.stop();
       assert.equal(offset, size);
     }
-    const signAudio = () => signCanonicalRequest(f.inputs.signer, config, "audio", { source: f.intent });
+    const signAudio = () => signCanonicalRequest(inputs.signer, config, "audio", { source: intent });
     const cancel = (wire: CanonicalWireRequest) => post("/cancel/" + hashJson(wire));
     return { ask, client, poll, collect, produce, frame, answer, stream, signAudio, cancel };
   }
-  return { ...f, ...site(f.host), site, async reopen() {
+  return { ...f, service, ...site(f), site, async reopen() {
     await runtime.dispose();
     runtime = start();
     await runtime.ready;
@@ -120,12 +129,8 @@ async function fixture(t: TestContext, lease = 5_000, secondCommunity = false) {
 test("open Worker requests receive reversed site replies only in the signed community", { timeout: 60_000 }, async t => {
   const a = await fixture(t, 5_000, true);
   const b = await sealSong(a.host, true);
-  const host = a.service.apps[1]!.f;
-  const { session } = host;
-  await host.community.db.prepare("INSERT INTO credential_bindings VALUES(?,?,'moss',6343,?,?)")
-    .bind(session.binding_id, session.account_id, session.wallet, Date.now()).run();
-  const c = await sealSong(host);
-  const other = a.site(host);
+  const c = await prepareSong(a.service.apps[1]!.f);
+  const other = a.site(c);
   let finished = false;
   const first = a.client.read(a.jobId).finally(() => { finished = true; });
   const q = await a.collect();
@@ -148,6 +153,27 @@ test("open Worker requests receive reversed site replies only in the signed comm
   assert.equal(await a.answer(q, one.clone()), 204);
   assert.deepEqual((await first).intent, a.intent);
   assert.equal(await a.answer(q, one), 409);
+});
+
+test("eight waiting questions fill the mailbox until one caller cancels", { timeout: 60_000 }, async t => {
+  const f = await fixture(t);
+  const sign = () => signCanonicalRequest(f.inputs.signer, f.host.configuration, "read", { jobId: f.jobId });
+  const wires = await Promise.all(Array.from({ length: 8 }, sign));
+  const pending = wires.map(wire => f.ask(wire));
+  const ids = new Set<string>();
+  for (const _ of wires) ids.add(hashJson((await f.collect()).wire));
+  assert.deepEqual(ids, new Set(wires.map(wire => hashJson(wire))));
+  const retry = await sign();
+  assert.equal((await f.ask(retry)).status, 503);
+  assert.equal((await f.cancel(wires[0]!)).status, 204);
+  assert.equal((await pending[0]!).status, 504);
+  const admitted = f.ask(retry);
+  const fresh = await f.collect();
+  assert.deepEqual(fresh.wire, retry);
+  assert.equal(await f.answer(fresh, await f.produce(fresh)), 204);
+  assert.equal((await admitted).status, 200);
+  for (const wire of wires.slice(1)) await f.cancel(wire);
+  assert.deepEqual((await Promise.all(pending.slice(1))).map(r => r.status), Array(7).fill(504));
 });
 
 test("a lease expires once, a racing collector wins once, and the question deadline still wins", { timeout: 60_000 }, async t => {

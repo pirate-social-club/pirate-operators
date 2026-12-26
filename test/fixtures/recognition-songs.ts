@@ -7,11 +7,16 @@ import { uploadAudio } from "../../packages/community/uploads.ts";
 import { acceptedIntent } from "../../packages/recognition/intent.ts";
 import { reservationFixture, reservationSigner, type ReservationFixture } from "../recognition-reservation-fixture.ts";
 
-// Bind only the synthetic account already in the fixture. No login or publishing.
 export async function song(t: TestContext, options?: Parameters<typeof reservationFixture>[0]) {
   const service = await reservationFixture(options);
   t.after(() => service.dispose());
-  const host = service.apps[0]!.f;
+  const first = await prepareSong(service.apps[0]!.f);
+  const offline = t.mock.method(globalThis, "fetch", async () => { throw new Error("origin unreachable"); });
+  return { ...first, service, offline };
+}
+
+// Bind only the synthetic account already in the fixture. No login or publishing.
+export async function prepareSong(host: ReservationFixture["apps"][number]["f"]) {
   const { community: { db }, session } = host;
   await db.prepare("INSERT INTO credential_bindings VALUES(?,?,'moss',6343,?,?)")
     .bind(session.binding_id, session.account_id, session.wallet, Date.now()).run();
@@ -20,9 +25,7 @@ export async function song(t: TestContext, options?: Parameters<typeof reservati
     signer: reservationSigner,
     chain: { client: host.posts.client, posts: host.posts.profile },
   };
-  const first = await sealSong(host);
-  const offline = t.mock.method(globalThis, "fetch", async () => { throw new Error("origin unreachable"); });
-  return { host, service, inputs, ...first, offline };
+  return { host, inputs, ...await sealSong(host) };
 }
 
 export async function sealSong(host: ReservationFixture["apps"][number]["f"], second = false, recording?: Uint8Array<ArrayBuffer>) {
