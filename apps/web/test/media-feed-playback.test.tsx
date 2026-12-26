@@ -6,7 +6,7 @@ import { render } from "@solidjs/web";
 import { createRoot, createSignal, flush } from "solid-js";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { MEDIA_VERSION, type MediaFeedPage } from "../../../packages/community-media/contracts.ts";
-import type { MediaClient, MediaFeedItem } from "../src/media/client.ts";
+import { MediaHttpError, type MediaClient, type MediaFeedItem } from "../src/media/client.ts";
 import { FeedVideoPlayer } from "../src/media/feed-video-player.tsx";
 import { createKeptFeed, type KeptFeed } from "../src/media/kept-feed.ts";
 import { MediaFeed } from "../src/media/MediaFeed.tsx";
@@ -1256,6 +1256,167 @@ for (const first of ["link", "feed"]) {
     });
   }
 }
+
+function keepHome() {
+  vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  return createRoot((dispose) => {
+    disposers.push(dispose);
+    return createKeptFeed(() => "visitor");
+  });
+}
+
+function videoIds(host: HTMLElement) {
+  return [...host.querySelectorAll<HTMLElement>("[data-media-post]")].map((row) => row.dataset.mediaPost);
+}
+
+for (const first of ["link", "feed"]) {
+  for (const answer of ["empty", 404, 410] as const) {
+    test(`Home omits a missing shared video from stale pages and Back (${answer}, ${first} first)`, async () => {
+      const kept = keepHome();
+      const shared = makeItem(1), other = makeItem(2), later = makeItem(3);
+      const page = deferred<MediaFeedPage>(), link = deferred<MediaFeedPage>();
+      const reads: (string | undefined)[] = [];
+      const opened = mountFeed({
+        feed: async (cursor) => {
+          reads.push(cursor);
+          return cursor
+            ? { version: MEDIA_VERSION, items: [shared, later], cursor: null }
+            : page.promise;
+        },
+        linked: () => link.promise,
+      }, { linked: shared.id, startAt: shared.id, kept });
+      await settle();
+      const list = () => page.resolve({ version: MEDIA_VERSION, items: [shared, other], cursor: "next" });
+      const lookup = () => answer === "empty"
+        ? link.resolve({ version: MEDIA_VERSION, items: [], cursor: null })
+        : link.reject(new MediaHttpError(answer, "media_not_found"));
+      for (const reply of first === "link" ? [lookup, list] : [list, lookup]) {
+        reply();
+        await settle();
+      }
+
+      expect(videoIds(opened.host)).toEqual([other.id, later.id]);
+      expect(reads).toEqual([undefined, "next"]);
+      expect(kept.take()).toMatchObject({ items: [other], cursor: "next" });
+      opened.dispose();
+
+      const refresh = deferred<MediaFeedPage>();
+      const back = mountFeed({ feed: () => refresh.promise }, { kept, startAt: other.id });
+      await settle();
+      expect(videoIds(back.host)).toEqual([other.id]);
+    });
+  }
+}
+
+test("Home reads past a missing only row and lets a fresh link show it again", async () => {
+  const kept = keepHome();
+  const shared = makeItem(1), other = makeItem(2);
+  const [linked, setLinked] = createSignal<string | undefined>(shared.id);
+  let lookups = 0;
+  const reads: (string | undefined)[] = [];
+  const { host } = mountFeed({
+    linked: async () => ({ version: MEDIA_VERSION, items: ++lookups === 1 ? [] : [shared], cursor: null }),
+    feed: async (cursor) => {
+      reads.push(cursor);
+      return cursor
+        ? { version: MEDIA_VERSION, items: [shared, other], cursor: null }
+        : { version: MEDIA_VERSION, items: [shared], cursor: "next" };
+    },
+  }, { kept, get linked() { return linked(); } });
+  await settle();
+  expect(reads).toEqual([undefined, "next"]);
+  expect(videoIds(host)).toEqual([other.id]);
+  expect(kept.take()).toMatchObject({ items: [other], cursor: null });
+
+  setLinked(undefined);
+  await settle();
+  setLinked(shared.id);
+  await settle();
+  expect(lookups).toBe(2);
+  expect(videoIds(host)).toEqual([shared.id, other.id]);
+  expect(kept.take()).toMatchObject({ items: [shared], cursor: "next" });
+});
+
+for (const cursor of [null, "old"]) {
+  test(`empty Home retries page one after a missing only row and a failed refresh (cursor ${cursor})`, async () => {
+    const kept = keepHome();
+    const shared = makeItem(1), fresh = makeItem(2);
+    // With a continuation, leave before the new list replaces the saved page.
+    if (cursor) kept.keep(kept.reading(), { items: [shared], cursor });
+    const pending = deferred<MediaFeedPage>();
+    const opened = mountFeed({
+      linked: async () => ({ version: MEDIA_VERSION, items: [], cursor: null }),
+      feed: async () => cursor ? pending.promise : { version: MEDIA_VERSION, items: [shared], cursor: null },
+    }, { linked: shared.id, kept });
+    await settle();
+    expect(videoIds(opened.host)).toEqual([]);
+    expect(kept.take()).toMatchObject({ items: [], cursor });
+    opened.dispose();
+
+    const reads: (string | undefined)[] = [];
+    const { host } = mountFeed({
+      feed: async (after) => {
+        reads.push(after);
+        if (reads.length === 1) throw new MediaHttpError(503, "unavailable");
+        return { version: MEDIA_VERSION, items: [fresh], cursor: null };
+      },
+    }, { kept });
+    await settle();
+    expect(reads).toEqual([undefined]);
+    expect(videoIds(host)).toEqual([]);
+    const again = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Try again");
+    expect(again).toBeDefined();
+    again!.click();
+    await settle();
+    expect(reads).toEqual([undefined, undefined]);
+    expect(videoIds(host)).toEqual([fresh.id]);
+    expect(kept.take()).toMatchObject({ items: [fresh], cursor: null });
+  });
+}
+
+test("a temporary shared lookup failure retries without dropping the saved video", async () => {
+  const kept = keepHome();
+  const shared = makeItem(1), other = makeItem(2);
+  const page: MediaFeedPage = { version: MEDIA_VERSION, items: [other, shared], cursor: null };
+  kept.keep(kept.reading(), page);
+  let lookups = 0;
+  const { host } = mountFeed({
+    linked: async () => {
+      if (++lookups === 1) throw new MediaHttpError(503, "unavailable");
+      return { version: MEDIA_VERSION, items: [shared], cursor: null };
+    },
+    feed: async () => page,
+  }, { linked: shared.id, kept });
+  await settle();
+  expect(kept.take()?.items).toEqual(page.items);
+  expect(videoIds(host)).toEqual([]);
+  await vi.advanceTimersByTimeAsync(2_000);
+  await settle();
+  expect(lookups).toBe(2);
+  expect(videoIds(host)).toEqual([shared.id, other.id]);
+  expect(kept.take()?.items).toEqual(page.items);
+});
+
+test("a missing link clears the old saved row even while the list needs a retry", async () => {
+  const kept = keepHome();
+  const shared = makeItem(1), other = makeItem(2);
+  kept.keep(kept.reading(), { items: [shared], cursor: "old" });
+  let reads = 0;
+  const { host } = mountFeed({
+    linked: async () => ({ version: MEDIA_VERSION, items: [], cursor: null }),
+    feed: async () => {
+      if (++reads === 1) throw new Error("offline");
+      return { version: MEDIA_VERSION, items: [shared, other], cursor: null };
+    },
+  }, { linked: shared.id, kept });
+  await settle();
+  expect(kept.take()).toMatchObject({ items: [], cursor: "old" });
+  await vi.advanceTimersByTimeAsync(2_000);
+  await settle();
+  expect(videoIds(host)).toEqual([other.id]);
+  expect(kept.take()).toMatchObject({ items: [other], cursor: null });
+});
 
 for (const continuation of ["held", "failed"]) {
   test(`Home keeps the only listed shared video with the next page ${continuation}`, async () => {

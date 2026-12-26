@@ -4,7 +4,7 @@
 // session is known. Here only the community's settings are looked at: a
 // community without rewards is not asked for them.
 import type { EarlyReads } from "./early-read.ts";
-import { memberFetch, publicService } from "./member-service.ts";
+import { expectedCommunityId, memberFetch, publicService } from "./member-service.ts";
 
 /** Fetches the code of the page this address names beside the application's own,
  * and runs none of it. The build writes the names of the files on this script. */
@@ -34,8 +34,11 @@ const page = globalThis as { pirateEarlyReads?: EarlyReads };
 // The application was quicker, and has asked for itself.
 if (!page.pirateEarlyReads) {
   const reads: EarlyReads = (page.pirateEarlyReads = new Map());
-  // Entry must use the same origin even if the markup changes before it runs.
-  Object.defineProperty(reads, "publicService", { value: publicService || null });
+  // Keep the origin and community together even if the markup changes.
+  Object.defineProperties(reads, {
+    publicService: { value: publicService || null },
+    expectedCommunityId: { value: expectedCommunityId },
+  });
   const ask = (path: string, when?: Promise<unknown>) => {
     const stop = new AbortController();
     const state = { waits: !!when };
