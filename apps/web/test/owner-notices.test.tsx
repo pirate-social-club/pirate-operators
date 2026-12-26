@@ -140,12 +140,24 @@ test("owner bell shows words for known job failure reasons and keeps raw code fo
       job: "practice_cleanup",
       reason: "future_unmapped_code",
     },
+    {
+      kind: "site_job_failing",
+      id: "authority:1",
+      at: Date.now() - 300_000,
+      job: "authority",
+    },
+    {
+      kind: "site_job_failing",
+      id: "song_manifests:1",
+      at: Date.now() - 360_000,
+      job: "song_manifests",
+    },
   ];
   vi.stubGlobal("fetch", async () => Response.json({ items: reasonItems() }));
 
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
-  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(4));
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(6));
   const enTexts = Array.from(host.querySelectorAll("li"), (li) =>
     li.querySelector("span.flex-1")!.textContent!.trim(),
   );
@@ -154,6 +166,8 @@ test("owner bell shows words for known job failure reasons and keeps raw code fo
     "Removing old practice history isn’t working. The site keeps trying. The history retention setting is missing.",
     "Removing old practice history isn’t working. The site keeps trying. An unfinished take couldn’t be finished.",
     "Removing old practice history isn’t working. The site keeps trying. Reason: future_unmapped_code.",
+    "Reading the community from the chain isn’t working. The site keeps trying.",
+    "Recovering songs isn’t working. The site keeps trying.",
   ]);
   for (const text of enTexts.slice(0, 3)) {
     expect(text).not.toContain("practice_cleanup_");
@@ -165,15 +179,17 @@ test("owner bell shows words for known job failure reasons and keeps raw code fo
   host.replaceChildren();
   history.replaceState(null, "", "/?lang=ar");
   dispose = render(() => <LiveNotifications communityId={communityId} authorId={authorId} />, host);
-  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(4));
+  await vi.waitFor(() => expect(host.querySelectorAll("li").length).toBe(6));
   const arLabels = Array.from(host.querySelectorAll('li span[lang="ar"][dir="rtl"]'));
-  expect(arLabels.length).toBe(4);
+  expect(arLabels.length).toBe(6);
   const arTexts = arLabels.map((el) => el.textContent!.trim());
   expect(arTexts).toEqual([
     "مسح سجل التمرين القديم لا يعمل. يواصل الموقع المحاولة. محاولة غير مكتملة تفتقد تذكرتها أو أغنيتها.",
     "مسح سجل التمرين القديم لا يعمل. يواصل الموقع المحاولة. مدة الاحتفاظ بالسجل غير مضبوطة.",
     "مسح سجل التمرين القديم لا يعمل. يواصل الموقع المحاولة. تعذّر إنهاء محاولة غير مكتملة.",
     "مسح سجل التمرين القديم لا يعمل. يواصل الموقع المحاولة. السبب: future_unmapped_code.",
+    "قراءة المجتمع من السلسلة لا تعمل. يواصل الموقع المحاولة.",
+    "استعادة الأغاني لا تعمل. يواصل الموقع المحاولة.",
   ]);
   for (const text of arTexts.slice(0, 3)) {
     expect(text).not.toContain("practice_cleanup_");

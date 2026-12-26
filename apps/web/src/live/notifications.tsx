@@ -111,6 +111,8 @@ const jobReasons: Record<LocaleCode, MessageCatalog<JobReasonKey>> = {
   ar: jobReasonsAr,
 };
 
+const feminineJobsAr = new Set<MaintenanceJob>(["authority", "song_manifests"]);
+
 const siteJobNotice = (locale: LocaleCode, job: MaintenanceJob, reason?: string) => {
   const known =
     reason && Object.hasOwn(jobReasons[locale], reason)
@@ -118,8 +120,9 @@ const siteJobNotice = (locale: LocaleCode, job: MaintenanceJob, reason?: string)
       : undefined;
   if (locale === "ar") {
     const name = jobNames.ar[job] ?? "العمل في الخلفية";
+    const verb = feminineJobsAr.has(job) ? "لا تعمل" : "لا يعمل";
     const detail = reason ? ` ${known ?? `السبب: ${reason}.`}` : "";
-    return `${name} لا يعمل. يواصل الموقع المحاولة.${detail}`;
+    return `${name} ${verb}. يواصل الموقع المحاولة.${detail}`;
   }
   const name = jobNames.en[job] ?? "Background work";
   const detail = reason ? ` ${known ?? `Reason: ${reason}.`}` : "";
