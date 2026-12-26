@@ -218,6 +218,7 @@ async function startFixture(options: FixtureOptions = {}) {
         items: [
           {
             id: VIDEO_ID,
+            songPostId: POST_ID,
             authorId: AUTHOR_ID,
             songKey: SONG_KEY,
             songRevision: 1,

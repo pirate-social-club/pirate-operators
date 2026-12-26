@@ -3,7 +3,7 @@ import { publicReport } from "../../../../packages/community/public-report.ts";
 import { reportContent, shareCommunityLink } from "../shell/reference/community-more-menu.tsx";
 import type { PublicLivePostView, PublicSongView } from "../api-contract.ts";
 import { mediaClient, type MediaFeedItem } from "./client.ts";
-import { postsBySongKey, readSongIdentity, type SongIdentity } from "./feed-song.ts";
+import type { SongIdentity } from "./feed-song.ts";
 import type { AuthorJoin } from "../shell/decentralized-adapter.ts";
 import type { KeptFeed } from "./kept-feed.ts";
 import { MediaFeed, type FeedActivity } from "./MediaFeed.tsx";
@@ -46,9 +46,26 @@ export function HomeFeed(props: {
   const transport: typeof fetch = (input, init) =>
     (props.transport ?? fetch)(input, init);
   const client = mediaClient(() => "", transport);
-  const [identity, setIdentity] = createSignal<SongIdentity | null>(null);
+  type FeedSongModule = typeof import("./feed-song.ts");
+  const BYTES32 = /^0x[0-9a-f]{64}$/;
+  const [fallbackSong, setFallbackSong] = createSignal<{
+    readonly mod: FeedSongModule;
+    readonly identity: SongIdentity;
+  } | null>(null);
   const [localRefresh, setLocalRefresh] = createSignal(0);
-  const posts = createMemo(() => postsBySongKey(identity(), props.songs));
+  const songIds = createMemo(
+    () => new Set(props.songs.map((song) => song.manifest.postId)),
+  );
+  const legacyPosts = createMemo(() => {
+    const loaded = fallbackSong();
+    return loaded
+      ? loaded.mod.postsBySongKey(loaded.identity, props.songs)
+      : new Map<string, string>();
+  });
+  const directSongPostId = (item: MediaFeedItem) => {
+    const normalized = item.songPostId?.toLowerCase();
+    return normalized && BYTES32.test(normalized) ? normalized : undefined;
+  };
   const moderation = createVideoModeration({
     session: () => props.moderation,
     transport,
@@ -63,24 +80,33 @@ export function HomeFeed(props: {
   });
   let live = true;
   let taps = 0;
-  let reading: Promise<SongIdentity | null> | undefined;
+  let reading: Promise<ReadonlyMap<string, string>> | undefined;
   onCleanup(() => {
     live = false;
   });
-  /** Asked again after a failure, so one lost answer does not unlink every song. */
+  /** Fallback for older servers that omit `songPostId` on `/api/media/feed`.
+   * Loaded on demand so `viem` stays out of Home's initial bundle. */
   const identify = () =>
-    (reading ??= readSongIdentity(props.communityId, transport).then((found) => {
-      reading = undefined;
-      if (live) setIdentity(found);
-      return found;
-    }));
-  void identify();
+    (reading ??= import("./feed-song.ts").then(
+      async (mod) => {
+        const found = await mod.readSongIdentity(props.communityId, transport);
+        reading = undefined;
+        if (live && found) setFallbackSong({ mod, identity: found });
+        return found ? mod.postsBySongKey(found, props.songs) : new Map<string, string>();
+      },
+      () => {
+        reading = undefined;
+        return new Map<string, string>();
+      },
+    ));
 
   async function openSong(item: MediaFeedItem) {
     const tap = ++taps;
-    const known = posts().get(item.songKey);
-    const postId =
-      known ?? postsBySongKey(await identify(), props.songs).get(item.songKey);
+    const direct = directSongPostId(item);
+    const postId = direct
+      ? (songIds().has(direct) ? direct : undefined)
+      : (legacyPosts().get(item.songKey) ??
+          (await identify()).get(item.songKey));
     // Whoever has left, or tapped something else since, is not sent anywhere.
     if (!live || tap !== taps) return;
     props.navigate(postId ? `/#song-${postId}` : "/#/community");
@@ -93,7 +119,10 @@ export function HomeFeed(props: {
         live={broadcast()}
         liveHost={broadcast()?.authorId && props.authorOf?.(broadcast()!.authorId!)?.handle}
         linked={props.linked}
-        onItems={props.onItems}
+        onItems={(items) => {
+          props.onItems?.(items);
+          if (items.some((item) => !directSongPostId(item))) void identify();
+        }}
         authorOf={(item) => {
           const author = item.authorId && props.authorOf?.(item.authorId);
           if (!author || !author.handle) return undefined;
@@ -107,7 +136,10 @@ export function HomeFeed(props: {
         onShown={props.onShown}
         onMoving={props.onMoving}
         activities={(item) => {
-          const postId = posts().get(item.songKey);
+          const direct = directSongPostId(item);
+          const postId = direct
+            ? (songIds().has(direct) ? direct : undefined)
+            : legacyPosts().get(item.songKey);
           return postId ? props.activities(postId) : [];
         }}
         onSong={(item) => void openSong(item)}
