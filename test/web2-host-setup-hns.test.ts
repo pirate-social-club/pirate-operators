@@ -96,28 +96,45 @@ test("primary Handshake choices preserve one explicit origin without admitting i
     "site.localhost", "ab--c.hnstest", "site.xn--test", "site.hnstest:443", "https://site.hnstest"])
     assert.ok((await load({ hostname })).error, hostname);
   for (const change of [{ hostnameMode: true }, { hostnameMode: null }, { hostnameMode: "public-acme" },
-    { hnsHostname: hostname }, { hnsHostname: "other.hnstest" }, { ensName: "other.eth" },
-    { ensMirrorAdmissionFile: "/manual/admission" }, { primary }, { features: ["live"] }])
+    { hnsHostname: hostname }, { hnsHostname: "other.hnstest" }, { ensMirrorAdmissionFile: "/manual/admission" }, { primary }])
     assert.ok((await load(change)).error, JSON.stringify(change));
+  const both = { ensName: "other.eth", features: ["live"] };
+  for (const change of [{ hnsHostname: "other.hnstest" }, { ensMirrorAdmissionFile: "/manual/admission" }])
+    assert.deepEqual(await load({ ...both, ...change }), { error: "hns_primary_selection_invalid" });
+  for (const change of [{ primary }, { verified: true }])
+    assert.deepEqual(await load({ ...both, ...change }), { error: "choices_fields_invalid" });
+  assert.deepEqual(await load({ ...both, ensName: "other.example" }), { error: "choices_ens_name_invalid" });
+  assert.deepEqual(await load({ ...both, features: ["live", "live"] }), { error: "choices_features_invalid" });
+  assert.deepEqual(await load({ ensRpcUrl: "https://rpc.example" }), { error: "choices_ens_name_missing" });
   await writeFile(file, JSON.stringify(primaryChoice).replace("{", '{"hostname":"other.hnstest",'));
   assert.ok((await readChoices(file)).error);
 });
 
-test("primary Handshake choices stop the setup command before it takes the recognition file", async t => {
-  const base = await root(t), file = join(base, "choices.json"), marker = join(base, "recognition-key.json");
-  await writeFile(marker, "untouched", { mode: 0o600 });
-  await writeFile(file, JSON.stringify({ ...primaryChoice, recognition: { binding: join(base, "binding"), credentials: marker } }));
-  for (const args of [[], ["--names"], ["--approve", "1".repeat(64)], ["--stop-attended"]]) {
-    await assert.rejects(run("/usr/bin/python3", ["-I", "-B", program, file, ...args]),
-      (failure: { code: number; stderr: string; stdout: string }) => {
-        assert.equal(failure.code, 1);
-        assert.equal(failure.stdout, "");
-        assert.deepEqual(JSON.parse(failure.stderr), { error: "hns_primary_trust_unavailable" });
-        return true;
-      });
-    assert.equal(await readFile(marker, "utf8"), "untouched");
-  }
-});
+for (const [label, selection] of [
+  ["", {}],
+  [" with .eth only", { ensName: "other.eth" }],
+  [" with Live only", { features: ["live"] }],
+  [" with .eth and Live", { ensName: "other.eth", features: ["live"] }],
+] as const) {
+  test(`primary Handshake choices${label} stop the setup command before it takes the recognition file`, async t => {
+    const base = await root(t), file = join(base, "choices.json"), marker = join(base, "recognition-key.json");
+    const choices = { ...primaryChoice, ...selection, recognition: { binding: join(base, "binding"), credentials: marker } };
+    await writeFile(marker, "untouched", { mode: 0o600 });
+    await writeFile(file, JSON.stringify(choices));
+    assert.deepEqual(await readChoices(file), { ...choices, drawingSender: false, installDocker: false,
+      ports: { front: 8789, inner: 8790, upstream: 29443 } });
+    for (const args of [[], ["--names"], ["--approve", "1".repeat(64)], ["--stop-attended"]]) {
+      await assert.rejects(run("/usr/bin/python3", ["-I", "-B", program, file, ...args]),
+        (failure: { code: number; stderr: string; stdout: string }) => {
+          assert.equal(failure.code, 1);
+          assert.equal(failure.stdout, "");
+          assert.deepEqual(JSON.parse(failure.stderr), { error: "hns_primary_trust_unavailable" });
+          return true;
+        });
+      assert.equal(await readFile(marker, "utf8"), "untouched");
+    }
+  });
+}
 
 test("setup records, requests and shows the name only when it was chosen", async t => {
   const base = await root(t);
