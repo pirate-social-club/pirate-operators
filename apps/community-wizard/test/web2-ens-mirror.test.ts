@@ -2380,3 +2380,245 @@ test("origin mirror admission verifier marks its loopback client-config probe wi
   assert.equal(seenHeader, "1");
   assert.equal(result.state, "admitted");
 });
+
+// Offline failures to cover: authorizing the installed root instead of the
+// published one, stale or missing policy pins, identity drift, unresolved or
+// changed pointers, and writes crossing a timeout, failed save or restart.
+async function waitingPage(t: test.TestContext, create = false) {
+  const directory = await mkdtemp(join(tmpdir(), "ens-wait-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const fx = await makeFixtureArtifacts();
+  const { trust, privateKey } = makeTrustKeypair();
+  const a = fx.rootCid, b = fx.priorMirrorCid;
+  const ens = "community-test.eth", keyLabel = "community-listener";
+  const publisherCustody = { keyReference: "fixture", generation: 1, publisher: "0x" + "12".repeat(20) };
+  async function page(rootCid: string, label: string, changes: Partial<Web2EnsMirrorAdmission> = {}) {
+    const car = rootCid === a ? fx.car : new TextEncoder().encode("prior-mirror-v0");
+    const carFile = join(directory, label + ".car");
+    await writeFile(carFile, car, { mode: 0o600 });
+    const admission: Web2EnsMirrorAdmission = {
+      schema: "pirate.web2-ens-mirror-admission/1", installationId: INSTALLATION_ID,
+      canonicalOrigin: CANONICAL_ORIGIN, carFile,
+      receipt: { ...fx.receipt, rootCid, carSha256: createHash("sha256").update(car).digest("hex") },
+      ensConfig: { ens, keyLabel, rpcUrl: RPC_URL, ...(create && rootCid === a
+        ? { allowCreate: true } : { allowCreate: false, expectedIpns: fx.ipnsKey }) },
+      ...changes,
+    };
+    const admissionFile = join(directory, label + ".json");
+    const bytes = JSON.stringify(signRecord(admission, trust, privateKey));
+    await writeFile(admissionFile, bytes, { mode: 0o600 });
+    const policy = {
+      schema: "pirate.web2-runtime-binding-policy/1", installationId: INSTALLATION_ID,
+      origin: CANONICAL_ORIGIN, publisherCustody, generation: rootCid === a ? 1 : 2,
+      ensMirrorAdmissionSha256: createHash("sha256").update(bytes).digest("hex"),
+    } as Web2RuntimeBindingPolicy;
+    return { admission, car, admissionFile, policy: signRecord(policy, trust, privateKey) };
+  }
+  const first = await page(a, "a"), second = await page(b, "b");
+  const writes: string[] = [], reads: string[] = [], unexpected: string[] = [];
+  const remote = {
+    target: null as string | null, listed: [a, b], now: 1_765_000_000, key: !create,
+    unavailable: false, lease: true, onWrite: async (_root: string) => {},
+  };
+  const fetcher: typeof fetch = async (input) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const arg = url.searchParams.get("arg");
+    switch (url.pathname) {
+      case "/api/v0/key/list":
+        return Response.json({ Keys: remote.key ? [{ Name: keyLabel, Id: fx.ipnsKey }] : [] });
+      case "/api/v0/key/gen":
+        if (remote.key || arg !== keyLabel) break;
+        remote.key = true;
+        return Response.json({ Name: keyLabel, Id: fx.ipnsKey });
+      case "/api/v0/pin/ls":
+        return filebasePinLs(url, [a, b]);
+      case "/api/v0/name/resolve":
+        if (arg !== "/ipns/" + fx.ipnsKey || url.searchParams.get("nocache") !== "true") break;
+        reads.push(remote.target ?? "unresolved");
+        if (remote.unavailable) return new Response(null, { status: 503 });
+        return remote.target ? Response.json({ Path: "/ipfs/" + remote.target }) : filebaseUnresolved();
+      case "/api/v0/name/publish": {
+        if (!arg?.startsWith("/ipfs/") || url.searchParams.get("key") !== keyLabel) break;
+        const root = arg.slice(6);
+        writes.push(root);
+        await remote.onWrite(root);
+        remote.target = root;
+        return Response.json({ Name: fx.ipnsKey, Value: arg });
+      }
+    }
+    unexpected.push(url.pathname);
+    throw new Error("unexpected_request");
+  };
+  t.after(() => { assert.deepEqual(unexpected, []); });
+  const open = (installed = second, retained = first) => {
+    const inputs = {
+      directory, ipnsCredential: makeIpnsCredential(SECRET_TOKEN), fetcher,
+      lease: { async assertHeld() { if (!remote.lease) throw new Error("lease_lost"); } },
+      clock: () => remote.now,
+      checkedListener: { receipt: installed.admission.receipt, loadCar: async () => installed.car },
+      ensConfig: installed.admission.ensConfig,
+      listenerPolicies: { trust, installed, retained },
+      mirrorAdmission: createOriginMirrorAdmissionVerifier({
+        transport: async () => Response.json({
+          schema: "pirate.community-client-config/1", canonicalOrigin: CANONICAL_ORIGIN,
+          communityId: COMMUNITY_ID, mirrors: remote.listed,
+        }),
+        readConfiguredMirrors: async () => [a, b],
+      }),
+    };
+    return createWeb2EnsMirrorSetup(inputs);
+  };
+  const publish = (setup: Awaited<ReturnType<typeof open>>, target = second) =>
+    setup.act("ens-publish", {
+      confirmPublish: true, expectedEns: ens, expectedRootCid: target.admission.receipt.rootCid,
+      expectedCarSha256: target.admission.receipt.carSha256,
+    }, fx.selection);
+  assert.equal((await publish(await open(first), first)).state, "published");
+  assert.deepEqual(writes, [a]);
+  remote.now += IPNS_REFRESH_INTERVAL_SECONDS;
+  reads.length = 0;
+  return { fx, a, b, open, publish, writes, reads, remote, first, second, page,
+    journal: () => readFile(join(directory, "web2-ens-mirror-original.json"), "utf8"),
+    policy: (body: Web2RuntimeBindingPolicy) => signRecord(body, trust, privateKey) };
+}
+
+test("a waiting page leaves the listed publication renewable across restart until confirmed", async (t) => {
+  const { fx, a, b, open, publish, writes, remote, second, policy } = await waitingPage(t, true);
+  remote.listed = [b];
+  assert.deepEqual(await (await open()).renewIfDue(), { outcome: "skipped", reason: "mirror_pending" });
+  assert.deepEqual(writes, [a]);
+  remote.listed = [a];
+  for (let day = 0; day < 9; day++) {
+    const setup = await open({ ...second, policy: policy({ ...second.policy.body, generation: 2 + day }) });
+    assert.equal((await setup.renewIfDue()).outcome, "renewed");
+    const view = await setup.read(fx.selection);
+    assert.equal(view.published?.rootCid, a);
+    assert.equal(view.published?.ipns, fx.ipnsKey);
+    assert.equal(view.checkedListener?.rootCid, b);
+    assert.equal(view.mirrorAdmission, "pending");
+    remote.now += IPNS_REFRESH_INTERVAL_SECONDS;
+  }
+  assert.deepEqual(writes, Array(10).fill(a));
+  remote.listed = [a, b];
+  assert.equal((await publish(await open())).state, "published");
+  remote.now += IPNS_REFRESH_INTERVAL_SECONDS;
+  remote.listed = [b];
+  assert.equal((await (await open()).renewIfDue()).outcome, "renewed");
+  assert.deepEqual(writes, [...Array(10).fill(a), b, b]);
+});
+
+test("waiting renewal and the confirmed switch need a fresh exact old target", async (t) => {
+  const { a, b, fx, remote, open, reads, writes, publish } = await waitingPage(t);
+  for (const target of [null, b, fx.activeMirrorCid, a]) {
+    remote.target = target;
+    remote.unavailable = target === a;
+    const setup = await open();
+    const before = reads.length;
+    assert.equal((await setup.renewIfDue()).outcome, "failed");
+    assert.ok(reads.length > before);
+    assert.equal((await publish(setup)).state, "unavailable");
+    assert.deepEqual(writes, [a]);
+    remote.now += IPNS_REFRESH_INTERVAL_SECONDS;
+  }
+  remote.unavailable = false;
+  assert.equal((await (await open()).renewIfDue()).outcome, "renewed");
+  assert.deepEqual(writes, [a, a]);
+});
+
+test("waiting renewal checks both policy pins, saved identity and the retained archive", async (t) => {
+  const { a, b, open, page, remote, first, second, writes, fx, policy } = await waitingPage(t);
+  const config = second.admission.ensConfig;
+  const old = first.policy.body;
+  for (const [installed, retained] of [
+    [await page(b, "other-name", { ensConfig: { ...config, ens: "other-test.eth" } }), first],
+    [await page(b, "other-key", { ensConfig: { ...config, expectedIpns: fx.otherIpnsKey } }), first],
+    [await page(b, "other-label", { ensConfig: { ...config, keyLabel: "other-label" } }), first],
+    [await page(b, "create", { ensConfig: { ...config, allowCreate: true } }), first],
+    [second, { ...first, policy: policy({ ...old, installationId: "different" }) }],
+    [second, { ...first, policy: policy({ ...old, origin: "https://other.invalid" }) }],
+    [second, await page(a, "other-community", {
+      receipt: { ...fx.receipt, expectedCommunityId: OTHER_COMMUNITY_ID },
+    })],
+    [second, { ...first, policy: policy({ ...old, ensMirrorAdmissionSha256: "0".repeat(64) }) }],
+    [second, { ...first, policy: policy({ ...old, publisherCustody: { ...old.publisherCustody!, generation: 2 } }) }],
+    [second, await page(a, "other-manifest", {
+      receipt: { ...fx.receipt, releaseManifestSha256: "e".repeat(64) },
+    })],
+    [{ ...second, policy: first.policy }, first],
+  ] as const) {
+    assert.notEqual((await (await open(installed, retained)).renewIfDue()).outcome, "renewed");
+  }
+  assert.equal((await (await open()).renewIfDue()).outcome, "renewed");
+  remote.now += IPNS_REFRESH_INTERVAL_SECONDS;
+  await writeFile(first.admission.carFile, "damaged");
+  assert.notEqual((await (await open()).renewIfDue()).outcome, "renewed");
+  await writeFile(first.admission.carFile, first.car);
+  const setup = await open();
+  await writeFile(first.admissionFile, "damaged");
+  assert.notEqual((await setup.renewIfDue()).outcome, "renewed");
+  assert.deepEqual(writes, [a, a]);
+});
+
+const hold = "ens_mirror_write_unconfirmed_check_provider";
+for (const failure of ["lost reply", "lost save"] as const) {
+  test(`a switch with a ${failure} cannot revert to the old page after restart`, async (t) => {
+    const { a, b, open, publish, writes, remote, journal } = await waitingPage(t);
+    remote.onWrite = async (root) => {
+      remote.target = root;
+      if (failure === "lost reply") throw new Error("timeout");
+      remote.lease = false;
+    };
+    const setup = await open();
+    await assert.rejects(publish(setup), new RegExp(hold));
+    remote.lease = true;
+    remote.onWrite = async () => {};
+    const evidence = await journal();
+    assert.ok(evidence.includes(b) && evidence.includes(a) && !evidence.includes(SECRET_TOKEN));
+    for (const target of [null, a, b]) {
+      remote.target = target;
+      const next = await open();
+      assert.deepEqual(await next.renewIfDue(), { outcome: "skipped", reason: hold });
+      await assert.rejects(publish(next), new RegExp(hold));
+      assert.equal(await journal(), evidence);
+    }
+    assert.deepEqual(writes, [a, b]);
+  });
+}
+
+test("a late renewal holds a conflicting switch even after same-target recovery", async (t) => {
+  const { a, open, publish, remote, writes, first } = await waitingPage(t);
+  const old = await open(first), stale = await open();
+  let late!: () => void;
+  remote.onWrite = async (root) => {
+    late = () => { remote.target = root; };
+    throw new Error("timeout");
+  };
+  assert.equal((await old.renewIfDue()).outcome, "failed");
+  remote.onWrite = async () => {};
+  await assert.rejects(publish(stale), /unconfirmed|changed/);
+  await assert.rejects(publish(await open()), new RegExp(hold));
+  remote.now += IPNS_REFRESH_INTERVAL_SECONDS;
+  assert.equal((await (await open()).renewIfDue()).outcome, "renewed");
+  await assert.rejects(publish(await open()), new RegExp(hold));
+  late();
+  assert.deepEqual(writes, [a, a, a]);
+});
+
+test("a second opener cannot cross an in-flight renewal and a settled write releases its hold", async (t) => {
+  const { a, b, open, publish, remote, writes, first } = await waitingPage(t);
+  let enter!: () => void, finish!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  const resume = new Promise<void>((resolve) => { finish = resolve; });
+  remote.onWrite = async () => { enter(); await resume; };
+  const renewing = (await open(first)).renewIfDue();
+  await entered;
+  remote.onWrite = async () => {};
+  try {
+    await assert.rejects(publish(await open()), new RegExp(hold));
+  } finally {
+    finish();
+    await renewing;
+  }
+  assert.equal((await publish(await open())).state, "published");
+  assert.deepEqual(writes, [a, a, b]);
+});
