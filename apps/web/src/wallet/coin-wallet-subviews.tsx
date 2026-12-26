@@ -115,7 +115,7 @@ export function CoinWalletSubviews(props: CoinWalletSubviewsProps) {
       props.walletAddress,
       coinAddress,
       props.coinSendStorage,
-    ).activePress !== null;
+    ).unfinalized !== null;
 
   return (
     <Switch>

@@ -1,5 +1,6 @@
 // Browser HTTP client, per-device storage, validation, and formatting for
-// community coin OneAtATime sending and coin-scoped Very palm verification.
+// stateless community coin OneAtATime sending (SIMPLER.md rules 1 to 17)
+// and coin-scoped Very palm verification.
 // Only the community's own coin; ETH, USDm, and Swap stay off here.
 import type { VerificationIntent } from "../../../../packages/rewards/contracts.ts";
 import type { LocaleCode } from "../locale.ts";
@@ -7,11 +8,14 @@ import { coinWalletMessage } from "./established/coin-wallet-locale.ts";
 
 export const ZERO_HASH =
   "0x0000000000000000000000000000000000000000000000000000000000000000";
+export const MAX_PRIOR_NOT_SENT = 10;
+
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
+const DIGITS_RE = /^\d{1,30}$/;
 const WHOLE_INT_RE = /^[1-9]\d*$/;
-const STORAGE_PREFIX = "pirate.coin-send.v1";
+const STORAGE_PREFIX = "pirate.coin-send.v2";
 
 export interface CoinSendCall {
   readonly to: string;
@@ -19,48 +23,135 @@ export interface CoinSendCall {
   readonly data: string;
 }
 
-export type CoinSendStatusKind = "checking" | "sent" | "not_sent" | "unclear";
-
-export interface CoinSendRecordView {
-  readonly press: string;
-  readonly status: CoinSendStatusKind;
-  readonly chainId: number;
-  readonly contract: string;
-  readonly line: string;
-  readonly wallet: string;
+export interface CoinSendPriorEntry {
+  readonly what: string;
   readonly to: string;
   readonly amount: number;
-  readonly before: string;
-  readonly what: string;
   readonly until: number;
-  readonly calls: readonly CoinSendCall[];
-  readonly txHash: string | null;
-  readonly sentAt: number | null;
-  readonly resultBlock: string | null;
-  readonly finalized: boolean;
-  readonly changedFrom: "sent" | "not_sent" | "unclear" | null;
 }
 
-export interface CoinSendUnseenView {
+export interface CoinSendCheckTarget {
   readonly what: string;
-  readonly to: string | null;
-  readonly amount: number | null;
-  readonly at: number;
-  readonly txHash: string;
-  readonly blockNumber: string;
-  readonly unclear?: boolean;
+  readonly before: string;
+  readonly until: number;
+  readonly to: string;
+  readonly amount: number;
 }
+
+export type CoinSendPaymentSnapshot =
+  | {
+      readonly status: "sent";
+      readonly finalized: boolean;
+      readonly what: string;
+      readonly before?: string;
+      readonly until?: number;
+      readonly to: string;
+      readonly amount: number;
+      readonly at: number;
+      readonly txHash: string;
+      readonly blockNumber: string;
+    }
+  | {
+      readonly status: "unclear";
+      readonly finalized: true;
+      readonly what: string;
+      readonly txHash: string | null;
+      readonly blockNumber: string;
+      readonly at: number | null;
+    }
+  | {
+      readonly status: "checking";
+      readonly finalized: false;
+      readonly waitingForFinality?: boolean;
+      readonly what: string;
+      readonly blockNumber: string;
+    };
+
+export type CoinSendPressOutcome =
+  | CoinSendPaymentSnapshot
+  | {
+      readonly status: "not_sent";
+      readonly finalized: boolean;
+      readonly what: string;
+      readonly lastHash: string;
+    }
+  | {
+      readonly status: "replaced";
+      readonly finalized: boolean;
+      readonly what: string;
+      readonly lastHash: string;
+      readonly replacedBy:
+        | Extract<CoinSendPaymentSnapshot, { status: "sent" | "unclear" }>
+        | { readonly status: "none"; readonly lastHash: string };
+    };
 
 export interface CoinSendStatusResponse {
   readonly chainId: number;
   readonly contract: string;
   readonly line: string;
-  readonly open: CoinSendRecordView | null;
-  readonly press: CoinSendRecordView | null;
-  readonly recent: readonly CoinSendRecordView[];
+  readonly blockNumber: string;
+  readonly blockHash: string;
+  readonly blockTime: number;
   readonly lastHash: string;
-  readonly last: CoinSendUnseenView | null;
+  readonly check?: CoinSendPressOutcome;
+  readonly head?:
+    | { readonly kind: "ready" }
+    | { readonly kind: "none" }
+    | { readonly kind: "prior_went"; readonly payment: CoinSendPaymentSnapshot }
+    | { readonly kind: "unseen"; readonly payment: CoinSendPaymentSnapshot };
+  readonly finalizedNotSent?: readonly string[];
 }
+
+export type CoinSendPrepareResponse =
+  | {
+      readonly kind: "prepared";
+      readonly chainId: number;
+      readonly contract: string;
+      readonly line: string;
+      readonly blockNumber: string;
+      readonly blockHash: string;
+      readonly blockTime: number;
+      readonly wallet: string;
+      readonly to: string;
+      readonly amount: number;
+      readonly before: string;
+      readonly what: string;
+      readonly until: number;
+      readonly nonce: string;
+      readonly calls: readonly CoinSendCall[];
+    }
+  | {
+      readonly kind: "prior_went";
+      readonly chainId: number;
+      readonly contract: string;
+      readonly line: string;
+      readonly blockNumber: string;
+      readonly blockHash: string;
+      readonly blockTime: number;
+      readonly lastHash: string;
+      readonly payment: CoinSendPaymentSnapshot;
+    }
+  | {
+      readonly kind: "unseen";
+      readonly chainId: number;
+      readonly contract: string;
+      readonly line: string;
+      readonly blockNumber: string;
+      readonly blockHash: string;
+      readonly blockTime: number;
+      readonly lastHash: string;
+      readonly payment: CoinSendPaymentSnapshot;
+    }
+  | {
+      readonly kind: "none";
+      readonly chainId: number;
+      readonly contract: string;
+      readonly line: string;
+      readonly blockNumber: string;
+      readonly blockHash: string;
+      readonly blockTime: number;
+      readonly lastHash: string;
+    };
 
 export interface CoinPalmOpenResponse {
   readonly alreadyScanned: boolean;
@@ -82,18 +173,20 @@ export interface CoinDeliverResponse {
   readonly ready: { readonly coins: number; readonly moreTomorrow: boolean } | null;
 }
 
-export interface ActiveCoinPressRecovery {
-  readonly press: string;
-  readonly to: string;
-  readonly amount: number;
+export interface StoredCoinPress {
   readonly what: string;
   readonly before: string;
   readonly until: number;
+  readonly to: string;
+  readonly amount: number;
+  readonly reported: "checking" | "sent";
 }
 
 export interface StoredCoinSendState {
   readonly seen: string;
-  readonly activePress: ActiveCoinPressRecovery | null;
+  readonly maxBlock: string;
+  readonly unfinalized: StoredCoinPress | null;
+  readonly priorNotSent: readonly CoinSendPriorEntry[];
 }
 
 export interface CoinSendStorageLike {
@@ -177,11 +270,17 @@ export function formatCoinSendTime(
   return locale === "ar" ? `${dayPart}، ${clock}` : `${dayPart}, ${clock}`;
 }
 
-export function newCoinSendPressId(): string {
-  if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
-    return `send-${crypto.randomUUID()}`;
+/** Rule 8 + Rule 16: generates 6 random bytes (`0x` + 12 hex chars) per review. */
+export function newCoinSendNonce(): string {
+  const bytes = new Uint8Array(6);
+  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+    crypto.getRandomValues(bytes);
+  } else {
+    for (let i = 0; i < 6; i++) {
+      bytes[i] = Math.floor(Math.random() * 256);
+    }
   }
-  return `send-${Date.now()}-${Math.random().toString(16).slice(2, 12)}`;
+  return `0x${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`;
 }
 
 function storageKey(wallet: string, coinAddress: string): string {
@@ -197,35 +296,69 @@ function defaultStorage(): CoinSendStorageLike | null {
   return null;
 }
 
-function validRecovery(raw: unknown): ActiveCoinPressRecovery | null {
+function validStoredPress(raw: unknown): StoredCoinPress | null {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
   const r = raw as Record<string, unknown>;
   if (
-    typeof r.press !== "string" ||
-    !r.press ||
-    typeof r.to !== "string" ||
-    !ADDRESS_RE.test(r.to) ||
-    typeof r.amount !== "number" ||
-    !Number.isSafeInteger(r.amount) ||
-    r.amount < 1 ||
     typeof r.what !== "string" ||
     !BYTES32_RE.test(r.what) ||
     typeof r.before !== "string" ||
     !BYTES32_RE.test(r.before) ||
     typeof r.until !== "number" ||
     !Number.isSafeInteger(r.until) ||
-    r.until < 1
+    r.until < 1 ||
+    typeof r.to !== "string" ||
+    !ADDRESS_RE.test(r.to) ||
+    typeof r.amount !== "number" ||
+    !Number.isSafeInteger(r.amount) ||
+    r.amount < 1 ||
+    (r.reported !== "checking" && r.reported !== "sent")
   ) {
     return null;
   }
   return {
-    press: r.press,
-    to: r.to.toLowerCase(),
-    amount: r.amount,
     what: r.what.toLowerCase(),
     before: r.before.toLowerCase(),
     until: r.until,
+    to: r.to.toLowerCase(),
+    amount: r.amount,
+    reported: r.reported,
   };
+}
+
+function validPriorList(raw: unknown): CoinSendPriorEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CoinSendPriorEntry[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw) {
+    if (out.length >= MAX_PRIOR_NOT_SENT) break;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const r = entry as Record<string, unknown>;
+    if (
+      typeof r.what !== "string" ||
+      !BYTES32_RE.test(r.what) ||
+      typeof r.to !== "string" ||
+      !ADDRESS_RE.test(r.to) ||
+      typeof r.amount !== "number" ||
+      !Number.isSafeInteger(r.amount) ||
+      r.amount < 1 ||
+      typeof r.until !== "number" ||
+      !Number.isSafeInteger(r.until) ||
+      r.until < 1
+    ) {
+      continue;
+    }
+    const w = r.what.toLowerCase();
+    if (seen.has(w)) continue;
+    seen.add(w);
+    out.push({
+      what: w,
+      to: r.to.toLowerCase(),
+      amount: r.amount,
+      until: r.until,
+    });
+  }
+  return out;
 }
 
 export function readStoredCoinSend(
@@ -233,7 +366,12 @@ export function readStoredCoinSend(
   coinAddress: string,
   storage: CoinSendStorageLike | null = defaultStorage(),
 ): StoredCoinSendState {
-  const empty: StoredCoinSendState = { seen: ZERO_HASH, activePress: null };
+  const empty: StoredCoinSendState = {
+    seen: ZERO_HASH,
+    maxBlock: "0",
+    unfinalized: null,
+    priorNotSent: [],
+  };
   if (!storage) return empty;
   try {
     const raw = storage.getItem(storageKey(wallet, coinAddress));
@@ -243,8 +381,13 @@ export function readStoredCoinSend(
       typeof parsed.seen === "string" && BYTES32_RE.test(parsed.seen)
         ? parsed.seen.toLowerCase()
         : ZERO_HASH;
-    const activePress = validRecovery(parsed.activePress);
-    return { seen, activePress };
+    const maxBlock =
+      typeof parsed.maxBlock === "string" && DIGITS_RE.test(parsed.maxBlock)
+        ? parsed.maxBlock
+        : "0";
+    const unfinalized = validStoredPress(parsed.unfinalized);
+    const priorNotSent = validPriorList(parsed.priorNotSent);
+    return { seen, maxBlock, unfinalized, priorNotSent };
   } catch {
     return empty;
   }
@@ -260,7 +403,7 @@ export function writeStoredCoinSend(
   try {
     storage.setItem(storageKey(wallet, coinAddress), JSON.stringify(state));
   } catch {
-    // Private browsing or quota full; in-memory state still works for this session.
+    // Private browsing or quota full; in-memory state keeps working for this tab.
   }
 }
 
@@ -320,8 +463,10 @@ async function postCoinJson<T>(input: {
 export function fetchCoinSendStatus(input: {
   readonly account: string;
   readonly csrf: string;
-  readonly press?: string;
-  readonly recovery?: Omit<ActiveCoinPressRecovery, "press">;
+  readonly shown: string;
+  readonly minBlock?: string;
+  readonly check?: CoinSendCheckTarget;
+  readonly priorWhats?: readonly CoinSendPriorEntry[];
   readonly signal?: AbortSignal;
   readonly fetcher?: typeof fetch;
 }): Promise<CoinApiResult<CoinSendStatusResponse>> {
@@ -330,8 +475,14 @@ export function fetchCoinSendStatus(input: {
     account: input.account,
     csrf: input.csrf,
     body: {
-      ...(input.press ? { press: input.press } : {}),
-      ...(input.recovery ? { recovery: input.recovery } : {}),
+      shown: input.shown,
+      ...(input.minBlock && input.minBlock !== "0"
+        ? { minBlock: input.minBlock }
+        : {}),
+      ...(input.check ? { check: input.check } : {}),
+      ...(input.priorWhats && input.priorWhats.length > 0
+        ? { priorWhats: input.priorWhats }
+        : {}),
     },
     signal: input.signal,
     fetcher: input.fetcher,
@@ -341,28 +492,30 @@ export function fetchCoinSendStatus(input: {
 export function postCoinSendPress(input: {
   readonly account: string;
   readonly csrf: string;
-  readonly press: string;
   readonly to: string;
   readonly amount: number;
-  readonly seen: string;
-  readonly recovery?: {
-    readonly what: string;
-    readonly before: string;
-    readonly until: number;
-  };
+  readonly shown: string;
+  readonly nonce: string;
+  readonly minBlock?: string;
+  readonly priorWhats?: readonly CoinSendPriorEntry[];
   readonly signal?: AbortSignal;
   readonly fetcher?: typeof fetch;
-}): Promise<CoinApiResult<CoinSendRecordView>> {
-  return postCoinJson<CoinSendRecordView>({
+}): Promise<CoinApiResult<CoinSendPrepareResponse>> {
+  return postCoinJson<CoinSendPrepareResponse>({
     path: "/api/coin/send/press",
     account: input.account,
     csrf: input.csrf,
     body: {
-      press: input.press,
       to: input.to,
       amount: input.amount,
-      seen: input.seen,
-      ...(input.recovery ? { recovery: input.recovery } : {}),
+      shown: input.shown,
+      nonce: input.nonce,
+      ...(input.minBlock && input.minBlock !== "0"
+        ? { minBlock: input.minBlock }
+        : {}),
+      ...(input.priorWhats && input.priorWhats.length > 0
+        ? { priorWhats: input.priorWhats }
+        : {}),
     },
     signal: input.signal,
     fetcher: input.fetcher,

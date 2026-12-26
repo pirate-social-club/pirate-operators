@@ -144,6 +144,55 @@ test("live status locale switches to Arabic only for explicit ?lang=ar", () => {
     coinWalletMessage("ar", "unclearSendLine", { tx: "0x1234…abcd" }),
     "المعاملة \u20680x1234…abcd\u2069",
   );
+  assert.equal(
+    coinWalletMessage("en", "checkingSendStill"),
+    "Still checking. You can close this.",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "checkingSendStill"),
+    "ما زال التحقّق جارياً. يمكنك إغلاق هذه النافذة.",
+  );
+  assert.equal(
+    coinWalletMessage("en", "unclearBlockLine", { block: "155" }),
+    "Block 155",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "unclearBlockLine", { block: "155" }),
+    "الكتلة \u2068155\u2069",
+  );
+  assert.equal(
+    coinWalletMessage("en", "notSentHeadGone"),
+    "Your earlier send didn’t go through.",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "notSentHeadGone"),
+    "لم يكتمل إرسالك السابق.",
+  );
+  assert.equal(
+    coinWalletMessage("en", "readyNow", { amount: "2,000", symbol: "HARBOR" }),
+    "2,000 $HARBOR ready now.",
+  );
+  assert.equal(
+    coinWalletMessage("ar", "readyNow", { amount: "2,000", symbol: "HARBOR" }),
+    "\u20682,000 $HARBOR\u2069 جاهزة الآن.",
+  );
+  assert.equal(
+    coinWalletMessage("en", "sendDeliverySlowWithCoins", {
+      amount: "2,000",
+      symbol: "HARBOR",
+    }),
+    "Bringing your earned coins is taking longer. You can send up to 2,000 $HARBOR in your wallet now.",
+  );
+  assert.ok(
+    coinWalletMessage("ar", "sendDeliverySlowWithCoins", {
+      amount: "2,000",
+      symbol: "HARBOR",
+    }).includes("\u20682,000 $HARBOR\u2069"),
+  );
+  assert.ok(coinWalletMessage("en", "sendDeliverySlow").length > 0);
+  assert.ok(coinWalletMessage("ar", "sendDeliverySlow").length > 0);
+  assert.ok(coinWalletMessage("en", "sendWaitPriorFinal").length > 0);
+  assert.ok(coinWalletMessage("ar", "sendWaitPriorFinal").length > 0);
   assert.equal(coinWeekDays("en").length, 7);
   assert.equal(coinWeekDays("ar").length, 7);
   assert.ok(accountRestrictedSentence("ar").trim().length > 0);

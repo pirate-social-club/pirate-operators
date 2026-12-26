@@ -68,6 +68,7 @@ test("OneAtATime contract resolution and send helpers refuse mainnet uncondition
         line: coinSendLine("harbor"),
         before: zeroHash,
         until: 1_800_000_120,
+        nonce: "0x112233445566",
         calls: [],
       }),
     /coin_mainnet_refused/,

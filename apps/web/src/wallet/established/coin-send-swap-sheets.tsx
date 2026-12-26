@@ -63,7 +63,8 @@ export interface CoinSendSettledProps {
 }
 
 export interface CoinSendUnclearProps {
-  readonly txHash: string;
+  readonly txHash: string | null;
+  readonly blockNumber?: string;
 }
 
 export interface CoinSendSheetProps {
@@ -82,10 +83,13 @@ export interface CoinSendSheetProps {
   readonly settled?: CoinSendSettledProps | null;
   readonly unclear?: CoinSendUnclearProps | null;
   readonly notSentAmount?: number;
+  readonly notSentMessage?: string;
+  readonly checkingSlow?: boolean;
   readonly notice?: string;
   readonly submitting?: boolean;
-  /** Daily transfer cap for the community coin; when below available, shown under Amount. */
+  /** Daily transfer cap or wallet-ready amount for the community coin; when below available, shown under Amount. */
   readonly readyToday?: number;
+  readonly readyReason?: "ok" | "daily_cap" | "empty" | "paused";
   readonly senderAddress?: string;
   readonly forceMobile?: boolean;
   readonly locale?: LocaleCode;
@@ -422,7 +426,14 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                     )}
                     role={overDailyLimit() ? "alert" : undefined}
                   >
-                    {t("readyToday", { amount: formatWholeCoins(props.readyToday!) })}
+                    {props.readyReason === "paused" ||
+                    props.readyReason === "empty"
+                      ? t("readyNow", {
+                          amount: formatWholeCoins(props.readyToday!),
+                        })
+                      : t("readyToday", {
+                          amount: formatWholeCoins(props.readyToday!),
+                        })}
                   </p>
                 </Show>
 
@@ -517,7 +528,11 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
               <div class="flex flex-col gap-5 py-2" data-coin-send-state="checking" role="status">
                 <ErrorState
                   centered
-                  description={t("checkingSendLine")}
+                  description={
+                    props.checkingSlow
+                      ? t("checkingSendStill")
+                      : t("checkingSendLine")
+                  }
                   headingLevel="h2"
                   title={t("checkingSend")}
                   tone="waiting"
@@ -589,12 +604,15 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
               <div class="flex flex-col gap-5 py-2" data-coin-send-state="not-sent">
                 <ErrorState
                   centered
-                  description={t("notSentLine", {
-                    amount: formatWholeCoins(
-                      props.notSentAmount || typedAmount(),
-                    ),
-                    symbol: selectedToken().symbol,
-                  })}
+                  description={
+                    props.notSentMessage ||
+                    t("notSentLine", {
+                      amount: formatWholeCoins(
+                        props.notSentAmount || typedAmount(),
+                      ),
+                      symbol: selectedToken().symbol,
+                    })
+                  }
                   headingLevel="h2"
                   title={t("notSent")}
                   tone="recoverable"
@@ -627,13 +645,19 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                 <div
                   class="flex flex-col gap-5 py-2"
                   data-coin-send-state="unclear"
-                  data-coin-send-tx={item().txHash}
+                  data-coin-send-tx={item().txHash ?? ""}
                 >
                   <ErrorState
                     centered
-                    description={t("unclearSendLine", {
-                      tx: shortAddress(item().txHash),
-                    })}
+                    description={
+                      item().txHash
+                        ? t("unclearSendLine", {
+                            tx: shortAddress(item().txHash!),
+                          })
+                        : t("unclearBlockLine", {
+                            block: item().blockNumber ?? "",
+                          })
+                    }
                     headingLevel="h2"
                     title={t("unclearSend")}
                     tone="recoverable"
@@ -642,23 +666,23 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                     <Button
                       class="w-full"
                       onClick={() => {
-                        if (props.onUnclearNewSend) props.onUnclearNewSend();
-                        else setLocalStep("details");
-                      }}
-                      size="lg"
-                    >
-                      {t("newSend")}
-                    </Button>
-                    <Button
-                      class="w-full"
-                      onClick={() => {
                         if (props.onUnclearDone) props.onUnclearDone();
                         else props.onClose?.();
                       }}
                       size="lg"
-                      variant="outline"
                     >
                       {t("done")}
+                    </Button>
+                    <Button
+                      class="w-full"
+                      onClick={() => {
+                        if (props.onUnclearNewSend) props.onUnclearNewSend();
+                        else setLocalStep("details");
+                      }}
+                      size="lg"
+                      variant="outline"
+                    >
+                      {t("newSend")}
                     </Button>
                   </div>
                 </div>

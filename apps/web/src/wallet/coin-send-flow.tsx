@@ -51,9 +51,11 @@ export function CoinSendFlow(props: CoinSendFlowProps) {
       <Show when={step() !== "closed"}>
         <CoinSendSheet
           amount={props.controller.amount()}
+          checkingSlow={props.controller.checkingSlow()}
           earlier={props.controller.earlier()}
           locale={props.locale}
           notSentAmount={props.controller.notSentAmount()}
+          notSentMessage={props.controller.notSentMessage() || undefined}
           notice={props.controller.notice()}
           onAmountChange={props.controller.setAmount}
           onBackToDetails={props.controller.backToDetails}
@@ -67,6 +69,7 @@ export function CoinSendFlow(props: CoinSendFlowProps) {
           onTryAgain={props.controller.tryAgainAfterNotSent}
           onUnclearDone={props.controller.markUnclearSeenAndDone}
           onUnclearNewSend={props.controller.markUnclearSeenAndNewSend}
+          readyReason={props.wallet.ready?.reason}
           readyToday={readyToday()}
           senderAddress={props.walletAddress}
           settled={props.controller.settled()}

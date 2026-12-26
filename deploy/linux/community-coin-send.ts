@@ -1,7 +1,8 @@
-// Host-side controller and site-socket handlers for OneAtATime coin sending.
-// Kept separate from community-coin-site-handlers.ts so sending evolves cleanly
-// beside the base coin service. Only the community's own coin; never ETH, USDm, or Swap.
-import { isAddress, zeroAddress, type Address, type Hex } from "viem";
+// Stateless host-side controller and site-socket handlers for OneAtATime coin
+// sending (SIMPLER.md rules 1 to 17). Keeps no send table, no queue, and no
+// periodic timer — only delivery of earned coins (with a short time limit) and
+// per-member request rate limits. Only the community's own coin; never ETH, USDm, or Swap.
+import { isAddress, zeroAddress, zeroHash, type Address, type Hex } from "viem";
 import {
   CommunityError,
   exact,
@@ -10,16 +11,19 @@ import {
 } from "../../packages/community/common.ts";
 import type { CoinNetworkName } from "../../packages/community-coin/network.ts";
 import {
-  COIN_SEND_RECHECK_INTERVAL_MS,
-  CoinSendBook,
-  type CoinSendRecovery,
-  type CoinSendStatusRecovery,
+  COIN_SEND_DELIVERY_TIMEOUT_MS,
+  COIN_SEND_MAX_PRIOR_WHATS,
+  CoinSendError,
+  checkCoinSend,
+  normalizeCoinSendNonce,
+  prepareCoinSend,
+  type CoinSendCheckTarget,
+  type CoinSendPriorEntry,
 } from "../../packages/community-coin/send.ts";
 import { resolveOneAtATimeAddress } from "../../packages/community-coin/send-abi.ts";
 import type { createCoinDeliveryController } from "./community-coin-delivery.ts";
 import {
   createMemberRateLimiter,
-  isCoinNetworkUnavailable,
   type CoinProgramPort,
   type MemberRateLimit,
 } from "./community-coin-port.ts";
@@ -37,7 +41,7 @@ export const COIN_SEND_STATUS_RATE_LIMIT: MemberRateLimit = {
 
 const LOWER_ADDRESS_RE = /^0x[0-9a-f]{40}$/;
 const BYTES32_RE = /^0x[0-9a-f]{64}$/i;
-const PRESS_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+const DIGITS_RE = /^\d{1,30}$/;
 
 function requireMember(value: unknown): Address {
   if (
@@ -57,13 +61,6 @@ function normalizeAddress(value: unknown, code = "address_invalid"): Address {
   const lower = value.toLowerCase() as Address;
   if (lower === zeroAddress) throw new CommunityError(code, 400);
   return lower;
-}
-
-function requirePress(value: unknown): string {
-  if (typeof value !== "string" || !PRESS_RE.test(value)) {
-    throw new CommunityError("press_invalid", 400);
-  }
-  return value;
 }
 
 function requireBytes32(value: unknown, code: string): Hex {
@@ -86,28 +83,44 @@ function parseWholeCoinAmount(value: unknown): number {
   return n;
 }
 
-function parsePressRecovery(raw: unknown): CoinSendRecovery {
-  const rec = object(raw);
-  exact(rec, ["what", "before", "until"]);
-  const what = requireBytes32(rec.what, "invalid_json");
-  const before = requireBytes32(rec.before, "invalid_json");
+function parseOptionalMinBlock(value: unknown): bigint | undefined {
+  if (value === undefined) return undefined;
   insist(
-    typeof rec.until === "number" &&
-      Number.isSafeInteger(rec.until) &&
-      rec.until >= 1,
+    typeof value === "string" && DIGITS_RE.test(value),
     "invalid_json",
     400,
   );
-  return { what, before, until: rec.until as number };
+  return BigInt(value as string);
 }
 
-function parseStatusRecovery(raw: unknown): CoinSendStatusRecovery {
+function parsePriorWhats(raw: unknown): CoinSendPriorEntry[] {
+  if (raw === undefined) return [];
+  insist(Array.isArray(raw), "invalid_json", 400);
+  insist(raw.length <= COIN_SEND_MAX_PRIOR_WHATS, "invalid_json", 400);
+  return (raw as unknown[]).map((entry) => {
+    const rec = object(entry);
+    exact(rec, ["what", "to", "amount", "until"]);
+    const what = requireBytes32(rec.what, "invalid_json");
+    const to = normalizeAddress(rec.to);
+    const amount = parseWholeCoinAmount(rec.amount);
+    insist(
+      typeof rec.until === "number" &&
+        Number.isSafeInteger(rec.until) &&
+        rec.until >= 1,
+      "invalid_json",
+      400,
+    );
+    return { what, to, amount, until: rec.until as number };
+  });
+}
+
+function parseCheckTarget(raw: unknown): CoinSendCheckTarget {
   const rec = object(raw);
-  exact(rec, ["to", "amount", "what", "before", "until"]);
-  const to = normalizeAddress(rec.to);
-  const amount = parseWholeCoinAmount(rec.amount);
+  exact(rec, ["what", "before", "until", "to", "amount"]);
   const what = requireBytes32(rec.what, "invalid_json");
   const before = requireBytes32(rec.before, "invalid_json");
+  const to = normalizeAddress(rec.to);
+  const amount = parseWholeCoinAmount(rec.amount);
   insist(
     typeof rec.until === "number" &&
       Number.isSafeInteger(rec.until) &&
@@ -115,7 +128,7 @@ function parseStatusRecovery(raw: unknown): CoinSendStatusRecovery {
     "invalid_json",
     400,
   );
-  return { to, amount, what, before, until: rec.until as number };
+  return { what, before, until: rec.until as number, to, amount };
 }
 
 export interface CoinSendSession {
@@ -128,15 +141,13 @@ export interface CoinSendControllerInputs {
   readonly chainId: number;
   readonly communityId: Hex;
   readonly clock: () => number;
-  readonly nowMs?: () => number;
   readonly isClosed: () => boolean;
   readonly enqueue: <T>(fn: () => Promise<T>) => Promise<T>;
   readonly existingSession: () => Promise<CoinSendSession | null>;
   readonly delivery: ReturnType<typeof createCoinDeliveryController>;
   readonly oneAtATimeAddress?: Address;
-  readonly recheckIntervalMs?: number;
-  readonly recheckMaxRows?: number;
-  readonly recheckMaxMs?: number;
+  readonly deliveryTimeoutMs?: number;
+  readonly prunedFinalBlocks?: bigint;
   readonly pressRateLimit?: MemberRateLimit;
   readonly statusRateLimit?: MemberRateLimit;
 }
@@ -146,27 +157,13 @@ export interface CoinSendController {
     pathname: string,
     body: Record<string, unknown>,
   ): Promise<Record<string, unknown> | null>;
-  recheckOnView(
-    storage: CoinStorageHandle,
-    program: CoinProgramPort,
-    member: Address,
-    wallet: Address,
-  ): Promise<void>;
-  recheckAllNow(): Promise<number>;
-  startPeriodicRecheck(): void;
-  stop(): void;
-  waitForIdle(): Promise<void>;
 }
 
-/** Coordinates OneAtATime member coin sends, on-view re-checking, and the
- * five-minute background re-check loop until results rest on a finalized block.
- * Chain RPC calls run outside the shared enqueue lock, periodic rechecks yield
- * immediately to member requests, and per-member press/status calls are rate-limited. */
+/** Stateless site-socket controller for OneAtATime coin sending. */
 export function createCoinSendController(
   input: CoinSendControllerInputs,
 ): CoinSendController {
   const communityId = input.communityId.toLowerCase() as Hex;
-  const intervalMs = input.recheckIntervalMs ?? COIN_SEND_RECHECK_INTERVAL_MS;
   const checkPressLimit = createMemberRateLimiter(
     input.pressRateLimit ?? COIN_SEND_PRESS_RATE_LIMIT,
     input.clock,
@@ -178,20 +175,7 @@ export function createCoinSendController(
     "coin_send_rate_limited",
   );
 
-  let cachedBook: {
-    db: CoinStorageHandle["db"];
-    coin: Address;
-    contract: Address;
-    book: CoinSendBook;
-  } | null = null;
-  let timer: ReturnType<typeof setInterval> | null = null;
-  let activeRecheck: Promise<unknown> | null = null;
-  let memberRequestsInFlight = 0;
-
-  function openBook(
-    storage: CoinStorageHandle,
-    program: CoinProgramPort,
-  ): CoinSendBook {
+  function sendConfigOf(program: CoinProgramPort) {
     const coin = program.coin();
     if (coin?.state !== "live") {
       throw new CommunityError("coin_not_live", 409);
@@ -205,80 +189,17 @@ export function createCoinSendController(
       input.chainId,
       input.oneAtATimeAddress ?? program.oneAtATimeAddress,
     );
-    const coinAddr = coin.coin.toLowerCase() as Address;
-    if (
-      cachedBook &&
-      cachedBook.db === storage.db &&
-      cachedBook.coin === coinAddr &&
-      cachedBook.contract === contract
-    ) {
-      return cachedBook.book;
-    }
-    const book = new CoinSendBook(storage.db, {
+    return {
       chainId: input.chainId,
       communityId,
       contract,
-      coin: coinAddr,
+      coin: coin.coin.toLowerCase() as Address,
       chain: sendChain,
       clock: input.clock,
-      serialize: (fn) => input.enqueue(() => Promise.resolve(fn())),
-    });
-    cachedBook = { db: storage.db, coin: coinAddr, contract, book };
-    return book;
-  }
-
-  function hasMemberSendsTable(db: CoinStorageHandle["db"]): boolean {
-    const row = db
-      .prepare(
-        "select 1 as yes from sqlite_schema where type = 'table' and name = 'member_sends'",
-      )
-      .get();
-    return row !== undefined;
-  }
-
-  async function runPeriodicTick(): Promise<number> {
-    if (input.isClosed() || memberRequestsInFlight > 0) return 0;
-    const session = await input.existingSession().catch(() => null);
-    if (!session || session.program.coin()?.state !== "live") return 0;
-    if (!session.program.sendChain) return 0;
-    if (!hasMemberSendsTable(session.storage.db)) return 0;
-    const book = openBook(session.storage, session.program);
-    // Avoid entering the queue or making any RPC call when nothing waits on finality.
-    if (!book.hasUnfinalized()) return 0;
-    const res = await book.recheckAllUnfinalized({
-      ...(input.recheckMaxRows !== undefined
-        ? { maxRows: input.recheckMaxRows }
+      ...(input.prunedFinalBlocks !== undefined
+        ? { prunedFinalBlocks: input.prunedFinalBlocks }
         : {}),
-      ...(input.recheckMaxMs !== undefined
-        ? { maxMs: input.recheckMaxMs }
-        : {}),
-      ...(input.nowMs ? { nowMs: input.nowMs } : {}),
-      shouldYield: () => input.isClosed() || memberRequestsInFlight > 0,
-    });
-    return res.checked;
-  }
-
-  function startPeriodicRecheck(): void {
-    if (timer !== null || input.isClosed() || intervalMs <= 0) return;
-    timer = setInterval(() => {
-      if (input.isClosed() || activeRecheck || memberRequestsInFlight > 0) {
-        return;
-      }
-      activeRecheck = runPeriodicTick()
-        .catch(() => 0)
-        .finally(() => {
-          activeRecheck = null;
-        });
-    }, intervalMs);
-    timer.unref?.();
-  }
-
-  function stop(): void {
-    if (timer !== null) {
-      clearInterval(timer);
-      timer = null;
-    }
-    cachedBook = null;
+    };
   }
 
   return {
@@ -288,54 +209,66 @@ export function createCoinSendController(
           "communityId",
           "member",
           "wallet",
-          "press",
           "to",
           "amount",
-          "seen",
+          "shown",
+          "nonce",
         ];
-        if (Object.hasOwn(body, "recovery")) allowed.push("recovery");
+        if (Object.hasOwn(body, "minBlock")) allowed.push("minBlock");
+        if (Object.hasOwn(body, "priorWhats")) allowed.push("priorWhats");
         exact(body, allowed);
         const member = requireMember(body.member);
         const wallet = normalizeAddress(body.wallet);
-        const press = requirePress(body.press);
         const to = normalizeAddress(body.to);
         if (to === wallet) throw new CommunityError("address_invalid", 400);
         const amount = parseWholeCoinAmount(body.amount);
-        const seen = requireBytes32(body.seen, "seen_invalid");
-        const recovery =
-          body.recovery === undefined
-            ? undefined
-            : parsePressRecovery(body.recovery);
+        const shown = requireBytes32(body.shown, "seen_invalid");
+        insist(typeof body.nonce === "string", "nonce_invalid", 400);
+        const nonce = normalizeCoinSendNonce(body.nonce as string);
+        const minBlock = parseOptionalMinBlock(body.minBlock);
+        const priorWhats = parsePriorWhats(body.priorWhats);
 
         checkPressLimit(member);
+        if (input.isClosed()) throw new CommunityError("coin_unavailable", 503);
 
-        memberRequestsInFlight++;
-        try {
-          const session = await input.existingSession();
-          if (!session || session.program.coin()?.state !== "live") {
-            throw new CommunityError("coin_not_live", 409);
-          }
-          const { storage, program } = session;
-          const book = openBook(storage, program);
-          const record = await book.press(
-            {
-              member,
-              wallet,
-              press,
-              to,
-              amount,
-              seen,
-              ...(recovery ? { recovery } : {}),
-            },
-            async (m, w, coinAmount) => {
-              const already = await program.onChainCoinBalance(w);
-              if (already >= coinAmount) return false;
-              return await input.enqueue(async () => {
-                const checked = program.checkedWallet(m);
-                if (!checked) throw new CommunityError("palm_scan_needed", 409);
-                if (checked.toLowerCase() !== w) {
-                  throw new CommunityError("wallet_changed", 409);
-                }
+        const session = await input.existingSession();
+        if (!session || session.program.coin()?.state !== "live") {
+          throw new CommunityError("coin_not_live", 409);
+        }
+        const { storage, program } = session;
+        const config = sendConfigOf(program);
+
+        const result = await prepareCoinSend(
+          config,
+          {
+            member,
+            wallet,
+            to,
+            amount,
+            shown,
+            nonce,
+            ...(minBlock !== undefined ? { minBlock } : {}),
+            ...(priorWhats.length > 0 ? { priorWhats } : {}),
+          },
+          async (m, w, coinAmount) => {
+            const already = await program.onChainCoinBalance(w);
+            if (already >= coinAmount) return false;
+            const checked = program.checkedWallet(m);
+            if (!checked) throw new CommunityError("palm_scan_needed", 409);
+            if (checked.toLowerCase() !== w) {
+              throw new CommunityError("wallet_changed", 409);
+            }
+            const limitMs = Math.max(
+              1,
+              input.deliveryTimeoutMs ?? COIN_SEND_DELIVERY_TIMEOUT_MS,
+            );
+            let timer: ReturnType<typeof setTimeout> | undefined;
+            let timedOut = false;
+            // Rule 11: bound waiting for delivery without aborting an in-flight
+            // Ledger transaction; if slow, offer what is already in the wallet.
+            const deliveryWork = input
+              .enqueue(async () => {
+                if (timedOut || input.isClosed()) return;
                 await input.delivery.bringOnChain(
                   storage,
                   program,
@@ -343,85 +276,79 @@ export function createCoinSendController(
                   w,
                   coinAmount,
                 );
-                return true;
+              })
+              .catch((error) => {
+                if (timedOut) return;
+                throw error;
               });
-            },
-          );
-          return record as unknown as Record<string, unknown>;
-        } finally {
-          memberRequestsInFlight--;
-        }
+            const timeoutWork = new Promise<"slow">((resolve) => {
+              timer = setTimeout(() => {
+                timedOut = true;
+                resolve("slow");
+              }, limitMs);
+              timer.unref?.();
+            });
+            try {
+              const outcome = await Promise.race([
+                deliveryWork.then(() => "done" as const),
+                timeoutWork,
+              ]);
+              if (outcome === "slow") {
+                const currentOnChain = await program
+                  .onChainCoinBalance(w)
+                  .catch(() => already);
+                throw new CoinSendError("delivery_slow", 503, {
+                  onChainCoins: currentOnChain,
+                });
+              }
+              return true;
+            } finally {
+              if (timer !== undefined) clearTimeout(timer);
+            }
+          },
+        );
+        return result as unknown as Record<string, unknown>;
       }
 
       if (pathname === "/v1/coin-send/status") {
         const allowed = ["communityId", "member", "wallet"];
-        if (Object.hasOwn(body, "press")) allowed.push("press");
-        if (Object.hasOwn(body, "recovery")) allowed.push("recovery");
+        if (Object.hasOwn(body, "shown")) allowed.push("shown");
+        if (Object.hasOwn(body, "minBlock")) allowed.push("minBlock");
+        if (Object.hasOwn(body, "check")) allowed.push("check");
+        if (Object.hasOwn(body, "priorWhats")) allowed.push("priorWhats");
         exact(body, allowed);
         const member = requireMember(body.member);
         const wallet = normalizeAddress(body.wallet);
-        const press =
-          body.press === undefined ? undefined : requirePress(body.press);
-        const recovery =
-          body.recovery === undefined
-            ? undefined
-            : parseStatusRecovery(body.recovery);
-        if (recovery && !press) {
-          throw new CommunityError("press_invalid", 400);
-        }
+        const shown =
+          body.shown === undefined
+            ? zeroHash
+            : requireBytes32(body.shown, "seen_invalid");
+        const minBlock = parseOptionalMinBlock(body.minBlock);
+        const check =
+          body.check === undefined ? undefined : parseCheckTarget(body.check);
+        const priorWhats = parsePriorWhats(body.priorWhats);
 
         checkStatusLimit(member);
+        if (input.isClosed()) throw new CommunityError("coin_unavailable", 503);
 
-        memberRequestsInFlight++;
-        try {
-          const session = await input.existingSession();
-          if (!session || session.program.coin()?.state !== "live") {
-            throw new CommunityError("coin_not_live", 409);
-          }
-          const book = openBook(session.storage, session.program);
-          const view = await book.status({
-            member,
-            wallet,
-            ...(press ? { press } : {}),
-            ...(recovery ? { recovery } : {}),
-          });
-          return view as unknown as Record<string, unknown>;
-        } finally {
-          memberRequestsInFlight--;
+        const session = await input.existingSession();
+        if (!session || session.program.coin()?.state !== "live") {
+          throw new CommunityError("coin_not_live", 409);
         }
+        const config = sendConfigOf(session.program);
+
+        const view = await checkCoinSend(config, {
+          member,
+          wallet,
+          shown,
+          ...(minBlock !== undefined ? { minBlock } : {}),
+          ...(check ? { check } : {}),
+          ...(priorWhats.length > 0 ? { priorWhats } : {}),
+        });
+        return view as unknown as Record<string, unknown>;
       }
 
       return null;
-    },
-
-    async recheckOnView(storage, program, member, wallet) {
-      if (input.isClosed() || !program.sendChain) return;
-      if (program.coin()?.state !== "live") return;
-      if (!hasMemberSendsTable(storage.db)) return;
-      const book = openBook(storage, program);
-      if (!book.hasUnfinalized(member, wallet)) return;
-      memberRequestsInFlight++;
-      try {
-        await book.recheckUnfinalizedFor(member, wallet);
-      } catch (error) {
-        if (!isCoinNetworkUnavailable(error)) {
-          // Never degrade member/view when shutdown is starting either.
-          if (input.isClosed()) return;
-          throw error;
-        }
-      } finally {
-        memberRequestsInFlight--;
-      }
-    },
-
-    async recheckAllNow() {
-      return await runPeriodicTick();
-    },
-
-    startPeriodicRecheck,
-    stop,
-    async waitForIdle() {
-      await activeRecheck?.catch(() => {});
     },
   };
 }

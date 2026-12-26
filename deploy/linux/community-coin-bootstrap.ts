@@ -64,7 +64,7 @@ export interface CommunityPackageCoin {
   socketRetryInitialMs?: number;
   socketRetryMaxMs?: number;
   oneAtATimeAddress?: Address;
-  sendRecheckIntervalMs?: number;
+  sendDeliveryTimeoutMs?: number;
   veryAppId?: string;
   veryProvider?: RewardVerificationProvider;
   veryEndpoints?: VeryEndpoints;
@@ -332,8 +332,8 @@ export async function openInstalledCommunityCoin(
     ...(coin.oneAtATimeAddress
       ? { oneAtATimeAddress: coin.oneAtATimeAddress }
       : {}),
-    ...(coin.sendRecheckIntervalMs !== undefined
-      ? { sendRecheckIntervalMs: coin.sendRecheckIntervalMs }
+    ...(coin.sendDeliveryTimeoutMs !== undefined
+      ? { sendDeliveryTimeoutMs: coin.sendDeliveryTimeoutMs }
       : {}),
     ...(coin.veryAppId ? { veryAppId: coin.veryAppId } : {}),
     ...(coin.veryProvider ? { veryProvider: coin.veryProvider } : {}),

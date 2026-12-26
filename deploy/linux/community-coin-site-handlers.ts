@@ -355,11 +355,6 @@ export function createCommunityCoinSiteDispatcher(
         const scanned = checkedWallet !== null;
         const history = program.history(member);
 
-        // Re-check any unfinalized coin sends for this member on view.
-        if (input.coinSend) {
-          await input.coinSend.recheckOnView(storage, program, member, wallet);
-        }
-
         // Always answer what is stored locally; degrade chain fields to null
         // when the network does not answer in time or comparison fails.
         // localBalance is omitted so an old copy never shows a stale balance.

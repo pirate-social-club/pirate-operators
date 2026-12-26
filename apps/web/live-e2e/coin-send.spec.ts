@@ -1,6 +1,6 @@
-// Live browser E2E for Part 4a community coin Send states (Earlier send,
-// Checking this send, Sent, Not sent) on phone and desktop, English and Arabic
-// RTL, with real localStorage seen/recovery persistence and zero ETH/USDm/Swap.
+// Live browser E2E for Part 4a stateless community coin Send states (Earlier
+// send, Checking this send, Sent, Not sent, Unclear) on phone and desktop,
+// English and Arabic RTL, with real localStorage persistence and zero ETH/USDm/Swap.
 import { expect, test, type Page } from "@playwright/test";
 import { serveCapabilities } from "./capabilities-fixture.ts";
 import { noHorizontalOverflow } from "./community-controls.ts";
@@ -12,10 +12,15 @@ const rewardsAddress = "0x" + "d".repeat(40);
 const contractAddress = "0x9e3ae9b3ab4ad142add0ad05d3a44cd715e7c830";
 const recipientAddress = "0x7a3f00000000000000000000000000000000c21d";
 const pictureHash = "f".repeat(64);
+const zeroHash = "0x" + "0".repeat(64);
 const lineHash = "0x" + "1".repeat(64);
 const whatEarlier = "0x" + "a".repeat(64);
 const whatChecking = "0x" + "b".repeat(64);
 const txHash = "0x" + "e".repeat(64);
+const blockHash150 = "0x" + "5".repeat(64);
+const blockHash151 = "0x" + "6".repeat(64);
+const blockHash152 = "0x" + "7".repeat(64);
+const storageKey = `pirate.coin-send.v2:${address}:${coinAddress}`;
 
 const coinCapability = {
   name: "Harbor Lights",
@@ -103,25 +108,6 @@ for (const [width, height] of [
     let balance = 48_000;
     let phase: "earlier" | "checking" | "sent" = "earlier";
     const nowSec = Math.floor(Date.now() / 1000);
-    const openPress = {
-      press: "e2e-press-1",
-      status: "checking",
-      chainId: 6343,
-      contract: contractAddress,
-      line: lineHash,
-      wallet: address,
-      to: recipientAddress,
-      amount: 5_000,
-      before: whatEarlier,
-      what: whatChecking,
-      until: nowSec + 120,
-      calls: [],
-      txHash: null,
-      sentAt: null,
-      resultBlock: null,
-      finalized: false,
-      changedFrom: null,
-    };
 
     await page.route(origin + "/api/coin/**", async (route) => {
       const url = new URL(route.request().url());
@@ -145,18 +131,26 @@ for (const [width, height] of [
               chainId: 6343,
               contract: contractAddress,
               line: lineHash,
-              open: null,
-              press: null,
-              recent: [],
+              blockNumber: "150",
+              blockHash: blockHash150,
+              blockTime: nowSec,
               lastHash: whatEarlier,
-              last: {
-                what: whatEarlier,
-                to: recipientAddress,
-                amount: 5_000,
-                at: nowSec,
-                txHash,
-                blockNumber: "150",
+              head: {
+                kind: "unseen",
+                payment: {
+                  status: "sent",
+                  finalized: true,
+                  what: whatEarlier,
+                  before: zeroHash,
+                  until: nowSec + 120,
+                  to: recipientAddress,
+                  amount: 5_000,
+                  at: nowSec,
+                  txHash,
+                  blockNumber: "150",
+                },
               },
+              finalizedNotSent: [],
             },
           });
         }
@@ -166,37 +160,39 @@ for (const [width, height] of [
               chainId: 6343,
               contract: contractAddress,
               line: lineHash,
-              open: openPress,
-              press: openPress,
-              recent: [openPress],
+              blockNumber: "151",
+              blockHash: blockHash151,
+              blockTime: nowSec + 2,
               lastHash: whatEarlier,
-              last: null,
+              check: {
+                status: "checking",
+                finalized: false,
+                what: whatChecking,
+                blockNumber: "151",
+              },
             },
           });
         }
-        const donePress = {
-          ...openPress,
-          status: "sent",
-          txHash,
-          sentAt: nowSec,
-          resultBlock: "151",
-        };
         return route.fulfill({
           json: {
             chainId: 6343,
             contract: contractAddress,
             line: lineHash,
-            open: null,
-            press: donePress,
-            recent: [donePress],
+            blockNumber: "152",
+            blockHash: blockHash152,
+            blockTime: nowSec + 4,
             lastHash: whatChecking,
-            last: {
+            check: {
+              status: "sent",
+              finalized: true,
               what: whatChecking,
+              before: whatEarlier,
+              until: nowSec + 120,
               to: recipientAddress,
               amount: 5_000,
-              at: nowSec,
+              at: nowSec + 4,
               txHash,
-              blockNumber: "151",
+              blockNumber: "152",
             },
           },
         });
@@ -237,20 +233,51 @@ for (const [width, height] of [
 
     // New send marks seen in localStorage and opens coin-only Send form (no USDm/ETH).
     await dialog.getByRole("button", { name: "New send", exact: true }).click();
-    await expect(dialog.getByRole("button", { name: "Next", exact: true })).toBeDisabled();
+    await expect(
+      dialog.getByRole("button", { name: "Next", exact: true }),
+    ).toBeDisabled();
     await expect(dialog.getByText("USDm")).toHaveCount(0);
     await expect(dialog.getByText("Choose token")).toHaveCount(0);
 
-    // Close form, simulate open checking send from another device -> Checking this send.
-    await page.keyboard.press("Escape");
-    await expect(dialog).toHaveCount(0);
+    // Reload with an in-flight press persisted in localStorage -> reopens in Checking this send.
+    await page.evaluate(
+      ({ key, what, before, to, until }) => {
+        window.localStorage.setItem(
+          key,
+          JSON.stringify({
+            seen: before,
+            maxBlock: "150",
+            unfinalized: {
+              what,
+              before,
+              until,
+              to,
+              amount: 5_000,
+              reported: "checking",
+            },
+            priorNotSent: [],
+          }),
+        );
+      },
+      {
+        key: storageKey,
+        what: whatChecking,
+        before: whatEarlier,
+        to: recipientAddress,
+        until: nowSec + 120,
+      },
+    );
     phase = "checking";
+    await page.reload();
+    await page.getByRole("button", { name: /HARBOR/ }).click();
     await page.getByRole("button", { name: "Send", exact: true }).click();
     await expect(
       dialog.getByRole("heading", { name: "Checking this send", exact: true }),
     ).toBeVisible();
     await expect(
-      dialog.getByText("Takes up to 2 minutes. You can close this.", { exact: true }),
+      dialog.getByText("Takes up to 2 minutes. You can close this.", {
+        exact: true,
+      }),
     ).toBeVisible();
     await expect(
       dialog
@@ -288,25 +315,6 @@ test("coin Send Not sent state renders in Arabic RTL with ?lang=ar", async ({
 
   let statusCalls = 0;
   const nowSec = Math.floor(Date.now() / 1000);
-  const openPress = {
-    press: "e2e-ar-1",
-    status: "checking",
-    chainId: 6343,
-    contract: contractAddress,
-    line: lineHash,
-    wallet: address,
-    to: recipientAddress,
-    amount: 5_000,
-    before: "0x" + "0".repeat(64),
-    what: whatChecking,
-    until: nowSec + 120,
-    calls: [],
-    txHash: null,
-    sentAt: null,
-    resultBlock: null,
-    finalized: false,
-    changedFrom: null,
-  };
 
   await page.route(origin + "/api/coin/**", async (route) => {
     const url = new URL(route.request().url());
@@ -331,11 +339,16 @@ test("coin Send Not sent state renders in Arabic RTL with ?lang=ar", async ({
             chainId: 6343,
             contract: contractAddress,
             line: lineHash,
-            open: openPress,
-            press: openPress,
-            recent: [openPress],
-            lastHash: "0x" + "0".repeat(64),
-            last: null,
+            blockNumber: "151",
+            blockHash: blockHash151,
+            blockTime: nowSec,
+            lastHash: zeroHash,
+            check: {
+              status: "checking",
+              finalized: false,
+              what: whatChecking,
+              blockNumber: "151",
+            },
           },
         });
       }
@@ -344,16 +357,49 @@ test("coin Send Not sent state renders in Arabic RTL with ?lang=ar", async ({
           chainId: 6343,
           contract: contractAddress,
           line: lineHash,
-          open: null,
-          press: { ...openPress, status: "not_sent" },
-          recent: [{ ...openPress, status: "not_sent" }],
-          lastHash: "0x" + "0".repeat(64),
-          last: null,
+          blockNumber: "152",
+          blockHash: blockHash152,
+          blockTime: nowSec + 125,
+          lastHash: zeroHash,
+          check: {
+            status: "not_sent",
+            finalized: false,
+            what: whatChecking,
+            lastHash: zeroHash,
+          },
         },
       });
     }
     return route.fulfill({ status: 404, json: { error: "not_found" } });
   });
+
+  await page.addInitScript(
+    ({ key, what, before, to, until }) => {
+      window.localStorage.setItem(
+        key,
+        JSON.stringify({
+          seen: before,
+          maxBlock: "150",
+          unfinalized: {
+            what,
+            before,
+            until,
+            to,
+            amount: 5_000,
+            reported: "checking",
+          },
+          priorNotSent: [],
+        }),
+      );
+    },
+    {
+      key: storageKey,
+      what: whatChecking,
+      before: zeroHash,
+      to: recipientAddress,
+      until: nowSec + 120,
+    },
+  );
 
   await page.goto(origin + "/wallet?lang=ar");
   await page.getByRole("button", { name: /HARBOR/ }).click();
@@ -391,32 +437,13 @@ test("coin Send Not sent state renders in Arabic RTL with ?lang=ar", async ({
 });
 
 for (const lang of ["en", "ar"] as const) {
-  test(`coin Send unclear state renders in ${lang} at 390 px, keeps unseen on Escape, and unlocks on confirm`, async ({
+  test(`coin Send unclear state renders in ${lang} at 390 px with Done above New send, keeps unseen on Escape, and unlocks on confirm`, async ({
     page,
   }) => {
     await page.setViewportSize({ width: 390, height: 844 });
     await setupCoinPage(page);
 
     const nowSec = Math.floor(Date.now() / 1000);
-    const unclearPress = {
-      press: `e2e-unclear-${lang}`,
-      status: "unclear",
-      chainId: 6343,
-      contract: contractAddress,
-      line: lineHash,
-      wallet: address,
-      to: recipientAddress,
-      amount: 5_000,
-      before: "0x" + "0".repeat(64),
-      what: whatChecking,
-      until: nowSec - 10,
-      calls: [],
-      txHash,
-      sentAt: nowSec - 60,
-      resultBlock: "155",
-      finalized: true,
-      changedFrom: null,
-    };
 
     await page.route(origin + "/api/coin/**", async (route) => {
       const url = new URL(route.request().url());
@@ -439,19 +466,22 @@ for (const lang of ["en", "ar"] as const) {
             chainId: 6343,
             contract: contractAddress,
             line: lineHash,
-            open: null,
-            press: null,
-            recent: [unclearPress],
+            blockNumber: "155",
+            blockHash: blockHash152,
+            blockTime: nowSec,
             lastHash: whatChecking,
-            last: {
-              what: whatChecking,
-              to: null,
-              amount: null,
-              at: nowSec - 60,
-              txHash,
-              blockNumber: "155",
-              unclear: true,
+            head: {
+              kind: "unseen",
+              payment: {
+                status: "unclear",
+                finalized: true,
+                what: whatChecking,
+                txHash,
+                blockNumber: "155",
+                at: nowSec - 60,
+              },
             },
+            finalizedNotSent: [],
           },
         });
       }
@@ -461,7 +491,10 @@ for (const lang of ["en", "ar"] as const) {
     await page.goto(origin + (lang === "ar" ? "/wallet?lang=ar" : "/wallet"));
     await page.getByRole("button", { name: /HARBOR/ }).click();
     await page
-      .getByRole("button", { name: lang === "ar" ? "إرسال" : "Send", exact: true })
+      .getByRole("button", {
+        name: lang === "ar" ? "إرسال" : "Send",
+        exact: true,
+      })
       .click();
 
     const dialog = page.getByRole("dialog");
@@ -475,19 +508,34 @@ for (const lang of ["en", "ar"] as const) {
       dialog.getByRole("heading", { name: heading, exact: true }),
     ).toBeVisible();
     await expect(dialog.getByText(txLine, { exact: true })).toBeVisible();
+
+    // Done is the primary blue button above New send (DECISION.md).
+    const unclearButtons = dialog.locator(
+      '[data-coin-send-state="unclear"] button',
+    );
+    await expect(unclearButtons).toHaveCount(2);
+    await expect(unclearButtons.nth(0)).toHaveText(
+      lang === "ar" ? "تم" : "Done",
+    );
+    await expect(unclearButtons.nth(1)).toHaveText(
+      lang === "ar" ? "إرسال جديد" : "New send",
+    );
     await noHorizontalOverflow(page);
 
     // Escape dismisses without confirming -> reopening still shows unclear.
     await page.keyboard.press("Escape");
     await expect(dialog).toHaveCount(0);
     await page
-      .getByRole("button", { name: lang === "ar" ? "إرسال" : "Send", exact: true })
+      .getByRole("button", {
+        name: lang === "ar" ? "إرسال" : "Send",
+        exact: true,
+      })
       .click();
     await expect(
       dialog.getByRole("heading", { name: heading, exact: true }),
     ).toBeVisible();
 
-    // Confirming with New send marks seen and opens the Send form!
+    // Confirming with New send marks seen and opens the Send form.
     await dialog
       .getByRole("button", {
         name: lang === "ar" ? "إرسال جديد" : "New send",

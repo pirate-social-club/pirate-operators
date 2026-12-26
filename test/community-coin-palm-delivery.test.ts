@@ -60,11 +60,11 @@ import {
   coinPalmSubjectHash,
 } from "../packages/community-coin/palm.ts";
 import {
+  type ChainBlockRef,
   type CoinSendChain,
-  type FinalizedBlockInfo,
+  type InspectWentResult,
   type OneAtATimeLook,
   type WentTransferLog,
-  type WentTxCheck,
 } from "../packages/community-coin/send.ts";
 import {
   ONE_AT_A_TIME_TESTNET_ADDRESS,
@@ -123,7 +123,7 @@ interface SimBlock {
   }[];
 }
 
-class PretendWorld implements CoinSendChain {
+class PretendWorld {
   readonly net = { ...networks.test, starters: [STARTER_ADDR] };
   readonly chainId = TEST_CHAIN_ID;
   ceiling = 1_000_000;
@@ -263,69 +263,90 @@ class PretendWorld implements CoinSendChain {
     return { txHash, block: next };
   }
 
-  async look(
-    _contract: Address,
-    account: Address,
-    line: Hex,
-    what: Hex,
-    blockNumber?: bigint,
-  ): Promise<OneAtATimeLook> {
-    if (this.rpcFails) throw new Error("HTTP request failed");
-    const acc = account.toLowerCase();
-    const ln = line.toLowerCase();
-    const w = what.toLowerCase();
-    const maxBlock = blockNumber ?? this.head.number;
-    let tip = this.blocks[0]!;
-    let last: Hex = zeroHash;
-    let lastAt = 0n;
-    let at = 0n;
-    for (const b of this.blocks) {
-      if (b.number > maxBlock) break;
-      tip = b;
-      for (const e of b.entries) {
-        if (e.account === acc && e.line === ln) {
-          last = e.what;
-          lastAt = b.number;
-          if (w !== zeroHash && e.what === w) at = b.number;
-        }
-      }
-    }
-    return { last, lastAt, at, number: tip.number, time: tip.time };
-  }
-
-  async inspectWent(
-    _contract: Address,
-    _coin: Address,
-    account: Address,
-    line: Hex,
-    what: Hex,
-    blockNumber: bigint,
-  ): Promise<WentTxCheck | null> {
-    const block = this.blocks.find((b) => b.number === blockNumber);
-    if (!block) return null;
-    const entry = block.entries.find(
-      (e) =>
-        e.account === account.toLowerCase() &&
-        e.line === line.toLowerCase() &&
-        e.what === what.toLowerCase(),
-    );
-    if (!entry) return null;
+  toSendChain(): CoinSendChain {
+    const self = this;
     return {
-      txHash: entry.txHash,
-      blockNumber: block.number,
-      blockHash: block.hash,
-      blockTime: block.time,
-      coinTransfers: entry.coinTransfers,
-      ok: entry.ok,
+      chainId: self.chainId,
+      async block(ref): Promise<ChainBlockRef | null> {
+        if (self.rpcFails) throw new Error("HTTP request failed");
+        if (ref === "finalized") return null;
+        if (ref === "latest") {
+          const b = self.head;
+          return { number: b.number, hash: b.hash, time: b.time };
+        }
+        const b = self.blocks.find((x) => x.number === ref);
+        return b ? { number: b.number, hash: b.hash, time: b.time } : null;
+      },
+      async lookAtBlock(
+        _contract: Address,
+        account: Address,
+        line: Hex,
+        what: Hex,
+        blockRef: ChainBlockRef,
+      ): Promise<OneAtATimeLook | null> {
+        if (self.rpcFails) throw new Error("HTTP request failed");
+        const target = self.blocks.find(
+          (b) =>
+            b.number === blockRef.number &&
+            b.hash.toLowerCase() === blockRef.hash.toLowerCase(),
+        );
+        if (!target) return null;
+        const acc = account.toLowerCase();
+        const ln = line.toLowerCase();
+        const w = what.toLowerCase();
+        let last: Hex = zeroHash;
+        let lastAt = 0n;
+        let at = 0n;
+        for (const b of self.blocks) {
+          if (b.number > target.number) break;
+          for (const e of b.entries) {
+            if (e.account === acc && e.line === ln) {
+              last = e.what;
+              lastAt = b.number;
+              if (w !== zeroHash && e.what === w) at = b.number;
+            }
+          }
+        }
+        return {
+          last,
+          lastAt,
+          at,
+          number: target.number,
+          time: target.time,
+        };
+      },
+      async inspectWent(
+        _contract: Address,
+        _coin: Address,
+        account: Address,
+        line: Hex,
+        what: Hex,
+        blockNumber: bigint,
+      ): Promise<InspectWentResult> {
+        const block = self.blocks.find((b) => b.number === blockNumber);
+        if (!block) return { kind: "missing" };
+        const entry = block.entries.find(
+          (e) =>
+            e.account === account.toLowerCase() &&
+            e.line === line.toLowerCase() &&
+            e.what === what.toLowerCase(),
+        );
+        if (!entry) return { kind: "missing" };
+        return {
+          kind: "found",
+          check: {
+            txHash: entry.txHash,
+            blockNumber: block.number,
+            blockHash: block.hash,
+            blockTime: block.time,
+            before: entry.before,
+            until: entry.until,
+            coinTransfers: entry.coinTransfers,
+            ok: entry.ok,
+          },
+        };
+      },
     };
-  }
-
-  async blockHash(blockNumber: bigint): Promise<Hex | null> {
-    return this.blocks.find((b) => b.number === blockNumber)?.hash ?? null;
-  }
-
-  async finalizedBlock(): Promise<FinalizedBlockInfo | null> {
-    return null;
   }
 
   read = {
@@ -755,9 +776,8 @@ async function createEndToEndFixture(
         ...(hooks.shutdownSignal
           ? { shutdownSignal: hooks.shutdownSignal }
           : {}),
-        sendChain: world,
+        sendChain: world.toSendChain(),
       }),
-    sendRecheckIntervalMs: 0,
     ...(options.deliverRateLimit
       ? { deliverRateLimit: options.deliverRateLimit }
       : {}),
@@ -1311,34 +1331,41 @@ test("delivery to checked wallet: on-demand, daily ceiling, pause/upgrade hold, 
   // Send for 5000 -> /api/coin/send/press delivers the 1000 on-chain automatically!
   await f.earnDay(MEMBER_1, 7);
   const pressed = await f.api("POST", "/api/coin/send/press", s1, {
-    press: "worker-press-1",
     to: RECIPIENT,
     amount: 5000,
-    seen: zeroHash,
+    shown: zeroHash,
+    nonce: "0x112233445566",
   });
   assert.equal(pressed.status, 200);
-  assert.equal(pressed.body.status, "checking");
+  assert.equal(pressed.body.kind, "prepared");
   assert.equal(pressed.body.calls.length, 2);
   assert.equal(f.world.held_.get(MEMBER_1), 5600);
 
   // ETH/USDm/Swap token field is refused at Worker boundary.
   const badToken = await f.api("POST", "/api/coin/send/press", s1, {
-    press: "worker-press-eth",
     token: "eth",
     to: RECIPIENT,
     amount: 10,
-    seen: zeroHash,
+    shown: zeroHash,
+    nonce: "0x112233445567",
   });
   assert.equal(badToken.status, 400);
 
   // Execute batch on chain double and verify Worker status settles to "sent".
   const mined = f.world.executeBatch(MEMBER_1, pressed.body.calls as Call[]);
   const status = await f.api("POST", "/api/coin/send/status", s1, {
-    press: "worker-press-1",
+    shown: zeroHash,
+    check: {
+      what: pressed.body.what,
+      before: pressed.body.before,
+      until: pressed.body.until,
+      to: RECIPIENT,
+      amount: 5000,
+    },
   });
   assert.equal(status.status, 200);
-  assert.equal(status.body.press.status, "sent");
-  assert.equal(status.body.press.txHash, mined.txHash);
+  assert.equal(status.body.check.status, "sent");
+  assert.equal(status.body.check.txHash, mined.txHash);
   assert.equal(f.world.held_.get(RECIPIENT), 5000);
   assert.equal(f.world.held_.get(MEMBER_1), 600);
 

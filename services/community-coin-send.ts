@@ -194,8 +194,9 @@ export async function handleCoinSendRoute(
     const session = await authenticatedWrite(request, env.DB, context);
     assertExpectedAccount(request, session.wallet);
     const body = await jsonBody(request, COIN_SEND_MAX_BODY_BYTES);
-    const allowed = ["press", "to", "amount", "seen"];
-    if (Object.hasOwn(body, "recovery")) allowed.push("recovery");
+    const allowed = ["to", "amount", "shown", "nonce"];
+    if (Object.hasOwn(body, "minBlock")) allowed.push("minBlock");
+    if (Object.hasOwn(body, "priorWhats")) allowed.push("priorWhats");
     exact(body, allowed);
     const member = session.wallet.toLowerCase();
     return await callCoinService(
@@ -205,11 +206,14 @@ export async function handleCoinSendRoute(
         communityId,
         member,
         wallet: member,
-        press: body.press,
         to: body.to,
         amount: body.amount,
-        seen: body.seen,
-        ...(body.recovery !== undefined ? { recovery: body.recovery } : {}),
+        shown: body.shown,
+        nonce: body.nonce,
+        ...(body.minBlock !== undefined ? { minBlock: body.minBlock } : {}),
+        ...(body.priorWhats !== undefined
+          ? { priorWhats: body.priorWhats }
+          : {}),
       },
       COIN_MUTATE_TIMEOUT_MS,
     );
@@ -221,8 +225,10 @@ export async function handleCoinSendRoute(
     assertExpectedAccount(request, session.wallet);
     const body = await jsonBody(request, COIN_SEND_MAX_BODY_BYTES);
     const allowed: string[] = [];
-    if (Object.hasOwn(body, "press")) allowed.push("press");
-    if (Object.hasOwn(body, "recovery")) allowed.push("recovery");
+    if (Object.hasOwn(body, "shown")) allowed.push("shown");
+    if (Object.hasOwn(body, "minBlock")) allowed.push("minBlock");
+    if (Object.hasOwn(body, "check")) allowed.push("check");
+    if (Object.hasOwn(body, "priorWhats")) allowed.push("priorWhats");
     exact(body, allowed);
     const member = session.wallet.toLowerCase();
     return await callCoinService(
@@ -232,8 +238,12 @@ export async function handleCoinSendRoute(
         communityId,
         member,
         wallet: member,
-        ...(body.press !== undefined ? { press: body.press } : {}),
-        ...(body.recovery !== undefined ? { recovery: body.recovery } : {}),
+        ...(body.shown !== undefined ? { shown: body.shown } : {}),
+        ...(body.minBlock !== undefined ? { minBlock: body.minBlock } : {}),
+        ...(body.check !== undefined ? { check: body.check } : {}),
+        ...(body.priorWhats !== undefined
+          ? { priorWhats: body.priorWhats }
+          : {}),
       },
       COIN_READ_TIMEOUT_MS,
     );

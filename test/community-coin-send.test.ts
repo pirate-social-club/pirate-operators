@@ -1,27 +1,30 @@
-// Service-side and Anvil proofs for OneAtATime community coin sending
-// (LOST-ANSWER.md):
-// 1. Answer lost before and after the block; calls stored before handoff.
-// 2. "Cancelled" although it went (look decides, never MOSS), and true cancel
-//    waiting until `until` passes before "Not sent".
-// 3. Same press repeated at every moment and across two devices; competing
-//    press refused with `payment_open`.
-// 4. Unseen payment on-chain refuses new press with `payment_unseen` even when
-//    server books know it, and when books do not know it after a return.
-// 5. Five, then seven from another device, then a look at five.
-// 6. Older block answer decides nothing.
-// 7. Return without books recovers only on matching fingerprint and refuses
-//    tampered tuples.
-// 8. `take` with no transfer, another coin, wrong amount, wrong receiver,
-//    wrong sender, or two transfers stays "checking".
-// 9. Reorgs taking back blocks after "Sent" and after "Not sent" are corrected
-//    on view and by the periodic recheck until the resting block is finalized.
-// 10. Two equal payments in a row; delivery integration; ETH/USDm/Swap refused.
-// 11. Real local Anvil 6343 with compiled OneAtATime.sol, Coin.sol, and
-//     Whole.sol proving exact fingerprint match, another account in MOSS
-//     reverting, bad-transfer batches staying "checking", and real anvil_reorg.
+// Proofs for stateless OneAtATime community coin sending (SIMPLER.md rules 1 to 17):
+// - Zero stored send rows or send tables in SQLite (Rule 1).
+// - Rule 16 26+6 byte `what` and Rule 12 independent on-chain recomputation.
+// - Every named history from THIRD.md and SIMPLER-CHECK.md (losing-fork retry
+//   with intervening payment G, chain of 2 retries, two tabs with equal bills,
+//   reorg after Done on unfinalized Sent, explicit none reset, two devices
+//   racing -> replaced, older-block/clock/split-view/pruned-history guards).
+// - Host service end-to-end (Rule 11 non-aborting delivery timeout + onChainCoins
+//   offer, concurrent zero-lock-contention sends, per-member rate limits,
+//   backup return with zero send state).
+// - Deterministic randomized multi-history property test (80 histories across
+//   2 tabs, 2 devices, lost storage, RPC lag, splits, reorgs, and 1-hour stale
+//   approvals) comparing canonical on-chain transfers against member intent and
+//   what each page showed.
+// - Real Anvil 6343 proof with compiled OneAtATime.sol, Coin.sol, Whole.sol,
+//   EIP-1898 blockHash pinning + fallback, anvil_reorg, and unclear finality.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { chmod, copyFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  chmod,
+  copyFile,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -55,6 +58,7 @@ import {
   ensureCoinStorage,
   openExistingCoinStorage,
 } from "../deploy/linux/community-coin-storage.ts";
+import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import {
   Chain,
   wei,
@@ -68,17 +72,25 @@ import { DAY, EPOCH } from "../packages/community-coin/days.ts";
 import type { Send } from "../packages/community-coin/ledger.ts";
 import { networks, TEST_CHAIN_ID } from "../packages/community-coin/network.ts";
 import {
+  COIN_SEND_MAX_PRIOR_WHATS,
   COIN_SEND_WINDOW_SECONDS,
-  CoinSendBook,
+  CoinSendError,
   buildCoinSendCalls,
+  checkCoinSend,
   coinSendLine,
   coinSendWhat,
+  coinTransferCall,
   createViemCoinSendChain,
+  extractCoinSendNonce,
+  prepareCoinSend,
+  verifyWentReceipt,
+  type ChainBlockRef,
   type CoinSendChain,
-  type FinalizedBlockInfo,
+  type CoinSendConfig,
+  type CoinSendPriorEntry,
+  type InspectWentResult,
   type OneAtATimeLook,
   type WentTransferLog,
-  type WentTxCheck,
 } from "../packages/community-coin/send.ts";
 import {
   ONE_AT_A_TIME_TESTNET_ADDRESS,
@@ -86,43 +98,45 @@ import {
 } from "../packages/community-coin/send-abi.ts";
 import { UPGRADE_JOURNAL } from "../services/upgrade-hold.ts";
 
-const COMMUNITY_ID = ("0x" + "ab".repeat(32)) as Hex;
+const COMMUNITY_KEY = ("0x" + "44".repeat(32)) as Hex;
+const COMMUNITY_ID = directoryInstanceId(TEST_CHAIN_ID, COMMUNITY_KEY);
+const LINE = coinSendLine(COMMUNITY_ID);
 const COIN_ADDR = "0x0000000000000000000000000000000000000101" as Address;
 const REWARDS_ADDR = "0x0000000000000000000000000000000000000102" as Address;
 const STARTER_ADDR = networks.test.starters[0]!;
 const OWNER_ADDR = "0x0000000000000000000000000000000000000050" as Address;
 const MEMBER_1 = "0x00000000000000000000000000000000000000a1" as Address;
 const MEMBER_2 = "0x00000000000000000000000000000000000000a2" as Address;
-const MEMBER_3 = "0x00000000000000000000000000000000000000a3" as Address;
 const WALLET_1 = "0x00000000000000000000000000000000000000b1" as Address;
-const OTHER_WALLET = "0x00000000000000000000000000000000000000b2" as Address;
-const WALLET_3 = "0x00000000000000000000000000000000000000b3" as Address;
+const WALLET_2 = "0x00000000000000000000000000000000000000b2" as Address;
 const RECIPIENT_1 = "0x00000000000000000000000000000000000000c1" as Address;
 const RECIPIENT_2 = "0x00000000000000000000000000000000000000c2" as Address;
-const DECOY_COIN = "0x0000000000000000000000000000000000000999" as Address;
-const SUBJECT_1 = ("0x" + "71".repeat(32)) as Hex;
+const RECIPIENT_3 = "0x00000000000000000000000000000000000000c3" as Address;
 const E18 = 10n ** 18n;
-const dayAt = (d: number) => EPOCH + d * DAY + 120;
+const dayAt = (d: number, offset = 120) => EPOCH + d * DAY + offset;
+
+interface SimBlockEntry {
+  txHash: Hex;
+  account: Address;
+  line: Hex;
+  before: Hex;
+  what: Hex;
+  until: number;
+  coinTransfers: WentTransferLog[];
+  ok: boolean;
+}
 
 interface SimBlock {
   number: bigint;
   hash: Hex;
   time: number;
-  entries: {
-    txHash: Hex;
-    account: Address;
-    line: Hex;
-    before: Hex;
-    what: Hex;
-    until: number;
-    coinTransfers: WentTransferLog[];
-    ok: boolean;
-  }[];
+  entries: SimBlockEntry[];
 }
 
-/** Deterministic chain double for both DailyRewards delivery and OneAtATime
- * sending, supporting lag (older blocks), reorgs, finality, and hostile batches. */
-class PretendSendWorld implements CoinSendChain {
+/** Deterministic simulated chain supporting real OneAtATime execution, forks,
+ * reorgs, finality, lagging/split-view providers, pruned old blocks, and
+ * slow earned-coin deliveries. */
+class PretendSendWorld {
   readonly net = { ...networks.test, starters: [STARTER_ADDR] };
   readonly chainId = TEST_CHAIN_ID;
   ceiling = 1_000_000;
@@ -134,125 +148,116 @@ class PretendSendWorld implements CoinSendChain {
   deliverCount = 0;
   onChainPausedFlag = false;
   rpcFails = false;
+  /** Optional hook to delay a Ledger delivery in flight (Rule 11). */
+  beforeDeliverDelay: ((s: Send) => Promise<void>) | null = null;
 
   blocks: SimBlock[] = [];
-  finalizedHeight = 0n;
-  /** Optional override simulating a lagging RPC returning a past block snapshot. */
-  lagToBlock: bigint | null = null;
-  inspectWentReturnsNull = false;
-  blockHashReturnsNull = false;
-  onLook:
-    | ((input: {
-        account: Address;
-        line: Hex;
-        what: Hex;
-        blockNumber?: bigint;
-      }) => Promise<OneAtATimeLook | null> | OneAtATimeLook | null)
-    | null = null;
-  onAfterDeliver: (() => void) | null = null;
-  lookCalls = 0;
-  inspectWentCalls = 0;
-  txSeq = 1;
-  forkSeq = 1;
+  /** Optional temporary alternate view of blocks (for simulating forks/lag). */
+  viewBlocks: SimBlock[] | null = null;
+  /** Optional finalized height; defaults to null (unfinalized). */
+  finalizedHeight: bigint | null = null;
+  /** Optional separate finalized snapshot for split-view contradiction tests. */
+  finalizedOverrideBlocks: SimBlock[] | null = null;
+  /** Block numbers whose logs/receipts are pruned (`{ kind: "pruned" }`). */
+  prunedBlocks = new Set<bigint>();
+  /** Block numbers whose logs/receipts temporarily return `{ kind: "missing" }`. */
+  missingBlocks = new Set<bigint>();
+  /** If true, `lookAtBlock` simulates hash mismatch returning `null`. */
+  failLookHashPin = false;
+  /** Optional offset added to reported block time (for Rule 9 clock drift test). */
+  reportedTimeOffset = 0;
+
+  private txSeq = 1;
+  private forkSeq = 1;
 
   constructor(startTime = dayAt(0)) {
     this.blocks.push({
       number: 100n,
-      hash: this.#makeHash(100n),
+      hash: keccak256(toHex("block-100")).toLowerCase() as Hex,
       time: startTime,
       entries: [],
     });
-    this.finalizedHeight = 90n;
   }
 
-  #makeHash(num: bigint): Hex {
-    return keccak256(
-      toHex(`block-${num.toString()}-${this.forkSeq++}`),
-    ).toLowerCase() as Hex;
+  get activeBlocks(): SimBlock[] {
+    return this.viewBlocks ?? this.blocks;
   }
 
   get head(): SimBlock {
     return this.blocks.at(-1)!;
   }
 
-  get now(): bigint {
-    return this.head.number;
-  }
-
   get clock(): number {
     return this.head.time;
   }
 
-  mine(seconds = 1): SimBlock {
-    const prev = this.head;
+  mine(seconds = 1, targetBlocks: SimBlock[] = this.blocks): SimBlock {
+    const prev = targetBlocks.at(-1)!;
     const next: SimBlock = {
       number: prev.number + 1n,
-      hash: this.#makeHash(prev.number + 1n),
+      hash: keccak256(
+        toHex(`block-${(prev.number + 1n).toString()}-${this.forkSeq++}`),
+      ).toLowerCase() as Hex,
       time: prev.time + seconds,
       entries: [],
     };
-    this.blocks.push(next);
+    targetBlocks.push(next);
     return next;
   }
 
-  finalizeUpTo(num: bigint): void {
-    this.finalizedHeight = num;
+  finalizeHead(): void {
+    this.finalizedHeight = this.head.number;
   }
 
-  /** Replaces blocks from `fromNumber` onward with empty blocks (preserving or
-   * setting timestamps), simulating a chain reorg. */
-  reorgDropFrom(fromNumber: bigint, nextTime?: number): SimBlock {
-    const idx = this.blocks.findIndex((b) => b.number === fromNumber);
-    assert.ok(idx > 0, `cannot drop block ${fromNumber}`);
-    const removed = this.blocks.splice(idx);
-    // Roll back coin balances for dropped transfers so balance checks stay honest.
-    for (const b of removed) {
-      for (const e of b.entries) {
-        for (const t of e.coinTransfers) {
-          const coins = whole(t.value);
-          this.held_.set(t.from, (this.held_.get(t.from) ?? 0) + coins);
-          this.held_.set(t.to, Math.max(0, (this.held_.get(t.to) ?? 0) - coins));
+  /** Reverts the last `depth` unfinalized blocks and restores balances cleanly. */
+  reorgBack(depth: number, newEmptyBlocks = depth): boolean {
+    if (depth <= 0 || this.blocks.length <= depth) return false;
+    const cutStart = this.blocks.length - depth;
+    const firstCut = this.blocks[cutStart]!;
+    if (this.finalizedHeight !== null && firstCut.number <= this.finalizedHeight) {
+      return false;
+    }
+    const removed = this.blocks.splice(cutStart, depth);
+    // Undo coin transfers from removed blocks so wallet balances remain exact.
+    for (let i = removed.length - 1; i >= 0; i--) {
+      for (const e of removed[i]!.entries) {
+        if (!e.ok) continue;
+        for (const tr of e.coinTransfers) {
+          const coins = whole(tr.value);
+          this.held_.set(tr.to, Math.max(0, (this.held_.get(tr.to) ?? 0) - coins));
+          this.held_.set(tr.from, (this.held_.get(tr.from) ?? 0) + coins);
         }
       }
     }
-    const prev = this.head;
-    const replacement: SimBlock = {
-      number: prev.number + 1n,
-      hash: this.#makeHash(prev.number + 1n),
-      time: nextTime ?? prev.time + 1,
-      entries: [],
-    };
-    this.blocks.push(replacement);
-    return replacement;
-  }
-
-  #stateAt(maxBlock: bigint) {
-    const lastByKey = new Map<string, { what: Hex; at: bigint }>();
-    const atByKey = new Map<string, bigint>();
-    let tip = this.blocks[0]!;
-    for (const b of this.blocks) {
-      if (b.number > maxBlock) break;
-      tip = b;
-      for (const e of b.entries) {
-        const key = `${e.account}:${e.line}`;
-        lastByKey.set(key, { what: e.what, at: b.number });
-        atByKey.set(`${key}:${e.what}`, b.number);
-      }
+    for (let i = 0; i < newEmptyBlocks; i++) {
+      this.mine(1);
     }
-    return { lastByKey, atByKey, tip };
+    return true;
   }
 
-  /** Executes a wallet batch atomically, enforcing OneAtATime.take and ERC-20
-   * transfer rules just like Whole + OneAtATime + Coin. */
+  /** Executes a `[take, transfer]` batch with exact OneAtATime rules. */
   executeBatch(
     caller: Address,
     calls: readonly Call[],
-    options: { blockTime?: number; coinTransfersOverride?: WentTransferLog[]; okOverride?: boolean } = {},
+    options: {
+      overrideTransfers?: WentTransferLog[];
+      overrideOk?: boolean;
+    } = {},
   ): { txHash: Hex; block: SimBlock } {
     const callerLower = caller.toLowerCase() as Address;
     const prev = this.head;
-    const blockTime = options.blockTime ?? prev.time + 1;
-    const { lastByKey, atByKey } = this.#stateAt(prev.number);
+    const blockTime = prev.time + 1;
+
+    const lastByKey = new Map<string, Hex>();
+    const atByKey = new Map<string, bigint>();
+    for (const b of this.blocks) {
+      for (const e of b.entries) {
+        if (!e.ok) continue;
+        const key = `${e.account}:${e.line}`;
+        lastByKey.set(key, e.what);
+        atByKey.set(`${key}:${e.what}`, b.number);
+      }
+    }
 
     let went: {
       account: Address;
@@ -262,7 +267,6 @@ class PretendSendWorld implements CoinSendChain {
       until: number;
     } | null = null;
     const coinTransfers: WentTransferLog[] = [];
-    const balanceDeltas = new Map<string, number>();
 
     for (const call of calls) {
       const target = call.to.toLowerCase();
@@ -278,7 +282,7 @@ class PretendSendWorld implements CoinSendChain {
         const bef = before.toLowerCase() as Hex;
         const w = what.toLowerCase() as Hex;
         const key = `${acc}:${ln}`;
-        const curLast = lastByKey.get(key)?.what ?? zeroHash;
+        const curLast = lastByKey.get(key) ?? zeroHash;
         if (
           callerLower !== acc ||
           BigInt(blockTime) > until ||
@@ -288,35 +292,38 @@ class PretendSendWorld implements CoinSendChain {
         ) {
           throw new Error("NotNow");
         }
-        went = { account: acc, line: ln, before: bef, what: w, until: Number(until) };
+        went = {
+          account: acc,
+          line: ln,
+          before: bef,
+          what: w,
+          until: Number(until),
+        };
       } else if (target === COIN_ADDR.toLowerCase()) {
         const decoded = decodeFunctionData({ abi: erc20Abi, data: call.data });
         assert.equal(decoded.functionName, "transfer");
         const [to, value] = decoded.args;
         const toLower = to.toLowerCase() as Address;
         const coins = whole(value);
-        const cur = (this.held_.get(callerLower) ?? 0) + (balanceDeltas.get(callerLower) ?? 0);
+        const cur = this.held_.get(callerLower) ?? 0;
         if (cur < coins) throw new Error("ERC20InsufficientBalance");
-        balanceDeltas.set(callerLower, (balanceDeltas.get(callerLower) ?? 0) - coins);
-        balanceDeltas.set(toLower, (balanceDeltas.get(toLower) ?? 0) + coins);
+        this.held_.set(callerLower, cur - coins);
+        this.held_.set(toLower, (this.held_.get(toLower) ?? 0) + coins);
         coinTransfers.push({ from: callerLower, to: toLower, value });
-      } else if (target === DECOY_COIN.toLowerCase()) {
-        // Another token contract succeeds without touching COIN_ADDR.
       } else {
         throw new Error(`unexpected target ${target}`);
       }
     }
+    assert.ok(went, "batch must include OneAtATime.take");
 
-    assert.ok(went, "batch must call OneAtATime.take");
-    for (const [addr, delta] of balanceDeltas) {
-      this.held_.set(addr, (this.held_.get(addr) ?? 0) + delta);
-    }
     const txHash = keccak256(
       toHex(`tx-${this.txSeq++}-${went.what}`),
     ).toLowerCase() as Hex;
     const next: SimBlock = {
       number: prev.number + 1n,
-      hash: this.#makeHash(prev.number + 1n),
+      hash: keccak256(
+        toHex(`block-${(prev.number + 1n).toString()}-${this.forkSeq++}`),
+      ).toLowerCase() as Hex,
       time: blockTime,
       entries: [
         {
@@ -326,8 +333,8 @@ class PretendSendWorld implements CoinSendChain {
           before: went.before,
           what: went.what,
           until: went.until,
-          coinTransfers: options.coinTransfersOverride ?? coinTransfers,
-          ok: options.okOverride ?? true,
+          coinTransfers: options.overrideTransfers ?? coinTransfers,
+          ok: options.overrideOk ?? true,
         },
       ],
     };
@@ -335,81 +342,158 @@ class PretendSendWorld implements CoinSendChain {
     return { txHash, block: next };
   }
 
-  // --- CoinSendChain ---
-  async look(
-    _contract: Address,
-    account: Address,
-    line: Hex,
-    what: Hex,
-    blockNumber?: bigint,
-  ): Promise<OneAtATimeLook> {
-    if (this.rpcFails) throw new Error("HTTP request failed");
-    this.lookCalls++;
-    if (this.onLook) {
-      const custom = await this.onLook({ account, line, what, blockNumber });
-      if (custom) return custom;
+  /** Returns all canonical on-chain coin transfers from `wallet`. */
+  canonicalTransfersFrom(wallet: Address): { what: Hex; to: Address; amount: number }[] {
+    const w = wallet.toLowerCase();
+    const out: { what: Hex; to: Address; amount: number }[] = [];
+    for (const b of this.blocks) {
+      for (const e of b.entries) {
+        if (!e.ok || e.account !== w) continue;
+        for (const tr of e.coinTransfers) {
+          out.push({ what: e.what, to: tr.to, amount: whole(tr.value) });
+        }
+      }
     }
-    const viewBlock = blockNumber ?? this.lagToBlock ?? this.head.number;
-    const { lastByKey, atByKey, tip } = this.#stateAt(viewBlock);
-    const acc = account.toLowerCase();
-    const ln = line.toLowerCase();
-    const w = what.toLowerCase();
-    const lastEntry = lastByKey.get(`${acc}:${ln}`);
+    return out;
+  }
+
+  toSendChain(): CoinSendChain {
+    const self = this;
+    const lookupIn = (
+      chainBlocks: SimBlock[],
+      account: Address,
+      line: Hex,
+      what: Hex,
+      blockRef: ChainBlockRef,
+    ): OneAtATimeLook | null => {
+      const target = chainBlocks.find(
+        (b) =>
+          b.number === blockRef.number &&
+          b.hash.toLowerCase() === blockRef.hash.toLowerCase(),
+      );
+      if (!target) return null;
+      const acc = account.toLowerCase();
+      const ln = line.toLowerCase();
+      const w = what.toLowerCase();
+      let last: Hex = zeroHash;
+      let lastAt = 0n;
+      let at = 0n;
+      for (const b of chainBlocks) {
+        if (b.number > target.number) break;
+        for (const e of b.entries) {
+          if (e.account === acc && e.line === ln) {
+            last = e.what;
+            lastAt = b.number;
+            if (w !== zeroHash && e.what === w) at = b.number;
+          }
+        }
+      }
+      return {
+        last,
+        lastAt,
+        at,
+        number: target.number,
+        time: target.time + self.reportedTimeOffset,
+      };
+    };
+
     return {
-      last: lastEntry?.what ?? zeroHash,
-      lastAt: lastEntry?.at ?? 0n,
-      at: w === zeroHash ? 0n : (atByKey.get(`${acc}:${ln}:${w}`) ?? 0n),
-      number: tip.number,
-      time: tip.time,
+      chainId: self.chainId,
+      async block(ref): Promise<ChainBlockRef | null> {
+        if (self.rpcFails) throw new Error("HTTP request failed");
+        if (ref === "finalized") {
+          if (self.finalizedHeight === null) return null;
+          const src = self.finalizedOverrideBlocks ?? self.activeBlocks;
+          const b = src.find((x) => x.number === self.finalizedHeight);
+          return b
+            ? {
+                number: b.number,
+                hash: b.hash,
+                time: b.time + self.reportedTimeOffset,
+              }
+            : null;
+        }
+        const src = self.activeBlocks;
+        if (ref === "latest") {
+          const b = src.at(-1)!;
+          return {
+            number: b.number,
+            hash: b.hash,
+            time: b.time + self.reportedTimeOffset,
+          };
+        }
+        const b = src.find((x) => x.number === ref);
+        return b
+          ? {
+              number: b.number,
+              hash: b.hash,
+              time: b.time + self.reportedTimeOffset,
+            }
+          : null;
+      },
+      async lookAtBlock(
+        _contract: Address,
+        account: Address,
+        line: Hex,
+        what: Hex,
+        blockRef: ChainBlockRef,
+      ): Promise<OneAtATimeLook | null> {
+        if (self.rpcFails) throw new Error("HTTP request failed");
+        if (self.failLookHashPin) return null;
+        const fromActive = lookupIn(self.activeBlocks, account, line, what, blockRef);
+        if (fromActive) return fromActive;
+        if (self.finalizedOverrideBlocks) {
+          return lookupIn(self.finalizedOverrideBlocks, account, line, what, blockRef);
+        }
+        return null;
+      },
+      async inspectWent(
+        _contract: Address,
+        _coin: Address,
+        account: Address,
+        line: Hex,
+        what: Hex,
+        blockNumber: bigint,
+      ): Promise<InspectWentResult> {
+        if (self.rpcFails) throw new Error("HTTP request failed");
+        if (self.prunedBlocks.has(blockNumber)) return { kind: "pruned" };
+        if (self.missingBlocks.has(blockNumber)) return { kind: "missing" };
+        const findIn = (blocks: SimBlock[]) => {
+          const block = blocks.find((b) => b.number === blockNumber);
+          if (!block) return null;
+          const entry = block.entries.find(
+            (e) =>
+              e.account === account.toLowerCase() &&
+              e.line === line.toLowerCase() &&
+              e.what === what.toLowerCase(),
+          );
+          if (!entry) return null;
+          return { block, entry };
+        };
+        const hit =
+          findIn(self.activeBlocks) ??
+          (self.finalizedOverrideBlocks
+            ? findIn(self.finalizedOverrideBlocks)
+            : null);
+        if (!hit) return { kind: "missing" };
+        return {
+          kind: "found",
+          check: {
+            txHash: hit.entry.txHash,
+            blockNumber: hit.block.number,
+            blockHash: hit.block.hash,
+            blockTime: hit.block.time,
+            before: hit.entry.before,
+            until: hit.entry.until,
+            coinTransfers: hit.entry.coinTransfers,
+            ok: hit.entry.ok,
+          },
+        };
+      },
     };
   }
 
-  async inspectWent(
-    _contract: Address,
-    _coin: Address,
-    account: Address,
-    line: Hex,
-    what: Hex,
-    blockNumber: bigint,
-  ): Promise<WentTxCheck | null> {
-    if (this.rpcFails) throw new Error("HTTP request failed");
-    this.inspectWentCalls++;
-    if (this.inspectWentReturnsNull) return null;
-    const block = this.blocks.find((b) => b.number === blockNumber);
-    if (!block) return null;
-    const acc = account.toLowerCase();
-    const ln = line.toLowerCase();
-    const w = what.toLowerCase();
-    const entry = block.entries.find(
-      (e) => e.account === acc && e.line === ln && e.what === w,
-    );
-    if (!entry) return null;
-    return {
-      txHash: entry.txHash,
-      blockNumber: block.number,
-      blockHash: block.hash,
-      blockTime: block.time,
-      coinTransfers: entry.coinTransfers,
-      ok: entry.ok,
-    };
-  }
-
-  async blockHash(blockNumber: bigint): Promise<Hex | null> {
-    if (this.rpcFails) throw new Error("HTTP request failed");
-    if (this.blockHashReturnsNull) return null;
-    return this.blocks.find((b) => b.number === blockNumber)?.hash ?? null;
-  }
-
-  async finalizedBlock(): Promise<FinalizedBlockInfo | null> {
-    if (this.rpcFails) throw new Error("HTTP request failed");
-    const b = [...this.blocks]
-      .reverse()
-      .find((x) => x.number <= this.finalizedHeight);
-    if (!b) return null;
-    return { number: b.number, hash: b.hash, time: b.time };
-  }
-
-  // --- Minimal Chain methods needed by Community / CoinProgramAdapter ---
+  // Chain adapter surface for createCommunityCoinService tests.
   read = {
     getBalance: async () => parseEther("0.1"),
     getGasPrice: async () => 1_000_000n,
@@ -421,7 +505,6 @@ class PretendSendWorld implements CoinSendChain {
     },
     getContractEvents: async () => [],
   };
-
   async block() {
     if (this.rpcFails) throw new Error("HTTP request failed");
     return this.head.number;
@@ -441,7 +524,7 @@ class PretendSendWorld implements CoinSendChain {
     return coins * 0.001;
   }
   async ethWorth(amount: bigint) {
-    return Number(amount) / 1e18 * 2000;
+    return (Number(amount) / 1e18) * 2000;
   }
   async estimate(dollars: number) {
     return dollars * 1000;
@@ -503,8 +586,14 @@ class PretendSendWorld implements CoinSendChain {
       ? { to: p.to, coins: p.coins }
       : null;
   }
-  async deliver(_server: unknown, _rewards: Address, s: Send, mayPay: MayPay = () => {}) {
+  async deliver(
+    _server: unknown,
+    _rewards: Address,
+    s: Send,
+    mayPay: MayPay = () => {},
+  ) {
     if (this.paid_.has(s.id)) return;
+    if (this.beforeDeliverDelay) await this.beforeDeliverDelay(s);
     await mayPay();
     this.deliverCount++;
     const purse = this.held_.get(REWARDS_ADDR.toLowerCase()) ?? 0;
@@ -517,7 +606,6 @@ class PretendSendWorld implements CoinSendChain {
     this.used += s.coins;
     const b = this.mine(1);
     this.paid_.set(s.id, { to: s.to, coins: s.coins, block: b.number });
-    this.onAfterDeliver?.();
   }
   async collect() {
     return false;
@@ -534,41 +622,46 @@ function makeChainAdapter(world: PretendSendWorld): Chain {
   });
 }
 
+function makeConfig(
+  world: PretendSendWorld,
+  overrides: Partial<CoinSendConfig> = {},
+): CoinSendConfig {
+  return {
+    chainId: TEST_CHAIN_ID,
+    communityId: COMMUNITY_ID,
+    contract: ONE_AT_A_TIME_TESTNET_ADDRESS,
+    coin: COIN_ADDR,
+    chain: world.toSendChain(),
+    clock: () => world.clock,
+    ...overrides,
+  };
+}
+
 async function createServiceFixture(
   t: TestContext,
   world: PretendSendWorld,
   options: {
-    sendRecheckIntervalMs?: number;
-    sendRecheckMaxRows?: number;
-    sendRecheckMaxMs?: number;
-    nowMs?: () => number;
+    existingDir?: string;
+    sendDeliveryTimeoutMs?: number;
     sendPressRateLimit?: { maxRequests: number; windowSeconds: number };
     sendStatusRateLimit?: { maxRequests: number; windowSeconds: number };
-    deliverRateLimit?: { maxRequests: number; windowSeconds: number };
-    existingDir?: string;
   } = {},
 ) {
   const root =
     options.existingDir ??
-    (await realpath(await mkdtemp(join(tmpdir(), "coin-send-svc-"))));
-  await chmod(root, 0o700);
+    (await realpath(await mkdtemp(join(tmpdir(), "coin-send-stateless-"))));
   if (!options.existingDir) {
     t.after(() => rm(root, { recursive: true, force: true }));
   }
   const wizard = join(root, "wizard");
   const configDir = join(root, "config");
-  const secrets = join(root, "secrets");
-  await mkdir(wizard, { mode: 0o700, recursive: true });
-  await mkdir(configDir, { mode: 0o700, recursive: true });
-  await mkdir(secrets, { mode: 0o700, recursive: true });
-  const readbackKey = join(secrets, "readback.key");
-  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
-
+  const maintenanceDir = join(root, "maintenance");
+  const readbackKey = join(root, "readback.key");
   const service = createCommunityCoinService({
-    network: "test",
     chainId: TEST_CHAIN_ID,
     communityId: COMMUNITY_ID,
     configurationRoot: configDir,
+    maintenanceRoot: maintenanceDir,
     clock: () => world.clock,
     resolveOwner: () => OWNER_ADDR,
     getExistingStorage: () =>
@@ -590,32 +683,19 @@ async function createServiceFixture(
         net: world.net,
         chain: makeChainAdapter(world),
         beforeSend: hooks.beforeSend,
-        ...(hooks.shutdownSignal
-          ? { shutdownSignal: hooks.shutdownSignal }
-          : {}),
-        sendChain: world,
+        ...(hooks.shutdownSignal ? { shutdownSignal: hooks.shutdownSignal } : {}),
+        sendChain: world.toSendChain(),
       }),
-    ...(options.sendRecheckIntervalMs !== undefined
-      ? { sendRecheckIntervalMs: options.sendRecheckIntervalMs }
+    ...(options.sendDeliveryTimeoutMs !== undefined
+      ? { sendDeliveryTimeoutMs: options.sendDeliveryTimeoutMs }
       : {}),
-    ...(options.sendRecheckMaxRows !== undefined
-      ? { sendRecheckMaxRows: options.sendRecheckMaxRows }
-      : {}),
-    ...(options.sendRecheckMaxMs !== undefined
-      ? { sendRecheckMaxMs: options.sendRecheckMaxMs }
-      : {}),
-    ...(options.nowMs ? { nowMs: options.nowMs } : {}),
     ...(options.sendPressRateLimit
       ? { sendPressRateLimit: options.sendPressRateLimit }
       : {}),
     ...(options.sendStatusRateLimit
       ? { sendStatusRateLimit: options.sendStatusRateLimit }
       : {}),
-    ...(options.deliverRateLimit
-      ? { deliverRateLimit: options.deliverRateLimit }
-      : {}),
   });
-
   const listener = await listenCommunityCoin(readbackKey, service.dispatch);
   let closed = false;
   const close = async () => {
@@ -641,777 +721,1455 @@ async function createServiceFixture(
     };
   };
 
-  return { root, wizard, configDir, service, post, close };
-}
-
-async function launchLiveCoin(
-  host: Awaited<ReturnType<typeof createServiceFixture>>,
-  world: PretendSendWorld,
-) {
-  world.held_.set(REWARDS_ADDR.toLowerCase(), 50_000);
-  await host.service.owner.prepareLaunch({
-    wish: {
-      name: "Harbor",
-      symbol: "HARBOR",
-      picture: "",
-      dollars: 50,
-      perDay: 1000,
-      streak: true,
-    },
-  });
-  const confirmed = await host.service.owner.confirmLaunch();
-  assert.equal(confirmed.live, true);
-}
-
-test("lost answer before and after the block, cancelled although it went, repeated press, and payment_open across two devices", { timeout: 30_000 }, async (t) => {
-  const world = new PretendSendWorld();
-  const host = await createServiceFixture(t, world, { sendRecheckIntervalMs: 0 });
-  await launchLiveCoin(host, world);
-  world.held_.set(WALLET_1, 500);
-
-  // 1. Press P1: calls are stored in SQLite BEFORE handoff. Suppose the HTTP
-  //    response gets lost before reaching the page.
-  const first = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-1",
-    to: RECIPIENT_1,
-    amount: 50,
-    seen: zeroHash,
-  });
-  assert.equal(first.status, 200);
-  assert.equal(first.body.status, "checking");
-  assert.equal(first.body.before, zeroHash);
-  assert.equal(first.body.until, world.clock + COIN_SEND_WINDOW_SECONDS);
-  assert.equal(first.body.calls.length, 2);
-
-  // Repeating the same press before any block mines prepares NOTHING new and
-  // returns the exact same `before`, `what`, `until`, and stored `calls`.
-  world.mine(5);
-  const repeatedBefore = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-1",
-    to: RECIPIENT_1,
-    amount: 50,
-    seen: zeroHash,
-  });
-  assert.equal(repeatedBefore.status, 200);
-  assert.equal(repeatedBefore.body.status, "checking");
-  assert.equal(repeatedBefore.body.what, first.body.what);
-  assert.equal(repeatedBefore.body.before, zeroHash);
-  assert.equal(repeatedBefore.body.until, first.body.until);
-  assert.deepEqual(repeatedBefore.body.calls, first.body.calls);
-
-  // Another press on the same or second device is refused with payment_open.
-  const rival = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-device-2",
-    to: RECIPIENT_2,
-    amount: 70,
-    seen: zeroHash,
-  });
-  assert.equal(rival.status, 409);
-  assert.equal(rival.body.error, "payment_open");
-  assert.equal(rival.body.open.press, "press-1");
-  assert.equal(rival.body.open.what, first.body.what);
-
-  // Reusing the same press number with a different amount or receiver is refused.
-  const altered = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-1",
-    to: RECIPIENT_1,
-    amount: 51,
-    seen: zeroHash,
-  });
-  assert.equal(altered.status, 409);
-  assert.equal(altered.body.error, "press_mismatch");
-
-  // 2. Suppose MOSS reported "cancelled" or lost the answer AFTER the tx went
-  //    into a block. `look` is the sole judge -> "sent", calls now empty.
-  const { txHash } = world.executeBatch(WALLET_1, first.body.calls as Call[]);
-  const afterBlock = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-1",
-    to: RECIPIENT_1,
-    amount: 50,
-    seen: zeroHash,
-  });
-  assert.equal(afterBlock.status, 200);
-  assert.equal(afterBlock.body.status, "sent");
-  assert.equal(afterBlock.body.txHash, txHash);
-  assert.deepEqual(afterBlock.body.calls, []);
-  assert.equal(world.held_.get(RECIPIENT_1), 50);
-
-  // Re-submitting the original batch on-chain is refused by OneAtATime.
-  assert.throws(
-    () => world.executeBatch(WALLET_1, first.body.calls as Call[]),
-    /NotNow/,
-  );
-
-  // 3. True cancel: a new press that never goes stays "checking" until `until`
-  //    passes, then becomes "not_sent", after which anything may be sent.
-  const second = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-2",
-    to: RECIPIENT_1,
-    amount: 25,
-    seen: first.body.what,
-  });
-  assert.equal(second.status, 200);
-  assert.equal(second.body.status, "checking");
-  assert.equal(second.body.before, first.body.what);
-
-  // At exact `until` (not passed yet), still "checking" and blocks press-3.
-  world.mine(second.body.until - world.clock);
-  assert.equal(world.clock, second.body.until);
-  const atDeadline = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-2",
-    to: RECIPIENT_1,
-    amount: 25,
-    seen: first.body.what,
-  });
-  assert.equal(atDeadline.status, 200);
-  assert.equal(atDeadline.body.status, "checking");
-  const blockedAtDeadline = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-3",
-    to: RECIPIENT_2,
-    amount: 99,
-    seen: first.body.what,
-  });
-  assert.equal(blockedAtDeadline.status, 409);
-  assert.equal(blockedAtDeadline.body.error, "payment_open");
-
-  // One second past `until`: press-2 settles into "not_sent", and press-3 is allowed.
-  world.mine(1);
-  const third = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-3",
-    to: RECIPIENT_2,
-    amount: 99,
-    seen: first.body.what,
-  });
-  assert.equal(third.status, 200);
-  assert.equal(third.body.status, "checking");
-  assert.equal(third.body.before, first.body.what);
-  const secondCheck = await host.post("/v1/coin-send/status", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-2",
-  });
-  assert.equal(secondCheck.status, 200);
-  assert.equal(secondCheck.body.press.status, "not_sent");
-});
-
-test("unseen payment even when books know it, five then seven then look at five, two equal payments in a row, and older look", { timeout: 30_000 }, async (t) => {
-  const world = new PretendSendWorld();
-  const host = await createServiceFixture(t, world, { sendRecheckIntervalMs: 0 });
-  await launchLiveCoin(host, world);
-  world.held_.set(WALLET_1, 500);
-
-  // Device 1 prepares press-five (5 coins) and executes it on-chain, but loses
-  // the answer so Device 1 has NOT checked press-five yet.
-  const five = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-five",
-    to: RECIPIENT_1,
-    amount: 5,
-    seen: zeroHash,
-  });
-  assert.equal(five.status, 200);
-  const fiveMined = world.executeBatch(WALLET_1, five.body.calls as Call[]);
-
-  // Device 2 (having seen nothing yet -> seen = 0x0) tries to send 7 coins.
-  // First, rechecking unfinalized press-five settles press-five into "sent" in
-  // the books; THEN the books STILL refuse Device 2 with `payment_unseen`!
-  const unseenForDevice2 = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-seven",
-    to: RECIPIENT_2,
-    amount: 7,
-    seen: zeroHash,
-  });
-  assert.equal(unseenForDevice2.status, 409);
-  assert.equal(unseenForDevice2.body.error, "payment_unseen");
-  assert.equal(unseenForDevice2.body.last, five.body.what);
-  assert.equal(unseenForDevice2.body.unseen.to, RECIPIENT_1);
-  assert.equal(unseenForDevice2.body.unseen.amount, 5);
-  assert.equal(unseenForDevice2.body.unseen.at, fiveMined.block.time);
-
-  // Device 2 shows that text, user presses "New send" (seen = five.what), and
-  // sends 7 coins.
-  const seven = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-seven",
-    to: RECIPIENT_2,
-    amount: 7,
-    seen: five.body.what,
-  });
-  assert.equal(seven.status, 200);
-  assert.equal(seven.body.before, five.body.what);
-  world.mine(2);
-  world.executeBatch(WALLET_1, seven.body.calls as Call[]);
-
-  // Now `last` on-chain is seven.what, NOT five.what. Device 1 checks five:
-  // `look` returns at = fiveMined.block.number -> five is STILL "sent"!
-  const lookAtFive = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-five",
-    to: RECIPIENT_1,
-    amount: 5,
-    seen: zeroHash,
-  });
-  assert.equal(lookAtFive.status, 200);
-  assert.equal(lookAtFive.body.status, "sent");
-  assert.equal(lookAtFive.body.txHash, fiveMined.txHash);
-
-  // Check seven so it settles as "sent" at the newer head block.
-  const lookAtSeven = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-seven",
-    to: RECIPIENT_2,
-    amount: 7,
-    seen: five.body.what,
-  });
-  assert.equal(lookAtSeven.status, 200);
-  assert.equal(lookAtSeven.body.status, "sent");
-
-  // Older look: a lagging RPC answers from block 100 (before seven went!).
-  // Nothing changes: seven stays "sent".
-  world.lagToBlock = 100n;
-  const laggedSeven = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-seven",
-    to: RECIPIENT_2,
-    amount: 7,
-    seen: five.body.what,
-  });
-  assert.equal(laggedSeven.status, 200);
-  assert.equal(laggedSeven.body.status, "sent");
-  assert.equal(laggedSeven.body.txHash, lookAtSeven.body.txHash);
-  world.lagToBlock = null;
-
-  // Two equal payments in a row: send 7 to RECIPIENT_2 a SECOND time after
-  // acknowledging seven.what!
-  const sevenAgainUnseen = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-seven-2",
-    to: RECIPIENT_2,
-    amount: 7,
-    seen: five.body.what,
-  });
-  assert.equal(sevenAgainUnseen.status, 409);
-  assert.equal(sevenAgainUnseen.body.error, "payment_unseen");
-  assert.equal(sevenAgainUnseen.body.last, seven.body.what);
-
-  const sevenAgain = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-seven-2",
-    to: RECIPIENT_2,
-    amount: 7,
-    seen: seven.body.what,
-  });
-  assert.equal(sevenAgain.status, 200);
-  assert.equal(sevenAgain.body.before, seven.body.what);
-  assert.notEqual(sevenAgain.body.what, seven.body.what);
-  world.executeBatch(WALLET_1, sevenAgain.body.calls as Call[]);
-  const sevenAgainDone = await host.post("/v1/coin-send/status", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-seven-2",
-  });
-  assert.equal(sevenAgainDone.status, 200);
-  assert.equal(sevenAgainDone.body.press.status, "sent");
-  assert.equal(world.held_.get(RECIPIENT_2), 14);
-});
-
-test("return without books recovers on matching fingerprint, rejects tampering, and catches unseen sends from chain alone", { timeout: 30_000 }, async (t) => {
-  const world = new PretendSendWorld();
-  const host1 = await createServiceFixture(t, world, { sendRecheckIntervalMs: 0 });
-  await launchLiveCoin(host1, world);
-  world.held_.set(WALLET_1, 500);
-
-  // Checkpoint WAL so the backup copy contains the live coin before any member_sends row.
-  {
-    const snapDb = new DatabaseSync(coinDbPath(host1.wizard, "test"));
-    try {
-      snapDb.exec("pragma wal_checkpoint(truncate)");
-    } finally {
-      snapDb.close();
-    }
-  }
-
-  // Snapshot coin.sqlite and signer.hex BEFORE any member_sends row exists.
-  const backupDir = await realpath(
-    await mkdtemp(join(tmpdir(), "coin-send-backup-")),
-  );
-  t.after(() => rm(backupDir, { recursive: true, force: true }));
-  const backupDb = join(backupDir, "coin.sqlite");
-  const backupKey = join(backupDir, "signer.hex");
-  await copyFile(coinDbPath(host1.wizard, "test"), backupDb);
-  await copyFile(coinKeyPath(host1.wizard, "test"), backupKey);
-
-  // Now prepare press-1 and land it on-chain.
-  const prepared = await host1.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-before-return",
-    to: RECIPIENT_1,
-    amount: 40,
-    seen: zeroHash,
-  });
-  assert.equal(prepared.status, 200);
-  const mined = world.executeBatch(WALLET_1, prepared.body.calls as Call[]);
-  await host1.close();
-
-  // Restore old backup (books have NO row for press-before-return).
-  await rm(`${coinDbPath(host1.wizard, "test")}-wal`, { force: true });
-  await rm(`${coinDbPath(host1.wizard, "test")}-shm`, { force: true });
-  await copyFile(backupDb, coinDbPath(host1.wizard, "test"));
-  await copyFile(backupKey, coinKeyPath(host1.wizard, "test"));
-  await chmod(coinDbPath(host1.wizard, "test"), 0o600);
-  await chmod(coinKeyPath(host1.wizard, "test"), 0o600);
-
-  const host2 = await createServiceFixture(t, world, {
-    sendRecheckIntervalMs: 0,
-    existingDir: host1.root,
-  });
-
-  // Tampered recovery tuple (wrong amount) is refused with send_fingerprint_mismatch.
-  const tampered = await host2.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-before-return",
-    to: RECIPIENT_1,
-    amount: 41,
-    seen: zeroHash,
-    recovery: {
-      what: prepared.body.what,
-      before: prepared.body.before,
-      until: prepared.body.until,
-    },
-  });
-  assert.equal(tampered.status, 400);
-  assert.equal(tampered.body.error, "send_fingerprint_mismatch");
-
-  // New device without books tries a fresh press with seen = 0x0 -> chain alone
-  // tells `payment_unseen` with receiver, amount, and time!
-  const unseenNoBooks = await host2.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-new-after-return",
-    to: RECIPIENT_2,
-    amount: 10,
-    seen: zeroHash,
-  });
-  assert.equal(unseenNoBooks.status, 409);
-  assert.equal(unseenNoBooks.body.error, "payment_unseen");
-  assert.equal(unseenNoBooks.body.last, prepared.body.what);
-  assert.equal(unseenNoBooks.body.unseen.to, RECIPIENT_1);
-  assert.equal(unseenNoBooks.body.unseen.amount, 40);
-  assert.equal(unseenNoBooks.body.unseen.at, mined.block.time);
-
-  // Original page sends its kept tuple -> fingerprint matches, row restores,
-  // and Step 4 confirms "sent"!
-  const recovered = await host2.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-before-return",
-    to: RECIPIENT_1,
-    amount: 40,
-    seen: zeroHash,
-    recovery: {
-      what: prepared.body.what,
-      before: prepared.body.before,
-      until: prepared.body.until,
-    },
-  });
-  assert.equal(recovered.status, 200);
-  assert.equal(recovered.body.status, "sent");
-  assert.equal(recovered.body.txHash, mined.txHash);
-});
-
-test("take with no transfer, another coin, wrong amount, wrong receiver, wrong sender, or two transfers stays checking", { timeout: 30_000 }, async (t) => {
-  const cases: { name: string; transfers: WentTransferLog[] }[] = [
-    { name: "no transfer", transfers: [] },
-    {
-      name: "wrong amount",
-      transfers: [{ from: WALLET_1, to: RECIPIENT_1, value: wei(49) }],
-    },
-    {
-      name: "wrong receiver",
-      transfers: [{ from: WALLET_1, to: RECIPIENT_2, value: wei(50) }],
-    },
-    {
-      name: "wrong sender",
-      transfers: [{ from: OTHER_WALLET, to: RECIPIENT_1, value: wei(50) }],
-    },
-    {
-      name: "two transfers of the known coin",
-      transfers: [
-        { from: WALLET_1, to: RECIPIENT_1, value: wei(50) },
-        { from: WALLET_1, to: RECIPIENT_2, value: wei(1) },
-      ],
-    },
-    {
-      name: "two half transfers totaling amount",
-      transfers: [
-        { from: WALLET_1, to: RECIPIENT_1, value: wei(25) },
-        { from: WALLET_1, to: RECIPIENT_1, value: wei(25) },
-      ],
-    },
-  ];
-
-  for (const tc of cases) {
-    await t.test(tc.name, async (st) => {
-      const world = new PretendSendWorld();
-      const host = await createServiceFixture(st, world, {
-        sendRecheckIntervalMs: 0,
-      });
-      await launchLiveCoin(host, world);
-      world.held_.set(WALLET_1, 500);
-
-      const p = await host.post("/v1/coin-send/press", {
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        wallet: WALLET_1,
-        press: "press-bad",
-        to: RECIPIENT_1,
-        amount: 50,
-        seen: zeroHash,
-      });
-      assert.equal(p.status, 200);
-      // Execute `take` alone (or with mismatched transfer logs).
-      world.executeBatch(WALLET_1, [p.body.calls[0] as Call], {
-        coinTransfersOverride: tc.transfers,
-      });
-
-      const checked = await host.post("/v1/coin-send/status", {
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        wallet: WALLET_1,
-        press: "press-bad",
-      });
-      assert.equal(checked.status, 200);
-      assert.equal(checked.body.press.status, "checking");
-      assert.equal(checked.body.press.finalized, false);
-
-      // Even past `until`, `what` has a block so it stays "checking" (never "not_sent").
-      world.mine(COIN_SEND_WINDOW_SECONDS + 10);
-      const later = await host.post("/v1/coin-send/status", {
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        wallet: WALLET_1,
-        press: "press-bad",
-      });
-      assert.equal(later.status, 200);
-      assert.equal(later.body.press.status, "checking");
+  const launchLive = async (purseCoins = 50_000) => {
+    world.held_.set(REWARDS_ADDR.toLowerCase(), purseCoins);
+    await service.owner.prepareLaunch({
+      wish: {
+        name: "Harbor",
+        symbol: "HARBOR",
+        picture: "",
+        dollars: 50,
+        perDay: 1000,
+        streak: true,
+      },
     });
-  }
-});
+    const confirmed = await service.owner.confirmLaunch();
+    assert.equal(confirmed.live, true);
+  };
 
-test("reorg after Sent and after Not sent is corrected on view and by periodic recheck until finalized", { timeout: 30_000 }, async (t) => {
-  const world = new PretendSendWorld();
-  const host = await createServiceFixture(t, world, {
-    sendRecheckIntervalMs: 40,
-  });
-  await launchLiveCoin(host, world);
-  world.held_.set(WALLET_1, 500);
-
-  // --- Case A: Block taken back after "Sent", corrected on /v1/member/view ---
-  const p1 = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-reorg-sent",
-    to: RECIPIENT_1,
-    amount: 20,
-    seen: zeroHash,
-  });
-  const mined1 = world.executeBatch(WALLET_1, p1.body.calls as Call[]);
-  const sent1 = await host.post("/v1/coin-send/status", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-reorg-sent",
-  });
-  assert.equal(sent1.body.press.status, "sent");
-  assert.equal(sent1.body.press.finalized, false);
-
-  // Reorg drops mined1 while `until` has not passed -> /v1/member/view rechecks
-  // and flips press-reorg-sent back from "sent" to "checking"!
-  world.reorgDropFrom(mined1.block.number, mined1.block.time);
-  const viewAfterReorg = await host.post("/v1/member/view", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-  });
-  assert.equal(viewAfterReorg.status, 200);
-  // Prove /v1/member/view itself flipped SQLite BEFORE any subsequent press runs.
-  {
-    const db = new DatabaseSync(coinDbPath(host.wizard, "test"), {
-      readOnly: true,
-    });
+  const markPalmChecked = (member: Address, wallet: Address) => {
+    const db = new DatabaseSync(coinDbPath(wizard, "test"));
     try {
-      const flipped = db
-        .prepare(
-          "select status, changed_from, tx_hash from member_sends where member = ? and wallet = ? and press = ?",
-        )
-        .get(MEMBER_1, WALLET_1, "press-reorg-sent") as
-        | { status: string; changed_from: string | null; tx_hash: string | null }
-        | undefined;
-      assert.equal(flipped?.status, "checking");
-      assert.equal(flipped?.changed_from, "sent");
-      assert.equal(flipped?.tx_hash, null);
-    } finally {
-      db.close();
-    }
-  }
-  // Competing press is blocked again because press-reorg-sent is back to "checking".
-  const blocked = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-blocked",
-    to: RECIPIENT_2,
-    amount: 10,
-    seen: zeroHash,
-  });
-  assert.equal(blocked.status, 409);
-  assert.equal(blocked.body.error, "payment_open");
-  assert.equal(blocked.body.open.changedFrom, "sent");
-
-  // --- Case B: Block taken back after "Not sent", corrected by periodic timer ---
-  // Advance past `until` so press-reorg-sent settles to "not_sent" (unfinalized).
-  const expiryBlock = world.mine(p1.body.until - world.clock + 1);
-  const notSent1 = await host.post("/v1/coin-send/status", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-reorg-sent",
-  });
-  assert.equal(notSent1.body.press.status, "not_sent");
-  assert.equal(notSent1.body.press.finalized, false);
-
-  // Reorg replaces the expiry block with a block AT `until` that includes p1!
-  world.reorgDropFrom(expiryBlock.number, p1.body.until - 1);
-  const revived = world.executeBatch(WALLET_1, p1.body.calls as Call[], {
-    blockTime: p1.body.until,
-  });
-
-  // Wait for the periodic background recheck timer to run and correct the row
-  // directly in SQLite (WITHOUT calling status or press!).
-  const readRowFromDb = () => {
-    const db = new DatabaseSync(coinDbPath(host.wizard, "test"), {
-      readOnly: true,
-    });
-    try {
-      return db
-        .prepare(
-          "select status, finalized, changed_from, tx_hash from member_sends where press = ?",
-        )
-        .get("press-reorg-sent") as
-        | {
-            status: string;
-            finalized: number;
-            changed_from: string | null;
-            tx_hash: string | null;
-          }
-        | undefined;
+      db.prepare(
+        "insert or replace into checked (member, wallet, subject_hash, at) values (?, ?, ?, ?)",
+      ).run(member.toLowerCase(), wallet.toLowerCase(), keccak256(toHex(member)), world.clock);
     } finally {
       db.close();
     }
   };
 
-  let correctedByTimer = false;
-  for (let i = 0; i < 60; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    const row = readRowFromDb();
-    if (row?.status === "sent") {
-      assert.equal(row.changed_from, "not_sent");
-      assert.equal(row.tx_hash, revived.txHash);
-      assert.equal(row.finalized, 0);
-      correctedByTimer = true;
-      break;
-    }
-  }
+  const earnDay = async (member: Address, day: number) => {
+    const res = await post("/v1/completions", {
+      communityId: COMMUNITY_ID,
+      member,
+      activity: "study",
+      source: `study:${member}:d${day}`,
+      at: dayAt(day),
+    });
+    assert.equal(res.status, 200);
+  };
+
+  return {
+    root,
+    wizard,
+    configDir,
+    maintenanceDir,
+    service,
+    post,
+    launchLive,
+    markPalmChecked,
+    earnDay,
+    close,
+  };
+}
+
+// ============================================================================
+// 1. Rule 16 & Rule 12: 26+6 byte `what` and chain-only receipt recomputation
+// ============================================================================
+
+test("Rule 16 & Rule 12: 26+6 byte what separates equal presses and verifies independently from chain alone", () => {
+  const nonceA = "0x112233445566" as Hex;
+  const nonceB = "0xabcdef012345" as Hex;
+  const builtA = buildCoinSendCalls({
+    chainId: TEST_CHAIN_ID,
+    contract: ONE_AT_A_TIME_TESTNET_ADDRESS,
+    coin: COIN_ADDR,
+    account: WALLET_1,
+    line: LINE,
+    before: zeroHash,
+    until: 1_794_000_120,
+    nonce: nonceA,
+    to: RECIPIENT_1,
+    amount: 5,
+  });
+  const builtB = buildCoinSendCalls({
+    chainId: TEST_CHAIN_ID,
+    contract: ONE_AT_A_TIME_TESTNET_ADDRESS,
+    coin: COIN_ADDR,
+    account: WALLET_1,
+    line: LINE,
+    before: zeroHash,
+    until: 1_794_000_120,
+    nonce: nonceB,
+    to: RECIPIENT_1,
+    amount: 5,
+  });
+
+  // Distinct nonces produce distinct `what`s whose last 6 bytes are the exact nonce.
+  assert.notEqual(builtA.what, builtB.what);
+  assert.equal(extractCoinSendNonce(builtA.what), nonceA);
+  assert.equal(extractCoinSendNonce(builtB.what), nonceB);
   assert.equal(
-    correctedByTimer,
-    true,
-    "periodic recheck must flip reorged Not sent to Sent on its own",
+    coinSendWhat({
+      chainId: TEST_CHAIN_ID,
+      contract: ONE_AT_A_TIME_TESTNET_ADDRESS,
+      account: WALLET_1,
+      line: LINE,
+      before: zeroHash,
+      until: 1_794_000_120,
+      nonce: nonceA,
+      calls: [coinTransferCall(COIN_ADDR, RECIPIENT_1, 5)],
+    }),
+    builtA.what,
   );
 
-  // Finalize the block and verify periodic recheck marks it finalized on its
-  // own (still without calling status or press!) and then stops querying RPC.
-  world.finalizeUpTo(revived.block.number);
-  let finalizedByTimer = false;
-  for (let i = 0; i < 60; i++) {
-    await new Promise((r) => setTimeout(r, 25));
-    if (readRowFromDb()?.finalized === 1) {
-      finalizedByTimer = true;
-      break;
-    }
+  const txHash = ("0x" + "ee".repeat(32)) as Hex;
+  const blockHash = ("0x" + "77".repeat(32)) as Hex;
+
+  // Forgotten device verifies A from chain alone without expectedTo/expectedAmount.
+  const okForgotten = verifyWentReceipt({
+    chainId: TEST_CHAIN_ID,
+    contract: ONE_AT_A_TIME_TESTNET_ADDRESS,
+    coin: COIN_ADDR,
+    account: WALLET_1,
+    line: LINE,
+    what: builtA.what,
+    check: {
+      txHash,
+      blockNumber: 101n,
+      blockHash,
+      blockTime: 1_794_000_050,
+      before: zeroHash,
+      until: 1_794_000_120,
+      coinTransfers: [{ from: WALLET_1, to: RECIPIENT_1, value: wei(5) }],
+      ok: true,
+    },
+  });
+  assert.equal(okForgotten.kind, "matched");
+  assert.equal(okForgotten.to, RECIPIENT_1);
+  assert.equal(okForgotten.amount, 5);
+
+  // Tampered transfer receiver, amount, 0 transfers, 2 transfers, or wrong `before` -> mismatched!
+  for (const badCheck of [
+    // Wrong receiver (even without expectedTo, recomputed `what` fails!)
+    {
+      coinTransfers: [{ from: WALLET_1, to: RECIPIENT_2, value: wei(5) }],
+      before: zeroHash,
+      ok: true,
+    },
+    // Wrong amount (recomputed `what` fails!)
+    {
+      coinTransfers: [{ from: WALLET_1, to: RECIPIENT_1, value: wei(6) }],
+      before: zeroHash,
+      ok: true,
+    },
+    // Zero coin transfers (decoy token)
+    { coinTransfers: [], before: zeroHash, ok: true },
+    // Two coin transfers
+    {
+      coinTransfers: [
+        { from: WALLET_1, to: RECIPIENT_1, value: wei(5) },
+        { from: WALLET_1, to: RECIPIENT_2, value: wei(1) },
+      ],
+      before: zeroHash,
+      ok: true,
+    },
+    // Failed receipt
+    {
+      coinTransfers: [{ from: WALLET_1, to: RECIPIENT_1, value: wei(5) }],
+      before: zeroHash,
+      ok: false,
+    },
+  ]) {
+    const res = verifyWentReceipt({
+      chainId: TEST_CHAIN_ID,
+      contract: ONE_AT_A_TIME_TESTNET_ADDRESS,
+      coin: COIN_ADDR,
+      account: WALLET_1,
+      line: LINE,
+      what: builtA.what,
+      check: {
+        txHash,
+        blockNumber: 101n,
+        blockHash,
+        blockTime: 1_794_000_050,
+        until: 1_794_000_120,
+        ...badCheck,
+      },
+    });
+    assert.equal(res.kind, "mismatched");
   }
-  assert.equal(
-    finalizedByTimer,
-    true,
-    "periodic recheck must mark row finalized once its block is finalized",
-  );
-  const looksAfterFinal = world.lookCalls;
-  await new Promise((r) => setTimeout(r, 150));
-  assert.equal(
-    world.lookCalls,
-    looksAfterFinal,
-    "periodic recheck must stop querying RPC once every row is finalized",
-  );
 });
 
-test("delivery integration, pause/upgrade independence for wallet coins, and coin-only validation", { timeout: 30_000 }, async (t) => {
-  const world = new PretendSendWorld();
-  const host = await createServiceFixture(t, world, { sendRecheckIntervalMs: 0 });
+// ============================================================================
+// 2. Named histories from THIRD.md and SIMPLER-CHECK.md
+// ============================================================================
 
-  // Before any coin exists: 409 coin_not_live without creating coin files.
-  const beforeLive = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
+test("THIRD.md History 1 + SIMPLER-CHECK.md #1 (Rules 7 & 17): losing fork + intervening payment G + chain of 2 retries never double-pays", async () => {
+  const world = new PretendSendWorld(dayAt(0));
+  world.held_.set(WALLET_1, 1_000);
+  const cfg = makeConfig(world);
+
+  // Step 1: Device A prepares F1 (5 coins from zero) and submits; F1 lands on canonical chain.
+  const prepF1 = await prepareCoinSend(cfg, {
     member: MEMBER_1,
     wallet: WALLET_1,
-    press: "press-no-coin",
     to: RECIPIENT_1,
+    amount: 5,
+    shown: zeroHash,
+    nonce: "0x000000000001",
+  });
+  assert.equal(prepF1.kind, "prepared");
+  world.executeBatch(WALLET_1, prepF1.calls);
+
+  // Step 2: Device B sees F1, acknowledges it, and sends G (7 coins to RECIPIENT_2).
+  const headB = await checkCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    shown: zeroHash,
+  });
+  assert.equal(headB.head?.kind, "unseen");
+  assert.equal(headB.head.payment.status, "sent");
+  assert.equal(headB.head.payment.what, prepF1.what);
+
+  const prepG = await prepareCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    to: RECIPIENT_2,
+    amount: 7,
+    shown: prepF1.what,
+    nonce: "0x000000000002",
+  });
+  assert.equal(prepG.kind, "prepared");
+  world.executeBatch(WALLET_1, prepG.calls);
+
+  // Step 3: Temporary fork containing neither F1 nor G past F1.until gives A a false Not sent!
+  const forkBlocks: SimBlock[] = [
+    { ...world.blocks[0]!, entries: [] },
+    {
+      number: 103n,
+      hash: keccak256(toHex("losing-fork-103")).toLowerCase() as Hex,
+      time: prepF1.until + 5,
+      entries: [],
+    },
+  ];
+  world.viewBlocks = forkBlocks;
+  const falseNotSent = await checkCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    shown: zeroHash,
+    check: {
+      what: prepF1.what,
+      before: zeroHash,
+      until: prepF1.until,
+      to: RECIPIENT_1,
+      amount: 5,
+    },
+  });
+  assert.equal(falseNotSent.check?.status, "not_sent");
+  assert.equal(falseNotSent.check?.finalized, false);
+
+  // Step 4: Canonical branch wins at a higher block; A retries carrying priorWhats = [F1]!
+  world.viewBlocks = null;
+  world.mine(200);
+  const retryA = await prepareCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    to: RECIPIENT_1,
+    amount: 5,
+    shown: zeroHash,
+    nonce: "0x000000000003",
+    priorWhats: [
+      { what: prepF1.what, to: RECIPIENT_1, amount: 5, until: prepF1.until },
+    ],
+  });
+  // Server checks F1 FIRST -> answers prior_went ("sent" for F1), NEVER preparing a second 5!
+  assert.equal(retryA.kind, "prior_went");
+  assert.equal(retryA.payment.status, "sent");
+  assert.equal(retryA.payment.what, prepF1.what);
+  assert.equal(world.held_.get(RECIPIENT_1), 5);
+
+  // Part B (SIMPLER-CHECK.md #1 / Rule 17): Chain of TWO retries (F1 genuine Not sent ->
+  // retry F2 lands -> G2 lands -> second fork gives F2 false Not sent -> retry F3 carries [F1, F2]).
+  const world2 = new PretendSendWorld(dayAt(1));
+  world2.held_.set(WALLET_1, 1_000);
+  const cfg2 = makeConfig(world2);
+
+  const f1 = await prepareCoinSend(cfg2, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    to: RECIPIENT_1,
+    amount: 5,
+    shown: zeroHash,
+    nonce: "0x000000000011",
+  });
+  assert.equal(f1.kind, "prepared");
+  world2.mine(COIN_SEND_WINDOW_SECONDS + 5); // f1 genuinely expired without mining
+
+  const f2 = await prepareCoinSend(cfg2, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    to: RECIPIENT_1,
+    amount: 5,
+    shown: zeroHash,
+    nonce: "0x000000000012",
+    priorWhats: [{ what: f1.what, to: RECIPIENT_1, amount: 5, until: f1.until }],
+  });
+  assert.equal(f2.kind, "prepared");
+  world2.executeBatch(WALLET_1, f2.calls); // f2 lands!
+
+  const g2 = await prepareCoinSend(cfg2, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    to: RECIPIENT_2,
+    amount: 7,
+    shown: f2.what,
+    nonce: "0x000000000013",
+  });
+  assert.equal(g2.kind, "prepared");
+  world2.executeBatch(WALLET_1, g2.calls); // G2 lands after f2!
+
+  // Retry F3 carries BOTH [f1, f2]: checking f1 alone would have missed f2 and shown G2!
+  const f3 = await prepareCoinSend(cfg2, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    to: RECIPIENT_1,
+    amount: 5,
+    shown: zeroHash,
+    nonce: "0x000000000014",
+    priorWhats: [
+      { what: f1.what, to: RECIPIENT_1, amount: 5, until: f1.until },
+      { what: f2.what, to: RECIPIENT_1, amount: 5, until: f2.until },
+    ],
+  });
+  assert.equal(f3.kind, "prior_went");
+  assert.equal(f3.payment.status, "sent");
+  assert.equal(f3.payment.what, f2.what);
+
+  // Rule 17: priorWhats > 10 is refused, and finalized Not sent priors are reported in finalizedNotSent.
+  const eleven: CoinSendPriorEntry[] = Array.from(
+    { length: COIN_SEND_MAX_PRIOR_WHATS + 1 },
+    (_, i) => ({
+      what: `0x${(i + 1).toString(16).padStart(64, "0")}` as Hex,
+      to: RECIPIENT_1,
+      amount: 1,
+      until: f1.until,
+    }),
+  );
+  await assert.rejects(
+    () =>
+      prepareCoinSend(cfg2, {
+        member: MEMBER_1,
+        wallet: WALLET_1,
+        to: RECIPIENT_1,
+        amount: 5,
+        shown: zeroHash,
+        nonce: "0x000000000015",
+        priorWhats: eleven,
+      }),
+    (err: unknown) => err instanceof CoinSendError && err.code === "invalid_json",
+  );
+
+  // Finalize past f1.until -> checkCoinSend reports f1 in finalizedNotSent when checking only f1!
+  world2.finalizeHead();
+  const pruned = await checkCoinSend(cfg2, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    shown: g2.what,
+    priorWhats: [{ what: f1.what, to: RECIPIENT_1, amount: 5, until: f1.until }],
+  });
+  assert.deepEqual(pruned.finalizedNotSent, [f1.what]);
+
+  // Rule 17 + Rule 12: if a prior press landed with a non-matching receipt, return checking/unclear, NEVER fall through to G!
+  const world3 = new PretendSendWorld(dayAt(2));
+  world3.held_.set(WALLET_1, 1_000);
+  const cfg3 = makeConfig(world3);
+  const badPrior = await prepareCoinSend(cfg3, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    to: RECIPIENT_1,
+    amount: 5,
+    shown: zeroHash,
+    nonce: "0x000000000021",
+  });
+  assert.equal(badPrior.kind, "prepared");
+  world3.executeBatch(WALLET_1, badPrior.calls, { overrideTransfers: [] });
+  const afterBad = await prepareCoinSend(cfg3, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    to: RECIPIENT_2,
+    amount: 7,
+    shown: badPrior.what,
+    nonce: "0x000000000022",
+  });
+  assert.equal(afterBad.kind, "prepared");
+  world3.executeBatch(WALLET_1, afterBad.calls);
+
+  const retryBadUnfinal = await prepareCoinSend(cfg3, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    to: RECIPIENT_1,
+    amount: 5,
+    shown: zeroHash,
+    nonce: "0x000000000023",
+    priorWhats: [
+      { what: badPrior.what, to: RECIPIENT_1, amount: 5, until: badPrior.until },
+    ],
+  });
+  assert.equal(retryBadUnfinal.kind, "prior_went");
+  assert.equal(retryBadUnfinal.payment.status, "checking");
+
+  world3.finalizeHead();
+  const retryBadFinal = await prepareCoinSend(cfg3, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    to: RECIPIENT_1,
+    amount: 5,
+    shown: zeroHash,
+    nonce: "0x000000000023",
+    priorWhats: [
+      { what: badPrior.what, to: RECIPIENT_1, amount: 5, until: badPrior.until },
+    ],
+  });
+  assert.equal(retryBadFinal.kind, "prior_went");
+  assert.equal(retryBadFinal.payment.status, "unclear");
+});
+
+test("THIRD.md History 2 & SIMPLER-CHECK.md #4 (Rules 8 & 14): two tabs or two devices racing on equal bills at the same block produce distinct whats and losing tab gets replaced", async () => {
+  const world = new PretendSendWorld(dayAt(0));
+  world.held_.set(WALLET_1, 1_000);
+  const cfg = makeConfig(world);
+
+  // Two tabs prepare identical 5-coin bills at the exact same block with distinct 6-byte nonces.
+  const tab1 = await prepareCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    to: RECIPIENT_1,
+    amount: 5,
+    shown: zeroHash,
+    nonce: "0xaaaaaaaa0001",
+  });
+  const tab2 = await prepareCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    to: RECIPIENT_1,
+    amount: 5,
+    shown: zeroHash,
+    nonce: "0xbbbbbbbb0002",
+  });
+  assert.equal(tab1.kind, "prepared");
+  assert.equal(tab2.kind, "prepared");
+  assert.equal(tab1.until, tab2.until);
+  assert.notEqual(tab1.what, tab2.what);
+
+  // Tab 1 executes; Tab 2 reverts NotNow.
+  world.executeBatch(WALLET_1, tab1.calls);
+  assert.throws(() => world.executeBatch(WALLET_1, tab2.calls), /NotNow/);
+
+  // Tab 1 sees Sent; while unfinalized and inside until, Tab 2 stays Checking!
+  const check1 = await checkCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    shown: zeroHash,
+    check: {
+      what: tab1.what,
+      before: zeroHash,
+      until: tab1.until,
+      to: RECIPIENT_1,
+      amount: 5,
+    },
+  });
+  assert.equal(check1.check?.status, "sent");
+
+  const check2Early = await checkCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    shown: zeroHash,
+    check: {
+      what: tab2.what,
+      before: zeroHash,
+      until: tab2.until,
+      to: RECIPIENT_1,
+      amount: 5,
+    },
+  });
+  assert.equal(check2Early.check?.status, "checking");
+
+  // Once Tab 1's block finalizes (or after until), Tab 2 gets `replaced` showing Tab 1's payment!
+  world.finalizeHead();
+  const check2Final = await checkCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    shown: zeroHash,
+    check: {
+      what: tab2.what,
+      before: zeroHash,
+      until: tab2.until,
+      to: RECIPIENT_1,
+      amount: 5,
+    },
+  });
+  assert.equal(check2Final.check?.status, "replaced");
+  assert.equal(check2Final.check.replacedBy.status, "sent");
+  assert.equal(check2Final.check.replacedBy.what, tab1.what);
+  assert.equal(check2Final.check.replacedBy.amount, 5);
+});
+
+test("SIMPLER-CHECK.md #3 (Rules 2 & 13): reorg after Done on unfinalized Sent behind W0 catches reversal; reversal to zero answers explicit none", async () => {
+  const world = new PretendSendWorld(dayAt(0));
+  world.held_.set(WALLET_1, 1_000);
+  const cfg = makeConfig(world);
+
+  // Yesterday W0 finalized.
+  const w0 = await prepareCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    to: RECIPIENT_2,
     amount: 10,
-    seen: zeroHash,
+    shown: zeroHash,
+    nonce: "0x0000000000a0",
   });
-  assert.equal(beforeLive.status, 409);
-  assert.equal(beforeLive.body.error, "coin_not_live");
+  assert.equal(w0.kind, "prepared");
+  world.executeBatch(WALLET_1, w0.calls);
+  world.finalizeHead();
 
-  await launchLiveCoin(host, world);
-
-  // Rejects ETH/USDm/Swap or extra token fields.
-  const withToken = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
+  // Today W1 mines unfinalized behind W0.
+  world.mine(DAY);
+  const w1 = await prepareCoinSend(cfg, {
     member: MEMBER_1,
     wallet: WALLET_1,
-    press: "press-eth",
-    token: "eth",
     to: RECIPIENT_1,
-    amount: 10,
-    seen: zeroHash,
+    amount: 5,
+    shown: w0.what,
+    nonce: "0x0000000000a1",
   });
-  assert.equal(withToken.status, 400);
+  assert.equal(w1.kind, "prepared");
+  world.executeBatch(WALLET_1, w1.calls);
 
-  // Earn 1000 coins on the server (0 on-chain). Needs palm scan first.
-  const earned = await host.post("/v1/completions", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    activity: "study",
-    source: "study:send-1",
-    at: dayAt(0),
-  });
-  assert.equal(earned.status, 200);
-  const needsPalm = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
+  const w1Sent = await checkCoinSend(cfg, {
     member: MEMBER_1,
     wallet: WALLET_1,
-    press: "press-need-palm",
+    shown: w0.what,
+    check: {
+      what: w1.what,
+      before: w0.what,
+      until: w1.until,
+      to: RECIPIENT_1,
+      amount: 5,
+    },
+  });
+  assert.equal(w1Sent.check?.status, "sent");
+  assert.equal(w1Sent.check?.finalized, false);
+
+  // Reorg takes back W1! Re-checking W1 returns Checking before until, then Not sent after until.
+  assert.equal(world.reorgBack(1, 1), true);
+  const w1AfterReorg = await checkCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    shown: w1.what,
+    check: {
+      what: w1.what,
+      before: w0.what,
+      until: w1.until,
+      to: RECIPIENT_1,
+      amount: 5,
+    },
+  });
+  assert.equal(w1AfterReorg.check?.status, "checking");
+
+  world.mine(COIN_SEND_WINDOW_SECONDS + 5);
+  const w1Expired = await checkCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    shown: w1.what,
+    check: {
+      what: w1.what,
+      before: w0.what,
+      until: w1.until,
+      to: RECIPIENT_1,
+      amount: 5,
+    },
+  });
+  assert.equal(w1Expired.check?.status, "not_sent");
+  assert.equal(w1Expired.lastHash, w0.what);
+
+  // Reversal to zero (`shown != 0x0`, chain `last == 0x0`): Rule 2 explicit `none` unlocks sending!
+  const zeroWorld = new PretendSendWorld(dayAt(0));
+  zeroWorld.held_.set(WALLET_1, 1_000);
+  const zeroCfg = makeConfig(zeroWorld);
+  const headNone = await checkCoinSend(zeroCfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    shown: w1.what,
+  });
+  assert.equal(headNone.head?.kind, "none");
+  const prepNone = await prepareCoinSend(zeroCfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
     to: RECIPIENT_1,
-    amount: 100,
-    seen: zeroHash,
+    amount: 5,
+    shown: w1.what,
+    nonce: "0x0000000000a2",
   });
-  assert.equal(needsPalm.status, 409);
-  assert.equal(needsPalm.body.error, "palm_scan_needed");
+  assert.equal(prepNone.kind, "none");
+});
 
-  // Scan palm -> press delivers coins on-chain first, then sets `until` from
-  // the post-delivery block time and stores calls!
-  const palm = await host.post("/v1/member/palm", {
-    communityId: COMMUNITY_ID,
+test("Rules 9, 10, 15: older-block refusal, distant clock refusal, split-view finality guard, unreadable receipt, and pruned finalized fallback", async () => {
+  const world = new PretendSendWorld(dayAt(0));
+  world.held_.set(WALLET_1, 1_000);
+  const cfg = makeConfig(world, { prunedFinalBlocks: 5n });
+
+  // Rule 9: minBlock newer than head is refused on BOTH check and prepare!
+  await assert.rejects(
+    () =>
+      checkCoinSend(cfg, {
+        member: MEMBER_1,
+        wallet: WALLET_1,
+        shown: zeroHash,
+        minBlock: world.head.number + 1n,
+      }),
+    (err: unknown) => err instanceof CoinSendError && err.code === "try_again",
+  );
+  await assert.rejects(
+    () =>
+      prepareCoinSend(cfg, {
+        member: MEMBER_1,
+        wallet: WALLET_1,
+        to: RECIPIENT_1,
+        amount: 5,
+        shown: zeroHash,
+        nonce: "0x0000000000b1",
+        minBlock: world.head.number + 1n,
+      }),
+    (err: unknown) => err instanceof CoinSendError && err.code === "try_again",
+  );
+
+  // Rule 9: provider clock > 10 minutes away from server clock is refused!
+  world.reportedTimeOffset = 500; // until = serverNow + 620 > 600
+  await assert.rejects(
+    () =>
+      prepareCoinSend(cfg, {
+        member: MEMBER_1,
+        wallet: WALLET_1,
+        to: RECIPIENT_1,
+        amount: 5,
+        shown: zeroHash,
+        nonce: "0x0000000000b2",
+      }),
+    (err: unknown) => err instanceof CoinSendError && err.code === "try_again",
+  );
+  world.reportedTimeOffset = -800; // until = serverNow - 680 < -600
+  await assert.rejects(
+    () =>
+      prepareCoinSend(cfg, {
+        member: MEMBER_1,
+        wallet: WALLET_1,
+        to: RECIPIENT_1,
+        amount: 5,
+        shown: zeroHash,
+        nonce: "0x0000000000b3",
+      }),
+    (err: unknown) => err instanceof CoinSendError && err.code === "try_again",
+  );
+  world.reportedTimeOffset = 0;
+
+  // Prepare and mine a real payment, plus check 1-hour stale approval refuses on-chain.
+  const stale = await prepareCoinSend(cfg, {
     member: MEMBER_1,
     wallet: WALLET_1,
-    subjectHash: SUBJECT_1,
-  });
-  assert.equal(palm.status, 200);
-  const blockBeforeDelivery = world.now;
-  const afterPalm = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-delivered",
     to: RECIPIENT_1,
-    amount: 100,
-    seen: zeroHash,
+    amount: 5,
+    shown: zeroHash,
+    nonce: "0x0000000000b4",
   });
-  assert.equal(afterPalm.status, 200);
-  assert.equal(world.deliverCount, 1);
-  assert.ok(world.now > blockBeforeDelivery);
-  assert.equal(afterPalm.body.until, world.clock + COIN_SEND_WINDOW_SECONDS);
-  world.executeBatch(WALLET_1, afterPalm.body.calls as Call[]);
-  const settled = await host.post("/v1/coin-send/status", {
+  assert.equal(stale.kind, "prepared");
+  world.mine(3600);
+  assert.throws(() => world.executeBatch(WALLET_1, stale.calls), /NotNow/);
+
+  const live = await prepareCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    to: RECIPIENT_1,
+    amount: 5,
+    shown: zeroHash,
+    nonce: "0x0000000000b5",
+  });
+  assert.equal(live.kind, "prepared");
+  const { block: liveBlock } = world.executeBatch(WALLET_1, live.calls);
+
+  // Rule 4: hash-pinned look failure keeps Checking (never false Not sent).
+  world.failLookHashPin = true;
+  const hashFail = await checkCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    shown: zeroHash,
+    check: {
+      what: live.what,
+      before: zeroHash,
+      until: live.until,
+      to: RECIPIENT_1,
+      amount: 5,
+    },
+  });
+  assert.equal(hashFail.check?.status, "checking");
+  world.failLookHashPin = false;
+
+  // Split-view finality contradiction: head lacks `live.what` past `until`, while `fin` HAS `live.what`!
+  world.mine(COIN_SEND_WINDOW_SECONDS + 5);
+  world.finalizeHead();
+  world.finalizedOverrideBlocks = [...world.blocks];
+  world.viewBlocks = [
+    { ...world.blocks[0]!, entries: [] },
+    {
+      number: world.head.number,
+      hash: keccak256(toHex("split-head-empty")).toLowerCase() as Hex,
+      time: world.head.time,
+      entries: [],
+    },
+  ];
+  const splitContradiction = await checkCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    shown: zeroHash,
+    check: {
+      what: live.what,
+      before: zeroHash,
+      until: live.until,
+      to: RECIPIENT_1,
+      amount: 5,
+    },
+  });
+  // MUST recover `sent` (or `checking`), NEVER certify `not_sent`!
+  assert.notEqual(splitContradiction.check?.status, "not_sent");
+  world.viewBlocks = null;
+  world.finalizedOverrideBlocks = null;
+
+  // Rule 10 & Rule 15: missing receipt on a recent block stays Checking on a forgotten device;
+  // pruned or ancient finalized missing block settles to `unclear` with blockNumber so nobody locks out!
+  world.missingBlocks.add(liveBlock.number);
+  const recentMissing = await checkCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    shown: zeroHash,
+  });
+  assert.equal(recentMissing.head?.kind, "unseen");
+  assert.equal(recentMissing.head.payment.status, "checking");
+
+  // Explicitly pruned finalized block -> `unclear` with `txHash: null` and `blockNumber`.
+  world.missingBlocks.delete(liveBlock.number);
+  world.prunedBlocks.add(liveBlock.number);
+  const prunedUnclear = await checkCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    shown: zeroHash,
+  });
+  assert.equal(prunedUnclear.head?.kind, "unseen");
+  assert.equal(prunedUnclear.head.payment.status, "unclear");
+  assert.equal(prunedUnclear.head.payment.txHash, null);
+  assert.equal(prunedUnclear.head.payment.blockNumber, String(liveBlock.number));
+
+  // Ancient missing block (>= prunedFinalBlocks behind finalized) also settles to `unclear`.
+  world.prunedBlocks.delete(liveBlock.number);
+  world.missingBlocks.add(liveBlock.number);
+  for (let i = 0; i < 6; i++) world.mine(1);
+  world.finalizeHead();
+  const ancientMissing = await checkCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    shown: zeroHash,
+  });
+  assert.equal(ancientMissing.head?.kind, "unseen");
+  assert.equal(ancientMissing.head.payment.status, "unclear");
+  assert.equal(ancientMissing.head.payment.txHash, null);
+});
+
+// ============================================================================
+// 3. Host service end-to-end: Rule 1 (zero send tables), Rule 11 (non-aborting
+//    delivery timeout + onChainCoins), concurrent zero-lock contention,
+//    rate limits, and backup return
+// ============================================================================
+
+test("Host service: zero send tables in SQLite, Rule 11 slow delivery returns 503 delivery_slow with onChainCoins without aborting delivery, concurrent sends unblocked, rate limits, and backup return", { timeout: 30_000 }, async (t) => {
+  const world = new PretendSendWorld(dayAt(2));
+  const host = await createServiceFixture(t, world, {
+    sendDeliveryTimeoutMs: 60,
+    sendPressRateLimit: { maxRequests: 6, windowSeconds: 60 },
+    sendStatusRateLimit: { maxRequests: 3, windowSeconds: 60 },
+  });
+  await host.launchLive(50_000);
+
+  // Member 1 earns 2 days (1000 + 1100 = 2100) and starts with 500 already in wallet.
+  await host.earnDay(MEMBER_1, 0);
+  await host.earnDay(MEMBER_1, 1);
+  world.held_.set(WALLET_1, 500);
+  world.held_.set(WALLET_2, 1_000);
+
+  // Before palm scan: delivery-requiring send returns 409 palm_scan_needed.
+  const beforePalm = await host.post("/v1/coin-send/press", {
     communityId: COMMUNITY_ID,
     member: MEMBER_1,
     wallet: WALLET_1,
-    press: "press-delivered",
+    to: RECIPIENT_1,
+    amount: 1_500,
+    shown: zeroHash,
+    nonce: "0x0000000000c1",
   });
-  assert.equal(settled.body.press.status, "sent");
+  assert.equal(beforePalm.status, 409);
+  assert.equal(beforePalm.body.error, "palm_scan_needed");
 
-  // Now wallet holds 900 coins on-chain: sending works even while delivery is
-  // paused AND an upgrade hold is active, with zero deliveries!
-  await host.service.owner.setDeliveryPaused({ paused: true });
+  // Mark both wallets palm-checked.
+  host.markPalmChecked(MEMBER_1, WALLET_1);
+  host.markPalmChecked(MEMBER_2, WALLET_2);
+
+  // Rule 11: hold Member 1's delivery past sendDeliveryTimeoutMs (60 ms).
+  let releaseDelivery = () => {};
+  const deliveryGate = new Promise<void>((resolve) => {
+    releaseDelivery = resolve;
+  });
+  world.beforeDeliverDelay = async () => {
+    await deliveryGate;
+  };
+
+  const slowReq = host.post("/v1/coin-send/press", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    to: RECIPIENT_1,
+    amount: 1_500,
+    shown: zeroHash,
+    nonce: "0x0000000000c2",
+  });
+
+  // While Member 1's delivery is slow, Member 2 (with coins already on-chain) prepares immediately!
+  const concurrentM2 = await host.post("/v1/coin-send/press", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_2,
+    wallet: WALLET_2,
+    to: RECIPIENT_2,
+    amount: 400,
+    shown: zeroHash,
+    nonce: "0x0000000000c3",
+  });
+  assert.equal(concurrentM2.status, 200);
+  assert.equal(concurrentM2.body.kind, "prepared");
+
+  // Member 1 times out cleanly with 503 delivery_slow and onChainCoins = 500!
+  const slowRes = await slowReq;
+  assert.equal(slowRes.status, 503);
+  assert.equal(slowRes.body.error, "delivery_slow");
+  assert.equal(slowRes.body.onChainCoins, 500);
+
+  // Release in-flight delivery: it MUST complete without being aborted!
+  world.beforeDeliverDelay = null;
+  releaseDelivery();
+  for (let i = 0; i < 40 && (world.held_.get(WALLET_1) ?? 0) < 2_600; i++) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(world.held_.get(WALLET_1), 2_600);
+
+  // Now Member 1 prepares 1_500 immediately using the delivered coins and executes on-chain.
+  const preparedM1 = await host.post("/v1/coin-send/press", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    to: RECIPIENT_1,
+    amount: 1_500,
+    shown: zeroHash,
+    nonce: "0x0000000000c4",
+  });
+  assert.equal(preparedM1.status, 200);
+  assert.equal(preparedM1.body.kind, "prepared");
+  world.executeBatch(WALLET_1, preparedM1.body.calls as Call[]);
+
+  // Rule 1: prove coin.sqlite has ZERO member_sends / member_send_heights tables!
+  const db = new DatabaseSync(coinDbPath(host.wizard, "test"), { readOnly: true });
+  try {
+    const tables = db
+      .prepare(
+        "select name from sqlite_schema where type = 'table' and name like 'member_send%'",
+      )
+      .all() as { name: string }[];
+    assert.deepEqual(tables, []);
+  } finally {
+    db.close();
+  }
+
+  // Coins already on-chain remain spendable even during upgrade hold!
   await writeFile(
     join(host.configDir, UPGRADE_JOURNAL),
     JSON.stringify({ phase: "promoting" }),
   );
-  const whileHeld = await host.post("/v1/coin-send/press", {
+  const duringHold = await host.post("/v1/coin-send/press", {
     communityId: COMMUNITY_ID,
     member: MEMBER_1,
     wallet: WALLET_1,
-    press: "press-while-held",
     to: RECIPIENT_2,
     amount: 200,
-    seen: afterPalm.body.what,
+    shown: preparedM1.body.what,
+    nonce: "0x0000000000c5",
   });
-  assert.equal(whileHeld.status, 200);
-  assert.equal(world.deliverCount, 1);
+  assert.equal(duringHold.status, 200);
+  assert.equal(duringHold.body.kind, "prepared");
+  await rm(join(host.configDir, UPGRADE_JOURNAL), { force: true });
+
+  // Per-member status rate limit: 4th call within window returns 429; Member 2 stays unaffected.
+  for (let i = 0; i < 3; i++) {
+    const ok = await host.post("/v1/coin-send/status", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      wallet: WALLET_1,
+      shown: preparedM1.body.what,
+    });
+    assert.equal(ok.status, 200);
+  }
+  const limited = await host.post("/v1/coin-send/status", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    shown: preparedM1.body.what,
+  });
+  assert.equal(limited.status, 429);
+  assert.equal(limited.body.error, "coin_send_rate_limited");
+  assert.ok(limited.body.retryAfterSeconds >= 1);
+
+  const member2Status = await host.post("/v1/coin-send/status", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_2,
+    wallet: WALLET_2,
+    shown: zeroHash,
+  });
+  assert.equal(member2Status.status, 200);
+
+  // Backup return: snapshot DB, execute another send, restore old snapshot -> server
+  // keeps zero send rows so status still reflects canonical chain seamlessly!
+  {
+    const snap = new DatabaseSync(coinDbPath(host.wizard, "test"));
+    try {
+      snap.exec("pragma wal_checkpoint(truncate)");
+    } finally {
+      snap.close();
+    }
+  }
+  const backupDir = await realpath(await mkdtemp(join(tmpdir(), "send-backup-")));
+  t.after(() => rm(backupDir, { recursive: true, force: true }));
+  await copyFile(coinDbPath(host.wizard, "test"), join(backupDir, "coin.sqlite"));
+  await copyFile(coinKeyPath(host.wizard, "test"), join(backupDir, "signer.hex"));
+
+  world.executeBatch(WALLET_1, duringHold.body.calls as Call[]);
+
+  await host.close();
+  await rm(`${coinDbPath(host.wizard, "test")}-wal`, { force: true });
+  await rm(`${coinDbPath(host.wizard, "test")}-shm`, { force: true });
+  await copyFile(join(backupDir, "coin.sqlite"), coinDbPath(host.wizard, "test"));
+  await copyFile(join(backupDir, "signer.hex"), coinKeyPath(host.wizard, "test"));
+  await chmod(coinDbPath(host.wizard, "test"), 0o600);
+  await chmod(coinKeyPath(host.wizard, "test"), 0o600);
+
+  const hostAfterReturn = await createServiceFixture(t, world, {
+    existingDir: host.root,
+  });
+  const afterReturn = await hostAfterReturn.post("/v1/coin-send/status", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: WALLET_1,
+    shown: preparedM1.body.what,
+  });
+  assert.equal(afterReturn.status, 200);
+  assert.equal(afterReturn.body.head.kind, "unseen");
+  assert.equal(afterReturn.body.head.payment.status, "sent");
+  assert.equal(afterReturn.body.head.payment.what, duringHold.body.what);
 });
 
-// --- Real Anvil 6343 proof with compiled OneAtATime.sol, Coin.sol, Whole.sol ---
+// ============================================================================
+// 4. Randomized multi-history property test (SIMPLER.md requirement)
+//    Two tabs on Device A, Device B, lost storage, RPC lag, splits, reorgs,
+//    and 1-hour stale approvals — comparing what went on-chain against what
+//    the member wanted and was told.
+// ============================================================================
+
+function mulberry32(seed: number) {
+  let a = seed >>> 0;
+  return () => {
+    a |= 0;
+    a = (a + 0x6d2b79f5) | 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+interface SimPendingApproval {
+  calls: readonly Call[];
+  what: Hex;
+  until: number;
+  to: Address;
+  amount: number;
+  intentId: number;
+}
+
+interface SimClientDevice {
+  name: string;
+  seen: Hex;
+  maxBlock: bigint;
+  unfinalized: {
+    what: Hex;
+    before: Hex;
+    until: number;
+    to: Address;
+    amount: number;
+    reported: "checking" | "sent";
+    intentId: number;
+  } | null;
+  priorNotSent: (CoinSendPriorEntry & { intentId: number })[];
+  /** Currently active intent the member is trying to get paid (null if idle). */
+  activeIntent: { id: number; to: Address; amount: number } | null;
+  /** Finalized `sent` payments this device has told the member about. */
+  toldFinalizedSent: { what: Hex; to: Address; amount: number }[];
+}
+
+test("Property test (80 randomized histories): two tabs, two devices, lost storage, RPC lag/splits, reorgs, and stale approvals never double-pay, never misreport finalized Sent, and never lock out", { timeout: 30_000 }, async () => {
+  const rand = mulberry32(0x20261226);
+  const recipients = [RECIPIENT_1, RECIPIENT_2, RECIPIENT_3];
+  let nonceCounter = 1;
+  const nextNonce = (): Hex =>
+    `0x${(nonceCounter++).toString(16).padStart(12, "0")}` as Hex;
+
+  for (let trial = 0; trial < 80; trial++) {
+    const world = new PretendSendWorld(dayAt(trial));
+    world.held_.set(WALLET_1, 100_000);
+    const cfg = makeConfig(world, { prunedFinalBlocks: 40n });
+
+    // 3 client contexts: Tab A1 & Tab A2 (two tabs on Device A) + Device B.
+    const devices: SimClientDevice[] = [
+      {
+        name: "tabA1",
+        seen: zeroHash,
+        maxBlock: 0n,
+        unfinalized: null,
+        priorNotSent: [],
+        activeIntent: null,
+        toldFinalizedSent: [],
+      },
+      {
+        name: "tabA2",
+        seen: zeroHash,
+        maxBlock: 0n,
+        unfinalized: null,
+        priorNotSent: [],
+        activeIntent: null,
+        toldFinalizedSent: [],
+      },
+      {
+        name: "deviceB",
+        seen: zeroHash,
+        maxBlock: 0n,
+        unfinalized: null,
+        priorNotSent: [],
+        activeIntent: null,
+        toldFinalizedSent: [],
+      },
+    ];
+
+    const approvals: SimPendingApproval[] = [];
+    const whatToIntent = new Map<Hex, number>();
+    let nextIntentId = 1;
+    // Member wants AT MOST one canonical transfer per intentId!
+    const intentsCompletedOnChain = new Map<number, number>();
+    // Track how many times storage was lost on a device while an unmined or
+    // unacknowledged press existed (SIMPLER.md accepted boundary).
+    let storageWipedDuringOpenIntent = false;
+
+    const stepDevice = async (dev: SimClientDevice) => {
+      // Optionally inject transient RPC lag (older snapshot) or hash-pin miss.
+      const prevView = world.viewBlocks;
+      const prevFailPin = world.failLookHashPin;
+      const rFault = rand();
+      if (rFault < 0.08 && world.blocks.length > 2) {
+        // Lagging RPC serving an older prefix
+        const cut = 1 + Math.floor(rand() * (world.blocks.length - 1));
+        world.viewBlocks = world.blocks.slice(0, cut);
+      } else if (rFault < 0.14) {
+        // Temporary losing fork
+        const baseIdx = Math.max(
+          0,
+          world.blocks.findIndex(
+            (b) => world.finalizedHeight !== null && b.number === world.finalizedHeight,
+          ),
+        );
+        const prefix = world.blocks.slice(0, baseIdx + 1);
+        const forkBlock: SimBlock = {
+          number: world.head.number,
+          hash: keccak256(
+            toHex(`rand-fork-${trial}-${nonceCounter++}`),
+          ).toLowerCase() as Hex,
+          time: world.head.time,
+          entries: [],
+        };
+        world.viewBlocks = [...prefix, forkBlock];
+      } else if (rFault < 0.18) {
+        world.failLookHashPin = true;
+      }
+
+      try {
+        // 1. Rule 13: check unfinalized press first!
+        if (dev.unfinalized) {
+          const target = dev.unfinalized;
+          const res = await checkCoinSend(cfg, {
+            member: MEMBER_1,
+            wallet: WALLET_1,
+            shown: dev.seen,
+            minBlock: dev.maxBlock > 0n ? dev.maxBlock : undefined,
+            check: {
+              what: target.what,
+              before: target.before,
+              until: target.until,
+              to: target.to,
+              amount: target.amount,
+            },
+          });
+          const bn = BigInt(res.blockNumber);
+          if (bn < dev.maxBlock) return;
+          dev.maxBlock = bn;
+          const out = res.check!;
+          if (out.status === "sent") {
+            dev.seen = out.what;
+            dev.priorNotSent = [];
+            if (out.finalized) {
+              dev.unfinalized = null;
+              dev.toldFinalizedSent.push({
+                what: out.what,
+                to: out.to,
+                amount: out.amount,
+              });
+            } else {
+              dev.unfinalized = { ...target, reported: "sent" };
+            }
+            if (dev.activeIntent?.id === target.intentId) {
+              dev.activeIntent = null;
+            }
+          } else if (out.status === "unclear") {
+            dev.seen = out.what;
+            dev.priorNotSent = [];
+            dev.unfinalized = null;
+            if (dev.activeIntent?.id === target.intentId) {
+              dev.activeIntent = null;
+            }
+          } else if (out.status === "replaced") {
+            dev.unfinalized = null;
+            if (out.replacedBy.status === "none") {
+              dev.seen = zeroHash;
+              dev.priorNotSent = [];
+            } else {
+              // Member sees the winning payment and acknowledges it.
+              dev.seen = out.replacedBy.what;
+              dev.priorNotSent = [];
+              // If the winning payment already paid the same bill (e.g. other tab),
+              // member decides whether the intent is already satisfied!
+              const winnerIntent = whatToIntent.get(out.replacedBy.what);
+              if (
+                dev.activeIntent &&
+                out.replacedBy.status === "sent" &&
+                (winnerIntent === dev.activeIntent.id ||
+                  (out.replacedBy.to === dev.activeIntent.to &&
+                    out.replacedBy.amount === dev.activeIntent.amount))
+              ) {
+                dev.activeIntent = null;
+              }
+            }
+          } else if (out.status === "not_sent") {
+            if (target.reported === "sent") {
+              // Reorg caught! Revert `shown` back to `target.before` and retry same intent.
+              dev.seen = target.before;
+              dev.activeIntent = {
+                id: target.intentId,
+                to: target.to,
+                amount: target.amount,
+              };
+            }
+            dev.unfinalized = null;
+            if (
+              !out.finalized &&
+              dev.priorNotSent.length < COIN_SEND_MAX_PRIOR_WHATS &&
+              !dev.priorNotSent.some((p) => p.what === target.what)
+            ) {
+              dev.priorNotSent.push({
+                what: target.what,
+                to: target.to,
+                amount: target.amount,
+                until: target.until,
+                intentId: target.intentId,
+              });
+            }
+          } else if (out.status === "checking") {
+            if (target.reported === "sent") {
+              dev.seen = target.before;
+              dev.unfinalized = { ...target, reported: "checking" };
+            }
+          }
+          return;
+        }
+
+        // 2. If idle, start a new member intent with probability 0.6.
+        if (!dev.activeIntent && rand() < 0.6) {
+          const to = recipients[Math.floor(rand() * recipients.length)]!;
+          const amount = 1 + Math.floor(rand() * 20);
+          dev.activeIntent = { id: nextIntentId++, to, amount };
+        }
+        if (!dev.activeIntent) return;
+
+        // Rule 17: if 10 unfinalized Not sent entries, poll status to prune finalized ones.
+        if (dev.priorNotSent.length >= COIN_SEND_MAX_PRIOR_WHATS) {
+          const st = await checkCoinSend(cfg, {
+            member: MEMBER_1,
+            wallet: WALLET_1,
+            shown: dev.seen,
+            minBlock: dev.maxBlock > 0n ? dev.maxBlock : undefined,
+            priorWhats: dev.priorNotSent,
+          });
+          const bn = BigInt(st.blockNumber);
+          if (bn < dev.maxBlock) return;
+          dev.maxBlock = bn;
+          if (st.finalizedNotSent?.length) {
+            const set = new Set(st.finalizedNotSent);
+            dev.priorNotSent = dev.priorNotSent.filter((p) => !set.has(p.what));
+          }
+          if (st.head?.kind === "prior_went" && st.head.payment.status === "sent") {
+            dev.seen = st.head.payment.what;
+            dev.priorNotSent = [];
+            dev.activeIntent = null;
+          }
+          return;
+        }
+
+        // 3. Prepare send for activeIntent (frozen shown = dev.seen, fresh 6-byte nonce).
+        const intent = dev.activeIntent;
+        const prep = await prepareCoinSend(cfg, {
+          member: MEMBER_1,
+          wallet: WALLET_1,
+          to: intent.to,
+          amount: intent.amount,
+          shown: dev.seen,
+          nonce: nextNonce(),
+          minBlock: dev.maxBlock > 0n ? dev.maxBlock : undefined,
+          priorWhats: dev.priorNotSent,
+        });
+        const bn = BigInt(prep.blockNumber);
+        if (bn < dev.maxBlock) return;
+        dev.maxBlock = bn;
+
+        if (prep.kind === "prior_went") {
+          // Rule 7 / 17: earlier Not sent press went after all!
+          if (prep.payment.status === "sent") {
+            dev.seen = prep.payment.what;
+            dev.priorNotSent = [];
+            if (prep.payment.finalized) {
+              dev.toldFinalizedSent.push({
+                what: prep.payment.what,
+                to: prep.payment.to,
+                amount: prep.payment.amount,
+              });
+            } else {
+              dev.unfinalized = {
+                what: prep.payment.what,
+                before: prep.payment.before ?? dev.seen,
+                until: prep.payment.until ?? prep.payment.at + 120,
+                to: prep.payment.to,
+                amount: prep.payment.amount,
+                reported: "sent",
+                intentId: intent.id,
+              };
+            }
+            dev.activeIntent = null;
+          } else if (prep.payment.status === "unclear") {
+            dev.seen = prep.payment.what;
+            dev.priorNotSent = [];
+            dev.activeIntent = null;
+          }
+          return;
+        }
+        if (prep.kind === "none") {
+          dev.seen = zeroHash;
+          dev.priorNotSent = [];
+          return;
+        }
+        if (prep.kind === "unseen") {
+          if (prep.payment.status === "sent" || prep.payment.status === "unclear") {
+            dev.seen = prep.payment.what;
+            dev.priorNotSent = [];
+          }
+          return;
+        }
+
+        // Prepared! Save in memory/storage BEFORE handing off to wallet queue.
+        whatToIntent.set(prep.what, intent.id);
+        dev.unfinalized = {
+          what: prep.what,
+          before: prep.before,
+          until: prep.until,
+          to: prep.to,
+          amount: prep.amount,
+          reported: "checking",
+          intentId: intent.id,
+        };
+        approvals.push({
+          calls: prep.calls,
+          what: prep.what,
+          until: prep.until,
+          to: prep.to,
+          amount: prep.amount,
+          intentId: intent.id,
+        });
+      } catch (err) {
+        if (!(err instanceof CoinSendError && err.code === "try_again")) {
+          throw err;
+        }
+      } finally {
+        world.viewBlocks = prevView;
+        world.failLookHashPin = prevFailPin;
+      }
+    };
+
+    // Run 35 randomized events per history.
+    for (let step = 0; step < 35; step++) {
+      const action = rand();
+      if (action < 0.45) {
+        const dev = devices[Math.floor(rand() * devices.length)]!;
+        await stepDevice(dev);
+      } else if (action < 0.68 && approvals.length > 0) {
+        // Attempt to mine a queued approval (possibly out of order or stale 1 hour later).
+        const idx = Math.floor(rand() * approvals.length);
+        const approval = approvals.splice(idx, 1)[0]!;
+        if (rand() < 0.1) world.mine(3600); // 1-hour stale approval -> must revert NotNow!
+        try {
+          world.executeBatch(WALLET_1, approval.calls);
+        } catch (e) {
+          assert.match(String(e), /NotNow/);
+        }
+      } else if (action < 0.78) {
+        // Advance time / mine empty blocks (sometimes expiring open presses).
+        world.mine(rand() < 0.4 ? COIN_SEND_WINDOW_SECONDS + 5 : 15);
+      } else if (action < 0.86) {
+        // Reorg back 1 or 2 unfinalized blocks!
+        world.reorgBack(1 + Math.floor(rand() * 2), 1);
+      } else if (action < 0.94) {
+        // Advance finality to current head.
+        world.finalizeHead();
+      } else {
+        // Lost storage on one device (reload with clean browser state).
+        const dev = devices[Math.floor(rand() * devices.length)]!;
+        if (dev.activeIntent !== null || dev.unfinalized !== null || dev.priorNotSent.length > 0) {
+          storageWipedDuringOpenIntent = true;
+        }
+        dev.seen = zeroHash;
+        dev.maxBlock = 0n;
+        dev.unfinalized = null;
+        dev.priorNotSent = [];
+        dev.activeIntent = null;
+      }
+    }
+
+    // Stabilize chain: clear remaining approvals past window, advance time, finalize!
+    world.viewBlocks = null;
+    world.failLookHashPin = false;
+    world.mine(COIN_SEND_WINDOW_SECONDS + 10);
+    world.finalizeHead();
+
+    // Check Invariant 1: ZERO duplicate execution of any intent (unless storage was
+    // explicitly wiped mid-flight, which SIMPLER.md documents as accepted).
+    const canonical = world.canonicalTransfersFrom(WALLET_1);
+    const canonicalByWhat = new Map(canonical.map((c) => [c.what, c]));
+    for (const c of canonical) {
+      const intentId = whatToIntent.get(c.what);
+      assert.ok(intentId !== undefined);
+      intentsCompletedOnChain.set(
+        intentId,
+        (intentsCompletedOnChain.get(intentId) ?? 0) + 1,
+      );
+    }
+    if (!storageWipedDuringOpenIntent) {
+      for (const [intentId, count] of intentsCompletedOnChain) {
+        assert.equal(
+          count,
+          1,
+          `trial ${trial}: intent ${intentId} paid ${count} times on canonical chain!`,
+        );
+      }
+    }
+
+    // Check Invariant 2: Every finalized `Sent` reported by ANY device MUST exist
+    // identically on the canonical finalized chain!
+    for (const dev of devices) {
+      for (const told of dev.toldFinalizedSent) {
+        const onChain = canonicalByWhat.get(told.what);
+        assert.ok(
+          onChain,
+          `trial ${trial} ${dev.name}: reported finalized Sent ${told.what} missing on chain!`,
+        );
+        assert.equal(onChain.to, told.to);
+        assert.equal(onChain.amount, told.amount);
+      }
+    }
+
+    // Check Invariant 3: Zero permanent lockout — every device can settle, acknowledge
+    // what it is shown, and successfully send one fresh verification coin on-chain!
+    for (const dev of devices) {
+      for (let settle = 0; settle < 12; settle++) {
+        if (dev.unfinalized) {
+          await stepDevice(dev);
+          continue;
+        }
+        const st = await checkCoinSend(cfg, {
+          member: MEMBER_1,
+          wallet: WALLET_1,
+          shown: dev.seen,
+          minBlock: dev.maxBlock > 0n ? dev.maxBlock : undefined,
+          priorWhats: dev.priorNotSent,
+        });
+        dev.maxBlock = BigInt(st.blockNumber);
+        if (st.finalizedNotSent?.length) {
+          const drop = new Set(st.finalizedNotSent);
+          dev.priorNotSent = dev.priorNotSent.filter((p) => !drop.has(p.what));
+        }
+        if (st.head?.kind === "ready") break;
+        if (st.head?.kind === "none") {
+          dev.seen = zeroHash;
+          dev.priorNotSent = [];
+        } else if (
+          st.head?.kind === "unseen" ||
+          st.head?.kind === "prior_went"
+        ) {
+          assert.notEqual(st.head.payment.status, "checking");
+          dev.seen = st.head.payment.what;
+          dev.priorNotSent = [];
+        }
+      }
+      const verifyPrep = await prepareCoinSend(cfg, {
+        member: MEMBER_1,
+        wallet: WALLET_1,
+        to: RECIPIENT_1,
+        amount: 1,
+        shown: dev.seen,
+        nonce: nextNonce(),
+        minBlock: dev.maxBlock > 0n ? dev.maxBlock : undefined,
+        priorWhats: dev.priorNotSent,
+      });
+      assert.equal(
+        verifyPrep.kind,
+        "prepared",
+        `trial ${trial} ${dev.name}: permanently locked out (got ${verifyPrep.kind})`,
+      );
+      world.executeBatch(WALLET_1, verifyPrep.calls);
+      world.finalizeHead();
+      dev.seen = verifyPrep.what;
+      dev.maxBlock = world.head.number;
+    }
+  }
+});
+
+// ============================================================================
+// 5. Real Anvil 6343 proof with compiled OneAtATime.sol, Coin.sol, Whole.sol,
+//    block-hash-pinned createViemCoinSendChain (+ fallback), and anvil_reorg
+// ============================================================================
 
 async function pickFreePort(): Promise<number> {
   return await new Promise((resolve, reject) => {
@@ -1485,7 +2243,7 @@ async function loadArtifact(rel: string) {
   return { abi: parsed.abi, bytecode: parsed.bytecode.object };
 }
 
-test("real Anvil 6343 with compiled OneAtATime, Coin, and Whole: exact batch, another account in MOSS, bad transfers, five then seven, equal payments, and real anvil_reorg", { timeout: 60_000 }, async (t) => {
+test("real Anvil 6343 with compiled OneAtATime, Coin, and Whole: EIP-1898 blockHash pinning + fallback, equal bills, another account in MOSS, anvil_reorg, and Rule 12/16 unclear finality", { timeout: 60_000 }, async (t) => {
   const anvil = await startAnvil(TEST_CHAIN_ID);
   t.after(() => anvil.close());
 
@@ -1534,7 +2292,6 @@ test("real Anvil 6343 with compiled OneAtATime, Coin, and Whole: exact batch, an
   const memberWallet = await deploy(wholeArt);
   const otherMossWallet = await deploy(wholeArt);
 
-  // Fund both Whole wallets with coin and decoy token.
   for (const w of [memberWallet, otherMossWallet]) {
     await pub.waitForTransactionReceipt({
       hash: await wal.writeContract({
@@ -1574,47 +2331,51 @@ test("real Anvil 6343 with compiled OneAtATime, Coin, and Whole: exact batch, an
     pub as unknown as Chain["read"],
     TEST_CHAIN_ID,
   );
-  // Confirm real Anvil finalizedBlock() works cleanly, while holding finality
-  // behind head during the reorg test (Anvil otherwise finalizes immediately).
-  const initialFin = await rawSendChain.finalizedBlock();
+  // Confirm real Anvil finalized block read works cleanly, while allowing the
+  // test to step finality explicitly during reorg & unclear checks.
+  const initialFin = await rawSendChain.block("finalized");
   assert.ok(initialFin && initialFin.number >= 0n);
 
   let finalizedHeight: bigint | null = null;
+  let anvilClock = async () => Number((await pub.getBlock()).timestamp);
+  let lastClock = await anvilClock();
+  const syncClock = async () => {
+    lastClock = await anvilClock();
+  };
+
   const sendChain: CoinSendChain = {
     chainId: rawSendChain.chainId,
-    look: rawSendChain.look,
-    inspectWent: rawSendChain.inspectWent,
-    blockHash: rawSendChain.blockHash,
-    async finalizedBlock() {
-      if (finalizedHeight === null) return null;
-      const b = await pub.getBlock({ blockNumber: finalizedHeight });
-      if (b.number === null || !b.hash) return null;
-      return {
-        number: b.number,
-        hash: b.hash.toLowerCase() as Hex,
-        time: Number(b.timestamp),
-      };
+    async block(ref) {
+      if (ref === "finalized") {
+        if (finalizedHeight === null) return null;
+        return await rawSendChain.block(finalizedHeight);
+      }
+      return await rawSendChain.block(ref);
     },
+    lookAtBlock: rawSendChain.lookAtBlock,
+    inspectWent: rawSendChain.inspectWent,
   };
-  const book = new CoinSendBook(":memory:", {
+
+  const cfg: CoinSendConfig = {
     chainId: TEST_CHAIN_ID,
     communityId: COMMUNITY_ID,
     contract: oneAddr,
     coin: coinAddr,
     chain: sendChain,
-  });
-  t.after(() => book.close());
+    clock: () => lastClock,
+  };
 
-  // 1. Another account in MOSS: approving memberWallet's calls from otherMossWallet
-  //    MUST revert on-chain and move zero coins!
-  const pOther = await book.press({
+  // 1. Another account in MOSS MUST revert on-chain and move zero coins!
+  await syncClock();
+  const pOther = await prepareCoinSend(cfg, {
     member: MEMBER_1,
     wallet: memberWallet,
-    press: "anvil-other-account",
     to: RECIPIENT_1,
     amount: 5,
-    seen: zeroHash,
+    shown: zeroHash,
+    nonce: "0x010203040501",
   });
+  assert.equal(pOther.kind, "prepared");
   await assert.rejects(() => runWhole(otherMossWallet, pOther.calls));
   assert.equal(
     await pub.readContract({
@@ -1625,156 +2386,211 @@ test("real Anvil 6343 with compiled OneAtATime, Coin, and Whole: exact batch, an
     }),
     0n,
   );
-  // Advance past `until` -> settles to "not_sent".
-  await anvil.rpc("evm_increaseTime", [COIN_SEND_WINDOW_SECONDS + 5]);
-  await anvil.rpc("evm_mine");
-  const pOtherSettled = await book.press({
+
+  // 2. Two equal 5-coin bills at the same block (Rule 8 & 16): distinct `what`,
+  //    one goes, second reverts and settles to `replaced` showing the first!
+  await syncClock();
+  const bill1 = await prepareCoinSend(cfg, {
     member: MEMBER_1,
     wallet: memberWallet,
-    press: "anvil-other-account",
     to: RECIPIENT_1,
     amount: 5,
-    seen: zeroHash,
+    shown: zeroHash,
+    nonce: "0x010203040502",
   });
-  assert.equal(pOtherSettled.status, "not_sent");
-
-  // 2. Real atomic batch: five, then seven, then look at five + two equal payments.
-  const pFive = await book.press({
+  const bill2 = await prepareCoinSend(cfg, {
     member: MEMBER_1,
     wallet: memberWallet,
-    press: "anvil-five",
     to: RECIPIENT_1,
     amount: 5,
-    seen: zeroHash,
+    shown: zeroHash,
+    nonce: "0x010203040503",
   });
-  const rFive = await runWhole(memberWallet, pFive.calls);
-  assert.equal(rFive.status, "success");
-  // Same batch replayed reverts on-chain.
-  await assert.rejects(() => runWhole(memberWallet, pFive.calls));
+  assert.equal(bill1.kind, "prepared");
+  assert.equal(bill2.kind, "prepared");
+  assert.notEqual(bill1.what, bill2.what);
 
-  const pFiveCheck = await book.press({
-    member: MEMBER_1,
-    wallet: memberWallet,
-    press: "anvil-five",
-    to: RECIPIENT_1,
-    amount: 5,
-    seen: zeroHash,
-  });
-  assert.equal(pFiveCheck.status, "sent");
-  assert.equal(pFiveCheck.txHash, rFive.transactionHash.toLowerCase());
+  const r1 = await runWhole(memberWallet, bill1.calls);
+  assert.equal(r1.status, "success");
+  await assert.rejects(() => runWhole(memberWallet, bill1.calls));
+  await assert.rejects(() => runWhole(memberWallet, bill2.calls));
 
-  // Seven with seen = pFive.what.
-  const pSeven = await book.press({
+  const bill1Check = await checkCoinSend(cfg, {
     member: MEMBER_1,
     wallet: memberWallet,
-    press: "anvil-seven",
-    to: RECIPIENT_1,
-    amount: 7,
-    seen: pFive.what,
+    shown: zeroHash,
+    check: {
+      what: bill1.what,
+      before: zeroHash,
+      until: bill1.until,
+      to: RECIPIENT_1,
+      amount: 5,
+    },
   });
-  await runWhole(memberWallet, pSeven.calls);
-  const pSevenCheck = await book.press({
-    member: MEMBER_1,
-    wallet: memberWallet,
-    press: "anvil-seven",
-    to: RECIPIENT_1,
-    amount: 7,
-    seen: pFive.what,
-  });
-  assert.equal(pSevenCheck.status, "sent");
+  assert.equal(bill1Check.check?.status, "sent");
+  assert.equal(bill1Check.check.txHash, r1.transactionHash.toLowerCase());
 
-  // Look at five again after seven landed -> still "sent"!
-  const pFiveAfterSeven = await book.press({
+  // Forgotten device checks head from zero -> independently verifies bill1 via Rule 12 + 16!
+  const forgottenHead = await checkCoinSend(cfg, {
     member: MEMBER_1,
     wallet: memberWallet,
-    press: "anvil-five",
-    to: RECIPIENT_1,
-    amount: 5,
-    seen: zeroHash,
+    shown: zeroHash,
   });
-  assert.equal(pFiveAfterSeven.status, "sent");
+  assert.equal(forgottenHead.head?.kind, "unseen");
+  assert.equal(forgottenHead.head.payment.status, "sent");
+  assert.equal(forgottenHead.head.payment.what, bill1.what);
+  assert.equal(forgottenHead.head.payment.amount, 5);
 
-  // Second equal 7-coin payment in a row after acknowledging pSeven.what.
-  const pSeven2 = await book.press({
-    member: MEMBER_1,
-    wallet: memberWallet,
-    press: "anvil-seven-2",
-    to: RECIPIENT_1,
-    amount: 7,
-    seen: pSeven.what,
-  });
-  await runWhole(memberWallet, pSeven2.calls);
-  const pSeven2Check = await book.press({
-    member: MEMBER_1,
-    wallet: memberWallet,
-    press: "anvil-seven-2",
-    to: RECIPIENT_1,
-    amount: 7,
-    seen: pSeven.what,
-  });
-  assert.equal(pSeven2Check.status, "sent");
-  assert.equal(
-    await pub.readContract({
-      address: coinAddr,
-      abi: erc20Abi,
-      functionName: "balanceOf",
-      args: [RECIPIENT_1],
-    }),
-    wei(19),
+  // Also prove createViemCoinSendChain fallback when a provider rejects `{ blockHash }`!
+  let rejectedCallWithHash = 0;
+  let rejectedLogsWithHash = 0;
+  const fallbackPub = {
+    getBlock: pub.getBlock.bind(pub),
+    getTransactionReceipt: pub.getTransactionReceipt.bind(pub),
+    readContract: pub.readContract.bind(pub),
+    request: async (args: { method: string; params?: readonly unknown[] }) => {
+      if (
+        args.method === "eth_call" &&
+        Array.isArray(args.params) &&
+        args.params[1] &&
+        typeof args.params[1] === "object" &&
+        "blockHash" in (args.params[1] as Record<string, unknown>)
+      ) {
+        rejectedCallWithHash++;
+        throw new Error("blockHash parameter is not supported");
+      }
+      return await pub.request(args as Parameters<typeof pub.request>[0]);
+    },
+    getContractEvents: async (args: Record<string, unknown>) => {
+      if ("blockHash" in args) {
+        rejectedLogsWithHash++;
+        throw new Error("blockHash parameter is not supported");
+      }
+      return await pub.getContractEvents(
+        args as Parameters<typeof pub.getContractEvents>[0],
+      );
+    },
+  };
+  const fallbackChain = createViemCoinSendChain(
+    fallbackPub as unknown as Chain["read"],
+    TEST_CHAIN_ID,
   );
+  const headRef = await fallbackChain.block("latest");
+  assert.ok(headRef);
+  const fbLook = await fallbackChain.lookAtBlock(
+    oneAddr,
+    memberWallet,
+    LINE,
+    bill1.what,
+    headRef,
+  );
+  assert.ok(fbLook && fbLook.at === r1.blockNumber);
+  const fbWent = await fallbackChain.inspectWent(
+    oneAddr,
+    coinAddr,
+    memberWallet,
+    LINE,
+    bill1.what,
+    r1.blockNumber,
+  );
+  assert.equal(fbWent.kind, "found");
+  assert.equal(fbWent.check.txHash, r1.transactionHash.toLowerCase());
+  assert.ok(rejectedCallWithHash >= 1);
+  assert.ok(rejectedLogsWithHash >= 1);
 
-  // 3. Real anvil_reorg takes back the latest "sent" block -> status reverts
-  //    from "sent" to "checking" (changedFrom = "sent"), then "not_sent" after until.
-  await anvil.rpc("anvil_reorg", [1, []]);
-  const afterReorg = await book.press({
+  // Finalize bill1 -> bill2 settles to `replaced` showing bill1!
+  finalizedHeight = r1.blockNumber;
+  const bill2Replaced = await checkCoinSend(cfg, {
     member: MEMBER_1,
     wallet: memberWallet,
-    press: "anvil-seven-2",
+    shown: zeroHash,
+    check: {
+      what: bill2.what,
+      before: zeroHash,
+      until: bill2.until,
+      to: RECIPIENT_1,
+      amount: 5,
+    },
+  });
+  assert.equal(bill2Replaced.check?.status, "replaced");
+  assert.equal(bill2Replaced.check.replacedBy.status, "sent");
+  assert.equal(bill2Replaced.check.replacedBy.what, bill1.what);
+
+  // 3. Real anvil_reorg takes back an unfinalized Sent block -> checking -> not_sent -> finalized!
+  await syncClock();
+  const pSeven = await prepareCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: memberWallet,
     to: RECIPIENT_1,
     amount: 7,
-    seen: pSeven.what,
+    shown: bill1.what,
+    nonce: "0x010203040504",
   });
-  assert.equal(afterReorg.status, "checking");
-  assert.equal(afterReorg.changedFrom, "sent");
+  assert.equal(pSeven.kind, "prepared");
+  await runWhole(memberWallet, pSeven.calls);
+
+  const pSevenSent = await checkCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: memberWallet,
+    shown: bill1.what,
+    check: {
+      what: pSeven.what,
+      before: bill1.what,
+      until: pSeven.until,
+      to: RECIPIENT_1,
+      amount: 7,
+    },
+  });
+  assert.equal(pSevenSent.check?.status, "sent");
+  assert.equal(pSevenSent.check?.finalized, false);
+
+  await anvil.rpc("anvil_reorg", [1, []]);
+  const pSevenReorged = await checkCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: memberWallet,
+    shown: pSeven.what,
+    check: {
+      what: pSeven.what,
+      before: bill1.what,
+      until: pSeven.until,
+      to: RECIPIENT_1,
+      amount: 7,
+    },
+  });
+  assert.equal(pSevenReorged.check?.status, "checking");
 
   await anvil.rpc("evm_increaseTime", [COIN_SEND_WINDOW_SECONDS + 5]);
   await anvil.rpc("evm_mine");
-  const expiredAfterReorg = await book.press({
-    member: MEMBER_1,
-    wallet: memberWallet,
-    press: "anvil-seven-2",
-    to: RECIPIENT_1,
-    amount: 7,
-    seen: pSeven.what,
-  });
-  assert.equal(expiredAfterReorg.status, "not_sent");
-  assert.equal(expiredAfterReorg.finalized, false);
-
-  // Advance finalizedHeight to current head -> expiredAfterReorg finalizes!
   finalizedHeight = await pub.getBlockNumber({ cacheTime: 0 });
-  assert.ok(finalizedHeight >= BigInt(expiredAfterReorg.resultBlock!));
-  const finalizedNotSent = await book.press({
+  const pSevenFinalNotSent = await checkCoinSend(cfg, {
     member: MEMBER_1,
     wallet: memberWallet,
-    press: "anvil-seven-2",
-    to: RECIPIENT_1,
-    amount: 7,
-    seen: pSeven.what,
+    shown: pSeven.what,
+    check: {
+      what: pSeven.what,
+      before: bill1.what,
+      until: pSeven.until,
+      to: RECIPIENT_1,
+      amount: 7,
+    },
   });
-  assert.equal(finalizedNotSent.status, "not_sent");
-  assert.equal(finalizedNotSent.finalized, true);
-  finalizedHeight = null;
+  assert.equal(pSevenFinalNotSent.check?.status, "not_sent");
+  assert.equal(pSevenFinalNotSent.check?.finalized, true);
+  assert.equal(pSevenFinalNotSent.lastHash, bill1.what);
 
-  // 4. Real on-chain `take` with decoy coin transfer and with two known coin
-  //    transfers: ViemCoinSendChain + CoinSendBook MUST stay "checking", never "sent"!
-  const pDecoy = await book.press({
+  // 4. Real on-chain decoy transfer and two-transfer receipts: Checking before finality,
+  //    Unclear after finality (Rule 12), and acknowledging unlocks the next send!
+  finalizedHeight = null;
+  await syncClock();
+  const pDecoy = await prepareCoinSend(cfg, {
     member: MEMBER_1,
     wallet: memberWallet,
-    press: "anvil-decoy",
     to: RECIPIENT_2,
     amount: 10,
-    seen: pSeven.what,
+    shown: bill1.what,
+    nonce: "0x010203040505",
   });
+  assert.equal(pDecoy.kind, "prepared");
   const decoyTransfer: Call = {
     to: decoyAddr,
     value: "0",
@@ -1785,1090 +2601,115 @@ test("real Anvil 6343 with compiled OneAtATime, Coin, and Whole: exact batch, an
     }),
   };
   await runWhole(memberWallet, [pDecoy.calls[0]!, decoyTransfer]);
-  const decoyChecked = await book.press({
+
+  const decoyBeforeFin = await checkCoinSend(cfg, {
     member: MEMBER_1,
     wallet: memberWallet,
-    press: "anvil-decoy",
-    to: RECIPIENT_2,
-    amount: 10,
-    seen: pSeven.what,
+    shown: bill1.what,
+    check: {
+      what: pDecoy.what,
+      before: bill1.what,
+      until: pDecoy.until,
+      to: RECIPIENT_2,
+      amount: 10,
+    },
   });
-  assert.equal(decoyChecked.status, "checking");
-  assert.equal(decoyChecked.finalized, false);
+  assert.equal(decoyBeforeFin.check?.status, "checking");
+  assert.equal(decoyBeforeFin.check.waitingForFinality, true);
 
-  // Once the decoy `take` block is finalized on real Anvil, it settles into
-  // "unclear" (with tx kept) so the member can confirm it and send again!
   finalizedHeight = await pub.getBlockNumber({ cacheTime: 0 });
-  const decoyUnclear = await book.press({
+  const decoyUnclear = await checkCoinSend(cfg, {
     member: MEMBER_1,
     wallet: memberWallet,
-    press: "anvil-decoy",
-    to: RECIPIENT_2,
-    amount: 10,
-    seen: pSeven.what,
+    shown: bill1.what,
+    check: {
+      what: pDecoy.what,
+      before: bill1.what,
+      until: pDecoy.until,
+      to: RECIPIENT_2,
+      amount: 10,
+    },
   });
-  assert.equal(decoyUnclear.status, "unclear");
-  assert.equal(decoyUnclear.finalized, true);
-  assert.ok(decoyUnclear.txHash);
-  assert.deepEqual(decoyUnclear.calls, []);
-  // Confirming seen = pDecoy.what unlocks sending on real Anvil!
-  finalizedHeight = null;
-  const afterUnclear = await book.press({
-    member: MEMBER_1,
-    wallet: memberWallet,
-    press: "anvil-after-unclear",
-    to: RECIPIENT_2,
-    amount: 3,
-    seen: pDecoy.what,
-  });
-  assert.equal(afterUnclear.status, "checking");
-  assert.equal(afterUnclear.before, pDecoy.what);
-  await runWhole(memberWallet, afterUnclear.calls);
-  const afterUnclearSent = await book.press({
-    member: MEMBER_1,
-    wallet: memberWallet,
-    press: "anvil-after-unclear",
-    to: RECIPIENT_2,
-    amount: 3,
-    seen: pDecoy.what,
-  });
-  assert.equal(afterUnclearSent.status, "sent");
+  assert.equal(decoyUnclear.check?.status, "unclear");
+  assert.equal(decoyUnclear.check.finalized, true);
+  assert.ok(decoyUnclear.check.txHash);
 
-  // Use a second wallet for testing two transfers of the known coin in one tx.
-  const book2 = new CoinSendBook(":memory:", {
-    chainId: TEST_CHAIN_ID,
-    communityId: COMMUNITY_ID,
-    contract: oneAddr,
-    coin: coinAddr,
-    chain: sendChain,
+  // Forgotten device also sees `unclear` (never locked in Checking!) and confirming unlocks sending!
+  const forgottenUnclear = await checkCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: memberWallet,
+    shown: zeroHash,
   });
-  t.after(() => book2.close());
-  const pTwo = await book2.press({
+  assert.equal(forgottenUnclear.head?.kind, "unseen");
+  assert.equal(forgottenUnclear.head.payment.status, "unclear");
+
+  await syncClock();
+  const afterUnclear = await prepareCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: memberWallet,
+    to: RECIPIENT_2,
+    amount: 3,
+    shown: pDecoy.what,
+    nonce: "0x010203040506",
+  });
+  assert.equal(afterUnclear.kind, "prepared");
+  await runWhole(memberWallet, afterUnclear.calls);
+  const afterUnclearSent = await checkCoinSend(cfg, {
+    member: MEMBER_1,
+    wallet: memberWallet,
+    shown: pDecoy.what,
+    check: {
+      what: afterUnclear.what,
+      before: pDecoy.what,
+      until: afterUnclear.until,
+      to: RECIPIENT_2,
+      amount: 3,
+    },
+  });
+  assert.equal(afterUnclearSent.check?.status, "sent");
+
+  // Two transfers of the known coin in one tx -> Checking before finality, Unclear after!
+  finalizedHeight = null;
+  await syncClock();
+  const pTwo = await prepareCoinSend(cfg, {
     member: MEMBER_1,
     wallet: otherMossWallet,
-    press: "anvil-two-transfers",
     to: RECIPIENT_2,
     amount: 10,
-    seen: zeroHash,
+    shown: zeroHash,
+    nonce: "0x010203040507",
   });
-  const extraTransfer: Call = {
-    to: coinAddr,
-    value: "0",
-    data: encodeFunctionData({
-      abi: erc20Abi,
-      functionName: "transfer",
-      args: [RECIPIENT_1, wei(1)],
-    }),
-  };
+  assert.equal(pTwo.kind, "prepared");
   await runWhole(otherMossWallet, [
     pTwo.calls[0]!,
     pTwo.calls[1]!,
-    extraTransfer,
+    coinTransferCall(coinAddr, RECIPIENT_1, 1),
   ]);
-  const twoChecked = await book2.press({
+  const twoBeforeFin = await checkCoinSend(cfg, {
     member: MEMBER_1,
     wallet: otherMossWallet,
-    press: "anvil-two-transfers",
-    to: RECIPIENT_2,
-    amount: 10,
-    seen: zeroHash,
-  });
-  assert.equal(twoChecked.status, "checking");
-
-  // Also verify buildCoinSendCalls + coinSendWhat matches the line & tag rules.
-  const built = buildCoinSendCalls({
-    chainId: TEST_CHAIN_ID,
-    contract: oneAddr,
-    coin: coinAddr,
-    account: otherMossWallet,
-    line: coinSendLine(COMMUNITY_ID),
-    before: zeroHash,
-    until: pTwo.until,
-    to: RECIPIENT_2,
-    amount: 10,
-  });
-  assert.equal(built.what, pTwo.what);
-  assert.equal(
-    coinSendWhat({
-      chainId: TEST_CHAIN_ID,
-      contract: oneAddr,
-      account: otherMossWallet,
-      line: coinSendLine(COMMUNITY_ID),
+    shown: zeroHash,
+    check: {
+      what: pTwo.what,
       before: zeroHash,
       until: pTwo.until,
-      calls: [built.calls[1]!],
-    }),
-    pTwo.what,
-  );
-});
-
-// --- Review repair regression tests (each fails without its repair) ---
-
-test("repair 1: recovery checks the chain before writing SQLite, refuses far-future until, answers final not_sent without a row, and enforces single open press", { timeout: 30_000 }, async (t) => {
-  const world = new PretendSendWorld();
-  const host = await createServiceFixture(t, world, { sendRecheckIntervalMs: 0 });
-  await launchLiveCoin(host, world);
-  world.held_.set(WALLET_1, 500);
-
-  const countRows = () => {
-    const db = new DatabaseSync(coinDbPath(host.wizard, "test"), {
-      readOnly: true,
-    });
-    try {
-      const hasTable = db
-        .prepare(
-          "select 1 as yes from sqlite_schema where type = 'table' and name = 'member_sends'",
-        )
-        .get();
-      if (!hasTable) return 0;
-      const r = db.prepare("select count(*) as n from member_sends").get() as {
-        n: number;
-      };
-      return Number(r.n);
-    } finally {
-      db.close();
-    }
-  };
-
-  // 1a. Far-future `until` (> now + window) is refused with 400 and writes ZERO rows.
-  const farUntil = world.clock + COIN_SEND_WINDOW_SECONDS + 3600;
-  const farBuilt = buildCoinSendCalls({
-    chainId: TEST_CHAIN_ID,
-    contract: ONE_AT_A_TIME_TESTNET_ADDRESS,
-    coin: COIN_ADDR,
-    account: WALLET_1,
-    line: coinSendLine(COMMUNITY_ID),
-    before: zeroHash,
-    until: farUntil,
-    to: RECIPIENT_1,
-    amount: 10,
+      to: RECIPIENT_2,
+      amount: 10,
+    },
   });
-  const farRes = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
+  assert.equal(twoBeforeFin.check?.status, "checking");
+  finalizedHeight = await pub.getBlockNumber({ cacheTime: 0 });
+  const twoAfterFin = await checkCoinSend(cfg, {
     member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-far-future",
-    to: RECIPIENT_1,
-    amount: 10,
-    seen: zeroHash,
-    recovery: { what: farBuilt.what, before: zeroHash, until: farUntil },
-  });
-  assert.equal(farRes.status, 400);
-  assert.equal(farRes.body.error, "invalid_json");
-  assert.equal(countRows(), 0);
-
-  // 1b. Finalized expired `until` returns finalized "not_sent" without inserting any row.
-  const pastUntil = world.clock - 60;
-  const finBlock = world.mine(10);
-  world.finalizeUpTo(finBlock.number);
-  const pastBuilt = buildCoinSendCalls({
-    chainId: TEST_CHAIN_ID,
-    contract: ONE_AT_A_TIME_TESTNET_ADDRESS,
-    coin: COIN_ADDR,
-    account: WALLET_1,
-    line: coinSendLine(COMMUNITY_ID),
-    before: zeroHash,
-    until: pastUntil,
-    to: RECIPIENT_1,
-    amount: 11,
-  });
-  const pastPress = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-past-final",
-    to: RECIPIENT_1,
-    amount: 11,
-    seen: zeroHash,
-    recovery: { what: pastBuilt.what, before: zeroHash, until: pastUntil },
-  });
-  assert.equal(pastPress.status, 200);
-  assert.equal(pastPress.body.status, "not_sent");
-  assert.equal(pastPress.body.finalized, true);
-  assert.equal(countRows(), 0);
-
-  // Also via /v1/coin-send/status with recovery: answers finalized not_sent with 0 rows written.
-  const pastStatus = await host.post("/v1/coin-send/status", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-past-final",
-    recovery: {
-      to: RECIPIENT_1,
-      amount: 11,
-      what: pastBuilt.what,
+    wallet: otherMossWallet,
+    shown: zeroHash,
+    check: {
+      what: pTwo.what,
       before: zeroHash,
-      until: pastUntil,
+      until: pTwo.until,
+      to: RECIPIENT_2,
+      amount: 10,
     },
   });
-  assert.equal(pastStatus.status, 200);
-  assert.equal(pastStatus.body.press.status, "not_sent");
-  assert.equal(pastStatus.body.press.finalized, true);
-  assert.equal(countRows(), 0);
-
-  // 1c. When one press is already open ("checking"), recovery that would also be
-  //     "checking" obeys the single-open-press rule (409 payment_open) and writes no row.
-  const openPress = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-real-open",
-    to: RECIPIENT_1,
-    amount: 20,
-    seen: zeroHash,
-  });
-  assert.equal(openPress.status, 200);
-  assert.equal(countRows(), 1);
-
-  const inWindowUntil = world.clock + 60;
-  const competingBuilt = buildCoinSendCalls({
-    chainId: TEST_CHAIN_ID,
-    contract: ONE_AT_A_TIME_TESTNET_ADDRESS,
-    coin: COIN_ADDR,
-    account: WALLET_1,
-    line: coinSendLine(COMMUNITY_ID),
-    before: zeroHash,
-    until: inWindowUntil,
-    to: RECIPIENT_2,
-    amount: 25,
-  });
-  const blockedRecovery = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-competing-recovery",
-    to: RECIPIENT_2,
-    amount: 25,
-    seen: zeroHash,
-    recovery: {
-      what: competingBuilt.what,
-      before: zeroHash,
-      until: inWindowUntil,
-    },
-  });
-  assert.equal(blockedRecovery.status, 409);
-  assert.equal(blockedRecovery.body.error, "payment_open");
-  assert.equal(blockedRecovery.body.open.press, "press-real-open");
-  assert.equal(countRows(), 1);
-});
-
-test("repair 2: finalized non-matching take settles to unclear with tx kept, confirms once, and unlocks sending", { timeout: 30_000 }, async (t) => {
-  for (const tc of [
-    { name: "no transfer", transfers: [] as WentTransferLog[] },
-    {
-      name: "two transfers of the known coin",
-      transfers: [
-        { from: WALLET_1, to: RECIPIENT_1, value: wei(50) },
-        { from: WALLET_1, to: RECIPIENT_2, value: wei(1) },
-      ] as WentTransferLog[],
-    },
-  ]) {
-    await t.test(tc.name, async (st) => {
-      const world = new PretendSendWorld();
-      const host = await createServiceFixture(st, world, {
-        sendRecheckIntervalMs: 0,
-      });
-      await launchLiveCoin(host, world);
-      world.held_.set(WALLET_1, 500);
-
-      const p1 = await host.post("/v1/coin-send/press", {
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        wallet: WALLET_1,
-        press: "press-unclear-1",
-        to: RECIPIENT_1,
-        amount: 50,
-        seen: zeroHash,
-      });
-      assert.equal(p1.status, 200);
-      const mined = world.executeBatch(WALLET_1, [p1.body.calls[0] as Call], {
-        coinTransfersOverride: tc.transfers,
-      });
-
-      // Before finality (even past until): stays "checking" and blocks new sends with payment_open.
-      world.mine(COIN_SEND_WINDOW_SECONDS + 10);
-      const beforeFinal = await host.post("/v1/coin-send/status", {
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        wallet: WALLET_1,
-        press: "press-unclear-1",
-      });
-      assert.equal(beforeFinal.body.press.status, "checking");
-      assert.equal(beforeFinal.body.press.finalized, false);
-
-      // Once the block of `take` is finalized: settles into final "unclear" with tx kept!
-      world.finalizeUpTo(mined.block.number);
-      const afterFinal = await host.post("/v1/coin-send/status", {
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        wallet: WALLET_1,
-        press: "press-unclear-1",
-      });
-      assert.equal(afterFinal.status, 200);
-      assert.equal(afterFinal.body.open, null);
-      assert.equal(afterFinal.body.press.status, "unclear");
-      assert.equal(afterFinal.body.press.finalized, true);
-      assert.equal(afterFinal.body.press.txHash, mined.txHash);
-      assert.deepEqual(afterFinal.body.press.calls, []);
-      assert.equal(afterFinal.body.lastHash, p1.body.what);
-      assert.equal(afterFinal.body.last.unclear, true);
-      assert.equal(afterFinal.body.last.to, null);
-      assert.equal(afterFinal.body.last.amount, null);
-      assert.equal(afterFinal.body.last.txHash, mined.txHash);
-
-      // New press BEFORE confirming unclear returns 409 payment_unseen (not payment_open).
-      const unseen = await host.post("/v1/coin-send/press", {
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        wallet: WALLET_1,
-        press: "press-after-unclear",
-        to: RECIPIENT_2,
-        amount: 10,
-        seen: zeroHash,
-      });
-      assert.equal(unseen.status, 409);
-      assert.equal(unseen.body.error, "payment_unseen");
-      assert.equal(unseen.body.last, p1.body.what);
-      assert.equal(unseen.body.unseen.unclear, true);
-      assert.equal(unseen.body.unseen.txHash, mined.txHash);
-
-      // Once the member confirms seen = p1.what, sending is unlocked!
-      const next = await host.post("/v1/coin-send/press", {
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        wallet: WALLET_1,
-        press: "press-after-unclear",
-        to: RECIPIENT_2,
-        amount: 10,
-        seen: p1.body.what,
-      });
-      assert.equal(next.status, 200);
-      assert.equal(next.body.before, p1.body.what);
-      assert.equal(next.body.status, "checking");
-      world.executeBatch(WALLET_1, next.body.calls as Call[]);
-      const done = await host.post("/v1/coin-send/status", {
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        wallet: WALLET_1,
-        press: "press-after-unclear",
-      });
-      assert.equal(done.body.press.status, "sent");
-    });
-  }
-});
-
-test("repair 3: finality asks look at the identified finalized block and refuses split-view false not_sent", { timeout: 30_000 }, async (t) => {
-  const world = new PretendSendWorld();
-  const host = await createServiceFixture(t, world, { sendRecheckIntervalMs: 0 });
-  await launchLiveCoin(host, world);
-  world.held_.set(WALLET_1, 500);
-
-  const p1 = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-split-view",
-    to: RECIPIENT_1,
-    amount: 30,
-    seen: zeroHash,
-  });
-  assert.equal(p1.status, 200);
-  // Payment actually lands at block 101; canonical chain advances past `until` and finalizes block 102!
-  const mined = world.executeBatch(WALLET_1, p1.body.calls as Call[]);
-  const finBlock = world.mine(COIN_SEND_WINDOW_SECONDS + 20);
-  world.finalizeUpTo(finBlock.number);
-
-  // Simulate split-view provider: head look() (blockNumber === undefined) lies from an
-  // orphaned fork saying `at = 0n` after `until`, while look(..., finBlock.number) at the
-  // identified finalized block reports the canonical state with `at = mined.block.number`!
-  let finalizedLookCalls = 0;
-  world.onLook = ({ what, blockNumber }) => {
-    if (blockNumber !== undefined) {
-      if (blockNumber === finBlock.number && what === p1.body.what) {
-        finalizedLookCalls++;
-      }
-      return null; // fall through to canonical state at `blockNumber`
-    }
-    if (what === p1.body.what) {
-      return {
-        last: zeroHash,
-        lastAt: 0n,
-        at: 0n,
-        number: finBlock.number,
-        time: finBlock.time,
-      };
-    }
-    return null;
-  };
-
-  const checked = await host.post("/v1/coin-send/status", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-split-view",
-  });
-  assert.equal(checked.status, 200);
-  assert.ok(
-    finalizedLookCalls >= 1,
-    "finality certification must repeat look at the identified finalized block",
-  );
-  assert.equal(checked.body.press.status, "sent");
-  assert.equal(checked.body.press.finalized, true);
-  assert.equal(checked.body.press.txHash, mined.txHash);
-});
-
-test("repair 4: already-seen sent payment stays sent with unchanged blockHash and survives transient inspectWent or blockHash misses", { timeout: 30_000 }, async (t) => {
-  const world = new PretendSendWorld();
-  const host = await createServiceFixture(t, world, { sendRecheckIntervalMs: 0 });
-  await launchLiveCoin(host, world);
-  world.held_.set(WALLET_1, 500);
-
-  const p1 = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-keep-sent",
-    to: RECIPIENT_1,
-    amount: 25,
-    seen: zeroHash,
-  });
-  const mined = world.executeBatch(WALLET_1, p1.body.calls as Call[]);
-  const initialSent = await host.post("/v1/coin-send/status", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-keep-sent",
-  });
-  assert.equal(initialSent.body.press.status, "sent");
-  assert.equal(initialSent.body.press.finalized, false);
-
-  // While blockHash is unchanged, a missing inspectWent answer changes nothing
-  // (and press evaluation skips inspectWent altogether).
-  world.mine(2);
-  world.inspectWentReturnsNull = true;
-  world.inspectWentCalls = 0;
-  const repeatPress = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-keep-sent",
-    to: RECIPIENT_1,
-    amount: 25,
-    seen: zeroHash,
-  });
-  assert.equal(repeatPress.status, 200);
-  assert.equal(repeatPress.body.status, "sent");
-  assert.equal(repeatPress.body.txHash, mined.txHash);
-  assert.equal(repeatPress.body.changedFrom, null);
-  assert.equal(world.inspectWentCalls, 0);
-
-  // Even a transient blockHash -> null miss keeps the sent row untouched!
-  world.mine(2);
-  world.blockHashReturnsNull = true;
-  const whileBlockHashMisses = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-keep-sent",
-    to: RECIPIENT_1,
-    amount: 25,
-    seen: zeroHash,
-  });
-  assert.equal(whileBlockHashMisses.status, 200);
-  assert.equal(whileBlockHashMisses.body.status, "sent");
-  assert.equal(whileBlockHashMisses.body.txHash, mined.txHash);
-  assert.equal(whileBlockHashMisses.body.changedFrom, null);
-
-  // Only a genuine chain reorg (a replacement branch reaching >= previous head
-  // height) flips status and sets changedFrom = "sent".
-  world.blockHashReturnsNull = false;
-  world.inspectWentReturnsNull = false;
-  world.reorgDropFrom(mined.block.number, mined.block.time);
-  world.mine(1);
-  world.mine(1);
-  const afterRealReorg = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-keep-sent",
-    to: RECIPIENT_1,
-    amount: 25,
-    seen: zeroHash,
-  });
-  assert.equal(afterRealReorg.status, 200);
-  assert.equal(afterRealReorg.body.status, "checking");
-  assert.equal(afterRealReorg.body.changedFrom, "sent");
-});
-
-test("repair 5: press, status, and post-delivery look refuse older blocks with 503 try_again", { timeout: 30_000 }, async (t) => {
-  const world = new PretendSendWorld();
-  const host = await createServiceFixture(t, world, { sendRecheckIntervalMs: 0 });
-  await launchLiveCoin(host, world);
-  world.held_.set(WALLET_1, 500);
-
-  const p1 = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-height-1",
-    to: RECIPIENT_1,
-    amount: 10,
-    seen: zeroHash,
-  });
-  world.executeBatch(WALLET_1, p1.body.calls as Call[]);
-  world.mine(5);
-  const settled = await host.post("/v1/coin-send/status", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-height-1",
-  });
-  assert.equal(settled.body.press.status, "sent");
-
-  // Lag RPC back to block 100 (< max seen block): BOTH new press and status refuse with 503 try_again!
-  world.lagToBlock = 100n;
-  const laggedPress = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-height-2",
-    to: RECIPIENT_2,
-    amount: 5,
-    seen: p1.body.what,
-  });
-  assert.equal(laggedPress.status, 503);
-  assert.equal(laggedPress.body.error, "try_again");
-
-  const laggedStatus = await host.post("/v1/coin-send/status", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-  });
-  assert.equal(laggedStatus.status, 503);
-  assert.equal(laggedStatus.body.error, "try_again");
-  world.lagToBlock = null;
-
-  // Post-delivery look refusing an older block than firstLook:
-  // Earn 1000 coins on server, scan palm, and ask to send 700 (wallet holds 490 -> triggers delivery).
-  assert.equal(
-    (
-      await host.post("/v1/completions", {
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        activity: "study",
-        source: "study:lag-after-deliver",
-        at: dayAt(0),
-      })
-    ).status,
-    200,
-  );
-  assert.equal(
-    (
-      await host.post("/v1/member/palm", {
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        wallet: WALLET_1,
-        subjectHash: SUBJECT_1,
-      })
-    ).status,
-    200,
-  );
-  const heightBeforeDeliver = world.now;
-  world.onAfterDeliver = () => {
-    // Right after delivery, RPC lags behind the pre-delivery height!
-    world.lagToBlock = heightBeforeDeliver - 1n;
-  };
-  const laggedAfterDeliver = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-lag-after-deliver",
-    to: RECIPIENT_2,
-    amount: 700,
-    seen: p1.body.what,
-  });
-  world.onAfterDeliver = null;
-  world.lagToBlock = null;
-  assert.equal(laggedAfterDeliver.status, 503);
-  assert.equal(laggedAfterDeliver.body.error, "try_again");
-});
-
-test("repair 6: press IDs are scoped by (member, wallet, press) and legacy tables migrate cleanly", { timeout: 30_000 }, async (t) => {
-  const world = new PretendSendWorld();
-  const host = await createServiceFixture(t, world, { sendRecheckIntervalMs: 0 });
-  await launchLiveCoin(host, world);
-  world.held_.set(WALLET_1, 500);
-  world.held_.set(OTHER_WALLET, 500);
-
-  // Two different members both use press = "1" -> both succeed independently!
-  const m1 = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "1",
-    to: RECIPIENT_1,
-    amount: 10,
-    seen: zeroHash,
-  });
-  const m2 = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_2,
-    wallet: OTHER_WALLET,
-    press: "1",
-    to: RECIPIENT_2,
-    amount: 20,
-    seen: zeroHash,
-  });
-  assert.equal(m1.status, 200);
-  assert.equal(m2.status, 200);
-  assert.notEqual(m1.body.what, m2.body.what);
-
-  world.executeBatch(WALLET_1, m1.body.calls as Call[]);
-  world.executeBatch(OTHER_WALLET, m2.body.calls as Call[]);
-
-  const s1 = await host.post("/v1/coin-send/status", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "1",
-  });
-  const s2 = await host.post("/v1/coin-send/status", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_2,
-    wallet: OTHER_WALLET,
-    press: "1",
-  });
-  assert.equal(s1.body.press.status, "sent");
-  assert.equal(s1.body.press.amount, 10);
-  assert.equal(s2.body.press.status, "sent");
-  assert.equal(s2.body.press.amount, 20);
-
-  // Verify legacy schema (press text primary key, no 'unclear') auto-migrates cleanly.
-  const legacyDb = new DatabaseSync(":memory:");
-  t.after(() => legacyDb.close());
-  legacyDb.exec(`
-    create table member_sends (
-      press text primary key,
-      member text not null,
-      wallet text not null,
-      to_address text not null,
-      amount integer not null check (amount >= 1),
-      line text not null,
-      before_hash text not null,
-      what text not null unique,
-      until_time integer not null check (until_time > 0),
-      calls_json text not null,
-      status text not null check (status in ('checking', 'sent', 'not_sent')),
-      checked_block text not null,
-      result_block text,
-      result_block_hash text,
-      tx_hash text,
-      sent_at integer,
-      finalized integer not null default 0 check (finalized in (0, 1)),
-      changed_from text check (changed_from is null or changed_from in ('sent', 'not_sent')),
-      created_at integer not null,
-      updated_at integer not null
-    ) strict;
-  `);
-  const migratedBook = new CoinSendBook(legacyDb, {
-    chainId: TEST_CHAIN_ID,
-    communityId: COMMUNITY_ID,
-    contract: ONE_AT_A_TIME_TESTNET_ADDRESS,
-    coin: COIN_ADDR,
-    chain: world,
-  });
-  const a1 = await migratedBook.press({
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "1",
-    to: RECIPIENT_1,
-    amount: 5,
-    seen: m1.body.what,
-  });
-  const a2 = await migratedBook.press({
-    member: MEMBER_2,
-    wallet: OTHER_WALLET,
-    press: "1",
-    to: RECIPIENT_2,
-    amount: 6,
-    seen: m2.body.what,
-  });
-  assert.equal(a1.status, "checking");
-  assert.equal(a2.status, "checking");
-});
-
-test("repair 7: periodic recheck isolates failures, bounds passes with a cursor, keeps RPC outside the common lock, and yields to members", { timeout: 30_000 }, async (t) => {
-  // Part A: failure isolation + row cap + cursor continuation in CoinSendBook.
-  const world = new PretendSendWorld();
-  world.held_.set(WALLET_1, 500);
-  world.held_.set(OTHER_WALLET, 500);
-  world.held_.set(WALLET_3, 500);
-
-  const book = new CoinSendBook(":memory:", {
-    chainId: TEST_CHAIN_ID,
-    communityId: COMMUNITY_ID,
-    contract: ONE_AT_A_TIME_TESTNET_ADDRESS,
-    coin: COIN_ADDR,
-    chain: world,
-    clock: () => world.clock,
-  });
-  t.after(() => book.close());
-
-  const r1 = await book.press({
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "q1",
-    to: RECIPIENT_1,
-    amount: 10,
-    seen: zeroHash,
-  });
-  world.executeBatch(WALLET_1, r1.calls);
-  world.mine(2);
-  const r2 = await book.press({
-    member: MEMBER_2,
-    wallet: OTHER_WALLET,
-    press: "q2",
-    to: RECIPIENT_1,
-    amount: 10,
-    seen: zeroHash,
-  });
-  world.executeBatch(OTHER_WALLET, r2.calls);
-  world.mine(2);
-  const r3 = await book.press({
-    member: MEMBER_3,
-    wallet: WALLET_3,
-    press: "q3",
-    to: RECIPIENT_1,
-    amount: 10,
-    seen: zeroHash,
-  });
-  const lastMined = world.executeBatch(WALLET_3, r3.calls);
-  world.finalizeUpTo(lastMined.block.number);
-
-  // Fail RPC ONLY for WALLET_1 during pass 1 with maxRows = 2:
-  // WALLET_1 error is isolated, OTHER_WALLET still finalizes, WALLET_3 waits for pass 2!
-  let failWallet1 = true;
-  world.onLook = ({ account }) => {
-    if (failWallet1 && account.toLowerCase() === WALLET_1.toLowerCase()) {
-      throw new Error("HTTP request failed");
-    }
-    return null;
-  };
-  const pass1 = await book.recheckAllUnfinalized({ maxRows: 2 });
-  assert.equal(pass1.failed, 1);
-  assert.equal(pass1.checked, 1);
-  assert.equal(book.hasUnfinalized(MEMBER_2, OTHER_WALLET), false);
-  assert.equal(book.hasUnfinalized(MEMBER_3, WALLET_3), true);
-
-  // Pass 2 resumes at cursor (WALLET_3) without re-hitting WALLET_1 first!
-  const pass2 = await book.recheckAllUnfinalized({ maxRows: 2 });
-  assert.equal(pass2.checked, 1);
-  assert.equal(pass2.failed, 0);
-  assert.equal(book.hasUnfinalized(MEMBER_3, WALLET_3), false);
-
-  // Pass 3 wraps back to WALLET_1 once provider recovers and finalizes it.
-  failWallet1 = false;
-  const pass3 = await book.recheckAllUnfinalized({ maxRows: 2 });
-  assert.equal(pass3.checked, 1);
-  assert.equal(pass3.failed, 0);
-  assert.equal(book.hasUnfinalized(), false);
-
-  // Part A2: time budget (maxMs) + shouldYield stop early and resume from cursor!
-  const t1 = await book.press({
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "q-time-1",
-    to: RECIPIENT_1,
-    amount: 5,
-    seen: r1.what,
-  });
-  world.executeBatch(WALLET_1, t1.calls);
-  world.mine(2);
-  const t2 = await book.press({
-    member: MEMBER_2,
-    wallet: OTHER_WALLET,
-    press: "q-time-2",
-    to: RECIPIENT_1,
-    amount: 5,
-    seen: r2.what,
-  });
-  const t2Mined = world.executeBatch(OTHER_WALLET, t2.calls);
-  world.finalizeUpTo(t2Mined.block.number);
-
-  // shouldYield true -> yields immediately before checking any row.
-  const yieldedBeforeStart = await book.recheckAllUnfinalized({
-    shouldYield: () => true,
-  });
-  assert.equal(yieldedBeforeStart.checked, 0);
-  assert.equal(yieldedBeforeStart.yielded, true);
-
-  // maxMs = 50 with deterministic clock advancing 100ms per check -> checks 1 row,
-  // yields, and next pass finishes the second row from the saved cursor.
-  let fakeNowMs = 1000;
-  const timePass1 = await book.recheckAllUnfinalized({
-    maxRows: 10,
-    maxMs: 50,
-    nowMs: () => {
-      const cur = fakeNowMs;
-      fakeNowMs += 100;
-      return cur;
-    },
-  });
-  assert.equal(timePass1.checked, 1);
-  assert.equal(timePass1.yielded, true);
-  assert.equal(book.hasUnfinalized(MEMBER_1, WALLET_1), false);
-  assert.equal(book.hasUnfinalized(MEMBER_2, OTHER_WALLET), true);
-
-  const timePass2 = await book.recheckAllUnfinalized({ maxRows: 10 });
-  assert.equal(timePass2.checked, 1);
-  assert.equal(timePass2.yielded, false);
-  assert.equal(book.hasUnfinalized(), false);
-
-  // Part B: slow periodic RPC runs OUTSIDE the common enqueue lock so unrelated
-  // completions and member status requests finish immediately while periodic RPC hangs!
-  const worldB = new PretendSendWorld();
-  const host = await createServiceFixture(t, worldB, {
-    sendRecheckIntervalMs: 30,
-  });
-  await launchLiveCoin(host, worldB);
-  worldB.held_.set(WALLET_1, 500);
-
-  const pSlow = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-slow-periodic",
-    to: RECIPIENT_1,
-    amount: 10,
-    seen: zeroHash,
-  });
-  const slowMined = worldB.executeBatch(WALLET_1, pSlow.body.calls as Call[]);
-  worldB.finalizeUpTo(slowMined.block.number);
-
-  let releaseSlowLook = () => {};
-  t.after(() => releaseSlowLook());
-  let periodicLookStarted!: () => void;
-  const periodicStartedPromise = new Promise<void>((resolve) => {
-    periodicLookStarted = resolve;
-  });
-  let trappedOnce = false;
-  worldB.onLook = async ({ what }) => {
-    if (!trappedOnce && what === pSlow.body.what) {
-      trappedOnce = true;
-      periodicLookStarted();
-      await new Promise<void>((resolve) => {
-        releaseSlowLook = resolve;
-      });
-    }
-    return null;
-  };
-
-  // Wait for the periodic background recheck to enter the slow RPC.
-  await periodicStartedPromise;
-
-  // While periodic recheck's RPC is STILL suspended, /v1/completions (which uses
-  // the common enqueue lock) MUST succeed immediately without deadlocking or waiting!
-  const completionWhilePeriodicBlocked = await host.post("/v1/completions", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_2,
-    activity: "study",
-    source: "study:unrelated-member-not-blocked",
-    at: dayAt(0),
-  });
-  assert.equal(completionWhilePeriodicBlocked.status, 200);
-
-  // Member status for MEMBER_2 also returns immediately while periodic RPC is paused!
-  const statusWhilePeriodicBlocked = await host.post("/v1/coin-send/status", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_2,
-    wallet: OTHER_WALLET,
-  });
-  assert.equal(statusWhilePeriodicBlocked.status, 200);
-
-  releaseSlowLook();
-  await host.close();
-});
-
-test("repair 8 (service): per-member rate limits on press and status return 429 with retryAfterSeconds", { timeout: 30_000 }, async (t) => {
-  const world = new PretendSendWorld();
-  const host = await createServiceFixture(t, world, {
-    sendRecheckIntervalMs: 0,
-    sendPressRateLimit: { maxRequests: 2, windowSeconds: 60 },
-    sendStatusRateLimit: { maxRequests: 2, windowSeconds: 60 },
-  });
-  await launchLiveCoin(host, world);
-  world.held_.set(WALLET_1, 500);
-  world.held_.set(OTHER_WALLET, 500);
-
-  // Member 1 uses 2 presses in 60s -> 3rd gets 429 coin_send_rate_limited.
-  assert.equal(
-    (
-      await host.post("/v1/coin-send/press", {
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        wallet: WALLET_1,
-        press: "rl-1",
-        to: RECIPIENT_1,
-        amount: 5,
-        seen: zeroHash,
-      })
-    ).status,
-    200,
-  );
-  assert.equal(
-    (
-      await host.post("/v1/coin-send/press", {
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        wallet: WALLET_1,
-        press: "rl-1",
-        to: RECIPIENT_1,
-        amount: 5,
-        seen: zeroHash,
-      })
-    ).status,
-    200,
-  );
-  const limitedPress = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "rl-1",
-    to: RECIPIENT_1,
-    amount: 5,
-    seen: zeroHash,
-  });
-  assert.equal(limitedPress.status, 429);
-  assert.equal(limitedPress.body.error, "coin_send_rate_limited");
-  assert.ok(limitedPress.body.retryAfterSeconds >= 1);
-
-  // Member 2 is completely unaffected by Member 1's rate limit!
-  const otherMemberPress = await host.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_2,
-    wallet: OTHER_WALLET,
-    press: "rl-1",
-    to: RECIPIENT_2,
-    amount: 5,
-    seen: zeroHash,
-  });
-  assert.equal(otherMemberPress.status, 200);
-
-  // Member 1 uses 2 status calls in 60s -> 3rd gets 429 coin_send_rate_limited.
-  assert.equal(
-    (
-      await host.post("/v1/coin-send/status", {
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        wallet: WALLET_1,
-      })
-    ).status,
-    200,
-  );
-  assert.equal(
-    (
-      await host.post("/v1/coin-send/status", {
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        wallet: WALLET_1,
-      })
-    ).status,
-    200,
-  );
-  const limitedStatus = await host.post("/v1/coin-send/status", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-  });
-  assert.equal(limitedStatus.status, 429);
-  assert.equal(limitedStatus.body.error, "coin_send_rate_limited");
-  assert.ok(limitedStatus.body.retryAfterSeconds >= 1);
-
-  // After the 60s window elapses, Member 1 succeeds again.
-  world.mine(61);
-  assert.equal(
-    (
-      await host.post("/v1/coin-send/status", {
-        communityId: COMMUNITY_ID,
-        member: MEMBER_1,
-        wallet: WALLET_1,
-      })
-    ).status,
-    200,
-  );
-});
-
-test("restart between storing and handing out on the same database keeps identical calls and blocks competing presses", { timeout: 30_000 }, async (t) => {
-  const world = new PretendSendWorld();
-  const host1 = await createServiceFixture(t, world, { sendRecheckIntervalMs: 0 });
-  await launchLiveCoin(host1, world);
-  world.held_.set(WALLET_1, 500);
-
-  // Calls are stored in coin.sqlite before being handed out; suppose host1
-  // stops/restarts right after storing, before the browser receives the answer.
-  const storedBeforeCrash = await host1.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-crash-before-handoff",
-    to: RECIPIENT_1,
-    amount: 35,
-    seen: zeroHash,
-  });
-  assert.equal(storedBeforeCrash.status, 200);
-  await host1.close();
-
-  // Reopen a brand-new service instance on the EXACT SAME coin.sqlite database.
-  const host2 = await createServiceFixture(t, world, {
-    sendRecheckIntervalMs: 0,
-    existingDir: host1.root,
-  });
-
-  // Repeating the same press returns the exact persisted tuple and calls.
-  const repeatedAfterRestart = await host2.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-crash-before-handoff",
-    to: RECIPIENT_1,
-    amount: 35,
-    seen: zeroHash,
-  });
-  assert.equal(repeatedAfterRestart.status, 200);
-  assert.equal(repeatedAfterRestart.body.what, storedBeforeCrash.body.what);
-  assert.equal(repeatedAfterRestart.body.before, storedBeforeCrash.body.before);
-  assert.equal(repeatedAfterRestart.body.until, storedBeforeCrash.body.until);
-  assert.deepEqual(
-    repeatedAfterRestart.body.calls,
-    storedBeforeCrash.body.calls,
-  );
-
-  // A competing press on the restarted host is refused with 409 payment_open.
-  const competingAfterRestart = await host2.post("/v1/coin-send/press", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-other-after-restart",
-    to: RECIPIENT_2,
-    amount: 10,
-    seen: zeroHash,
-  });
-  assert.equal(competingAfterRestart.status, 409);
-  assert.equal(competingAfterRestart.body.error, "payment_open");
-  assert.equal(competingAfterRestart.body.open.press, "press-crash-before-handoff");
-
-  // Executing the persisted calls on-chain settles cleanly to "sent".
-  const mined = world.executeBatch(
-    WALLET_1,
-    repeatedAfterRestart.body.calls as Call[],
-  );
-  const settled = await host2.post("/v1/coin-send/status", {
-    communityId: COMMUNITY_ID,
-    member: MEMBER_1,
-    wallet: WALLET_1,
-    press: "press-crash-before-handoff",
-  });
-  assert.equal(settled.status, 200);
-  assert.equal(settled.body.press.status, "sent");
-  assert.equal(settled.body.press.txHash, mined.txHash);
+  assert.equal(twoAfterFin.check?.status, "unclear");
 });

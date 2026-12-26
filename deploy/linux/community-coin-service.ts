@@ -118,14 +118,10 @@ export interface CommunityCoinServiceInputs {
   assertHeld?: () => Promise<void> | void;
   /** Optional OneAtATime contract override (local tests only). */
   oneAtATimeAddress?: Address;
-  /** Optional interval for periodic unfinalized send re-checks (defaults to 5 min). */
-  sendRecheckIntervalMs?: number;
-  /** Optional per-pass row cap for periodic send re-checks. */
-  sendRecheckMaxRows?: number;
-  /** Optional per-pass time budget (ms) for periodic send re-checks. */
-  sendRecheckMaxMs?: number;
-  /** Optional ms clock for deterministic periodic recheck budget tests. */
-  nowMs?: () => number;
+  /** Optional short time limit (ms) for bringing earned coins on-chain before Send. */
+  sendDeliveryTimeoutMs?: number;
+  /** Optional threshold (blocks behind finalized head) for pruned historical logs. */
+  sendPrunedFinalBlocks?: bigint;
   /** Optional per-member rate limits (defaults match production caps). */
   sendPressRateLimit?: MemberRateLimit;
   sendStatusRateLimit?: MemberRateLimit;
@@ -158,7 +154,6 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
 
   const beginShutdown = () => {
     closed = true;
-    coinSend?.stop();
     coinPalm?.stop();
     if (!shutdownController.signal.aborted) {
       shutdownController.abort(
@@ -196,7 +191,6 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   function maybeStartCatchUp(program: CoinProgramPort) {
     if (closed) return;
     if (program.coin()?.state !== "live") return;
-    coinSend?.startPeriodicRecheck();
     if (startedCatchUp) return;
     startedCatchUp = true;
     // Call catchUp() once at start and let it fail quietly; any later payment
@@ -256,7 +250,6 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     chainId: input.chainId,
     communityId,
     clock,
-    ...(input.nowMs ? { nowMs: input.nowMs } : {}),
     isClosed: () => closed,
     enqueue,
     existingSession,
@@ -264,14 +257,11 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     ...(input.oneAtATimeAddress
       ? { oneAtATimeAddress: input.oneAtATimeAddress }
       : {}),
-    ...(input.sendRecheckIntervalMs !== undefined
-      ? { recheckIntervalMs: input.sendRecheckIntervalMs }
+    ...(input.sendDeliveryTimeoutMs !== undefined
+      ? { deliveryTimeoutMs: input.sendDeliveryTimeoutMs }
       : {}),
-    ...(input.sendRecheckMaxRows !== undefined
-      ? { recheckMaxRows: input.sendRecheckMaxRows }
-      : {}),
-    ...(input.sendRecheckMaxMs !== undefined
-      ? { recheckMaxMs: input.sendRecheckMaxMs }
+    ...(input.sendPrunedFinalBlocks !== undefined
+      ? { prunedFinalBlocks: input.sendPrunedFinalBlocks }
       : {}),
     ...(input.sendPressRateLimit
       ? { pressRateLimit: input.sendPressRateLimit }
@@ -359,7 +349,6 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
         await Promise.race([
           Promise.all([
             delivery.waitForIdle(),
-            sendController.waitForIdle(),
             activeCatchUp?.catch(() => {}) ?? Promise.resolve(),
             queue.catch(() => {}),
           ]),

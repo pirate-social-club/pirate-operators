@@ -291,6 +291,7 @@ const STATUS_400 = new Set([
   "subject_hash_invalid",
   "swap_too_small",
   "press_invalid",
+  "nonce_invalid",
   "seen_invalid",
   "send_fingerprint_mismatch",
 ]);
@@ -333,6 +334,7 @@ const STATUS_503 = new Set([
   "no_connection",
   "send_missing",
   "send_reverted",
+  "delivery_slow",
   "try_again",
   "failed",
 ]);

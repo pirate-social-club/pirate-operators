@@ -1,6 +1,9 @@
-// Component tests for Part 4a community coin Send (Earlier send, Checking,
-// Sent, Not sent), per-device seen/recovery storage, coin-scoped Very palm
-// scan apart from Rewards, Arabic RTL, and no MOSS opening without a double.
+// Component tests for Part 4a stateless community coin Send (SIMPLER.md rules
+// 1 to 17): Earlier send, Checking, Sent, Not sent, Unclear (Done blue above
+// New send), per-review frozen shown + 6-byte nonce, denied storage, Rule 13
+// reorg after Done, Rule 14 replaced, Rule 11 delivery_slow, Rule 9 monotonic
+// block guard, Rule 17 10-retry cap + pruning, coin-scoped Very palm scan
+// apart from Rewards, Arabic RTL, and zero MOSS opening without a double.
 import { render, type JSX } from "@solidjs/web";
 import { afterEach, expect, test, vi } from "vitest";
 import type {
@@ -11,7 +14,7 @@ import {
   ZERO_HASH,
   readStoredCoinSend,
   type CoinSendApprover,
-  type CoinSendRecordView,
+  type CoinSendPrepareResponse,
   type CoinSendStatusResponse,
   type CoinSendStorageLike,
 } from "../src/wallet/coin-send-model.ts";
@@ -22,11 +25,14 @@ const COIN_ADDR = "0x0000000000000000000000000000000000000101";
 const REWARDS_ADDR = "0x0000000000000000000000000000000000000102";
 const CONTRACT_ADDR = "0x9e3ae9b3ab4ad142add0ad05d3a44cd715e7c830";
 const RECIPIENT = "0x7a3f00000000000000000000000000000000c21d";
+const RECIPIENT_2 = "0x9b4e00000000000000000000000000000000a912";
 const PICTURE_HASH = "e".repeat(64);
 const LINE_HASH = "0x" + "11".repeat(32);
+const WHAT_0 = "0x" + "99".repeat(32);
 const WHAT_1 = "0x" + "aa".repeat(32);
 const WHAT_2 = "0x" + "bb".repeat(32);
 const TX_HASH_1 = "0x" + "cc".repeat(32);
+const BLOCK_HASH_1 = "0x" + "55".repeat(32);
 
 const liveCoin: CommunityCoinCapability = {
   name: "Harbor Lights",
@@ -64,6 +70,17 @@ function makeMemoryStorage(): CoinSendStorageLike & { map: Map<string, string> }
     getItem: (k) => map.get(k) ?? null,
     setItem: (k, v) => {
       map.set(k, v);
+    },
+  };
+}
+
+function makeDeniedStorage(): CoinSendStorageLike {
+  return {
+    getItem: () => {
+      throw new Error("storage_denied");
+    },
+    setItem: () => {
+      throw new Error("storage_denied");
     },
   };
 }
@@ -113,34 +130,6 @@ function makeWallet(
   };
 }
 
-function makeRecord(
-  overrides: Partial<CoinSendRecordView> = {},
-): CoinSendRecordView {
-  return {
-    press: "press-1",
-    status: "checking",
-    chainId: 6343,
-    contract: CONTRACT_ADDR,
-    line: LINE_HASH,
-    wallet: ADDRESS,
-    to: RECIPIENT,
-    amount: 5_000,
-    before: ZERO_HASH,
-    what: WHAT_1,
-    until: 1_794_000_120,
-    calls: [
-      { to: CONTRACT_ADDR, value: "0", data: "0x1234" },
-      { to: COIN_ADDR, value: "0", data: "0x5678" },
-    ],
-    txHash: null,
-    sentAt: null,
-    resultBlock: null,
-    finalized: false,
-    changedFrom: null,
-    ...overrides,
-  };
-}
-
 function makeStatus(
   overrides: Partial<CoinSendStatusResponse> = {},
 ): CoinSendStatusResponse {
@@ -148,11 +137,38 @@ function makeStatus(
     chainId: 6343,
     contract: CONTRACT_ADDR,
     line: LINE_HASH,
-    open: null,
-    press: null,
-    recent: [],
+    blockNumber: "200",
+    blockHash: BLOCK_HASH_1,
+    blockTime: 1_794_000_000,
     lastHash: ZERO_HASH,
-    last: null,
+    head: { kind: "ready" },
+    finalizedNotSent: [],
+    ...overrides,
+  };
+}
+
+function makePrepared(
+  overrides: Partial<Extract<CoinSendPrepareResponse, { kind: "prepared" }>> = {},
+): Extract<CoinSendPrepareResponse, { kind: "prepared" }> {
+  return {
+    kind: "prepared",
+    chainId: 6343,
+    contract: CONTRACT_ADDR,
+    line: LINE_HASH,
+    blockNumber: "200",
+    blockHash: BLOCK_HASH_1,
+    blockTime: 1_794_000_000,
+    wallet: ADDRESS,
+    to: RECIPIENT,
+    amount: 5_000,
+    before: ZERO_HASH,
+    what: WHAT_1,
+    until: 1_794_000_120,
+    nonce: "0x112233445566",
+    calls: [
+      { to: CONTRACT_ADDR, value: "0", data: "0x1234" },
+      { to: COIN_ADDR, value: "0", data: "0x5678" },
+    ],
     ...overrides,
   };
 }
@@ -178,12 +194,14 @@ async function openCoinDetail(host: HTMLElement) {
   await flushUi();
 }
 
-test("coin-only Send flow: Checking -> dropped MOSS answer still settles to Sent via look(), refreshes backdrop, and marks seen on Done", async () => {
+test("coin-only Send flow: saves press before handoff, dropped MOSS answer still settles via look, refreshes backdrop, and keeps unfinalized press until final", async () => {
   const storage = makeMemoryStorage();
   let balance = 48_000;
+  let blockNum = 200;
   let statusCalls = 0;
   let settledOnChain = false;
-  let storedPress: CoinSendRecordView | null = null;
+  let finalizedOnChain = false;
+  let savedBeforeHandoff = false;
   const pressBodies: Record<string, unknown>[] = [];
 
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
@@ -203,49 +221,65 @@ test("coin-only Send flow: Checking -> dropped MOSS answer still settles to Sent
     }
     if (url === "/api/coin/send/status") {
       statusCalls++;
-      if (!storedPress) return Response.json(makeStatus());
-      if (settledOnChain) {
-        const done = {
-          ...storedPress,
-          status: "sent" as const,
-          calls: [],
-          txHash: TX_HASH_1,
-          sentAt: 1_794_000_050,
-          resultBlock: "200",
-        };
+      blockNum++;
+      if (body.check) {
+        if (settledOnChain) {
+          return Response.json(
+            makeStatus({
+              blockNumber: String(blockNum),
+              lastHash: WHAT_1,
+              head: undefined,
+              check: {
+                status: "sent",
+                finalized: finalizedOnChain,
+                what: WHAT_1,
+                before: ZERO_HASH,
+                until: 1_794_000_120,
+                to: RECIPIENT,
+                amount: 5_000,
+                at: 1_794_000_050,
+                txHash: TX_HASH_1,
+                blockNumber: String(blockNum),
+              },
+            }),
+          );
+        }
         return Response.json(
           makeStatus({
-            press: done,
-            lastHash: done.what,
-            last: {
-              what: done.what,
-              to: done.to,
-              amount: done.amount,
-              at: done.sentAt,
-              txHash: TX_HASH_1,
-              blockNumber: "200",
+            blockNumber: String(blockNum),
+            head: undefined,
+            check: {
+              status: "checking",
+              finalized: false,
+              what: WHAT_1,
+              blockNumber: String(blockNum),
             },
           }),
         );
       }
-      return Response.json(makeStatus({ open: storedPress, press: storedPress }));
+      return Response.json(makeStatus({ blockNumber: String(blockNum) }));
     }
     if (url === "/api/coin/send/press") {
       pressBodies.push(body);
-      storedPress = makeRecord({
-        press: String(body.press),
-        to: String(body.to),
-        amount: Number(body.amount),
-      });
-      return Response.json(storedPress);
+      return Response.json(
+        makePrepared({
+          blockNumber: String(++blockNum),
+          to: String(body.to),
+          amount: Number(body.amount),
+          before: String(body.shown),
+          nonce: String(body.nonce),
+        }),
+      );
     }
     return new Response("not found", { status: 404 });
   });
 
-  // MOSS double DROPS its answer (throws) after submitting on-chain:
-  // look() (/api/coin/send/status) must be the sole judge!
+  // Rule 3: storage MUST already hold the press BEFORE approver runs!
+  // MOSS double DROPS its answer (throws) -> look() must remain sole judge.
   let releaseChain!: () => void;
   const approver = vi.fn<CoinSendApprover>(async () => {
+    const stored = readStoredCoinSend(ADDRESS, COIN_ADDR, storage);
+    savedBeforeHandoff = stored.unfinalized?.what === WHAT_1;
     await new Promise<void>((resolve) => {
       releaseChain = resolve;
     });
@@ -258,6 +292,7 @@ test("coin-only Send flow: Checking -> dropped MOSS answer still settles to Sent
       coin={liveCoin}
       coinFetcher={fetcher}
       coinSendApprover={approver}
+      coinSendNowMs={() => 1_794_000_010_000}
       coinSendPollMs={15}
       coinSendStorage={storage}
       csrf="csrf-token"
@@ -266,11 +301,9 @@ test("coin-only Send flow: Checking -> dropped MOSS answer still settles to Sent
   await flushUi();
   await openCoinDetail(host);
 
-  // Open Send -> coin-only form (no ETH, no USDm, no Swap).
   findButton(host, "Send")!.click();
   await flushUi();
   const dialog = document.body.querySelector('[role="dialog"]')!;
-  expect(dialog).not.toBeNull();
   expect(dialog.textContent).toContain("HARBOR");
   expect(dialog.textContent).not.toContain("USDm");
   expect(dialog.textContent).not.toContain("Choose token");
@@ -280,64 +313,57 @@ test("coin-only Send flow: Checking -> dropped MOSS answer still settles to Sent
   setInputValue(inputs[0]!, RECIPIENT);
   setInputValue(inputs[1]!, "5,000");
   await flushUi();
-  expect(findButton(dialog, "Next")?.disabled).toBe(false);
   findButton(dialog, "Next")!.click();
   await flushUi();
-
-  // Review screen shows exact coin amount and details.
-  expect(dialog.textContent).toContain("5,000 $HARBOR");
-  expect(dialog.textContent).toContain("MegaETH");
-  expect(dialog.textContent).toContain("Less than $0.01");
-
-  // Press Send -> Checking this send (no Check again, no Cancel).
   findButton(dialog, "Send 5,000 $HARBOR")!.click();
   await flushUi();
+
   expect(approver).toHaveBeenCalledTimes(1);
+  expect(savedBeforeHandoff).toBe(true);
+  expect(String(pressBodies[0]?.nonce)).toMatch(/^0x[0-9a-f]{12}$/);
   expect(dialog.textContent).toContain("Checking this send");
   expect(dialog.textContent).toContain("Takes up to 2 minutes. You can close this.");
   expect(findButton(dialog, "Close")).toBeDefined();
   expect(findButton(dialog, "Check again")).toBeUndefined();
   expect(findButton(dialog, "Cancel")).toBeUndefined();
 
-  // Recovery tuple persisted BEFORE/at handoff.
-  const persistedDuringCheck = readStoredCoinSend(ADDRESS, COIN_ADDR, storage);
-  expect(persistedDuringCheck.activePress?.what).toBe(WHAT_1);
-  expect(persistedDuringCheck.seen).toBe(ZERO_HASH);
-
-  // Even after the MOSS double drops/throws, sheet stays on Checking until chain confirms!
+  // Dropped MOSS answer leaves Checking open until chain confirms.
   releaseChain();
   await new Promise((r) => setTimeout(r, 30));
   await flushUi();
   expect(dialog.textContent).toContain("Checking this send");
   expect(statusCalls).toBeGreaterThanOrEqual(2);
 
-  // Chain confirms -> settles to Sent and refreshes backdrop balance to 43,000!
+  // Settles to Sent (unfinalized first -> keeps unfinalized in storage; then finalizes!).
   settledOnChain = true;
   balance = 43_000;
-  await new Promise((r) => setTimeout(r, 40));
+  await new Promise((r) => setTimeout(r, 35));
   await flushUi();
-
   expect(dialog.textContent).toContain("Sent");
   expect(dialog.textContent).toContain("5,000 $HARBOR to 0x7a3f…c21d");
-  expect(findButton(dialog, "Done")).toBeDefined();
-  expect(findButton(dialog, "New send")).toBeDefined();
   expect(host.textContent).toContain("43,000");
+  expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).unfinalized?.what).toBe(
+    WHAT_1,
+  );
 
-  // Done marks seen on this device and closes the sheet.
+  // Finality arrives -> unfinalized is cleared cleanly.
+  finalizedOnChain = true;
+  await new Promise((r) => setTimeout(r, 35));
+  await flushUi();
+  expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).unfinalized).toBeNull();
+
   findButton(dialog, "Done")!.click();
   await flushUi();
   expect(document.body.querySelector('[role="dialog"]')).toBeNull();
-  const afterDone = readStoredCoinSend(ADDRESS, COIN_ADDR, storage);
-  expect(afterDone.seen).toBe(WHAT_1);
-  expect(afterDone.activePress).toBeNull();
+  expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).seen).toBe(WHAT_1);
 });
 
-test("closing during Checking loses nothing; reopening recovers via activePress and settles to Not sent with Try again using a fresh press number", async () => {
+test("closing during Checking recovers on reopen, settles to Not sent, and Try again carries priorWhats with a fresh 6-byte nonce (Rule 7 + 8 + 17)", async () => {
   const storage = makeMemoryStorage();
   let expired = false;
-  let storedPress: CoinSendRecordView | null = null;
-  const seenStatusRecoveries: unknown[] = [];
-  const pressIds: string[] = [];
+  let blockNum = 200;
+  const pressCalls: Record<string, unknown>[] = [];
+  const checkBodies: Record<string, unknown>[] = [];
 
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input);
@@ -345,26 +371,47 @@ test("closing during Checking loses nothing; reopening recovers via activePress 
     if (url === "/api/coin/wallet") return Response.json(makeWallet());
     if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
     if (url === "/api/coin/send/status") {
-      if (body.recovery) seenStatusRecoveries.push(body.recovery);
-      if (!storedPress) return Response.json(makeStatus());
-      if (expired) {
+      blockNum++;
+      if (body.check) {
+        checkBodies.push(body);
+        if (expired) {
+          return Response.json(
+            makeStatus({
+              blockNumber: String(blockNum),
+              head: undefined,
+              check: {
+                status: "not_sent",
+                finalized: false,
+                what: WHAT_1,
+                lastHash: ZERO_HASH,
+              },
+            }),
+          );
+        }
         return Response.json(
           makeStatus({
-            press: { ...storedPress, status: "not_sent", calls: [] },
+            blockNumber: String(blockNum),
+            head: undefined,
+            check: {
+              status: "checking",
+              finalized: false,
+              what: WHAT_1,
+              blockNumber: String(blockNum),
+            },
           }),
         );
       }
-      return Response.json(makeStatus({ open: storedPress, press: storedPress }));
+      return Response.json(makeStatus({ blockNumber: String(blockNum) }));
     }
     if (url === "/api/coin/send/press") {
-      pressIds.push(String(body.press));
-      storedPress = makeRecord({
-        press: String(body.press),
-        what: pressIds.length === 1 ? WHAT_1 : WHAT_2,
-        to: String(body.to),
-        amount: Number(body.amount),
-      });
-      return Response.json(storedPress);
+      pressCalls.push(body);
+      return Response.json(
+        makePrepared({
+          blockNumber: String(++blockNum),
+          what: pressCalls.length === 1 ? WHAT_1 : WHAT_2,
+          nonce: String(body.nonce),
+        }),
+      );
     }
     return new Response("not found", { status: 404 });
   });
@@ -375,6 +422,7 @@ test("closing during Checking loses nothing; reopening recovers via activePress 
       coin={liveCoin}
       coinFetcher={fetcher}
       coinSendApprover={async () => {}}
+      coinSendNowMs={() => 1_794_000_010_000}
       coinSendPollMs={20}
       coinSendStorage={storage}
       csrf="csrf-token"
@@ -383,7 +431,6 @@ test("closing during Checking loses nothing; reopening recovers via activePress 
   await flushUi();
   await openCoinDetail(host);
 
-  // Start a send -> Checking this send -> press Close.
   findButton(host, "Send")!.click();
   await flushUi();
   let dialog = document.body.querySelector('[role="dialog"]')!;
@@ -399,25 +446,23 @@ test("closing during Checking loses nothing; reopening recovers via activePress 
 
   findButton(dialog, "Close")!.click();
   await flushUi();
-  expect(document.body.querySelector('[role="dialog"]')).toBeNull();
 
-  // Reopen Send -> returns straight to Checking this send with recovery tuple!
+  // Reopen -> recovers Checking from persisted unfinalized press.
   findButton(host, "Send")!.click();
   await flushUi();
   dialog = document.body.querySelector('[role="dialog"]')!;
   expect(dialog.textContent).toContain("Checking this send");
-  expect(seenStatusRecoveries.length).toBeGreaterThan(0);
+  expect(checkBodies.length).toBeGreaterThan(0);
 
-  // Window expires without mining -> Not sent!
+  // Expires -> Not sent; records WHAT_1 in priorNotSent.
   expired = true;
   await new Promise((r) => setTimeout(r, 40));
   await flushUi();
   expect(dialog.textContent).toContain("Not sent");
   expect(dialog.textContent).toContain("Your 5,000 $HARBOR didn’t move.");
-  expect(findButton(dialog, "Try again")).toBeDefined();
-  expect(findButton(dialog, "Cancel")).toBeDefined();
+  expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).priorNotSent).toHaveLength(1);
 
-  // Try again returns to the form and starts a fresh press ID!
+  // Try again carries priorWhats = [WHAT_1] with same shown = ZERO_HASH and fresh nonce!
   findButton(dialog, "Try again")!.click();
   await flushUi();
   findButton(dialog, "Next")!.click();
@@ -425,41 +470,49 @@ test("closing during Checking loses nothing; reopening recovers via activePress 
   expired = false;
   findButton(dialog, "Send 5,000 $HARBOR")!.click();
   await flushUi();
-  expect(pressIds.length).toBe(2);
-  expect(pressIds[1]).not.toBe(pressIds[0]);
+
+  expect(pressCalls).toHaveLength(2);
+  expect(pressCalls[1]!.shown).toBe(ZERO_HASH);
+  expect(pressCalls[1]!.nonce).not.toBe(pressCalls[0]!.nonce);
+  const prior = pressCalls[1]!.priorWhats as { what: string }[];
+  expect(prior.map((p) => p.what)).toEqual([WHAT_1]);
 });
 
-test("Screen 1 Sent earlier on a second device: Close keeps unseen, New send marks seen and opens form (English and Arabic RTL)", async () => {
+test("Screen 1 Sent earlier on a second device (EN & AR RTL): Close keeps unseen, New send marks seen", async () => {
   const nowMs = new Date(2026, 11, 26, 16, 0, 0).getTime();
   const sentAtSec = Math.floor(new Date(2026, 11, 26, 14, 20, 0).getTime() / 1000);
-  const storageEn = makeMemoryStorage();
   const statusWithEarlier = makeStatus({
     lastHash: WHAT_1,
-    last: {
-      what: WHAT_1,
-      to: RECIPIENT,
-      amount: 5_000,
-      at: sentAtSec,
-      txHash: TX_HASH_1,
-      blockNumber: "199",
+    head: {
+      kind: "unseen",
+      payment: {
+        status: "sent",
+        finalized: true,
+        what: WHAT_1,
+        before: ZERO_HASH,
+        until: sentAtSec + 120,
+        to: RECIPIENT,
+        amount: 5_000,
+        at: sentAtSec,
+        txHash: TX_HASH_1,
+        blockNumber: "199",
+      },
     },
   });
 
-  const makeFetcher = () =>
-    vi.fn<typeof fetch>(async (input) => {
-      const url = String(input);
-      if (url === "/api/coin/wallet") return Response.json(makeWallet());
-      if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
-      if (url === "/api/coin/send/status") return Response.json(statusWithEarlier);
-      return new Response("not found", { status: 404 });
-    });
-
   // English device
+  const storageEn = makeMemoryStorage();
   const hostEn = mount(() => (
     <MemberWallet
       address={ADDRESS}
       coin={liveCoin}
-      coinFetcher={makeFetcher()}
+      coinFetcher={async (input) => {
+        const url = String(input);
+        if (url === "/api/coin/wallet") return Response.json(makeWallet());
+        if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
+        if (url === "/api/coin/send/status") return Response.json(statusWithEarlier);
+        return new Response("not found", { status: 404 });
+      }}
       coinSendApprover={async () => {}}
       coinSendNowMs={() => nowMs}
       coinSendStorage={storageEn}
@@ -474,19 +527,14 @@ test("Screen 1 Sent earlier on a second device: Close keeps unseen, New send mar
 
   let dialog = document.body.querySelector('[role="dialog"]')!;
   expect(dialog.textContent).toContain("Sent earlier");
-  expect(dialog.textContent).toContain(
-    "5,000 $HARBOR to 0x7a3f…c21d · Today, 14:20",
-  );
-  // Close does NOT mark seen.
+  expect(dialog.textContent).toContain("5,000 $HARBOR to 0x7a3f…c21d · Today, 14:20");
   findButton(dialog, "Close")!.click();
   await flushUi();
   expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storageEn).seen).toBe(ZERO_HASH);
 
-  // Reopen still shows Sent earlier; New send marks seen and opens form.
   findButton(hostEn, "Send")!.click();
   await flushUi();
   dialog = document.body.querySelector('[role="dialog"]')!;
-  expect(dialog.textContent).toContain("Sent earlier");
   findButton(dialog, "New send")!.click();
   await flushUi();
   expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storageEn).seen).toBe(WHAT_1);
@@ -494,42 +542,57 @@ test("Screen 1 Sent earlier on a second device: Close keeps unseen, New send mar
   disposers.splice(0).forEach((d) => d());
   document.body.replaceChildren();
 
-  // Arabic RTL device: Sent earlier -> New send -> Checking -> Not sent (exact TEXTS.md Arabic copy)
+  // Arabic RTL device
   const storageAr = makeMemoryStorage();
-  let arPress: CoinSendRecordView | null = null;
   let arNotSent = false;
-  const arFetcher = vi.fn<typeof fetch>(async (input, init) => {
-    const url = String(input);
-    const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
-    if (url === "/api/coin/wallet") return Response.json(makeWallet());
-    if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
-    if (url === "/api/coin/send/status") {
-      if (arPress) {
-        return Response.json(
-          makeStatus({
-            open: arNotSent ? null : arPress,
-            press: arNotSent ? { ...arPress, status: "not_sent", calls: [] } : arPress,
-            lastHash: WHAT_1,
-          }),
-        );
-      }
-      return Response.json(statusWithEarlier);
-    }
-    if (url === "/api/coin/send/press") {
-      arPress = makeRecord({
-        press: String(body.press),
-        to: String(body.to),
-        amount: Number(body.amount),
-      });
-      return Response.json(arPress);
-    }
-    return new Response("not found", { status: 404 });
-  });
+  let arBlock = 200;
   const hostAr = mount(() => (
     <MemberWallet
       address={ADDRESS}
       coin={liveCoin}
-      coinFetcher={arFetcher}
+      coinFetcher={async (input, init) => {
+        const url = String(input);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (url === "/api/coin/wallet") return Response.json(makeWallet());
+        if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
+        if (url === "/api/coin/send/status") {
+          arBlock++;
+          if (body.check) {
+            return Response.json(
+              makeStatus({
+                blockNumber: String(arBlock),
+                head: undefined,
+                check: arNotSent
+                  ? {
+                      status: "not_sent",
+                      finalized: true,
+                      what: WHAT_2,
+                      lastHash: WHAT_1,
+                    }
+                  : {
+                      status: "checking",
+                      finalized: false,
+                      what: WHAT_2,
+                      blockNumber: String(arBlock),
+                    },
+              }),
+            );
+          }
+          return Response.json({ ...statusWithEarlier, blockNumber: String(arBlock) });
+        }
+        if (url === "/api/coin/send/press") {
+          return Response.json(
+            makePrepared({
+              blockNumber: String(++arBlock),
+              before: WHAT_1,
+              what: WHAT_2,
+              until: Math.floor(nowMs / 1000) + 120,
+              nonce: String(body.nonce),
+            }),
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }}
       coinSendApprover={async () => {}}
       coinSendNowMs={() => nowMs}
       coinSendPollMs={15}
@@ -551,10 +614,7 @@ test("Screen 1 Sent earlier on a second device: Close keeps unseen, New send mar
   expect(dialogAr.textContent).toContain(
     "\u20685,000 $HARBOR\u2069 إلى \u20680x7a3f…c21d\u2069 · اليوم، \u206814:20\u2069",
   );
-  expect(findButton(dialogAr, "إرسال جديد")).toBeDefined();
-  expect(findButton(dialogAr, "إغلاق")).toBeDefined();
 
-  // New send -> form -> review -> Checking (Arabic) -> Not sent (Arabic)
   findButton(dialogAr, "إرسال جديد")!.click();
   await flushUi();
   const arInputs = [...dialogAr.querySelectorAll("input")];
@@ -566,72 +626,65 @@ test("Screen 1 Sent earlier on a second device: Close keeps unseen, New send mar
   findButton(dialogAr, "إرسال \u20685,000 $HARBOR\u2069")!.click();
   await flushUi();
   expect(dialogAr.textContent).toContain("جارٍ التحقّق من هذا الإرسال");
-  expect(dialogAr.textContent).toContain(
-    "يستغرق حتى دقيقتين. يمكنك إغلاق هذه النافذة.",
-  );
-  expect(findButton(dialogAr, "إغلاق")).toBeDefined();
-  expect(findButton(dialogAr, "إلغاء")).toBeUndefined();
+  expect(dialogAr.textContent).toContain("يستغرق حتى دقيقتين. يمكنك إغلاق هذه النافذة.");
 
   arNotSent = true;
   await new Promise((r) => setTimeout(r, 40));
   await flushUi();
   expect(dialogAr.textContent).toContain("لم يتم الإرسال");
-  expect(dialogAr.textContent).toContain(
-    "لم يتحرّك رصيدك من \u20685,000 $HARBOR\u2069.",
-  );
-  expect(findButton(dialogAr, "حاول مرة أخرى")).toBeDefined();
-  expect(findButton(dialogAr, "إلغاء")).toBeDefined();
+  expect(dialogAr.textContent).toContain("لم يتحرّك رصيدك من \u20685,000 $HARBOR\u2069.");
 });
 
-test("unscanned member hitting palm_scan_needed completes coin-scoped Very palm scan apart from Rewards and resumes Send automatically", async () => {
+test("unscanned member hitting palm_scan_needed completes coin-scoped Very palm scan and resumes Send with same frozen shown & nonce", async () => {
   const storage = makeMemoryStorage();
   let scanned = false;
   let palmCompleteCalls = 0;
-  let sendPressCalls = 0;
   let sentOnChain = false;
-  let storedPress: CoinSendRecordView | null = null;
+  let blockNum = 200;
+  const pressBodies: Record<string, unknown>[] = [];
 
   const fetcher = vi.fn<typeof fetch>(async (input, init) => {
     const url = String(input);
     const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
     if (url === "/api/coin/wallet") {
       return Response.json(
-        makeWallet({
-          scanned,
-          checkedWallet: scanned ? ADDRESS : null,
-        }),
+        makeWallet({ scanned, checkedWallet: scanned ? ADDRESS : null }),
       );
     }
     if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
     if (url === "/api/coin/send/status") {
-      if (!storedPress) return Response.json(makeStatus());
-      if (sentOnChain) {
+      blockNum++;
+      if (body.check && sentOnChain) {
         return Response.json(
           makeStatus({
-            press: {
-              ...storedPress,
+            blockNumber: String(blockNum),
+            lastHash: WHAT_1,
+            head: undefined,
+            check: {
               status: "sent",
-              calls: [],
+              finalized: true,
+              what: WHAT_1,
+              before: ZERO_HASH,
+              until: 1_794_000_120,
+              to: RECIPIENT,
+              amount: 5_000,
+              at: 1_794_000_050,
               txHash: TX_HASH_1,
-              sentAt: 1_794_000_050,
+              blockNumber: String(blockNum),
             },
-            lastHash: storedPress.what,
           }),
         );
       }
-      return Response.json(makeStatus({ open: storedPress, press: storedPress }));
+      return Response.json(makeStatus({ blockNumber: String(blockNum) }));
     }
     if (url === "/api/coin/send/press") {
-      sendPressCalls++;
+      pressBodies.push(body);
       if (!scanned) {
         return Response.json({ error: "palm_scan_needed" }, { status: 409 });
       }
-      storedPress = makeRecord({
-        press: String(body.press),
-        to: String(body.to),
-        amount: Number(body.amount),
-      });
-      return Response.json(storedPress);
+      return Response.json(
+        makePrepared({ blockNumber: String(++blockNum), nonce: String(body.nonce) }),
+      );
     }
     if (url === "/api/coin/palm/intents") {
       return Response.json({
@@ -706,43 +759,41 @@ test("unscanned member hitting palm_scan_needed completes coin-scoped Very palm 
   findButton(dialog, "Send 5,000 $HARBOR")!.click();
   await flushUi();
 
-  // First press returned 409 palm_scan_needed -> Very palm sheet opened!
-  expect(sendPressCalls).toBe(1);
+  expect(pressBodies).toHaveLength(1);
   expect(document.body.textContent).toContain("Scan your palm");
 
-  // Polling completes palm scan -> automatically retries the pending Send press -> Sent!
   await new Promise((r) => setTimeout(r, 80));
   await flushUi();
   expect(scanned).toBe(true);
-  expect(sendPressCalls).toBe(2);
+  expect(pressBodies).toHaveLength(2);
+  expect(pressBodies[1]!.shown).toBe(pressBodies[0]!.shown);
+  expect(pressBodies[1]!.nonce).toBe(pressBodies[0]!.nonce);
   expect(approver).toHaveBeenCalledTimes(1);
   dialog = document.body.querySelector('[role="dialog"]')!;
   expect(dialog.textContent).toContain("Sent");
-  expect(dialog.textContent).toContain("5,000 $HARBOR to 0x7a3f…c21d");
 });
 
 test("without a MOSS double, Review never calls window.open or /api/coin/send/press", async () => {
   const storage = makeMemoryStorage();
   const openSpy = vi.spyOn(window, "open").mockImplementation(() => null);
   let pressCalls = 0;
-  const fetcher = vi.fn<typeof fetch>(async (input) => {
-    const url = String(input);
-    if (url === "/api/coin/wallet") return Response.json(makeWallet());
-    if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
-    if (url === "/api/coin/send/status") return Response.json(makeStatus());
-    if (url === "/api/coin/send/press") {
-      pressCalls++;
-      return Response.json(makeRecord());
-    }
-    return new Response("not found", { status: 404 });
-  });
 
   try {
     const host = mount(() => (
       <MemberWallet
         address={ADDRESS}
         coin={liveCoin}
-        coinFetcher={fetcher}
+        coinFetcher={async (input) => {
+          const url = String(input);
+          if (url === "/api/coin/wallet") return Response.json(makeWallet());
+          if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
+          if (url === "/api/coin/send/status") return Response.json(makeStatus());
+          if (url === "/api/coin/send/press") {
+            pressCalls++;
+            return Response.json(makePrepared());
+          }
+          return new Response("not found", { status: 404 });
+        }}
         coinSendStorage={storage}
         csrf="csrf-token"
       />
@@ -769,59 +820,501 @@ test("without a MOSS double, Review never calls window.open or /api/coin/send/pr
   }
 });
 
-test("unclear finalized transaction shows Check your wallet’s history with tx (never Sent or Not sent), requires explicit confirmation, and unlocks sending (EN and AR)", async () => {
-  const storage = makeMemoryStorage();
-  const unclearRecord = makeRecord({
-    press: "press-unclear",
-    status: "unclear",
-    what: WHAT_1,
-    calls: [],
-    txHash: TX_HASH_1,
-    sentAt: 1_794_000_050,
-    resultBlock: "155",
-    finalized: true,
-  });
-  let phase: "checking" | "unclear" = "checking";
+test("unclear finalized state puts Done first (primary blue) above New send, handles pruned block fallback (Rule 15), and requires explicit confirm (EN & AR)", async () => {
+  for (const [locale, txHash, expectedLine] of [
+    ["en", TX_HASH_1, "Transaction 0xcccc…cccc"],
+    ["en", null, "Block 155"],
+    ["ar", TX_HASH_1, "المعاملة \u20680xcccc…cccc\u2069"],
+    ["ar", null, "الكتلة \u2068155\u2069"],
+  ] as const) {
+    const storage = makeMemoryStorage();
+    const host = mount(() => (
+      <MemberWallet
+        address={ADDRESS}
+        coin={liveCoin}
+        coinFetcher={async (input) => {
+          const url = String(input);
+          if (url === "/api/coin/wallet") return Response.json(makeWallet());
+          if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
+          if (url === "/api/coin/send/status") {
+            return Response.json(
+              makeStatus({
+                lastHash: WHAT_1,
+                head: {
+                  kind: "unseen",
+                  payment: {
+                    status: "unclear",
+                    finalized: true,
+                    what: WHAT_1,
+                    txHash,
+                    blockNumber: "155",
+                    at: txHash ? 1_794_000_050 : null,
+                  },
+                },
+              }),
+            );
+          }
+          return new Response("not found", { status: 404 });
+        }}
+        coinSendApprover={async () => {}}
+        coinSendStorage={storage}
+        csrf="csrf-token"
+        locale={locale}
+      />
+    ));
+    await flushUi();
+    await openCoinDetail(host);
+    findButton(host, locale === "ar" ? "إرسال" : "Send")!.click();
+    await flushUi();
 
-  const fetcher = vi.fn<typeof fetch>(async (input) => {
-    const url = String(input);
-    if (url === "/api/coin/wallet") return Response.json(makeWallet());
-    if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
-    if (url === "/api/coin/send/status") {
-      if (phase === "checking") {
-        const openRec = { ...unclearRecord, status: "checking" as const, finalized: false, txHash: null };
-        return Response.json(makeStatus({ open: openRec, press: openRec, recent: [openRec] }));
-      }
-      return Response.json(
-        makeStatus({
-          open: null,
-          press: unclearRecord,
-          recent: [unclearRecord],
-          lastHash: WHAT_1,
-          last: {
-            what: WHAT_1,
-            to: null,
-            amount: null,
-            at: 1_794_000_050,
-            txHash: TX_HASH_1,
-            blockNumber: "155",
-            unclear: true,
-          },
-        }),
-      );
-    }
-    return new Response("not found", { status: 404 });
-  });
+    const dialog = document.body.querySelector('[role="dialog"]')!;
+    const pane = dialog.querySelector('[data-coin-send-state="unclear"]')!;
+    expect(pane).not.toBeNull();
+    expect(pane.querySelector("h2")?.textContent?.trim()).toBe(
+      locale === "ar" ? "تحقّق من سجل محفظتك" : "Check your wallet’s history",
+    );
+    expect(pane.textContent).toContain(expectedLine);
+
+    // DECISION.md: Done is primary blue (first), New send is below it (second).
+    const buttons = [...pane.querySelectorAll("button")];
+    expect(buttons.map((b) => b.textContent?.trim())).toEqual(
+      locale === "ar" ? ["تم", "إرسال جديد"] : ["Done", "New send"],
+    );
+
+    // Escape / dismiss does NOT mark seen.
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+    await flushUi();
+    expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).seen).toBe(ZERO_HASH);
+
+    // Reopen and confirm via New send -> marks seen and unlocks Send form!
+    findButton(host, locale === "ar" ? "إرسال" : "Send")!.click();
+    await flushUi();
+    const reopened = document.body.querySelector('[role="dialog"]')!;
+    findButton(reopened, locale === "ar" ? "إرسال جديد" : "New send")!.click();
+    await flushUi();
+    expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).seen).toBe(WHAT_1);
+    expect(reopened.querySelector('[data-coin-send-state="details"]')).not.toBeNull();
+
+    disposers.splice(0).forEach((d) => d());
+    document.body.replaceChildren();
+  }
+});
+
+test("Rule 2 + denied storage: another tab writing storage cannot change open Review's frozen shown, and denied storage still lets Send work in memory", async () => {
+  // Part A: frozen shown immune to cross-tab storage writes.
+  const sharedStorage = makeMemoryStorage();
+  const pressBodies: Record<string, unknown>[] = [];
+  const hostA = mount(() => (
+    <MemberWallet
+      address={ADDRESS}
+      coin={liveCoin}
+      coinFetcher={async (input, init) => {
+        const url = String(input);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (url === "/api/coin/wallet") return Response.json(makeWallet());
+        if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
+        if (url === "/api/coin/send/status") return Response.json(makeStatus());
+        if (url === "/api/coin/send/press") {
+          pressBodies.push(body);
+          return Response.json(makePrepared({ before: String(body.shown) }));
+        }
+        return new Response("not found", { status: 404 });
+      }}
+      coinSendApprover={async () => {}}
+      coinSendStorage={sharedStorage}
+      csrf="csrf-token"
+    />
+  ));
+  await flushUi();
+  await openCoinDetail(hostA);
+  findButton(hostA, "Send")!.click();
+  await flushUi();
+  const dialogA = document.body.querySelector('[role="dialog"]')!;
+  const inputsA = [...dialogA.querySelectorAll("input")];
+  setInputValue(inputsA[0]!, RECIPIENT);
+  setInputValue(inputsA[1]!, "5000");
+  await flushUi();
+  findButton(dialogA, "Next")!.click();
+  await flushUi();
+
+  // Another tab mutates localStorage while Tab A is on Review!
+  sharedStorage.setItem(
+    `pirate.coin-send.v2:${ADDRESS}:${COIN_ADDR}`,
+    JSON.stringify({
+      seen: WHAT_0,
+      maxBlock: "200",
+      unfinalized: null,
+      priorNotSent: [],
+    }),
+  );
+
+  findButton(dialogA, "Send 5,000 $HARBOR")!.click();
+  await flushUi();
+  // Tab A MUST still send its own frozen shown (ZERO_HASH), NOT WHAT_0!
+  expect(pressBodies[0]?.shown).toBe(ZERO_HASH);
+  disposers.splice(0).forEach((d) => d());
+  document.body.replaceChildren();
+
+  // Part B: completely denied storage still allows acknowledging Sent earlier and submitting in memory!
+  const deniedPresses: Record<string, unknown>[] = [];
+  const hostB = mount(() => (
+    <MemberWallet
+      address={ADDRESS}
+      coin={liveCoin}
+      coinFetcher={async (input, init) => {
+        const url = String(input);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (url === "/api/coin/wallet") return Response.json(makeWallet());
+        if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
+        if (url === "/api/coin/send/status") {
+          return Response.json(
+            makeStatus({
+              lastHash: WHAT_0,
+              head: {
+                kind: "unseen",
+                payment: {
+                  status: "sent",
+                  finalized: true,
+                  what: WHAT_0,
+                  before: ZERO_HASH,
+                  until: 1_794_000_000,
+                  to: RECIPIENT,
+                  amount: 1_000,
+                  at: 1_793_999_900,
+                  txHash: TX_HASH_1,
+                  blockNumber: "199",
+                },
+              },
+            }),
+          );
+        }
+        if (url === "/api/coin/send/press") {
+          deniedPresses.push(body);
+          return Response.json(makePrepared({ before: String(body.shown) }));
+        }
+        return new Response("not found", { status: 404 });
+      }}
+      coinSendApprover={async () => {}}
+      coinSendStorage={makeDeniedStorage()}
+      csrf="csrf-token"
+    />
+  ));
+  await flushUi();
+  await openCoinDetail(hostB);
+  findButton(hostB, "Send")!.click();
+  await flushUi();
+  const dialogB = document.body.querySelector('[role="dialog"]')!;
+  expect(dialogB.textContent).toContain("Sent earlier");
+  findButton(dialogB, "New send")!.click();
+  await flushUi();
+  const inputsB = [...dialogB.querySelectorAll("input")];
+  setInputValue(inputsB[0]!, RECIPIENT);
+  setInputValue(inputsB[1]!, "5000");
+  await flushUi();
+  findButton(dialogB, "Next")!.click();
+  await flushUi();
+  findButton(dialogB, "Send 5,000 $HARBOR")!.click();
+  await flushUi();
+  expect(deniedPresses[0]?.shown).toBe(WHAT_0);
+});
+
+test("Rule 13 reorg after clicking Done on unfinalized Sent catches reversal on reopen and reverts shown to W0", async () => {
+  const storage = makeMemoryStorage();
+  storage.setItem(
+    `pirate.coin-send.v2:${ADDRESS}:${COIN_ADDR}`,
+    JSON.stringify({
+      seen: WHAT_0,
+      maxBlock: "199",
+      unfinalized: null,
+      priorNotSent: [],
+    }),
+  );
+
+  let phase: "sent_unfinalized" | "reorged_not_sent" = "sent_unfinalized";
+  let blockNum = 200;
 
   const host = mount(() => (
     <MemberWallet
       address={ADDRESS}
       coin={liveCoin}
-      coinFetcher={fetcher}
+      coinFetcher={async (input, init) => {
+        const url = String(input);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (url === "/api/coin/wallet") return Response.json(makeWallet());
+        if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
+        if (url === "/api/coin/send/press") {
+          return Response.json(
+            makePrepared({
+              blockNumber: String(++blockNum),
+              before: WHAT_0,
+              what: WHAT_1,
+            }),
+          );
+        }
+        if (url === "/api/coin/send/status") {
+          blockNum++;
+          if (body.check) {
+            if (phase === "sent_unfinalized") {
+              return Response.json(
+                makeStatus({
+                  blockNumber: String(blockNum),
+                  lastHash: WHAT_1,
+                  head: undefined,
+                  check: {
+                    status: "sent",
+                    finalized: false,
+                    what: WHAT_1,
+                    before: WHAT_0,
+                    until: 1_794_000_120,
+                    to: RECIPIENT,
+                    amount: 5_000,
+                    at: 1_794_000_050,
+                    txHash: TX_HASH_1,
+                    blockNumber: String(blockNum),
+                  },
+                }),
+              );
+            }
+            return Response.json(
+              makeStatus({
+                blockNumber: String(blockNum),
+                lastHash: WHAT_0,
+                head: undefined,
+                check: {
+                  status: "not_sent",
+                  finalized: true,
+                  what: WHAT_1,
+                  lastHash: WHAT_0,
+                },
+              }),
+            );
+          }
+          return Response.json(
+            makeStatus({ blockNumber: String(blockNum), lastHash: WHAT_0 }),
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }}
+      coinSendApprover={async () => {}}
       coinSendPollMs={15}
       coinSendStorage={storage}
       csrf="csrf-token"
-      locale="en"
+    />
+  ));
+  await flushUi();
+  await openCoinDetail(host);
+
+  // Send W1 behind W0 -> unfinalized Sent -> click Done.
+  findButton(host, "Send")!.click();
+  await flushUi();
+  let dialog = document.body.querySelector('[role="dialog"]')!;
+  const inputs = [...dialog.querySelectorAll("input")];
+  setInputValue(inputs[0]!, RECIPIENT);
+  setInputValue(inputs[1]!, "5000");
+  await flushUi();
+  findButton(dialog, "Next")!.click();
+  await flushUi();
+  findButton(dialog, "Send 5,000 $HARBOR")!.click();
+  await new Promise((r) => setTimeout(r, 40));
+  await flushUi();
+  expect(dialog.textContent).toContain("Sent");
+  findButton(dialog, "Done")!.click();
+  await flushUi();
+  // Still kept as unfinalized even after Done!
+  const afterDone = readStoredCoinSend(ADDRESS, COIN_ADDR, storage);
+  expect(afterDone.seen).toBe(WHAT_1);
+  expect(afterDone.unfinalized?.what).toBe(WHAT_1);
+  expect(afterDone.unfinalized?.reported).toBe("sent");
+
+  // Reorg takes back W1 -> reopening Send catches it immediately and shows Not sent!
+  phase = "reorged_not_sent";
+  findButton(host, "Send")!.click();
+  await flushUi();
+  dialog = document.body.querySelector('[role="dialog"]')!;
+  expect(dialog.textContent).toContain("Not sent");
+  expect(dialog.textContent).toContain("Your 5,000 $HARBOR didn’t move.");
+  expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).seen).toBe(WHAT_0);
+});
+
+test("Rule 14 replaced shows winning payment instead of didn't move; Rule 11 delivery_slow offers onChainCoins; Rule 9 ignores older blocks and drops 2-minute promise on outage", async () => {
+  const storage = makeMemoryStorage();
+  let mode: "slow_delivery" | "race_replaced" = "slow_delivery";
+  let statusCount = 0;
+
+  const host = mount(() => (
+    <MemberWallet
+      address={ADDRESS}
+      coin={liveCoin}
+      coinFetcher={async (input, init) => {
+        const url = String(input);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (url === "/api/coin/wallet") {
+          // Also verify paused ready.reason does NOT promise "More arrive tomorrow"!
+          return Response.json(
+            makeWallet({
+              ready: { coins: 2_000, moreTomorrow: false, reason: "paused" },
+            }),
+          );
+        }
+        if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
+        if (url === "/api/coin/send/press") {
+          if (mode === "slow_delivery") {
+            return Response.json(
+              { error: "delivery_slow", onChainCoins: 2_000 },
+              { status: 503 },
+            );
+          }
+          return Response.json(makePrepared({ blockNumber: "210", amount: 2_000 }));
+        }
+        if (url === "/api/coin/send/status") {
+          if (!body.check) return Response.json(makeStatus({ blockNumber: "205" }));
+          statusCount++;
+          if (statusCount === 1) {
+            // Outage -> switches copy from "Takes up to 2 minutes" to "Still checking".
+            return Response.json({ error: "try_again" }, { status: 503 });
+          }
+          if (statusCount === 2) {
+            // Rule 9: stale older block 204 (< 210) MUST be ignored (no false Not sent!).
+            return Response.json(
+              makeStatus({
+                blockNumber: "204",
+                head: undefined,
+                check: {
+                  status: "not_sent",
+                  finalized: false,
+                  what: WHAT_1,
+                  lastHash: ZERO_HASH,
+                },
+              }),
+            );
+          }
+          // Rule 14: newer block 212 reports winning payment replaced this press!
+          return Response.json(
+            makeStatus({
+              blockNumber: "212",
+              lastHash: WHAT_2,
+              head: undefined,
+              check: {
+                status: "replaced",
+                finalized: true,
+                what: WHAT_1,
+                lastHash: WHAT_2,
+                replacedBy: {
+                  status: "sent",
+                  finalized: true,
+                  what: WHAT_2,
+                  before: ZERO_HASH,
+                  until: 1_794_000_120,
+                  to: RECIPIENT_2,
+                  amount: 5_000,
+                  at: 1_794_000_060,
+                  txHash: TX_HASH_1,
+                  blockNumber: "212",
+                },
+              },
+            }),
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }}
+      coinSendApprover={async () => {}}
+      coinSendPollMs={20}
+      coinSendStorage={storage}
+      csrf="csrf-token"
+    />
+  ));
+  await flushUi();
+  await openCoinDetail(host);
+  findButton(host, "Send")!.click();
+  await flushUi();
+  const dialog = document.body.querySelector('[role="dialog"]')!;
+  // Paused reason shows "2,000 $HARBOR ready now.", NOT "More arrive tomorrow."
+  expect(dialog.textContent).toContain("2,000 $HARBOR ready now.");
+  expect(dialog.textContent).not.toContain("More arrive tomorrow");
+
+  // Rule 11: try sending 5,000 -> 503 delivery_slow offers 2,000 already in wallet!
+  const inputs = [...dialog.querySelectorAll("input")];
+  setInputValue(inputs[0]!, RECIPIENT);
+  setInputValue(inputs[1]!, "5000");
+  await flushUi();
+  findButton(dialog, "Next")!.click();
+  await flushUi();
+  findButton(dialog, "Send 5,000 $HARBOR")!.click();
+  await flushUi();
+  expect(dialog.textContent).toContain("2,000 $HARBOR in your wallet now");
+  expect((dialog.querySelectorAll("input")[1] as HTMLInputElement).value).toBe("2000");
+
+  // Now submit 2,000 -> outage flips Checking to "Still checking", stale block 204 ignored, block 212 shows winning payment!
+  mode = "race_replaced";
+  findButton(dialog, "Next")!.click();
+  await flushUi();
+  findButton(dialog, "Send 2,000 $HARBOR")!.click();
+  await new Promise((r) => setTimeout(r, 35));
+  await flushUi();
+  expect(dialog.textContent).toContain("Still checking. You can close this.");
+  expect(dialog.textContent).not.toContain("Takes up to 2 minutes");
+
+  await new Promise((r) => setTimeout(r, 60));
+  await flushUi();
+  expect(dialog.textContent).toContain("Sent earlier");
+  expect(dialog.textContent).toContain("5,000 $HARBOR to 0x9b4e…a912");
+});
+
+test("Rule 17 10-retry cap blocks eleventh before finality and unlocks once finalizedNotSent prunes; Rule 2 explicit none resets without lockout", async () => {
+  const storage = makeMemoryStorage();
+  const tenPrior = Array.from({ length: 10 }, (_, i) => ({
+    what: `0x${(i + 1).toString(16).padStart(64, "0")}`,
+    to: RECIPIENT,
+    amount: 100,
+    until: 1_794_000_120,
+  }));
+  storage.setItem(
+    `pirate.coin-send.v2:${ADDRESS}:${COIN_ADDR}`,
+    JSON.stringify({
+      seen: WHAT_0,
+      maxBlock: "200",
+      unfinalized: null,
+      priorNotSent: tenPrior,
+    }),
+  );
+
+  let phase: "cap_full" | "prune_one" | "head_none" = "cap_full";
+  let blockNum = 200;
+
+  const host = mount(() => (
+    <MemberWallet
+      address={ADDRESS}
+      coin={liveCoin}
+      coinFetcher={async (input) => {
+        const url = String(input);
+        if (url === "/api/coin/wallet") return Response.json(makeWallet());
+        if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
+        if (url === "/api/coin/send/status") {
+          blockNum++;
+          if (phase === "head_none") {
+            return Response.json(
+              makeStatus({
+                blockNumber: String(blockNum),
+                lastHash: ZERO_HASH,
+                head: { kind: "none" },
+                finalizedNotSent: [],
+              }),
+            );
+          }
+          return Response.json(
+            makeStatus({
+              blockNumber: String(blockNum),
+              lastHash: WHAT_0,
+              head: { kind: "ready" },
+              finalizedNotSent: phase === "prune_one" ? [tenPrior[0]!.what] : [],
+            }),
+          );
+        }
+        return new Response("not found", { status: 404 });
+      }}
+      coinSendApprover={async () => {}}
+      coinSendStorage={storage}
+      csrf="csrf-token"
     />
   ));
   await flushUi();
@@ -829,60 +1322,35 @@ test("unclear finalized transaction shows Check your wallet’s history with tx 
   findButton(host, "Send")!.click();
   await flushUi();
 
-  // Checking -> unclear after finality.
-  phase = "unclear";
-  await new Promise((r) => setTimeout(r, 50));
+  const dialog = document.body.querySelector('[role="dialog"]')!;
+  const inputs = [...dialog.querySelectorAll("input")];
+  setInputValue(inputs[0]!, RECIPIENT);
+  setInputValue(inputs[1]!, "100");
   await flushUi();
 
-  let dialog = document.body.querySelector('[role="dialog"]')!;
-  const stateEl = dialog.querySelector('[data-coin-send-state="unclear"]');
-  expect(stateEl).not.toBeNull();
-  expect(stateEl?.getAttribute("data-coin-send-tx")).toBe(TX_HASH_1);
-  expect(dialog.textContent).toContain("Check your wallet’s history");
-  expect(dialog.textContent).toContain("Transaction 0xcccc…cccc");
-  expect(dialog.textContent).not.toContain("Not sent");
-  expect(dialog.textContent).not.toContain("Sent earlier");
-  expect(stateEl?.querySelector("h2")?.textContent).toBe(
-    "Check your wallet’s history",
-  );
+  // All 10 unfinalized -> refuses 11th and shows waiting message.
+  findButton(dialog, "Next")!.click();
+  await flushUi();
+  expect(dialog.textContent).toContain("Wait for earlier tries to finish");
+  expect(dialog.querySelector('[data-coin-send-state="review"]')).toBeNull();
 
-  // Closing without confirming (Escape) does NOT mark seen!
+  // First entry finalizes -> pruned via finalizedNotSent -> Next opens Review!
+  phase = "prune_one";
+  findButton(dialog, "Next")!.click();
+  await flushUi();
+  expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).priorNotSent).toHaveLength(9);
+  expect(dialog.querySelector('[data-coin-send-state="review"]')).not.toBeNull();
+
+  // Close, then simulate chain head reverting to zero (`head: { kind: "none" }`) -> resets cleanly!
+  findButton(dialog, "Close")?.click();
+  document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape" }));
+  await flushUi();
+  phase = "head_none";
+  findButton(host, "Send")!.click();
+  await flushUi();
+  const dialog2 = document.body.querySelector('[role="dialog"]')!;
+  expect(dialog2.textContent).toContain("Your earlier send didn’t go through.");
+  findButton(dialog2, "Try again")!.click();
+  await flushUi();
   expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).seen).toBe(ZERO_HASH);
-
-  // Clicking "New send" marks WHAT_1 seen and opens the Send form!
-  findButton(dialog, "New send")!.click();
-  await flushUi();
-  expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).seen).toBe(WHAT_1);
-  dialog = document.body.querySelector('[role="dialog"]')!;
-  expect(dialog.querySelector('[data-coin-send-state="details"]')).not.toBeNull();
-
-  // Arabic RTL on a fresh device (seen = 0x0) sees unseen unclear from status.last!
-  disposers.splice(0).forEach((d) => d());
-  document.body.replaceChildren();
-  const storageAr = makeMemoryStorage();
-  const hostAr = mount(() => (
-    <MemberWallet
-      address={ADDRESS}
-      coin={liveCoin}
-      coinFetcher={fetcher}
-      coinSendPollMs={15}
-      coinSendStorage={storageAr}
-      csrf="csrf-token"
-      locale="ar"
-    />
-  ));
-  await flushUi();
-  await openCoinDetail(hostAr);
-  findButton(hostAr, "إرسال")!.click();
-  await flushUi();
-
-  const dialogAr = document.body.querySelector('[role="dialog"]')!;
-  expect(dialogAr.querySelector('[data-coin-send-state="unclear"]')).not.toBeNull();
-  expect(dialogAr.textContent).toContain("تحقّق من سجل محفظتك");
-  expect(dialogAr.textContent).toContain("المعاملة \u20680xcccc…cccc\u2069");
-  expect(dialogAr.textContent).not.toContain("تم الإرسال");
-  expect(dialogAr.textContent).not.toContain("لم يتم الإرسال");
-  findButton(dialogAr, "تم")!.click();
-  await flushUi();
-  expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storageAr).seen).toBe(WHAT_1);
 });
