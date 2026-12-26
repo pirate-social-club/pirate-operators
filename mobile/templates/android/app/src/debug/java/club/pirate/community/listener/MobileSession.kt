@@ -4,6 +4,8 @@ import android.content.Context
 import android.os.Handler
 import android.os.Looper
 import java.io.IOException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -18,8 +20,10 @@ internal data class AccountState(
 
 // One owner per process, shared by the launcher and the callback activity. All key, file
 // and network operations run in order. A restart can only see an encrypted pending or grant record.
-internal class MobileSession private constructor(context: Context, pin: Community) {
-    private val vault = MobileVault(context, pin)
+internal class MobileSession private constructor(context: Context, private val pin: Community) {
+    private val appContext = context.applicationContext
+    private val vault = MobileVault(appContext, pin)
+    private val studyBookmarks = MobileStudyStore(appContext, pin)
     private val api = MobileApi(pin, vault)
     private val worker = Executors.newSingleThreadExecutor()
     private val main = Handler(Looper.getMainLooper())
@@ -31,6 +35,7 @@ internal class MobileSession private constructor(context: Context, pin: Communit
     private var tokens: Tokens? = null
 
     init {
+        purgeMobileStudyAudioCache(appContext)
         submit {
             val record = vault.restore() ?: return@submit publish(AccountState())
             val expires = record.getLong("expires")
@@ -57,9 +62,9 @@ internal class MobileSession private constructor(context: Context, pin: Communit
                         api.logout(current)
                     }
                 }
-                clear("Your account is restricted. You can still listen.")
+                clear("Your account is restricted. You can still listen.", wipeStudy = true)
             } catch (_: InvalidGrant) {
-                clear("Session ended. Sign in again.")
+                clear("Session ended. Sign in again.", wipeStudy = false)
             } catch (_: IOException) {
                 if (grant == null) clear("Couldn’t connect. Sign in again.")
                 else publish(AccountState(retry = true, message = "Couldn’t verify this session."))
@@ -79,10 +84,14 @@ internal class MobileSession private constructor(context: Context, pin: Communit
         pending = null
     }
 
-    private fun clear(message: String) {
+    private fun clear(message: String, wipeStudy: Boolean = false) {
         forgetPending()
         tokens = null
         grant = null
+        purgeMobileStudyAudioCache(appContext)
+        if (wipeStudy) {
+            runCatching { studyBookmarks.clear() }
+        }
         val cleared = runCatching { vault.clear() }.isSuccess
         publish(AccountState(message = if (cleared) message else "Couldn’t clear local sign-in data."))
     }
@@ -167,9 +176,85 @@ internal class MobileSession private constructor(context: Context, pin: Communit
             grant = bound
         } else if (identityHash != current.identityHash) {
             runCatching { api.logout(current) }
+            runCatching { studyBookmarks.clear() }
             throw InvalidGrant()
         }
+        studyBookmarks.bindAccount(member.account)
         publish(AccountState(member = member))
+    }
+
+    internal fun studyStore(): MobileStudyStore = studyBookmarks
+
+    internal fun activeMember(): Member? = state.value.member
+
+    internal fun <T> withStudyAuth(
+        allowRefreshRetry: Boolean,
+        call: (member: Member, accessToken: String, signDpop: (String, String) -> String) -> T,
+    ): T {
+        val future = CompletableFuture<T>()
+        worker.execute {
+            try {
+                if (!pin.study) throw InvalidGrant()
+                val member = state.value.member ?: throw InvalidGrant()
+                var live = tokens?.takeIf { it.expires > System.currentTimeMillis() }
+                if (live == null) {
+                    live = rotate()
+                }
+                val result = try {
+                    call(member, live.access) { method, url -> vault.proof.sign(method, url, live.access) }
+                } catch (expired: InvalidAccess) {
+                    if (!allowRefreshRetry) {
+                        runCatching { rotate() }
+                        throw expired
+                    }
+                    val refreshed = rotate()
+                    call(member, refreshed.access) { method, url -> vault.proof.sign(method, url, refreshed.access) }
+                }
+                future.complete(result)
+            } catch (blocked: MobileAccountBlocked) {
+                val current = grant
+                if (current != null) {
+                    runCatching {
+                        vault.consume()
+                        api.logout(current)
+                    }
+                }
+                clear("Your account is restricted. You can still listen.", wipeStudy = true)
+                future.completeExceptionally(blocked)
+            } catch (changed: MobileStudyAccountChanged) {
+                clear("Your account changed. Sign in again.", wipeStudy = true)
+                future.completeExceptionally(changed)
+            } catch (invalidGrant: InvalidGrant) {
+                clear("Session ended. Sign in again.", wipeStudy = false)
+                future.completeExceptionally(invalidGrant)
+            } catch (error: Throwable) {
+                future.completeExceptionally(error)
+            }
+        }
+        return try {
+            future.get()
+        } catch (wrapped: ExecutionException) {
+            throw wrapped.cause ?: wrapped
+        }
+    }
+
+    internal fun handleStudyAuthorityLoss(error: Throwable) = submit {
+        when (error) {
+            is MobileStudyAccountBlocked -> {
+                val current = grant
+                if (current != null) {
+                    runCatching {
+                        vault.consume()
+                        api.logout(current)
+                    }
+                }
+                clear("Your account is restricted. You can still listen.", wipeStudy = true)
+            }
+            is MobileStudyAccountChanged ->
+                clear("Your account changed. Sign in again.", wipeStudy = true)
+            is MobileStudyAuthLost ->
+                clear("You were signed out. Sign in again.", wipeStudy = false)
+        }
     }
 
     fun checkSession() = submit {
@@ -185,7 +270,10 @@ internal class MobileSession private constructor(context: Context, pin: Communit
             vault.consume()
             api.logout(current)
         }.isSuccess
-        clear(if (revoked) "Signed out." else "Signed out on this device. Server logout unconfirmed.")
+        clear(
+            if (revoked) "Signed out." else "Signed out on this device. Server logout unconfirmed.",
+            wipeStudy = true,
+        )
     }
 
     companion object {
@@ -196,6 +284,12 @@ internal class MobileSession private constructor(context: Context, pin: Communit
             require(pin.signIn && context.resources.getBoolean(R.bool.pirate_sign_in_enabled))
             require(context.getString(R.string.pirate_callback_host) == pin.url.host)
             return owner ?: MobileSession(context.applicationContext, pin).also { owner = it }
+        }
+
+        @Synchronized
+        internal fun resetForTests() {
+            owner?.worker?.shutdownNow()
+            owner = null
         }
     }
 }

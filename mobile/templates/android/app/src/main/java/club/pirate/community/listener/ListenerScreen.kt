@@ -37,12 +37,19 @@ internal fun ListenerScreen(model: ListenerModel) {
     var current by rememberSaveable { mutableStateOf(Destination.HOME) }
     var menu by rememberSaveable { mutableStateOf(false) }
     var expanded by rememberSaveable { mutableStateOf(false) }
+    var studySongId by rememberSaveable { mutableStateOf<String?>(null) }
     val state = rememberSaveableStateHolder()
     val pin = model.api?.pin
     val library = model.library
     val detail = library.songs.find { it.id == library.detail }
     val active = library.songs.find { it.id == library.playing }
-    val full = expanded && active != null
+    val studySong = if (nativeStudyEnabled(pin)) library.songs.find { it.id == studySongId } else null
+    val openNativeStudy: ((Song) -> Unit)? =
+        if (nativeStudyEnabled(pin)) { song ->
+            expanded = false
+            studySongId = song.id
+        } else null
+    val full = expanded && active != null && studySong == null
     val context = LocalContext.current
     val navigate: (Destination) -> Unit = { page ->
         menu = false
@@ -81,7 +88,7 @@ internal fun ListenerScreen(model: ListenerModel) {
             .windowInsetsPadding(WindowInsets.safeDrawing)
             .imePadding()
     ) {
-        if (!full && detail == null && pin?.signIn == true) {
+        if (!full && detail == null && studySong == null && pin?.signIn == true) {
             Box(Modifier.padding(horizontal = 16.dp)) { AccountBar(pin) }
         }
         if (model.busy) LinearProgressIndicator(Modifier.fillMaxWidth())
@@ -100,13 +107,15 @@ internal fun ListenerScreen(model: ListenerModel) {
         }
         Box(Modifier.fillMaxWidth().weight(1f)) {
             when {
+                studySong != null ->
+                    NativeStudyScreen(model, studySong) { studySongId = null }
                 full ->
                     ListenerPlayer(
                         model,
                         active,
                         true,
                         close = back,
-                        activities = { PracticeButton(model, active) },
+                        activities = { PracticeButton(model, active, openNativeStudy = openNativeStudy) },
                         openPost = {
                             expanded = false
                             open(active)
@@ -115,7 +124,7 @@ internal fun ListenerScreen(model: ListenerModel) {
                 detail != null ->
                     ListenerPlayer(
                         model, detail, false, close = back, share = { share(detail) },
-                        activities = { PracticeButton(model, detail) },
+                        activities = { PracticeButton(model, detail, openNativeStudy = openNativeStudy) },
                     )
                 else ->
                     state.SaveableStateProvider(current.name) {
@@ -127,6 +136,7 @@ internal fun ListenerScreen(model: ListenerModel) {
                                     community = { navigate(Destination.COMMUNITY) },
                                     open = open,
                                     share = share,
+                                    openStudy = openNativeStudy,
                                 )
                             Destination.LIBRARY ->
                                 SongLibrary(model, menu = { menu = true }, open = open)
@@ -136,7 +146,7 @@ internal fun ListenerScreen(model: ListenerModel) {
                     }
             }
         }
-        if (!full) {
+        if (!full && studySong == null) {
             if (active != null) ListenerMiniPlayer(model, active) { expanded = true }
             if (detail == null) ListenerNavigation(current, navigate)
         }

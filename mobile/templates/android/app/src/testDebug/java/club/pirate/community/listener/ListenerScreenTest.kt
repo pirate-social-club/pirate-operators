@@ -5,6 +5,7 @@ import android.content.ComponentName
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
+import android.os.Looper
 import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.lifecycle.ViewModelProvider
@@ -62,6 +63,9 @@ class ListenerScreenTest {
 
             override fun before() {
                 val app = ApplicationProvider.getApplicationContext<Application>()
+                MobileSession.resetForTests()
+                File(app.noBackupFilesDir, "mobile-session").delete()
+                File(app.noBackupFilesDir, "mobile-study-state").delete()
                 check(app.getSharedPreferences("listener-saves-v1", 0).edit().clear().commit())
                 DebugTransport.configure = { pin, client ->
                     fun body(group: String) =
@@ -145,6 +149,7 @@ class ListenerScreenTest {
             override fun after() {
                 service.destroy()
                 DebugTransport.configure = null
+                MobileSession.resetForTests()
             }
         }
     @get:Rule(order = 1) val ui = createAndroidComposeRule<MainActivity>()
@@ -282,22 +287,83 @@ class ListenerScreenTest {
         capture("withdrawn")
     }
 
-    private fun waitFor(label: String) {
+    private fun awaitAccountSettled() {
+        if (!pin.signIn) return
+        val session = MobileSession.get(app, pin)
         ui.waitUntil(timeoutMillis = 8_000) {
-            ui.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()
+            shadowOf(Looper.getMainLooper()).idle()
+            !session.status.value.busy
+        }
+        ui.waitForIdle()
+    }
+
+    private fun awaitSheetClosed() {
+        ui.waitUntil(timeoutMillis = 8_000) {
+            shadowOf(Looper.getMainLooper()).idle()
+            ui.onAllNodesWithContentDescription("Close activities").fetchSemanticsNodes().isEmpty()
+        }
+        ui.waitForIdle()
+    }
+
+    private fun waitFor(label: String) {
+        try {
+            ui.waitUntil(timeoutMillis = 8_000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                ui.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()
+            }
+        } catch (e: Throwable) {
+            val tree = runCatching { ui.onAllNodes(isRoot()).printToString() }.getOrElse { "tree-error: $it" }
+            throw AssertionError("Timed out waiting for '$label' (calls=${calls.get()}). Roots:\n$tree", e)
+        }
+        ui.waitForIdle()
+    }
+
+    private fun waitForActivityRow(label: String) {
+        val errors = listOf(
+            "Couldn’t load activities.",
+            "Couldn’t verify this community’s activities.",
+            "No activities are available for this song.",
+        )
+        try {
+            ui.waitUntil(timeoutMillis = 8_000) {
+                shadowOf(Looper.getMainLooper()).idle()
+                for (err in errors) {
+                    if (ui.onAllNodesWithText(err, substring = true).fetchSemanticsNodes().isNotEmpty()) {
+                        throw AssertionError("Activities sheet entered error state '$err' while waiting for '$label'")
+                    }
+                }
+                ui.onAllNodesWithText(label).fetchSemanticsNodes().isNotEmpty()
+            }
+        } catch (e: AssertionError) {
+            throw e
+        } catch (e: Throwable) {
+            val tree = runCatching { ui.onAllNodes(isRoot()).printToString() }.getOrElse { "tree-error: $it" }
+            throw AssertionError("Timed out waiting for activity '$label' (calls=${calls.get()}). Roots:\n$tree", e)
         }
         ui.waitForIdle()
     }
 
     private fun practice() {
+        awaitAccountSettled()
+        awaitSheetClosed()
         waitFor("First Song")
+        val beforeCalls = calls.get()
         ui.onNodeWithText("Practice").assertIsDisplayed().performClick()
+        ui.waitUntil(timeoutMillis = 8_000) {
+            shadowOf(Looper.getMainLooper()).idle()
+            ui.onAllNodesWithContentDescription("Close activities").fetchSemanticsNodes().isNotEmpty()
+        }
+        ui.waitUntil(timeoutMillis = 8_000) {
+            shadowOf(Looper.getMainLooper()).idle()
+            calls.get() > beforeCalls
+        }
+        ui.waitForIdle()
     }
 
     private fun open(label: String, path: String) {
-        waitFor(label)
+        waitForActivityRow(label)
         ui.onNodeWithText(label).performScrollTo().performClick()
-        ui.waitForIdle()
+        awaitSheetClosed()
         val intent = requireNotNull(shadowOf(app).nextStartedActivity)
         assertEquals(Intent.ACTION_VIEW, intent.action)
         assertEquals(pin.origin + path, intent.dataString)
@@ -313,7 +379,7 @@ class ListenerScreenTest {
         waitFor("First Song")
         assertEquals(0, calls.get())
         practice()
-        waitFor("Study")
+        waitForActivityRow("Study")
         capture("practice", dialog = true)
         open("Study", "/?study=$post")
         practice()
@@ -342,6 +408,7 @@ class ListenerScreenTest {
             ui.onNodeWithText(label).assertDoesNotExist()
         }
         ui.onNodeWithContentDescription("Close activities").performClick()
+        awaitSheetClosed()
         waitFor("First Song")
         assertEquals(3, calls.get())
         assertNull(shadowOf(app).nextStartedActivity)

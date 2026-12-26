@@ -7,6 +7,8 @@ import { CommunityError, jsonBody, requestOrigin } from "../packages/community/c
 import { supportsOrdinarySignIn } from "../packages/community/ordinary-sign-in.ts";
 import {
   MOBILE_CALLBACK_PATH,
+  MOBILE_SCOPE_SET_STUDY_PRIVATE,
+  type MobileScopeString,
   buildAppleAppSiteAssociation,
   buildAssetLinks,
   mobileAuthAuthorize,
@@ -99,6 +101,7 @@ function renderMobileAuthHtml(params: {
   readonly appDisplayName: string;
   readonly clientId: string;
   readonly origin: string;
+  readonly scope: MobileScopeString;
   readonly transactionId: string;
   readonly csrfToken: string;
 }): string {
@@ -108,6 +111,10 @@ function renderMobileAuthHtml(params: {
   const origin = escapeHtml(params.origin);
   const tx = escapeHtml(params.transactionId);
   const csrf = escapeHtml(params.csrfToken);
+  const accessDescription =
+    params.scope === MOBILE_SCOPE_SET_STUDY_PRIVATE
+      ? "Session identity and private spoken Study lessons (session:read study:private). Does not create a web session, publish public results, or authorize spending."
+      : "Read-only session identity (session:read)";
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -139,7 +146,7 @@ function renderMobileAuthHtml(params: {
     <dt>Community</dt><dd>${community}</dd>
     <dt>Origin</dt><dd>${origin}</dd>
     <dt>App</dt><dd>${appName} (${clientId})</dd>
-    <dt>Requested access</dt><dd>Read-only session identity (session:read)</dd>
+    <dt>Requested access</dt><dd>${accessDescription}</dd>
   </dl>
   <div class="actions">
     <button id="approve" type="button">Continue with MOSS</button>
@@ -265,6 +272,7 @@ export async function communityMobileAuthApi(
       appDisplayName: bound.client.displayName,
       clientId: bound.client.clientId,
       origin: ports.context.origin,
+      scope: bound.scope,
       transactionId: bound.transactionId,
       csrfToken: bound.csrfToken,
     });

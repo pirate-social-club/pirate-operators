@@ -27,6 +27,7 @@ internal fun SongFeed(
     community: () -> Unit,
     open: (Song) -> Unit,
     share: (Song) -> Unit,
+    openStudy: ((Song) -> Unit)? = null,
 ) {
     val library = model.library
     val tracks = library.songs
@@ -41,7 +42,7 @@ internal fun SongFeed(
             ) { page ->
                 val song = tracks.getOrNull(page)
                 if (song != null)
-                    SongPageView(model, song, community, { open(song) }, { share(song) })
+                    SongPageView(model, song, community, { open(song) }, { share(song) }, openStudy)
                 else if (model.notice?.retry != Action.MORE) {
                     Box(
                         Modifier.fillMaxSize().padding(24.dp),
@@ -71,6 +72,7 @@ private fun SongPageView(
     community: () -> Unit,
     open: () -> Unit,
     share: () -> Unit,
+    openStudy: ((Song) -> Unit)?,
 ) {
     val colors = MaterialTheme.colorScheme
     val name =
@@ -131,7 +133,7 @@ private fun SongPageView(
             if (!compact && artist != null)
                 ListenerText(artist, size = 14, color = Color.White.copy(.78f))
             if (song.explicit) ListenerText("Explicit", size = 12, color = Color.White)
-            if (!compact) PracticeButton(model, song, overlay = true)
+            if (!compact) PracticeButton(model, song, overlay = true, openNativeStudy = openStudy)
         }
         Column(
             Modifier.align(Alignment.BottomEnd)

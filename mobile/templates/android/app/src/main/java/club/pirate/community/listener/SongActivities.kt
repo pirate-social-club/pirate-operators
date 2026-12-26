@@ -24,7 +24,12 @@ import java.io.IOException
 
 @UnstableApi
 @Composable
-internal fun PracticeButton(model: ListenerModel, song: Song, overlay: Boolean = false) {
+internal fun PracticeButton(
+    model: ListenerModel,
+    song: Song,
+    overlay: Boolean = false,
+    openNativeStudy: ((Song) -> Unit)? = null,
+) {
     var show by remember(song.id) { mutableStateOf(false) }
     val colors = MaterialTheme.colorScheme
     val fg = if (overlay) Color.White else colors.onBackground
@@ -43,24 +48,29 @@ internal fun PracticeButton(model: ListenerModel, song: Song, overlay: Boolean =
         }
     }
     if (show && model.verified && model.library.songs.any { it.id == song.id }) {
-        ActivitiesSheet(model, song) { show = false }
+        ActivitiesSheet(model, song, openNativeStudy) { show = false }
     }
 }
 
 @UnstableApi
 @Composable
-private fun ActivitiesSheet(model: ListenerModel, song: Song, close: () -> Unit) {
+private fun ActivitiesSheet(
+    model: ListenerModel,
+    song: Song,
+    openNativeStudy: ((Song) -> Unit)?,
+    close: () -> Unit,
+) {
     val api = model.api ?: return
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     var retry by remember { mutableIntStateOf(0) }
-    var choices by remember { mutableStateOf<Map<CommunityActivity, String>?>(null) }
+    var availability by remember { mutableStateOf<ActivityAvailability?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
     var browserMissing by remember { mutableStateOf(false) }
     LaunchedEffect(song.id, retry) {
         error = null
-        choices = try {
-            api.activities(song)
+        availability = try {
+            api.activityAvailability(song)
         } catch (_: IOException) {
             error = "Couldn’t load activities. Check your connection."
             null
@@ -78,7 +88,11 @@ private fun ActivitiesSheet(model: ListenerModel, song: Song, close: () -> Unit)
                 ListenerText(song.title, Modifier.weight(1f), 22, FontWeight.SemiBold, lines = 2)
                 ListenerAction(R.drawable.paper_close, "Close activities", onClick = close)
             }
-            val options = choices
+            val loaded = availability
+            val options = loaded?.links
+            val useNativeStudy = loaded?.nativePrivateStudy == true &&
+                nativeStudyEnabled(api.pin) &&
+                openNativeStudy != null
             when {
                 error != null -> {
                     ListenerText(error.orEmpty(), color = colors.onSurfaceVariant, lines = 4)
@@ -93,7 +107,11 @@ private fun ActivitiesSheet(model: ListenerModel, song: Song, close: () -> Unit)
                     }
                     if (options.isNotEmpty()) {
                         ListenerText(
-                            "Continue on ${api.pin.url.host} in your browser.",
+                            if (useNativeStudy && options.keys == setOf(CommunityActivity.STUDY)) {
+                                "Practice privately in this app."
+                            } else {
+                                "Continue on ${api.pin.url.host} in your browser."
+                            },
                             Modifier.padding(top = 4.dp, bottom = 14.dp), 14,
                             color = colors.onSurfaceVariant, lines = 4,
                         )
@@ -108,6 +126,10 @@ private fun ActivitiesSheet(model: ListenerModel, song: Song, close: () -> Unit)
                         ActivityRow(activity) {
                             if (!model.verified || model.library.songs.none { it.id == song.id }) {
                                 close()
+                            } else if (activity == CommunityActivity.STUDY && useNativeStudy) {
+                                model.pauseForActivity()
+                                close()
+                                openNativeStudy(song)
                             } else {
                                 try {
                                     context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url))

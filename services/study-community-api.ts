@@ -22,23 +22,36 @@ export async function studyCommunityApi(
 ): Promise<Response | null> {
   const url = new URL(request.url);
   if (!url.pathname.startsWith("/api/study/")) return null;
-  // Writes refuse a foreign Origin before reading the session.
-  if (request.method !== "GET") requestOrigin(request, context.origin);
-  const db = ports.privateV5?.near ?? ports.db,
-    current = await accountSession(request, db, context);
-  // The page names the account whose lesson it shows. If the session cookie now
-  // belongs to another account, refuse before CSRF, whose token also changed,
-  // so the page learns why and clears instead of reporting a failed save.
-  const expected = request.headers.get("x-study-account");
-  if (
-    expected !== null &&
-    expected.toLowerCase() !== current.wallet.toLowerCase()
-  )
-    throw new StudyError("study_account_changed", 409);
-  const session =
-    request.method === "GET"
-      ? current
-      : await authenticatedWrite(request, db, context);
+  let session: { account_id: string; wallet: string };
+  if (ports.privateV5?.session.authKind === "mobile-dpop") {
+    await ports.privateV5.check();
+    const actor = ports.privateV5.session.actor;
+    const expected = request.headers.get("x-study-account");
+    if (
+      expected === null ||
+      expected.toLowerCase() !== actor.wallet.toLowerCase()
+    )
+      throw new StudyError("study_account_changed", 409);
+    session = { account_id: actor.accountId, wallet: actor.wallet };
+  } else {
+    // Writes refuse a foreign Origin before reading the session.
+    if (request.method !== "GET") requestOrigin(request, context.origin);
+    const db = ports.privateV5?.near ?? ports.db,
+      current = await accountSession(request, db, context);
+    // The page names the account whose lesson it shows. If the session cookie now
+    // belongs to another account, refuse before CSRF, whose token also changed,
+    // so the page learns why and clears instead of reporting a failed save.
+    const expected = request.headers.get("x-study-account");
+    if (
+      expected !== null &&
+      expected.toLowerCase() !== current.wallet.toLowerCase()
+    )
+      throw new StudyError("study_account_changed", 409);
+    session =
+      request.method === "GET"
+        ? current
+        : await authenticatedWrite(request, db, context);
+  }
   const reply = (value: unknown) => Response.json(value, { headers });
   const history =
     /^\/api\/study\/lessons\/([a-zA-Z0-9_-]{16,128})\/history$/.exec(

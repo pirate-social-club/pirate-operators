@@ -1,10 +1,14 @@
 // Root mounts this adapter in place of the Study route call for the explicit
 // fresh profile. The existing HTTP handler still owns routing and its bodies.
 import { canonical } from "../packages/protocol/index.ts";
-import { jsonBody } from "../packages/community/common.ts";
+import { CommunityError, jsonBody } from "../packages/community/common.ts";
 import type { AuthContext } from "../packages/community/accounts.ts";
 import { studyCheck } from "../packages/study/contracts.ts";
 import { DancePrivateRequestSession } from "./dance-private-session.ts";
+import {
+  MobilePrivateRequestSession,
+  type PrivateStudyRequestSession,
+} from "./mobile-private-session.ts";
 import { studyCommunityApi } from "./study-community-api.ts";
 import type { StudyCommunityPorts } from "./study-community.ts";
 import { studyV5Database } from "./study-v5-database.ts";
@@ -25,11 +29,22 @@ export async function studyV5PrivateHttp(
     ports.env.STUDY_PRIVATE_V5_PROFILE === undefined
   )
     return studyCommunityApi(request, ports, context, headers);
-  const session = await DancePrivateRequestSession.open(
-    request,
-    ports.db,
-    context,
-  );
+  const hasMobileAuth =
+    request.headers.get("authorization") !== null ||
+    request.headers.get("dpop") !== null;
+  const hasCookie = request.headers.get("cookie") !== null;
+  if (hasMobileAuth && hasCookie) {
+    throw new CommunityError("invalid_request", 400);
+  }
+  const session: PrivateStudyRequestSession = hasMobileAuth
+    ? await MobilePrivateRequestSession.open({
+        request,
+        db: ports.db,
+        context,
+        clientsJson: () => ports.env.MOBILE_APP_CLIENTS_JSON,
+        now: ports.now,
+      })
+    : await DancePrivateRequestSession.open(request, ports.db, context);
   const historyOnly =
     request.method === "POST" &&
     /^\/api\/study\/lessons\/[a-zA-Z0-9_-]{16,128}\/history$/.test(

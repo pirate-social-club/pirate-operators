@@ -74,16 +74,22 @@ export async function readStudyAudio(request: Request) {
     audio.set(chunk, offset);
     offset += chunk.byteLength;
   }
-  const ascii = new TextDecoder().decode(audio.subarray(0, 12));
+  const hasAsciiAt = (start: number, literal: string) => {
+    if (start + literal.length > audio.byteLength) return false;
+    for (let i = 0; i < literal.length; i++) {
+      if (audio[start + i] !== literal.charCodeAt(i)) return false;
+    }
+    return true;
+  };
   studyCheck(
     size >= 12 &&
       ((type === "audio/webm" &&
         toHex(audio.subarray(0, 4)) === "0x1a45dfa3") ||
-        (type === "audio/ogg" && ascii.startsWith("OggS")) ||
+        (type === "audio/ogg" && hasAsciiAt(0, "OggS")) ||
         (type === "audio/wav" &&
-          ascii.startsWith("RIFF") &&
-          ascii.slice(8, 12) === "WAVE") ||
-        (type === "audio/mp4" && ascii.slice(4, 8) === "ftyp")),
+          hasAsciiAt(0, "RIFF") &&
+          hasAsciiAt(8, "WAVE")) ||
+        (type === "audio/mp4" && hasAsciiAt(4, "ftyp"))),
     "invalid_study_audio",
     415,
   );

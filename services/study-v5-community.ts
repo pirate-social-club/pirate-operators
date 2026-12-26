@@ -31,7 +31,7 @@ import {
   type StudyPrivateV5Offer,
 } from "../packages/study/private-v5.ts";
 import type { DanceFence } from "../packages/dance/contracts.ts";
-import type { DancePrivateRequestSession } from "./dance-private-session.ts";
+import type { PrivateStudyRequestSession } from "./mobile-private-session.ts";
 import type { StudyCommunityPorts } from "./study-community.ts";
 import { privateStudyV5Profile } from "./study-v5-profile.ts";
 import { publicSongs, publicLyricManifest } from "./community-public.ts";
@@ -48,7 +48,7 @@ import {
 
 /** Constructed by the real HTTP/session adapter, never from browser JSON. */
 export interface StudyV5Request {
-  session: DancePrivateRequestSession;
+  session: PrivateStudyRequestSession;
   check(): Promise<void>;
   /** The same database for reads that directly follow each other. */
   near: D1Database;

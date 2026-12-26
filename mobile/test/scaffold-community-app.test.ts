@@ -524,7 +524,7 @@ test("CLI generate and verify commands run offline for both platforms and enforc
     );
     const receipt = JSON.parse(genOut) as { schema: string; communityId: string; files: unknown[] };
     assert.equal(receipt.schema, "pirate.mobile-scaffold-receipt/1");
-    assert.equal(receipt.files.length, 98);
+    assert.equal(receipt.files.length, 105);
 
     const verifyOut = execFileSync(
       process.execPath,
@@ -533,7 +533,7 @@ test("CLI generate and verify commands run offline for both platforms and enforc
     );
     const verified = JSON.parse(verifyOut) as { ok: boolean; checkedFiles: number };
     assert.equal(verified.ok, true);
-    assert.equal(verified.checkedFiles, 98);
+    assert.equal(verified.checkedFiles, 105);
 
     // Semantic negative checks on iOS PrivacyInfo.xcprivacy with refreshed receipt digests.
     const privacyPath = join(outDir, "ios/PirateCommunityApp/PrivacyInfo.xcprivacy");
@@ -607,7 +607,7 @@ test("Stage 2 signIn gating emits Android debug callback manifest only when enab
       outDir: disabledOut,
       platforms: ["android"],
     });
-    assert.equal(disabledReceipt.files.length, 71);
+    assert.equal(disabledReceipt.files.length, 78);
     const disabledCfg = JSON.parse(
       readFileSync(join(disabledOut, "android/app/src/main/assets/community-app-config.json"), "utf8"),
     ) as Record<string, any>;
@@ -669,7 +669,7 @@ test("Stage 2 signIn gating emits Android debug callback manifest only when enab
       outDir: enabledOut,
       platforms: ["android"],
     });
-    assert.equal(enabledReceipt.files.length, 72);
+    assert.equal(enabledReceipt.files.length, 79);
     const enabledCfg = JSON.parse(
       readFileSync(join(enabledOut, "android/app/src/main/assets/community-app-config.json"), "utf8"),
     ) as Record<string, any>;
@@ -700,7 +700,73 @@ test("Stage 2 signIn gating emits Android debug callback manifest only when enab
     assert.match(debugManifest, /android:host="@string\/pirate_callback_host"/);
     assert.match(debugManifest, /android:port="8443"/);
     assert.match(debugManifest, /android:path="\/mobile\/callback"/);
+    assert.doesNotMatch(debugManifest, /RECORD_AUDIO/);
     assert.equal(verifyScaffoldOutput(enabledOut).checkedFiles, enabledReceipt.files.length);
+
+    // 4b. Opt-in debug private Study requires signIn + ["session:read", "study:private"], emits RECORD_AUDIO in debug manifest only, and rejects iOS.
+    assert.throws(
+      () => validateCommunityAppInput({ ...base, features: { ...base.features, study: true } }),
+      (error: unknown) => error instanceof MobileContractError && error.code === "invalid_mobile_auth_config",
+    );
+    assert.throws(
+      () =>
+        validateCommunityAppInput({
+          ...base,
+          features: { ...base.features, signIn: true, study: false },
+          mobileAuth: { callbackPath: "/mobile/callback", scopes: ["session:read", "study:private"] },
+        }),
+      (error: unknown) => error instanceof MobileContractError && error.code === "invalid_mobile_auth_config",
+    );
+    const studyEnabledPath = join(inputDir, "study-enabled.json");
+    writeFileSync(
+      studyEnabledPath,
+      JSON.stringify(
+        {
+          ...base,
+          canonicalOrigin: "https://listener.test:8443",
+          android: { ...base.android, applicationId: "club.pirate.e2e.study" },
+          features: { ...base.features, signIn: true, study: true },
+          mobileAuth: { callbackPath: "/mobile/callback", scopes: ["session:read", "study:private"] },
+        },
+        null,
+        2,
+      ),
+    );
+    assert.throws(
+      () =>
+        scaffoldCommunityApp({
+          inputPath: studyEnabledPath,
+          outDir: join(root, "out-study-ios-refused"),
+          platforms: ["ios", "android"],
+        }),
+      (error: unknown) => error instanceof MobileContractError && error.code === "unsupported_ios_sign_in",
+    );
+    const studyOut = join(root, "out-study-enabled");
+    const studyReceipt = scaffoldCommunityApp({
+      inputPath: studyEnabledPath,
+      outDir: studyOut,
+      platforms: ["android"],
+    });
+    assert.equal(studyReceipt.files.length, 79);
+    const studyCfg = JSON.parse(
+      readFileSync(join(studyOut, "android/app/src/main/assets/community-app-config.json"), "utf8"),
+    ) as Record<string, any>;
+    assert.deepEqual(studyCfg.features, { songsListener: true, signIn: true, study: true });
+    assert.deepEqual(studyCfg.mobileAuth, {
+      callbackPath: "/mobile/callback",
+      scopes: ["session:read", "study:private"],
+    });
+    const studyDebugAuth = readFileSync(
+      join(studyOut, "android/app/src/debug/res/values/generated_mobile_auth.xml"),
+      "utf8",
+    );
+    assert.match(studyDebugAuth, /name="pirate_study_enabled">true</);
+    const studyDebugManifest = readFileSync(
+      join(studyOut, "android/app/src/debug/AndroidManifest.xml"),
+      "utf8",
+    );
+    assert.match(studyDebugManifest, /android\.permission\.RECORD_AUDIO/);
+    assert.equal(verifyScaffoldOutput(studyOut).checkedFiles, studyReceipt.files.length);
 
     // 5. Enabled Android-only input without explicit port omits android:port attribute.
     const defaultPortPath = join(inputDir, "enabled-443.json");
@@ -758,9 +824,10 @@ test("Stage 2 signIn gating emits Android debug callback manifest only when enab
       }
     };
     mutateDebugAuthXml(enabledOut, (xml) => xml.replace("listener.test", "evil.test"));
-    mutateDebugAuthXml(enabledOut, (xml) => xml.replace(">true<", ">false<"));
+    mutateDebugAuthXml(enabledOut, (xml) => xml.replace('pirate_sign_in_enabled">true<', 'pirate_sign_in_enabled">false<'));
+    mutateDebugAuthXml(enabledOut, (xml) => xml.replace('pirate_study_enabled">false<', 'pirate_study_enabled">true<'));
     mutateDebugAuthXml(disabledOut, (xml) => xml.replace("alpha.example.club", "evil.test"));
-    mutateDebugAuthXml(disabledOut, (xml) => xml.replace(">false<", ">true<"));
+    mutateDebugAuthXml(disabledOut, (xml) => xml.replace('pirate_sign_in_enabled">false<', 'pirate_sign_in_enabled">true<'));
   });
 });
 
@@ -769,9 +836,15 @@ test("shared mobile CI path selector matches all mobile-affecting files and igno
     "mobile/scripts/scaffold-community-app.ts",
     "mobile/templates/android/check-apk.mjs",
     "packages/community/mobile-auth.ts",
+    "packages/community/blocks.ts",
+    "packages/community/ordinary-sign-in.ts",
     "services/community-mobile-auth.ts",
     "services/mobile-auth-bridge.generated.ts",
+    "services/mobile-private-session.ts",
     "services/community-application.ts",
+    "services/study-v5-http.ts",
+    "services/study-community-api.ts",
+    "services/study-spoken.ts",
     "apps/web/src/mobile/auth-entry.ts",
     "apps/web/scripts/build-mobile-auth.ts",
     "apps/web/src/listener/model.ts",

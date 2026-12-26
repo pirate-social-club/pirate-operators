@@ -23,7 +23,8 @@ data class Community(
     val origin: String,
     val id: String,
     val links: Map<String, String> = emptyMap(),
-    val signIn: Boolean = false
+    val signIn: Boolean = false,
+    val study: Boolean = false,
 ) {
     val url = requireNotNull(origin.toHttpUrlOrNull())
 
@@ -42,14 +43,20 @@ data class Community(
             require(config["platform"].string() == "android" && config["appIdentifier"].string() == applicationId)
             require(v["name"].string() == version && v["code"] == JsonPrimitive(code))
             val signIn = config["features"]?.jsonObject?.get("signIn") == JsonPrimitive(true)
+            val study = config["features"]?.jsonObject?.get("study") == JsonPrimitive(true)
+            require(!study || signIn)
             require(config["features"] == buildJsonObject {
                 put("songsListener", true)
                 if (signIn) put("signIn", true)
+                if (study) put("study", true)
             })
             if (signIn) {
                 require(BuildConfig.DEBUG && config["mobileAuth"] == buildJsonObject {
                     put("callbackPath", "/mobile/callback")
-                    putJsonArray("scopes") { add("session:read") }
+                    putJsonArray("scopes") {
+                        add("session:read")
+                        if (study) add("study:private")
+                    }
                 })
             } else require("mobileAuth" !in config)
             val legal = config.getValue("legal").jsonObject
@@ -72,13 +79,18 @@ data class Community(
             }
             return Community(
                 requireNotNull(config["canonicalOrigin"].string()),
-                requireNotNull(config["communityId"].string()), links, signIn
+                requireNotNull(config["communityId"].string()), links, signIn, study
             )
         }
     }
 }
 
 enum class CommunityActivity { STUDY, KARAOKE, DANCE, REWARDS }
+
+data class ActivityAvailability(
+    val links: Map<CommunityActivity, String>,
+    val nativePrivateStudy: Boolean = false,
+)
 
 data class Bootstrap(val community: Community, val publicVideo: Boolean)
 data class Summary(val page: SongPage?, val avatar: String?, val cover: String?, val description: String)
@@ -110,7 +122,10 @@ class ListenerWire(private val pin: Community) {
 
     // The website owns the account, any consent and the final availability check.
     // Capabilities can select known routes only. They never supply a destination.
-    fun activities(value: JsonElement, post: String): Map<CommunityActivity, String> {
+    fun activities(value: JsonElement, post: String): Map<CommunityActivity, String> =
+        activityAvailability(value, post).links
+
+    fun activityAvailability(value: JsonElement, post: String): ActivityAvailability {
         val code = "invalid_community_capabilities"
         val caps = value as? JsonObject ?: throw InvalidResponse(code)
         requireWire(
@@ -124,8 +139,10 @@ class ListenerWire(private val pin: Community) {
             return JsonPrimitive(post) in ids
         }
         val community = pin.origin
-        return buildMap {
-            if (caps["study"] == JsonPrimitive(true)) {
+        val studyOn = caps["study"] == JsonPrimitive(true)
+        val nativePrivateStudy = studyOn && caps["studyRuntime"].string() == "private-v5"
+        val links = buildMap {
+            if (studyOn) {
                 put(CommunityActivity.STUDY, "$community/?study=$post")
             }
             // As in the web app, older communities omit membership. Web2
@@ -154,6 +171,7 @@ class ListenerWire(private val pin: Community) {
                 put(CommunityActivity.REWARDS, "$community/wallet")
             }
         }
+        return ActivityAvailability(links, nativePrivateStudy)
     }
 
     fun summary(value: JsonElement): Summary {

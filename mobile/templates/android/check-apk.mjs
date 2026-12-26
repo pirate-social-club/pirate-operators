@@ -37,9 +37,25 @@ const sha = data => createHash("sha256").update(data).digest("hex");
 assert.equal(config.schema, "pirate.mobile-app-config/1");
 assert.equal(config.platform, "android");
 const signIn = config.features?.signIn === true;
-assert.ok(!release || !signIn, "Sign-in is debug-only. Generate a signed-out release input.");
-assert.deepEqual(config.features, signIn ? { songsListener: true, signIn: true } : { songsListener: true });
-assert.deepEqual(config.mobileAuth, signIn ? { callbackPath: "/mobile/callback", scopes: ["session:read"] } : undefined);
+const study = config.features?.study === true;
+assert.ok(!study || signIn, "Study requires signIn.");
+assert.ok(!release || (!signIn && !study), "Sign-in and Study are debug-only. Generate a signed-out release input.");
+assert.deepEqual(
+    config.features,
+    study
+        ? { songsListener: true, signIn: true, study: true }
+        : signIn
+            ? { songsListener: true, signIn: true }
+            : { songsListener: true },
+);
+assert.deepEqual(
+    config.mobileAuth,
+    study
+        ? { callbackPath: "/mobile/callback", scopes: ["session:read", "study:private"] }
+        : signIn
+            ? { callbackPath: "/mobile/callback", scopes: ["session:read"] }
+            : undefined,
+);
 if (!standalone) assert.deepEqual(execFileSync("unzip", ["-p", apk, runtime]), source, "Bundled configuration differs");
 assert.equal(config.appIdentifier, receipt.androidApplicationId);
 assert.equal(config.templateDigest, receipt.androidTemplateDigest);
@@ -63,7 +79,12 @@ function checkIdentity(path) {
     assert.equal(report.match(/versionName='([^']+)'/)?.[1], config.version.name);
     assert.match(report, /^launchable-activity: name='club\.pirate\.community\.listener\.MainActivity'/m);
     assert.match(report, /^uses-permission: name='android\.permission\.INTERNET'/m);
-    assert.doesNotMatch(report, /android\.permission\.(CAMERA|RECORD_AUDIO|READ_MEDIA_AUDIO|WRITE_EXTERNAL_STORAGE)/);
+    assert.doesNotMatch(report, /android\.permission\.(CAMERA|READ_MEDIA_AUDIO|WRITE_EXTERNAL_STORAGE)/);
+    if (!release && study) {
+        assert.match(report, /^uses-permission: name='android\.permission\.RECORD_AUDIO'/m);
+    } else {
+        assert.doesNotMatch(report, /android\.permission\.RECORD_AUDIO/);
+    }
     assert.equal(decodeLabel(report.match(/^application-label:'(.*)'$/m)?.[1]), config.displayName);
     assert.equal(decodeLabel(report.match(/^launchable-activity: .*? label='(.*)' icon=/m)?.[1]), config.shortName);
 }
@@ -98,7 +119,7 @@ const app = "club/pirate/community/listener/";
 function debugOnly(name) {
     return /^(androidx\/(browser\/|test\/|compose\/ui\/test\/)|org\/(junit|robolectric)\/|junit\/)/.test(name) ||
         (name.startsWith(app) && [
-            /^(DebugTransport|MountedListenerTest|ListenerFixture|ListenerScreenTest|Mobile|AccountState|Pending|Grant|Tokens|Member|InvalidAccess|InvalidGrant|Mutation)/,
+            /^(DebugTransport|MountedListenerTest|ListenerFixture|ListenerScreenTest|Mobile|AccountState|Pending|Grant|Tokens|Member|InvalidAccess|InvalidGrant|Mutation|AndroidStudyAudioRecorder|StudyJsonBody|StudyAudioBody)/,
             /^(OfflinePreview|PreviewJournal|HarborSession|DemoScreenState|DailyProgress|KaraokeTake)/,
         ].some(pattern => pattern.test(name.slice(app.length))));
 }
@@ -139,7 +160,7 @@ if (signIn) {
 
 function checkReleaseManifest(manifest, resources) {
     assert.ok(!manifest.includes(callback), "Release callback registration");
-    assert.doesNotMatch(resources, /:(?:string\/pirate_callback_host|bool\/pirate_sign_in_enabled)\b/,
+    assert.doesNotMatch(resources, /:(?:string\/pirate_callback_host|bool\/pirate_sign_in_enabled|bool\/pirate_study_enabled)\b/,
         "Release contains debug callback resources");
     assert.doesNotMatch(manifest, /android\.intent\.(action\.VIEW|category\.BROWSABLE)|\/mobile\/callback/);
     assert.doesNotMatch(manifest, /E: instrumentation\b|android:networkSecurityConfig\b/);
@@ -377,7 +398,9 @@ async function checkRelease() {
         for (const [inventory, name] of [
             [debug, app + "DebugTransport"], [debug, app + "MobileCallbackActivity"],
             [debug, app + "MobileProof"], [debug, app + "MobileVault"], [debug, app + "MobileSession"],
-            [debug, app + "MobileApi"], [debug, "androidx/browser/customtabs/CustomTabsIntent"],
+            [debug, app + "MobileApi"], [debug, app + "MobileStudyApi"],
+            [debug, app + "MobileStudyStore"], [debug, app + "AndroidStudyAudioRecorder"],
+            [debug, app + "MobileStudyScreenKt"], [debug, "androidx/browser/customtabs/CustomTabsIntent"],
             [test, app + "MountedListenerTest"], [test, app + "MobileAuthTest"],
             [test, app + "ListenerFixture"], [test, "androidx/test/runner/AndroidJUnitRunner"]
         ]) {
@@ -401,6 +424,6 @@ async function checkRelease() {
 
 console.log(JSON.stringify({
     ...(release ? await checkRelease() : {}),
-    signIn, package: config.appIdentifier, name: config.displayName, version: config.version,
+    signIn, study, package: config.appIdentifier, name: config.displayName, version: config.version,
     origin: config.canonicalOrigin, communityId: config.communityId, apkSha256: standalone ? undefined : sha(readFileSync(apk))
 }, null, 2));
