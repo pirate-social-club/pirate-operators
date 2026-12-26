@@ -654,14 +654,18 @@ test.each([
     return reply;
   });
   await open("/#/");
-  const clip = (n: number) => host.querySelector(`[data-media-post="${clipId(n)}"]`);
+  const clip = (n: number) => host.querySelector(`[role="region"][aria-label="Videos"] [data-media-post="${clipId(n)}"]`);
   const playing = (n: number) => clip(n)?.querySelector('[aria-label="Pause video"]');
   const tap = (kind: string) => clip(at)!.querySelector<HTMLButtonElement>(`[data-feed-action="${kind}"]`)!.click();
   await soon(() => expect(playing(at)).toBeTruthy());
   const refresh = late || change === "return then swipe" || ["retained", "replaced", "removed"].includes(change);
+  // Community can show the same clip as a thumbnail after Home has unmounted.
   if (refresh) {
+    const original = clip(at)!;
     location.hash = "#/community";
     await soon(() => expect(clip(at)).toBeNull());
+    expect(original.isConnected).toBe(false);
+    await soon(() => expect(posts()).toContain(10));
     refuseClips = "0";
     location.hash = "#/";
     await soon(() => expect(host.querySelector("[data-refresh-notice]")).toBeTruthy());
@@ -694,6 +698,7 @@ test.each([
   } else if (change === "leave Home") {
     location.hash = "#/community";
     await soon(() => expect(clip(at)).toBeNull());
+    expect(before!.isConnected).toBe(false);
   }
   expect(location.search).toBe("");
   release();
