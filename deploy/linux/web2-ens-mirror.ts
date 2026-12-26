@@ -233,6 +233,7 @@ function createCanonicalClientBootstrapTransport(input: {
           headers: {
             accept: "application/json",
             host: url.host,
+            "x-pirate-ens-mirror": "1",
           },
         },
         (reply) => {

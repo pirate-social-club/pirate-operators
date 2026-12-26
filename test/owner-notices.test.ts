@@ -15,13 +15,21 @@
 //     ScheduledJobs.failing(), stops sibling scheduled jobs, rejects a queue
 //     batch, or logs raw provider text in communityQueue.
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { CID } from "multiformats/cid";
+import { base36 } from "multiformats/bases/base36";
+import { identity } from "multiformats/hashes/identity";
+import { sha256 as multiformatsSha256 } from "multiformats/hashes/sha2";
 import { keccak256, stringToHex, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import {
+  createOriginMirrorAdmissionVerifier,
+  createWeb2EnsMirrorSetup,
+} from "../apps/community-wizard/server/web2-ens-mirror.ts";
 import { POST_ROOM_LOW } from "../packages/community-media/room.ts";
 import type { CommunityNotifications } from "../apps/web/src/api-contract.ts";
 import {
@@ -43,7 +51,7 @@ import {
   loginVerify,
   type AuthContext,
 } from "../packages/community/accounts.ts";
-import { hashJson, publicId } from "../packages/community/common.ts";
+import { CommunityError, hashJson, publicId } from "../packages/community/common.ts";
 import {
   CATALOG_OWNER_POLICY_HASH,
   CATALOG_OWNER_POLICY_VERSION,
@@ -71,6 +79,7 @@ import {
 } from "../services/community-notifications.ts";
 import type { CommunityPrivateDance } from "../services/community-private-dance.ts";
 import { alignUntimedSongs } from "../services/karaoke-auto-alignment.ts";
+import { PublicResultStore } from "../services/public-result-store.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import { communityRuntime } from "./community-runtime.ts";
 
@@ -1159,4 +1168,276 @@ test("Karaoke timing failures reach ScheduledJobs without stopping other jobs an
     .map((line) => JSON.parse(line) as { event: string; code: string });
   assert.deepEqual(alignmentLogs, [{ event: "karaoke_alignment_unavailable", code: "Error" }]);
   assert.equal(warned.some((line) => line.includes("secret.rpc.example") || line.includes("provider-body-leak")), false);
+});
+
+// Ways this can fail:
+//  1. When the chain cannot be read, communityScheduled returns before running
+//     media_space, live_storage, ens_page, and backup_copy, hiding host faults.
+//  2. Chain-backed jobs run during a chain outage instead of waiting.
+//  3. Unattended .eth IPNS renewal stops past the 90s client-config cache TTL
+//     during a chain outage, or weakens mirror/origin/external/refusal checks.
+test("host checks and .eth IPNS renewal continue while the chain cannot be read without weakening mirror checks", async (t) => {
+  const runtime = await communityRuntime({ installed: true });
+  t.after(() => runtime.dispose());
+  const { db, media } = runtime;
+  const deployment = validateCommunityDeploymentProfile({
+    schema: "pirate.community-deployment/2",
+    name: "Chain outage host test",
+    planId: "c".repeat(64),
+    postingPeriod: "2026-12",
+    origin: ORIGIN,
+    managedOrigin: "https://managed.example",
+    rpcUrl: "http://127.0.0.1:8545",
+    directoryProfile: web2ProfileDocument({
+      schema: "pirate.web2-directory/3",
+      chainId: 6343,
+      directory: "0x0000000000000000000000000000000000000010" as Address,
+      directoryCodeHash: directoryV3Build.runtimeCodeHash,
+      directoryAbiSha256: directoryV3Build.abiSha256,
+      sourceCommit: "b".repeat(40),
+      deploymentBlock: 1n,
+      communityKey: COMMUNITY_KEY,
+      communityId: COMMUNITY_ID,
+      installationId: h("install-outage"),
+    }),
+    posts: {
+      address: "0x0000000000000000000000000000000000000011" as Address,
+      runtimeCodeHash: h("posts-code"),
+      deploymentBlock: "1",
+    },
+    freshness: { maxSafeBlockAgeSeconds: "300" },
+    ipfsGateways: ["https://ipfs.example"],
+  });
+  assert(isWeb2Deployment(deployment));
+  const recognition = {
+    schema: "pirate.recognition-profile/1" as const,
+    namespace: h("ns"),
+    origin: "https://recognition.example",
+    signer: "0x0000000000000000000000000000000000000012" as Address,
+    providerBindingSha256: h("provider"),
+  };
+  const config = parseWeb2Configuration({
+    schema: "pirate.community-config/4",
+    chainId: 6343,
+    directory: deployment.directoryProfile.directory,
+    communityKey: deployment.directoryProfile.communityKey,
+    communityId: COMMUNITY_ID,
+    installationId: deployment.directoryProfile.installationId,
+    configurationRevision: 1,
+    postsContract: deployment.posts.address,
+    controller: controllerAccount.address.toLowerCase() as Address,
+    publisher: publisherAccount.address.toLowerCase() as Address,
+    operatorPayments: "0x0000000000000000000000000000000000000000" as Address,
+    learningRecords: "0x0000000000000000000000000000000000000013" as Address,
+    app: { origin: ORIGIN, label: "Chain outage host test" },
+    feed: { endpoint: `${ORIGIN}/api/feed`, signingKeyId: "fixture" },
+    policies: {
+      admission: { version: CATALOG_OWNER_POLICY_VERSION, sha256: CATALOG_OWNER_POLICY_HASH },
+      moderationSigner: "0x0000000000000000000000000000000000000014" as Address,
+      recognition: { ...recognition, sha256: hashJson(recognition) },
+    },
+    publisherRevocations: [],
+  });
+
+  let clock = Date.UTC(2026, 11, 26, 2, 0);
+  let chainDown = false;
+  let chainCalls = 0;
+  let mediaTicks = 0;
+  let hostFaults = true;
+  const car = new TextEncoder().encode("fixture-ens-car-outage");
+  const carSha256 = createHash("sha256").update(car).digest("hex");
+  const rootCid = CID.createV1(0x70, await multiformatsSha256.digest(car)).toString();
+  const otherCid = CID.createV1(0x70, await multiformatsSha256.digest(new TextEncoder().encode("other-mirror"))).toString();
+  let activeMirrors: string[] = [rootCid];
+
+  const store = new PublicResultStore({
+    now: () => clock,
+    unreachable: (error) => error instanceof CommunityError && error.code === "community_authority_unavailable",
+  });
+  const jobs = new ScheduledJobs(() => clock, () => {});
+  const makeEnv = () =>
+    ({
+      DB: db,
+      MEDIA: media,
+      JOBS: { send: async () => {} },
+      ASSETS: { fetch: async () => new Response("fixture") },
+      PUBLIC_RESULTS: store,
+      COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
+      COMMUNITY_MIRRORS_JSON: JSON.stringify(activeMirrors),
+      COMMUNITY_PIN_SERVICE: {
+        fetch: async () =>
+          Response.json({
+            bytes: 100 * 1024 ** 3,
+            uploads: hostFaults ? POST_ROOM_LOW - 1 : 50 * 1024 ** 3,
+            below: 0,
+            ...(hostFaults ? { writerFull: true, ensOverdue: true, copyOverdue: true } : {}),
+          }),
+      },
+    }) as unknown as CommunityEnv;
+  const readConfig = async () => {
+    chainCalls++;
+    if (chainDown) throw new CommunityError("community_authority_unavailable", 503);
+    return config;
+  };
+  const ports: CommunityDependencies = {
+    deployment,
+    configuration: readConfig,
+    freshConfiguration: readConfig,
+    publicReads: {
+      client: {} as NonNullable<CommunityDependencies["publicReads"]>["client"],
+      profile: {
+        address: deployment.posts.address,
+        runtimeCodeHash: deployment.posts.runtimeCodeHash,
+        deploymentBlock: 1n,
+      },
+    },
+    verifyLogin: verifyLoginOffline,
+    creatorHealth: async () => false,
+    now: () => clock,
+    privateDance: async () =>
+      ({
+        communityId: COMMUNITY_ID,
+        requireSpace: async () => {},
+        tick: async () => {
+          mediaTicks++;
+        },
+      }) as unknown as CommunityPrivateDance,
+  };
+
+  // Seed lastController via one healthy public read while the chain works.
+  const warm = await communityFetch(new Request(`${ORIGIN}/.well-known/pirate-client.json`), makeEnv(), ports);
+  assert.equal(warm.status, 200);
+
+  // Now the chain goes completely unreadable.
+  chainDown = true;
+  await assert.rejects(communityScheduled(makeEnv(), ports, jobs), /community_authority_unavailable/);
+  clock += MINUTE;
+  await assert.rejects(communityScheduled(makeEnv(), ports, jobs), /community_authority_unavailable/);
+  assert.equal(mediaTicks, 0, "chain-backed media job must stay paused while chain is unreadable");
+
+  // All four no-chain host looks (media_space, live_storage, ens_page, backup_copy) ran and raised notices.
+  const failing = jobs.failing().sort((a, b) => a.job.localeCompare(b.job));
+  assert.deepEqual(
+    failing.map(({ job, code }) => ({ job, code: code ?? null })),
+    [
+      { job: "authority", code: null },
+      { job: "backup_copy", code: null },
+      { job: "ens_page", code: null },
+      { job: "live_storage", code: "live_disk_full" },
+      { job: "media_space", code: "post_room_low" },
+    ],
+  );
+
+  // Once host conditions clear, all four clear even while the chain remains down.
+  hostFaults = false;
+  clock += MINUTE;
+  await assert.rejects(communityScheduled(makeEnv(), ports, jobs), /community_authority_unavailable/);
+  assert.deepEqual(jobs.failing().map(({ job }) => job), ["authority"]);
+
+  // Advance well past PublicResultStore's 90s cache TTL while the chain is still down.
+  clock += 5 * MINUTE;
+  // External callers (even spoofing X-Pirate-Ens-Mirror) and plain loopback callers still get 503.
+  const external = await communityFetch(
+    new Request(`${ORIGIN}/.well-known/pirate-client.json`, { headers: { "X-Pirate-Ens-Mirror": "1" } }),
+    makeEnv(),
+    ports,
+  );
+  assert.equal(external.status, 503);
+  const plainLoopback = await communityFetch(
+    new Request(`${ORIGIN}/.well-known/pirate-client.json`, { headers: { "X-Pirate-Setup-Peer": "loopback" } }),
+    makeEnv(),
+    ports,
+  );
+  assert.equal(plainLoopback.status, 503);
+
+  // Real unattended .eth IPNS renewal uses loopback + X-Pirate-Ens-Mirror and succeeds without touching the chain.
+  const ensDir = await mkdtemp(join(tmpdir(), "ens-outage-renewal-"));
+  t.after(() => rm(ensDir, { recursive: true, force: true }));
+  const pub = new Uint8Array(36);
+  pub.set([0x08, 0x01, 0x12, 0x20], 0);
+  pub.fill(11, 4);
+  const ipnsKey = CID.createV1(0x72, identity.digest(pub)).toString(base36);
+  const publishedAt = Math.floor(clock / 1000) - 25 * 3600;
+  let nowSec = Math.floor(clock / 1000);
+  let publishedPath = `/ipfs/${rootCid}`;
+  await writeFile(
+    join(ensDir, "web2-ens-mirror-original.json"),
+    JSON.stringify({
+      schema: "pirate.web2-ens-mirror-original/1",
+      revision: 2,
+      communityId: COMMUNITY_ID,
+      canonicalOrigin: ORIGIN,
+      ens: "harbor.eth",
+      published: {
+        ipns: ipnsKey,
+        rootCid,
+        carSha256,
+        sourceCommit: "b".repeat(40),
+        publishedAt,
+        ttlSeconds: 168 * 3600,
+      },
+      check: { outcome: "found", checkedAt: publishedAt + 10 },
+      renewal: null,
+    }),
+    { mode: 0o600 },
+  );
+  const ensSetup = await createWeb2EnsMirrorSetup({
+    directory: ensDir,
+    ipnsCredential: {
+      isConfigured: async () => true,
+      useIpnsToken: async (action) => action("filebase-token"),
+    },
+    checkedListener: {
+      receipt: {
+        schema: "pirate.listener-offline-check/1",
+        canonicalOrigin: ORIGIN,
+        expectedCommunityId: COMMUNITY_ID,
+        sourceCommit: "b".repeat(40),
+        rootCid,
+        carSha256,
+        releaseManifestSha256: "f".repeat(64),
+      },
+      loadCar: async () => car,
+    },
+    ensConfig: { rpcUrl: "https://rpc.example.invalid", keyLabel: "community-listener", expectedIpns: ipnsKey, allowCreate: false },
+    mirrorAdmission: createOriginMirrorAdmissionVerifier({
+      transport: async (request) => {
+        // Simulate Caddy setting X-Pirate-Setup-Peer: loopback for 127.0.0.1.
+        const headers = new Headers(request.headers);
+        headers.set("X-Pirate-Setup-Peer", "loopback");
+        return communityFetch(new Request(request.url, { method: request.method, headers }), makeEnv(), ports);
+      },
+    }),
+    fetcher: async (input) => {
+      const req = input instanceof Request ? input : new Request(input);
+      const url = new URL(req.url);
+      if (url.pathname === "/api/v0/key/list") return Response.json({ Keys: [{ Name: "community-listener", Id: ipnsKey }] });
+      if (url.pathname === "/api/v0/pin/ls") return Response.json({ Keys: { [rootCid]: { Type: "recursive" } } });
+      if (url.pathname === "/api/v0/name/resolve") return Response.json({ Path: publishedPath });
+      if (url.pathname === "/api/v0/name/publish") {
+        publishedPath = url.searchParams.get("arg") ?? "";
+        return Response.json({ Name: ipnsKey, Value: publishedPath });
+      }
+      throw new Error(`unexpected ${url.pathname}`);
+    },
+    clock: () => nowSec,
+  });
+
+  // If COMMUNITY_MIRRORS_JSON does not admit rootCid, renewal is still skipped (not weakened).
+  activeMirrors = [otherCid];
+  const callsBeforePending = chainCalls;
+  assert.deepEqual(await ensSetup.renewIfDue(), { outcome: "skipped", reason: "mirror_pending" });
+  assert.equal(chainCalls, callsBeforePending, "loopback ENS mirror check must not hit the chain");
+
+  // With rootCid admitted, renewal succeeds cleanly during the chain outage.
+  activeMirrors = [rootCid];
+  const callsBeforeRenew = chainCalls;
+  const renewed = await ensSetup.renewIfDue();
+  assert.equal(renewed.outcome, "renewed");
+  assert.equal(chainCalls, callsBeforeRenew);
+
+  // If the chain actively refused this community's configuration (not merely unreachable), renewal is refused.
+  nowSec += 25 * 3600;
+  store.refuse(`configuration:${COMMUNITY_ID}`, clock);
+  assert.deepEqual(await ensSetup.renewIfDue(), { outcome: "skipped", reason: "origin_unavailable" });
 });
