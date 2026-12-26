@@ -146,3 +146,78 @@ test("a named site collects beside its open reserve and settles once after both 
     await site.stop();
   }
 });
+
+test("idle collection avoids repeated authority reads, recovers temporary failures and stops promptly",
+  { timeout: 60_000 }, async t => {
+    const f = await song(t, { named: true });
+    let reads = 0;
+    const worker = await workerMailbox(t, { ...f.service, collectorConfiguration(id) {
+      reads++;
+      return f.service.collectorConfiguration(id);
+    } }, f);
+    const stop = new AbortController();
+    const attempts: number[] = [];
+    const waiting = Promise.withResolvers<void>();
+    let idle = 0;
+    const site = runRecognitionCollector(f.host.ports.catalog!, worker.selection, async request => {
+      if (request.url.endsWith("/challenge/collect")) {
+        attempts.push(performance.now());
+        if (attempts.length <= 3) return new Response(null, { status: 503 });
+        if (attempts.length <= 6) throw new TypeError("transient transport loss");
+      }
+      const result = await worker.send(request);
+      if (result.status === 204 && request.url.endsWith("/collect") && ++idle === 3) waiting.resolve();
+      return result;
+    }, stop.signal);
+    try {
+      await Promise.race([waiting.promise, site.then(() => assert.fail("collector stopped while idle"))]);
+      assert.equal(reads, 0);
+      assert.ok(attempts[3]! - attempts[0]! >= 150 && attempts[6]! - attempts[3]! >= 350);
+      assert.ok(attempts.length <= 12);
+      assert.deepEqual((await worker.client.read(f.jobId)).intent, f.intent);
+      assert.ok(reads >= 3);
+      const start = performance.now();
+      stop.abort();
+      await site;
+      assert.ok(performance.now() - start < 1_000);
+      t.diagnostic(JSON.stringify({ attempts: attempts.length, idle, reads, stopMs: performance.now() - start }));
+    } finally { stop.abort(); await site; }
+  });
+
+test("a waiting collector rechecks the active publisher before disclosure and refuses a changed site",
+  { timeout: 60_000 }, async t => {
+    const f = await song(t, { named: true, secondCommunity: true });
+    const worker = await workerMailbox(t, f.service, f);
+    const stop = new AbortController();
+    const waiting = Promise.withResolvers<void>();
+    let disclosed = 0, polls = 0;
+    const site = runRecognitionCollector(f.host.ports.catalog!, worker.selection, async request => {
+      const result = worker.send(request);
+      const collecting = request.url.endsWith("/collect") && !request.url.includes("/challenge/");
+      if (collecting && ++polls === 3) waiting.resolve();
+      const response = await result;
+      if (collecting && response.status === 200) disclosed++;
+      return response;
+    }, stop.signal);
+    const refused = assert.rejects(site, { code: "collector_unavailable" });
+    try {
+      await waiting.promise;
+      const current = f.host.configuration;
+      // Let the recognition role open under the original configuration,
+      // then return a changed publisher to the waking collectors.
+      const read = f.service.collectorConfiguration;
+      let opening = true;
+      f.service.collectorConfiguration = async id => {
+        const config = await read(id);
+        if (opening) { opening = false; return config; }
+        return { ...config, publisher: f.service.apps[1]!.f.configuration.publisher };
+      };
+      const wire = await worker.signAudio();
+      const pending = worker.ask(wire, 3_000);
+      await refused;
+      assert.equal(disclosed, 0);
+      assert.equal((await pending).status, 504);
+      assert.deepEqual(await rows(f.host.community.db, "spending_reservations"), []);
+      assert.equal(current.publisher, worker.selection.publisher);
+    } finally { stop.abort(); }
+  });
