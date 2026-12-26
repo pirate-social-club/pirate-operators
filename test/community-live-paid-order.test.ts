@@ -1008,7 +1008,7 @@ test("private Live publishes once through Bee and reads verified pointers and me
   const open=p.open();
   assert.equal((await f.go(f.capture,open.writer))?.status,200);
   await assert.rejects(f.viewer("live.m3u8",open.writer),errorCode("live_broadcast_not_found"));
-  assert.deepEqual(p.calls,[]);
+  assert.equal(p.calls.length,0);
   const upload=async(path:string,body=path)=>{
     const {writer,jobs}=p.open();
     await f.put(path,body,writer);
