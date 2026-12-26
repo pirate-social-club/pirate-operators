@@ -1257,6 +1257,61 @@ for (const first of ["link", "feed"]) {
   }
 }
 
+for (const continuation of ["held", "failed"]) {
+  test(`Home keeps the only listed shared video with the next page ${continuation}`, async () => {
+    vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+    vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+    const kept = createRoot((dispose) => {
+      disposers.push(dispose);
+      return createKeptFeed(() => "visitor");
+    });
+    const one = makeItem(1), two = makeItem(2);
+    const first = deferred<MediaFeedPage>(), next = deferred<MediaFeedPage>();
+    const reads: (string | undefined)[] = [];
+    const later: MediaFeedPage = { version: MEDIA_VERSION, items: [two], cursor: null };
+    const { host } = mountFeed({
+      linked: async () => ({ version: MEDIA_VERSION, items: [{ ...one, title: "Shared" }], cursor: null }),
+      feed: async (cursor) => {
+        reads.push(cursor);
+        if (!cursor) return first.promise;
+        return reads.length === 2 ? next.promise : later;
+      },
+    }, { linked: one.id, kept });
+    await settle();
+    const row = `[data-media-post="${one.id}"]`;
+    expect(host.querySelectorAll(row)).toHaveLength(1);
+    expect(kept.take()).toBeUndefined();
+
+    first.resolve({ version: MEDIA_VERSION, items: [one], cursor: "next" });
+    await settle();
+    expect(reads).toEqual([undefined, "next"]);
+    if (continuation === "failed") {
+      next.reject(new Error("Unavailable"));
+      await settle();
+    }
+    expect(kept.take()).toMatchObject({ items: [one], cursor: "next" });
+
+    if (continuation === "held") {
+      kept.keep(kept.reading(), { items: [makeItem(3)], cursor: "newer" });
+      next.resolve(later);
+    } else {
+      kept.drop(one.id);
+      const again = [...host.querySelectorAll("button")].find((b) => b.textContent?.trim() === "Try again");
+      expect(again).toBeDefined();
+      again!.click();
+    }
+    await settle();
+    expect(host.querySelectorAll(row)).toHaveLength(1);
+    expect(host.querySelectorAll(`[data-media-post="${two.id}"]`)).toHaveLength(1);
+    if (continuation === "held") {
+      expect(kept.take()).toMatchObject({ items: [makeItem(3)], cursor: "newer" });
+    } else {
+      expect(reads).toEqual([undefined, "next", "next"]);
+      expect(kept.take()).toMatchObject({ items: [], cursor: "next" });
+    }
+  });
+}
+
 test("a shared video renders and plays before the feed list arrives, without jumping, duplicating, or double-playing", async () => {
   const item5 = makeItem(5);
   const item1 = makeItem(1);

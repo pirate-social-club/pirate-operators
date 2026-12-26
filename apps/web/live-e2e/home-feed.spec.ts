@@ -951,6 +951,50 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await expect(videos(page)).toBeVisible();
     });
 
+    for (const continuation of ["held", "failed"]) {
+      test(`Community returns Home to the only listed shared video with the next page ${continuation}`, async ({ page }) => {
+        const path = "/api/media/feed", next = path + "?cursor=1";
+        let list!: () => void, more!: () => void;
+        const down = new Set<string>();
+        const options: Home = {
+          pages: [[VIDEOS[1]!], [VIDEOS[2]!]],
+          hold: { path, until: new Promise((done) => (list = done)) },
+          down,
+        };
+        await using site = await home(options);
+        try {
+          await page.goto(`${site.origin}/#video-${VIDEOS[1]!.id}`);
+          await plays(page, 2).toBe(true);
+          await expect.poll(() => site.requests.includes(path)).toBe(true);
+          if (continuation === "held")
+            options.hold = { path: next, until: new Promise((done) => (more = done)) };
+          else down.add(next);
+          list();
+          await expect.poll(() => site.requests.includes(next)).toBe(true);
+          if (continuation === "failed")
+            await expect(page.getByText("Couldn’t load more.")).toBeVisible();
+          await expect(post(page, 2)).toHaveCount(1);
+          await plays(page, 2).toBe(true);
+          await go(page, "#/community");
+          await expect(videos(page)).toHaveCount(0);
+          down.add(path);
+          if (screen === "phone")
+            await page.getByRole("button", { name: "Go back", exact: true }).click();
+          else await forYou(page).click();
+          await expect(page).toHaveURL(`${site.origin}/#/`);
+          await expect(page.locator("[data-refresh-notice]")).toContainText("Couldn’t refresh");
+          await expect(post(page, 2)).toHaveCount(1);
+          await expect(post(page, 2)).toBeInViewport({ ratio: 0.99 });
+          await plays(page, 2).toBe(true);
+          await expect(post(page, 3)).toHaveCount(0);
+          expect(site.requests.filter((url) => url === next)).toHaveLength(1);
+        } finally {
+          list();
+          more?.();
+        }
+      });
+    }
+
     for (const refresh of ["fails", "succeeds"]) {
       test(`Community returns Home to the shared video when refresh ${refresh}`, async ({ page }) => {
         const path = "/api/media/feed";
