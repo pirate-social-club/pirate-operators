@@ -117,7 +117,8 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
   const [elapsedMs, setElapsedMs] = createSignal(0);
   const [discardAction, setDiscardAction] = createSignal<"back" | "exit" | null>(null);
   let leaving = false;
-  const recordedTake = () => !leaving && file() !== null && recorded() && !record();
+  // Stop starts finalization. The file only arrives when Review opens.
+  const recordedTake = () => !leaving && recorded() && (finalizing() || file() !== null) && !record();
   createEffect(
     () => recordedTake() && !busy(),
     (canAsk) => {

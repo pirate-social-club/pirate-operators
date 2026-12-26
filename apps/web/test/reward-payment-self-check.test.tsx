@@ -58,6 +58,8 @@ async function mount(patch: Partial<RewardPayment>) {
   const calls: string[] = [];
   let answer: "same" | "fails" | "hangs" | "confirmed" = "same";
   let online = true;
+  let outcome: Promise<void> | undefined;
+  let outcomeSignal: AbortSignal | undefined;
   const sign = vi.fn();
   const host = document.body.appendChild(document.createElement("div"));
   dispose = render(
@@ -72,9 +74,13 @@ async function mount(patch: Partial<RewardPayment>) {
             if (!online) throw new Error("offline");
             return { ...base, offers: [], payments: [payment] };
           },
-          async operation<T>(path: string): Promise<T> {
+          async operation<T>(path: string, _body: unknown, signal?: AbortSignal): Promise<T> {
             calls.push(path);
             if (!online) throw new Error("offline");
+            if (path.endsWith("/outcome")) {
+              outcomeSignal = signal;
+              await outcome;
+            }
             if (path.endsWith("/dispatch"))
               payment = { ...payment, state: "awaiting_signature", everDispatched: true };
             if (answer === "hangs") return new Promise<T>(() => {});
@@ -96,6 +102,8 @@ async function mount(patch: Partial<RewardPayment>) {
     text: () => host.textContent ?? "",
     checking: () => (host.textContent ?? "").includes("Checking this payment"),
     now: (next: typeof answer) => (answer = next),
+    holdOutcome: (pending: Promise<void>) => (outcome = pending),
+    outcomeSignal: () => outcomeSignal,
     connection: (next: boolean) => (online = next),
     async press(name: string) {
       [...host.querySelectorAll("button")].find((each) => each.textContent?.trim() === name)!.click();
@@ -257,4 +265,35 @@ test("a payment is followed although the reply to the wallet step was lost", asy
   await pass(10_000);
   expect(page.text()).toContain("Confirmed transaction:");
   expect(page.sign).toHaveBeenCalledTimes(1);
+});
+
+test("a stalled outcome leads to checking that payment, even if the response arrives after confirmation", async () => {
+  const page = await mount({ state: "prepared", everDispatched: false, attempts: [] });
+  let release!: () => void;
+  page.holdOutcome(new Promise<void>((resolve) => { release = resolve; }));
+  page.sign.mockImplementation(async (_payment, _action, _attempt, dispatch: () => Promise<unknown>) => {
+    await dispatch();
+    return { outcome: "approved", hash: `0x${"ab".repeat(32)}` };
+  });
+  await page.press("Review payment");
+  await page.press("Approve in wallet");
+  const sent = ["/payments/payment-prepared-1/dispatch", "/payments/payment-prepared-1/outcome"];
+  await pass(14_999);
+  expect(page.calls).toEqual(sent);
+  expect(page.outcomeSignal()?.aborted).toBe(false);
+  await pass(3_001);
+  expect(page.outcomeSignal()?.aborted).toBe(true);
+  expect(page.checking()).toBe(true);
+  expect(page.calls).toContain(LOOK);
+  expect(page.text()).not.toContain("Approve in wallet");
+  page.now("confirmed");
+  await pass(10_000);
+  expect(page.text()).toContain("Confirmed transaction:");
+  const confirmed = [...page.calls];
+  release();
+  await pass(60_000);
+  expect(page.calls).toEqual(confirmed);
+  expect(page.calls.filter((path) => path !== LOOK)).toEqual(sent);
+  expect(page.sign).toHaveBeenCalledTimes(1);
+  expect(page.text()).toContain("Confirmed transaction:");
 });

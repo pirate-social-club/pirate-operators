@@ -835,7 +835,7 @@ test("Back and browser navigation confirm before discarding a recorded video in 
     await waitButton(host, "Back to capture");
     await waitButton(host, "Post");
   };
-  const mountPhone = (onExit: () => void = () => {}) => {
+  const mountPhone = (onExit: () => void = () => {}, video = jsdomPhonePorts()) => {
     const el = document.createElement("div");
     document.body.append(el);
     const dispose = render(() => (
@@ -849,7 +849,7 @@ test("Back and browser navigation confirm before discarding a recorded video in 
         client={mediaClient(() => "csrf-1", async () => {
           throw new Error("unused");
         })}
-        video={jsdomPhonePorts()}
+        video={video}
         initialMode="video"
         initialVideo={{
           song: { postId: RECORDED_SONG.postId, communityId: RECORDED_COMMUNITY.id },
@@ -864,9 +864,23 @@ test("Back and browser navigation confirm before discarding a recorded video in 
   const recordingStory = stories.Recording as { beforeEach: () => () => void };
   const restorePhone = recordingStory.beforeEach();
   disposers.push(restorePhone);
-  const { el: host, dispose: disposeEn } = mountPhone();
-
-  await recordIntoReview(host);
+  // Stop has started finishing the take, but the file is not ready yet.
+  let finish!: () => void;
+  const pending = new Promise<void>((resolve) => { finish = resolve; });
+  const { el: host, dispose: disposeEn } = mountPhone(undefined, jsdomPhonePorts({
+    device: { ...recordedDevice(), measureDuration: async () => { await pending; return 15_100; } },
+  }));
+  await userEvent.click(await waitButton(host, "Next"));
+  await userEvent.click(await waitButton(host, "Start recording"));
+  await userEvent.click(await waitButton(host, "Stop recording"));
+  await vi.waitFor(() => expect(liveHolds()).toBe(true));
+  expect(findButton(host, "Post")).toBeUndefined();
+  expect(askBeforeLeaving()).toBe(true);
+  await userEvent.click(await waitButton(document, "Keep"));
+  await vi.waitFor(() => expect(document.querySelector('[role="dialog"]')).toBeNull());
+  expect(liveHolds()).toBe(true);
+  finish();
+  await waitButton(host, "Post");
   expect(liveHolds()).toBe(true);
 
   await userEvent.click(await waitButton(host, "Back to capture"));

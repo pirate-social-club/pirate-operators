@@ -51,10 +51,27 @@ export function RewardPaymentPanel(props: {
           );
         },
       );
-      await props.data.operation(`/payments/${payment.paymentId}/outcome`, {
-        attemptId,
-        ...result,
-      });
+      // The wallet may already have paid. Bound only the report and let the
+      // page read the recorded payment again, even if the transport stays open.
+      const report = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          props.data.operation(`/payments/${payment.paymentId}/outcome`, {
+            attemptId,
+            ...result,
+          }, report.signal),
+          new Promise<void>((resolve) => {
+            timer = setTimeout(() => {
+              resolve();
+              report.abort();
+              props.onReplyLost();
+            }, 15_000);
+          }),
+        ]);
+      } finally {
+        clearTimeout(timer);
+      }
     } catch (error) {
       keepReview = error instanceof RewardWalletAccountError;
       if (dispatched) props.onReplyLost();
