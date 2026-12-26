@@ -81,6 +81,7 @@ import {
   createCommunityMediaStorage,
   type CommunityMediaStorage,
 } from "../../deploy/linux/community-media-storage.ts";
+import { openCommunityGenius, type CommunityGenius } from "../../deploy/linux/community-genius.ts";
 import {
   createCommunitySpeechCredential,
   type CommunitySpeechCredential,
@@ -138,6 +139,7 @@ export async function hostedWizardFixture(
     missingCustody?: boolean;
     /** False only to test fail-closed refusal when no speech vault is configured. */
     speech?: boolean;
+    genius?: (request: Request) => Promise<Response>;
     /** The site came back from its copy, with these files in its old bucket. */
     returnedRoots?: string[];
     /** False where the test drives speech verification itself; defaults to
@@ -847,6 +849,7 @@ export async function hostedWizardFixture(
       },
       transport,
       mediaStorage: undefined as CommunityMediaStorage | undefined,
+      genius: undefined as CommunityGenius | undefined,
       speechCredential: undefined as CommunitySpeechCredential | undefined,
       telegram: undefined as Web2TelegramSetup | undefined,
       dns: undefined as import("../../apps/community-wizard/server/web2-dns-setup.ts").Web2DnsSetup | undefined,
@@ -967,6 +970,10 @@ export async function hostedWizardFixture(
           installationId: hostInstallationId,
           openRemovals: () => (options.returnedRoots ?? []).map((root) => "ipfs://" + root),
           send: filebaseTransport,
+        });
+        if (options.genius) inputs.genius = await openCommunityGenius({
+          root: directory, lease: fixtureMedia.mediaLease, channel: fixtureMedia.mediaChannel,
+          installationId: hostInstallationId, keyRef: "community-speech", keyGeneration: 1, send: options.genius,
         });
         inputs.speechCredential?.dispose();
         inputs.speechCredential =
@@ -1269,6 +1276,7 @@ export async function hostedWizardFixture(
       communityName,
       communityHostname,
       raw,
+      genius: () => inputs.genius,
       cachedSnapshot: () => setup!.snapshot(),
       state,
       post,

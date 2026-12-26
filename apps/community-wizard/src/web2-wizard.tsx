@@ -60,6 +60,7 @@ import {
 } from "./setup/setup-pages.tsx";
 import { DifferentWalletPage, RegisterApprovalPage } from "./setup/wallet-pages.tsx";
 import { CommunityNameStep } from "./web2-identity.tsx";
+import { GeniusPage } from "./setup/genius-page.tsx";
 import { SpeechPage } from "./setup/speech-pages.tsx";
 import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
 import { askedActivationUntil, keepAskedActivation, keepSentActivation, sentActivation, type SentActivation } from "./setup/sent-activation.ts";
@@ -336,6 +337,34 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
     media()?.state === "saved" &&
     media()?.observation?.outcome !== "declined" &&
     !media()?.configurationMissing;
+  const [geniusOpen, setGeniusOpen] = createSignal(false);
+  const genius = () => view()?.genius;
+  async function changeGenius(token: string | null) {
+    if (busy() || view()?.busy || !genius()) return "Please wait and try again.";
+    setBusy(true);
+    try {
+      const generation = genius()!.generation;
+      const snap = token === null
+        ? await send("genius-disconnect", { generation })
+        : await send("genius-save", { token, generation });
+      setSnapshot(snap);
+      const outcome = snap.view.outcome;
+      if (outcome?.action === "genius-disconnect" || (outcome?.action === "genius-save" && outcome.state === "saved"))
+        return;
+      return outcome?.action === "genius-save" && outcome.state === "declined"
+        ? "Genius declined that token. Copy the client access token again."
+        : "Couldn’t reach Genius. Try again later.";
+    } catch (error) {
+      if (isWeb2SessionEnded(error)) setFailure({ kind: "session-ended" });
+      else {
+        try { setSnapshot(await api.state()); }
+        catch (lost) { if (isWeb2SessionEnded(lost)) setFailure({ kind: "session-ended" }); }
+      }
+      return "Couldn’t confirm the change. Check the connection before trying again.";
+    } finally {
+      setBusy(false);
+    }
+  }
   const speech = () => view()?.speechCredential;
   const speechBusy = () => busy() || Boolean(view()?.busy);
   const speechKey = createSpeechKey({
@@ -2525,6 +2554,14 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
           <Match when={!snapshot()}>
             <WaitPage kind="resuming" />
           </Match>
+          <Match when={geniusOpen()}>
+            <GeniusPage
+              connected={genius()?.connected ?? false}
+              busy={speechBusy()}
+              onBack={() => setGeniusOpen(false)}
+              onChange={changeGenius}
+            />
+          </Match>
           <Match when={media() === null && (!continuation() || storageDetour())}>
             <StatusPage kind="cant-continue" />
           </Match>
@@ -2605,6 +2642,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
               </Match>
               <Match when={speechDetour() || speechNeedsRepair() || activeScreen() === "speech"}>
                 <SpeechPage
+                  trivia={!continuation() && genius() ? { connected: genius()!.connected, open: () => setGeniusOpen(true) } : undefined}
                   busy={speechBusy()}
                   confirming={recoveringSpeechSave() || speechKey.confirming()}
                   checkFirst={speechKey.checkFirst()}
@@ -2900,6 +2938,16 @@ export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean 
                       </Show>
                       <Show when={speech() || media() || telegram()}>
                         <SettingsGroup label="Connections">
+                          <Show when={genius()}>
+                            {(saved) => (
+                              <SettingsRow
+                                name="Genius"
+                                kind="Song trivia"
+                                onOpen={() => setGeniusOpen(true)}
+                                value={{ text: saved().connected ? "Connected" : "Not connected" }}
+                              />
+                            )}
+                          </Show>
                           <Show when={speech()}>
                             {(key) => (
                               <SettingsRow

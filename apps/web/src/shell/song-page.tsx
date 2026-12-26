@@ -18,6 +18,7 @@ import {
   SongOperatorDialog,
   type SongOperatorAction,
 } from "./song-operator-dialog.tsx";
+import { SongTriviaPanel } from "./song-trivia.tsx";
 import { songPageText } from "./song-page-locale.ts";
 
 /** "1 in 2", in lowest terms. Nothing from 99 in 100: "999999 in 1000000" helps nobody. */
@@ -321,6 +322,9 @@ export function SongPage(
                 onWithdrawn={() => props.onNavigate("/#/")}
               />
             )}
+          </Show>
+          <Show when={post()?.artist && JSON.stringify([post()!.manifest.postId, post()!.manifest.title, post()!.artist, post()!.transactionHash])} keyed>
+            {() => <SongTriviaPanel postId={post()!.manifest.postId} />}
           </Show>
           <Show when={karaokeNotice()}>
             {(words) => (

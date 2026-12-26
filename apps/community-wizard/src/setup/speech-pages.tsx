@@ -2,6 +2,8 @@
 // in Settings that opens it to replace the key. The server checks a key with
 // ElevenLabs before it keeps it, so a key is either saved and accepted or not
 // saved. Only a lost reply leaves that unknown.
+import { Show } from "solid-js";
+import { Button } from "../design-system.ts";
 import { isArabic, SetupKeyForm, SetupShell } from "./setup-shell.tsx";
 import { speechErrorText, type SpeechPageError } from "./speech-step.ts";
 
@@ -22,6 +24,7 @@ export interface SpeechPageProps {
   /** Only the check of the saved key failed, so checking comes before a new key. */
   checkFirst?: boolean;
   elevenLabsUrl?: string;
+  trivia?: { connected: boolean; open: () => void };
 }
 
 export function SpeechPage(props: SpeechPageProps) {
@@ -52,6 +55,19 @@ export function SpeechPage(props: SpeechPageProps) {
         title={props.replacing ? "Replace ElevenLabs key" : "Connect speech"}
         value={props.value}
       />
+      <Show when={props.trivia}>
+        {(trivia) => (
+          <section class="flex flex-wrap items-center justify-between gap-3 border-t border-border-soft pt-5">
+            <div class="flex min-w-0 flex-1 flex-col gap-1">
+              <h2 class="font-medium">Genius</h2>
+              <p class="text-sm text-muted-foreground">{trivia().connected ? "Connected" : "Optional quizzes for new songs"}</p>
+            </div>
+            <Button type="button" variant="outline" disabled={props.busy} onClick={() => trivia().open()}>
+              {trivia().connected ? "Manage song trivia" : "Set up song trivia"}
+            </Button>
+          </section>
+        )}
+      </Show>
     </SetupShell>
   );
 }

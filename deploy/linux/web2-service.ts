@@ -80,6 +80,8 @@ import {
 
 import { openInstalledCommunityStorage, type CommunityPackageStorage } from "./community-release-bootstrap.ts";
 import { repairWeb2ConfigurationPins } from "./web2-configuration-pin-repair.ts";
+import { listenCommunityGenius } from "./community-genius-socket.ts";
+import type { CommunityGenius } from "./community-genius.ts";
 import { openInstalledCommunitySpeech, type CommunityPackageSpeech } from "./community-speech-bootstrap.ts";
 import { fetchCommunitySpeechSocket } from "./community-speech-socket.ts";
 import { openInstalledCommunityTelegram, type CommunityPackageTelegram } from "./community-telegram-bootstrap.ts";
@@ -135,6 +137,7 @@ export interface Web2BootstrapInputs {
     dist: string;
     installation: LinuxWeb2Installation;
     mediaStorage?: CommunityMediaStorage;
+    genius?: CommunityGenius;
     speechCredential?: CommunitySpeechCredential;
     speechService?: (request: Request) => Promise<Response>;
     telegram?: Web2TelegramSetup;
@@ -807,6 +810,7 @@ export async function launchWeb2LocalInstallation(
     ),
     secret = randomBytes(32);
   let storage: Awaited<ReturnType<typeof openInstalledCommunityStorage>> | undefined;
+  let genius: Awaited<ReturnType<typeof listenCommunityGenius>> | undefined;
   let speech: Awaited<ReturnType<typeof openInstalledCommunitySpeech>> | undefined;
   let telegram: Awaited<ReturnType<typeof openInstalledCommunityTelegram>> | undefined;
   let ensMirror:
@@ -820,6 +824,11 @@ export async function launchWeb2LocalInstallation(
         inputs.binding,
         inputs.communitySpeech,
       );
+      const { keyRef, keyGeneration, channel } = inputs.communitySpeech;
+      genius = await listenCommunityGenius(inputs.binding.policy.body.graph.readbackKeyFile, {
+        root: runtime.wizardDirectory, lease: inputs.binding.lease, installationId: runtime.installationId,
+        keyRef, keyGeneration, channel,
+      });
     }
     if (inputs.communityTelegram) {
       telegram = await openInstalledCommunityTelegram(
@@ -893,6 +902,7 @@ export async function launchWeb2LocalInstallation(
           dist: execution.wizardDist,
           installation: installation.port,
           authorization,
+          ...(genius ? {genius: genius.setup} : {}),
           ...(storage ? {mediaStorage:storage.vault} : {}),
           ...(speech
             ? {
@@ -944,6 +954,7 @@ export async function launchWeb2LocalInstallation(
             await step("setup", closeSetup);
             await step("renderer", closeRenderer);
             await step("telegram", () => telegram?.close());
+            await step("genius", () => genius?.close());
             await step("speech", () => speech?.close());
             await step("storage", () => storage?.close());
             await step("control", () => inputs.closeControl());
@@ -963,6 +974,7 @@ export async function launchWeb2LocalInstallation(
       if (error instanceof PairedOperatorStartupFailure) await error.close();
       await closeRenderer();
       await telegram?.close();
+      await genius?.close();
       await speech?.close();
       await storage?.close();
       await inputs.closeControl();

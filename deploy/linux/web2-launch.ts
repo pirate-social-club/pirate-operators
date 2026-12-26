@@ -38,7 +38,7 @@ import {
   sameProcess,
   syncDirectory,
 } from "./backend-state.ts";
-import { communitySpeechSocket } from "./community-release-path.ts";
+import { communitySpeechSocket, communityGeniusSocket } from "./community-release-path.ts";
 import {
   PINNED_FFMPEG_MAJOR,
   PINNED_FFMPEG_MINOR,
@@ -880,6 +880,7 @@ async function launch(
         communityDanceRenderer,
         nativeUpgradeFile,
         graph.stateRoots.configuration!,
+        existsSync(communityGeniusSocket(graph.readbackKeyFile)),
       ),
     );
     await syncDirectory(scratch);

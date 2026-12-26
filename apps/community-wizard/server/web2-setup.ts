@@ -80,6 +80,7 @@ import {
 } from "./web2-handshake-check.ts";
 import type { CommunityMediaStorage } from "../../../deploy/linux/community-media-storage.ts";
 import type { Web2ConfigurationPins } from "../../../deploy/linux/web2-configuration-pins.ts";
+import type { CommunityGenius, GeniusOutcome, GeniusView } from "../../../deploy/linux/community-genius.ts";
 import type { CommunitySpeechCredential } from "../../../deploy/linux/community-speech-credential.ts";
 import type {
   DnsView,
@@ -248,6 +249,7 @@ export interface Web2WizardView {
   /** Secret-free community ElevenLabs speech credential state. Null when no
    * speech vault is configured on this host. */
   speechCredential: Web2SpeechCredentialView | null;
+  genius?: GeniusView;
   /** Secret-free community Telegram bot state. Null when no Telegram setup
    * adapter is configured on this host. */
   telegram: Web2TelegramBotView | null;
@@ -287,6 +289,7 @@ export type Web2ActionView = Web2WizardView & {
   renewalRetry?: { retryDigest: Hex };
   outcome?:
     | Web2StorageOutcome
+    | GeniusOutcome
     | Web2SpeechOutcome
     | Web2TelegramOutcome
     | Web2EnsMirrorOutcome
@@ -349,6 +352,7 @@ export interface Web2SetupInputs {
   mediaStorage?: CommunityMediaStorage;
   /** Community-owned ElevenLabs speech key custody for Study and Karaoke. */
   speechCredential?: CommunitySpeechCredential;
+  genius?: Pick<CommunityGenius, "read" | "act">;
   /** Host speech proxy transport for reading live refusal state (/status). */
   speechService?: (request: Request) => Promise<Response>;
   /** Community-owned Telegram bot connection and 0600 secret custody. */
@@ -679,6 +683,7 @@ export async function createWeb2Setup(
   }
   let storageCache = await readStorage();
   let speechCache = await speech.read();
+  let genius = await input.genius?.read().catch(() => undefined);
   let telegramCache: Web2TelegramBotView | null = input.telegram
     ? await input.telegram.read()
     : null;
@@ -1045,6 +1050,7 @@ export async function createWeb2Setup(
       activation: activation.snapshot(),
       mediaStorage: storageCache,
       speechCredential: speechCache,
+      ...(genius ? { genius } : {}),
       telegram: telegramCache,
       ...(publishingView?.live && postingWallet?.snapshot() ? { postingWallet: postingWallet.snapshot()! } : {}),
       ...(publishingView?.live && room ? { postRoom: room } : {}),
@@ -2031,6 +2037,21 @@ export async function createWeb2Setup(
     const view: Web2ActionView = Object.assign(snapshot(), { outcome });
     return view;
   }
+  async function runGenius(action: string, value: unknown): Promise<Web2ActionView> {
+    insist(input.genius, "genius_unavailable", 503);
+    const body = object(structuredClone(value));
+    insist(body.revision === journal.revision, "web2_revision_changed", 409);
+    delete body.revision;
+    busy = true;
+    let outcome: GeniusOutcome;
+    try {
+      outcome = await input.genius.act(action, body);
+    } finally {
+      genius = await input.genius.read().catch(() => undefined);
+      busy = false;
+    }
+    return Object.assign(snapshot(), { outcome });
+  }
   async function runSpeech(action: string, value: unknown) {
     const body = object(structuredClone(value));
     delete body.revision;
@@ -2257,7 +2278,7 @@ export async function createWeb2Setup(
     if (action === "signing-preflight") return runSigningPreflight(value);
     if (busy)
       return Promise.reject(new CommunityError("web2_revision_changed", 409));
-    const task = action === "installation-reselect" ? reselectInstallation(value) : action.startsWith("storage-")
+    const task = action.startsWith("genius-") ? runGenius(action, value) : action === "installation-reselect" ? reselectInstallation(value) : action.startsWith("storage-")
       ? runStorage(action, value)
       : action.startsWith("speech-")
         ? runSpeech(action, value)
