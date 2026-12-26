@@ -67,6 +67,7 @@ test("assets.worker.mjs caches only direct 200 inventoried non-HTML hashed asset
     "index.html": { body: "<!doctype html><html></html>", contentType: "text/html; charset=utf-8" },
     "app/assets/index-E28Rs3-f.js": { body: "console.log(1);", contentType: "text/javascript; charset=utf-8" },
     "app/assets/index-TFbdwXHv.css": { body: "body{}", contentType: "text/css; charset=utf-8" },
+    "app/assets/InterVariable-core-12345678.woff2": { body: "wOF2", contentType: "font/woff2" },
     "app/assets/plain.js": { body: "console.log(2);", contentType: "text/javascript; charset=utf-8" },
     "app/assets/page-12345678.html": { body: "<h1>html</h1>", contentType: "text/html; charset=utf-8" },
     "app/assets/broken-12345678.js": { body: "x", contentType: "text/javascript; charset=utf-8", failStatus: 500 },
@@ -86,13 +87,21 @@ test("assets.worker.mjs caches only direct 200 inventoried non-HTML hashed asset
     assert.ok(res.headers.get("etag"));
   }
 
-  // Direct inventoried hashed CSS -> immutable
+  // Direct inventoried hashed CSS and WOFF2 -> immutable
   const css = await assetsWorker.fetch(
     new Request("https://community.example/app/assets/index-TFbdwXHv.css"),
     env,
   );
   assert.equal(css.status, 200);
   assert.equal(css.headers.get("cache-control"), "public, max-age=31536000, immutable");
+
+  const font = await assetsWorker.fetch(
+    new Request("https://community.example/app/assets/InterVariable-core-12345678.woff2"),
+    env,
+  );
+  assert.equal(font.status, 200);
+  assert.equal(font.headers.get("content-type"), "font/woff2");
+  assert.equal(font.headers.get("cache-control"), "public, max-age=31536000, immutable");
 
   // Root HTML, index.html, and SPA fallback -> no-store
   for (const path of ["/", "/index.html", "/some/client/route"]) {
@@ -116,6 +125,17 @@ test("assets.worker.mjs caches only direct 200 inventoried non-HTML hashed asset
   );
   assert.equal(missingJs.status, 404);
   assert.equal(missingJs.headers.get("cache-control"), "no-store");
+
+  // Stale font hash from an older open tab after an update -> plain 404 no-store
+  const missingFont = await assetsWorker.fetch(
+    new Request("https://community.example/app/assets/InterVariable-core-old12345.woff2", {
+      headers: { accept: "*/*" },
+    }),
+    env,
+  );
+  assert.equal(missingFont.status, 404);
+  assert.equal(missingFont.headers.get("cache-control"), "no-store");
+  assert.equal(await missingFont.text(), "");
 
   const missingHtml = await assetsWorker.fetch(
     new Request("https://community.example/app/assets/missing-12345678.js", {

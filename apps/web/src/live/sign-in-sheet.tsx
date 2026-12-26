@@ -99,6 +99,8 @@ export interface SignInSheetProps {
   readonly onClose?: () => void;
   /** Defaults to reloading the page. */
   readonly onReload?: () => void;
+  /** Element to restore focus to when closed after a lazy mount. */
+  readonly returnFocus?: () => HTMLElement | undefined;
 }
 
 /**
@@ -156,6 +158,12 @@ export function SignInSheet(props: SignInSheetProps) {
         class={`flex outline-none w-full max-w-[440px] flex-col items-center justify-center gap-0 px-5 max-md:max-w-none ${browserAdvice() ? "min-h-[220px] py-6" : "h-[220px] py-0"}`}
         hideCloseButton={working()}
         hideCloseButtonOnMobile
+        onCloseAutoFocus={(event) => {
+          const target = props.returnFocus?.();
+          if (!target) return;
+          event.preventDefault();
+          target.focus({ preventScroll: true });
+        }}
       >
         <div
           class="flex flex-col items-center"

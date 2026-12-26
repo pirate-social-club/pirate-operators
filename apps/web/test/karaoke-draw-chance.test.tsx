@@ -101,14 +101,20 @@ test("drawing rules advise one wallet in English and Arabic before singing", asy
 
   // Megapot ticket terms in English.
   const enTicket = mount("megapot-ticket");
-  expect(enTicket.querySelector("details")?.textContent).toContain(en);
+  await vi.waitFor(() =>
+    expect(enTicket.querySelector("details")?.textContent).toContain(en),
+  );
 
   // Both Karaoke draw and Megapot ticket terms in Arabic (RTL).
   history.replaceState(null, "", "/?lang=ar");
   const arTicket = mount("megapot-ticket");
-  const arTicketNote = arTicket.querySelector('details p[lang="ar"]');
-  expect(arTicketNote?.getAttribute("dir")).toBe("rtl");
-  expect(arTicketNote?.textContent).toBe(ar);
+  const arTicketNote = await vi.waitFor(() => {
+    const found = arTicket.querySelector('details p[lang="ar"]');
+    expect(found).not.toBeNull();
+    return found!;
+  });
+  expect(arTicketNote.getAttribute("dir")).toBe("rtl");
+  expect(arTicketNote.textContent).toBe(ar);
 
   mount("quicknet-6343");
   await press("Rewards, 1 activity");

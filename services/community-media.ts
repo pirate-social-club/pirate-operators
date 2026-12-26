@@ -67,6 +67,7 @@ import { postGone } from "./replaced-posts.ts";
 export interface ProvedClip {
   readonly title: string;
   readonly artist?: string;
+  readonly songPostId?: string;
   /** The published bytes, for a clip that is itself on the chain. */
   readonly published?: Awaited<ReturnType<typeof verifiedVideo>>;
   /** The block it was proved at. */
@@ -910,19 +911,38 @@ export class CommunityMedia {
 }
 
 /** What a clip says of its song. */
-const named = ({ title, artist }: Pick<ProvedClip, "title" | "artist">) => ({ title, ...(artist ? { artist } : {}) });
-const feedItem = (record: MediaRecord, song: Pick<ProvedClip, "title" | "artist">): MediaFeedPage["items"][number] => ({
-  id: record.id,
-  ...(record.videoPost?.transactionHash
-    ? { postId: record.videoPost.postId, authorId: record.videoPost.authorId }
-    : {}),
-  songKey: record.songKey,
-  songRevision: record.songRevision,
-  ...named(song),
-  readyAt: record.readyAt!,
-  durationMs: record.rendition!.durationMs,
-  playbackUrl: `/api/media/${record.id}/playback`,
+const named = ({
+  title,
+  artist,
+  publication,
+}: Pick<PublishedMediaSong, "title" | "artist" | "publication">) => ({
+  title,
+  ...(artist ? { artist } : {}),
+  ...(publication?.postId ? { songPostId: publication.postId } : {}),
 });
+const feedItem = (
+  record: MediaRecord,
+  song: Pick<ProvedClip, "title" | "artist" | "songPostId"> & {
+    readonly publication?: { readonly postId: string };
+  },
+): MediaFeedPage["items"][number] => {
+  const songPostId =
+    record.publicSong?.postId ?? song.songPostId ?? song.publication?.postId;
+  return {
+    id: record.id,
+    ...(record.videoPost?.transactionHash
+      ? { postId: record.videoPost.postId, authorId: record.videoPost.authorId }
+      : {}),
+    ...(songPostId ? { songPostId } : {}),
+    songKey: record.songKey,
+    songRevision: record.songRevision,
+    title: song.title,
+    ...(song.artist ? { artist: song.artist } : {}),
+    readyAt: record.readyAt!,
+    durationMs: record.rendition!.durationMs,
+    playbackUrl: `/api/media/${record.id}/playback`,
+  };
+};
 
 function mediaPosition(limit: number, cursor?: string) {
   requireMedia(

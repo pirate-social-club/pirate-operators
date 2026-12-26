@@ -280,6 +280,8 @@ export interface MediaStatus {
 }
 export interface MediaFeedItem {
   postId?: string;
+  /** The song post id behind `songKey`, when known. */
+  songPostId?: string;
   /** The public author id, as a song's manifest carries it. */
   authorId?: string;
   id: string;

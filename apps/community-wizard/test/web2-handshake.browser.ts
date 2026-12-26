@@ -1,6 +1,6 @@
 import { test, expect, type Page } from "@playwright/test";
 import { existsSync } from "node:fs";
-import { readFile } from "node:fs/promises";
+import { readdir, readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { extname, join, normalize } from "node:path";
@@ -43,13 +43,28 @@ test("Setup shows the community app's typeface from its own server", async ({ pa
     await expect.poll(() => page.evaluate(() =>
       [...document.fonts].filter((face) => face.status === "loaded").map((face) => face.family.replaceAll('"', "")),
     )).toEqual(["Inter"]);
-    // One download: this page needs nothing from the full file.
+    const distDir = fileURLToPath(new URL("../dist", import.meta.url));
+    const assetsDir = join(distDir, "assets");
+    const assetNames = await readdir(assetsDir);
+    // Keep images (the kit brand mark) inlined, and never swallow WOFF2 subsets into CSS.
+    expect(assetNames.filter((name) => name.endsWith(".png"))).toEqual([]);
+    for (const cssName of assetNames.filter((name) => name.endsWith(".css"))) {
+      const css = await readFile(join(assetsDir, cssName), "utf8");
+      expect(css).not.toContain("data:font/woff2");
+      expect(css).not.toContain("font/woff2;base64");
+    }
+    const brandMark = page.locator("header img").first();
+    expect(await brandMark.getAttribute("src")).toMatch(/^data:image\/png;base64,/);
+    expect(await brandMark.evaluate((img: HTMLImageElement) => img.complete && img.naturalWidth > 0)).toBe(true);
+
+    // One download: this page needs nothing from the Latin-Extended or full files.
     expect(fonts).toHaveLength(1);
     expect(new URL(fonts[0]).origin).toBe(origin);
     const response = await fetch(fonts[0]);
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toBe("font/woff2");
     const source = await readFile(new URL("../../web/src/styles/fonts/InterVariable-core.woff2", import.meta.url));
+    expect(source.byteLength).toBeLessThan(65536);
     expect(Buffer.from(await response.arrayBuffer()).equals(source)).toBe(true);
   } finally {
     await new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); });

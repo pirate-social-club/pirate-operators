@@ -346,6 +346,7 @@ async function open(
   host = document.body.appendChild(document.createElement("div"));
   host.id = "app";
   vi.resetModules();
+  await import("../src/live/sign-in-sheet.tsx");
   const app = await import("../src/live/entry.tsx");
   dispose = app.disposeApplication;
 }
