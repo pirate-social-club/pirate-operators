@@ -837,6 +837,34 @@ async function createSetupHarness(t: TestContext) {
   };
 }
 
+// An older marker used zero for generation one. A surviving first document
+// must not cause the Wizard to skip the missing second one after a restore.
+test("a named setup-only return repairs just the missing document before posting", { timeout: 60_000 }, async (t) => {
+  const f = await createSetupHarness(t);
+  await f.reachRev2Prepared();
+  const directory = join(f.root, "wizard/community-media-vault");
+  const roots = [f.rev1.uri.slice(7), f.rev2.uri.slice(7)];
+  assert.ok(f.bucket1.pins.delete(roots[1]!));
+  const before = f.filebase.adds;
+  await rm(directory, { recursive: true });
+  await mkdir(directory, { mode: 0o700 });
+  await writeFile(join(directory, "returned-tokens.json"), JSON.stringify({
+    schema: "pirate.community-media-returned-tokens/1", last: 0, bucket: "community-a", roots,
+  }), { mode: 0o600 });
+  await f.reopenStorageAndSetup();
+  const save: Web2ActionView = await f.send("storage-save", {
+    token: TOKEN_1, requestId: "d4".repeat(16), baseGeneration: null,
+  });
+  assert.equal(save.outcome?.state, "saved");
+  assert.deepEqual(roots.map(root => f.filebase.has(TOKEN_1, root)), [true, true]);
+  assert.equal(f.filebase.adds, before + 1);
+  await f.reopenStorageAndSetup();
+  for (const doc of [f.rev1, f.rev2])
+    assert.equal((await f.pins.journal(doc.operationId))?.generation, 2);
+  assert.equal(f.filebase.adds, before + 1);
+  assert.equal(f.filebase.removals, 0);
+});
+
 // A provisional choice may repin setup documents. That must not lock the
 // Wizard to the wrong bucket or make the next copy trust its name.
 test("Replace key corrects a legacy return after configuration repair and restart", { timeout: 60_000 }, async (t) => {
@@ -869,7 +897,8 @@ test("Replace key corrects a legacy return after configuration repair and restar
   try { assert.equal(copy.prepare("SELECT count(*) AS n FROM pin_bucket_names").get()!.n, 0); }
   finally { copy.close(); }
   f.filebase.key(TOKEN_RET_FULL);
-  assert.equal((await choose(TOKEN_RET_FULL, "d2", 2)).outcome?.state, "other-bucket");
+  const refused: Web2ActionView = await choose(TOKEN_RET_FULL, "d2", 2);
+  assert.equal(refused.outcome?.state, "other-bucket");
   assert.equal(await f.vault.activeGeneration(), 2);
   const corrected = await choose(TOKEN_1, "d3", 2);
   assert.equal(corrected.mediaStorage?.generation, 3);

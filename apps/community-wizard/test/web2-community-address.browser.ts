@@ -47,6 +47,10 @@ async function runner(
     useToken: unused,
     goneThrough: async () => 0,
     isReturning: () => false,
+    recoveryBlocked: () => false,
+    journalBucket: unused,
+    learnBuckets: unused,
+    verifyRemovalBucket() { throw Error("unexpected storage effect"); },
     removalGeneration: unused,
     dispose() {},
   };
