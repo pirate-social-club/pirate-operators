@@ -410,12 +410,19 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
   await back.read(await back.call("/api/public/live-payment/" + link), 404);
   await back.read(await back.post(`/api/live/setup/${open.id}/payment-link`, hostBack), 404);
   // The owner reads who paid for a Live that cannot come any more, and nothing of the one closed before.
-  const view = async (at: Site, auth: Auth) => (await returnReleaseApi(new Request(origin + "/api/operator/return",
+  const view = async (at: Site, auth: Auth, communityId = configuration.communityId) => (await returnReleaseApi(new Request(origin + "/api/operator/return",
     { headers: { cookie: auth.cookie } }), at.env, {
-    context: { communityId: configuration.communityId, origin }, freshController: async () => host.address, rewards: () => null }) as { lostLives?: object[] }).lostLives;
+    context: { communityId, origin }, freshController: async () => host.address, rewards: () => null }) as {
+      lostLives?: { payer: string; paid: boolean; orderRef: string }[];
+    }).lostLives;
   back.hold.on = true;
-  assert.deepEqual(await view(back, hostBack), [{ payer: wallet.address.toLowerCase(), paid: true }]);
+  const payer = wallet.address.toLowerCase();
+  const firstPaid = { payer, paid: true, orderRef: "0x" + "2".repeat(64) };
+  await assert.rejects(view(back, await back.member(stranger)), { status: 403, code: "community_owner_required" });
+  await assert.rejects(view(back, hostBack, `0x${"9".repeat(64)}`), { status: 401, code: "session_required" });
+  assert.deepEqual(await view(back, hostBack), [firstPaid]);
   back.hold.on = false;
+  assert.equal(await view(back, hostBack), undefined);
 
   const next = await back.invitation(hostBack, "payer-setup-000009");
   await reserve(back, next);
@@ -452,10 +459,14 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
       copySha256, returnId: "d".repeat(64) }) } as unknown as Fetcher;
     return { restored, orders: await view(again, signedIn) };
   };
-  const payer = wallet.address.toLowerCase();
   const { restored, orders } = await readCopy(second, live.copySha256, now + 3);
+  const secondPaid = { payer, paid: true, orderRef: "0x" + "3".repeat(64) };
+  const reservation = orders?.find(order => !order.paid);
+  assert.ok(reservation);
+  assert.match(reservation.orderRef, /^[0-9a-f]{64}$/);
+  assert.notEqual(reservation.orderRef, "f".repeat(64));
   assert.deepEqual(orders, [
-    { payer, paid: true }, { payer, paid: true }, { payer: stranger.address, paid: false },
+    secondPaid, firstPaid, { payer: stranger.address, paid: false, orderRef: reservation.orderRef },
   ]);
 
   // The first return could not establish closure. A later copy proves it for
@@ -473,7 +484,7 @@ test("a site that returns with a new writer can be upgraded and takes a new paid
     settleCommunity(path, now + 4 + index, { ...live, copySha256, closed: proof });
     const after = await readCopy(path, copySha256, now + 4 + index);
     source = after.restored;
-    assert.deepEqual(after.orders, [{ payer, paid: true }, { payer: stranger.address, paid: false }]);
+    assert.deepEqual(after.orders, [secondPaid, reservation]);
     assert.deepEqual(await notices(after.restored), expected);
   }
 });

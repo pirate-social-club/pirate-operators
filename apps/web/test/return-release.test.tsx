@@ -40,8 +40,13 @@ test("drawings wait for Rewards, payouts do not", async () => {
 
 test("the owner reads which paid Live was lost with its writer", async () => {
   const payer = "0x" + "ab".repeat(20);
-  open([{ held: ["broadcasts"], drawings: [], lostLives: [{ payer, paid: true }, { payer, paid: false }] }]);
+  const purchase = "0x" + "1".repeat(64), reservation = "2".repeat(64);
+  open([{ held: ["broadcasts"], drawings: [], lostLives: [
+    { payer, paid: true, orderRef: purchase }, { payer, paid: false, orderRef: reservation },
+  ] }]);
   await vi.waitFor(() => expect(document.body.textContent).toContain(`A Live that ${payer} paid for can’t start any more.`));
+  expect(document.body.textContent).toContain(purchase);
+  expect(document.body.textContent).toContain(reservation);
   expect(document.body.textContent).toContain("ask nobody to pay again");
   expect(document.body.textContent).toContain(`A Live that ${payer} reserved`);
   expect(document.body.textContent).toContain("earlier returns");
