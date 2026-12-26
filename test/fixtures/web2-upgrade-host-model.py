@@ -1290,34 +1290,43 @@ class Upgrade(unittest.TestCase):
                         self.assertEqual((s.on, s.running), (prior_on, expected_running))
 
         # 5. A long web stop that was cut leaves the unit "deactivating": neither
-        #    active nor down. Wait until settled; if it settles, restart web and
+        #    active nor down. Wait until settled with each systemd query bounded by
+        #    SHOW_WAIT and what is left of STOP_WAIT; if it settles, restart web and
         #    disarm; if it does not settle before STOP_WAIT, exit 5 and stay armed.
         h_real = host.Host("site", "0" * 64)
-        for states, limit, expected, expected_sleeps in (
-            (["active"], 10, True, 0),
-            (["reloading"], 10, True, 0),
-            (["inactive"], 10, False, 0),
-            (["failed"], 10, False, 0),
-            (["deactivating", "deactivating", "inactive"], 10, False, 2),
-            (["activating", "active"], 10, True, 1),
-            (["deactivating"], 0, None, 0),
-            (["deactivating", "deactivating", "deactivating"], 2, None, 2),
-            (["maintenance"], 10, None, 0),
-            ([""], 10, None, 0),
+        for states, limit, expected, expected_limits, expected_sleeps in (
+            ([("active", 0)], 310, True, [15], 0),
+            ([("reloading", 0)], 310, True, [15], 0),
+            ([("inactive", 0)], 310, False, [15], 0),
+            ([("failed", 0)], 310, False, [15], 0),
+            ([("deactivating", 0), ("deactivating", 0), ("inactive", 0)], 310, False, [15, 15, 15], 2),
+            ([("activating", 0), ("active", 0)], 310, True, [15, 15], 1),
+            ([("deactivating", 12), ("deactivating", 4), ("inactive", 0)], 20, False, [15, 7, 2], 2),
+            ([], 0, None, [], 0),
+            ([("deactivating", 0), ("deactivating", 0)], 2, None, [2, 1], 2),
+            ([("maintenance", 0)], 310, None, [15], 0),
+            ([("", 0)], 310, None, [15], 0),
         ):
             with self.subTest(settled_states=states, limit=limit):
-                now, seen_sleeps = [0.0], []
+                now, seen_limits, seen_sleeps = [0.0], [], []
                 seq = iter(states)
+                def fake_show(unit, name, seconds=None, _seq=seq, _now=now, _limits=seen_limits):
+                    _limits.append(seconds)
+                    state, took = next(_seq)
+                    _now[0] += took
+                    return state
                 def fake_sleep(sec, _now=now, _seen=seen_sleeps):
                     _seen.append(sec)
                     _now[0] += sec
-                with (mock.patch.object(h_real, "show", lambda unit, name, _seq=seq: next(_seq)),
+                with (mock.patch.object(h_real, "show", fake_show),
                       mock.patch.object(host, "STOP_WAIT", limit),
+                      mock.patch.object(host, "SHOW_WAIT", 15),
                       mock.patch.object(host.time, "monotonic", lambda _now=now: _now[0]),
                       mock.patch.object(host.time, "sleep", fake_sleep)):
                     self.assertIs(h_real.settled_active(WEB), expected)
+                self.assertEqual(seen_limits, expected_limits)
                 self.assertEqual(len(seen_sleeps), expected_sleeps)
-        with mock.patch.object(h_real, "show", lambda unit, name: "deactivating"):
+        with mock.patch.object(h_real, "show", lambda unit, name, seconds=None: "deactivating"):
             self.assertTrue(h_real.active(WEB))
 
         stop_cut = whole.trace.index("terminate " + WEB) + 1
@@ -1362,6 +1371,52 @@ class Upgrade(unittest.TestCase):
                 self.ends(s_stuck, 1)
                 s_stuck.restart()
                 self.ends(s_stuck, 1)
+
+        # 6. A site that answered before must answer again before reopen() clears
+        #    recovery state and disarms; a site that was already down before is not
+        #    held to site_answers().
+        for reboot_between in (False, True):
+            with self.subTest(reopen_silent_reboot=reboot_between):
+                s_silent = Server(cut=second_disable, after=True)
+                with self.assertRaises(Cut):
+                    command(s_silent)
+                s_silent.cut = None
+                s_silent.live = "web2_live_capture_active"
+                s_silent.site_answers = lambda: False
+                self.assertEqual(command(s_silent), 5)
+                self.assertTrue(s_silent.armed)
+                self.assertTrue(s_silent.done.get("stopped"))
+                self.assertIn("old_site_does_not_answer", s_silent.said)
+                self.assertEqual((s_silent.on, s_silent.running), ({AGENT, WEB}, WHOLE[0]))
+                del s_silent.site_answers
+                if reboot_between:
+                    s_silent.restart()
+                    self.assertEqual(command(s_silent, "--continue"), 1)
+                else:
+                    self.assertEqual(command(s_silent), 1)
+                self.assertIn("live_work_unfinished", s_silent.said)
+                self.assertFalse(s_silent.done.get("stopped"))
+                self.ends(s_silent, 1)
+                s_silent.restart()
+                self.ends(s_silent, 1)
+
+        probe_down = Server()
+        probe_down.site_up = lambda: False
+        probe_down.site_answers = lambda: False
+        self.assertEqual(run_down(probe_down), 5)
+        down_cut = probe_down.trace.index("disable " + AGENT) + 1
+        s_was_down = Server(cut=down_cut, after=True)
+        s_was_down.site_up = lambda: False
+        s_was_down.site_answers = lambda: False
+        with self.assertRaises(Cut):
+            run_down(s_was_down)
+        self.assertTrue(s_was_down.done.get("priorDown"))
+        s_was_down.cut = None
+        s_was_down.live = "web2_live_capture_active"
+        self.assertEqual(run_down(s_was_down), 1)
+        self.assertIn("live_work_unfinished", s_was_down.said)
+        self.assertEqual((s_was_down.armed, s_was_down.done.get("stopped"), s_was_down.on, s_was_down.running),
+                         (False, False, {AGENT, WEB}, WHOLE[0]))
 
     def test_an_old_service_that_keeps_its_lock_starts_again(self):
         s = Server()

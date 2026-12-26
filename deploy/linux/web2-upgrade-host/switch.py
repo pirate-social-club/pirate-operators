@@ -209,6 +209,10 @@ class Switch:
                 self.h.systemctl("start", unit)
                 require(self.h.settled_active(unit) is True, "unit_not_running", 5, unit=unit, **facts)
         require(self.units_as_before(), "units_not_restored", 5, **facts)
+        if not self.h.done.get("priorDown"):
+            require(self.h.site_answers(), "old_site_does_not_answer", 5,
+                    next="The old version is started but does not answer yet. Repeat the command. Nothing is lost.", **facts)
+            require(self.units_as_before(), "units_not_restored", 5, **facts)
         saved = {key: self.h.done[key] for key in PRIOR if key in self.h.done}
         was_stopped = self.h.done.get("stopped")
         for key in PRIOR:
