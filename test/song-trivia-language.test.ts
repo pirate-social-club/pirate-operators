@@ -183,6 +183,7 @@ test("short shared terms survive translation, while labels, wrong scripts and En
     ["zh-Hans", { prompt: "注释中提到的「鶴の一言」指谁平息了争论？" }],
     ["zh-Hans", { prompt: "Who ends the debate in this note 沙？" }],
     ["zh-Hans", { explanation: "选项 A 的观点是正确的。" }],
+    ["zh-Hans", { explanation: "选项A的观点是正确的。" }],
     ["zh-Hans", { explanation: "一位年轻成员结束了争论。 " }],
     ["zh-Hans", { explanation: "一位年轻成员结束了争论。{{name}}" }],
     ...["① 最年轻的成员", "A. 最年轻的成员", "(A) 最年轻的成员"].map(label =>
@@ -193,5 +194,17 @@ test("short shared terms survive translation, while labels, wrong scripts and En
       return { items: [{ ...item, ...change }] };
     });
     assert.deepEqual(failed.failures, [{ language, reason: "invalid_text" }]);
+  }
+});
+test("short media terms and Russian prose are not option labels, including before a language check", async () => {
+  const media = { ...english, questions: [{ ...english.questions[0], choices: ["Coffee", "FM radio", "R&B", "MP3"] }] };
+  for (const [language, prompt, choices, explanation] of [
+    ["ja", "どの音が最後に聞こえますか？", ["コーヒー", "ラジオ", "R&B", "MP3"], "最後に聞こえる音です。"],
+    ["zh-Hans", "最后能听见什么声音？", ["咖啡", "FM电台", "R&B", "MP3"], "这是最后听到的声音。"],
+    ["ru", "Что слышно в конце?", ["Кофе", "Радио", "R&B", "MP3"], "Звучит другой вариант в последнем куплете."],
+  ] as const) {
+    const result = await prepareLanguages(media, [language], async request => request.stage === "translate"
+      ? { items: [{ index: 0, prompt, choices, explanation }] } : { items: [] });
+    assert.deepEqual(result.failures, [{ language, reason: "invalid_check" }]);
   }
 });

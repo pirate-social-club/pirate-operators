@@ -49,9 +49,9 @@ function suitable(text: string, english: string, language: string, choice = fals
       /[<>\p{Cc}\p{Cf}]|https?:|www\.|\{\{|\{\d+\}|%s/iu.test(text)) return false;
   const canonical = text.normalize("NFKC");
   if (/\b(?:[Oo]ption|[Cc]hoice|[Aa]nswer)\s+(?:is\s+)?[A-D]\b/u.test(canonical) ||
-      /(?:选项|選択肢|вариант|答案|正解)\s*[：:是为は]?\s*[(]?[A-DА-Г1-4](?![\p{L}\d])/iu.test(canonical)) return false;
+      /(?:选项|選択肢|[Вв]ариант|答案|正解)\s*[：:是为は]?\s*[(]?(?:[A-DА-Г](?![\p{Script=Latin}\p{Script=Cyrillic}\d])|[1-4](?![\p{L}\d]))/u.test(canonical)) return false;
   if (choice && (/^\(?[A-DА-Г][.):]/u.test(canonical) || /^[①-④]/u.test(text))) return false;
-  if (canonical === english.normalize("NFKC")) return choice && /^(?:\d+|[A-Z]{2,6})$/u.test(text);
+  if (canonical === english.normalize("NFKC")) return choice && /^(?:\d+|[A-Z][A-Z0-9&]{1,5})$/u.test(text);
 
   // A quoted Japanese expression can be the subject of a Chinese question.
   // Remove only a verbatim phrase from this exact English field before
@@ -62,10 +62,11 @@ function suitable(text: string, english: string, language: string, choice = fals
   }
   const letters = prose.match(/\p{L}/gu)?.length ?? 0;
   if (!letters) return false;
-  if (language === "ru") return (prose.match(/\p{Script=Cyrillic}/gu)?.length ?? 0) * 2 > letters;
-  const kana = prose.match(/[\p{Script=Katakana}\p{Script=Hiragana}]/gu)?.length ?? 0;
+  const enough = (count: number) => choice ? count > 0 : count * 2 > letters;
+  if (language === "ru") return enough(prose.match(/\p{Script=Cyrillic}/gu)?.length ?? 0);
+  const kana = prose.match(/[\p{Script=Katakana}\p{Script=Hiragana}ー]/gu)?.length ?? 0;
   const han = prose.match(/\p{Script=Han}/gu)?.length ?? 0;
-  return language === "ja" ? (choice || kana > 0) && (han + kana) * 2 > letters : han * 2 > letters && !kana;
+  return language === "ja" ? (choice || kana > 0) && enough(han + kana) : enough(han) && !kana;
 }
 
 function orderFor(seed: string) {

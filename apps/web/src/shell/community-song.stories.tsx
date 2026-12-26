@@ -14,6 +14,7 @@ import {
   type SongDetailScreenProps,
 } from "./song-detail-screen.tsx";
 
+import type { VersionedTrivia } from "../../../../packages/community/song-trivia.ts";
 import { SongTriviaQuiz, SongTriviaControls, type AnnotationCheck } from "./song-trivia.tsx";
 
 const readStoryPlayback = async () => publicPlaybackAccess("/storybook/silence.wav");
@@ -402,7 +403,7 @@ const exampleQuote = {
   quoteId: "preview", songId: 41, title: "Last train", artist: "Harbor Lights", maxCents: 32, passages: 2, maxQuestions: 2,
 };
 
-function TriviaSong(props: { empty?: boolean; publisher?: boolean; unlinked?: boolean; single?: boolean; owner?: boolean; initial?: AnnotationCheck; hidden?: boolean; failure?: "check" | "add" | "hide" }) {
+function TriviaSong(props: { quiz?: VersionedTrivia; empty?: boolean; publisher?: boolean; unlinked?: boolean; single?: boolean; owner?: boolean; initial?: AnnotationCheck; hidden?: boolean; failure?: "check" | "add" | "hide" }) {
   const [manage, setManage] = createSignal(!!props.unlinked || !!props.initial || !!props.hidden || !!props.failure);
   const [hidden, setHidden] = createSignal(!!props.hidden);
   const [added, setAdded] = createSignal(false);
@@ -429,7 +430,7 @@ function TriviaSong(props: { empty?: boolean; publisher?: boolean; unlinked?: bo
         <Show when={manage()} fallback={
           <Show when={!hidden() && !none()}>
             <SongTriviaQuiz
-              data={{ songId: 41, questions: props.single && !added() ? questions.slice(0, 1) : questions }}
+              data={props.quiz ?? { songId: 41, questions: props.single && !added() ? questions.slice(0, 1) : questions }}
               onSource={index => setSource(index)}
             />
             <Show when={source() !== undefined}>
@@ -586,34 +587,34 @@ export const TriviaAnswers: Story = {
 };
 
 export const TriviaArabic: Story = {
-  render: () => <SongTriviaQuiz data={{
+  render: () => <TriviaSong quiz={{
     songId: 41, language: "ar", revision: "example",
     questions: [{
       id: "train", choiceIds: ["one", "two", "three", "four"], answerId: "two", referentId: 31,
       prompt: "ماذا تعني التذكرة القديمة للراوي؟", choices: ["تذكير بالعمل", "إمكانية العودة", "ثمن الرحلة", "موعد اللقاء"],
       answer: 1, explanation: "الاحتفاظ بالتذكرة يجعل الرحيل يبدو مؤقتًا.",
     }],
-  }} onSource={() => {}} />,
+  }} />,
   play: async ({ canvasElement }) => {
     const page = within(canvasElement);
-    await expect(page.getByText("ماذا تعني التذكرة القديمة للراوي؟")).toHaveAttribute("lang", "ar");
+    await expect(await page.findByText("ماذا تعني التذكرة القديمة للراوي؟")).toHaveAttribute("lang", "ar");
     await expect(page.getByRole("region", { name: "Song trivia" })).toHaveAttribute("dir", "rtl");
     await userEvent.click(page.getByText("إمكانية العودة"));
     await expect(page.getByText("1 of 1 correct")).toBeVisible();
   },
 };
 export const TriviaChinese: Story = {
-  render: () => <SongTriviaQuiz data={{
+  render: () => <TriviaSong quiz={{
     songId: 41, language: "zh-Hans", revision: "example",
     questions: [{
       id: "train", choiceIds: ["one", "two", "three", "four"], answerId: "two", referentId: 31,
       prompt: "旧车票对叙述者意味着什么？", choices: ["一份工作", "回家的可能", "一笔旅费", "约定的时间"],
       answer: 1, explanation: "留下车票让这次离别显得不那么永久。",
     }],
-  }} onSource={() => {}} />,
+  }} />,
   play: async ({ canvasElement }) => {
     const page = within(canvasElement);
-    await expect(page.getByText("旧车票对叙述者意味着什么？")).toHaveAttribute("lang", "zh-Hans");
+    await expect(await page.findByText("旧车票对叙述者意味着什么？")).toHaveAttribute("lang", "zh-Hans");
     await userEvent.click(page.getByText("回家的可能"));
     await expect(page.getByText("1 of 1 correct")).toBeVisible();
   },
