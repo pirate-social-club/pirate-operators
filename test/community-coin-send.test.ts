@@ -568,7 +568,10 @@ async function createServiceFixture(
   });
 
   const listener = await listenCommunityCoin(readbackKey, service.dispatch);
+  let closed = false;
   const close = async () => {
+    if (closed) return;
+    closed = true;
     await listener.close();
     await service.close();
   };
@@ -611,7 +614,7 @@ async function launchLiveCoin(
   assert.equal(confirmed.live, true);
 }
 
-test("lost answer before and after the block, cancelled although it went, repeated press, and payment_open across two devices", async (t) => {
+test("lost answer before and after the block, cancelled although it went, repeated press, and payment_open across two devices", { timeout: 30_000 }, async (t) => {
   const world = new PretendSendWorld();
   const host = await createServiceFixture(t, world, { sendRecheckIntervalMs: 0 });
   await launchLiveCoin(host, world);
@@ -770,7 +773,7 @@ test("lost answer before and after the block, cancelled although it went, repeat
   assert.equal(secondCheck.body.press.status, "not_sent");
 });
 
-test("unseen payment even when books know it, five then seven then look at five, two equal payments in a row, and older look", async (t) => {
+test("unseen payment even when books know it, five then seven then look at five, two equal payments in a row, and older look", { timeout: 30_000 }, async (t) => {
   const world = new PretendSendWorld();
   const host = await createServiceFixture(t, world, { sendRecheckIntervalMs: 0 });
   await launchLiveCoin(host, world);
@@ -909,11 +912,21 @@ test("unseen payment even when books know it, five then seven then look at five,
   assert.equal(world.held_.get(RECIPIENT_2), 14);
 });
 
-test("return without books recovers on matching fingerprint, rejects tampering, and catches unseen sends from chain alone", async (t) => {
+test("return without books recovers on matching fingerprint, rejects tampering, and catches unseen sends from chain alone", { timeout: 30_000 }, async (t) => {
   const world = new PretendSendWorld();
   const host1 = await createServiceFixture(t, world, { sendRecheckIntervalMs: 0 });
   await launchLiveCoin(host1, world);
   world.held_.set(WALLET_1, 500);
+
+  // Checkpoint WAL so the backup copy contains the live coin before any member_sends row.
+  {
+    const snapDb = new DatabaseSync(coinDbPath(host1.wizard, "test"));
+    try {
+      snapDb.exec("pragma wal_checkpoint(truncate)");
+    } finally {
+      snapDb.close();
+    }
+  }
 
   // Snapshot coin.sqlite and signer.hex BEFORE any member_sends row exists.
   const backupDir = await realpath(
@@ -940,6 +953,8 @@ test("return without books recovers on matching fingerprint, rejects tampering, 
   await host1.close();
 
   // Restore old backup (books have NO row for press-before-return).
+  await rm(`${coinDbPath(host1.wizard, "test")}-wal`, { force: true });
+  await rm(`${coinDbPath(host1.wizard, "test")}-shm`, { force: true });
   await copyFile(backupDb, coinDbPath(host1.wizard, "test"));
   await copyFile(backupKey, coinKeyPath(host1.wizard, "test"));
   await chmod(coinDbPath(host1.wizard, "test"), 0o600);
@@ -1007,7 +1022,7 @@ test("return without books recovers on matching fingerprint, rejects tampering, 
   assert.equal(recovered.body.txHash, mined.txHash);
 });
 
-test("take with no transfer, another coin, wrong amount, wrong receiver, wrong sender, or two transfers stays checking", async (t) => {
+test("take with no transfer, another coin, wrong amount, wrong receiver, wrong sender, or two transfers stays checking", { timeout: 30_000 }, async (t) => {
   const cases: { name: string; transfers: WentTransferLog[] }[] = [
     { name: "no transfer", transfers: [] },
     {
@@ -1086,7 +1101,7 @@ test("take with no transfer, another coin, wrong amount, wrong receiver, wrong s
   }
 });
 
-test("reorg after Sent and after Not sent is corrected on view and by periodic recheck until finalized", async (t) => {
+test("reorg after Sent and after Not sent is corrected on view and by periodic recheck until finalized", { timeout: 30_000 }, async (t) => {
   const world = new PretendSendWorld();
   const host = await createServiceFixture(t, world, {
     sendRecheckIntervalMs: 40,
@@ -1222,7 +1237,7 @@ test("reorg after Sent and after Not sent is corrected on view and by periodic r
   );
 });
 
-test("delivery integration, pause/upgrade independence for wallet coins, and coin-only validation", async (t) => {
+test("delivery integration, pause/upgrade independence for wallet coins, and coin-only validation", { timeout: 30_000 }, async (t) => {
   const world = new PretendSendWorld();
   const host = await createServiceFixture(t, world, { sendRecheckIntervalMs: 0 });
 
@@ -1380,11 +1395,15 @@ async function startAnvil(chainId: number) {
     async close() {
       child.kill("SIGTERM");
       await new Promise<void>((resolve) => {
-        child.once("exit", () => resolve());
-        setTimeout(() => {
+        const timer = setTimeout(() => {
           child.kill("SIGKILL");
           resolve();
         }, 2000);
+        timer.unref?.();
+        child.once("exit", () => {
+          clearTimeout(timer);
+          resolve();
+        });
       });
     },
   };

@@ -78,7 +78,7 @@ test("OneAtATime contract resolution and send helpers refuse mainnet uncondition
   );
 });
 
-test("OneAtATime Solidity suite passes offline", async () => {
+test("OneAtATime Solidity suite passes offline", { timeout: 30_000 }, async () => {
   const { stdout } = await execFileAsync(
     "forge",
     [
