@@ -314,7 +314,7 @@ function waitsOnPermission(
  * provider or synthesized receipt. */
 export class CommunitySongController {
   private record: CommunitySongDraft | null = null;
-  // Keep the other version for comparison only, until this copy is replaced.
+  // Compare against the version we saw in storage, or the copy we opened.
   private conflict?: { song: CommunitySongDraft; prompted: boolean };
   private verifiedJobId?: string;
   private busy = false;
@@ -830,14 +830,16 @@ export class CommunitySongController {
     const check = async (current: CommunitySongDraft | null) => {
       const editing = step === "post" && held?.editing;
       const conflict = editing ? this.conflict : undefined;
-      const saved = current ?? conflict?.song;
-      if (!input || !saved || (saved.editing && held?.requestId === saved.requestId)) return;
+      // If the other tab already closed, the open copy can tell us what
+      // changed here, but not whether or what the other tab posted.
+      const saved = current ?? conflict?.song ?? (editing ? held : null);
+      if (!input || !saved || (current?.editing && held?.requestId === current.requestId)) return;
       const next = await this.capture(input, saved.body.rating);
       cover = await savedCover(saved.cover, input.cover, input.coverSource);
       // Prepare can replace a refused cover. Post can also change the cover
       // on the unsent copy the author actually opened, until another tab does.
       const canChangeCover =
-        !saved.jobId &&
+        current && !saved.jobId &&
         (step === "prepare" ||
           (held?.requestId === saved.requestId && held.cover?.sha256 === saved.cover?.sha256));
       if (
@@ -848,13 +850,13 @@ export class CommunitySongController {
         (!canChangeCover && cover !== saved.cover)
       ) {
         this.assertActive();
-        if (!current && conflict) {
+        if (!current) {
           // A missing slot alone is never consent to recreate a draft. Check
           // again on the next Post in case the author reverted to that song.
-          if (conflict.prompted) return "keep editing" as const;
-          conflict.prompted = true;
+          if (conflict?.prompted) return "keep editing" as const;
+          this.conflict = { song: saved, prompted: true };
           throw new SongFormError(
-            "The saved copy is gone. Your edits are only in this tab. Review them and press Post again to publish as a new song.",
+            "This draft is now only in this tab. The song may already be posted. Review your edits and press Post again to publish as a new song.",
           );
         }
         if (editing) this.conflict = { song: saved, prompted: false };
