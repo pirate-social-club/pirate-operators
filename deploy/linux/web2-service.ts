@@ -6,7 +6,7 @@ import { CommunityError, insist } from "../../packages/community/common.ts";
 import { clearCopyWork } from "./community-copy.ts";
 import { pathToFileURL } from "node:url";
 import { fstatSync, writeFileSync } from "node:fs";
-import { realpath } from "node:fs/promises";
+import { readdir, realpath } from "node:fs/promises";
 import { relative, isAbsolute, join, dirname } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -264,6 +264,18 @@ export async function waitForFreshWeb2ServiceResume<T>(
   }
 }
 
+/** Binding and preparation both precede approval. Only an absent intent
+ * allows setup to reopen without a verified start, even if a file parses as null. */
+export async function requirePrimaryResume(
+  planDirectory: string, startRequired: boolean, state: LinuxWeb2Observation["state"] | null,
+) {
+  if (state === "running") return;
+  assert(!startRequired && (state === null || state === "prepared"), "hns_primary_resume_refused");
+  const saved = await readdir(planDirectory);
+  assert(!saved.includes("web2-start-intent.json") &&
+    (state !== null || !saved.includes("web2-original.json")), "hns_primary_resume_refused");
+}
+
 /** The setup port is available before enrollment exists. Only its
  * prepare method may bind the real persisted enrollment to a strict runtime. */
 export async function createWeb2BootstrapInstallation(
@@ -516,7 +528,8 @@ export async function createWeb2BootstrapInstallation(
               }
               const observed = await installation.resumeOriginal(scope);
               if (host.ingress?.tls?.kind === "hns-primary")
-                assert(observed?.state === "running", "hns_primary_resume_refused");
+                await requirePrimaryResume(host.planDirectory, Boolean(fence || host.activeUpgrade),
+                  observed === null ? null : observed.state);
             }
           }),
         {

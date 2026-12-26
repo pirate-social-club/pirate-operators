@@ -5,12 +5,14 @@ import { join } from "node:path";
 import test from "node:test";
 import { hash, type OperationLease } from "../deploy/linux/backend-state.ts";
 import {
-  inspectCommunityCapabilities, inspectCommunityHealth, inspectCommunityIngress,
-  publicIngressFrom, renderPublicIngress, retainPublicIngress, startPublicIngress,
+  type CommunityIngressInstallationProbe, inspectCommunityCapabilities, inspectCommunityHealth, inspectCommunityIngress,
+  primaryReadback, publicIngressFrom, renderPublicIngress, retainPublicIngress, startPublicIngress,
 } from "../deploy/linux/public-ingress.ts";
 import {
   checkPrimaryIngress, requirePrimaryAnswer, verifySharedBinding, HnsRedirectFault,
 } from "../deploy/linux/shared-ingress.ts";
+import { canonicalDigest } from "../deploy/linux/installed-records.ts";
+import { requirePrimaryResume } from "../deploy/linux/web2-service.ts";
 import { selectHostTls } from "../deploy/linux/web2-host-compose.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 
@@ -128,4 +130,49 @@ test("a redirect, changed peer, fixture or different community or origin never p
     ...[{ fixture: true }, { communityId: "0x" + "43".repeat(32) }, { canonicalOrigin: "https://other.example" }]
       .map(fields => ({ body: JSON.stringify({ ...answer, ...fields }) })),
   ]) assert.throws(() => requirePrimaryAnswer(p, communityId, peer, { ...response, ...change }));
+});
+
+test("fresh enrollment evidence selects the primary proof even when the plan predates registration", () => {
+  const p = publicIngressFrom(primary);
+  const probe = {
+    enrollmentId: "0x" + "11".repeat(32), generation: 1,
+    configuration: { communityId, app: { origin: p.origin } },
+  } as CommunityIngressInstallationProbe;
+  const authorization = {
+    schema: "pirate.linux-web2-installation-authorization/1" as const,
+    enrollmentId: probe.enrollmentId, configurationSha256: canonicalDigest(probe.configuration),
+  };
+  const registered = {
+    schema: "pirate.linux-web2-enrollment-evidence/1",
+    transactionHash: `0x${"21".repeat(32)}`, registrationBlockHash: `0x${"22".repeat(32)}`,
+  } as const;
+  assert.deepEqual(primaryReadback(p, communityId, authorization, probe), { kind: "installation", probe });
+  assert.deepEqual(primaryReadback(p, communityId, registered, probe), { kind: "client" });
+  assert.deepEqual(primaryReadback(p, communityId, registered), { kind: "client" });
+  assert.throws(() => primaryReadback(p, communityId, { ...registered, transactionHash: "0x" }, probe));
+  for (const evidence of [undefined, authorization])
+    assert.throws(() => primaryReadback(p, communityId, evidence), /hns_primary_evidence_required/);
+  for (const change of [
+    { enrollmentId: "0x12" as const }, { configurationSha256: "0".repeat(64) },
+  ]) assert.throws(() => primaryReadback(p, communityId, { ...authorization, ...change }, probe));
+  assert.throws(() => primaryReadback(p, "0x" + "43".repeat(32), authorization, probe));
+  assert.throws(() => primaryReadback({ ...p, origin: "https://other.example" }, communityId, authorization, probe));
+  assert.throws(() => primaryReadback(p, communityId, authorization, { ...probe, generation: 2 }));
+});
+
+test("only an unstarted primary can return to setup without a running observation", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "primary-resume-"));
+  try {
+    await requirePrimaryResume(directory, false, null);
+    await requirePrimaryResume(directory, false, "prepared");
+    await assert.rejects(requirePrimaryResume(directory, true, "prepared"), /hns_primary_resume_refused/);
+    for (const state of ["starting", "unavailable"] as const)
+      await assert.rejects(requirePrimaryResume(directory, false, state), /hns_primary_resume_refused/);
+    await writeFile(join(directory, "web2-start-intent.json"), "null", { mode: 0o600 });
+    for (const state of [null, "prepared"] as const)
+      await assert.rejects(requirePrimaryResume(directory, false, state), /hns_primary_resume_refused/);
+    await requirePrimaryResume(directory, false, "running");
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });

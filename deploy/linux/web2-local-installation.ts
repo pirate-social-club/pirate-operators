@@ -70,6 +70,7 @@ import {
   REGISTERED_INDEX_CATCHUP_WAIT_MS,
   ingressAttemptClass,
   inspectCommunityIngress,
+  primaryReadback,
   publicIngressFrom,
   retainPublicIngress,
   startPublicIngress,
@@ -728,6 +729,12 @@ export async function createWeb2Installation(
     await edge.stop();
     edge = undefined;
   }
+  // A refused operation (for example an insufficient activation window)
+  // says nothing about the edge. Only ingress checks use this cleanup.
+  async function ingressRefused(error: unknown): Promise<never> {
+    await stopPrimary();
+    throw error;
+  }
   let inFlightActivation:
     | { key: string; promise: Promise<LinuxWeb2Observation> }
     | undefined;
@@ -757,9 +764,6 @@ export async function createWeb2Installation(
     });
     try {
       return await action();
-    } catch (error) {
-      if (primary) await stopPrimary();
-      throw error;
     } finally {
       busy = false;
       watcherWorks = false;
@@ -816,7 +820,7 @@ export async function createWeb2Installation(
    * a restore cannot be under way: each needs the lease that this service holds.
    * Its journal and its maintenance guard would still refuse here. */
   async function repairStoppedApp() {
-    if (primary) await checkPrimaryIngress(ingress);
+    if (primary) await checkPrimaryIngress(ingress, stopPrimary);
     await open();
     await assertNoInProgressWeb2Upgrade(selected.planDirectory);
     for (const intent of [restartIntentPath, privatePracticeRestartIntentPath])
@@ -1269,8 +1273,9 @@ export async function createWeb2Installation(
     const base = { ...selectionFor(selectedBody), installationId: body.installationId };
     try {
       if (primary) await checkPrimaryIngress(ingress);
-      const state = checked ??
-        (await authorize(body.draft, body.planId, body.generation, false, verificationScope)).host;
+      const { host: state, evidence } = checked && !primary
+        ? { host: checked, evidence: undefined }
+        : await authorize(body.draft, body.planId, body.generation, false, verificationScope);
       if (!selected.activeUpgrade) {
         const intent = await optionalRecord(
           join(selected.planDirectory, "web2-start-intent.json"),
@@ -1301,11 +1306,15 @@ export async function createWeb2Installation(
           ),
         "original_ingress_not_running",
       );
-      if (primary) await edge.recheckPrimary(body.draft.enrollment.communityId);
       step = "expectation";
       const probe = await installationProbe(body, originalBody);
+      const communityId = body.draft.enrollment.communityId;
+      const proof = primary ? primaryReadback(ingress, communityId, evidence, probe) : undefined;
+      if (proof) await edge.recheckPrimary(communityId, proof);
       step = "proof";
-      for (let pass = 0; ; pass++) {
+      // The pinned installation challenge already verified this exact proof.
+      // Registered sites still need the ordinary readback as well as the client.
+      for (let pass = 0; proof?.kind !== "installation"; pass++) {
         const attempt = { tlsEstablished: false, httpStatus: null, socketTimeoutObserved: false, emptyBootResponse: false };
         try {
           await inspectCommunityIngress(ingress, body.draft.enrollment.communityId, true, undefined, probe, attempt);
@@ -1321,7 +1330,8 @@ export async function createWeb2Installation(
         }
       }
       step = "authority";
-      await authorize(body.draft, body.planId, body.generation, false, verificationScope);
+      const after = await authorize(body.draft, body.planId, body.generation, false, verificationScope);
+      if (primary) assert(after.evidence.schema === evidence?.schema, "hns_primary_registration_changed");
       step = "ingress";
       assert(
         sameProcess(
@@ -1356,35 +1366,37 @@ export async function createWeb2Installation(
     whileRunning = current,
     justMade?: HostCheck,
   ) {
+    const communityId = body.draft.enrollment.communityId;
     if (primary) {
-      await checkPrimaryIngress(ingress);
+      await checkPrimaryIngress(ingress, stopPrimary);
       justMade = undefined;
     }
-    const communityId = body.draft.enrollment.communityId;
     let last: HostCheck | undefined;
     const check = async () => {
       last = justMade ?? await current();
       justMade = undefined;
     };
-    if (edge) {
-      justMade = undefined;
-      last = await whileRunning();
-      const actual = await processIdentity(edge.identity.hostPid);
-      if (actual === null) edge = undefined;
-      else
-        assert(
-          sameProcess(edge.identity, actual),
-          "original_ingress_identity_unavailable",
-        );
-    }
-    if (edge && primary) await edge.recheckPrimary(communityId);
-    if (!edge) {
-      try {
-        edge = await startPublicIngress(ingress, lease, check, communityId);
-      } catch (error) {
-        if (error instanceof IngressStartupFailure) ingressFailure = error;
-        throw error;
+    try {
+      if (edge) {
+        justMade = undefined;
+        last = await whileRunning();
+        const actual = await processIdentity(edge.identity.hostPid);
+        if (actual === null) edge = undefined;
+        else assert(sameProcess(edge.identity, actual), "original_ingress_identity_unavailable");
       }
+      let proof: ReturnType<typeof primaryReadback> | undefined;
+      if (primary) {
+        const { evidence } = await authorize(body.draft, body.planId, body.generation);
+        // Only the original installation can precede registration.
+        const probe = !selected.activeUpgrade && evidence.schema === "pirate.linux-web2-installation-authorization/1"
+          ? await installationProbe(body, body) : undefined;
+        proof = primaryReadback(ingress, communityId, evidence, probe);
+        if (edge) await edge.recheckPrimary(communityId, proof);
+      }
+      if (!edge) edge = await startPublicIngress(ingress, lease, check, communityId, proof);
+    } catch (error) {
+      if (error instanceof IngressStartupFailure) ingressFailure = error;
+      return ingressRefused(error);
     }
     return last;
   }
@@ -1394,8 +1406,8 @@ export async function createWeb2Installation(
     current: (answered: boolean) => Promise<unknown>,
   ) {
     let ingressWait: CommunityIngressWaitObservation | undefined;
-    const probe = await installationProbe(body, originalBody);
     try {
+      const probe = await installationProbe(body, originalBody);
       await waitForCommunityIngress(
         ingress,
         body.draft.enrollment.communityId,
@@ -1403,6 +1415,9 @@ export async function createWeb2Installation(
         probe,
         { observe: (obs) => { ingressWait = obs; } },
       );
+      return probe;
+    } catch (error) {
+      return ingressRefused(error);
     } finally {
       if (ingressWait)
         await writeFile(
@@ -1411,7 +1426,6 @@ export async function createWeb2Installation(
           { mode: 0o600 },
         ).catch(() => {});
     }
-    return probe;
   }
   let approved: { planDigest: string; again(): Promise<void> } | undefined;
   /** Only for a community that comes back from a copy, and only once. */
@@ -1624,7 +1638,7 @@ export async function createWeb2Installation(
             checked = undefined;
           }
         }
-        await retainPublicIngress(ingress, lease);
+        await retainPublicIngress(ingress, lease).catch(ingressRefused);
         if (neverStarted) {
           await checkVacancy?.(body, true);
           checked = undefined;

@@ -6,9 +6,10 @@ import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { request } from "node:https";
+import type { TLSSocket } from "node:tls";
 import { setTimeout as delay } from "node:timers/promises";
 import { httpsOrigin } from "../../packages/community/manifest-core.ts";
-import { canonical, CommunityError, exact, hashJson, hashText, object } from "../../packages/community/common.ts";
+import { bytes32, canonical, CommunityError, exact, hashJson, hashText, object } from "../../packages/community/common.ts";
 import { recoverTypedDataAddress, type Hex } from "viem";
 import {
   installationReadbackTypedData,
@@ -16,6 +17,7 @@ import {
   type Web2InstallationReadbackBinding,
 } from "../../packages/community/web2-installation-readback.ts";
 import type { Web2CommunityConfig } from "../../packages/community/web2-config-manifest.ts";
+import { profileDigest } from "./profile-canonical.ts";
 import { hnsEntranceTlsFrom, type HnsRedirectTls } from "./hns-redirect-entrance.ts";
 import {
   assertSharedDirectories, authorityGuard, checkPrimaryIngress, confirmPrimary, manualEntrance, manualTls,
@@ -37,6 +39,8 @@ import {
 import {
   createStaleSafeWaitingError,
   isStaleSafeError,
+  type Web2InstallationAuthorizationEvidence,
+  type Web2EnrollmentEvidence,
 } from "./web2-profile-authority.ts";
 
 type IngressTerminal = {
@@ -348,10 +352,11 @@ export async function startPublicIngress(
   lease: OperationLease,
   assertCurrent: () => Promise<unknown>,
   communityId?: string,
+  readback?: PrimaryReadback,
 ) {
   const p = publicIngressFrom(value);
   try {
-    return await launchPublicIngress(p, lease, assertCurrent, communityId);
+    return await launchPublicIngress(p, lease, assertCurrent, communityId, readback);
   } catch (error) {
     // This type also means that no child remains. Uncertain custody has its own.
     if (!p.hnsRedirect || !(error instanceof HnsRedirectFault)) throw error;
@@ -377,6 +382,7 @@ async function launchPublicIngress(
   lease: OperationLease,
   assertCurrent: () => Promise<unknown>,
   communityId?: string,
+  readback?: PrimaryReadback,
 ) {
   const p = publicIngressFrom(value);
   if (p.hnsRedirect && p.tls.kind === "public-acme") await requireSharedPortAccess();
@@ -384,6 +390,7 @@ async function launchPublicIngress(
   const entrance = manualEntrance(p);
   if (p.tls.kind === "hns-primary") {
     assert(communityId, "hns_primary_community_required");
+    assert(readback, "hns_primary_evidence_required");
     await requireSharedPortAccess(true);
   }
   // Shared starts verify the executable on the descriptor used for exec
@@ -525,8 +532,8 @@ async function launchPublicIngress(
       }
       assertOwnedChild();
       if (p.tls.kind === "hns-primary") {
-        assert(shared && communityId);
-        await verifyPrimary(communityId, shared.peerCertSha256);
+        assert(shared && communityId && readback);
+        await verifyPrimary(communityId, shared.peerCertSha256, readback);
       }
     }
     await authority(assertCurrent());
@@ -555,21 +562,28 @@ async function launchPublicIngress(
     if (p.hnsRedirect && !refused && !(error instanceof HnsRedirectFault)) throw new HnsRedirectFault(error);
     throw error;
   }
-  async function verifyPrimary(expected: string, peer: string) {
+  async function verifyPrimary(expected: string, peer: string, proof: PrimaryReadback) {
     assertOwnedChild();
     await verifySharedListeners(p, birth!.pid);
-    await confirmPrimary(p, expected, peer, AbortSignal.timeout(INGRESS_START_MS));
+    const signal = AbortSignal.timeout(INGRESS_START_MS);
+    if (proof.kind === "installation") {
+      assert(proof.probe, "hns_primary_evidence_required");
+      await inspectCommunityIngress(p, expected, true, signal, proof.probe, undefined, INGRESS_START_MS, peer);
+    } else {
+      assert(proof.kind === "client", "hns_primary_evidence_required");
+      await confirmPrimary(p, expected, peer, signal);
+    }
     await verifySharedListeners(p, birth!.pid);
     assertOwnedChild();
   }
   const captured = identity;
   return {
-    async recheckPrimary(expected: string) {
+    async recheckPrimary(expected: string, proof: PrimaryReadback) {
       assert(p.tls.kind === "hns-primary" && expected === communityId, "hns_primary_community_changed");
       const current = await openSharedIngressFiles(p, renderPublicIngress(p));
       try {
         requireCanonicalTrust(p);
-        await verifyPrimary(expected, current.peerCertSha256);
+        await verifyPrimary(expected, current.peerCertSha256, proof);
       } finally {
         await Promise.all(current.files.map(file => file.close()));
       }
@@ -597,6 +611,29 @@ export interface CommunityIngressInstallationProbe
   enrollmentId: Hex;
   configuration: Web2CommunityConfig;
   confirming?: boolean;
+}
+
+type PrimaryReadback = { kind: "client" } | { kind: "installation"; probe: CommunityIngressInstallationProbe };
+
+/** Use the latest authenticated enrollment. The immutable original plan can
+ * still carry installation authorization long after registration. */
+export function primaryReadback(
+  p: PublicIngress, communityId: string,
+  evidence: Pick<Web2InstallationAuthorizationEvidence, "schema" | "enrollmentId" | "configurationSha256">
+    | Pick<Web2EnrollmentEvidence, "schema" | "transactionHash" | "registrationBlockHash"> | undefined,
+  probe?: CommunityIngressInstallationProbe,
+): PrimaryReadback {
+  assert(p.tls.kind === "hns-primary" && evidence, "hns_primary_evidence_required");
+  if (evidence.schema === "pirate.linux-web2-enrollment-evidence/1") {
+    bytes32(evidence.transactionHash);
+    bytes32(evidence.registrationBlockHash);
+    return { kind: "client" };
+  }
+  assert(evidence.schema === "pirate.linux-web2-installation-authorization/1" &&
+    probe?.generation === 1 && probe.enrollmentId === bytes32(evidence.enrollmentId) &&
+    probe.configuration.communityId === communityId && probe.configuration.app.origin === p.origin &&
+    profileDigest(probe.configuration) === evidence.configurationSha256, "hns_primary_evidence_required");
+  return { kind: "installation", probe };
 }
 
 /** A real application response over verified upstream TLS, not a readiness flag. */
@@ -1025,6 +1062,7 @@ export async function inspectCommunityIngress(
   installation?: CommunityIngressInstallationProbe,
   attemptObservation?: CommunityIngressAttemptObservation,
   requestTimeoutMs = 5000,
+  primaryPeer?: string,
 ) {
   if (attemptObservation) {
     attemptObservation.tlsEstablished = false;
@@ -1033,6 +1071,8 @@ export async function inspectCommunityIngress(
     attemptObservation.emptyBootResponse = false;
   }
   if (throughIngress) requireCanonicalTrust(ingress);
+  if (primaryPeer !== undefined)
+    assert(throughIngress && ingress.tls.kind === "hns-primary" && installation, "hns_primary_evidence_required");
   const bytes = throughIngress
     ? ingress.tls.kind === "local-fixture-ca"
       ? await readFile(
@@ -1057,6 +1097,7 @@ export async function inspectCommunityIngress(
     const req = request(
       {
         hostname: "127.0.0.1",
+        ...(primaryPeer !== undefined ? { agent: false as const } : {}),
         port: throughIngress ? ingress.httpsPort : Number(url.port),
         servername: throughIngress
           ? new URL(ingress.origin).hostname
@@ -1074,6 +1115,17 @@ export async function inspectCommunityIngress(
         signal,
       },
       (res) => {
+        if (primaryPeer !== undefined) {
+          // The opened leaf already passed the SAN and SPKI checks. Bind this
+          // exact challenge to its DER bytes as well as canonical TLS trust.
+          const socket = res.socket as TLSSocket;
+          const cert = socket.getPeerX509Certificate();
+          if (!socket.authorized || socket.getProtocol() !== "TLSv1.3" || !cert ||
+              hash(cert.raw) !== primaryPeer || res.statusCode !== 200 || res.headers.location !== undefined) {
+            req.destroy(new Error("hns_primary_readback_failed"));
+            return;
+          }
+        }
         if (attemptObservation) {
           attemptObservation.tlsEstablished = true;
           attemptObservation.httpStatus = res.statusCode ?? null;
