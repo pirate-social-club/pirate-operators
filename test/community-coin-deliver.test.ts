@@ -6,7 +6,7 @@ import { ContractFunctionZeroDataError, BaseError, ContractFunctionRevertedError
 import { Chain, serverWallet, wei } from "../packages/community-coin/chain.ts";
 import { networks, rewardsAbi } from "../packages/community-coin/network.ts";
 
-const at = (n: number) => `0x${n.toString(16).padStart(40, "0")}` as Address, send = { id: "0x01" as Hex, n: 0, member: at(10), to: at(11), coins: 5, state: "open" as const };
+const at = (n: number) => `0x${n.toString(16).padStart(40, "0")}` as Address, send = { id: "0x01" as Hex, epoch: 0, n: 0, member: at(10), to: at(11), coins: 5, maxSigned: 5, state: "open" as const };
 /** Sending fails with `error`; the payment shows from the look number `shows` on. */
 async function delivery(t: TestContext, { error = new Error("Nonce too low. Expected >= 17, got 16"), shows = Infinity, ether = 10n ** 18n, refuses = false, stops = Infinity } = {}) {
   t.mock.timers.reset(); t.mock.timers.enable({ apis: ["setTimeout"] });

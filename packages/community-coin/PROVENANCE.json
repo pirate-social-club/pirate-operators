@@ -49,7 +49,7 @@
       "source": "test/program/deliver.test.ts",
       "sourceSha256": "de46cd14372d1f63bbb3dc6e6a890176d351cc670a452c81725d5753faeff716",
       "destination": "test/community-coin-deliver.test.ts",
-      "sha256": "e2f6d265c0d77479253bd7c1faeb8de5d8070db7297f51dc93ac857979258fd4"
+      "sha256": "f26ab36fe62727e8eb2a919e3fd5793c89dc4d3a598dfa5b8355b619123c7520"
     },
     {
       "source": "test/program/funds.test.ts",
