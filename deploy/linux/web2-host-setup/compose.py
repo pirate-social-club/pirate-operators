@@ -45,11 +45,19 @@ def checked_primary(reply, choices):
 
 
 class ComposeSteps(WriterSteps):
+    def opened_folder(self):
+        opened = Path(self.c["returning"]["directory"])
+        try:
+            info = opened.lstat()
+        except FileNotFoundError:
+            return None
+        require(stat.S_ISDIR(info.st_mode) and opened.resolve() == opened and not info.st_mode & 0o077, "return_folder_unsafe")
+        return opened
+
     def returned(self):
         """Put an opened copy in place before setup makes any key of its own."""
-        opened = Path(self.c["returning"]["directory"])
-        info = opened.lstat() if os.path.lexists(opened) else None
-        require(info and stat.S_ISDIR(info.st_mode) and opened.resolve() == opened and not info.st_mode & 0o077, "return_folder_unsafe")
+        opened = self.opened_folder()
+        require(opened is not None, "return_folder_unsafe")
         require(self.h.interactive(), "return_needs_a_terminal")  # A script must not be able to confirm this.
         # It can take half an hour, so it is looked at before anybody answers and before the copy is in place.
         if "services" in self.c and self.writer_here(self.services()):
@@ -102,7 +110,7 @@ class ComposeSteps(WriterSteps):
                 "thisRelease": warn["thisRelease"],
                 **({k: warn[k] for k in ("copyReleaseSha256", "thisReleaseSha256") if k in warn}),
             }), flush=True)
-        return {**done, "chosen": self.c.get("hnsHostname")}
+        return {**done, "chosen": self.c.get("hnsHostname"), "opened": dict(self.c["returning"])}
 
     def placement(self, result):
         """Check both a fresh answer before saving it and a resumed step before deleting the copy."""
@@ -137,10 +145,23 @@ class ComposeSteps(WriterSteps):
                           "next": " ".join(said) or "The community had no Handshake or .eth name."}), flush=True)
 
     def remove_opened(self):
-        """It holds every key in the clear. What is needed of it is in place now."""
-        opened = Path(self.c["returning"]["directory"])
-        if os.path.lexists(opened):
-            shutil.rmtree(opened)
+        """A later delivery can reuse the same folder while setup is paused."""
+        opened = self.opened_folder()
+        placed = self.done["returned"].get("opened")
+        if opened is None and placed is None:
+            return  # An older record without a directory can resume only after cleanup.
+        require(placed == self.c["returning"], "choices_changed")
+        if opened is None:
+            return
+        try:
+            fd = os.open(opened / "copy-sha256", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with open(fd, "rb") as marker:
+                require(stat.S_ISREG(os.fstat(fd).st_mode), "community_return_other_copy")
+                digest = placed["copySha256"].encode()
+                require(marker.read(66) in (digest, digest + b"\n"), "community_return_other_copy")
+        except OSError:
+            raise Stop("community_return_other_copy")
+        shutil.rmtree(opened)
 
     def permit_return(self):
         return self.node("web2-host-compose-cli.ts", "--action", "return-permit", "--request", self.request("return-permit", {
