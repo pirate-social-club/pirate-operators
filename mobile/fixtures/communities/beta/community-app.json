@@ -1,0 +1,41 @@
+{
+  "schema": "pirate.community-app-input/1",
+  "communityId": "0x2222222222222222222222222222222222222222222222222222222222222222",
+  "canonicalOrigin": "https://beta.example.net",
+  "sourceCommit": "5f686caf7f87669ad3b0fda1333cd3aa5b2b32f9",
+  "displayName": "@Harbor's Echo & Beats",
+  "shortName": "?Harbor's",
+  "ios": {
+    "bundleId": "net.example.harbor.listener",
+    "marketingVersion": "0.2.0",
+    "buildNumber": 4
+  },
+  "android": {
+    "applicationId": "net.example.harbor.listener",
+    "versionName": "0.2.0",
+    "versionCode": 4
+  },
+  "branding": {
+    "accentHex": "#0EA5E9",
+    "backgroundHex": "#091018",
+    "surfaceHex": "#111C2A",
+    "foregroundHex": "#F8FAFC",
+    "iconPath": "icon-1024.png",
+    "adaptiveBackgroundHex": "#091018"
+  },
+  "legal": {
+    "supportUrl": "https://beta.example.net/help",
+    "privacyPolicyUrl": "https://beta.example.net/privacy",
+    "termsUrl": "https://beta.example.net/terms"
+  },
+  "features": {
+    "songsListener": true,
+    "publicVideo": false,
+    "live": false,
+    "study": false,
+    "karaoke": false,
+    "dance": false,
+    "wallet": false,
+    "rewards": false
+  }
+}

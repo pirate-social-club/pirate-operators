@@ -1,0 +1,9 @@
+<resources>
+    <string name="community_name" translatable="false" formatted="false">{{PIRATE_DISPLAY_NAME_XML}}</string>
+    <string name="short_name" translatable="false" formatted="false">{{PIRATE_SHORT_NAME_XML}}</string>
+    <color name="accent">{{PIRATE_ACCENT_HEX}}</color>
+    <color name="background">{{PIRATE_BACKGROUND_HEX}}</color>
+    <color name="surface">{{PIRATE_SURFACE_HEX}}</color>
+    <color name="foreground">{{PIRATE_FOREGROUND_HEX}}</color>
+    <color name="adaptive_background">{{PIRATE_ADAPTIVE_BACKGROUND_HEX}}</color>
+</resources>

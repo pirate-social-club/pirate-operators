@@ -8,6 +8,10 @@ The current Linux Wizard implements the ordinary HTTPS pilot. Its next installed
 
 This is testnet software for disposable data. Nothing here is production qualified, backup/restore is unavailable in the pilot profile, and selected-host acceptance remains open even where source and hosted CI are green. Do not use real funds, production credentials, mainnet chain IDs, or irreplaceable content.
 
+## Try your community on Android
+
+Follow the [Android launch guide](mobile/README.md) to check your tools, install a separate test app and build a signed Songs listener with its own download and update page. With the SDK set up, run `sh mobile/android test https://music.example.org --out ../trial` from this checkout using your own community address. [Release builders](docs/mobile/community-app-launch-guide.md) can provide a standalone ZIP.
+
 ## Repository layout
 
 - `apps/web` — Solid community client and static/IPFS release tooling.

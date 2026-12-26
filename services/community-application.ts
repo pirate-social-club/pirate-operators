@@ -56,6 +56,7 @@ import { runningDeliveryConfiguration } from "./running-deliveries.ts";
 import { canonicalPath, communityPinSourcePath } from "../packages/recognition/canonical-protocol.ts";
 import { withKaraokeRequestSession } from "./karaoke-request-session.ts";
 import { communityInstallFile } from "./community-install-files.ts";
+import { communityMobileAuthApi } from "./community-mobile-auth.ts";
 import { communityNotificationsApi } from "./community-notifications.ts";
 import { lastPrizeWallets, prizeWallets, rememberPrizeWallets } from "./community-account-block.ts";
 import { removeEarlyPins } from "./early-pin-removal.ts";
@@ -416,6 +417,8 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold
   PIRATE_NAMES_PROXY_CONFIG_JSON?: string;
   /** Optional Ed25519 private signing key PEM for the same-origin `.pirate` handle claim proxy. */
   PIRATE_NAMES_PROXY_SIGNING_KEY_PEM?: string;
+  /** Optional Stage 2 registered native mobile clients JSON (unset disables mobile auth and associations -> 404). */
+  MOBILE_APP_CLIENTS_JSON?: string;
 }
 export interface CommunityDependencies {
   deployment?: CommunityDeploymentProfile;
@@ -1693,6 +1696,24 @@ async function communityFetchBusiness(
       communityId: deployment.directoryProfile.communityId,
       origin: deployment.origin,
     };
+    const signInAvailable = () => !web2 || supportsOrdinarySignIn(context.origin);
+    const mobileAuthResponse = await communityMobileAuthApi(
+      request,
+      {
+        db: env.DB,
+        context,
+        communityName: env.COMMUNITY_NAME,
+        mobileClientsJson: env.MOBILE_APP_CLIENTS_JSON,
+        signInAvailable: signInAvailable(),
+        verifyLogin: ports.verifyLogin,
+        now: ports.now,
+      },
+      security,
+    );
+    if (mobileAuthResponse) {
+      mobileAuthResponse.headers.set("server-timing", timing.header());
+      return mobileAuthResponse;
+    }
     const publicReads = ports.publicReads ?? {
       client: megaethReadClient(undefined, deployment.rpcUrl),
       profile: publicPostsProfile(deployment),
@@ -1858,7 +1879,6 @@ async function communityFetchBusiness(
         return response;
       }
     }
-    const signInAvailable = () => !web2 || supportsOrdinarySignIn(context.origin);
     // Owner-only publishing has no creator connection; its service is never
     // contacted for status or capabilities under that policy.
     const creatorAvailable = async (known?: CommunityConfig) => {
