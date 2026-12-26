@@ -85,7 +85,7 @@ import {
 import { startHostedAnvil } from "./fixtures/hosted-anvil.ts";
 import { availablePorts } from "./fixtures/linux-web2-installation.ts";
 import { pairBrowser } from "./fixtures/wizard-pairing.ts";
-import { firstPublish, installEnsPage } from "./fixtures/web2-upgrade-ens.ts";
+import { firstPublish, installEnsPage, installedPages, setupPage } from "./fixtures/web2-upgrade-ens.ts";
 import { shipRelease } from "./fixtures/web2-synthetic-shipment.ts";
 import {
   QUALIFIED_MIRROR_CID,
@@ -477,7 +477,7 @@ interface SyntheticFixtureOptions {
   restartDeadlineAt?: number;
   appendMigration?: boolean | "live";
   includeSpeechInBackend?: boolean;
-  retainedEns?: boolean;
+  retainedEns?: boolean | "published";
   ensMirrorAdmissionFile?: unknown;
   gzipArchive?: boolean;
   candidateLegacy17Key?: boolean;
@@ -763,7 +763,9 @@ async function createSyntheticFixture(
       checkPeerSha256: "a".repeat(64), identityManifestSha256: "b".repeat(64),
     };
   }
-  const ensMirrorAdmissionFile = opts.retainedEns
+  const ensMirrorAdmissionFile = opts.retainedEns === "published"
+    ? (await setupPage(root, priorPolicyBody, hostIssuer.trust, hostIssuer.privateKey, COMMUNITY_ID, priorBootstrapBody)).file
+    : opts.retainedEns
     ? await installEnsPage(root, priorPolicyBody, hostIssuer.trust, hostIssuer.privateKey,
         COMMUNITY_ID, GEN1_SOURCE_HEAD, QUALIFIED_MIRROR_CID)
     : opts.ensMirrorAdmissionFile;
@@ -3365,6 +3367,38 @@ describe("Web2 owner upgrade approval", () => {
     assert.equal(view.approveBeforeMs, restartDeadlineAt);
     await assert.rejects(loadUpgradeReview({ ...cfg, shipmentSha256: "0".repeat(64) }, () => BASE_TIME), /web2_upgrade_approval_release_digest_mismatch/);
     await assert.rejects(loadUpgradeReview(cfg, () => restartDeadlineAt), /web2_upgrade_approval_expired/);
+  });
+
+  it("reviews a second ENS page while the installed page stays published", async t => {
+    const fx = await createSyntheticFixture({ retainedEns: "published", listener: { prior: true, candidate: "listed" } });
+    t.after(() => fx.cleanup());
+    const pages = await installedPages(join(fx.serviceDir, "service-secrets/backend.json"), COMMUNITY_ID);
+    const { approval: _approval, primaryBuild, pairedBuild: _paired, signingAdmissionsFile: _admissions, ...rest } = fx.config;
+    const shipped = await shipRelease(join(fx.root, "shipment"), {
+      ...primaryBuild, sourceHead: GEN2_SOURCE_HEAD, sourceTree: CANDIDATE_TREE, imageId: CANDIDATE_IMAGE_ID,
+      root: fx.candidateReleaseRoot, fileModesDigest: fx.approvalBody.fileModesDigest, lockfiles: fx.approvalBody.lockfiles,
+    });
+    const config = { ...rest, release: { ...shipped, restartDeadlineAt: BASE_TIME + 60_000 } };
+    const plain = join(fx.root, "plain.json");
+    await writePrivateFile(plain, JSON.stringify({ ...config, outputs: { outputDirectory: join(fx.root, "plain") } }));
+    const site = await prepareWeb2UpgradeCandidate(plain, { now: () => BASE_TIME });
+    const unchanged = await readPrivateJSON<Web2UpgradeSigningRequest>(site.outputPaths.signingRequestFile);
+    assert.equal(unchanged.successorPolicyBody.ensMirrorAdmissionSha256, fx.priorPolicyBody.ensMirrorAdmissionSha256);
+    assert.equal(await pages.journal(), pages.before);
+    const b = await setupPage(fx.root, fx.priorPolicyBody, fx.hostIssuer.trust, fx.hostIssuer.privateKey,
+      COMMUNITY_ID, unchanged.successorBootstrapBody, true);
+    const candidate = { ...rest.candidate, ensMirrorAdmission: { file: b.file, sha256: b.sha256 } };
+    await writePrivateFile(fx.configFile, JSON.stringify({ ...config, candidate }));
+    const { cfg: { expectedTrustPublicKeySha256: _key, ...approval }, request, outcome } = await open(fx);
+    const { view } = await loadUpgradeReview({ ...approval, shipmentSha256: shipped.shipmentSha256 }, () => BASE_TIME);
+    assert.match(view.changes.find(row => row.label === "ENS page")?.text ?? "", /community-test\.eth.*Publish/);
+    const next = request.successorPolicyBody;
+    assert.equal(next.ensMirrorAdmissionSha256, b.sha256);
+    assert.equal(next.graph.applicationBindings.find(row => row.name === "COMMUNITY_MIRRORS_JSON")?.text, JSON.stringify([pages.a, b.rootCid]));
+    const operation = await readPrivateJSON<Web2UpgradeOperationConfiguration>(outcome.outputPaths.operationConfigFile);
+    assert.equal(operation.ensMirrorAdmissionFile, b.file);
+    assert.equal(await pages.journal(), pages.before);
+    assert.deepEqual(pages.provider.calls, []);
   });
 
   // How adding a name could go wrong:

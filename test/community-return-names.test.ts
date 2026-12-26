@@ -15,6 +15,7 @@ import test, { type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { base36 } from "multiformats/bases/base36";
 import { CID } from "multiformats/cid";
+import { create as digest } from "multiformats/hashes/digest";
 import { identity } from "multiformats/hashes/identity";
 import { createWeb2EnsMirrorSetup, type EnsMirrorRenewalTickResult } from "../apps/community-wizard/server/web2-ens-mirror.ts";
 import type { EnsListenerProvider } from "../apps/community-wizard/server/web2-ens-mirror-admission.ts";
@@ -22,6 +23,7 @@ import { acquireOperation, hash, processIdentity } from "../deploy/linux/backend
 import { placeCommunityReturn } from "../deploy/linux/community-return-files.ts";
 import { copiedNames, returnedRedirect } from "../deploy/linux/community-return-names.ts";
 import { canonicalDigest, signRecord, type SignedRecord } from "../deploy/linux/installed-records.ts";
+import { extractConfiguredMirrors } from "../deploy/linux/web2-state-preserving-upgrade.ts";
 import { startPublicIngress } from "../deploy/linux/public-ingress.ts";
 import { openInstalledCommunityEnsMirror, readAdmittedCar, readSignedWeb2EnsMirrorAdmission } from "../deploy/linux/web2-ens-mirror.ts";
 import { hostEnsMirror } from "../deploy/linux/web2-host-ens-mirror.ts";
@@ -289,10 +291,14 @@ test("a name that would be missing, or needs a new record, is said before anybod
 const returns = ["created", "explicit", "custody", "archive", "pending", "rpc", "missing key", "second return",
   "old digest", "new digest", "old signature", "conflict", "label", "new archive", "published receipt"] as const;
 
-async function returnPublished(t: TestContext, change: typeof returns[number]) {
-  const { at, request, trust, rootCid, files } = await ensHost(t);
+const upgrades = ["two returns", "key missing", "lost switch", "third target", "damaged A", "changed custody",
+  "unconfirmed A", "missing signed policy", "different receipt", "unlisted A"] as const;
+
+async function returnPublished(t: TestContext, change: typeof returns[number], upgrade?: typeof upgrades[number]) {
+  const { at, request, trust, rootCid, files, packer } = await ensHost(t);
   const label = "pirate-" + installationId, explicit = change === "explicit";
-  const { calls, fetcher, dropReply, fault } = syntheticProvider(rootCid, rootCid, label, !explicit);
+  const provider = syntheticProvider(rootCid, rootCid, label, !explicit);
+  const { calls, fetcher, dropReply, fault } = provider;
   const selection = { communityId, origin }, opened = at("opened");
   const put = async (file: string, value: unknown) => {
     await mkdir(dirname(file), { recursive: true, mode: 0o700 });
@@ -307,6 +313,7 @@ async function returnPublished(t: TestContext, change: typeof returns[number]) {
   const bootstrap = { schema: "pirate.linux-web2-bootstrap-release/1", root: request.release, sourceHead, files,
     artifactDigest: "0x" + canonicalDigest(files), sourceDigest: "0x" + canonicalDigest({}) };
   const custody = { publisher: "0x" + "1".repeat(40), keyReference: "publisher", generation: 1 };
+  const bytesB = "second archive", b = CID.createV1(0x70, digest(0x12, Buffer.from(hash(bytesB), "hex"))).toString();
   const policy = async (admissionFile: string, round: number) => sign({
     schema: "pirate.web2-runtime-binding-policy/1", installationId, origin, generation: 1,
     publisherCustody: round && change === "custody" ? { ...custody, generation: 2 } : custody,
@@ -323,22 +330,22 @@ async function returnPublished(t: TestContext, change: typeof returns[number]) {
   const self = await processIdentity(process.pid);
   assert(self);
   let now = 1_800_000_000, connected = true;
-  async function open(signed: typeof old, admissionFile: string, phase: string) {
+  async function open(signed: typeof old, admissionFile: string, phase: string, nextPage = false) {
     await mkdir(at(phase), { mode: 0o700 });
     const lease = await acquireOperation(at(phase), phase, installationId, {}, self!.pidNamespace);
     const tick = Promise.withResolvers<EnsMirrorRenewalTickResult>();
     const mirror = await openInstalledCommunityEnsMirror(at("state/wizard"), { policy: signed, trust, lease }, {
       admissionFile, canonicalIngress: { port: 443, caFile: at("unused") }, fetcher, clock: () => now,
       renewal: { onTick: tick.resolve }, clientBootstrapTransport: async () => Response.json({
-        schema: "pirate.community-client-config/1", canonicalOrigin: origin, communityId, mirrors: [rootCid] }),
+        schema: "pirate.community-client-config/1", canonicalOrigin: origin, communityId, mirrors: extractConfiguredMirrors(signed.body.graph) }),
     }, {
       status: async () => connected ? { generation: 1, savedAt: now, check: { checkedAt: now },
         observation: { outcome: "ok", checkedAt: now } } : null,
       async useToken(use) { assert(connected); return use("synthetic-token"); },
     });
     assert(mirror);
-    return { ...mirror, tick: tick.promise, publish: () => mirror.setup.act("ens-publish", {
-      confirmPublish: true, expectedEns: ENS, expectedRootCid: rootCid, expectedCarSha256: hash("invented archive"),
+    return { ...mirror, tick: tick.promise, publish: (confirmPublish = true) => mirror.setup.act("ens-publish", {
+      confirmPublish, expectedEns: ENS, expectedRootCid: nextPage ? b : rootCid, expectedCarSha256: hash(nextPage ? bytesB : "invented archive"),
     }, selection) };
   }
   await put(at("state/wizard/web2-wizard-original.json"), { schema: "pirate.web2-wizard-original/1", revision: 1,
@@ -346,7 +353,7 @@ async function returnPublished(t: TestContext, change: typeof returns[number]) {
   const first = await open(old, page.admissionFile, "first");
   assert.equal((await first.publish()).state, "published");
   assert.equal(calls.filter(call => call === "key/gen").length, explicit ? 0 : 1);
-  if (change === "pending") {
+  if (change === "pending" || upgrade === "unconfirmed A") {
     dropReply();
     assert.equal((await first.publish()).state, "unavailable");
   }
@@ -358,6 +365,127 @@ async function returnPublished(t: TestContext, change: typeof returns[number]) {
   db.prepare("INSERT INTO native_application_original VALUES(1,?,?)").run("d".repeat(64),
     JSON.stringify({ record: { body: { draft: { enrollment: { communityId } } } } }));
   db.close();
+  if (upgrade) {
+    // The installed site moved to B without changing its page. The original
+    // issuer records and both archives have to survive the loss of that site.
+    const signedA = await sign(bootstrap);
+    if (upgrade !== "missing signed policy") await put(at("keys/signed/binding-policy.json"), old);
+    await put(at("keys/signed/bootstrap.json"), signedA);
+    const headB = "b".repeat(40), packB = packer.replace(rootCid, b).replace(hash("invented archive"), hash(bytesB))
+      .replace("invented archive", bytesB);
+    const inventory = JSON.stringify({ version: "2.0.0", sourceCommit: headB });
+    await writeFile(at("release/listener/pack-listener.mjs"), packB);
+    await writeFile(at("release/listener/inventory.json"), inventory);
+    const filesB = { "listener/pack-listener.mjs": hash(packB), "listener/inventory.json": hash(inventory) };
+    const release = { ...bootstrap, files: filesB, artifactDigest: "0x" + canonicalDigest(filesB), sourceHead: headB };
+    await put(request.bootstrap, release);
+    old = await sign({ ...old.body, generation: 2, bootstrapArtifactDigest: release.artifactDigest });
+    let file = page.admissionFile;
+    provider.nextArchive(b);
+    for (let round = 1; round <= (upgrade === "two returns" ? 2 : 1); round++) {
+      if (round === 1) await put(at("opened/setup/public/identities.json"), { hostname, communityId });
+      else {
+        await mkdir(opened, { mode: 0o700 });
+        await rename(at("setup"), join(opened, "setup"));
+        // No evidence from an older placement may be needed on the next one.
+        await rm(at("state/returned"), { recursive: true });
+      }
+      const original = at("state/wizard/ens-mirror/web2-ens-mirror-original.json");
+      if (upgrade === "different receipt") {
+        const changed = JSON.parse(await journal());
+        changed.published.carSha256 = "f".repeat(64);
+        await put(original, changed);
+      }
+      const before = await journal();
+      calls.length = 0;
+      await put(at("state/service/service-secrets/backend.json"), { bindingPolicy: old, ensMirrorAdmissionFile: file });
+      await put(at("state/service/web2-local-installation.json"), { release: await sign(release) });
+      for (const root of ["keys", "state"]) await rename(at(root), join(opened, root));
+      const names = await copiedNames(opened);
+      const { choice } = await setup(at("run"), { names });
+      assert.deepEqual(choice.ensKey, { label, ipns: providerKey });
+      for (const path of ["state/maintenance", "state/data", "state/plans", "state/service", "state/wizard", "keys", "setup/public"])
+        await mkdir(at(path), { recursive: true, mode: 0o700 });
+      await placeCommunityReturn({ opened, copySha256: String(round).repeat(64), state: at("state"), keys: at("keys"), setup: at("setup") });
+      await rm(opened, { recursive: true });
+      await mkdir(request.directory, { mode: 0o700 });
+      if (upgrade === "damaged A") {
+        const folder = dirname(page.admissionFile).split("/").at(-1)!;
+        await writeFile(at("state/returned/keys/ens/" + folder + "/page/car/site.car"), "changed");
+      }
+      const next = await prepareHostEns({ ...request, ...choice }, input => hostEnsName(input, async () => ({ kind: "ipns", ipns: providerKey })));
+      assert(next.state === "ready" && next.rootCid === b);
+      file = next.admissionFile;
+      const admissionSha256 = hash(await readFile(file));
+      const returning = { state: at("state"), keys: at("keys"), bootstrap: release,
+        durableScope: old.body.graph.durableScope, publisherCustody: custody };
+      const reviewed = await hostEnsMirror({ mirrors: [b], admissionFile: file, admissionSha256, trust,
+        installationId, origin, communityId, sourceHead: headB, ...{ returning } });
+      assert(reviewed);
+      const mirrors = upgrade === "unlisted A" ? [b] : reviewed.mirrors;
+      const current = await sign({ ...old.body, generation: 1, hostFingerprint: String(round + 1).repeat(64),
+        publisherCustody: upgrade === "changed custody" ? { ...custody, generation: 2 } : custody,
+        graph: { ...old.body.graph, applicationBindings: [{ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify(mirrors) }] },
+        ensMirrorAdmissionSha256: admissionSha256,
+        ...("previous" in reviewed ? { ensPrevious: reviewed.previous } : {}) } as Web2RuntimeBindingPolicy);
+      await put(at("keys/signed/binding-policy.json"), current);
+      await put(at("keys/signed/bootstrap.json"), await sign(release));
+      await put(at("provision.json"), { bindingPolicyBody: current.body, bootstrapBody: release, ensMirrorAdmissionFile: file });
+      const permit = () => permitHostReturn({ state: at("state"), plans: at("state/plans"), issuerDir: request.issuerDir, provision: at("provision.json") });
+      await permit();
+      await permit();
+      assert.equal(await journal(), before);
+      assert.deepEqual(calls, []);
+      fault.missingKey = upgrade === "key missing";
+      now += DAY * 3;
+      connected = false;
+      const site = await open(current, file, "returned-" + round, true);
+      assert.equal((await site.setup.read(selection)).storageReady, false);
+      connected = true;
+      await site.setup.act("ens-refresh", {}, selection);
+      await assert.rejects(site.publish(false), /confirmation_required/);
+      site.start();
+      const renewal = await site.tick;
+      await site.close();
+      if (!["two returns", "lost switch", "third target"].includes(upgrade)) {
+        assert.notEqual(renewal.outcome, "renewed");
+        const again = await open(current, file, "held", true);
+        const result = await again.publish().catch((e: Error) => e.message);
+        await again.close();
+        assert(typeof result === "string" ? /ens_mirror_/.test(result) : result.state === "unavailable");
+        assert.deepEqual(calls, upgrade === "key missing" ? ["key/list", "key/list"] : []);
+        if (upgrade !== "key missing") assert.equal(await journal(), before);
+        return;
+      }
+      assert.equal(renewal.outcome, "renewed", JSON.stringify(renewal));
+      assert.deepEqual(new Set(mirrors), new Set([rootCid, b]));
+      assert.equal(provider.target(), "/ipfs/" + rootCid);
+      assert.equal(JSON.parse(await journal()).publicationPin, JSON.parse(before).publicationPin);
+      assert.deepEqual(calls.filter(call => call === "name/publish" || call === "key/gen"), ["name/publish"]);
+      old = current;
+    }
+    if (upgrade === "third target") fault.targetOnImport = CID.createV1(0x70, digest(0x12, Buffer.from(hash("other"), "hex"))).toString();
+    if (upgrade === "lost switch") dropReply();
+    const owner = await open(old, file, "owner", true);
+    const result = await owner.publish();
+    await owner.close();
+    const success = upgrade === "two returns";
+    assert.equal(result.state, success ? "published" : "unavailable");
+    const writes = () => calls.filter(call => call === "name/publish" || call === "key/gen").length;
+    const count = upgrade === "third target" ? 1 : 2;
+    assert.equal(writes(), count);
+    const saved = JSON.parse(await journal());
+    assert.equal(saved.published.rootCid, success ? b : rootCid);
+    if (upgrade === "lost switch") assert(saved.transition.pending);
+    now += 3 * DAY;
+    const restart = await open(old, file, "restart", true);
+    const tick = await restart.setup.renewIfDue();
+    await restart.close();
+    assert.equal(tick.outcome, success ? "renewed" : "skipped");
+    assert.equal(writes(), count + Number(success));
+    assert.equal(provider.target(), "/ipfs/" + (fault.targetOnImport || b));
+    return;
+  }
   let file = page.admissionFile;
   for (let round = 1; round <= (change === "second return" ? 2 : 1); round++) {
     if (round === 2) {
@@ -468,3 +596,7 @@ async function returnPublished(t: TestContext, change: typeof returns[number]) {
 
 for (const change of returns)
   test("installed ENS same-release return with " + change, t => returnPublished(t, change));
+
+
+for (const upgrade of upgrades)
+  test("installed ENS page return after site upgrade with " + upgrade, t => returnPublished(t, "created", upgrade));

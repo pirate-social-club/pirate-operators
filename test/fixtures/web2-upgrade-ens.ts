@@ -4,6 +4,9 @@ import { join } from "node:path";
 import { CID } from "multiformats/cid";
 import { create as digest } from "multiformats/hashes/digest";
 import type { Hex } from "viem";
+import { canonical } from "../../packages/community/common.ts";
+import { hostEnsFolder } from "../../deploy/linux/web2-host-ens-setup.ts";
+import type { Web2BootstrapRelease } from "../../deploy/linux/installed-release.ts";
 import { hash } from "../../deploy/linux/backend-state.ts";
 import { canonicalDigest, readPrivateJSON, signRecord, type SignedRecord, type TrustAnchor } from "../../deploy/linux/installed-records.ts";
 import { openInstalledCommunityEnsMirror } from "../../deploy/linux/web2-ens-mirror.ts";
@@ -119,4 +122,77 @@ export async function firstPublish(backendFile: string, communityId: Hex, rootCi
       assert.ok(state.published && state.pendingWrite && !state.pendingWrite.first);
     },
   };
+}
+
+// Installed setup layout. A missing pin, swapped key, different archive,
+// unconfirmed write or third target must never amount to approval of page B.
+export async function setupPage(root: string, policy: Web2RuntimeBindingPolicy, trust: TrustAnchor,
+  signingKey: Uint8Array, communityId: Hex, release: Web2BootstrapRelease, next = false) {
+  const { installationId, origin } = policy;
+  const bytes = next ? "next archive" : archive;
+  const rootCid = CID.createV1(0x70, digest(0x12, Buffer.from(hash(bytes), "hex"))).toString();
+  const ensConfig = { ens, rpcUrl: "https://ens-rpc.example", keyLabel: "pirate-" + installationId,
+    allowCreate: !next, ...(next ? { expectedIpns: ipns } : {}) };
+  const dir = join(root, "keys/ens", hostEnsFolder(ensConfig, origin, communityId, release));
+  const carFile = join(dir, "page/car/site.car"), file = join(dir, "admission.json");
+  await mkdir(join(dir, "page/car"), { recursive: true, mode: 0o700 });
+  await writeFile(carFile, bytes, { mode: 0o600 });
+  const receipt = { schema: "pirate.listener-offline-check/1", canonicalOrigin: origin, expectedCommunityId: communityId,
+    sourceCommit: release.sourceHead, rootCid, carSha256: hash(bytes), releaseManifestSha256: hash("manifest " + bytes) };
+  const signed = signRecord({ schema: "pirate.web2-ens-mirror-admission/1", installationId, canonicalOrigin: origin,
+    carFile, receipt, ensConfig }, trust, signingKey);
+  const text = canonical(signed) + "\n";
+  await writeFile(file, text, { mode: 0o600 });
+  if (!next) {
+    policy.ensMirrorAdmissionSha256 = hash(text);
+    policy.graph.applicationBindings.push({ name: "COMMUNITY_MIRRORS_JSON", text: JSON.stringify([rootCid]) });
+  }
+  return { file, sha256: hash(text), rootCid, carFile };
+}
+
+export async function installedPages(backendFile: string, communityId: Hex) {
+  const backend = () => readPrivateJSON<{
+    installationId: string; controlDirectory: string; wizardDirectory: string; trust: TrustAnchor;
+    bindingPolicy: SignedRecord<Web2RuntimeBindingPolicy>; ensMirrorAdmissionFile: string;
+    bootstrap: SignedRecord<Web2BootstrapRelease>; canonicalIngress: { port: number; caFile: string };
+  }>(backendFile, 16 * 1024 ** 2);
+  const prior = await backend(), dir = join(prior.wizardDirectory, "ens-mirror");
+  const signed = join(prior.ensMirrorAdmissionFile, "../../../signed");
+  await mkdir(signed, { recursive: true, mode: 0o700 });
+  await writeFile(join(signed, "binding-policy.json"), JSON.stringify(prior.bindingPolicy), { mode: 0o600 });
+  await writeFile(join(signed, "bootstrap.json"), JSON.stringify(prior.bootstrap), { mode: 0o600 });
+  await mkdir(dir, { recursive: true, mode: 0o700 });
+  await writeFile(join(dir, "filebase-ipns.token"), "synthetic-token", { mode: 0o600 });
+  const path = join(dir, "web2-ens-mirror-original.json"), journal = () => readFile(path, "utf8");
+  const [a] = extractConfiguredMirrors(prior.bindingPolicy.body.graph);
+  const provider = syntheticProvider(a!, older, "pirate-" + prior.installationId, true);
+  let now = 1_800_000_000;
+  async function act(action: "publish" | "renew" | "decline", b?: string) {
+    const service = await backend(), policy = service.bindingPolicy, origin = policy.body.origin;
+    const control = await acquireWeb2ServiceControl(service.controlDirectory, service.installationId);
+    try {
+      const mirror = await openInstalledCommunityEnsMirror(service.wizardDirectory, { policy, trust: service.trust, lease: control.lease }, {
+        admissionFile: service.ensMirrorAdmissionFile, canonicalIngress: service.canonicalIngress,
+        fetcher: provider.fetcher, clock: () => now,
+        clientBootstrapTransport: async () => Response.json({ schema: "pirate.community-client-config/1",
+          canonicalOrigin: origin, communityId, mirrors: extractConfiguredMirrors(policy.body.graph) }),
+      });
+      assert(mirror);
+      try {
+        if (action === "renew") {
+          now += 86_400;
+          return (await mirror.setup.renewIfDue()).outcome;
+        }
+        return (await mirror.setup.act("ens-publish", { confirmPublish: action === "publish", expectedEns: ens,
+          expectedRootCid: b ?? a, expectedCarSha256: b ? hash("next archive") : carSha256 }, { communityId, origin })).state;
+      } finally { await mirror.close(); }
+    } finally { await control.closeControl(); }
+  }
+  assert.equal(await act("publish"), "published");
+  assert.equal(provider.target(), "/ipfs/" + a);
+  const before = await journal();
+  assert.equal(JSON.parse(before).createdIpns, ipns);
+  assert.ok(JSON.parse(before).publicationPin);
+  provider.calls.length = 0;
+  return { a, provider, act, before, journal, prior, path };
 }
