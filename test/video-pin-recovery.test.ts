@@ -305,6 +305,33 @@ for (const replaced of [true, false])
     assert.deepEqual([f.provider.adds, f.provider.removals, f.provider.retained], [1, 1, false]);
   });
 
+// One shared file can make the wrong bucket appear to be the original. Its
+// negative lookup must never count as removal of the video from the original.
+for (const mixed of [false, true])
+  test(`restoring a confirmed video with one shared root and the ${mixed ? "wrong" : "original"} bucket`, async (t) => {
+    const f = await setup(t);
+    assert.equal((await f.run()).status, 200);
+    const { vault, run } = await comeBack(t, f, false);
+    const [shared] = f.provider.kept;
+    assert.ok(shared && shared !== cid);
+    f.provider.elsewhere = shared;
+    assert.equal(f.provider.retained, true);
+    if (mixed) {
+      const result = await save(vault, "wrong-bucket", null);
+      if (result.state === "saved") {
+        const removal = await run(true);
+        t.diagnostic(JSON.stringify({ status: removal.status, result: await removal.json(),
+          originalRetained: f.provider.retained, removals: f.provider.removals }));
+      }
+      assert.equal(result.state, "other-bucket");
+      assert.equal(await vault.activeGeneration(), null);
+    }
+    assert.equal((await save(vault, f.provider.accepted, null)).state, "saved");
+    assert.deepEqual(await (await run(true)).json(), { removed: true });
+    assert.deepEqual(await (await run(true)).json(), { removed: true });
+    assert.deepEqual([f.provider.removals, f.provider.retained], [1, false]);
+  });
+
 // Ways to fail: the word of the owner is taken although the token sees the files; the
 // new token gets the number of an old one, so the new bucket is asked to remove an old
 // file; the removal waits for ever, or is noted as if the file were gone; the owner
