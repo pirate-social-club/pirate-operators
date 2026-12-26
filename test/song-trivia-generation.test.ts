@@ -34,6 +34,7 @@ test("source preview and generation both skip empty, weak, untrusted, mismatched
     [], [radio], [{ ...ticket, support: "verified" as const }], [{ ...ticket, songId: 8 }],
     [{ ...ticket, text: "Nice song." }], [radio, { ...ticket, support: "community" as const, votes: 0 }],
     [{ ...ticket, text: ticket.text + " https://example.org" }], [radio, { ...ticket, support: "excluded" as const }],
+    [radio, { ...ticket, support: "verified" as const, votes: -1 }],
     [radio, { ...radio, annotationId: 93 }], [radio, { ...ticket, annotationId: 92 }],
   ]) {
     const batch = { songId: 7, notes };
@@ -48,6 +49,8 @@ test("one batch produces independently verified, playable questions with no priv
     stages.push(request.stage);
     const data = JSON.parse(request.messages[1].content);
     assert.equal(request.response_format.json_schema.strict, true);
+    assert.doesNotMatch(JSON.stringify(request.response_format.json_schema.schema),
+      /"(?:maxItems|minItems|minimum|maximum|exclusiveMinimum)":/u);
     if (request.stage === "write") {
       assert.deepEqual(data.notes.map((n: { id: number }) => n.id), [91, 92]);
       return { questions: [first, second] };
@@ -78,6 +81,18 @@ test("one batch produces independently verified, playable questions with no priv
   assert.equal(previewTrivia({ ...source, existing: [existing[0]] }).maxQuestions, 1);
   const next = { ...ticket, referentId: 88, annotationId: 99, text: ticket.text + " Another fact." };
   assert.equal(previewTrivia({ songId: 7, notes: [next], existing: [...existing, ...existing, existing[0]] }).maxQuestions, 0);
+});
+
+test("line breaks in evidence and short, closely matched choices preserve a usable question", async () => {
+  const text = "  " + ticket.text.replace("it makes", "it\r\n\tmakes") + "  ";
+  const choices = ["To imagine returning home", "To seek a cash refund", "To recall a first trip", "To prove a past trip"];
+  const result = await generateTrivia({ songId: 7, notes: [{ ...ticket, text }] }, async request => {
+    if (request.stage === "write") return { questions: [{ ...first, choices }] };
+    const data = JSON.parse(request.messages[1].content);
+    assert.equal(data.note, ticket.text);
+    return { reason: "ok", answer: "ABCD"[data.choices.indexOf(choices[0])], evidence: first.evidence, explanation };
+  });
+  assert.equal(result.accepted.length, 1);
 });
 
 test("invalid or repetitive siblings never reach a paid solver and do not remove a supported item", async () => {
@@ -138,4 +153,32 @@ test("a lone community result never starts an initial quiz, an empty or broken w
     throw new Error("Uncertain charge");
   }), /Uncertain charge/);
   assert.equal(calls, 1);
+});
+test("community sources need two passes to start, and identical drafts replay with the same option order", async () => {
+  const batch = { songId: 7, notes: [{ ...ticket, support: "community" as const }, radio] };
+  const orders: string[] = [];
+  const solve: Completion = async request => {
+    if (request.stage === "write") return { questions: [first, second] };
+    const { note, choices } = JSON.parse(request.messages[1].content);
+    const a = note === ticket.text;
+    orders.push(choices.join(" "));
+    return {
+      answer: "ABCD"[choices.indexOf(a ? first.choices[0] : second.choices[1])], reason: "ok",
+      explanation: a ? "Keeping the ticket makes the choice a little less final." : "The radio can stand in for a failed phone line.",
+      evidence: a ? first.evidence : second.evidence,
+    };
+  };
+  const one = await generateTrivia(batch, solve);
+  const two = await generateTrivia(batch, solve);
+  assert.equal(one.accepted.length, 2);
+  assert.deepEqual(one, two);
+  assert.deepEqual(orders.slice(0, 2), orders.slice(2));
+  let calls = 0;
+  const failed = await generateTrivia(batch, async request => {
+    ++calls;
+    return request.stage === "write" ? solve(request) :
+      { answer: "reject", reason: "unsupported", evidence: "", explanation: "" };
+  });
+  assert.equal(calls, 2);
+  assert.equal(failed.quiz, undefined);
 });

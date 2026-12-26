@@ -18,7 +18,7 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 const models = [
-  { id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra · Low", maxCents: 54, recommended: true },
+  { id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra · Low", maxCents: 59, recommended: true },
   { id: "mistralai/mistral-5-flash", name: "Mistral 5 Flash", maxCents: 1 },
   { id: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", maxCents: 2 },
 ];

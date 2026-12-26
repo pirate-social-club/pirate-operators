@@ -2,7 +2,7 @@ import { ModelPicker } from "../trivia-model-picker.tsx";
 import { createSignal, Show } from "solid-js";
 import { Button } from "../../design-system.ts";
 import {
-  preferenceError, creditProblem, dailyLimit, dollars, routerCredit,
+  preferenceError, creditProblem, dailyLimit, dollars, routerCredit, songEstimate,
   type RouterCheck, type TriviaPreferences,
 } from "../../../../../packages/community/trivia-settings.ts";
 
@@ -155,7 +155,7 @@ export function TriviaSettings(props: { connection: TriviaConnection }) {
                   <input class={input} value={amount()} inputmode="decimal" disabled={busy()} onInput={e => setAmount(e.currentTarget.value)} />
                 </label>
                 <Show when={dailyLimit(amount()) && selection()?.maxCents}>
-                  {price => <p class="text-sm text-muted-foreground">About {Math.floor(dailyLimit(amount())! / price())} songs</p>}
+                  {price => <p class="text-sm text-muted-foreground">{songEstimate(dailyLimit(amount())!, price())}</p>}
                 </Show>
               </div>
               <Show when={dailyLimit(amount()) && dailyLimit(amount())! >= 10000}>

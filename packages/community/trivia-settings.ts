@@ -23,6 +23,11 @@ export function dollars(cents: number): string {
   return "$" + (cents / 100).toFixed(2);
 }
 
+export function songEstimate(limit: number, price: number) {
+  const count = Math.floor(limit / price);
+  return count === 1 ? "At least 1 song" : "About " + count + " songs";
+}
+
 export function dailyLimit(input: string): number | null {
   input = input.trim();
   if (!/^\d+(?:\.\d{1,2})?$/.test(input)) return null;

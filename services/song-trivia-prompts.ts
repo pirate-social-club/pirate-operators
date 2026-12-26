@@ -47,11 +47,13 @@ const solver = [
 
 export function completionRequest(stage: "write" | "verify", payload: object, limit: number) {
   const writing = stage === "write";
-  const schema = writing ? z.strictObject({ questions: z.array(draft).max(limit) }) : verdict;
+  // Hosts differ on numeric and array bounds. Enforce those locally.
+  const item = draft.extend({ id: z.number(), choices: z.array(z.string()) });
+  const schema = writing ? z.strictObject({ questions: z.array(item) }) : verdict;
   const { $schema, ...shape } = z.toJSONSchema(schema, { target: "draft-7" });
   return {
     stage,
-    max_tokens: writing ? 500 + 450 * limit : 650,
+    max_tokens: writing ? 500 + 450 * limit : 900,
     messages: [
       { role: "system", content: writing ? writer : solver },
       { role: "user", content: JSON.stringify(payload) },

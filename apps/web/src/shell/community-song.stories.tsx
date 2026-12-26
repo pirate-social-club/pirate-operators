@@ -530,7 +530,7 @@ export const TriviaEmptyResult: Story = {
     const page = within(canvasElement);
     await expect(await page.findByText(/Credits may be used even if no question passes/)).toBeVisible();
     await userEvent.click(await page.findByRole("button", { name: "Create quiz" }));
-    await expect(await page.findByText("No question passed the check. This used $0.03.")).toBeVisible();
+    await expect(await page.findByText("Not enough questions passed the check. This used $0.03.")).toBeVisible();
     await expect(page.queryByRole("button", { name: "Create quiz" })).toBeNull();
     await userEvent.click(page.getByText("Done"));
     await expect(page.queryByText("Why does the narrator keep the ticket?")).toBeNull();

@@ -3,7 +3,7 @@ import { ModelPicker } from "../../../web/src/shell/trivia-model-picker.tsx";
 import { Button } from "../design-system.ts";
 import { SetupAlert, SetupField, SetupHeading, SetupShell } from "./setup-shell.tsx";
 import {
-  creditProblem, preferenceError, dailyLimit, dollars, routerCredit,
+  creditProblem, preferenceError, dailyLimit, dollars, routerCredit, songEstimate,
   type RouterCheck, type TriviaPreferences,
 } from "../../../../packages/community/trivia-settings.ts";
 
@@ -254,7 +254,7 @@ export function TriviaSetup(props: TriviaSetupProps) {
                         <SetupField label="Daily limit (USD)" value={amount()} onInput={value => { setAmount(value); clearTransient(); }} inputmode="decimal" disabled={busy()} />
                       </div>
                       <p class="text-sm text-muted-foreground">
-                        {selected()?.maxCents && limit() ? "About " + Math.floor(limit()! / selected()!.maxCents) + " songs" : ""}
+                        {selected()?.maxCents && limit() ? songEstimate(limit()!, selected()!.maxCents) : ""}
                       </p>
                     </div>
                     <Show when={selected() && problem()}>

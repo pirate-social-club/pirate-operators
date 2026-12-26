@@ -195,7 +195,7 @@ export function SongTriviaControls(props: {
     if (result() === "declined") return "OpenRouter declined the key. Check Community setup.";
     if (result() === "full") return "This quiz is already full.";
     const spent = emptyCost();
-    if (spent !== undefined) return "No question passed the check. This used " + dollars(spent) + ".";
+    if (spent !== undefined) return "Not enough questions passed the check. This used " + dollars(spent) + ".";
     if (result() === "added") return "Questions added.";
     if (result() === "created") return "Quiz created.";
     if (result() === "no-source") return "No annotations on Genius yet.";

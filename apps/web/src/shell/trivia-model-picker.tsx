@@ -75,7 +75,7 @@ export function ModelPicker(props: {
                   <span class="min-w-0 break-words">{item.name}
                     <Show when={item.recommended}><span class="block text-xs text-primary-text">Recommended for quality</span></Show>
                     <bdi class="block break-all text-xs text-muted-foreground">{item.id}</bdi></span>
-                  <span class="shrink-0 text-sm text-muted-foreground">{dollars(item.maxCents)} / song</span>
+                  <span class="shrink-0 text-sm text-muted-foreground">Up to {dollars(item.maxCents)} / song</span>
                 </button>
               )}
             </For>

@@ -84,14 +84,14 @@ function ManagementFixture(props: FixtureProps) {
       allowanceCents: props.trivia === "uncapped" || props.trivia === "unknown" ? null : 620,
       balanceCents: props.trivia === "restricted" || props.trivia === "unknown" ? null : refreshed() ? 310 : props.trivia === "depleted" ? 0 : 1840,
       models: [
-        ...(props.trivia === "removed" ? [] : [{ id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra · Low", maxCents: 54, recommended: true }]),
+        ...(props.trivia === "removed" ? [] : [{ id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra · Low", maxCents: 59, recommended: true }]),
         { id: "mistralai/mistral-5-flash", name: "Mistral 5 Flash", maxCents: 1 },
         { id: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", maxCents: 2 },
       ],
     },
     checked: refreshed() ? "Checked just now" : "Checked 5 minutes ago",
     spentCents: props.trivia === "daily" ? 100 : 12,
-    songs: props.trivia === "daily" ? 50 : 8,
+    songs: props.trivia === "daily" ? 20 : 3,
     geniusConnected: props.trivia !== "genius",
     refresh: async () => {
       if (props.trivia === "failed") throw new Error("Fixture offline");
