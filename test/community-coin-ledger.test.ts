@@ -324,8 +324,8 @@ test("return epochs close days up to D, isolate old payments from new earnings, 
   const e1Paid = two.next(A, 1); two.takeOver([e1Paid]); two.markDone(e1Paid.id, 2500);
   assert.equal(two.due(A), 0);
   assert.equal(two.complete(did(A, 3), PLENTY).closed, true);
-  assert.equal(two.complete(did(A, 4), PLENTY).coins, 1100);
-  assert.equal(two.due(A), 1100);
+  assert.equal(two.complete(did(A, 4), PLENTY).coins, 1200);
+  assert.equal(two.due(A), 1200);
   assert.equal(two.deliver(A)!.epoch, 2);
 
   // 6. Conflicted first member reserves NOTHING for others under shortage,

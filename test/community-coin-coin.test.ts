@@ -602,6 +602,8 @@ test("200 random histories (days, payments, copies, returns, lagging chain, conf
     // Nobody unconflicted should fail or wait.
     for (const f of sweep.failed) assert.ok(conflictedMember && f.startsWith(conflictedMember), `unexpected failure in history ${h}: ${f}`);
     assert.deepEqual(sweep.waiting, [], `unexpected waiting in history ${h}`);
+    p.now += 20n;
+    await srv.settle();
 
     for (let i = 0; i < members.length; i++) {
       const m = members[i]!, w = wallets[i]!;

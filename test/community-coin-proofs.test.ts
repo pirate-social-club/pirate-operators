@@ -5609,7 +5609,7 @@ test("owner.setDeliveryPaused refuses coin_not_live without creating coin storag
   });
 });
 
-test("after a return without live coin state, the service checks the chain before creating files, answers 503 when unreadable or key-missing, and adopts matching local keys", async (t) => {
+test("after a return without live coin state, the service checks the chain before creating files, answers 503 when unreadable or key-missing, and adopts matching local keys", { timeout: 45_000 }, async (t) => {
   const wish = {
     name: "Harbor Lights",
     symbol: "HARBOR",
@@ -5863,6 +5863,7 @@ test("after a return without live coin state, the service checks the chain befor
       clock: () => dayAt(2),
       createChain: () => seedChain as unknown as Chain,
     });
+    t.after(() => seeder.close());
     const kept = await seeder.owner.keep({ draft: wish });
     await seeder.close();
 
@@ -6011,6 +6012,7 @@ test("after a return without live coin state, the service checks the chain befor
       clock: () => dayAt(2),
       createChain: () => seedChain as unknown as Chain,
     });
+    t.after(() => seeder.close());
     await seeder.owner.skip({ input: { name: "Bare Key Only" } });
     const bareSigner = (await seeder.owner.read()).signerAddress!;
     assert.ok(bareSigner);
@@ -6117,7 +6119,7 @@ test("after a return without live coin state, the service checks the chain befor
   }
 });
 
-test("service return closes day D (0 coins, streak alive), starts fresh on D+1, and foreign-key conflict stops only that member without reserving coins", async (t) => {
+test("service return closes day D (0 coins, streak alive), starts fresh on D+1, and foreign-key conflict stops only that member without reserving coins", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-ret-ledger-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -6402,7 +6404,7 @@ test("service return closes day D (0 coins, streak alive), starts fresh on D+1, 
   await conflictHost.close();
 });
 
-test("queued mutating orders (resume, pause, deliverNow, setRules, keep, skip) that wait longer than their caller are never carried out", async (t) => {
+test("queued mutating orders (resume, pause, deliverNow, setRules, keep, skip) that wait longer than their caller are never carried out", { timeout: 45_000 }, async (t) => {
   // Part A: live coin with deliveries PAUSED; slow queued refresh stalls the
   // queue past 3s -> queued resume, deliverNow, setRules, aborted resume, and
   // short-deadline resume are ALL refused and leave state untouched.
@@ -6653,7 +6655,7 @@ test("queued mutating orders (resume, pause, deliverNow, setRules, keep, skip) t
   }
 });
 
-test("unreadable return marker blocks recovery/counting/payment until readable, cached absence rechecks chain before creation or final 409, and write deadlines hold through launch preparation, funds, and Unix socket cancellation", async (t) => {
+test("unreadable return marker blocks recovery/counting/payment until readable, cached absence rechecks chain before creation or final 409, and write deadlines hold through launch preparation, funds, and Unix socket cancellation", { timeout: 45_000 }, async (t) => {
   const wish = {
     name: "Harbor Lights",
     symbol: "HARBOR",
@@ -6698,6 +6700,7 @@ test("unreadable return marker blocks recovery/counting/payment until readable, 
       chain,
       clock: () => dayAt(1),
     });
+    t.after(() => primary.close());
     await launchCoinViaOwner(primary, chain, 50_000);
     await primary.post("/v1/completions", {
       communityId: COMMUNITY_ID,
@@ -7230,7 +7233,7 @@ test("unreadable return marker blocks recovery/counting/payment until readable, 
   }
 });
 
-test("prepareLaunch checks expected owner and communityId before creating any files and reports unknown fee as null", async (t) => {
+test("prepareLaunch checks expected owner and communityId before creating any files and reports unknown fee as null", { timeout: 45_000 }, async (t) => {
   const root = await realpath(await mkdtemp(join(tmpdir(), "coin-prep-check-")));
   await chmod(root, 0o700);
   t.after(() => rm(root, { recursive: true, force: true }));

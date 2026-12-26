@@ -295,13 +295,15 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   ) {
     if (!openedStorage || !openedProgram) {
       const expectedOwner = await resolveOptionalOwner().catch(() => null);
-      openedStorage = storage;
-      openedProgram = input.openProgram(storage, {
-        beforeSend: () => delivery.assertDeliveryAllowed(storage),
-        shutdownSignal: shutdownController.signal,
-        ...(returnCopy ? { returnCopy } : {}),
-        ...(expectedOwner ? { expectedOwner } : {}),
-      });
+      if (!openedStorage || !openedProgram) {
+        openedStorage = storage;
+        openedProgram = input.openProgram(storage, {
+          beforeSend: () => delivery.assertDeliveryAllowed(storage),
+          shutdownSignal: shutdownController.signal,
+          ...(returnCopy ? { returnCopy } : {}),
+          ...(expectedOwner ? { expectedOwner } : {}),
+        });
+      }
     }
     await ensureReady();
     maybeStartCatchUp(openedProgram);
