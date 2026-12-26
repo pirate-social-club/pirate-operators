@@ -1095,23 +1095,30 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     window.removeEventListener("popstate", syncLocation);
   });
   function navigateLearning(href: string) {
+    // One tap owns the choice through song lookup, session checks and sign-in.
+    clearPendingLearning();
+    const tap = learningLookup;
+    resumeLearning(href);
+    return () => {
+      if (tap === learningLookup) clearPendingLearning();
+    };
+  }
+  function resumeLearning(href: string) {
     const requested = activityRoute(new URL(href, location.origin));
     if (requested.kind !== "study" && requested.kind !== "sing") {
       location.assign(fragmentNavigationHref(href, new URL(location.href)));
       return;
     }
-    // A new tap supersedes the previous choice even while its song loads.
-    pendingLearning = undefined;
-    const tap = ++learningLookup;
     const song = feed()?.posts.find(
       (item) => item.manifest.postId === requested.postId,
     );
     if (!song && feed() && mayBeOlderSong(requested.postId)) {
+      const tap = learningLookup;
       const from = location.href;
       void readLinkedSong(requested.postId).then(
         (shown) => {
           if (tap !== learningLookup || from !== location.href) return;
-          if (shown) navigateLearning(href);
+          if (shown) resumeLearning(href);
           else toast.error("This song isn’t here.");
         },
         () => {
@@ -1167,7 +1174,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       const pending = pendingLearning;
       pendingLearning = undefined;
       // The browser can change the address before its navigation event runs.
-      if (pending?.from === location.href) navigateLearning(pending.href);
+      if (pending?.from === location.href) resumeLearning(pending.href);
     },
   );
   function navigateInApp(href: string) {
@@ -2004,7 +2011,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   function openPendingSignInLearning() {
     const target = pendingSignInLearning;
     pendingSignInLearning = undefined;
-    if (target?.from === location.href) navigateLearning(target.href);
+    if (target?.from === location.href) resumeLearning(target.href);
   }
   function startFreshSignIn() {
     return run(async () => {
@@ -3201,8 +3208,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
             onShown={() => setHomeShown(true)}
             onMoving={() => setHomeMoved(true)}
             onVideo={(id) => {
-              // Swiping away from a pending practice choice leaves the URL unchanged.
-              if (lastVideo && lastVideo.id !== id) clearPendingLearning();
               lastVideo = { id, linked: linkedVideo(fragment()) };
             }}
             moreBelowHeader={!session() && signInAvailable()}

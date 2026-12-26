@@ -42,7 +42,8 @@ import { songLine } from "./posted-video.tsx";
 export interface FeedActivity {
   readonly id: "study" | "karaoke" | "dance";
   readonly label: string;
-  readonly open: () => void;
+  /** Returns a cancellation for a choice still waiting when this clip is left. */
+  readonly open: () => void | (() => void);
   /** What it can win now. */
   readonly rewards?: readonly { readonly label: string }[];
 }
@@ -120,11 +121,19 @@ function FeedVideo(props: {
   // A browser may refuse sound for one video. That one plays muted and says so;
   // the person's choice stays, and it is asked for again on the next video.
   const [refused, setRefused] = createSignal(false, { ownedWrite: true });
+  // A broadcast deactivates this row. Removal can dispose it while still active.
+  let cancelActivity: (() => void) | void;
+  const leave = () => {
+    if (cancelActivity) cancelActivity();
+    cancelActivity = undefined;
+  };
+  onCleanup(leave);
   // Swiping back to a video plays it, whoever paused it before.
   createEffect(
     () => props.context.active(),
     (active) => {
       if (active) return;
+      leave();
       setPaused(false);
       setRefused(false);
     },
@@ -189,7 +198,7 @@ function FeedVideo(props: {
               label={activity.label}
               text={activity.label}
               id={activity.id}
-              onClick={activity.open}
+              onClick={() => { cancelActivity = activity.open(); }}
             >
               <Icon class="size-8 text-foreground md:size-7" />
             </RailButton>
