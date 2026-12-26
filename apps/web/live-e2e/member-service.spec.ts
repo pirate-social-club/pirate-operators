@@ -1,6 +1,8 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import http from "node:http";
+import https from "node:https";
+import { execFileSync } from "node:child_process";
 import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
 import { latch } from "../test/media-community-shell-fixture.ts";
 import { catalogAudioPath, catalogAuthorId, catalogPostId, communityId, policy, wav } from "./community-fixture.ts";
@@ -70,18 +72,111 @@ async function localDocument(html: string) {
   };
 }
 
-const variants: [string, "early" | "entry", ("intercepted" | "served")?][] = [
+// Match the request data used by the existing fixture without installing a
+// browser route. The document and assets use HTTP, the separate API uses TLS.
+type Reply = {
+  path?: string; contentType?: string; body?: string | Uint8Array;
+  headers?: Record<string, string>; status?: number; json?: unknown;
+};
+type Fixture = (route: {
+  request(): {
+    url(): string; method(): string; isNavigationRequest(): boolean;
+    allHeaders(): Promise<Record<string, string | undefined>>;
+  };
+  fulfill(response: Reply): Promise<void>;
+  abort(): Promise<void>;
+}) => Promise<void>;
+
+async function localFixture() {
+  // Ephemeral loopback-only material held in this test worker.
+  const pem = execFileSync("openssl", [
+    "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+    "-nodes", "-subj", "/CN=localhost", "-days", "1", "-keyout", "-", "-out", "-",
+  ], { stdio: ["ignore", "pipe", "ignore"] });
+  const documents: string[] = [], errors: unknown[] = [];
+  let handle: Fixture;
+  async function serve(origin: string, req: http.IncomingMessage, res: http.ServerResponse) {
+    const url = new URL(req.url!, origin);
+    if (url.origin !== origin) return void res.writeHead(404).end();
+    const navigation = req.headers["sec-fetch-mode"] === "navigate";
+    if (navigation) documents.push(url.pathname);
+    if (navigation || url.pathname.endsWith(".js") && /\/(index-|early-reads-)/.test(url.pathname))
+      console.log("[listener]", documents.length, url.pathname);
+    await handle({
+      request: () => ({
+        url: () => url.href, method: () => req.method!, isNavigationRequest: () => navigation,
+        allHeaders: async () => Object.fromEntries(Object.entries(req.headers).map(([k, v]) =>
+          [k, Array.isArray(v) ? v.join(",") : v])),
+      }),
+      async abort() { res.writeHead(404).end(); },
+      async fulfill({ path, contentType, body, headers, status = 200, json }) {
+        if (path) {
+          if (!/^dist\/live\/app\/assets\/[a-zA-Z0-9_.-]+$/.test(path)) throw new Error("Unexpected asset");
+          body = await readFile(path);
+          contentType = path.endsWith(".js") ? "text/javascript" :
+            path.endsWith(".css") ? "text/css" : path.endsWith(".woff2") ? "font/woff2" : "application/octet-stream";
+        } else if (json !== undefined) {
+          body = JSON.stringify(json);
+          contentType = "application/json";
+        }
+        res.writeHead(status, { ...headers, "cache-control": "no-store",
+          "content-type": contentType ?? "application/octet-stream", "content-length": Buffer.byteLength(body ?? "") });
+        res.end(body);
+      },
+    });
+  }
+  const servers = [http.createServer(), https.createServer({ key: pem, cert: pem })];
+  async function close() {
+    await Promise.all(servers.map(async (server) => {
+      if (!server.listening) return;
+      server.closeAllConnections();
+      await new Promise<void>((done) => server.close(() => done()));
+    }));
+  }
+  async function start(server: http.Server | https.Server, scheme: string) {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const origin = scheme + "://localhost:" + (server.address() as { port: number }).port;
+    server.on("request", (req: http.IncomingMessage, res: http.ServerResponse) => {
+      void serve(origin, req, res).catch((error) => {
+        errors.push(error);
+        console.error("Listener refused request", error);
+        res.destroy();
+      });
+    });
+    return origin;
+  }
+  try {
+    return {
+      site: await start(servers[0]!, "http"), service: await start(servers[1]!, "https"),
+      install(fixture: Fixture) { handle = fixture; },
+      count: () => documents.length, errors, [Symbol.asyncDispose]: close,
+    };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+const variants: [string, "early" | "entry", ("intercepted" | "served" | "listeners")?][] = [
   [defaultSite, "early"], [defaultSite, "entry"], [alternate, "early"], [alternate, "entry"],
   [alternate, "early", "intercepted"], [alternate, "early", "served"],
 ];
-for (const [service, first, delivery] of variants) {
-  const title = `built member page, ${service === defaultSite ? "default" : "separate"} service, ${first} first`;
+variants.push([alternate, "early", "listeners"]);
+for (const [configured, first, delivery] of variants) {
+  test.describe(() => {
+  if (delivery === "listeners") test.use({ ignoreHTTPSErrors: true });
+  const title = `built member page, ${configured === defaultSite ? "default" : "separate"} service, ${first} first`;
   test(delivery ? title + ", document " + delivery : title, async ({ page }) => {
     const started = performance.now();
     const html = await readFile("dist/live/index.html", "utf8");
+    await using listeners = delivery === "listeners" ? await localFixture() : null;
+    const service = listeners?.service ?? configured;
     const memberDocument = service === defaultSite ? html : html.replace("<html ", `<html data-community-service="${service}" `);
-    await using local = delivery ? await localDocument(memberDocument) : null;
-    const site = local?.site ?? defaultSite;
+    await using local = delivery && !listeners ? await localDocument(memberDocument) : null;
+    const site = listeners?.site ?? local?.site ?? defaultSite;
     const mark = (step: string) => {
       if (service !== site) console.log(`[profile ${delivery ?? first} +${Math.round(performance.now() - started)}ms] ${step}`);
     };
@@ -133,7 +228,7 @@ for (const [service, first, delivery] of variants) {
     });
     // Only the root document in the served variant reaches the loopback listener.
     const intercept = (url: URL) => url.origin !== site || url.pathname !== "/";
-    await context.route(delivery === "served" ? intercept : "**/*", async (route) => {
+    const answer: Fixture = async (route) => {
       const request = route.request();
       const { origin, pathname: path } = new URL(request.url());
       if (origin === site && (path === "/" || path === onAir.postUrl))
@@ -230,7 +325,13 @@ for (const [service, first, delivery] of variants) {
         });
       }
       return json({}, 404);
-    });
+    };
+    if (listeners) listeners.install(answer);
+    else await context.route(delivery === "served" ? intercept : "**/*", (route) => answer({
+      request: () => route.request(),
+      fulfill: ({ body, ...options }) => route.fulfill({ ...options, body: body instanceof Uint8Array ? Buffer.from(body) : body }),
+      abort: () => route.abort(),
+    }));
     // Hold one script until the first has produced an observable result.
     async function openTab(path: string, heading?: string, link?: Locator) {
       held = latch();
@@ -368,6 +469,7 @@ for (const [service, first, delivery] of variants) {
 
     if (service !== site) {
       await direct("/#profile-" + catalogAuthorId, profileUnavailable, authorLink);
+      if (listeners) expect(listeners.count()).toBe(2);
       if (local) expect(local.count()).toBe(delivery === "served" ? 2 : 0);
       await authorLink.click();
       await expect(page).toHaveURL(site + "/#profile-" + catalogAuthorId);
@@ -440,5 +542,7 @@ for (const [service, first, delivery] of variants) {
       expect(staticReads).toEqual([]);
     }
     await feed.close();
+    if (listeners) expect(listeners.errors).toEqual([]);
+  });
   });
 }
