@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { SongTrivia, TriviaQuestion } from "../packages/community/song-trivia.ts";
+import type { VersionedTrivia, TriviaQuestion } from "../packages/community/song-trivia.ts";
 import { completionRequest, draft, verdict } from "./song-trivia-prompts.ts";
 
 /** The caller supplies screened, permitted prose from one confirmed recording.
@@ -42,7 +42,7 @@ interface Result {
   accepted: Accepted[];
   rejected: Rejection[];
   /** Only the new items. Private notes, evidence and revision data never go here. */
-  quiz?: SongTrivia;
+  quiz?: VersionedTrivia;
 }
 export type Completion = (request: ReturnType<typeof completionRequest>) => Promise<unknown>;
 
@@ -209,6 +209,12 @@ export async function generateTrivia(batch: TriviaBatch, complete: Completion): 
   }
   if (!existing.length && accepted.length === 1 &&
       !pool.some(row => row.source === accepted[0].source && row.note.support === "artist")) accepted.length = 0;
-  const quiz = accepted.length ? { songId, questions: accepted.map(row => row.question) } : undefined;
+  const questions = accepted.map(({ id, choiceIds, question, source }) => ({
+    ...question, id, choiceIds, answerId: choiceIds[question.answer],
+    explanation: question.explanation!, referentId: source.referentId,
+  }));
+  const quiz = questions.length ? {
+    songId, language: "en", revision: hash(JSON.stringify([songId, questions])), questions,
+  } : undefined;
   return { accepted, rejected, quiz };
 }

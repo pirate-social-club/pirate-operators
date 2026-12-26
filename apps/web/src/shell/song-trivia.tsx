@@ -46,6 +46,7 @@ export function SongTriviaQuiz(props: QuizProps) {
 
 function QuizRound(props: QuizProps) {
   const { songId, questions } = props.data;
+  const language = "language" in props.data && typeof props.data.language === "string" ? props.data.language : "en";
   let prompt: HTMLParagraphElement | undefined;
   const [at, setAt] = createSignal(0);
   const [answers, setAnswers] = createSignal<number[]>([]);
@@ -66,8 +67,8 @@ function QuizRound(props: QuizProps) {
     } else setAt(at() + 1);
   }
   return (
-    <section aria-label="Song trivia" class="mt-3 flex flex-col gap-4 border-t border-border-soft pt-5" lang="en" dir="ltr">
-      <div class="flex items-center justify-between">
+    <section aria-label="Song trivia" class="mt-3 flex flex-col gap-4 border-t border-border-soft pt-5" lang={language} dir="auto">
+      <div lang="en" dir="ltr" class="flex items-center justify-between">
         <h2 class="text-lg font-semibold">Song trivia</h2>
         <span class="text-sm tabular-nums text-muted-foreground">{at() + 1} of {questions.length}</span>
       </div>
@@ -102,17 +103,19 @@ function QuizRound(props: QuizProps) {
           )}
         </For>
       </div>
-      <div aria-live="polite" class="empty:hidden">
+      <div lang="en" dir="ltr" aria-live="polite" class="empty:hidden">
         <Show when={answered()}>
           <Show when={!last() || !correct()}>
-            <p class="font-semibold">{correct() ? "Correct" : "Correct answer: " + current().choices[current().answer]}</p>
+            <p class="font-semibold">{correct() ? "Correct" :
+              language === "en" ? "Correct answer: " + current().choices[current().answer] :
+              <>Correct answer <bdi lang={language}>{current().choices[current().answer]}</bdi></>}</p>
           </Show>
           <Show when={last()}><p class="pt-1 font-semibold">{score()} of {questions.length} correct</p></Show>
-          <Show when={current().explanation}>{text => <p dir="auto" class="pt-1">{text()}</p>}</Show>
+          <Show when={current().explanation}>{text => <p lang={language} dir="auto" class="pt-1">{text()}</p>}</Show>
         </Show>
       </div>
       <Show when={answered()}>
-        <div class="flex flex-wrap items-center justify-between gap-3">
+        <div lang="en" dir="ltr" class="flex flex-wrap items-center justify-between gap-3">
           <Show when={props.onSource} fallback={
             <a class="text-sm text-primary-text underline underline-offset-4" href={source()} target="_blank" rel="noopener noreferrer">
               {current().referentId ? "From a Genius annotation" : "Source on Genius"}

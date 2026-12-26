@@ -72,6 +72,12 @@ test("one batch produces independently verified, playable questions with no priv
   assert.deepEqual(result.quiz.questions.map(q => q.choices[q.answer]), [first.choices[0], second.choices[1]]);
   assert.deepEqual(result.quiz.questions.map(q => q.referentId), [31, 32]);
   assert.equal(result.quiz.questions[0].explanation, explanation);
+  assert.equal(result.quiz.language, "en");
+  assert.ok(result.quiz.revision);
+  for (const item of result.quiz.questions) {
+    assert.ok(item.id && item.answerId && item.choiceIds);
+    assert.equal(item.choiceIds[item.answer], item.answerId);
+  }
   assert.equal(new Set(result.accepted.flatMap(row => row.choiceIds)).size, 8);
   assert.equal(new Set(result.accepted.map(row => row.id)).size, 2);
   assert.doesNotMatch(JSON.stringify(result), /shared emergency frequency|makes the move feel reversible/);
