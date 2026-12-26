@@ -1417,7 +1417,8 @@ export async function createWeb2Installation(
       );
       return probe;
     } catch (error) {
-      return ingressRefused(error);
+      // Observe the rejection before the diagnostic write yields in finally.
+      return await ingressRefused(error);
     } finally {
       if (ingressWait)
         await writeFile(
