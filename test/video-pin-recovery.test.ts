@@ -654,6 +654,27 @@ test("a previously bound legacy return cannot confirm a missing video", async (t
   assert.deepEqual([f.provider.retained, f.provider.removals], [true, 0]);
 });
 
+// Older placement could omit the vault marker entirely when generation one
+// had no sample. The placement receipt survives the upgrade.
+test("a markerless earlier placement cannot teach generation one a replacement name", async (t) => {
+  const f = await setup(t, bytes, fixtureBucket("original"));
+  assert.equal((await f.run()).status, 200);
+  const ret = await comeBack(t, f, false);
+  assert.equal((await save(ret.vault, f.provider.accepted, null)).state, "saved");
+  await ret.pins.close();
+  const stateRoot = ret.stateRoot, marker = join(stateRoot, "community-media-vault/returned-tokens.json");
+  await rename(marker, marker + ".old");
+  const journal = new DatabaseSync(join(stateRoot, "community-pin-journal/pin-journal.sqlite"));
+  t.after(() => journal.close());
+  journal.exec("DROP TABLE pin_bucket_names");
+  f.provider.retained = false;
+  const vault = await openCommunityMediaVault({ ...f, stateRoot, keyRef: "community-media", keyGeneration: 1, installationId });
+  const pins = await openCommunityPinExecutor({ ...f, stateRoot, vault, installationId });
+  t.after(() => pins.close());
+  await assert.rejects(pins.video(await request(post, true), config, f.grant, async () => {}), /video_pin_outcome_unknown/);
+  assert.equal(journal.prepare("SELECT * FROM pin_bucket_names WHERE generation=1").get(), undefined);
+});
+
 // The only generation is 1 and an attempted removal excludes its only root
 // from the sample. Treating that copy as a fresh site accepts any bucket.
 test("a return with no sampled roots must not reassign an open removal", async (t) => {
