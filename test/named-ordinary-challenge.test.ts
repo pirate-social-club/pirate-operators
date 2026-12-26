@@ -4,6 +4,7 @@ import { createPublicClient, custom, keccak256, pad, zeroAddress } from "viem";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import { web2ProfileDocument } from "../packages/community/web2-directory.ts";
 import { communityFetch, type CommunityEnv } from "../services/community-application.ts";
+import { deleteOldSignIns } from "../services/old-sign-ins.ts";
 import { communityRuntime } from "./community-runtime.ts";
 import { a, h, web2DirectoryFixture } from "./fixtures/web2-directory.ts";
 
@@ -183,6 +184,53 @@ test("the fixture records one page-bound ordinary challenge outside the login st
   });
   assert.deepEqual(await f.counts(), { ...empty, named: 1 });
 });
+
+for (const first of [page, service]) {
+  test(`ordinary challenges stay separate through refusal and cleanup, ${first} first`, async t => {
+    const f = await fixture(t);
+    const order = first === page ? [page, service] : [service, page];
+    const issued = new Map<string, { id: string; message: string }>();
+    for (const origin of order) {
+      const response = origin === page ? await f.write() :
+        await f.write({ headers: { ...post, origin: service } }, existing);
+      anonymous(response, origin === page ? page : null);
+      issued.set(origin, await ordinary(response, origin));
+    }
+    const unchanged = async () => {
+      assert.deepEqual(await f.db.prepare("SELECT * FROM application_identity").first(), {
+        id: 1, community_id: communityId, community_origin: service,
+      });
+      for (const [origin, { id, message }] of issued) {
+        assert.deepEqual(await f.db.prepare("SELECT * FROM login_challenges WHERE challenge_id=?")
+          .bind(id).first(), {
+          challenge_id: id, community_id: communityId, community_origin: origin,
+          subject: zeroAddress, message, expires_at: now + 300_000, consumed: 0,
+        });
+      }
+      assert.deepEqual(await f.counts(), { ...empty, logins: 2 });
+    };
+    await unchanged();
+    // A syntactically valid placeholder must stop before signature dispatch.
+    const attempt = (origin: string, id: string) => f.write({
+      headers: { ...post, origin }, body: JSON.stringify({ id, signature: "0x00" }),
+    }, "/api/auth/verify");
+    f.ports.now = () => now + 299_999;
+    for (const origin of order) {
+      const other = origin === page ? service : page;
+      const response = await attempt(origin, issued.get(other)!.id);
+      assert.equal(response.status, origin === page ? 403 : 401);
+      await refused(response, origin === page ? "wrong_origin" : "expired_or_replayed_challenge");
+      await unchanged();
+    }
+    f.ports.now = () => now + 300_000;
+    await refused(await attempt(service, issued.get(service)!.id), "expired_or_replayed_challenge");
+    const cleanupAt = now + 300_000 + 86_400_000;
+    await deleteOldSignIns(f.db, () => cleanupAt - 1);
+    await unchanged();
+    await deleteOldSignIns(f.db, () => cleanupAt);
+    assert.deepEqual(await f.counts(), empty);
+  });
+}
 
 test("neither private requests nor wider preflights, bodies or destinations receive a grant", async t => {
   const f = await fixture(t);
