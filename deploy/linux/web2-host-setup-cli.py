@@ -38,7 +38,7 @@ PARTS = {
     "release": "0192df88ef465ad79663fd928c2cccf79541447e81424166d48a128095b6d155",
     "names": "f99281d41eb7f6e9f24e4fa4d6f37489532749e05eb1d2c6a62f1b59ae78b483",
     "writer": "07a0799338cb73023593f1b80628f5fe2b6ff894ac45ef8edc7b9cf12cf8f4d3",
-    "compose": "05dbea77c160d19d9f26eadba8295f6f368b303e20eadab38f85022577cd31e4",
+    "compose": "97f58c96705d2693003a53d41bd5ab3050e440099368b014e01058b07da02e7a",
     "approval": "2cf826024e42608503b741a80bd27f8349f2cfb8b1bb2426f416f0bd4146cd63",
     "units": "c7f4c72194acf10a6565fde2b6bf19f22e7f58b0149771089ed7e503301171bc",
     "attended": "dcab3536a50c975b67b2ae02a26076a975c1cf1a33bcbf8b2453426c97bc2e73",
@@ -150,7 +150,10 @@ class Setup(ReleaseSteps, ComposeSteps, NamesSteps, ApprovalSteps, AttendedSteps
         self.step("clear", self.clear)
         self.together("tools", "image", "folders")
         if "returning" in self.c:
-            self.step("returned", self.returned)
+            if "returned" in self.done:
+                self.placement(self.done["returned"])
+            else:
+                self.step("returned", lambda: self.placement(self.returned()))
             self.remove_opened()
         self.step("issuer", self.issuer)
         public = self.step("identities", self.identities)

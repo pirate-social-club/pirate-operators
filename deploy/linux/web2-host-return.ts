@@ -26,6 +26,8 @@ export interface PlaceReturn {
   migrationPlan: string;
   /** The commit of the release that setup installs. */
   sourceHead?: string;
+  /** Explicit primary intent can never be satisfied by a plain site or a redirect. */
+  hostnameMode?: "hns-primary";
   /** The Handshake name in the choices file. */
   hnsHostname?: string;
 }
@@ -61,6 +63,8 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   } finally { db.close(); }
   const names = await copiedNames(input.opened, input.serverIpv4), speechUnits = await copiedSpeechUnits(input.opened),
     learning = await copiedLearning(input.opened);
+  if (input.hostnameMode !== undefined)
+    assert(input.hostnameMode === "hns-primary" && names.hns?.primary, "hns_primary_selection_invalid");
   if (names.hns && !names.hns.primary && input.hnsHostname !== undefined && input.hnsHostname !== names.hns.name)
     return { otherName: names.hns.name };
   const publicFiles = join(input.opened, "setup/public");
