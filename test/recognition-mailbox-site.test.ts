@@ -21,6 +21,8 @@ test("the Worker consumes a scoped publisher challenge once, even across restart
   assert.equal((await raw("/collect", {})).status, 403);
   const proof = await worker.proof("/collect");
   assert.equal((await raw("/cancel/" + hashJson(wire), proof)).status, 403);
+  const expired = await worker.proof("/collect", -1);
+  assert.equal((await raw("/collect", expired)).status, 403);
   const replay = await Promise.all([raw("/collect", proof), raw("/collect", proof)]);
   assert.deepEqual(replay.map(r => r.status).sort(), [204, 403]);
   await worker.reopen();
@@ -40,7 +42,14 @@ test("the Worker consumes a scoped publisher challenge once, even across restart
 });
 
 test("a named site collects beside its open reserve and settles once after both collectors restart", { timeout: 120_000 }, async t => {
-  const f = await song(t, { named: true });
+  let matches = 0;
+  const f = await song(t, { named: true, wrapProvider: () => ({
+    async request(request) {
+      assert.equal(new URL(request.url).pathname, "/v1/identify");
+      matches++;
+      return Response.json({ status: { code: 0 }, metadata: { music: [{ acrid: "fixture-match" }] } });
+    },
+  }) });
   const { host, jobId, intent, service } = f;
   const db = host.community.db, central = (table: string) => rows(service.db, "shared_recognition_" + table);
   const step = () => Effect.runPromise(publicationStep(db, jobId, firstSongDriver(host.ports)));
@@ -111,7 +120,9 @@ test("a named site collects beside its open reserve and settles once after both 
     assert.deepEqual(authorizations[1]!.body, lost.body);
     for (let i = 0; i < 16 && service.wakes.length; i++) await site.watch(service.deliverShared());
     await resumeUncertainJob(db, jobId, host.session.account_id);
-    assert.equal(await site.watch(step()), "pin_audio");
+    assert.equal(await site.watch(step()), "failed");
+    assert.equal(matches, 1);
+    assert.equal(JSON.parse(service.responses.at(-1)!.body).receipt.payload.state, "recognition_music_match");
     assert.deepEqual((await rows(db, "spending_reservations")).filter(r => r.asset === "recognition_requests")
       .map(r => [r.reservation_id, r.request_hash, r.amount, r.status, r.actual]),
       [[operation, hashJson(intent), "1", "settled", "1"]]);
