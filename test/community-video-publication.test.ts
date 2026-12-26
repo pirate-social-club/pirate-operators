@@ -910,8 +910,14 @@ test(
 );
 
 test("retrying a failed video conversion resets the converting step start time", async (t) => {
-  const f = await fixture(t);
+  const f = await fixture(t, {
+    publication: {
+      postId: ("0x" + "1".repeat(64)) as Hex,
+      manifestSha256: "b".repeat(64),
+    },
+  });
   f.allowPublic();
+  f.service.ports.video = { publishingAvailable: () => true } as never;
   f.ports.processor = {
     async render() {
       throw new Error("conversion failed");
