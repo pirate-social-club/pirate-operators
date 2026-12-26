@@ -1,3 +1,4 @@
+import { publicVideoSource } from "../live/member-service.ts";
 // Reference: pirate-web-solid c7cb8783, home-video-feed.tsx and the pinned
 // VerticalFeed/MediaMore pure presentation components.
 import {
@@ -229,7 +230,7 @@ function FeedVideo(props: {
             fallback={<div class="h-full w-full bg-black" />}
           >
             <FeedVideoPlayer
-              videoUrl={props.item.playbackUrl}
+              videoUrl={publicVideoSource(props.item)}
               isPlaying={playing()}
               isMuted={muted()}
               priorityLoad={props.near}

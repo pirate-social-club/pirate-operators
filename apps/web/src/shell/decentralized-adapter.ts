@@ -4,9 +4,8 @@ import type { CommunityFeed, PublicSongView } from "../api-contract.ts";
 import type { LibrarySong, SongActivityReward } from "./reference/your-songs-page.tsx";
 import type { CommunityPost } from "./reference/community-model.ts";
 import type { ShellIntegrations, ShellPostAuthors, ShellPublicVideo } from "./interfaces.ts";
-import { publicPlaybackAccess } from "./playback-access.ts";
+import { memberSongArtworkSrc, publicPlaybackAccess } from "./playback-access.ts";
 import { activityUrl } from "./routing.ts";
-import { songArtworkSrc } from "./song-artwork.ts";
 
 const publicProfilePath = (value?: string) => {
   const path = value?.trim();
@@ -135,14 +134,14 @@ export function projectSongPosts(
       title: song.manifest.title,
       mediaTitle: song.manifest.title,
       mediaArtist: song.artist,
-      mediaSrc: songArtworkSrc(song),
+      mediaSrc: memberSongArtworkSrc(song),
       body: "",
       technicalAuthorId: song.manifest.authorId,
       authorHandle: join.handle,
       authorAvatarSrc: join.avatarSrc,
       authorHref: join.href,
       publishedAt: songPublishedAt(song),
-      readPlayback: async () => publicPlaybackAccess(song.audioUrl),
+      readPlayback: async () => publicPlaybackAccess(song.audioUrl, song.manifest.postId),
     };
   });
   return withLivePosts(feed, songPosts, joinOf);
@@ -221,7 +220,7 @@ export function createPostProjector(): (
         title: song.manifest.title,
         mediaTitle: song.manifest.title,
         mediaArtist: song.artist,
-        mediaSrc: songArtworkSrc(song),
+        mediaSrc: memberSongArtworkSrc(song),
         body: "",
         technicalAuthorId: song.manifest.authorId,
         publishedAt: songPublishedAt(song),
@@ -234,7 +233,7 @@ export function createPostProjector(): (
         get authorHref() {
           return joinValue().href;
         },
-        readPlayback: async () => publicPlaybackAccess(song.audioUrl),
+        readPlayback: async () => publicPlaybackAccess(song.audioUrl, song.manifest.postId),
       })));
     return withVideosByTime(withLivePosts(feed, songPosts, joinOf), videoPosts);
   };
@@ -290,7 +289,7 @@ export function songLibrary(input: {
     title: song.manifest.title,
     artist: song.artist,
     community: input.communityName,
-    artwork: songArtworkSrc(song),
+    artwork: memberSongArtworkSrc(song),
     songPath: `/#song-${song.manifest.postId}`,
     studyPath: studyEnabled
       ? activityUrl(input.currentUrl, "study", song.manifest.postId).href

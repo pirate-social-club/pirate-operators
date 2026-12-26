@@ -1,3 +1,4 @@
+import { memberFetch } from "./member-service.ts";
 import type {
   CommunityCapabilities,
   CommunityDanceCapability,
@@ -65,7 +66,7 @@ export async function get<T>(
   } = {},
 ): Promise<T> {
   const early = options.headers || options.timeoutMs ? undefined : earlyRead(path, options.signal);
-  const response = await (early ?? fetch(path, {
+  const response = await (early ?? memberFetch(path, {
     credentials: "same-origin",
     headers: { accept: "application/json", ...options.headers },
     cache: "no-store",
@@ -124,7 +125,7 @@ export async function post<T>(
     ? AbortSignal.timeout(timeoutMs)
     : undefined,
 ): Promise<T> {
-  const response = await fetch(path, {
+  const response = await memberFetch(path, {
     method: "POST",
     ...(signal ? { signal } : {}),
     credentials: "same-origin",
@@ -156,7 +157,7 @@ export async function post<T>(
   return value;
 }
 export async function putAudio(path: string, file: File, csrf: string) {
-  const response = await fetch(path, {
+  const response = await memberFetch(path, {
     method: "PUT",
     credentials: "same-origin",
     headers: { "content-type": "audio/mpeg", "x-csrf-token": csrf },
@@ -292,7 +293,7 @@ export async function switchDanceForSong(
       400,
       "invalid_post_id",
     );
-  const response = await fetch(`/api/dance/songs/${postId}/switch`, {
+  const response = await memberFetch(`/api/dance/songs/${postId}/switch`, {
     method: "POST",
     credentials: "same-origin",
     headers: {

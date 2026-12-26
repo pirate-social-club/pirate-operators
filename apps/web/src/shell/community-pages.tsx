@@ -58,6 +58,7 @@ export interface CommunityPagesProps {
   onSongsEnd?: () => Promise<boolean>;
   /** The link names no song of `feed`. The Live page shows it instead of the song page. */
   liveWatch?: boolean;
+  linkedSong?: { state: "reading" | "failed"; retry?: () => void };
   session: CommunitySessionView | null;
   /** True until the first session read settles; `session` is not yet known. */
   sessionPending?: boolean;

@@ -1,6 +1,7 @@
+import { memberFetch, publicService } from "../live/member-service.ts";
 import { createSignal, For, onCleanup, Show, type Accessor } from "solid-js";
 import { publicReport } from "../../../../packages/community/public-report.ts";
-import { Button, buttonVariants } from "../design-system.ts";
+import { Button, buttonVariants, toast } from "../design-system.ts";
 import { wordsAttrs } from "../live-status-locale.ts";
 import type { CommunityPagesProps } from "./community-pages.tsx";
 import { songOffersStudy } from "./decentralized-adapter.ts";
@@ -76,6 +77,26 @@ function KaraokeDraw(props: {
   );
 }
 
+async function showReceipt(postId: string) {
+  const path = `/api/public/posts/${postId}/proof`;
+  if (!publicService) {
+    window.open(path, "_blank", "noopener,noreferrer");
+    return;
+  }
+  // A navigation to the service could expose its address and send cookies.
+  try {
+    const response = await memberFetch(path);
+    if (!response.ok) throw new Error("Receipt unavailable");
+    const link = document.createElement("a");
+    link.href = URL.createObjectURL(new Blob([await response.arrayBuffer()], { type: "application/json" }));
+    link.download = `${postId}.json`;
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 30_000);
+  } catch {
+    toast.error("Couldn’t load the publication receipt.");
+  }
+}
+
 export function SongPage(
   props: CommunityPagesProps & {
     readonly posts: Accessor<CommunityPost[]>;
@@ -99,7 +120,7 @@ export function SongPage(
       : [];
   };
   const cardPost = () =>
-    props.posts().find((song) => song.id === props.hash.slice(6));
+    props.posts().find((post) => post.kind === "song" && post.id === props.hash.slice(6));
   const [songEdit, setSongEdit] = createSignal<{
     action: SongOperatorAction;
     postId: string;
@@ -254,8 +275,8 @@ export function SongPage(
       communityName={props.name}
       post={cardPost()}
       language={post()?.manifest.language}
-      loading={!props.feed && !props.error}
-      error={!props.feed && props.error}
+      loading={props.linkedSong?.state === "reading" || (!props.feed && !props.error)}
+      error={props.linkedSong?.state === "failed" || (!props.feed && props.error)}
       activities={songActivities()}
       earnActivities={songEarn()}
       menuActions={
@@ -271,13 +292,7 @@ export function SongPage(
                 : []),
               {
                 label: "Publication receipt",
-                run: () => {
-                  window.open(
-                    `/api/public/posts/${cardPost()!.id}/proof`,
-                    "_blank",
-                    "noopener,noreferrer",
-                  );
-                },
+                run: () => void showReceipt(cardPost()!.id),
               },
               ...report(cardPost()!.id),
               ...(props.integrations?.songOperator
@@ -291,7 +306,7 @@ export function SongPage(
       }
       onBack={props.goBack}
       onOpenCommunity={() => props.onNavigate("/#/community")}
-      onRetry={props.onRefresh}
+      onRetry={props.linkedSong ? props.linkedSong.retry : props.onRefresh}
       extraContent={
         <>
           <Show when={props.integrations?.songOperator && songEdit()}>

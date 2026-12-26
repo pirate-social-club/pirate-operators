@@ -1,3 +1,4 @@
+import { memberFetch } from "../live/member-service.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
 import { recheckSessionOn401 } from "../live/session-recheck.ts";
 import { ShownError } from "../ui/readable-error.ts";
@@ -140,11 +141,11 @@ export function mediaClient(
     const headers = new Headers(init.headers);
     if (init.method && !["GET", "HEAD"].includes(init.method))
       headers.set("x-csrf-token", csrf());
-    const response = await transport(path, {
+    const response = await memberFetch(path, {
       ...init,
       headers,
       credentials,
-    });
+    }, transport);
     if (response.status === 401 && credentials === "same-origin") void recheckSessionOn401();
     // Retain the HTTP authentication status independently of body decoding.
     // Structured policy refusals keep their original code. Intermediary HTML,
@@ -265,13 +266,13 @@ export function mediaClient(
     revoke: async (id, signal) => {
       if (!/^[a-f0-9-]{36}$/.test(id))
         throw new MediaHttpError(400, "media_not_found");
-      const response = await transport(`/api/media/${id}/revoke`, {
+      const response = await memberFetch(`/api/media/${id}/revoke`, {
         method: "POST",
         headers: { "x-csrf-token": csrf() },
         credentials: "same-origin",
         redirect: "error",
         signal,
-      });
+      }, transport);
       if (response.status === 204) return;
       if (response.status === 401) void recheckSessionOn401();
       const authenticationStatus =
