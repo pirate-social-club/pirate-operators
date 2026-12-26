@@ -42,6 +42,7 @@ export function FeedScroll(props: {
   const [activeIndex, setActiveIndex] = createSignal(0, { ownedWrite: true });
   // Opening at the remembered row is not a swipe.
   let fromSwipe = false;
+  let scrollingByKey = false;
   function moveTo(index: number) {
     fromSwipe = true;
     setActiveIndex(index);
@@ -78,6 +79,10 @@ export function FeedScroll(props: {
     const el = containerRef;
     if (!el || el.clientHeight === 0) return;
     const newIndex = Math.round(el.scrollTop / el.clientHeight);
+    // The key already selected its destination. Frames still showing the
+    // previous row aren't another swipe back and forth.
+    if (scrollingByKey && newIndex !== activeIndex()) return;
+    scrollingByKey = false;
     if (
       newIndex !== activeIndex() &&
       newIndex >= 0 &&
@@ -96,6 +101,7 @@ export function FeedScroll(props: {
     }
     if (nextIndex === undefined) return;
     event.preventDefault();
+    scrollingByKey = true;
     moveTo(nextIndex);
     containerRef?.scrollTo({
       top: nextIndex * containerRef.clientHeight,
@@ -108,6 +114,11 @@ export function FeedScroll(props: {
       <div
         ref={(el) => {
           containerRef = el;
+          el.onscrollend = () => {
+            // A gesture may have interrupted the smooth scroll.
+            scrollingByKey = false;
+            handleScroll();
+          };
         }}
         role="region"
         aria-label={props.feedLabel ?? "Media feed"}
