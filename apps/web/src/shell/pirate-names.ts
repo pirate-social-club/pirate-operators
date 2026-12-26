@@ -1,4 +1,9 @@
-import { recheckSessionOn401 } from "../live/session-recheck.ts";
+import {
+  csrfRefusalMessage,
+  readCsrfRefusal,
+  recheckSessionOn401,
+  recoverSessionCsrf,
+} from "../live/session-recheck.ts";
 
 /** Browser port for the `.pirate` handle claim service.
  *
@@ -171,19 +176,45 @@ export function createPirateNamesHttp(options: {
     try {
       const csrf = options.csrf();
       if (body !== undefined && !csrf) throw new PirateNamesError("sign_in", 401);
-      let response: Response;
-      try {
-        response = await options.fetch(path, {
-          method: body === undefined ? "GET" : "POST",
-          credentials: "same-origin", cache: "no-store", redirect: "error", signal: abort.signal,
-          headers: body === undefined ? { Accept: "application/json" } :
-            { Accept: "application/json", "Content-Type": "application/json", "X-CSRF-Token": csrf! },
-          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        });
-      } catch {
-        throw new PirateNamesError("unavailable", 0);
+      const send = async (token: string | null) => {
+        try {
+          return await options.fetch(path, {
+            method: body === undefined ? "GET" : "POST",
+            credentials: "same-origin", cache: "no-store", redirect: "error", signal: abort.signal,
+            headers: body === undefined ? { Accept: "application/json" } :
+              { Accept: "application/json", "Content-Type": "application/json", "X-CSRF-Token": token! },
+            ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          });
+        } catch {
+          throw new PirateNamesError("unavailable", 0);
+        }
+      };
+      let response = await send(csrf);
+      let parsed403 = false;
+      let refusedBody: Record<string, unknown> | null = null;
+      if (body !== undefined && csrf && response.status === 403) {
+        const refused = await readCsrfRefusal(response);
+        if (refused.csrfRequired) {
+          const recovered = await recoverSessionCsrf(csrf);
+          if (recovered.kind === "same-account") {
+            response = await send(recovered.csrf);
+            if (response.status === 403) {
+              const again = await readCsrfRefusal(response);
+              if (again.csrfRequired) {
+                throw new PirateNamesError("csrf_required", 403, csrfRefusalMessage("unavailable"));
+              }
+              parsed403 = true;
+              refusedBody = again.body;
+            }
+          } else {
+            throw new PirateNamesError("csrf_required", 403, csrfRefusalMessage(recovered.kind));
+          }
+        } else {
+          parsed403 = true;
+          refusedBody = refused.body;
+        }
       }
-      const result: unknown = await response.json().catch(() => undefined);
+      const result: unknown = parsed403 ? refusedBody : await response.json().catch(() => undefined);
       if (!response.ok) {
         if (response.status === 401) void recheckSessionOn401();
         throw new PirateNamesError(record(result) && text(result.error) ? result.error : "unavailable",

@@ -13,7 +13,12 @@ import type {
   CommunityJobView,
 } from "../api-contract.ts";
 import { earlyRead } from "./early-read.ts";
-import { recheckSessionOn401 } from "./session-recheck.ts";
+import {
+  csrfRefusalMessage,
+  readCsrfRefusal,
+  recheckSessionOn401,
+  recoverSessionCsrf,
+} from "./session-recheck.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import { chainWaitCode, chainWaitWords } from "./chain-wait.ts";
@@ -116,19 +121,67 @@ export async function post<T>(
     ? AbortSignal.timeout(timeoutMs)
     : undefined,
 ): Promise<T> {
-  const response = await fetch(path, {
-    method: "POST",
-    ...(signal ? { signal } : {}),
-    credentials: "same-origin",
-    headers: {
-      "content-type": "application/json",
-      ...(csrf ? { "x-csrf-token": csrf } : {}),
-      ...headers,
-    },
-    body: JSON.stringify(body),
-  });
-  rejectAuthentication(response, path);
-  const value = (await response.json()) as T & {
+  const send = (token?: string) =>
+    fetch(path, {
+      method: "POST",
+      ...(signal ? { signal } : {}),
+      credentials: "same-origin",
+      headers: {
+        "content-type": "application/json",
+        ...(token ? { "x-csrf-token": token } : {}),
+        ...headers,
+      },
+      body: JSON.stringify(body),
+    });
+  let response = await send(csrf);
+  let parsed: (T & {
+    error?: string;
+    longestWindowMs?: number;
+    retryAfterSeconds?: number;
+  }) | null = null;
+  if (response.status === 403) {
+    const refused = await readCsrfRefusal(response);
+    if (refused.csrfRequired) {
+      if (csrf) {
+        const recovered = await recoverSessionCsrf(csrf);
+        if (recovered.kind === "same-account") {
+          response = await send(recovered.csrf);
+          if (response.status === 403) {
+            const again = await readCsrfRefusal(response);
+            if (again.csrfRequired) {
+              throw new CommunityRequestError(
+                csrfRefusalMessage("unavailable"),
+                403,
+                "csrf_required",
+              );
+            }
+            parsed = again.body as typeof parsed;
+          }
+        } else {
+          throw new CommunityRequestError(
+            csrfRefusalMessage(recovered.kind),
+            403,
+            "csrf_required",
+          );
+        }
+      } else {
+        throw new CommunityRequestError(
+          csrfRefusalMessage("unavailable"),
+          403,
+          "csrf_required",
+        );
+      }
+    } else {
+      parsed = refused.body as typeof parsed;
+    }
+  }
+  if (response.status === 401) {
+    rejectAuthentication(response, path);
+  }
+  if (response.status === 403 && !parsed) {
+    throw new CommunityRequestError("That didn’t work. Try again.", 403);
+  }
+  const value = (parsed ?? (await response.json())) as T & {
     error?: string;
     longestWindowMs?: number;
     retryAfterSeconds?: number;
@@ -148,13 +201,52 @@ export async function post<T>(
   return value;
 }
 export async function putAudio(path: string, file: File, csrf: string) {
-  const response = await fetch(path, {
-    method: "PUT",
-    credentials: "same-origin",
-    headers: { "content-type": "audio/mpeg", "x-csrf-token": csrf },
-    body: file,
-  });
-  const value = (await response.json()) as { error?: string };
+  const send = (token: string) =>
+    fetch(path, {
+      method: "PUT",
+      credentials: "same-origin",
+      headers: { "content-type": "audio/mpeg", "x-csrf-token": token },
+      body: file,
+    });
+  let response = await send(csrf);
+  let parsed: { error?: string } | null = null;
+  if (response.status === 403) {
+    const refused = await readCsrfRefusal(response);
+    if (refused.csrfRequired) {
+      const recovered = await recoverSessionCsrf(csrf);
+      if (recovered.kind === "same-account") {
+        response = await send(recovered.csrf);
+        if (response.status === 403) {
+          const again = await readCsrfRefusal(response);
+          if (again.csrfRequired) {
+            throw new CommunityRequestError(
+              csrfRefusalMessage("unavailable"),
+              403,
+              "csrf_required",
+            );
+          }
+          parsed = again.body as { error?: string } | null;
+        }
+      } else {
+        throw new CommunityRequestError(
+          csrfRefusalMessage(recovered.kind),
+          403,
+          "csrf_required",
+        );
+      }
+    } else {
+      parsed = refused.body as { error?: string } | null;
+    }
+  }
+  if (response.status === 401) {
+    rejectAuthentication(response, path);
+  }
+  if (response.status === 403 && !parsed) {
+    throw new ShownError(
+      "The upload didn’t finish. Continue with your saved recording.",
+    );
+  }
+  const value = parsed ?? ((await response.json().catch(() => ({}))) as { error?: string });
   if (!response.ok)
     throw new ShownError(
       (chainWaitCode(value.error) ? chainWaitWords().action : messages[value.error ?? ""]) ??
@@ -284,15 +376,46 @@ export async function switchDanceForSong(
       400,
       "invalid_post_id",
     );
-  const response = await fetch(`/api/dance/songs/${postId}/switch`, {
-    method: "POST",
-    credentials: "same-origin",
-    headers: {
-      "content-type": "application/json",
-      "x-csrf-token": csrf,
-    },
-    body: JSON.stringify({ enabled }),
-  });
+  const send = (token: string) =>
+    fetch(`/api/dance/songs/${postId}/switch`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: {
+        "content-type": "application/json",
+        "x-csrf-token": token,
+      },
+      body: JSON.stringify({ enabled }),
+    });
+  let response = await send(csrf);
+  let parsed: (Partial<DanceSongSwitchView> & { error?: string }) | null = null;
+  if (response.status === 403) {
+    const refused = await readCsrfRefusal(response);
+    if (refused.csrfRequired) {
+      const recovered = await recoverSessionCsrf(csrf);
+      if (recovered.kind === "same-account") {
+        response = await send(recovered.csrf);
+        if (response.status === 403) {
+          const again = await readCsrfRefusal(response);
+          if (again.csrfRequired) {
+            throw new CommunityRequestError(
+              csrfRefusalMessage("unavailable"),
+              403,
+              "csrf_required",
+            );
+          }
+          parsed = again.body as typeof parsed;
+        }
+      } else {
+        throw new CommunityRequestError(
+          csrfRefusalMessage(recovered.kind),
+          403,
+          "csrf_required",
+        );
+      }
+    } else {
+      parsed = refused.body as typeof parsed;
+    }
+  }
   if (response.status === 401) {
     void recheckSessionOn401();
     throw new CommunityRequestError(
@@ -301,9 +424,16 @@ export async function switchDanceForSong(
       "session_required",
     );
   }
-  const value = (await response
-    .json()
-    .catch(() => ({}))) as Partial<DanceSongSwitchView> & { error?: string };
+  if (response.status === 403 && !parsed) {
+    throw new CommunityRequestError(
+      "Only the community controller can change Dance for this song.",
+      403,
+    );
+  }
+  const value = (parsed ??
+    (await response
+      .json()
+      .catch(() => ({})))) as Partial<DanceSongSwitchView> & { error?: string };
   if (!response.ok) {
     const code = typeof value.error === "string" ? value.error : undefined;
     throw new CommunityRequestError(

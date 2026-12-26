@@ -1,5 +1,10 @@
 import { liveStatusLocale } from "../live-status-locale.ts";
-import { recheckSessionOn401 } from "../live/session-recheck.ts";
+import {
+  csrfRefusalMessage,
+  readCsrfRefusal,
+  recheckSessionOn401,
+  recoverSessionCsrf,
+} from "../live/session-recheck.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import type {
   MediaCapability,
@@ -110,6 +115,7 @@ export const postingRefusal = (reason: string) =>
     ? reason
     : "media_public_posting_not_permitted";
 export function mediaErrorText(code: string) {
+  if (code === "csrf_required") return csrfRefusalMessage("unavailable");
   if (known(code)) return words(code);
   return arabic?.unknown[1] ?? unknownMessage;
 }
@@ -137,14 +143,40 @@ export function mediaClient(
     init: RequestInit = {},
     credentials: RequestCredentials = "same-origin",
   ): Promise<T> {
-    const headers = new Headers(init.headers);
-    if (init.method && !["GET", "HEAD"].includes(init.method))
-      headers.set("x-csrf-token", csrf());
-    const response = await transport(path, {
-      ...init,
-      headers,
-      credentials,
-    });
+    const isWrite = Boolean(init.method && !["GET", "HEAD"].includes(init.method));
+    const dispatch = (token?: string) => {
+      const headers = new Headers(init.headers);
+      if (isWrite && token !== undefined) headers.set("x-csrf-token", token);
+      return transport(path, {
+        ...init,
+        headers,
+        credentials,
+      });
+    };
+    const sentCsrf = isWrite ? csrf() : undefined;
+    let response = await dispatch(sentCsrf);
+    let parsed403 = false;
+    let refusedBody: Record<string, unknown> | null = null;
+    if (credentials === "same-origin" && isWrite && sentCsrf && response.status === 403) {
+      const refused = await readCsrfRefusal(response);
+      if (refused.csrfRequired) {
+        const recovered = await recoverSessionCsrf(sentCsrf);
+        if (recovered.kind === "same-account") {
+          response = await dispatch(recovered.csrf);
+          if (response.status === 403) {
+            const again = await readCsrfRefusal(response);
+            if (again.csrfRequired) throw new MediaHttpError(403, "csrf_required");
+            parsed403 = true;
+            refusedBody = again.body;
+          }
+        } else {
+          throw new MediaHttpError(403, "csrf_required");
+        }
+      } else {
+        parsed403 = true;
+        refusedBody = refused.body;
+      }
+    }
     if (response.status === 401 && credentials === "same-origin") void recheckSessionOn401();
     // Retain the HTTP authentication status independently of body decoding.
     // Structured policy refusals keep their original code. Intermediary HTML,
@@ -152,6 +184,7 @@ export function mediaClient(
     const authenticationStatus =
       response.status === 401 || response.status === 403;
     if (
+      !parsed403 &&
       authenticationStatus &&
       !response.headers
         .get("content-type")
@@ -163,15 +196,19 @@ export function mediaClient(
         "media_authentication_required",
       );
     let body: { error?: unknown } | null;
-    try {
-      body = await response.json();
-    } catch (error) {
-      if (authenticationStatus)
-        throw new MediaHttpError(
-          response.status,
-          "media_authentication_required",
-        );
-      throw error;
+    if (parsed403) {
+      body = refusedBody;
+    } else {
+      try {
+        body = await response.json();
+      } catch (error) {
+        if (authenticationStatus)
+          throw new MediaHttpError(
+            response.status,
+            "media_authentication_required",
+          );
+        throw error;
+      }
     }
     if (!response.ok)
       throw new MediaHttpError(
@@ -250,19 +287,45 @@ export function mediaClient(
     revoke: async (id, signal) => {
       if (!/^[a-f0-9-]{36}$/.test(id))
         throw new MediaHttpError(400, "media_not_found");
-      const response = await transport(`/api/media/${id}/revoke`, {
-        method: "POST",
-        headers: { "x-csrf-token": csrf() },
-        credentials: "same-origin",
-        redirect: "error",
-        signal,
-      });
+      const dispatch = (token: string) =>
+        transport(`/api/media/${id}/revoke`, {
+          method: "POST",
+          headers: { "x-csrf-token": token },
+          credentials: "same-origin",
+          redirect: "error",
+          signal,
+        });
+      const sentCsrf = csrf();
+      let response = await dispatch(sentCsrf);
+      let parsed403 = false;
+      let refusedBody: Record<string, unknown> | null = null;
+      if (sentCsrf && response.status === 403) {
+        const refused = await readCsrfRefusal(response);
+        if (refused.csrfRequired) {
+          const recovered = await recoverSessionCsrf(sentCsrf);
+          if (recovered.kind === "same-account") {
+            response = await dispatch(recovered.csrf);
+            if (response.status === 403) {
+              const again = await readCsrfRefusal(response);
+              if (again.csrfRequired) throw new MediaHttpError(403, "csrf_required");
+              parsed403 = true;
+              refusedBody = again.body;
+            }
+          } else {
+            throw new MediaHttpError(403, "csrf_required");
+          }
+        } else {
+          parsed403 = true;
+          refusedBody = refused.body;
+        }
+      }
       if (response.status === 204) return;
       if (response.status === 401) void recheckSessionOn401();
       const authenticationStatus =
         response.status === 401 || response.status === 403;
       if (!response.ok) {
         if (
+          !parsed403 &&
           authenticationStatus &&
           !response.headers
             .get("content-type")
@@ -276,11 +339,15 @@ export function mediaClient(
         let code = authenticationStatus
           ? "media_authentication_required"
           : "media_service_unavailable";
-        try {
-          const body = (await response.json()) as { error?: unknown } | null;
-          if (typeof body?.error === "string") code = body.error;
-        } catch {
-          /* Keep safe fallback code when error body is empty or non-JSON. */
+        if (parsed403) {
+          if (typeof refusedBody?.error === "string") code = refusedBody.error;
+        } else {
+          try {
+            const body = (await response.json()) as { error?: unknown } | null;
+            if (typeof body?.error === "string") code = body.error;
+          } catch {
+            /* Keep safe fallback code when error body is empty or non-JSON. */
+          }
         }
         throw new MediaHttpError(response.status, code);
       }

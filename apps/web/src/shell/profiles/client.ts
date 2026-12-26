@@ -7,6 +7,7 @@ import type {
 } from "../../../../../packages/community-profile/contracts.ts";
 import { MEDIA_VERSION } from "../../../../../packages/community-media/contracts.ts";
 import type { PublicSongView } from "../../api-contract.ts";
+import { readCsrfRefusal, recoverSessionCsrf } from "../../live/session-recheck.ts";
 
 export class ProfileRequestError extends Error {
   readonly status: number;
@@ -123,24 +124,44 @@ export function createProfileClient(
     body?: ProfileMutation,
     csrf?: string,
   ) => {
-    let response: Response;
-    try {
-      response = await fetcher(path, {
-        method: body ? "PUT" : "GET",
-        signal,
-        cache: "no-store",
-        credentials: "same-origin",
-        headers: {
-          accept: "application/json",
-          ...(body
-            ? { "content-type": "application/json", "x-csrf-token": csrf! }
-            : {}),
-        },
-        ...(body ? { body: JSON.stringify(body) } : {}),
-      });
-    } catch (error) {
-      if (signal.aborted) throw error;
-      throw new ProfileRequestError(0, "profile_outcome_unknown");
+    const send = async (token?: string) => {
+      try {
+        return await fetcher(path, {
+          method: body ? "PUT" : "GET",
+          signal,
+          cache: "no-store",
+          credentials: "same-origin",
+          headers: {
+            accept: "application/json",
+            ...(body
+              ? { "content-type": "application/json", "x-csrf-token": token! }
+              : {}),
+          },
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        });
+      } catch (error) {
+        if (signal.aborted) throw error;
+        throw new ProfileRequestError(0, "profile_outcome_unknown");
+      }
+    };
+    let response = await send(csrf);
+    if (body && csrf && response.status === 403) {
+      const refused = await readCsrfRefusal(response);
+      if (refused.csrfRequired) {
+        const recovered = await recoverSessionCsrf(csrf);
+        if (signal.aborted) throw signal.reason ?? new DOMException("Aborted", "AbortError");
+        if (recovered.kind === "same-account") {
+          response = await send(recovered.csrf);
+          if (response.status === 403) {
+            const again = await readCsrfRefusal(response);
+            if (again.csrfRequired) {
+              throw new ProfileRequestError(403, "csrf_required");
+            }
+          }
+        } else {
+          throw new ProfileRequestError(403, "csrf_required");
+        }
+      }
     }
     // Authentication is a response-status verdict, independent of an error
     // body's format (or whether that body ever finishes). Drop private owner

@@ -23,7 +23,7 @@ export function createCommunityProfileIntegration(options: {
   });
   const key = () => {
     const value = options.identity();
-    return `${options.communityId()}:${value ? `${value.scopeKey}:${value.authorId}:${value.csrf}` : "anonymous"}`;
+    return `${options.communityId()}:${value ? `${value.scopeKey}:${value.authorId}` : "anonymous"}`;
   };
   const [stateKey, setStateKey] = createSignal("");
   let disposed = false;
@@ -43,9 +43,10 @@ export function createCommunityProfileIntegration(options: {
   let community = "";
   createEffect(
     () => (options.ready() && options.communityId() ? key() : ""),
-    (currentKey) => {
+    (nextKey, prevKey) => {
+      if (prevKey !== undefined && nextKey === prevKey) return;
       const id = options.communityId();
-      if (!currentKey || !id) {
+      if (!nextKey || !id) {
         active?.dispose();
         active = undefined;
         setClient(undefined);

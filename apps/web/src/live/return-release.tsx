@@ -94,11 +94,13 @@ export function ReturnRelease(props: { csrf: string }) {
         setError("The drawings changed. Look at them again before you start them.");
       } else
         setError(
-          known?.status === 403
-            ? "Only the owner can start this. Reload and try again."
-            : known?.status === 401
-              ? "Sign in again, then start it."
-              : "That didn’t work. Try again.",
+          known?.code === "csrf_required"
+            ? known.message
+            : known?.status === 403
+              ? "Only the owner can start this. Reload and try again."
+              : known?.status === 401
+                ? "Sign in again, then start it."
+                : "That didn’t work. Try again.",
         );
     } finally {
       if (active) setPending(false);

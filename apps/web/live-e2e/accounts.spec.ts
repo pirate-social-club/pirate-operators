@@ -381,3 +381,160 @@ test("saved history after exit refuses a late response from the prior private ac
   ).toHaveCount(0);
   expect(state.counts.starts).toBe(0);
 });
+
+// Two tabs sharing one browser notice sign-in and sign-out via the storage event
+// of `last-sign-in` and read /api/session once, with no polling or extra reads
+// in a single tab.
+test("sign-in and sign-out in one tab update another open tab via one session read, with no extra single-tab reads", async ({
+  page,
+}) => {
+  const state = await serveAccounts(page);
+  const originUrl = new URL(state.url).origin;
+  let pageSessionReads = 0;
+  page.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/api/session") pageSessionReads++;
+  });
+
+  await page.goto(originUrl + "/#/");
+  await expect(
+    page.getByRole("button", { name: "Sign in", exact: true }).first(),
+  ).toBeVisible();
+  expect(pageSessionReads).toBe(1);
+  // Ordinary single tab: signing in adds only its own sign-in check, no storage loop or polling.
+  await signIn(page);
+  const afterSingleSignIn = pageSessionReads;
+  await page.waitForTimeout(350);
+  expect(pageSessionReads).toBe(afterSingleSignIn);
+
+  const tab = await state.secondTab();
+  let tabSessionReads = 0;
+  tab.on("request", (request) => {
+    if (new URL(request.url()).pathname === "/api/session") tabSessionReads++;
+  });
+  await tab.goto(originUrl + "/#/account");
+  await expect(
+    tab.getByText("Fixture first account", { exact: true }).first(),
+  ).toBeVisible();
+  expect(tabSessionReads).toBe(1);
+
+  // Sign out in tab 1: tab 2 notices forgetSignIn()'s storage event and reads /api/session once.
+  await openSettings(page);
+  tabSessionReads = 0;
+  await page.getByRole("button", { name: "Sign out", exact: true }).click();
+  await expect(
+    page.getByRole("button", { name: "Sign in", exact: true }).first(),
+  ).toBeVisible();
+  await expect(
+    tab.getByRole("button", { name: "Sign in", exact: true }).first(),
+  ).toBeVisible();
+  await expect(
+    tab.getByText("Fixture first account", { exact: true }),
+  ).toHaveCount(0);
+  await tab.waitForTimeout(250);
+  expect(tabSessionReads).toBe(1);
+
+  // Sign in as the second account in tab 1: tab 2 notices rememberSignIn() and reads /api/session once.
+  tabSessionReads = 0;
+  state.walletIs("second");
+  await signIn(page);
+  await expect(
+    tab.getByText("Fixture second account", { exact: true }).first(),
+  ).toBeVisible();
+  await tab.waitForTimeout(250);
+  expect(tabSessionReads).toBe(1);
+});
+
+// A write refused with 403 csrf_required reads /api/session once; same-account
+// resends once without losing typed edits; otherwise the page shows real state
+// and a plain sentence (never "Couldn't load the community."), keeping edits.
+test("two tabs recover 403 csrf_required once for the same account without losing typed edits and refuse another account plainly", async ({
+  page,
+}) => {
+  const state = await serveAccounts(page);
+  const originUrl = new URL(state.url).origin;
+  state.signedInAs("first");
+  await page.goto(originUrl + "/#/");
+  await openSettings(page);
+
+  const nameField = page.locator("#profile-display-name");
+  const bioField = page.locator("#profile-bio");
+  await expect(nameField).toBeVisible();
+
+  let pageSessionReads = 0;
+  let profilePutTokens: string[] = [];
+  page.on("request", (request) => {
+    const path = new URL(request.url()).pathname;
+    if (path === "/api/session") pageSessionReads++;
+    if (path === "/api/profile/owner" && request.method() === "PUT") {
+      profilePutTokens.push(request.headers()["x-csrf-token"] ?? "");
+    }
+  });
+
+  // 1. Stale CSRF while still the same account: reads /api/session once, retries PUT once, saves typed text.
+  await nameField.fill("Kept across refresh");
+  await bioField.fill("Typed before token rotated");
+  state.rotateCsrf();
+  pageSessionReads = 0;
+  profilePutTokens = [];
+  await page.getByRole("button", { name: "Save profile", exact: true }).click();
+  await expect(page.getByText("Profile saved.", { exact: true })).toBeVisible();
+  expect(pageSessionReads).toBe(1);
+  expect(profilePutTokens).toHaveLength(2);
+  expect(profilePutTokens[0]).not.toBe(profilePutTokens[1]);
+  expect(state.profileOf("first").displayName).toBe("Kept across refresh");
+  expect(state.profileOf("first").bio).toBe("Typed before token rotated");
+  await expect(page.getByText("Couldn’t load the community.")).toHaveCount(0);
+
+  // 2. Same account signing in again from a second tab updates CSRF in tab 1 without wiping typed edits.
+  await nameField.fill("Typed during second tab sign-in");
+  await bioField.fill("Unsaved bio kept intact");
+  state.signedInAs(null);
+  const tab = await state.secondTab();
+  await tab.goto(originUrl + "/#/");
+  await expect(
+    tab.getByRole("button", { name: "Sign in", exact: true }).first(),
+  ).toBeVisible();
+  pageSessionReads = 0;
+  const synced = page.waitForResponse(
+    (response) => new URL(response.url()).pathname === "/api/session",
+  );
+  state.walletIs("first");
+  await signIn(tab);
+  expect((await synced).status()).toBe(200);
+  expect(pageSessionReads).toBe(1);
+  await expect(nameField).toHaveValue("Typed during second tab sign-in");
+  await expect(bioField).toHaveValue("Unsaved bio kept intact");
+
+  // 3. Stale CSRF when /api/session is unavailable: no retry, typed edits stay, plain sentence shown.
+  await nameField.fill("Unsaved during outage");
+  await bioField.fill("Bio preserved on refusal");
+  state.rotateCsrf();
+  state.failSessionChecks(1);
+  pageSessionReads = 0;
+  profilePutTokens = [];
+  await page.getByRole("button", { name: "Save profile", exact: true }).click();
+  await expect(page.getByRole("alert")).toHaveText(changed);
+  expect(pageSessionReads).toBe(1);
+  expect(profilePutTokens).toHaveLength(1);
+  await expect(nameField).toHaveValue("Unsaved during outage");
+  await expect(bioField).toHaveValue("Bio preserved on refusal");
+  await expect(page.getByText("Couldn’t load the community.")).toHaveCount(0);
+
+  // 4. Stale CSRF when another account now holds the session: never retries onto the other account,
+  //    updates to show the real signed-in account and a plain sentence.
+  state.signedInAs("second");
+  pageSessionReads = 0;
+  profilePutTokens = [];
+  await page.getByRole("button", { name: "Save profile", exact: true }).click();
+  await expect(
+    page.getByText("Another account is signed in.", { exact: true }),
+  ).toBeVisible();
+  await expect(
+    page.getByText("Fixture second account", { exact: true }).first(),
+  ).toBeVisible();
+  expect(pageSessionReads).toBe(1);
+  expect(profilePutTokens).toHaveLength(1);
+  expect(state.profileOf("second").displayName).toBe("Fixture second account");
+  expect(state.profileOf("second").bio).toBeNull();
+  await expect(page.getByText("Couldn’t load the community.")).toHaveCount(0);
+});

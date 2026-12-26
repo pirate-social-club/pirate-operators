@@ -35,6 +35,7 @@ import {
 import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
 import { CoverError } from "./community-song-cover.ts";
 import { communityHttp, CommunityPortError } from "./community-http.ts";
+import { csrfRefusalMessage } from "../live/session-recheck.ts";
 import { liveStatusLocale } from "../live-status-locale.ts";
 import { bindCommunitySongJob } from "./community-job-binding.ts";
 import { SONG_NOT_UPLOADED, SONG_REPLY_LOST_TEXT, songFailureSentence, songSavedReason } from "./reference/src/features/posts/song-submission/song-failure.ts";
@@ -147,10 +148,16 @@ export function createCommunityComposerRuntime(
       const response = await (options.transport ?? fetch)(input, init);
       // Revoke at the headers, before a delayed/unreadable body can keep any
       // old-authority observer or UI alive. The protocol still saves late replies.
-      if (response.status === 401 || response.status === 403) invalidate();
+      const isWrite = Boolean(init?.method && !["GET", "HEAD"].includes(init.method));
+      const type = response.headers.get("content-type")?.toLowerCase() ?? "";
+      const isJson403Write =
+        isWrite &&
+        response.status === 403 &&
+        (type.includes("application/json") || type.includes("+json"));
+      if (response.status === 401 || (response.status === 403 && !isJson403Write)) invalidate();
       return response;
     };
-    const http = communityHttp(owner, send);
+    const http = communityHttp(owner, send, () => invalidate());
     const receive = (next: CommunitySongDraft | null) => {
       if (!active()) return;
       // A saved copy that goes away other than by our own doing was finished
@@ -362,6 +369,8 @@ export function createCommunityComposerRuntime(
           : "Posting isn’t possible right now. Nothing you added is lost. Try again later.";
       if (code === "unfinished_upload_limit")
         return "Too many unfinished songs. Try again tomorrow.";
+      if (code === "csrf_required")
+        return csrfRefusalMessage("unavailable");
       if (!latest) return SONG_NOT_UPLOADED;
       // The job is known; only this look at it failed.
       if (latest.jobId) return "Couldn’t check your song. Try again.";

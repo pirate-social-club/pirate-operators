@@ -37,7 +37,7 @@ export function createProfileController(options: {
   const key = () => {
     const value = options.identity();
     return value
-      ? `${value.scopeKey}:${value.authorId}:${value.csrf}`
+      ? `${value.scopeKey}:${value.authorId}`
       : "anonymous";
   };
   const emit = (next: ProfileControllerState) => {
@@ -185,6 +185,15 @@ export function createProfileController(options: {
         pending = null;
         emit({ ...state, mutation: "idle" });
         return true;
+      }
+      if (
+        task.current() &&
+        error instanceof ProfileRequestError &&
+        error.code === "csrf_required"
+      ) {
+        pending = null;
+        emit({ ...state, mutation: "idle" });
+        throw error;
       }
       recover(error, true);
       return;

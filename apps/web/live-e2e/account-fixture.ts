@@ -69,12 +69,14 @@ function lessonAt(text: string, presentations: number): StudyLesson {
 
 export async function serveAccounts(page: Page) {
   let cookie: Account | null = null,
+    csrfSeq = 1,
     wallet: Account = "first",
     walletRemembers = false,
     logoutReplyLost = false,
     sessionHold: { began: () => void; wait: Promise<void> } | undefined,
     challenge: Account | null = null,
     sessionFailures = 0;
+  const currentCsrf = () => (cookie ? `csrf-${cookie}-${csrfSeq}` : null);
   let historyRequests = 0,
     releaseHistory: (() => void) | undefined;
   let historyWait = Promise.resolve();
@@ -91,7 +93,22 @@ export async function serveAccounts(page: Page) {
     first: `0x${"c".repeat(64)}`,
     second: `0x${"d".repeat(64)}`,
   };
-  const counts = { starts: 0, abandons: 0, refusedAccount: 0, foreign: 0 };
+  const profiles: Record<
+    Account,
+    { revision: number; displayName: string | null; bio: string | null }
+  > = {
+    first: { revision: 1, displayName: "Fixture first account", bio: null },
+    second: { revision: 1, displayName: "Fixture second account", bio: null },
+  };
+  const profileReceipts = new Map<string, { owner: Account; receipt: unknown }>();
+  const counts = {
+    starts: 0,
+    abandons: 0,
+    refusedAccount: 0,
+    foreign: 0,
+    csrfRefusals: 0,
+    profileSaves: 0,
+  };
   const manifest = JSON.parse(
     await readFile("dist/live/.vite/manifest.json", "utf8"),
   ) as Record<string, { file: string }>;
@@ -169,18 +186,19 @@ export async function serveAccounts(page: Page) {
         return json({ error: "session_unavailable" }, 503);
       }
       const hold = sessionHold,
-        cookie = signedInNow();
+        activeCookie = signedInNow(),
+        activeCsrf = currentCsrf();
       sessionHold = undefined;
       if (hold) {
         hold.began();
         await hold.wait;
       }
-      return cookie
+      return activeCookie
         ? json({
             authenticated: true,
-            authorId: `0x${(cookie === "first" ? "c" : "d").repeat(64)}`,
-            mossAddress: accounts[cookie],
-            csrf: `csrf-${cookie}`,
+            authorId: `0x${(activeCookie === "first" ? "c" : "d").repeat(64)}`,
+            mossAddress: accounts[activeCookie],
+            csrf: activeCsrf,
             creator: null,
             pendingConnection: null,
             publicResults: "unavailable",
@@ -188,34 +206,89 @@ export async function serveAccounts(page: Page) {
           })
         : json({ error: "session_required" }, 401);
     }
-    if (path === "/api/profile/owner")
-      return cookie
-        ? json(
-            fixtureOwner(
-              song.communityId,
-              privateIds[cookie],
-              authorIds[cookie],
-              `Fixture ${cookie} account`,
-            ),
-          )
-        : json({ error: "session_required" }, 401);
+    if (path === "/api/profile/owner") {
+      if (!cookie) return json({ error: "session_required" }, 401);
+      if (request.method() === "PUT") {
+        if (request.headers()["x-csrf-token"] !== currentCsrf()) {
+          counts.csrfRefusals++;
+          return json({ error: "csrf_required" }, 403);
+        }
+        const body = request.postDataJSON() as {
+          mutationId: string;
+          expectedRevision: number;
+          displayName: string | null;
+          bio: string | null;
+        };
+        const existing = profileReceipts.get(body.mutationId);
+        if (existing && existing.owner === cookie) return json(existing.receipt);
+        const current = profiles[cookie];
+        if (body.expectedRevision !== current.revision) {
+          return json({ error: "profile_revision_conflict" }, 409);
+        }
+        counts.profileSaves++;
+        profiles[cookie] = {
+          revision: current.revision + 1,
+          displayName: body.displayName ?? null,
+          bio: body.bio ?? null,
+        };
+        const receipt = {
+          schema: "pirate.community-profile-mutation/1",
+          mutationId: body.mutationId,
+          profile: fixtureProfile(
+            song.communityId,
+            authorIds[cookie],
+            profiles[cookie].displayName,
+            profiles[cookie].revision,
+            profiles[cookie].bio,
+          ),
+        };
+        profileReceipts.set(body.mutationId, { owner: cookie, receipt });
+        return json(receipt);
+      }
+      const current = profiles[cookie];
+      return json(
+        fixtureOwner(
+          song.communityId,
+          privateIds[cookie],
+          authorIds[cookie],
+          current.displayName,
+          current.revision,
+          current.bio,
+        ),
+      );
+    }
+    if (path.startsWith("/api/profile/owner/mutations/")) {
+      if (!cookie) return json({ error: "session_required" }, 401);
+      const id = path.slice("/api/profile/owner/mutations/".length);
+      const entry = profileReceipts.get(id);
+      return json({
+        schema: "pirate.community-profile-receipt-read/1",
+        receipt: entry && entry.owner === cookie ? entry.receipt : null,
+      });
+    }
     if (path === "/api/public/authors") {
       const ids =
         new URL(request.url()).searchParams.get("ids")?.split(",") ?? [];
       return json({
         schema: "pirate.community-profile-list/1",
         communityId: song.communityId,
-        profiles: Object.entries(authorIds)
+        profiles: (Object.entries(authorIds) as [Account, string][])
           .filter(([, id]) => ids.includes(id))
           .map(([name, id]) =>
-            fixtureProfile(song.communityId, id, `Fixture ${name} account`),
+            fixtureProfile(
+              song.communityId,
+              id,
+              profiles[name].displayName,
+              profiles[name].revision,
+              profiles[name].bio,
+            ),
           ),
       });
     }
     if (/^\/api\/public\/authors\/[^/]+\/activity$/.test(path))
       return json({ error: "profile_activity_unavailable" }, 503);
     if (path.startsWith("/api/public/authors/")) {
-      const entry = Object.entries(authorIds).find(
+      const entry = (Object.entries(authorIds) as [Account, string][]).find(
         ([, id]) => id === path.split("/").at(-1),
       );
       return entry
@@ -223,7 +296,9 @@ export async function serveAccounts(page: Page) {
             fixtureProfile(
               song.communityId,
               entry[1],
-              `Fixture ${entry[0]} account`,
+              profiles[entry[0]].displayName,
+              profiles[entry[0]].revision,
+              profiles[entry[0]].bio,
             ),
           )
         : json({ error: "profile_not_found" }, 404);
@@ -237,12 +312,16 @@ export async function serveAccounts(page: Page) {
     }
     if (path === "/api/auth/verify") {
       cookie = challenge;
-      return json({ authenticated: true, csrf: `csrf-${cookie}` });
+      csrfSeq++;
+      return json({ authenticated: true, csrf: currentCsrf() });
     }
     if (path === "/api/logout") {
       expect(request.method()).toBe("POST");
       if (!cookie) return json({ error: "session_required" }, 401);
-      expect(request.headers()["x-csrf-token"]).toBe(`csrf-${cookie}`);
+      if (request.headers()["x-csrf-token"] !== currentCsrf()) {
+        counts.csrfRefusals++;
+        return json({ error: "csrf_required" }, 403);
+      }
       cookie = null;
       if (logoutReplyLost) return route.abort();
       return json({ signedOut: true });
@@ -291,7 +370,7 @@ export async function serveAccounts(page: Page) {
       }
       if (
         request.method() !== "GET" &&
-        request.headers()["x-csrf-token"] !== `csrf-${cookie}`
+        request.headers()["x-csrf-token"] !== currentCsrf()
       )
         return json({ error: "csrf_required" }, 403);
       const mine = [...owned.values()].filter((x) => x.owner === cookie);
@@ -368,7 +447,13 @@ export async function serveAccounts(page: Page) {
     /** The cookie now belongs to this account, as after another tab signs in. */
     signedInAs(account: Account | null) {
       cookie = account;
+      if (account !== null) csrfSeq++;
     },
+    /** Rotates the server CSRF token for the current session without switching accounts. */
+    rotateCsrf() {
+      csrfSeq++;
+    },
+    profileOf: (account: Account) => ({ ...profiles[account] }),
     /** The wallet the next source Sign in action uses. */
     walletIs(account: Account) {
       wallet = account;
@@ -430,15 +515,17 @@ export async function serveAccounts(page: Page) {
 export function fixtureProfile(
   communityId: string,
   authorId: string,
-  displayName = "Fixture member",
+  displayName: string | null = "Fixture member",
+  revision = 1,
+  bio: string | null = null,
 ) {
   return {
     schema: "pirate.community-profile/1",
     communityId,
     authorId,
-    revision: 1,
+    revision,
     displayName,
-    bio: null,
+    bio,
     avatarRef: null,
     coverRef: null,
   };
@@ -447,13 +534,15 @@ export function fixtureOwner(
   communityId: string,
   accountId: string,
   authorId: string,
-  displayName = "Fixture member",
+  displayName: string | null = "Fixture member",
+  revision = 1,
+  bio: string | null = null,
 ) {
   return {
     schema: "pirate.community-profile-owner/1",
     communityId,
     accountId,
-    profile: fixtureProfile(communityId, authorId, displayName),
+    profile: fixtureProfile(communityId, authorId, displayName, revision, bio),
     capabilities: { metadata: true, handles: false, publicMedia: false },
   };
 }

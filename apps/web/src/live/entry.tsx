@@ -11,7 +11,7 @@ import { MountedCommunityProfiles } from "../shell/profiles/mounted-routes.tsx";
 import { BlockedAccounts } from "../shell/profiles/blocked-accounts.tsx";
 import { publicProfileAuthor } from "../shell/profiles/pages.tsx";
 import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, setAccountRestricted, setRestrictedSessionCheck } from "./account-restricted.ts";
-import { setSessionRecheck } from "./session-recheck.ts";
+import { csrfRefusalMessage, setCsrfRecovery, setSessionRecheck } from "./session-recheck.ts";
 import { render } from "@solidjs/web";
 import {
   createEffect,
@@ -32,7 +32,7 @@ import { sameValues } from "./same-values.ts";
 import { GateState } from "./gate-state.tsx";
 import { pageGate, type PageRoute } from "./page-state.ts";
 import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
-import { asksWhichAccount, forgetSignIn, rememberSession, rememberSignIn } from "./last-sign-in.ts";
+import { asksWhichAccount, forgetSignIn, LAST_SIGN_IN_KEY, rememberSession, rememberSignIn } from "./last-sign-in.ts";
 import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
 import { loadOnce } from "./load-once.ts";
 import { isWalletPage, loadRewardWallet, WalletPage } from "./wallet-page.tsx";
@@ -412,6 +412,23 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       } : null)) setDanceRevision(value => value + 1);
     },
   );
+  const [accountScope, setAccountScope] = createSignal(0);
+  const csrfOwners = new Map<
+    string,
+    { readonly authorId: string; readonly mossAddress: string }
+  >();
+  function recordCsrfOwner(next: CommunitySessionView | null) {
+    if (!next?.csrf) return;
+    csrfOwners.delete(next.csrf);
+    csrfOwners.set(next.csrf, {
+      authorId: next.authorId,
+      mossAddress: next.mossAddress.toLowerCase(),
+    });
+    if (csrfOwners.size > 20) {
+      const oldest = csrfOwners.keys().next().value;
+      if (oldest !== undefined) csrfOwners.delete(oldest);
+    }
+  }
   setRestrictedSessionCheck(async () => {
     await refreshSession({ keep: true });
     const blocked = !settling() && session()?.blocked === true;
@@ -422,7 +439,40 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!session() || settling()) return;
     await refreshSession({ keep: true });
   });
-  onCleanup(() => { setRestrictedSessionCheck(null); setSessionRecheck(null); setAccountRestricted(false); sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
+  setCsrfRecovery(async (staleCsrf) => {
+    if (!staleCsrf || settling()) return { kind: "unavailable" };
+    const current = session();
+    const origin =
+      csrfOwners.get(staleCsrf) ??
+      (current?.csrf === staleCsrf
+        ? {
+            authorId: current.authorId,
+            mossAddress: current.mossAddress.toLowerCase(),
+          }
+        : null);
+    if (!origin) return { kind: "unavailable" };
+    if (current?.csrf === staleCsrf) {
+      await refreshSession({ keep: true });
+      flush();
+    }
+    if (settling()) return { kind: "unavailable" };
+    const after = session();
+    if (!after) {
+      return sessionStatus() === "ready"
+        ? { kind: "signed-out" }
+        : { kind: "unavailable" };
+    }
+    if (
+      after.authorId !== origin.authorId ||
+      after.mossAddress.toLowerCase() !== origin.mossAddress
+    ) {
+      toast.error(csrfRefusalMessage("other-account"));
+      return { kind: "other-account" };
+    }
+    if (!after.csrf || after.csrf === staleCsrf) return { kind: "unavailable" };
+    return { kind: "same-account", csrf: after.csrf };
+  });
+  onCleanup(() => { setRestrictedSessionCheck(null); setSessionRecheck(null); setCsrfRecovery(null); csrfOwners.clear(); setAccountRestricted(false); sessionRead++; bootGeneration++; capabilitiesRead++; danceAuthority.dispose(); });
   createEffect(
     () => ({ postId: liveWatchPostId(), currentFeed: feed() }),
     ({ postId, currentFeed }) => {
@@ -508,10 +558,11 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     () => ({
       communityId: boot()?.communityId ?? "",
       authorId: session()?.authorId ?? "",
-      csrf: session()?.csrf ?? "",
+      scope: accountScope(),
       pending: settling(),
     }),
-    () => {
+    (next, prev) => {
+      if (prev && sameValues(next, prev)) return;
       danceSwitchGeneration++;
       setDanceSwitchPending(null);
       setDanceSwitchStatus(null);
@@ -596,7 +647,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       : undefined;
   async function changeSong(postId: string, change: "title" | "withdraw", body: object) {
     await post(`/api/operator/songs/${postId}/${change}`, body, session()?.csrf).catch((failure) => {
-      // `post` words every 403 as a failed load.
+      if (failure instanceof CommunityRequestError && failure.code === "csrf_required") throw failure;
+      // `post` words other 403s generally.
       throw failure instanceof CommunityRequestError && failure.status === 403
         ? new Error("You can’t change this song. Reload and try again.")
         : failure;
@@ -712,6 +764,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     composerRuntime.invalidate();
     actionOwner.clear();
     setHistoryGeneration(value => value + 1);
+    setAccountScope(value => value + 1);
     setSession(null);
     joinIntent++; membership.sync();
     sessionLost();
@@ -1175,19 +1228,23 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       pendingLearning = undefined;
       if (pending?.from === location.href) toast.error(sessionRetryMessage);
     }
-    if (
-      before?.mossAddress !== next?.mossAddress ||
-      before?.authorId !== next?.authorId ||
-      before?.csrf !== next?.csrf
-    ) {
+    const accountChanged =
+      before?.mossAddress?.toLowerCase() !== next?.mossAddress?.toLowerCase() ||
+      before?.authorId !== next?.authorId;
+    const csrfChanged = before?.csrf !== next?.csrf;
+    recordCsrfOwner(next);
+    if (accountChanged) {
       invalidateDance();
       composerRuntime.invalidate();
       actionOwner.clear();
       offersRequest++;
       setRewardOffers(null);
       setHistoryGeneration((value) => value + 1);
+      setAccountScope((value) => value + 1);
+    } else if (csrfChanged) {
+      setHistoryGeneration((value) => value + 1);
     }
-    if (before && (before.mossAddress !== next?.mossAddress || before.csrf !== next?.csrf)) joinIntent++;
+    if (before && accountChanged) joinIntent++;
     setSession(next);
     if (!next) forgetEarlyReads();
     if (next) {
@@ -1641,8 +1698,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setBusy(true);
     try {
       await action();
-    } catch {
-      toast.error(fallback);
+    } catch (failure) {
+      if (failure instanceof CommunityRequestError && failure.code === "csrf_required") {
+        if (failure.message !== csrfRefusalMessage("other-account")) toast.error(failure.message);
+      } else {
+        toast.error(fallback);
+      }
     } finally {
       setBusy(false);
     }
@@ -2033,7 +2094,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         ? {
             authorId: session()!.authorId,
             csrf: session()!.csrf,
-            scopeKey: session()!.csrf,
+            scopeKey: `account-${accountScope()}`,
           }
         : null,
     ready: () => !walletPage && !!boot() && !settling(),
@@ -2105,7 +2166,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const [liveChosen, setLiveChosen] = createSignal(false);
   /** What the host typed for a live, while they look at another kind of post.
    * It belongs to their session: a replaced one starts empty. */
-  const [liveTitle, setLiveTitle] = createSignal<{ csrf: string; text: string }>();
+  const [liveTitle, setLiveTitle] = createSignal<{ scope: number; text: string }>();
   createEffect(
     () => view() === "publish",
     (publishing) => {
@@ -2458,6 +2519,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       invalidateDance(); composerRuntime.invalidate(); actionOwner.clear();
       profileIntegration.controller()?.clear(); handleDisplayNameSync.reset(); savedKaraokeHistory.clear();
       setHistoryGeneration(value => value + 1);
+      setAccountScope(value => value + 1);
       setSession(null); sessionLost();
     },
   });
@@ -2557,7 +2619,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           ? {
               authorId: session()!.authorId,
               csrf: session()!.csrf,
-              scopeKey: session()!.csrf,
+              scopeKey: `account-${accountScope()}`,
             }
           : null,
       handleOwner: handleOwner(),
@@ -2584,32 +2646,59 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       throw new Error("Sign out is unavailable.");
     clearPendingLearning();
     setBusy(true);
-    sessionRead++;
-    invalidateDance();
-    composerRuntime.invalidate();
-    joinIntent++; membership.clear();
-    profileIntegration.controller()?.clear();
-    handleDisplayNameSync.reset();
-    savedKaraokeHistory.clear();
+    let csrfRefused = false;
     try {
       toast.clear();
-      // Before the answer: it can be lost although the server signed out.
-      forgetSignIn();
       forgetEarlyReads();
       await post("/api/logout", {}, current.csrf);
+      // After the server signs out, notify other tabs and clear local authority.
+      forgetSignIn();
+      sessionRead++;
+      invalidateDance();
+      composerRuntime.invalidate();
+      joinIntent++; membership.clear();
+      profileIntegration.controller()?.clear();
+      handleDisplayNameSync.reset();
+      savedKaraokeHistory.clear();
+      setAccountScope((value) => value + 1);
       setSession(null);
       setSessionEnded(false);
       actionOwner.clear();
       toast.info("Signed out.");
+    } catch (failure) {
+      if (failure instanceof CommunityRequestError && failure.code === "csrf_required") {
+        csrfRefused = true;
+      } else {
+        // The reply can be lost although the server signed out.
+        forgetSignIn();
+        sessionRead++;
+        invalidateDance();
+        composerRuntime.invalidate();
+        joinIntent++; membership.clear();
+        profileIntegration.controller()?.clear();
+        handleDisplayNameSync.reset();
+        savedKaraokeHistory.clear();
+      }
+      throw failure;
     } finally {
       setBusy(false);
       // The private owner controller resolves a lost response on its next read;
       // no account/wallet is inferred from the transport outcome.
-      await profileIntegration.controller()?.load({ notifyUnauthorized: false });
+      if (!csrfRefused) await profileIntegration.controller()?.load({ notifyUnauthorized: false });
     }
   };
   // The first answer about the session is no older than the page. Asking again
   // before it is there would only make the page wait for the second one.
+  const onSignInStorage = (event: StorageEvent) => {
+    if (event.key !== LAST_SIGN_IN_KEY || event.newValue === null) return;
+    try {
+      if (event.storageArea && event.storageArea !== localStorage) return;
+    } catch {
+      return;
+    }
+    if (!sessionReady() || busy() || settling()) return;
+    void refreshSession();
+  };
   const recheckDanceSession = () => {
     if (!walletPage && dancing().kind !== "none" && boot() && sessionReady() && !busy() &&
       !settling() && document.visibilityState !== "hidden") void refreshSession();
@@ -2627,6 +2716,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const recheckRestoredHost = (event: PageTransitionEvent) => {
     if (event.persisted && boot() && broadcastHost()) void refreshSession();
   };
+  window.addEventListener("storage", onSignInStorage);
   window.addEventListener("pageshow", recheckRestoredHost);
   window.addEventListener("focus", recheckDanceSession);
   window.addEventListener("pageshow", recheckRestoredDance);
@@ -2635,6 +2725,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   window.addEventListener("pageshow", recheckRestoredWallet);
   document.addEventListener("visibilitychange", recheckWalletSession);
   onCleanup(() => {
+    window.removeEventListener("storage", onSignInStorage);
     window.removeEventListener("pageshow", recheckRestoredHost);
     window.removeEventListener("focus", recheckDanceSession);
     window.removeEventListener("pageshow", recheckRestoredDance);
@@ -2708,7 +2799,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     const current = session();
     return JSON.stringify([
       communityId,
-      current && [current.authorId, current.mossAddress, current.csrf],
+      current && [current.authorId, current.mossAddress, accountScope()],
     ]);
   });
   const showOwnerVideos = createMemo(() => Boolean(
@@ -2724,7 +2815,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           communityId,
           mossAddress: current.mossAddress,
           csrf: current.csrf,
-          authorityKey: `${communityId}:${current.authorId}:${current.csrf}`,
+          authorityKey: `${communityId}:${current.authorId}:${accountScope()}`,
           operator: current.operator === true,
         }
       : null;
@@ -2761,7 +2852,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     get blockedAccounts() {
       const current = boot() && !settling() ? session() : null;
       return current?.operator === true
-        ? () => <BlockedAccounts authorityKey={`${boot()?.communityId}:${current.authorId}:${current.csrf}`} />
+        ? () => <BlockedAccounts authorityKey={`${boot()?.communityId}:${current.authorId}:${accountScope()}`} />
         : undefined;
     },
     get privateHistory() {
@@ -2967,7 +3058,13 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           // Also while the community could not load: the sheet then says so.
           onSignIn={signInPossible() ? () => void startFreshSignIn() : undefined}
           onSignOut={(gateRoute() === "settings" || gateRoute() === "profile") && viewer()
-            ? () => void profileLogout().catch(() => toast.error("That didn’t work. Try again."))
+            ? () => void profileLogout().catch((failure) => {
+                if (failure instanceof CommunityRequestError && failure.code === "csrf_required") {
+                  if (failure.message !== csrfRefusalMessage("other-account")) toast.error(failure.message);
+                  return;
+                }
+                toast.error("That didn’t work. Try again.");
+              })
             : undefined}
           onClose={() => navigateInApp("/#/community")}
           learningPolicy={shownCapabilities()?.learningPolicy}
@@ -3189,8 +3286,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           communityName={name()}
           authorityKey={
             authorProfileRefresh() > 0
-              ? `${session()?.csrf ?? "anonymous"}:${authorProfileRefresh()}`
-              : (session()?.csrf ?? "anonymous")
+              ? `${session() ? `account-${accountScope()}` : "anonymous"}:${authorProfileRefresh()}`
+              : (session() ? `account-${accountScope()}` : "anonymous")
           }
           authorIds={feedAuthorIds(feed(), [
             ...(publicVideos() ?? []),
@@ -3291,6 +3388,24 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   const current = session();
                   if (!current) return;
                   clearPendingLearning();
+                  toast.clear();
+                  forgetEarlyReads();
+                  try {
+                    await post("/api/logout", {}, current.csrf);
+                  } catch (failure) {
+                    if (!(failure instanceof CommunityRequestError && failure.code === "csrf_required")) {
+                      forgetSignIn();
+                      sessionRead++;
+                      joinIntent++; membership.clear();
+                      invalidateDance();
+                      composerRuntime.invalidate();
+                      offersRequest++;
+                      setRewardOffers(null);
+                      savedKaraokeHistory.clear();
+                    }
+                    throw failure;
+                  }
+                  forgetSignIn();
                   sessionRead++;
                   joinIntent++; membership.clear();
                   invalidateDance();
@@ -3298,10 +3413,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                   offersRequest++;
                   setRewardOffers(null);
                   savedKaraokeHistory.clear();
-                  toast.clear();
-                  forgetSignIn();
-                  forgetEarlyReads();
-                  await post("/api/logout", {}, current.csrf);
+                  setAccountScope((value) => value + 1);
                   setSession(null);
                   actionOwner.clear();
                   setSessionEnded(false);
@@ -3428,8 +3540,8 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
                       onClose={closeBroadcast}
                       kinds={liveKinds}
                       typedTitle={{
-                        read: () => (liveTitle()?.csrf === host.csrf ? liveTitle()!.text : ""),
-                        keep: (text) => setLiveTitle({ csrf: host.csrf, text }),
+                        read: () => (liveTitle()?.scope === accountScope() ? liveTitle()!.text : ""),
+                        keep: (text) => setLiveTitle({ scope: accountScope(), text }),
                       }}
                       signIn={() => void startFreshSignIn()}
                       csrf={() => session()?.csrf ?? ""}

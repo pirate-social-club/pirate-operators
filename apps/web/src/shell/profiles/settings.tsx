@@ -40,7 +40,8 @@ export function CommunityAccountSettings(
     active = true;
   createEffect(
     () => props.integration.authorityKey(),
-    (_key, before) => {
+    (key, before) => {
+      if (before !== undefined && key === before) return;
       generation++;
       setPending(false);
       setPendingAction("");
@@ -77,7 +78,9 @@ export function CommunityAccountSettings(
           action === "private-history" &&
             (error as { code?: string })?.code === "study_history_expired"
             ? "This history has expired."
-            : failure,
+            : error instanceof Error && (error as { code?: string }).code === "csrf_required"
+              ? error.message
+              : failure,
         );
     } finally {
       if (active && current === generation) {

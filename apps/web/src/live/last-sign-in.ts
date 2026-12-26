@@ -2,6 +2,7 @@
  * someone signed out. It proves nothing and signs nobody in: it only tells
  * whether the wallet may remember somebody else's account. */
 const KEY = "last-sign-in";
+export const LAST_SIGN_IN_KEY = KEY;
 const SIGNED_OUT = "signed-out";
 
 /** The wallet remembers `address`. Ask before using it when another account
@@ -33,6 +34,7 @@ export function forgetSignIn() {
 }
 function keep(value: string) {
   try {
+    if (localStorage.getItem(KEY) === value) localStorage.removeItem(KEY);
     localStorage.setItem(KEY, value);
   } catch {
     /* Without storage sign-in never asks. */

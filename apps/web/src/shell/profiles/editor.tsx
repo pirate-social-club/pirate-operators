@@ -11,6 +11,8 @@ import {
 import { ProfileMediaField } from "./media-field.tsx";
 import { createProfileMedia } from "./profile-media.ts";
 import { fallbackUserName } from "../fallback-name.ts";
+import { csrfRefusalMessage } from "../../live/session-recheck.ts";
+import { ProfileRequestError } from "./client.ts";
 import type { CommunityProfileIntegration } from "./integration.ts";
 
 const MAX_DISPLAY_NAME = 80;
@@ -176,9 +178,13 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
         ),
       });
       checkSavedRevision(previousRevision);
-    } catch {
+    } catch (error) {
       if (active) {
-        setValidationError("Couldn’t save. Try again.");
+        setValidationError(
+          error instanceof ProfileRequestError && error.code === "csrf_required"
+            ? csrfRefusalMessage("unavailable")
+            : "Couldn’t save. Try again.",
+        );
       }
     }
   };
@@ -189,8 +195,18 @@ export function CommunityProfileEditor(props: CommunityProfileEditorProps) {
     setValidationError("");
     setSavedNotice("");
     const previousRevision = props.owner.profile.revision;
-    await controller.retry();
-    checkSavedRevision(previousRevision);
+    try {
+      await controller.retry();
+      checkSavedRevision(previousRevision);
+    } catch (error) {
+      if (active) {
+        setValidationError(
+          error instanceof ProfileRequestError && error.code === "csrf_required"
+            ? csrfRefusalMessage("unavailable")
+            : "Couldn’t save. Try again.",
+        );
+      }
+    }
   };
 
   const handleReloadProfile = async () => {
