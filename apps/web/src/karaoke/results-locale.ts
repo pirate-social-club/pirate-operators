@@ -5,6 +5,7 @@ const en = {
   notCountedHeading: "Take didn’t count",
   notCountedNote:
     "This take ended before the song finished, so it doesn’t count. Sing again.",
+  takeNotSaved: "This take wasn’t saved.",
 } as const;
 export type KaraokeResultsNoticeKey = keyof typeof en;
 
@@ -12,6 +13,7 @@ const ar: MessageCatalog<KaraokeResultsNoticeKey> = {
   notCountedHeading: "لم تُحتسب هذه المحاولة",
   notCountedNote:
     "انتهت هذه المحاولة قبل نهاية الأغنية، لذلك لا تُحتسب. غنِّ مرة أخرى.",
+  takeNotSaved: "لم تُحفظ هذه المحاولة.",
 };
 
 export const karaokeResultsCatalog = (

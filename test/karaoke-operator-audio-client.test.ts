@@ -298,3 +298,65 @@ test("control frames are the operator's audio_pause, audio_seek and finish", () 
     { type: "finish" },
   ]);
 });
+
+test("finish during reconnect() is sent once when the line returns without resuming capture", async () => {
+  const { client, sockets, timers, events } = harness();
+  client.start();
+  sockets[0].ready();
+  client.setCaptureAnchor({ captureMs: 1000, songMs: 0, playbackRate: 1 });
+  client.pushAudio(chunk(), 1100);
+  assert.equal(client.reconnect(), true);
+  assert.equal(client.getPhase(), "reconnecting");
+  client.finish();
+  client.finish();
+  timers.find((t) => t.ms === 250)!.run();
+  sockets[1].ready("0xattempt", { resumed: true, audioSequence: 1 });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(sockets[0].controls(), []);
+  assert.deepEqual(sockets[1].controls(), [{ type: "finish" }]);
+  assert.equal(events.filter((e) => e === "resume").length, 0);
+  client.finish();
+  assert.deepEqual(sockets[1].controls(), [{ type: "finish" }]);
+  assert.equal(client.reconnect(), false);
+  sockets[1].emit("close", { code: 1000 });
+  assert.equal(client.getPhase(), "closed");
+  assert.equal(sockets.length, 2);
+});
+
+test("finish during a dropped socket survives reconnect retries and sends once", async () => {
+  const { client, sockets, timers, events } = harness();
+  client.start();
+  sockets[0].ready();
+  sockets[0].emit("close", { code: 1006 });
+  assert.equal(client.getPhase(), "reconnecting");
+  client.finish();
+  timers.shift()!.run();
+  sockets[1].emit("close", { code: 1006 });
+  timers.shift()!.run();
+  sockets[2].ready("0xattempt", { resumed: true, audioSequence: 0 });
+  await new Promise((r) => setTimeout(r, 0));
+  assert.deepEqual(sockets[0].controls(), []);
+  assert.deepEqual(sockets[1].controls(), []);
+  assert.deepEqual(sockets[2].controls(), [{ type: "finish" }]);
+  assert.equal(events.filter((e) => e === "resume").length, 0);
+});
+
+test("duplicate finish on a live socket sends only once, and aborted reconnect clears queued finish", () => {
+  const live = harness();
+  live.client.start();
+  live.sockets[0].ready();
+  live.client.finish();
+  live.client.finish();
+  live.client.send({ type: "finish" });
+  assert.deepEqual(live.sockets[0].controls(), [{ type: "finish" }]);
+
+  const aborted = harness();
+  aborted.client.start();
+  aborted.sockets[0].ready();
+  assert.equal(aborted.client.reconnect(), true);
+  aborted.client.finish();
+  aborted.timers.find((t) => t.ms === 250)!.run();
+  aborted.timers.find((t) => t.ms === 10000)!.run();
+  assert.equal(aborted.client.getPhase(), "aborted");
+  assert.deepEqual(aborted.sockets[1].controls(), []);
+});
