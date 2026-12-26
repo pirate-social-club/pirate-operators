@@ -5,6 +5,7 @@ export interface TriviaModel {
   id: string;
   name: string;
   maxCents: number;
+  recommended?: boolean;
 }
 
 export interface RouterCheck {

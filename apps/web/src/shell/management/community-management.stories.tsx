@@ -76,16 +76,17 @@ function ManagementFixture(props: FixtureProps) {
   const [tasks, setTasks] = createSignal(untrack(startingTasks));
   const [dances, setDances] = createSignal(DANCES);
   const [refreshed, setRefreshed] = createSignal(false);
-  const [preferences, setPreferences] = createSignal({ model: "openai/gpt-5-mini", dailyCents: 100 });
+  const [preferences, setPreferences] = createSignal({ model: "openai/gpt-6.3-astra", dailyCents: 100 });
   const trivia = (): TriviaConnection | undefined => !props.trivia ? undefined : {
     ...preferences(),
-    modelName: "GPT-5 mini",
+    modelName: "GPT-6.3 Astra · Low",
     check: props.trivia === "declined" && !refreshed() ? null : {
       allowanceCents: props.trivia === "uncapped" || props.trivia === "unknown" ? null : 620,
       balanceCents: props.trivia === "restricted" || props.trivia === "unknown" ? null : refreshed() ? 310 : props.trivia === "depleted" ? 0 : 1840,
       models: [
-        ...(props.trivia === "removed" ? [] : [{ id: "openai/gpt-5-mini", name: "GPT-5 mini", maxCents: 2 }]),
-        { id: "openai/gpt-5-nano", name: "GPT-5 nano", maxCents: 1 },
+        ...(props.trivia === "removed" ? [] : [{ id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra · Low", maxCents: 54, recommended: true }]),
+        { id: "mistralai/mistral-5-flash", name: "Mistral 5 Flash", maxCents: 1 },
+        { id: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", maxCents: 2 },
       ],
     },
     checked: refreshed() ? "Checked just now" : "Checked 5 minutes ago",
@@ -675,15 +676,15 @@ export const SongTrivia: Story = {
     await expect(page.getAllByText("$3.10")).toHaveLength(2);
     await expect(page.getByText("Key $3.10")).toBeInTheDocument();
     await userEvent.click(page.getByRole("button", { name: "Edit model and limit" }));
-    await userEvent.click(await page.findByRole("button", { name: "Model, GPT-5 mini" }));
-    await userEvent.type(await page.findByRole("textbox", { name: "Search models" }), "nano");
-    await userEvent.click(await page.findByRole("button", { name: /GPT-5 nano/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Model, GPT-6.3 Astra · Low" }));
+    await userEvent.type(await page.findByRole("textbox", { name: "Search models" }), "mistral");
+    await userEvent.click(await page.findByRole("button", { name: /Mistral 5 Flash/ }));
     const limit = page.getByRole("textbox", { name: "Daily limit (USD)" });
     await userEvent.clear(limit);
     await expect(page.getByRole("button", { name: "Save changes" })).toBeDisabled();
     await userEvent.type(limit, "2");
     await userEvent.click(page.getByRole("button", { name: "Save changes" }));
-    await expect(await page.findByText("GPT-5 nano")).toBeVisible();
+    await expect(await page.findByText("Mistral 5 Flash")).toBeVisible();
     await expect(page.getByText("$0.12 of $2.00")).toBeVisible();
   },
 };
@@ -712,9 +713,9 @@ export const TriviaDepleted: Story = {
     await userEvent.click(page.getByRole("button", { name: "Edit model and limit" }));
     const limit = await page.findByRole("textbox", { name: "Daily limit (USD)" });
     await userEvent.clear(limit);
-    await userEvent.type(limit, "0.50");
+    await userEvent.type(limit, "0.75");
     await userEvent.click(page.getByRole("button", { name: "Save changes" }));
-    await expect(await page.findByText("$0.12 of $0.50")).toBeVisible();
+    await expect(await page.findByText("$0.12 of $0.75")).toBeVisible();
   },
 };
 export const TriviaDailyLimit: Story = {
@@ -763,9 +764,9 @@ export const TriviaModelRemoved: Story = {
     const page = whole(canvasElement);
     await userEvent.click(page.getByRole("button", { name: "Choose another model" }));
     await userEvent.click(await page.findByRole("button", { name: "Model, Choose a model" }));
-    await userEvent.click(await page.findByRole("button", { name: /GPT-5 nano/ }));
+    await userEvent.click(await page.findByRole("button", { name: /Mistral 5 Flash/ }));
     await userEvent.click(await page.findByRole("button", { name: "Save changes" }));
-    await expect(await page.findByText("GPT-5 nano")).toBeVisible();
+    await expect(await page.findByText("Mistral 5 Flash")).toBeVisible();
   },
 };
 export const TriviaSaveFailure: Story = {

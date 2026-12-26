@@ -399,10 +399,10 @@ const questions = [
 ];
 
 const exampleQuote = {
-  quoteId: "preview", songId: 41, title: "Last train", artist: "Harbor Lights", maxCents: 2, passages: 2, maxQuestions: 2,
+  quoteId: "preview", songId: 41, title: "Last train", artist: "Harbor Lights", maxCents: 30, passages: 2, maxQuestions: 2,
 };
 
-function TriviaSong(props: { publisher?: boolean; unlinked?: boolean; single?: boolean; owner?: boolean; initial?: AnnotationCheck; hidden?: boolean; failure?: "check" | "add" | "hide" }) {
+function TriviaSong(props: { empty?: boolean; publisher?: boolean; unlinked?: boolean; single?: boolean; owner?: boolean; initial?: AnnotationCheck; hidden?: boolean; failure?: "check" | "add" | "hide" }) {
   const [manage, setManage] = createSignal(!!props.unlinked || !!props.initial || !!props.hidden || !!props.failure);
   const [hidden, setHidden] = createSignal(!!props.hidden);
   const [added, setAdded] = createSignal(false);
@@ -462,6 +462,7 @@ function TriviaSong(props: { publisher?: boolean; unlinked?: boolean; single?: b
             onAdd={props.publisher ? undefined : async quote => {
               if (quote.quoteId !== exampleQuote.quoteId || quote.songId !== 41) throw new Error("Invalid preview quote");
               if (props.failure === "add") throw new Error("Fixture offline");
+              if (props.empty) return { noQuestions: true, spentCents: 3 } as const;
               setAdded(true);
             }}
             onDone={() => { setSource(undefined); setManage(false); }}
@@ -508,7 +509,7 @@ export const TriviaManualSource: Story = {
     await expect(create()).toBeNull();
     await userEvent.click(check());
     await expect(await page.findByText(/Last train · Harbor Lights · ID 41/)).toBeVisible();
-    await expect(await page.findByText(/costs up to \$0.02/)).toBeVisible();
+    await expect(await page.findByText(/costs up to \$0.30/)).toBeVisible();
     await expect(create()).toBeEnabled();
     await userEvent.clear(field);
     await expect(create()).toBeNull();
@@ -523,6 +524,18 @@ export const TriviaManualSource: Story = {
   },
 };
 
+export const TriviaEmptyResult: Story = {
+  render: () => <TriviaSong owner unlinked empty initial={exampleQuote} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(await page.findByText(/Credits may be used even if no question passes/)).toBeVisible();
+    await userEvent.click(await page.findByRole("button", { name: "Create quiz" }));
+    await expect(await page.findByText("No question passed the check. This used $0.03.")).toBeVisible();
+    await expect(page.queryByRole("button", { name: "Create quiz" })).toBeNull();
+    await userEvent.click(page.getByText("Done"));
+    await expect(page.queryByText("Why does the narrator keep the ticket?")).toBeNull();
+  },
+};
 export const TriviaPublisher: Story = {
   render: () => <TriviaSong unlinked publisher />,
   play: async ({ canvasElement }) => {
@@ -589,7 +602,7 @@ export const TriviaOwner: Story = {
     await userEvent.click((await page.findAllByRole("button", { name: "Post options" }))[0]);
     await userEvent.click(await page.findByRole("menuitem", { name: "Manage trivia" }));
     await userEvent.click(await page.findByText("Check for updates"));
-    await expect(await page.findByText(/costs up to \$0.02/)).toBeVisible();
+    await expect(await page.findByText(/costs up to \$0.30/)).toBeVisible();
     await userEvent.click(page.getByRole("button", { name: "Cancel" }));
     await userEvent.click(await page.findByText("Check for updates"));
     await userEvent.click(await page.findByText("Add questions"));

@@ -171,10 +171,11 @@ export function SongTriviaControls(props: {
   hidden: boolean;
   onCheck: (reference?: string) => Promise<AnnotationCheck>;
   onHide: (hidden: boolean) => Promise<void>;
-  onAdd?: (quote: TriviaQuote) => Promise<void>;
+  onAdd?: (quote: TriviaQuote) => Promise<void | { noQuestions: true; spentCents: number }>;
   onDone: () => void;
 }) {
   const [source, setSource] = createSignal(props.initialSource ?? "");
+  const [emptyCost, setEmptyCost] = createSignal<number>();
   const [result, setResult] = createSignal<AnnotationCheck | "created" | "added" | undefined>(props.initial);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
@@ -193,6 +194,8 @@ export function SongTriviaControls(props: {
     if (result() === "depleted") return "Out of credit. Open Song trivia in Management.";
     if (result() === "declined") return "OpenRouter declined the key. Check Community setup.";
     if (result() === "full") return "This quiz is already full.";
+    const spent = emptyCost();
+    if (spent !== undefined) return "No question passed the check. This used " + dollars(spent) + ".";
     if (result() === "added") return "Questions added.";
     if (result() === "created") return "Quiz created.";
     if (result() === "no-source") return "No annotations on Genius yet.";
@@ -201,7 +204,7 @@ export function SongTriviaControls(props: {
     if (result() === "unchanged") return "No new annotations found.";
     const quote = offer();
     if (quote) return (props.hasQuiz ? "New annotations found. Adding questions" : "Creating the quiz")
-      + " costs up to " + dollars(quote.maxCents) + ".";
+      + " costs up to " + dollars(quote.maxCents) + ". Credits may be used even if no question passes.";
     return props.hasQuiz
       ? "Check Genius for changes without using credits."
       : "Only existing annotations are used. Checking is free and changes nothing on Genius.";
@@ -218,6 +221,7 @@ export function SongTriviaControls(props: {
       return;
     }
     pending = true;
+    setEmptyCost(undefined);
     setBusy(true);
     setError("");
     try {
@@ -230,7 +234,12 @@ export function SongTriviaControls(props: {
         setResult(await props.onCheck(reference));
       } else if (quote && props.onAdd) {
         setAdding(true);
-        await props.onAdd(quote);
+        const outcome = await props.onAdd(quote);
+        if (outcome?.noQuestions) {
+          setResult(undefined);
+          setEmptyCost(outcome.spentCents);
+          return;
+        }
         setResult(existing ? "added" : "created");
       }
     } catch {
@@ -260,6 +269,7 @@ export function SongTriviaControls(props: {
             onInput={event => {
               setResult(undefined);
               setError("");
+              setEmptyCost(undefined);
               setSource(event.currentTarget.value);
             }}
             onKeyDown={event => {

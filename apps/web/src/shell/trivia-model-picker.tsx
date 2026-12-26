@@ -72,7 +72,9 @@ export function ModelPicker(props: {
                   disabled={props.busy}
                   onClick={() => { props.onModel(item.id); close(); }}
                 >
-                  <span class="min-w-0 break-words">{item.name}<bdi class="block break-all text-xs text-muted-foreground">{item.id}</bdi></span>
+                  <span class="min-w-0 break-words">{item.name}
+                    <Show when={item.recommended}><span class="block text-xs text-primary-text">Recommended for quality</span></Show>
+                    <bdi class="block break-all text-xs text-muted-foreground">{item.id}</bdi></span>
                   <span class="shrink-0 text-sm text-muted-foreground">{dollars(item.maxCents)} / song</span>
                 </button>
               )}

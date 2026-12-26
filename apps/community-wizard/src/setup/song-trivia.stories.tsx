@@ -18,9 +18,9 @@ export default meta;
 type Story = StoryObj<typeof meta>;
 
 const models = [
-  { id: "openai/gpt-5-mini", name: "GPT-5 mini", maxCents: 2 },
-  { id: "openai/gpt-5-nano", name: "GPT-5 nano", maxCents: 1 },
-  { id: "google/gemini-2.5-flash", name: "Gemini 2.5 Flash", maxCents: 3 },
+  { id: "openai/gpt-6.3-astra", name: "GPT-6.3 Astra · Low", maxCents: 54, recommended: true },
+  { id: "mistralai/mistral-5-flash", name: "Mistral 5 Flash", maxCents: 1 },
+  { id: "deepseek/deepseek-v4.1-flash-1214", name: "DeepSeek V4.1 Flash 1214", maxCents: 2 },
 ];
 const checked: RouterCheck = { allowanceCents: 620, balanceCents: 1840, models };
 
@@ -112,7 +112,9 @@ export const CheckBothKeys: Story = {
     await expect(page.queryByLabelText(/OpenRouter API key/)).toBeNull();
     await expect(await button("Enable trivia")).toBeDisabled();
     await userEvent.click(await button("Model, Choose a model"));
-    await userEvent.type(await page.findByRole("textbox", { name: "Search models" }), "nano");
+    await expect(await page.findByText("Recommended for quality")).toBeVisible();
+    await expect(await page.findByText("DeepSeek V4.1 Flash 1214")).toBeVisible();
+    await userEvent.type(await page.findByRole("textbox", { name: "Search models" }), "mistral");
     await userEvent.tab();
     await userEvent.keyboard("{Enter}");
     await expect(await page.findByText("About 100 songs")).toBeVisible();
@@ -231,7 +233,7 @@ export const ReplaceDeclinedConnection: Story = {
     await expect(page.getByText("Declined")).toBeVisible();
     await userEvent.click(page.getByRole("button", { name: "Replace OpenRouter" }));
     await userEvent.type(await page.findByLabelText(/OpenRouter API key/), "sample{Enter}");
-    await expect(await page.findByRole("button", { name: "Model, GPT-5 mini" })).toBeVisible();
+    await expect(await page.findByRole("button", { name: "Model, GPT-6.3 Astra · Low" })).toBeVisible();
     await expect(page.getByRole("textbox", { name: /Daily limit/ })).toHaveValue("2.50");
   },
 };

@@ -65,6 +65,7 @@ const checks = [
   ["community-screens-song-detail--trivia-answers", 390],
   ["community-screens-song-detail--trivia-update-failure", 390],
   ["community-screens-song-detail--trivia-hide-failure", 390],
+  ["community-screens-song-detail--trivia-empty-result", 390],
   ["community-screens-song-detail--trivia-check-failure", 390],
   ["community-flows-management--trivia-phone-list", 390],
   ["community-flows-management--trivia-uncapped", 1280],

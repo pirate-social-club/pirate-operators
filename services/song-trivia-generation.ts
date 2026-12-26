@@ -1,0 +1,209 @@
+import { createHash, randomInt } from "node:crypto";
+import { z } from "zod";
+import type { SongTrivia, TriviaQuestion } from "../packages/community/song-trivia.ts";
+import { completionRequest, draft, verdict } from "./song-trivia-prompts.ts";
+
+/** The caller supplies screened, permitted prose from one confirmed recording.
+ * Only explicit artist endorsement earns "artist". A badge earns "verified".
+ * Never include lyrics, markup, account details, or raw provider objects. */
+export interface Annotation {
+  songId: number;
+  referentId: number;
+  annotationId: number;
+  support: "artist" | "verified" | "community" | "excluded";
+  votes: number;
+  text: string;
+}
+
+interface Revision {
+  songId: number;
+  referentId: number;
+  annotationId: number;
+  contentHash: string;
+}
+interface Accepted {
+  id: string;
+  choiceIds: string[];
+  source: Revision;
+  idea: string;
+  question: TriviaQuestion;
+}
+interface Rejection extends Revision {
+  reason: string;
+}
+export interface TriviaBatch {
+  songId: number;
+  notes: readonly Annotation[];
+  /** Include reserved slots for hidden items. */
+  existing?: readonly Accepted[];
+  rejected?: readonly Revision[];
+}
+interface Result {
+  accepted: Accepted[];
+  rejected: Rejection[];
+  /** Only the new items. Private notes, evidence and revision data never go here. */
+  quiz?: SongTrivia;
+}
+export type Completion = (request: ReturnType<typeof completionRequest>) => Promise<unknown>;
+
+const id = (n: number) => Number.isSafeInteger(n) && n > 0;
+const normalize = (s: string) => s.normalize("NFC").replace(/[‘’]/gu, "'").replace(/[“”]/gu, '"').replace(/\s+/gu, " ").trim();
+const fold = (s: string) => s.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
+const hash = (s: string) => createHash("sha256").update(s).digest("hex");
+const position = /\b(?:option|choice|answer)\s*(?:is\s*)?[(]?[A-D]\b|\b(?:first|second|third|fourth)\s+(?:choice|option|answer)\b/iu;
+
+function plain(text: string, max: number) {
+  return typeof text === "string" && text.length <= max && text.trim() === text && !!fold(text) &&
+    !/(?:https?:|www\.|@|[<>]|[\p{Cc}\p{Cf}])/iu.test(text);
+}
+
+function supported(note: string, evidence: string) {
+  return plain(evidence, 200) && normalize(evidence).length >= 12 && normalize(note).includes(normalize(evidence));
+}
+
+function copied(note: string, text: string) {
+  const words = (s: string) => s.normalize("NFKC").toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? [];
+  const source = " " + words(note).join(" ") + " ";
+  const output = words(text);
+  for (let i = 0; i + 8 <= output.length; i++) {
+    if (source.includes(" " + output.slice(i, i + 8).join(" ") + " ")) return true;
+  }
+  return false;
+}
+
+const rank = { artist: 3, verified: 2, community: 1, excluded: 0 };
+function eligible(n: Annotation) {
+  if (!id(n.referentId) || !id(n.annotationId) || !Number.isSafeInteger(n.votes) ||
+      !plain(n.text, 1400) || !["artist", "verified", "community"].includes(n.support) ||
+      (n.support === "community" && n.votes <= 0)) return false;
+  const chars = n.text.match(/[\p{L}\p{N}]/gu)?.length ?? 0;
+  const spaced = n.text.split(/\s+/u).length;
+  const unspaced = n.text.match(/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}]/gu)?.length ?? 0;
+  return n.support === "artist" ? chars >= 45 || unspaced >= 25 :
+    (n.text.length >= 100 && chars >= 65 && spaced >= 15) || unspaced >= 50;
+}
+
+function select({ songId, notes, existing = [], rejected = [] }: TriviaBatch) {
+  const pool: { note: Annotation; source: Revision }[] = [];
+  const slots = 5 - existing.length;
+  if (!id(songId) || slots <= 0 || existing.some(row => row.source.songId !== songId) ||
+      notes.some(note => note.songId !== songId)) return pool;
+  const known = new Map<number, Annotation>();
+  for (const note of notes) {
+    const other = known.get(note.annotationId);
+    if (other && (other.referentId !== note.referentId || other.text !== note.text ||
+        other.support !== note.support || other.votes !== note.votes)) return [];
+    known.set(note.annotationId, note);
+  }
+  const used = existing.map(row => row.source);
+  let bytes = 0;
+  for (const note of [...known.values()].filter(eligible).sort((a, b) =>
+    rank[b.support] - rank[a.support] || b.votes - a.votes || a.annotationId - b.annotationId)) {
+    const { annotationId, referentId } = note;
+    const contentHash = hash(normalize(note.text));
+    const source = { songId, annotationId, referentId, contentHash };
+    if (used.some(r => r.referentId === referentId || r.annotationId === annotationId || r.contentHash === contentHash) ||
+        rejected.some(r => r.songId === songId && r.annotationId === annotationId &&
+          r.referentId === referentId && r.contentHash === contentHash)) continue;
+    const size = Buffer.byteLength(note.text);
+    if (bytes + size > 6000) continue;
+    bytes += size;
+    used.push(source);
+    pool.push({ note: { ...note }, source });
+    if (pool.length >= Math.max(8, 2 * slots)) break;
+  }
+  return pool;
+}
+
+function limits(pool: ReturnType<typeof select>, occupied: number) {
+  const maxQuestions = occupied === 0 && pool.length === 1 && pool[0].note.support !== "artist"
+    ? 0 : Math.min(pool.length, Math.max(0, 5 - occupied));
+  return { maxQuestions, maxCalls: maxQuestions ? maxQuestions + 1 : 0 };
+}
+
+export function previewTrivia(batch: TriviaBatch) {
+  return limits(select(batch), batch.existing?.length ?? 0);
+}
+
+type Draft = z.infer<typeof draft>;
+function usable(q: Draft, note: string) {
+  if (!plain(q.idea, 60) || !plain(q.question, 160) || !supported(note, q.evidence) ||
+      copied(note, q.question) || position.test(q.question)) return false;
+  if (q.choices.some(c => !plain(c, 80) || /^\p{Ll}|^\(?[A-D][.):]/u.test(c) ||
+      fold(q.question).includes(fold(c)) || copied(note, c) || position.test(c))) return false;
+  if (new Set(q.choices.map(fold)).size !== 4) return false;
+  const lengths = q.choices.map(c => c.length);
+  const correct = lengths.splice("ABCD".indexOf(q.answer), 1)[0];
+  return correct <= 1.15 * Math.max(...lengths) &&
+    Math.max(correct, ...lengths) <= 2.5 * Math.min(correct, ...lengths);
+}
+
+function shuffled() {
+  const order = [0, 1, 2, 3];
+  for (let i = 3; i > 0; i--) {
+    const j = randomInt(i + 1);
+    [order[i], order[j]] = [order[j], order[i]];
+  }
+  return order.every((n, i) => n === i) ? order.reverse() : order;
+}
+
+function duplicate(previous: Accepted[], q: Draft) {
+  return previous.some(p => fold(p.idea) === fold(q.idea) || fold(p.question.prompt) === fold(q.question) ||
+    fold(p.question.choices[p.question.answer]) === fold(q.choices["ABCD".indexOf(q.answer)]));
+}
+
+/** One authorized batch. The injected host owns reservation, persistence and
+ * cancellation before every call. Never retry an uncertain completion here. */
+export async function generateTrivia(batch: TriviaBatch, complete: Completion): Promise<Result> {
+  const { songId, existing = [] } = batch;
+  const pool = select(batch);
+  const { maxQuestions } = limits(pool, existing.length);
+  const accepted: Accepted[] = [];
+  const rejected: Rejection[] = [];
+  if (!maxQuestions) return { accepted, rejected };
+  const payload = {
+    limit: maxQuestions,
+    covered: existing.map(row => row.idea),
+    notes: pool.map(({ note }) => ({ id: note.annotationId, text: note.text })),
+  };
+  const response = await complete(completionRequest("write", payload, maxQuestions));
+  const envelope = z.strictObject({ questions: z.array(z.unknown()).max(maxQuestions) }).safeParse(response);
+  if (!envelope.success) return { accepted, rejected };
+
+  const candidates: { q: Draft; note: Annotation; source: Revision }[] = [];
+  for (const raw of envelope.data.questions) {
+    const parsed = draft.safeParse(raw);
+    if (!parsed.success) continue;
+    const q = parsed.data;
+    const entry = pool.find(row => row.note.annotationId === q.id);
+    if (!entry || candidates.some(c => c.q.id === q.id)) continue;
+    if (!usable(q, entry.note.text) || duplicate([...existing], q)) continue;
+    candidates.push({ q, ...entry });
+  }
+  if (!existing.length && candidates.length === 1 && candidates[0].note.support !== "artist") return { accepted, rejected };
+
+  for (const { q, source, note } of candidates) {
+    if (duplicate([...existing, ...accepted], q)) continue;
+    const order = shuffled();
+    const choices = order.map(i => q.choices[i]);
+    const check = await complete(completionRequest("verify", { note: note.text, question: q.question, choices }, 1));
+    const parsed = verdict.safeParse(check);
+    if (!parsed.success) continue;
+    const { answer, reason, evidence, explanation } = parsed.data;
+    const index = "ABCD".indexOf(answer);
+    if (reason !== "ok" || index < 0 || order[index] !== "ABCD".indexOf(q.answer) ||
+        !supported(note.text, evidence) || !plain(explanation, 160) || position.test(explanation) || copied(note.text, explanation)) {
+      rejected.push({ ...source, reason: reason === "ok" ? "failed_check" : reason });
+      continue;
+    }
+    const question: TriviaQuestion = {
+      prompt: q.question, choices, answer: index, explanation, referentId: source.referentId,
+    };
+    const key = hash(JSON.stringify([songId, source.annotationId, source.contentHash, q.question, q.choices]));
+    accepted.push({ id: key, choiceIds: order.map(i => key + "-" + i), source, idea: q.idea, question });
+  }
+  if (!existing.length && accepted.length === 1 &&
+      !pool.some(row => row.source === accepted[0].source && row.note.support === "artist")) accepted.length = 0;
+  const quiz = accepted.length ? { songId, questions: accepted.map(row => row.question) } : undefined;
+  return { accepted, rejected, quiz };
+}
