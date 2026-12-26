@@ -589,6 +589,16 @@ export async function readEnsListenerTarget(input: Pick<RepublishEnsListenerInpu
   return resolveIpnsPath(token, ipns, fetcher);
 }
 
+// Only a reply for the requested key with a canonical path identifies a
+// competing target. Keep the ordinary mismatch error for all other replies.
+export class EnsPublishTargetMismatch extends Error {
+  readonly rootCid: string;
+  constructor(rootCid: string) {
+    super("ens_ipns_publish_mismatch");
+    this.rootCid = rootCid;
+  }
+}
+
 async function publishAndVerifyIpns(
   token: string,
   keyLabel: string,
@@ -621,7 +631,7 @@ async function publishAndVerifyIpns(
       throw new Error("ens_filebase_unavailable");
     }
     const parsed = parseJsonObject(res.text, "ens_filebase_invalid_response");
-    if (typeof parsed.Name !== "string" || parsed.Value !== expectedPath) {
+    if (typeof parsed.Name !== "string" || typeof parsed.Value !== "string" || !parsed.Value.startsWith("/ipfs/")) {
       throw new Error("ens_ipns_publish_mismatch");
     }
     let publishedIpns: string;
@@ -632,6 +642,15 @@ async function publishAndVerifyIpns(
     }
     if (publishedIpns !== ipns) {
       throw new Error("ens_ipns_publish_mismatch");
+    }
+    if (parsed.Value !== expectedPath) {
+      let reported: string;
+      try {
+        reported = parseCanonicalRootCid(parsed.Value.slice(6));
+      } catch {
+        throw new Error("ens_ipns_publish_mismatch");
+      }
+      throw new EnsPublishTargetMismatch(reported);
     }
   } catch (error) {
     if (isFatalAuthOrRedirect(error)) {

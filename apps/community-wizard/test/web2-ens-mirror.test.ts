@@ -15,7 +15,7 @@ import { enrollmentTypedData, planDocument, policyHash } from "../../../packages
 import { checkedHostedPreparation } from "../../../packages/community-setup/hosted-enrollment-client.ts";
 import { createWeb2Journal, web2Wire } from "../server/web2-journal.ts";
 import { prepareWeb2WizardRegistration } from "../server/web2-publishing-setup.ts";
-import { createWeb2Setup } from "../server/web2-setup.ts";
+import { createWeb2Setup, type Web2ActionView } from "../server/web2-setup.ts";
 import { CommunityError, hashText } from "../../../packages/community/common.ts";
 import { directoryInstanceId } from "../../../packages/community/shared-identity.ts";
 import { directoryV3Build } from "../../../packages/community/web2-directory.ts";
@@ -2833,7 +2833,7 @@ async function installedWizard(t: test.TestContext, create = false) {
     const wizard = await createWeb2Setup(directory, { ...inputs, hostInstallationId: INSTALLATION_ID, clock, ensMirror });
     t.after(() => wizard.settled());
     const publish = async (changes: object = {}) => {
-      const result = await wizard.send("ens-publish", {
+      const result: Web2ActionView = await wizard.send("ens-publish", {
         revision: wizard.snapshot().revision, confirmPublish: true, expectedEns: installed.admission.ensConfig.ens,
         expectedRootCid: installed.admission.receipt.rootCid, expectedCarSha256: installed.admission.receipt.carSha256,
         ...changes,

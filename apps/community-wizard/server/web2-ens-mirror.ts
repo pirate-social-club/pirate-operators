@@ -15,6 +15,7 @@ import {
 import { httpsOrigin } from "../../../packages/community/manifest-core.ts";
 import {
   checkEnsContent,
+  EnsPublishTargetMismatch,
   publishEnsListener,
   readEnsListenerTarget,
   republishEnsListener,
@@ -694,14 +695,20 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
   }
 
   const proposal = input.syntheticFirstWrite;
-  function proposingFirstWrite() {
-    return proposal && !state.published && (!state.pendingWrite || state.pendingWrite.first);
+  // The installed host supplies one named policy. Only its explicit key can
+  // authorize a starting CID. Creation and older reservations stay A-only.
+  const installedKey = input.listenerPolicies && !input.listenerPolicies.retained && ensConfig.ens
+    ? ensConfig.expectedIpns : undefined;
+  function guardStartingTarget() {
+    return !!(proposal || installedKey) && !state.published && (!state.pendingWrite || !!state.pendingWrite.first);
   }
 
   // Unlike normal renewals, a first retry must match even the policy generation.
   function firstPin(pagePin: string, target: string) {
     insist(input.listenerPolicies, INVALID_POLICY, 409);
-    return canonicalDigest({ pagePin, target, policy: input.listenerPolicies.installed.policy.body });
+    // An observation from the synthetic proposal cannot authorize an installed write.
+    return canonicalDigest({ pagePin, target, policy: input.listenerPolicies.installed.policy.body,
+      ...(proposal ? {} : { installedKey }) });
   }
 
   // Only a publication made under its verified policy can authorize the
@@ -709,9 +716,9 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
   async function verifyPages(switching: boolean, checkArchive = false) {
     const pages = input.listenerPolicies;
     const pending = state.pendingWrite;
-    if (pending?.first || proposingFirstWrite()) {
-      insist(proposal && pages && input.fetcher && ensConfig.ens, INVALID_POLICY, 409);
-    }
+    const first = guardStartingTarget();
+    insist(!pending?.first || first, INVALID_POLICY, 409);
+    if (first && proposal) insist(pages && input.fetcher && ensConfig.ens, INVALID_POLICY, 409);
     if (!pages && !switching && !state.publicationPin) return;
     insist(pages && input.lease && !input.provider && !nameConflict, INVALID_POLICY, 409);
     // Load the host verifier only for the policy-backed path.
@@ -742,7 +749,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     insist(isDeepStrictEqual(current.admission.receipt, receipt) &&
       isDeepStrictEqual(current.admission.ensConfig, ensConfig), INVALID_POLICY, 409);
     const published = state.published;
-    if (proposingFirstWrite()) {
+    if (first) {
       if (pending?.first) {
         insist(pending.first.pin === firstPin(current.pin(pending.ipns), pending.first.target), INVALID_POLICY, 409);
       }
@@ -854,8 +861,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
   // Reserve before a possible archive import, then check again immediately
   // before dispatch. Never infer a starting point for an older reservation.
   async function guardFirstWrite(token: string, ipns: string, pin: (ipns: string) => string) {
-    insist(proposal, INVALID_POLICY, 409);
-    const proof = state.createdIpns === ipns && ensConfig.allowCreate && !ensConfig.expectedIpns
+    const proof = proposal && state.createdIpns === ipns && ensConfig.allowCreate && !ensConfig.expectedIpns
       ? await proposal.authoritativeAbsence(ipns) : undefined;
     let target: string;
     if (proof !== undefined) {
@@ -1043,7 +1049,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         let result: unknown;
         try {
           result = await input.ipnsCredential.useIpnsToken(async (token) => {
-            const guard = pin && proposingFirstWrite()
+            const guard = pin && guardStartingTarget()
               ? (ipns: string) => guardFirstWrite(token, ipns, pin) : undefined;
             if (pinnedIpns) await guard?.(pinnedIpns);
             return provider.publishEnsListener({
@@ -1103,7 +1109,8 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
           });
         } catch (error) {
           const pending = state.pendingWrite;
-          if (pending?.first && !pending.first.conflict && targetChanged(error)) {
+          if (pending?.first && !pending.first.conflict && (targetChanged(error) ||
+            (error instanceof EnsPublishTargetMismatch && error.rootCid !== pending.first.target))) {
             // A disagreement (including a mismatched readback) permanently
             // removes the starting target as an alternative to A.
             const next = { ...state, revision: state.revision + 1, pendingWrite: {
