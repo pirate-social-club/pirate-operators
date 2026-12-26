@@ -31,6 +31,7 @@ import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { videoPinRequest, videoPinScope } from "../packages/community-media/video-pin.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
+import { ownerAuthorizationTypedData } from "../packages/community/owner-authorization-typed-data.ts";
 import {
   CATALOG_OWNER_POLICY_HASH,
   CATALOG_OWNER_POLICY_VERSION,
@@ -54,6 +55,7 @@ import { actor, fixture } from "./community-media-fixture.ts";
 import { communityStorageHost } from "./fixtures/community-storage-host.ts";
 import { filebasePinLs } from "./fixtures/filebase-pin-ls.ts";
 import { ownerSongFixture } from "./fixtures/owner-song-job.ts";
+import { operatorCheck } from "./fixtures/pin-operator.ts";
 import { configuration, evaluator, publisher } from "./fixtures/release-admission.ts";
 import { web2FirstSongFixture } from "./fixtures/web2-first-song.ts";
 
@@ -229,6 +231,7 @@ async function videoPinHost(t: TestContext) {
   return {
     installationId,
     grant,
+    channel: host.channel,
     lease: host.lease,
     vault,
     pins,
@@ -1199,6 +1202,92 @@ test("video manifest refusal pauses 10m without quick wakes, uploads, or gateway
   assert.ok(ready.videoPost?.transactionHash);
   assert.equal((await media.service.feed()).items.length, 1);
 });
+
+async function purchaseCheck(h: Awaited<ReturnType<typeof videoPinHost>>, post: string) {
+  const { grant, installationId } = h;
+  const { communityId, controller, chainId, postsContract, publisher, app } = videoConfig;
+  const deployment = { origin: app.origin, posts: { address: postsContract } };
+  const selection = {
+    schema: "pirate.web2-configured-owner-grant/1" as const,
+    scope: {
+      schema: "pirate.web2-owner-grant-scope/1" as const,
+      enrollmentId: hashText("purchase-check"),
+      installationId: videoConfig.installationId,
+      hostInstallationId: installationId,
+      deploymentDigest: hashJson(deployment),
+      communityId, origin: app.origin, controller, ownerWallet, policy, chainId, postsContract, publisher,
+    },
+    grant,
+    admissionReference: "fixture",
+  };
+  const authorization = {
+    schema: "pirate.owner-publishing-authorization/2" as const,
+    communityId, ownerWallet, policy,
+    validFrom: grant.validFrom,
+    expiresAt: grant.expiresAt,
+  };
+  const body = {
+    schema: "pirate.web2-publishing-attachment/1" as const,
+    selection: { ...selection, selectionDigest: hashJson(selection) },
+    authorization: {
+      authorization,
+      signature: await evaluator.signTypedData(ownerAuthorizationTypedData(authorization, videoConfig)),
+    },
+    custodyBindingDigest: hashText("fixture-custody"),
+  };
+  return operatorCheck(dirname(dirname(h.journalPath)), h, installationId,
+    { configuration: videoConfig, deployment }, { ...body, digest: hashJson(body) }, post);
+}
+
+// Identical bytes can exist without a second local purchase. A refusal must
+// survive the check, while an accepted or ambiguous add still needs readback.
+for (const [status, body] of [[402, "plan full"], [202, "accepted"], [408, "timeout"], [403, ""]] as const) {
+  test(`purchase reconciliation with matching bytes after HTTP ${status}`, async (t) => {
+    const h = await videoPinHost(t);
+    const bytes = new TextEncoder().encode("independently retained video");
+    const intent = await preparePin(bytes, "video/mp4");
+    const post = hashText("purchase-check-post");
+    const req = await videoPinRequest(videoConfig, publisher, post, "video", intent, bytes);
+    h.setAdd(() => new Response(body, { status }));
+    const response = await h.executor.video(req, videoConfig, h.grant, async () => {});
+    assert.equal(response.status, status === 402 ? 503 : 202);
+    await h.executor.close();
+
+    const snapshot = () => {
+      const db = new DatabaseSync(h.journalPath, { readOnly: true });
+      try {
+        const pins = db.prepare("SELECT * FROM funded_pins").all();
+        assert.equal(pins.length, 1);
+        const holds = db.prepare("SELECT * FROM spending_reservations ORDER BY asset").all();
+        return { pin: pins[0]!, holds, budgets: h.budgets() };
+      } finally {
+        db.close();
+      }
+    };
+    const before = snapshot();
+    assert.equal(before.pin.state, "uncertain");
+    assert.equal(before.pin.result_json, null);
+    assert.deepEqual(JSON.parse(String(before.pin.provider_receipt_json)), { status, bodySha256: hashText(body) });
+    assert.deepEqual(before.holds.map(r => [r.asset, r.status, r.actual]), [
+      ["ipfs_add_attempts", "reserved", null], ["pin_adds", "reserved", null], ["pin_bytes", "reserved", null],
+    ]);
+
+    h.pins.set(intent.uri.slice(7), bytes);
+    const check = await purchaseCheck(h, post);
+    const { storageCalls, gatewayFetches } = h;
+    const result = await check();
+    if (status === 402) {
+      assert.deepEqual(result, { state: "refused" });
+      assert.deepEqual([h.storageCalls, h.gatewayFetches], [storageCalls, gatewayFetches]);
+      assert.deepEqual(snapshot(), before);
+    } else {
+      assert.deepEqual(result, { state: "confirmed" });
+      assert.deepEqual([h.storageCalls, h.gatewayFetches], [storageCalls + 1, gatewayFetches + 1]);
+      assert.deepEqual(snapshot().holds.map(r => r.actual), ["1", "1", String(bytes.length)]);
+    }
+    assert.equal(h.addCount, 1);
+  });
+}
 
 test("rows returned to prepared match batch-30 readers (web2-pin-status, reconcile-video-purchase, fundedPin)", async (t) => {
   const h = await videoPinHost(t);
