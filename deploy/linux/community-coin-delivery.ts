@@ -7,7 +7,8 @@ import {
   type CoinProgramPort,
 } from "./community-coin-port.ts";
 import {
-  isUpgradeHeldOnDisk,
+  readDeliveryHoldOnDisk,
+  type CoinDeliveryHoldReason,
   type CoinDeliverySummary,
   type CoinStorageHandle,
 } from "./community-coin-storage.ts";
@@ -34,6 +35,7 @@ export function nextDeliveryDueAt(
 
 export interface CoinDeliveryControllerInputs {
   configurationRoot?: string;
+  maintenanceRoot?: string;
   clock: () => number;
   isClosed: () => boolean;
   shutdownSignal?: AbortSignal;
@@ -49,13 +51,20 @@ export function createCoinDeliveryController(
 ) {
   let activeSweep: Promise<void> | null = null;
 
+  async function holdReason(): Promise<CoinDeliveryHoldReason | null> {
+    return readDeliveryHoldOnDisk(
+      input.configurationRoot,
+      input.maintenanceRoot,
+    );
+  }
+
   async function blockReason(
     storage: CoinStorageHandle,
   ): Promise<DeliveryBlockReason | null> {
     if (input.isClosed()) return "coin_stopping";
     const meta = storage.readMeta();
     if (meta.deliveryPaused) return "coin_delivery_paused";
-    if (await isUpgradeHeldOnDisk(input.configurationRoot)) {
+    if ((await holdReason()) !== null) {
       return "coin_delivery_held";
     }
     return null;
@@ -207,6 +216,7 @@ export function createCoinDeliveryController(
   }
 
   return {
+    holdReason,
     blockReason,
     assertDeliveryAllowed,
     bringOnChain,

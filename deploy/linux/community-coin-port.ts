@@ -16,9 +16,21 @@ import type {
 } from "../../packages/community-coin/ledger.ts";
 import type { CoinNetworkName } from "../../packages/community-coin/network.ts";
 import type {
+  CoinDeliveryHoldReason,
   CoinDeliverySummary,
   CoinSkippedInput,
 } from "./community-coin-storage.ts";
+
+export type { CoinDeliveryHoldReason };
+
+export interface CoinReturnedLaunchFound {
+  address: Address;
+  rewards: Address;
+  starter: Address;
+  name: string;
+  symbol: string;
+  launchedAt: number;
+}
 
 export type CoinToken = "coin" | "usdm" | "eth";
 export type CoinFundsResult = Awaited<ReturnType<Community["funds"]>>;
@@ -93,6 +105,9 @@ export interface CoinProgramPort {
     calls: Call[];
   }>;
   confirmLaunch(): Promise<{ live: boolean; coin: Coin | null }>;
+  adoptReturned(owner: Address, fallback: Setup): Promise<boolean>;
+  recovered(): { member: string; coins: number }[];
+  overpaid(): { member: string; excess: number }[];
   setRules(
     perDay: number,
     streak: boolean,
@@ -175,14 +190,18 @@ export interface Web2CoinView {
   error?: string;
   network: CoinNetworkName;
   chainId: number;
-  status: "not-set-up" | "not-finished" | "live";
+  status: "not-set-up" | "not-finished" | "live" | "key-missing";
   stepSkipped: boolean;
   signerAddress: Address | null;
   ownerAddress: Address | null;
   draft: Setup | null;
   skippedInput: CoinSkippedInput | null;
   coin: LiveCoinSummary | null;
+  foundOnChain?: CoinReturnedLaunchFound | null;
+  returnCheckNeeded?: boolean;
   deliveryPaused: boolean;
+  deliveryHeld: boolean;
+  deliveryHoldReason: CoinDeliveryHoldReason | null;
   lastDelivery: CoinDeliverySummary | null;
 }
 
@@ -216,7 +235,7 @@ export interface CommunityCoinOwnerPort {
     funds: CoinFundsResult | null;
   }>;
   skip(input?: { input?: CoinSkippedInput }): Promise<{
-    status: "not-set-up" | "not-finished" | "live";
+    status: Web2CoinView["status"];
     stepSkipped: boolean;
   }>;
   funds(input: {
@@ -295,6 +314,7 @@ const STATUS_409 = new Set([
   "coin_not_started",
   "coin_community_required",
   "coin_owner_required",
+  "coin_key_missing_on_return",
   "wrong_wallet",
   "source_reused",
   "palm_scan_needed",
@@ -318,6 +338,7 @@ const STATUS_503 = new Set([
   "coin_db_corrupt",
   "coin_delivery_paused",
   "coin_delivery_held",
+  "paid_more_than_earned",
   "fee_account_empty",
   "launch_time_missing",
   "starter_missing",
@@ -445,6 +466,8 @@ export function degradedCoinOwnerPort(
     skippedInput: null,
     coin: null,
     deliveryPaused: false,
+    deliveryHeld: false,
+    deliveryHoldReason: null,
     lastDelivery: null,
   };
   return {

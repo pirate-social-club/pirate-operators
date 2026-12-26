@@ -137,6 +137,7 @@ export interface CoinSiteHandlersInputs {
   enqueue: <T>(fn: () => Promise<T>) => Promise<T>;
   existingSession: () => Promise<CoinSiteSession | null>;
   delivery: ReturnType<typeof createCoinDeliveryController>;
+  assertReturnNotLiveSafe?: () => Promise<void>;
   prepareStandaloneSend?: (
     token: "usdm" | "eth",
     to: Address,
@@ -176,7 +177,11 @@ export function createCommunityCoinSiteDispatcher(
 
     try {
       if (request.method === "GET" && url.pathname === "/v1/status") {
-        const session = await input.existingSession();
+        let session = await input.existingSession();
+        if (!session || session.program.coin()?.state !== "live") {
+          await input.assertReturnNotLiveSafe?.();
+          session = await input.existingSession();
+        }
         if (!session) {
           return Response.json(
             { live: false, network: input.network, chainId: input.chainId },
@@ -200,6 +205,7 @@ export function createCommunityCoinSiteDispatcher(
           if (!isCoinNetworkUnavailable(error)) throw error;
           onChainPaused = null;
         }
+        const deliveryHeld = (await input.delivery.holdReason()) !== null;
         return Response.json(
           {
             live: true,
@@ -210,6 +216,7 @@ export function createCommunityCoinSiteDispatcher(
               ...summary,
               paused: onChainPaused,
               deliveryPaused: meta.deliveryPaused,
+              deliveryHeld,
             },
           },
           { status: 200, headers: noStore },
@@ -275,7 +282,11 @@ export function createCommunityCoinSiteDispatcher(
         const at = validateCompletionAt(body.at, now);
 
         const result = await input.enqueue(async () => {
-          const session = await input.existingSession();
+          let session = await input.existingSession();
+          if (!session || session.program.coin()?.state !== "live") {
+            await input.assertReturnNotLiveSafe?.();
+            session = await input.existingSession();
+          }
           if (!session) throw new CommunityError("coin_not_live", 409);
           const { program } = session;
           // Without any attempt or live coin, fail final without asking the chain.

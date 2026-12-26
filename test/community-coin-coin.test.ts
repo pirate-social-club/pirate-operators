@@ -208,12 +208,12 @@ test("books restored from an old backup do not pay twice", async () => {
 
 test("an old copy pays nothing and tells no balance before it knows what was paid since", async () => {
   const { c, p, play, file, make } = await community();
-  await play(A, 0); c.scanned(A, address(11), "palm of a", 0); c.close(); copyFileSync(file, `${file}.old`);
+  for (const d of [0, 1, 2]) await play(A, d); c.scanned(A, address(11), "palm of a", 0); c.close(); copyFileSync(file, `${file}.old`);
   // The server that was copied goes on, and pays twice after that.
   const still = make(), day = (x: Community, d: number, source = `${d}`) => x.complete({ member: A, activity: "study", source, at: at(d) });
-  for (const d of [1, 2]) { await day(still, d); await still.deliver(A); } assert.equal(p.held_.get(address(11)), 3300);
+  p.ceiling = 2100; await still.deliver(A); p.used = 0; p.ceiling = 1_000_000; await still.deliver(A); assert.equal(p.held_.get(address(11)), 3300);
   // The same key and an old copy, and the chain does not answer.
-  const old = make(`${file}.old`); assert.equal(old.ledger.due(A), 1000); p.look = async () => { throw new Error("no answer"); };
+  const old = make(`${file}.old`); assert.equal(old.ledger.due(A), 3300); p.look = async () => { throw new Error("no answer"); };
   for (const f of [() => old.deliver(A), () => old.deliverAll(), () => old.balance(A, address(11)), () => old.ready(A, address(11)), () => old.stock(), () => day(old, 3), () => old.catchUp()]) await assert.rejects(f(), /no answer/);
   assert.deepEqual([p.held_.get(address(11)), old.ledger.sends().length], [3300, 0]);
   delete (p as any).look;
@@ -224,6 +224,79 @@ test("an old copy pays nothing and tells no balance before it knows what was pai
   const earned = (x: Community) => x.ledger.history(A).reduce((s, h) => s + h.coins + h.bonus, 0);
   for (let d = 3; d < 9; d++) for (const x of d % 2 ? [still, old] : [old, still]) { await day(x, d); await x.deliver(A); assert.ok(p.held_.get(address(11))! <= Math.max(earned(still), earned(old))); }
   assert.deepEqual([p.held_.get(address(11)), earned(still)], [17_600, 17_600]); assert.equal(await old.balance(A, address(11)), 17_600);
+});
+
+test("after a return from an older copy, final taken-over sends recover once so the next day counts in full, while a non-returned site refuses", async () => {
+  // 1. Copy had day 0 (1000) unpaid; old server earned day 1 (1100) and paid 2100.
+  const { c, p, play, file, make } = await community();
+  await play(A, 0); c.scanned(A, address(11), "palm of a", 0); c.close(); copyFileSync(file, `${file}.old`); copyFileSync(file, `${file}.notret`);
+  const lost = make();
+  await lost.complete({ member: A, activity: "study", source: "lost-d1", at: at(1) });
+  await lost.deliver(A); lost.close();
+  assert.equal(p.held_.get(address(11)), 2100);
+  p.now += 20n;
+
+  // On a site that did NOT return, paid > earned refuses and writes no recovered row.
+  const nonReturned = make(`${file}.notret`);
+  assert.equal(await nonReturned.balance(A, address(11)), 2100);
+  await assert.rejects(nonReturned.settle(), /paid_more_than_earned/);
+  await assert.rejects(nonReturned.deliver(A), /paid_more_than_earned/);
+  assert.deepEqual(nonReturned.ledger.recovered(), []);
+  nonReturned.close();
+
+  // On a returned site, catchUp settles the taken-over send and writes ONE recovered row (1100).
+  const returned = make(`${file}.old`); returned.returned = true;
+  await returned.catchUp();
+  assert.deepEqual(returned.ledger.recovered(A), [{ member: A, coins: 1100 }]);
+  assert.equal(returned.ledger.due(A), 0);
+  assert.equal(returned.ledger.history(A).length, 1);
+  assert.equal(returned.ledger.streak(A, at(2)).days, 0);
+  // Repeating catchUp/settle changes nothing.
+  await returned.catchUp(); await returned.settle();
+  assert.deepEqual(returned.ledger.recovered(A), [{ member: A, coins: 1100 }]);
+  // Next day (day 2) counts in full (1000) and pays out on top of 2100 -> 3100.
+  const d2 = await returned.complete({ member: A, activity: "study", source: "ret-d2", at: at(2) });
+  assert.equal(d2.coins, 1000);
+  assert.equal(await returned.balance(A, address(11)), 3100);
+  await returned.deliver(A);
+  assert.equal(p.held_.get(address(11)), 3100);
+  returned.close();
+
+  // 2. Member who had due = 0 in the copy (day 0 already paid before copy) and earned+received day 1 after copy.
+  const { c: c2, p: p2, play: play2, file: file2, make: make2 } = await community();
+  await play2(A, 0); c2.scanned(A, address(11), "palm of a", 0); await c2.deliver(A); p2.now += 20n; await c2.settle();
+  assert.equal(c2.ledger.due(A), 0);
+  c2.close(); copyFileSync(file2, `${file2}.old`);
+  const lost2 = make2();
+  await lost2.complete({ member: A, activity: "study", source: "lost2-d1", at: at(1) });
+  await lost2.deliver(A); lost2.close();
+  assert.equal(p2.held_.get(address(11)), 2100);
+  p2.now += 20n;
+  const ret2 = make2(`${file2}.old`); ret2.returned = true;
+  await ret2.catchUp();
+  assert.deepEqual(ret2.ledger.recovered(A), [{ member: A, coins: 1100 }]);
+  await ret2.complete({ member: A, activity: "study", source: "ret2-d2", at: at(2) });
+  await ret2.deliver(A);
+  assert.equal(p2.held_.get(address(11)), 3100);
+  ret2.close();
+
+  // 3. Member who joined after the copy and completes day 2 on the returned site before catchUp knows them.
+  const { c: c3, p: p3, file: file3, make: make3 } = await community();
+  c3.close(); copyFileSync(file3, `${file3}.old`);
+  const lost3 = make3();
+  await lost3.complete({ member: B, activity: "study", source: "lost3-b0", at: at(0) });
+  lost3.scanned(B, B as Address, "palm of b", 0);
+  await lost3.deliver(B); lost3.close();
+  assert.equal(p3.held_.get(B), 1000);
+  p3.now += 20n;
+  const ret3 = make3(`${file3}.old`); ret3.returned = true;
+  const bDay2 = await ret3.complete({ member: B, activity: "study", source: "ret3-b2", at: at(2) });
+  assert.equal(bDay2.coins, 1000);
+  assert.deepEqual(ret3.ledger.recovered(B), [{ member: B, coins: 1000 }]);
+  ret3.scanned(B, B as Address, "palm of b", at(2));
+  await ret3.deliver(B);
+  assert.equal(p3.held_.get(B), 2000);
+  ret3.close();
 });
 
 test("who joined after the copy is the same person after the return, and a day is paid once", async () => {

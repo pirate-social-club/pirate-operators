@@ -32,7 +32,9 @@ export class Ledger {
       create table if not exists days (member text not null, day integer not null, activity text not null, source text not null unique, at integer not null, coins integer not null check (coins >= 0), bonus integer not null check (bonus >= 0), primary key (member, day)) strict;
       create table if not exists sources (source text primary key, member text not null, day integer not null) strict;
       create table if not exists checked (member text primary key, wallet text not null unique, subject_hash text not null unique, verified_at integer not null) strict;
-      create table if not exists sends (id text primary key, member text not null, n integer not null, wallet text not null, coins integer not null check (coins >= 0), state text not null check (state in ('open','done')), unique (member, n)) strict;`);
+      create table if not exists sends (id text primary key, member text not null, n integer not null, wallet text not null, coins integer not null check (coins >= 0), state text not null check (state in ('open','done')), unique (member, n)) strict;
+      create table if not exists taken_over (id text primary key) strict;
+      create table if not exists recovered (member text primary key, coins integer not null check (coins > 0)) strict;`);
   }
   close() { this.#db.close(); }
   #all<T>(sql: string, ...v: (string | number)[]) { return this.#db.prepare(sql).all(...v) as T[]; }
@@ -59,7 +61,11 @@ export class Ledger {
   #due(arrived: readonly Arrived[], member = "") {
     const only = member ? "where member = ?2" : "where ?2 = ''";
     return this.#all<{ member: string; due: number; place: number | null }>(`select d.member, max(0, d.n - coalesce(s.n, 0)) as due, c.rowid as place
-      from (select member, sum(coins + bonus) as n from days ${only} group by member) d
+      from (select member, sum(n) as n from (
+        select member, coins + bonus as n from days ${only}
+        union all
+        select member, coins as n from recovered ${only}
+      ) group by member) d
       left join (select member, sum(case when state = 'done' then sends.coins else a.coins end) as n from sends
         left join (select value ->> 'id' as id, value ->> 'coins' as coins from json_each(?1)) a on a.id = sends.id
         ${only} and (state = 'done' or a.id is not null) group by member) s on s.member = d.member
@@ -124,6 +130,7 @@ export class Ledger {
     const some = new Set(this.#due([]).flatMap((m) => (m.due > 0 ? [m.member] : [])));
     return this.#all<{ member: string }>("select c.member from checked c left join sends s on s.member = c.member group by c.member order by coalesce(max(s.rowid), 0), c.rowid").map((m) => m.member).filter((m) => some.has(m));
   }
+  checkedMembers() { return this.#all<{ member: string }>("select member from checked order by rowid").map((m) => m.member); }
   isChecked(member: string) { return !!this.wallet(member); }
   wallet(member: string) { return (this.#all<{ wallet: Address }>("select wallet from checked where member = ?", member)[0]?.wallet) ?? null; }
   /** After the palm scan. One palm and one wallet belong to one member, for
@@ -173,14 +180,57 @@ export class Ledger {
   }
   /** Takes over sends that the chain knows and these books do not. What they
    * brought is written down once it is final. */
-  takeOver(found: readonly ReturnType<Ledger["next"]>[]) { this.#atomic(() => { for (const s of found) this.#start(s, 0); }); }
+  takeOver(found: readonly ReturnType<Ledger["next"]>[]) { this.#atomic(() => { for (const s of found) { this.#start(s, 0); this.#db.prepare("insert or ignore into taken_over values (?)").run(s.id); } }); }
   #start(s: ReturnType<Ledger["next"]>, coins: number): Send { this.#db.prepare("insert into sends values (?,?,?,?,?,'open')").run(s.id, s.member, s.n, s.to, coins); return { ...s, coins, state: "open" }; }
   sends(state?: "open" | "done", member?: string): Send[] {
     return this.#all<any>("select * from sends where (?1 = '' or state = ?1) and (?2 = '' or member = ?2) order by rowid", state ?? "", member ?? "").map((s) => ({ id: s.id, n: s.n, member: s.member, to: s.wallet, coins: s.coins, state: s.state }));
   }
   /** `coins` is what the contract says this member really got. */
   markDone(id: Hex, coins: number) { this.#db.prepare("update sends set state = 'done', coins = ? where id = ? and state = 'open'").run(coins, id); }
+  /** Rows written once after a return from an older copy where final chain
+   * payments exceeded what the copy knew was earned. */
+  recovered(member = ""): { member: string; coins: number }[] {
+    return this.#all<{ member: string; coins: number }>("select member, coins from recovered where (?1 = '' or member = ?1) order by member", member);
+  }
+  /** Members whose final chain payments exceed recorded earnings plus any
+   * one-time recovery row. */
+  overpaid(member = ""): { member: string; excess: number }[] {
+    const only = member ? "where member = ?1" : "where ?1 = ''";
+    return this.#all<{ member: string; excess: number }>(`select s.member, s.n - coalesce(d.n, 0) as excess
+      from (select member, sum(coins) as n from sends ${only} and state = 'done' group by member) s
+      left join (select member, sum(n) as n from (
+        select member, coins + bonus as n from days ${only}
+        union all
+        select member, coins from recovered ${only}
+      ) group by member) d on d.member = s.member
+      where s.n > coalesce(d.n, 0) order by s.member`, member);
+  }
+  /** After a return from an older copy, once taken-over sends are final, writes
+   * one "recovered" row per overpaid member with the exact difference so due is
+   * 0 and the next day counts in full. No streak or day comes from it, and
+   * repeating it changes nothing. Never allowed without a return: there, paid
+   * more than earned throws `paid_more_than_earned`. */
+  recover(isReturned: boolean): { member: string; coins: number }[] {
+    return this.#atomic(() => {
+      if (!isReturned) {
+        if (this.overpaid().length) throw new Error("paid_more_than_earned");
+        return [];
+      }
+      const rows = this.#all<{ member: string; excess: number }>(`select s.member, s.n - coalesce(d.n, 0) as excess
+        from (select member, sum(coins) as n from sends where state = 'done' group by member) s
+        left join (select member, sum(coins + bonus) as n from days group by member) d on d.member = s.member
+        where s.n > coalesce(d.n, 0)
+          and exists (select 1 from sends x join taken_over t on t.id = x.id where x.member = s.member and x.state = 'done')
+          and not exists (select 1 from sends o where o.member = s.member and o.state = 'open')
+          and not exists (select 1 from recovered r where r.member = s.member)
+        order by s.member`);
+      for (const r of rows) this.#db.prepare("insert into recovered values (?,?)").run(r.member, r.excess);
+      const remaining = this.overpaid().filter((m) => !this.sends("open", m.member).length);
+      if (remaining.length) throw new Error("paid_more_than_earned");
+      return rows.map((r) => ({ member: r.member, coins: r.excess }));
+    });
+  }
   /** Changes whenever a send starts, shrinks or is ticked off, and with every
-   * palm scan. */
-  stamp() { const s = this.#all<{ a: number; b: number; c: number; d: number }>("select count(*) as a, coalesce(sum(state = 'done'), 0) as b, coalesce(sum(coins), 0) as c, (select count(*) from checked) as d from sends")[0]!; return `${s.a} ${s.b} ${s.c} ${s.d}`; }
+   * palm scan or return recovery. */
+  stamp() { const s = this.#all<{ a: number; b: number; c: number; d: number; e: number }>("select count(*) as a, coalesce(sum(state = 'done'), 0) as b, coalesce(sum(coins), 0) as c, (select count(*) from checked) as d, (select count(*) from recovered) as e from sends")[0]!; return `${s.a} ${s.b} ${s.c} ${s.d} ${s.e}`; }
 }

@@ -251,3 +251,66 @@ test("a bonus that can still be reached today follows today's rules", () => {
   assert.equal(l.complete(did(A, 6), PLENTY).bonus, 5000);
   assert.equal(l.streak(A, at(6)).nextBonus, null);
 });
+
+test("after a return, final taken-over sends write one recovered row so the next day counts in full, and never without a return", () => {
+  const l = fresh();
+  l.complete(did(A, 0), PLENTY);
+  l.setChecked(A, wallet(1), "palm of a", 0);
+  const s0 = l.next(A);
+  l.takeOver([s0]);
+  const s1 = l.next(A);
+  l.takeOver([s1]);
+
+  // While open sends are not yet final, recovery writes nothing.
+  assert.deepEqual(l.recover(true), []);
+  assert.deepEqual(l.recovered(), []);
+
+  // First send becomes final while second is still open: still waits for all to be final.
+  l.markDone(s0.id, 1500);
+  assert.deepEqual(l.recover(true), []);
+  assert.deepEqual(l.recovered(), []);
+
+  // Without a return, final paid > earned is refused and writes no recovered row.
+  assert.throws(() => l.recover(false), /paid_more_than_earned/);
+  assert.deepEqual(l.recovered(), []);
+
+  // Once all taken-over sends are final after a return, writes ONE recovered row
+  // for the exact difference (1500 + 600 - 1000 = 1100), with no streak or day.
+  l.markDone(s1.id, 600);
+  assert.deepEqual(l.recover(true), [{ member: A, coins: 1100 }]);
+  assert.deepEqual(l.recovered(A), [{ member: A, coins: 1100 }]);
+  assert.equal(l.due(A), 0);
+  assert.equal(l.history(A).length, 1);
+  assert.deepEqual(l.streak(A, at(2)), { days: 0, doneToday: false, nextBonus: { day: 7, coins: 5000 } });
+  assert.deepEqual(l.week(A, at(0)), [false, false, false, false, false, true, false]);
+
+  // Repeating recovery changes nothing.
+  assert.deepEqual(l.recover(true), []);
+  assert.deepEqual(l.recovered(A), [{ member: A, coins: 1100 }]);
+
+  // The next day counts in full instead of working off the missing 1100.
+  const nextDay = l.complete(did(A, 2), PLENTY);
+  assert.equal(nextDay.coins, 1000);
+  assert.equal(l.due(A), 1000);
+  assert.equal(l.deliver(A)!.coins, 1000);
+
+  // Member with zero local days (joined after copy) also recovers once when final.
+  l.setChecked(B, wallet(2), "palm of b", 0);
+  const b0 = l.next(B);
+  l.takeOver([b0]);
+  l.markDone(b0.id, 1000);
+  assert.deepEqual(l.recover(true), [{ member: B, coins: 1000 }]);
+  assert.equal(l.due(B), 0);
+  assert.equal(l.history(B).length, 0);
+  assert.equal(l.streak(B, at(2)).days, 0);
+  assert.equal(l.complete(did(B, 2), PLENTY).coins, 1000);
+  assert.equal(l.due(B), 1000);
+
+  // A locally created send that is not taken over is never silently recovered even on a returned site.
+  l.complete(did(C, 0), PLENTY);
+  l.setChecked(C, wallet(3), "palm of c", 0);
+  const c0 = l.deliver(C)!;
+  l.markDone(c0.id, 2500);
+  assert.throws(() => l.recover(true), /paid_more_than_earned/);
+  assert.deepEqual(l.recovered(C), []);
+});

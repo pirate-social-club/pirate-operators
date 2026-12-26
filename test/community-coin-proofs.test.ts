@@ -92,6 +92,7 @@ import {
   signRecord,
   type TrustAnchor,
 } from "../deploy/linux/installed-records.ts";
+import { RETURN_GUARD } from "../deploy/linux/maintenance-guard.ts";
 import type { Web2RuntimeBindingPolicy } from "../deploy/linux/web2-runtime-binding.ts";
 import {
   Chain,
@@ -676,6 +677,7 @@ async function startRealCoinHost(options: {
   wizard: string;
   readbackKeyFile: string;
   configurationRoot?: string;
+  maintenanceRoot?: string;
   chain: PretendChain;
   clock?: () => number;
   assertHeld?: () => Promise<void> | void;
@@ -695,6 +697,9 @@ async function startRealCoinHost(options: {
     communityId: COMMUNITY_ID,
     ...(options.configurationRoot
       ? { configurationRoot: options.configurationRoot }
+      : {}),
+    ...(options.maintenanceRoot
+      ? { maintenanceRoot: options.maintenanceRoot }
       : {}),
     ...(options.clock ? { clock: options.clock } : {}),
     ...(options.assertHeld ? { assertHeld: options.assertHeld } : {}),
@@ -5252,4 +5257,868 @@ test("installed coin start survives first socket bind failure and retries with 1
     ]);
     t.mock.timers.reset();
   }
+});
+
+function createSignedCoinTestBinding(input: {
+  root: string;
+  plansDir: string;
+  maintenanceDir: string;
+  readbackKeyFile: string;
+  installationId: string;
+}) {
+  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+  const trust: TrustAnchor = {
+    keyId: `${input.installationId}-key`,
+    spki: publicKey.export({ type: "spki", format: "der" }).toString("base64"),
+  };
+  const policyBody: Web2RuntimeBindingPolicy = {
+    schema: "pirate.web2-runtime-binding-policy/1",
+    bootstrapArtifactDigest: "0x" + "1".repeat(64),
+    bootstrapSourceDigest: "0x" + "2".repeat(64),
+    installationId: input.installationId,
+    generation: 1,
+    issuedAt: 1_800_000_000_000,
+    expiresAt: 1_900_000_000_000,
+    origin: "https://community.example",
+    hostFingerprint: `fp-${input.installationId}`,
+    graph: {
+      installationId: input.installationId,
+      durableScope: SCOPE,
+      releaseRoot: "/opt/pirate/release",
+      schemaPath: "/opt/pirate/release/workerd.capnp",
+      stateRoots: {
+        database: "/var/lib/pirate/db",
+        objects: "/var/lib/pirate/objects",
+        jobs: "/var/lib/pirate/jobs",
+        scheduler: "/var/lib/pirate/scheduler",
+        readiness: "/var/lib/pirate/readiness",
+        configuration: input.plansDir,
+      },
+      socket: "/run/pirate/startup.sock",
+      applicationBindings: [],
+      actors: [],
+      requiredRoles: [],
+      queueConfiguration: { scope: SCOPE },
+      maintenanceConfiguration: { scope: SCOPE },
+      allowedOrigins: [],
+      secretBindings: [],
+      listenAddress: "127.0.0.1:8443",
+      tls: { keyFile: "/run/tls.key", certificateFile: "/run/tls.crt" },
+      migrationPlanFile: "/opt/pirate/release/migration-plan.json",
+      probePlanFile: "/opt/pirate/release/probe.json",
+      readbackKeyFile: input.readbackKeyFile,
+    },
+    target: {
+      schema: "pirate.linux-installed-target/1",
+      installationId: input.installationId,
+      stateRoot: input.root,
+      maintenanceDirectory: input.maintenanceDir,
+      containers: [],
+    } as unknown as Web2RuntimeBindingPolicy["target"],
+    ingress: {} as Web2RuntimeBindingPolicy["ingress"],
+    currentAdmissionFile: join(input.root, "admission.json"),
+    bindingDirectory: input.plansDir,
+    privatePractice: { dance: {} as never } as never,
+    nativeRuntimeDirectory: input.root,
+  };
+  const policy = signRecord(
+    policyBody,
+    trust,
+    privateKey.export({ format: "der", type: "pkcs8" }),
+  );
+  return {
+    policy,
+    trust,
+    lease: {
+      installationId: input.installationId,
+      assertHeld: async () => {},
+    } as never,
+  };
+}
+
+test("delivery holds enforce upgrade, restore, and return maintenance guards, ignore web2-return-hold.json, and report deliveryHeld/deliveryHoldReason", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-upkeep-holds-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  const plans = join(root, "plans");
+  const maintenance = join(root, "maintenance");
+  const secrets = join(root, "secrets");
+  for (const d of [wizard, plans, maintenance, secrets]) {
+    await mkdir(d, { mode: 0o700 });
+  }
+  const readbackKey = join(secrets, "readback.key");
+  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+  const chain = new PretendChain();
+  const now = dayAt(7);
+  chain.clock = now;
+  const host = await startRealCoinHost({
+    wizard,
+    readbackKeyFile: readbackKey,
+    configurationRoot: plans,
+    maintenanceRoot: maintenance,
+    chain,
+    clock: () => now,
+  });
+  t.after(() => host.close());
+  await launchCoinViaOwner(host, chain);
+
+  // Earn days 0..6 (14,100 coins including day-7 bonus) so swap >= 10,000 is eligible.
+  for (let d = 0; d < 7; d++) {
+    assert.equal(
+      (
+        await host.post("/v1/completions", {
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          activity: "study",
+          source: `hold-d${d}`,
+          at: dayAt(d),
+        })
+      ).status,
+      200,
+    );
+  }
+  assert.equal(
+    (
+      await host.post("/v1/member/palm", {
+        communityId: COMMUNITY_ID,
+        member: MEMBER_1,
+        wallet: MEMBER_WALLET,
+        subjectHash: SUBJECT_A,
+      })
+    ).status,
+    200,
+  );
+
+  const getStatus = async () => {
+    const res = await fetchCommunityCoinSocket(
+      host.socketPath!,
+      new Request("https://coin.internal/v1/status", { method: "GET" }),
+    );
+    return {
+      status: res.status,
+      body: (await res.json()) as {
+        live: boolean;
+        coin?: { deliveryPaused: boolean; deliveryHeld: boolean };
+      },
+    };
+  };
+
+  // No hold on disk: deliveryHeld is false, deliveryHoldReason is null.
+  assert.equal((await host.service.owner.read()).deliveryHeld, false);
+  assert.equal((await host.service.owner.read()).deliveryHoldReason, null);
+  assert.equal((await host.service.owner.refresh()).deliveryHeld, false);
+  assert.equal((await host.service.owner.refresh()).deliveryHoldReason, null);
+  assert.equal((await getStatus()).body.coin?.deliveryHeld, false);
+
+  // plans/web2-return-hold.json must NEVER hold coin deliveries.
+  await writeFile(
+    join(plans, "web2-return-hold.json"),
+    JSON.stringify({ schema: "pirate.web2-return-hold/1" }),
+    { mode: 0o600 },
+  );
+  assert.equal((await host.service.owner.read()).deliveryHeld, false);
+  assert.equal((await host.service.owner.read()).deliveryHoldReason, null);
+  assert.equal((await getStatus()).body.coin?.deliveryHeld, false);
+
+  const cases: Array<{
+    file: string;
+    content: string;
+    reason: "upgrade" | "restore" | "return";
+  }> = [
+    {
+      file: join(plans, "web2-restore-journal.json"),
+      content: JSON.stringify({ phase: "swapping" }),
+      reason: "restore",
+    },
+    {
+      file: join(maintenance, "maintenance-guard.json"),
+      content: JSON.stringify({ schema: RETURN_GUARD }),
+      reason: "return",
+    },
+    {
+      file: join(maintenance, "maintenance-guard.json"),
+      content: JSON.stringify({ schema: "pirate.maintenance-guard/1" }),
+      reason: "upgrade",
+    },
+    {
+      file: join(plans, "web2-upgrade-journal.json"),
+      content: JSON.stringify({ phase: "promoting" }),
+      reason: "upgrade",
+    },
+  ];
+
+  for (const item of cases) {
+    await writeFile(item.file, item.content, { mode: 0o600 });
+    const readView = await host.service.owner.read();
+    assert.equal(readView.deliveryHeld, true);
+    assert.equal(readView.deliveryHoldReason, item.reason);
+    const refreshedView = await host.service.owner.refresh();
+    assert.equal(refreshedView.deliveryHeld, true);
+    assert.equal(refreshedView.deliveryHoldReason, item.reason);
+    assert.equal((await getStatus()).body.coin?.deliveryHeld, true);
+
+    const deliverRes = await host.post("/v1/member/deliver", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      wallet: MEMBER_WALLET,
+      minCoins: 500,
+    });
+    assert.equal(deliverRes.status, 503);
+    assert.equal(deliverRes.body.error, "coin_delivery_held");
+
+    const swapRes = await host.post("/v1/swap/prepare", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      wallet: MEMBER_WALLET,
+      coins: 10_000,
+      shownDollars: 0.1,
+    });
+    assert.equal(swapRes.status, 503);
+    assert.equal(swapRes.body.error, "coin_delivery_held");
+
+    const sendRes = await host.post("/v1/send/prepare", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      wallet: MEMBER_WALLET,
+      token: "coin",
+      to: RECIPIENT,
+      amount: 500,
+    });
+    assert.equal(sendRes.status, 503);
+    assert.equal(sendRes.body.error, "coin_delivery_held");
+
+    await assert.rejects(
+      () => host.service.owner.deliverNow(),
+      /coin_delivery_held/,
+    );
+
+    const runRes = await host.post("/v1/delivery/run", {
+      communityId: COMMUNITY_ID,
+    });
+    assert.equal(runRes.status, 200);
+    assert.equal(runRes.body.started, false);
+    assert.equal(runRes.body.running, false);
+
+    const viewRes = await host.post("/v1/member/view", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      wallet: MEMBER_WALLET,
+    });
+    assert.equal(viewRes.status, 200);
+    assert.equal((viewRes.body.ready as { reason?: string })?.reason, "paused");
+    assert.equal(chain.deliverCount, 0);
+
+    await unlink(item.file);
+  }
+
+  // After removing hold files (with web2-return-hold.json still present),
+  // deliveries proceed cleanly.
+  assert.equal((await host.service.owner.read()).deliveryHeld, false);
+  assert.equal((await host.service.owner.read()).deliveryHoldReason, null);
+  const delivered = await host.post("/v1/member/deliver", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+  });
+  assert.equal(delivered.status, 200);
+  assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 14_100);
+});
+
+test("owner.setDeliveryPaused refuses coin_not_live without creating coin storage before launch", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-pause-nolive-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const wizard = join(root, "wizard");
+  const plans = join(root, "plans");
+  const maintenance = join(root, "maintenance");
+  const secrets = join(root, "secrets");
+  for (const d of [wizard, plans, maintenance, secrets]) {
+    await mkdir(d, { mode: 0o700 });
+  }
+  const readbackKey = join(secrets, "readback.key");
+  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+  const binding = createSignedCoinTestBinding({
+    root,
+    plansDir: plans,
+    maintenanceDir: maintenance,
+    readbackKeyFile: readbackKey,
+    installationId: "inst-pause-nolive",
+  });
+  let chainConstructed = 0;
+  const chain = new PretendChain();
+  const opened = await openInstalledCommunityCoin(wizard, binding, {
+    communityId: COMMUNITY_ID,
+    resolveOwner: () => OWNER,
+    clock: () => dayAt(2),
+    createChain: () => {
+      chainConstructed += 1;
+      return chain as unknown as Chain;
+    },
+  });
+  t.after(() => opened.close());
+
+  for (const paused of [true, false]) {
+    await assert.rejects(
+      () => opened.owner.setDeliveryPaused({ paused }),
+      /coin_not_live/,
+    );
+  }
+  assert.equal(chainConstructed, 0);
+  await assert.rejects(() => lstat(coinRootPath(wizard)), { code: "ENOENT" });
+
+  // Draft alone (not yet live) still refuses setDeliveryPaused.
+  const wish = {
+    name: "Harbor Lights",
+    symbol: "HARBOR",
+    picture: jpeg,
+    dollars: 50,
+    perDay: 1000,
+    streak: true,
+  };
+  const kept = await opened.owner.keep({ draft: wish });
+  await assert.rejects(
+    () => opened.owner.setDeliveryPaused({ paused: true }),
+    /coin_not_live/,
+  );
+
+  // Once live, pause and resume succeed.
+  const prepared = await opened.owner.prepareLaunch({
+    wish: { ...wish, picture: kept.draft.picture },
+  });
+  chain.onChainSigner = kept.signerAddress;
+  chain.held_.set(REWARDS_ADDR.toLowerCase(), 50_000_000);
+  chain.launchedResult = {
+    starter: prepared.starter,
+    attempt: prepared.attempt,
+    coin: COIN_ADDR,
+    rewards: REWARDS_ADDR,
+    name: wish.name,
+    symbol: wish.symbol,
+    at: EPOCH,
+  };
+  assert.equal((await opened.owner.confirmLaunch()).live, true);
+  assert.deepEqual(await opened.owner.setDeliveryPaused({ paused: true }), {
+    deliveryPaused: true,
+  });
+  assert.deepEqual(await opened.owner.setDeliveryPaused({ paused: false }), {
+    deliveryPaused: false,
+  });
+});
+
+test("after a return without live coin state, the service checks the chain before creating files, answers 503 when unreadable or key-missing, and adopts matching local keys", async (t) => {
+  const wish = {
+    name: "Harbor Lights",
+    symbol: "HARBOR",
+    picture: "",
+    dollars: 50,
+    perDay: 1000,
+    streak: true,
+  };
+
+  // Sub-cases A & B: returned via <plans>/web2-return.json with NO coin folder.
+  {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "coin-ret-check-")));
+    await chmod(root, 0o700);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const wizard = join(root, "wizard");
+    const plans = join(root, "plans");
+    const maintenance = join(root, "maintenance");
+    const secrets = join(root, "secrets");
+    for (const d of [wizard, plans, maintenance, secrets]) {
+      await mkdir(d, { mode: 0o700 });
+    }
+    const readbackKey = join(secrets, "readback.key");
+    await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+    await writeFile(
+      join(plans, "web2-return.json"),
+      JSON.stringify({ schema: "pirate.web2-community-return/1" }),
+      { mode: 0o600 },
+    );
+
+    const chain = new PretendChain();
+    chain.rpcFails = true;
+    const binding = createSignedCoinTestBinding({
+      root,
+      plansDir: plans,
+      maintenanceDir: maintenance,
+      readbackKeyFile: readbackKey,
+      installationId: "inst-ret-a",
+    });
+    const opened = await openInstalledCommunityCoin(wizard, binding, {
+      communityId: COMMUNITY_ID,
+      resolveOwner: () => OWNER,
+      clock: () => dayAt(2),
+      createChain: () => chain as unknown as Chain,
+    });
+    t.after(() => opened.close());
+
+    // Sub-case A: chain cannot be read -> create NOTHING, answer 503 everywhere.
+    const refreshOffline = await opened.owner.refresh();
+    assert.equal(refreshOffline.status, "not-set-up");
+    assert.equal(refreshOffline.returnCheckNeeded, true);
+    assert.equal(refreshOffline.foundOnChain, null);
+    for (const op of [
+      () => opened.owner.keep({ draft: wish }),
+      () => opened.owner.skip({ input: { name: "Draft" } }),
+      () => opened.owner.funds({ dollars: 50, what: "launch" }),
+      () => opened.owner.prepareLaunch({ wish }),
+      () => opened.owner.confirmLaunch(),
+    ]) {
+      await assert.rejects(op, (err: unknown) => {
+        return (
+          err instanceof Error &&
+          err.message === "no_connection" &&
+          (err as { status?: number }).status === 503
+        );
+      });
+    }
+    const statusOffline = await fetchCommunityCoinSocket(
+      opened.socketPath!,
+      new Request("https://coin.internal/v1/status", { method: "GET" }),
+    );
+    assert.equal(statusOffline.status, 503);
+    assert.deepEqual(await statusOffline.json(), { error: "no_connection" });
+    const compOffline = await fetchCommunityCoinSocket(
+      opened.socketPath!,
+      new Request("https://coin.internal/v1/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          activity: "study",
+          source: "ret-offline-1",
+          at: dayAt(0),
+        }),
+      }),
+    );
+    assert.equal(compOffline.status, 503);
+    assert.deepEqual(await compOffline.json(), { error: "no_connection" });
+    await assert.rejects(() => lstat(coinRootPath(wizard)), { code: "ENOENT" });
+
+    // Sub-case B: chain answers with an existing launch while local coin folder
+    // is absent -> create NOTHING, owner gets status key-missing / 409, socket
+    // gets 503 coin_key_missing_on_return (never 409 coin_not_live).
+    chain.rpcFails = false;
+    chain.onChainSigner = ("0x" + "99".repeat(20)) as Address;
+    chain.launchedResult = {
+      starter: STARTER_ADDR,
+      attempt: ("0x" + "88".repeat(32)) as Hex,
+      coin: COIN_ADDR,
+      rewards: REWARDS_ADDR,
+      name: "Harbor Lights",
+      symbol: "HARBOR",
+      at: EPOCH,
+    };
+    const refreshFound = await opened.owner.refresh();
+    assert.equal(refreshFound.status, "key-missing");
+    assert.equal(refreshFound.error, "coin_key_missing_on_return");
+    assert.deepEqual(refreshFound.foundOnChain, {
+      address: COIN_ADDR.toLowerCase(),
+      rewards: REWARDS_ADDR.toLowerCase(),
+      starter: STARTER_ADDR.toLowerCase(),
+      name: "Harbor Lights",
+      symbol: "HARBOR",
+      launchedAt: EPOCH,
+    });
+    const readFound = await opened.owner.read();
+    assert.equal(readFound.status, "key-missing");
+    assert.equal(readFound.error, "coin_key_missing_on_return");
+    for (const op of [
+      () => opened.owner.keep({ draft: wish }),
+      () => opened.owner.skip({ input: { name: "Draft" } }),
+      () => opened.owner.funds({ dollars: 50, what: "launch" }),
+      () => opened.owner.prepareLaunch({ wish }),
+      () => opened.owner.confirmLaunch(),
+    ]) {
+      await assert.rejects(op, (err: unknown) => {
+        return (
+          err instanceof Error &&
+          err.message === "coin_key_missing_on_return" &&
+          (err as { status?: number }).status === 409
+        );
+      });
+    }
+    const statusMissing = await fetchCommunityCoinSocket(
+      opened.socketPath!,
+      new Request("https://coin.internal/v1/status", { method: "GET" }),
+    );
+    assert.equal(statusMissing.status, 503);
+    assert.deepEqual(await statusMissing.json(), {
+      error: "coin_key_missing_on_return",
+    });
+    const compMissing = await fetchCommunityCoinSocket(
+      opened.socketPath!,
+      new Request("https://coin.internal/v1/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          activity: "study",
+          source: "ret-missing-1",
+          at: dayAt(0),
+        }),
+      }),
+    );
+    assert.equal(compMissing.status, 503);
+    assert.deepEqual(await compMissing.json(), {
+      error: "coin_key_missing_on_return",
+    });
+    await assert.rejects(() => lstat(coinRootPath(wizard)), { code: "ENOENT" });
+  }
+
+  // Sub-case C: returned via <stateRoot>/returned/placed.json, chain cleanly
+  // answers null -> creation is allowed and socket answers normal no-coin responses.
+  {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "coin-ret-absent-")));
+    await chmod(root, 0o700);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const wizard = join(root, "wizard");
+    const plans = join(root, "plans");
+    const maintenance = join(root, "maintenance");
+    const secrets = join(root, "secrets");
+    const returnedDir = join(root, "returned");
+    for (const d of [wizard, plans, maintenance, secrets, returnedDir]) {
+      await mkdir(d, { mode: 0o700 });
+    }
+    const readbackKey = join(secrets, "readback.key");
+    await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+    await writeFile(
+      join(returnedDir, "placed.json"),
+      JSON.stringify({ copySha256: "a".repeat(64) }),
+      { mode: 0o600 },
+    );
+
+    const chain = new PretendChain();
+    chain.launchedResult = null;
+    const binding = createSignedCoinTestBinding({
+      root,
+      plansDir: plans,
+      maintenanceDir: maintenance,
+      readbackKeyFile: readbackKey,
+      installationId: "inst-ret-c",
+    });
+    const opened = await openInstalledCommunityCoin(wizard, binding, {
+      communityId: COMMUNITY_ID,
+      resolveOwner: () => OWNER,
+      clock: () => dayAt(2),
+      createChain: () => chain as unknown as Chain,
+    });
+    t.after(() => opened.close());
+
+    const refreshed = await opened.owner.refresh();
+    assert.equal(refreshed.status, "not-set-up");
+    assert.equal(refreshed.returnCheckNeeded, false);
+    assert.equal(refreshed.foundOnChain, null);
+    const statusRes = await fetchCommunityCoinSocket(
+      opened.socketPath!,
+      new Request("https://coin.internal/v1/status", { method: "GET" }),
+    );
+    assert.equal(statusRes.status, 200);
+    assert.deepEqual(await statusRes.json(), {
+      live: false,
+      network: "test",
+      chainId: TEST_CHAIN_ID,
+    });
+    const kept = await opened.owner.keep({ draft: wish });
+    assert.equal(kept.draft.symbol, "HARBOR");
+  }
+
+  // Sub-case D: returned pre-launch copy WITH local draft + signer key.
+  // Mismatched on-chain signer -> key-missing; matching signer -> adopts live coin.
+  {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "coin-ret-draft-")));
+    await chmod(root, 0o700);
+    t.after(() => rm(root, { recursive: true, force: true }));
+    const wizard = join(root, "wizard");
+    const plans = join(root, "plans");
+    const maintenance = join(root, "maintenance");
+    const secrets = join(root, "secrets");
+    for (const d of [wizard, plans, maintenance, secrets]) {
+      await mkdir(d, { mode: 0o700 });
+    }
+    const readbackKey = join(secrets, "readback.key");
+    await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
+
+    const binding = createSignedCoinTestBinding({
+      root,
+      plansDir: plans,
+      maintenanceDir: maintenance,
+      readbackKeyFile: readbackKey,
+      installationId: "inst-ret-d",
+    });
+    const seedChain = new PretendChain();
+    const seeder = await openInstalledCommunityCoin(wizard, binding, {
+      communityId: COMMUNITY_ID,
+      resolveOwner: () => OWNER,
+      clock: () => dayAt(2),
+      createChain: () => seedChain as unknown as Chain,
+    });
+    const kept = await seeder.owner.keep({ draft: wish });
+    await seeder.close();
+
+    // Mark server as returned while coin launched on chain after the copy.
+    await writeFile(
+      join(plans, "web2-return.json"),
+      JSON.stringify({ schema: "pirate.web2-community-return/1" }),
+      { mode: 0o600 },
+    );
+
+    const chain = new PretendChain();
+    chain.clock = dayAt(2);
+    chain.held_.set(REWARDS_ADDR.toLowerCase(), 50_000_000);
+    chain.launchedResult = {
+      starter: STARTER_ADDR,
+      attempt: ("0x" + "77".repeat(32)) as Hex,
+      coin: COIN_ADDR,
+      rewards: REWARDS_ADDR,
+      name: wish.name,
+      symbol: wish.symbol,
+      at: EPOCH,
+    };
+
+    // D1: On-chain signer differs from local signer.hex -> key-missing + 503 on socket.
+    chain.onChainSigner = ("0x" + "cc".repeat(20)) as Address;
+    const mismatchHost = await openInstalledCommunityCoin(wizard, binding, {
+      communityId: COMMUNITY_ID,
+      resolveOwner: () => OWNER,
+      clock: () => dayAt(2),
+      createChain: () => chain as unknown as Chain,
+    });
+    const mismatchView = await mismatchHost.owner.refresh();
+    assert.equal(mismatchView.status, "key-missing");
+    assert.equal(mismatchView.error, "coin_key_missing_on_return");
+    const mismatchStatus = await fetchCommunityCoinSocket(
+      mismatchHost.socketPath!,
+      new Request("https://coin.internal/v1/status", { method: "GET" }),
+    );
+    assert.equal(mismatchStatus.status, 503);
+    await mismatchHost.close();
+
+    // D2: On-chain signer matches local signer.hex -> adopts live coin cleanly!
+    chain.onChainSigner = kept.signerAddress;
+    const matchHost = await openInstalledCommunityCoin(wizard, binding, {
+      communityId: COMMUNITY_ID,
+      resolveOwner: () => OWNER,
+      clock: () => dayAt(2),
+      createChain: () => chain as unknown as Chain,
+    });
+    t.after(() => matchHost.close());
+    const matchView = await matchHost.owner.refresh();
+    assert.equal(matchView.status, "live");
+    assert.equal(matchView.coin?.address, COIN_ADDR.toLowerCase());
+    const liveStatus = await fetchCommunityCoinSocket(
+      matchHost.socketPath!,
+      new Request("https://coin.internal/v1/status", { method: "GET" }),
+    );
+    assert.equal(liveStatus.status, 200);
+    assert.equal(((await liveStatus.json()) as { live: boolean }).live, true);
+    const compOk = await fetchCommunityCoinSocket(
+      matchHost.socketPath!,
+      new Request("https://coin.internal/v1/completions", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          activity: "study",
+          source: "ret-adopted-d0",
+          at: dayAt(0),
+        }),
+      }),
+    );
+    assert.equal(compOk.status, 200);
+    assert.equal(((await compOk.json()) as { coins: number }).coins, 1000);
+  }
+});
+
+test("service return from an older copy recovers once after final taken-over sends so the next day counts in full, while a non-returned site refuses paid_more_than_earned", async (t) => {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "coin-ret-ledger-")));
+  await chmod(root, 0o700);
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const primaryWizard = join(root, "primary");
+  const returnedWizard = join(root, "returned-w");
+  const normalWizard = join(root, "normal-w");
+  const primarySecrets = join(root, "primary-s");
+  const returnedSecrets = join(root, "returned-s");
+  const normalSecrets = join(root, "normal-s");
+  const returnedPlans = join(root, "returned-plans");
+  const normalPlans = join(root, "normal-plans");
+  const returnedMaint = join(root, "returned-maint");
+  const normalMaint = join(root, "normal-maint");
+  for (const d of [
+    primaryWizard,
+    returnedWizard,
+    normalWizard,
+    primarySecrets,
+    returnedSecrets,
+    normalSecrets,
+    returnedPlans,
+    normalPlans,
+    returnedMaint,
+    normalMaint,
+  ]) {
+    await mkdir(d, { mode: 0o700 });
+  }
+  const primaryKey = join(primarySecrets, "readback.key");
+  const returnedKey = join(returnedSecrets, "readback.key");
+  const normalKey = join(normalSecrets, "readback.key");
+  for (const k of [primaryKey, returnedKey, normalKey]) {
+    await writeFile(k, "0".repeat(64), { mode: 0o600 });
+  }
+
+  const chain = new PretendChain();
+  chain.clock = dayAt(2);
+  const primary = await startRealCoinHost({
+    wizard: primaryWizard,
+    readbackKeyFile: primaryKey,
+    chain,
+    clock: () => dayAt(2),
+  });
+  await launchCoinViaOwner(primary, chain, 50_000);
+  await primary.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    activity: "study",
+    source: "rl-d0",
+    at: dayAt(0),
+  });
+  await primary.post("/v1/member/palm", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    wallet: MEMBER_WALLET,
+    subjectHash: SUBJECT_A,
+  });
+
+  // Snapshot before day 1 and delivery, into both a returned host and a non-returned host.
+  await snapshotLiveCoinBackup(primaryWizard, returnedWizard);
+  await snapshotLiveCoinBackup(primaryWizard, normalWizard);
+
+  // Primary credits day 1 (1100) and delivers 2100 on chain, then chain finalizes.
+  await primary.post("/v1/completions", {
+    communityId: COMMUNITY_ID,
+    member: MEMBER_1,
+    activity: "study",
+    source: "rl-d1",
+    at: dayAt(1),
+  });
+  assert.equal(
+    (
+      await primary.post("/v1/member/deliver", {
+        communityId: COMMUNITY_ID,
+        member: MEMBER_1,
+        wallet: MEMBER_WALLET,
+      })
+    ).status,
+    200,
+  );
+  assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 2100);
+  await primary.close();
+  chain.now += 20n;
+
+  // 1. Returned site (<plans>/web2-return.json present): recovers 1100 ONCE,
+  // repeating changes nothing, and day 2 counts in full (total 3100).
+  await writeFile(
+    join(returnedPlans, "web2-return.json"),
+    JSON.stringify({ schema: "pirate.web2-community-return/1" }),
+    { mode: 0o600 },
+  );
+  const retHost = await openInstalledCommunityCoin(
+    returnedWizard,
+    createSignedCoinTestBinding({
+      root: join(root, "ret-root"),
+      plansDir: returnedPlans,
+      maintenanceDir: returnedMaint,
+      readbackKeyFile: returnedKey,
+      installationId: "inst-rl-ret",
+    }),
+    {
+      communityId: COMMUNITY_ID,
+      resolveOwner: () => OWNER,
+      clock: () => dayAt(2),
+      createChain: () => chain as unknown as Chain,
+    },
+  );
+  t.after(() => retHost.close());
+  // Wait for startup catchUp or trigger reconcile explicitly.
+  const rec1 = await retHost.owner.reconcile();
+  assert.equal(rec1.openSends, 0);
+  const rec2 = await retHost.owner.reconcile();
+  assert.equal(rec2.openSends, 0);
+
+  const day2Comp = await fetchCommunityCoinSocket(
+    retHost.socketPath!,
+    new Request("https://coin.internal/v1/completions", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        communityId: COMMUNITY_ID,
+        member: MEMBER_1,
+        activity: "study",
+        source: "rl-d2",
+        at: dayAt(2),
+      }),
+    }),
+  );
+  assert.equal(day2Comp.status, 200);
+  assert.equal(((await day2Comp.json()) as { coins: number }).coins, 1000);
+  const day2Deliver = await fetchCommunityCoinSocket(
+    retHost.socketPath!,
+    new Request("https://coin.internal/v1/member/deliver", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        communityId: COMMUNITY_ID,
+        member: MEMBER_1,
+        wallet: MEMBER_WALLET,
+      }),
+    }),
+  );
+  assert.equal(day2Deliver.status, 200);
+  assert.equal(chain.held_.get(MEMBER_WALLET.toLowerCase()), 3100);
+
+  // 2. Non-returned site (no return marker on disk): paid > earned is REFUSED
+  // and reported as paid_more_than_earned, never recovered.
+  const normHost = await openInstalledCommunityCoin(
+    normalWizard,
+    createSignedCoinTestBinding({
+      root: join(root, "norm-root"),
+      plansDir: normalPlans,
+      maintenanceDir: normalMaint,
+      readbackKeyFile: normalKey,
+      installationId: "inst-rl-norm",
+    }),
+    {
+      communityId: COMMUNITY_ID,
+      resolveOwner: () => OWNER,
+      clock: () => dayAt(2),
+      createChain: () => chain as unknown as Chain,
+    },
+  );
+  t.after(() => normHost.close());
+  await assert.rejects(
+    () => normHost.owner.reconcile(),
+    /paid_more_than_earned/,
+  );
+  assert.equal((await normHost.owner.read()).error, "paid_more_than_earned");
+  const normDeliver = await fetchCommunityCoinSocket(
+    normHost.socketPath!,
+    new Request("https://coin.internal/v1/member/deliver", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        communityId: COMMUNITY_ID,
+        member: MEMBER_1,
+        wallet: MEMBER_WALLET,
+      }),
+    }),
+  );
+  assert.equal(normDeliver.status, 503);
+  assert.deepEqual(await normDeliver.json(), {
+    error: "paid_more_than_earned",
+  });
 });

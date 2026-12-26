@@ -36,6 +36,8 @@ export class Community {
   /** Asked before anything is signed or sent for members. If it throws, nothing
    * more goes out, and what was under way stays open until the next start. */
   mayPay: MayPay = () => {};
+  /** True only on a site returned from an older backup copy. */
+  returned = false;
   constructor(file: string, id: string, chain: Chain, server: WalletClient) {
     onlyTest(chain.net.chainId); onlyTest(server.chain?.id);
     this.chain = chain; this.#server = server; this.#id = keccak256(toHex(id));
@@ -107,6 +109,11 @@ export class Community {
     this.#save({ ...wish, state: "prepared", attempt: l.attempt, starter: l.starter, owner });
     return this.confirm();
   }
+  /** Adopts a live launch found on chain after a return when the local key
+   * matches the contract's signer, even if the copy held only a draft or key. */
+  async adoptReturned(owner: Address, fallback: Setup): Promise<boolean> {
+    return this.#isLive(owner, this.draft() ?? fallback);
+  }
   /** Looks at the chain, so a closed browser, a lost answer or an earlier
    * attempt that arrives late does no harm. An older backup may not know the
    * attempt that went through; then the owner's latest one stands in for what
@@ -166,14 +173,17 @@ export class Community {
    * About the rewards it asks for everybody, about a wallet for its member. */
   async #now<T>(of: Address, use: (there: number, arrived: Arrived[]) => T, member?: string): Promise<T> {
     const { rewards } = this.live(), isPurse = of === rewards;
+    let tookOver = false;
     for (let i = 0; i < 12; i++) {
       const stamp = this.ledger.stamp(), open = this.ledger.sends("open", isPurse ? undefined : member);
       const who = new Set(isPurse ? this.ledger.inTurn() : []); if (member) who.add(member);
+      if (isPurse && this.returned) for (const m of this.ledger.checkedMembers()) who.add(m);
       const next = [...who].map((m) => this.ledger.next(m)), { there, was } = await this.chain.look(rewards, of, [...open, ...next].map((s) => s.id));
       if (this.ledger.stamp() !== stamp) continue;
       const found = next.filter((s, k) => { const p = was[open.length + k]; return p && isSame(p.to, s.to); });
+      if (!found.length && tookOver && this.returned) { tookOver = false; const before = this.ledger.stamp(); await this.settle(); if (this.ledger.stamp() !== before) continue; }
       if (!found.length) return use(there, this.#arrived(open, was));
-      this.ledger.takeOver(found); i = 0;
+      tookOver = true; this.ledger.takeOver(found); i = 0;
     }
     throw new Error("try_again");
   }
@@ -279,9 +289,11 @@ export class Community {
   /** Writes down what the chain has kept for a while. */
   async settle() {
     const c = this.live(), open = this.ledger.sends("open");
-    if (!open.length) return;
-    const { was } = await this.chain.look(c.rewards, c.rewards, open.map((s) => s.id), (await this.chain.block()) - DEPTH);
-    for (const a of this.#arrived(open, was)) this.ledger.markDone(a.id, a.coins);
+    if (open.length) {
+      const { was } = await this.chain.look(c.rewards, c.rewards, open.map((s) => s.id), (await this.chain.block()) - DEPTH);
+      for (const a of this.#arrived(open, was)) this.ledger.markDone(a.id, a.coins);
+    }
+    this.ledger.recover(this.returned);
   }
   /** Weekly, and after a restart for whatever was under way. `waiting` are the
    * members for whom something had to stay, mostly because of today's ceiling.

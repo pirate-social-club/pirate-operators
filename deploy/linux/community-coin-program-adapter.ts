@@ -3,7 +3,9 @@ import {
   erc20Abi,
   formatEther,
   formatUnits,
+  keccak256,
   parseUnits,
+  toHex,
   type Address,
   type Hex,
   type WalletClient,
@@ -34,6 +36,7 @@ import {
   CoinCodedError,
   CoinDeliveryAbortError,
   type CoinProgramPort,
+  type CoinReturnedLaunchFound,
   type CoinToken,
   type CoinTransferItem,
 } from "./community-coin-port.ts";
@@ -391,6 +394,47 @@ export interface CoinProgramAdapterOptions {
   server?: WalletClient;
   beforeSend?: () => Promise<void>;
   shutdownSignal?: AbortSignal;
+  returned?: boolean;
+}
+
+export interface CoinReturnedLaunchProbe {
+  found: CoinReturnedLaunchFound;
+  onChainSigner: Address;
+}
+
+/** Queries the chain for an already-launched coin for `(owner, communityId)`
+ * without creating any local storage, key, or database. Used after a return
+ * when local state is absent or not yet live. */
+export async function probeReturnedCoinLaunch(
+  rawChain: Chain,
+  owner: Address,
+  communityId: Hex,
+  shutdownSignal?: AbortSignal,
+): Promise<CoinReturnedLaunchProbe | null> {
+  assertTestChainId(rawChain.net?.chainId);
+  const chain = wrapChainWithGuard(rawChain, undefined, shutdownSignal);
+  const idHash = keccak256(toHex(communityId.toLowerCase()));
+  const launched = await chain.launched(
+    owner.toLowerCase() as Address,
+    idHash,
+  );
+  if (!launched) return null;
+  const signer = (await chain.read.readContract({
+    address: launched.rewards,
+    abi: rewardsAbi,
+    functionName: "signer",
+  })) as Address;
+  return {
+    found: {
+      address: launched.coin.toLowerCase() as Address,
+      rewards: launched.rewards.toLowerCase() as Address,
+      starter: launched.starter.toLowerCase() as Address,
+      name: launched.name,
+      symbol: launched.symbol,
+      launchedAt: launched.at,
+    },
+    onChainSigner: signer.toLowerCase() as Address,
+  };
 }
 
 /** Real CoinProgramPort backed by packages/community-coin/{coin,chain,ledger,days}.ts. */
@@ -423,6 +467,9 @@ export function createCoinProgramAdapter(
     chain,
     server,
   );
+  if (options.returned) {
+    community.returned = true;
+  }
   if (options.beforeSend || options.shutdownSignal) {
     community.mayPay = async () => {
       if (options.shutdownSignal?.aborted) {
@@ -477,6 +524,11 @@ export function createCoinProgramAdapter(
       const c = community.coin();
       return { live, coin: live && c?.state === "live" ? c : null };
     },
+
+    adoptReturned: (owner, fallback) =>
+      community.adoptReturned(owner, fallback),
+    recovered: () => community.ledger.recovered(),
+    overpaid: () => community.ledger.overpaid(),
 
     setRules(perDay, streak, now) {
       community.live();
@@ -628,10 +680,11 @@ export function createCoinProgramAdapter(
       if (c?.state !== "live") {
         return { openSends: 0, settledCount: 0, onChainSigner: null };
       }
-      const before = community.ledger.sends("open").length;
+      const doneBefore = community.ledger.sends("done").length;
       await community.catchUp();
       await community.settle();
       const after = community.ledger.sends("open").length;
+      const doneAfter = community.ledger.sends("done").length;
       const onChainSigner = (
         (await chain.read.readContract({
           address: c.rewards,
@@ -641,7 +694,7 @@ export function createCoinProgramAdapter(
       ).toLowerCase() as Address;
       return {
         openSends: after,
-        settledCount: Math.max(0, before - after),
+        settledCount: Math.max(0, doneAfter - doneBefore),
         onChainSigner,
       };
     },

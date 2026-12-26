@@ -24,6 +24,7 @@ import { web2PolicyHasCoinActivities } from "./community-coin-eligibility.ts";
 import {
   createCoinEstimator,
   createCoinProgramAdapter,
+  probeReturnedCoinLaunch,
 } from "./community-coin-program-adapter.ts";
 import {
   createCommunityCoinService,
@@ -35,6 +36,7 @@ import {
 import { listenCommunityCoin } from "./community-coin-socket.ts";
 import {
   ensureCoinStorage,
+  hasReturnMarkerOnDisk,
   openExistingCoinStorage,
   readCoinNetworkChoice,
   type CoinStorageHandle,
@@ -61,6 +63,7 @@ export interface CommunityPackageCoin {
   listenSocket?: typeof listenCommunityCoin;
   socketRetryInitialMs?: number;
   socketRetryMaxMs?: number;
+  returned?: boolean;
 }
 
 export interface OpenedCommunityCoin {
@@ -181,6 +184,7 @@ export async function openInstalledCommunityCoin(
         ...(hooks.shutdownSignal
           ? { shutdownSignal: hooks.shutdownSignal }
           : {}),
+        ...(hooks.returned ? { returned: true } : {}),
       }));
 
   // Verify existing storage/key custody eagerly on start (returns null without
@@ -273,11 +277,27 @@ export async function openInstalledCommunityCoin(
     await listener?.close();
   };
 
+  const maintenanceRoot =
+    policy.target.maintenanceDirectory ??
+    join(policy.target.stateRoot, "maintenance");
+  const isReturned =
+    coin.returned !== undefined
+      ? () => Boolean(coin.returned)
+      : () =>
+          hasReturnMarkerOnDisk(
+            policy.bindingDirectory,
+            policy.target.stateRoot,
+          );
+
   const service = createCommunityCoinService({
     network: networkName,
     chainId: net.chainId,
     communityId,
     configurationRoot: policy.graph.stateRoots.configuration,
+    maintenanceRoot,
+    isReturned,
+    checkReturnedLaunch: (owner, shutdownSignal) =>
+      probeReturnedCoinLaunch(getChain(), owner, communityId, shutdownSignal),
     ...(coin.clock ? { clock: coin.clock } : {}),
     resolveOwner:
       coin.resolveOwner ?? (() => readOptionalControllerFromWizard(stateRoot)),
@@ -321,7 +341,7 @@ export async function openInstalledCommunityCoin(
   // transiently, keep the service alive and retry with exponential backoff
   // (1 s, 2 s, 4 s, ..., max 60 s).
   await tryBindSocket();
-  if (initialStorage) {
+  if (initialStorage || (await isReturned())) {
     await service.warmup();
   }
 

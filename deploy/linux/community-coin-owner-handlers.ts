@@ -10,12 +10,18 @@ import {
   liveCoinSummaryOf,
   type CoinFundsResult,
   type CoinOwnerChainView,
+  type CoinReturnedLaunchFound,
   type CommunityCoinOwnerPort,
   type Web2CoinView,
 } from "./community-coin-port.ts";
 import { COIN_MAX_FUTURE_SKEW_SECONDS } from "./community-coin-site-handlers.ts";
 import type { CoinSiteSession } from "./community-coin-site-handlers.ts";
 import type { CoinSkippedInput } from "./community-coin-storage.ts";
+
+export interface CoinReturnLaunchSnapshot {
+  kind: "unchecked" | "confirmed-absent" | "key-missing" | "chain-error";
+  found?: CoinReturnedLaunchFound;
+}
 
 export interface CoinOwnerHandlersInputs {
   network: CoinNetworkName;
@@ -26,6 +32,10 @@ export interface CoinOwnerHandlersInputs {
   existingSession: () => Promise<CoinSiteSession | null>;
   ensureSession: () => Promise<CoinSiteSession>;
   delivery: ReturnType<typeof createCoinDeliveryController>;
+  isReturned?: () => Promise<boolean>;
+  readReturnLaunchState?: () => CoinReturnLaunchSnapshot;
+  checkReturnedLaunch?: (force?: boolean) => Promise<CoinReturnLaunchSnapshot>;
+  assertReturnCreationAllowed?: () => Promise<void>;
   estimateWithoutStorage?: (
     dollars: number,
     perDay: number,
@@ -64,8 +74,35 @@ export function createCommunityCoinOwnerPort(
   }
 
   async function readViewInternal(): Promise<Web2CoinView> {
-    const session = await input.existingSession();
+    const [session, deliveryHoldReason, returned] = await Promise.all([
+      input.existingSession(),
+      input.delivery.holdReason(),
+      input.isReturned ? input.isReturned() : Promise.resolve(false),
+    ]);
+    const deliveryHeld = deliveryHoldReason !== null;
+    const retState = returned ? input.readReturnLaunchState?.() : undefined;
     if (!session) {
+      if (returned && retState?.kind === "key-missing" && retState.found) {
+        return {
+          available: true,
+          error: "coin_key_missing_on_return",
+          network: input.network,
+          chainId: input.chainId,
+          status: "key-missing",
+          stepSkipped: false,
+          signerAddress: null,
+          ownerAddress: null,
+          draft: null,
+          skippedInput: null,
+          coin: null,
+          foundOnChain: retState.found,
+          returnCheckNeeded: false,
+          deliveryPaused: false,
+          deliveryHeld,
+          deliveryHoldReason,
+          lastDelivery: null,
+        };
+      }
       return {
         available: true,
         network: input.network,
@@ -77,7 +114,15 @@ export function createCommunityCoinOwnerPort(
         draft: null,
         skippedInput: null,
         coin: null,
+        ...(returned
+          ? {
+              foundOnChain: null,
+              returnCheckNeeded: retState?.kind !== "confirmed-absent",
+            }
+          : {}),
         deliveryPaused: false,
+        deliveryHeld,
+        deliveryHoldReason,
         lastDelivery: null,
       };
     }
@@ -86,14 +131,45 @@ export function createCommunityCoinOwnerPort(
     const coin = program.coin();
     const draft = program.draft();
     const skippedInput = storage.readSkippedInput();
+    if (
+      coin?.state !== "live" &&
+      returned &&
+      retState?.kind === "key-missing" &&
+      retState.found
+    ) {
+      return {
+        available: true,
+        error: "coin_key_missing_on_return",
+        network: input.network,
+        chainId: input.chainId,
+        status: "key-missing",
+        stepSkipped: meta.stepSkipped,
+        signerAddress: storage.signerAddress,
+        ownerAddress: coin ? (coin.owner.toLowerCase() as Address) : null,
+        draft,
+        skippedInput,
+        coin: null,
+        foundOnChain: retState.found,
+        returnCheckNeeded: false,
+        deliveryPaused: meta.deliveryPaused,
+        deliveryHeld,
+        deliveryHoldReason,
+        lastDelivery: meta.lastDeliveryResult,
+      };
+    }
     const status: Web2CoinView["status"] =
       coin?.state === "live"
         ? "live"
         : draft !== null || skippedInput !== null || coin !== null
           ? "not-finished"
           : "not-set-up";
+    const overpaidError =
+      !returned && program.overpaid().length > 0
+        ? "paid_more_than_earned"
+        : undefined;
     return {
       available: true,
+      ...(overpaidError ? { error: overpaidError } : {}),
       network: input.network,
       chainId: input.chainId,
       status,
@@ -104,7 +180,15 @@ export function createCommunityCoinOwnerPort(
       skippedInput,
       coin:
         coin?.state === "live" ? liveCoinSummaryOf(coin, program.rules()) : null,
+      ...(returned && coin?.state !== "live"
+        ? {
+            foundOnChain: null,
+            returnCheckNeeded: retState?.kind !== "confirmed-absent",
+          }
+        : {}),
       deliveryPaused: meta.deliveryPaused,
+      deliveryHeld,
+      deliveryHoldReason,
       lastDelivery: meta.lastDeliveryResult,
     };
   }
@@ -120,7 +204,14 @@ export function createCommunityCoinOwnerPort(
 
     refresh: () =>
       input.enqueue(async () => {
-        const session = await input.existingSession();
+        let session = await input.existingSession();
+        const returned = Boolean(
+          input.isReturned ? await input.isReturned() : false,
+        );
+        if (returned && (!session || session.program.coin()?.state !== "live")) {
+          await input.checkReturnedLaunch?.(true);
+          session = await input.existingSession();
+        }
         if (!session) {
           const base = await readViewInternal();
           return {
@@ -144,15 +235,17 @@ export function createCommunityCoinOwnerPort(
           resolvedOwner && isAddress(resolvedOwner)
             ? (resolvedOwner.toLowerCase() as Address)
             : null;
-        try {
-          await program.confirmLaunch();
-        } catch (error) {
-          const { body } = classifyCoinError(error);
-          if (
-            !isCoinNetworkUnavailable(error) &&
-            body.error !== "launch_time_missing"
-          ) {
-            throw error;
+        if (!returned && program.coin()?.state !== "live") {
+          try {
+            await program.confirmLaunch();
+          } catch (error) {
+            const { body } = classifyCoinError(error);
+            if (
+              !isCoinNetworkUnavailable(error) &&
+              body.error !== "launch_time_missing"
+            ) {
+              throw error;
+            }
           }
         }
         const base = await readViewInternal();
@@ -205,6 +298,7 @@ export function createCommunityCoinOwnerPort(
     keep: ({ draft }) =>
       input.enqueue(async () => {
         const ownerAddress = await resolveOwnerRequired();
+        await input.assertReturnCreationAllowed?.();
         const { storage, program } = await input.ensureSession();
         const pictureHash = storage.storePicture(draft.picture ?? "");
         const saved = program.keep({ ...draft, picture: pictureHash });
@@ -229,6 +323,7 @@ export function createCommunityCoinOwnerPort(
 
     skip: (args) =>
       input.enqueue(async () => {
+        await input.assertReturnCreationAllowed?.();
         const hasInput = hasSkippedEntry(args?.input);
         const existing = await input.existingSession();
         if (!existing && !hasInput) {
@@ -252,6 +347,7 @@ export function createCommunityCoinOwnerPort(
     funds: ({ dollars, what }) =>
       input.enqueue(async () => {
         const ownerAddress = await resolveOwnerRequired();
+        await input.assertReturnCreationAllowed?.();
         const { program } = await input.ensureSession();
         const result = await program.funds(ownerAddress, dollars, what);
         return {
@@ -272,6 +368,7 @@ export function createCommunityCoinOwnerPort(
     prepareLaunch: ({ wish }) =>
       input.enqueue(async () => {
         const ownerAddress = await resolveOwnerRequired();
+        await input.assertReturnCreationAllowed?.();
         const { storage, program } = await input.ensureSession();
         const pictureHash = storage.storePicture(wish.picture ?? "");
         const cleanWish: Setup = { ...wish, picture: pictureHash };
@@ -292,6 +389,7 @@ export function createCommunityCoinOwnerPort(
     confirmLaunch: () =>
       input.enqueue(async () => {
         await resolveOwnerRequired();
+        await input.assertReturnCreationAllowed?.();
         const session = await input.existingSession();
         if (!session) return { live: false, coin: null };
         const { program } = session;
@@ -352,9 +450,12 @@ export function createCommunityCoinOwnerPort(
 
     setDeliveryPaused: ({ paused }) =>
       input.enqueue(async () => {
-        const { storage } = await input.ensureSession();
-        storage.setDeliveryPaused(Boolean(paused));
-        return { deliveryPaused: storage.readMeta().deliveryPaused };
+        const session = await input.existingSession();
+        if (!session || session.program.coin()?.state !== "live") {
+          throw new CommunityError("coin_not_live", 409);
+        }
+        session.storage.setDeliveryPaused(Boolean(paused));
+        return { deliveryPaused: session.storage.readMeta().deliveryPaused };
       }),
 
     deliverNow: () =>

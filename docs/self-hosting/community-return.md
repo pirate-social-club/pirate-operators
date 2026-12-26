@@ -106,7 +106,7 @@ Drawings cannot be started before Rewards is on again, because the site cannot s
 
 ## What is lost
 
-Everything after the copy: new accounts, posts that are not on the chain, lessons, results and entries. Broadcasts that were running have ended, and what was not yet stored of their recordings is gone. Telegram messages that were waiting are not sent.
+Everything after the copy: new accounts, posts that are not on the chain, lessons, results and entries. Broadcasts that were running have ended, and what was not yet stored of their recordings is gone. Telegram messages that were waiting are not sent. Community coins earned after the copy and not yet paid to members' wallets stay lost with those hours.
 
 If the storage writer was on the lost server, a new one has a new key, and nobody can use what was paid to the lost one. A Live that was paid but had not begun can no longer start, with or without a copy made after the payment. The site cannot give that payment back. Its old links ask nobody to pay, and the owner sees in Settings who paid. A payment that was not yet final when the copy was made is missing from that list: the owner learns of it only from the payer, whose wallet shows the transaction, and can look that transaction up in a block explorer for Gnosis. A payment that is confirmed after the return, in a wallet window that was opened before the loss, is lost too, also if its order was in the copy. A new Live is a new reservation with its own payment. Replays that were already stored keep playing for as long as Swarm has them.
 
