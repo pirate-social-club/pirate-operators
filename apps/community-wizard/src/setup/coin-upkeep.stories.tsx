@@ -111,6 +111,7 @@ export const KeyMissingOnReturn: Story = {
           address: liveCoin.address,
           rewards: liveCoin.rewards,
           starter: "0x85a24c57519ff931c7e3704d625b80db26ef2383",
+          signer: "0x1212121212121212121212121212121212121212",
           name: liveCoin.name,
           symbol: liveCoin.symbol,
           launchedAt: liveCoin.launchedAt,
@@ -120,6 +121,67 @@ export const KeyMissingOnReturn: Story = {
         lastDelivery: null,
       }}
       onBack={noop}
+    />
+  ),
+};
+
+export const KeyMatchesOnReturn: Story = {
+  name: "coin-upkeep-key-matches",
+  render: () => (
+    <CoinUpkeepPage
+      coin={{
+        ...baseLive,
+        status: "not-finished",
+        coin: null,
+        foundOnChain: {
+          address: liveCoin.address,
+          rewards: liveCoin.rewards,
+          starter: "0x85a24c57519ff931c7e3704d625b80db26ef2383",
+          signer: "0x1212121212121212121212121212121212121212",
+          name: liveCoin.name,
+          symbol: liveCoin.symbol,
+          launchedAt: liveCoin.launchedAt,
+        },
+        returnCheck: "coin-found-key-matches",
+        creationBlocked: true,
+        lastDelivery: null,
+      }}
+      onBack={noop}
+      onCheckReturn={noop}
+    />
+  ),
+};
+
+export const UnknownChecking: Story = {
+  name: "coin-upkeep-unknown",
+  render: () => (
+    <CoinUpkeepPage
+      coin={{
+        ...baseLive,
+        available: false,
+        status: "unknown",
+        coin: null,
+        lastDelivery: null,
+      }}
+      onBack={noop}
+    />
+  ),
+};
+
+export const ChainUnreachableOnReturn: Story = {
+  name: "coin-upkeep-chain-unreachable",
+  render: () => (
+    <CoinUpkeepPage
+      coin={{
+        ...baseLive,
+        status: "unknown",
+        coin: null,
+        returnCheck: "chain-unreachable",
+        creationBlocked: true,
+        lastDelivery: null,
+      }}
+      onBack={noop}
+      onCheckReturn={noop}
     />
   ),
 };

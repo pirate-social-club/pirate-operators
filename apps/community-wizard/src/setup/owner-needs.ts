@@ -30,6 +30,7 @@ export function ownerNeeds(
   else if (view.ensMirrorDown || (ens && ensRowProblem(ens))) needs.push("ens");
   if (
     view.coinUpkeep?.status === "key-missing" ||
+    view.coinUpkeep?.returnCheck === "coin-found-key-matches" ||
     (view.coinUpkeep?.status === "live" && view.coinUpkeep.copyNeededAfterLaunch)
   ) {
     needs.push("coin-upkeep");

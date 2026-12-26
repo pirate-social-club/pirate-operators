@@ -54,8 +54,14 @@ export function CoinUpkeepPage(props: CoinUpkeepPageProps) {
 
   const statusText = () => {
     const c = props.coin;
-    if (!c.available) return t("statusUnavailable");
     if (c.status === "key-missing") return t("statusKeyMissing");
+    if (c.returnCheck === "coin-found-key-matches") return t("statusFoundOnChain");
+    if (c.status === "unknown") {
+      return c.error || c.returnCheck === "chain-unreachable"
+        ? t("statusUnavailable")
+        : t("statusUnknown");
+    }
+    if (!c.available) return t("statusUnavailable");
     if (c.status === "not-set-up") return t("statusNotSetUp");
     if (c.status === "not-finished") return t("statusNotFinished");
     if (c.deliveryPaused) return t("statusPaused");
@@ -69,16 +75,23 @@ export function CoinUpkeepPage(props: CoinUpkeepPageProps) {
 
   const leadLine = () => {
     const c = props.coin;
-    if (!c.available) return t("unavailableLine");
     if (c.status === "key-missing") {
       return t("keyMissingLine", { symbol: symbolLabel() });
     }
+    if (c.returnCheck === "coin-found-key-matches") {
+      return t("keyMatchesOnReturnLine", { symbol: symbolLabel() });
+    }
+    if (c.returnCheck === "chain-unreachable") {
+      return t("returnUnreachableLine");
+    }
+    if (c.status === "unknown") {
+      return c.error ? t("unavailableLine") : t("unknownCheckingLine");
+    }
+    if (!c.available) return t("unavailableLine");
     if (c.status === "not-set-up") {
-      return c.returnCheck === "chain-unreachable"
-        ? t("returnUnreachableLine")
-        : c.returnCheck === "confirmed-absent"
-          ? t("returnAbsentNotice")
-          : t("notSetUpLine");
+      return c.returnCheck === "confirmed-absent"
+        ? t("returnAbsentNotice")
+        : t("notSetUpLine");
     }
     if (c.status === "not-finished") return t("notFinishedLine");
     if (c.deliveryPaused) return t("pausedLine");
@@ -98,15 +111,11 @@ export function CoinUpkeepPage(props: CoinUpkeepPageProps) {
     if (props.coin.status === "key-missing") {
       return t("keyMissingLine", { symbol: symbolLabel() });
     }
+    if (props.coin.returnCheck === "chain-unreachable") {
+      return t("returnUnreachableLine");
+    }
     if (props.coin.available && props.coin.status === "live" && props.coin.copyNeededAfterLaunch) {
       return t("copyNeededAlert", { symbol: symbolLabel() });
-    }
-    if (
-      props.coin.available &&
-      props.coin.status === "not-set-up" &&
-      props.coin.returnCheck === "chain-unreachable"
-    ) {
-      return t("returnUnreachableLine");
     }
     return undefined;
   };
@@ -132,6 +141,12 @@ export function CoinUpkeepPage(props: CoinUpkeepPageProps) {
   };
 
   const isLive = () => props.coin.available && props.coin.status === "live";
+  const showReturnCheckButton = () =>
+    Boolean(
+      props.onCheckReturn &&
+        (props.coin.returnCheck === "chain-unreachable" ||
+          props.coin.returnCheck === "coin-found-key-matches"),
+    );
   const disabled = () => Boolean(props.busy || props.reconciling);
 
   return (
@@ -154,7 +169,7 @@ export function CoinUpkeepPage(props: CoinUpkeepPageProps) {
           <SetupAlert>{t("copyNeededAlert", { symbol: symbolLabel() })}</SetupAlert>
         </Show>
 
-        <Show when={props.error?.code ?? (!props.coin.available ? props.coin.error : undefined)}>
+        <Show when={props.error?.code ?? (!props.coin.available && props.coin.error ? props.coin.error : undefined)}>
           {(code) => <SetupErrorCode code={code()} />}
         </Show>
 
@@ -228,14 +243,7 @@ export function CoinUpkeepPage(props: CoinUpkeepPageProps) {
           </div>
         </Show>
 
-        <Show
-          when={
-            props.coin.available &&
-            props.coin.status === "not-set-up" &&
-            props.coin.returnCheck === "chain-unreachable" &&
-            props.onCheckReturn
-          }
-        >
+        <Show when={showReturnCheckButton()}>
           <div class="flex justify-end pt-1">
             <Button
               class="px-6"

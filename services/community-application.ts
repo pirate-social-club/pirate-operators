@@ -4274,11 +4274,12 @@ async function maintainWeb2Community(
     run("ens_page", async () =>
       insist(!(await readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin))?.ensOverdue, "ens_page_not_renewed", 503),
       () => ({ quick: 0, longestMs: 60_000 })),
-    // The host notes each complete backup copy and says when none has left for two days.
+    // The host notes each complete backup copy and says when none has left for two days or a live coin is not yet copied.
     run("backup_copy", async () => {
       if (!env.COMMUNITY_PIN_SERVICE) return;
       const disk = await readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin, 10_000);
       insist(disk, "backup_copy_unreadable", 503);
+      insist(!disk.copyCoinMissing, "backup_copy_coin_missing", 503);
       insist(!disk.copyOverdue, "backup_copy_overdue", 503);
     }, () => ({ quick: 0, longestMs: 60_000 })),
     (async () => [

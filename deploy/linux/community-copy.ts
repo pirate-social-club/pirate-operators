@@ -185,8 +185,9 @@ function keyWhole({ length, address, lowerHex }: { length: number; address?: str
   if (!address) return true;
   try { return accountAddress(length === 32 ? Buffer.from("0x" + body.toString("hex")) : body) === address; } catch { return false; }
 }
-/** Reads the snapshotted coin database's custody row so `signer.hex` can be verified against it. */
-function coinSnapshotMeta(snapshotPath: string, network: CopiedCoinNetwork): { signerAddress: string; live: boolean } {
+/** Reads the snapshotted coin database's custody row so `signer.hex` and
+ * `community_id` can be verified against the signed installation. */
+function coinSnapshotMeta(snapshotPath: string, network: CopiedCoinNetwork): { communityId: string; signerAddress: string; live: boolean } {
   const db = new DatabaseSync(snapshotPath, { readOnly: true });
   try {
     const row = db.prepare("SELECT schema_version, network, chain_id, community_id, signer_address FROM meta WHERE one = 1")
@@ -203,7 +204,7 @@ function coinSnapshotMeta(snapshotPath: string, network: CopiedCoinNetwork): { s
     const hasAttempts = db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='attempts'").get() !== undefined;
     const live = hasAttempts &&
       db.prepare("SELECT 1 FROM attempts WHERE json_extract(data, '$.state') = 'live' LIMIT 1").get() !== undefined;
-    return { signerAddress: row.signer_address, live };
+    return { communityId: row.community_id, signerAddress: row.signer_address, live };
   } catch (error) {
     if (error instanceof CopyRefused) throw error;
     throw new CopyRefused("copy_database_damaged", { path: coinDbPath(network) });
@@ -249,33 +250,35 @@ function notIndexed(application: string, index: Set<string>, now: number) {
 }
 
 /** What a return reads from the community's database: the signed installation record,
- * the active upgrade record when present, the schema ledgers and both immutability triggers. */
-async function installationRecordWhole(application: string) {
+ * the active upgrade record when present, the schema ledgers and both immutability triggers.
+ * Also returns the signed installation's communityId when `native_application_original` verifies. */
+async function installationRecordCheck(application: string): Promise<{ whole: boolean; communityId?: string }> {
   const db = new DatabaseSync(application, { readOnly: true });
   try {
     const has = (type: string, name: string) =>
       db.prepare("SELECT 1 FROM sqlite_schema WHERE type=? AND name=?").get(type, name) !== undefined;
     const original = db.prepare("SELECT original_digest,original_json FROM native_application_original WHERE singleton=1")
       .get() as { original_digest?: unknown; original_json?: unknown } | undefined;
-    if (typeof original?.original_digest !== "string" || typeof original.original_json !== "string") return false;
+    if (typeof original?.original_digest !== "string" || typeof original.original_json !== "string") return { whole: false };
     const parsed = await web2NativeOriginal(original.original_json);
-    if (original.original_digest !== nativeDigest(parsed) || original.original_json !== nativeCanonical(parsed)) return false;
+    if (original.original_digest !== nativeDigest(parsed) || original.original_json !== nativeCanonical(parsed)) return { whole: false };
+    const communityId = parsed.record.body.draft.enrollment.communityId.toLowerCase();
     if (has("table", "_pirate_web2_active_release")) {
       const active = db.prepare("SELECT original_digest,generation,upgrade_digest,release_sha256,upgrade_json FROM _pirate_web2_active_release WHERE singleton=1")
         .get() as { original_digest?: unknown; generation?: unknown; upgrade_digest?: unknown; release_sha256?: unknown; upgrade_json?: unknown } | undefined;
-      if (active?.original_digest !== original.original_digest || typeof active.upgrade_json !== "string") return false;
+      if (active?.original_digest !== original.original_digest || typeof active.upgrade_json !== "string") return { whole: false, communityId };
       const upgraded = await web2NativeUpgrade(active.upgrade_json, original.original_json);
       if (active.generation !== upgraded.upgrade.record.body.generation ||
         active.upgrade_digest !== upgraded.upgradeDigest ||
         active.release_sha256 !== upgraded.upgrade.releaseSha256 ||
-        active.upgrade_json !== nativeCanonical(upgraded.upgrade)) return false;
+        active.upgrade_json !== nativeCanonical(upgraded.upgrade)) return { whole: false, communityId };
     }
-    if (!has("table", "_pirate_linux_migrations") || !has("table", "_pirate_web2_schema")) return false;
+    if (!has("table", "_pirate_linux_migrations") || !has("table", "_pirate_web2_schema")) return { whole: false, communityId };
     const migrations = db.prepare("SELECT count(*) AS count FROM _pirate_linux_migrations").get() as { count?: number } | undefined;
     const schema = db.prepare("SELECT manifest_sha256 FROM _pirate_web2_schema WHERE singleton=1").get() as { manifest_sha256?: unknown } | undefined;
-    if (!migrations?.count || typeof schema?.manifest_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(schema.manifest_sha256)) return false;
-    return ["native_original_no_update", "native_business_no_update"].every(name => has("trigger", name));
-  } catch { return false; } finally { db.close(); }
+    if (!migrations?.count || typeof schema?.manifest_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(schema.manifest_sha256)) return { whole: false, communityId };
+    return { whole: ["native_original_no_update", "native_business_no_update"].every(name => has("trigger", name)), communityId };
+  } catch { return { whole: false }; } finally { db.close(); }
 }
 
 /** An upgrade or a restore that is not finished. The database and the records can
@@ -515,6 +518,11 @@ export async function writeCommunityCopy(input: {
       } finally { release(); }
       const application = [...databases.entries()].filter(([number, row]) => finishSnapshot(row.name, join(work, String(number))));
       if (application.length !== 1) throw new CopyRefused("copy_community_database_not_one", { found: application.map(([, row]) => row.name) });
+      const appCopy = join(work, String(application[0]![0]));
+      // Without the disk of the media the store makes a new index at the first request, and
+      // the site soon fills it again. Only the community's own rows say what was in the old one.
+      const unnamed = notIndexed(appCopy, stored, Date.now());
+      const { whole: recordWhole, communityId: installationCommunityId } = await installationRecordCheck(appCopy);
       coinSigners.clear();
       coinLiveSigners.length = 0;
       coinMainLive = false;
@@ -523,15 +531,13 @@ export async function writeCommunityCopy(input: {
         if (!match) continue;
         const net = match[1] as CopiedCoinNetwork;
         const meta = coinSnapshotMeta(join(work, String(number)), net);
+        if (!installationCommunityId || meta.communityId !== installationCommunityId) {
+          throw new CopyRefused("copy_coin_community_mismatch", { path: coinDbPath(net) });
+        }
         coinSigners.set(coinKeyPath(net), meta.signerAddress);
         if (meta.live) coinLiveSigners.push(meta.signerAddress);
         if (net === "main" && meta.live) coinMainLive = true;
       }
-      const appCopy = join(work, String(application[0]![0]));
-      // Without the disk of the media the store makes a new index at the first request, and
-      // the site soon fills it again. Only the community's own rows say what was in the old one.
-      const unnamed = notIndexed(appCopy, stored, Date.now());
-      const recordWhole = await installationRecordWhole(appCopy);
       const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0);
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;

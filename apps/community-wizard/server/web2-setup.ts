@@ -360,10 +360,14 @@ export interface Web2SetupInputs {
   coin?: CommunityCoinOwnerPort;
   /** Host directories checked for active upgrade, restore, and return-in-progress holds. */
   coinHoldRoots?: Web2CoinHoldRoots;
+  /** Checks locally whether any coin directory exists on disk so coin-free sites ask nothing. */
+  hasCoinStateOnDisk?(): Promise<boolean>;
   /** Checks whether a live coin's public signer address is recorded in a complete backup copy. */
   isLiveCoinCopied?(signerAddress: Address): Promise<boolean>;
-  /** On a returned server without coin state, checks the chain before any new key is created. */
+  /** On a returned server with non-live coin state, checks the chain before any new key is created. */
   checkReturnedCoinLaunch?(): Promise<Web2CoinReturnedFound | null>;
+  /** Deadline in ms for coin upkeep reads (capped at 3 s). */
+  coinReadLimitMs?: number;
   /** Optional additive ENS listener mirror adapter (ordinary Web2 only). */
   ensMirror?: Web2EnsMirrorSetup;
   ensMirrorDown?: boolean;
@@ -993,17 +997,27 @@ export async function createWeb2Setup(
         coin: input.coin,
         ...(input.coinHoldRoots ? { holdRoots: input.coinHoldRoots } : {}),
         ...(input.returned ? { returned: true } : {}),
+        ...(input.hasCoinStateOnDisk ? { hasCoinStateOnDisk: input.hasCoinStateOnDisk } : {}),
         ...(input.isLiveCoinCopied ? { isLiveCoinCopied: input.isLiveCoinCopied } : {}),
         ...(input.backupCopy ? { backupCopy: input.backupCopy } : {}),
         ...(input.checkReturnedCoinLaunch
           ? { checkReturnedCoinLaunch: input.checkReturnedCoinLaunch }
           : {}),
+        ...(input.coinReadLimitMs !== undefined ? { readLimitMs: input.coinReadLimitMs } : {}),
       })
     : null;
+  function triggerCoinUpkeepRefresh() {
+    if (coinUpkeep && publishing.snapshot()?.live) {
+      coinUpkeep.triggerRefresh();
+    }
+  }
   async function refreshCoinUpkeep() {
     if (coinUpkeep && publishing.snapshot()?.live) {
       await coinUpkeep.refresh();
     }
+  }
+  if (coinUpkeep && publishing.snapshot()?.live) {
+    coinUpkeep.triggerRefresh();
   }
   const snapshotTimes = new WeakMap<Web2WizardView, number>();
   function snapshot(nowSeconds = clock()): Web2WizardView {
@@ -1036,7 +1050,7 @@ export async function createWeb2Setup(
       ...(publishingView?.live && postingWallet?.snapshot() ? { postingWallet: postingWallet.snapshot()! } : {}),
       ...(publishingView?.live && room ? { postRoom: room } : {}),
       ...(publishingView?.live && backupCopy ? { backupCopy } : {}),
-      ...(publishingView?.live && coinUpkeep?.snapshot() ? { coinUpkeep: coinUpkeep.snapshot()! } : {}),
+      ...(publishingView?.live && coinUpkeep ? { coinUpkeep: coinUpkeep.snapshot() } : {}),
       dns: input.dns?.snapshot() ?? null,
       ensMirror:
         input.ensMirror && ensMirrorCache
@@ -2272,6 +2286,7 @@ export async function createWeb2Setup(
     refreshPostingWallet,
     refreshPostRoom,
     refreshBackupCopy,
+    triggerCoinUpkeepRefresh,
     refreshCoinUpkeep,
     snapshotWithTime() {
       const serverTimeSeconds = clock();

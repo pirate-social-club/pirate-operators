@@ -1,13 +1,15 @@
 // Ways community coin upkeep can fail the operator:
 // 1. Update, restore, or return-in-progress guards fail to hold deliveries, or
-//    web2-return-hold.json wrongly holds coin payments (audit point 3).
+//    web2-return-hold.json wrongly holds coin payments.
 // 2. Calling pause on a site without a live coin materializes coin files.
-// 3. A live coin does not warn that a backup copy is needed immediately after
-//    launch (audit point 4).
-// 4. After a return without coin state, a second key or launch is allowed when
-//    the chain already has a launch or does not answer (audit point 4).
-// 5. A broken or silent coin service holds up GET /api/web2/state or setup.
-// 6. English or Arabic upkeep strings are missing or mishandle a state.
+// 3. A live coin does not warn that the latest backup doesn't include it yet.
+// 4. After a return, any non-live state (no files, bare key, draft, or attempt)
+//    skips chain discovery, creates a second key, or wrongly calls a matching
+//    existing key missing.
+// 5. A silent or broken coin service delays GET /api/web2/state, hangs past 3 s,
+//    collapses "unknown" into "not-set-up", or a coin-free site asks anything.
+// 6. English server errors override Arabic text, or BackupCopy shows "two days"
+//    when the real reason is an uncopied coin.
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -28,18 +30,43 @@ import {
   type Web2CoinReturnedFound,
 } from "../server/web2-coin-upkeep.ts";
 import type { Web2Setup, Web2WizardView } from "../server/web2-setup.ts";
-import { coinUpkeepMessage } from "../src/setup/coin-upkeep-locale.ts";
+import {
+  coinUpkeepErrorMessage,
+  coinUpkeepMessage,
+} from "../src/setup/coin-upkeep-locale.ts";
 import { ownerNeeds } from "../src/setup/owner-needs.ts";
-import { coinUpkeepValue } from "../src/setup/settings-values.ts";
+import { backupCopyProblem, coinUpkeepValue } from "../src/setup/settings-values.ts";
 import { createWeb2WizardClient } from "../src/web2-api.ts";
 
 const SIGNER = "0x1212121212121212121212121212121212121212" as Address;
+const OTHER_SIGNER = "0x3434343434343434343434343434343434343434" as Address;
 const OWNER = "0x4444444444444444444444444444444444444444" as Address;
 const COIN = "0xc1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1c1" as Address;
 const REWARDS = "0xc2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2c2" as Address;
 const STARTER = "0x85a24c57519ff931c7e3704d625b80db26ef2383" as Address;
 
-function coinDouble(initial: Partial<Web2CoinView> = {}) {
+const liveCoinSummary: NonNullable<Web2CoinView["coin"]> = {
+  address: COIN,
+  rewards: REWARDS,
+  starter: STARTER,
+  owner: OWNER,
+  name: "Harbor Lights",
+  symbol: "HARBOR",
+  pictureHash: "",
+  dollars: 50,
+  perDay: 1000,
+  streakEnabled: true,
+  dailyMin: 1000,
+  dailyMax: 2000,
+  leastSwap: 10_000,
+  coins: 50_000_000,
+  launchedAt: 1_793_552_400,
+};
+
+function coinDouble(
+  initial: Partial<Web2CoinView> = {},
+  options: { confirmPromotesToLive?: boolean } = {},
+) {
   let state: Web2CoinView = {
     available: true,
     network: "test",
@@ -55,14 +82,18 @@ function coinDouble(initial: Partial<Web2CoinView> = {}) {
     lastDelivery: null,
     ...initial,
   };
+  let readCalls = 0;
   let setPausedCalls = 0;
   let deliverCalls = 0;
   let readThrows: Error | null = null;
+  let readHangs = false;
   const fail = async (): Promise<never> => {
     throw new Error("unexpected_call");
   };
   const port: CommunityCoinOwnerPort = {
     read: async () => {
+      readCalls++;
+      if (readHangs) return new Promise<Web2CoinView>(() => {});
       if (readThrows) throw readThrows;
       return structuredClone(state);
     },
@@ -73,12 +104,19 @@ function coinDouble(initial: Partial<Web2CoinView> = {}) {
     funds: fail,
     forget: fail,
     prepareLaunch: fail,
-    confirmLaunch: fail,
+    confirmLaunch: async () => {
+      if (options.confirmPromotesToLive) {
+        state = { ...state, status: "live", coin: liveCoinSummary };
+        return { live: true, coin: liveCoinSummary };
+      }
+      return { live: false, coin: null };
+    },
     setRules: fail,
     prepareAddMore: fail,
     acknowledgeAdded: fail,
     setDeliveryPaused: async ({ paused }) => {
       setPausedCalls++;
+      if (readHangs) return new Promise<{ deliveryPaused: boolean }>(() => {});
       state = { ...state, deliveryPaused: Boolean(paused) };
       return { deliveryPaused: state.deliveryPaused };
     },
@@ -102,27 +140,12 @@ function coinDouble(initial: Partial<Web2CoinView> = {}) {
     setReadThrows: (error: Error | null) => {
       readThrows = error;
     },
-    counts: () => ({ setPausedCalls, deliverCalls }),
+    setReadHangs: (hangs: boolean) => {
+      readHangs = hangs;
+    },
+    counts: () => ({ readCalls, setPausedCalls, deliverCalls }),
   };
 }
-
-const liveCoinSummary: NonNullable<Web2CoinView["coin"]> = {
-  address: COIN,
-  rewards: REWARDS,
-  starter: STARTER,
-  owner: OWNER,
-  name: "Harbor Lights",
-  symbol: "HARBOR",
-  pictureHash: "",
-  dollars: 50,
-  perDay: 1000,
-  streakEnabled: true,
-  dailyMin: 1000,
-  dailyMax: 2000,
-  leastSwap: 10_000,
-  coins: 50_000_000,
-  launchedAt: 1_793_552_400,
-};
 
 test("disk delivery holds honor update, restore, and return-in-progress guards, but NOT web2-return-hold.json", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "wizard-coin-holds-"));
@@ -135,31 +158,26 @@ test("disk delivery holds honor update, restore, and return-in-progress guards, 
 
   assert.equal(await readCoinDeliveryHold(roots), null);
 
-  // Audit point 3: web2-return-hold.json (return-hold.ts) does NOT hold coin payments.
   await writeFile(
     join(plans, RETURN_HOLD),
     JSON.stringify({ schema: "pirate.community-return-hold/1", copySha256: "a".repeat(64), returnId: "b".repeat(64) }),
   );
   assert.equal(await readCoinDeliveryHold(roots), null);
 
-  // Old-version upgrade phases hold nothing.
   for (const phase of ["starting_predecessor", "prepared", "staged", "stopping", "rolling_back"]) {
     await writeFile(join(plans, "web2-upgrade-journal.json"), JSON.stringify({ phase }));
     assert.equal(await readCoinDeliveryHold(roots), null, phase);
   }
-  // Cutover phases and malformed journals hold as "upgrade".
   for (const raw of [JSON.stringify({ phase: "stopped" }), JSON.stringify({ phase: "committed" }), "{bad"]) {
     await writeFile(join(plans, "web2-upgrade-journal.json"), raw);
     assert.equal(await readCoinDeliveryHold(roots), "upgrade");
   }
   await rm(join(plans, "web2-upgrade-journal.json"));
 
-  // Restore journal holds as "restore".
   await writeFile(join(plans, "web2-restore-journal.json"), JSON.stringify({ phase: "restoring" }));
   assert.equal(await readCoinDeliveryHold(roots), "restore");
   await rm(join(plans, "web2-restore-journal.json"));
 
-  // Active return maintenance guard holds as "return" until finishCommunityReturn removes it.
   await writeFile(
     join(maintenance, "maintenance-guard.json"),
     JSON.stringify({ schema: RETURN_GUARD, copySha256: "c".repeat(64) }),
@@ -187,11 +205,12 @@ test("pause/resume refuses when no coin is live (never materializing files), enf
     isLiveCoinCopied: async () => copied,
   });
 
-  // Never calls coin.setDeliveryPaused when status is not-set-up.
+  // Initial snapshot before any refresh settles is explicitly "unknown", not "not-set-up".
+  assert.equal(upkeep.snapshot().status, "unknown");
+
   await assert.rejects(upkeep.setPaused(true), (e: unknown) => e instanceof CommunityError && e.code === "coin_not_live");
   assert.equal(dbl.counts().setPausedCalls, 0);
 
-  // Switch to live coin: immediately requires a backup copy until copied is true.
   dbl.setState({ status: "live", signerAddress: SIGNER, coin: liveCoinSummary });
   const beforeCopy = await upkeep.refresh();
   assert.equal(beforeCopy.copyNeededAfterLaunch, true);
@@ -201,16 +220,14 @@ test("pause/resume refuses when no coin is live (never materializing files), enf
   const afterCopy = await upkeep.refresh();
   assert.equal(afterCopy.copyNeededAfterLaunch, false);
 
-  // Pause stops deliverNow; resume re-enables it.
   assert.deepEqual(await upkeep.setPaused(true), { deliveryPaused: true });
-  assert.equal(upkeep.snapshot()?.deliveryPaused, true);
+  assert.equal(upkeep.snapshot().deliveryPaused, true);
   await assert.rejects(upkeep.deliverNow(), (e: unknown) => e instanceof CommunityError && e.code === "coin_delivery_paused");
   assert.equal(dbl.counts().deliverCalls, 0);
 
   assert.deepEqual(await upkeep.setPaused(false), { deliveryPaused: false });
-  assert.equal(upkeep.snapshot()?.deliveryPaused, false);
+  assert.equal(upkeep.snapshot().deliveryPaused, false);
 
-  // Active return maintenance guard blocks deliverNow; web2-return-hold.json does not.
   await writeFile(join(maintenance, "maintenance-guard.json"), JSON.stringify({ schema: RETURN_GUARD, copySha256: "a".repeat(64) }));
   await assert.rejects(upkeep.deliverNow(), (e: unknown) => e instanceof CommunityError && e.code === "coin_delivery_held");
   await rm(join(maintenance, "maintenance-guard.json"));
@@ -219,70 +236,153 @@ test("pause/resume refuses when no coin is live (never materializing files), enf
   assert.equal(dbl.counts().deliverCalls, 1);
 });
 
-test("after a return without coin state, checks chain first and never creates a second key when found or silent (audit point 4)", async () => {
+test("after a return, EVERY non-live state checks the chain and compares any existing key before calling it missing", async () => {
   const foundCoin: Web2CoinReturnedFound = {
     address: COIN,
     rewards: REWARDS,
     starter: STARTER,
+    signer: SIGNER,
     name: "Harbor Lights",
     symbol: "HARBOR",
     launchedAt: 1_793_552_400,
   };
 
-  // 1. Launch already exists on chain -> key-missing state, creation blocked.
-  const dblFound = coinDouble({ status: "not-set-up" });
-  const upkeepFound = createWeb2CoinUpkeep({
-    coin: dblFound.port,
+  // 1. Pre-coin copy (no local key) + launch on chain -> key-missing, creation blocked.
+  const dblMissing = coinDouble({ status: "not-set-up", signerAddress: null });
+  const upkeepMissing = createWeb2CoinUpkeep({
+    coin: dblMissing.port,
     returned: true,
     checkReturnedCoinLaunch: async () => foundCoin,
   });
-  const viewFound = await upkeepFound.refresh();
-  assert.equal(viewFound.status, "key-missing");
-  assert.equal(viewFound.error, "coin_key_missing_on_return");
-  assert.equal(viewFound.creationBlocked, true);
-  assert.deepEqual(viewFound.foundOnChain, foundCoin);
+  const viewMissing = await upkeepMissing.refresh();
+  assert.equal(viewMissing.status, "key-missing");
+  assert.equal(viewMissing.returnCheck, "coin-found-key-missing");
+  assert.equal(viewMissing.error, "coin_key_missing_on_return");
+  assert.equal(viewMissing.creationBlocked, true);
   await assert.rejects(
-    upkeepFound.assertCreationAllowed(),
+    upkeepMissing.assertCreationAllowed(),
     (e: unknown) => e instanceof CommunityError && e.code === "coin_key_missing_on_return",
   );
 
-  // 2. Chain does not answer -> nothing created, refuses with no_connection until chain answers.
+  // 2. Returned copy with a saved draft AND matching signer key -> NOT called key-missing!
+  const dblDraftMatch = coinDouble({
+    status: "not-finished",
+    signerAddress: SIGNER,
+    draft: { name: "Harbor Lights", symbol: "HARBOR", picture: "", dollars: 50, perDay: 1000, streak: true },
+  });
+  const upkeepDraftMatch = createWeb2CoinUpkeep({
+    coin: dblDraftMatch.port,
+    returned: true,
+    checkReturnedCoinLaunch: async () => foundCoin,
+  });
+  const viewDraftMatch = await upkeepDraftMatch.refresh();
+  assert.equal(viewDraftMatch.status, "not-finished");
+  assert.equal(viewDraftMatch.returnCheck, "coin-found-key-matches");
+  assert.equal(viewDraftMatch.creationBlocked, true);
+  assert.deepEqual(viewDraftMatch.foundOnChain, foundCoin);
+  await assert.rejects(
+    upkeepDraftMatch.assertCreationAllowed(),
+    (e: unknown) => e instanceof CommunityError && e.code === "coin_already_live",
+  );
+
+  // 3. Returned copy with bare initialized key (no draft) AND matching signer -> NOT called key-missing!
+  const dblBareKeyMatch = coinDouble({ status: "not-set-up", signerAddress: SIGNER });
+  const upkeepBareKeyMatch = createWeb2CoinUpkeep({
+    coin: dblBareKeyMatch.port,
+    returned: true,
+    checkReturnedCoinLaunch: async () => foundCoin,
+  });
+  const viewBareKeyMatch = await upkeepBareKeyMatch.refresh();
+  assert.equal(viewBareKeyMatch.returnCheck, "coin-found-key-matches");
+  assert.notEqual(viewBareKeyMatch.status, "key-missing");
+
+  // 4. Returned copy with matching key + prepared attempt -> confirmLaunch promotes directly to live!
+  const dblAttemptMatch = coinDouble(
+    { status: "not-finished", signerAddress: SIGNER },
+    { confirmPromotesToLive: true },
+  );
+  const upkeepAttemptMatch = createWeb2CoinUpkeep({
+    coin: dblAttemptMatch.port,
+    returned: true,
+    isLiveCoinCopied: async () => true,
+    checkReturnedCoinLaunch: async () => foundCoin,
+  });
+  const viewPromoted = await upkeepAttemptMatch.refresh();
+  assert.equal(viewPromoted.status, "live");
+  assert.equal(viewPromoted.returnCheck, "not-applicable");
+
+  // 5. Returned copy with a DIFFERENT key on disk -> truly key-missing!
+  const dblWrongKey = coinDouble({ status: "not-finished", signerAddress: OTHER_SIGNER });
+  const upkeepWrongKey = createWeb2CoinUpkeep({
+    coin: dblWrongKey.port,
+    returned: true,
+    checkReturnedCoinLaunch: async () => foundCoin,
+  });
+  const viewWrongKey = await upkeepWrongKey.refresh();
+  assert.equal(viewWrongKey.status, "key-missing");
+  assert.equal(viewWrongKey.returnCheck, "coin-found-key-missing");
+
+  // 6. Chain does not answer -> explicit "unknown" state, nothing created until chain answers cleanly.
   let chainUp = false;
-  const dblSilent = coinDouble({ status: "not-set-up" });
-  const upkeepSilent = createWeb2CoinUpkeep({
-    coin: dblSilent.port,
+  const dblSilentChain = coinDouble({ status: "not-set-up" });
+  const upkeepSilentChain = createWeb2CoinUpkeep({
+    coin: dblSilentChain.port,
     returned: true,
     checkReturnedCoinLaunch: async () => {
       if (!chainUp) throw new Error("timeout");
       return null;
     },
   });
-  const viewSilent = await upkeepSilent.refresh();
-  assert.equal(viewSilent.status, "not-set-up");
-  assert.equal(viewSilent.returnCheck, "chain-unreachable");
-  assert.equal(viewSilent.creationBlocked, true);
+  const viewSilentChain = await upkeepSilentChain.refresh();
+  assert.equal(viewSilentChain.status, "unknown");
+  assert.equal(viewSilentChain.returnCheck, "chain-unreachable");
+  assert.equal(viewSilentChain.creationBlocked, true);
   await assert.rejects(
-    upkeepSilent.assertCreationAllowed(),
+    upkeepSilentChain.assertCreationAllowed(),
     (e: unknown) => e instanceof CommunityError && e.code === "no_connection",
   );
 
-  // 3. Chain answers cleanly with null -> confirmed absent, creation allowed.
   chainUp = true;
-  const checked = await upkeepSilent.checkReturnLaunch();
+  const checked = await upkeepSilentChain.checkReturnLaunch();
   assert.equal(checked.returnCheck, "confirmed-absent");
   assert.equal(checked.foundOnChain, null);
-  assert.equal(upkeepSilent.snapshot()?.creationBlocked, false);
-  await upkeepSilent.assertCreationAllowed();
+  assert.equal(upkeepSilentChain.snapshot().status, "not-set-up");
+  assert.equal(upkeepSilentChain.snapshot().creationBlocked, false);
+  await upkeepSilentChain.assertCreationAllowed();
 });
 
-test("a broken coin service degrades cleanly without blocking GET /api/web2/state, and HTTP coin upkeep routes work end-to-end", async (t) => {
-  const dir = await mkdtemp(join(tmpdir(), "wizard-coin-http-"));
+test("a silent coin service never delays GET /api/web2/state, times out to explicit unknown, and a coin-free site asks nothing", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "wizard-coin-silent-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
 
-  const dbl = coinDouble({ status: "live", signerAddress: SIGNER, coin: liveCoinSummary });
+  // 1. Coin-free non-returned site asks nothing of the coin service or chain.
+  let chainAsked = 0;
+  const silentCoinFree = coinDouble();
+  silentCoinFree.setReadHangs(true);
+  const coinFreeUpkeep = createWeb2CoinUpkeep({
+    coin: silentCoinFree.port,
+    hasCoinStateOnDisk: async () => false,
+    checkReturnedCoinLaunch: async () => {
+      chainAsked++;
+      return null;
+    },
+    readLimitMs: 100,
+  });
+  const coinFreeView = await coinFreeUpkeep.refresh();
+  assert.equal(coinFreeView.available, true);
+  assert.equal(coinFreeView.status, "not-set-up");
+  assert.equal(silentCoinFree.counts().readCalls, 0);
+  assert.equal(chainAsked, 0);
+
+  // 2. Live/present site with a completely silent (never-resolving) coin service:
+  //    GET /api/web2/state returns immediately without waiting for the 1.5 s deadline,
+  //    and a bounded refresh settles to explicit status "unknown" within readLimitMs.
+  const silentLive = coinDouble({ status: "live", signerAddress: SIGNER, coin: liveCoinSummary });
+  silentLive.setReadHangs(true);
   const upkeep = createWeb2CoinUpkeep({
-    coin: dbl.port,
-    isLiveCoinCopied: async () => true,
+    coin: silentLive.port,
+    hasCoinStateOnDisk: async () => true,
+    readLimitMs: 1_500,
   });
 
   const makeView = (): Web2WizardView =>
@@ -292,14 +392,87 @@ test("a broken coin service degrades cleanly without blocking GET /api/web2/stat
       phase: "running",
       busy: false,
       recipients: [],
-      coinUpkeep: upkeep.snapshot() ?? undefined,
+      coinUpkeep: upkeep.snapshot(),
     }) as unknown as Web2WizardView;
 
   const web2 = {
     snapshot: () => makeView(),
-    refreshCoinUpkeep: async () => {
-      await upkeep.refresh();
+    triggerCoinUpkeepRefresh: () => upkeep.triggerRefresh(),
+    send: async (action: string) => {
+      if (action === "coin-delivery-pause") {
+        const res = await upkeep.setPaused(true);
+        return { ...makeView(), outcome: { action: "coin-delivery-pause", state: "paused", deliveryPaused: res.deliveryPaused } };
+      }
+      throw new CommunityError("unknown_web2_action", 404);
     },
+  } as unknown as Web2Setup;
+
+  const server = createWizardServer(
+    undefined,
+    dir,
+    { infisical: false, cloudflare: false },
+    { web2, authorizeWeb2: async () => {} },
+  );
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => new Promise<void>((resolve) => { server.close(() => resolve()); server.closeAllConnections(); }));
+  const address = server.address();
+  assert(address && typeof address !== "string");
+  const origin = `http://127.0.0.1:${address.port}`;
+  const client = createWeb2WizardClient((input, init) =>
+    fetch(origin + String(input), {
+      ...init,
+      headers: { ...(init?.headers as Record<string, string>), origin },
+    }),
+  );
+
+  // GET /api/web2/state must return immediately without waiting for the hung coin service.
+  const started = Date.now();
+  const immediate = await client.state();
+  const elapsedMs = Date.now() - started;
+  assert.ok(elapsedMs < 500, `GET /api/web2/state waited ${elapsedMs}ms for a silent coin service`);
+  assert.equal(immediate.view.coinUpkeep?.status, "unknown");
+  assert.equal(immediate.view.coinUpkeep?.available, false);
+
+  // A bounded beside-it refresh and operator actions time out cleanly to explicit "unknown" / coin_unavailable.
+  const fastTimeout = createWeb2CoinUpkeep({
+    coin: silentLive.port,
+    hasCoinStateOnDisk: async () => true,
+    readLimitMs: 80,
+  });
+  const settled = await fastTimeout.refresh();
+  assert.equal(settled.status, "unknown");
+  assert.equal(settled.available, false);
+  assert.equal(settled.error, "coin_unavailable");
+  await assert.rejects(
+    fastTimeout.setPaused(true),
+    (e: unknown) => e instanceof CommunityError && e.code === "coin_unavailable",
+  );
+});
+
+test("HTTP coin upkeep routes work end-to-end and degrade cleanly on service error", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "wizard-coin-http-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const dbl = coinDouble({ status: "live", signerAddress: SIGNER, coin: liveCoinSummary });
+  const upkeep = createWeb2CoinUpkeep({
+    coin: dbl.port,
+    isLiveCoinCopied: async () => true,
+  });
+  await upkeep.refresh();
+
+  const makeView = (): Web2WizardView =>
+    ({
+      schema: "pirate.web2-wizard-view/1",
+      revision: 1,
+      phase: "running",
+      busy: false,
+      recipients: [],
+      coinUpkeep: upkeep.snapshot(),
+    }) as unknown as Web2WizardView;
+
+  const web2 = {
+    snapshot: () => makeView(),
+    triggerCoinUpkeepRefresh: () => upkeep.triggerRefresh(),
     send: async (action: string) => {
       if (action === "coin-delivery-pause") {
         const res = await upkeep.setPaused(true);
@@ -335,7 +508,6 @@ test("a broken coin service degrades cleanly without blocking GET /api/web2/stat
     }),
   );
 
-  // Normal state + pause + reconcile + resume over real loopback HTTP.
   const first = await client.state();
   assert.equal(first.view.coinUpkeep?.status, "live");
   assert.equal(first.view.coinUpkeep?.deliveryPaused, false);
@@ -354,14 +526,15 @@ test("a broken coin service degrades cleanly without blocking GET /api/web2/stat
   const resumed = await client.send("coin-delivery-resume", {}, reconciled);
   assert.equal(resumed.view.coinUpkeep?.deliveryPaused, false);
 
-  // Coin service failure never holds up GET /api/web2/state.
   dbl.setReadThrows(new CommunityError("coin_key_missing", 503));
+  await upkeep.refresh();
   const degraded = await client.state();
   assert.equal(degraded.view.coinUpkeep?.available, false);
+  assert.equal(degraded.view.coinUpkeep?.status, "unknown");
   assert.equal(degraded.view.coinUpkeep?.error, "coin_key_missing");
 });
 
-test("ownerNeeds keeps upgraded coin-free sites on the finished page, while flagging key-missing and post-launch copy, in EN and AR", () => {
+test("ownerNeeds, BackupCopy coinMissing reason, and Arabic error localization behave accurately", () => {
   const base = {
     available: true,
     network: "test" as const,
@@ -377,24 +550,50 @@ test("ownerNeeds keeps upgraded coin-free sites on the finished page, while flag
     copyNeededAfterLaunch: false,
     lastDelivery: null,
   };
-  // Upgraded site with no coin: Settings is NOT forced open; row says "Not set up".
   assert.deepEqual(ownerNeeds({ coinUpkeep: base } as never), []);
   assert.deepEqual(coinUpkeepValue(base, false), { text: "Not set up" });
   assert.deepEqual(coinUpkeepValue(base, true), { text: "غير مُعدّة" });
 
-  // Live coin needing an immediate backup copy opens Settings warning.
+  // Explicit "unknown" state never forces Settings open.
+  const checking = { ...base, available: false, status: "unknown" as const };
+  assert.deepEqual(ownerNeeds({ coinUpkeep: checking } as never), []);
+  assert.deepEqual(coinUpkeepValue(checking, false), { text: "Checking…" });
+  assert.deepEqual(coinUpkeepValue(checking, true), { text: "جارٍ التحقّق…" });
+
+  // Live coin needing backup copy opens Settings warning.
   const copyNeeded = { ...base, status: "live" as const, coin: liveCoinSummary, copyNeededAfterLaunch: true };
   assert.deepEqual(ownerNeeds({ coinUpkeep: copyNeeded } as never), ["coin-upkeep"]);
   assert.equal(coinUpkeepValue(copyNeeded, false).warning, true);
   assert.equal(coinUpkeepValue(copyNeeded, true).warning, true);
 
-  // Returned site with coin found on chain and missing key opens Settings warning.
+  // Returned site with matching key opens Settings with Found on chain (NOT Key missing).
+  const keyMatches = { ...base, status: "not-finished" as const, returnCheck: "coin-found-key-matches" as const, creationBlocked: true };
+  assert.deepEqual(ownerNeeds({ coinUpkeep: keyMatches } as never), ["coin-upkeep"]);
+  assert.deepEqual(coinUpkeepValue(keyMatches, false), { text: "Found on chain", warning: true });
+  assert.deepEqual(coinUpkeepValue(keyMatches, true), { text: "موجودة على السلسلة", warning: true });
+
+  // Returned site with missing key opens Settings warning.
   const keyMissing = { ...base, status: "key-missing" as const, returnCheck: "coin-found-key-missing" as const, creationBlocked: true };
   assert.deepEqual(ownerNeeds({ coinUpkeep: keyMissing } as never), ["coin-upkeep"]);
   assert.deepEqual(coinUpkeepValue(keyMissing, false), { text: "Key missing", warning: true });
   assert.deepEqual(coinUpkeepValue(keyMissing, true), { text: "المفتاح مفقود", warning: true });
 
-  // Verify English and Arabic pause/resume strings interpolate cleanly.
-  assert.ok(coinUpkeepMessage("en", "copyNeededAlert", { symbol: "$HARBOR" }).includes("$HARBOR"));
-  assert.ok(coinUpkeepMessage("ar", "copyNeededAlert", { symbol: "$HARBOR" }).includes("$HARBOR"));
+  // Backup copy page explains an uncopied coin truthfully instead of claiming two days without a backup.
+  const coinMissingEn = backupCopyProblem({ at: Date.now() - 60_000, overdue: true, coinMissing: true }, false);
+  const coinMissingAr = backupCopyProblem({ at: Date.now() - 60_000, overdue: true, coinMissing: true }, true);
+  assert.equal(coinMissingEn, "The latest backup doesn’t include your coin yet. Ask your server operator.");
+  assert.equal(coinMissingAr, "لا تتضمن أحدث نسخة احتياطية عملتك بعد. اسأل مشغّل الخادم.");
+  assert.ok(!coinMissingEn.includes("two days"));
+
+  // English server error corrections never cover Arabic text.
+  const arErr = coinUpkeepErrorMessage("ar", "coin_unavailable", "actionFailed", "The coin service isn’t available right now. Try again.");
+  assert.equal(arErr, "خدمة العملة غير متاحة الآن. حاول مرة أخرى.");
+  assert.equal(/[A-Za-z]/.test(arErr), false);
+  const arUnknownCode = coinUpkeepErrorMessage("ar", "something_unexpected", "reconcileFailed", "English server text");
+  assert.equal(arUnknownCode, coinUpkeepMessage("ar", "reconcileFailed"));
+  assert.equal(/[A-Za-z]/.test(arUnknownCode), false);
+  assert.equal(
+    coinUpkeepErrorMessage("en", "coin_unavailable", "actionFailed", "The coin service isn’t available right now. Try again."),
+    "The coin service isn’t available right now. Try again.",
+  );
 });

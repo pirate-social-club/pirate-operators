@@ -159,15 +159,20 @@ export async function readBackupCopy(state: string, now = Date.now()): Promise<B
   if (exists) {
     try {
       const raw = await readPrivateJSON<unknown>(target, MAX_RECORD_BYTES);
-      if (!isRecord(raw) || raw.at > now + COPY_FUTURE_MS) return { overdue: true, unreadable: true };
-      const coinUncopied = liveSigners === undefined || liveSigners.some(address => !raw.coinSigners?.includes(address));
-      return { at: raw.at, overdue: now - raw.at >= COPY_OVERDUE_MS || coinUncopied };
+      if (!isRecord(raw) || raw.at > now + COPY_FUTURE_MS || liveSigners === undefined) return { overdue: true, unreadable: true };
+      const coinMissing = liveSigners.some(address => !raw.coinSigners?.includes(address));
+      return {
+        at: raw.at,
+        overdue: now - raw.at >= COPY_OVERDUE_MS || coinMissing,
+        ...(coinMissing ? { coinMissing: true as const } : {}),
+      };
     } catch {
       return { overdue: true, unreadable: true };
     }
   }
+  if (liveSigners === undefined) return { overdue: true, unreadable: true };
   // Once a coin goes live, demand a complete backup copy right away so its key cannot be lost.
-  if (liveSigners === undefined || liveSigners.length > 0) return { overdue: true };
+  if (liveSigners.length > 0) return { overdue: true, coinMissing: true };
   const installedAt = await setupTimeMs(root);
   if (installedAt === undefined) return { overdue: true, unreadable: true };
   if (installedAt === null) return { overdue: false };
@@ -175,9 +180,15 @@ export async function readBackupCopy(state: string, now = Date.now()): Promise<B
 }
 
 /** Whether the last complete copy is older than two days, none left two days after setup,
- * or the record cannot be read. */
+ * lacks a live coin, or the record cannot be read. */
 export async function backupCopyOverdue(state: string, now = Date.now()) {
   return (await readBackupCopy(state, now)).overdue;
+}
+
+/** Host socket summary: distinguishes a live coin missing from the latest copy from an aged backup. */
+export async function backupCopyHostStatus(state: string, now = Date.now()): Promise<{ overdue: boolean; coinMissing: boolean }> {
+  const status = await readBackupCopy(state, now);
+  return { overdue: status.overdue, coinMissing: status.coinMissing === true };
 }
 
 /** Whether a complete backup copy already includes the live coin with `signerAddress`. */

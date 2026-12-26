@@ -8,6 +8,7 @@
 //    surfaces "Coin found, its key is missing" with no second-launch action.
 import { test, expect, type Page } from "@playwright/test";
 import { fileURLToPath } from "node:url";
+import { CommunityError } from "../../../packages/community/common.ts";
 import { createWizardServer } from "../server/http.ts";
 import type { Web2CoinUpkeepView } from "../server/web2-coin-upkeep.ts";
 import type { Web2ActionView, Web2WizardView } from "../server/web2-setup.ts";
@@ -188,6 +189,7 @@ test("returned site with coin found on chain and missing key opens Settings and 
       address: liveCoin.address,
       rewards: liveCoin.rewards,
       starter: "0x85a24c57519ff931c7e3704d625b80db26ef2383",
+      signer: "0x1212121212121212121212121212121212121212",
       name: liveCoin.name,
       symbol: liveCoin.symbol,
       launchedAt: liveCoin.launchedAt,
@@ -210,5 +212,46 @@ test("returned site with coin found on chain and missing key opens Settings and 
     expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
   } finally {
     await w.close();
+  }
+});
+
+test("Arabic coin upkeep error stays in Arabic (not English server correction), and Backup copy states uncopied coin truthfully", async ({ page }) => {
+  // 1. Arabic action error must show Arabic copy even when the server sends an English correction.
+  const failingAr = await openWizard(
+    page,
+    liveView({ coinUpkeep: baseUpkeep() }),
+    "&lang=ar",
+    () => {
+      throw new CommunityError("coin_unavailable", 503);
+    },
+  );
+  try {
+    await openSettings(page);
+    await settingsRow(page, "العملة").click();
+    await page.getByRole("button", { name: "إيقاف المدفوعات مؤقتاً", exact: true }).click();
+    const alert = page.getByRole("alert");
+    await expect(alert).toContainText("خدمة العملة غير متاحة الآن");
+    await expect(alert).not.toContainText("coin service");
+    expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+  } finally {
+    await failingAr.close();
+  }
+
+  // 2. Backup copy with coinMissing says the latest backup does not include the coin yet, not "two days".
+  const backupCoin = await openWizard(
+    page,
+    liveView({
+      backupCopy: { at: Date.UTC(2026, 11, 25, 14, 30), overdue: true, coinMissing: true },
+    }),
+  );
+  try {
+    await expect(page.getByRole("heading", { level: 1, name: "Settings", exact: true })).toBeVisible();
+    await settingsRow(page, "Backup copy").click();
+    const alert = page.getByRole("alert");
+    await expect(alert).toContainText("The latest backup doesn’t include your coin yet.");
+    await expect(alert).not.toContainText("two days");
+    expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
+  } finally {
+    await backupCoin.close();
   }
 });

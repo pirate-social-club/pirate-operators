@@ -165,7 +165,13 @@ export function createWizardServer(
         await integrations.web2.refreshPostingWallet?.();
         await integrations.web2.refreshPostRoom?.();
         await integrations.web2.refreshBackupCopy?.();
-        await integrations.web2.refreshCoinUpkeep?.().catch(() => {});
+        // Never wait for the coin service on GET /api/web2/state: trigger a
+        // bounded background read beside the Wizard and return immediately.
+        if (typeof integrations.web2.triggerCoinUpkeepRefresh === "function") {
+          integrations.web2.triggerCoinUpkeepRefresh();
+        } else {
+          void integrations.web2.refreshCoinUpkeep?.().catch(() => {});
+        }
         if (typeof integrations.web2.snapshotWithTime === "function") {
           const { view, serverTimeSeconds } = integrations.web2.snapshotWithTime();
           res.setHeader("X-Pirate-Server-Time-Seconds", String(serverTimeSeconds));
@@ -450,6 +456,7 @@ const web2Corrections: Record<string,string> = {
   web2_activation_contracts_not_deployed:"Study, Karaoke and Dance aren’t on the network. Stop and ask the administrator.",
   web2_activation_learning_community_mismatch:"Study and Karaoke on this server belong to another community. Stop and ask the administrator.",
   coin_not_live:"No live coin is set up on this server.",
+  coin_already_live:"A coin is already live for this community.",
   coin_unavailable:"The coin service isn’t available right now. Try again.",
   coin_delivery_paused:"Coin reward payments are paused.",
   coin_delivery_held:"Coin reward payments are on hold while an update or return finishes.",

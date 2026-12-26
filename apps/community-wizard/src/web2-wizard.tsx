@@ -99,7 +99,7 @@ import { HandshakePage } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
 import { BackupCopyPage } from "./setup/backup-copy-page.tsx";
 import { CoinUpkeepPage, type CoinReconcileResult } from "./setup/coin-upkeep-page.tsx";
-import { coinUpkeepMessage } from "./setup/coin-upkeep-locale.ts";
+import { coinUpkeepErrorMessage, coinUpkeepMessage } from "./setup/coin-upkeep-locale.ts";
 import { PostingWalletPage } from "./setup/posting-wallet-page.tsx";
 import { PostRoomPage } from "./setup/post-room-page.tsx";
 import { StorageStatusPage } from "./setup/storage-status-page.tsx";
@@ -408,6 +408,22 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     setSettingsDetail(undefined);
     setSettingsOpen(true);
   }
+  createEffect(
+    () => ({
+      open: settingsShown() || settingsDetail() === "coin",
+      checking:
+        view()?.coinUpkeep?.status === "unknown" &&
+        !view()?.coinUpkeep?.error &&
+        view()?.coinUpkeep?.returnCheck !== "chain-unreachable",
+    }),
+    ({ open, checking }) => {
+      if (!open || !checking) return;
+      const timer = window.setTimeout(() => {
+        void api.state().then(setSnapshot).catch(() => {});
+      }, 500);
+      return () => window.clearTimeout(timer);
+    },
+  );
   async function setCoinDeliveryPaused(paused: boolean) {
     if (coinUpkeepBusy() || coinReconciling()) return;
     setCoinUpkeepError(undefined);
@@ -422,7 +438,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       }
       const stopped = stoppedFailureFromError(e);
       setCoinUpkeepError({
-        message: stopped.detail ?? coinUpkeepMessage(isArabic() ? "ar" : "en", "actionFailed"),
+        message: coinUpkeepErrorMessage(
+          isArabic() ? "ar" : "en",
+          stopped.code,
+          "actionFailed",
+          stopped.detail,
+        ),
         ...(stopped.code ? { code: stopped.code } : {}),
       });
     } finally {
@@ -446,7 +467,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       }
       const stopped = stoppedFailureFromError(e);
       setCoinUpkeepError({
-        message: stopped.detail ?? coinUpkeepMessage(isArabic() ? "ar" : "en", "reconcileFailed"),
+        message: coinUpkeepErrorMessage(
+          isArabic() ? "ar" : "en",
+          stopped.code,
+          "reconcileFailed",
+          stopped.detail,
+        ),
         ...(stopped.code ? { code: stopped.code } : {}),
       });
     } finally {
@@ -467,7 +493,12 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
       }
       const stopped = stoppedFailureFromError(e);
       setCoinUpkeepError({
-        message: stopped.detail ?? coinUpkeepMessage(isArabic() ? "ar" : "en", "reconcileFailed"),
+        message: coinUpkeepErrorMessage(
+          isArabic() ? "ar" : "en",
+          stopped.code,
+          "reconcileFailed",
+          stopped.detail,
+        ),
         ...(stopped.code ? { code: stopped.code } : {}),
       });
     } finally {

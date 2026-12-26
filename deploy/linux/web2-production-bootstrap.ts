@@ -13,8 +13,8 @@ import { randomBytes } from "node:crypto";
 import { request as httpsRequest } from "node:https";
 import { dirname, isAbsolute, join } from "node:path";
 import { existsSync } from "node:fs";
-import { mkdir, open, readFile, realpath, rename, rm } from "node:fs/promises";
-import { createPublicClient, http, isAddress, keccak256, toHex, zeroAddress, type Address, type Hex } from "viem";
+import { lstat, mkdir, open, readFile, realpath, rename, rm } from "node:fs/promises";
+import { createPublicClient, erc20Abi, http, isAddress, keccak256, toHex, zeroAddress, type Address, type Hex } from "viem";
 import { readRetryingFetch } from "../../packages/community/chain.ts";
 import { canonical, CommunityError, hashJson, insist } from "../../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
@@ -46,8 +46,7 @@ import { openCommunitySpeechVault } from "./community-speech-bootstrap.ts";
 import { openCommunityTelegramSetup } from "./community-telegram-bootstrap.ts";
 import { web2PolicyHasCoinActivities } from "./community-coin-eligibility.ts";
 import { readCoinNetworkChoice } from "./community-coin-storage.ts";
-import { Chain } from "../../packages/community-coin/chain.ts";
-import { resolveCoinNetwork } from "../../packages/community-coin/network.ts";
+import { resolveCoinNetwork, rewardsAbi, starterAbi } from "../../packages/community-coin/network.ts";
 import { directoryInstanceId } from "../../packages/community/shared-identity.ts";
 import { openWeb2EnsMirrorOrDisable } from "./web2-ens-mirror.ts";
 import type { EnsListenerProvider } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
@@ -1077,6 +1076,11 @@ export async function createProductionWeb2BootstrapInputs(
                   configurationRoot: bindingPolicy.graph.stateRoots.configuration,
                   maintenanceRoot: join(bindingPolicy.target.stateRoot, "maintenance"),
                 },
+                hasCoinStateOnDisk: async () =>
+                  lstat(join(input.directory, "community-coin")).then(
+                    () => true,
+                    (error: NodeJS.ErrnoException) => error.code !== "ENOENT",
+                  ),
                 isLiveCoinCopied: (signerAddress: Address) =>
                   isLiveCoinSignerCopied(bindingPolicy.target.stateRoot, signerAddress),
                 checkReturnedCoinLaunch: async () => {
@@ -1107,20 +1111,62 @@ export async function createProductionWeb2BootstrapInputs(
                   if (!communityId) {
                     throw new CommunityError("coin_community_required", 409);
                   }
-                  const coinChain = new Chain(net);
-                  // CoinStarter keys launches by keccak256(toHex(communityIdLower)), matching Community.
-                  const found = await coinChain.launched(
-                    controller.toLowerCase() as Address,
-                    keccak256(toHex(communityId)),
+                  // Short single-attempt RPC client so background discovery fits
+                  // strictly within the 3 s Wizard budget and leaves no retries behind.
+                  const coinRead = createPublicClient({
+                    transport: http(net.rpc, { timeout: 2_500, retryCount: 0 }),
+                  });
+                  const ownerLower = controller.toLowerCase() as Address;
+                  const communityHash = keccak256(toHex(communityId));
+                  const launches = await Promise.all(
+                    net.starters.map(async (starter) => {
+                      const [rewards] = (await coinRead.readContract({
+                        address: starter,
+                        abi: starterAbi,
+                        functionName: "started",
+                        args: [ownerLower, communityHash],
+                      })) as [Address, Hex];
+                      return { starter, rewards };
+                    }),
                   );
-                  if (!found) return null;
+                  const hit = launches.find((row) => row.rewards !== zeroAddress);
+                  if (!hit) return null;
+                  const [coinAddress, onChainSigner, events] = await Promise.all([
+                    coinRead.readContract({
+                      address: hit.rewards,
+                      abi: rewardsAbi,
+                      functionName: "coin",
+                    }) as Promise<Address>,
+                    coinRead.readContract({
+                      address: hit.rewards,
+                      abi: rewardsAbi,
+                      functionName: "signer",
+                    }) as Promise<Address>,
+                    coinRead
+                      .getContractEvents({
+                        address: hit.starter,
+                        abi: starterAbi,
+                        eventName: "Started",
+                        args: { rewards: hit.rewards },
+                        fromBlock: 0n,
+                      })
+                      .catch(() => []),
+                  ]);
+                  const [name, symbol, block] = await Promise.all([
+                    coinRead.readContract({ address: coinAddress, abi: erc20Abi, functionName: "name" }),
+                    coinRead.readContract({ address: coinAddress, abi: erc20Abi, functionName: "symbol" }),
+                    events[0]?.blockNumber != null
+                      ? coinRead.getBlock({ blockNumber: events[0].blockNumber }).catch(() => null)
+                      : Promise.resolve(null),
+                  ]);
                   return {
-                    address: found.coin.toLowerCase() as Address,
-                    rewards: found.rewards.toLowerCase() as Address,
-                    starter: found.starter.toLowerCase() as Address,
-                    name: found.name,
-                    symbol: found.symbol,
-                    launchedAt: found.at,
+                    address: coinAddress.toLowerCase() as Address,
+                    rewards: hit.rewards.toLowerCase() as Address,
+                    starter: hit.starter.toLowerCase() as Address,
+                    signer: onChainSigner.toLowerCase() as Address,
+                    name: String(name ?? ""),
+                    symbol: String(symbol ?? ""),
+                    launchedAt: block ? Number(block.timestamp) : 0,
                   };
                 },
               }

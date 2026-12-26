@@ -719,8 +719,8 @@ test("Karaoke timing failures reach ScheduledJobs without stopping other jobs an
   await communityScheduled(env(null), ports, jobs);
   assert.deepEqual(jobs.failing(), []);
 
-  // An overdue backup copy from the host socket surfaces in the owner's bell only and clears once copied.
-  let hostReply: "healthy" | "overdue" | "timeout" | "http503" = "overdue";
+  // An overdue or coin-missing backup copy from the host socket surfaces in the owner's bell only and clears once copied.
+  let hostReply: "healthy" | "overdue" | "coin_missing" | "timeout" | "http503" = "overdue";
   const copyEnv = {
     ...env(null),
     COMMUNITY_PIN_SERVICE: {
@@ -732,6 +732,7 @@ test("Karaoke timing failures reach ScheduledJobs without stopping other jobs an
           uploads: 50 * 1024 ** 3,
           below: 0,
           ...(hostReply === "overdue" ? { copyOverdue: true } : {}),
+          ...(hostReply === "coin_missing" ? { copyOverdue: true, copyCoinMissing: true } : {}),
         });
       },
     },
@@ -817,6 +818,24 @@ test("Karaoke timing failures reach ScheduledJobs without stopping other jobs an
   clock = silentAfterOverdue + 60 * MINUTE;
   await communityScheduled(copyEnv, ports, jobs);
   assert.deepEqual(backupFailing(), [{ job: "backup_copy", since: silentAfterOverdue, code: "backup_copy_unreadable" }]);
+  hostReply = "healthy";
+  clock += MINUTE;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(jobs.failing(), []);
+
+  // A live coin missing from the latest backup surfaces with its own reason backup_copy_coin_missing.
+  hostReply = "coin_missing";
+  clock += MINUTE;
+  const coinMissingStart = clock;
+  await communityScheduled(copyEnv, ports, jobs);
+  clock += MINUTE;
+  await communityScheduled(copyEnv, ports, jobs);
+  assert.deepEqual(backupFailing(), [{ job: "backup_copy", since: coinMissingStart, code: "backup_copy_coin_missing" }]);
+  assert.deepEqual(
+    (await readBackupNotices(owner.cookie)).map((item) => item.kind === "site_job_failing" ? [item.job, item.reason ?? null] : []),
+    [["backup_copy", "backup_copy_coin_missing"]],
+  );
+  assert.deepEqual(await readBackupNotices(member.cookie), []);
   hostReply = "healthy";
   clock += MINUTE;
   await communityScheduled(copyEnv, ports, jobs);

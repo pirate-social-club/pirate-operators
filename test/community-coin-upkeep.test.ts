@@ -55,10 +55,16 @@ import {
   writeCommunityCopy,
 } from "../deploy/linux/community-copy.ts";
 import {
+  backupCopyHostStatus,
   backupCopyOverdue,
   LAST_COMPLETE_COPY,
   readBackupCopy,
 } from "../deploy/linux/community-copy-status.ts";
+import {
+  createWeb2CoinUpkeep,
+  readCoinDeliveryHold,
+} from "../apps/community-wizard/server/web2-coin-upkeep.ts";
+import { CommunityError } from "../packages/community/common.ts";
 import { RETURN_HOLD } from "../services/return-hold-file.ts";
 import {
   copyFiles,
@@ -97,8 +103,6 @@ const E18 = 10n ** 18n;
 const SITE = "coin-upkeep-example";
 const HOSTNAME = "upkeep.example.test";
 const SCOPE = "b".repeat(64);
-const COMMUNITY_KEY = `0x${"c".repeat(64)}` as Hex;
-const COMMUNITY_ID = directoryInstanceId(6343, COMMUNITY_KEY).toLowerCase() as Hex;
 const OWNER = ("0x" + "50".repeat(20)) as Address;
 const MEMBER_1 = ("0x" + "10".repeat(20)) as Address;
 const MEMBER_2 = ("0x" + "20".repeat(20)) as Address;
@@ -112,7 +116,7 @@ const SUBJECT_2 = ("0x" + "bb".repeat(32)) as Hex;
 const dayAt = (day: number, offset = 100) => EPOCH + day * DAY + offset;
 const sqlString = (value: string) => "'" + value.replaceAll("'", "''") + "'";
 
-const INSTALLATION_SQL = await (async () => {
+const INSTALLATION_FIXTURE = await (async () => {
   const { config, profile, records } = await web2DirectoryFixture(1, "", undefined, {
     chainId: 6343,
     controller: a("4"),
@@ -213,19 +217,27 @@ const INSTALLATION_SQL = await (async () => {
   const originalJson = nativeCanonical(original);
   const originalDigest = nativeDigest(original);
   await web2NativeOriginal(originalJson);
-  return [
-    "CREATE TABLE native_application_original(singleton INTEGER PRIMARY KEY,original_digest TEXT NOT NULL,original_json TEXT NOT NULL)",
-    "CREATE TABLE application_identity(id INTEGER PRIMARY KEY)",
-    "CREATE TABLE native_business_bindings(kind TEXT)",
-    "CREATE TABLE _pirate_linux_migrations(ordinal INTEGER,name TEXT,sha256 TEXT)",
-    "CREATE TABLE _pirate_web2_schema(singleton INTEGER PRIMARY KEY,manifest_sha256 TEXT NOT NULL)",
-    "CREATE TRIGGER native_original_no_update BEFORE UPDATE ON native_application_original BEGIN SELECT RAISE(ABORT,'native_original_immutable'); END",
-    "CREATE TRIGGER native_business_no_update BEFORE UPDATE ON native_business_bindings BEGIN SELECT RAISE(ABORT,'native_business_binding_immutable'); END",
-    `INSERT INTO native_application_original VALUES(1,${sqlString(originalDigest)},${sqlString(originalJson)})`,
-    `INSERT INTO _pirate_linux_migrations VALUES(1,'0001_setup.sql','${"1".repeat(64)}')`,
-    `INSERT INTO _pirate_web2_schema VALUES(1,'${"2".repeat(64)}')`,
-  ];
+  return {
+    communityKey: profileDoc.communityKey as Hex,
+    communityId: profileDoc.communityId.toLowerCase() as Hex,
+    sql: [
+      "CREATE TABLE native_application_original(singleton INTEGER PRIMARY KEY,original_digest TEXT NOT NULL,original_json TEXT NOT NULL)",
+      "CREATE TABLE application_identity(id INTEGER PRIMARY KEY)",
+      "CREATE TABLE native_business_bindings(kind TEXT)",
+      "CREATE TABLE _pirate_linux_migrations(ordinal INTEGER,name TEXT,sha256 TEXT)",
+      "CREATE TABLE _pirate_web2_schema(singleton INTEGER PRIMARY KEY,manifest_sha256 TEXT NOT NULL)",
+      "CREATE TRIGGER native_original_no_update BEFORE UPDATE ON native_application_original BEGIN SELECT RAISE(ABORT,'native_original_immutable'); END",
+      "CREATE TRIGGER native_business_no_update BEFORE UPDATE ON native_business_bindings BEGIN SELECT RAISE(ABORT,'native_business_binding_immutable'); END",
+      `INSERT INTO native_application_original VALUES(1,${sqlString(originalDigest)},${sqlString(originalJson)})`,
+      `INSERT INTO _pirate_linux_migrations VALUES(1,'0001_setup.sql','${"1".repeat(64)}')`,
+      `INSERT INTO _pirate_web2_schema VALUES(1,'${"2".repeat(64)}')`,
+    ],
+  };
 })();
+const COMMUNITY_KEY = INSTALLATION_FIXTURE.communityKey;
+const COMMUNITY_ID = INSTALLATION_FIXTURE.communityId;
+const INSTALLATION_SQL = INSTALLATION_FIXTURE.sql;
+assert.equal(directoryInstanceId(6343, COMMUNITY_KEY).toLowerCase(), COMMUNITY_ID);
 
 class PretendChain {
   readonly net: Network = networks.test;
@@ -732,7 +744,8 @@ test("daily copy takes a consistent coin.sqlite snapshot together with encrypted
   const { opened, pictureHash } = await launchCoinOnServer(fixture, chain);
   t.after(() => opened.close());
 
-  // Record a completion (kept in WAL) and an interrupted coin temp folder.
+  // Record a completion + palm scan, then run live deliveries concurrently while
+  // the daily copy snapshots coin.sqlite in WAL mode.
   chain.clock = dayAt(1);
   const earned = await coinSocketJson(opened.socketPath!, "/v1/completions", {
     communityId: COMMUNITY_ID,
@@ -742,13 +755,63 @@ test("daily copy takes a consistent coin.sqlite snapshot together with encrypted
     at: dayAt(1),
   });
   assert.equal(earned.status, 200);
+  assert.equal(
+    (await coinSocketJson(opened.socketPath!, "/v1/member/palm", {
+      communityId: COMMUNITY_ID,
+      member: MEMBER_1,
+      wallet: WALLET_1,
+      subjectHash: SUBJECT_1,
+    })).status,
+    200,
+  );
   const tmpNoise = join(coinRootPath(fixture.wizard), ".test.9999.deadbeef.tmp");
   await mkdir(tmpNoise, { mode: 0o700 });
   await writeFile(join(tmpNoise, "partial"), "noise", { mode: 0o600 });
 
   const originalKey = await readFile(coinKeyPath(fixture.wizard, "test"));
   const copyPath = join(fixture.root, "with-coin.copy");
+  let delivering = true;
+  let concurrentDay = 2;
+  let concurrentDeliveries = 0;
+  let loopDone = false;
+  let loopError: unknown;
+  const deliveryLoop = (async () => {
+    try {
+      while (delivering && concurrentDay <= 200) {
+        const day = concurrentDay++;
+        chain.clock = dayAt(day);
+        const comp = await coinSocketJson(opened.socketPath!, "/v1/completions", {
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          activity: "study",
+          source: `study-day-${day}`,
+          at: dayAt(day),
+        });
+        assert.equal(comp.status, 200, `concurrent completion day ${day}: ${JSON.stringify(comp.body)}`);
+        const del = await coinSocketJson(opened.socketPath!, "/v1/member/deliver", {
+          communityId: COMMUNITY_ID,
+          member: MEMBER_1,
+          wallet: WALLET_1,
+        });
+        assert.equal(del.status, 200, `concurrent delivery day ${day}: ${JSON.stringify(del.body)}`);
+        concurrentDeliveries++;
+      }
+    } catch (error) {
+      loopError = error;
+    } finally {
+      loopDone = true;
+    }
+  })();
+  while (concurrentDeliveries < 1 && !loopDone) await new Promise((resolve) => setTimeout(resolve, 5));
+  assert.ifError(loopError);
+  assert.ok(concurrentDeliveries >= 1, "delivery loop must be running before copy starts");
+  const deliveriesBefore = concurrentDeliveries;
   const summary = await copySite(fixture, copyPath);
+  const deliveriesDuring = concurrentDeliveries - deliveriesBefore;
+  delivering = false;
+  await deliveryLoop;
+  assert.ifError(loopError);
+  assert.ok(deliveriesDuring >= 1, "at least one live delivery must run while the snapshot is made");
   assert.deepEqual(summary.notComplete, []);
   assert.ok(
     summary.leftOut.some(
@@ -796,7 +859,7 @@ test("daily copy takes a consistent coin.sqlite snapshot together with encrypted
   try {
     const dayCount = (copiedDb.prepare("SELECT count(*) AS n FROM days WHERE member = ?").get(MEMBER_1) as { n: number }).n;
     const picCount = (copiedDb.prepare("SELECT count(*) AS n FROM pictures WHERE hash = ?").get(pictureHash) as { n: number }).n;
-    assert.equal(dayCount, 1, "WAL-committed completion must be in the snapshotted coin.sqlite");
+    assert.ok(dayCount >= 1, "WAL-committed completions must be in the snapshotted coin.sqlite");
     assert.equal(picCount, 1, "coin picture must travel inside coin.sqlite");
   } finally {
     copiedDb.close();
@@ -867,6 +930,25 @@ test("daily copy and return never take or place a coin database without its matc
   await assert.rejects(
     copySite(fixture, join(fixture.root, "corrupt-db.copy")),
     (error: unknown) => error instanceof CopyRefused && error.message === "copy_database_damaged",
+  );
+
+  // 5b. Copy refuses a coin database whose community_id belongs to another community (even with a matching key).
+  await writeFile(dbFile, savedDb, { mode: 0o600 });
+  const wrongCommunityId = `0x${"ee".repeat(32)}`;
+  {
+    const foreignDb = new DatabaseSync(dbFile);
+    try {
+      foreignDb.prepare("UPDATE meta SET community_id = ? WHERE one = 1").run(wrongCommunityId);
+    } finally {
+      foreignDb.close();
+    }
+  }
+  await assert.rejects(
+    copySite(fixture, join(fixture.root, "foreign-community.copy")),
+    (error: unknown) =>
+      error instanceof CopyRefused &&
+      error.message === "copy_coin_community_mismatch" &&
+      error.detail.path === "state/wizard/community-coin/test/coin.sqlite",
   );
 
   // Restore good test coin and make a clean opened copy for return refusal checks.
@@ -971,6 +1053,18 @@ test("daily copy and return never take or place a coin database without its matc
       async (dir: string) =>
         writeFile(join(dir, "state/wizard/community-coin/network.json"), '{"schema":"wrong"}', { mode: 0o600 }),
       /community_return_coin_network_invalid/,
+    ],
+    [
+      "foreign-community-id",
+      async (dir: string) => {
+        const db = new DatabaseSync(join(dir, "state/wizard/community-coin/test/coin.sqlite"));
+        try {
+          db.prepare("UPDATE meta SET community_id = ? WHERE one = 1").run(wrongCommunityId);
+        } finally {
+          db.close();
+        }
+      },
+      /community_return_coin_community_mismatch/,
     ],
   ] as const) {
     const openedMut = join(fixture.root, `opened-${label}`);
@@ -1102,16 +1196,16 @@ test("full copy -> wipe -> return -> boot: returned service holds offline and as
   assert.equal((await lstat(coinDbPath(freshWizard, "test"))).mode & 0o777, 0o600);
   assert.equal((await lstat(coinNetworkPath(freshWizard))).mode & 0o777, 0o600);
 
-  // Write web2-return-hold.json to prove return-hold.ts does NOT hold coin payments
-  // once the chain answers (audit point 3: only update journal and operator pause hold).
-  await writeFile(
-    join(fresh.state, "plans", RETURN_HOLD),
-    JSON.stringify({
-      schema: "pirate.community-return-hold/1",
-      copySha256: "d".repeat(64),
-      returnId: "1".repeat(64),
-    }) + "\n",
-    { mode: 0o600 },
+  // The last complete backup copy marker (timestamp + copied live coin signer)
+  // survives the return so the restored site does not falsely claim no backup exists.
+  const restoredBackup = await readBackupCopy(fresh.state);
+  assert.equal(restoredBackup.overdue, false);
+  assert.equal(restoredBackup.coinMissing, undefined);
+  assert.equal(typeof restoredBackup.at, "number");
+  assert.equal(
+    Math.abs(restoredBackup.at! - Date.parse(copied.createdAt)) < 1_000,
+    true,
+    "restored copy marker must keep the returned copy's timestamp",
   );
 
   // Boot the returned coin service while the chain is unreachable: it must hold
@@ -1130,6 +1224,19 @@ test("full copy -> wipe -> return -> boot: returned service holds offline and as
   });
   t.after(() => returned.close());
   assert(returned.socketPath, "returned coin service must bind socket on existing coin");
+
+  // While maintenance-guard.json is still present (before finishCommunityReturn),
+  // upkeep holds deliveries with reason "return" and pays nothing even if the chain answers.
+  const holdRoots = {
+    configurationRoot: join(fresh.state, "plans"),
+    maintenanceRoot: join(fresh.state, "maintenance"),
+  };
+  assert.equal(await readCoinDeliveryHold(holdRoots), "return");
+  const returnedUpkeep = createWeb2CoinUpkeep({ coin: returned.owner, holdRoots });
+  await assert.rejects(
+    returnedUpkeep.deliverNow(),
+    (error: unknown) => error instanceof CommunityError && error.code === "coin_delivery_held",
+  );
 
   const offlineView = await coinSocketJson(returned.socketPath, "/v1/member/view", {
     communityId: COMMUNITY_ID,
@@ -1159,8 +1266,22 @@ test("full copy -> wipe -> return -> boot: returned service holds offline and as
   assert.equal(offlineDeliver.status, 503);
   assert.equal(chain.deliverCount, deliversAfterOld, "nothing may be paid while chain is silent");
 
-  // Once the chain answers, the returned service reconciles automatically before
-  // counting or paying and never pays day 2 again.
+  // Finish the return: remove maintenance-guard.json and write web2-return-hold.json.
+  // web2-return-hold.json does NOT hold coin payments once the return guard is gone.
+  await writeFile(
+    join(fresh.state, "plans", RETURN_HOLD),
+    JSON.stringify({
+      schema: "pirate.community-return-hold/1",
+      copySha256: "d".repeat(64),
+      returnId: "1".repeat(64),
+    }) + "\n",
+    { mode: 0o600 },
+  );
+  await unlink(join(fresh.state, "maintenance/maintenance-guard.json"));
+  assert.equal(await readCoinDeliveryHold(holdRoots), null);
+
+  // Once the return guard is gone and the chain answers, the returned service
+  // reconciles automatically before counting or paying and never pays day 2 again.
   chain.rpcFails = false;
   const onlineDeliverNoNewWork = await coinSocketJson(returned.socketPath, "/v1/member/deliver", {
     communityId: COMMUNITY_ID,
@@ -1212,19 +1333,30 @@ test("a live coin makes backup copy immediately due until a complete copy includ
   ) as Record<string, unknown>;
   assert.equal("coinSigners" in preRecord, false);
 
-  // As soon as a coin goes live, backupCopy becomes overdue immediately so its key is copied at once.
+  // As soon as a coin goes live, backupCopy flags coinMissing immediately so its key is copied at once.
   const chain = new PretendChain();
   const { opened, signerAddress } = await launchCoinOnServer(fixture, chain);
   t.after(() => opened.close());
-  assert.equal((await readBackupCopy(fixture.state)).overdue, true);
+  const launchedStatus = await readBackupCopy(fixture.state);
+  assert.equal(launchedStatus.overdue, true);
+  assert.equal(launchedStatus.coinMissing, true);
   assert.equal(await backupCopyOverdue(fixture.state), true);
+  assert.deepEqual(await backupCopyHostStatus(fixture.state), {
+    overdue: true,
+    coinMissing: true,
+  });
 
-  // Pulling a complete copy that includes the live coin clears overdue and records the public signer address.
+  // Pulling a complete copy that includes the live coin clears overdue and coinMissing.
   const postLaunchCopy = join(fixture.root, "post-launch.copy");
   assert.deepEqual((await copySite(fixture, postLaunchCopy)).notComplete, []);
   const postStatus = await readBackupCopy(fixture.state);
   assert.equal(postStatus.overdue, false);
+  assert.equal(postStatus.coinMissing, undefined);
   assert.equal(await backupCopyOverdue(fixture.state), false);
+  assert.deepEqual(await backupCopyHostStatus(fixture.state), {
+    overdue: false,
+    coinMissing: false,
+  });
   const postRecord = JSON.parse(
     await readFile(join(fixture.state, LAST_COMPLETE_COPY), "utf8"),
   ) as { coinSigners?: string[] };
