@@ -346,6 +346,8 @@ test("private Live installed media read, restart, replacement and retirement thr
   await read(200);
   await read(503, "", "/api/live/setup", "POST");
   await read(503, "", "/api/live/broadcasts", "POST");
+  await read(503, "", "/api/live/setup/" + broadcast.setupId + "/go-live", "POST");
+  await read(503, "", "/api/live/broadcast/" + broadcast.id + "/file/segment-2.m4s", "PUT");
   await read(503, "", "/api/public/live-payment/" + reference);
   assert.deepEqual(await viewer(), document);
   delay = "body";

@@ -71,7 +71,7 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     !declared.some(b => b.service === "community-live-writer" || b.durable?.service === "community-live-writer") &&
     !g.actors.some(a => a.service === "community-live-writer"), "reserved_private_live_binding");
   if (privateLive !== undefined)
-    assert(privateLive && mode === "serve" && nativeOriginalFile && !nativeUpgradeFile, "private_live_original_required");
+    assert(privateLive && mode === "serve" && nativeOriginalFile, "private_live_original_required");
   const initialize=mode!=="serve";
   assert(runtimeSocket===g.socket || runtimeSocket.startsWith("/run/") && !runtimeSocket.split("/").includes(".."),"private_per_boot_control_socket_required");
   assert(initialize || (typeof bootId==="string" && /^[a-f0-9]{64}$/.test(bootId)),"fresh_actual_process_boot_identity_required");

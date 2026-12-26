@@ -1,15 +1,14 @@
 import { hashJson, object } from "../packages/community/common.ts";
 import { nativeDigest } from "../packages/community/native-business-binding.ts";
-import { web2ApplicationOriginal } from "./application-native-readback.ts";
+import { web2ApplicationRelease } from "./application-native-readback.ts";
+import { privatePlaybackOrigin } from "./community-application.ts";
+import { publicationConfiguration } from "./community-live-swarm.ts";
 import { invalidPaidWriter } from "./community-live-writer.ts";
 import type { LinuxCommunityEnv } from "./linux-community.ts";
 import type { PrivateLiveWriter } from "./live-private-writer.ts";
 
-/** The caller checks the feed identity and writer settings again when it
- * builds the transport. Only this request can use the resulting handle. */
-export function installedLiveRead(
-  env: LinuxCommunityEnv, request: Request, original: Awaited<ReturnType<typeof web2ApplicationOriginal>> | undefined,
-) {
+type Release = Awaited<ReturnType<typeof web2ApplicationRelease>>;
+export function installedLiveRead(env: LinuxCommunityEnv, request: Request, release?: Release) {
   if (!("NATIVE_LIVE_WRITER_JSON" in env || "COMMUNITY_LIVE_WRITER_SERVICE" in env)) return;
   // A private installation has no ordinary writer URL. Never lend a read
   // handle to checkout, publishing, automatic recovery or a session.
@@ -17,11 +16,27 @@ export function installedLiveRead(
   const path = new URL(request.url).pathname;
   if ((path.startsWith("/api/live/") && path !== "/api/live/posts") ||
       path.startsWith("/api/public/live-payment/")) invalidPaidWriter();
-  if (!path.startsWith("/api/public/live/")) return;
+  if (path.startsWith("/api/public/live/")) return privateReader(env, request, release);
+  // Both the community shell and a direct post can open the viewer. Validate
+  // the same installed selection without probing the peer or lending a handle.
+  if (path !== "/" && !/^\/posts\/[a-z0-9][a-z0-9-]{1,80}\/?$/.test(path)) return;
+  try {
+    const config = publicationConfiguration({ ...env, ...privateReader(env, request, release) });
+    if (!config || !("paidOwner" in config) || !config.privateWriter) return;
+    const gateway = new URL(config.gatewayUrl);
+    if (gateway.protocol === "https:" && !/[*;,]/.test(gateway.hostname))
+      return { [privatePlaybackOrigin]: gateway.origin };
+  } catch {
+    // An incomplete private installation leaves the page available without Live.
+  }
+}
+
+function privateReader(env: LinuxCommunityEnv, request: Request, release?: Release) {
   const service = env.COMMUNITY_LIVE_WRITER_SERVICE, raw = env.NATIVE_LIVE_WRITER_JSON;
-  if (!original || env.NATIVE_APPLICATION_UPGRADE_JSON || !raw || !service || typeof service.fetch !== "function" ||
+  if (!release || !raw || !service || typeof service.fetch !== "function" ||
       "LIVE_SWARM_NODE_AUTH_TOKEN" in env || !["GET", "HEAD"].includes(request.method)) invalidPaidWriter();
-  const { installationId: hostInstallationId, durableScope, generation, draft } = original.record.body;
+  const { original, generation } = release;
+  const { installationId: hostInstallationId, durableScope, draft } = original.record.body;
   const { origin, directoryProfile: { communityId, installationId } } = draft.deployment;
   const identity = (() => {
     try { return object(JSON.parse(raw)); } catch { return invalidPaidWriter(); }
@@ -63,7 +78,12 @@ export function installedLiveRead(
       if (read.method !== "GET" || !/^\/(bzz|chunks|feeds)\//.test(new URL(read.url).pathname)) invalidPaidWriter();
       await check(read.signal);
       const response = await local(read);
-      if (response.status !== 200 || !response.body) return response;
+      if (!response.ok) return response;
+      if (response.status !== 200 || !response.body) {
+        retired = true;
+        void response.body?.cancel().catch(() => {});
+        invalidPaidWriter();
+      }
       // Withhold EOF until the whole body has arrived and both authorities
       // still agree. The caller buffers it before its final visibility check.
       const reader = response.body.getReader();
@@ -71,7 +91,8 @@ export function installedLiveRead(
         async pull(controller) {
           const chunk = await reader.read();
           if (!chunk.done) return controller.enqueue(chunk.value);
-          if (nativeDigest(await web2ApplicationOriginal(env)) !== originalDigest) invalidPaidWriter();
+          const latest = await web2ApplicationRelease(env);
+          if (latest.generation !== generation || nativeDigest(latest.original) !== originalDigest) invalidPaidWriter();
           await check(read.signal);
           controller.close();
         },

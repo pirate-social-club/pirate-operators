@@ -1322,8 +1322,12 @@ function dependencies(
     },
   };
 }
+// Only the installed entry can supply this in-process value. A text binding
+// or request header cannot opt a document into private playback.
+export const privatePlaybackOrigin = Symbol("privatePlaybackOrigin");
 function headers(
   env: Pick<KaraokeEnv, "KARAOKE_OPERATOR_ORIGIN"> &
+    { [privatePlaybackOrigin]?: string } &
     LiveConfigEnvironment &
     Pick<CommunityEnv, "NATIVE_APPLICATION_ORIGINAL_JSON">,
 ) {
@@ -1340,9 +1344,9 @@ function headers(
   }
   let liveGateway = "";
   try {
-    const liveConfig = publicationConfiguration(env);
-    if (liveConfig) {
-      const origin = new URL(liveConfig.gatewayUrl);
+    const gateway = env[privatePlaybackOrigin] ?? publicationConfiguration(env)?.gatewayUrl;
+    if (gateway) {
+      const origin = new URL(gateway);
       if (origin.protocol === "https:" || origin.protocol === "http:") {
         liveGateway = ` ${origin.origin}`;
       }

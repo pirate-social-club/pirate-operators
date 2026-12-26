@@ -1,6 +1,6 @@
 import { installedLiveRead } from "./linux-live-writer.ts";
 import { RequestTiming } from "./request-timing.ts";
-import { nativeApplicationOriginal, web2ApplicationOriginal } from "./application-native-readback.ts";
+import { nativeApplicationOriginal, web2ApplicationOriginal, web2ApplicationRelease } from "./application-native-readback.ts";
 import {
   communityFetch, communityQueue, communityTick, keptPublicAnswers, openPublicPage, releaseFile,
   TelegramSignupFreeStateImplementation,
@@ -23,9 +23,9 @@ export interface LinuxCommunityEnv extends CommunityEnv, UpgradeHold {
 }
 type Web2Original=Awaited<ReturnType<typeof web2ApplicationOriginal>>;
 async function installedOriginal(env:LinuxCommunityEnv,deployment:CommunityDeploymentProfile,
-  read:()=>Promise<Web2Original>=()=>web2ApplicationOriginal(env)){
+  verified?:Web2Original){
   if(isWeb2Deployment(deployment)){
-    const original=await read();
+    const original=verified ?? await web2ApplicationOriginal(env);
     insist(canonical(original.record.body.draft.deployment)===canonical(deployment),"web2_native_deployment_changed",503);
     const activated=await web2PublishingActivationEnvironment(env,original),
       digest=nativeDigest(original),communityId=deployment.directoryProfile.communityId,origin=deployment.origin;
@@ -63,19 +63,28 @@ export default {
       const file=await releaseFile(request,env,deployment.origin);
       if(file)return file;
       const timing=new RequestTiming();
-      let original:Web2Original|undefined;
-      const bound=await installedOriginal(env,deployment,async()=>
-        (original=await timing.measure("native_original",()=>web2ApplicationOriginal(env))));
-      const live = installedLiveRead(env, request, original);
-      const requestEnv={...bound,...live,PUBLIC_RESULTS:keptPublicAnswers,
+      const release=isWeb2Deployment(deployment)
+        ? await timing.measure("native_original",()=>web2ApplicationRelease(env)) : undefined;
+      const original=release?.original;
+      const bound=await installedOriginal(env,deployment,original);
+      const live = installedLiveRead(env, request, release);
+      // Keep native handles at the entry. Only the public Live read gets
+      // the scoped reader, even when that read starts background warm-up.
+      const application: CommunityEnv & Partial<LinuxCommunityEnv> = {...bound,PUBLIC_RESULTS:keptPublicAnswers,
         ...(ctx?{LIVE_WAIT_UNTIL:(promise:Promise<unknown>)=>ctx.waitUntil(promise)}:{})};
+      if ("COMMUNITY_LIVE_WRITER_SERVICE" in application || "NATIVE_LIVE_WRITER_JSON" in application) {
+        delete application.COMMUNITY_LIVE_WRITER_SERVICE;
+        delete application.NATIVE_LIVE_WRITER_JSON;
+        if (!live || !("LIVE_PRIVATE_WRITER" in live)) delete application.LIVE_SWARM_FEED_PRIVATE_KEY;
+      }
+      const requestEnv=live ? {...application,...live} : application;
       const answer=await communityFetch(request, requestEnv, undefined, {timing,original});
       if(isWeb2Deployment(deployment)){
         const origin=deployment.origin;
         // Beside each other: a request waits a moment for the opening by itself,
         // and a slow or failed opening does not hold up the full check.
-        warmOnce(answer,()=>besideOpening(()=>openPublicPage(requestEnv),()=>warmPublicResults((path,waitUntil)=>
-          communityFetch(new Request(origin+path),{...requestEnv,LIVE_WAIT_UNTIL:waitUntil}),
+        warmOnce(answer,()=>besideOpening(()=>openPublicPage(application),()=>warmPublicResults((path,waitUntil)=>
+          communityFetch(new Request(origin+path),{...application,LIVE_WAIT_UNTIL:waitUntil}),
           ["/api/feed","/api/media/feed"])),ctx&&((work)=>ctx.waitUntil(work)));
       }
       return answer;

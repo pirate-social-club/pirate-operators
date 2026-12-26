@@ -59,6 +59,11 @@ const provedUpgrade = provedOnce(async (raw, originalRaw) => {
     releaseSha256: upgrade.releaseSha256, text: nativeCanonical(upgrade) };
 });
 export async function web2ApplicationOriginal(env: ApplicationNativeEnv) {
+  return (await web2ApplicationRelease(env)).original;
+}
+/** Keep the immutable original separate from the generation proved by the
+ * installed release and its matching active row in this same read. */
+export async function web2ApplicationRelease(env: ApplicationNativeEnv) {
   insist(env.NATIVE_APPLICATION_ORIGINAL_JSON,"web2_native_original_required",503);
   const {original,digest,text}=await provedOriginal(env.NATIVE_APPLICATION_ORIGINAL_JSON);
   const session=env.DB.withSession("first-primary");
@@ -97,10 +102,10 @@ export async function web2ApplicationOriginal(env: ApplicationNativeEnv) {
       "web2_native_upgrade_changed",
       503,
     );
-  } else if (env.NATIVE_APPLICATION_UPGRADE_JSON) {
-    insist(false,"web2_native_upgrade_uninitialized",503);
+    return { original, generation: verified.generation };
   }
-  return original;
+  insist(!env.NATIVE_APPLICATION_UPGRADE_JSON,"web2_native_upgrade_uninitialized",503);
+  return { original, generation: original.record.body.generation };
 }
 export async function nativeBusinessResponse(input: {
   request:Request;env:ApplicationNativeEnv;
