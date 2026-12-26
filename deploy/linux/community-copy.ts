@@ -12,19 +12,22 @@ import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import { primaryFolder, type policyFiles, AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
-import { damagedTogether, ENS_ADMISSION, READ_ALONE, reads, TOGETHER, type CopiedSite } from "./community-copy-checks.ts";
+import { damagedTogether, ENS_ADMISSION, READ_ALONE, reads, runtimePolicyFits, TOGETHER, type CopiedSite } from "./community-copy-checks.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { recordCompleteCopy } from "./community-copy-status.ts";
 import { sqliteD1 } from "./d1-sqlite.ts";
 import { madeByRelease, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { returnedJournal } from "./community-return-files.ts";
 import { hash, privateDirectory } from "./backend-state.ts";
+import { canonicalPublicKeyIdentity } from "./installed-records.ts";
+import { web2HostIssuerPublic } from "./web2-host-issuer.ts";
 import { verifiedPrimaryIdentity } from "./shared-ingress.ts";
 import { accountAddress, certificateFits, type HostIdentities } from "./web2-host-keys.ts";
 import { nativeCanonical, nativeDigest } from "../../packages/community/native-business-binding.ts";
 import { web2NativeOriginal, web2NativeUpgrade } from "../../packages/community/web2-native-business-binding.ts";
 import { copyNeeds } from "../../packages/community-media/room.ts";
-import { PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
+import type { MediaRecord } from "../../packages/community-media/contracts.ts";
+import { mayRetry, PUBLIC_RETENTION_MS } from "../../packages/community-media/validation.ts";
 import { readFilesystemSpace, type ReadFilesystemSpace } from "./web2-upgrade-space.ts";
 
 const WORK = /^copy-work-(\d+)$/;
@@ -186,14 +189,18 @@ async function hostIdentities(setup: string) {
 const ISSUER_KEY = "keys/issuer/issuer-ed25519.pkcs8.der", ISSUER_PUBLIC = "keys/issuer/issuer-public.json";
 /** A return stops when the issuer's key does not give the public key in its record. */
 function checkIssuer(key: Buffer | undefined, record: Buffer | undefined) {
-  let spki: unknown, derived: string | undefined;
-  try { spki = JSON.parse(record!.toString("utf8")).trust.spki; } catch { /* Refused below. */ }
+  let raw: { trust?: { spki?: unknown } } | undefined, derived: string | undefined;
+  try { raw = JSON.parse(record!.toString("utf8")); } catch { /* Refused below. */ }
+  const spki = raw?.trust?.spki;
   if (typeof spki !== "string") throw new CopyRefused("copy_record_damaged", { path: ISSUER_PUBLIC });
   try {
     derived = createPublicKey(createPrivateKey({ key: key!, format: "der", type: "pkcs8" })).export({ format: "der", type: "spki" }).toString("base64");
   } catch { /* Refused below. */ }
   if (derived !== spki) throw new CopyRefused("copy_key_damaged", { path: ISSUER_KEY });
+  // A readable pair with a damaged public record still goes into the recovery copy.
+  try { if (record && record.length <= 65536) return web2HostIssuerPublic(raw); } catch { /* Reported below. */ }
 }
+const BACKEND = "state/service/service-secrets/backend.json";
 const REGISTRATION = "state/wizard/web2-wizard-original.json";
 /** By the reading of the return itself. */
 const registrationReads = (record: Buffer | undefined) => reads(() => returnedJournal(record!.toString("utf8")));
@@ -201,11 +208,19 @@ const registrationReads = (record: Buffer | undefined) => reads(() => returnedJo
 function notIndexed(application: string, index: Set<string>, now: number) {
   const db = new DatabaseSync(application, { readOnly: true }), gone = new Set<string>();
   try {
+    const has = (table: string) => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined;
     for (const [tables, query] of STORED) {
-      if (!tables.every(table => db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(table) !== undefined)) continue;
+      if (!tables.every(has)) continue;
       const values: Record<string, number> = query.includes(":now") ? { now } : {};
       for (const row of db.prepare(query).iterate(values))
         if (!index.has(String(row.key))) gone.add(String(row.object));
+    }
+    // Retry reads the original even when the store has lost all reference to it.
+    if (has("community_media")) {
+      for (const row of db.prepare("SELECT body FROM community_media WHERE state='failed' AND expires_at>? AND json_valid(body)").iterate(now)) {
+        const record = JSON.parse(String(row.body)) as MediaRecord;
+        if (record?.sourceKey && mayRetry(record) && !index.has(record.sourceKey)) gone.add(record.sourceKey);
+      }
     }
   } finally { db.close(); }
   return [...gone];
@@ -215,7 +230,7 @@ type InstalledPlan = () => Promise<ReturnMigrationPlan>;
 
 /** Check the snapshot before counting a complete copy: the signed installation record,
  * the community identity, any active upgrade, the release, schema, bindings, triggers and foreign keys. */
-async function installationRecordProblem(application: string, migrationPlan?: InstalledPlan): Promise<string | undefined> {
+async function installationRecord(application: string, migrationPlan?: InstalledPlan) {
   const damaged = "the record of the installation is missing or damaged, and a return stops without it";
   const db = new DatabaseSync(application, { readOnly: true });
   try {
@@ -256,7 +271,7 @@ async function installationRecordProblem(application: string, migrationPlan?: In
       FROM (SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name,tbl_name))`).get() !== undefined &&
       db.prepare("SELECT 1 FROM native_business_bindings WHERE original_digest IS NOT ?").get(original.original_digest) === undefined &&
       db.prepare("PRAGMA foreign_key_check").get() === undefined;
-    return whole ? undefined : damaged;
+    return whole ? { installationId: parsed.record.body.installationId, issuerDigest: canonicalPublicKeyIdentity(parsed.trust) } : damaged;
   } catch { return damaged; } finally { db.close(); }
 }
 
@@ -383,7 +398,7 @@ export async function writeCommunityCopy(input: {
   const writer = copyWriter(input.out, input.site, input.publicKey);
   let count = 0;
   /** Names and paths of keys that are compared with another file, and their bytes as they went into the copy. */
-  const compared = new Set([...TOGETHER, ISSUER_KEY, ISSUER_PUBLIC, REGISTRATION, handshake?.key, handshake?.certificate,
+  const compared = new Set([...TOGETHER, ISSUER_KEY, ISSUER_PUBLIC, BACKEND, REGISTRATION, handshake?.key, handshake?.certificate,
     primary?.tlsKeyFile, primary?.tlsCertFile]), bytes = new Map<string | undefined, Buffer>();
   let attended = false;
   const unread = new Set<string>();
@@ -488,12 +503,13 @@ export async function writeCommunityCopy(input: {
       // Without the disk of the media the store makes a new index at the first request, and
       // the site soon fills it again. Only the community's own rows say what was in the old one.
       const unnamed = notIndexed(appCopy, stored, Date.now());
-      const recordProblem = await installationRecordProblem(appCopy, input.migrationPlan);
+      const installation = await installationRecord(appCopy, input.migrationPlan);
       const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0);
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
       for (const row of files) await addFile(row.name, row.path);
-      checkIssuer(bytes.get(ISSUER_KEY), bytes.get(ISSUER_PUBLIC));
+      const issuer = checkIssuer(bytes.get(ISSUER_KEY), bytes.get(ISSUER_PUBLIC));
+      if (!issuer) unread.add(ISSUER_PUBLIC);
       if (primary) {
         // These bytes can change after the first check. Never finish a copy with a different pair.
         const pem = bytes.get(primary.tlsCertFile);
@@ -523,7 +539,11 @@ export async function writeCommunityCopy(input: {
       // Only an approved site that setup made has the proof. A request alone still waits for the owner.
       if (attended && there(APPROVED_INPUTS) || there(NEEDED_TO_POST[2]!)) for (const object of [APPROVED_INPUTS, ...NEEDED_TO_POST]) if (!there(object))
         notComplete.push({ object, reason: "it is missing on the server, and nobody can post without it" });
-      if (recordProblem) notComplete.push({ object: application[0]![1].name, reason: recordProblem });
+      if (typeof installation === "string") notComplete.push({ object: application[0]![1].name, reason: installation });
+      else if (issuer && issuer.issuerDigest !== installation.issuerDigest)
+        notComplete.push({ object: ISSUER_PUBLIC, reason: "the issuer differs from the signed installation" });
+      else if (issuer && !runtimePolicyFits(bytes.get(BACKEND), issuer.trust, installation.installationId, input.about?.runtimePolicyDigest))
+        notComplete.push({ object: BACKEND, reason: "the current runtime policy is missing or cannot be verified with the copied issuer" });
       if (!registrationReads(bytes.get(REGISTRATION)))
         notComplete.push({ object: REGISTRATION, reason: "it is damaged or names no finished registration, and a return stops without one" });
       for (const object of unread) notComplete.push({ object, reason: "it is damaged, and a return stops with it" });

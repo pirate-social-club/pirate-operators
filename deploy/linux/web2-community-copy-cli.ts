@@ -65,7 +65,8 @@ async function main([site = "", service = "", keys = "", setup = "", publicKey =
   });
   return writeCommunityCopy({ site, publicKey: readPublicKey(publicKey), out: process.stdout, state, keys, setup, steps,
     migrationPlan: () => installedPlan(verifyRecord(release, trust), policy),
-    policy: policyFiles(policy), about: { installationId: policy.installationId, origin: policy.origin, wizardPolicy: wizard?.policy,
+    policy: policyFiles(policy), about: { installationId: policy.installationId, origin: policy.origin, runtimePolicyDigest: canonicalDigest(policy),
+      wizardPolicy: wizard?.policy,
       ens: { trust, policy, ...(ensMirrorAdmissionFile ? { configured: ensMirrorAdmissionFile } : {}) },
       ...(managedInputsFile && managedInputsTrust ? { approval: { managedInputsFile, inputsTrust: managedInputsTrust } } : {}) } });
 }
