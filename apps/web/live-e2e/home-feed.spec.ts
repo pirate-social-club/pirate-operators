@@ -970,6 +970,28 @@ for (const [screen, viewport] of Object.entries(screens)) {
       await using site = await home({
         signedIn: true, sessionWallet: wallet, controller: wallet, capabilities: { publicVideo: true },
       });
+      page.on("console", msg => {
+        if (msg.text().startsWith("more-state")) console.log(test.info().repeatEachIndex, msg.text());
+      });
+      page.on("pageerror", error => console.log("more-error", error.name));
+      await page.addInitScript(() => {
+        let last = "";
+        const state = (event?: Event) => {
+          const target = event?.target instanceof Element ? event.target : null;
+          const posts = [...document.querySelectorAll("[data-media-post]")].map(el =>
+            [el.getAttribute("data-media-post")?.slice(-1),
+             el.querySelector("video")?.paused, el.querySelector('[data-media-more="phone"] button')?.ariaExpanded]);
+          const rows = [...document.querySelectorAll("[data-media-more-row]")].map(el => el.getAttribute("data-media-more-row"));
+          const current = JSON.stringify({ posts, rows, dialogs: document.querySelectorAll('[role="dialog"]').length });
+          if (event || current !== last) console.log("more-state", Math.round(performance.now()), event?.type ?? "change",
+            target?.closest("[data-media-post]")?.getAttribute("data-media-post")?.slice(-1),
+            target?.closest("[data-media-more]")?.getAttribute("data-media-more"), target?.tagName, current);
+          last = current;
+        };
+        for (const type of ["pointerdown", "pointerup", "click", "playing", "pause", "scrollend"])
+          document.addEventListener(type, state, true);
+        new MutationObserver(() => state()).observe(document, { subtree: true, childList: true, attributeFilter: ["aria-expanded"] });
+      });
       const remove = async (n: number) => {
         await post(page, n).getByRole("button", { name: "More options" }).filter({ visible: true }).click();
         await page.locator('[data-media-more-row="revoke"]').filter({ visible: true }).click();
