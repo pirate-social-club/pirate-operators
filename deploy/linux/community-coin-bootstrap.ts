@@ -13,6 +13,8 @@ import {
   type CoinNetworkName,
   type Network,
 } from "../../packages/community-coin/network.ts";
+import type { RewardVerificationProvider } from "../../packages/rewards/contracts.ts";
+import type { VeryEndpoints } from "../../packages/rewards/very-transport.ts";
 import {
   readPrivateJSON,
   verifyRecord,
@@ -63,6 +65,11 @@ export interface CommunityPackageCoin {
   socketRetryMaxMs?: number;
   oneAtATimeAddress?: Address;
   sendRecheckIntervalMs?: number;
+  veryAppId?: string;
+  veryProvider?: RewardVerificationProvider;
+  veryEndpoints?: VeryEndpoints;
+  veryFetch?: typeof fetch;
+  palmPollPauseMs?: number;
 }
 
 export interface OpenedCommunityCoin {
@@ -322,6 +329,13 @@ export async function openInstalledCommunityCoin(
       : {}),
     ...(coin.sendRecheckIntervalMs !== undefined
       ? { sendRecheckIntervalMs: coin.sendRecheckIntervalMs }
+      : {}),
+    ...(coin.veryAppId ? { veryAppId: coin.veryAppId } : {}),
+    ...(coin.veryProvider ? { veryProvider: coin.veryProvider } : {}),
+    ...(coin.veryEndpoints ? { veryEndpoints: coin.veryEndpoints } : {}),
+    ...(coin.veryFetch ? { veryFetch: coin.veryFetch } : {}),
+    ...(coin.palmPollPauseMs !== undefined
+      ? { palmPollPauseMs: coin.palmPollPauseMs }
       : {}),
   });
 

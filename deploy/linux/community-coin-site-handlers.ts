@@ -22,6 +22,7 @@ import {
   type CoinToken,
 } from "./community-coin-port.ts";
 import { parseDecimalWei } from "./community-coin-program-adapter.ts";
+import type { CoinPalmController } from "./community-coin-palm.ts";
 import type { CoinSendController } from "./community-coin-send.ts";
 import type { CoinStorageHandle } from "./community-coin-storage.ts";
 
@@ -139,6 +140,7 @@ export interface CoinSiteHandlersInputs {
   existingSession: () => Promise<CoinSiteSession | null>;
   delivery: ReturnType<typeof createCoinDeliveryController>;
   coinSend?: CoinSendController;
+  coinPalm?: CoinPalmController;
   prepareStandaloneSend?: (
     token: "usdm" | "eth",
     to: Address,
@@ -723,6 +725,13 @@ export function createCommunityCoinSiteDispatcher(
           ...(priorEthWei !== undefined ? { priorEthWei } : {}),
         });
         return Response.json(outcome, { status: 200, headers: noStore });
+      }
+
+      if (url.pathname.startsWith("/v1/coin-palm/") && input.coinPalm) {
+        const handled = await input.coinPalm.handleSitePost(url.pathname, body);
+        if (handled !== null) {
+          return Response.json(handled, { status: 200, headers: noStore });
+        }
       }
 
       if (url.pathname.startsWith("/v1/coin-send/") && input.coinSend) {

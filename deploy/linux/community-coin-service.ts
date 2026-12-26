@@ -33,9 +33,15 @@ import {
   resolveLearningTime,
 } from "./community-coin-site-handlers.ts";
 import {
+  createCoinPalmController,
+  type CoinPalmController,
+} from "./community-coin-palm.ts";
+import {
   createCoinSendController,
   type CoinSendController,
 } from "./community-coin-send.ts";
+import type { RewardVerificationProvider } from "../../packages/rewards/contracts.ts";
+import type { VeryEndpoints } from "../../packages/rewards/very-transport.ts";
 import type { CoinStorageHandle } from "./community-coin-storage.ts";
 
 export {
@@ -112,6 +118,12 @@ export interface CommunityCoinServiceInputs {
   oneAtATimeAddress?: Address;
   /** Optional interval for periodic unfinalized send re-checks (defaults to 5 min). */
   sendRecheckIntervalMs?: number;
+  /** Optional Very configuration for coin palm verification (separate from Rewards). */
+  veryAppId?: string;
+  veryProvider?: RewardVerificationProvider;
+  veryEndpoints?: VeryEndpoints;
+  veryFetch?: typeof fetch;
+  palmPollPauseMs?: number;
 }
 
 /** Host-side community coin service: orchestrates the single writer, waiting
@@ -129,11 +141,13 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   let activeCatchUp: Promise<void> | null = null;
   let closed = false;
   let coinSend: CoinSendController | null = null;
+  let coinPalm: CoinPalmController | null = null;
   const shutdownController = new AbortController();
 
   const beginShutdown = () => {
     closed = true;
     coinSend?.stop();
+    coinPalm?.stop();
     if (!shutdownController.signal.aborted) {
       shutdownController.abort(
         new CoinDeliveryAbortError("coin_stopping", 503),
@@ -240,6 +254,22 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   });
   coinSend = sendController;
 
+  const palmController = createCoinPalmController({
+    chainId: input.chainId,
+    communityId,
+    clock,
+    enqueue,
+    existingSession,
+    ...(input.veryAppId ? { veryAppId: input.veryAppId } : {}),
+    ...(input.veryProvider ? { veryProvider: input.veryProvider } : {}),
+    ...(input.veryEndpoints ? { veryEndpoints: input.veryEndpoints } : {}),
+    ...(input.veryFetch ? { veryFetch: input.veryFetch } : {}),
+    ...(input.palmPollPauseMs !== undefined
+      ? { pollPauseMs: input.palmPollPauseMs }
+      : {}),
+  });
+  coinPalm = palmController;
+
   const dispatch = createCommunityCoinSiteDispatcher({
     network: input.network,
     chainId: input.chainId,
@@ -250,6 +280,7 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     existingSession,
     delivery,
     coinSend: sendController,
+    coinPalm: palmController,
     ...(input.prepareStandaloneSend
       ? { prepareStandaloneSend: input.prepareStandaloneSend }
       : {}),

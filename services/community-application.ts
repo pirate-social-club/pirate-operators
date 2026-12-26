@@ -310,6 +310,11 @@ import { isBlocked } from "../packages/community/blocks.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
 import { canonicalDanceRewardSource } from "./dance-reward-source.ts";
+import {
+  handleCoinSendRoute,
+  isCoinSendRoute,
+  triggerCoinScheduledDelivery,
+} from "./community-coin-send.ts";
 import { songKeyOf } from "../packages/protocol/records.ts";
 import { reconcileRewardPayments } from "./reward-payment-recovery.ts";
 import type { FirstSongDriverPorts } from "./first-song-driver.ts";
@@ -476,6 +481,8 @@ export interface CommunityDependencies {
    * public clip, the public feed or the published verdicts. The opening check does
    * not read it from the chain again, and the runtime serves those alone, with
    * the removal of public clips, without the Dance policy. */
+  /** Test/harness opt-in for community coin routes while installed sites keep the coin switched off. */
+  coinActive?: boolean;
   privateDance?(config: CommunityConfig, opened?: boolean, justRead?: boolean): CommunityPrivateDance | Promise<CommunityPrivateDance>;
 }
 export function communityPrivateDanceDefaults(
@@ -2668,6 +2675,10 @@ async function communityFetchBusiness(
       security.set("set-cookie", cookie("", 0));
       return reply({ signedOut: true });
     }
+    if (isCoinSendRoute(url.pathname)) {
+      const result = await handleCoinSendRoute(request, env, context, ports);
+      return reply(result.body, result.status);
+    }
     if (
       request.method === "GET" &&
       url.pathname === "/api/public/configuration-diagnostics"
@@ -4304,6 +4315,8 @@ async function maintainWeb2Community(
       ])).flat() }),
     ])(),
   ]);
+  // Isolated non-blocking trigger for weekly/daily community coin deliveries.
+  await triggerCoinScheduledDelivery(env, config.communityId, ports);
   report([
     ...parts.flat(),
     // Read-only payment reconciliation, claim expiry, and treasury audit run
