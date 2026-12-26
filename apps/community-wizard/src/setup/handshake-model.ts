@@ -28,3 +28,9 @@ export function formatHandshakeCopyAll(records: readonly HandshakeConnectRecord[
     .map((record) => (record.at ? `${record.at} ${record.type} ${record.value}` : `${record.type} ${record.value}`))
     .join("\n");
 }
+
+/** Shorten long hex tokens (such as 64-hex TLSA or DS digests) for display only.
+ * Copy and Copy all always emit the full record value. */
+export function formatHandshakeDisplayValue(value: string): string {
+  return value.replace(/\b[0-9a-f]{32,}\b/gi, (hex) => `${hex.slice(0, 8)}…${hex.slice(-8)}`);
+}

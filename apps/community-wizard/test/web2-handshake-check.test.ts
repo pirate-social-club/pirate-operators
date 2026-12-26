@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 import { DNS_TYPE_CODES } from "../../../packages/community-names/hns-regtest-dns.ts";
 import { checkHandshakeRecords } from "../server/web2-handshake-check.ts";
 import { handshakeRecords } from "../server/web2-handshake-records.ts";
-import { formatHandshakeCopyAll } from "../src/setup/handshake-model.ts";
+import { formatHandshakeCopyAll, formatHandshakeDisplayValue } from "../src/setup/handshake-model.ts";
 import { startWireDnsFixture } from "./handshake-dns-fixture.ts";
 
 const SPKI_1 = "4d".repeat(32);
@@ -180,4 +180,7 @@ test("Copy all excludes Remove rows and preserves record order", () => {
     ]),
     `club.hns-test A 203.0.113.10\n_443._tcp.club.hns-test TLSA 3 1 1 ${SPKI_1}`,
   );
+  assert.equal(formatHandshakeDisplayValue(`3 1 1 ${SPKI_1}`), "3 1 1 4d4d4d4d…4d4d4d4d");
+  assert.equal(formatHandshakeDisplayValue("203.0.113.10"), "203.0.113.10");
+  assert.equal(formatHandshakeDisplayValue("ns1.boys. 192.0.2.1"), "ns1.boys. 192.0.2.1");
 });

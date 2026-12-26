@@ -8,6 +8,7 @@ import { For, Show } from "solid-js";
 import { Button, IconCheck, IconCheckCircle, IconCopy, cn } from "../design-system.ts";
 import {
   formatHandshakeCopyAll,
+  formatHandshakeDisplayValue,
   type HandshakeConnectRecord,
   type HandshakeConnectRecordKind,
   type HandshakeConnectRecordStatus,
@@ -15,6 +16,7 @@ import {
 import { RecordRow } from "./setup-pages.tsx";
 export {
   formatHandshakeCopyAll,
+  formatHandshakeDisplayValue,
   type HandshakeConnectRecord,
   type HandshakeConnectRecordKind,
   type HandshakeConnectRecordStatus,
@@ -212,6 +214,7 @@ export function ConnectHandshakePage(props: ConnectHandshakePageProps) {
         <For each={shownRecords()}>
           {(record, index) => {
             const rowLabel = () => (record.at ? `${record.type} ${record.at}` : `${record.type} ${record.value}`);
+            const displayValue = () => formatHandshakeDisplayValue(record.value);
             return (
               <div
                 class={cn(
@@ -222,17 +225,25 @@ export function ConnectHandshakePage(props: ConnectHandshakePageProps) {
                   index() < shownRecords().length - 1 && "border-b border-border-soft",
                 )}
               >
-                <span class="text-sm leading-5 text-muted-foreground" dir="ltr">
+                <span class={cn("text-sm leading-5 text-muted-foreground", ar() && "text-right")} dir="ltr">
                   {record.type}
                 </span>
                 <div
-                  class="min-w-0 font-mono text-[15px] leading-[22px] text-foreground [overflow-wrap:anywhere]"
+                  class={cn(
+                    "min-w-0 font-mono text-[15px] leading-[22px] text-foreground [overflow-wrap:anywhere]",
+                    ar() && "text-right",
+                  )}
                   dir="ltr"
                 >
                   <Show when={record.at}>
                     {(at) => <span class="block text-xs leading-4 text-muted-foreground select-all">{at()}</span>}
                   </Show>
-                  <span class="block select-all">{record.value}</span>
+                  <span
+                    class={cn("block", displayValue() === record.value && "select-all")}
+                    title={displayValue() === record.value ? undefined : record.value}
+                  >
+                    {displayValue()}
+                  </span>
                 </div>
                 <Show when={hasStatus()}>
                   <Show

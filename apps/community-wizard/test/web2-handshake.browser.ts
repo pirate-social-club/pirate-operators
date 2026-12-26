@@ -201,7 +201,10 @@ test("Domains opens one Handshake records page, checks the public zone and keeps
     await expect(page.getByText("Remove", { exact: true })).toBeVisible();
     await expect(page.getByText("Found", { exact: true })).toHaveCount(0);
     await expect(page.getByRole("button", { name: /AAAA/ })).toHaveCount(0);
-    await expect(page.getByRole("button", { name: /Copy TLSA/ })).toHaveCount(1);
+    const copyTlsa = page.getByRole("button", { name: /Copy TLSA/ });
+    await expect(copyTlsa).toHaveCount(1);
+    await copyTlsa.click();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`3 1 1 ${SPKI}`);
     await page.screenshot({ path: info.outputPath("installed-handshake-wrong-390.png") });
     await page.setViewportSize({ width: 1440, height: 900 });
     await page.screenshot({ path: info.outputPath("installed-handshake-wrong-1440.png") });
@@ -285,6 +288,7 @@ test("A site without a Handshake name sees no Handshake row or page", async ({ p
     await page.getByRole("button", { name: "Add Web2 domain", exact: true }).click();
     await page.getByLabel("Domain").fill("songs.example.com");
     await page.getByRole("button", { name: "Continue", exact: true }).click();
+    await expect(heading(page, "Connect your domain")).toBeVisible();
     const challenge = (await f.state()).dns!.challenge!;
     f.dnsAnswers.txt.set(challenge.txtName, [challenge.value]);
     f.dnsAnswers.a.set("songs.example.com", ["203.0.113.10"]);
