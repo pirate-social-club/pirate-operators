@@ -359,12 +359,17 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
     perDayVal: number,
     streakVal: boolean,
     myTermsGen: number,
+    knownFee: number | null,
   ) {
     const myScreenGen = screenGen;
     setApprovalEstimateLoading(true);
     setApprovalTermsFailed(false);
     try {
-      let fee = approvalFee();
+      let fee = isKnownCoinFee(knownFee) ? knownFee : null;
+      const fundsDollars =
+        parseCoinDollars(dollars()) ??
+        currentCoinView()?.draft?.dollars ??
+        frozenDollars;
       const [estSnap, fundsSnap] = await Promise.all([
         props
           .sendCoinAction("coin-estimate", {
@@ -377,7 +382,7 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
           ? Promise.resolve(null)
           : props
               .sendCoinAction("coin-funds", {
-                dollars: frozenDollars,
+                dollars: fundsDollars,
                 what: "launch",
               })
               .catch(() => null),
@@ -421,8 +426,9 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
     precomputedCoins?: number | null;
   }) {
     const myTermsGen = ++approvalTermsGen;
+    const knownFee = isKnownCoinFee(input.fee) ? input.fee : null;
     setApprovalDollars(input.pays);
-    setApprovalFee(isKnownCoinFee(input.fee) ? input.fee : null);
+    setApprovalFee(knownFee);
     setFundingAddress(input.address);
     setFundingNetwork(input.network);
     setFundingChainId(input.chainId);
@@ -438,7 +444,13 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
         : null,
     );
     setScreen("approve");
-    void fetchApprovalTerms(input.pays, parsedPerDay, streakBonus(), myTermsGen);
+    void fetchApprovalTerms(
+      input.pays,
+      parsedPerDay,
+      streakBonus(),
+      myTermsGen,
+      knownFee,
+    );
   }
 
   function enterAddMoney(input: {
@@ -1301,6 +1313,7 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
                 parsedPerDay,
                 streakBonus(),
                 myTermsGen,
+                approvalFee(),
               );
             }}
             ownerAddress={fundingAddress()}

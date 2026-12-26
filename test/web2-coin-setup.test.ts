@@ -241,7 +241,8 @@ test("a degraded or silent coin service never blocks startup, pre-live setup, or
     coinReadTimeoutMs: 300,
     coinActionTimeoutMs: 120,
   });
-  t.after(() => fSilent.close());
+  let silentClosed = false;
+  t.after(() => (silentClosed ? undefined : fSilent.close()));
   assert.ok(Date.now() - startMs < 5_000, "startup must not wait on silent coin read");
   assert.equal(silentReads, 0, "pre-live startup must not read coin service");
 
@@ -292,6 +293,7 @@ test("a degraded or silent coin service never blocks startup, pre-live setup, or
     .send("coin-estimate", { dollars: 50, perDay: 1000, streak: true }, liveState)
     .catch(() => {});
   const closeStart = Date.now();
+  silentClosed = true;
   await fSilent.close();
   assert.ok(Date.now() - closeStart < 1_500, "wizard stopping must not wait on hung coin action");
   await pendingHung;
@@ -810,7 +812,8 @@ test("single coin state read feeds both view.coin and view.coinUpkeep, coin-free
     assert.equal(burstB.view.coin?.status, "not-set-up");
   } finally {
     gateNextRead = false;
-    releaseRead?.();
+    const done = releaseRead as (() => void) | null;
+    done?.();
   }
 
   // 2. Returned server where chain already has a launch blocks coin-keep, coin-funds,
