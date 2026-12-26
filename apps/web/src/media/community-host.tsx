@@ -14,6 +14,9 @@ import {
   CommunitySongComposer,
   type SavedSong,
 } from "./community-ui/post-composer.tsx";
+import { Button } from "../design-system.ts";
+import { ReviewSongChoices } from "./community-song-controller.ts";
+import { SongState, SongStateFrame } from "./reference/src/features/posts/song-submission/posted-song.tsx";
 import { ErrorState } from "../ui/error-state.tsx";
 import { wordsAttrs } from "../live-status-locale.ts";
 import type { PostComposerProps } from "./reference/src/features/posts/post-composer/types.ts";
@@ -371,6 +374,7 @@ function CommunityHostView(
     if (draft.pending === "seal") return { kind: "unconfirmed" };
     return { kind: "unposted", failed: r.postFailed(), startAgain };
   };
+  const [review, setReview] = createSignal<ReviewSongChoices | undefined>(undefined, { ownedWrite: true });
   const port: SongComposerPort = {
     owner: r.observer,
     get capability() {
@@ -433,35 +437,64 @@ function CommunityHostView(
       chose = true;
     },
     unresolved: () => r.busy(), // The close callback pauses; it never discards this obligation.
-    publish: () => r.post(input()),
+    publish: async () => {
+      const choice = review();
+      setReview(undefined);
+      try {
+        return await r.post(input(), choice);
+      } catch (failure) {
+        if (failure instanceof ReviewSongChoices && lease.active()) setReview(failure);
+        throw failure;
+      }
+    },
     startAgain: (submissionId) =>
       (finished() || onChain()) && r.record()?.submissionId === submissionId
         ? startAgain
         : undefined,
     render: (events) => (
-      <CommunitySongComposer
-        {...composer}
-        saved={saved()}
-        onClose={events.close}
-        release={{
-          authorized: () => capability().allowed,
-          policy,
-          issue,
-        }}
-        submit={{
-          get disabled() {
-            return composer.submit?.disabled || events.busy();
-          },
-          get loading() {
-            return r.busy() || events.busy();
-          },
-          get error() {
-            return r.error() ?? events.error();
-          },
-          label: "Post",
-          onSubmit: events.publish,
-        }}
-      />
+      <Show
+        when={review()}
+        fallback={
+          <CommunitySongComposer
+            {...composer}
+            saved={saved()}
+            onClose={events.close}
+            release={{
+              authorized: () => capability().allowed,
+              policy,
+              issue,
+            }}
+            submit={{
+              get disabled() {
+                return composer.submit?.disabled || events.busy();
+              },
+              get loading() {
+                return r.busy() || events.busy();
+              },
+              get error() {
+                return r.error() ?? events.error();
+              },
+              label: "Post",
+              onSubmit: events.publish,
+            }}
+          />
+        }
+      >
+        {(choice) => (
+          <SongStateFrame
+            closeLabel="Close composer"
+            onClose={events.close}
+            action={
+              <Button size="lg" type="button" disabled={events.busy() || r.busy() || !capability().allowed}
+                onClick={events.publish}>
+                Use saved choices and post
+              </Button>
+            }
+          >
+            <SongState mark="unknown" title="Review your saved song" detail={choice().message} />
+          </SongStateFrame>
+        )}
+      </Show>
     ),
   };
   // Only the community's designated host sees Live; the service enforces it.

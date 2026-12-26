@@ -30,6 +30,7 @@ import {
   SongFormError,
   STILL_FINISHING,
   type CommunitySongDraft,
+  type ReviewSongChoices,
   type SongReleaseInput,
 } from "./community-song-controller.ts";
 import type { SongUploadProgress } from "./reference/src/features/posts/post-composer/types.ts";
@@ -415,7 +416,15 @@ export function createCommunityComposerRuntime(
                 return;
               view = unread(latest?.requestId === draft.requestId ? latest! : draft);
             }
-            if (view) adopt(draft, view);
+            if (view) {
+              // An existing observer ignores another handover. On reopening,
+              // let a definitive missing-job answer or its recovery replace it.
+              const prior = items().find(item => item.submissionId === draft.submissionId)?.view;
+              const missing = (value?: SongSubmissionView) =>
+                value?.status === "processing_failed" && value.reasonCode === "publication_job_not_found";
+              if (prior && missing(prior) !== missing(view)) observer.dismiss(draft.submissionId!);
+              adopt(draft, view);
+            }
           }
         },
         // A song not sent for publishing yet is simply "not posted".
@@ -557,7 +566,7 @@ export function createCommunityComposerRuntime(
       publishing,
       /** Upload and publish as one step. A second call while it runs is the
        * same post, not another one. */
-      post: (input: SongReleaseInput) =>
+      post: (input: SongReleaseInput, review?: ReviewSongChoices) =>
         (posting ??= run(async () => {
           setUploading(true);
           setPublishing(false);
@@ -566,7 +575,7 @@ export function createCommunityComposerRuntime(
             const c = requireController();
             const view = await c.post(input, () => {
               if (active()) setPublishing(true);
-            }, unread);
+            }, unread, review);
             owner.assert();
             return adopt(c.current!, view);
           } finally {

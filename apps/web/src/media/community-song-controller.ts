@@ -120,6 +120,27 @@ export interface CommunitySongDraft {
    * this request key. The form is open, and the next Post saves it anew. */
   editing?: true;
 }
+/** The upload reads cannot distinguish a restored copy from a newer edit.
+ * Consent is for the choices shown on this particular unfinished upload. */
+export class ReviewSongChoices extends SongFormError {
+  readonly draft: CommunitySongDraft;
+  constructor(draft: CommunitySongDraft) {
+    const choices = [
+      draft.artist?.stored && `set the artist to “${draft.artist.name}”`,
+      draft.cover?.stored && (draft.cover.file ? "use the saved cover" : "remove the cover"),
+    ].filter(Boolean).join(" and ");
+    super(`We can’t check the choices on the site. Posting will ${choices}, replacing any changes there. Close to keep your draft instead.`);
+    this.draft = draft;
+  }
+}
+
+function sameChoices(before: CommunitySongDraft | undefined, now: CommunitySongDraft) {
+  return !!before && before.requestId === now.requestId && before.submissionId === now.submissionId &&
+    before.postId === now.postId && before.bodyDigest === now.bodyDigest &&
+    before.artist?.name === now.artist?.name && before.artist?.stored === now.artist?.stored &&
+    before.cover?.sha256 === now.cover?.sha256 && before.cover?.stored === now.cover?.stored;
+}
+
 type StoredSongCover = Omit<SavedCover, "file"> & {
   file: File | StoredFileBytes | null;
 };
@@ -346,6 +367,7 @@ export class CommunitySongController {
     return this.busy;
   }
   pause() {
+    this.prepared = undefined;
     this.generation++;
     this.uploadAbort?.abort();
     this.progress(null);
@@ -605,6 +627,7 @@ export class CommunitySongController {
   }
   restore() {
     return this.exclusive(async () => {
+      this.prepared = undefined;
       // An accepted job has nothing left to upload. Reading the uploads again
       // would only let a failed read keep the song from being watched.
       if (this.record?.submissionId && !this.record.jobId)
@@ -621,11 +644,14 @@ export class CommunitySongController {
       (draft.stems.vocals ? 1 : 0);
     this.progress({ completedFiles, totalFiles: 3 });
   }
-  private async prepareSaved() {
+  private async prepareSaved(review: ReviewSongChoices | "ask" | "prepared") {
     // First: an upload the server has deleted is forgotten here, and the same
     // press goes on to make a new one.
     await this.recoverUploads();
     let draft = this.require();
+    const replacing = review instanceof ReviewSongChoices;
+    if (replacing && !sameChoices(review.draft, draft))
+      throw new SongFormError("The saved song changed. Review it again before posting.");
     if (!draft.submissionId) {
       this.reportUploadProgress(draft);
       await this.command(
@@ -649,8 +675,28 @@ export class CommunitySongController {
       if (!this.require().submissionId)
         throw new Error("The new upload could not be confirmed.");
     }
-    await this.saveCover();
-    await this.saveArtist();
+    draft = this.require();
+    if (draft.jobId) return;
+    // With no readback, only a deliberate choice can replace acknowledged
+    // values. Keep the acknowledgements through faults so a retry asks again.
+    if (review !== "prepared" && (draft.cover?.stored || draft.artist?.stored)) {
+      if (draft.pending === "seal")
+        throw new SongFormError("The community can’t confirm the previous post yet. Your song is saved here.");
+      if (!replacing) throw new ReviewSongChoices(draft);
+      // The account list is bounded and can lag. Recheck the owned upload on
+      // the primary before replacing anything, even after the author agrees.
+      const item = await this.http<{
+        submissionId: string; postId: string; state: string; audioSha256?: string; audioBytes?: number;
+      }>(`/api/uploads/${draft.submissionId}`);
+      this.assertActive();
+      if (item.submissionId !== draft.submissionId || item.postId !== draft.postId ||
+          (item.audioSha256 !== undefined && item.audioSha256 !== draft.hashes.audio) ||
+          (item.audioBytes !== undefined && item.audioBytes !== draft.body.audioBytes) ||
+          item.state !== (draft.master ? "uploaded" : "reserved"))
+        throw new SongFormError("This upload could not be confirmed. Check your saved song again.");
+    }
+    await this.saveCover(replacing);
+    await this.saveArtist(replacing);
     draft = this.require();
     this.reportUploadProgress(draft);
     if (!draft.master) {
@@ -739,9 +785,9 @@ export class CommunitySongController {
     }
     this.reportUploadProgress(this.require());
   }
-  private async saveArtist() {
+  private async saveArtist(replace: boolean) {
     const { artist, submissionId, jobId } = this.require();
-    if (!artist || artist.stored || jobId) return;
+    if (!artist || (artist.stored && !replace) || jobId) return;
     try {
       await this.command(
         "artist",
@@ -766,9 +812,9 @@ export class CommunitySongController {
       throw error;
     }
   }
-  private async saveCover() {
+  private async saveCover(replace: boolean) {
     const { cover, submissionId, jobId } = this.require();
-    if (!cover || cover.stored || jobId) return;
+    if (!cover || (cover.stored && !replace) || jobId) return;
     this.uploadAbort = new AbortController();
     const { signal } = this.uploadAbort;
     try {
@@ -776,7 +822,7 @@ export class CommunitySongController {
         "cover",
         () => storeCover(this.http, submissionId!, cover, signal),
         (reply) => {
-          if ((reply.artwork?.sha256 ?? null) !== cover.sha256)
+          if (cover.sha256 === null ? reply.artwork !== null : reply.artwork?.sha256 !== cover.sha256)
             throw new Error("Cover upload acknowledgement is uncertain.");
           return { ...this.require(), cover: { ...cover, stored: true } };
         },
@@ -884,14 +930,17 @@ export class CommunitySongController {
       }
     }, check);
   }
+  private prepared?: CommunitySongDraft;
   prepare(input?: SongReleaseInput) {
     return this.write("prepare", input, async () => {
-      if (!this.require().jobId) await this.prepareSaved();
+      this.prepared = undefined;
+      if (!this.require().jobId) await this.prepareSaved("prepared");
+      this.prepared = input ? this.require() : undefined;
       return this.require();
     });
   }
-  private async publishSaved(onPublishing?: () => void) {
-    await this.prepareSaved();
+  private async publishSaved(review: ReviewSongChoices | "ask" | "prepared", onPublishing?: () => void) {
+    await this.prepareSaved(review);
     const draft = this.require();
     if (draft.jobId) return;
     try {
@@ -923,7 +972,12 @@ export class CommunitySongController {
   publish() {
     return this.exclusive(async () => {
       if (!this.record || this.record.editing) throw new Error("Prepare the saved release first.");
-      if (!this.require().jobId) await this.publishSaved();
+      // A separate Prepare with this exact form followed by Publish is
+      // already a two-step choice. A restored draft alone never is.
+      const prepared = this.prepared;
+      this.prepared = undefined;
+      if (!this.require().jobId)
+        await this.publishSaved(sameChoices(prepared, this.require()) ? "prepared" : "ask");
       return this.followPosting();
     });
   }
@@ -933,9 +987,11 @@ export class CommunitySongController {
     input?: SongReleaseInput,
     onPublishing?: () => void,
     onReadFailure?: (accepted: CommunitySongDraft) => SongSubmissionView,
+    review?: ReviewSongChoices,
   ) {
     return this.write("post", input, async () => {
-      if (!this.require().jobId) await this.publishSaved(onPublishing);
+      this.prepared = undefined;
+      if (!this.require().jobId) await this.publishSaved(review ?? "ask", onPublishing);
       // Only a lost look at this accepted job can fall back to observation.
       try {
         return await this.followPosting();
@@ -947,17 +1003,88 @@ export class CommunitySongController {
       }
     });
   }
+  /** Only a matching public entry and proof establish a link. A tolerated
+   * outage (null) is different from a successful read without the song. */
+  private async provedInFeed(draft: CommunitySongDraft, tolerate: boolean, signal?: AbortSignal) {
+    const feed = await this.http<CommunityFeed>("/api/feed", {}, signal).catch((error) => {
+      if (tolerate) return null;
+      throw error;
+    });
+    this.assertActive();
+    if (!feed) return null;
+    const matches = feed.posts.filter(
+      (post) =>
+        post.manifest.postId === draft.postId &&
+        post.manifest.authorId === draft.authorId,
+    );
+    // A successful read can show a withdrawal. A later outage cannot undo it.
+    if (feed.communityId !== draft.communityId || matches.length !== 1) {
+      this.verifiedJobId = undefined;
+      return false;
+    }
+    type Proof = {
+      schema: string;
+      post: { communityId: string; postId: string; authorId: string };
+      transactionHash: string;
+    };
+    let proof: Proof | null;
+    try {
+      proof = await this.http<Proof>(`/api/public/posts/${draft.postId}/proof`, {}, signal);
+    } catch (error) {
+      this.assertActive();
+      // A 404 from the proof means the song was withdrawn, not an outage.
+      if (error instanceof CommunityPortError && error.status === 404) {
+        this.verifiedJobId = undefined;
+        return false;
+      }
+      if (!tolerate) throw error;
+      proof = null;
+    }
+    this.assertActive();
+    if (!proof) return null;
+    if (
+      proof.schema !== "pirate.community-publication-proof/1" ||
+      proof.post.communityId !== draft.communityId ||
+      proof.post.postId !== draft.postId ||
+      proof.post.authorId !== draft.authorId ||
+      !proof.transactionHash ||
+      proof.transactionHash !== matches[0].transactionHash
+    )
+      throw new Error("Published feed/proof identity changed.");
+    return true;
+  }
   private async observeSaved(
     signal?: AbortSignal,
   ): Promise<SongSubmissionView> {
     const draft = this.require();
     if (!draft.jobId || !draft.submissionId)
       throw new Error("Publication job is not confirmed.");
-    const answer = await this.http<CommunityJobView>(
-      `/api/jobs/${encodeURIComponent(draft.jobId)}`,
-      { headers: { "x-pirate-posting-steps": "1" } },
-      signal,
-    );
+    let answer: CommunityJobView;
+    try {
+      answer = await this.http<CommunityJobView>(
+        `/api/jobs/${encodeURIComponent(draft.jobId)}`,
+        { headers: { "x-pirate-posting-steps": "1" } },
+        signal,
+      );
+    } catch (failure) {
+      this.assertActive();
+      if (!(failure instanceof CommunityPortError) || failure.status !== 404 ||
+          failure.code !== "publication_job_not_found") throw failure;
+      // An absent account job is not a refusal. Keep its receipt and files.
+      // Even the owned upload read cannot rule out publication or a charge.
+      const listed = await this.provedInFeed(draft, true, signal).catch(() => false);
+      this.assertActive();
+      if (listed) return {
+        status: "published", submissionId: draft.submissionId,
+        postId: draft.postId!, postHref: `/#song-${draft.postId}`,
+      };
+      if (draft.job && (songSavedOnServer(draft.job) ||
+          ["published", "held", "failed"].includes(draft.job.phase))) throw failure;
+      return {
+        status: "processing_failed", submissionId: draft.submissionId,
+        reasonCode: failure.code, retryable: false,
+      };
+    }
     const detailed = Array.isArray(answer.steps) && answer.steps.length > 0;
     // An older server without steps can omit "posted". A detailed answer
     // without it means the song is no longer confirmed on the chain.
@@ -1032,50 +1159,9 @@ export class CommunitySongController {
       };
       const unanswered = () => this.verifiedJobId === job.jobId ? linked : unlisted();
       const tolerate = early || (detailed && reason === "publication_posted");
-      const feed = await this.http<CommunityFeed>("/api/feed", {}, signal).catch((error) => {
-        if (tolerate) return null;
-        throw error;
-      });
-      this.assertActive();
-      if (!feed) return unanswered();
-      const matches = feed.posts.filter(
-        (post) =>
-          post.manifest.postId === draft.postId &&
-          post.manifest.authorId === draft.authorId,
-      );
-      // A successful read can show a withdrawal. A later outage cannot undo it.
-      if (feed.communityId !== draft.communityId || matches.length !== 1) {
-        this.verifiedJobId = undefined;
-        return unlisted();
-      }
-      type Proof = {
-        schema: string;
-        post: { communityId: string; postId: string; authorId: string };
-        transactionHash: string;
-      };
-      let proof: Proof | null;
-      try {
-        proof = await this.http<Proof>(`/api/public/posts/${draft.postId}/proof`, {}, signal);
-      } catch (error) {
-        this.assertActive();
-        // A 404 from the proof means the song was withdrawn, not an outage.
-        if (error instanceof CommunityPortError && error.status === 404) {
-          this.verifiedJobId = undefined;
-          return unlisted();
-        }
-        if (!tolerate) throw error;
-        proof = null;
-      }
-      this.assertActive();
-      if (!proof) return unanswered();
-      if (
-        proof.schema !== "pirate.community-publication-proof/1" ||
-        proof.post.communityId !== draft.communityId ||
-        proof.post.postId !== draft.postId ||
-        proof.post.authorId !== draft.authorId ||
-        proof.transactionHash !== matches[0].transactionHash
-      )
-        throw new Error("Published feed/proof identity changed.");
+      const listed = await this.provedInFeed(draft, tolerate, signal);
+      if (listed === null) return unanswered();
+      if (!listed) return unlisted();
       this.verifiedJobId = job.jobId;
       return linked;
     }
@@ -1133,9 +1219,11 @@ export class CommunitySongController {
    * the feed and proof checks above. Keep it usable during those steps. */
   private async followPosting(signal?: AbortSignal): Promise<SongSubmissionView> {
     const receipt = await this.observeSaved(signal);
-    const job = this.require().job!;
-    if (!job.steps?.length || (receipt.status !== "published" &&
-        !(receipt.status === "processing" && receipt.reasonCode === "publication_posted")))
+    const job = this.require().job;
+    if (!job?.steps?.length ||
+        (job.phase !== "published" && !songSavedOnServer(job)) ||
+        (receipt.status !== "published" &&
+          !(receipt.status === "processing" && receipt.reasonCode === "publication_posted")))
       return receipt;
     if (job.phase === "published") {
       if (receipt.status !== "published" ||
