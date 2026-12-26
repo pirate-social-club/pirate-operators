@@ -68,7 +68,7 @@ import {
   studyCoinReceipt,
 } from "../services/community-coin.ts";
 import type { HistoricalCommunityDeploymentProfile } from "../services/community-deployment-profile.ts";
-import type { KaraokeResultBody } from "../services/karaoke-result.ts";
+import type { KaraokeResultBody } from "../packages/protocol/payments.ts";
 import { jpeg } from "./fixtures/community-image.ts";
 
 const E18 = 10n ** 18n;
@@ -484,10 +484,9 @@ async function openCoinServiceFixture(
       coin: COIN_ADDR,
       rewards: REWARDS_ADDR,
       starter: prepared.starter,
-      owner: OWNER,
+      attempt: prepared.attempt,
       name: "Test Community",
       symbol: "WAVE",
-      coins: 50_000_000,
       at: launchedAt,
     };
     const confirmed = await service.owner.confirmLaunch();

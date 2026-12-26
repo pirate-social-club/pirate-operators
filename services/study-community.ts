@@ -29,6 +29,7 @@ import {
   coinCompletionSource,
   coinReceiptInsertIfChangedStatement,
   studyCoinReceipt,
+  type CoinReceiptHooks,
 } from "./community-coin.ts";
 import {
   studySourceLines,
@@ -91,6 +92,7 @@ export interface StudyCommunityPorts {
    * same now. Awaited before anything is signed, sent to the operator or stored
    * for a reward. */
   confirmAuthority?: () => Promise<void>;
+  coinReceipts?: CoinReceiptHooks;
   now?: () => number;
 }
 interface BoundRow {

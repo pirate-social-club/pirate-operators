@@ -11,7 +11,7 @@ import type {
 } from "../packages/community/application-api.ts";
 import { insist } from "../packages/community/common.ts";
 import type { LessonState } from "../packages/study/lesson.ts";
-import type { KaraokeResultBody } from "./karaoke-result.ts";
+import type { KaraokeResultBody } from "../packages/protocol/payments.ts";
 
 /** Part 4 (palm scan, delivery, Send, Swap) turns this on for installed sites.
  * As long as part 4 is missing, the whole coin stays switched off on an
@@ -31,9 +31,13 @@ const VALID_ACTIVITIES = new Set<CoinActivityKind>([
   "dance",
 ]);
 
+export interface CoinServiceFetcher {
+  fetch(input: Request): Promise<Response>;
+}
+
 export interface CoinServiceEnv {
   DB: D1Database;
-  COMMUNITY_COIN_SERVICE?: Pick<Fetcher, "fetch">;
+  COMMUNITY_COIN_SERVICE?: CoinServiceFetcher;
   LIVE_WAIT_UNTIL?: (promise: Promise<unknown>) => void;
 }
 
@@ -253,7 +257,7 @@ export function coinRetryBackoffSeconds(attempts: number): number {
 }
 
 async function fetchCoinSocket(
-  service: Pick<Fetcher, "fetch">,
+  service: CoinServiceFetcher,
   path: string,
   init: { method: "GET" | "POST"; body?: unknown; timeoutMs: number },
 ): Promise<Response> {
