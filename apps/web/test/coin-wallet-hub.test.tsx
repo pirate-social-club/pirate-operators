@@ -282,9 +282,9 @@ test("MemberWallet integrates coin rows, lazy transfers, Coin detail (no Send/Sw
   await flushUi();
   expect(host.textContent).toContain("4");
   expect(host.textContent).toContain("500 to 1,000");
-  expect(host.textContent).toContain("2.5k $WAVE");
-  expect(host.textContent).toContain("10k $WAVE");
-  expect(host.textContent).not.toContain("5k $WAVE");
+  expect(host.textContent).toContain("Day 72.5k $WAVE");
+  expect(host.textContent).toContain("Day 3010k $WAVE");
+  expect(host.textContent).not.toContain("Day 75k $WAVE");
   expect(host.textContent).not.toContain("20k $WAVE");
 
   // Back to Coin -> Back to Wallet hub.
@@ -338,7 +338,7 @@ test("LiveRewardWallet integrates community coin rows alongside Rewards without 
   } as RewardWalletView;
   const data = {
     wallet: vi.fn(async () => rewardView),
-    credits: vi.fn(async () => ({ items: [] })),
+    credits: vi.fn(async () => []),
   } as unknown as RewardsData;
 
   const coinFetcher = vi.fn<typeof fetch>(async (input) => {

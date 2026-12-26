@@ -173,7 +173,7 @@ for (const [width, height] of [
     ).toBeVisible();
     await expect(page.getByText("500 to 1,000")).toBeVisible();
     await expect(page.getByText("2.5k $WAVE", { exact: true })).toBeVisible();
-    await expect(page.getByText("10k $WAVE", { exact: true })).toBeVisible();
+    await expect(page.getByText("10k $WAVE", { exact: true })).toHaveCount(3);
     await noHorizontalOverflow(page);
   });
 }

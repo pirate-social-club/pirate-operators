@@ -149,7 +149,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
                 beforeOpen={props.checkSession}
                 chainSections={current().sections}
                 controller={coinCtrl}
-                walletAddress={current().wallet.address}
+                walletAddress={current().wallet.address ?? ""}
               />
             }
           >
