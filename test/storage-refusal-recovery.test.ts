@@ -27,6 +27,7 @@ import { LATE_ADD_MS } from "../deploy/linux/community-video-pins.ts";
 import { openSqliteD1 } from "../deploy/linux/d1-sqlite.ts";
 import { reconcileVideoPurchase } from "../deploy/linux/reconcile-video-purchase.ts";
 import { inspectPinJournal } from "../deploy/linux/web2-pin-status.ts";
+import { pinReconciliationReport } from "../deploy/linux/web2-reconcile-pin.ts";
 import { VIDEO_CONSENT } from "../packages/community-media/contracts.ts";
 import { videoPinRequest, videoPinScope } from "../packages/community-media/video-pin.ts";
 import { canonical, hashJson, hashText } from "../packages/community/common.ts";
@@ -1276,12 +1277,19 @@ for (const [status, body] of [[402, "plan full"], [202, "accepted"], [408, "time
     const check = await purchaseCheck(h, post);
     const { storageCalls, gatewayFetches } = h;
     const result = await check();
+    const report = pinReconciliationReport(result.state);
     if (status === 402) {
       assert.deepEqual(result, { state: "refused" });
       assert.deepEqual([h.storageCalls, h.gatewayFetches], [storageCalls, gatewayFetches]);
       assert.deepEqual(snapshot(), before);
+      assert.equal(report.exitCode, 1);
+      const { state, next } = JSON.parse(report.line);
+      assert.equal(state, "refused");
+      assert.match(next, /preserve the holds/i);
+      assert.match(next, /leave retry or withdrawal to the original publisher/i);
     } else {
       assert.deepEqual(result, { state: "confirmed" });
+      assert.equal(report.exitCode, 0);
       assert.deepEqual([h.storageCalls, h.gatewayFetches], [storageCalls + 1, gatewayFetches + 1]);
       assert.deepEqual(snapshot().holds.map(r => r.actual), ["1", "1", String(bytes.length)]);
     }
