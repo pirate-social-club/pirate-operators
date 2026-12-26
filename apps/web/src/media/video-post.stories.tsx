@@ -1,6 +1,6 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
 import { expect, fn, userEvent, waitFor, within } from "storybook/test";
-import { canvasStream, captureDouble, storyGuide } from "../../test/media-reference/story-doubles.ts";
+import { canvasStream, captureDouble, recordedDevice, storyGuide } from "../../test/media-reference/story-doubles.ts";
 import { toneWavUrl } from "../../test/media-reference/story-fixtures-media.ts";
 import { VIDEO_CONSENT, type MediaIntent, type MediaStatus } from "../../../../packages/community-media/contracts.ts";
 import type { PostingStep } from "../api-contract.ts";
@@ -281,6 +281,33 @@ export const Recording: Story = {
     });
     for (const name of ["Upload", "Flip", "Close video capture"])
       await expect(within(canvasElement).queryByRole("button", { name })).toBeNull();
+  },
+};
+
+export const KeepThenDiscard: Story = {
+  ...phone,
+  render: () => <VideoPost song ports={{ ...ports(), device: recordedDevice() }} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    const arabic = new URLSearchParams(location.search).get("lang") === "ar";
+    const name = arabic ? "تجاهل هذا الفيديو؟" : "Discard this video?";
+    const click = async (label: string) => userEvent.click(await button(canvasElement, label));
+    const back = async (choice: string) => {
+      await click("Back to capture");
+      const dialog = await page.findByRole("dialog", { name });
+      await expect(dialog).toHaveAttribute("dir", arabic ? "rtl" : "ltr");
+      await userEvent.click(await button(dialog, choice));
+      await waitFor(() => expect(page.queryByRole("dialog", { name })).toBeNull());
+    };
+    await click("Next");
+    await click("Start recording");
+    await click("Stop recording");
+    await button(canvasElement, "Post");
+    await back(arabic ? "إبقاء" : "Keep");
+    await button(canvasElement, "Post");
+    await back(arabic ? "تجاهل" : "Discard");
+    await button(canvasElement, "Start recording");
+    await expect(within(canvasElement).queryByRole("button", { name: "Post" })).toBeNull();
   },
 };
 

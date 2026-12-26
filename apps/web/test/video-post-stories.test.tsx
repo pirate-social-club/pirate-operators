@@ -19,13 +19,14 @@ import { createCommunityVideoPorts } from "../src/media/community-video-ports.ts
 import type { MediaAttempt } from "../src/media/media-attempt.ts";
 import type { VideoComposerPorts } from "../src/media/video-flow.ts";
 import meta, * as stories from "../src/media/video-post.stories.tsx";
-import { canvasStream, captureDouble, storyGuide } from "./media-reference/story-doubles.ts";
+import { canvasStream, captureDouble, recordedDevice, storyGuide } from "./media-reference/story-doubles.ts";
 
 const disposers: (() => void)[] = [];
 const HEADINGS: Record<string, string> = {
   ChooseSong: "Song",
   ChooseStart: "Start",
   Camera: "New video",
+  KeepThenDiscard: "New video",
   Recording: "New video",
   Review: "Review",
   ChooseFileComputer: "New post",
@@ -811,33 +812,7 @@ function jsdomPhonePorts(
     resolveSong: async () => {
       throw new Error("unused");
     },
-    device: {
-      createGuideAudio: () => storyGuide(),
-      openPreview: async () => canvasStream(),
-      startCapture: async (input) => {
-        const stream = input.stream ?? canvasStream();
-        return {
-          stream,
-          captureOriginMs: performance.now(),
-          stop: async () =>
-            new File([new Uint8Array(8)], "recorded-take.mp4", {
-              type: "video/mp4",
-            }),
-          cancel: async () => {
-            for (const track of stream.getTracks()) track.stop();
-          },
-        };
-      },
-      alignTake: async (file, requestedMs) => ({
-        file,
-        trimmedMs: 0,
-        requestedMs,
-        aligned: true,
-      }),
-      inspectFile: async (file) => file,
-      // A take covers the whole part of the song (15 s) and a little more, or Post stays off.
-      measureDuration: async () => 15_100,
-    },
+    device: recordedDevice(),
     ...overrides,
   };
 }
