@@ -1,5 +1,5 @@
 // Songs behind the newest ones, through the real app entry with only HTTP and
-// the browser's own scroll watcher stubbed. Ways this can fail:
+// browser APIs stubbed. Sign-in uses a simulated SDK. Ways this can fail:
 //  1. Scrolling to the end of the community page or Your Songs loads nothing.
 //  2. A page is read before anybody is near the end.
 //  3. A song comes twice, or one falls out when a new song moves the feed on.
@@ -21,6 +21,13 @@ import { captureCommunityOwner, type CommunityHostContext } from "../src/media/c
 import { createCommunityVideoPorts } from "../src/media/community-video-ports.ts";
 import { SongPicker } from "../src/media/reference/src/features/posts/post-composer/song-picker.tsx";
 import { ProfileActivity } from "../src/shell/reference/profile-activity.tsx";
+
+vi.mock("@megaeth-labs/wallet-sdk", () => ({ mega: {
+  initialise: async () => {},
+  status: async () => ({ status: "disconnected" }),
+  connect: async () => ({ status: "connected", address: "0x" + "4".repeat(40) }),
+  signMessage: async () => ({ status: "success", signature: "simulated" }),
+} }));
 
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 });
 
@@ -603,6 +610,108 @@ test.each([
     else expect(host.querySelector(`[data-media-post="${clipId(10)}"] video`)).toBeTruthy();
   }
   expect(lookedUpSongs).toEqual([postId(1)]);
+});
+
+// The connection prompt has closed but the challenge is still on its way.
+// Home must follow the last valid tap, even if sign-in replaces the video rows.
+test.each([
+  [10, "retained", "study"], [1, "retained", "study"],
+  [10, "replaced", ""], [1, "removed", ""],
+  [10, "late return", "study"], [1, "late replacement", ""],
+  [10, "repeat", "study"], [1, "repeat", "study"],
+  [10, "switch", "sing"], [1, "switch", "sing"],
+  [10, "dance then swipe", ""], [1, "dance then swipe", ""],
+  [1, "return then swipe", ""], [10, "leave Home", ""], [1, "other account", ""], [10, "failed", ""],
+] as const)("signed-out Home practice on song %i during sign-in (%s)", async (at, change, destination) => {
+  prepareVideoHome();
+  clips = [at, 9];
+  clipSongPostId = (n) => postId(n);
+  let challenges = 0, verifications = 0, release!: () => void;
+  const challenge = new Promise<void>((resolve) => { release = resolve; });
+  let resumeFeed!: () => void, reloading = false;
+  const reload = new Promise<void>((resolve) => { resumeFeed = resolve; });
+  const late = change.startsWith("late");
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
+    if (path === "/api/auth/challenge") {
+      challenges++;
+      await challenge;
+      return Response.json({ id: "practice", message: "Sign in" });
+    }
+    if (path === "/api/auth/verify") {
+      verifications++;
+      if (change === "failed") return Response.json({ error: "verify_failed" }, { status: 401 });
+      signedIn = true;
+      return Response.json({ authenticated: true, csrf: "c" });
+    }
+    if (path === "/api/media/feed" && late && reloading) await reload;
+    const reply = await answer(input, init);
+    if (path === "/api/capabilities") return Response.json({ ...await reply.json(), dance: true });
+    if (path === "/api/session" && signedIn) return Response.json({
+      ...await reply.json(), communityId: id,
+      ...(change === "other account" ? { mossAddress: "0x" + "5".repeat(40) } : {}),
+    });
+    return reply;
+  });
+  await open("/#/");
+  const clip = (n: number) => host.querySelector(`[data-media-post="${clipId(n)}"]`);
+  const playing = (n: number) => clip(n)?.querySelector('[aria-label="Pause video"]');
+  const tap = (kind: string) => clip(at)!.querySelector<HTMLButtonElement>(`[data-feed-action="${kind}"]`)!.click();
+  await soon(() => expect(playing(at)).toBeTruthy());
+  const refresh = late || change === "return then swipe" || ["retained", "replaced", "removed"].includes(change);
+  if (refresh) {
+    location.hash = "#/community";
+    await soon(() => expect(clip(at)).toBeNull());
+    refuseClips = "0";
+    location.hash = "#/";
+    await soon(() => expect(host.querySelector("[data-refresh-notice]")).toBeTruthy());
+    await soon(() => expect(playing(at)).toBeTruthy());
+    reloading = true;
+    if (change === "replaced" || change === "late replacement") clips = [9];
+    if (change === "removed") clips = [];
+  }
+  await soon(() => expect(clip(at)?.querySelector('[data-feed-action="study"]')).toBeTruthy());
+  const pushed = vi.spyOn(history, "pushState");
+  const before = clip(at);
+  tap("study");
+  await soon(() => expect(challenges).toBe(1));
+  await soon(() => expect(document.querySelector("[data-sign-in-state]")).toBeNull());
+  if (refresh) {
+    await soon(() => expect(before!.isConnected).toBe(false));
+    if (late) expect(clip(at)).toBeNull();
+    else if (change === "removed") await soon(() => expect(host.textContent).toContain("Nothing here yet"));
+    else await soon(() => expect(playing(clips[0]!)).toBeTruthy());
+  } else if (change === "repeat" || change === "switch") {
+    tap(change === "repeat" ? "study" : "karaoke");
+  }
+  if (change === "dance then swipe" || change === "return then swipe") {
+    if (change === "dance then swipe") tap("dance");
+    const region = host.querySelector<HTMLElement>('[role="region"][aria-label="Videos"]')!;
+    Object.defineProperty(region, "clientHeight", { value: 800 });
+    region.scrollTop = 800;
+    region.dispatchEvent(new Event("scroll"));
+    await soon(() => expect(playing(9)).toBeTruthy());
+  } else if (change === "leave Home") {
+    location.hash = "#/community";
+    await soon(() => expect(clip(at)).toBeNull());
+  }
+  expect(location.search).toBe("");
+  release();
+  const outcome = change === "failed" ? "Couldn’t sign in" :
+    change === "other account" ? "Another account is signed in." : "Signed in";
+  await soon(() => expect(document.body.textContent).toContain(outcome));
+  if (late) {
+    expect(location.search).toBe("");
+    resumeFeed();
+    if (!destination) await soon(() => expect(playing(9)).toBeTruthy());
+  }
+  await quiet();
+  expect(challenges).toBe(1);
+  expect(verifications).toBe(1);
+  const expected = destination ? `?${destination}=${postId(at)}` : "";
+  expect(location.search).toBe(expected);
+  expect(pushed.mock.calls.map(([, , url]) => new URL(String(url), location.href).search))
+    .toEqual(destination ? [expected] : []);
 });
 
 test("a later Karaoke tap on Home supersedes queued Study before the older song arrives", async () => {
