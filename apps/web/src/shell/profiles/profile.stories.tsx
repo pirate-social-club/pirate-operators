@@ -1,6 +1,7 @@
 import type { Meta, StoryObj } from "storybook-solidjs-vite";
-import { expect, userEvent, waitFor, within } from "storybook/test";
+import { expect, fn, userEvent, waitFor, within } from "storybook/test";
 import { ProfileCompositionInput } from "../../../test/profile-composition-inputs.tsx";
+import { PageFrame, SignedOut as SignedOutState } from "../../ui/page-states.tsx";
 
 // Reused from origin/main (`f4605c0`): real CommunityProfilePage over a
 // scripted ProfileClient boundary.
@@ -38,7 +39,15 @@ export const WithPosts: Story = {
 };
 export const NoNameYet: Story = { args: { scenario: "empty" } };
 export const Loading: Story = { args: { scenario: "loading" } };
-export const SignedOut: Story = { args: { scenario: "signed-out" } };
+export const SignedOut: Story = {
+  render: () => (
+    <div class="min-h-screen bg-background text-foreground">
+      <PageFrame title="Profile" routePath="/#/account">
+        <SignedOutState page="profile" onSignIn={fn()} />
+      </PageFrame>
+    </div>
+  ),
+};
 export const ProfileUnavailableOnce: Story = {
   args: { scenario: "read-error" },
   play: async ({ canvasElement }) => {

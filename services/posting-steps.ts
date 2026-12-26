@@ -116,7 +116,7 @@ export function videoPostingSteps(record: MediaRecord, observedAt: number) {
   const active = record.state === "failed" ? "failed" :
     unpaid(record.error) || record.error === "media_waiting_for_storage" ? "waiting" : "current";
   const steps: PostingStep[] = [
-    { key: "converting", startedAt: record.sealedAt, state: converted ? "done" : active },
+    { key: "converting", startedAt: record.convertingStartedAt ?? record.sealedAt, state: converted ? "done" : active },
     { key: "saving", startedAt: record.savingStartedAt ?? (ready ? null : record.readyAt ?? null),
       state: saved ? "done" : converted ? active : "todo" },
     { key: "publishing", startedAt: record.publishingStartedAt ?? null,

@@ -348,6 +348,15 @@ test(
     await Promise.all([f.tick(), f.tick()]);
     assert.equal(f.host.sent.length, 1);
     assert.deepEqual(await f.alignments(), timed);
+
+    // When private Karaoke runtime verification fails, posting steps omit timing, matching /api/capabilities.
+    const savedMode = f.application.env.KARAOKE_SERVICE_MODE;
+    f.application.env.KARAOKE_SERVICE_MODE = "disabled";
+    try {
+      assert.equal(await timing(f, owner.cookie, jobId), undefined);
+    } finally {
+      f.application.env.KARAOKE_SERVICE_MODE = savedMode;
+    }
   },
 );
 

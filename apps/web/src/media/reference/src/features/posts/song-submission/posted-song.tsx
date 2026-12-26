@@ -13,7 +13,7 @@ import {
   cn,
 } from "../../../../../../design-system.ts";
 import { PostingSteps, postingWords } from "./posting-steps.tsx";
-import { wordsAttrs } from "../../../../../../live-status-locale.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs, wordsAttrs } from "../../../../../../live-status-locale.ts";
 import { StatusGlyph, WHOLE_PAGE_HEIGHT } from "../../../../../../ui/error-state.tsx";
 import { PostKindsContext, PostPageHead } from "../../../../../post-page.tsx";
 import { createPhoneLayout } from "../../shell/composing-surface.tsx";
@@ -254,7 +254,9 @@ export function SongStateFrame(props: {
   children: JSX.Element;
 }): JSX.Element {
   const phone = createPhoneLayout();
-  const heading = () => props.video ? postingWords().video : postingWords().song;
+  const locale = liveStatusLocale();
+  const localeAttrs = liveStatusLocaleAttrs(locale);
+  const heading = () => props.video ? postingWords(locale).video : postingWords(locale).song;
   const body = children(() => props.children);
   const action = children(() => props.action);
   const kinds = useContext(PostKindsContext);
@@ -267,7 +269,7 @@ export function SongStateFrame(props: {
     <Show
       when={phone()}
       fallback={
-        <div class="relative mx-auto w-full max-w-[760px]" data-post-page>
+        <div class="relative mx-auto w-full max-w-[760px]" data-post-page {...localeAttrs}>
           <Show when={!props.uploading && kinds?.overStatus()} fallback={<h1 class="sr-only">{heading()}</h1>}>
             <PostPageHead kind={props.video ? "video" : "song"} />
           </Show>
@@ -281,7 +283,7 @@ export function SongStateFrame(props: {
         </div>
       }
     >
-      <div class={cn("flex min-h-dvh flex-col", props.reserveAction && "h-dvh")}>
+      <div class={cn("flex min-h-dvh flex-col", props.reserveAction && "h-dvh")} {...localeAttrs}>
         <header class="sticky top-0 z-20 -mx-4 grid min-h-14 grid-cols-[2.75rem_1fr_2.75rem] items-center bg-background px-3 pt-[env(safe-area-inset-top)]">
           {close()}
           <Type as="h1" class="text-center" variant="h3">

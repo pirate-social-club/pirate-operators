@@ -2842,7 +2842,15 @@ async function communityFetchBusiness(
       },
       async () => !!(await ports.awaitsSafe?.()),
       async (post) => !!ports.publicReads && postGone(env.DB, ports.publicReads.client, post),
-      Boolean(privatePractice?.activities.karaoke),
+      async () => {
+        if (!web2 || !privatePractice?.activities.karaoke) return false;
+        try {
+          requirePrivateKaraoke(env, await configuration(), privatePractice);
+          return true;
+        } catch {
+          return false;
+        }
+      },
     );
     if (release) return release;
     // A loopback challenge can prove that a just restarted process loaded

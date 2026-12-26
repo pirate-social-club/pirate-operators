@@ -130,7 +130,11 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
   const card = root.querySelector("[data-pending-song]")!;
   report(50_000);
   await shows("Saving to Filebase (IPFS)", "You can leave this page.");
-  expect(root.querySelectorAll('li[aria-current="step"]')).toHaveLength(2);
+  const activeSteps = root.querySelectorAll('li[aria-current="step"]');
+  expect(activeSteps).toHaveLength(2);
+  expect(activeSteps[0]!.getAttribute("aria-label")).toBeNull();
+  expect(activeSteps[0]!.textContent).toBe("Saving to Filebase (IPFS), In progress");
+  expect(root.querySelector('[data-surface="posted"] [aria-busy="true"]')).toBeTruthy();
   expect(card.getAttribute("aria-busy")).toBe("true");
   report(83_000);
   await shows("Saving to Filebase (IPFS)", "This is taking longer than usual.");
@@ -138,7 +142,11 @@ test("PendingSongs and PostedSong render the exact fee-wait and funds-wait sente
     reasonCode: "publication_fee_exceeds_cap", observedAt: 120_000,
     steps: [{ key: "publishing", state: "waiting", startedAt: 60_000 }] } });
   await shows("Waiting for lower fees.", "Waiting for lower fees.");
-  expect(root.querySelector('li[data-step-state="waiting"]')).toBeTruthy();
+  const waitingStep = root.querySelector('li[data-step-state="waiting"]');
+  expect(waitingStep).toBeTruthy();
+  expect(waitingStep!.getAttribute("aria-label")).toBeNull();
+  expect(waitingStep!.textContent).toBe("Publishing, Waiting");
+  expect(root.querySelector('[data-surface="posted"] [aria-busy="true"]')).toBeNull();
   expect(card.getAttribute("aria-busy")).toBe("false");
 
   // Both audio refusals name their reason on both surfaces and offer no retry.
@@ -219,6 +227,9 @@ test("PendingSongs and PostedSong keep Arabic waiting words when an answer has n
       });
 
     await shows("جارٍ نشر أغنيتك.", "يمكنك مغادرة هذه الصفحة.");
+    const frame = root.querySelector<HTMLElement>('[data-surface="posted"] [data-post-page]');
+    expect([frame?.lang, frame?.dir]).toEqual(["ar", "rtl"]);
+    expect(frame?.querySelector("[data-posted-song-close]")?.getAttribute("aria-label")).toBe("إغلاق حالة الأغنية");
 
     setItem({ ...base, slow: true });
     await shows("جارٍ نشر أغنيتك.", "تعذّر الاتصال بالخادم. ما زلنا نحاول.");

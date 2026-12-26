@@ -523,7 +523,7 @@ test.each([undefined, "33333333-3333-4333-8333-333333333333"])(
     const { host, open } = twoTabs(true, videoId);
     const { root, left, post, press } = await open("steps.mp4");
     await post();
-    await vi.waitFor(() => expect(root.querySelector('li[aria-current="step"]')?.textContent).toBe("Converting"), { timeout: 5_000 });
+    await vi.waitFor(() => expect(root.querySelector('li[aria-current="step"]')?.textContent).toBe("Converting, In progress"), { timeout: 5_000 });
     expect(left).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(root.querySelector("h2")?.textContent).toBe("Posted"), { timeout: 8_000 });
     expect(root.querySelector("h2 + *")?.textContent).toBe("Midnight Waves");

@@ -176,6 +176,7 @@ export interface MediaRecord extends MediaBinding {
   filesDropped?: boolean;
   rendition?: RenditionFacts;
   sealedAt?: number;
+  convertingStartedAt?: number;
   savingStartedAt?: number;
   publishingStartedAt?: number;
   readyAt?: number;

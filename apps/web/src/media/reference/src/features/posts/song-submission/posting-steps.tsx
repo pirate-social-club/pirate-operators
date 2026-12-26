@@ -130,7 +130,7 @@ export function PostingSteps(props: PostingReport): JSX.Element {
   const words = () => postingWords(props.locale);
   return (
     <div
-      aria-busy="true"
+      aria-busy={props.steps.some(step => step.state === "current") ? "true" : undefined}
       class="mx-auto grid w-full max-w-[400px] grid-rows-[minmax(0,1fr)_auto_minmax(min-content,1fr)] self-stretch px-2 md:grid-rows-[0fr_auto_auto]"
       {...liveStatusLocaleAttrs(props.locale ?? liveStatusLocale())}
     >
@@ -150,7 +150,6 @@ export function PostingSteps(props: PostingReport): JSX.Element {
                 "flex items-center gap-3 text-[15px] leading-[22px]",
                 ["done", "todo"].includes(step.state) && "text-muted-foreground",
               )}
-              aria-label={`${words()[step.key]}, ${words()[step.state]}`}
               data-step-state={step.state}
             >
               <span aria-hidden="true" class="flex size-[18px] shrink-0 items-center justify-center">
@@ -167,6 +166,7 @@ export function PostingSteps(props: PostingReport): JSX.Element {
                 </Switch>
               </span>
               <span class="flex-1">{words()[step.key]}</span>
+              <span class="sr-only">{`, ${words()[step.state]}`}</span>
             </li>
           )}
         </For>

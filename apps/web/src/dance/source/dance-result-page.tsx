@@ -150,7 +150,7 @@ export function DanceResultPage(props: {
     >
       <div class="mx-auto flex w-full max-w-[544px] flex-1 flex-col gap-5 md:flex-none md:rounded-3xl md:border md:border-border-soft md:bg-card md:p-8">
         <h1 class="sr-only">Your dance result</h1>
-        <DanceStatusHeader onBack={props.onBack} />
+        <DanceStatusHeader title={props.songLabel} onBack={props.onBack} />
         <Show when={phase() === "loading"}>
           <div class="flex flex-1 flex-col items-center justify-center gap-4 py-12 text-center">
             <StatusGlyph kind="waiting" />

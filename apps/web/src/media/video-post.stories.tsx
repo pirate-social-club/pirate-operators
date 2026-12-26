@@ -180,7 +180,7 @@ async function savedTake(): Promise<MediaAttempt> {
 
 function VideoPost(props: { song?: boolean; ports?: VideoComposerPorts; client?: MediaClient; onOpenChange?: (open: boolean) => void }) {
   return (
-    <main class="mx-auto min-h-screen max-w-2xl bg-background text-foreground">
+    <main class="mx-auto min-h-screen max-w-2xl bg-background px-4 text-foreground">
       <CommunityPostComposer
         open
         onOpenChange={props.onOpenChange ?? fn()}

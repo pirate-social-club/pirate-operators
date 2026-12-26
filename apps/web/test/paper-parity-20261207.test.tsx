@@ -1770,6 +1770,7 @@ describe("Paper parity 2026-12-07: Dance Submitted (4HT-0) and Verdict (4J3-0)",
       expect(resultHost.querySelector('[data-dance-result="ready"]')).not.toBeNull();
     });
     expect(resultHost.querySelector('[data-status-glyph="done"]')).not.toBeNull();
+    expect(resultHost.querySelector("header")?.textContent).toContain("Harbor Lights");
     expect(resultHost.textContent).toContain("Passed");
     expect(resultHost.textContent).toContain("Harbor Lights · sent");
   });

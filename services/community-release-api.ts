@@ -78,7 +78,7 @@ export async function communityReleaseApi(
   awaitsSafe: () => Promise<boolean> = async () => false,
   /** Whether the chain has lost a post that was confirmed. */
   postLost: (preparedPost: string) => Promise<boolean> = async () => false,
-  karaoke = false,
+  karaoke: boolean | (() => Promise<boolean>) = false,
 ) {
   const room = () => mediaRoom(env.COMMUNITY_PIN_SERVICE, context.origin);
   const url = new URL(request.url),
@@ -175,13 +175,14 @@ export async function communityReleaseApi(
     const id = text(decodeURIComponent(job[1]!), 128);
     insist(/^[A-Za-z0-9:_-]+$/.test(id), "invalid_job_identity", 400);
     const detailed = read && request.headers.get("x-pirate-posting-steps") === "1";
+    const align = detailed && (typeof karaoke === "function" ? await karaoke() : karaoke);
     const owned = await env.DB.prepare(
       `SELECT j.job_id,j.submission_id,s.post_id,s.metadata_json,j.phase,j.error_code,j.attempts,j.authority_json,j.progress_json,
-        ${detailed ? postingColumns(karaoke) : ""}
+        ${detailed ? postingColumns(align) : ""}
         (SELECT p.prepared_json FROM external_operations p WHERE p.job_id=j.job_id AND p.step='publication') AS post_json,
         ${confirmedPost("j")} AS on_chain FROM publication_jobs j JOIN media_submissions s ON s.submission_id=j.submission_id WHERE j.job_id=? AND s.account_id=?`,
     )
-      .bind(...(detailed && karaoke ? [Date.now() - ALIGNMENT_RETRY_MS] : []), id, session.account_id)
+      .bind(...(align ? [Date.now() - ALIGNMENT_RETRY_MS] : []), id, session.account_id)
       .first<PostingColumns & {
         job_id: string;
         submission_id: string;

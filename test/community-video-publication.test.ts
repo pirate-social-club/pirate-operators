@@ -908,3 +908,38 @@ test(
     );
   },
 );
+
+test("retrying a failed video conversion resets the converting step start time", async (t) => {
+  const f = await fixture(t);
+  f.allowPublic();
+  f.ports.processor = {
+    async render() {
+      throw new Error("conversion failed");
+    },
+  };
+  const sealedAt = f.now();
+  const { id } = await f.reserve({
+    purpose: "public-feed",
+    publicConsent: true,
+    publicationConsent: "pirate.public-video/1",
+  });
+  await f.service.upload(id, actor, f.source);
+  const initial = await f.service.status(id, actor);
+  assert.equal(initial.steps?.[0]?.key, "converting");
+  assert.equal(initial.steps?.[0]?.startedAt, sealedAt);
+
+  await f.service.process(id).catch(() => {});
+  const failed = await f.service.status(id, actor);
+  assert.equal(failed.state, "failed");
+  assert.equal(failed.canRetry, true);
+
+  const retryAt = sealedAt + 20_000;
+  f.setNow(retryAt);
+  const retried = await f.service.retry(id, actor);
+  assert.equal(retried.state, "queued");
+  assert.deepEqual(retried.steps?.[0], {
+    key: "converting",
+    state: "current",
+    startedAt: retryAt,
+  });
+});
