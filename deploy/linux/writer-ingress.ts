@@ -55,16 +55,22 @@ export function writerSites(p: PublicIngress, w: WriterIngress, tls: string): st
 ${tls}  header -Server
 ${routes}}
 `;
+  const routes = writerRoutes(w);
+  return site(w.writerHost, routes.writer) + site(w.gatewayHost, routes.gateway);
+}
+
+export function writerRoutes(w: WriterIngress) {
   const proxy = (address: string, indent: string) => `${indent}reverse_proxy 127.0.0.1:${WRITER_PORT} {
 ${indent}  header_up X-Real-IP ${address}
 ${indent}}
 `;
-  return site(w.writerHost, `  @site remote_ip ${w.siteNetwork}
+  const writer = `  @site remote_ip ${w.siteNetwork}
   handle @site {
 ${proxy(w.siteIpv4, "    ")}  }
   handle {
 ${proxy("{remote_host}", "    ")}  }
-`) + site(w.gatewayHost, proxy("{remote_host}", "  "));
+`;
+  return { writer, gateway: proxy("{remote_host}", "  ") };
 }
 
 /** What the writer's own watch wrote down, and how long that counts. */
