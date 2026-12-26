@@ -210,8 +210,10 @@ test("ending a song during reconnect sends finish once when the new socket is re
   const h = await mounted();
   vi.useFakeTimers();
   expect(h.capture.controls.reconnect()).toBe(true);
+  await vi.advanceTimersByTimeAsync(0);
   expect(h.capture.state()?.status).toBe("reconnecting");
   await h.capture.controls.noteFinish(2000);
+  await vi.advanceTimersByTimeAsync(0);
   expect(h.capture.state()?.status).toBe("finishing");
   expect(h.sockets[0]!.sent).not.toContain(JSON.stringify({ type: "finish" }));
 

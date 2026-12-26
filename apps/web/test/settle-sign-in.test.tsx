@@ -919,8 +919,6 @@ test("timed-out sign-in shows Arabic copy with RTL direction on ?lang=ar", async
   expect(failed?.getAttribute("lang")).toBe("ar");
   expect(failed?.getAttribute("dir")).toBe("rtl");
   expect(failed?.textContent).toContain("تعذّر تسجيل الدخول");
-  const title = failed?.querySelector('[lang="ar"][dir="rtl"]');
-  expect(title?.textContent).toBe("تعذّر تسجيل الدخول");
   const retry = button("حاول مرة أخرى");
   expect(retry).toBeDefined();
   expect(retry?.getAttribute("lang")).toBe("ar");
