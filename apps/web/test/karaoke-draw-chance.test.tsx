@@ -10,6 +10,7 @@ let stop = () => {};
 afterEach(() => {
   stop();
   document.body.replaceChildren();
+  history.replaceState(null, "", "/");
 });
 
 const song = {
@@ -64,4 +65,59 @@ test.each([
   });
   if (sentence) expect(draw.textContent).toContain(sentence);
   else expect(draw.textContent).not.toContain("chance to win");
+  expect(draw.textContent).toContain("Use one wallet; a second wallet can’t claim another share.");
+  expect(draw.textContent).not.toMatch(/Megapot|ticket|prize|deadline|30 days|[0-9]:[0-9]/i);
+});
+
+test("drawing rules advise one wallet in English and Arabic before singing", async () => {
+  const en = "Use one wallet; a second wallet can’t claim another share.";
+  const ar = "استخدم محفظة واحدة؛ لا يمكن لمحفظة ثانية المطالبة بحصة أخرى.";
+  const mount = (mode: "quicknet-6343" | "megapot-ticket") => {
+    stop();
+    document.body.replaceChildren();
+    const root = document.createElement("div");
+    document.body.append(root);
+    const offer = {
+      offerId: "group_song", postId, drawingId: "34933571", ticketCount: 1, mode,
+      opensAt: Date.now() - 60_000, cutoffAt: Date.now() + 3_600_000,
+    };
+    stop = render(
+      () => (
+        <CommunityPages
+          view="song" hash={"#song-" + postId} name="Community" communityId="community"
+          feed={{ posts: [song] } as never} settling={false} busy={false} error={false}
+          study karaoke publisher={false} canSignIn rewards
+          offers={{ practiceOnly: true, offers: [offer] } as never}
+          session={{ authorId: "0x" + "d".repeat(64) } as CommunitySessionView}
+          context={() => { throw new Error("unexpected feature"); }}
+          onSignIn={vi.fn()} onSignOut={vi.fn()} onRefresh={vi.fn()}
+          onNavigate={vi.fn()} onLearningLink={vi.fn()}
+        />
+      ),
+      root,
+    );
+    return root;
+  };
+
+  // Megapot ticket terms in English.
+  const enTicket = mount("megapot-ticket");
+  expect(enTicket.querySelector("details")?.textContent).toContain(en);
+
+  // Both Karaoke draw and Megapot ticket terms in Arabic (RTL).
+  history.replaceState(null, "", "/?lang=ar");
+  const arTicket = mount("megapot-ticket");
+  const arTicketNote = arTicket.querySelector('details p[lang="ar"]');
+  expect(arTicketNote?.getAttribute("dir")).toBe("rtl");
+  expect(arTicketNote?.textContent).toBe(ar);
+
+  mount("quicknet-6343");
+  await press("Rewards, 1 activity");
+  await press("Lottery terms");
+  const arDrawNote = await vi.waitFor(() => {
+    const found = document.querySelector('section[aria-label="Karaoke draw"] p[lang="ar"]');
+    expect(found).not.toBeNull();
+    return found!;
+  });
+  expect(arDrawNote.getAttribute("dir")).toBe("rtl");
+  expect(arDrawNote.textContent).toBe(ar);
 });

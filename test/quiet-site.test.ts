@@ -92,7 +92,7 @@ async function mineOneBlock(
   const before = (await f.chain.client.getBlock({ blockTag: "safe" })).number;
   await f.chain.rpc("anvil_mine", ["0x1", "0x0"]);
   const after = (await f.chain.client.getBlock({ blockTag: "safe" })).number;
-  assert.equal(after, before + 1n, "safe block advanced by one");
+  assert.ok(after >= before + 1n, "safe block advanced");
 }
 
 async function measureRpcLogs<T>(

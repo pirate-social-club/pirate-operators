@@ -4,6 +4,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { CommunityError } from "../packages/community/common.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
+import { MediaError } from "../packages/community-media/validation.ts";
+import { Mp3WindowFailure } from "../packages/moderation/mp3-frames.ts";
 import { publicClipFeed, type PublicClipInput } from "../services/public-clips.ts";
 import { warmPublicResults } from "../services/public-result-warmup.ts";
 import { createPublicResults } from "../services/public-song-feed.ts";
@@ -192,16 +194,21 @@ test("a tick checks once, also when that check fails", async () => {
 });
 
 test("one clip's refusal or timeout leaves the other clips as they are", async () => {
-  const f = page(6);
+  const f = page(7);
   await f.ask();
   f.failing.set("clip-1", new CommunityError("video_post_unavailable", 503));
   f.failing.set("clip-2", Object.assign(new Error("The request timed out."), { name: "TimeoutError" }));
+  f.failing.set("clip-3", new MediaError("media_unavailable", 410));
+  f.failing.set("clip-4", new Mp3WindowFailure("unsupported_codec"));
+  f.failing.set("clip-5", new Error("Network connection lost."));
+  f.failing.set("clip-6", new CommunityError("public_ipfs_unavailable", 503));
   f.pass(50_000);
   await f.ask();
-  // The refused clip is gone at once, the other one keeps the proof it has.
-  assert.equal((await f.ask()).shown, 5);
-  f.pass(41_000);
+  // Real refusals (CommunityError, MediaError, deterministic Mp3WindowFailure) leave at once;
+  // timeout, dropped connection, and public_ipfs_unavailable keep their proofs for their 90 s.
   assert.equal((await f.ask()).shown, 4);
+  f.pass(41_000);
+  assert.equal((await f.ask()).shown, 1);
 });
 
 test("asking for every page size at once starts no more than two checks", async () => {
