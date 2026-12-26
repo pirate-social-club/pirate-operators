@@ -2,6 +2,8 @@ import { Match, Show, Switch } from "solid-js";
 import type { PublicLivePostView } from "../api-contract.ts";
 import { buttonVariants, cn, IconBroadcast, Spinner } from "../design-system.ts";
 import { LiveBadge, liveMinutes, livePosterClass } from "../shell/live-post-card.tsx";
+import { publicService } from "../live/member-service.ts";
+import { liveUnavailable } from "../live/unavailable.tsx";
 import { frameClass } from "./feed-skeleton.tsx";
 
 /** A broadcast in a video's place. When it ends, its replay takes that place. */
@@ -35,7 +37,7 @@ export function FeedLive(props: { live: PublicLivePostView; host?: string; commu
     >
       <div class={cn(frameClass, livePosterClass)}>
         <Show
-          when={props.live.state === "ended"}
+          when={publicService || props.live.state === "ended"}
           fallback={
             <a
               class="block size-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
@@ -51,6 +53,9 @@ export function FeedLive(props: { live: PublicLivePostView; host?: string; commu
           {info()}
           <div class="absolute inset-0 flex flex-col items-center justify-center gap-3 bg-black/65 px-6 pb-16 text-center text-white md:pb-0">
             <Switch>
+              <Match when={publicService}>
+                <h2 class="text-xl font-semibold leading-7">{liveUnavailable}</h2>
+              </Match>
               <Match when={props.live.replay === "preparing"}>
                 <Spinner class="size-14" />
                 <h2 class="text-xl font-semibold leading-7">Preparing the replay</h2>

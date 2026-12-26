@@ -1,3 +1,4 @@
+import { publicService } from "../live/member-service.ts";
 // URL-only feed surface adapted from @pirate/web-solid-ui c7cb8783,
 // patterns/engagement/vertical-feed/video-player.tsx.
 import { createEffect, createSignal, flush, onCleanup, Show, untrack } from "solid-js";
@@ -50,6 +51,7 @@ export function FeedVideoPlayer(props: Props) {
     setLoading(true);
     setFailed(false);
     video.muted = untrack(() => props.isMuted);
+    if (publicService) video.crossOrigin = "anonymous";
     video.src = url;
     video.load();
   }
