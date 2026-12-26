@@ -12,7 +12,7 @@ import {
 import { canonical as canonicalJson, object } from "../../packages/community/common.ts";
 import { hash, privateDirectory, privateFile, rawDigest } from "./backend-state.ts";
 import {
-  hnsRedirectTlsFrom, openRegularNoSymlinkFile, probeEntranceHttps, requireDestinationIdentity,
+  hnsEntranceTlsFrom, hnsRedirectTlsFrom, openRegularNoSymlinkFile, probeEntranceHttps, requireDestinationIdentity,
   validateHnsHostname, type HnsRedirectTls,
 } from "./hns-redirect-entrance.ts";
 import type { PublicIngress } from "./public-ingress.ts";
@@ -83,6 +83,17 @@ export function hasManualEntrance(p: PublicIngress) {
 
 export function manualEntrance(p: PublicIngress) {
   return p.tls?.kind === "hns-primary" ? p.tls.entrance : p.hnsRedirect;
+}
+
+/** A signed policy can describe a primary even while installation is disabled.
+ * Check its selection before using any of its files or offering another name. */
+export function policyPrimary({ ingress, origin }: Pick<Web2RuntimeBindingPolicy, "ingress" | "origin">) {
+  if (ingress?.tls?.kind !== "hns-primary") return undefined;
+  assert(origin === ingress.origin && !Object.hasOwn(ingress, "hnsRedirect") && !Object.hasOwn(ingress, "writer"),
+    "hns_primary_selection_invalid");
+  const entrance = hnsEntranceTlsFrom(ingress.tls.entrance);
+  requirePrimarySelection(ingress);
+  return entrance;
 }
 
 export function requirePrimarySelection(p: PublicIngress) {
@@ -168,6 +179,19 @@ async function openUpstreamTrust(p: PublicIngress, files: FileHandle[]) {
   const ca = await openRegularNoSymlinkFile(p.upstreamCaFile, 2 ** 20, "ingress_upstream_trust_changed");
   files.push(ca);
   assert.equal(hash(await ca.readFile()), p.upstreamCaSha256, "ingress_upstream_trust_changed");
+}
+
+/** Read only the signed leaf. This checks identity, never authority to serve it. */
+export async function verifiedPrimaryIdentity(h: HnsRedirectTls) {
+  const files: FileHandle[] = [];
+  try {
+    await readLeaf(h, files);
+    return { tlsCertSha256: h.tlsCertSha256, allowedSpkiSha256: h.allowedSpkiSha256 };
+  } catch {
+    throw new Error("hns_primary_identity_unavailable");
+  } finally {
+    await Promise.all(files.map(file => file.close()));
+  }
 }
 
 export async function verifyRedirectLeaf(h: HnsRedirectTls) {

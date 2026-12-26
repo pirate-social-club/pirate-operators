@@ -1,8 +1,11 @@
 /** Which files a community copy takes. A file that no line here names is left out
  * and listed in the result, so a new file, or a token under a new name, can never
  * get into a copy unseen. Name each file as exactly as its writer allows. */
+import assert from "node:assert/strict";
 import { access, constants, lstat, readdir } from "node:fs/promises";
-import { basename, join } from "node:path";
+import { basename, dirname, join } from "node:path";
+import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
+import { policyPrimary } from "./shared-ingress.ts";
 import type { Web2RuntimeBindingPolicy } from "./web2-runtime-binding.ts";
 
 const HEX = "(0x)?[0-9a-f]+";
@@ -166,14 +169,26 @@ export async function databaseBytes(state: string, passed: (folder: string) => v
 /** Keys among the policy's secret bindings. Any other binding stays unknown. */
 const KEY_BINDINGS = new Set(["COMMUNITY_PUBLISHER_PRIVATE_KEY", "DANCE_PUBLISHER_PRIVATE_KEY", "KARAOKE_SIGNER_PRIVATE_KEY", "PRIVATE_KEY"]);
 
+/** Only the two existing setup layouts travel in a copy. Never follow an
+ * absolute path from the old host when checking an opened copy. */
+export function primaryFolder(h: HnsRedirectTls, keys?: string) {
+  const dir = dirname(h.tlsKeyFile);
+  const folder = ["redirect", "redirects/" + h.hnsHostname].find(path => dir.endsWith("/" + path));
+  assert(folder && (!keys || dir === join(keys, folder)) &&
+    h.tlsKeyFile === join(dir, "leaf.key") && h.tlsCertFile === join(dir, "leaf.pem"),
+    "hns_primary_identity_unavailable");
+  return folder;
+}
+
 /** Files whose path only the signed policy knows: keys to take, and tokens that
  * stay out even under the name of a file that is otherwise taken. */
-export function policyFiles(policy: Pick<Web2RuntimeBindingPolicy, "graph" | "ingress" | "live" | "telegram" | "pirateNames" | "privatePractice" | "privatePracticeTemplate">) {
-  const { graph, live, telegram, pirateNames } = policy, redirect = policy.ingress?.hnsRedirect;
+export function policyFiles(policy: Pick<Web2RuntimeBindingPolicy, "origin" | "graph" | "ingress" | "live" | "telegram" | "pirateNames" | "privatePractice" | "privatePracticeTemplate">) {
+  const { graph, live, telegram, pirateNames } = policy, redirect = policy.ingress?.hnsRedirect, primary = policyPrimary(policy);
   const present = (paths: (string | undefined)[]) => [...new Set(paths.filter(path => path !== undefined))];
   const practice = [policy.privatePractice, policy.privatePracticeTemplate];
   const rewards = practice.map(row => row?.rewards).find(row => row?.drawingKeyFile && row.profile.drawingWallet);
   return {
+    ...(primary && { primary }),
     // The community can come back without these, so their absence is told and refuses nothing.
     ...(redirect && { handshake: { name: redirect.hnsHostname, key: redirect.tlsKeyFile, certificate: redirect.tlsCertFile } }),
     ...(rewards && { drawing: { key: rewards.drawingKeyFile!, wallet: rewards.profile.drawingWallet! } }),

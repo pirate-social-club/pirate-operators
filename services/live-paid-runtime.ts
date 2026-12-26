@@ -1,7 +1,8 @@
 import type { CommunityDependencies, CommunityEnv } from "./community-application.ts";
 
 import { CommunityError } from "../packages/community/common.ts";
-import { createSwarmLiveTransport, publicationConfiguration } from "./community-live-swarm.ts";
+import { invalidPaidWriter } from "./community-live-writer.ts";
+import { createSwarmLiveTransport, publicationConfiguration, type LiveConfigEnvironment } from "./community-live-swarm.ts";
 import { liveOrders, type LiveOrderQuote } from "./community-live-evidence.ts";
 import { livePaidReaders, paidLiveIssuer } from "./live-paid-readers.ts";
 import { minimumCheckoutBlocks } from "./live-order-quote.ts";
@@ -14,7 +15,7 @@ function settled<T>(result: PromiseSettledResult<T>) {
 /** Called only after the Linux Web2 deployment and its original have been checked. */
 export function withInstalledPaidLive(
   path: string,
-  env: CommunityEnv,
+  env: CommunityEnv & LiveConfigEnvironment,
   ports: CommunityDependencies,
   runtime: NonNullable<CommunityDependencies["releaseRuntime"]>,
   fetchImpl: (url: string, init: RequestInit) => Promise<Response> = fetch,
@@ -22,6 +23,13 @@ export function withInstalledPaidLive(
   if (path !== "/api/session" && !path.startsWith("/api/live/") &&
       !path.startsWith("/api/public/live/") && !path.startsWith("/api/public/live-payment/")) return ports;
   const selected = publicationConfiguration(env);
+  if ("LIVE_PRIVATE_WRITER" in env) {
+    const route = selected && "paidOwner" in selected && selected.privateWriter;
+    const deployment = ports.deployment;
+    if (!route || "LIVE_PAYMENT_STATUS" in env || deployment?.schema !== "pirate.community-deployment/2" ||
+        deployment.origin !== route.origin || deployment.directoryProfile.communityId !== route.communityId ||
+        deployment.directoryProfile.installationId !== route.installationId) invalidPaidWriter();
+  }
   if (!selected || !("paidOwner" in selected) || "LIVE_PAYMENT_STATUS" in env) return ports;
   const { paidOwner } = selected;
   const now = ports.now ?? Date.now;
@@ -33,7 +41,7 @@ export function withInstalledPaidLive(
       if (url.origin !== value || url.hostname === host) throw new Error("invalid_live_rpc_config");
       return value;
     }
-    const issuer = paidLiveIssuer(selected, fetchImpl);
+    const issuer = paidLiveIssuer(selected, selected.privateWriter?.fetch ?? fetchImpl);
     const { source, quote } = livePaidReaders({
       endpoints: [rpc(env.LIVE_PAID_RPC_A), rpc(env.LIVE_PAID_RPC_B)],
       getIssuer: issuer.getIssuer, now, fetchImpl,
@@ -89,6 +97,7 @@ export function withInstalledPaidLive(
       },
     };
   } catch {
+    if ("LIVE_PRIVATE_WRITER" in env) invalidPaidWriter();
     // Paid settings remain present. Sessions hide the host action and the
     // authenticated API refuses requests without the matching reader.
     return ports;

@@ -147,7 +147,7 @@ export class TelegramStudyService {
           // A closed lesson can keep both pointers until private history expires.
           const view = this.options.trial.get(actor, active.view.id);
           if (view.status === "active" && view.songKey === songKey)
-            return this.resume(actor, controlId);
+            return this.resume(actor, controlId, undefined, requestId);
         }
       }
       return this.options.trial.start(actor, songKey, requestId, commit);
@@ -204,6 +204,7 @@ export class TelegramStudyService {
     session: TelegramStudySession,
     controlId?: number,
     attemptId?: string,
+    songRequestId?: string,
   ) {
     const { grants, trial } = this.options, { store } = grants;
     const lesson = session.view.id, owner = actorKey(actor);
@@ -226,12 +227,12 @@ export class TelegramStudyService {
       "telegram_control_stale", 409,
     );
     if (job.state === "settling") return job;
-    const resultView = trial.apply(job);
+    const resultView = trial.apply(job, songRequestId);
     store.set(`speech-job:${job.id}`, { ...job, state: "applied", resultView, voice: null, rendered: true });
     store.delete(`return-assessed:${job.id}`);
     return this.save(actor, { ...current, actor, view: resultView });
   }
-  async resume(actor: ChatActor, controlId?: number, attemptId?: string) {
+  async resume(actor: ChatActor, controlId?: number, attemptId?: string, songRequestId?: string) {
     const grants = this.options.grants,
       session = this.session(actor);
     telegramCheck(!attemptId || session.mode === "trial", "telegram_control_stale", 409);
@@ -239,7 +240,9 @@ export class TelegramStudyService {
       await this.assertSongShown(actor, session.view.id, session.view.prompt?.line.postId);
     if (session.mode === "trial") {
       const resume = () => {
-        const view = grants.store.transaction(() => this.resumeTrial(actor, session, controlId, attemptId));
+        const view = grants.store.transaction(() =>
+          this.resumeTrial(actor, session, controlId, attemptId, songRequestId),
+        );
         // Commit any timeout reconciliation even when the retry is now stale.
         telegramCheck(view, "telegram_control_stale", 409);
         return view;

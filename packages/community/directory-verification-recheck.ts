@@ -232,6 +232,9 @@ export interface HnsTrackTarget {
   readonly validitySeconds?: bigint;
   readonly allowAutoRevoke?: boolean;
   readonly observeHns: (context: HnsProbeContext) => Promise<HnsControlProbeResult>;
+  readonly recheckAttachment?: (
+    context: HnsProbeContext, state: CommunityVerificationChainState,
+  ) => Promise<Exclude<HnsControlProbeResult, { kind: "confirmed_loss" }>>;
 }
 
 export interface CommunityRecheckTarget {
@@ -1003,14 +1006,21 @@ async function runHnsTrack(
     });
   }
 
-  const probe = await trackConfig.observeHns({
+  const context: HnsProbeContext = {
     profile,
     tld,
     registry,
     expectedNamespaceId,
     safeBlockNumber: chainState.safeBlockNumber,
     safeBlockTimestamp: now,
-  });
+  };
+  // A corroborating read can only check a current lease. Never fall back to
+  // another observer when this source is missing evidence or renewal is due.
+  const probe: HnsControlProbeResult = !trackConfig.recheckAttachment
+    ? await trackConfig.observeHns(context)
+    : needsRenewal
+      ? { kind: "unavailable", reason: "hns_current_attachment_required" }
+      : await trackConfig.recheckAttachment(context, chainState);
 
   const record = async (
     action: RecheckAction,

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
 import { createPublicClient, http, type Address } from "viem";
 import { createJSON, privateDirectory } from "./backend-state.ts";
@@ -10,7 +11,7 @@ import { returnedDatabase, type ReturnedSite } from "./community-return-finish.t
 import { copiedLearning, copiedNames, copiedSpeechUnits, returnedRedirect } from "./community-return-names.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
 import { checkReturnRelease, readReturnedPlan, type CommunityReturn, type ReturnMigrationPlan } from "./community-return-plan.ts";
-import { openSqliteD1 } from "./d1-sqlite.ts";
+import { openSqliteD1, sqliteD1 } from "./d1-sqlite.ts";
 import { canonicalDigest, readPrivateJSON, readPrivateText, signRecord, verifyRecord, type SignedRecord } from "./installed-records.ts";
 import type { HostIdentities } from "./web2-host-keys.ts";
 import { readWeb2HostIssuerPublic, withIssuerKey } from "./web2-host-issuer.ts";
@@ -38,7 +39,9 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   assert(sent.trim() === input.copySha256, "community_return_other_copy");
   const releaseNote = await copiedReleaseNote(input.opened);
   const copyReleaseState = releaseNote.state === "ok" ? undefined : releaseNote.state;
-  const db = openSqliteD1(await returnedDatabase(join(input.opened, "state/data/db")));
+  // A refused return must not switch the opened copy to WAL mode.
+  const fileToCheck = await returnedDatabase(join(input.opened, "state/data/db"));
+  const db = sqliteD1(new DatabaseSync(fileToCheck, { readOnly: true }));
   let release;
   try {
     const d1 = db as unknown as D1Database;
@@ -56,9 +59,10 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
       };
     }
   } finally { db.close(); }
-  const names = await copiedNames(input.opened), speechUnits = await copiedSpeechUnits(input.opened),
+  const names = await copiedNames(input.opened, input.serverIpv4), speechUnits = await copiedSpeechUnits(input.opened),
     learning = await copiedLearning(input.opened);
-  if (names.hns && input.hnsHostname !== undefined && input.hnsHostname !== names.hns.name) return { otherName: names.hns.name };
+  if (names.hns && !names.hns.primary && input.hnsHostname !== undefined && input.hnsHostname !== names.hns.name)
+    return { otherName: names.hns.name };
   const publicFiles = join(input.opened, "setup/public");
   const hosts = await Promise.all((await readdir(publicFiles)).filter((name) => /^host-[a-f0-9]{16}$/.test(name))
     .map(async (name) => returnedHost(await readPrivateText(join(publicFiles, name, "provision.json"), LIMIT))));
@@ -66,6 +70,13 @@ export async function placeHostReturn(input: PlaceReturn, look: Pick<OtherSite, 
   assert(host, "community_return_old_server_not_confirmed");
   const identities = await readPrivateJSON<HostIdentities>(join(publicFiles, "identities.json"));
   assert(identities.hostname === input.hostname, "community_return_other_hostname");
+  // Setup can only place redirects. Report the checked identity before any
+  // lookup, placement or key creation and leave the opened copy intact.
+  if (names.hns?.primary) {
+    assert(input.hnsHostname === undefined, "hns_primary_not_redirect");
+    assert(input.hostname === names.hns.name, "community_return_other_hostname");
+    return { primary: { name: names.hns.name, ...names.hns.primary } };
+  }
   const own = [...new Set([input.serverIpv4, ...Object.values(networkInterfaces()).flatMap((rows) => rows ?? [])
     .filter((row) => !row.internal).map((row) => row.address)])];
   const old = [...new Set(hosts.map((row) => row.dns.serverIpv4))];

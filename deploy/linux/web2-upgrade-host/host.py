@@ -322,6 +322,7 @@ class Host(Machine):
                     and row["argv"] and all(isinstance(a, str) and "\0" not in a for a in row["argv"])
                     and all(p["ip"] == "127.0.0.1" and number(p["host"], 1, 65535) and number(p["container"], 1, 65535) for p in row["ports"]))
         try:
+            require("primary" not in f["names"], "hns_primary_trust_unavailable")
             good = (f["installationId"] == self.id
                     and all(plain_path(f[k]) for k in ("service", "priorRoot", "bindingDirectory", "resourceDirectory", "stateRoot",
                                                        "databaseDirectory", "maintenanceDirectory", "socketDirectory", "controlDirectory"))

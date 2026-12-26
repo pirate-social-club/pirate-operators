@@ -163,6 +163,8 @@ const actions = {
   absent: "Check the original post and role. Do not submit another purchase.",
   prepared:
     "No dispatch recorded. Leave the original request with its publisher.",
+  refused:
+    "Storage refused this purchase. Preserve the holds and leave retry or withdrawal to the original publisher.",
   withdrawn: "Leave the existing removal workflow in control.",
   shared_root:
     "Another purchase uses this root. Preserve the holds for review.",
@@ -174,6 +176,13 @@ const actions = {
   blocked:
     "Check the stopped service, signed installation, private target, vault and journal. Preserve all holds.",
 };
+
+export function pinReconciliationReport(state: keyof typeof actions) {
+  return {
+    line: JSON.stringify({ state, next: actions[state] }),
+    exitCode: state === "confirmed" || state === "already_confirmed" ? 0 : 1,
+  };
+}
 
 if (
   process.argv[1] &&
@@ -213,7 +222,7 @@ if (
   } catch {
     state = "blocked";
   }
-  console.log(JSON.stringify({ state, next: actions[state] }));
-  process.exitCode =
-    state === "confirmed" || state === "already_confirmed" ? 0 : 1;
+  const report = pinReconciliationReport(state);
+  console.log(report.line);
+  process.exitCode = report.exitCode;
 }

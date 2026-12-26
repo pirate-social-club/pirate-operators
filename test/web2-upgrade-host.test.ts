@@ -40,6 +40,7 @@ import { dirname, join } from "node:path";
 import test, { type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { createRedirectLeaf } from "../deploy/linux/web2-host-keys.ts";
 import { signRecord } from "../deploy/linux/installed-records.ts";
 import { sshForwardingHint } from "../deploy/linux/operator-forwarding.ts";
 import { uploadsLeave } from "../packages/community-media/room.ts";
@@ -326,7 +327,7 @@ test("the service account's helper replaces whole files and follows no link", as
   assert.equal(await readFile(outside, "utf8"), "kept");
 });
 
-test("facts reports paid Live writer placement and Copy.release captures writer digests", async t => {
+async function installedSite(t: TestContext) {
   const base = await folder(t);
   await chmod(base, 0o700);
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
@@ -340,6 +341,67 @@ test("facts reports paid Live writer placement and Copy.release captures writer 
   await writeFile(admission, JSON.stringify(signed({ expiresAt: 1_900_000_000_000 })), { mode: 0o600 });
   await writeFile(original, JSON.stringify(signed({ draft: { enrollment: { communityId: "0x" + "aa".repeat(32) } } })), { mode: 0o600 });
 
+  const askFacts = async (live?: object, writerBeside = false, ingress = {}, origin = "https://community.example") => {
+    await writeFile(join(base, "service-secrets/backend.json"), JSON.stringify({
+      wizardDirectory: join(base, "wizard"),
+      controlDirectory: join(base, "control"),
+      dns: { serverIpv4: "203.0.113.10" },
+      bindingPolicy: signed({
+        installationId: "site-1", origin, generation: 1, expiresAt: 1_900_000_000_000,
+        bindingDirectory: base, currentAdmissionFile: admission,
+        graph: { releaseRoot: "/srv/old", readbackKeyFile: join(base, "sockets/readback"), stateRoots: { database: join(base, "db") } },
+        target: {
+          resourceDirectory: join(base, "res"), stateRoot: join(base, "state"), maintenanceDirectory: join(base, "maint"),
+          docker: "/usr/bin/docker", dockerSha256: "d".repeat(64),
+          containers: [{ key: "app", name: "app", user: "1000:1000", argv: ["/bin/app"], network: "net", ports: [{ ip: "127.0.0.1", host: 8080, container: 8080 }] }],
+        },
+        ingress: writerBeside ? { writer: { writerHost: "writer.example", gatewayHost: "gateway.example", siteNetwork: "172.18.0.0/16", siteIpv4: "203.0.113.10" } } : ingress,
+        ...(live ? { live } : {}),
+      }),
+    }), { mode: 0o600 });
+    const going = run(process.execPath, [join(linux, "web2-upgrade-host-facts.ts"), "facts"]);
+    going.child.stdin!.end(JSON.stringify({ current: service }));
+    return JSON.parse((await going).stdout) as Record<string, unknown>;
+  };
+
+  return { base, askFacts };
+}
+
+// A primary must never be offered another name or mistaken for the optional redirect.
+test("primary Handshake upgrade facts keep the verified name and refuse unsupported upgrades", async t => {
+  const { base, askFacts } = await installedSite(t);
+  const name = "site.hns-test", origin = "https://" + name;
+  const entrance = await createRedirectLeaf(base, name);
+  const ingress = {
+    schema: "pirate.linux-public-ingress/1", origin, upstreamServerName: name, upstream: "https://127.0.0.1:43443",
+    upstreamCaFile: "/config/root", upstreamCaSha256: "0".repeat(64), executable: "/tools/caddy", executableSha256: "1".repeat(64),
+    configurationFile: "/config/Caddyfile", dataDirectory: "/state/caddy", httpPort: 80, httpsPort: 443,
+    tls: { kind: "hns-primary", entrance },
+  };
+  const facts = (change = {}) => askFacts(undefined, false, { ...ingress, ...change }, origin);
+  assert.deepEqual((await askFacts()).names, { hns: false, ens: false });
+  assert.deepEqual((await askFacts(undefined, false, { hnsRedirect: entrance })).names, { hns: true, ens: false });
+  const primary = await facts(), { tlsCertSha256, allowedSpkiSha256 } = entrance;
+  assert.deepEqual(primary.names, { hns: true, ens: false, primary: { name, tlsCertSha256, allowedSpkiSha256 } });
+  const { stdout } = await run(python, ["-I", "-B", "-c", `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import base, host
+h = host.Host("site-1", "0" * 64)
+h.helper = lambda action, **_: json.loads(sys.argv[2])
+try: h.installed_facts("/service.json")
+except base.Stop as stop: print(stop.reason)`, parts, JSON.stringify(primary)]);
+  assert.equal(stdout.trim(), "hns_primary_trust_unavailable");
+  await assert.rejects(facts({ hnsRedirect: entrance }), /hns_primary_selection_invalid/);
+  await assert.rejects(facts({ tls: { kind: "hns-primary", entrance: { ...entrance, allowedSpkiSha256: ["0".repeat(64)] } } }),
+    /hns_primary_identity_unavailable/);
+  await rm(entrance.tlsKeyFile);
+  await assert.rejects(facts(), /hns_primary_identity_unavailable/);
+  assert.deepEqual((await askFacts(undefined, false, { hnsRedirect: entrance })).names, { hns: true, ens: false });
+});
+
+test("facts reports paid Live writer placement and Copy.release captures writer digests", async t => {
+  const { base, askFacts } = await installedSite(t);
   const paid = {
     schema: "pirate.web2-live-policy/1", enabled: true, hostWallet: "0x" + "11".repeat(20),
     swarmNodeUrl: "https://writer.example", swarmGatewayUrl: "https://gateway.example",
@@ -350,29 +412,6 @@ test("facts reports paid Live writer placement and Copy.release captures writer 
     swarmNodeUrl: "https://writer.example", swarmGatewayUrl: "https://gateway.example",
     feedKeyFile: "/run/live/feed", postageBatchId: "55".repeat(32),
   };
-  const askFacts = async (live?: object, writerBeside = false) => {
-    await writeFile(join(base, "service-secrets/backend.json"), JSON.stringify({
-      wizardDirectory: join(base, "wizard"),
-      controlDirectory: join(base, "control"),
-      dns: { serverIpv4: "203.0.113.10" },
-      bindingPolicy: signed({
-        installationId: "site-1", origin: "https://community.example", generation: 1, expiresAt: 1_900_000_000_000,
-        bindingDirectory: base, currentAdmissionFile: admission,
-        graph: { releaseRoot: "/srv/old", readbackKeyFile: join(base, "sockets/readback"), stateRoots: { database: join(base, "db") } },
-        target: {
-          resourceDirectory: join(base, "res"), stateRoot: join(base, "state"), maintenanceDirectory: join(base, "maint"),
-          docker: "/usr/bin/docker", dockerSha256: "d".repeat(64),
-          containers: [{ key: "app", name: "app", user: "1000:1000", argv: ["/bin/app"], network: "net", ports: [{ ip: "127.0.0.1", host: 8080, container: 8080 }] }],
-        },
-        ingress: writerBeside ? { writer: { writerHost: "writer.example", gatewayHost: "gateway.example", siteNetwork: "172.18.0.0/16", siteIpv4: "203.0.113.10" } } : {},
-        ...(live ? { live } : {}),
-      }),
-    }), { mode: 0o600 });
-    const going = run(process.execPath, [join(linux, "web2-upgrade-host-facts.ts"), "facts"]);
-    going.child.stdin!.end(JSON.stringify({ current: service }));
-    return JSON.parse((await going).stdout) as Record<string, unknown>;
-  };
-
   const cases: [string, object | undefined, boolean, string | null][] = [
     ["no live", undefined, false, null],
     ["fixed live", fixed, false, null],
