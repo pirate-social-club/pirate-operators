@@ -1,6 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { installAbortSignalAny } from "../src/abort-signal-any.ts";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  installAbortSignalAny,
+  installAbortSignalTimeout,
+} from "../src/abort-signal-any.ts";
+import { get } from "../src/live/api.ts";
+import { practiceReadSignal } from "../src/live/practice-read.ts";
 import { mediaClient } from "../src/media/client.ts";
 
 function trackListeners(signal: AbortSignal) {
@@ -124,5 +130,134 @@ test("AbortSignal.any stand-in installs only when missing and preserves abort se
   } finally {
     if (descriptor) Object.defineProperty(AbortSignal, "any", descriptor);
     else delete (AbortSignal as { any?: unknown }).any;
+  }
+});
+
+test("AbortSignal.timeout stand-in installs only when missing, aborts with TimeoutError, and leaves no ref'd timer", async () => {
+  const originalAny = AbortSignal.any;
+  const originalTimeout = AbortSignal.timeout;
+  const anyDescriptor = Object.getOwnPropertyDescriptor(AbortSignal, "any");
+  const timeoutDescriptor = Object.getOwnPropertyDescriptor(AbortSignal, "timeout");
+
+  // Never replaces an existing native implementation.
+  installAbortSignalTimeout();
+  assert.equal(AbortSignal.timeout, originalTimeout);
+  installAbortSignalTimeout(undefined);
+
+  delete (AbortSignal as { timeout?: unknown }).timeout;
+  try {
+    assert.equal(AbortSignal.timeout, undefined);
+    installAbortSignalTimeout();
+    assert.equal(typeof AbortSignal.timeout, "function");
+    assert.notEqual(AbortSignal.timeout, originalTimeout);
+    assert.equal(AbortSignal.any, originalAny);
+
+    for (const invalid of [
+      Number.NaN,
+      -1,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      undefined as unknown as number,
+    ]) {
+      assert.throws(() => AbortSignal.timeout(invalid), TypeError);
+    }
+
+    // Long timeouts must not hold the Node event loop open.
+    const timeoutsBefore = process
+      .getActiveResourcesInfo()
+      .filter((name) => name === "Timeout").length;
+    const long = AbortSignal.timeout(60_000);
+    assert.equal(long.aborted, false);
+    assert.equal(
+      process.getActiveResourcesInfo().filter((name) => name === "Timeout").length,
+      timeoutsBefore,
+    );
+
+    // Positive delay aborts asynchronously with a TimeoutError DOMException.
+    const short = AbortSignal.timeout(15);
+    assert.equal(short.aborted, false);
+    await assert.rejects(
+      delay(5_000, undefined, { signal: short }),
+      (error) =>
+        error instanceof Error &&
+        error.name === "AbortError" &&
+        error.cause === short.reason,
+    );
+    assert.equal(short.aborted, true);
+    assert.ok(short.reason instanceof DOMException);
+    assert.equal(short.reason.name, "TimeoutError");
+
+    // Zero delay still aborts asynchronously with TimeoutError.
+    const zero = AbortSignal.timeout(0);
+    assert.equal(zero.aborted, false);
+    await assert.rejects(delay(5_000, undefined, { signal: zero }));
+    assert.equal(zero.aborted, true);
+    assert.ok(zero.reason instanceof DOMException);
+    assert.equal(zero.reason.name, "TimeoutError");
+
+    // Both stand-ins compose cleanly when both native methods are absent.
+    delete (AbortSignal as { any?: unknown }).any;
+    installAbortSignalAny();
+    assert.notEqual(AbortSignal.any, originalAny);
+
+    const outer = new AbortController();
+    const combinedBefore = process
+      .getActiveResourcesInfo()
+      .filter((name) => name === "Timeout").length;
+    const practice = practiceReadSignal(outer.signal);
+    assert.equal(practice.aborted, false);
+    assert.equal(
+      process.getActiveResourcesInfo().filter((name) => name === "Timeout").length,
+      combinedBefore,
+    );
+    const leftReason = new Error("left-practice");
+    outer.abort(leftReason);
+    assert.equal(practice.aborted, true);
+    assert.equal(practice.reason, leftReason);
+
+    const liveOuter = new AbortController();
+    const raced = AbortSignal.any([liveOuter.signal, AbortSignal.timeout(15)]);
+    await assert.rejects(delay(5_000, undefined, { signal: raced }));
+    assert.equal(liveOuter.signal.aborted, false);
+    assert.equal(raced.aborted, true);
+    assert.ok(raced.reason instanceof DOMException);
+    assert.equal(raced.reason.name, "TimeoutError");
+
+    // Real live API caller aborts with TimeoutError when both native methods are absent.
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = ((_input, init) =>
+      new Promise<Response>((_resolve, reject) => {
+        const signal = init?.signal;
+        if (!signal) {
+          reject(new Error("missing_signal"));
+          return;
+        }
+        const failSafe = setTimeout(
+          () => reject(new Error("timeout_standin_did_not_fire")),
+          5_000,
+        );
+        const onAbort = () => {
+          clearTimeout(failSafe);
+          reject(signal.reason);
+        };
+        if (signal.aborted) onAbort();
+        else signal.addEventListener("abort", onAbort, { once: true });
+      })) as typeof fetch;
+    try {
+      const requestOuter = new AbortController();
+      await assert.rejects(
+        get("/api/feed", { timeoutMs: 15, signal: requestOuter.signal }),
+        (error) => error instanceof DOMException && error.name === "TimeoutError",
+      );
+      assert.equal(requestOuter.signal.aborted, false);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+  } finally {
+    if (anyDescriptor) Object.defineProperty(AbortSignal, "any", anyDescriptor);
+    else delete (AbortSignal as { any?: unknown }).any;
+    if (timeoutDescriptor)
+      Object.defineProperty(AbortSignal, "timeout", timeoutDescriptor);
+    else delete (AbortSignal as { timeout?: unknown }).timeout;
   }
 });
