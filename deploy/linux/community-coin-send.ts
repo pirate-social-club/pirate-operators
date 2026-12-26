@@ -1,0 +1,370 @@
+// Host-side controller and site-socket handlers for OneAtATime coin sending.
+// Kept separate from community-coin-site-handlers.ts so sending evolves cleanly
+// beside the base coin service. Only the community's own coin; never ETH, USDm, or Swap.
+import { isAddress, zeroAddress, type Address, type Hex } from "viem";
+import {
+  CommunityError,
+  exact,
+  insist,
+  object,
+} from "../../packages/community/common.ts";
+import type { CoinNetworkName } from "../../packages/community-coin/network.ts";
+import {
+  COIN_SEND_RECHECK_INTERVAL_MS,
+  CoinSendBook,
+  type CoinSendRecovery,
+  type CoinSendStatusRecovery,
+} from "../../packages/community-coin/send.ts";
+import { resolveOneAtATimeAddress } from "../../packages/community-coin/send-abi.ts";
+import type { createCoinDeliveryController } from "./community-coin-delivery.ts";
+import {
+  isCoinNetworkUnavailable,
+  type CoinProgramPort,
+} from "./community-coin-port.ts";
+import type { CoinStorageHandle } from "./community-coin-storage.ts";
+
+const LOWER_ADDRESS_RE = /^0x[0-9a-f]{40}$/;
+const BYTES32_RE = /^0x[0-9a-f]{64}$/i;
+const PRESS_RE = /^[A-Za-z0-9._:-]{1,128}$/;
+
+function requireMember(value: unknown): Address {
+  if (
+    typeof value !== "string" ||
+    !LOWER_ADDRESS_RE.test(value) ||
+    value === zeroAddress
+  ) {
+    throw new CommunityError("member_invalid", 400);
+  }
+  return value as Address;
+}
+
+function normalizeAddress(value: unknown, code = "address_invalid"): Address {
+  if (typeof value !== "string" || !isAddress(value)) {
+    throw new CommunityError(code, 400);
+  }
+  const lower = value.toLowerCase() as Address;
+  if (lower === zeroAddress) throw new CommunityError(code, 400);
+  return lower;
+}
+
+function requirePress(value: unknown): string {
+  if (typeof value !== "string" || !PRESS_RE.test(value)) {
+    throw new CommunityError("press_invalid", 400);
+  }
+  return value;
+}
+
+function requireBytes32(value: unknown, code: string): Hex {
+  if (typeof value !== "string" || !BYTES32_RE.test(value)) {
+    throw new CommunityError(code, 400);
+  }
+  return value.toLowerCase() as Hex;
+}
+
+function parseWholeCoinAmount(value: unknown): number {
+  const n =
+    typeof value === "number"
+      ? value
+      : typeof value === "string" && /^[1-9]\d*$/.test(value.trim())
+        ? Number(value.trim())
+        : NaN;
+  if (!Number.isSafeInteger(n) || n < 1) {
+    throw new CommunityError("amount_invalid", 400);
+  }
+  return n;
+}
+
+function parsePressRecovery(raw: unknown): CoinSendRecovery {
+  const rec = object(raw);
+  exact(rec, ["what", "before", "until"]);
+  const what = requireBytes32(rec.what, "invalid_json");
+  const before = requireBytes32(rec.before, "invalid_json");
+  insist(
+    typeof rec.until === "number" &&
+      Number.isSafeInteger(rec.until) &&
+      rec.until >= 1,
+    "invalid_json",
+    400,
+  );
+  return { what, before, until: rec.until as number };
+}
+
+function parseStatusRecovery(raw: unknown): CoinSendStatusRecovery {
+  const rec = object(raw);
+  exact(rec, ["to", "amount", "what", "before", "until"]);
+  const to = normalizeAddress(rec.to);
+  const amount = parseWholeCoinAmount(rec.amount);
+  const what = requireBytes32(rec.what, "invalid_json");
+  const before = requireBytes32(rec.before, "invalid_json");
+  insist(
+    typeof rec.until === "number" &&
+      Number.isSafeInteger(rec.until) &&
+      rec.until >= 1,
+    "invalid_json",
+    400,
+  );
+  return { to, amount, what, before, until: rec.until as number };
+}
+
+export interface CoinSendSession {
+  storage: CoinStorageHandle;
+  program: CoinProgramPort;
+}
+
+export interface CoinSendControllerInputs {
+  readonly network: CoinNetworkName;
+  readonly chainId: number;
+  readonly communityId: Hex;
+  readonly clock: () => number;
+  readonly isClosed: () => boolean;
+  readonly enqueue: <T>(fn: () => Promise<T>) => Promise<T>;
+  readonly existingSession: () => Promise<CoinSendSession | null>;
+  readonly delivery: ReturnType<typeof createCoinDeliveryController>;
+  readonly oneAtATimeAddress?: Address;
+  readonly recheckIntervalMs?: number;
+}
+
+export interface CoinSendController {
+  handleSitePost(
+    pathname: string,
+    body: Record<string, unknown>,
+  ): Promise<Record<string, unknown> | null>;
+  recheckOnView(
+    storage: CoinStorageHandle,
+    program: CoinProgramPort,
+    member: Address,
+    wallet: Address,
+  ): Promise<void>;
+  recheckAllNow(): Promise<number>;
+  startPeriodicRecheck(): void;
+  stop(): void;
+  waitForIdle(): Promise<void>;
+}
+
+/** Coordinates OneAtATime member coin sends, on-view re-checking, and the
+ * five-minute background re-check loop until results rest on a finalized block. */
+export function createCoinSendController(
+  input: CoinSendControllerInputs,
+): CoinSendController {
+  const communityId = input.communityId.toLowerCase() as Hex;
+  const intervalMs = input.recheckIntervalMs ?? COIN_SEND_RECHECK_INTERVAL_MS;
+
+  let cachedBook: {
+    db: CoinStorageHandle["db"];
+    coin: Address;
+    contract: Address;
+    book: CoinSendBook;
+  } | null = null;
+  let timer: ReturnType<typeof setInterval> | null = null;
+  let activeRecheck: Promise<unknown> | null = null;
+
+  function openBook(
+    storage: CoinStorageHandle,
+    program: CoinProgramPort,
+  ): CoinSendBook {
+    const coin = program.coin();
+    if (coin?.state !== "live") {
+      throw new CommunityError("coin_not_live", 409);
+    }
+    const sendChain = program.sendChain;
+    if (!sendChain) {
+      throw new CommunityError("coin_unavailable", 503);
+    }
+    const contract = resolveOneAtATimeAddress(
+      input.network,
+      input.chainId,
+      input.oneAtATimeAddress ?? program.oneAtATimeAddress,
+    );
+    const coinAddr = coin.coin.toLowerCase() as Address;
+    if (
+      cachedBook &&
+      cachedBook.db === storage.db &&
+      cachedBook.coin === coinAddr &&
+      cachedBook.contract === contract
+    ) {
+      return cachedBook.book;
+    }
+    const book = new CoinSendBook(storage.db, {
+      chainId: input.chainId,
+      communityId,
+      contract,
+      coin: coinAddr,
+      chain: sendChain,
+      clock: input.clock,
+    });
+    cachedBook = { db: storage.db, coin: coinAddr, contract, book };
+    return book;
+  }
+
+  async function runPeriodicTick(): Promise<number> {
+    if (input.isClosed()) return 0;
+    const session = await input.existingSession().catch(() => null);
+    if (!session || session.program.coin()?.state !== "live") return 0;
+    if (!session.program.sendChain) return 0;
+    const book = openBook(session.storage, session.program);
+    // Avoid entering the queue or making any RPC call when nothing waits on finality.
+    if (!book.hasUnfinalized()) return 0;
+    return await input.enqueue(async () => {
+      if (input.isClosed()) return 0;
+      const fresh = await input.existingSession();
+      if (!fresh || fresh.program.coin()?.state !== "live") return 0;
+      const activeBook = openBook(fresh.storage, fresh.program);
+      if (!activeBook.hasUnfinalized()) return 0;
+      return await activeBook.recheckAllUnfinalized();
+    });
+  }
+
+  function startPeriodicRecheck(): void {
+    if (timer !== null || input.isClosed() || intervalMs <= 0) return;
+    timer = setInterval(() => {
+      if (input.isClosed() || activeRecheck) return;
+      activeRecheck = runPeriodicTick()
+        .catch(() => 0)
+        .finally(() => {
+          activeRecheck = null;
+        });
+    }, intervalMs);
+    timer.unref?.();
+  }
+
+  function stop(): void {
+    if (timer !== null) {
+      clearInterval(timer);
+      timer = null;
+    }
+    cachedBook = null;
+  }
+
+  return {
+    async handleSitePost(pathname, body) {
+      if (pathname === "/v1/coin-send/press") {
+        const allowed = [
+          "communityId",
+          "member",
+          "wallet",
+          "press",
+          "to",
+          "amount",
+          "seen",
+        ];
+        if (Object.hasOwn(body, "recovery")) allowed.push("recovery");
+        exact(body, allowed);
+        const member = requireMember(body.member);
+        const wallet = normalizeAddress(body.wallet);
+        const press = requirePress(body.press);
+        const to = normalizeAddress(body.to);
+        if (to === wallet) throw new CommunityError("address_invalid", 400);
+        const amount = parseWholeCoinAmount(body.amount);
+        const seen = requireBytes32(body.seen, "seen_invalid");
+        const recovery =
+          body.recovery === undefined
+            ? undefined
+            : parsePressRecovery(body.recovery);
+
+        const record = await input.enqueue(async () => {
+          const session = await input.existingSession();
+          if (!session || session.program.coin()?.state !== "live") {
+            throw new CommunityError("coin_not_live", 409);
+          }
+          const { storage, program } = session;
+          const book = openBook(storage, program);
+          return await book.press(
+            {
+              member,
+              wallet,
+              press,
+              to,
+              amount,
+              seen,
+              ...(recovery ? { recovery } : {}),
+            },
+            async (m, w, coinAmount) => {
+              const already = await program.onChainCoinBalance(w);
+              if (already >= coinAmount) return false;
+              const checked = program.checkedWallet(m);
+              if (!checked) throw new CommunityError("palm_scan_needed", 409);
+              if (checked.toLowerCase() !== w) {
+                throw new CommunityError("wallet_changed", 409);
+              }
+              await input.delivery.bringOnChain(
+                storage,
+                program,
+                m,
+                w,
+                coinAmount,
+              );
+              return true;
+            },
+          );
+        });
+        return record as unknown as Record<string, unknown>;
+      }
+
+      if (pathname === "/v1/coin-send/status") {
+        const allowed = ["communityId", "member", "wallet"];
+        if (Object.hasOwn(body, "press")) allowed.push("press");
+        if (Object.hasOwn(body, "recovery")) allowed.push("recovery");
+        exact(body, allowed);
+        const member = requireMember(body.member);
+        const wallet = normalizeAddress(body.wallet);
+        const press =
+          body.press === undefined ? undefined : requirePress(body.press);
+        const recovery =
+          body.recovery === undefined
+            ? undefined
+            : parseStatusRecovery(body.recovery);
+        if (recovery && !press) {
+          throw new CommunityError("press_invalid", 400);
+        }
+
+        const view = await input.enqueue(async () => {
+          const session = await input.existingSession();
+          if (!session || session.program.coin()?.state !== "live") {
+            throw new CommunityError("coin_not_live", 409);
+          }
+          const book = openBook(session.storage, session.program);
+          return await book.status({
+            member,
+            wallet,
+            ...(press ? { press } : {}),
+            ...(recovery ? { recovery } : {}),
+          });
+        });
+        return view as unknown as Record<string, unknown>;
+      }
+
+      return null;
+    },
+
+    async recheckOnView(storage, program, member, wallet) {
+      if (input.isClosed() || !program.sendChain) return;
+      if (program.coin()?.state !== "live") return;
+      const book = openBook(storage, program);
+      if (!book.hasUnfinalized(member, wallet)) return;
+      try {
+        await input.enqueue(async () => {
+          if (input.isClosed()) return;
+          const active = openBook(storage, program);
+          if (!active.hasUnfinalized(member, wallet)) return;
+          await active.recheckUnfinalizedFor(member, wallet);
+        });
+      } catch (error) {
+        if (!isCoinNetworkUnavailable(error)) {
+          // Never degrade member/view when shutdown is starting either.
+          if (input.isClosed()) return;
+          throw error;
+        }
+      }
+    },
+
+    async recheckAllNow() {
+      return await runPeriodicTick();
+    },
+
+    startPeriodicRecheck,
+    stop,
+    async waitForIdle() {
+      await activeRecheck?.catch(() => {});
+    },
+  };
+}

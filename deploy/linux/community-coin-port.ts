@@ -15,6 +15,7 @@ import type {
   Shown,
 } from "../../packages/community-coin/ledger.ts";
 import type { CoinNetworkName } from "../../packages/community-coin/network.ts";
+import type { CoinSendChain } from "../../packages/community-coin/send.ts";
 import type {
   CoinDeliverySummary,
   CoinSkippedInput,
@@ -59,6 +60,8 @@ export interface CoinMemberChainView {
 }
 
 export interface CoinProgramPort {
+  readonly sendChain?: CoinSendChain;
+  readonly oneAtATimeAddress?: Address;
   coin(): Attempt | Coin | null;
   draft(): Setup | null;
   rules(): readonly Rules[];
@@ -287,6 +290,9 @@ const STATUS_400 = new Set([
   "address_invalid",
   "subject_hash_invalid",
   "swap_too_small",
+  "press_invalid",
+  "seen_invalid",
+  "send_fingerprint_mismatch",
 ]);
 
 const STATUS_409 = new Set([
@@ -305,6 +311,9 @@ const STATUS_409 = new Set([
   "price_changed",
   "rest_later",
   "send_taken",
+  "payment_open",
+  "payment_unseen",
+  "press_mismatch",
 ]);
 
 const STATUS_503 = new Set([
@@ -359,7 +368,17 @@ export function classifyCoinError(error: unknown): {
     };
   }
   if (error instanceof CommunityError) {
-    return { status: error.status, body: { error: error.code } };
+    const detail =
+      "detail" in error &&
+      error.detail &&
+      typeof error.detail === "object" &&
+      !Array.isArray(error.detail)
+        ? (error.detail as Record<string, unknown>)
+        : undefined;
+    return {
+      status: error.status,
+      body: { error: error.code, ...(detail ?? {}) },
+    };
   }
   const message =
     error instanceof Error

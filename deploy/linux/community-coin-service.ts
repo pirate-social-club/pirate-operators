@@ -32,6 +32,10 @@ import {
   createCommunityCoinSiteDispatcher,
   resolveLearningTime,
 } from "./community-coin-site-handlers.ts";
+import {
+  createCoinSendController,
+  type CoinSendController,
+} from "./community-coin-send.ts";
 import type { CoinStorageHandle } from "./community-coin-storage.ts";
 
 export {
@@ -104,6 +108,10 @@ export interface CommunityCoinServiceInputs {
   }) => Promise<{ status: "confirmed" | "not_found"; txHash?: Hex }>;
   /** Optional lease guard checked before mutating/signing operations. */
   assertHeld?: () => Promise<void> | void;
+  /** Optional OneAtATime contract override (local tests only). */
+  oneAtATimeAddress?: Address;
+  /** Optional interval for periodic unfinalized send re-checks (defaults to 5 min). */
+  sendRecheckIntervalMs?: number;
 }
 
 /** Host-side community coin service: orchestrates the single writer, waiting
@@ -120,10 +128,12 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   let startedCatchUp = false;
   let activeCatchUp: Promise<void> | null = null;
   let closed = false;
+  let coinSend: CoinSendController | null = null;
   const shutdownController = new AbortController();
 
   const beginShutdown = () => {
     closed = true;
+    coinSend?.stop();
     if (!shutdownController.signal.aborted) {
       shutdownController.abort(
         new CoinDeliveryAbortError("coin_stopping", 503),
@@ -155,8 +165,10 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   };
 
   function maybeStartCatchUp(program: CoinProgramPort) {
-    if (startedCatchUp || closed) return;
+    if (closed) return;
     if (program.coin()?.state !== "live") return;
+    coinSend?.startPeriodicRecheck();
+    if (startedCatchUp) return;
     startedCatchUp = true;
     // Call catchUp() once at start and let it fail quietly; any later payment
     // or balance read awaits it and retries automatically if it failed.
@@ -210,6 +222,24 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     return bindSession(storage);
   }
 
+  const sendController = createCoinSendController({
+    network: input.network,
+    chainId: input.chainId,
+    communityId,
+    clock,
+    isClosed: () => closed,
+    enqueue,
+    existingSession,
+    delivery,
+    ...(input.oneAtATimeAddress
+      ? { oneAtATimeAddress: input.oneAtATimeAddress }
+      : {}),
+    ...(input.sendRecheckIntervalMs !== undefined
+      ? { recheckIntervalMs: input.sendRecheckIntervalMs }
+      : {}),
+  });
+  coinSend = sendController;
+
   const dispatch = createCommunityCoinSiteDispatcher({
     network: input.network,
     chainId: input.chainId,
@@ -219,6 +249,7 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
     enqueue,
     existingSession,
     delivery,
+    coinSend: sendController,
     ...(input.prepareStandaloneSend
       ? { prepareStandaloneSend: input.prepareStandaloneSend }
       : {}),
@@ -266,6 +297,7 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
         await Promise.race([
           Promise.all([
             delivery.waitForIdle(),
+            sendController.waitForIdle(),
             activeCatchUp?.catch(() => {}) ?? Promise.resolve(),
             queue.catch(() => {}),
           ]),

@@ -61,6 +61,8 @@ export interface CommunityPackageCoin {
   listenSocket?: typeof listenCommunityCoin;
   socketRetryInitialMs?: number;
   socketRetryMaxMs?: number;
+  oneAtATimeAddress?: Address;
+  sendRecheckIntervalMs?: number;
 }
 
 export interface OpenedCommunityCoin {
@@ -180,6 +182,9 @@ export async function openInstalledCommunityCoin(
         beforeSend: hooks.beforeSend,
         ...(hooks.shutdownSignal
           ? { shutdownSignal: hooks.shutdownSignal }
+          : {}),
+        ...(coin.oneAtATimeAddress
+          ? { oneAtATimeAddress: coin.oneAtATimeAddress }
           : {}),
       }));
 
@@ -312,6 +317,12 @@ export async function openInstalledCommunityCoin(
       coin.estimateWithoutStorage ??
       ((dollars, perDay, streak) =>
         createCoinEstimator(net, getChain())(dollars, perDay, streak)),
+    ...(coin.oneAtATimeAddress
+      ? { oneAtATimeAddress: coin.oneAtATimeAddress }
+      : {}),
+    ...(coin.sendRecheckIntervalMs !== undefined
+      ? { sendRecheckIntervalMs: coin.sendRecheckIntervalMs }
+      : {}),
   });
 
   // Always attempt to bind the Unix socket on an eligible site so the Worker

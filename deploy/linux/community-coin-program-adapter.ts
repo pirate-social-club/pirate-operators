@@ -31,6 +31,10 @@ import {
   type Network,
 } from "../../packages/community-coin/network.ts";
 import {
+  createViemCoinSendChain,
+  type CoinSendChain,
+} from "../../packages/community-coin/send.ts";
+import {
   CoinCodedError,
   CoinDeliveryAbortError,
   type CoinProgramPort,
@@ -391,6 +395,8 @@ export interface CoinProgramAdapterOptions {
   server?: WalletClient;
   beforeSend?: () => Promise<void>;
   shutdownSignal?: AbortSignal;
+  sendChain?: CoinSendChain;
+  oneAtATimeAddress?: Address;
 }
 
 /** Real CoinProgramPort backed by packages/community-coin/{coin,chain,ledger,days}.ts. */
@@ -437,8 +443,14 @@ export function createCoinProgramAdapter(
     };
   }
   const estimateFn = createCoinEstimator(net, chain);
+  const sendChain =
+    options.sendChain ?? createViemCoinSendChain(chain.read, net.chainId);
 
   return {
+    sendChain,
+    ...(options.oneAtATimeAddress
+      ? { oneAtATimeAddress: options.oneAtATimeAddress }
+      : {}),
     coin: () => community.coin(),
     draft: () => community.draft(),
     rules: () => community.ledger.rules(),

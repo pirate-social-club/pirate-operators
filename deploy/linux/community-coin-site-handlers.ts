@@ -22,6 +22,7 @@ import {
   type CoinToken,
 } from "./community-coin-port.ts";
 import { parseDecimalWei } from "./community-coin-program-adapter.ts";
+import type { CoinSendController } from "./community-coin-send.ts";
 import type { CoinStorageHandle } from "./community-coin-storage.ts";
 
 export const COIN_MAX_FUTURE_SKEW_SECONDS = 600;
@@ -137,6 +138,7 @@ export interface CoinSiteHandlersInputs {
   enqueue: <T>(fn: () => Promise<T>) => Promise<T>;
   existingSession: () => Promise<CoinSiteSession | null>;
   delivery: ReturnType<typeof createCoinDeliveryController>;
+  coinSend?: CoinSendController;
   prepareStandaloneSend?: (
     token: "usdm" | "eth",
     to: Address,
@@ -337,6 +339,11 @@ export function createCommunityCoinSiteDispatcher(
         const checkedWallet = program.checkedWallet(member);
         const scanned = checkedWallet !== null;
         const history = program.history(member);
+
+        // Re-check any unfinalized coin sends for this member on view.
+        if (input.coinSend) {
+          await input.coinSend.recheckOnView(storage, program, member, wallet);
+        }
 
         // Always answer what is stored locally; degrade chain fields to null
         // when the network does not answer in time or comparison fails.
@@ -716,6 +723,13 @@ export function createCommunityCoinSiteDispatcher(
           ...(priorEthWei !== undefined ? { priorEthWei } : {}),
         });
         return Response.json(outcome, { status: 200, headers: noStore });
+      }
+
+      if (url.pathname.startsWith("/v1/coin-send/") && input.coinSend) {
+        const handled = await input.coinSend.handleSitePost(url.pathname, body);
+        if (handled !== null) {
+          return Response.json(handled, { status: 200, headers: noStore });
+        }
       }
 
       if (url.pathname === "/v1/delivery/run") {
