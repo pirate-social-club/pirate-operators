@@ -314,6 +314,8 @@ function waitsOnPermission(
  * provider or synthesized receipt. */
 export class CommunitySongController {
   private record: CommunitySongDraft | null = null;
+  // Keep the other version for comparison only, until this copy is replaced.
+  private conflict?: { song: CommunitySongDraft; prompted: boolean };
   private verifiedJobId?: string;
   private busy = false;
   private generation = 0;
@@ -358,13 +360,14 @@ export class CommunitySongController {
   }
   private async save(next: CommunitySongDraft) {
     await this.store.save(next);
+    this.conflict = undefined;
     this.record = next;
     if (this.owner.active() && this.operationGeneration === this.generation)
       this.changed(next);
   }
   private async exclusive<T>(
     work: () => Promise<T>,
-    check?: (saved: CommunitySongDraft) => Promise<void>,
+    check?: (saved: CommunitySongDraft | null) => Promise<"keep editing" | void>,
   ) {
     if (this.busy) throw new Error("A release step is already in progress.");
     this.busy = true;
@@ -375,11 +378,13 @@ export class CommunitySongController {
         // Loading the slot does not make it this form's song. Check it under
         // the lock before either the form or the job observer can see it.
         const saved = await this.store.load();
-        if (saved) {
-          await this.validate(saved);
-          await check?.(saved);
-        }
+        if (saved) await this.validate(saved);
+        const decision = await check?.(saved);
         this.assertActive();
+        // A confirmed new post saves directly from the open editing form.
+        // Announcing an empty slot first would erase the form before that save.
+        if (decision === "keep editing") return await work();
+        this.conflict = undefined;
         this.record = saved;
         this.changed(saved);
         this.assertActive();
@@ -822,8 +827,11 @@ export class CommunitySongController {
   ) {
     const held = this.record;
     let cover: SavedCover | undefined;
-    const check = async (saved: CommunitySongDraft) => {
-      if (!input || (saved.editing && held?.requestId === saved.requestId)) return;
+    const check = async (current: CommunitySongDraft | null) => {
+      const editing = step === "post" && held?.editing;
+      const conflict = editing ? this.conflict : undefined;
+      const saved = current ?? conflict?.song;
+      if (!input || !saved || (saved.editing && held?.requestId === saved.requestId)) return;
       const next = await this.capture(input, saved.body.rating);
       cover = await savedCover(saved.cover, input.cover, input.coverSource);
       // Prepare can replace a refused cover. Post can also change the cover
@@ -838,10 +846,22 @@ export class CommunitySongController {
         next.hashes.vocals !== saved.hashes.vocals ||
         (input.artist?.trim() ?? "") !== (saved.artist?.name ?? "") ||
         (!canChangeCover && cover !== saved.cover)
-      )
+      ) {
+        this.assertActive();
+        if (!current && conflict) {
+          // A missing slot alone is never consent to recreate a draft. Check
+          // again on the next Post in case the author reverted to that song.
+          if (conflict.prompted) return "keep editing" as const;
+          conflict.prompted = true;
+          throw new SongFormError(
+            "The saved copy is gone. Your edits are only in this tab. Review them and press Post again to publish as a new song.",
+          );
+        }
+        if (editing) this.conflict = { song: saved, prompted: false };
         throw new SongFormError(
           "A different song or version is saved in another tab. Keep this tab open. Finish and close the saved song there, then press Post here.",
         );
+      }
     };
     return this.exclusive(async () => {
       if (held && !this.record) throw new SavedCopyGone();
