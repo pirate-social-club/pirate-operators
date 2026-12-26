@@ -375,6 +375,11 @@ async function returnPublished(t: TestContext, change: typeof returns[number]) {
     if (!explicit) assert.equal(saved.createdIpns, providerKey);
     if (change === "pending") assert(saved.pendingWrite);
     calls.length = 0;
+    if (change === "old digest") {
+      // Valid signature and identical body, but these bytes never pinned the publication.
+      await writeFile(file, (await readFile(file, "utf8")) + " ");
+      old = await policy(file, 0);
+    }
     if (change === "old signature") old.signature = "A".repeat(86);
     await put(at("state/service/service-secrets/backend.json"), { bindingPolicy: old, ensMirrorAdmissionFile: file });
     await put(at("state/service/web2-local-installation.json"), { release: await sign(bootstrap) });
@@ -385,13 +390,6 @@ async function returnPublished(t: TestContext, change: typeof returns[number]) {
       return;
     }
     const names = await copiedNames(opened);
-    if (change === "old digest") {
-      // Valid signature and identical body, but these bytes never pinned the publication.
-      const copied = join(opened, "keys/ens", dirname(file).split("/").at(-1)!, "admission.json");
-      await writeFile(copied, (await readFile(copied, "utf8")) + " ");
-      await put(join(opened, "state/service/service-secrets/backend.json"), { ensMirrorAdmissionFile: file,
-        bindingPolicy: await sign({ ...old.body, ensMirrorAdmissionSha256: hash(await readFile(copied)) }) });
-    }
     const { choice } = await setup(at("run"), { names });
     assert.deepEqual(choice.ensKey, { label, ipns: providerKey });
     for (const path of ["state/maintenance", "state/data", "state/plans", "state/service", "state/wizard", "keys", "setup/public"])
