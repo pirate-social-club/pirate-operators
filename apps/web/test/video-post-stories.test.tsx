@@ -835,7 +835,8 @@ function jsdomPhonePorts(
         aligned: true,
       }),
       inspectFile: async (file) => file,
-      measureDuration: async () => 12_000,
+      // A take covers the whole part of the song (15 s) and a little more, or Post stays off.
+      measureDuration: async () => 15_100,
     },
     ...overrides,
   };
