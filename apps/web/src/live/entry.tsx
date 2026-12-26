@@ -31,6 +31,7 @@ import { pauseMedia } from "../shell/player/media-state.ts";
 import { ErrorState } from "../ui/error-state.tsx";
 import { CouldNotLoad, CouldNotRefresh, NotOpenYet } from "../ui/page-states.tsx";
 import { sameValues } from "./same-values.ts";
+import { liveUnavailable, UnavailablePage } from "./unavailable.tsx";
 import { GateState } from "./gate-state.tsx";
 import { pageGate, type PageRoute } from "./page-state.ts";
 import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
@@ -244,6 +245,7 @@ function studyAvailable(
 export function App(props: { integrations?: ShellIntegrations } = {}) {
   const slug = /^\/posts\/([a-z0-9][a-z0-9-]{1,80})\/?$/.exec(location.pathname)?.[1];
   if (slug) {
+    if (publicService) return <UnavailablePage title={liveUnavailable} />;
     return (
       <DeferredFeatureBoundary
         feature="Live watch"
@@ -535,6 +537,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   // A changed route disposes the old order and wallet listeners. Who is signed
   // in to the site does not matter here: the payer has a session of their own.
   const paymentPage = createMemo(() => {
+    if (publicService) return null;
     const route = fragment(), community = boot()?.communityId;
     return location.pathname === "/" && /^#\/live-(?:invite|payment)\/[a-f0-9]{64}$/.test(route) &&
       community && sessionReady() ? {route, community} : null;
@@ -968,7 +971,6 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const publicLinkedSong = () => {
     const postId = publicService && unlistedPostId();
     if (!postId) return;
-    if (listedBroadcast(postId)) return { state: "failed" as const };
     if (songLookup()?.postId === postId) return linkedSong();
     // A new fragment can render before its lookup effect runs.
     return notSongs.has(postId) ? undefined : { state: "reading" as const };
@@ -2172,7 +2174,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   else if (opening()) early(learningPages);
   else if (location.pathname === "/") {
     if (
-      publicProfileAuthor(fragment()) ||
+      (!publicService && publicProfileAuthor(fragment())) ||
       view() === "account" ||
       view() === "settings"
     )
@@ -2235,7 +2237,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       liveDueAt = liveMissingUntil;
       return;
     }
-    if (!liveReadOpen && performance.now() >= liveDueAt) void readLive();
+    if (!publicService && !liveReadOpen && performance.now() >= liveDueAt) void readLive();
     if (
       feedReadsOpen > 0 ||
       (!feedLeft && (bootPending() || performance.now() < feedDueAt))
@@ -3830,13 +3832,27 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       </SongPlaybackProvider>
     </CommunityAppShell>
   );
-  return (
+  // Only the batched author labels support anonymous cross-origin reads.
+  // Resolve unsupported links before mounting their pages, even during boot.
+  const unavailable = () => {
+    const route = gateRoute();
+    if (route === "author") return "Profiles are unavailable on this site";
+    if (route === "order") return liveUnavailable;
+    const postId = unlistedPostId();
+    if (postId && listedBroadcast(postId)) return liveUnavailable;
+  };
+  const community = () => (
     <Show when={!notOpen()} fallback={
       <NotOpenYet slow={notOpenSlow()} checking={publicRefreshing()} onCheck={() => void refresh()} />
     }>
       {appShell()}
     </Show>
   );
+  return publicService ? (
+    <Show when={unavailable()} fallback={community()}>
+      {(title) => <UnavailablePage title={title()} />}
+    </Show>
+  ) : community();
 }
 
 // Keep the browser from requesting install icons before the service is known.

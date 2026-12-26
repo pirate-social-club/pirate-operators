@@ -14,7 +14,7 @@ const client = "/.well-known/pirate-client.json";
 const identity = "/.well-known/pirate-community.json";
 const publicReads = new Set([
   client, identity, "/api/public/community", "/api/capabilities/opening", "/api/capabilities",
-  "/api/feed", "/api/live/posts", "/api/media/feed",
+  "/api/feed", "/api/media/feed",
 ]);
 
 function publicRead(path: string) {

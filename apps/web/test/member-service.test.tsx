@@ -81,6 +81,8 @@ test("an alternate gets no private reads, writes, disguised paths or private hea
   const file = new File([], "empty");
   for (const path of [
     "/api/session", "/api/profile/owner", "/api/rewards/wallet", "/api/public/unknown",
+    `/api/public/authors/${postId}`, `/api/public/authors/${postId}/activity?limit=20`,
+    "/api/live/posts", `/api/live/payer/live-invite/${postId.slice(2)}`, "/api/public/live-post/open-broadcast",
     "/api/feed?extra", "/api/media/feed?cursor=one&extra", "/api/public/posts/../session",
     "/app/assets/code.js", "/#song-" + postId, "//other.invalid/api/feed", service + "/api/feed",
   ]) await expect(get(path)).rejects.toThrow();

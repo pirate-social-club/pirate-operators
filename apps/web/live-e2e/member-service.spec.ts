@@ -1,4 +1,4 @@
-import { expect, test } from "@playwright/test";
+import { expect, test, type Locator, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
 import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
 import { latch } from "../test/media-community-shell-fixture.ts";
@@ -27,28 +27,50 @@ const songAuthor = profile(catalogAuthorId, "Song author");
 const broadcastId = "0x" + "bc".repeat(32);
 const otherId = "0x" + "de".repeat(32);
 const otherDetail = "/api/public/posts/" + otherId;
+const invite = "a1".repeat(32), payment = "b2".repeat(32);
+const liveUnavailable = "Live is unavailable on this site";
+const profileUnavailable = "Profiles are unavailable on this site";
+
+async function unavailable(tab: Page, heading: string) {
+  await expect(tab.getByRole("heading", { name: heading, exact: true })).toBeVisible();
+  await expect(tab.getByRole("button", { name: "Try again" })).toHaveCount(0);
+  await expect(tab.locator("[data-live-watch]")).toHaveCount(0);
+  const back = tab.getByRole("link", { name: "Back to community" });
+  await expect(back).toHaveAttribute("href", "/#/community");
+  return back;
+}
+
 const opening = ["/.well-known/pirate-client.json", "/api/public/community", "/api/capabilities/opening", "/api/media/feed"];
 
 for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "early"], [alternate, "entry"]] as const) {
   test(`built member page, ${service === site ? "default" : "separate"} service, ${first} first`, async ({ page }) => {
     const html = await readFile("dist/live/index.html", "utf8");
     const requests: string[] = [], assets: string[] = [], ranges: string[] = [];
-    const held = latch();
-    const waiting = latch();
+    const context = page.context();
+    let held = latch(), waiting = latch(), configRead = latch();
     const releaseSong = latch();
     const staticReads: string[] = [], imageReads: string[] = [];
     const failVideoAvatar = service === site && first === "entry";
     const png = await page.evaluate(() => document.createElement("canvas").toDataURL().split(",")[1]!);
     const broadcast = {
       schema: "pirate.community-live-post/1", postId: broadcastId, title: "Listed replay",
-      slug: "listed-replay", postUrl: "/posts/listed-replay/", state: "ended", replay: "preparing",
+      slug: "listed-replay", postUrl: "/posts/listed-replay/", state: "ended",
       startedAtMs: 1, endedAtMs: 2, replayUntilMs: Date.now() + 60_000,
     };
+    const onAir = {
+      schema: broadcast.schema, postId: "0x" + "cd".repeat(32), title: "Open broadcast",
+      slug: "open-broadcast", postUrl: "/posts/open-broadcast/", state: "live",
+      startedAtMs: Date.now(), replayUntilMs: broadcast.replayUntilMs,
+    };
+    let showLive = false;
     let otherReads = 0;
     const tone = wav();
     const clip = await readFile("node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/fixtures/clip-1.mp4");
     // A failed image may already have disappeared by the time we inspect the player.
-    page.on("request", (request) => {
+    const leaks: string[] = [];
+    context.on("request", (request) => {
+      const wire = [request.url(), request.postData(), ...Object.values(request.headers())].join(" ");
+      if (wire.includes(invite) || wire.includes(payment)) leaks.push(request.resourceType());
       const { origin, pathname, search } = new URL(request.url());
       if (request.resourceType() === "image" && pathname.startsWith("/api/"))
         imageReads.push(pathname + search);
@@ -56,10 +78,10 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
           (pathname.startsWith("/api/") || pathname.startsWith("/.well-known/")))
         staticReads.push(pathname + search);
     });
-    await page.route("**/*", async (route) => {
+    await context.route("**/*", async (route) => {
       const request = route.request();
       const { origin, pathname: path } = new URL(request.url());
-      if (origin === site && path === "/")
+      if (origin === site && (path === "/" || path === onAir.postUrl))
         return route.fulfill({
           contentType: "text/html",
           body: service === site ? html : html.replace("<html ", `<html data-community-service="${service}" `),
@@ -74,6 +96,7 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
         return route.fulfill({ path: "dist/live" + path });
       }
       if (!path.startsWith("/api/") && !path.startsWith("/.well-known/")) return route.abort();
+      if (path === "/.well-known/pirate-client.json") configRead.resolve();
       requests.push(path);
       expect(request.method()).toBe("GET");
       expect(request.isNavigationRequest()).toBe(false);
@@ -107,7 +130,8 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
       }
       if (path.startsWith("/api/capabilities"))
         return json({ schema: "pirate.community-capabilities/1", policyVersion: policy, signIn: false, upload: false, publication: false });
-      if (path === "/api/feed") return json({ schema: "pirate.community-feed/1", communityId, posts: [], livePosts: [broadcast] });
+      if (path === "/api/feed")
+        return json({ schema: "pirate.community-feed/1", communityId, posts: [], livePosts: showLive ? [onAir, broadcast] : [broadcast] });
       if (path === "/api/media/feed")
         return json({
           version: MEDIA_VERSION, cursor: null,
@@ -152,6 +176,36 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
       }
       return json({}, 404);
     });
+    // Hold one script until the first has produced an observable result.
+    async function openTab(path: string, heading?: string, link?: Locator) {
+      held = latch();
+      waiting = latch();
+      configRead = latch();
+      const tab = link ? await Promise.all([
+        context.waitForEvent("page"), link.click({ button: "middle" }),
+      ]).then(([opened]) => opened) : await context.newPage();
+      try {
+        if (!link) await tab.goto(site + path, { waitUntil: "commit" });
+        await waiting.promise;
+        if (first === "early") await configRead.promise;
+        else if (heading) await unavailable(tab, heading);
+        else await expect(tab).toHaveTitle("Member fixture");
+      } finally {
+        held.resolve();
+      }
+      await tab.waitForLoadState("load");
+      await expect(tab).toHaveURL(site + path);
+      return tab;
+    }
+    async function direct(path: string, heading: string, link?: Locator) {
+      const tab = await openTab(path, heading, link);
+      const back = await unavailable(tab, heading);
+      await back.click();
+      await expect(tab).toHaveURL(site + "/#/community");
+      await expect(tab.locator("[data-community-page]")).toBeVisible();
+      await tab.close();
+    }
+
     await page.goto(site, { waitUntil: "commit" });
     try {
       await waiting.promise;
@@ -190,6 +244,13 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
     await expect(video).toHaveAttribute("src", (service === site ? "" : service) + playback);
     if (service !== site) await expect(video).toHaveAttribute("crossorigin", "anonymous");
     await expect.poll(() => ranges).toContain(playback);
+    if (service !== site) {
+      await authorButton.click();
+      await expect(page).toHaveURL(site + "/#profile-" + videoAuthor.authorId);
+      await unavailable(page, profileUnavailable);
+      await page.goBack();
+      await expect(authorButton).toBeVisible();
+    }
     await page.evaluate((id) => { location.hash = "song-" + id; }, catalogPostId);
     try {
       await expect.poll(() => requests).toContain(detail);
@@ -236,6 +297,12 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
     }
     expect(page.context().pages().map((tab) => tab.url())).toEqual([site + "/#song-" + catalogPostId]);
 
+    if (service !== site) {
+      await direct("/#profile-" + catalogAuthorId, profileUnavailable, authorLink);
+      await authorLink.click();
+      await expect(page).toHaveURL(site + "/#profile-" + catalogAuthorId);
+      await unavailable(page, profileUnavailable);
+    }
     await page.evaluate((id) => { location.hash = "song-" + id; }, broadcastId);
     if (service === site) {
       await expect(page.getByRole("heading", { name: "Preparing the replay" })).toBeVisible();
@@ -244,7 +311,7 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
       await page.evaluate((id) => { location.hash = "song-" + id; }, catalogPostId);
       await expect(page.locator("[data-song-player]")).toBeVisible();
     } else {
-      await expect(page.getByRole("heading", { name: "Couldn’t load this post" })).toBeVisible();
+      await unavailable(page, liveUnavailable);
       await expect(page.locator("[data-song-player]")).toHaveCount(0);
       await expect(page.getByRole("button", { name: "Post options" })).toHaveCount(0);
       await expect(page.getByRole("menuitem", { name: "Publication receipt" })).toHaveCount(0);
@@ -266,6 +333,42 @@ for (const [service, first] of [[site, "early"], [site, "entry"], [alternate, "e
       expect(requests).not.toContain(artwork);
       expect(staticReads).toEqual([]);
       expect(requests.filter((path) => path.startsWith("/api/public/live/"))).toEqual([]);
+      await direct("/#/live-invite/" + invite, liveUnavailable);
+      await direct("/#/live-payment/" + payment, liveUnavailable);
+      await direct(onAir.postUrl, liveUnavailable);
     }
+
+    showLive = true;
+    const feed = await openTab("/");
+    const card = feed.locator(`[data-live-post="${onAir.postId}"]`);
+    await expect(card).toContainText(onAir.title);
+    if (service === site) {
+      await expect(card.getByRole("link")).toHaveAttribute("href", onAir.postUrl);
+    } else {
+      await expect(card.getByText(liveUnavailable, { exact: true })).toBeVisible();
+      await expect(card.locator("a")).toHaveCount(0);
+    }
+    await feed.evaluate(() => { location.hash = "/community"; });
+    for (const post of [onAir, broadcast]) {
+      const row = feed.locator(`[data-community-post="${post.postId}"]`);
+      await expect(row).toContainText(post.title);
+      if (service === site) {
+        await expect(row.locator(`a[href="${post.postUrl}"]`)).toHaveCount(2);
+      } else {
+        await expect(row.getByText(liveUnavailable, { exact: true })).toBeVisible();
+        await expect(row.locator("a")).toHaveCount(0);
+      }
+    }
+    if (service !== site) {
+      await feed.evaluate((id) => { location.hash = "/live-invite/" + id; }, invite);
+      await unavailable(feed, liveUnavailable);
+      expect(leaks).toEqual([]);
+      expect(requests.filter((path) => path.startsWith("/api/public/authors/") ||
+        path.startsWith("/api/live/") || path.startsWith("/api/public/live") || path === "/api/session")).toEqual([]);
+      expect(imageReads).toEqual([]);
+      expect(requests).not.toContain(artwork);
+      expect(staticReads).toEqual([]);
+    }
+    await feed.close();
   });
 }
