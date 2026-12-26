@@ -26,18 +26,23 @@ async function record(source: Fixture) {
   return source.store.get<TelegramStudyWork>(key)!;
 }
 
-async function restore(t: TestContext, source: Fixture, passes: number, moveChats = true) {
+async function restore(t: TestContext, source: Fixture, passes: number, moveChats = true, scope = guest) {
   const dir = await mkdtemp(join(tmpdir(), "telegram-return-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const file = join(dir, "copy.sqlite");
   source.database.prepare("VACUUM INTO ?").run(file);
   for (let i = 0; i < passes; i++) settleTelegram(file, source.now() + i);
 
-  const f = await botFixture({ path: file, guestsOnly: true });
+  // The fixture bootstraps generation one. Load later copies into a fresh
+  // journal after bootstrap so configure never rolls a registration back.
+  const f = await botFixture({ guestsOnly: true });
   t.after(f.dispose);
-  f.grants.configure({ ...guest, enabled: true });
-  if (moveChats) keepTelegramChats(f.store, guest, f.now());
-  const bot = new TelegramBot({ ...f.botOptions, scope: guest });
+  f.database.prepare("ATTACH DATABASE ? AS restored").run(file);
+  f.database.exec("INSERT OR REPLACE INTO telegram_journal SELECT * FROM restored.telegram_journal; DETACH DATABASE restored");
+  f.advance(source.now() - f.now());
+  f.grants.configure({ ...scope, enabled: true });
+  if (moveChats) keepTelegramChats(f.store, scope, f.now());
+  const bot = new TelegramBot({ ...f.botOptions, scope });
   async function receive(update: unknown) {
     const response = await bot.webhook(new Request("https://community.example/webhook", {
       method: "POST",
@@ -50,7 +55,7 @@ async function restore(t: TestContext, source: Fixture, passes: number, moveChat
     assert.equal(response.status, 200);
     await bot.tick();
   }
-  await receive(f.message("/start", 10));
+  await receive(f.message("/start", (scope.generation - 1) * 10));
   return { f, receive };
 }
 
@@ -263,5 +268,122 @@ for (const hold of ["none", "unknown", "unsettled", "delivery"])
         assert.ok(f.store.get("session:" + prefix));
       }
       f.advance(60 * 86_400_000);
+    }
+  });
+
+function songButton(f: Fixture, id: number) {
+  const home = f.sent.findLast(({ message }) => message.kind === "text" && message.home)!;
+  assert.ok(home.message.kind === "text");
+  return {
+    update_id: id,
+    callback_query: {
+      id: "song-" + id,
+      from: { id: Number(actor.userId) },
+      data: home.message.buttons![0][0].data,
+      message: {
+        message_id: home.messageId,
+        from: { id: Number(actor.botId), is_bot: true },
+        chat: { id: Number(actor.userId), type: "private" },
+      },
+    },
+  };
+}
+
+for (const path of ["lost receipt", "song button", "both"])
+  test(`a saved guest answer survives a second copy after reconnect (${path})`, async (t) => {
+    const { source, lesson } = await guestLesson(t);
+    const waiting = path !== "song button";
+    const receipts: unknown[][] = [];
+    const resolve = source.speech.admission.resolve;
+    if (waiting) source.speech.admission.resolve = async (...args) => {
+      receipts.push(args);
+      await resolve(...args);
+      throw new Error("fixture_lost_success_reply");
+    };
+    const job = await record(source);
+    assert.equal(job.state, waiting ? "settling" : "assessed");
+    assert.equal(job.resolution?.state, "succeeded");
+    assert.ok(job.grade?.correct);
+    assert.equal(source.speechCalls(), 1);
+    const first = await restore(t, source, 1);
+    assert.equal(first.f.speechCalls(), 0);
+    first.f.advance(1000);
+    const next = { ...guest, generation: guest.generation + 1 };
+    const { f, receive } = await restore(t, first.f, 1, true, next);
+    f.speech.admission.resolve = async (...args) => {
+      receipts.push(args);
+      await resolve(...args);
+    };
+    const from = f.sent.length;
+    await receive(path === "lost receipt" ? f.message("/resume", 21) : songButton(f, 21));
+    const view = f.study.session(next).view;
+    assert.equal(view.id, lesson.id);
+    assert.equal(view.progress.resolved, 1);
+    assert.notEqual(view.prompt?.key, lesson.prompt!.key);
+    const prompt = f.sent.at(-1)!.message;
+    assert.ok(prompt.kind === "voice" && prompt.promptKey === view.prompt!.key);
+    assert.equal(f.sent.length, from + 1);
+    assert.equal(f.speechCalls(), 0);
+    assert.equal(f.reservations.size, 0);
+    assert.equal(receipts.length, waiting ? 2 : 0);
+    if (waiting) assert.deepEqual(receipts[1], receipts[0]);
+    const applied = f.store.get<TelegramStudyWork>("speech-job:" + job.id)!;
+    assert.equal(applied.state, "applied");
+    assert.equal(applied.finishedAt, job.finishedAt);
+    assert.deepEqual(applied.resolution, job.resolution);
+    assert.deepEqual(f.store.entries("trial-quota-debit:").map(r => r.key), ["trial-quota-debit:" + job.id]);
+    assert.deepEqual(f.store.entries("trial-quota:"), source.store.entries("trial-quota:"));
+    await receive(f.voiceUpdate(22));
+    assert.equal(f.study.session(next).view.progress.resolved, 2);
+    assert.equal(f.speechCalls(), 1);
+    assert.equal(f.store.entries<number>("trial-quota:")[0].value, 2);
+  });
+
+for (const end of ["stop", "timeout", "unknown", "delivery", "changed prompt"])
+  test(`a guest closes before using a restored grade (${end})`, async (t) => {
+    const { source, lesson } = await guestLesson(t);
+    const job = await record(source);
+    const key = "speech-job:" + job.id;
+    assert.equal(job.state, "assessed");
+    if (end === "unknown") job.resolution!.state = "unknown";
+    if (end === "changed prompt") job.promptKey += "_other";
+    source.store.set(key, job);
+    const first = await restore(t, source, 1);
+    const cleanup = (f: Fixture) => telegramTrialRetention(f.trial, guest.communityId);
+    if (end === "timeout") {
+      first.f.advance(TELEGRAM_OPEN_MS);
+      cleanup(first.f);
+    } else await first.receive(first.f.message("/stop", 11));
+    assert.equal(first.f.trial.get(guest, lesson.id).status, "abandoned");
+
+    const next = { ...guest, generation: guest.generation + 1 };
+    const { f } = await restore(t, first.f, 1, true, next);
+    if (end === "delivery") {
+      const [index] = f.store.entries<string>("lesson-delivery:");
+      const delivery = f.store.get<TelegramOutbound>(index.value)!;
+      f.store.set(index.value, { ...delivery, state: "sending" });
+    }
+    const quota = source.store.entries("trial-quota:");
+    const held = end !== "stop" && end !== "timeout";
+    f.advance(TELEGRAM_HISTORY_MS);
+    assert.equal(cleanup(f).erased, 0);
+    assert.equal(f.trial.history(next, lesson.id).lesson.progress.resolved, 0);
+    assert.deepEqual(f.store.get<TelegramStudyWork>(key)?.grade, job.grade);
+    assert.equal(f.store.entries("trial-quota-debit:").length, 1);
+    f.advance(1);
+    for (const pass of [1, 2]) {
+      const result = cleanup(f);
+      assert.equal(result.recoveryHeld, held ? 1 : 0);
+      assert.equal(result.erased, !held && pass === 1 ? 1 : 0);
+      assert.equal(f.speechCalls(), 0);
+      assert.deepEqual(f.store.entries("trial-quota:"), quota);
+      if (held) assert.ok(f.store.get(key));
+      else {
+        assert.equal(f.store.get(key), undefined);
+        assert.equal(f.store.entries("session:").length, 0);
+        assert.deepEqual(f.store.get<TelegramStudyWork>("job-tombstone:" + job.id)?.resolution, job.resolution);
+        assert.throws(() => f.trial.record(next, lesson.id), /history_expired/);
+      }
+      f.advance(TELEGRAM_HISTORY_MS);
     }
   });
