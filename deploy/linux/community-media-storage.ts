@@ -114,6 +114,9 @@ function declinedReason(status: number | null): StorageDeclineReason | undefined
 }
 const CREDENTIAL_ID = "filebase-ipfs-rpc";
 const RETURN_CHECK_BATCH_SIZE = 3;
+/** Minimum gap between automatic probes of an "unavailable" observation across
+ * the whole site, however many waiting posts ask. */
+const UNAVAILABLE_RECHECK_INTERVAL_MS = 60_000;
 const fileName = (generation: number) =>
   evidenceId(CREDENTIAL_ID) + "-" + generation + ".json";
 /** Written by a return. The pin journals came back with token numbers up to
@@ -134,8 +137,22 @@ export async function createCommunityMediaStorage(
 ) {
   await privateDirectory(input.directory);
   const send = input.send ?? ((request: Request) => fetch(request)),
-    now = input.now ?? (() => Math.floor(Date.now() / 1000));
+    now = input.now ?? (() => Math.floor(Date.now() / 1000)),
+    nowMs = () => (input.now ? input.now() * 1000 : Date.now());
   let disposed = false;
+  let observationWriteTail: Promise<unknown> = Promise.resolve();
+  let unavailableProbe:
+    | {
+        generation: number;
+        promise: Promise<{
+          status: CommunityMediaGeneration | null;
+          reason?: StorageDeclineReason;
+        }>;
+      }
+    | undefined;
+  let lastUnavailableProbe:
+    | { generation: number; atMs: number; reason?: StorageDeclineReason }
+    | undefined;
   assert(
     input.keyRef.length > 0 &&
       input.keyGeneration > 0 &&
@@ -251,6 +268,56 @@ export async function createCommunityMediaStorage(
               : { pinCount: record.check.pinCount }),
           },
     };
+  }
+  async function writeObservation(
+    entry: Omit<ObservationRecord, "schema" | "sequence">,
+    onlyIfUnavailable = false,
+  ): Promise<boolean> {
+    const run = observationWriteTail.then(async () => {
+      assert(!disposed);
+      await input.lease.assertHeld();
+      if (onlyIfUnavailable) {
+        const current = await active();
+        if (!current || current.generation !== entry.generation) return false;
+        const latest = await latestObservation(entry.generation);
+        if (latest?.outcome !== "unavailable") return false;
+      }
+      const sequence = ((await observations()).pop() ?? 0) + 1;
+      await immutableRecord(
+        input.directory,
+        evidenceId(CREDENTIAL_ID) + "-observation-" + sequence,
+        {
+          schema: "pirate.community-media-observation/1",
+          sequence,
+          ...entry,
+        } satisfies ObservationRecord,
+        input.lease,
+      );
+      return true;
+    });
+    observationWriteTail = run.then(
+      () => {},
+      () => {},
+    );
+    return run;
+  }
+  async function probeGeneration(generation: number) {
+    return api.useToken(async (token) => {
+      const probe = await checkPinListAccess(token, send);
+      if (probe.state === "ok") {
+        return {
+          state: "ok" as const,
+          ...counted(probe),
+        };
+      }
+      if (probe.state === "declined") {
+        return { state: "declined" as const };
+      }
+      const reason = declinedReason(probe.status);
+      return reason
+        ? { state: "declined" as const, reason }
+        : { state: "unavailable" as const };
+    }, generation);
   }
   const api = {
     /** Check the submitted token read-only, then commit that same generation.
@@ -493,39 +560,24 @@ export async function createCommunityMediaStorage(
       await input.lease.assertHeld();
       const record = await active();
       if (!record) return { state: "missing" };
-      const outcome = await api.useToken(async (token) => {
-        const probe = await checkPinListAccess(token, send);
-        if (probe.state === "ok") {
-          return {
-            state: "ok" as const,
-            ...counted(probe),
-          };
-        }
-        if (probe.state === "declined") {
-          return { state: "declined" as const };
-        }
-        const reason = declinedReason(probe.status);
-        return reason
-          ? { state: "declined" as const, reason }
-          : { state: "unavailable" as const };
-      }, record.generation);
+      const outcome = await probeGeneration(record.generation);
       // The observation is durable: after a restart the display still knows
       // the stored credential was declined or unverifiable, rather than
-      // reverting to a bare saved appearance.
-      const sequence = ((await observations()).pop() ?? 0) + 1;
-      await immutableRecord(
-        input.directory,
-        evidenceId(CREDENTIAL_ID) + "-observation-" + sequence,
-        {
-          schema: "pirate.community-media-observation/1",
-          generation: record.generation,
-          sequence,
-          outcome: outcome.state === "ok" ? "ok" : outcome.state,
-          ...(outcome.state === "ok" ? counted(outcome) : {}),
-          checkedAt: now(),
-        } satisfies ObservationRecord,
-        input.lease,
-      );
+      // reverting to a bare saved appearance. A full plan (HTTP 402) on an
+      // already-active key is stored as "unavailable" so automatic recovery
+      // resumes posting once the owner raises the plan, while the immediate
+      // Check reply still says "plan-full".
+      const storedOutcome =
+        outcome.state === "declined" && outcome.reason === "plan-full"
+          ? "unavailable"
+          : outcome.state;
+      await writeObservation({
+        generation: record.generation,
+        outcome: storedOutcome,
+        ...(outcome.state === "ok" ? counted(outcome) : {}),
+        checkedAt: now(),
+      });
+      lastUnavailableProbe = undefined;
       return outcome.state === "ok"
         ? {
             state: "ok",
@@ -536,6 +588,90 @@ export async function createCommunityMediaStorage(
         : outcome.state === "declined"
           ? { state: "declined", ...(outcome.reason ? { reason: outcome.reason } : {}) }
           : { state: "unavailable" };
+    },
+    /** Re-probe the committed credential only when its latest observation is
+     * "unavailable", at most once a minute across the whole site regardless of
+     * how many posts wait. Writes a new observation only when the answer is
+     * "ok"; every other answer (400, 402, 403, 404, 5xx, network error) writes
+     * no file and leaves "unavailable" so transient refusals never lock
+     * posting out permanently. Never probes when the outcome is "ok" or
+     * "declined". */
+    async recheckIfUnavailable(atMs?: number): Promise<{
+      status: CommunityMediaGeneration | null;
+      reason?: StorageDeclineReason;
+    }> {
+      assert(!disposed);
+      await input.lease.assertHeld();
+      const record = await active();
+      if (!record) return { status: null };
+      const current = await metadata(record);
+      if (current.observation.outcome !== "unavailable") {
+        return { status: current };
+      }
+      const generation = record.generation;
+      if (unavailableProbe && unavailableProbe.generation === generation) {
+        return unavailableProbe.promise;
+      }
+      const startedAtMs = atMs ?? nowMs();
+      if (
+        lastUnavailableProbe &&
+        lastUnavailableProbe.generation === generation
+      ) {
+        const elapsed = startedAtMs - lastUnavailableProbe.atMs;
+        if (elapsed >= 0 && elapsed < UNAVAILABLE_RECHECK_INTERVAL_MS) {
+          const latest = await active();
+          const status = latest ? await metadata(latest) : null;
+          return {
+            status,
+            ...(status?.observation.outcome === "unavailable" &&
+            lastUnavailableProbe.reason
+              ? { reason: lastUnavailableProbe.reason }
+              : {}),
+          };
+        }
+      }
+      lastUnavailableProbe = { generation, atMs: startedAtMs };
+      const promise = (async (): Promise<{
+        status: CommunityMediaGeneration | null;
+        reason?: StorageDeclineReason;
+      }> => {
+        const outcome = await probeGeneration(generation);
+        if (disposed) return { status: null };
+        if (outcome.state !== "ok") {
+          const planFullReason =
+            outcome.state === "declined" && outcome.reason === "plan-full"
+              ? ("plan-full" as const)
+              : undefined;
+          lastUnavailableProbe = {
+            generation,
+            atMs: Math.max(startedAtMs, atMs ?? nowMs()),
+            ...(planFullReason ? { reason: planFullReason } : {}),
+          };
+          const latest = await active();
+          const status = latest ? await metadata(latest) : null;
+          return {
+            status,
+            ...(status?.observation.outcome === "unavailable" && planFullReason
+              ? { reason: planFullReason }
+              : {}),
+          };
+        }
+        await writeObservation(
+          {
+            generation,
+            outcome: "ok",
+            ...counted(outcome),
+            checkedAt: now(),
+          },
+          true,
+        );
+        const refreshed = await active();
+        return { status: refreshed ? await metadata(refreshed) : null };
+      })().finally(() => {
+        if (unavailableProbe?.promise === promise) unavailableProbe = undefined;
+      });
+      unavailableProbe = { generation, promise };
+      return promise;
     },
     /** Current active generation number, for journal binding without any
      * secret material. Null before the first committed generation. */

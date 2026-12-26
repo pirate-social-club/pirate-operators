@@ -287,6 +287,10 @@ export async function repairWeb2ConfigurationPins(input: {
   const active = await input.vault.activeGeneration();
   if (active === null) return { checked: 0, repaired: 0 };
 
+  // An "unavailable" observation means nobody knew whether Filebase was up;
+  // probe once on startup even when configuration pins are already confirmed.
+  await input.vault.recheckIfUnavailable();
+
   const originalPlanState = await loadOriginalPlan(input);
   const rev1 = await buildRev1(input.wizardDirectory, originalPlanState);
   if (!rev1) return { checked: 0, repaired: 0 };
@@ -319,8 +323,17 @@ export async function repairWeb2ConfigurationPins(input: {
     const status = await input.vault.status();
     if (!status) return { checked: docs.length, repaired: 0 };
     if (status.observation.outcome !== "ok") {
-      const rechecked = await input.vault.recheckActive();
-      insist(rechecked.state === "ok", "community_storage_access_unconfirmed", 503);
+      if (status.observation.outcome === "unavailable") {
+        const rechecked = await input.vault.recheckIfUnavailable();
+        insist(
+          rechecked.status?.observation.outcome === "ok",
+          "community_storage_access_unconfirmed",
+          503,
+        );
+      } else {
+        const rechecked = await input.vault.recheckActive();
+        insist(rechecked.state === "ok", "community_storage_access_unconfirmed", 503);
+      }
     }
 
     let repaired = 0;

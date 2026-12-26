@@ -68,7 +68,7 @@ export async function hasCacheWriteBackRoom(room: MediaRoom | undefined, bytes: 
  * writer on this server has no room left on its own disk. `writerUnknown`: one
  * is there, and does not say that it can take a Live. `ensOverdue`: the page at the .eth
  * name was not renewed for two days. `copyOverdue`: no complete backup copy left for two days. */
-export interface MediaDisk { bytes: number; uploads: number; below: number; writerFull?: true; writerUnknown?: true; ensOverdue?: true; copyOverdue?: true; storagePlanFullAt?: number }
+export interface MediaDisk { bytes: number; uploads: number; below: number; writerFull?: true; writerUnknown?: true; ensOverdue?: true; copyOverdue?: true; storagePlanFullAt?: number; storageWaitingAt?: number }
 export const mediaDisk = (free: number, databases: number): MediaDisk =>
   ({ bytes: Math.max(0, free - DISK_RESERVE), uploads: Math.max(0, free - uploadsLeave(databases)), below: Math.max(0, DISK_RESERVE - free) });
 
@@ -84,11 +84,12 @@ export async function readMediaDisk(host: MediaHost, origin: string, waitMs = 2_
       new Request(origin + MEDIA_ROOM_PATH, { signal: AbortSignal.timeout(waitMs) }),
     );
     if (response?.status !== 200) return undefined;
-    const { bytes, uploads, below, writerFull, writerUnknown, ensOverdue, copyOverdue, storagePlanFullAt } = (await response.json()) as Record<string, unknown>;
+    const { bytes, uploads, below, writerFull, writerUnknown, ensOverdue, copyOverdue, storagePlanFullAt, storageWaitingAt } = (await response.json()) as Record<string, unknown>;
     return size(bytes) ? { bytes, uploads: size(uploads) ? uploads : bytes, below: size(below) ? below : 0, ...(writerFull === true ? { writerFull } : {}),
       ...(writerUnknown === true ? { writerUnknown } : {}), ...(ensOverdue === true ? { ensOverdue } : {}),
       ...(copyOverdue === true ? { copyOverdue } : {}),
-      ...(typeof storagePlanFullAt === "number" && Number.isSafeInteger(storagePlanFullAt) && storagePlanFullAt > 0 ? { storagePlanFullAt } : {}) } : undefined;
+      ...(typeof storagePlanFullAt === "number" && Number.isSafeInteger(storagePlanFullAt) && storagePlanFullAt > 0 ? { storagePlanFullAt } : {}),
+      ...(typeof storageWaitingAt === "number" && Number.isSafeInteger(storageWaitingAt) && storageWaitingAt > 0 ? { storageWaitingAt } : {}) } : undefined;
   } catch {
     return undefined;
   }

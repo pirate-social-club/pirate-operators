@@ -348,6 +348,7 @@ export function videoPins(
   input: CommunityPinExecutorInputs,
   send: IpfsTransport,
   pinFor: (role: VideoRole) => VideoPinDispatch,
+  beforePin?: (operationId?: string) => Promise<void>,
 ) {
   let tail = Promise.resolve();
   async function run(
@@ -749,6 +750,12 @@ export function videoPins(
         )
         .bind(id)
         .run();
+    } else if (parsed.message.action === "pin") {
+      // Probe an "unavailable" observation outside the serialization tail so a
+      // slow Filebase outage check never stalls removals or other video requests.
+      await beforePin?.(
+        parsed.role === "hidden" ? undefined : hashJson(parsed.scope),
+      );
     }
     const work = tail.then(() => run(parsed, config, grant, beforePurchase));
     tail = work.then(

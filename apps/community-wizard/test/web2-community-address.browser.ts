@@ -43,6 +43,7 @@ async function runner(
     checkAndSave: unused,
     reconcile: unused,
     recheckActive: unused,
+    recheckIfUnavailable: unused,
     useToken: unused,
     goneThrough: async () => 0,
     isReturning: () => false,

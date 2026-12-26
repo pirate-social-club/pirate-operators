@@ -306,7 +306,7 @@ import {
   type CommunityQueueJob,
 } from "./community-private-dance.ts";
 import { MediaRepository } from "../packages/community-media/repository.ts";
-import { hasMediaRoom, mediaRoom, POST_ROOM_LOW, readMediaDisk, settledMediaRoom } from "../packages/community-media/room.ts";
+import { hasMediaRoom, mediaRoom, POST_ROOM_LOW, readMediaDisk, settledMediaRoom, type MediaDisk } from "../packages/community-media/room.ts";
 import { isBlocked } from "../packages/community/blocks.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import type { DancePrivatePolicyV2 } from "./dance-private-catalogue.ts";
@@ -2517,6 +2517,10 @@ async function communityFetchBusiness(
       }
     };
     if (url.pathname === "/api/notifications") {
+      let mediaDiskPromise: Promise<MediaDisk | undefined> | undefined;
+      const pinDisk = env.COMMUNITY_PIN_SERVICE
+        ? () => (mediaDiskPromise ??= readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin))
+        : undefined;
       const listed = await communityNotificationsApi(request, {
         db: env.DB,
         context,
@@ -2536,8 +2540,11 @@ async function communityFetchBusiness(
               return typeof refusedAt === "number" && Number.isSafeInteger(refusedAt) ? refusedAt : null;
             }
           : undefined,
-        storagePlanFull: env.COMMUNITY_PIN_SERVICE
-          ? async () => (await readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin))?.storagePlanFullAt ?? null
+        storagePlanFull: pinDisk
+          ? async () => (await pinDisk())?.storagePlanFullAt ?? null
+          : undefined,
+        storageWaiting: pinDisk
+          ? async () => (await pinDisk())?.storageWaitingAt ?? null
           : undefined,
         // While the chain cannot be read, its last known owner is still told so.
         controller: async () => (await configuration().catch((error: unknown) => {

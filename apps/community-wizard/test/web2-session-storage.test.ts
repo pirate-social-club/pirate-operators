@@ -209,4 +209,24 @@ test("storageRowStatus projects saved observations, errors, and empty state with
     detail: "رفض Filebase هذا المخزن. تحقّق في Filebase من أنه ما زال موجودًا ونشطًا.",
     canCheck: true,
   });
+
+  // HTTP 402 on Check again stores "unavailable" for automatic recovery while still
+  // showing the plan-full message immediately for the active check response.
+  const unavailable = {
+    state: "saved" as const,
+    generation: 1,
+    observation: { outcome: "unavailable" as const, checkedAt: 1000 },
+  };
+  assert.deepEqual(storageRowStatus(unavailable, "plan-full"), {
+    connected: false,
+    warning: true,
+    detail: "This storage plan is full. Raise the plan in the same Filebase account.",
+    canCheck: true,
+  });
+  assert.deepEqual(storageRowStatus(unavailable, "plan-full", true), {
+    connected: false,
+    warning: true,
+    detail: "خطة التخزين ممتلئة. ارفع الخطة في نفس حساب Filebase.",
+    canCheck: true,
+  });
 });

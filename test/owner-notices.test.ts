@@ -78,6 +78,7 @@ import {
   SONG_CHECK_LATE_MS,
   SONGS_WAITING_FOR_CHECK_SQL,
   SONGS_WAITING_FOR_FUNDS_SQL,
+  STORAGE_WAIT_LATE_MS,
 } from "../services/community-notifications.ts";
 import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import type { CommunityPrivateDance } from "../services/community-private-dance.ts";
@@ -1541,6 +1542,7 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, and
 
   const jobs = new ScheduledJobs(() => clock, () => {});
   let storageFullAt: number | null = null;
+  let storageWaitAt: number | null = null;
   const read = async (cookie: string, now = clock) => {
     const reply = await communityNotificationsApi(
       new Request(`${ORIGIN}/api/notifications`, { headers: { cookie } }),
@@ -1551,6 +1553,7 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, and
         dance: false,
         failing: () => jobs.failing(),
         storagePlanFull: async () => storageFullAt,
+        storageWaiting: async () => storageWaitAt,
         controller: async () => owner.wallet,
         now: () => now,
       },
@@ -1691,6 +1694,8 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, and
     },
     publisherRevocations: [],
   });
+  let pinServiceCalls = 0;
+  const waitingStartedAt = clock - STORAGE_WAIT_LATE_MS - 1;
   const mountedReply = await communityFetch(
     new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: owner.cookie } }),
     {
@@ -1700,13 +1705,16 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, and
       ASSETS: { fetch: async () => new Response("fixture") },
       COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
       COMMUNITY_PIN_SERVICE: {
-        fetch: async () =>
-          Response.json({
+        fetch: async () => {
+          pinServiceCalls++;
+          return Response.json({
             bytes: 100 * 1024 ** 3,
             uploads: 50 * 1024 ** 3,
             below: 0,
             storagePlanFullAt: storageFullAt,
-          }),
+            storageWaitingAt: waitingStartedAt,
+          });
+        },
       },
     } as unknown as CommunityEnv,
     {
@@ -1719,10 +1727,30 @@ test("bell notices cover claimed prizes, low drawing ETH, full storage plan, and
     },
   );
   assert.equal(mountedReply.status, 200);
+  assert.equal(pinServiceCalls, 1, "storagePlanFull and storageWaiting must share one /v1/media-room call");
   assert.deepEqual(((await mountedReply.json()) as CommunityNotifications).items, [
     { kind: "storage_plan_full", id: String(storageFullAt), at: storageFullAt },
+    { kind: "storage_waiting", id: String(waitingStartedAt), at: waitingStartedAt },
   ]);
   storageFullAt = null;
+  assert.deepEqual(await read(owner.cookie), []);
+
+  // 4b. Storage waiting notice fires strictly after 30 minutes for the owner only and clears once posts go on.
+  storageWaitAt = clock;
+  assert.deepEqual(
+    await read(owner.cookie, storageWaitAt + STORAGE_WAIT_LATE_MS),
+    [],
+    "exactly 30 minutes is not longer than 30 minutes",
+  );
+  assert.deepEqual(
+    await read(owner.cookie, storageWaitAt + STORAGE_WAIT_LATE_MS + 1),
+    [{ kind: "storage_waiting", id: String(storageWaitAt), at: storageWaitAt }],
+  );
+  assert.deepEqual(
+    await read(member.cookie, storageWaitAt + STORAGE_WAIT_LATE_MS + 1),
+    [],
+  );
+  storageWaitAt = null;
   assert.deepEqual(await read(owner.cookie), []);
 
   // 5. A song waiting longer than an hour for its recognition check notifies the owner only and clears when it advances.

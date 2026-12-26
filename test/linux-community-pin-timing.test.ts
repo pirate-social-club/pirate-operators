@@ -991,6 +991,7 @@ test("N1 regression: 200 replay with multiple intermediate config reads still en
       remove: async () => { throw Error("unexpected_pin_removal"); },
       lost: async () => { throw Error("unexpected_lost_question"); },
       storagePlanFull: async () => null,
+      storageWaiting: async () => null,
       journal: async () => null,
       close: async () => {},
       // Simulates a 200 replay that reads serviceCurrentConfiguration twice

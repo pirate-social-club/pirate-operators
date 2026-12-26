@@ -17,7 +17,7 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, randomBytes, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { registerHooks } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -2233,4 +2233,123 @@ test("Round 2 Point 4: unreadable signed plan never falls back to wizard plan, a
   assert.equal(f.filebase.adds, addsBeforeCheck, "Check again must confirm an already-held prepared row with zero uploads");
   assert.equal((await f.pins.journal(f.rev1.operationId))?.state, "confirmed");
   assert.equal((await f.pins.journal(f.rev1.operationId))?.generation, 2);
+});
+
+test("startup repairWeb2ConfigurationPins recovers an unavailable observation before returning early, writes no file while offline, and keeps declined refused", { timeout: 60_000 }, async (t) => {
+  const f = await createSetupHarness(t);
+  await f.reachRev2Prepared();
+
+  // Both rev 1 and rev 2 are already confirmed at generation 1.
+  assert.equal((await f.pins.journal(f.rev1.operationId))?.state, "confirmed");
+  assert.equal((await f.pins.journal(f.rev2.operationId))?.state, "confirmed");
+  const vaultDir = join(f.root, "wizard", "community-media-vault");
+  const observationCount = async () =>
+    (await readdir(vaultDir)).filter((name) => name.includes("-observation-")).length;
+
+  // Settings "Check again" during an outage writes an "unavailable" observation.
+  f.filebase.setOffline(true);
+  assert.deepEqual(await f.vault.recheckActive(), { state: "unavailable" });
+  assert.equal((await f.vault.status())?.observation.outcome, "unavailable");
+  assert.equal(await observationCount(), 1);
+
+  // Restart while Filebase is still offline: probes once before early return,
+  // writes no duplicate file, does not throw, and leaves observation unavailable.
+  await f.reopenStorageAndSetup();
+  const callsWhileDown = f.filebase.calls;
+  const downRes = await repairWeb2ConfigurationPins({
+    wizardDirectory: join(f.root, "wizard"),
+    vault: f.vault,
+    lease: f.lease,
+    installationId: f.installationId,
+    send: f.filebase.send,
+  });
+  assert.deepEqual(downRes, { checked: 2, repaired: 0 });
+  assert.equal(f.filebase.calls, callsWhileDown + 1);
+  assert.equal(await observationCount(), 1, "still-unavailable startup probe must write no new file");
+  assert.equal((await f.vault.status())?.observation.outcome, "unavailable");
+
+  // Restart once Filebase is back: probes once before early return and saves "ok".
+  f.filebase.setOffline(false);
+  await f.reopenStorageAndSetup();
+  const callsOnRecovery = f.filebase.calls;
+  const recoveredRes = await repairWeb2ConfigurationPins({
+    wizardDirectory: join(f.root, "wizard"),
+    vault: f.vault,
+    lease: f.lease,
+    installationId: f.installationId,
+    send: f.filebase.send,
+  });
+  assert.deepEqual(recoveredRes, { checked: 2, repaired: 0 });
+  assert.equal(f.filebase.calls, callsOnRecovery + 1);
+  assert.equal(await observationCount(), 2);
+  assert.equal((await f.vault.status())?.observation.outcome, "ok");
+
+  // A healthy observation makes zero Filebase calls at startup.
+  const callsWhenOk = f.filebase.calls;
+  const okRes = await repairWeb2ConfigurationPins({
+    wizardDirectory: join(f.root, "wizard"),
+    vault: f.vault,
+    lease: f.lease,
+    installationId: f.installationId,
+    send: f.filebase.send,
+  });
+  assert.deepEqual(okRes, { checked: 2, repaired: 0 });
+  assert.equal(f.filebase.calls, callsWhenOk);
+
+  // A "declined" observation (e.g. wrong key / wrong bucket) stays refused with
+  // zero Filebase calls at startup even after restart.
+  const declineVault = await openCommunityMediaVault({
+    stateRoot: join(f.root, "wizard"),
+    lease: f.lease,
+    channel: f.key,
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId: f.installationId,
+    send: async () => new Response("unauthorized", { status: 401 }),
+  });
+  t.after(() => declineVault.dispose());
+  assert.deepEqual(await declineVault.recheckActive(), { state: "declined" });
+  declineVault.dispose();
+
+  await f.reopenStorageAndSetup();
+  const callsWhenDeclined = f.filebase.calls;
+  const declinedRes = await repairWeb2ConfigurationPins({
+    wizardDirectory: join(f.root, "wizard"),
+    vault: f.vault,
+    lease: f.lease,
+    installationId: f.installationId,
+    send: f.filebase.send,
+  });
+  assert.deepEqual(declinedRes, { checked: 2, repaired: 0 });
+  assert.equal(f.filebase.calls, callsWhenDeclined, "declined observation must not auto-probe on startup");
+  assert.equal((await f.vault.status())?.observation.outcome, "declined");
+
+  // HTTP 402 at Check again persists "unavailable" (not "declined"), so after
+  // the plan is raised and the service restarts, startup recovers to "ok" automatically.
+  const fullVault = await openCommunityMediaVault({
+    stateRoot: join(f.root, "wizard"),
+    lease: f.lease,
+    channel: f.key,
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId: f.installationId,
+    send: async () => new Response("plan full", { status: 402 }),
+  });
+  t.after(() => fullVault.dispose());
+  assert.deepEqual(await fullVault.recheckActive(), { state: "declined", reason: "plan-full" });
+  assert.equal((await fullVault.status())?.observation.outcome, "unavailable");
+  fullVault.dispose();
+
+  await f.reopenStorageAndSetup();
+  const callsAfterPlanRaise = f.filebase.calls;
+  const afterPlanRaiseRes = await repairWeb2ConfigurationPins({
+    wizardDirectory: join(f.root, "wizard"),
+    vault: f.vault,
+    lease: f.lease,
+    installationId: f.installationId,
+    send: f.filebase.send,
+  });
+  assert.deepEqual(afterPlanRaiseRes, { checked: 2, repaired: 0 });
+  assert.equal(f.filebase.calls, callsAfterPlanRaise + 1);
+  assert.equal((await f.vault.status())?.observation.outcome, "ok");
 });
