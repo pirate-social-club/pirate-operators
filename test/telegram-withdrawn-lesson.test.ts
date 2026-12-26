@@ -82,6 +82,7 @@ async function telegramWithdrawnHarness(t: TestContext) {
       communityId: actor.communityId,
       chainId: 6343,
       postsContract: ("0x" + "2".repeat(40)) as Address,
+      configurationRevision: 1,
     } as unknown as CommunityConfig,
     reads: { client: offlineChain, profile: {} as never },
     origin: "https://community.example",
