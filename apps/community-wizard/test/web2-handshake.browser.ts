@@ -191,17 +191,19 @@ test("Domains opens one Handshake records page, checks the public zone and keeps
 
     // Phone layout stacks buttons with Check first both visually AND in DOM/Tab order.
     await page.setViewportSize({ width: 390, height: 844 });
+    await expect
+      .poll(() =>
+        page.evaluate(() => {
+          const buttons = [...document.querySelectorAll("main button")].map((el) => el.textContent?.trim());
+          const checkIdx = buttons.indexOf("Check");
+          const copyIdx = buttons.findIndex((text) => text === "Copy all" || text === "Copied");
+          return checkIdx >= 0 && copyIdx > checkIdx;
+        }),
+      )
+      .toBe(true);
     const copyBoxPhone = (await page.getByRole("button", { name: /Copy all|Copied/ }).boundingBox())!;
     const checkBoxPhone = (await checkBtn.boundingBox())!;
     expect(checkBoxPhone.y).toBeLessThan(copyBoxPhone.y);
-    expect(
-      await page.evaluate(() => {
-        const buttons = [...document.querySelectorAll("main button")].map((el) => el.textContent?.trim());
-        const checkIdx = buttons.indexOf("Check");
-        const copyIdx = buttons.findIndex((text) => text === "Copy all" || text === "Copied");
-        return checkIdx >= 0 && copyIdx > checkIdx;
-      }),
-    ).toBe(true);
     expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
 
     // First Check (NXDOMAIN): calm "Not found yet", NO red border, NO error alert.

@@ -150,10 +150,14 @@ function createIsWide() {
     (supported) => {
       if (!supported) return;
       const mql = window.matchMedia("(min-width: 640px)");
-      setWide(mql.matches);
-      const onChange = (event: MediaQueryListEvent) => setWide(event.matches);
-      mql.addEventListener("change", onChange);
-      return () => mql.removeEventListener("change", onChange);
+      const sync = () => setWide(mql.matches);
+      sync();
+      mql.addEventListener("change", sync);
+      window.addEventListener("resize", sync);
+      return () => {
+        mql.removeEventListener("change", sync);
+        window.removeEventListener("resize", sync);
+      };
     },
   );
   return wide;
