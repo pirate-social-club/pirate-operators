@@ -157,6 +157,26 @@ async function startLiveFixture(state: FixtureState) {
       state.publicResults = "on";
       return json(res, 200, { ok: true });
     }
+    if (p === "/api/profile/owner") {
+      if (!state.signedIn || state.sessionReturns401EvenWhenSignedIn)
+        return json(res, 401, { error: "session_required" });
+      return json(res, 200, {
+        schema: "pirate.community-profile-owner/1",
+        communityId: COMMUNITY_ID,
+        accountId: "fixture-account",
+        profile: {
+          schema: "pirate.community-profile/1",
+          communityId: COMMUNITY_ID,
+          authorId: AUTHOR_ID,
+          revision: 1,
+          displayName: null,
+          bio: null,
+          avatarRef: null,
+          coverRef: null,
+        },
+        capabilities: { metadata: true, handles: false, publicMedia: false },
+      });
+    }
     if (p.startsWith("/api/profile/")) {
       return json(res, 401, { error: "session_required" });
     }
@@ -421,6 +441,7 @@ test("desktop sign-in clicking inside real MOSS iframe completes on first click 
     ).toHaveCount(0);
     const count = (path: string) =>
       state.requestedPaths!.filter((entry) => entry === path).length;
+    await expect.poll(() => count("/api/profile/owner")).toBe(1);
     expect(count("/.well-known/pirate-client.json")).toBe(1);
     expect(count("/api/public/community")).toBe(1);
     expect(count("/api/capabilities")).toBe(1);
@@ -826,6 +847,7 @@ test("sign-in works while /api/capabilities is still pending without showing una
     expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
     const count = (path: string) =>
       state.requestedPaths!.filter((entry) => entry === path).length;
+    await expect.poll(() => count("/api/profile/owner")).toBe(1);
     expect(count("/.well-known/pirate-client.json")).toBe(1);
     expect(count("/api/public/community")).toBe(1);
     expect(count("/api/capabilities")).toBe(1);
