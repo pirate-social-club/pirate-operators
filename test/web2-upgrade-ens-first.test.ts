@@ -5,6 +5,7 @@ import assert from "node:assert/strict";
 import { lstat, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
+import { signRecord } from "../deploy/linux/installed-records.ts";
 import { createInstalledBootEntry } from "./fixtures/web2-upgrade-boot-entry.ts";
 import { firstPublish } from "./fixtures/web2-upgrade-ens.ts";
 import { createDisposableInstallationFixture, QUALIFIED_MIRROR_CID, runOperatorCli } from "./fixtures/web2-upgrade-installation.ts";
@@ -55,3 +56,26 @@ for (const applied of [false, true, "conflict", "legacy"] as const) {
     }
   });
 }
+
+test("a legacy first pin still works on its original policy and a lost renewal survives upgrade", async t => {
+  const f = await createDisposableInstallationFixture(t, { retainedEns: true });
+  const boot = await createInstalledBootEntry(f);
+  Object.assign(boot.gen1BackendConfigObj, {
+    speech: { keyRef: "speech-vault-v1", keyGeneration: 1 }, ensMirrorAdmissionFile: f.ensMirrorAdmissionFile,
+  });
+  await boot.writeGen1BootEntry();
+  const serviceConfigurationFile = boot.serviceConfigPath;
+  const page = await firstPublish(boot.backendConfigPath, f.gen1OriginalPlanBody.draft.enrollment.communityId, QUALIFIED_MIRROR_CID, "legacy");
+  const policy = f.successorPolicy.body;
+  const changed = signRecord({ ...policy, ensMirrorAdmissionSha256: "aa".repeat(32) }, f.trust, f.signingKey);
+  const refused = await runOperatorCli(await f.writeCliConfig({ serviceConfigurationFile, successorPolicy: changed }), "upgrade");
+  assert.match(refused.stderr, /web2_upgrade_ens_first_publish_pending/);
+  assert.equal(await page.journal(), page.saved);
+  await page.resolve();
+  await page.loseRenewal();
+  const settled = await page.journal();
+  const upgraded = await runOperatorCli(await f.writeCliConfig({ serviceConfigurationFile }), "upgrade");
+  assert.equal(upgraded.exitCode, 0, upgraded.stderr);
+  assert.deepEqual(JSON.parse(await readFile(boot.backendConfigPath, "utf8")).bindingPolicy, f.successorPolicy);
+  assert.equal(await page.journal(), settled);
+});

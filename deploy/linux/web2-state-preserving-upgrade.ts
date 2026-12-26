@@ -92,7 +92,7 @@ import {
   type InstalledWeb2ManagedServiceInputs,
 } from "./web2-managed-service-inputs.ts";
 import type { HnsRedirectTls } from "./hns-redirect-entrance.ts";
-import { requireSettledFirstEnsPublish } from "./web2-upgrade-names.ts";
+import { requireFirstEnsPublishContinuity } from "./web2-upgrade-names.ts";
 import { readSignedWeb2EnsMirrorAdmission } from "./web2-ens-mirror.ts";
 import { validateProductionWeb2BootstrapConfiguration } from "./web2-production-bootstrap.ts";
 import {
@@ -1909,7 +1909,7 @@ async function validateAndPlanServiceBootPromotion(input: {
     insist(backendConfig.controlDirectory === dirname(lease.directory) &&
       backendConfig.wizardDirectory === parsedRuntimeProfile.wizardDirectory,
       "web2_upgrade_service_boot_entry_mismatch", 409);
-    await requireSettledFirstEnsPublish(parsedRuntimeProfile.wizardDirectory);
+    await requireFirstEnsPublishContinuity(parsedRuntimeProfile.wizardDirectory, priorPolicyBody, successorPolicyBody);
   }
   if (backendBootstrapMatchesPrior && backendPolicyMatchesPrior && backendHasSpeech) {
     // Reject `speech` injected into a prior-shaped config when the signed prior

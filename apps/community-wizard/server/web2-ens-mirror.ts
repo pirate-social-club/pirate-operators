@@ -703,12 +703,19 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     return !!(proposal || installedKey) && !state.published && (!state.pendingWrite || !!state.pendingWrite.first);
   }
 
-  // Unlike normal renewals, a first retry must match even the policy generation.
-  function firstPin(pagePin: string, target: string) {
+  // Older observations and synthetic proposals require the entire original policy.
+  function policyFirstPin(pagePin: string, target: string) {
     insist(input.listenerPolicies, INVALID_POLICY, 409);
     // An observation from the synthetic proposal cannot authorize an installed write.
     return canonicalDigest({ pagePin, target, policy: input.listenerPolicies.installed.policy.body,
       ...(proposal ? {} : { installedKey }) });
+  }
+
+  // The verified page pin survives unrelated changes to the host release.
+  function firstPin(pagePin: string, target: string) {
+    if (proposal) return policyFirstPin(pagePin, target);
+    insist(installedKey, INVALID_POLICY, 409);
+    return canonicalDigest({ pagePin, target, installedKey });
   }
 
   // Only a publication made under its verified policy can authorize the
@@ -751,7 +758,11 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     const published = state.published;
     if (first) {
       if (pending?.first) {
-        insist(pending.first.pin === firstPin(current.pin(pending.ipns), pending.first.target), INVALID_POLICY, 409);
+        const { target, pin } = pending.first;
+        const pagePin = current.pin(pending.ipns);
+        // Never convert a legacy pin. It can only match under the original policy.
+        insist(pin === firstPin(pagePin, target) || (!proposal && pin === policyFirstPin(pagePin, target)),
+          INVALID_POLICY, 409);
       }
       await readAdmittedCar(current.admission);
     }

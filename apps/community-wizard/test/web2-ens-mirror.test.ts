@@ -2908,7 +2908,7 @@ for (const failure of ["not applied", "lost reply", "third reply", "third read",
   });
 }
 
-test("installed Wizard refuses uncertain reads and changes of key, policy, name, app or archive", async t => {
+test("installed Wizard refuses uncertain reads and changes of key, custody, admission, name, app or archive", async t => {
   const { a, b, fx, first, restart, remote, policy, page, writes, journal } = await installedWizard(t);
   const bad = [...uncertainTargets, () => Response.json({}), () => Response.json({ Path: "/ipfs/" + b + "/extra" })];
   for (const reply of bad) {
@@ -2932,7 +2932,9 @@ test("installed Wizard refuses uncertain reads and changes of key, policy, name,
   remote.keyId = fx.ipnsKey;
   const config = first.admission.ensConfig;
   for (const changed of [
-    { ...first, policy: policy({ ...first.policy.body, generation: 3 }) },
+    { ...first, policy: policy({ ...first.policy.body,
+      publisherCustody: { ...first.policy.body.publisherCustody!, generation: 3 } }) },
+    await page(a, "reissued"),
     await page(a, "renamed", { ensConfig: { ...config, ens: "other-test.eth" } }),
     await page(a, "other-key", { ensConfig: { ...config, expectedIpns: fx.otherIpnsKey } }),
     await page(a, "different", { receipt: { ...fx.receipt, sourceCommit: "d".repeat(40) } }),
@@ -2942,7 +2944,12 @@ test("installed Wizard refuses uncertain reads and changes of key, policy, name,
   await writeFile(first.admission.carFile, first.car);
   assert.equal(await journal(), held);
   assert.deepEqual(writes, [a]);
-  assert.equal(await (await restart()).publish(), "published");
+  // The site generation may change independently of the signed page and publisher.
+  const updated = await restart({ ...first, policy: policy({ ...first.policy.body, generation: 3 }) });
+  await assert.rejects(updated.publish({ confirmPublish: false }), /confirmation_required/);
+  assert.deepEqual(writes, [a]);
+  assert.equal(await updated.publish(), "published");
+  assert.deepEqual(writes, [a, a]);
 });
 
 test("installed Wizard never grants a legacy reservation a new starting point", async t => {
