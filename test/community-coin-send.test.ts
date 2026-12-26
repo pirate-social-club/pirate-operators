@@ -2129,8 +2129,12 @@ test("Property test (80 randomized histories): Rule-1 client with shared tab sto
         amount: 3,
       });
       const forkTime = Math.max(world.head.time, baseBlock.time + 5);
+      const forkNumber =
+        world.head.number > baseBlock.number + 1n
+          ? world.head.number
+          : baseBlock.number + 1n;
       const forkBlock: SimBlock = {
-        number: Math.max(world.head.number, baseBlock.number + 1n),
+        number: forkNumber,
         hash: keccak256(
           toHex(`non-empty-fork-${trial}-${nonceCounter++}`),
         ).toLowerCase() as Hex,
