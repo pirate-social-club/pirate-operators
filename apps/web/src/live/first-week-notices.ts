@@ -1,0 +1,47 @@
+// First-week owner bell notices kept in their own module beside notifications.tsx.
+import { formatUnits } from "viem";
+import type { CommunityNotification } from "../api-contract.ts";
+import type { LocaleCode } from "../live-status-locale.ts";
+import type { NotificationResult } from "../shell/notifications-content.tsx";
+
+const copy = {
+  en: {
+    prize_claimed: (amount: string) =>
+      `A ${amount} test USDm prize was claimed and is waiting for payment.`,
+    drawing_balance_low:
+      "The drawing account has too little ETH for the prize drawing; ask your server operator to add funds.",
+    storage_plan_full:
+      "Your Filebase storage plan is full, so new posts are waiting. Raise the plan in the same Filebase account.",
+    song_check_waiting:
+      "A song has waited over an hour for its check; ask your server operator to look into it.",
+  },
+  ar: {
+    prize_claimed: (amount: string) =>
+      `طولب بجائزة بقيمة ${amount} test USDm وهي بانتظار الدفع.`,
+    drawing_balance_low:
+      "حساب السحب لا يملك ما يكفي من ETH لسحب الجوائز؛ اطلب من مشغّل الخادم إضافة رصيد.",
+    storage_plan_full:
+      "خطة التخزين في Filebase ممتلئة، لذا تنتظر المنشورات الجديدة. ارفع الخطة في نفس حساب Filebase.",
+    song_check_waiting:
+      "تنتظر أغنية فحصها منذ أكثر من ساعة؛ اطلب من مشغّل الخادم التحقّق من ذلك.",
+  },
+} as const;
+
+export function firstWeekNoticeRow(
+  item: CommunityNotification,
+  shared: Pick<NotificationResult, "id" | "age" | "unread">,
+  locale: LocaleCode,
+): NotificationResult | null {
+  const text = copy[locale];
+  if (item.kind === "prize_claimed") {
+    const amount = formatUnits(BigInt(item.amountAtomic), item.tokenDecimals);
+    return { ...shared, tone: "neutral", text: text.prize_claimed(amount), href: "/operator/rewards" };
+  }
+  if (item.kind === "site_job_failing" && item.job === "drawing" && item.reason === "drawing_balance_low")
+    return { ...shared, tone: "problem", text: text.drawing_balance_low };
+  if (item.kind === "storage_plan_full")
+    return { ...shared, tone: "problem", text: text.storage_plan_full };
+  if (item.kind === "song_check_waiting")
+    return { ...shared, tone: "problem", text: text.song_check_waiting };
+  return null;
+}

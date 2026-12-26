@@ -2535,6 +2535,9 @@ async function communityFetchBusiness(
               return typeof refusedAt === "number" && Number.isSafeInteger(refusedAt) ? refusedAt : null;
             }
           : undefined,
+        storagePlanFull: env.COMMUNITY_PIN_SERVICE
+          ? async () => (await readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin))?.storagePlanFullAt ?? null
+          : undefined,
         // While the chain cannot be read, its last known owner is still told so.
         controller: async () => (await configuration().catch((error: unknown) => {
           const controller = lastController.get(context.communityId);

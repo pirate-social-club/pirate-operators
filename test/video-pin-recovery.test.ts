@@ -1608,3 +1608,131 @@ test("after a return the site samples across kinds and ages, checks a few at a t
   assert.deepEqual(await save(vault, "same-bucket", null), { state: "saved", generation: 1, recovered: false });
   assert.equal(askedRoots.length, 3, "must stop after the first small batch finds a surviving file");
 });
+
+// Ways to fail: HTTP 402 on a video or song pin is hidden from /v1/media-room,
+// flickers when freeRefusedPin resets the row after 10 minutes, disappears on
+// restart, or stays stuck after Filebase accepts a pin or the post is removed.
+test("Filebase HTTP 402 surfaces storagePlanFullAt over the host socket across restarts and refusal resets, and clears on success or removal", async (t) => {
+  const { listenCommunityRelease } = await import("../deploy/linux/community-release-socket.ts");
+  const { communityPinSocket } = await import("../deploy/linux/community-release-path.ts");
+  const { readMediaDisk } = await import("../packages/community-media/room.ts");
+  const { REFUSAL_PAUSE_MS } = await import("../deploy/linux/community-video-pins.ts");
+  const { socketFetch } = await import("./fixtures/community-pin-socket.ts");
+
+  const host = await communityStorageHost(installationId);
+  t.after(() => host.close());
+  let now = Date.now();
+  let full = true;
+  let retained = false;
+  const send = async (req: Request): Promise<Response> => {
+    const url = new URL(req.url);
+    if (url.pathname === "/api/v0/pin/ls") {
+      return filebasePinLs(url, retained ? [cid] : []);
+    }
+    if (url.pathname === "/api/v0/add") {
+      if (full) return new Response(JSON.stringify({ Message: "plan limit reached" }), { status: 402 });
+      retained = true;
+      return Response.json({ Hash: cid });
+    }
+    if (url.pathname === "/api/v0/pin/rm") {
+      retained = false;
+      return Response.json({ Pins: [cid] });
+    }
+    assert.equal(url.pathname, "/ipfs/" + cid);
+    return new Response(bytes);
+  };
+  const stateRoot = join(host.root, "pins");
+  const vault = await openCommunityMediaVault({
+    stateRoot,
+    lease: host.lease,
+    channel: host.channel,
+    keyRef: "community-media",
+    keyGeneration: 1,
+    installationId,
+    send,
+  });
+  t.after(() => vault.dispose());
+  await vault.checkAndSave({
+    requestId: crypto.randomUUID().replaceAll("-", ""),
+    token: "plan-token",
+    baseGeneration: null,
+  });
+  const openPins = () =>
+    openCommunityPinExecutor({
+      stateRoot,
+      lease: host.lease,
+      vault,
+      installationId,
+      send,
+      now: () => now,
+    });
+  let pins = await openPins();
+  t.after(() => pins.close());
+
+  const key = join(host.root, "readback");
+  const listener = await listenCommunityRelease(
+    key,
+    config.app.origin,
+    async () => new Response(null, { status: 404 }),
+    undefined,
+    host.root,
+    false,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    () => pins.storagePlanFull(),
+  );
+  t.after(() => listener.close());
+  const askDisk = () =>
+    readMediaDisk(
+      { fetch: (req: Request) => socketFetch(communityPinSocket(key), req) } as Fetcher,
+      config.app.origin,
+    );
+
+  // Healthy before any HTTP 402.
+  assert.equal((await askDisk())?.storagePlanFullAt, undefined);
+
+  // First video pin hits HTTP 402 -> storagePlanFullAt surfaces over /v1/media-room.
+  const grant = windowGrant(Math.floor(now / 1000) - 60, Math.floor(now / 1000) + 7200);
+  const fullAt = now;
+  const first = await pins.video(await request(post), config, grant, async () => {});
+  assert.equal(first.status, 503);
+  assert.equal((await askDisk())?.storagePlanFullAt, fullAt);
+
+  // Surviving a host process restart: re-seeded from funded_pins + pin_adds_sent without any new stored form.
+  await pins.close();
+  pins = await openPins();
+  assert.equal((await askDisk())?.storagePlanFullAt, fullAt);
+
+  // After 10 minutes freeRefusedPin resets the pin to prepared (503 { state: "absent" }), keeping the same timestamp (no flicker).
+  now = fullAt + REFUSAL_PAUSE_MS + 1;
+  const freed1 = await pins.video(await request(post), config, grant, async () => {});
+  assert.equal(freed1.status, 503);
+  assert.deepEqual(await freed1.json(), { state: "absent" });
+  assert.equal((await askDisk())?.storagePlanFullAt, fullAt);
+
+  // Resending while still full hits 402 again and keeps the original timestamp.
+  const second402 = await pins.video(await request(post), config, grant, async () => {});
+  assert.equal(second402.status, 503);
+  assert.deepEqual(await second402.json(), { state: "refused" });
+  assert.equal((await askDisk())?.storagePlanFullAt, fullAt);
+
+  // Once the plan is raised and Filebase accepts the next retry, storagePlanFullAt clears immediately.
+  now += REFUSAL_PAUSE_MS + 1;
+  const freed2 = await pins.video(await request(post), config, grant, async () => {});
+  assert.equal(freed2.status, 503);
+  assert.deepEqual(await freed2.json(), { state: "absent" });
+  full = false;
+  assert.equal((await pins.video(await request(post), config, grant, async () => {})).status, 200);
+  assert.equal((await askDisk())?.storagePlanFullAt, undefined);
+
+  // If a second post hits 402 and is then removed, storagePlanFullAt clears without needing another add.
+  full = true;
+  now += 60_000;
+  const secondFullAt = now;
+  assert.equal((await pins.video(await request(second), config, grant, async () => {})).status, 503);
+  assert.equal((await askDisk())?.storagePlanFullAt, secondFullAt);
+  assert.equal((await pins.video(await request(second, true), config, grant, async () => {})).status, 200);
+  assert.equal((await askDisk())?.storagePlanFullAt, undefined);
+});
