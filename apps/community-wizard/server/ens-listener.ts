@@ -438,9 +438,14 @@ async function ensureCarPinned(
   car: Uint8Array,
   rootCid: string,
   fetcher: typeof fetch,
+  guardedIpns?: string,
 ): Promise<void> {
   if (await isRootPinned(token, rootCid, fetcher)) {
     return;
+  }
+  // A same-page retry must also check before a missing pin triggers an import.
+  if (guardedIpns && await resolveIpnsPath(token, guardedIpns, fetcher) !== "/ipfs/" + rootCid) {
+    throw new Error("ens_ipns_target_changed");
   }
 
   const form = new FormData();
@@ -695,7 +700,8 @@ export async function publishEnsListener(
   if (input.allowCurrentDestination) {
     if (!(await isRootPinned(token, rootCid, fetcher))) throw new Error("ens_pin_not_retained");
   } else {
-    await ensureCarPinned(token, carSnapshot, rootCid, fetcher);
+    await ensureCarPinned(token, carSnapshot, rootCid, fetcher,
+      input.expectedCurrentRootCid === rootCid ? ipns : undefined);
   }
   await publishAndVerifyIpns(token, keyLabel, ipns, rootCid, fetcher, {
     allowLostPublishRecovery: input.allowLostPublishRecovery ?? true,

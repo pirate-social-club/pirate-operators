@@ -735,9 +735,15 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
       (error.message === "ens_ipns_target_changed" || error.message === "ens_ipns_resolve_mismatch");
   }
 
-  async function holdTransition() {
-    if (!state.transition || state.transition.pending) return;
-    const next = { ...state, revision: state.revision + 1, transition: { ...state.transition, pending: true } };
+  function withTargetConflict(): PersistedEnsMirrorJournal {
+    return state.transition
+      ? { ...state, transition: { ...state.transition, pending: true } }
+      : { ...state, targetConflict: true };
+  }
+
+  async function holdTargetConflict() {
+    if (state.targetConflict || state.transition?.pending) return;
+    const next = { ...withTargetConflict(), revision: state.revision + 1 };
     await persist(next);
     state = next;
   }
@@ -761,7 +767,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         return;
       }
       targetIssue = transition && path === "/ipfs/" + transition.from ? (waiting ? "prior-update" : "previous") : "other";
-      await holdTransition();
+      await holdTargetConflict();
     } catch {
       targetIssue = "unavailable";
     }
@@ -913,10 +919,10 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
 
         const persistedIpns =
           state.published?.ipns ?? state.createdIpns ?? undefined;
+        const pinnedIpns = persistedIpns ?? ensConfig.expectedIpns;
         if (
-          persistedIpns &&
-          ensConfig.expectedIpns &&
-          persistedIpns !== ensConfig.expectedIpns
+          (persistedIpns && ensConfig.expectedIpns && persistedIpns !== ensConfig.expectedIpns) ||
+          (state.pendingWrite && state.pendingWrite.ipns !== pinnedIpns)
         ) {
           return {
             action: "ens-publish",
@@ -938,8 +944,6 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
           409,
         );
 
-        const pinnedIpns =
-          state.published?.ipns ?? state.createdIpns ?? ensConfig.expectedIpns;
         const allowCreate =
           state.published?.ipns || state.createdIpns
             ? false
@@ -966,7 +970,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
               allowCreate,
               allowLostPublishRecovery: !pin && !isSamePointerRepublish,
               expectedCurrentRootCid: needsBoth ? transition?.from ?? previous.rootCid :
-                pin || state.targetConflict ? previous?.rootCid : undefined,
+                pin || state.targetConflict || priorWrite ? previous?.rootCid ?? priorWrite?.rootCid : undefined,
               allowCurrentDestination: needsBoth && !!transition,
               beforePublish: pin ? reserve(receipt.rootCid, switching ? pin(previous.ipns) : undefined) : assertCurrent,
               onKeyCreated: async (rawIpns) => {
@@ -1008,9 +1012,10 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
             }),
           );
         } catch (error) {
-          if (repair && targetChanged(error)) {
+          // Before the first success the reservation itself guards the retry.
+          if (previous && targetChanged(error)) {
             targetIssue = "unconfirmed";
-            await holdTransition();
+            await holdTargetConflict();
           }
           if (switching && installedTransition()) throw new CommunityError(UNCONFIRMED, 409);
           if (error instanceof CommunityError) throw error;
@@ -1180,9 +1185,7 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
     // Save the owner hold and the failure notice in the same journal revision.
     if (conflict) {
       targetIssue = "unconfirmed";
-      state = state.transition
-        ? { ...state, transition: { ...state.transition, pending: true } }
-        : { ...state, targetConflict: true };
+      state = withTargetConflict();
     }
     const next: PersistedEnsMirrorJournal = {
       ...state,
@@ -1271,9 +1274,10 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
         return { outcome: "backoff", nextCheckAt: state.renewal.nextRetryAt };
       }
 
+      let verifiedPolicy: boolean;
       try {
         await input.verifyAdmission?.();
-        await verifyPages(waiting);
+        verifiedPolicy = !!(await verifyPages(waiting));
       } catch {
         return { outcome: "skipped", reason: "admission_invalid" };
       }
@@ -1317,7 +1321,8 @@ export async function createWeb2EnsMirrorSetup(input: Web2EnsMirrorInputs) {
             keyLabel: ensConfig.keyLabel,
             expectedIpns,
             expectedCurrentRootCid: waiting || state.transition || state.pendingWrite ? expectedRootCid : undefined,
-            beforePublish: state.publicationPin ? reserve(expectedRootCid) : assertCurrent,
+            // A verified legacy page can reserve a write without acquiring a pin.
+            beforePublish: verifiedPolicy ? reserve(expectedRootCid) : assertCurrent,
             ...(input.fetcher ? { fetcher: input.fetcher } : {}),
           }),
         );
