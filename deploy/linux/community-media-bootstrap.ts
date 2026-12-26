@@ -23,10 +23,21 @@ function openRemovals(root: string) {
   } finally { db.close(); }
 }
 
+function dbGoneThrough(root: string): number {
+  const file = join(root, "community-pin-journal", "pin-journal.sqlite");
+  if (!existsSync(file)) return 0;
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pin_buckets_gone'").get()) return 0;
+    return Number(db.prepare("SELECT COALESCE(max(through), 0) AS gone FROM pin_buckets_gone").get()!.gone ?? 0);
+  } finally { db.close(); }
+}
+
 /** Whether this server has stored (or may have stored) any community media or
- * configuration file. Definite 4xx refusals never stored anything, so a full
- * first bucket during setup can still be replaced. */
-function hasStoredFiles(root: string): boolean {
+ * configuration file in its current bucket. Definite 4xx refusals never stored
+ * anything, and files from a bucket that was given up do not count. */
+function hasStoredFiles(root: string, vaultGoneThrough = 0): boolean {
+  const gone = Math.max(vaultGoneThrough, dbGoneThrough(root));
   for (const [rel, table] of [
     ["community-pin-journal/pin-journal.sqlite", "funded_pins"],
     ["web2-configuration-pins/configuration-pins.sqlite", "setup_pins"],
@@ -39,9 +50,31 @@ function hasStoredFiles(root: string): boolean {
       const cols = new Set((db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).map((c) => c.name));
       const receipt = cols.has("provider_receipt_json") ? "provider_receipt_json" : "NULL";
       const result = cols.has("result_json") ? "result_json" : "NULL";
-      const rows = db
-        .prepare(`SELECT ${receipt} AS provider_receipt_json, ${result} AS result_json FROM ${table} WHERE state<>'prepared'`)
-        .all() as Array<{ provider_receipt_json: string | null; result_json: string | null }>;
+      let rows: Array<{ provider_receipt_json: string | null; result_json: string | null }>;
+      if (gone > 0 && table === "funded_pins") {
+        if (!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='pin_credentials'").get()) continue;
+        rows = db
+          .prepare(
+            `SELECT f.${receipt} AS provider_receipt_json, f.${result} AS result_json
+             FROM funded_pins f
+             LEFT JOIN pin_credentials c ON c.operation_id = f.operation_id
+             WHERE f.state<>'prepared' AND COALESCE(c.generation, 0) > ?`,
+          )
+          .all(gone) as Array<{ provider_receipt_json: string | null; result_json: string | null }>;
+      } else if (gone > 0 && table === "setup_pins") {
+        if (!cols.has("generation")) continue;
+        rows = db
+          .prepare(
+            `SELECT ${receipt} AS provider_receipt_json, ${result} AS result_json
+             FROM setup_pins
+             WHERE state<>'prepared' AND COALESCE(generation, 0) > ?`,
+          )
+          .all(gone) as Array<{ provider_receipt_json: string | null; result_json: string | null }>;
+      } else {
+        rows = db
+          .prepare(`SELECT ${receipt} AS provider_receipt_json, ${result} AS result_json FROM ${table} WHERE state<>'prepared'`)
+          .all() as Array<{ provider_receipt_json: string | null; result_json: string | null }>;
+      }
       if (rows.some((r) => r.result_json !== null || pinRefusalStatus(r.provider_receipt_json) === null))
         return true;
     } finally { db.close(); }
@@ -84,7 +117,7 @@ export async function openCommunityMediaVault(input: {
     keyGeneration: input.keyGeneration,
     installationId: input.installationId,
     openRemovals: () => openRemovals(root),
-    hasStoredFiles: () => hasStoredFiles(root),
+    hasStoredFiles: (goneThrough) => hasStoredFiles(root, goneThrough),
     ...(input.send ? { send: input.send } : {}),
   });
 }

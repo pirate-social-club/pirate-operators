@@ -60,27 +60,19 @@ export async function recordCompleteCopy(state: string, createdAt: string, now =
   }
 }
 
-/** When setup or the last upgrade finished: the newer of `plans/web2-original.json`
- * and `plans/web2-upgrade-completed.json`, falling back to the init receipt when neither
- * exists. Null if not set up yet, undefined if unreadable. */
+/** When installation finished (`plans/web2-original.json`), falling back to the
+ * init receipt only if it is absent. Updates rewrite `plans/web2-upgrade-completed.json`
+ * and never reset the 50-hour window. Null if not set up yet, undefined if unreadable. */
 async function setupTimeMs(root: string): Promise<number | null | undefined> {
-  const times: number[] = [];
-  for (const relative of ["plans/web2-original.json", "plans/web2-upgrade-completed.json"]) {
+  for (const relative of ["plans/web2-original.json", "data/readiness/web2-initialize-receipt.json"]) {
     try {
       const info = await lstat(join(root, relative));
-      if (!info.isFile()) return undefined;
-      times.push(info.mtimeMs);
+      return info.isFile() ? info.mtimeMs : undefined;
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") return undefined;
     }
   }
-  if (times.length) return Math.max(...times);
-  try {
-    const info = await lstat(join(root, "data/readiness/web2-initialize-receipt.json"));
-    return info.isFile() ? info.mtimeMs : undefined;
-  } catch (error) {
-    return (error as NodeJS.ErrnoException).code === "ENOENT" ? null : undefined;
-  }
+  return null;
 }
 
 /** Never throws: Settings and the host socket still answer when the record cannot be read. */

@@ -34,6 +34,12 @@ export type CommunityNotification = Readonly<{ id: string; at: number }> &
     | Readonly<{ kind: "posting_funds_low" }>
     /** Only for the operator: the speech service was refused lately. */
     | Readonly<{ kind: "speech_refused" }>
+    /** Only for the rewards operator: a prize was claimed and waits for payment. */
+    | Readonly<{ kind: "prize_claimed"; amountAtomic: string; tokenDecimals: number }>
+    /** Only for the operator: the Filebase storage plan is full (HTTP 402), so posts wait. */
+    | Readonly<{ kind: "storage_plan_full" }>
+    /** Only for the operator: a song has waited longer than an hour for its check. */
+    | Readonly<{ kind: "song_check_waiting" }>
   );
 /** GET /api/notifications: the signed-in member's own list, newest first. */
 export interface CommunityNotifications {

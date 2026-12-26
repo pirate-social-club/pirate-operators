@@ -301,9 +301,10 @@ test("the host says that the .eth page was not renewed for two days", async (t) 
   assert.equal(await overdue(true), true);
 });
 
-// Ways to fail: the owner is told of a fresh site, a freshly upgraded launch site or a copy from
-// 48 hours ago, or not of one older than 50 hours, none 50 hours after setup/upgrade, a time far
-// in the future, or a damaged or unsafe record file.
+// Ways to fail: the owner is told of a fresh site or a copy from 48 hours ago,
+// or an update resets the 50-hour clock from installation, or the owner is not
+// told of a copy older than 50 hours, none 50 hours after installation, a time
+// far in the future, or a damaged or unsafe record file.
 test("the host notes complete copies and says when none has left for two days", async (t) => {
   const folder = await mkdtemp(join(tmpdir(), "copy-status-"));
   t.after(() => rm(folder, { recursive: true, force: true }));
@@ -332,20 +333,22 @@ test("the host notes complete copies and says when none has left for two days", 
   assert.deepEqual(await readBackupCopy(state, now), { overdue: true });
   assert.equal(await ask(), true);
 
-  // A launch-version site ten days old that updated a minute ago gets no false notice;
-  // three days after the update with no copy, it does.
+  // Updating the site rewrites web2-upgrade-completed.json and must NOT reset the
+  // 50-hour window counted from installation (web2-original.json).
   const tenDaysAgo = new Date(now - 10 * 86_400_000);
   await utimes(original, tenDaysAgo, tenDaysAgo);
   const upgraded = join(state, "plans/web2-upgrade-completed.json");
   await writeFile(upgraded, "{}", { mode: 0o600 });
   const oneMinuteAgo = new Date(now - 60_000);
   await utimes(upgraded, oneMinuteAgo, oneMinuteAgo);
-  assert.deepEqual(await readBackupCopy(state, now), { overdue: false });
-  assert.equal(await ask(), false);
-  const threeDaysAgo = new Date(now - 3 * 86_400_000);
-  await utimes(upgraded, threeDaysAgo, threeDaysAgo);
   assert.deepEqual(await readBackupCopy(state, now), { overdue: true });
   assert.equal(await ask(), true);
+  // A recently installed site upgraded 1 minute ago still counts its 50 hours from installation.
+  const fortyHoursAgo = new Date(now - 40 * 3_600_000);
+  await utimes(original, fortyHoursAgo, fortyHoursAgo);
+  assert.deepEqual(await readBackupCopy(state, now), { overdue: false });
+  assert.equal(await ask(), false);
+  assert.deepEqual(await readBackupCopy(state, now + 10 * 3_600_000), { overdue: true });
 
   // A complete copy clears the overdue signal until 50 hours have passed (so 48h stays quiet).
   const copiedAt = now - 60_000;

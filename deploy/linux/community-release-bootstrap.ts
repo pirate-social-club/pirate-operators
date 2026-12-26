@@ -217,6 +217,7 @@ export async function openInstalledCommunityStorage(
       policy.ensMirrorAdmissionSha256 === undefined ? undefined
         : () => ensRenewalOverdue(join(policy.target.stateRoot, "wizard/ens-mirror")),
       () => backupCopyOverdue(policy.target.stateRoot),
+      () => pins.storagePlanFull(),
     );
     return {
       vault,

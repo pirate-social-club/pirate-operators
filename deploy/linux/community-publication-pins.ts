@@ -183,6 +183,9 @@ export interface CommunityPinExecutor {
   remove(request: Request, authority: EarlyPinAuthority): Promise<Response>;
   /** Whether a file of a song was in a bucket that is gone. */
   lost(request: Request, authority: EarlyPinAuthority): Promise<Response>;
+  /** Whether a song or video pin was refused with HTTP 402 (storage plan full)
+   * and posts are still waiting. Null once a pin succeeds or nothing waits. */
+  storagePlanFull(): Promise<number | null>;
   /** Non-secret journal observation for evidence and service readback. */
   journal(operationId: string): Promise<CommunityPinJournalView | null>;
   close(): Promise<void>;
@@ -235,6 +238,23 @@ export async function openCommunityPinExecutor(
   const inFlight = new Map<string, number>();
   const nowMs = () => (input.now ?? Date.now)();
   const d1 = db as unknown as D1Database;
+  let storagePlanFullAt: number | null | undefined;
+  const readStoragePlanFull = async (): Promise<number | null> => {
+    const row = await db
+      .prepare(
+        `SELECT MIN(COALESCE(s.sent_at, f.created_at)) AS at
+         FROM funded_pins f
+         LEFT JOIN pin_adds_sent s ON s.operation_id = f.operation_id
+         WHERE f.state IN ('running', 'uncertain')
+           AND f.result_json IS NULL
+           AND json_extract(f.provider_receipt_json, '$.status') = 402
+           AND NOT EXISTS (SELECT 1 FROM video_pin_removals r WHERE r.operation_id = f.operation_id)
+           AND NOT EXISTS (SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id = f.operation_id)
+           AND NOT EXISTS (SELECT 1 FROM pin_credentials c WHERE c.operation_id = f.operation_id AND c.generation <= COALESCE((SELECT max(through) FROM pin_buckets_gone), 0))`,
+      )
+      .first<{ at: number | null }>();
+    return typeof row?.at === "number" && Number.isSafeInteger(row.at) && row.at > 0 ? row.at : null;
+  };
   const pinFor = (role?: VideoRole): VideoPinDispatch =>
     async (...args) => {
       while (removing) await removing.catch(() => {});
@@ -513,7 +533,8 @@ export async function openCommunityPinExecutor(
             bytes,
             token,
             async (request) => {
-              if (new URL(request.url).pathname === "/api/v0/add") {
+              const isAdd = new URL(request.url).pathname === "/api/v0/add";
+              if (isAdd) {
                 try {
                   const checkGeneration = async () => {
                     await input.lease.assertHeld();
@@ -547,7 +568,16 @@ export async function openCommunityPinExecutor(
                   throw error;
                 }
               }
-              return send(request);
+              const response = await send(request);
+              if (isAdd) {
+                if (response.status === 402) {
+                  if (storagePlanFullAt === undefined) storagePlanFullAt = await readStoragePlanFull();
+                  storagePlanFullAt ??= nowMs();
+                } else if (response.ok) {
+                  storagePlanFullAt = null;
+                }
+              }
+              return response;
             },
             mode,
             async () => {
@@ -692,6 +722,27 @@ export async function openCommunityPinExecutor(
     async lost(request, authority) {
       await input.lease.assertHeld();
       return songFilesLost(db as unknown as D1Database, input, request, authority);
+    },
+    async storagePlanFull() {
+      if (closed) return null;
+      if (storagePlanFullAt === undefined) storagePlanFullAt = await readStoragePlanFull();
+      if (storagePlanFullAt === null) return null;
+      const waiting = await db
+        .prepare(
+          `SELECT 1 AS one FROM funded_pins f
+           WHERE f.state IN ('prepared', 'running', 'uncertain')
+             AND f.result_json IS NULL
+             AND NOT EXISTS (SELECT 1 FROM video_pin_removals r WHERE r.operation_id = f.operation_id)
+             AND NOT EXISTS (SELECT 1 FROM pin_returned_doubt d WHERE d.operation_id = f.operation_id)
+             AND NOT EXISTS (SELECT 1 FROM pin_credentials c WHERE c.operation_id = f.operation_id AND c.generation <= COALESCE((SELECT max(through) FROM pin_buckets_gone), 0))
+           LIMIT 1`,
+        )
+        .first<{ one: number }>();
+      if (!waiting) {
+        storagePlanFullAt = null;
+        return null;
+      }
+      return storagePlanFullAt;
     },
     async journal(operationId) {
       await input.lease.assertHeld();
