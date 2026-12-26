@@ -1,7 +1,12 @@
+import type { EarlyReads } from "./early-read.ts";
+
 /** The static publisher may pin one origin on the root element. Snapshot it
  * before any responses arrive. This never changes the identity of the page. */
 function publicOrigin() {
-  const value = globalThis.document?.documentElement?.getAttribute("data-community-service");
+  const reads = (globalThis as { pirateEarlyReads?: EarlyReads }).pirateEarlyReads;
+  const value = reads instanceof Map && Object.hasOwn(reads, "publicService")
+    ? reads.publicService
+    : globalThis.document?.documentElement?.getAttribute("data-community-service");
   if (value == null) return "";
   const url = new URL(value);
   if (url.protocol !== "https:" || value !== url.origin)

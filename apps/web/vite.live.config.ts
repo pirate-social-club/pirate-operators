@@ -139,6 +139,13 @@ function earlyReads(): Plugin {
   return {
     name: "pirate-early-reads",
     apply: "build",
+    enforce: "pre",
+    // Bundle the same policy into the async script. Sharing a chunk here
+    // would make its first requests wait for another module to arrive.
+    resolveId(source, importer) {
+      if (importer === id && source === "./member-service.ts")
+        return fileURLToPath(new URL("./src/live/member-service.ts", import.meta.url)) + "?early";
+    },
     buildStart() {
       this.emitFile({ type: "chunk", id, name: "early-reads" });
     },
@@ -158,6 +165,7 @@ function earlyReads(): Plugin {
           for (const next of output.imports) withImports(next, found);
           return found;
         };
+        if (withImports(file).size !== 1) throw new Error("early_reads_must_be_standalone");
         const own = withImports(chunk?.fileName);
         const code = Object.fromEntries(Object.entries(PAGE_CODE).map(([name, path]) => {
           const files = withImports(fileOf(fileURLToPath(new URL(path, import.meta.url))));

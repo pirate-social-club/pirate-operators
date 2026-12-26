@@ -34,6 +34,8 @@ const page = globalThis as { pirateEarlyReads?: EarlyReads };
 // The application was quicker, and has asked for itself.
 if (!page.pirateEarlyReads) {
   const reads: EarlyReads = (page.pirateEarlyReads = new Map());
+  // Entry must use the same origin even if the markup changes before it runs.
+  Object.defineProperty(reads, "publicService", { value: publicService || null });
   const ask = (path: string, when?: Promise<unknown>) => {
     const stop = new AbortController();
     const state = { waits: !!when };
