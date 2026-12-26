@@ -1696,14 +1696,14 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         );
       posts = openingFeed(config.communityId, rawFeed.posts, rawFeed);
     }
-    return { config, community, posts };
+    return { config, community, communityName: community.name, posts };
   }
   async function loadPublicCommunity(gen: number) {
     const read = ++feedReads;
     // The answers already on their way serve the first load only.
     const early = gen === 1 ? earlyPublic : undefined;
     earlyPublic = undefined;
-    const { config, community, posts } = await (early ?? readPublic());
+    const { config, community, communityName, posts } = await (early ?? readPublic());
     if (gen !== bootGeneration) return;
     const switched =
       boot() !== null && boot()!.communityId !== config.communityId;
@@ -1721,7 +1721,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     }
     committedGen = gen;
     setBoot(config);
-    setName(community.name);
+    setName(communityName);
     setReportUrl(typeof community.reportUrl === "string" ? community.reportUrl : undefined);
     setTelegramBot(community.telegramBot);
     setCommunityAvatar(
@@ -1733,7 +1733,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setDescription(
       typeof community.description === "string" ? community.description : "",
     );
-    document.title = community.name;
+    document.title = communityName;
     const shown = showFeed(read, posts);
     setError(false);
     if (stagedReady) {
