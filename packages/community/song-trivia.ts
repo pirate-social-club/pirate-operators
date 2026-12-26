@@ -5,6 +5,7 @@ export interface TriviaQuestion {
   choices: string[];
   answer: number;
   referentId?: number;
+  explanation?: string;
 }
 
 export interface SongTrivia {
@@ -22,5 +23,6 @@ export function validTrivia(value: unknown): value is SongTrivia {
     quiz.questions.every(q => !!q && label(q.prompt) && Array.isArray(q.choices) &&
       q.choices.length === 4 && q.choices.every(label) && new Set(q.choices).size === 4 &&
       Number.isInteger(q.answer) && q.answer >= 0 && q.answer < 4 &&
+      (q.explanation === undefined || label(q.explanation)) &&
       (q.referentId === undefined || id(q.referentId)));
 }

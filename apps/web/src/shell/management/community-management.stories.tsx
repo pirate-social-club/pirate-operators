@@ -22,7 +22,7 @@ type ListState = "ready" | "loading" | "failed" | "empty";
 
 interface FixtureProps {
   section: ManagementSection | null;
-  trivia?: "ready" | "restricted" | "depleted" | "declined" | "daily" | "failed";
+  trivia?: "ready" | "restricted" | "depleted" | "declined" | "daily" | "failed" | "removed" | "uncapped" | "unknown" | "genius" | "save";
   queue?: ListState;
   rewards?: ListState;
   verdict?: "saved" | "saving" | "failed" | "already_reviewed";
@@ -79,23 +79,27 @@ function ManagementFixture(props: FixtureProps) {
   const [preferences, setPreferences] = createSignal({ model: "openai/gpt-5-mini", dailyCents: 100 });
   const trivia = (): TriviaConnection | undefined => !props.trivia ? undefined : {
     ...preferences(),
-    check: props.trivia === "declined" ? null : {
-      allowanceCents: 620,
-      balanceCents: props.trivia === "restricted" ? null : refreshed() ? 310 : props.trivia === "depleted" ? 0 : 1840,
+    modelName: "GPT-5 mini",
+    check: props.trivia === "declined" && !refreshed() ? null : {
+      allowanceCents: props.trivia === "uncapped" || props.trivia === "unknown" ? null : 620,
+      balanceCents: props.trivia === "restricted" || props.trivia === "unknown" ? null : refreshed() ? 310 : props.trivia === "depleted" ? 0 : 1840,
       models: [
-        { id: "openai/gpt-5-mini", name: "GPT-5 mini", maxCents: 2 },
+        ...(props.trivia === "removed" ? [] : [{ id: "openai/gpt-5-mini", name: "GPT-5 mini", maxCents: 2 }]),
         { id: "openai/gpt-5-nano", name: "GPT-5 nano", maxCents: 1 },
       ],
     },
     checked: refreshed() ? "Checked just now" : "Checked 5 minutes ago",
     spentCents: props.trivia === "daily" ? 100 : 12,
-    songs: 8,
-    geniusConnected: true,
+    songs: props.trivia === "daily" ? 50 : 8,
+    geniusConnected: props.trivia !== "genius",
     refresh: async () => {
       if (props.trivia === "failed") throw new Error("Fixture offline");
       setRefreshed(true);
     },
-    save: async next => { setPreferences(next); },
+    save: async next => {
+      if (props.trivia === "save") throw new Error("Fixture refused");
+      setPreferences(next);
+    },
   };
   const [settings, setSettings] = createSignal<CommunitySettings>(SETTINGS);
   const change = async (next: (current: CommunitySettings) => Partial<CommunitySettings>) => {
@@ -671,7 +675,9 @@ export const SongTrivia: Story = {
     await expect(page.getAllByText("$3.10")).toHaveLength(2);
     await expect(page.getByText("Key $3.10")).toBeInTheDocument();
     await userEvent.click(page.getByRole("button", { name: "Edit model and limit" }));
-    await userEvent.selectOptions(await page.findByRole("combobox", { name: "Model" }), "openai/gpt-5-nano");
+    await userEvent.click(await page.findByRole("button", { name: "Model, GPT-5 mini" }));
+    await userEvent.type(await page.findByRole("textbox", { name: "Search models" }), "nano");
+    await userEvent.click(await page.findByRole("button", { name: /GPT-5 nano/ }));
     const limit = page.getByRole("textbox", { name: "Daily limit (USD)" });
     await userEvent.clear(limit);
     await expect(page.getByRole("button", { name: "Save changes" })).toBeDisabled();
@@ -692,13 +698,23 @@ export const TriviaKeyOnly: Story = {
 export const TriviaDeclined: Story = {
   args: { section: "trivia", trivia: "declined" },
   play: async ({ canvasElement }) => {
-    await expect(whole(canvasElement).getByText("Key declined")).toBeVisible();
+    const page = whole(canvasElement);
+    await expect(page.getByText("Key declined")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Check again" }));
+    await expect(await page.findByText("Checked just now")).toBeVisible();
   },
 };
 export const TriviaDepleted: Story = {
   args: { section: "trivia", trivia: "depleted" },
   play: async ({ canvasElement }) => {
-    await expect(whole(canvasElement).getByRole("link", { name: "Add credits on OpenRouter" })).toBeVisible();
+    const page = whole(canvasElement);
+    await expect(page.getByRole("link", { name: "Add credits on OpenRouter" })).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Edit model and limit" }));
+    const limit = await page.findByRole("textbox", { name: "Daily limit (USD)" });
+    await userEvent.clear(limit);
+    await userEvent.type(limit, "0.50");
+    await userEvent.click(page.getByRole("button", { name: "Save changes" }));
+    await expect(await page.findByText("$0.12 of $0.50")).toBeVisible();
   },
 };
 export const TriviaDailyLimit: Story = {
@@ -715,5 +731,50 @@ export const TriviaRefreshFailure: Story = {
     await expect(await page.findByText(/Couldn’t refresh/)).toBeVisible();
     await expect(page.getByText("Checked 5 minutes ago")).toBeVisible();
     await expect(page.getByText("$6.20")).toBeVisible();
+  },
+};
+export const TriviaPhoneList: Story = {
+  args: { section: null, trivia: "ready" },
+  play: async ({ canvasElement }) => {
+    await expect(whole(canvasElement).getAllByText("Key $6.20").some(node => node.closest("button"))).toBe(true);
+  },
+};
+export const TriviaGeniusDisconnected: Story = {
+  args: { section: "trivia", trivia: "genius" },
+  play: async ({ canvasElement }) => {
+    await expect(whole(canvasElement).getByText(/Reconnect Genius/)).toBeVisible();
+  },
+};
+export const TriviaUncapped: Story = {
+  args: { section: "trivia", trivia: "uncapped" },
+  play: async ({ canvasElement }) => {
+    await expect(whole(canvasElement).getByText("Account $18.40")).toBeInTheDocument();
+  },
+};
+export const TriviaUnreported: Story = {
+  args: { section: "trivia", trivia: "unknown" },
+  play: async ({ canvasElement }) => {
+    await expect(whole(canvasElement).getByText("Unavailable")).toBeVisible();
+  },
+};
+export const TriviaModelRemoved: Story = {
+  args: { section: "trivia", trivia: "removed" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: "Choose another model" }));
+    await userEvent.click(await page.findByRole("button", { name: "Model, Choose a model" }));
+    await userEvent.click(await page.findByRole("button", { name: /GPT-5 nano/ }));
+    await userEvent.click(await page.findByRole("button", { name: "Save changes" }));
+    await expect(await page.findByText("GPT-5 nano")).toBeVisible();
+  },
+};
+export const TriviaSaveFailure: Story = {
+  args: { section: "trivia", trivia: "save" },
+  play: async ({ canvasElement }) => {
+    const page = whole(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: "Edit model and limit" }));
+    await userEvent.click(await page.findByRole("button", { name: "Save changes" }));
+    await expect(await page.findByText(/Couldn’t save these changes/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "Save changes" })).toBeEnabled();
   },
 };

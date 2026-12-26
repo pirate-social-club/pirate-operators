@@ -398,9 +398,9 @@ const questions = [
   },
 ];
 
-function TriviaSong(props: { single?: boolean; owner?: boolean; initial?: AnnotationCheck }) {
-  const [manage, setManage] = createSignal(!!props.initial);
-  const [hidden, setHidden] = createSignal(false);
+function TriviaSong(props: { single?: boolean; owner?: boolean; initial?: AnnotationCheck; hidden?: boolean; failure?: "check" | "add" | "hide" }) {
+  const [manage, setManage] = createSignal(!!props.initial || !!props.hidden || !!props.failure);
+  const [hidden, setHidden] = createSignal(!!props.hidden);
   const [added, setAdded] = createSignal(false);
   const [source, setSource] = createSignal<number>();
   const none = () => props.initial === "no-source";
@@ -441,9 +441,18 @@ function TriviaSong(props: { single?: boolean; owner?: boolean; initial?: Annota
             initial={props.initial}
             hasQuiz={!none()}
             hidden={hidden()}
-            onCheck={async () => none() ? "no-source" : added() ? "unchanged" : { maxCents: 2 }}
-            onHide={async value => { setHidden(value); }}
-            onAdd={async () => { setAdded(true); }}
+            onCheck={async () => {
+              if (props.failure === "check") throw new Error("Fixture offline");
+              return none() ? "no-source" : added() ? "unchanged" : { maxCents: 2 };
+            }}
+            onHide={async value => {
+              if (props.failure === "hide") throw new Error("Fixture offline");
+              setHidden(value);
+            }}
+            onAdd={async () => {
+              if (props.failure === "add") throw new Error("Fixture offline");
+              setAdded(true);
+            }}
             onDone={() => { setSource(undefined); setManage(false); }}
           />
         </Show>
@@ -468,6 +477,7 @@ export const TriviaAnswers: Story = {
     await userEvent.click(page.getByText("From a Genius annotation"));
     await userEvent.click(await page.findByText("Close source"));
     await userEvent.click(page.getByText("Next question"));
+    await expect(await page.findByText("What does the station clock represent?")).toHaveFocus();
     await userEvent.click(await page.findByText("A decision put off"));
     await expect(await page.findByText("1 of 2 correct")).toBeVisible();
     await userEvent.click(page.getByText("Play again"));
@@ -493,12 +503,51 @@ export const TriviaOwner: Story = {
     await userEvent.click(await page.findByRole("menuitem", { name: "Manage trivia" }));
     await userEvent.click(await page.findByText("Check for updates"));
     await expect(await page.findByText(/costs up to \$0.02/)).toBeVisible();
-    await userEvent.click(page.getByText("Add questions"));
+    await userEvent.click(page.getByRole("button", { name: "Cancel" }));
+    await userEvent.click(await page.findByText("Check for updates"));
+    await userEvent.click(await page.findByText("Add questions"));
     await expect(await page.findByText("Questions added.")).toBeVisible();
     await userEvent.click(page.getByText("Hide trivia"));
     await expect(await page.findByText("Trivia is hidden from listeners.")).toBeVisible();
+    await expect(page.queryByText("Check for updates")).toBeNull();
     await userEvent.click(page.getByText("Show trivia"));
+    await expect(await page.findByText("Check for updates")).toBeVisible();
     await userEvent.click(await page.findByText("Done"));
     await expect(await page.findByText("1 of 2")).toBeVisible();
+  },
+};
+export const TriviaHidden: Story = { render: () => <TriviaSong owner hidden /> };
+export const TriviaAtCapacity: Story = { render: () => <TriviaSong owner initial="full" /> };
+export const TriviaDailyLimit: Story = { render: () => <TriviaSong owner initial="daily-limit" /> };
+export const TriviaDeclined: Story = { render: () => <TriviaSong owner initial="declined" /> };
+export const TriviaNoCredit: Story = { render: () => <TriviaSong owner initial="depleted" /> };
+
+export const TriviaUpdateFailure: Story = {
+  render: () => <TriviaSong owner failure="add" />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.click(await page.findByText("Check for updates"));
+    await userEvent.click(await page.findByText("Add questions"));
+    await expect(await page.findByText(/Couldn’t confirm the update/)).toBeVisible();
+    await expect(page.queryByText("Add questions")).toBeNull();
+    await expect(page.getByText("Check for updates")).toBeEnabled();
+  },
+};
+export const TriviaCheckFailure: Story = {
+  render: () => <TriviaSong owner failure="check" />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.click(await page.findByText("Check for updates"));
+    await expect(await page.findByText(/Couldn’t finish/)).toBeVisible();
+    await expect(page.queryByText("Add questions")).toBeNull();
+  },
+};
+export const TriviaHideFailure: Story = {
+  render: () => <TriviaSong owner failure="hide" />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.click(await page.findByText("Hide trivia"));
+    await expect(await page.findByText(/Couldn’t finish/)).toBeVisible();
+    await expect(page.getByText("Hide trivia")).toBeEnabled();
   },
 };

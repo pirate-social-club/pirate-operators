@@ -1,13 +1,15 @@
-import { createSignal, For, Show } from "solid-js";
+import { ModelPicker } from "../trivia-model-picker.tsx";
+import { createSignal, Show } from "solid-js";
 import { Button } from "../../design-system.ts";
 import {
-  budgetProblem, dailyLimit, dollars, routerCredit,
+  preferenceError, creditProblem, dailyLimit, dollars, routerCredit,
   type RouterCheck, type TriviaPreferences,
 } from "../../../../../packages/community/trivia-settings.ts";
 
 export interface TriviaConnection extends TriviaPreferences {
   /** Null is a rejected key. A failed refresh leaves the previous reading intact. */
   check: RouterCheck | null;
+  modelName: string;
   checked: string;
   geniusConnected: boolean;
   spentCents: number;
@@ -17,7 +19,8 @@ export interface TriviaConnection extends TriviaPreferences {
 }
 
 export function triviaSidebar(connection: TriviaConnection) {
-  if (!connection.check) return "Reconnect";
+  if (!connection.check || !connection.geniusConnected) return "Reconnect";
+  if (!connection.check.models.some(item => item.id === connection.model)) return "Choose model";
   const credit = routerCredit(connection.check);
   if (credit.cents === null) return "Connected";
   return (connection.check.allowanceCents === null ? "Account " : "Key ") + credit.amount;
@@ -32,21 +35,30 @@ function Detail(props: { label: string; value: string }) {
   );
 }
 
-const keyHelp = "Replace keys in the setup Wizard under Connections → Song trivia.";
+const keyHelp = "Replace keys in Community setup under Connections → Song trivia.";
 const input = "min-h-11 w-full min-w-0 rounded-xl border border-border bg-background px-3 text-base";
 
 export function TriviaSettings(props: { connection: TriviaConnection }) {
   const data = () => props.connection;
   const [editing, setEditing] = createSignal(false);
+  const [open, setOpen] = createSignal(false);
   const [model, setModel] = createSignal("");
   const [amount, setAmount] = createSignal("");
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal("");
   const selection = () => data().check?.models.find(m => m.id === (editing() ? model() : data().model));
   const credit = () => routerCredit(data().check!);
-  const problem = () => data().check && budgetProblem(data().check!, selection(), editing() ? dailyLimit(amount()) : data().dailyCents);
+  const problem = () => preferenceError(selection(), dailyLimit(amount()));
+  const funding = () => data().check && creditProblem(data().check!, selection()?.maxCents ?? 1);
+  const stopped = () => selection() && data().dailyCents - data().spentCents < selection()!.maxCents;
+  const reset = () => {
+    const next = new Date();
+    next.setUTCHours(24, 0, 0, 0);
+    return next.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" });
+  };
   let pending = false;
   function edit() {
+    setOpen(false);
     setModel(data().model);
     setAmount((data().dailyCents / 100).toFixed(2));
     setEditing(true);
@@ -54,7 +66,7 @@ export function TriviaSettings(props: { connection: TriviaConnection }) {
   }
   async function update(save: boolean) {
     const dailyCents = dailyLimit(amount());
-    if (pending || (save && (problem() || !dailyCents))) return;
+    if (pending || (save && (open() || problem() || !dailyCents))) return;
     pending = true;
     setBusy(true);
     setError("");
@@ -77,10 +89,13 @@ export function TriviaSettings(props: { connection: TriviaConnection }) {
         <>
           <div class="flex items-center justify-between gap-3">
             <h2 class="font-semibold">OpenRouter</h2>
-            <span class="text-sm font-medium">{data().check ? "Connected" : "Key declined"}</span>
+            <span class={data().check ? "text-sm font-medium text-success" : "text-sm font-medium text-destructive-text"}>{data().check ? "Connected" : "Key declined"}</span>
           </div>
           <Show when={data().check} fallback={
-            <p role="alert">Replace the OpenRouter key in the setup Wizard under Connections → Song trivia.</p>
+            <div class="flex flex-col items-start gap-4">
+              <p role="alert">Replace the OpenRouter key in Community setup under Connections → Song trivia.</p>
+              <Button variant="outline" size="sm" loading={busy()} onClick={() => void update(false)}>Check again</Button>
+            </div>
           }>
             {check => (
               <div class="flex flex-col gap-4 rounded-xl bg-card p-5">
@@ -95,10 +110,10 @@ export function TriviaSettings(props: { connection: TriviaConnection }) {
                   <p class="text-sm text-muted-foreground">This key can’t read the account balance.</p>
                 </Show>
                 <Show when={check().allowanceCents === null}>
-                  <p class="text-sm">No key limit. <a class="text-primary-text underline" href="https://openrouter.ai/settings/keys" target="_blank" rel="noreferrer">Set one on OpenRouter.</a></p>
+                  <p class="text-sm text-destructive-text">No key limit. <a class="text-primary-text underline" href="https://openrouter.ai/settings/keys" target="_blank" rel="noreferrer">Set one on OpenRouter.</a></p>
                 </Show>
-                <Show when={problem()?.href}>
-                  {href => <a class="text-sm font-medium text-primary-text" href={href()} target="_blank" rel="noreferrer">{problem()?.message}</a>}
+                <Show when={funding()?.href}>
+                  {href => <a class="text-sm font-medium text-primary-text" href={href()} target="_blank" rel="noreferrer">{funding()?.action}</a>}
                 </Show>
                 <div class="flex flex-wrap items-center justify-between gap-3 border-t border-border-soft pt-4">
                   <span class="text-sm text-muted-foreground">{data().checked}</span>
@@ -107,51 +122,50 @@ export function TriviaSettings(props: { connection: TriviaConnection }) {
               </div>
             )}
           </Show>
-          <Show when={data().spentCents >= data().dailyCents}>
-            <p class="text-sm" role="status">Daily limit reached. Resumes at 00:00 UTC.</p>
+          <Show when={!data().geniusConnected}>
+            <p role="alert" class="text-destructive-text">Trivia paused. Reconnect Genius in Community setup.</p>
+          </Show>
+          <Show when={data().check && !selection()}>
+            <p role="alert" class="text-destructive-text">Model unavailable. Choose another model to resume trivia.</p>
+          </Show>
+          <Show when={stopped()}>
+            <p class="text-sm text-destructive-text" role="status">Daily limit reached. Resumes at {reset()}.</p>
           </Show>
           <div class="flex flex-col gap-4">
-            <Detail label="Model" value={selection()?.name ?? (data().check ? "Unavailable" : data().model)} />
+            <Detail label="Model" value={selection()?.name ?? (data().check ? "Unavailable" : data().modelName)} />
             <Detail label="Trivia spend today" value={dollars(data().spentCents) + " of " + dollars(data().dailyCents)} />
             <Detail label="Songs today" value={String(data().songs)} />
             <Detail label="Genius" value={data().geniusConnected ? "Connected" : "Reconnect"} />
           </div>
           <Show when={data().check}>
-            <Button variant="outline" class="self-start" disabled={busy()} onClick={edit}>Edit model and limit</Button>
+            <Button variant="outline" class="self-start" disabled={busy()} onClick={edit}>{selection() ? "Edit model and limit" : "Choose another model"}</Button>
             <p class="border-t border-border-soft pt-4 text-sm text-muted-foreground">{keyHelp}</p>
           </Show>
         </>
       }>
         {check => (
-          <>
-            <div class="flex items-center justify-between gap-3">
-              <h2 class="font-semibold">Edit song trivia</h2>
-              <Button size="sm" variant="ghost" disabled={busy()} onClick={() => void update(false)}>Refresh models</Button>
-            </div>
-            <label class="flex min-w-0 flex-col gap-2 text-sm font-medium">
-              Model
-              <select class={input} value={selection()?.id ?? ""} disabled={busy()} onChange={e => setModel(e.currentTarget.value)}>
-                <option value="" disabled>Choose a model</option>
-                <For each={check().models}>
-                  {item => <option value={item.id}>{item.name} · {dollars(item.maxCents)} / song</option>}
-                </For>
-              </select>
-            </label>
+          <form class="flex min-w-0 flex-col gap-5" onSubmit={event => { event.preventDefault(); void update(true); }}>
+            <h2 class="font-semibold">Edit song trivia</h2>
+            <ModelPicker check={check()} model={model()} onModel={setModel} open={open()} onOpen={setOpen}
+              busy={busy()} onRefresh={() => void update(false)} />
+            <Show when={!open()}>
             <div class="flex items-center justify-between gap-3">
               <label class="flex w-1/2 flex-col gap-2 text-sm font-medium">
-                Daily limit (USD)
+                <span>Daily limit (USD)<span aria-hidden="true" class="text-destructive-text"> *</span></span>
                 <input class={input} value={amount()} inputmode="decimal" disabled={busy()} onInput={e => setAmount(e.currentTarget.value)} />
               </label>
               <Show when={dailyLimit(amount()) && selection()?.maxCents}>
                 {price => <p class="text-sm text-muted-foreground">About {Math.floor(dailyLimit(amount())! / price())} songs</p>}
               </Show>
             </div>
-            <Show when={problem()}>{issue => <p role="alert">{issue().message}</p>}</Show>
+            <Show when={problem()}>{issue => <p role="alert" class="text-destructive-text">{issue()}</p>}</Show>
+            <Show when={funding()}>{issue => <a class="text-sm text-primary-text underline" href={issue().href} target="_blank" rel="noreferrer">{issue().action}</a>}</Show>
             <div class="flex flex-wrap justify-between gap-3">
-              <Button variant="outline" disabled={busy()} onClick={() => { setEditing(false); setError(""); }}>Cancel</Button>
-              <Button disabled={busy() || !!problem()} onClick={() => void update(true)}>Save changes</Button>
+              <Button type="button" variant="outline" disabled={busy()} onClick={() => { setEditing(false); setError(""); }}>Cancel</Button>
+              <Button type="submit" disabled={busy() || !!problem()}>Save changes</Button>
             </div>
-          </>
+            </Show>
+          </form>
         )}
       </Show>
     </>

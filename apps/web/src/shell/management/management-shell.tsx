@@ -86,7 +86,7 @@ function SectionList(props: Pick<ManagementShellProps, "groups" | "onSection">) 
               >
                 <span class="min-w-0 flex-1 truncate font-medium">{item.label}</span>
                 <Show when={item.count || item.value}>
-                  <span class="truncate text-muted-foreground">{item.count || item.value}</span>
+                  <span class="truncate tabular-nums text-muted-foreground">{item.count || item.value}</span>
                 </Show>
                 <IconCaretRight class="size-5 shrink-0 text-muted-foreground" />
               </button>
@@ -143,7 +143,7 @@ export function ManagementShell(props: ManagementShellProps) {
                   >
                     <span class="min-w-0 flex-1 truncate">{item.label}</span>
                     <Show when={item.count || (item.id === "trivia" && item.value)}>
-                      <span class="truncate text-sm text-muted-foreground">{item.count || item.value}</span>
+                      <span class="shrink-0 text-sm tabular-nums text-muted-foreground">{item.count || item.value}</span>
                     </Show>
                   </button>
                 </li>

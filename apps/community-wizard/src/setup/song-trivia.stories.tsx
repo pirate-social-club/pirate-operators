@@ -24,7 +24,8 @@ const models = [
 ];
 const checked: RouterCheck = { allowanceCents: 620, balanceCents: 1840, models };
 
-function Preview(props: { stage?: SetupStage; result?: RouterCheck; busy?: boolean; rtl?: boolean }) {
+function Preview(props: { stage?: SetupStage; result?: RouterCheck; busy?: boolean; failOnce?: boolean; rtl?: boolean }) {
+  let failOnce = props.failOnce;
   const [done, setDone] = createSignal("");
   return (
     <Show when={!done()} fallback={
@@ -39,7 +40,11 @@ function Preview(props: { stage?: SetupStage; result?: RouterCheck; busy?: boole
         checkGenius={async () => "ok"}
         checkRouter={async () => props.busy ? new Promise<RouterCheck>(() => {}) : props.result ?? checked}
         refresh={async () => checked}
-        enable={async () => { setDone("Song trivia enabled"); }}
+        enable={async () => {
+          if (failOnce) { failOnce = false; throw new Error("Fixture unavailable"); }
+          setDone("Song trivia enabled");
+        }}
+        disconnect={async () => { setDone("Song trivia disconnected"); }}
         onBack={() => setDone("Connections")}
         onSkip={() => setDone("Song trivia skipped")}
       />
@@ -60,8 +65,15 @@ export const SearchModels: Story = { render: () => verified({}, "", true) };
 export const Ready: Story = { render: () => verified() };
 export const NoAccountAccess: Story = { render: () => verified({ balanceCents: null }) };
 export const NoKeyLimit: Story = { render: () => verified({ allowanceCents: null }) };
-export const NoBalanceOrLimit: Story = { render: () => verified({ allowanceCents: null, balanceCents: null }) };
-export const OutOfCredits: Story = { render: () => verified({ balanceCents: 0 }) };
+export const NoBalanceOrLimit: Story = {
+  render: () => verified({ allowanceCents: null, balanceCents: null }),
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.getByRole("button", { name: "Enable trivia" })).toBeDisabled();
+    await expect(page.getByRole("link", { name: "Set a key limit" })).toBeVisible();
+  },
+};
+export const OutOfCredits: Story = { render: () => verified({ balanceCents: 0 }, "") };
 export const NoCompatibleModel: Story = { render: () => verified({ models: [] }, "") };
 export const KeyLimitReached: Story = { render: () => verified({ allowanceCents: 0 }) };
 export const RightToLeft: Story = {
@@ -92,7 +104,7 @@ export const CheckBothKeys: Story = {
     await expect(page.getByText("$18.40")).toBeVisible();
     await expect(page.queryByLabelText(/OpenRouter API key/)).toBeNull();
     await expect(await button("Enable trivia")).toBeDisabled();
-    await userEvent.click(await button("Choose a model"));
+    await userEvent.click(await button("Model, Choose a model"));
     await userEvent.type(await page.findByRole("textbox", { name: "Search models" }), "nano");
     await userEvent.tab();
     await userEvent.keyboard("{Enter}");
@@ -131,5 +143,70 @@ export const Checking: Story = {
     await userEvent.click(page.getByRole("button", { name: "Check key" }));
     await expect(page.getByLabelText(/OpenRouter API key/)).toHaveValue("");
     await expect(page.getByRole("button", { name: "Skip" })).toBeDisabled();
+  },
+};
+export const BelowMinimum: Story = {
+  render: () => verified({ balanceCents: 99 }),
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.getByRole("button", { name: "Enable trivia" })).toBeDisabled();
+    await expect(page.getByRole("link", { name: "Add credits on OpenRouter" })).toBeVisible();
+    await expect(page.getByText(/At least \$1 must be available/)).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Skip" }));
+    await expect(await page.findByText("Song trivia skipped")).toBeVisible();
+  },
+};
+
+export const BelowKeyMinimum: Story = {
+  render: () => verified({ allowanceCents: 99 }),
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.getByText("$18.40")).toBeVisible();
+    await expect(page.getByRole("link", { name: "Raise the key limit" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Enable trivia" })).toBeDisabled();
+  },
+};
+
+export const MinimumCredit: Story = {
+  render: () => verified({ balanceCents: 100, allowanceCents: 100 }),
+  play: async ({ canvasElement }) => {
+    await expect(within(canvasElement).getByRole("button", { name: "Enable trivia" })).toBeEnabled();
+  },
+};
+export const Connections: Story = {
+  render: () => <Preview stage={{ page: "connected", check: checked, model: models[0].id }} />,
+};
+export const ReplaceOneKey: Story = {
+  render: () => <Preview stage={{ page: "connected", check: checked, model: models[0].id }} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: "Replace OpenRouter" }));
+    await expect(await page.findByLabelText(/OpenRouter API key/)).toHaveValue("");
+    await expect(page.queryByLabelText(/Genius client access token/)).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Cancel" }));
+    await userEvent.click(await page.findByRole("button", { name: "Replace Genius" }));
+    await expect(await page.findByLabelText(/Genius client access token/)).toHaveValue("");
+  },
+};
+export const RevisitGenius: Story = {
+  render: () => <Preview />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.type(page.getByLabelText(/Genius client access token/), "sample{Enter}");
+    await expect(await page.findByLabelText(/OpenRouter API key/)).toHaveValue("");
+    await userEvent.click(page.getByRole("button", { name: "Back" }));
+    await expect(await page.findByText("Connected")).toBeVisible();
+    await expect(page.queryByLabelText(/Genius client access token/)).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Continue" }));
+    await expect(await page.findByLabelText(/OpenRouter API key/)).toHaveValue("");
+  },
+};
+export const RetrySaving: Story = {
+  render: () => <Preview failOnce stage={{ page: "models", check: checked, model: models[0].id }} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: "Enable trivia" }));
+    await userEvent.click(await page.findByRole("button", { name: "Try again" }));
+    await expect(await page.findByText("Song trivia enabled")).toBeVisible();
   },
 };

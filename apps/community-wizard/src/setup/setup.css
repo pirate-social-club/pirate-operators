@@ -5,6 +5,7 @@
 /* The community app's Inter, served by the setup server itself. */
 @import "../../../web/src/styles/fonts.css";
 @source "./";
+@source "../../../web/src/shell/trivia-model-picker.tsx";
 /* These two pages live one folder up. */
 @source "../upgrade-approval.tsx";
 @source "../host-names.tsx";

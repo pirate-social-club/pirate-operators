@@ -23,6 +23,7 @@ export function dollars(cents: number): string {
 }
 
 export function dailyLimit(input: string): number | null {
+  input = input.trim();
   if (!/^\d+(?:\.\d{1,2})?$/.test(input)) return null;
   const value = Math.round(Number(input) * 100);
   return Number.isSafeInteger(value) && value > 0 ? value : null;
@@ -36,11 +37,20 @@ export function routerCredit({ allowanceCents, balanceCents }: RouterCheck) {
   return { cents, label, amount: cents === null ? "Unavailable" : dollars(Math.max(0, cents)) };
 }
 
-export function budgetProblem(check: RouterCheck, model: TriviaModel | undefined, limit: number | null) {
-  if (!model) return { message: "Choose a model.", href: undefined };
-  if (limit === null) return { message: "Enter a positive amount with up to two decimal places.", href: undefined };
-  if (limit < model.maxCents) return { message: "The daily limit must cover one song.", href: undefined };
-  if (check.balanceCents !== null && check.balanceCents < model.maxCents) return { message: "Add credits on OpenRouter", href: "https://openrouter.ai/settings/credits" };
-  if (check.allowanceCents !== null && check.allowanceCents < model.maxCents) return { message: "Raise the key limit on OpenRouter", href: "https://openrouter.ai/settings/keys" };
+export function preferenceError(model: TriviaModel | undefined, limit: number | null): string | null {
+  if (!model) return "Choose a model.";
+  if (!Number.isSafeInteger(model.maxCents) || model.maxCents < 0) return "Refresh model pricing.";
+  if (limit === null) return "Enter a positive amount with up to two decimal places.";
+  if (limit < model.maxCents) return "The daily limit must cover one song.";
+  return null;
+}
+
+export function creditProblem(check: RouterCheck, requiredCents: number) {
+  if (check.balanceCents !== null && check.balanceCents < requiredCents) {
+    return { action: "Add credits on OpenRouter", href: "https://openrouter.ai/settings/credits" };
+  }
+  if (check.allowanceCents !== null && check.allowanceCents < requiredCents) {
+    return { action: "Raise the key limit", href: "https://openrouter.ai/settings/keys" };
+  }
   return null;
 }

@@ -1,5 +1,5 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
-import { validTrivia, type SongTrivia, type TriviaQuestion } from "../../../../packages/community/song-trivia.ts";
+import { validTrivia, type SongTrivia } from "../../../../packages/community/song-trivia.ts";
 import { dollars } from "../../../../packages/community/trivia-settings.ts";
 import { Button, cn, IconCheck, IconX } from "../design-system.ts";
 import { memberFetch } from "../live/member-service.ts";
@@ -31,11 +31,22 @@ export function SongTriviaPanel(props: { postId: string }) {
   return <Show when={quiz()} keyed>{data => <SongTriviaQuiz data={data} />}</Show>;
 }
 
-export function SongTriviaQuiz(props: {
-  data: { songId: number; questions: (TriviaQuestion & { explanation?: string })[] };
-  onSource?: (index: number) => void;
-}) {
+interface QuizProps {
+  data: SongTrivia;
+  onSource?: (index: number | undefined) => void;
+}
+
+export function SongTriviaQuiz(props: QuizProps) {
+  return (
+    <Show when={props.data} keyed>
+      {data => <QuizRound data={data} onSource={props.onSource} />}
+    </Show>
+  );
+}
+
+function QuizRound(props: QuizProps) {
   const { songId, questions } = props.data;
+  let prompt: HTMLParagraphElement | undefined;
   const [at, setAt] = createSignal(0);
   const [answers, setAnswers] = createSignal<number[]>([]);
   const current = () => questions[at()]!;
@@ -47,6 +58,8 @@ export function SongTriviaQuiz(props: {
     ? `https://genius.com/${current().referentId}`
     : `https://genius.com/songs/${songId}`;
   function next() {
+    props.onSource?.(undefined);
+    queueMicrotask(() => prompt?.focus());
     if (last()) {
       setAnswers([]);
       setAt(0);
@@ -58,7 +71,7 @@ export function SongTriviaQuiz(props: {
         <h2 class="text-lg font-semibold">Song trivia</h2>
         <span class="text-sm tabular-nums text-muted-foreground">{at() + 1} of {questions.length}</span>
       </div>
-      <p class="text-lg font-medium" aria-live="polite">{current().prompt}</p>
+      <p ref={el => { prompt = el; }} tabIndex={-1} class="text-lg font-medium" aria-live="polite" dir="auto">{current().prompt}</p>
       <div class="flex flex-col gap-2.5">
         <For each={current().choices}>
           {(choice, index) => (
@@ -67,7 +80,7 @@ export function SongTriviaQuiz(props: {
               class={cn(
                 "flex min-h-12 items-center justify-between gap-2 rounded-xl border px-4 py-3 text-start font-medium focus-visible:outline-2 focus-visible:outline-ring",
                 answered() && index() === current().answer
-                  ? "border-success text-foreground"
+                  ? "border-success text-success"
                   : answered() && index() === answers()[at()]
                     ? "border-destructive text-destructive-text"
                     : "border-border-soft enabled:hover:bg-muted disabled:text-muted-foreground",
@@ -91,7 +104,9 @@ export function SongTriviaQuiz(props: {
       </div>
       <div aria-live="polite" class="empty:hidden">
         <Show when={answered()}>
-          <p class="font-semibold">{correct() ? "Correct!" : "Correct answer: " + current().choices[current().answer]}</p>
+          <Show when={!last() || !correct()}>
+            <p class="font-semibold">{correct() ? "Correct" : "Correct answer: " + current().choices[current().answer]}</p>
+          </Show>
           <Show when={last()}><p class="pt-1 font-semibold">{score()} of {questions.length} correct</p></Show>
           <Show when={current().explanation}>{text => <p class="pt-1">{text()}</p>}</Show>
         </Show>
@@ -116,7 +131,9 @@ export function SongTriviaQuiz(props: {
   );
 }
 
-export type AnnotationCheck = "no-source" | "unchanged" | { maxCents: number };
+export type AnnotationCheck =
+  | "no-source" | "unchanged" | "daily-limit" | "depleted" | "declined" | "full"
+  | { maxCents: number };
 
 /** Shown only from the owner's song menu. Looking for new sources is separate
  * from authorizing a paid update, and visibility changes are independent. */
@@ -126,7 +143,7 @@ export function SongTriviaControls(props: {
   hidden: boolean;
   onCheck: () => Promise<AnnotationCheck>;
   onHide: (hidden: boolean) => Promise<void>;
-  onAdd: () => Promise<void>;
+  onAdd: (maxCents: number) => Promise<void>;
   onDone: () => void;
 }) {
   const [result, setResult] = createSignal<AnnotationCheck | "added" | undefined>(props.initial);
@@ -136,7 +153,13 @@ export function SongTriviaControls(props: {
     const value = result();
     return typeof value === "object" ? value : null;
   };
+  const [adding, setAdding] = createSignal(false);
   const message = () => {
+    if (adding()) return "Adding questions…";
+    if (result() === "daily-limit") return "The daily limit has been reached.";
+    if (result() === "depleted") return "Out of credit. Open Song trivia in Management.";
+    if (result() === "declined") return "OpenRouter declined the key. Check Community setup.";
+    if (result() === "full") return "This quiz already has five questions.";
     if (result() === "added") return "Questions added.";
     if (result() === "no-source") return "No annotations on Genius yet.";
     if (result() === "unchanged") return "No new annotations found.";
@@ -145,21 +168,25 @@ export function SongTriviaControls(props: {
   };
   let pending = false;
   async function act(action: "hide" | "check" | "add") {
-    if (pending) return;
+    if (pending || (props.hidden && action !== "hide")) return;
     pending = true;
     setBusy(true);
     setError("");
     try {
-      if (action === "hide") await props.onHide(!props.hidden);
-      else if (action === "check") setResult(await props.onCheck());
-      else if (offer()) {
+      if (action === "hide") {
+        await props.onHide(!props.hidden);
         setResult(undefined);
-        await props.onAdd();
+      } else if (action === "check") setResult(await props.onCheck());
+      else if (offer()) {
+        setAdding(true);
+        await props.onAdd(offer()!.maxCents);
         setResult("added");
       }
     } catch {
+      if (action === "add") setResult(undefined);
       setError(action === "add" ? "Couldn’t confirm the update. Check for updates again." : "Couldn’t finish. Try again.");
     } finally {
+      setAdding(false);
       pending = false;
       setBusy(false);
     }
@@ -172,13 +199,24 @@ export function SongTriviaControls(props: {
       </div>
       <div role="status" class="text-muted-foreground">
         <Show when={props.hidden}><p>Trivia is hidden from listeners.</p></Show>
-        <p>{message()}</p>
+        <Show when={!props.hidden}><p>{message()}</p></Show>
       </div>
       <Show when={error()}><p role="alert" class="text-destructive-text">{error()}</p></Show>
       <div class="flex flex-wrap gap-2">
-        <Button size="sm" variant="outline" disabled={busy()} onClick={() => void act(offer() ? "add" : "check")}>
-          {offer() ? "Add questions" : "Check for updates"}
-        </Button>
+        <Show when={!props.hidden && result() !== "full"}>
+          <Show when={offer()} fallback={
+            <Button size="sm" variant="outline" disabled={busy()} onClick={() => void act("check")}>
+              Check for updates
+            </Button>
+          }>
+            <div class="flex w-full flex-wrap justify-between gap-3">
+              <Button variant="outline" disabled={busy()} onClick={() => setResult(undefined)}>Cancel</Button>
+              <Button class="ms-auto" loading={adding()} disabled={busy()} onClick={() => void act("add")}>
+                Add questions
+              </Button>
+            </div>
+          </Show>
+        </Show>
         <Show when={props.hasQuiz}>
           <Button variant="ghost" size="sm" disabled={busy()} onClick={() => void act("hide")}>
             {props.hidden ? "Show trivia" : "Hide trivia"}
