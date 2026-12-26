@@ -1,4 +1,4 @@
-import { canonical, hashJson, insist, integer, object } from "../packages/community/common.ts";
+import { canonical, CommunityError, hashJson, insist, integer, object } from "../packages/community/common.ts";
 import type { CatalogPublicationPorts } from "../packages/community/catalog-publication.ts";
 import { authorizeCanonicalRequest, canonicalPath, readCanonicalBytes } from "../packages/recognition/canonical-protocol.ts";
 import { checkCollector, collectorPost, receiptHeader, type CollectorSelection, type CollectorSend } from "../packages/recognition/collector-channel.ts";
@@ -18,31 +18,66 @@ function delay(ms: number, signal: AbortSignal) {
   });
 }
 
+function discard(response: Response) {
+  void response.body?.cancel().catch(() => {});
+}
+
+// Configuration reads and injected transports may outlive their caller.
+// Observe late failures and release any body that arrives after cancellation.
+async function interruptible<T>(signal: AbortSignal, start: () => Promise<T>) {
+  signal.throwIfAborted();
+  const stopped = Promise.withResolvers<never>();
+  const abort = () => stopped.reject(signal.reason);
+  signal.addEventListener("abort", abort, { once: true });
+  try {
+    return await Promise.race([stopped.promise, start().then(value => {
+      if (signal.aborted && value instanceof Response) discard(value);
+      signal.throwIfAborted();
+      return value;
+    })]);
+  } finally {
+    signal.removeEventListener("abort", abort);
+  }
+}
+
 // Supervised separately from publication leases. No startup registration.
 // Three collectors leave a reader available even with both audio slots busy.
 export async function runRecognitionCollector(ports: CatalogPublicationPorts, selection: CollectorSelection,
   send: CollectorSend, stop: AbortSignal) {
   const group = new AbortController();
   const signal = AbortSignal.any([stop, group.signal]);
-  const current = async () => {
-    const config = await ports.currentConfiguration();
+  const current = async (beforeDispatch = false) => {
+    let config;
+    try {
+      config = await interruptible(signal, () => ports.currentConfiguration());
+    } catch (error) {
+      if (beforeDispatch && !signal.aborted && (error instanceof TypeError ||
+          error instanceof DOMException && error.name === "TimeoutError" ||
+          error instanceof CommunityError && ([408, 429, 502, 504].includes(error.status) ||
+            error.status === 503 && error.code === "community_authority_unavailable"))) return;
+      throw error;
+    }
     checkCollector(selection, config);
     insist(ports.publisher.address.toLowerCase() === config.publisher, "collector_publisher_changed", 403);
     return config;
   };
+  async function refresh(backoff = 200) {
+    while (!(await current(true))) {
+      await delay(backoff, signal);
+      backoff = Math.min(3_200, backoff * 2);
+    }
+  }
   // Retry only the poll. A partial claim is left to lease recovery. Never
   // repeat an answer or a local effect on the strength of a transport error.
   async function poll() {
     const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
     try {
-      const response = await collectorPost(selection, ports.publisher, send, "/collect", {
+      const response = await interruptible(deadline, () => collectorPost(selection, ports.publisher, send, "/collect", {
         signal: deadline, headers: { prefer: "wait=5" },
-      });
+      }));
       if (response.status === 204) return null;
-      if ([408, 429, 500, 502, 503, 504].includes(response.status)) {
-        void response.body?.cancel().catch(() => {});
-        return undefined;
-      }
+      if (response.status !== 200) discard(response);
+      if ([408, 429, 500, 502, 503, 504].includes(response.status)) return undefined;
       insist(response.status === 200, "collector_unavailable", response.status);
       const bytes = await readCanonicalBytes(response, 64 * 1024 + 128, deadline);
       return object(JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes)));
@@ -51,55 +86,94 @@ export async function runRecognitionCollector(ports: CatalogPublicationPorts, se
       throw error;
     }
   }
+  // One question can return to another loop while the first is answering.
+  // Remember dispatches through signed expiry, including ambiguous replies.
+  const dispatched = new Map<string, number>();
   async function loop() {
-    let backoff = 200;
+    let backoff = 0;
     while (!signal.aborted) {
+      if (backoff) {
+        await delay(backoff, signal);
+        await refresh(Math.min(3_200, backoff * 2));
+      }
       const claim = await poll();
       if (signal.aborted) return;
-      if (claim === undefined) {
-        await delay(backoff, signal);
-        backoff = Math.min(3_200, backoff * 2);
-        if (!signal.aborted) await current();
-        continue;
-      }
-      backoff = 200;
-      if (!claim) {
+      if (claim === null) {
+        backoff = 0;
         await delay(200, signal);
         continue;
       }
-      const config = await current();
+      // Every abandoned attempt returns through backoff and a fresh read.
+      backoff = backoff ? Math.min(3_200, backoff * 2) : 200;
+      if (!claim) continue;
+      const config = await current(true);
+      if (!config) continue;
       const generation = integer(claim.generation, 1, Number.MAX_SAFE_INTEGER);
+      const leaseUntil = integer(claim.leaseUntil, 1, Number.MAX_SAFE_INTEGER);
+      if (leaseUntil <= Date.now()) continue;
       const wire = await authorizeCanonicalRequest(claim.wire, config);
       signal.throwIfAborted();
       insist(wire.payload.signer === selection.signer, "collector_wrong_role", 403);
-      const deadline = AbortSignal.any([signal, AbortSignal.timeout(Math.max(0,
-        Math.min(30_000, wire.payload.expiresAt * 1000 - Date.now())))]);
-      deadline.throwIfAborted();
-      // Dispatch locally to the same handler as the mounted catalog route.
-      // No caller-provided URL, headers, cookies or redirects cross this hop.
-      const reply = await communityCanonicalFetch(new Request(config.app.origin + canonicalPath, {
-        method: "POST", headers: { "content-type": "application/json" }, body: canonical(wire), signal: deadline,
-      }), ports);
-      await current();
-      deadline.throwIfAborted();
-      const audio = wire.payload.action === "audio" && reply.ok;
-      const path = "/" + (audio ? "upload" : "answer") + "/" + hashJson(wire) + "/" + generation;
-      const upload = {
-        signal: deadline, duplex: "half",
-        headers: { [receiptHeader]: reply.headers.get(receiptHeader)!, "content-type": reply.headers.get("content-type")!,
-          "x-answer-status": String(reply.status) },
-        body: collectorRelay().stream(collectorFrames(reply.body!), audio, deadline, () => {}),
+      // Obtain the handler's opening read before crossing the dispatch
+      // boundary. Only here can a temporary failure safely abandon the claim.
+      const opening = await current(true);
+      if (!opening) continue;
+      const id = hashJson(wire), now = Date.now(), expiry = wire.payload.expiresAt * 1000;
+      for (const [key, until] of dispatched) if (until <= now) dispatched.delete(key);
+      if (dispatched.has(id) || now >= Math.min(leaseUntil, expiry)) continue;
+      backoff = 0;
+      dispatched.set(id, expiry);
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(Math.min(30_000, expiry - now))]);
+      const lost = new Error("collector_lease_elapsed");
+      const check = () => {
+        deadline.throwIfAborted();
+        if (Date.now() >= Math.min(leaseUntil, expiry)) throw lost;
       };
-      const result = await collectorPost(selection, ports.publisher, send, path, upload);
-      await result.body?.cancel();
-      // A waiter can leave or another generation can win while we answer.
-      insist(result.status === 409 || result.status === (audio ? 200 : 204), "collector_answer_failed", 503);
+      // The canonical handler may still be reconstructing intent when we
+      // stop. Fence the reservation itself as well as the outgoing answer.
+      const authorizeRecognition: CatalogPublicationPorts["authorizeRecognition"] = (operation, hash) => {
+        check();
+        return ports.authorizeRecognition(operation, hash);
+      };
+      const local = Object.create(ports, { authorizeRecognition: { value: authorizeRecognition } });
+      let reply: Response | undefined;
+      let body: ReadableStream<Uint8Array> | undefined;
+      try {
+        check();
+        reply = await interruptible(deadline, () => communityCanonicalFetch(new Request(config.app.origin + canonicalPath, {
+          method: "POST", headers: { "content-type": "application/json" }, body: canonical(wire), signal: deadline,
+        }), local, "managed", opening));
+        await current();
+        check();
+        const audio = wire.payload.action === "audio" && reply.ok;
+        const path = "/" + (audio ? "upload" : "answer") + "/" + id + "/" + generation;
+        body = collectorRelay().stream(collectorFrames(reply.body!), audio, deadline, () => {});
+        const upload = {
+          signal: deadline, duplex: "half", body,
+          headers: { [receiptHeader]: reply.headers.get(receiptHeader)!, "content-type": reply.headers.get("content-type")!,
+            "x-answer-status": String(reply.status) },
+        };
+        const result = await interruptible(deadline, () => collectorPost(selection, ports.publisher, request => {
+          check();
+          return send(request);
+        }, path, upload));
+        discard(result);
+        // A waiter can leave or another generation can win while we answer.
+        insist(result.status === 409 || result.status === (audio ? 200 : 204), "collector_answer_failed", 503);
+      } catch (error) {
+        if (error !== lost) throw error;
+        backoff = 200;
+      } finally {
+        if (body) void body.cancel().catch(() => {});
+        else if (reply) discard(reply);
+      }
     }
   }
-  if (signal.aborted) return;
-  await current();
-  const loops = [loop(), loop(), loop()];
-  try { await Promise.all(loops); }
-  catch (error) { if (!stop.aborted) throw error; }
+  const loops: Promise<void>[] = [];
+  try {
+    await refresh();
+    loops.push(loop(), loop(), loop());
+    await Promise.all(loops);
+  } catch (error) { if (!stop.aborted) throw error; }
   finally { group.abort(); await Promise.allSettled(loops); }
 }

@@ -124,10 +124,10 @@ export class Mailbox extends DurableObject<{ LEASE_MS?: string }> {
         this.cancel(id);
     }
     if (Date.now() >= proofExpiry) return null;
-    const [claim] = this.sql.exec<{ wire: string; generation: number }>(
+    const [claim] = this.sql.exec<{ wire: string; generation: number; leaseUntil: number }>(
       `UPDATE questions SET generation = generation + 1, lease = MIN(deadline, ?)
        WHERE id = (SELECT id FROM questions WHERE wire IS NOT NULL AND sent = 0
-         AND lease <= ? ORDER BY rowid LIMIT 1) RETURNING wire, generation`,
+         AND lease <= ? ORDER BY rowid LIMIT 1) RETURNING wire, generation, lease AS leaseUntil`,
       now + this.leaseMs, now,
     ).toArray();
     return claim ?? null;

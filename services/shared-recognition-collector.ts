@@ -131,7 +131,7 @@ export async function collectorFetch(request: Request, namespace: DurableObjectN
         try {
           const ready = await box.waitForWork(proof.nonce, until);
           if (ready === null) return empty(429);
-          if (!ready) return empty(204);
+          if (!ready) return empty(proof.expiresAt <= Date.now() ? 408 : 204);
         } finally {
           request.signal.removeEventListener("abort", stop);
         }
@@ -142,16 +142,22 @@ export async function collectorFetch(request: Request, namespace: DurableObjectN
     } finally {
       await box.releaseAdmission(proof.nonce);
     }
-    if (proof.expiresAt <= Date.now()) return empty(403);
+    // Only a consumed, authenticated poll can time out here. Invalid
+    // proofs, configuration changes and unrelated conflicts remain fatal.
+    if (proof.expiresAt <= Date.now()) return empty(path === "/collect" ? 408 : 403);
     const [, verb, id, version] = path.split("/");
     if (verb === "open" && id === undefined) return await open(request, config, box);
     if (verb === "collect" && id === undefined) {
       request.signal.throwIfAborted();
       const claim = await box.collect(proof.expiresAt);
-      if (!claim) return empty(204);
+      if (!claim) return empty(proof.expiresAt <= Date.now() ? 408 : 204);
       const wire = await authorizeCanonicalRequest(JSON.parse(claim.wire), config);
-      if (proof.expiresAt <= Date.now() || !await box.claimed(hashJson(wire), claim.generation)) return empty(409);
-      return Response.json({ wire, generation: claim.generation }, { headers: { "cache-control": "no-store" } });
+      // A different generation may have won during verification. Return
+      // no work and require a fresh poll with a new proof and registry read.
+      const live = await box.claimed(hashJson(wire), claim.generation);
+      request.signal.throwIfAborted();
+      if (!live || Date.now() >= Math.min(proof.expiresAt, claim.leaseUntil)) return empty(408);
+      return Response.json({ wire, generation: claim.generation, leaseUntil: claim.leaseUntil }, { headers: { "cache-control": "no-store" } });
     }
     if (verb === "cancel" && version === undefined) {
       await box.cancel(id);

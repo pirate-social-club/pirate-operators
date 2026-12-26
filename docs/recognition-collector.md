@@ -23,8 +23,20 @@ the local catalog handler at the configured origin. It never forwards a URL
 from a question. Three concurrent polls leave room for a read during two
 audio transfers. Each poll waits up to five seconds in the mailbox for a
 hint, leaving time for fresh authority and lease checks before disclosure.
-Empty waits require no Directory read. A temporary poll failure backs off
-from 200 ms to 3.2 seconds. A refusal or lost answer ends the group.
+Empty waits require no Directory read. After admission, proof expiry or a
+lost claim during verification returns 408 for collection only. A retry
+obtains fresh configuration and proof. Temporary poll and pre-dispatch
+read failures back off from 200 ms to 3.2 seconds. A refused poll, including
+403 or 409, ends the group. A failed read abandons any unverified claim.
+
+The mailbox returns its absolute lease deadline with the generation. The
+site checks that deadline before dispatch, reservation and answer submission.
+The service still enforces its own clock and generation. The three loops
+share a record of dispatched questions until signed expiry. An answer
+conflict cannot cause another dispatch of that question during this collector run.
+Shutdown signals outstanding requests and discards late responses. A read
+or reservation already in progress may finish independently of shutdown.
+
 The mailbox limits outstanding challenges, admissions and idle waiters
 separately to 64, 32 and eight per selection. The mailbox admits eight live requests, two of them audio,
 and stores metadata only. The recipient verifies every byte against the

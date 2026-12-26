@@ -105,7 +105,8 @@ export async function workerMailbox(t: TestContext, service: ReservationFixture,
       const headers = Object.fromEntries(request.headers);
       if (peer === "unknown") delete headers[proofHeader];
       const response = await raw("/" + route, headers,
-        request.body ? request.body as unknown as AsyncIterable<Uint8Array> : undefined, route === "collect" ? request.signal : undefined);
+        request.body ? request.body as unknown as AsyncIterable<Uint8Array> : undefined, request.signal)
+        .catch(error => { request.signal.throwIfAborted(); throw error; });
       if (route === "open") starts.headersAt = performance.now();
       return new Response(response.body as ReadableStream<Uint8Array> | null, {
         status: response.status, headers: Object.fromEntries(response.headers),
