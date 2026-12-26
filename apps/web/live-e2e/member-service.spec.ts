@@ -1,15 +1,12 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
 import { readFile } from "node:fs/promises";
-import http from "node:http";
-import https from "node:https";
 import { execFileSync } from "node:child_process";
+import type { IncomingMessage, ServerResponse } from "node:http";
+import https from "node:https";
 import { MEDIA_VERSION } from "../../../packages/community-media/contracts.ts";
 import { latch } from "../test/media-community-shell-fixture.ts";
 import { catalogAudioPath, catalogAuthorId, catalogPostId, communityId, policy, wav } from "./community-fixture.ts";
 
-const defaultSite = "https://member.invalid";
-// Documentation address, intercepted in memory. Never a page destination.
-const alternate = "https://192.0.2.44";
 const videoId = "00000000-0000-4000-8000-000000000001";
 const playback = `/api/media/${videoId}/playback`;
 const detail = "/api/public/posts/" + catalogPostId;
@@ -45,154 +42,87 @@ async function unavailable(tab: Page, heading: string) {
 
 const opening = ["/.well-known/pirate-client.json", "/api/public/community", "/api/capabilities/opening", "/api/media/feed"];
 
-test.use({ trace: "retain-on-failure" });
+// Let the browser load scripts in a newly opened background tab without
+// waiting on Playwright interception. Hold the selected script at its source.
+// Only this file uses the throwaway certificates of the two loopback listeners.
+test.use({ trace: "retain-on-failure", ignoreHTTPSErrors: true });
 
-async function localDocument(html: string) {
-  let requests = 0;
-  const server = http.createServer((req, res) => {
-    if (req.method !== "GET" || req.url !== "/") {
-      res.writeHead(404).end();
-      return;
-    }
-    requests++;
-    res.writeHead(200, { "content-type": "text/html", "content-length": Buffer.byteLength(html) });
-    res.end(html);
-  });
-  await new Promise<void>((ready, reject) => {
-    server.on("error", reject);
-    server.listen(0, "127.0.0.1", ready);
-  });
-  return {
-    site: `http://localhost:${(server.address() as { port: number }).port}`,
-    count: () => requests,
-    async [Symbol.asyncDispose]() {
-      server.closeAllConnections();
-      await new Promise<void>((done) => server.close(() => done()));
-    },
-  };
-}
-
-// Match the request data used by the existing fixture without installing a
-// browser route. The document and assets use HTTP, the separate API uses TLS.
 type Reply = {
   path?: string; contentType?: string; body?: string | Uint8Array;
   headers?: Record<string, string>; status?: number; json?: unknown;
 };
-type Fixture = (route: {
-  request(): {
-    url(): string; method(): string; isNavigationRequest(): boolean;
-    allHeaders(): Promise<Record<string, string | undefined>>;
-  };
-  fulfill(response: Reply): Promise<void>;
-  abort(): Promise<void>;
-}) => Promise<void>;
+type Handler = (url: URL, req: IncomingMessage) => Promise<Reply>;
 
-async function localFixture() {
-  // Ephemeral loopback-only material held in this test worker.
+async function memberSite(separate: boolean) {
   const pem = execFileSync("openssl", [
     "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
     "-nodes", "-subj", "/CN=localhost", "-days", "1", "-keyout", "-", "-out", "-",
   ], { stdio: ["ignore", "pipe", "ignore"] });
-  const documents: string[] = [], errors: unknown[] = [];
-  let handle: Fixture;
-  async function serve(origin: string, req: http.IncomingMessage, res: http.ServerResponse) {
+  const errors: unknown[] = [];
+  const servers: https.Server[] = [];
+  let answer: Handler;
+
+  async function send(origin: string, req: IncomingMessage, res: ServerResponse) {
     const url = new URL(req.url!, origin);
     if (url.origin !== origin) return void res.writeHead(404).end();
-    const navigation = req.headers["sec-fetch-mode"] === "navigate";
-    if (navigation) documents.push(url.pathname);
-    if (navigation || url.pathname.endsWith(".js") && /\/(index-|early-reads-)/.test(url.pathname))
-      console.log("[listener]", documents.length, url.pathname);
-    await handle({
-      request: () => ({
-        url: () => url.href, method: () => req.method!, isNavigationRequest: () => navigation,
-        allHeaders: async () => Object.fromEntries(Object.entries(req.headers).map(([k, v]) =>
-          [k, Array.isArray(v) ? v.join(",") : v])),
-      }),
-      async abort() { res.writeHead(404).end(); },
-      async fulfill({ path, contentType, body, headers, status = 200, json }) {
-        if (path) {
-          if (!/^dist\/live\/app\/assets\/[a-zA-Z0-9_.-]+$/.test(path)) throw new Error("Unexpected asset");
-          body = await readFile(path);
-          contentType = path.endsWith(".js") ? "text/javascript" :
-            path.endsWith(".css") ? "text/css" : path.endsWith(".woff2") ? "font/woff2" : "application/octet-stream";
-        } else if (json !== undefined) {
-          body = JSON.stringify(json);
-          contentType = "application/json";
-        }
-        res.writeHead(status, { ...headers, "cache-control": "no-store",
-          "content-type": contentType ?? "application/octet-stream", "content-length": Buffer.byteLength(body ?? "") });
-        res.end(body);
-      },
-    });
+    let { path, contentType, body, headers, status = 200, json } = await answer(url, req);
+    if (path) {
+      if (!/^dist\/live\/app\/assets\/[a-zA-Z0-9_.-]+$/.test(path)) throw new Error("Unexpected asset");
+      body = await readFile(path);
+      contentType = path.endsWith(".js") ? "text/javascript" :
+        path.endsWith(".css") ? "text/css" : path.endsWith(".woff2") ? "font/woff2" : "application/octet-stream";
+    } else if (json !== undefined) {
+      body = JSON.stringify(json);
+      contentType = "application/json";
+    }
+    res.writeHead(status, { ...headers, "cache-control": "no-store",
+      "content-type": contentType ?? "application/octet-stream", "content-length": Buffer.byteLength(body ?? "") });
+    res.end(body);
   }
-  const servers = [http.createServer(), https.createServer({ key: pem, cert: pem })];
+
+  async function start(host: string) {
+    const server = https.createServer({ key: pem, cert: pem });
+    servers.push(server);
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", resolve);
+    });
+    const origin = "https://" + host + ":" + (server.address() as { port: number }).port;
+    server.on("request", (req, res) => {
+      void send(origin, req, res).catch((error) => {
+        errors.push(error);
+        console.error("Member fixture failed", error);
+        res.destroy();
+      });
+    });
+    return origin;
+  }
+
   async function close() {
     await Promise.all(servers.map(async (server) => {
       if (!server.listening) return;
       server.closeAllConnections();
       await new Promise<void>((done) => server.close(() => done()));
     }));
+    if (errors.length) throw new AggregateError(errors, "Member fixture failed");
   }
-  async function start(server: http.Server | https.Server, scheme: string) {
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(0, "127.0.0.1", resolve);
-    });
-    const origin = scheme + "://localhost:" + (server.address() as { port: number }).port;
-    server.on("request", (req: http.IncomingMessage, res: http.ServerResponse) => {
-      void serve(origin, req, res).catch((error) => {
-        errors.push(error);
-        console.error("Listener refused request", error);
-        res.destroy();
-      });
-    });
-    return origin;
-  }
+
   try {
-    return {
-      site: await start(servers[0]!, "http"), service: await start(servers[1]!, "https"),
-      install(fixture: Fixture) { handle = fixture; },
-      count: () => documents.length, errors, [Symbol.asyncDispose]: close,
-    };
+    const site = await start("localhost");
+    // Only the API and media may use a numeric origin, never a page.
+    const service = separate ? await start("127.0.0.1") : site;
+    return { site, service, handle(handler: Handler) { answer = handler; }, [Symbol.asyncDispose]: close };
   } catch (error) {
     await close();
     throw error;
   }
 }
 
-const variants: [string, "early" | "entry", ("intercepted" | "served" | "listeners")?][] = [
-  [defaultSite, "early"], [defaultSite, "entry"], [alternate, "early"], [alternate, "entry"],
-  [alternate, "early", "intercepted"], [alternate, "early", "served"],
-];
-variants.push([alternate, "early", "listeners"]);
-for (const [configured, first, delivery] of variants) {
-  test.describe(() => {
-  if (delivery === "listeners") test.use({ ignoreHTTPSErrors: true });
-  const title = `built member page, ${configured === defaultSite ? "default" : "separate"} service, ${first} first`;
-  test(delivery ? title + ", document " + delivery : title, async ({ page }) => {
-    const started = performance.now();
+for (const [separate, first] of [[false, "early"], [false, "entry"], [true, "early"], [true, "entry"]] as const) {
+  test(`built member page, ${separate ? "separate" : "default"} service, ${first} first`, async ({ page }) => {
+    await using fixture = await memberSite(separate);
+    const { site, service } = fixture;
     const html = await readFile("dist/live/index.html", "utf8");
-    await using listeners = delivery === "listeners" ? await localFixture() : null;
-    const service = listeners?.service ?? configured;
-    const memberDocument = service === defaultSite ? html : html.replace("<html ", `<html data-community-service="${service}" `);
-    await using local = delivery && !listeners ? await localDocument(memberDocument) : null;
-    const site = listeners?.site ?? local?.site ?? defaultSite;
-    const mark = (step: string) => {
-      if (service !== site) console.log(`[profile ${delivery ?? first} +${Math.round(performance.now() - started)}ms] ${step}`);
-    };
-    if (service !== site) {
-      // Observe the actual target without changing focus, cancelling the event or retrying the click.
-      page.on("console", (message) => {
-        if (message.text().startsWith("profile auxclick ")) mark(message.text());
-      });
-      await page.addInitScript((expected) => {
-        document.addEventListener("auxclick", (event) => {
-          const target = event.target instanceof Element ? event.target.closest("a") : null;
-          const matches = target?.getAttribute("href") === expected;
-          console.debug(`profile auxclick button=${event.button} trusted=${event.isTrusted} expectedLink=${matches}`);
-        }, { capture: true, passive: true });
-      }, "/#profile-" + catalogAuthorId);
-    }
     const requests: string[] = [], assets: string[] = [], ranges: string[] = [];
     const context = page.context();
     let held = latch(), waiting = latch(), configRead = latch();
@@ -215,27 +145,27 @@ for (const [configured, first, delivery] of variants) {
     const tone = wav();
     const clip = await readFile("node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/fixtures/clip-1.mp4");
     // A failed image may already have disappeared by the time we inspect the player.
-    const leaks: string[] = [];
+    const leaks: string[] = [], navigations: string[] = [];
     context.on("request", (request) => {
       const wire = [request.url(), request.postData(), ...Object.values(request.headers())].join(" ");
       if (wire.includes(invite) || wire.includes(payment)) leaks.push(request.resourceType());
       const { origin, pathname, search } = new URL(request.url());
+      if (request.isNavigationRequest() && (origin !== site ||
+          pathname.startsWith("/api/") || pathname.startsWith("/.well-known/")))
+        navigations.push(pathname);
       if (request.resourceType() === "image" && pathname.startsWith("/api/"))
         imageReads.push(pathname + search);
       if (service !== site && origin === site &&
           (pathname.startsWith("/api/") || pathname.startsWith("/.well-known/")))
         staticReads.push(pathname + search);
     });
-    // Only the root document in the served variant reaches the loopback listener.
-    const intercept = (url: URL) => url.origin !== site || url.pathname !== "/";
-    const answer: Fixture = async (route) => {
-      const request = route.request();
-      const { origin, pathname: path } = new URL(request.url());
+    fixture.handle(async (url, request) => {
+      const { origin, pathname: path } = url;
       if (origin === site && (path === "/" || path === onAir.postUrl))
-        return route.fulfill({
+        return {
           contentType: "text/html",
-          body: memberDocument,
-        });
+          body: service === site ? html : html.replace("<html ", `<html data-community-service="${service}" `),
+        };
       if (path.startsWith("/app/assets/")) {
         expect(origin).toBe(site);
         assets.push(path);
@@ -243,31 +173,31 @@ for (const [configured, first, delivery] of variants) {
           waiting.resolve();
           await held.promise;
         }
-        return route.fulfill({ path: "dist/live" + path });
+        return { path: "dist/live" + path };
       }
-      if (!path.startsWith("/api/") && !path.startsWith("/.well-known/")) return route.abort();
+      if (!path.startsWith("/api/") && !path.startsWith("/.well-known/")) return { status: 404 };
       if (path === "/.well-known/pirate-client.json") configRead.resolve();
       requests.push(path);
-      expect(request.method()).toBe("GET");
-      expect(request.isNavigationRequest()).toBe(false);
+      expect(request.method).toBe("GET");
+      expect(request.headers["sec-fetch-mode"]).not.toBe("navigate");
       if (service !== site && origin === site) {
-        return route.fulfill({ status: 404, contentType: "text/plain", body: "File not found" });
+        return { status: 404, contentType: "text/plain", body: "File not found" };
       }
       expect(origin).toBe(service);
-      const headers = await request.allHeaders();
+      const headers = request.headers;
       if (service !== site) {
         for (const name of ["cookie", "authorization", "x-csrf-token", "x-media-account"])
           expect(headers[name]).toBeUndefined();
       }
       const cors = { "access-control-allow-origin": site };
-      const json = (value: object, status = 200) => route.fulfill({ status, json: value, headers: cors });
+      const json = (value: object, status = 200) => ({ status, json: value, headers: cors });
       if (path === "/api/session") return json({}, 401);
       if (path === "/.well-known/pirate-client.json")
         return json({ schema: "pirate.community-client-config/1", canonicalOrigin: site, communityId, publicVideo: true, apiBase: "https://other.invalid" });
       if (path === "/api/public/community")
         return json({ communityId, name: "Member fixture", avatarUrl: communityAvatar, coverUrl: communityCover });
       if (path === "/api/public/authors") {
-        const ids = new URL(request.url()).searchParams.get("ids")!.split(",");
+        const ids = url.searchParams.get("ids")!.split(",");
         return json({
           schema: "pirate.community-profile-list/1", communityId,
           profiles: [videoAuthor, songAuthor].filter((row) => ids.includes(row.authorId)),
@@ -276,7 +206,7 @@ for (const [configured, first, delivery] of variants) {
       if (path === videoAuthor.avatarRef || path === songAuthor.avatarRef || path === communityAvatar || path === communityCover) {
         // Exercise the real avatar retry and eventual fallback in one ordinary run.
         if (path === videoAuthor.avatarRef && failVideoAvatar) return json({}, 404);
-        return route.fulfill({ contentType: "image/png", body: Buffer.from(png, "base64") });
+        return { contentType: "image/png", body: Buffer.from(png, "base64") };
       }
       if (path.startsWith("/api/capabilities"))
         return json({ schema: "pirate.community-capabilities/1", policyVersion: policy, signIn: false, upload: false, publication: false });
@@ -296,7 +226,7 @@ for (const [configured, first, delivery] of variants) {
         return json({ broadcast: { postId: broadcastId, state: "ended", replayPending: true, title: broadcast.title } });
       if (path === otherDetail) {
         if (++otherReads === 1 && service !== site)
-          return route.fulfill({ status: 404, headers: cors, contentType: "text/plain", body: "File not found" });
+          return { status: 404, headers: cors, contentType: "text/plain", body: "File not found" };
         return json({ error: "public_song_not_found" }, 404);
       }
       if (path === detail) {
@@ -307,10 +237,10 @@ for (const [configured, first, delivery] of variants) {
         });
       }
       if (path === artwork)
-        return route.fulfill({
+        return {
           contentType: "image/svg+xml",
           body: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24"/></svg>',
-        });
+        };
       if (path === detail + "/proof") return json({ postId: catalogPostId });
       if (path === catalogAudioPath || path === playback) {
         const bytes = path === playback ? clip : tone;
@@ -319,28 +249,20 @@ for (const [configured, first, delivery] of variants) {
         expect(range).toMatch(/^bytes=\d+-\d*$/);
         const [start, end] = range.slice(6).split("-");
         const last = Math.min(Number(end || bytes.length - 1), bytes.length - 1);
-        return route.fulfill({
+        return {
           status: 206, contentType: path === playback ? "video/mp4" : "audio/wav", body: bytes.subarray(Number(start), last + 1),
           headers: { ...cors, "accept-ranges": "bytes", "content-range": `bytes ${start}-${last}/${bytes.length}` },
-        });
+        };
       }
       return json({}, 404);
-    };
-    if (listeners) listeners.install(answer);
-    else await context.route(delivery === "served" ? intercept : "**/*", (route) => answer({
-      request: () => route.request(),
-      fulfill: ({ body, ...options }) => route.fulfill({ ...options, body: body instanceof Uint8Array ? Buffer.from(body) : body }),
-      abort: () => route.abort(),
-    }));
+    });
     // Hold one script until the first has produced an observable result.
     async function openTab(path: string, heading?: string, link?: Locator) {
       held = latch();
       waiting = latch();
       configRead = latch();
-      if (link) mark("begin middle click");
       const tab = link ? await Promise.all([
-        context.waitForEvent("page").then((opened) => { mark("page created"); return opened; }),
-        link.click({ button: "middle" }).then(() => mark("middle click completed")),
+        context.waitForEvent("page"), link.click({ button: "middle" }),
       ]).then(([opened]) => opened) : await context.newPage();
       try {
         if (!link) await tab.goto(site + path, { waitUntil: "commit" });
@@ -350,7 +272,6 @@ for (const [configured, first, delivery] of variants) {
         else await expect(tab).toHaveTitle("Member fixture");
       } finally {
         held.resolve();
-        if (link) mark("released held script");
       }
       await tab.waitForLoadState("load");
       await expect(tab).toHaveURL(site + path);
@@ -365,7 +286,6 @@ for (const [configured, first, delivery] of variants) {
       await tab.close();
     }
 
-    mark("open Home");
     await page.goto(site, { waitUntil: "commit" });
     try {
       await waiting.promise;
@@ -408,13 +328,11 @@ for (const [configured, first, delivery] of variants) {
     if (service !== site) await expect(video).toHaveAttribute("crossorigin", "anonymous");
     await expect.poll(() => ranges).toContain(playback);
     if (service !== site) {
-      mark("video range requested");
       await authorButton.click();
       await expect(page).toHaveURL(site + "/#profile-" + videoAuthor.authorId);
       await unavailable(page, profileUnavailable);
       await page.goBack();
       await expect(authorButton).toBeVisible();
-      mark("returned from video profile");
     }
     await page.evaluate((id) => { location.hash = "song-" + id; }, catalogPostId);
     try {
@@ -460,17 +378,13 @@ for (const [configured, first, delivery] of variants) {
       const receipt = await download;
       expect(receipt.suggestedFilename()).toMatch(/\.json$/);
       expect(await receipt.failure()).toBeNull();
-      mark("receipt completed");
       await expect(page.getByRole("menu")).toHaveCount(0);
-      mark("menu closed");
       expect(requests).toContain(detail + "/proof");
     }
     expect(page.context().pages().map((tab) => tab.url())).toEqual([site + "/#song-" + catalogPostId]);
 
     if (service !== site) {
       await direct("/#profile-" + catalogAuthorId, profileUnavailable, authorLink);
-      if (listeners) expect(listeners.count()).toBe(2);
-      if (local) expect(local.count()).toBe(delivery === "served" ? 2 : 0);
       await authorLink.click();
       await expect(page).toHaveURL(site + "/#profile-" + catalogAuthorId);
       await unavailable(page, profileUnavailable);
@@ -542,7 +456,6 @@ for (const [configured, first, delivery] of variants) {
       expect(staticReads).toEqual([]);
     }
     await feed.close();
-    if (listeners) expect(listeners.errors).toEqual([]);
-  });
+    expect(navigations).toEqual([]);
   });
 }
