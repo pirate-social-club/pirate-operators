@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Effect } from "effect";
+import { BaseError, HttpRequestError, TimeoutError } from "viem";
 import { isSharedConfiguration } from "../packages/community/config-manifest.ts";
 import { canonical, CommunityError, hashJson } from "../packages/community/common.ts";
 import { publicationStep } from "../packages/community/publication.ts";
@@ -444,4 +445,93 @@ test("an answer conflict never repeats the same reservation or answer", { timeou
     assert.equal(answers, 1);
     assert.equal((await rows(f.host.community.db, "spending_reservations")).length, 1);
   } finally { stop.abort(); await site; }
+});
+
+for (const phase of ["startup", "claim"]) {
+  test("viem transport failures at " + phase + " require backoff and fresh authority before reservation",
+    { timeout: 45_000 }, async t => {
+      const f = await song(t, { named: true });
+      const worker = await workerMailbox(t, f.service, f, 2_000);
+      const ports = f.host.ports.catalog!, stop = new AbortController();
+      const url = "https://registry.invalid";
+      const unavailable = new HttpRequestError({ url, status: 503 });
+      const timeout = new TimeoutError({ url, body: {} });
+      const failures = phase === "startup" ? [unavailable, timeout] : [timeout, unavailable];
+      const attempts: number[] = [], generations: number[] = [], answers: number[] = [];
+      let confirmed = -1, reservations = 0;
+      const wire = await signCanonicalRequest(f.inputs.signer, f.host.configuration, "authorize",
+        { source: f.intent, operationId: originalOperationId(reservationId(f.intent)) });
+      const question = worker.ask(wire, 10_000);
+      const site = runRecognitionCollector({ ...ports,
+        async currentConfiguration() {
+          const generation = generations.at(-1) ?? 0;
+          if (phase === "startup" || generation > 0) {
+            attempts.push(performance.now());
+            if (failures.length) {
+              confirmed = -1;
+              throw failures.shift();
+            }
+          }
+          const config = await ports.currentConfiguration();
+          confirmed = generation;
+          return config;
+        },
+        async authorizeRecognition(id, hash) {
+          assert.equal(confirmed, phase === "startup" ? 1 : 2);
+          reservations++;
+          return ports.authorizeRecognition(id, hash);
+        },
+      }, worker.selection, async request => {
+        const route = new URL(request.url).pathname.split("/");
+        if (phase === "startup") assert.ok(confirmed >= 0);
+        if (route[4] === "answer") answers.push(Number(route[6]));
+        const result = await worker.send(request);
+        if (route[4] === "collect" && result.status === 200)
+          generations.push((await result.clone().json() as { generation: number }).generation);
+        return result;
+      }, stop.signal);
+      try {
+        const reply = await Promise.race([question, site.then(() => assert.fail("collector exited"))]);
+        const start = performance.now();
+        stop.abort();
+        await site;
+        const stopMs = performance.now() - start;
+        const gaps = [attempts[1] - attempts[0], attempts[2] - attempts[1]];
+        t.diagnostic(JSON.stringify({ phase, gaps, generations, answers, reservations, stopMs }));
+        assert.ok(stopMs < 1_000);
+        assert.ok(gaps[0] >= 150 && gaps[1] >= 350);
+        assert.equal(reply.status, 200);
+        assert.deepEqual(generations, phase === "startup" ? [1] : [1, 2]);
+        assert.deepEqual(answers, phase === "startup" ? [1] : [2]);
+        assert.equal(reservations, 1);
+        assert.equal((await rows(f.host.community.db, "spending_reservations")).length, 1);
+      } finally {
+        stop.abort();
+        await worker.cancel(wire);
+        await question;
+        await site;
+      }
+    });
+}
+
+test("permanent viem refusals and malformed configuration reads stop before polling", { timeout: 30_000 }, async t => {
+  const f = await song(t, { named: true });
+  const worker = await workerMailbox(t, f.service, f);
+  const url = "https://registry.invalid";
+  for (const error of [
+    new HttpRequestError({ url, status: 403 }), new HttpRequestError({ url, status: 409 }),
+    new HttpRequestError({ url, status: 200, cause: new SyntaxError("invalid response") }),
+    new BaseError("unexpected reader failure"), new SyntaxError("invalid configuration"),
+  ]) {
+    let reads = 0, sends = 0;
+    await assert.rejects(runRecognitionCollector({ ...f.host.ports.catalog!, async currentConfiguration() {
+      reads++;
+      throw error;
+    } }, worker.selection, async request => {
+      sends++;
+      return worker.send(request);
+    }, AbortSignal.timeout(3_000)), e => e === error);
+    assert.equal(reads, 1);
+    assert.equal(sends, 0);
+  }
 });
