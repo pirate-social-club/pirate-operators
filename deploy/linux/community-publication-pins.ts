@@ -462,6 +462,8 @@ export async function openCommunityPinExecutor(
         : null;
       if (
         !returnedDoubt &&
+        prior !== null &&
+        priorMatches &&
         priorRefusal !== null &&
         (prior.state === "uncertain" ||
           (!inFlight.has(operationId) && prior.state === "running"))
