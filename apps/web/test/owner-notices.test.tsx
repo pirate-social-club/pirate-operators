@@ -7,6 +7,8 @@ import { render } from "@solidjs/web";
 import { flush } from "solid-js";
 import { afterEach, expect, test, vi } from "vitest";
 import { LiveNotifications } from "../src/live/notifications.tsx";
+import { unseenNotifications } from "../src/live/notifications-seen.ts";
+import type { CommunityNotification } from "../src/api-contract.ts";
 
 const communityId = "0x" + "1".repeat(64);
 const authorId = "0x" + "2".repeat(64);
@@ -179,7 +181,7 @@ test("owner bell shows words for known job failure reasons and keeps raw code fo
   }
 });
 
-test("Notifications refreshes when seen again and every five minutes while open", async () => {
+test("Notifications refreshes when seen again and every five minutes while open, without marking quiet refreshes seen or redrawing unchanged rows", async () => {
   vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
   let visibility: DocumentVisibilityState = "visible";
   Object.defineProperty(document, "visibilityState", {
@@ -187,7 +189,7 @@ test("Notifications refreshes when seen again and every five minutes while open"
     get: () => visibility,
   });
 
-  let serverItems: unknown[] = [];
+  let serverItems: CommunityNotification[] = [];
   let reads = 0;
   vi.stubGlobal("fetch", async () => {
     reads++;
@@ -201,10 +203,25 @@ test("Notifications refreshes when seen again and every five minutes while open"
   expect(reads).toBe(1);
   expect(host.textContent).toContain("Nothing yet");
 
-  // Hiding the tab does not read; returning to it reads again and shows the new prize.
-  serverItems = [
-    { kind: "claim_ready", id: "credit_1", at: Date.now(), amountAtomic: "5000000", tokenDecimals: 6 },
-  ];
+  // No second reading within 60 s on rapid tab switches.
+  visibility = "hidden";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.advanceTimersByTimeAsync(30_000);
+  visibility = "visible";
+  document.dispatchEvent(new Event("visibilitychange"));
+  await vi.advanceTimersByTimeAsync(0);
+  flush();
+  expect(reads).toBe(1);
+
+  // Hiding the tab suppresses interval polling; returning after >= 60 s reads again and marks seen.
+  const firstPrize: CommunityNotification = {
+    kind: "claim_ready",
+    id: "credit_1",
+    at: Date.now() + 60_000,
+    amountAtomic: "5000000",
+    tokenDecimals: 6,
+  };
+  serverItems = [firstPrize];
   visibility = "hidden";
   document.dispatchEvent(new Event("visibilitychange"));
   await vi.advanceTimersByTimeAsync(5 * 60_000);
@@ -217,21 +234,97 @@ test("Notifications refreshes when seen again and every five minutes while open"
   flush();
   expect(reads).toBe(2);
   expect(host.textContent).toContain("You won 5 test USDm");
+  expect(unseenNotifications(communityId, authorId, serverItems).size).toBe(0);
 
-  // Staying open reads again after five minutes and updates the list.
-  serverItems = [
-    { kind: "claim_ready", id: "credit_2", at: Date.now() + 1_000, amountAtomic: "7500000", tokenDecimals: 6 },
-    ...serverItems,
-  ];
+  // Unchanged quiet refresh skips redraw and keeps the same DOM node and keyboard focus.
+  const firstLink = host.querySelector<HTMLAnchorElement>('ul[aria-label="Activity"] li a')!;
+  firstLink.focus();
+  expect(document.activeElement).toBe(firstLink);
   await vi.advanceTimersByTimeAsync(5 * 60_000);
   flush();
   expect(reads).toBe(3);
-  expect(host.textContent).toContain("You won 7.5 test USDm");
+  expect(host.querySelector('ul[aria-label="Activity"] li a')).toBe(firstLink);
+  expect(document.activeElement).toBe(firstLink);
 
-  // Leaving the page stops polling and visibility refreshes.
+  // A quiet 5-minute refresh shows a new prize with New, preserves existing row DOM nodes,
+  // and does NOT mark the new prize as seen in localStorage.
+  const secondPrize: CommunityNotification = {
+    kind: "claim_ready",
+    id: "credit_2",
+    at: Date.now() + 1_000,
+    amountAtomic: "7500000",
+    tokenDecimals: 6,
+  };
+  serverItems = [secondPrize, firstPrize];
+  await vi.advanceTimersByTimeAsync(5 * 60_000);
+  flush();
+  expect(reads).toBe(4);
+  expect(host.textContent).toContain("You won 7.5 test USDm");
+  expect(unseenNotifications(communityId, authorId, serverItems).has("claim_ready:credit_2")).toBe(true);
+  const rowsAfterQuiet1 = [...host.querySelectorAll('ul[aria-label="Activity"] > li')];
+  expect(rowsAfterQuiet1[0]!.textContent).toContain("New");
+  expect(rowsAfterQuiet1[1]!.querySelector("a")).toBe(firstLink);
+  expect(document.activeElement).toBe(firstLink);
+
+  // A subsequent quiet refresh while still unattended keeps credit_2 unseen and keeps its New dot.
+  const thirdPrize: CommunityNotification = {
+    kind: "claim_ready",
+    id: "credit_3",
+    at: Date.now() + 2_000,
+    amountAtomic: "2000000",
+    tokenDecimals: 6,
+  };
+  serverItems = [thirdPrize, secondPrize, firstPrize];
+  await vi.advanceTimersByTimeAsync(5 * 60_000);
+  flush();
+  expect(reads).toBe(5);
+  expect(unseenNotifications(communityId, authorId, serverItems).has("claim_ready:credit_2")).toBe(true);
+  expect(unseenNotifications(communityId, authorId, serverItems).has("claim_ready:credit_3")).toBe(true);
+  const rowsAfterQuiet2 = [...host.querySelectorAll('ul[aria-label="Activity"] > li')];
+  expect(rowsAfterQuiet2[0]!.textContent).toContain("New");
+  expect(rowsAfterQuiet2[1]!.textContent).toContain("New");
+  expect(rowsAfterQuiet2[1]).toBe(rowsAfterQuiet1[0]);
+  expect(rowsAfterQuiet2[2]!.querySelector("a")).toBe(firstLink);
+
+  // Touch, scroll, key or returning to view acknowledges the quietly-arrived entries as seen.
+  for (const [label, interact] of [
+    ["pointerdown", () => window.dispatchEvent(new Event("pointerdown"))],
+    ["touchstart", () => window.dispatchEvent(new Event("touchstart"))],
+    ["scroll", () => window.dispatchEvent(new Event("scroll"))],
+    ["keydown", () => window.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown" }))],
+    [
+      "visibilitychange",
+      () => {
+        visibility = "hidden";
+        document.dispatchEvent(new Event("visibilitychange"));
+        visibility = "visible";
+        document.dispatchEvent(new Event("visibilitychange"));
+      },
+    ],
+  ] as const) {
+    // Queue another quiet entry for each interaction path.
+    const nextPrize: CommunityNotification = {
+      kind: "claim_ready",
+      id: `credit_ack_${label}`,
+      at: Date.now() + reads * 1_000,
+      amountAtomic: "1000000",
+      tokenDecimals: 6,
+    };
+    serverItems = [nextPrize, ...serverItems];
+    await vi.advanceTimersByTimeAsync(5 * 60_000);
+    flush();
+    const readsBeforeInteract = reads;
+    expect(unseenNotifications(communityId, authorId, serverItems).has(`claim_ready:${nextPrize.id}`)).toBe(true);
+    interact();
+    expect(unseenNotifications(communityId, authorId, serverItems).size).toBe(0);
+    expect(reads).toBe(readsBeforeInteract);
+  }
+
+  // Leaving the page stops polling, visibility refreshes and interaction listeners.
+  const readsBeforeDispose = reads;
   dispose();
   dispose = undefined;
   document.dispatchEvent(new Event("visibilitychange"));
   await vi.advanceTimersByTimeAsync(10 * 60_000);
-  expect(reads).toBe(3);
+  expect(reads).toBe(readsBeforeDispose);
 });

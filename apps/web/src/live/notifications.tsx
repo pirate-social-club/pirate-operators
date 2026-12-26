@@ -126,6 +126,8 @@ const siteJobNotice = (locale: LocaleCode, job: MaintenanceJob, reason?: string)
   return `${name} isn’t working. The site keeps trying.${detail}`;
 };
 
+/** Not on every return to the tab. */
+const READ_AGAIN_AFTER_MS = 60_000;
 /** While this page stays open. */
 const REFRESH_EVERY_MS = 5 * 60_000;
 
@@ -193,6 +195,15 @@ export function LiveNotifications(props: {
   let current = 0;
   let active: AbortController | undefined;
   let disposed = false;
+  let readAt = -Infinity;
+  let latestItems: readonly CommunityNotification[] = [];
+  let latestItemsJson: string | undefined;
+  let unacknowledged = false;
+  const acknowledge = () => {
+    if (disposed || !unacknowledged || document.visibilityState === "hidden") return;
+    unacknowledged = false;
+    rememberNotifications(props.communityId, props.authorId, latestItems);
+  };
   const row = (item: CommunityNotification, unread: boolean): NotificationResult | null => {
     const shared = {
       id: mark(item),
@@ -266,20 +277,39 @@ export function LiveNotifications(props: {
     }
     return null;
   };
-  const load = async (quiet = false) => {
+  const load = async (quiet = false, seen = true) => {
     const mine = ++current;
     active?.abort();
     const controller = new AbortController();
     active = controller;
-    if (!quiet) setView({ status: "loading" });
+    readAt = Date.now();
+    if (!quiet) {
+      latestItemsJson = undefined;
+      setView({ status: "loading" });
+    }
     try {
       const { items } = await get<CommunityNotifications>("/api/notifications", {
         timeoutMs: 15_000,
         signal: controller.signal,
       });
       if (disposed || mine !== current || controller.signal.aborted) return;
+      const json = JSON.stringify(items);
+      if (quiet && view().status === "ready" && json === latestItemsJson) {
+        if (seen && unacknowledged) {
+          unacknowledged = false;
+          rememberNotifications(props.communityId, props.authorId, items);
+        }
+        return;
+      }
       const fresh = unseenNotifications(props.communityId, props.authorId, items);
-      rememberNotifications(props.communityId, props.authorId, items);
+      latestItems = items;
+      latestItemsJson = json;
+      if (seen) {
+        unacknowledged = false;
+        rememberNotifications(props.communityId, props.authorId, items);
+      } else {
+        unacknowledged = fresh.size > 0;
+      }
       setView({
         status: "ready",
         todos: [],
@@ -290,31 +320,46 @@ export function LiveNotifications(props: {
       });
     } catch (error) {
       if (disposed || mine !== current || controller.signal.aborted) return;
+      if (seen) acknowledge();
       if (error instanceof CommunityRequestError && error.status === 401) {
         await recheckSessionOn401();
         if (disposed || mine !== current) return;
       }
       if (!quiet || view().status !== "ready") {
+        latestItemsJson = undefined;
         setView({ status: "failed", onRetry: () => void load() });
       }
     }
   };
-  const refresh = () => {
-    if (disposed || document.visibilityState === "hidden") return;
-    void load(view().status === "ready");
+  const poll = () => {
+    if (disposed || document.visibilityState === "hidden" || Date.now() - readAt < READ_AGAIN_AFTER_MS) return;
+    void load(view().status === "ready", false);
   };
   const onVisible = () => {
-    if (document.visibilityState === "visible") refresh();
+    if (disposed || document.visibilityState !== "visible") return;
+    if (Date.now() - readAt < READ_AGAIN_AFTER_MS) {
+      acknowledge();
+      return;
+    }
+    void load(view().status === "ready", true);
   };
   document.addEventListener("visibilitychange", onVisible);
-  const timer = setInterval(refresh, REFRESH_EVERY_MS);
+  window.addEventListener("pointerdown", acknowledge, { passive: true });
+  window.addEventListener("touchstart", acknowledge, { passive: true });
+  window.addEventListener("keydown", acknowledge, { passive: true });
+  window.addEventListener("scroll", acknowledge, { capture: true, passive: true });
+  const timer = setInterval(poll, REFRESH_EVERY_MS);
   onCleanup(() => {
     disposed = true;
     current++;
     clearInterval(timer);
     document.removeEventListener("visibilitychange", onVisible);
+    window.removeEventListener("pointerdown", acknowledge);
+    window.removeEventListener("touchstart", acknowledge);
+    window.removeEventListener("keydown", acknowledge);
+    window.removeEventListener("scroll", acknowledge, { capture: true });
     active?.abort();
   });
-  void load();
+  void load(false, document.visibilityState !== "hidden");
   return <NotificationsContent view={view()} />;
 }
