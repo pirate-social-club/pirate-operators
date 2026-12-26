@@ -92,8 +92,15 @@ function privateReader(env: LinuxCommunityEnv, request: Request, release?: Relea
         async pull(controller) {
           const chunk = await reader.read();
           if (!chunk.done) return controller.enqueue(chunk.value);
-          const latest = await web2ApplicationRelease(env);
-          if (latest.generation !== generation || nativeDigest(latest.original) !== originalDigest) invalidPaidWriter();
+          // A failed release proof retires the selection even if another
+          // attempt already passed EOF. Keep cancellation of a losing read separate.
+          try {
+            const latest = await web2ApplicationRelease(env);
+            if (latest.generation !== generation || nativeDigest(latest.original) !== originalDigest) invalidPaidWriter();
+          } catch (error) {
+            retired = true;
+            throw error;
+          }
           await check(read.signal);
           controller.close();
         },
