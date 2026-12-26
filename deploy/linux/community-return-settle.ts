@@ -42,6 +42,18 @@ export function settleCommunity(file: string, now = Date.now(), live?: PaidLiveN
             (SELECT community_id,broadcast_id FROM live_broadcasts WHERE ${open})`).run();
         db.prepare("UPDATE live_swarm_publications SET lease_owner=NULL,lease_expires_at_ms=0 WHERE lease_owner IS NOT NULL").run();
       }
+      // Only the writer's own key can use what was paid to it. With another writer
+      // nobody can finish these orders, so an upgrade need not wait for them. The
+      // rows stay: they are the only record of who paid. An order that was closed before
+      // is not lost by the return, so the owner is not told of it. Write these before
+      // ending preparing broadcasts so orders that had not begun stay in the notice.
+      if (live && has(db, "live_paid_orders")) db.prepare(`INSERT OR IGNORE INTO karaoke_state(key,value)
+        SELECT :key||o.nonce, json_object('copySha256',:copy,'payer',o.payer,'paid',json(iif(o.tx IS NULL,'false','true')),'settledAt',:now,
+          'closed',json(iif(o.nonce IN (SELECT value FROM json_each(:closed)),'true','false')))
+        FROM live_paid_orders o WHERE (lower(o.owner)<>lower(:owner) OR lower(o.host_wallet)<>lower(:host))
+          AND (o.tx IS NOT NULL OR o.expires_ms>:now) AND NOT EXISTS(SELECT 1 FROM live_broadcasts b
+            WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state IN ('live','ended'))`)
+        .run({ key: LOST_LIVE, copy: live.copySha256, now, owner: live.paidOwner, host: live.hostWallet, closed: JSON.stringify(live.closed ?? []) });
       broadcasts = (db.prepare(`UPDATE live_broadcasts SET admission_state='ended',revision=revision+1,updated_at_ms=:now,
         broadcast_json=json_set(json_remove(broadcast_json,'$.replayPending'),'$.state','ended',
           '$.endedAtMs',COALESCE(json_extract(broadcast_json,'$.endedAtMs'),:now),'$.updatedAtMs',:now,'$.replayLostAtMs',:now)
@@ -50,17 +62,6 @@ export function settleCommunity(file: string, now = Date.now(), live?: PaidLiveN
         WHERE o.tx IS NOT NULL AND NOT EXISTS(SELECT 1 FROM live_broadcasts b WHERE b.community_id=o.community_id
           AND b.setup_id=o.setup_id AND b.admission_state<>'unpublished') ORDER BY o.setup_id`).all() as { id: string }[])
         .map((row) => row.id);
-      // Only the writer's own key can use what was paid to it. With another writer
-      // nobody can finish these orders, so an upgrade need not wait for them. The
-      // rows stay: they are the only record of who paid. An order that was closed before
-      // is not lost by the return, so the owner is not told of it.
-      if (live && has(db, "live_paid_orders")) db.prepare(`INSERT OR IGNORE INTO karaoke_state(key,value)
-        SELECT :key||o.nonce, json_object('copySha256',:copy,'payer',o.payer,'paid',json(iif(o.tx IS NULL,'false','true')),'settledAt',:now,
-          'closed',json(iif(o.nonce IN (SELECT value FROM json_each(:closed)),'true','false')))
-        FROM live_paid_orders o WHERE (lower(o.owner)<>lower(:owner) OR lower(o.host_wallet)<>lower(:host))
-          AND (o.tx IS NOT NULL OR o.expires_ms>:now) AND NOT EXISTS(SELECT 1 FROM live_broadcasts b
-            WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state='ended')`)
-        .run({ key: LOST_LIVE, copy: live.copySha256, now, owner: live.paidOwner, host: live.hostWallet, closed: JSON.stringify(live.closed ?? []) });
     }
     if (has(db, "reward_payments")) {
       // The lost server may have sent these after the copy was made. With a time of

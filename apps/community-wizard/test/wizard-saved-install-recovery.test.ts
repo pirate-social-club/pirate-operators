@@ -151,6 +151,46 @@ test("stoppedStatusPresentation stays terse and validates code", () => {
     "لا يزال الخادم القديم يعمل ويرسل معاملات بمفاتيح المجتمع. لا تحاول قبل أن يتلفه المسؤول، ثم انتظر خمس دقائق.",
   );
   assert.equal(
+    stoppedStatusPresentation({
+      code: "community_return_other_release",
+      detail: "This server runs another version than the lost server. Nothing changed. Stop and ask the administrator.",
+      lang: "ar",
+    }).detail,
+    "يعمل هذا الخادم بإصدار مختلف عن الخادم المفقود. لم يتغيّر شيء. توقّف واسأل المسؤول.",
+  );
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "community_return_other_release",
+      detail: `This server runs release ${"5".repeat(40)}, not the lost server’s ${"4".repeat(40)}. Nothing changed. Stop and ask the administrator.`,
+      lang: "ar",
+    }).detail,
+    `يعمل هذا الخادم بالإصدار ${"5".repeat(40)} وليس إصدار الخادم المفقود ${"4".repeat(40)}. لم يتغيّر شيء. توقّف واسأل المسؤول.`,
+  );
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "community_return_other_release",
+      detail: `This server runs release ${"5".repeat(40)}, and the copy’s release note is missing. Nothing changed. Stop and ask the administrator.`,
+      lang: "ar",
+    }).detail,
+    `يعمل هذا الخادم بالإصدار ${"5".repeat(40)}، وملاحظة إصدار النسخة مفقودة. لم يتغيّر شيء. توقّف واسأل المسؤول.`,
+  );
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "community_return_other_release",
+      detail: `This server runs release ${"5".repeat(40)}, and the copy’s release note is damaged. Nothing changed. Stop and ask the administrator.`,
+      lang: "ar",
+    }).detail,
+    `يعمل هذا الخادم بالإصدار ${"5".repeat(40)}، وملاحظة إصدار النسخة تالفة. لم يتغيّر شيء. توقّف واسأل المسؤول.`,
+  );
+  assert.equal(
+    stoppedStatusPresentation({
+      code: "web2_telegram_not_connected",
+      detail: "No Telegram bot is connected.",
+      lang: "ar",
+    }).detail,
+    "لا يوجد بوت تيليجرام متّصل.",
+  );
+  assert.equal(
     safeErrorCode("web2_installation_start_timeout"),
     "web2_installation_start_timeout",
   );
