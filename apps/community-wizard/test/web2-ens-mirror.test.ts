@@ -2392,7 +2392,7 @@ test("origin mirror admission verifier marks its loopback client-config probe wi
 // Offline failures to cover: authorizing the installed root instead of the
 // published one, stale or missing policy pins, identity drift, unresolved or
 // changed pointers, and writes crossing a timeout, failed save or restart.
-async function waitingPage(t: test.TestContext, create = false, loseFirstReply = false) {
+async function waitingPage(t: test.TestContext, create = false, firstFailure?: "lost reply" | "not applied") {
   const directory = await mkdtemp(join(tmpdir(), "ens-wait-"));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const fx = await makeFixtureArtifacts();
@@ -2506,10 +2506,11 @@ async function waitingPage(t: test.TestContext, create = false, loseFirstReply =
       confirmPublish: true, expectedEns: ens, expectedRootCid: target.admission.receipt.rootCid,
       expectedCarSha256: target.admission.receipt.carSha256,
     }, fx.selection);
-  if (loseFirstReply) {
+  if (firstFailure) {
+    if (!create && firstFailure === "not applied") remote.target = b;
     remote.onWrite = async root => {
-      remote.target = root;
-      throw new Error("lost first reply");
+      if (firstFailure === "lost reply") remote.target = root;
+      throw new Error("first publish timed out");
     };
     assert.equal((await publish(await open(first), first)).state, "unavailable");
     remote.onWrite = async () => {};
@@ -2617,7 +2618,7 @@ const hold = "ens_mirror_write_unconfirmed_check_provider";
 // different target nor infer success from resolution or create another key.
 for (const create of [false, true]) {
   test(`lost first Publish on a ${create ? "new" : "reused"} key requires the exact target on retry`, async t => {
-    const { a, b, first, remote, journal, open, publish, writes, reads } = await waitingPage(t, create, true);
+    const { a, b, first, remote, journal, open, publish, writes, reads } = await waitingPage(t, create, "lost reply");
     const lost = JSON.parse(await journal());
     assert.equal(lost.published, null);
     assert.equal(lost.publicationPin, undefined);
@@ -2645,6 +2646,36 @@ for (const create of [false, true]) {
     assert.deepEqual(writes, [a, a]);
     assert.deepEqual(JSON.parse(await journal()).pendingWrite, { ...lost.pendingWrite, refreshed: true });
     assert.equal((await (await open(first)).renewIfDue()).outcome, "not_due");
+  });
+
+  // A timeout before application looks like a lost reply. Even a missing
+  // record cannot prove that a reserved write is safe to repeat.
+  test(`an unapplied first Publish on a ${create ? "new" : "reused"} key stays held until A resolves`, async t => {
+    const { a, b, fx, first, remote, journal, open, publish, writes, reads } = await waitingPage(t, create, "not applied");
+    const reserved = await journal();
+    assert.equal(JSON.parse(reserved).pendingWrite.ipns, fx.ipnsKey);
+    assert.equal(JSON.parse(reserved).createdIpns, create ? fx.ipnsKey : undefined);
+    assert.equal(remote.target, create ? null : b);
+    for (const reply of [undefined, filebaseUnresolved,
+      () => Response.json({ Type: "error", Message: "IPNS record not found" }, { status: 404 }),
+      () => Response.json({ Type: "error", Message: "IPNS record expired" }, { status: 404 }),
+      () => new Response(null, { status: 503 })]) {
+      remote.resolve = reply;
+      const before = reads.length;
+      const retry = await open(first);
+      assert.equal((await publish(retry, first)).state, "unavailable");
+      assert.ok(reads.length > before);
+      assert.deepEqual(await retry.renewIfDue(), { outcome: "skipped", reason: "not_published" });
+      assert.deepEqual(writes, [a]);
+      assert.equal(await journal(), reserved);
+    }
+    remote.resolve = undefined;
+    remote.target = a;
+    const recovered = await open(first);
+    assert.equal((await recovered.read(fx.selection)).published, null);
+    assert.equal((await publish(recovered, first)).state, "published");
+    assert.deepEqual(writes, [a, a]);
+    assert.equal((await (await open(first)).read(fx.selection)).published?.ipns, fx.ipnsKey);
   });
 }
 
