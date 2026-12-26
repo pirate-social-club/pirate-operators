@@ -1,0 +1,49 @@
+import type { TestContext } from "node:test";
+import { sha256 } from "viem";
+import { catalogObligation } from "../../packages/community/catalog-outbox.ts";
+import { reserveStem, stemSlots, uploadStem } from "../../packages/community/stems.ts";
+import { reserveOwnerSubmission, sealSubmission } from "../../packages/community/submissions.ts";
+import { uploadAudio } from "../../packages/community/uploads.ts";
+import { acceptedIntent } from "../../packages/recognition/intent.ts";
+import { reservationFixture, reservationSigner, type ReservationFixture } from "../recognition-reservation-fixture.ts";
+
+// Bind only the synthetic account already in the fixture. No login or publishing.
+export async function song(t: TestContext, options?: Parameters<typeof reservationFixture>[0]) {
+  const service = await reservationFixture(options);
+  t.after(() => service.dispose());
+  const host = service.apps[0]!.f;
+  const { community: { db }, session } = host;
+  await db.prepare("INSERT INTO credential_bindings VALUES(?,?,'moss',6343,?,?)")
+    .bind(session.binding_id, session.account_id, session.wallet, Date.now()).run();
+  const inputs = {
+    currentConfiguration: host.current,
+    signer: reservationSigner,
+    chain: { client: host.posts.client, posts: host.posts.profile },
+  };
+  const first = await sealSong(host);
+  const offline = t.mock.method(globalThis, "fetch", async () => { throw new Error("origin unreachable"); });
+  return { host, service, inputs, ...first, offline };
+}
+
+export async function sealSong(host: ReservationFixture["apps"][number]["f"], second = false) {
+  const { community: { db, media }, session, profile, authorization, managed, configuration } = host;
+  const audio = new Uint8Array(managed.audio);
+  if (second) for (let i = 4; i < audio.length; i += 417) audio[i] = 11;
+  const { submission_id: id } = await reserveOwnerSubmission(db, session, profile, authorization, {
+    title: second ? "Second sample" : "Offline sample", language: "en", lyrics: managed.lyrics,
+    original: true, acceptedPolicy: authorization.policy.version, rating: "general",
+    terms: { revision: 1, allowsDerivatives: false },
+    audioSha256: sha256(audio), audioBytes: audio.length,
+  }, second ? "recognition-mailbox-second" : "recognition-mailbox");
+  const upload = () => new Request(configuration.app.origin + "/fixture", {
+    method: "PUT", body: audio, headers: { "content-type": "audio/mpeg" },
+  });
+  await uploadAudio(db, media, session.account_id, id, upload());
+  for (const slot of stemSlots) {
+    await reserveStem(db, session.account_id, id, slot, { sha256: sha256(audio), byteLength: audio.length });
+    await uploadStem(db, media, session.account_id, id, slot, upload());
+  }
+  const { jobId } = await sealSubmission(db, media, session, profile, id, Date.now(), authorization);
+  const intent = acceptedIntent(JSON.parse((await catalogObligation(db, jobId)).intent_json));
+  return { jobId, intent, audio };
+}
