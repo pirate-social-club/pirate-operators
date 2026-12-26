@@ -788,13 +788,18 @@ export async function createWeb2Setup(
    * not depend on later host observations, and a status-only reconcile
    * (stored as "reconcile") never blocks installing. */
   const registrationAmbiguous = () => registrationUnconfirmed(journal);
-  // An older Wizard may have saved a verified domain before this check existed.
-  // Keep the original request authoritative and leave recovery after approval alone.
+  // Keep the saved request authoritative and leave recovery after approval alone.
   function requireSignInOrigin() {
-    if (journal.hostedOrigin || journal.controllerSignature || journal.installationCommitment ||
+    if (journal.controllerSignature || journal.installationCommitment ||
         hasRegistration() || registrationAmbiguous()) return;
     const hostname = input.dns?.snapshot().verifiedHostname;
-    const origin = journal.request?.origin ?? (hostname && "https://" + hostname);
+    // Every dynamic allocation is a direct child. Reject an incompatible
+    // suffix before reserving anything, then check the exact allocation below.
+    const hostedOrigin = ports && hosted.supported.length
+      ? ports.expectedOrigin ?? "https://site." + ports.issuer.zone
+      : undefined;
+    const origin = journal.request?.origin ?? journal.hostedOrigin?.allocation?.body.origin ??
+      (hostname && !journal.hostedOrigin ? "https://" + hostname : hostedOrigin);
     if (origin) insist(supportsOrdinarySignIn(origin), "web2_sign_in_origin_unsupported", 409);
   }
   // The signed policy and the community key are fixed for this process, so one
@@ -1381,6 +1386,9 @@ export async function createWeb2Setup(
         const selected: SelectionInput = communityAddress
           ? await hosted.prepare(communityAddress, roles, journal.identity?.name)
           : { ...roles, ...dnsSelection! };
+        // The issuer's authenticated receipt is now durable, even on a refusal.
+        if (communityAddress && !journal.request)
+          insist(supportsOrdinarySignIn(selected.origin), "web2_sign_in_origin_unsupported", 409);
         const binding = journal.hostedOrigin?.binding;
         const request = binding
           ? { ...selected, originOperationId: hashJson(binding) }

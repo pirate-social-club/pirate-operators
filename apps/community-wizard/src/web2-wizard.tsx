@@ -187,7 +187,7 @@ const walletError = (code: string) =>
     code,
   );
 
-export function Web2Wizard(props: { opening: Web2Snapshot }) {
+export function Web2Wizard(props: { opening: Web2Snapshot; editDomain?: boolean }) {
   const api = createWeb2WizardClient();
   const [snapshot, setRawSnapshot] = createSignal<Web2Snapshot>();
   const [sessionAnchor, setSessionAnchor] = createSignal<SessionCountdownAnchor | null>(null);
@@ -230,7 +230,7 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
     const page = shownPage();
     return !page || (page.page === "approve" && page.kind === held.step) ? held : null;
   };
-  const [screen, setScreen] = createSignal<Screen | null>(null);
+  const [screen, setScreen] = createSignal<Screen | null>(props.editDomain ? "addresses" : null);
   const [storageDetour, setStorageDetour] = createSignal(false);
   const [speechDetour, setSpeechDetour] = createSignal(false);
   const [domainDraft, setDomainDraft] = createSignal("");
