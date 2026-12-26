@@ -200,6 +200,10 @@ function decodeStartWishFromCalls(
 export async function pollCoinLaunchConfirmation(input: {
   confirmLaunch(): Promise<Web2CoinConfirmLaunchResult>;
   isStillOpen: () => boolean;
+  /** When true (used by explicit "Check again"), return `not-found` immediately
+   * on a clean `{ live: false }` answer from the chain instead of polling out
+   * the full timeout window. */
+  stopOnCleanNotFound?: boolean;
   sleep?: (ms: number) => Promise<void>;
   nowMs?: () => number;
   pollMs?: number;
@@ -225,6 +229,9 @@ export async function pollCoinLaunchConfirmation(input: {
       if (!input.isStillOpen()) return { status: "left" };
       if (confirmed.live && confirmed.coin) {
         return { status: "live", coin: confirmed.coin };
+      }
+      if (input.stopOnCleanNotFound) {
+        return { status: "not-found" };
       }
       lastCode = undefined;
       lastCleanNotFound = true;

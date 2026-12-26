@@ -950,6 +950,7 @@ export function CoinUnconfirmedPage(props: CoinUnconfirmedPageProps) {
           </Show>
           <Button
             class="px-7"
+            disabled={props.checking}
             loading={props.checking}
             onClick={props.onCheckAgain}
             size="lg"

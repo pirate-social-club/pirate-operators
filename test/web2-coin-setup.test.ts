@@ -238,7 +238,7 @@ test("a degraded or silent coin service never blocks startup, pre-live setup, or
     scriptedInstallation: true,
     telegram: false,
     coin: silentPort,
-    coinReadTimeoutMs: 120,
+    coinReadTimeoutMs: 300,
     coinActionTimeoutMs: 120,
   });
   t.after(() => fSilent.close());
@@ -253,16 +253,24 @@ test("a degraded or silent coin service never blocks startup, pre-live setup, or
   assert.equal(silentReads, 0, "pre-live GET /api/web2/state must not read coin service");
 
   await goLive(fSilent);
+  // Let any read started by goLive finish its 300 ms deadline, then verify a
+  // burst of concurrent GET /api/web2/state calls triggers ONE coalesced read.
+  await new Promise((r) => setTimeout(r, 360));
+  silentReads = 0;
   const liveStart = Date.now();
-  const immediateLive = await cSilent.state();
+  const [immediateLive, concurrentLive] = await Promise.all([
+    cSilent.state(),
+    cSilent.state(),
+  ]);
   assert.ok(Date.now() - liveStart < 500, "live state must answer immediately without awaiting silent read");
   assert.equal(immediateLive.view.coinUpkeep?.status, "unknown");
   assert.equal(immediateLive.view.coinUpkeep?.available, false);
+  assert.equal(concurrentLive.view.coinUpkeep?.status, "unknown");
   assert.equal(silentReads, 1, "one coalesced read of coin state, not two");
 
-  // Once the bounded 120 ms read deadline passes, both view.coin and
+  // Once the bounded 300 ms read deadline passes, both view.coin and
   // view.coinUpkeep settle to unavailable without blocking GET /api/web2/state.
-  await new Promise((r) => setTimeout(r, 180));
+  await new Promise((r) => setTimeout(r, 360));
   const afterTimeoutStart = Date.now();
   const liveState = await cSilent.state();
   assert.ok(Date.now() - afterTimeoutStart < 500, "post-timeout state must answer immediately from cache");
@@ -746,6 +754,64 @@ test("single coin state read feeds both view.coin and view.coinUpkeep, coin-free
   assert.equal(freeSnap.view.coinUpkeep?.available, true);
   assert.equal(freeSnap.view.coinUpkeep?.status, "not-set-up");
   assert.equal(freeReadCalls, 0, "coin-free site must not call port.read()");
+
+  // 1b. Non-empty site (hasCoinStateOnDisk() === true) calls port.read() ONCE
+  //     per GET /api/web2/state refresh cycle to populate BOTH view.coin and
+  //     view.coinUpkeep (never two reads).
+  const oneReadDir = await makeTempDir(t, "wizard-coin-single-read-one-");
+  const oneReadChain = new TestCoinChain();
+  let oneReadOwner: Address | null = null;
+  let oneReadCommunity: Hex = FALLBACK_COMMUNITY;
+  const oneReadService = createServiceHarness(
+    t,
+    oneReadDir,
+    oneReadChain,
+    () => oneReadOwner,
+    () => oneReadCommunity,
+  );
+  let oneReadCalls = 0;
+  let releaseRead: (() => void) | null = null;
+  let gateNextRead = false;
+  const countingOnePort = {
+    ...oneReadService.owner,
+    read: async () => {
+      oneReadCalls++;
+      if (gateNextRead) {
+        await new Promise<void>((resolve) => {
+          releaseRead = resolve;
+        });
+      }
+      return oneReadService.owner.read();
+    },
+  };
+  const fOne = await hostedWizardFixture({
+    publishing: true,
+    scriptedInstallation: true,
+    telegram: false,
+    coin: countingOnePort,
+    hasCoinStateOnDisk: async () => true,
+  });
+  t.after(() => fOne.close());
+  const oneLive = await goLive(fOne);
+  oneReadOwner = oneLive.selection!.controller.toLowerCase() as Address;
+  oneReadCommunity = oneLive.selection!.communityId.toLowerCase() as Hex;
+  const oneClient = makeClient(fOne);
+  await waitForCoinState(oneClient);
+  // Let the fast local read settle so inFlight is idle before the burst.
+  await new Promise((r) => setTimeout(r, 30));
+  oneReadCalls = 0;
+  gateNextRead = true;
+  try {
+    const [burstA, burstB] = await Promise.all([oneClient.state(), oneClient.state()]);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(oneReadCalls, 1, "GET /api/web2/state must trigger one coin read, not two");
+    assert.equal(burstA.view.coin?.available, true);
+    assert.equal(burstA.view.coinUpkeep?.available, true);
+    assert.equal(burstB.view.coin?.status, "not-set-up");
+  } finally {
+    gateNextRead = false;
+    releaseRead?.();
+  }
 
   // 2. Returned server where chain already has a launch blocks coin-keep, coin-funds,
   //    coin-prepare-launch, and coin-skip with input without writing coin files on disk,

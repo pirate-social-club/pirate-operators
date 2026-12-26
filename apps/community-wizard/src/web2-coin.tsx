@@ -480,7 +480,7 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
       return;
     }
     if (polled.status === "left") return;
-    enterUnconfirmed(polled.code);
+    enterUnconfirmed(polled.status === "unconfirmed" ? polled.code : undefined);
   }
 
   async function waitForIndexedLaunch(timeoutMs?: number): Promise<void> {
@@ -494,6 +494,7 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
     if (unconfirmedChecking()) return;
     const myGen = screenGen;
     setUnconfirmedChecking(true);
+    setUnconfirmedCode(undefined);
     try {
       const polled = await pollCoinLaunchConfirmation({
         confirmLaunch: async () => {
@@ -506,6 +507,7 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
           });
         },
         isStillOpen: () => alive && screenGen === myGen,
+        stopOnCleanNotFound: true,
         timeoutMs: COIN_LOST_ANSWER_TIMEOUT_MS,
       });
       if (!alive || screenGen !== myGen) return;
@@ -522,10 +524,11 @@ export function Web2CoinFlow(props: Web2CoinFlowProps) {
         return;
       }
       if (polled.status === "unconfirmed") {
+        setUnconfirmedChecking(false);
         setUnconfirmedCode(polled.code);
       }
     } finally {
-      if (alive && screenGen === myGen) setUnconfirmedChecking(false);
+      if (alive) setUnconfirmedChecking(false);
     }
   }
 

@@ -440,6 +440,28 @@ test("pollCoinLaunchConfirmation retries transient transport/service errors and 
     timeoutMs: 2000,
   });
   assert.equal(cleanNotFound.status, "not-found");
+
+  // Explicit Check again (`stopOnCleanNotFound: true`) exits immediately on a
+  // clean `{ live: false }` answer without waiting out the timeout window.
+  let immediateCalls = 0;
+  now = 0;
+  const immediateNotFound = await pollCoinLaunchConfirmation({
+    confirmLaunch: async () => {
+      immediateCalls++;
+      return { live: false, coin: null };
+    },
+    isStillOpen: () => true,
+    stopOnCleanNotFound: true,
+    nowMs: () => now,
+    sleep: async (ms) => {
+      now += ms;
+    },
+    pollMs: 1000,
+    timeoutMs: 5000,
+  });
+  assert.equal(immediateNotFound.status, "not-found");
+  assert.equal(immediateCalls, 1);
+  assert.equal(now, 0);
 });
 
 test("runCoinLaunchApproval against real service + delayed single-launch chain: unconfirmed lost answers, second-window lock, fee changes, unknown fee, and external SQLite attempt verification", async (t) => {
