@@ -86,9 +86,12 @@ export async function bucketsGone(db: D1Database, input: Pick<CommunityPinExecut
   return { through: noted?.through ?? 0, notedAt: noted?.noted_at ?? 0, here: here > 0 && here === noted?.through };
 }
 
-/** Ends the removal of a file whose bucket is gone. Nobody can remove it there. */
-export const removalImpossible = (db: D1Database, id: string) =>
-  db.prepare("INSERT INTO pin_removals_impossible VALUES(?) ON CONFLICT DO NOTHING").bind(id).run();
+/** A terminal request can mean the owner gave up the bucket. Preserve that distinction on replay. */
+export async function removalReply(db: D1Database, id: string) {
+  const impossible = await db.prepare("SELECT 1 FROM pin_removals_impossible WHERE operation_id=?").bind(id).first();
+  return Response.json(impossible ? { removed: false, impossible: true } : { removed: true },
+    { headers: { "cache-control": "no-store" } });
+}
 
 /** Returns an operation whose saved receipt proves a definite 4xx refusal
  * (non-empty body, other than 408) back to prepared once REFUSAL_PAUSE_MS has
@@ -160,6 +163,29 @@ export async function freeRefusedPin(
 
 /** Also removes the files of songs, under the same records. */
 export async function removeRoot(
+  db: D1Database,
+  input: CommunityPinExecutorInputs,
+  generation: number,
+  id: string,
+  cid: string,
+  confirmed: boolean,
+  send: IpfsTransport,
+) {
+  if (generation <= (await bucketsGone(db, input)).through) {
+    await db.prepare("INSERT INTO pin_removals_impossible VALUES(?) ON CONFLICT DO NOTHING").bind(id).run();
+    return;
+  }
+  await input.vault.useToken(async (token) => {
+    if (input.vault.isReturning()) {
+      const recorded = await db.prepare("SELECT bucket FROM pin_bucket_names WHERE generation=?")
+        .bind(generation).first<string>("bucket");
+      input.vault.verifyRemovalBucket(generation, token, recorded);
+    }
+    await removeStoredRoot(db, id, cid, confirmed, token, send, input.now);
+  }, await input.vault.removalGeneration(generation));
+}
+
+async function removeStoredRoot(
   db: D1Database,
   id: string,
   cid: string,
@@ -398,7 +424,7 @@ export function videoPins(
         )
         .bind(id)
         .run();
-      if ((await removed())?.completed) return Response.json({ removed: true });
+      if ((await removed())?.completed) return removalReply(db, id);
       const definitelyUnstored =
         row !== null &&
         row.result_json === null &&
@@ -431,20 +457,7 @@ export function videoPins(
               .bind(id).first<number>("since");
             settled = since !== null && since < now - LATE_ADD_MS;
           }
-          if (row.generation <= (await bucketsGone(db, input)).through) await removalImpossible(db, id);
-          else await input.vault.useToken(
-            (token) =>
-              removeRoot(
-                db,
-                id,
-                uri.slice(7),
-                settled,
-                token,
-                send,
-                input.now,
-              ),
-            await input.vault.removalGeneration(row.generation),
-          );
+          await removeRoot(db, input, row.generation, id, uri.slice(7), settled, send);
         }
       }
       await db
@@ -453,7 +466,7 @@ export function videoPins(
         )
         .bind(id)
         .run();
-      return Response.json({ removed: true });
+      return removalReply(db, id);
     }
     insist(
       message.action === "pin" && !(await removed()),

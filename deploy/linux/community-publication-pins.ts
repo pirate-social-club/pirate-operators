@@ -27,7 +27,7 @@ import {
 } from "../../packages/community/ipfs.ts";
 import { holdsPin } from "../../packages/community/pin-missing.ts";
 import { ipfsUri } from "../../packages/community/manifest-core.ts";
-import type { CommunityMediaStorage } from "./community-media-storage.ts";
+import { pinBucket, pinBucketSchema, recordPinBucket, type CommunityMediaStorage } from "./community-media-storage.ts";
 import {
   ownerReleaseFetch,
   type OwnerReleaseService,
@@ -69,6 +69,7 @@ export interface CommunityPinExecutorInputs {
 
 const SCHEMA = `
 ${videoPinSchema}
+${pinBucketSchema}
 CREATE TABLE IF NOT EXISTS pin_credentials (
   operation_id TEXT PRIMARY KEY, generation INTEGER NOT NULL CHECK(generation>0)
 );
@@ -771,6 +772,7 @@ export async function openCommunityPinExecutor(
                 RETURNING operation_id`,
                   )
                   .bind(operationId),
+                db.prepare(recordPinBucket).bind(generation, pinBucket(token)),
               ]);
               if (rows[2]!.results.length !== 1) return false;
               insist(

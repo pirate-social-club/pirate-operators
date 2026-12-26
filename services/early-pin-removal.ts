@@ -36,13 +36,14 @@ export async function removeEarlyPins(db: D1Database, release: () => FirstSongDr
     try {
       const { body } = await managedRequest(ports.client, OWNER_PIN_REMOVE_PATH, "release_pin_remove",
         { jobId: row.job_id, role: roles[row.step]! });
-      insist(body.removed === true, "early_pin_removal_pending", 503);
-      // The result stays in the record. Only its state says that it is gone.
+      const impossible = body.removed === false && body.impossible === true;
+      insist(body.removed === true || impossible, "early_pin_removal_pending", 503);
+      // Stop retrying an abandoned bucket without claiming its file was removed.
       await db.prepare(
         `UPDATE external_operations SET status='failed',error_code=?,completed_at=? WHERE operation_id=?
          AND status IN ('prepared','running','uncertain','confirmed')
          AND EXISTS(SELECT 1 FROM publication_jobs WHERE job_id=? AND phase='failed')`,
-      ).bind(EARLY_PIN_REMOVED, now, row.operation_id, row.job_id).run();
+      ).bind(impossible ? "early_pin_removal_impossible" : EARLY_PIN_REMOVED, now, row.operation_id, row.job_id).run();
     } catch (error) {
       errors.push(error);
     }

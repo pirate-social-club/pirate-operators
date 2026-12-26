@@ -92,8 +92,20 @@ const counted = (check: { pinCount?: number; responseSha256?: string }) =>
 function bucketOf(token: string) {
   const text = Buffer.from(token, "base64").toString("latin1");
   if (Buffer.from(text, "latin1").toString("base64").replace(/=+$/, "") !== token.replace(/=+$/, "")) return undefined;
-  return /^[!-9;-~]+:[!-9;-~]+:([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])$/.exec(text)?.[1];
+  const name = /^[!-9;-~]+:[!-9;-~]+:([^:]+)$/.exec(text)?.[1];
+  return isBucketName(name) ? name : undefined;
 }
+/** Both copied journals remember only the bucket part of the credential used
+ * for a generation. An unknown or conflicting name stays unknown. */
+export const pinBucketSchema = `CREATE TABLE IF NOT EXISTS pin_bucket_names (
+  generation INTEGER PRIMARY KEY CHECK(generation>0), bucket TEXT
+);`;
+export const recordPinBucket = `INSERT INTO pin_bucket_names(generation,bucket) VALUES(?,?)
+  ON CONFLICT(generation) DO UPDATE SET bucket=NULL WHERE bucket IS NOT excluded.bucket`;
+export const pinBucket = (token: string) => bucketOf(token) ?? null;
+export const isBucketName = (value: unknown): value is string =>
+  typeof value === "string" && /^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(value);
+
 export type StorageDeclineReason = "plan-full" | "bucket-refused";
 /** Any 4xx refusal other than 408 (timeout) and 429 (rate limit) means
  * Filebase answered and refused the key, bucket or plan, never that
@@ -128,6 +140,10 @@ export interface ReturnedTokens {
   schema: "pirate.community-media-returned-tokens/1";
   last: number;
   roots?: string[];
+  /** All live pin generations agree on this name. It does not identify an account. */
+  bucket?: string;
+  /** Only a numbering boundary remains after a previous abandonment. */
+  empty?: true;
 }
 const observationName = (sequence: number) =>
   evidenceId(CREDENTIAL_ID) + "-observation-" + sequence + ".json";
@@ -175,7 +191,9 @@ export async function createCommunityMediaStorage(
     "community_media_returned_tokens_invalid",
   );
   const lost = returned?.last ?? 0,
-    lostRoots = returned?.roots ?? [];
+    lostThrough = returned ? Math.max(lost, 1) : 0,
+    lostRoots = returned?.roots ?? [],
+    original = isBucketName(returned?.bucket) ? returned.bucket : undefined;
   /** Settled for good by the first token of this server. */
   let gone: number | undefined;
   const aad = (generation: number) =>
@@ -402,7 +420,15 @@ export async function createCommunityMediaStorage(
       // The first token after a return stands in for the lost ones for good. One
       // of another bucket would never find their files, and could not be corrected.
       let oldBucketGone: CipherRecord["oldBucketGone"];
+      if (!list.length && !lostRoots.length) {
+        // Legacy returns could omit the marker altogether for generation one.
+        // An attempted removal can exclude the only file from the sample.
+        const emptyReplacement = returned?.empty === true && lost > 1 && returned.bucket === undefined;
+        if ((returned && !emptyReplacement) || input.hasStoredFiles?.(0))
+          return { state: "unavailable", unreadable: true };
+      }
       if (!list.length && lostRoots.length) {
+        if (!original || returned?.empty !== undefined) return { state: "unavailable", unreadable: true };
         let seen = false;
         for (let at = 0; at < lostRoots.length; at += RETURN_CHECK_BATCH_SIZE) {
           const results = await Promise.all(
@@ -410,13 +436,17 @@ export async function createCommunityMediaStorage(
               .slice(at, at + RETURN_CHECK_BATCH_SIZE)
               .map((root) => holdsPin(root, token, send)),
           );
+          if (results.includes("unavailable")) return { state: "unavailable" };
           if (results.includes("held")) {
             seen = true;
             break;
           }
-          if (results.includes("unavailable")) return { state: "unavailable" };
         }
-        if (!seen && !oldStorageGone) return { state: "other-bucket" };
+        const candidate = bucketOf(token);
+        // Shared content alone cannot identify a bucket. Giving up the old
+        // one requires a definite miss for every sample and allocates a new number.
+        if (!candidate || (seen && candidate !== original) || (!seen && !oldStorageGone))
+          return { state: "other-bucket" };
         if (!seen) oldBucketGone = { notRemoved: input.openRemovals?.() ?? [] };
       }
       // Then no number of the lost site may name this token, also not number 1.
@@ -498,6 +528,13 @@ export async function createCommunityMediaStorage(
       assert(!disposed);
       return returned !== undefined;
     },
+    /** Older versions could save a token on a shared root alone. Such a
+     * return cannot vouch for a missing file, even after another rotation. */
+    verifyRemovalBucket(generation: number, token: string, recorded: string | null) {
+      if (generation <= lostThrough)
+        insist(original && original === recorded && original === bucketOf(token) && lostRoots.length > 0,
+          "video_pin_outcome_unknown", 503);
+    },
     /** The token that removes a file stored with an older one. Filebase can end that
      * one when it is replaced, so it is the newest that names the same bucket. The
      * answer of another bucket says nothing about the file, and may name a namesake. */
@@ -518,7 +555,7 @@ export async function createCommunityMediaStorage(
       insist(generation === undefined || generation > (await api.goneThrough()), "media_storage_bucket_gone", 409);
       // The first token of this server stands in for all that the lost one had.
       const number =
-        generation !== undefined && generation <= lost
+        generation !== undefined && generation <= lostThrough
           ? ((await generations())[0] ?? null)
           : generation;
       const record =
