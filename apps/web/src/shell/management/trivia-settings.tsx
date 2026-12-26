@@ -149,21 +149,24 @@ export function TriviaSettings(props: { connection: TriviaConnection }) {
             <ModelPicker check={check()} model={model()} onModel={setModel} open={open()} onOpen={setOpen}
               busy={busy()} onRefresh={() => void update(false)} />
             <Show when={!open()}>
-            <div class="flex items-center justify-between gap-3">
-              <label class="flex w-1/2 flex-col gap-2 text-sm font-medium">
-                <span>Daily limit (USD)<span aria-hidden="true" class="text-destructive-text"> *</span></span>
-                <input class={input} value={amount()} inputmode="decimal" disabled={busy()} onInput={e => setAmount(e.currentTarget.value)} />
-              </label>
-              <Show when={dailyLimit(amount()) && selection()?.maxCents}>
-                {price => <p class="text-sm text-muted-foreground">About {Math.floor(dailyLimit(amount())! / price())} songs</p>}
+              <div class="flex items-center justify-between gap-3">
+                <label class="flex w-1/2 flex-col gap-2 text-sm font-medium">
+                  <span>Daily limit (USD)<span aria-hidden="true" class="text-destructive-text"> *</span></span>
+                  <input class={input} value={amount()} inputmode="decimal" disabled={busy()} onInput={e => setAmount(e.currentTarget.value)} />
+                </label>
+                <Show when={dailyLimit(amount()) && selection()?.maxCents}>
+                  {price => <p class="text-sm text-muted-foreground">About {Math.floor(dailyLimit(amount())! / price())} songs</p>}
+                </Show>
+              </div>
+              <Show when={dailyLimit(amount()) && dailyLimit(amount())! >= 10000}>
+                <p role="status" class="text-sm text-destructive-text">Check your daily limit of {dollars(dailyLimit(amount())!)} before saving.</p>
               </Show>
-            </div>
-            <Show when={problem()}>{issue => <p role="alert" class="text-destructive-text">{issue()}</p>}</Show>
-            <Show when={funding()}>{issue => <a class="text-sm text-primary-text underline" href={issue().href} target="_blank" rel="noreferrer">{issue().action}</a>}</Show>
-            <div class="flex flex-wrap justify-between gap-3">
-              <Button type="button" variant="outline" disabled={busy()} onClick={() => { setEditing(false); setError(""); }}>Cancel</Button>
-              <Button type="submit" disabled={busy() || !!problem()}>Save changes</Button>
-            </div>
+              <Show when={selection() && problem()}>{issue => <p role="alert" class="text-destructive-text">{issue()}</p>}</Show>
+              <Show when={funding()}>{issue => <a class="text-sm text-primary-text underline" href={issue().href} target="_blank" rel="noreferrer">{issue().action}</a>}</Show>
+              <div class="flex flex-wrap justify-between gap-3">
+                <Button type="button" variant="outline" disabled={busy()} onClick={() => { setEditing(false); setError(""); }}>Cancel</Button>
+                <Button type="submit" disabled={busy() || !!problem()}>Save changes</Button>
+              </div>
             </Show>
           </form>
         )}

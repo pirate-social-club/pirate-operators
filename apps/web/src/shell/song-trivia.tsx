@@ -71,7 +71,7 @@ function QuizRound(props: QuizProps) {
         <h2 class="text-lg font-semibold">Song trivia</h2>
         <span class="text-sm tabular-nums text-muted-foreground">{at() + 1} of {questions.length}</span>
       </div>
-      <p ref={el => { prompt = el; }} tabIndex={-1} class="text-lg font-medium" aria-live="polite" dir="auto">{current().prompt}</p>
+      <p ref={el => { prompt = el; }} tabindex={-1} class="text-lg font-medium" aria-live="polite" dir="auto">{current().prompt}</p>
       <div class="flex flex-col gap-2.5">
         <For each={current().choices}>
           {(choice, index) => (
@@ -91,7 +91,7 @@ function QuizRound(props: QuizProps) {
                 setAnswers(previous => previous.length > at() ? previous : [...previous, selected]);
               }}
             >
-              <span>{choice}</span>
+              <span dir="auto">{choice}</span>
               <Show when={answered() && index() === current().answer}>
                 <IconCheck aria-hidden="true" class="size-5 shrink-0 text-success" />
               </Show>
@@ -108,7 +108,7 @@ function QuizRound(props: QuizProps) {
             <p class="font-semibold">{correct() ? "Correct" : "Correct answer: " + current().choices[current().answer]}</p>
           </Show>
           <Show when={last()}><p class="pt-1 font-semibold">{score()} of {questions.length} correct</p></Show>
-          <Show when={current().explanation}>{text => <p class="pt-1">{text()}</p>}</Show>
+          <Show when={current().explanation}>{text => <p dir="auto" class="pt-1">{text()}</p>}</Show>
         </Show>
       </div>
       <Show when={answered()}>
@@ -159,7 +159,7 @@ export function SongTriviaControls(props: {
     if (result() === "daily-limit") return "The daily limit has been reached.";
     if (result() === "depleted") return "Out of credit. Open Song trivia in Management.";
     if (result() === "declined") return "OpenRouter declined the key. Check Community setup.";
-    if (result() === "full") return "This quiz already has five questions.";
+    if (result() === "full") return "This quiz is already full.";
     if (result() === "added") return "Questions added.";
     if (result() === "no-source") return "No annotations on Genius yet.";
     if (result() === "unchanged") return "No new annotations found.";

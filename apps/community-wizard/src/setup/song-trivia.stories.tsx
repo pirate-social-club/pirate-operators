@@ -73,7 +73,14 @@ export const NoBalanceOrLimit: Story = {
     await expect(page.getByRole("link", { name: "Set a key limit" })).toBeVisible();
   },
 };
-export const OutOfCredits: Story = { render: () => verified({ balanceCents: 0 }, "") };
+export const OutOfCredits: Story = {
+  render: () => verified({ balanceCents: 0 }, ""),
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.getByRole("link", { name: "Add credits on OpenRouter" })).toBeVisible();
+    await expect(page.getByRole("button", { name: "Model, Choose a model" })).toBeVisible();
+  },
+};
 export const NoCompatibleModel: Story = { render: () => verified({ models: [] }, "") };
 export const KeyLimitReached: Story = { render: () => verified({ allowanceCents: 0 }) };
 export const RightToLeft: Story = {
@@ -173,11 +180,15 @@ export const MinimumCredit: Story = {
     await expect(within(canvasElement).getByRole("button", { name: "Enable trivia" })).toBeEnabled();
   },
 };
+const connected = {
+  page: "connected", check: checked, model: models[0].id, dailyCents: 250,
+  genius: "connected", router: "connected",
+} as const;
 export const Connections: Story = {
-  render: () => <Preview stage={{ page: "connected", check: checked, model: models[0].id }} />,
+  render: () => <Preview stage={connected} />,
 };
 export const ReplaceOneKey: Story = {
-  render: () => <Preview stage={{ page: "connected", check: checked, model: models[0].id }} />,
+  render: () => <Preview stage={connected} />,
   play: async ({ canvasElement }) => {
     const page = within(canvasElement);
     await userEvent.click(page.getByRole("button", { name: "Replace OpenRouter" }));
@@ -208,5 +219,53 @@ export const RetrySaving: Story = {
     await userEvent.click(page.getByRole("button", { name: "Enable trivia" }));
     await userEvent.click(await page.findByRole("button", { name: "Try again" }));
     await expect(await page.findByText("Song trivia enabled")).toBeVisible();
+  },
+};
+export const DeclinedConnection: Story = {
+  render: () => <Preview stage={{ ...connected, router: "declined" }} />,
+};
+export const ReplaceDeclinedConnection: Story = {
+  render: () => <Preview stage={{ ...connected, router: "declined" }} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.getByText("Declined")).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Replace OpenRouter" }));
+    await userEvent.type(await page.findByLabelText(/OpenRouter API key/), "sample{Enter}");
+    await expect(await page.findByRole("button", { name: "Model, GPT-5 mini" })).toBeVisible();
+    await expect(page.getByRole("textbox", { name: /Daily limit/ })).toHaveValue("2.50");
+  },
+};
+export const CancelEdit: Story = {
+  render: () => <Preview stage={connected} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: "Edit model and limit" }));
+    const input = await page.findByRole("textbox", { name: /Daily limit/ });
+    await userEvent.clear(input);
+    await userEvent.type(input, "9.99");
+    await userEvent.click(page.getByRole("button", { name: "Cancel" }));
+    await userEvent.click(await page.findByRole("button", { name: "Edit model and limit" }));
+    await expect(await page.findByRole("textbox", { name: /Daily limit/ })).toHaveValue("2.50");
+  },
+};
+export const Disconnect: Story = {
+  render: () => <Preview stage={connected} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: "Disconnect trivia" }));
+    await expect(await page.findByText(/Published quizzes stay/)).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Cancel" }));
+    await userEvent.click(await page.findByRole("button", { name: "Disconnect trivia" }));
+    await userEvent.click(await page.findByRole("button", { name: "Disconnect" }));
+    await expect(await page.findByText("Song trivia disconnected")).toBeVisible();
+  },
+};
+export const RefreshWhileSearching: Story = {
+  render: () => verified({ balanceCents: 0 }, "", true),
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.click(page.getByRole("button", { name: "Refresh models" }));
+    await expect(await page.findByText("$6.20")).toBeVisible();
+    await expect(page.getByRole("textbox", { name: "Search models" })).toBeVisible();
   },
 };

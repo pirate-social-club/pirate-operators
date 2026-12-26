@@ -35,7 +35,7 @@ export function ModelPicker(props: {
           <button
             ref={el => { trigger = el; }}
             aria-label={name()}
-            aria-expanded={false}
+            aria-expanded="false"
             type="button"
             class="flex min-h-11 w-full items-center justify-between gap-3 rounded-xl border border-border px-3 py-2 text-start"
             disabled={props.busy || !props.check.models.length}
@@ -68,7 +68,7 @@ export function ModelPicker(props: {
                 <button
                   type="button"
                   class="flex min-h-11 shrink-0 items-center justify-between gap-3 rounded-lg px-2 py-2 aria-pressed:bg-muted aria-pressed:font-semibold text-start hover:bg-muted focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring"
-                  aria-pressed={item.id === props.model}
+                  aria-pressed={item.id === props.model ? "true" : "false"}
                   disabled={props.busy}
                   onClick={() => { props.onModel(item.id); close(); }}
                 >
@@ -78,7 +78,7 @@ export function ModelPicker(props: {
               )}
             </For>
           </div>
-          <button type="button" class={"min-h-10 " + link} aria-expanded="true" aria-label="Cancel model selection" onClick={close}>Cancel</button>
+          <button type="button" class={"min-h-10 " + link} aria-label="Cancel model selection" onClick={close}>Cancel</button>
         </div>
       </Show>
     </div>
