@@ -3775,7 +3775,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         <DeferredFeatureBoundary
           feature="Sign in"
           loadingFallback={null}
-          suppressError={signInSheet() === "working"}
+          suppressError={signInSheet() === "working" || signInSheet() === "opening"}
           exitLabel="Close"
           onError={() => queueMicrotask(() => setSignInSheetLoaded(false))}
           onExit={() => {
