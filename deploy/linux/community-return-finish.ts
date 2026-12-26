@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
 import { existsSync } from "node:fs";
-import { readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, readFile, readdir, rename, rm, writeFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { D1Database } from "@cloudflare/workers-types";
@@ -10,12 +11,12 @@ import { createJSON, privateDirectory, syncDirectory } from "./backend-state.ts"
 import { RETURN_HOLD, type ReturnHold } from "../../services/return-hold-file.ts";
 import { copiedReleaseNote } from "./community-return-files.ts";
 import { otherSites, type OtherSite } from "./community-return-other-site.ts";
-import { checkReturnRelease, otherReleaseError, readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan, type ReturnReleaseWarning } from "./community-return-plan.ts";
+import { checkReturnRelease, committedReturnPlan, otherReleaseError, readReturnedPlan, replaceReturnedPlan, type CommunityReturn, type ReturnMigrationPlan, type ReturnReleaseWarning } from "./community-return-plan.ts";
 import { closedPaidOrders } from "./web2-live-paid-release.ts";
 import { settleCommunity, settleOperator, settlePinJournal, settleTelegram } from "./community-return-settle.ts";
 import { openSqliteD1 } from "./d1-sqlite.ts";
 import { readPrivateJSON, readPrivateText, type SignedRecord } from "./installed-records.ts";
-import { RETURN_GUARD } from "./maintenance-guard.ts";
+import { assertStartAllowed, RETURN_GUARD } from "./maintenance-guard.ts";
 
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 const optional = <T>(value: Promise<T>) => value.catch((error: unknown) => { if (missing(error)) return undefined; throw error; });
@@ -89,10 +90,7 @@ async function disconnectBot(state: string, now: number) {
   return true;
 }
 
-/** The last part of a return, right before the first start: the owner has signed
- * the new plan, and no container exists. Every step can run again after a cut.
- * The start block goes last. Without that block this does nothing. */
-export async function finishCommunityReturn(input: {
+interface ReturnInput {
   maintenance: string; plans: string;
   /** The folders of the stores, as the signed release names them. */
   stores: { database: string; objects?: string; telegram?: string; operator?: string };
@@ -111,20 +109,55 @@ export async function finishCommunityReturn(input: {
   assertApproved(plan: Web2NativeOriginal): Promise<void>;
   now?: () => number;
   look?: Pick<OtherSite, "addresses" | "port" | "timeoutMs">;
-}) {
+}
+
+/** The last part of a return, right before the first start: the owner has signed
+ * the new plan, and no container exists. Every step can run again after a cut.
+ * The start block goes last. Without that block this does nothing. */
+export async function finishCommunityReturn(input: ReturnInput) {
+  await privateDirectory(input.maintenance);
+  const guard = await optional(readPrivateJSON<{ schema: string; copySha256: string }>(
+    join(input.maintenance, "maintenance-guard.json"), 65536));
+  if (guard?.schema !== RETURN_GUARD) return null;
+  return checkReturn(input, guard);
+}
+
+/** Even incomplete evidence needs reconciliation before a first start. */
+export async function hasCommunityReturn(plans: string, maintenance: string) {
+  const names = await readdir(plans);
+  return names.includes("web2-return.json") || names.includes(RETURN_HOLD) ||
+    !!await optional(lstat(join(dirname(maintenance), "returned")));
+}
+
+/** After guard removal there is no authority to settle or replace anything. */
+export async function recheckCommunityReturn(input: ReturnInput) {
+  await assertStartAllowed(input.maintenance);
+  await checkReturn(input, null);
+}
+
+async function checkReturn(input: ReturnInput, guard: { copySha256: string } | null) {
   const { maintenance } = input, state = dirname(maintenance), now = (input.now ?? Date.now)();
-  await privateDirectory(maintenance);
   const guardFile = join(maintenance, "maintenance-guard.json"), returned = join(state, "returned");
-  const guard = await optional(readPrivateJSON<{ schema: string; copySha256: string }>(guardFile, 65536));
-  if (guard?.schema !== RETURN_GUARD) return null; // Any other guard stops the start itself.
   assert(basename(maintenance) === "maintenance", "community_return_maintenance_invalid");
   const placed = await optional(readPrivateJSON<{ copySha256: string }>(join(returned, "placed.json"), 16 * 1024 ** 2));
-  assert(placed?.copySha256 === guard.copySha256, "community_return_not_placed");
+  assert(placed && /^[a-f0-9]{64}$/.test(placed.copySha256) &&
+    (!guard || placed.copySha256 === guard.copySha256), "community_return_not_placed");
   const permit = await readPrivateJSON<SignedRecord<CommunityReturn>>(join(input.plans, "web2-return.json"));
-  assert(permit.body.copySha256 === guard.copySha256, "community_return_other_copy");
+  assert(permit.body.copySha256 === placed.copySha256, "community_return_other_copy");
+  const checkHold = async () => {
+    const hold = await readPrivateJSON<ReturnHold>(join(input.plans, RETURN_HOLD));
+    assert(hold.schema === "pirate.community-return-hold/1" && hold.copySha256 === placed.copySha256 &&
+      /^[a-f0-9]{64}$/.test(hold.returnId), "community_return_hold_changed");
+  };
+  if (!guard) await checkHold();
   const siteFile = join(returned, "site.json"), site = await readPrivateJSON<ReturnedSite>(siteFile, 65536);
   assert(site.schema === "pirate.community-return-site/1" && Number.isSafeInteger(site.readAt) &&
-    site.own.length > 0 && site.old.length > 0 && site.accounts.operator, "community_return_site_invalid");
+    Array.isArray(site.own) && site.own.length > 0 && Array.isArray(site.old) && site.old.length > 0 &&
+    [...site.own, ...site.old].every((address) => isIP(address)) && site.accounts.operator &&
+    Object.values(site.accounts).every(({ address, transactions }) => typeof address === "string" && address.length > 0 &&
+      Number.isSafeInteger(transactions) && transactions >= 0), "community_return_site_invalid");
+  const plan = await web2NativeOriginal(input.plan);
+  assert(site.hostname === new URL(plan.record.body.draft.origin).hostname, "community_return_other_hostname");
   assert(now - site.readAt >= APART, "community_return_too_early");
   await input.assertStopped();
   const migrationPlan = await input.migrationPlan();
@@ -141,7 +174,7 @@ export async function finishCommunityReturn(input: {
       thisRelease: input.sourceHead,
     });
     if (!release.ok) throw otherReleaseError(release);
-    if (!await optional(readFile(keptFile))) await createJSON(returned, "plan", await readReturnedPlan(d1));
+    if (guard && !await optional(readFile(keptFile))) await createJSON(returned, "plan", await readReturnedPlan(d1));
     const kept = JSON.parse(await readPrivateText(keptFile, 16 * 1024 ** 2)) as { digest: string; original: string };
     const checked = async () => {
       const others = await otherSites({ ...input.look, hostname: site.hostname, own: site.own, old: site.old });
@@ -149,6 +182,8 @@ export async function finishCommunityReturn(input: {
       // Nothing here has sent yet, so whoever did has the same keys.
       const counts = Object.fromEntries(await Promise.all(Object.entries(site.accounts).map(async ([name, { address }]) =>
         [name, { address, transactions: await input.transactions(address) }] as const)));
+      assert(Object.values(counts).every(({ transactions }) => Number.isSafeInteger(transactions) && transactions >= 0),
+        "community_return_chain_unreadable");
       if (Object.entries(site.accounts).some(([name, { transactions }]) => counts[name]!.transactions !== transactions)) {
         // The next try compares with these, again after some minutes. So this
         // ends once the old server is destroyed, and never while it still sends.
@@ -156,8 +191,16 @@ export async function finishCommunityReturn(input: {
         assert.fail("community_return_keys_in_use");
       }
     };
+    if (!guard) {
+      const committed = await committedReturnPlan({ db: d1, permit, plan: input.plan, hostFingerprint: input.hostFingerprint, kept });
+      await input.assertApproved(committed);
+      await checked();
+      await input.assertStopped();
+      await assertStartAllowed(maintenance);
+      return null;
+    }
     await checked();
-    await input.assertApproved(await web2NativeOriginal(input.plan)); // Before the first change.
+    await input.assertApproved(plan); // Before the first change.
     const closed = input.live && input.stores.objects
       ? await closedPaidOrders(own, input.stores.objects, permit.body.durableScope, now, maintenance) : [];
     const community = settleCommunity(own, now, input.live && { ...input.live, copySha256: guard.copySha256, closed });
@@ -174,6 +217,7 @@ export async function finishCommunityReturn(input: {
       returnId: randomBytes(32).toString("hex") };
     // Held on the open site until the owner releases them. Written before the start block goes.
     if (!await optional(readFile(join(input.plans, RETURN_HOLD)))) await createJSON(input.plans, RETURN_HOLD.slice(0, -5), hold);
+    await checkHold();
     // A retry with the new plan already committed skips the precommit checks.
     // Recheck on both paths while the guard still blocks ordinary startup.
     await input.assertStopped();

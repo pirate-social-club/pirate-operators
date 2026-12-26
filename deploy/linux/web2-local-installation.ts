@@ -3,7 +3,7 @@ import { randomBytes } from "node:crypto";
 import { connect } from "node:net";
 import { recordedLifetime } from "./container-lifetime.ts";
 import { checkRegisteredInstallApproval } from "./web2-installation-reselection.ts";
-import { finishCommunityReturn } from "./community-return-finish.ts";
+import { finishCommunityReturn, hasCommunityReturn, recheckCommunityReturn } from "./community-return-finish.ts";
 import { returnPermitted, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { dirname, join } from "node:path";
 import { open, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
@@ -1385,11 +1385,35 @@ export async function createWeb2Installation(
     return probe;
   }
   let approved: { planDigest: string; again(): Promise<void> } | undefined;
-  /** Only for a community that comes back from a copy, and only once. */
-  async function finishReturn(record: SignedRecord<Web2InstallPlan>, body: Web2InstallPlan, current: () => Promise<HostCheck>) {
+  const returning = () => hasCommunityReturn(selected.planDirectory, selected.target.maintenanceDirectory);
+  const startIntent = (body: Web2InstallPlan) => ({ ...selectionFor(body), targetDigest, installationId: body.installationId });
+  const startFile = join(selected.planDirectory, "web2-start-intent.json");
+  async function readStartIntent() {
+    if (!(await readdir(selected.planDirectory)).includes("web2-start-intent.json")) return null;
+    const prior = await readPrivateJSON(startFile);
+    assert(prior, "original_start_intent_changed");
+    return prior;
+  }
+  function startedBefore({ resources }: Pick<HostCheck, "resources">) {
+    return resources.length > 0 && resources.every(({ actual }) => {
+      const state = actual?.State;
+      return state?.Running === true && state.Status === "running" ||
+        state?.Status === "exited" && typeof state.StartedAt === "string" && Date.parse(state.StartedAt) > 0;
+    });
+  }
+  function requireCreated({ resources }: Pick<HostCheck, "resources">) {
+    assert(resources.length && resources.every(({ actual }) => {
+      const state = actual?.State;
+      return state?.Status === "created" && state.Running === false && state.Pid === 0 &&
+        state.Paused === false && state.Restarting === false && state.Dead === false &&
+        (state.StartedAt === "" || state.StartedAt === "0001-01-01T00:00:00Z");
+    }), "community_return_server_in_use");
+  }
+  async function finishReturn(record: SignedRecord<Web2InstallPlan>, body: Web2InstallPlan, current: () => Promise<HostCheck>,
+    created?: HostCheck) {
     const bound = (name: string) => release.graph.applicationBindings.find((row) => row.name === name)?.text;
     const paidOwner = bound("LIVE_PAID_OWNER"), hostWallet = bound("LIVE_HOST_WALLET");
-    const finished = await finishCommunityReturn({
+    const input: Parameters<typeof finishCommunityReturn>[0] = {
       ...(paidOwner && hostWallet ? { live: { paidOwner, hostWallet } } : {}),
       maintenance: selected.target.maintenanceDirectory, plans: selected.planDirectory, hostFingerprint: selected.hostFingerprint,
       stores: { database: release.graph.stateRoots.database!, objects: release.graph.stateRoots.objects, telegram: release.graph.stateRoots.telegram,
@@ -1403,7 +1427,17 @@ export async function createWeb2Installation(
       transactions: async (address) => chain.client.getTransactionCount({ address: address as Hex }),
       async assertStopped() {
         await lease.assertHeld();
-        assert((await current()).resources.every((r) => r.actual === null), "community_return_server_in_use");
+        const host = await current();
+        if (!created) {
+          assert(host.resources.every((r) => r.actual === null), "community_return_server_in_use");
+          assert(await readStartIntent() === null, "original_start_intent_changed");
+          return;
+        }
+        requireCreated(host);
+        assert(host.resources.every(({ actual }, i) => actual.Id === created.resources[i]?.actual.Id),
+          "original_resource_binding_changed");
+        assert(canonicalDigest(await readPrivateJSON(startFile)) === canonicalDigest(startIntent(body)),
+          "original_start_intent_changed");
       },
       async assertApproved(plan) {
         assert(approved?.planDigest === canonicalDigest(body) && canonicalDigest(plan.record.body) === approved.planDigest,
@@ -1411,11 +1445,20 @@ export async function createWeb2Installation(
         await approved.again();
       },
       now,
-    });
-    if (finished?.releaseWarning) {
+    };
+    const finished = created ? null : await finishCommunityReturn(input);
+    if (!finished) {
+      if (!await returning()) return;
+      if (created) requireCreated(created);
+      assert(!await readStrictRestartIntent(body) && !await readStrictPrivatePracticeRestartIntent(body),
+        "community_return_server_in_use");
+      assert(approved?.planDigest === canonicalDigest(body), "community_return_not_approved");
+      return recheckCommunityReturn(input);
+    }
+    if (finished.releaseWarning) {
       process.stderr.write(JSON.stringify({ warning: "return_release_unknown", ...finished.releaseWarning }) + "\n");
     }
-    if (finished) await lease.record("community-return-finished", finished);
+    await lease.record("community-return-finished", finished);
   }
   const service: Web2InstalledService = {
     handshakeRedirectServed: () => edge?.servesRedirect(),
@@ -1554,19 +1597,19 @@ export async function createWeb2Installation(
             (r) => r.actual.State.Status === "created",
           );
         } else {
-          const intent = {
-            ...selectionFor(body),
-            targetDigest,
-            installationId: body.installationId,
-          };
-          const prior = await optionalRecord(
-            join(selected.planDirectory, "web2-start-intent.json"),
-          );
-          if (!prior) {
+          const intent = startIntent(body);
+          const prior = await readStartIntent();
+          if (prior !== null) {
+            assert(canonicalDigest(prior) === canonicalDigest(intent), "original_start_intent_changed");
+            // A lost create reply does not authorize creating/adopting missing resources.
+            assert(checked.resources.every((r) => r.actual !== null), "original_start_effect_uncertain");
+            neverStarted = checked.resources.every((r) => r.actual.State.Status === "created");
+            if (!startedBefore(checked)) await finishReturn(record, body, current, checked);
+          } else {
             await checkVacancy?.(body, false);
             await finishReturn(record, body, current);
+            neverStarted = true;
           }
-          neverStarted = !prior;
           await retain(selected.planDirectory, "web2-launch", {
             schema: "pirate.linux-web2-launch/1",
             release: selected.release,
@@ -1577,19 +1620,7 @@ export async function createWeb2Installation(
             privateRuntimeDirectory: selected.nativeRuntimeDirectory,
             maintenanceDirectory: selected.target.maintenanceDirectory,
           });
-          if (prior) {
-            assert(
-              canonicalDigest(prior) === canonicalDigest(intent),
-              "original_start_intent_changed",
-            );
-            // A lost create reply does not authorize creating/adopting missing resources.
-            const state = checked;
-            assert(
-              state.resources.every((r) => r.actual !== null),
-              "original_start_effect_uncertain",
-            );
-            neverStarted = state.resources.every((r) => r.actual.State.Status === "created");
-          } else {
+          if (prior === null) {
             await retain(selected.planDirectory, "web2-start-intent", intent);
             await controller.create(unhurried, current);
             checked = undefined;
@@ -2452,14 +2483,23 @@ export async function createWeb2Installation(
           ? await loadActiveUpgrade()
           : await load(selectionFor(verifyRecord(retained, selected.trust))),
         selection = selectionFor(active);
-      // Retaining a prepared plan alone is not approval to start installation.
-      if (
-        !selected.activeUpgrade &&
-        !(await optionalRecord(
-          join(selected.planDirectory, "web2-start-intent.json"),
-        ))
-      )
-        return observation(selection, verificationScope);
+      if (!selected.activeUpgrade) {
+        const prior = await readStartIntent();
+        // Retaining a prepared plan alone is not approval to start installation.
+        if (prior === null) return observation(selection, verificationScope);
+        if (await returning()) {
+          const state = await controller.inspect(serviceStop);
+          if (!startedBefore(state)) {
+            assert(canonicalDigest(prior) === canonicalDigest(startIntent(active)), "original_start_intent_changed");
+            assert(state.resources.every((r) => r.actual !== null), "original_start_effect_uncertain");
+            requireCreated(state);
+            // Resume runs before the Wizard listens. Let it recheck the saved
+            // approval, without entering any of the activation restart paths.
+            if (!approved) return observation(selection, verificationScope);
+            return service.apply(selection, verificationScope);
+          }
+        }
+      }
       // A present malformed or wrong-plan restart intent must fail closed
       // rather than falling through to generic apply().
       const restartIntent = await readStrictRestartIntent(original);

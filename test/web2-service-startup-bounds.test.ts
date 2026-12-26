@@ -940,6 +940,7 @@ if (cmd[0] === "info") {
   process.stdout.write(JSON.stringify(cmd.includes("--format") ? row : [row]) + "\\n");
 } else if (cmd[0] === "container" && cmd[1] === "start") {
   const s = load();
+  if (s.refuseStart) process.exit(1);
   if (!s.running) {
     s.startCount++;
     s.running = true;
@@ -1246,6 +1247,7 @@ export function installedExecutionPaths(release) {
     serviceMod,
     withRuntimeEnv,
     makeBindingInputs,
+    dockerStatePath,
     getPort: () => capturedPort,
     setCutoverHook: (
       hook: ((wizardDirectory: string) => Promise<void>) | undefined,
@@ -1969,3 +1971,55 @@ test(
     await restart("repaired", null, async () => {});
   },
 );
+
+// A fresh service could start a returned container on intent alone, or fail
+// before the Wizard can recheck approval. A past return must not block restart.
+test("an interrupted return leaves the Wizard available before the first start", { timeout: 120000 }, async (t) => {
+  const h = await createServiceHarness(t);
+  const control = await h.makeBindingInputs();
+  let service = await createWeb2BootstrapInstallation(control.binding, h.wizardDir);
+  try {
+    const plan = await service.port.prepare(h.draft);
+    const selection = { planId: plan.planId, planDigest: plan.planDigest };
+    h.setActivePlanMeta({ ...selection, generation: plan.binding.generation, durableScope: plan.binding.durableScope,
+      releaseArtifactDigest: plan.binding.releaseArtifactDigest, releaseSourceDigest: plan.binding.releaseSourceDigest,
+      targetDigest: h.targetDigestValue, hostFingerprint: h.hostFingerprint });
+    const read = async () => JSON.parse(await readFile(h.dockerStatePath, "utf8"));
+    const change = async (patch: object) => writeFile(h.dockerStatePath, JSON.stringify({ ...await read(), ...patch }));
+    await change({ refuseStart: true });
+    await assert.rejects(service.port.apply(selection), /backend_command_failed_or_custody_uncertain/);
+    await service.shutdownService();
+    await change({ refuseStart: false });
+    const created = await read();
+    assert.deepEqual([created.created, created.startedAt, created.startCount], [true, "", 0]);
+
+    // Even a lone hold is evidence of a return. It cannot authorize a start.
+    const plans = h.signedPolicy.body.bindingDirectory;
+    const hold = join(plans, "web2-return-hold.json"), intent = join(plans, "web2-start-intent.json");
+    const before = await readFile(intent);
+    await writeFile(hold, "{}", { mode: 0o600 });
+    service = await createWeb2BootstrapInstallation(control.binding, h.wizardDir);
+    await service.resumeOriginal();
+    assert.equal((await service.port.status(selection)).state, "unavailable");
+    await assert.rejects(service.port.apply(selection), /community_return_not_approved/);
+    assert.deepEqual(await read(), created);
+    await change({ created: false });
+    await assert.rejects(service.port.apply(selection), /original_start_effect_uncertain/);
+    assert.equal((await read()).created, false);
+    await change({ created: true, startedAt: new Date().toISOString() });
+    await assert.rejects(service.port.apply(selection), /community_return_server_in_use/);
+    assert.deepEqual(await readFile(intent), before);
+    assert.equal((await read()).startCount, 0);
+
+    // Without return evidence this is the ordinary lost start reply.
+    await change({ startedAt: "" });
+    await rm(hold);
+    assert.equal((await service.port.apply(selection)).state, "running");
+    await writeFile(hold, "{}", { mode: 0o600 });
+    await service.resumeOriginal();
+    assert.equal((await service.port.status(selection)).state, "running");
+    assert.equal((await read()).startCount, 1);
+  } finally {
+    try { await service.shutdownService(); } finally { await control.closeControl(); }
+  }
+});

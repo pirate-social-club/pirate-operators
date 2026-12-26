@@ -13,7 +13,7 @@
 //    archive refusals.
 import test from "node:test";
 import { RETURN_HOLD } from "../services/return-hold-file.ts";
-import { finishCommunityReturn } from "../deploy/linux/community-return-finish.ts";
+import { finishCommunityReturn, recheckCommunityReturn } from "../deploy/linux/community-return-finish.ts";
 import { assertStartAllowed, RETURN_GUARD } from "../deploy/linux/maintenance-guard.ts";
 import { readReturnedPlan, replaceReturnedPlan, type CommunityReturn } from "../deploy/linux/community-return-plan.ts";
 import assert from "node:assert/strict";
@@ -1294,18 +1294,19 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     assert.equal(found, 1);
     await chmod(file, 0o600);
     const readAt = Date.now(), guardFile = join(maintenance, "maintenance-guard.json"), botFile = join(state, "wizard/telegram-bot/state.json");
-    const site = { schema: "pirate.community-return-site/1", hostname: "community.example", own: ["127.0.0.9"], old: ["127.0.0.4"],
+    const site = { schema: "pirate.community-return-site/1", hostname: "append-d1.example", own: ["127.0.0.9"], old: ["127.0.0.4"],
       accounts: { publisher: { address: "0x01", transactions: 5 }, operator: { address: "0x02", transactions: 7 } }, readAt };
     await keep("maintenance/maintenance-guard.json", { schema: RETURN_GUARD, copySha256: permit.copySha256 });
     await keep("returned/placed.json", { copySha256: permit.copySha256 });
     await keep("returned/site.json", site);
     await keep("plans/web2-return.json", issuer.sign(permit));
     await keep("wizard/telegram-bot/state.json", { schema: "pirate.web2-telegram-setup/1", state: "connected", generation: 3, botId: "9" });
-    const finish = (changed: Partial<Parameters<typeof finishCommunityReturn>[0]> = {}) => finishCommunityReturn({
+    const inputs = (changed: Partial<Parameters<typeof finishCommunityReturn>[0]> = {}): Parameters<typeof finishCommunityReturn>[0] => ({
       maintenance, plans, stores: { database: join(state, "data/db") }, plan: firstPlan, migrationPlan: async () => returnedPlan, hostFingerprint: "fp-2",
       transactions: async (address) => address === "0x02" ? 7 : 5, assertStopped: async () => {}, assertApproved: async () => {},
       now: () => readAt + 600_000, look: { addresses: async () => [], port: 1, timeoutMs: 1000 }, ...changed,
     });
+    const finish = (changed?: Parameters<typeof inputs>[0]) => finishCommunityReturn(inputs(changed));
     const digests = () => {
       const read = new DatabaseSync(file, { readOnly: true });
       try { return ["native_application_original", "native_business_bindings"].map((table) =>
@@ -1369,6 +1370,26 @@ test("atomic D1 upgradeWeb2Schema applies 0022+0023 over populated b427d02b stat
     await assert.rejects(lstat(guardFile), { code: "ENOENT" });
     await assertStartAllowed(maintenance);
     assert.equal(await finish(), null, "it never runs twice");
+
+    // A retry must still select this committed plan, machine and copy. A bad
+    // read must not consume the baseline, but a changed count starts a new wait.
+    const retry = (changed?: Parameters<typeof inputs>[0]) => recheckCommunityReturn(inputs(changed));
+    await assert.rejects(retry({ hostFingerprint: "fp-3" }), /community_return_other_machine/);
+    await assert.rejects(retry({ plan: newOriginal("fp-2", issuer.sign({ ...otherPlan, generation: 2 })) }), /community_return_plan_changed/);
+    await keep("plans/" + RETURN_HOLD, { ...hold, returnId, copySha256: "b".repeat(64) });
+    await assert.rejects(retry(), /community_return_hold_changed/);
+    await keep("plans/" + RETURN_HOLD, { ...hold, returnId });
+    const baseline = join(state, "returned/site.json");
+    const saved = await readFile(baseline);
+    await assert.rejects(retry({ assertApproved: async () => { throw Error("approval lost"); } }), /approval lost/);
+    await assert.rejects(retry({ transactions: async () => NaN }), /community_return_chain_unreadable/);
+    assert.deepEqual(await readFile(baseline), saved);
+    const changed = { transactions: async (address: string) => address === "0x02" ? 8 : 5 };
+    await assert.rejects(retry(changed), /community_return_keys_in_use/);
+    await assert.rejects(retry(changed), /community_return_too_early/);
+    await retry({ ...changed, now: () => readAt + 900_000 });
+    assert.deepEqual(digests(), [[newDigest], [newDigest]]);
+    await assertStartAllowed(maintenance);
 
     asked.length = 0;
     const replacedWithWarn = await bringBack({ plan: firstPlan, copyRelease: null, thisRelease: "5".repeat(40) });
