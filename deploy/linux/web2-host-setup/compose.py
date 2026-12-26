@@ -2,12 +2,14 @@
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import shlex
 import shutil
 import stat
 
 from web2_host_setup_base import ID, Stop, require
+from web2_host_setup_choices import hns_name
 from web2_host_setup_writer import WriterSteps
 
 ADMISSION_LIMIT = 131072  # As the service reads it.
@@ -21,6 +23,25 @@ CONFIRM = """This community comes back from a copy. Go on only if all of this is
 Nothing on this server can check the first two for you.
 The old address is serverIpv4 in the choices file of the first setup, as it was before you entered the new one. The provider of the old server may still show it too.
 Type the IPv4 address of the old server: """
+
+
+def checked_primary(reply, choices):
+    """Only report the verified pair and the pins for this exact return, never a placement."""
+    primary, name = reply["primary"], choices["hostname"]
+    if (reply.keys() != {"primary"} or not isinstance(primary, dict)
+            or primary.keys() != {"name", "tlsCertSha256", "allowedSpkiSha256", "records"}
+            or ("hostnameMode" in choices and choices["hostnameMode"] != "hns-primary") or "hnsHostname" in choices
+            or primary["name"] != name or not hns_name(name, None)):
+        return None
+    pins = primary["allowedSpkiSha256"]
+    if (type(pins) is not list or not 1 <= len(pins) <= 2
+            or not all(isinstance(pin, str) and re.fullmatch("[0-9a-f]{64}", pin) for pin in [primary["tlsCertSha256"], *pins])
+            or len(set(pins)) != len(pins)):
+        return None
+    records = [f"{name}. A {choices['serverIpv4']}", *(f"_443._tcp.{name}. TLSA 3 1 1 {pin}" for pin in pins)]
+    if primary["records"] != records:
+        return None
+    return {"name": name, "origin": "https://" + name, "tlsCertSha256": primary["tlsCertSha256"], "allowedSpkiSha256": pins}
 
 
 class ComposeSteps(WriterSteps):
@@ -48,12 +69,14 @@ class ComposeSteps(WriterSteps):
                 "setup": str(self.root), "hostname": self.c["hostname"], "serverIpv4": self.c["serverIpv4"], "oldServer": typed,
                 "migrationPlan": str(Path(self.done["tools"]) / "migration-plan.json"),
                 **({"sourceHead": this_release} if this_release else {}),
+                **({"hostnameMode": self.c["hostnameMode"]} if "hostnameMode" in self.c else {}),
                 **({"hnsHostname": self.c["hnsHostname"]} if "hnsHostname" in self.c else {})}), seconds=900 + size // SLOWEST_DISK)
         except Stop as stop:
             if stop.report.get("reason") == "community_return_chain_unreadable":
                 raise Stop("return_chain_unreadable",
                            next="The site's chain provider did not answer for network 6343; nothing was placed and the opened copy was kept.")
             raise
+        require(isinstance(done, dict), "return_placement_unconfirmed")
         if "otherRelease" in done:
             raise Stop("return_other_release",
                        copyRelease=done["otherRelease"]["copy"] or done["otherRelease"].get("copyState") or "missing",
@@ -63,8 +86,10 @@ class ComposeSteps(WriterSteps):
                               "release that it came from. Upgrade when the community is back.",
                        deleteCopy=f"sudo rm -rf -- {shlex.quote(str(opened))}")
         if "primary" in done:
-            raise Stop("hns_primary_trust_unavailable",
+            identity = checked_primary(done, self.c)
+            raise Stop("hns_primary_trust_unavailable", placed=False, **({"checkedPrimary": identity} if identity else {}),
                        next="Setup cannot install a primary Handshake name yet. Nothing was placed. The opened copy was kept.")
+        require("hostnameMode" not in self.c, "hns_primary_selection_invalid")
         if "otherName" in done:
             raise Stop("return_other_name", old=done["otherName"], chosen=self.c["hnsHostname"],
                        next="The community had another Handshake name than the choices file says. Nothing is in place yet. "
@@ -78,6 +103,14 @@ class ComposeSteps(WriterSteps):
                 **({k: warn[k] for k in ("copyReleaseSha256", "thisReleaseSha256") if k in warn}),
             }), flush=True)
         return {**done, "chosen": self.c.get("hnsHostname")}
+
+    def placement(self, result):
+        """Check both a fresh answer before saving it and a resumed step before deleting the copy."""
+        require("hostnameMode" not in self.c and isinstance(result, dict) and "primary" not in result
+                and type(result.get("placed")) is int and result["placed"] > 0
+                and isinstance(result.get("accounts"), dict) and isinstance(result.get("names"), dict),
+                "return_placement_unconfirmed")
+        return result
 
     def names_back(self):
         """Show what the lost site was called and what will be signed, and never drop a name in silence."""

@@ -14,10 +14,11 @@ import time
 from urllib.parse import urlsplit
 
 from base import (
-    DOCKER, KEPT_SOCKETS, KEYS, LOCK, RECORDS, RUN, RUNTIME, SETUP, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, discard_mounts, plain_path, require,
+    DOCKER, HEX, KEPT_SOCKETS, KEYS, LOCK, RECORDS, RUN, RUNTIME, SETUP, SOCKETS, SPACE_MARGIN, SYSTEM, WANTS, Stop, canonical_digest, discard_mounts, plain_path, require,
     require_space, same, say, sha256, sync_dir, write,
 )
 from machine import Machine
+from names import hns_name
 
 GIB = 1024 ** 3
 UPDATE_WAIT = {False: 1800, True: 300}  # Seconds for an update of the server, less if the site is down.
@@ -57,6 +58,23 @@ WHY = {
     "busy": "The site wrote to it during every try. Repeat the command, best when few people use the site.",
     None: "Repeat the command. If it says this again, the database may be damaged. Ask for help before you upgrade.",
 }
+
+
+def valid_names(facts):
+    names = facts["names"]
+    if type(names["hns"]) is not bool or type(names["ens"]) is not bool:
+        return False
+    if "hostnameMode" not in facts:
+        return names.keys() == {"hns", "ens"}
+    if (facts["hostnameMode"] != "hns-primary" or names.keys() != {"hns", "ens", "primary"}
+            or not names["hns"] or facts["writer"] is not None):
+        return False
+    primary = names["primary"]
+    pins = primary["allowedSpkiSha256"]
+    return (primary.keys() == {"name", "tlsCertSha256", "allowedSpkiSha256"}
+            and hns_name(primary["name"], None) and facts["origin"] == "https://" + primary["name"]
+            and HEX.fullmatch(primary["tlsCertSha256"]) and type(pins) is list and 1 <= len(pins) <= 2
+            and all(HEX.fullmatch(pin) for pin in pins) and len(set(pins)) == len(pins))
 
 
 def refusal(stderr):
@@ -322,21 +340,26 @@ class Host(Machine):
                     and row["argv"] and all(isinstance(a, str) and "\0" not in a for a in row["argv"])
                     and all(p["ip"] == "127.0.0.1" and number(p["host"], 1, 65535) and number(p["container"], 1, 65535) for p in row["ports"]))
         try:
-            require("primary" not in f["names"], "hns_primary_trust_unavailable")
             good = (f["installationId"] == self.id
                     and all(plain_path(f[k]) for k in ("service", "priorRoot", "bindingDirectory", "resourceDirectory", "stateRoot",
                                                        "databaseDirectory", "maintenanceDirectory", "socketDirectory", "controlDirectory"))
                     and f["databaseCopies"].keys() == {"maintenance", "database"} and all(number(n, 1, 9) for n in f["databaseCopies"].values())
                     and number(f["generation"], 1, 2 ** 31) and f["nextGeneration"] == f["generation"] + 1
                     and number(f["priorExpiresAt"], 1, 2 ** 53) and number(f["priorAdmissionExpiresAt"], 1, 2 ** 53)
-                    and re.fullmatch("0x[0-9a-fA-F]{64}", f["communityId"]) and f["names"].keys() == {"hns", "ens"}
-                    and all(type(v) is bool for v in f["names"].values()) and f["writer"] in (None, "here", "elsewhere")
+                    and re.fullmatch("0x[0-9a-fA-F]{64}", f["communityId"]) and valid_names(f)
+                    and f["writer"] in (None, "here", "elsewhere")
                     and socket.inet_pton(socket.AF_INET, f["serverIpv4"])
                     and len(f["ports"]) == 2 and all(number(p, 1, 65535) for p in f["ports"])
                     and re.fullmatch(r"https://[a-z0-9.-]+(?::[0-9]+)?", f["origin"]) and f["containers"] and all(map(container, f["containers"])))
         except (KeyError, TypeError, AttributeError, OSError):
             good = False
         require(good, "installed_facts_unexpected")
+        # On a repeat and just before shutdown, compare even a vanished primary
+        # before preparation can replace the saved facts or reuse an approval.
+        if self.facts is not None and ("hostnameMode" in f or "hostnameMode" in self.facts or "primary" in self.facts["names"]):
+            require(same(f, self.facts), "installed_site_changed")
+        if "primary" in f["names"]:
+            raise Stop("hns_primary_trust_unavailable", checkedPrimary={**f["names"]["primary"], "origin": f["origin"]})
         return f
 
     def verify_owner(self):
