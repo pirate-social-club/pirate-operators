@@ -385,7 +385,9 @@ export function MediaFeed(props: {
   /** Where to read on from: undefined before the first page, null after the
    * last. Each page moves it, so a failed one is all that is read again. */
   let cursor: string | null | undefined = kept?.cursor;
-  let busy = false,
+  // A restored row can reach the end on mount, before renew starts.
+  // Reserve the first read for refreshing the page that owns the cursor.
+  let busy = kept !== undefined,
     gone = false,
     retried = false,
     generation = 0,
