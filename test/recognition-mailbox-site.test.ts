@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { Effect } from "effect";
 import { isSharedConfiguration } from "../packages/community/config-manifest.ts";
-import { canonical, hashJson } from "../packages/community/common.ts";
+import { canonical, CommunityError, hashJson } from "../packages/community/common.ts";
 import { publicationStep } from "../packages/community/publication.ts";
 import { loadJob, resumeUncertainJob } from "../packages/community/publication-store.ts";
-import type { CanonicalWireRequest } from "../packages/recognition/canonical-protocol.ts";
+import { signCanonicalRequest, type CanonicalWireRequest } from "../packages/recognition/canonical-protocol.ts";
 import { originalOperationId, reservationId } from "../packages/recognition/intent.ts";
 import { runRecognitionCollector } from "../services/community-recognition-collector.ts";
 import { firstSongDriver } from "../services/first-song-driver.ts";
@@ -159,13 +160,15 @@ test("idle collection avoids repeated authority reads, recovers temporary failur
     const attempts: number[] = [];
     const waiting = Promise.withResolvers<void>();
     let idle = 0;
+    const active = new Map<Request, number>();
     const site = runRecognitionCollector(f.host.ports.catalog!, worker.selection, async request => {
       if (request.url.endsWith("/challenge/collect")) {
         attempts.push(performance.now());
         if (attempts.length <= 3) return new Response(null, { status: 503 });
         if (attempts.length <= 6) throw new TypeError("transient transport loss");
       }
-      const result = await worker.send(request);
+      active.set(request, performance.now());
+      const result = await worker.send(request).finally(() => active.delete(request));
       if (result.status === 204 && request.url.endsWith("/collect") && ++idle === 3) waiting.resolve();
       return result;
     }, stop.signal);
@@ -177,8 +180,12 @@ test("idle collection avoids repeated authority reads, recovers temporary failur
       assert.deepEqual((await worker.client.read(f.jobId)).intent, f.intent);
       assert.ok(reads >= 3);
       const start = performance.now();
+      const outstanding = Array.from(active, ([req, since]) => ({
+        phase: new URL(req.url).pathname.split("/")[4], elapsedMs: start - since,
+      }));
       stop.abort();
       await site;
+      t.diagnostic(JSON.stringify({ outstanding, activeAtStop: active.size, clientMs: performance.now() - start }));
       assert.ok(performance.now() - start < 1_000);
       t.diagnostic(JSON.stringify({ attempts: attempts.length, idle, reads, stopMs: performance.now() - start }));
     } finally { stop.abort(); await site; }
@@ -221,3 +228,220 @@ test("a waiting collector rechecks the active publisher before disclosure and re
       assert.equal(current.publisher, worker.selection.publisher);
     } finally { stop.abort(); }
   });
+
+test("stopping during a read, signed wait or returning response discards outstanding work", { timeout: 60_000 }, async t => {
+  const f = await song(t, { named: true });
+  const ports = f.host.ports.catalog!;
+  const timings: number[] = [];
+  const discarded: number[] = [];
+  for (const phase of ["site read", "challenge", "registry after wait", "claim returning", "answer returning"]) {
+    const stop = new AbortController();
+    const held = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();
+    let registryReads = 0, sends = 0, answers = 0, late = 0, cancelled = 0;
+    const worker = await workerMailbox(t, { ...f.service, async collectorConfiguration(id) {
+      // The opening request reads first. All other reads follow a signed wait.
+      if (++registryReads > 1 && phase === "registry after wait" && !stop.signal.aborted) {
+        held.resolve();
+        await release.promise;
+      }
+      return f.service.collectorConfiguration(id);
+    } }, f);
+    const wire = await signCanonicalRequest(f.inputs.signer, f.host.configuration, "read", { jobId: f.jobId });
+    const pending = phase === "site read" || phase === "challenge" ? undefined : worker.ask(wire);
+    const started = performance.now();
+    const site = runRecognitionCollector({ ...ports, async currentConfiguration() {
+      if (phase === "site read") {
+        held.resolve();
+        await release.promise;
+      }
+      return ports.currentConfiguration();
+    } }, worker.selection, async request => {
+      if (stop.signal.aborted) late++;
+      sends++;
+      const verb = new URL(request.url).pathname.split("/")[4];
+      if (verb === "answer") answers++;
+      const response = await worker.send(request);
+      if (phase === "challenge" && verb === "challenge" ||
+          phase === "claim returning" && verb === "collect" && response.status === 200 ||
+          phase === "answer returning" && verb === "answer") {
+        // The peer already returned. Simulate an adapter that cannot be
+        // interrupted between receiving the headers and handing off the body.
+        held.resolve();
+        await release.promise;
+        if (response.body) return new Response(new ReadableStream({
+          cancel() { cancelled++; return response.body!.cancel(); },
+          async pull(controller) {
+            controller.enqueue(new Uint8Array(await response.arrayBuffer()));
+            controller.close();
+          },
+        }, { highWaterMark: 0 }));
+      }
+      return response;
+    }, stop.signal);
+    try {
+      await Promise.race([held.promise, site.then(() => assert.fail("collector exited before " + phase))]);
+      const stopping = performance.now();
+      stop.abort();
+      const drained = delay(1_300).then(() => { release.resolve(); return performance.now(); });
+      await site;
+      const stopMs = performance.now() - stopping;
+      timings.push(stopMs);
+      const released = await drained;
+      await delay(50);
+      t.diagnostic(JSON.stringify({ phase, workMs: stopping - started, stopMs,
+        heldMs: released - stopping, sends, answers, late, cancelled }));
+      if (phase === "claim returning" || phase === "challenge") discarded.push(cancelled);
+      assert.equal(late, 0);
+      assert.equal(answers, phase === "answer returning" ? 1 : 0);
+      if (pending) {
+        if (!answers) await worker.cancel(wire);
+        assert.equal((await pending).status, answers ? 200 : 504);
+      }
+    } finally { release.resolve(); stop.abort(); await site; }
+  }
+  assert.ok(timings.every(ms => ms < 1_000), JSON.stringify(timings));
+  assert.ok(discarded.every(n => n > 0));
+});
+
+test("expiry during a valid signed wait is a poll timeout and cannot revive its proof", { timeout: 45_000 }, async t => {
+  const f = await song(t, { named: true });
+  let reads = 0;
+  const worker = await workerMailbox(t, { ...f.service, async collectorConfiguration(id) {
+    if (++reads === 2) await delay(10_100);
+    return f.service.collectorConfiguration(id);
+  } }, f);
+  const headers = { ...await worker.proof("/collect"), prefer: "wait=5" };
+  const waiting = worker.raw("/collect", headers);
+  const wire = await signCanonicalRequest(f.inputs.signer, f.host.configuration, "read", { jobId: f.jobId });
+  const question = worker.ask(wire);
+  const expired = await waiting;
+  assert.equal((await worker.raw("/collect", headers)).status, 403);
+  const fresh = await worker.collect();
+  assert.equal(fresh.generation, 1);
+  assert.equal(await worker.answer(fresh, await worker.produce(fresh)), 204);
+  assert.equal((await question).status, 200);
+  assert.equal(expired.status, 408);
+});
+
+test("a delayed claim cannot dispatch after lease turnover", { timeout: 45_000 }, async t => {
+  const f = await song(t, { named: true });
+  const worker = await workerMailbox(t, f.service, f, 1_500);
+  const ports = f.host.ports.catalog!, stop = new AbortController();
+  const generations: number[] = [], answers: number[] = [];
+  let dispatches = 0;
+  const wire = await signCanonicalRequest(f.inputs.signer, f.host.configuration, "authorize",
+    { source: f.intent, operationId: originalOperationId(reservationId(f.intent)) });
+  const question = worker.ask(wire);
+  const site = runRecognitionCollector({ ...ports, async authorizeRecognition(id, hash) {
+    dispatches++;
+    return ports.authorizeRecognition(id, hash);
+  } }, worker.selection, async request => {
+    const route = new URL(request.url).pathname.split("/");
+    if (route[4] === "answer") answers.push(Number(route[6]));
+    const result = await worker.send(request);
+    if (route[4] === "collect" && result.status === 200) {
+      const { generation } = await result.clone().json() as { generation: number };
+      generations.push(generation);
+      if (generation === 1) await delay(1_600);
+    }
+    return result;
+  }, stop.signal);
+  try {
+    const reply = await Promise.race([question, site.then(() => assert.fail("collector exited during turnover"))]);
+    assert.equal(reply.status, 200);
+    await delay(500);
+    assert.deepEqual(generations, [1, 2]);
+    assert.deepEqual(answers, [2]);
+    assert.equal(dispatches, 1);
+    assert.equal((await rows(f.host.community.db, "spending_reservations")).length, 1);
+  } finally { stop.abort(); await site; }
+});
+
+test("temporary site reads back off before polling and abandon an unverified claim", { timeout: 45_000 }, async t => {
+  const f = await song(t, { named: true });
+  const worker = await workerMailbox(t, f.service, f, 1_500);
+  const ports = f.host.ports.catalog!, stop = new AbortController();
+  const reads: number[] = [], generations: number[] = [], answers: number[] = [];
+  let failed = false;
+  const wire = await signCanonicalRequest(f.inputs.signer, f.host.configuration, "read", { jobId: f.jobId });
+  const pending = worker.ask(wire, 8_000);
+  const site = runRecognitionCollector({ ...ports, async currentConfiguration() {
+    reads.push(performance.now());
+    if (reads.length <= 2) throw new TypeError("temporary configuration transport failure");
+    if (!failed && generations.length === 1) {
+      failed = true;
+      throw new CommunityError("configuration_read_timeout", 504);
+    }
+    return ports.currentConfiguration();
+  } }, worker.selection, async request => {
+    assert.ok(reads.length >= 3);
+    const route = new URL(request.url).pathname.split("/");
+    if (route[4] === "answer") answers.push(Number(route[6]));
+    const result = await worker.send(request);
+    if (route[4] === "collect" && result.status === 200)
+      generations.push((await result.clone().json() as { generation: number }).generation);
+    return result;
+  }, stop.signal);
+  try {
+    const reply = await Promise.race([pending, site.then(() => assert.fail("collector exited"))]);
+    assert.equal(reply.status, 200);
+    assert.ok(reads[1] - reads[0] >= 150 && reads[2] - reads[1] >= 350);
+    assert.ok(failed);
+    assert.deepEqual(generations, [1, 2]);
+    assert.deepEqual(answers, [2]);
+  } finally {
+    stop.abort();
+    await worker.cancel(wire);
+    await pending;
+    await site;
+  }
+});
+
+test("a refusal or unrelated conflict ends polling without retry", { timeout: 30_000 }, async t => {
+  const f = await song(t, { named: true });
+  const worker = await workerMailbox(t, f.service, f);
+  const ports = f.host.ports.catalog!;
+  for (const status of [403, 409]) {
+    let attempts = 0;
+    const stop = AbortSignal.timeout(3_000);
+    await assert.rejects(runRecognitionCollector(ports, worker.selection, async request => {
+      if (request.url.includes("/challenge/")) return worker.send(request);
+      attempts++;
+      return new Response(null, { status });
+    }, stop), { code: "collector_unavailable", status });
+    assert.ok(attempts > 0 && attempts <= 3);
+    const error = new CommunityError("configuration_changed", status);
+    let reads = 0;
+    await assert.rejects(runRecognitionCollector({ ...ports, async currentConfiguration() {
+      reads++;
+      throw error;
+    } }, worker.selection, worker.send, stop), e => e === error);
+    assert.equal(reads, 1);
+  }
+});
+test("an answer conflict never repeats the same reservation or answer", { timeout: 30_000 }, async t => {
+  const f = await song(t, { named: true });
+  const worker = await workerMailbox(t, f.service, f, 1_500);
+  const ports = f.host.ports.catalog!, stop = new AbortController();
+  const wire = await signCanonicalRequest(f.inputs.signer, f.host.configuration, "authorize",
+    { source: f.intent, operationId: originalOperationId(reservationId(f.intent)) });
+  let reservations = 0, answers = 0;
+  const pending = worker.ask(wire, 3_500);
+  const site = runRecognitionCollector({ ...ports, async authorizeRecognition(id, hash) {
+    reservations++;
+    return ports.authorizeRecognition(id, hash);
+  } }, worker.selection, async request => {
+    if (new URL(request.url).pathname.split("/")[4] === "answer") {
+      answers++;
+      await request.body?.cancel();
+      return new Response(null, { status: 409 });
+    }
+    return worker.send(request);
+  }, stop.signal);
+  try {
+    assert.equal((await Promise.race([pending, site.then(() => assert.fail("collector exited"))])).status, 504);
+    assert.equal(reservations, 1);
+    assert.equal(answers, 1);
+    assert.equal((await rows(f.host.community.db, "spending_reservations")).length, 1);
+  } finally { stop.abort(); await site; }
+});
