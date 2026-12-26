@@ -87,16 +87,25 @@ test("private Live installed media read, restart, replacement and retirement thr
   const upgrade = { originalDigest: selected.originalDigest, record: { body: { generation: 2 } },
     releaseSha256: "e".repeat(64) };
   const upgraded = { ...selected, generation: 2 };
+  const replacement = { ...upgrade, record: { body: { generation: 3 } }, releaseSha256: "f".repeat(64) };
   const app = await build({
     stdin: { resolveDir: process.cwd(), contents: `
       import linux from "./services/linux-community.ts";
-      export default { fetch(request, env) { return linux.fetch(request, env); } };
+      export default { fetch(request, env) {
+        if (request.headers.get("x-fixture-overlap") === "replacement") {
+          env = { ...env, replaceUpgrade() { env.NATIVE_APPLICATION_UPGRADE_JSON = ${JSON.stringify(canonical(replacement))}; } };
+        }
+        return linux.fetch(request, env);
+      } };
     ` },
     bundle: true, platform: "browser", format: "esm", target: "es2024", external: ["node:*"], write: false,
     plugins: [{ name: "synthetic-installation", setup(builder) {
       builder.onLoad({ filter: /web2-native-business-binding\.ts$/ }, () => ({ contents: `
         export const web2NativeOriginal = async raw => JSON.parse(raw);
         export const web2NativeUpgrade = async (raw, base) => {
+          if (base === ${JSON.stringify(canonical(original))} && raw === ${JSON.stringify(canonical(replacement))})
+            return { upgrade: JSON.parse(raw), originalDigest: "${selected.originalDigest}",
+              upgradeDigest: "${nativeDigest(replacement)}" };
           if (raw !== ${JSON.stringify(canonical(upgrade))} || base !== ${JSON.stringify(canonical(original))})
             throw Error("unexpected upgrade");
           return { upgrade: JSON.parse(raw), originalDigest: "${selected.originalDigest}",
@@ -113,12 +122,25 @@ test("private Live installed media read, restart, replacement and retirement thr
         export * from "./services/community-application.ts";
         import { communityFetch as serve } from "./services/community-application.ts";
         export async function communityFetch(request, env, ...rest) {
-          let atVersion;
-          if (request.headers.has("x-fixture-overlap")) {
+          let atVersion, firstBody, failure;
+          const overlap = request.headers.get("x-fixture-overlap");
+          if (overlap === "changed" || overlap === "replacement") {
+            // Observe the first stream's failure before releasing the verified retry.
+            // Neither release failure reaches the fourth peer probe.
+            const writer = env.LIVE_PRIVATE_WRITER.current(), fetch = writer.fetch;
+            writer.fetch = async read => {
+              const response = await fetch.call(writer, read);
+              firstBody ??= response.clone().arrayBuffer().catch(error => { failure = error.message; });
+              return response;
+            };
+          }
+          if (overlap) {
             const bucket = env.MEDIA;
             env = { ...env, MEDIA: { async get(key) {
               if (key.endsWith("/swarm-version/00000002/live.m3u8")) {
+                env.replaceUpgrade?.();
                 await env.VERSION_GATE.fetch("https://fixture.invalid/version");
+                await firstBody;
                 const version = await bucket.get(key);
                 atVersion = env.LIVE_PRIVATE_WRITER.current() ? "current" : "retired";
                 return version;
@@ -128,6 +150,7 @@ test("private Live installed media read, restart, replacement and retirement thr
           }
           const answer = await serve(request, env, ...rest);
           if (atVersion) answer.headers.set("x-fixture-at-version", atVersion);
+          if (failure) answer.headers.set("x-fixture-failure", failure);
           if (request.headers.get("accept") === "text/html" &&
               ["COMMUNITY_LIVE_WRITER_SERVICE", "NATIVE_LIVE_WRITER_JSON", "LIVE_PRIVATE_WRITER"]
                 .some(name => name in env)) answer.headers.set("x-fixture-writer", "present");
@@ -297,7 +320,8 @@ test("private Live installed media read, restart, replacement and retirement thr
     (community_id,broadcast_id,sequence,path,kind,status,byte_length,received_at_ms,feed_index,payload_sha256)
     VALUES (?,?,2,'live.m3u8','playlist','uploading',?,?,'0000000000000000',?)`)
     .bind(communityId, broadcast.id, playlist.length, now, digest(rewritten)).run();
-  await runtime.media.put(`live/${communityId}/broadcast/${broadcast.id}/swarm-version/00000002/live.m3u8`, playlist);
+  const versionKey = `live/${communityId}/broadcast/${broadcast.id}/swarm-version/00000002/live.m3u8`;
+  await runtime.media.put(versionKey, playlist);
   const manifest = "/api/public/live/" + postId + "/live.m3u8";
   await read(200, rewritten, manifest);
   assert.equal(feedReads, 1);
@@ -320,14 +344,17 @@ test("private Live installed media read, restart, replacement and retirement thr
     });
   }
   // Keep the first body open until the slow-feed retry passes its own EOF
-  // checks. Hold the retry's R2 read across the first body's identity probe.
-  for (const method of ["GET", "HEAD"]) for (const lifetime of ["current", "retired"]) {
-    await t.test(method + " overlapping playlist reads with writer " + lifetime, async () => {
+  // checks. Hold the retry's R2 read across the first body's final checks.
+  async function overlap(method: string, lifetime: "current" | "retired" | "unchanged" | "changed" | "replacement") {
+    const releaseChange = lifetime === "changed" || lifetime === "replacement";
+    const refused = lifetime === "retired" || releaseChange;
+    const subject = lifetime === "current" || lifetime === "retired" ? "writer " : "release ";
+    await t.test(method + " overlapping playlist reads with " + subject + lifetime, async () => {
       const before = feedReads, initialProbes = probes;
       arrived = Promise.withResolvers<void>(); hold = Promise.withResolvers<void>();
       versionRead = Promise.withResolvers<void>(); releaseVersion = Promise.withResolvers<void>();
       delay = "body";
-      const pending = worker!.dispatchFetch(origin + manifest, { method, headers: { "x-fixture-overlap": "1" } });
+      const pending = worker!.dispatchFetch(origin + manifest, { method, headers: { "x-fixture-overlap": lifetime } });
       const early = pending.then(() => assert.fail("playlist finished before overlap"));
       try {
         await Promise.race([arrived.promise, early]);
@@ -336,22 +363,32 @@ test("private Live installed media read, restart, replacement and retirement thr
         assert.equal(feedReads - before, 2);
         assert.equal(probes - initialProbes, 3);
         if (lifetime === "retired") active = "retired";
-        finalProbe = releaseVersion.resolve;
+        if (lifetime === "changed") await installed.prepare("UPDATE _pirate_web2_active_release SET generation=3").run();
+        if (lifetime === "replacement") await install(replacement);
+        if (releaseChange) releaseVersion.resolve();
+        else finalProbe = releaseVersion.resolve;
         hold.resolve();
         const response = await pending;
         const body = await response.text();
-        assert.equal(probes - initialProbes, 4);
-        assert.equal(response.headers.get("x-fixture-at-version"), lifetime);
-        assert.equal(response.status, lifetime === "retired" ? 503 : 200, body);
+        assert.equal(probes - initialProbes, releaseChange ? 3 : 4);
+        if (releaseChange) assert.equal(response.headers.get("x-fixture-failure"),
+          lifetime === "changed" ? "web2_native_upgrade_changed" : "live_paid_writer_invalid");
+        assert.equal(response.status, refused ? 503 : 200, body);
+        assert.equal(response.headers.get("x-fixture-at-version"), refused ? "retired" : "current");
         if (method === "HEAD") assert.equal(body, "");
-        else if (lifetime === "current") assert.equal(body, rewritten);
+        else if (!refused) assert.equal(body, rewritten);
         else assert(!body.includes("#EXTM3U") && !body.includes(reference));
       } finally {
         hold.resolve(); releaseVersion.resolve();
         finalProbe = undefined; delay = undefined;
         active = current;
+        if (releaseChange) await install(upgrade);
       }
     });
+  }
+  for (const method of ["GET", "HEAD"]) {
+    await overlap(method, "current");
+    await overlap(method, "retired");
   }
   const admission = db.prepare("UPDATE live_broadcasts SET admission_state=?,broadcast_json=? WHERE broadcast_id=?");
   for (const [state, expected, method] of [["unpublished", 404, "GET"], ["ended", 410, "HEAD"]] as const) {
@@ -436,8 +473,17 @@ test("private Live installed media read, restart, replacement and retirement thr
   const installed = await worker!.getD1Database("DB");
   await installed.prepare(`CREATE TABLE _pirate_web2_active_release(singleton INTEGER PRIMARY KEY,
     original_digest TEXT,generation INTEGER,upgrade_digest TEXT,release_sha256 TEXT,upgrade_json TEXT)`).run();
-  await installed.prepare("INSERT INTO _pirate_web2_active_release VALUES(1,?,2,?,?,?)")
-    .bind(selected.originalDigest, nativeDigest(upgrade), upgrade.releaseSha256, canonical(upgrade)).run();
+  async function install(value: typeof upgrade) {
+    await installed.prepare("INSERT OR REPLACE INTO _pirate_web2_active_release VALUES(1,?,?,?,?,?)")
+      .bind(selected.originalDigest, value.record.body.generation, nativeDigest(value), value.releaseSha256, canonical(value)).run();
+  }
+  await install(upgrade);
+  await (await worker!.getR2Bucket("MEDIA")).put(versionKey, playlist);
+  for (const method of ["GET", "HEAD"]) {
+    await overlap(method, "changed");
+    await overlap(method, "replacement");
+    await overlap(method, "unchanged");
+  }
   await read(200);
   await read(503, "", "/api/live/setup", "POST");
   await read(503, "", "/api/live/broadcasts", "POST");
