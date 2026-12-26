@@ -579,6 +579,8 @@ test("installed sites keep the community coin switched off while part 4 is absen
   const ports: CommunityDependencies = {
     deployment,
     configuration: async () => config,
+    verifyLogin: async () => true,
+    creatorHealth: async () => false,
     now: () => dayAt(0, 200) * 1000,
   };
 
@@ -639,16 +641,18 @@ test("Study, Karaoke, and Dance qualification and atomic receipt insertion rules
     postId: ("0x" + "44".repeat(32)) as Hex,
     lyricRevision: 1,
   };
+  const manifestDigest = ("0x" + "66".repeat(32)) as Hex;
   const baseState = newLesson(
     song,
-    [
-      { lineId: "l1", lineIndex: 0, text: "line one", startMs: 0, endMs: 1000 },
-      { lineId: "l2", lineIndex: 1, text: "line two", startMs: 1000, endMs: 2000 },
-      { lineId: "l3", lineIndex: 2, text: "line three", startMs: 2000, endMs: 3000 },
-      { lineId: "l4", lineIndex: 3, text: "line four", startMs: 3000, endMs: 4000 },
-    ],
+    [1, 2, 3, 4].map((n) => ({
+      ...song,
+      lineId: (`0x${String(n).padStart(64, "0")}`) as Hex,
+      lineVersion: 1,
+      text: `line ${n}`,
+      language: "en",
+      manifestDigest,
+    })),
     nowMs - 5000,
-    nowMs + 60_000,
   );
   const created = await store.create(owner, "req-study-1234567890", baseState);
 
@@ -780,6 +784,8 @@ test("end-to-end earning across days, second-activity same day, picture proxy, w
   const ports: CommunityDependencies = {
     deployment,
     configuration: async () => config,
+    verifyLogin: async () => true,
+    creatorHealth: async () => false,
     coinActive: true,
     now: () => chain.clock * 1000,
   };
@@ -1202,6 +1208,8 @@ test("outage, 503 try_again, timeout backoff up to 1 hour, scheduled drain, and 
     {
       deployment,
       configuration: async () => config,
+      verifyLogin: async () => true,
+      creatorHealth: async () => false,
       coinActive: true,
       now: () => recoverTimeMs,
     },

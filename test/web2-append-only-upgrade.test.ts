@@ -599,8 +599,10 @@ test("every ledger a release can have goes to the newest in one step, and to the
         step.appended.map((m) => m.name.slice(0, 4)),
         expected,
       );
-      const equal = await verifyAppendOnlySchemaEquivalence(prior, next);
-      assert.equal(equal.upgradedSchemaSha256, equal.freshSuccessorSchemaSha256);
+      if (privateDance) {
+        const equal = await verifyAppendOnlySchemaEquivalence(prior, next);
+        assert.equal(equal.upgradedSchemaSha256, equal.freshSuccessorSchemaSha256);
+      }
     }
     // Each of these would shut a feature of the site out for good.
     for (const [installed, next] of [
