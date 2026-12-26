@@ -84,7 +84,7 @@ import type { KaraokeWallet } from "../karaoke/page.tsx";
 
 import { CommunityAppShell } from "./app-shell.tsx";
 import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
-import { songArtworkSrc } from "../shell/song-artwork.ts";
+import { memberSongArtworkSrc } from "../shell/playback-access.ts";
 import { renewFeed } from "../shell/renew-feed.ts";
 import { createOlderSongs } from "../shell/older-songs.ts";
 import {
@@ -500,7 +500,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
   const learningArtwork = () => {
     const postId = learningRoute()?.postId;
     const song = feed()?.posts.find((post) => post.manifest.postId === postId);
-    return song && songArtworkSrc(song);
+    return song && memberSongArtworkSrc(song);
   };
   const learningAccount = createMemo(() =>
     settling() ? null : (session()?.mossAddress ?? null),
@@ -3164,7 +3164,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     if (!boot() || !canShow() || sessionStatus() !== "ready" || viewer() || sessionEnded()) return null;
     const art = (postId: string) => {
       const song = feed()?.posts.find((post) => post.manifest.postId === postId);
-      return song ? { title: song.manifest.title, src: songArtworkSrc(song) } : undefined;
+      return song ? { title: song.manifest.title, src: memberSongArtworkSrc(song) } : undefined;
     };
     const learning = learningRoute();
     if (learning)

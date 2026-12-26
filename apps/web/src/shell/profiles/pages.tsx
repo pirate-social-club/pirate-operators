@@ -1,6 +1,5 @@
 import { fallbackUserName } from "../fallback-name.ts";
 import { fragmentNavigationHref } from "../routing.ts";
-import { songArtworkSrc } from "../song-artwork.ts";
 import { CommunityAccountSettings, openEditorNext } from "./settings.tsx";
 export { CommunityAccountSettings } from "./settings.tsx";
 import {
@@ -33,7 +32,7 @@ import {
   type ProfileActivityDependencies,
   type ProfileActivityItem,
 } from "../reference/profile-activity.tsx";
-import { publicPlaybackAccess } from "../playback-access.ts";
+import { memberSongArtworkSrc, publicPlaybackAccess } from "../playback-access.ts";
 import { PostedVideo } from "../../media/posted-video.tsx";
 import { ProfileRequestError, type ProfileClient } from "./client.ts";
 import { newestFirst } from "./newest-first.ts";
@@ -128,7 +127,7 @@ function activityDependencies(
               title: song.manifest.title,
               mediaTitle: song.manifest.title,
               mediaArtist: song.artist,
-              mediaSrc: songArtworkSrc(song),
+              mediaSrc: memberSongArtworkSrc(song),
               body: "",
               publishedAt: at ? new Date(at).toISOString() : undefined,
               readPlayback: async () => publicPlaybackAccess(song.audioUrl, song.manifest.postId),

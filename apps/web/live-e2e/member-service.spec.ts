@@ -10,6 +10,8 @@ const alternate = "https://192.0.2.44";
 const videoId = "00000000-0000-4000-8000-000000000001";
 const playback = `/api/media/${videoId}/playback`;
 const detail = "/api/public/posts/" + catalogPostId;
+const artwork = detail + "/artwork";
+const broadcastId = "0x" + "bc".repeat(32);
 const otherId = "0x" + "de".repeat(32);
 const otherDetail = "/api/public/posts/" + otherId;
 const opening = ["/.well-known/pirate-client.json", "/api/public/community", "/api/capabilities/opening", "/api/media/feed"];
@@ -22,9 +24,21 @@ for (const [service, first] of [[site, "early"], [alternate, "early"], [alternat
     const waiting = latch();
     const releaseSong = latch();
     const staticReads: string[] = [];
+    const broadcast = {
+      schema: "pirate.community-live-post/1", postId: broadcastId, title: "Listed replay",
+      slug: "listed-replay", postUrl: "/posts/listed-replay/", state: "ended", replay: "preparing",
+      startedAtMs: 1, endedAtMs: 2, replayUntilMs: Date.now() + 60_000,
+    };
     let otherReads = 0;
     const tone = wav();
     const clip = await readFile("node_modules/@pirate/web-solid-ui/src/patterns/engagement/vertical-feed/fixtures/clip-1.mp4");
+    // A failed image may already have disappeared by the time we inspect the player.
+    page.on("request", (request) => {
+      const { origin, pathname } = new URL(request.url());
+      if (service !== site && origin === site &&
+          (pathname.startsWith("/api/") || pathname.startsWith("/.well-known/")))
+        staticReads.push(pathname);
+    });
     await page.route("**/*", async (route) => {
       const request = route.request();
       const { origin, pathname: path } = new URL(request.url());
@@ -47,7 +61,6 @@ for (const [service, first] of [[site, "early"], [alternate, "early"], [alternat
       expect(request.method()).toBe("GET");
       expect(request.isNavigationRequest()).toBe(false);
       if (service !== site && origin === site) {
-        staticReads.push(path);
         return route.fulfill({ status: 404, contentType: "text/plain", body: "File not found" });
       }
       expect(origin).toBe(service);
@@ -64,7 +77,7 @@ for (const [service, first] of [[site, "early"], [alternate, "early"], [alternat
       if (path === "/api/public/community") return json({ communityId, name: "Member fixture" });
       if (path.startsWith("/api/capabilities"))
         return json({ schema: "pirate.community-capabilities/1", policyVersion: policy, signIn: false, upload: false, publication: false });
-      if (path === "/api/feed") return json({ schema: "pirate.community-feed/1", communityId, posts: [] });
+      if (path === "/api/feed") return json({ schema: "pirate.community-feed/1", communityId, posts: [], livePosts: [broadcast] });
       if (path === "/api/media/feed")
         return json({
           version: MEDIA_VERSION, cursor: null,
@@ -75,6 +88,8 @@ for (const [service, first] of [[site, "early"], [alternate, "early"], [alternat
         return json({ error: "live_broadcast_not_found" }, 404);
       if (path === "/api/public/live/" + otherId)
         return json({ broadcast: { postId: otherId, state: "ended", replayPending: true, title: "Replay" } });
+      if (path === "/api/public/live/" + broadcastId)
+        return json({ broadcast: { postId: broadcastId, state: "ended", replayPending: true, title: broadcast.title } });
       if (path === otherDetail) {
         if (++otherReads === 1 && service !== site)
           return route.fulfill({ status: 404, headers: cors, contentType: "text/plain", body: "File not found" });
@@ -84,9 +99,14 @@ for (const [service, first] of [[site, "early"], [alternate, "early"], [alternat
         await releaseSong.promise;
         return json({
           manifest: { schema: "pirate.community-post/3", postId: catalogPostId, authorId: catalogAuthorId, title: "Tone", language: "en", rating: "general" },
-          audioUrl: catalogAudioPath, postUrl: "/#song-" + catalogPostId, transactionHash: "0x" + "5".repeat(64),
+          artworkUrl: artwork, audioUrl: catalogAudioPath, postUrl: "/#song-" + catalogPostId, transactionHash: "0x" + "5".repeat(64),
         });
       }
+      if (path === artwork)
+        return route.fulfill({
+          contentType: "image/svg+xml",
+          body: '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24"><rect width="24" height="24"/></svg>',
+        });
       if (path === detail + "/proof") return json({ postId: catalogPostId });
       if (path === catalogAudioPath || path === playback) {
         const bytes = path === playback ? clip : tone;
@@ -136,7 +156,14 @@ for (const [service, first] of [[site, "early"], [alternate, "early"], [alternat
     const audio = page.getByLabel("Audio for Tone", { exact: true });
     await expect.poll(() => audio.evaluate((el: HTMLAudioElement) => el.currentTime)).toBeGreaterThan(0);
     expect(ranges).toContain(catalogAudioPath);
-    if (service !== site) {
+    const cover = page.locator("[data-song-player] img");
+    if (service === site) {
+      await expect(cover).toHaveAttribute("src", artwork);
+      await expect.poll(() => cover.evaluate((image: HTMLImageElement) => image.naturalWidth)).toBe(24);
+    } else {
+      await expect(cover).toHaveCount(0);
+      expect(requests).not.toContain(artwork);
+      expect(staticReads).toEqual([]);
       await expect(audio).toHaveAttribute("crossorigin", "anonymous");
       await page.getByRole("button", { name: "Post options" }).click();
       const download = page.waitForEvent("download");
@@ -145,6 +172,21 @@ for (const [service, first] of [[site, "early"], [alternate, "early"], [alternat
       expect(requests).toContain(detail + "/proof");
     }
     expect(page.context().pages().map((tab) => tab.url())).toEqual([site + "/#song-" + catalogPostId]);
+
+    await page.evaluate((id) => { location.hash = "song-" + id; }, broadcastId);
+    if (service === site) {
+      await expect(page.getByRole("heading", { name: "Preparing the replay" })).toBeVisible();
+      expect(requests).toContain("/api/public/live/" + broadcastId);
+      // Leave Live so the next replay cannot match the previous heading.
+      await page.evaluate((id) => { location.hash = "song-" + id; }, catalogPostId);
+      await expect(page.locator("[data-song-player]")).toBeVisible();
+    } else {
+      await expect(page.getByRole("heading", { name: "Couldn’t load this post" })).toBeVisible();
+      await expect(page.locator("[data-song-player]")).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Post options" })).toHaveCount(0);
+      await expect(page.getByRole("menuitem", { name: "Publication receipt" })).toHaveCount(0);
+      await expect(page.getByRole("button", { name: "Try again", exact: true })).toHaveCount(0);
+    }
 
     await page.evaluate((id) => { location.hash = "song-" + id; }, otherId);
     if (service === site) {
@@ -156,6 +198,8 @@ for (const [service, first] of [[site, "early"], [alternate, "early"], [alternat
       await expect(page.getByRole("heading", { name: "This post is gone" })).toBeVisible();
       await expect(retry).toHaveCount(0);
       expect(otherReads).toBe(2);
+      expect(requests.filter((path) => path.includes(broadcastId))).toEqual([]);
+      expect(requests).not.toContain(artwork);
       expect(staticReads).toEqual([]);
       expect(requests.filter((path) => path.startsWith("/api/public/live/"))).toEqual([]);
     }

@@ -120,7 +120,7 @@ export function SongPage(
       : [];
   };
   const cardPost = () =>
-    props.posts().find((song) => song.id === props.hash.slice(6));
+    props.posts().find((post) => post.kind === "song" && post.id === props.hash.slice(6));
   const [songEdit, setSongEdit] = createSignal<{
     action: SongOperatorAction;
     postId: string;
