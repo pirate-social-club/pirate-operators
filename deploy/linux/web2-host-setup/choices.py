@@ -39,7 +39,7 @@ def service_user(name):
 LABEL = "[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 
 
-def hns_name(name, hostname):
+def hns_name(name, hostname=None):
     """Two labels. The last one is never a number, so no program can read an address."""
     return bool(type(name) is str and name != hostname and re.fullmatch(rf"{LABEL}\.(?!0x[0-9a-f]*\Z)(?=[0-9-]*[a-z]){LABEL}", name)
                 and not name.endswith(".localhost") and all(part[2:4] != "--" for part in name.split(".")))
@@ -50,14 +50,22 @@ def ens_name(name):
     return bool(type(name) is str and len(name) <= 253 and re.fullmatch(rf"(?:{LABEL}\.)+eth", name))
 
 
+def choice_object(pairs):
+    fields = dict(pairs)
+    # A repeated field must not silently replace the selected hostname or mode.
+    if "hostnameMode" in fields:
+        require(len(fields) == len(pairs), "choices_fields_invalid")
+    return fields
+
+
 def load_choices(path):
     try:
-        raw = json.loads(Path(path).read_bytes())
+        raw = json.loads(Path(path).read_bytes(), object_pairs_hook=choice_object)
     except (OSError, ValueError):
         raise Stop("choices_unreadable")
     c = closed(raw, ("schema", "hostname", "serverIpv4", "shipment", "features"),
                ("communityKey", "services", "recognition", "drawingSender", "installDocker", "serviceUser", "caddy", "ports",
-                "ensMirrorAdmissionFile", "hnsHostname", "ensName", "ensKey", "ensRpcUrl", "returning", "reportUrl"))
+                "ensMirrorAdmissionFile", "hostnameMode", "hnsHostname", "ensName", "ensKey", "ensRpcUrl", "returning", "reportUrl"))
     require(c["schema"] == "pirate.web2-host-setup/1", "choices_schema_invalid")
     require(type(c["hostname"]) is str and len(c["hostname"]) <= 200
             and re.fullmatch(rf"{LABEL}(?:\.{LABEL})+", c["hostname"]), "choices_hostname_invalid")
@@ -87,6 +95,11 @@ def load_choices(path):
         require(os.path.basename(c["recognition"]["credentials"]) == KEY_FILE, "choices_recognition_key_name_invalid")
     require(type(c["features"]) is list and all(x in FEATURES for x in c["features"])
             and len(set(c["features"])) == len(c["features"]), "choices_features_invalid")
+    if "hostnameMode" in c:
+        require(c["hostnameMode"] == "hns-primary" and not {"hnsHostname", "ensName", "ensMirrorAdmissionFile"} & c.keys(),
+                "hns_primary_selection_invalid")
+        require(hns_name(c["hostname"]), "choices_hns_hostname_invalid")
+        require("live" not in c["features"], "hns_primary_live_refused")
     # The Wizard can activate Study and Karaoke only together with Dance.
     require("dance" in c["features"] or not {"study", "karaoke"} & set(c["features"]), "study_and_karaoke_require_dance")
     for flag in ("drawingSender", "installDocker"):
