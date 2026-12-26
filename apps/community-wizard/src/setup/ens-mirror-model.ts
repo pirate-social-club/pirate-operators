@@ -88,6 +88,7 @@ export function ensRenewalAlert(view: Web2EnsMirrorView): string | undefined {
   if (!view.published) return undefined;
   if (view.targetIssue) {
     const issue = {
+      "prior-update": "The previous page needs confirmation. Open the last update and confirm it before publishing another.",
       previous: "The name points to the previous page.",
       destination: "The new page is visible, but publication is unconfirmed.",
       other: "The name points to an unexpected page. Check the target before publishing.",
