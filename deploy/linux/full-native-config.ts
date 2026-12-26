@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { communityDanceRendererSocket, communityPinSocket, communitySpeechSocket, communityTelegramSocket } from "./community-release-path.ts";
+import { communityGeniusSocket, communityDanceRendererSocket, communityPinSocket, communitySpeechSocket, communityTelegramSocket } from "./community-release-path.ts";
 import { SPEECH_RAISES, speechRaiseKeys, validateMaintenanceGraph } from "./web2-maintenance-transition.ts";
 export interface NativeBinding {name:string;service?:string;text?:string;file?:string;durable?:{service:string;className:string};d1?:boolean;r2?:boolean}
 export interface NativeGraph {
@@ -35,7 +35,7 @@ const binding=(v:NativeBinding)=>{
 };
 /** Actual native services, not the diagnostic ledger. Unknown selected actors
  * or final Directory binding refuse; the caller supplies exact accepted bytes. */
-export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string,upgradeJournalRoot?:string) {
+export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"cold-reconcile"="serve",bootId?:string,nativeOriginalFile?:string,runtimeSocket=g.socket,communityPins=false,communitySpeech=false,communityTelegram=false,communityDanceRenderer=false,nativeUpgradeFile?:string,upgradeJournalRoot?:string,communityGenius=false) {
   validateMaintenanceGraph(g);
   const initialize=mode!=="serve";
   assert(runtimeSocket===g.socket || runtimeSocket.startsWith("/run/") && !runtimeSocket.split("/").includes(".."),"private_per_boot_control_socket_required");
@@ -123,12 +123,13 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     services.push(disk("telegram-storage", g.stateRoots.telegram!));
   }
   if (communityPins) services.push('(name="community-pinner",external=(address='+q("unix:"+communityPinSocket(g.readbackKeyFile))+',http=()))');
+  if (communityGenius) services.push('(name="community-genius",external=(address='+q("unix:"+communityGeniusSocket(g.readbackKeyFile))+',http=()))');
   if (communitySpeech) services.push('(name="community-speech",external=(address='+q("unix:"+communitySpeechSocket(g.readbackKeyFile))+',http=()))');
   if (communityTelegram) services.push('(name="community-telegram",external=(address='+q("unix:"+communityTelegramSocket(g.readbackKeyFile))+',http=()))');
   if (communityDanceRenderer) services.push('(name="community-dance-renderer",external=(address='+q("unix:"+communityDanceRendererSocket(g.readbackKeyFile))+',http=()))');
-  assert(!g.applicationBindings.some(x=>["DB","MEDIA","JOBS","ASSETS","COMMUNITY_PIN_SERVICE","COMMUNITY_SPEECH_SERVICE","COMMUNITY_TELEGRAM_SERVICE","COMMUNITY_DANCE_RENDERER_SERVICE","COMMUNITY_DEPLOYMENT_PROFILE_JSON",
+  assert(!g.applicationBindings.some(x=>["DB","MEDIA","JOBS","ASSETS","COMMUNITY_PIN_SERVICE","COMMUNITY_GENIUS_SERVICE","COMMUNITY_SPEECH_SERVICE","COMMUNITY_TELEGRAM_SERVICE","COMMUNITY_DANCE_RENDERER_SERVICE","COMMUNITY_DEPLOYMENT_PROFILE_JSON",
     "NATIVE_APPLICATION_ORIGINAL_JSON","NATIVE_APPLICATION_UPGRADE_JSON","NATIVE_READBACK_KEY",...(telegramEnabled?["TELEGRAM_SIGNUP_FREE"]:[])].includes(x.name)));
-  assert(!g.secretBindings.some(x=>["NATIVE_APPLICATION_ORIGINAL_JSON","NATIVE_APPLICATION_UPGRADE_JSON","NATIVE_READBACK_KEY","COMMUNITY_PIN_SERVICE","COMMUNITY_SPEECH_SERVICE","COMMUNITY_TELEGRAM_SERVICE","COMMUNITY_DANCE_RENDERER_SERVICE","TELEGRAM_SIGNUP_FREE"].includes(x.name)),"reserved_native_authority_binding");
+  assert(!g.secretBindings.some(x=>["NATIVE_APPLICATION_ORIGINAL_JSON","NATIVE_APPLICATION_UPGRADE_JSON","NATIVE_READBACK_KEY","COMMUNITY_PIN_SERVICE","COMMUNITY_GENIUS_SERVICE","COMMUNITY_SPEECH_SERVICE","COMMUNITY_TELEGRAM_SERVICE","COMMUNITY_DANCE_RENDERER_SERVICE","TELEGRAM_SIGNUP_FREE"].includes(x.name)),"reserved_native_authority_binding");
   if(nativeOriginalFile)assert(nativeOriginalFile.startsWith("/"));
   if(nativeUpgradeFile)assert(nativeOriginalFile && nativeUpgradeFile.startsWith("/"),"native_upgrade_requires_original");
   services.push(worker("application","application.mjs",
@@ -137,6 +138,7 @@ export function renderFullNativeConfig(g:NativeGraph,mode:"serve"|"initialize"|"
     +'(name="COMMUNITY_DEPLOYMENT_PROFILE_JSON",text='+q(g.directoryRuntimeBinding)+'),'
     +(telegramEnabled?doBinding("TELEGRAM_SIGNUP_FREE","application","TelegramSignupFreeState")+',':'')
     +(communityPins?'(name="COMMUNITY_PIN_SERVICE",service="community-pinner"),':'')
+    +(communityGenius?'(name="COMMUNITY_GENIUS_SERVICE",service="community-genius"),':'')
     +(communitySpeech?'(name="COMMUNITY_SPEECH_SERVICE",service="community-speech"),':'')
     +(communityTelegram?'(name="COMMUNITY_TELEGRAM_SERVICE",service="community-telegram"),':'')
     +(nativeOriginalFile?'(name="NATIVE_APPLICATION_ORIGINAL_JSON",text=embed '+q(nativeOriginalFile)+'),'

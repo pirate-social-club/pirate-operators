@@ -14,6 +14,9 @@ import {
   type SongDetailScreenProps,
 } from "./song-detail-screen.tsx";
 
+import type { VersionedTrivia } from "../../../../packages/community/song-trivia.ts";
+import { SongTriviaQuiz, SongTriviaControls, type AnnotationCheck } from "./song-trivia.tsx";
+
 const readStoryPlayback = async () => publicPlaybackAccess("/storybook/silence.wav");
 
 const EARN_ACTIVITIES = songEarnActivities("harbor-lights").map(activity => ({ ...activity, onClick: fn() }));
@@ -378,5 +381,307 @@ export const Unavailable: Story = {
   args: {
     post: undefined,
     comments: undefined,
+  },
+};
+// Fictional annotations, never attributed to a real external page.
+const questions = [
+  {
+    prompt: "Why does the narrator keep the ticket?",
+    choices: ["To remember the date of departure", "To leave a way back open", "To prove the fare was paid", "To save a seat for a friend"],
+    answer: 1,
+    explanation: "Keeping the ticket lets the narrator imagine coming back. Leaving still feels reversible.",
+  },
+  {
+    prompt: "What does the station clock represent?",
+    choices: ["The end of a long wait", "A delay on the journey", "A decision put off", "The start of a new day"],
+    answer: 2,
+    explanation: "The stopped clock echoes a choice the narrator keeps putting off.",
+  },
+];
+
+const exampleQuote = {
+  quoteId: "preview", songId: 41, title: "Last train", artist: "Harbor Lights", maxCents: 32, passages: 2, maxQuestions: 2,
+};
+
+function TriviaSong(props: { quiz?: VersionedTrivia; empty?: boolean; publisher?: boolean; unlinked?: boolean; single?: boolean; owner?: boolean; initial?: AnnotationCheck; hidden?: boolean; failure?: "check" | "add" | "hide" }) {
+  const [manage, setManage] = createSignal(!!props.unlinked || !!props.initial || !!props.hidden || !!props.failure);
+  const [hidden, setHidden] = createSignal(!!props.hidden);
+  const [added, setAdded] = createSignal(false);
+  const [source, setSource] = createSignal<number>();
+  const none = () => !added() && (!!props.unlinked || props.initial === "no-source");
+  return (
+    <SongPostStoryFrame
+      communityName="Harbor Collective"
+      post={{ ...SONG_POST, title: "Last train", mediaTitle: "Last train", mediaArtist: "Harbor Lights", body: "" }}
+      ageLabel="2h"
+      onBack={fn()}
+      onOpenCommunity={fn()}
+      menuActions={props.publisher ? [{ label: "Manage trivia", run: () => setManage(true) }] : props.owner ? [
+        { label: "Publication receipt", run: fn() },
+        { label: "Edit song", run: fn() },
+        { label: "Manage trivia", run: () => setManage(true) },
+        { label: "Withdraw song", run: fn() },
+      ] : [{ label: "Publication receipt", run: fn() }]}
+      activities={[
+        { id: "karaoke", label: "Karaoke", href: "#karaoke", onClick: fn() },
+        { id: "dance", label: "Dance", href: "#dance", onClick: fn() },
+      ]}
+      extraContent={
+        <Show when={manage()} fallback={
+          <Show when={!hidden() && !none()}>
+            <SongTriviaQuiz
+              data={props.quiz ?? { songId: 41, questions: props.single && !added() ? questions.slice(0, 1) : questions }}
+              onSource={index => setSource(index)}
+            />
+            <Show when={source() !== undefined}>
+              <aside class="rounded-xl bg-card p-4 text-sm">
+                <h3 class="font-semibold">Example annotation</h3>
+                <p>{source() === 0 ? "The ticket gives the narrator a way back, even after leaving." : "The station clock stops whenever the narrator avoids choosing."}</p>
+                <button class="mt-2 text-primary-text" type="button" onClick={() => setSource(undefined)}>Close source</button>
+              </aside>
+            </Show>
+          </Show>
+        }>
+          <SongTriviaControls
+            initial={props.initial}
+            initialSource={props.initial === "no-source" ? "42" : undefined}
+            hasQuiz={!none()}
+            hidden={hidden()}
+            onCheck={async reference => {
+              if (props.failure === "check") throw new Error("Fixture offline");
+              if (reference === "42") return "no-source";
+              if (reference === "43") return "unsuitable";
+              if (reference && reference !== "41" && reference !== "https://genius.com/Harbor-lights-last-train-lyrics")
+                return "unresolved";
+              if (props.publisher) return "eligible";
+              return added() ? "unchanged" : exampleQuote;
+            }}
+            onHide={async value => {
+              if (props.failure === "hide") throw new Error("Fixture offline");
+              setHidden(value);
+            }}
+            onAdd={props.publisher ? undefined : async quote => {
+              if (quote.quoteId !== exampleQuote.quoteId || quote.songId !== 41) throw new Error("Invalid preview quote");
+              if (props.failure === "add") throw new Error("Fixture offline");
+              if (props.empty) return { noQuestions: true, spentCents: 3 } as const;
+              setAdded(true);
+            }}
+            onDone={() => { setSource(undefined); setManage(false); }}
+          />
+        </Show>
+      }
+    />
+  );
+}
+
+export const Trivia: Story = { render: () => <TriviaSong /> };
+export const TriviaSource: Story = { render: () => <TriviaSong owner unlinked /> };
+export const TriviaManualSource: Story = {
+  render: () => <TriviaSong owner unlinked />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    const field = await page.findByRole("textbox", { name: "Genius song URL or ID" });
+    const check = () => page.getByRole("button", { name: "Check source" });
+    const create = () => page.queryByRole("button", { name: "Create quiz" });
+    await expect(check()).toBeDisabled();
+    for (const invalid of ["0", "https://genius.com.example/Last-train-lyrics", "https://genius.com/artists/41"]) {
+      await userEvent.clear(field);
+      await userEvent.type(field, invalid);
+      await userEvent.click(check());
+      await expect(await page.findByRole("alert")).toHaveTextContent("Enter a Genius song URL or numeric song ID.");
+      await expect(create()).toBeNull();
+    }
+    await userEvent.clear(field);
+    await userEvent.type(field, "https://genius.com/songs/42?ref=share");
+    await expect(page.queryByText("No annotations on Genius yet.")).toBeNull();
+    await userEvent.click(check());
+    await expect(await page.findByText("No annotations on Genius yet.")).toBeVisible();
+    await expect(create()).toBeNull();
+    await userEvent.clear(field);
+    await userEvent.type(field, "43{Enter}");
+    await expect(await page.findByText("No suitable annotations for a quiz.")).toBeVisible();
+    await expect(create()).toBeNull();
+    await userEvent.clear(field);
+    await userEvent.type(field, "410{Enter}");
+    await expect(await page.findByText(/Couldn’t verify this recording/)).toBeVisible();
+    await expect(create()).toBeNull();
+    await userEvent.clear(field);
+    await userEvent.type(field, "https://genius.com/Harbor-lights-last-train-lyrics#note");
+    await expect(create()).toBeNull();
+    await userEvent.click(check());
+    await expect(await page.findByText(/Last train · Harbor Lights · ID 41/)).toBeVisible();
+    await expect(await page.findByText(/costs up to \$0.32/)).toBeVisible();
+    await expect(create()).toBeEnabled();
+    await userEvent.clear(field);
+    await expect(create()).toBeNull();
+    await userEvent.type(field, "41{Enter}");
+    await userEvent.click(await page.findByRole("button", { name: "Cancel" }));
+    await expect(create()).toBeNull();
+    await userEvent.click(check());
+    await userEvent.click(await page.findByRole("button", { name: "Create quiz" }));
+    await expect(await page.findByText("Quiz created.")).toBeVisible();
+    await userEvent.click(page.getByText("Done"));
+    await expect(await page.findByText("Why does the narrator keep the ticket?")).toBeVisible();
+  },
+};
+
+export const TriviaEmptyResult: Story = {
+  render: () => <TriviaSong owner unlinked empty initial={exampleQuote} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(await page.findByText(/Credits may be used even if no question passes/)).toBeVisible();
+    await userEvent.click(await page.findByRole("button", { name: "Create quiz" }));
+    await expect(await page.findByText("Not enough questions passed the check. This used $0.03.")).toBeVisible();
+    await expect(page.queryByRole("button", { name: "Create quiz" })).toBeNull();
+    await userEvent.click(page.getByText("Done"));
+    await expect(page.queryByText("Why does the narrator keep the ticket?")).toBeNull();
+  },
+};
+export const TriviaPublisher: Story = {
+  render: () => <TriviaSong unlinked publisher />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.type(await page.findByRole("textbox", { name: "Genius song URL or ID" }), "41{Enter}");
+    await expect(await page.findByText("Only the community owner can create this quiz.")).toBeVisible();
+    await expect(page.queryByRole("button", { name: "Create quiz" })).toBeNull();
+    await expect(page.queryByText(/costs up to/)).toBeNull();
+    await userEvent.click(page.getByRole("button", { name: "Done" }));
+    await expect(page.queryByText("Why does the narrator keep the ticket?")).toBeNull();
+  },
+};
+
+export const TriviaCreateFailure: Story = {
+  render: () => <TriviaSong owner unlinked failure="add" />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.type(await page.findByRole("textbox", { name: "Genius song URL or ID" }), "41{Enter}");
+    await userEvent.click(await page.findByRole("button", { name: "Create quiz" }));
+    await expect(await page.findByRole("alert")).toHaveTextContent("Couldn’t confirm the quiz.");
+    await expect(page.queryByRole("button", { name: "Create quiz" })).toBeNull();
+    await expect(page.getByRole("button", { name: "Check source" })).toBeEnabled();
+  },
+};
+
+export const TriviaGeniusUnavailable: Story = { render: () => <TriviaSong owner unlinked initial="genius-unavailable" /> };
+export const TriviaNoAnnotations: Story = { render: () => <TriviaSong owner initial="no-source" /> };
+export const TriviaUnchanged: Story = { render: () => <TriviaSong owner initial="unchanged" /> };
+export const TriviaNewAnnotations: Story = { render: () => <TriviaSong owner single initial={exampleQuote} /> };
+
+export const TriviaAnswers: Story = {
+  render: () => <TriviaSong />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.queryByText("From a Genius annotation")).toBeNull();
+    await userEvent.click(await page.findByRole("button", { name: "To remember the date of departure" }));
+    await expect(await page.findByText(/Correct answer: To leave/)).toBeVisible();
+    await expect(page.getByRole("button", { name: "To leave a way back open" })).toBeDisabled();
+    await userEvent.click(page.getByText("From a Genius annotation"));
+    await userEvent.click(await page.findByText("Close source"));
+    await userEvent.click(page.getByText("Next question"));
+    await expect(await page.findByText("What does the station clock represent?")).toHaveFocus();
+    await userEvent.click(await page.findByText("A decision put off"));
+    await expect(await page.findByText("1 of 2 correct")).toBeVisible();
+    await userEvent.click(page.getByText("Play again"));
+    await expect(await page.findByRole("button", { name: "To leave a way back open" })).toBeEnabled();
+  },
+};
+
+export const TriviaArabic: Story = {
+  render: () => <TriviaSong quiz={{
+    songId: 41, language: "ar", revision: "example",
+    questions: [{
+      id: "train", choiceIds: ["one", "two", "three", "four"], answerId: "two", referentId: 31,
+      prompt: "ماذا تعني التذكرة القديمة للراوي؟", choices: ["تذكير بالعمل", "إمكانية العودة", "ثمن الرحلة", "موعد اللقاء"],
+      answer: 1, explanation: "الاحتفاظ بالتذكرة يجعل الرحيل يبدو مؤقتًا.",
+    }],
+  }} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(await page.findByText("ماذا تعني التذكرة القديمة للراوي؟")).toHaveAttribute("lang", "ar");
+    await expect(page.getByRole("region", { name: "Song trivia" })).toHaveAttribute("dir", "rtl");
+    await userEvent.click(page.getByText("إمكانية العودة"));
+    await expect(page.getByText("1 of 1 correct")).toBeVisible();
+  },
+};
+export const TriviaChinese: Story = {
+  render: () => <TriviaSong quiz={{
+    songId: 41, language: "zh-Hans", revision: "example",
+    questions: [{
+      id: "train", choiceIds: ["one", "two", "three", "four"], answerId: "two", referentId: 31,
+      prompt: "旧车票对叙述者意味着什么？", choices: ["一份工作", "回家的可能", "一笔旅费", "约定的时间"],
+      answer: 1, explanation: "留下车票让这次离别显得不那么永久。",
+    }],
+  }} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(await page.findByText("旧车票对叙述者意味着什么？")).toHaveAttribute("lang", "zh-Hans");
+    await userEvent.click(page.getByText("回家的可能"));
+    await expect(page.getByText("1 of 1 correct")).toBeVisible();
+  },
+};
+export const TriviaSingle: Story = {
+  render: () => <TriviaSong single />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.click(await page.findByText("To leave a way back open"));
+    await expect(await page.findByText("1 of 1 correct")).toBeVisible();
+    await expect(page.getByText("Play again")).toBeVisible();
+  },
+};
+
+export const TriviaOwner: Story = {
+  render: () => <TriviaSong owner single />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement.ownerDocument.body);
+    await userEvent.click((await page.findAllByRole("button", { name: "Post options" }))[0]);
+    await userEvent.click(await page.findByRole("menuitem", { name: "Manage trivia" }));
+    await userEvent.click(await page.findByText("Check for updates"));
+    await expect(await page.findByText(/costs up to \$0.32/)).toBeVisible();
+    await userEvent.click(page.getByRole("button", { name: "Cancel" }));
+    await userEvent.click(await page.findByText("Check for updates"));
+    await userEvent.click(await page.findByText("Add questions"));
+    await expect(await page.findByText("Questions added.")).toBeVisible();
+    await userEvent.click(page.getByText("Hide trivia"));
+    await expect(await page.findByText("Trivia is hidden from listeners.")).toBeVisible();
+    await expect(page.queryByText("Check for updates")).toBeNull();
+    await userEvent.click(page.getByText("Show trivia"));
+    await expect(await page.findByText("Check for updates")).toBeVisible();
+    await userEvent.click(await page.findByText("Done"));
+    await expect(await page.findByText("1 of 2")).toBeVisible();
+  },
+};
+export const TriviaHidden: Story = { render: () => <TriviaSong owner hidden /> };
+export const TriviaAtCapacity: Story = { render: () => <TriviaSong owner initial="full" /> };
+export const TriviaDailyLimit: Story = { render: () => <TriviaSong owner initial="daily-limit" /> };
+export const TriviaDeclined: Story = { render: () => <TriviaSong owner initial="declined" /> };
+export const TriviaNoCredit: Story = { render: () => <TriviaSong owner initial="depleted" /> };
+
+export const TriviaUpdateFailure: Story = {
+  render: () => <TriviaSong owner failure="add" />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.click(await page.findByText("Check for updates"));
+    await userEvent.click(await page.findByText("Add questions"));
+    await expect(await page.findByText(/Couldn’t confirm the update/)).toBeVisible();
+    await expect(page.queryByText("Add questions")).toBeNull();
+    await expect(page.getByText("Check for updates")).toBeEnabled();
+  },
+};
+export const TriviaCheckFailure: Story = {
+  render: () => <TriviaSong owner failure="check" />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.click(await page.findByText("Check for updates"));
+    await expect(await page.findByText(/Couldn’t finish/)).toBeVisible();
+    await expect(page.queryByText("Add questions")).toBeNull();
+  },
+};
+export const TriviaHideFailure: Story = {
+  render: () => <TriviaSong owner failure="hide" />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await userEvent.click(await page.findByText("Hide trivia"));
+    await expect(await page.findByText(/Couldn’t finish/)).toBeVisible();
+    await expect(page.getByText("Hide trivia")).toBeEnabled();
   },
 };

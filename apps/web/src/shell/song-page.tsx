@@ -1,5 +1,6 @@
 import { memberFetch, publicService } from "../live/member-service.ts";
-import { createSignal, For, onCleanup, Show, type Accessor } from "solid-js";
+import { sameValues } from "../live/same-values.ts";
+import { createMemo, createSignal, For, onCleanup, Show, type Accessor } from "solid-js";
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import { Button, buttonVariants, toast } from "../design-system.ts";
 import { wordsAttrs } from "../live-status-locale.ts";
@@ -18,6 +19,7 @@ import {
   SongOperatorDialog,
   type SongOperatorAction,
 } from "./song-operator-dialog.tsx";
+import { SongTriviaPanel } from "./song-trivia.tsx";
 import { songPageText } from "./song-page-locale.ts";
 
 /** "1 in 2", in lowest terms. Nothing from 99 in 100: "999999 in 1000000" helps nobody. */
@@ -107,6 +109,14 @@ export function SongPage(
     props.feed?.posts.find(
       (song) => song.manifest.postId === props.hash.slice(6),
     );
+  // Feed refreshes keep an in-progress quiz. A changed song starts a fresh read.
+  const trivia = createMemo(() => {
+    const song = post();
+    return song?.artist ? {
+      postId: song.manifest.postId, title: song.manifest.title,
+      artist: song.artist, transactionHash: song.transactionHash,
+    } : null;
+  }, { equals: (before, after) => sameValues(before, after) });
   const report = (postId: string): ContentAction[] => {
     const { reportUrl } = publicReport(props.reportUrl);
     return reportUrl
@@ -321,6 +331,9 @@ export function SongPage(
                 onWithdrawn={() => props.onNavigate("/#/")}
               />
             )}
+          </Show>
+          <Show when={trivia()} keyed>
+            {song => <SongTriviaPanel postId={song.postId} />}
           </Show>
           <Show when={karaokeNotice()}>
             {(words) => (

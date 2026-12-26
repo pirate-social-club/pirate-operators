@@ -228,6 +228,7 @@ import { attended, type PublicResultStore } from "./public-result-store.ts";
 import { watchChain } from "./public-chain-watch.ts";
 import { clipRefusal, hasClips, publicClip, publicClipFeed, type ReusedClips } from "./public-clips.ts";
 import { keptSongProofs, type KeptSongProofs } from "./kept-song-proof.ts";
+import { prepareTrivia, readTrivia, type GeniusService } from "./song-trivia.ts";
 import { publicSongAudio, type ProvedSongAudio } from "./public-song-audio.ts";
 import { songAhead } from "./song-ahead.ts";
 import { openLessonHeader, openLessonReading } from "./open-lesson-first.ts";
@@ -360,6 +361,8 @@ export interface CommunityEnv extends FirstSongRuntimeEnv, StudyEnv, UpgradeHold
   COMMUNITY_PUBLISHER_PRIVATE_KEY: string;
   /** Pirate's provider key for the one forced alignment per lyric revision. */
   ALIGNMENT_ELEVENLABS_API_KEY?: string;
+  /** Only song metadata travels to the Genius service. */
+  COMMUNITY_GENIUS_SERVICE?: GeniusService;
   /** Host-side Unix-socket speech vault proxy (keeps ElevenLabs keys out of Worker env). */
   COMMUNITY_SPEECH_SERVICE?: Pick<Fetcher, "fetch">;
   REWARDS_PROFILE_JSON?: string;
@@ -1640,7 +1643,7 @@ async function communityFetchBusiness(
         (url.pathname === "/api/public/community/avatar.jpg" ||
           url.pathname === "/api/public/community/cover.jpg")) ||
       ((request.method === "GET" || request.method === "HEAD") &&
-        /^\/api\/public\/posts\/(0x[0-9a-f]{64})(?:\/(audio|proof|artwork))?$/.test(
+        /^\/api\/public\/posts\/(0x[0-9a-f]{64})(?:\/(audio|proof|artwork|trivia))?$/.test(
           url.pathname,
         ) &&
         !url.search);
@@ -3390,6 +3393,14 @@ async function communityFetchBusiness(
       const body = request.method === "HEAD" ? null : Uint8Array.from(atob(encoded), c => c.charCodeAt(0));
       return new Response(body, { headers: security });
     }
+    const trivia = /^\/api\/public\/posts\/(0x[0-9a-f]{64})\/trivia$/.exec(url.pathname);
+    if (web2 && trivia) {
+      insist(request.method === "GET" && !url.search, "method_not_allowed", 405);
+      const quiz = env.COMMUNITY_GENIUS_SERVICE && await readTrivia(env.DB, config, publicReads, trivia[1]!);
+      if (quiz && quiz !== "waiting") return reply(quiz);
+      security.set("access-control-allow-origin", "*");
+      return new Response(null, { status: quiz === "waiting" ? 202 : 204, headers: security });
+    }
     if (url.pathname === "/api/public/songs") {
       insist(request.method === "GET", "method_not_allowed", 405);
       const after = url.searchParams.get("after");
@@ -4453,7 +4464,11 @@ export async function communityScheduled(
       lastKaraokeCheck === undefined ||
       now < lastKaraokeCheck ||
       now - lastKaraokeCheck >= IDLE_KARAOKE_REVISION_CHECK_MS;
-    await maintainWeb2Community(
+    const trivia = env.COMMUNITY_GENIUS_SERVICE && ports.publicReads
+      ? prepareTrivia(env.DB, env.COMMUNITY_GENIUS_SERVICE, config, ports.publicReads, now)
+          .catch(() => console.warn("song_trivia_unavailable"))
+      : undefined;
+    await Promise.all([trivia, maintainWeb2Community(
       env,
       deployment,
       ports,
@@ -4463,7 +4478,7 @@ export async function communityScheduled(
       report,
       karaokeSyncIdle,
       jobs ? () => karaokeRevisionChecks.set(jobs, now) : undefined,
-    );
+    )]);
     return;
   }
   const failures: unknown[] = [];
