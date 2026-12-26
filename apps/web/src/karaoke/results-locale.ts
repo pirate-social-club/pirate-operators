@@ -6,6 +6,7 @@ const en = {
   notCountedNote:
     "This take ended before the song finished, so it doesn’t count. Sing again.",
   takeNotSaved: "This take wasn’t saved.",
+  unsupportedBrowser: "This browser can’t record. Try another browser.",
 } as const;
 export type KaraokeResultsNoticeKey = keyof typeof en;
 
@@ -14,6 +15,7 @@ const ar: MessageCatalog<KaraokeResultsNoticeKey> = {
   notCountedNote:
     "انتهت هذه المحاولة قبل نهاية الأغنية، لذلك لا تُحتسب. غنِّ مرة أخرى.",
   takeNotSaved: "لم تُحفظ هذه المحاولة.",
+  unsupportedBrowser: "لا يمكن لهذا المتصفح التسجيل. جرّب متصفحًا آخر.",
 };
 
 export const karaokeResultsCatalog = (

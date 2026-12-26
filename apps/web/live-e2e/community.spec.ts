@@ -1548,13 +1548,17 @@ for (const policy of ["same-origin", "strict-origin"]) {
       "data-referrer",
       policy === "same-origin" ? "" : origin + "/",
     );
-    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
     if (policy === "strict-origin") {
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
       await expect(signInButton).toBeEnabled({ timeout: 5000 });
       await expect(signInButton).not.toHaveAttribute("aria-busy", "true");
     } else {
-      await expect(signInButton).toBeDisabled();
-      await expect(signInButton).toHaveAttribute("aria-busy", "true");
+      await expect(page.locator('[data-sign-in-state="opening"]')).toBeVisible();
+      await expect(page.getByRole("button", { name: "Cancel", exact: true })).toBeVisible();
+      await page.getByRole("button", { name: "Cancel", exact: true }).click();
+      await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+      await expect(signInButton).toBeEnabled({ timeout: 5000 });
+      await expect(signInButton).not.toHaveAttribute("aria-busy", "true");
     }
     await expect(page.locator("[data-refresh-notice]")).toHaveCount(0);
     await expect(

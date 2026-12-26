@@ -974,3 +974,95 @@ for (const route of ["#/", "#/songs"]) {
     }
   });
 }
+
+test("a stalled MOSS handshake shows Safari/Chrome advice with Copy link after 8 s, can be cancelled, and does not cut a slow sign-in", async ({
+  page,
+}) => {
+  test.setTimeout(60_000);
+  await page.setViewportSize({ width: 390, height: 844 });
+  const state: FixtureState = {
+    signedIn: false,
+    challengeIds: [],
+    verifiedChallengeIds: [],
+    publicResultsOnCalls: 0,
+  };
+  const srv = await startLiveFixture(state);
+  const penpalSrc = await readFile(PENPAL_PATH, "utf8");
+  let mode: "hung" | "slow" = "hung";
+  await page.route("https://account.megaeth.com/**", async (route) => {
+    const pathname = new URL(route.request().url()).pathname;
+    if (pathname === "/penpal.mjs") {
+      return route.fulfill({
+        contentType: "application/javascript",
+        body: penpalSrc,
+      });
+    }
+    if (mode === "hung") {
+      return route.fulfill({
+        contentType: "text/html",
+        body: "<!doctype html><body><div id='blocked'></div></body>",
+      });
+    }
+    // Delay the handshake past the 8 s hint without cutting the sign-in.
+    return route.fulfill({
+      contentType: "text/html",
+      body: interactiveMossIframeHtml().replace(
+        "await app.ready();",
+        "await new Promise((r) => setTimeout(r, 9500)); await app.ready();",
+      ),
+    });
+  });
+
+  try {
+    await page.addInitScript(() => {
+      const copied: string[] = [];
+      Object.assign(window, { __copiedLinks: copied });
+      Object.defineProperty(navigator, "clipboard", {
+        configurable: true,
+        value: {
+          writeText: async (text: string) => {
+            copied.push(text);
+          },
+        },
+      });
+    });
+
+    await page.goto(`${srv.origin}/#/community`, { waitUntil: "domcontentloaded" });
+    const signInButton = page
+      .getByRole("button", { name: "Sign in", exact: true })
+      .first();
+    await expect(signInButton).toBeVisible();
+    await signInButton.click();
+
+    const opening = page.locator('[data-sign-in-state="opening"]');
+    await expect(opening).toBeVisible();
+    await expect(page.getByRole("button", { name: "Cancel", exact: true })).toBeVisible();
+
+    const slow = page.locator('[data-sign-in-state="opening-slow"]');
+    await expect(slow).toBeVisible({ timeout: 12_000 });
+    await expect(slow).toContainText("Safari or Chrome");
+    await page.getByRole("button", { name: "Copy link", exact: true }).click();
+    await expect(page.getByRole("button", { name: "Copied", exact: true })).toBeVisible();
+    expect(
+      await page.evaluate(() => (window as unknown as { __copiedLinks: string[] }).__copiedLinks),
+    ).toEqual([`${srv.origin}/#/community`]);
+
+    await page.getByRole("button", { name: "Cancel", exact: true }).click();
+    await expect(page.locator("[data-sign-in-state]")).toHaveCount(0);
+    await expect(signInButton).toBeEnabled();
+
+    // A slow wallet that takes ~8.6 s shows the hint and still completes once ready.
+    mode = "slow";
+    await page.reload({ waitUntil: "domcontentloaded" });
+    await signInButton.click();
+    await expect(slow).toBeVisible({ timeout: 12_000 });
+    await clickMossButton(page, "#moss-connect");
+    await clickMossButton(page, "#moss-sign");
+    await expect(
+      page.getByRole("status").filter({ hasText: "Signed in" }),
+    ).toBeVisible({ timeout: 10_000 });
+    expect(state.verifiedChallengeIds).toEqual(["challenge-1"]);
+  } finally {
+    await srv.close();
+  }
+});
