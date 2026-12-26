@@ -6,7 +6,7 @@ import { CommunityError, insist } from "../../packages/community/common.ts";
 import { clearCopyWork } from "./community-copy.ts";
 import { pathToFileURL } from "node:url";
 import { fstatSync, writeFileSync } from "node:fs";
-import { realpath } from "node:fs/promises";
+import { readdir, realpath } from "node:fs/promises";
 import { relative, isAbsolute, join, dirname } from "node:path";
 import { randomBytes } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -29,7 +29,7 @@ import type { Journal } from "../../apps/community-wizard/server/web2-journal.ts
 import { privateDirectory } from "./backend-state.ts";
 import { acceptStartHandover, scopeAfterStart } from "./web2-start-handover.ts";
 import { readOwnerLinkRequest } from "./web2-owner-link.ts";
-import { assertSharedDirectories } from "./shared-ingress.ts";
+import { assertSharedDirectories, manualEntrance } from "./shared-ingress.ts";
 import { requireBootParent } from "./local-installation.ts";
 import {
   startPairedOperator,
@@ -262,6 +262,18 @@ export async function waitForFreshWeb2ServiceResume<T>(
       signal?.throwIfAborted();
     }
   }
+}
+
+/** Binding and preparation both precede approval. Only an absent intent
+ * allows setup to reopen without a verified start, even if a file parses as null. */
+export async function requirePrimaryResume(
+  planDirectory: string, startRequired: boolean, state: LinuxWeb2Observation["state"] | null,
+) {
+  if (state === "running") return;
+  assert(!startRequired && (state === null || state === "prepared"), "hns_primary_resume_refused");
+  const saved = await readdir(planDirectory);
+  assert(!saved.includes("web2-start-intent.json") &&
+    (state !== null || !saved.includes("web2-original.json")), "hns_primary_resume_refused");
 }
 
 /** The setup port is available before enrollment exists. Only its
@@ -514,7 +526,10 @@ export async function createWeb2BootstrapInstallation(
                   scope,
                 );
               }
-              await installation.resumeOriginal(scope);
+              const observed = await installation.resumeOriginal(scope);
+              if (host.ingress?.tls?.kind === "hns-primary")
+                await requirePrimaryResume(host.planDirectory, Boolean(fence || host.activeUpgrade),
+                  observed === null ? null : observed.state);
             }
           }),
         {
@@ -646,9 +661,10 @@ export async function openWeb2ServiceInputs(
         canonicalDigest(inputs.binding.policy) === guardedPolicyDigest,
         "web2_service_policy_changed",
       );
-    const redirect = inputs.binding.policy?.body?.ingress?.hnsRedirect;
-    if (redirect) {
-      await assertSharedDirectories(redirect, [
+    const ingress = inputs.binding.policy?.body?.ingress;
+    const entrance = ingress && manualEntrance(ingress);
+    if (entrance) {
+      await assertSharedDirectories(entrance, [
         dirname(configurationFile), dirname(config.runtimeProfileFile),
         runtime.wizardDirectory, runtime.pairingNonceDirectory,
       ]);

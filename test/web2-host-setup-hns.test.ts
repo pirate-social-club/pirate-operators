@@ -202,6 +202,7 @@ test("a chosen name composes into the signed ingress, and without one nothing ch
   const now = Date.now();
   const compose = (change: Partial<HostFacts>) => composeHost({ facts: { ...facts, ...change }, services, identities, bootstrap, now,
     issuer: { issuerDigest: "4".repeat(64), trust: { keyId: "host", spki: "spki" } } });
+  await assert.rejects(compose({ primary: redirect.tls }), /hns_primary_trust_unavailable/);
   const plain = await compose({}), named = await compose({ redirect: redirect.tls });
   const ingress = named.provision.bindingPolicyBody.ingress!;
   assert.deepEqual(ingress.hnsRedirect, redirect.tls);

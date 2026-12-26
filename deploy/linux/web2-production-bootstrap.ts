@@ -51,7 +51,7 @@ import { openWeb2EnsMirrorOrDisable } from "./web2-ens-mirror.ts";
 import type { EnsListenerProvider } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import type { SpeechProbeTransport } from "./community-speech-credential.ts";
 import { publicIngressFrom } from "./public-ingress.ts";
-import { reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";
+import { hasManualEntrance, reportRedirectDisabled, verifySharedBinding } from "./shared-ingress.ts";
 import { verifyPaidLiveRelease, web2TargetDigest } from "./web2-runtime-binding.ts";
 import {
   validateWeb2TelegramPolicy,
@@ -218,7 +218,7 @@ export async function validateProductionWeb2BootstrapConfiguration(
     bindingPolicy.installationId === cfg.installationId &&
     bindingPolicy.graph?.installationId === cfg.installationId,
     "production_install_binding_changed");
-  if (bindingPolicy.ingress && Object.hasOwn(bindingPolicy.ingress, "hnsRedirect")) {
+  if (bindingPolicy.ingress && hasManualEntrance(bindingPolicy.ingress)) {
     assert(cfg.canonicalIngress, "shared_ingress_binding_changed");
     // An admission path that leads nowhere exposes nothing. It switches the
     // mirror off later and must not stop the site here.
