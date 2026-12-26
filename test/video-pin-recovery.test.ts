@@ -241,7 +241,7 @@ async function setup(t: TestContext, content = bytes, token = "offline-fixture")
 
 /** The site of `f` comes back from its copy on a new server, without its tokens. */
 async function comeBack(t: TestContext, f: Awaited<ReturnType<typeof setup>>, replaced: boolean,
-  { includeKept = true, edit, setupPath, settle }: { includeKept?: boolean; settle?: boolean; edit?: (copy: DatabaseSync) => void; setupPath?: string } = {}) {
+  { includeKept = true, edit, setupPath, settle }: { includeKept?: boolean; settle?: number; edit?: (copy: DatabaseSync) => void; setupPath?: string } = {}) {
   const root = dirname(dirname(dirname(f.journalPath))), at = (...path: string[]) => join(root, "return", ...path);
   for (const path of ["opened/state/wizard/community-pin-journal", "opened/state/wizard/web2-configuration-pins", "opened/keys", "opened/setup/public",
     "state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
@@ -282,7 +282,7 @@ async function comeBack(t: TestContext, f: Awaited<ReturnType<typeof setup>>, re
   await placeCommunityReturn({ opened: at("opened"), copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup") });
 
   const { lease, channel, send } = f, stateRoot = at("state/wizard");
-  if (settle) assert.equal(settlePinJournal(join(stateRoot, "community-pin-journal/pin-journal.sqlite")), 1);
+  if (settle !== undefined) assert.equal(settlePinJournal(join(stateRoot, "community-pin-journal/pin-journal.sqlite")), settle);
   const vault = await openCommunityMediaVault({ stateRoot, lease, channel, keyRef: "community-media", keyGeneration: 1, installationId, send });
   const pins = await openCommunityPinExecutor({ stateRoot, lease, vault, installationId, send });
   t.after(() => pins.close());
@@ -733,7 +733,7 @@ async function provisionalBucket(t: TestContext) {
   db.close();
   let refused = 0;
   const send = async (req: Request) => {
-    if (req.headers.get("authorization") === "Bearer " + otherKey && new URL(req.url).pathname.endsWith("/add")) {
+    if (!f.provider.loseAdd && req.headers.get("authorization") === "Bearer " + otherKey && new URL(req.url).pathname.endsWith("/add")) {
       refused++;
       return new Response("plan full", { status: 402 });
     }
@@ -744,6 +744,73 @@ async function provisionalBucket(t: TestContext) {
   assert.equal((await save(first.vault, otherKey, null)).state, "saved");
   return { f, first, setupPath, original, get refused() { return refused; } };
 }
+
+// A missing lookup permits a retry. Unlike a new preparation, that retry
+// still belongs to the bucket where the first add was dispatched.
+for (const sibling of [false, true])
+  test(`a bound retry withdrawn before redispatch blocks correction ${sibling ? "during staging with a separate 402" : "without a refusal"}`, async t => {
+    const choice = await provisionalBucket(t);
+    const { first, f, original, setupPath } = choice;
+    const grant = windowGrant(f.grant.validFrom, f.grant.expiresAt + 7200);
+    const journalPath = join(first.stateRoot, "community-pin-journal/pin-journal.sqlite");
+    const history = (file: string) => {
+      const db = new DatabaseSync(file, { readOnly: true });
+      try {
+        return { ...db.prepare(`SELECT state,generation,bucket,sent_at,provider_receipt_json,result_json,completed
+          FROM funded_pins JOIN pin_credentials USING(operation_id) JOIN pin_bucket_names USING(generation)
+          LEFT JOIN pin_adds_sent USING(operation_id) LEFT JOIN video_pin_removals USING(operation_id)
+          WHERE operation_id=?`).get(hashJson(videoPinScope(config, post, "video"))) };
+      } finally { db.close(); }
+    };
+    const retry = async () => first.pins.video(await request(post), config, grant, async () => {});
+    const withdraw = async () => {
+      t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+      f.provider.loseAdd = true;
+      assert.equal((await retry()).status, 202);
+      f.provider.loseAdd = f.provider.retained = false;
+      assert.equal(history(journalPath).state, "uncertain");
+      t.mock.timers.tick(71 * 60_000);
+      const lookups = f.provider.lookups;
+      assert.deepEqual(await (await retry()).json(), { state: "absent" });
+      assert.equal(f.provider.lookups, lookups + 1);
+      assert.deepEqual(history(journalPath), {
+        state: "prepared", generation: 2, bucket: "other-files", sent_at: null,
+        provider_receipt_json: null, result_json: null, completed: null,
+      });
+      assert.deepEqual(await (await first.run(true)).json(), { removed: true });
+    };
+    if (sibling) {
+      const body = new TextEncoder().encode("separate refusal");
+      const req = await videoPinRequest(config, publisher, second, "video", await preparePin(body, "video/mp4"), body);
+      assert.deepEqual(await (await first.pins.video(req, config, grant, async () => {})).json(), { state: "refused" });
+      await assert.rejects(first.vault.checkAndSave({
+        requestId: crypto.randomUUID().replaceAll("-", ""), token: original, baseGeneration: 2, beforeCommit: withdraw,
+      }), /media_storage_generation_changed/);
+    } else await withdraw();
+    const withdrawn = history(journalPath);
+    assert.equal(withdrawn.completed, 1);
+    assert.deepEqual(await save(first.vault, original, 2), { state: "other-bucket", bucket: "other-files" });
+    assert.equal(await first.vault.activeGeneration(), 2);
+    await first.pins.close();
+    const again = await comeBack(t, { ...f, journalPath }, false, { includeKept: false, setupPath, settle: sibling ? 2 : 1 });
+    f.provider.kept = [f.provider.elsewhere = "bafyshared"];
+    assert.equal((await save(again.vault, original, null)).state, "other-bucket");
+    assert.deepEqual(await save(again.vault, otherKey, null), { state: "saved", generation: 3, recovered: false });
+    assert.deepEqual(await (await again.run(true)).json(), { removed: true });
+    assert.deepEqual(history(join(again.stateRoot, "community-pin-journal/pin-journal.sqlite")), withdrawn);
+    assert.deepEqual([choice.refused, f.provider.adds, f.provider.removals], [Number(sibling), 1, 0]);
+  });
+
+test("an unbound preparation still permits correction", async t => {
+  const { first, f, original } = await provisionalBucket(t);
+  f.provider.offline = true;
+  await assert.rejects(first.run(), /community_storage_access_unconfirmed/);
+  f.provider.offline = false;
+  assert.equal((await first.pins.journal(hashJson(videoPinScope(config, post, "video"))))?.state, "prepared");
+  assert.deepEqual(await save(first.vault, original, 2), { state: "saved", generation: 3, recovered: false });
+  assert.equal((await first.run()).status, 200);
+  assert.equal(f.provider.adds, 1);
+});
 
 // A copy can arrive before the refusal resets. Its old number must survive
 // settlement even when the corrected bucket has no media yet.
@@ -763,7 +830,7 @@ for (const uploaded of [false, true])
     const journalPath = join(first.stateRoot, "community-pin-journal/pin-journal.sqlite");
     const send = async (req: Request) => new URL(req.url).pathname === "/ipfs/" + video.uri.slice(7)
       ? new Response(body) : f.send(req);
-    const again = await comeBack(t, { ...f, journalPath, send }, false, { includeKept: false, setupPath, settle: true });
+    const again = await comeBack(t, { ...f, journalPath, send }, false, { includeKept: false, setupPath, settle: 1 });
     f.provider.kept = ["bafyshared"];
     assert.deepEqual(await save(again.vault, original, null), { state: "saved", generation: uploaded ? 4 : 3, recovered: false });
     // A matching file in the corrected bucket cannot confirm the refused add.
@@ -2003,6 +2070,77 @@ test("offline pin status reads a pre-video Song journal without migrating it", a
   const before = await readFile(f.journalPath);
   assert.deepEqual(await read(), { ...emptyJournal, confirmed: 1 });
   assert.deepEqual(await readFile(f.journalPath), before);
+});
+
+test("operator refuses a copied 402 even when another purchase supplied matching bytes", async t => {
+  const choice = await provisionalBucket(t);
+  const { first, f, original, setupPath } = choice;
+  assert.deepEqual(await (await first.run()).json(), { state: "refused" });
+  assert.deepEqual(await save(first.vault, original, 2), { state: "saved", generation: 3, recovered: false });
+  await first.pins.close();
+  // This purchase happened outside the copy. Its CID is visible in the
+  // corrected bucket, but there is no second local row to trip shared_root.
+  assert.equal((await f.run(second)).status, 200);
+  const body = new TextEncoder().encode("unrelated upload");
+  const video = await preparePin(body, "video/mp4");
+  const root = video.uri.slice(7);
+  let uploads = 0;
+  const calls: string[] = [];
+  const send = async (req: Request) => {
+    const path = new URL(req.url).pathname;
+    calls.push(path);
+    if (path === "/api/v0/add") {
+      uploads++;
+      f.provider.kept.push(root);
+      return Response.json({ Hash: root });
+    }
+    if (path === "/ipfs/" + root) return new Response(body);
+    return f.send(req);
+  };
+  const copy = async (stateRoot: string, settle: number) => {
+    const journalPath = join(stateRoot, "community-pin-journal/pin-journal.sqlite");
+    const next = await comeBack(t, { ...f, journalPath, send }, false, { includeKept: false, setupPath, settle });
+    f.provider.kept = uploads ? ["bafyshared", root] : ["bafyshared"];
+    return next;
+  };
+  const returned = await copy(first.stateRoot, 1);
+  assert.deepEqual(await save(returned.vault, original, null), { state: "saved", generation: 3, recovered: false });
+  const other = await videoPinRequest(config, publisher, hashText("unrelated"), "video", video, body);
+  assert.equal((await returned.pins.video(other, config, f.grant, async () => {})).status, 200);
+  const id = hashJson(videoPinScope(config, post, "video"));
+  const persisted = (stateRoot: string) => {
+    const db = new DatabaseSync(join(stateRoot, "community-pin-journal/pin-journal.sqlite"), { readOnly: true });
+    try {
+      const pin = db.prepare(`SELECT f.*,generation,bucket FROM funded_pins f JOIN pin_returned_doubt USING(operation_id)
+        JOIN pin_credentials USING(operation_id) JOIN pin_bucket_names USING(generation) WHERE operation_id=?`).get(id);
+      const holds = db.prepare("SELECT * FROM spending_reservations WHERE reservation_id IN (?,?,?) ORDER BY asset")
+        .all(id, id + ":adds", id + ":bytes");
+      return { pin, holds };
+    } finally { db.close(); }
+  };
+  const before = persisted(returned.stateRoot);
+  assert.deepEqual([before.pin?.state, before.pin?.generation, before.pin?.bucket, before.pin?.result_json],
+    ["uncertain", 2, "other-files", null]);
+  assert.deepEqual(JSON.parse(String(before.pin?.provider_receipt_json)), { status: 402, bodySha256: hashText("plan full") });
+  assert.deepEqual(before.holds.map(r => [r.asset, r.status, r.actual]), [
+    ["ipfs_add_attempts", "reserved", null], ["pin_adds", "reserved", null], ["pin_bytes", "reserved", null],
+  ]);
+  calls.length = 0;
+  assert.deepEqual(await (await returned.run()).json(), { state: "refused" });
+  await returned.pins.close();
+  const { attachment, deployment } = await mountedRelease(f, true);
+  const { operatorCheck } = await import("./fixtures/pin-operator.ts");
+  const check = await operatorCheck(returned.stateRoot, { ...f, send }, installationId, { configuration: config, deployment }, attachment, post);
+  assert.deepEqual(await check(), { state: "refused" });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(persisted(returned.stateRoot), before);
+  const again = await copy(returned.stateRoot, 0);
+  assert.deepEqual(await save(again.vault, original, null), { state: "saved", generation: 4, recovered: false });
+  calls.length = 0;
+  assert.deepEqual(await (await again.run(true)).json(), { removed: true });
+  assert.deepEqual(calls, []);
+  assert.deepEqual(persisted(again.stateRoot), before);
+  assert.deepEqual([choice.refused, uploads, f.provider.adds, f.provider.removals, f.provider.retained], [1, 1, 1, 0, true]);
 });
 
 test("operator reconciles one mounted 202 across restart without another buy", async t => {
