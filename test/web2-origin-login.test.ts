@@ -131,3 +131,25 @@ test("provisioning checks the bound sign-in origin independently of a matching D
     assert.equal(report.rows.find((r) => r.check === "ordinary_sign_in")?.status, status);
   }
 });
+
+for (const pinned of [true, false]) {
+  test(`an incompatible ${pinned ? "pinned" : "dynamic"} application origin stops before reserving a name`, async (t) => {
+    const f = await hostedOriginFixture(t);
+    const ports = f.inputs.hostedOrigin!;
+    ports.issuer.zone = "hosted.hns-test";
+    f.state.origin = "https://site-17.hosted.hns-test";
+    if (pinned) ports.expectedOrigin = f.state.origin;
+    f.inputs.signingOrigin = "https://signing.example";
+    let probes = 0;
+    f.inputs.checkSigningOrigin = async () => { probes++; };
+    await f.restart();
+    const preflight = await f.send("signing-preflight", { openerOrigin: "http://127.0.0.1:4173" })
+      .catch((error) => error.code);
+    const prepared = await f.prepare({ kind: "ens", name: "sound.eth" }).catch((error) => error.code);
+    assert.deepEqual({ probes, reservations: f.attempts.length, pins: f.pins.length, enrollments: f.preparations.length },
+      { probes: 0, reservations: 0, pins: 0, enrollments: 0 });
+    assert.equal(preflight, "web2_sign_in_origin_unsupported");
+    assert.equal(prepared, "web2_sign_in_origin_unsupported");
+    assert.equal((await f.restart()).communityAddress, null);
+  });
+}
