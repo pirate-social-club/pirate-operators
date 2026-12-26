@@ -169,7 +169,7 @@ async function startLiveFixture(state: FixtureState) {
           communityId: COMMUNITY_ID,
           authorId: AUTHOR_ID,
           revision: 1,
-          displayName: "Fixture member",
+          displayName: null,
           bio: null,
           avatarRef: null,
           coverRef: null,
