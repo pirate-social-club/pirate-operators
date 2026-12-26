@@ -66,6 +66,8 @@ const ownerNotices = {
       "Your .eth page wasn’t renewed for two days and will stop opening if this goes on; ask your server operator to fix it.",
     backup_copy:
       "No backup for two days. Ask your server operator.",
+    backup_copy_coin_missing:
+      "The latest backup doesn’t include your coin yet. Ask your server operator.",
     backup_copy_unreadable:
       "Couldn’t check the last backup. Ask your server operator.",
     live_disk_full:
@@ -82,6 +84,8 @@ const ownerNotices = {
       "لم تُجدَّد صفحتك على .eth منذ يومين وستتوقّف عن الفتح إذا استمر ذلك؛ اطلب من مشغّل الخادم إصلاحها.",
     backup_copy:
       "لا توجد نسخة احتياطية منذ يومين. اسأل مشغّل الخادم.",
+    backup_copy_coin_missing:
+      "لا تتضمن أحدث نسخة احتياطية عملتك بعد. اسأل مشغّل الخادم.",
     backup_copy_unreadable:
       "تعذّر التحقّق من آخر نسخة احتياطية. اسأل مشغّل الخادم.",
     live_disk_full:
@@ -121,6 +125,8 @@ export function LiveNotifications(props: {
       return { ...shared, tone: "problem", text: notices.ens_page };
     if (item.kind === "site_job_failing" && item.job === "backup_copy" && item.reason === "backup_copy_unreadable")
       return { ...shared, tone: "problem", text: notices.backup_copy_unreadable };
+    if (item.kind === "site_job_failing" && item.job === "backup_copy" && item.reason === "backup_copy_coin_missing")
+      return { ...shared, tone: "problem", text: notices.backup_copy_coin_missing };
     if (item.kind === "site_job_failing" && item.job === "backup_copy")
       return { ...shared, tone: "problem", text: notices.backup_copy };
     if (item.kind === "site_job_failing" && item.job === "live_storage" && item.reason === "live_disk_full")

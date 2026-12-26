@@ -4,6 +4,7 @@ import type {
   StudyLesson,
   StudySong,
 } from "../../../../packages/study/lesson.ts";
+import type { CommunityCoinCapability } from "../api-contract.ts";
 import { createStudyClient, type StudyClient, type StudyStartHandoff } from "./client.ts";
 import { songGoneWords, songIsGone } from "./closed-lesson.ts";
 import { StudyScreen, StudyLoading } from "./screen.tsx";
@@ -56,6 +57,8 @@ export interface StudyPageProps {
   onLearningActions?(actions: { download(): Promise<void> } | null): void;
   rewardSlot?: JSX.Element;
   completionCapability?: StudyCompletionCapability;
+  coin?: CommunityCoinCapability | null;
+  coinFetcher?: typeof fetch;
 }
 
 /** Source route composition with the community's account/lesson service port.
@@ -449,6 +452,8 @@ function OwnedStudyPage(props: StudyPageProps & { account: string }) {
               postId={owner.postId}
               lessonId={owner.lessonId}
               completionCapability={props.completionCapability}
+              coin={props.coin}
+              coinFetcher={props.coinFetcher}
               onLesson={observe}
               onLessonCleared={clearActions}
               onExit={props.onExit}

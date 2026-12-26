@@ -141,6 +141,9 @@ class Record:
         with self.lock:
             self.done[name] = result
             self.write(self.root / "steps.json", json.dumps(self.done))
+        if isinstance(result, dict) and result.get("copyMarkerFailed"):
+            print(json.dumps({"warning": "The backup copy marker could not be saved; pull a fresh backup copy after setup.",
+                              "copyMarkerFailed": result["copyMarkerFailed"]}), flush=True)
         return result
 
     def together(self, *names):

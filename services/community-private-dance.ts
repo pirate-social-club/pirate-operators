@@ -53,6 +53,7 @@ import type { MediaIntent } from "../packages/community-media/contracts.ts";
 import { MAX_MEDIA_BYTES, readMediaBody } from "../packages/community-media/validation.ts";
 import type { CommunityDanceCapability } from "../packages/community/application-api.ts";
 import type { RequestTiming } from "./request-timing.ts";
+import type { CoinReceiptHooks } from "./community-coin.ts";
 
 /** Account authority is separate from the song and consent checks. This port uses
  * a signed-in community account (an account row with a MOSS 6343 binding, made
@@ -258,10 +259,18 @@ export class CommunityPrivateDance {
     headers: Headers,
     reuse?: PublicClipReuse,
     measure: RequestTiming["measure"] = (_name, work) => work(),
+    coinReceipts?: CoinReceiptHooks,
   ) {
     this.media.reuse = reuse;
     try {
-      return await this.answer(request, context, headers, reuse, measure);
+      return await this.answer(
+        request,
+        context,
+        headers,
+        reuse,
+        measure,
+        coinReceipts,
+      );
     } finally {
       this.media.reuse = undefined;
     }
@@ -272,6 +281,7 @@ export class CommunityPrivateDance {
     headers: Headers,
     reuse: PublicClipReuse | undefined,
     measure: RequestTiming["measure"],
+    coinReceipts?: CoinReceiptHooks,
   ) {
     /** Whether the community is still the one this answer began with. */
     const check = async (name: string) => { await measure(name, async () => this.current?.()); };
@@ -294,6 +304,7 @@ export class CommunityPrivateDance {
         now: this.now,
         verdictPublisher: this.verdictPublisher,
         measure,
+        coinReceipts,
       },
       context,
       headers,

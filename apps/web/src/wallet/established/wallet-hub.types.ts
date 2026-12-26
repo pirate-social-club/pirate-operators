@@ -1,5 +1,10 @@
 // Independently ported 2026-11-11; exact source/blob and adaptations: docs/archive/lanes/v1/v1-wallet-owner-parity-20261111.md.
 import type { JSX } from "@solidjs/web";
+import type { LocaleCode } from "../../locale.ts";
+import type {
+  CoinActivityItem,
+  CoinWalletToken,
+} from "./coin-wallet-view.tsx";
 
 export type WalletHubChainId =
   | "megaeth"
@@ -71,5 +76,12 @@ export interface WalletHubProps {
     chainId: WalletHubChainId,
     token: WalletHubToken,
   ) => JSX.Element | undefined;
+  /** Optional community-coin token list and activity tab inside the hub. */
+  locale?: LocaleCode;
+  tokenRows?: readonly CoinWalletToken[];
+  activityItems?: readonly CoinActivityItem[];
+  tokensEmptyMessage?: string;
+  activityEmptyMessage?: string;
+  onSelectToken?: (token: CoinWalletToken) => void;
   chainSections: WalletHubChainSection[];
 }

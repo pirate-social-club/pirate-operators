@@ -43,6 +43,14 @@ import {
   type Web2ActivationHostPort,
   type Web2ActivationView,
 } from "./web2-activation-setup.ts";
+import type { CommunityCoinOwnerPort } from "../../../deploy/linux/community-coin-port.ts";
+import {
+  createWeb2CoinUpkeep,
+  type Web2CoinHoldRoots,
+  type Web2CoinReturnedFound,
+  type Web2CoinUpkeepOutcome,
+  type Web2CoinUpkeepView,
+} from "./web2-coin-upkeep.ts";
 import type { BackupCopy, PostRoom } from "../../../packages/community-media/room.ts";
 import { createPostingWallet, type WaitingSongs, type Web2PostingWalletView } from "./web2-posting-wallet.ts";
 import {
@@ -90,7 +98,7 @@ import type { D1Database as HostedD1Database } from "@cloudflare/workers-types";
 declare global {
   interface D1Database extends HostedD1Database {}
 }
-import { isAddress, type Hex } from "viem";
+import { isAddress, type Address, type Hex } from "viem";
 import {
   bytes32,
   canonical,
@@ -246,6 +254,8 @@ export interface Web2WizardView {
   postRoom?: PostRoom;
   /** When the last complete backup copy left this server. Present once publishing is live. */
   backupCopy?: BackupCopy;
+  /** Community coin upkeep view (pause/resume, holds, post-launch copy, return check). Present when the host has coin activities and publishing is live. */
+  coinUpkeep?: Web2CoinUpkeepView;
   /** Community-owned DNS verification state. Control proof and routing
    * observation are deliberately separate facts; null only where no DNS
    * module is configured. */
@@ -278,7 +288,8 @@ export type Web2ActionView = Web2WizardView & {
     | Web2StorageOutcome
     | Web2SpeechOutcome
     | Web2TelegramOutcome
-    | Web2EnsMirrorOutcome;
+    | Web2EnsMirrorOutcome
+    | Web2CoinUpkeepOutcome;
 };
 export interface Web2SetupInputs {
   /** Always a boolean on the installed service. Standalone adapters have no signed host. */
@@ -345,6 +356,18 @@ export interface Web2SetupInputs {
   postRoom?(): Promise<PostRoom>;
   /** When the last complete backup copy left this server. */
   backupCopy?(): Promise<BackupCopy>;
+  /** Host-side community coin owner port. Absent when no coin activities are enabled. */
+  coin?: CommunityCoinOwnerPort;
+  /** Host directories checked for active upgrade, restore, and return-in-progress holds. */
+  coinHoldRoots?: Web2CoinHoldRoots;
+  /** Checks locally whether any coin directory exists on disk so coin-free sites ask nothing. */
+  hasCoinStateOnDisk?(): Promise<boolean>;
+  /** Checks whether a live coin's public signer address is recorded in a complete backup copy. */
+  isLiveCoinCopied?(signerAddress: Address): Promise<boolean>;
+  /** On a returned server with non-live coin state, checks the chain before any new key is created. */
+  checkReturnedCoinLaunch?(): Promise<Web2CoinReturnedFound | null>;
+  /** Deadline in ms for coin upkeep reads (capped at 3 s). */
+  coinReadLimitMs?: number;
   /** Optional additive ENS listener mirror adapter (ordinary Web2 only). */
   ensMirror?: Web2EnsMirrorSetup;
   ensMirrorDown?: boolean;
@@ -969,6 +992,33 @@ export async function createWeb2Setup(
   async function refreshBackupCopy() {
     if (publishing.snapshot()?.live) backupCopy = await input.backupCopy?.();
   }
+  const coinUpkeep = input.coin
+    ? createWeb2CoinUpkeep({
+        coin: input.coin,
+        ...(input.coinHoldRoots ? { holdRoots: input.coinHoldRoots } : {}),
+        ...(input.returned ? { returned: true } : {}),
+        ...(input.hasCoinStateOnDisk ? { hasCoinStateOnDisk: input.hasCoinStateOnDisk } : {}),
+        ...(input.isLiveCoinCopied ? { isLiveCoinCopied: input.isLiveCoinCopied } : {}),
+        ...(input.backupCopy ? { backupCopy: input.backupCopy } : {}),
+        ...(input.checkReturnedCoinLaunch
+          ? { checkReturnedCoinLaunch: input.checkReturnedCoinLaunch }
+          : {}),
+        ...(input.coinReadLimitMs !== undefined ? { readLimitMs: input.coinReadLimitMs } : {}),
+      })
+    : null;
+  function triggerCoinUpkeepRefresh() {
+    if (coinUpkeep && publishing.snapshot()?.live) {
+      coinUpkeep.triggerRefresh();
+    }
+  }
+  async function refreshCoinUpkeep() {
+    if (coinUpkeep && publishing.snapshot()?.live) {
+      await coinUpkeep.refresh();
+    }
+  }
+  if (coinUpkeep && publishing.snapshot()?.live) {
+    coinUpkeep.triggerRefresh();
+  }
   const snapshotTimes = new WeakMap<Web2WizardView, number>();
   function snapshot(nowSeconds = clock()): Web2WizardView {
     const e = journal.prepared
@@ -1000,6 +1050,7 @@ export async function createWeb2Setup(
       ...(publishingView?.live && postingWallet?.snapshot() ? { postingWallet: postingWallet.snapshot()! } : {}),
       ...(publishingView?.live && room ? { postRoom: room } : {}),
       ...(publishingView?.live && backupCopy ? { backupCopy } : {}),
+      ...(publishingView?.live && coinUpkeep ? { coinUpkeep: coinUpkeep.snapshot() } : {}),
       dns: input.dns?.snapshot() ?? null,
       ensMirror:
         input.ensMirror && ensMirrorCache
@@ -2177,9 +2228,41 @@ export async function createWeb2Setup(
     }
     return snapshot();
   }
+  async function runCoinUpkeep(action: string, value: unknown): Promise<Web2ActionView> {
+    const body = object(structuredClone(value));
+    delete body.revision;
+    exact(body, []);
+    insist(coinUpkeep !== null, "coin_unavailable", 503);
+    let outcome: Web2CoinUpkeepOutcome;
+    if (action === "coin-delivery-pause") {
+      const result = await coinUpkeep.setPaused(true);
+      outcome = { action: "coin-delivery-pause", state: "paused", deliveryPaused: result.deliveryPaused };
+    } else if (action === "coin-delivery-resume") {
+      const result = await coinUpkeep.setPaused(false);
+      outcome = { action: "coin-delivery-resume", state: "resumed", deliveryPaused: result.deliveryPaused };
+    } else if (action === "coin-delivery-reconcile") {
+      const result = await coinUpkeep.reconcile();
+      outcome = { action: "coin-delivery-reconcile", state: "reconciled", ...result };
+    } else if (action === "coin-return-check") {
+      const result = await coinUpkeep.checkReturnLaunch();
+      outcome = { action: "coin-return-check", state: result.returnCheck, ...result };
+    } else {
+      throw new CommunityError("unknown_web2_action", 404);
+    }
+    return { ...snapshot(), outcome };
+  }
   const sendAction = (action: string, value: unknown) => {
     if (reopenRequired) return Promise.reject(new CommunityError("web2_original_unreadable", 503));
     if (action === "signing-preflight") return runSigningPreflight(value);
+    if (
+      action === "coin-delivery-pause" ||
+      action === "coin-delivery-resume" ||
+      action === "coin-delivery-reconcile" ||
+      action === "coin-return-check"
+    ) {
+      // Coin actions bypass setup's global busy lock and serialize in the coin service queue.
+      return runCoinUpkeep(action, value);
+    }
     if (busy)
       return Promise.reject(new CommunityError("web2_revision_changed", 409));
     const task = action === "installation-reselect" ? reselectInstallation(value) : action.startsWith("storage-")
@@ -2203,6 +2286,8 @@ export async function createWeb2Setup(
     refreshPostingWallet,
     refreshPostRoom,
     refreshBackupCopy,
+    triggerCoinUpkeepRefresh,
+    refreshCoinUpkeep,
     snapshotWithTime() {
       const serverTimeSeconds = clock();
       return { view: snapshot(serverTimeSeconds), serverTimeSeconds };

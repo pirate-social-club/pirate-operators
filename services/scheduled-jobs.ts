@@ -39,8 +39,10 @@ interface JobState {
   /** When the current code began and was last seen in this failure streak. */
   codeSince?: number;
   lastFailedAt?: number;
-  /** When an overdue backup was first confirmed in this failure streak. */
+  /** When an overdue or coin-missing backup was first confirmed in this failure streak. */
   overdueSince?: number;
+  /** Distinct reason when the latest backup does not yet include a live coin. */
+  overdueCode?: "backup_copy_coin_missing";
 }
 
 /** Codes only: a provider's own words can quote a request or signed bytes. */
@@ -104,7 +106,11 @@ export class ScheduledJobs {
         state.codeSince = startedAt;
       state.code = code;
       state.lastFailedAt = startedAt;
-      if (job === "backup_copy" && code === "backup_copy_overdue") state.overdueSince ??= startedAt;
+      if (job === "backup_copy" && (code === "backup_copy_overdue" || code === "backup_copy_coin_missing")) {
+        state.overdueSince ??= startedAt;
+        if (code === "backup_copy_coin_missing") state.overdueCode = code;
+        else delete state.overdueCode;
+      }
       const repeat = state.failures <= quick,
         slow = Math.min(longestMs, MINUTE_MS * 2 ** Math.min(20, state.failures - quick - 1));
       state.dueAt = now + (repeat ? QUICK_MS : slow - EARLY_MS);
@@ -124,6 +130,7 @@ export class ScheduledJobs {
     delete state.codeSince;
     delete state.lastFailedAt;
     delete state.overdueSince;
+    delete state.overdueCode;
     state.codes.clear();
     state.dueAt = startedAt + dueAgainMs;
     return [];
@@ -132,16 +139,19 @@ export class ScheduledJobs {
   /** What has been failing for longer than a moment, for the operator. */
   failing(): { job: MaintenanceJob; since: number; code?: string }[] {
     const now = this.now();
-    return [...this.states].flatMap(([job, { failures, since, code, codeSince, lastFailedAt, overdueSince }]) => {
+    return [...this.states].flatMap(([job, { failures, since, code, codeSince, lastFailedAt, overdueSince, overdueCode }]) => {
       if (!failures) return [];
       if (job === "backup_copy" && code === "backup_copy_unreadable") {
         const began = codeSince ?? since;
         if (lastFailedAt !== undefined && lastFailedAt - began >= BACKUP_CHECK_NOTICE_MS)
           return [{ job, since: began, code }];
-        return overdueSince !== undefined && now - since >= NOTICE_MS ? [{ job, since: overdueSince }] : [];
+        return overdueSince !== undefined && now - since >= NOTICE_MS
+          ? [{ job, since: overdueSince, ...(overdueCode ? { code: overdueCode } : {}) }]
+          : [];
       }
       if (now - since < NOTICE_MS) return [];
-      if (job === "backup_copy" && overdueSince !== undefined) return [{ job, since: overdueSince }];
+      if (job === "backup_copy" && overdueSince !== undefined)
+        return [{ job, since: overdueSince, ...(overdueCode ? { code: overdueCode } : {}) }];
       // Only here does the notice say why: the words that stay are a member's,
       // the live writer's disk is full, or upload room is low before posting stops.
       return [{ job, since, ...((job === "practice_cleanup" || (job === "live_storage" && code === "live_disk_full") || (job === "media_space" && code === "post_room_low")) && { code }) }];
