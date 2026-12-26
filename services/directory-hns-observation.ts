@@ -37,7 +37,13 @@ function validDs(ds: HnsParentDsRecord): boolean {
 async function corroborateParent(source: HnsObservationSource, request: HnsObservationRequest) {
   try {
     const [parent, reply] = await Promise.all([
-      source.observeParent(request.tld), source.readIndependent(request),
+      source.observeParent(request.tld),
+      source.readIndependent(request).then(reply => {
+        // A slower parent read must not make a future-dated reply valid.
+        const receivedAtMs = Date.now();
+        return reply && reply.observedAtMs <= receivedAtMs && receivedAtMs < request.deadlineMs
+          ? reply : undefined;
+      }),
     ]);
     const now = Date.now();
     if (!reply || reply.request !== request || !Number.isSafeInteger(reply.observedAtMs) ||
