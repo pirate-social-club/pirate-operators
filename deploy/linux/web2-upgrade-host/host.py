@@ -22,6 +22,7 @@ from machine import Machine
 GIB = 1024 ** 3
 UPDATE_WAIT = {False: 1800, True: 300}  # Seconds for an update of the server, less if the site is down.
 SITE_WAIT = 300  # Seconds until a started site must answer.
+STOP_WAIT = 310  # Seconds until a stopping unit must settle, past terminate's TimeoutStopSec=300.
 PAGE = "web2-upgrade-approval-cli.ts"  # The release's own page, and the only way in for the owner.
 WRITER_FILES = ("bee-proxy.mjs", "viewer-pieces.mjs", "install-writer.py", "one_server.py", "writer_binding.py")
 WRITER_LIB, WRITER_ETC, WRITER_STATE = Path("/opt/pirate-writer"), Path("/etc/pirate-writer"), Path("/var/lib/pirate-writer-setup")
@@ -355,6 +356,20 @@ class Host(Machine):
 
     def active(self, unit):
         return self.show(unit, "ActiveState") in ("active", "activating", "reloading", "deactivating")
+
+    def settled_active(self, unit):
+        """True if the unit is settled active, False if settled down, None if
+        still changing after STOP_WAIT or in an unrecognized state."""
+        deadline = time.monotonic() + STOP_WAIT
+        while True:
+            state = self.show(unit, "ActiveState")
+            if state in ("active", "reloading"):
+                return True
+            if state in ("inactive", "failed"):
+                return False
+            if state not in ("deactivating", "activating") or time.monotonic() >= deadline:
+                return None
+            time.sleep(1)
 
     def enabled(self, unit):
         """Whether a boot could start the unit. An unknown answer counts as yes."""
