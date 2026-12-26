@@ -516,6 +516,101 @@ test("mixed feeds keep valid songs in order and reject identity or origin drift"
   );
 });
 
+test("listener model loads songs and refuses bad audio addresses when URL.canParse is missing", async () => {
+  const descriptor = Object.getOwnPropertyDescriptor(URL, "canParse");
+  delete (URL as { canParse?: unknown }).canParse;
+  try {
+    assert.equal((URL as { canParse?: unknown }).canParse, undefined);
+    const config = parseListenerConfig({
+      schema: "pirate.listener-entrance-config/1",
+      canonicalOrigin,
+      expectedCommunityId: communityId,
+    });
+    const validId = postId;
+    const badSyntaxId = "0x" + "8".repeat(64);
+    const foreignId = "0x" + "9".repeat(64);
+    const makeSong = (id: string, audioUrl: string) => ({
+      manifest: {
+        schema: "pirate.community-post/4",
+        postId: id,
+        authorId,
+        title: "Track",
+        language: "en",
+        rating: "general",
+      },
+      audioUrl,
+      transactionHash: "0x" + "7".repeat(64),
+    });
+
+    assert.throws(() =>
+      canonicalAudioUrl(canonicalOrigin, badSyntaxId, "https://["),
+    );
+
+    const snapshot = await fetchListenerCommunity(config, async (input) => {
+      const url = new URL(String(input));
+      if (url.pathname === "/.well-known/pirate-client.json") {
+        return Response.json({
+          schema: "pirate.community-client-config/1",
+          communityId,
+          canonicalOrigin,
+          apiBase: "/api",
+          protocolVersions: [1],
+          defaultLanguage: "en",
+          supportedLanguages: ["en"],
+          mirrors: [],
+        });
+      }
+      if (url.pathname === "/api/public/community") {
+        return Response.json({
+          communityId,
+          name: "Music Club",
+          description: "Songs",
+        });
+      }
+      if (url.pathname === "/api/feed") {
+        return Response.json({
+          schema: "pirate.community-feed/1",
+          communityId,
+          posts: [
+            makeSong(validId, `/api/public/posts/${validId}/audio`),
+            makeSong(badSyntaxId, "https://["),
+            makeSong(
+              foreignId,
+              `https://outside.invalid/api/public/posts/${foreignId}/audio`,
+            ),
+            makeSong(
+              foreignId,
+              `//outside.invalid/api/public/posts/${foreignId}/audio`,
+            ),
+          ],
+        });
+      }
+      if (url.pathname === "/api/public/authors") {
+        return Response.json({
+          schema: "pirate.community-profile-list/1",
+          communityId,
+          profiles: [],
+        });
+      }
+      throw new Error(`unexpected fetch: ${url}`);
+    });
+
+    assert.equal(snapshot.feed.posts.length, 1);
+    assert.equal(snapshot.feed.posts[0]?.manifest.postId, validId);
+    assert.equal(
+      snapshot.feed.posts[0]?.audioUrl,
+      `${canonicalOrigin}/api/public/posts/${validId}/audio`,
+    );
+    assert.deepEqual(
+      snapshot.rows.map((song) => song?.manifest.postId ?? null),
+      [validId, null, null, null],
+    );
+  } finally {
+    if (descriptor) Object.defineProperty(URL, "canParse", descriptor);
+    else delete (URL as { canParse?: unknown }).canParse;
+  }
+});
+
 test("listener model preserves artist across feed, older pages and linked songs while keeping missing artist optional", async () => {
   const config = parseListenerConfig({
     schema: "pirate.listener-entrance-config/1",

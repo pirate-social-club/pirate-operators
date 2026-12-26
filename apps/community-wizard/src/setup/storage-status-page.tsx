@@ -3,12 +3,13 @@
 // storage detour to replace the key. No secret value is shown.
 import { Show } from "solid-js";
 import { Button } from "../design-system.ts";
-import type { Web2MediaStorageView } from "../../server/web2-storage-setup.ts";
-import { SetupAlert, SetupErrorCode, SetupHeading, SetupShell } from "./setup-shell.tsx";
+import type { StorageDeclineReason, Web2MediaStorageView } from "../../server/web2-storage-setup.ts";
+import { isArabic, SetupAlert, SetupErrorCode, SetupHeading, SetupShell } from "./setup-shell.tsx";
 import { storageRowStatus } from "./storage-status.ts";
 
 export interface StorageStatusPageProps {
   media: Web2MediaStorageView;
+  reason?: StorageDeclineReason;
   busy?: boolean;
   checking?: boolean;
   error?: { message: string; code?: string };
@@ -18,9 +19,12 @@ export interface StorageStatusPageProps {
 }
 
 export function StorageStatusPage(props: StorageStatusPageProps) {
-  const status = () => storageRowStatus(props.media);
+  const status = () => storageRowStatus(props.media, props.reason, isArabic());
   /** Only another key helps then. */
-  const refused = () => props.media.state === "saved" && props.media.observation?.outcome === "declined";
+  const refused = () =>
+    props.media.state === "saved" &&
+    props.media.observation?.outcome === "declined" &&
+    props.reason !== "plan-full";
   const disabled = () => Boolean(props.busy || props.checking);
   return (
     <SetupShell>

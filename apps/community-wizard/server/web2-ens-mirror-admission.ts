@@ -391,7 +391,10 @@ export function createOriginMirrorAdmissionVerifier(input: {
             method: "GET",
             redirect: "manual",
             cache: "no-store",
-            headers: { Accept: "application/json" },
+            headers: {
+              Accept: "application/json",
+              "X-Pirate-Ens-Mirror": "1",
+            },
             signal: AbortSignal.timeout(timeoutMs),
           },
         );

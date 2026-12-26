@@ -287,6 +287,21 @@ export class RewardStore {
     ).all<{ credit_id: string; amount_atomic: string; ready_at: number }>();
     return rows.results;
   }
+  /** Claimed prizes still waiting for payment, newest first. */
+  async claimedUnpaid(limit: number) {
+    const rows = await this.statement(
+      `SELECT c.credit_id,c.amount_atomic,COALESCE(o.settled_at,o.cutoff_at) AS ready_at
+      FROM reward_credits c
+      JOIN reward_offers o ON o.program_id=c.program_id AND o.offer_id=c.offer_id
+      LEFT JOIN reward_payments p ON p.payment_id=c.payment_id
+      WHERE c.program_id=? AND c.claim_state='accepted' AND c.paid_atomic='0' AND c.amount_atomic<>'0'
+        AND o.state='settled' AND (p.state IS NULL OR p.state<>'confirmed')
+      ORDER BY ready_at DESC,c.credit_id LIMIT ?`,
+      this.program,
+      limit,
+    ).all<{ credit_id: string; amount_atomic: string; ready_at: number }>();
+    return rows.results;
+  }
   creditView(row: CreditRow, now: number = Date.now()): RewardCredit {
     const status: RewardCredit["claim"]["status"] = isRewardCreditExpired(
       row.claim_state,

@@ -3,6 +3,7 @@ import { earlierQuicknetPublisher, requireQuicknetAuthority } from "./quicknet-o
 import { publicReport } from "../packages/community/public-report.ts";
 import {
   isRetryableMediaRenderError,
+  MAX_MEDIA_BYTES,
   MediaError,
   mediaRetryDelaySeconds,
 } from "../packages/community-media/validation.ts";
@@ -2534,6 +2535,9 @@ async function communityFetchBusiness(
               return typeof refusedAt === "number" && Number.isSafeInteger(refusedAt) ? refusedAt : null;
             }
           : undefined,
+        storagePlanFull: env.COMMUNITY_PIN_SERVICE
+          ? async () => (await readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin))?.storagePlanFullAt ?? null
+          : undefined,
         // While the chain cannot be read, its last known owner is still told so.
         controller: async () => (await configuration().catch((error: unknown) => {
           const controller = lastController.get(context.communityId);
@@ -3089,6 +3093,31 @@ async function communityFetchBusiness(
       : undefined;
     if (kept && (url.pathname === "/api/feed" || url.pathname === "/api/public/community"))
       songs = await publicSongFeed({ ...kept, db: env.DB });
+    // Unattended .eth IPNS renewal checks its own running page over loopback
+    // TLS through Caddy. Serve client bootstrap from the verified signed
+    // deployment and configured mirrors without reading the chain so a chain
+    // outage cannot let the .eth page expire, while keeping all mirror, origin,
+    // communityId and active-refusal checks intact.
+    if (
+      web2 &&
+      localSetup &&
+      request.method === "GET" &&
+      url.pathname === "/.well-known/pirate-client.json" &&
+      request.headers.get("X-Pirate-Ens-Mirror") === "1"
+    ) {
+      insist(!store?.refused(`configuration:${context.communityId}`), "community_configuration_changed", 503);
+      const boot: CommunityClientConfig = {
+        schema: "pirate.community-client-config/1",
+        communityId: deployment.directoryProfile.communityId,
+        canonicalOrigin: deployment.origin,
+        apiBase: "/api",
+        protocolVersions: [1],
+        defaultLanguage: "en",
+        supportedLanguages: ["en"],
+        mirrors: configuredMirrors(env.COMMUNITY_MIRRORS_JSON),
+      };
+      return reply(boot);
+    }
     config =
       keptAudio?.config ??
       songs?.config ??
@@ -4200,6 +4229,55 @@ async function cleanOwnRecords(
     ] : []),
   ])).flat();
 }
+/** Host checks that need no chain read (disk, Live storage, .eth renewal and
+ * backup copies), so they keep running and alerting the owner even while the
+ * chain cannot be read. */
+async function checkWeb2HostStatus(
+  env: CommunityEnv,
+  deployment: CommunityDeploymentProfile,
+  ports: CommunityDependencies,
+  config: CommunityConfig | undefined,
+  provided: CommunityDependencies | undefined,
+  run: ScheduledJobs["run"],
+) {
+  return (await Promise.all([
+    // Not work of its own: it fails while uploads are refused for want of space,
+    // so the operator hears of it as of any other fault.
+    run("media_space", async () => {
+      const room = await settledMediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin);
+      // Songs need room on every site, also on one without Dance.
+      await requireSongRoom(async () => room);
+      if (config) {
+        // Why there is no runtime is told by the job above, not as a full disk.
+        const runtime = await web2DanceRuntime(env, deployment, ports, config, provided).catch(() => null);
+        await runtime?.requireSpace();
+      } else if (
+        communityPrivatePractice(env, deployment)?.activities.dance &&
+        (provided?.privateDance || hasWeb2PrivateDanceV2Bindings(env))
+      ) {
+        insist(
+          await new MediaRepository(env.DB, deployment.directoryProfile.communityId)
+            .hasSpace(MAX_MEDIA_BYTES, { room }),
+          "media_capacity_full",
+          503,
+        );
+      }
+      insist(await hasMediaRoom(async () => room, POST_ROOM_LOW), "post_room_low", 503);
+    }, () => ({ quick: 0, longestMs: 60_000 })),
+    run("live_storage", () => requireLiveWriter(env, deployment.origin), () => ({ quick: 0, longestMs: 60_000 })),
+    // The host renews the page at the .eth name and says when that has failed for two days.
+    run("ens_page", async () =>
+      insist(!(await readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin))?.ensOverdue, "ens_page_not_renewed", 503),
+      () => ({ quick: 0, longestMs: 60_000 })),
+    // The host notes each complete backup copy and says when none has left for two days.
+    run("backup_copy", async () => {
+      if (!env.COMMUNITY_PIN_SERVICE) return;
+      const disk = await readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin, 10_000);
+      insist(disk, "backup_copy_unreadable", 503);
+      insist(!disk.copyOverdue, "backup_copy_overdue", 503);
+    }, () => ({ quick: 0, longestMs: 60_000 })),
+  ])).flat();
+}
 /** Each part stands alone: what fails or waits in one holds up no other. */
 async function maintainWeb2Community(
   env: CommunityEnv,
@@ -4255,29 +4333,7 @@ async function maintainWeb2Community(
   // publisher nonces. Await every part before reporting failures to the
   // persistent scheduler.
   const parts = await Promise.all([
-    // Not work of its own: it fails while uploads are refused for want of space,
-    // so the operator hears of it as of any other fault.
-    run("media_space", async () => {
-      const room = await settledMediaRoom(env.COMMUNITY_PIN_SERVICE, deployment.origin);
-      // Songs need room on every site, also on one without Dance.
-      await requireSongRoom(async () => room);
-      // Why there is no runtime is told by the job above, not as a full disk.
-      const runtime = await web2DanceRuntime(env, deployment, ports, config, provided).catch(() => null);
-      await runtime?.requireSpace();
-      insist(await hasMediaRoom(async () => room, POST_ROOM_LOW), "post_room_low", 503);
-    }, () => ({ quick: 0, longestMs: 60_000 })),
-    run("live_storage", () => requireLiveWriter(env, deployment.origin), () => ({ quick: 0, longestMs: 60_000 })),
-    // The host renews the page at the .eth name and says when that has failed for two days.
-    run("ens_page", async () =>
-      insist(!(await readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin))?.ensOverdue, "ens_page_not_renewed", 503),
-      () => ({ quick: 0, longestMs: 60_000 })),
-    // The host notes each complete backup copy and says when none has left for two days.
-    run("backup_copy", async () => {
-      if (!env.COMMUNITY_PIN_SERVICE) return;
-      const disk = await readMediaDisk(env.COMMUNITY_PIN_SERVICE, deployment.origin, 10_000);
-      insist(disk, "backup_copy_unreadable", 503);
-      insist(!disk.copyOverdue, "backup_copy_overdue", 503);
-    }, () => ({ quick: 0, longestMs: 60_000 })),
+    checkWeb2HostStatus(env, deployment, ports, config, provided, run),
     (async () => [
       ...await nonces, // Later sends and removals must wait for nonce reconciliation.
       ...(await Promise.all([
@@ -4346,7 +4402,13 @@ export async function communityScheduled(
         read.app.origin === deployment.origin, "community_configuration_changed", 503);
       config = read;
     }, () => urgent, 0);
-    if (!config) return report([...authority, ...await cleanOwnRecords(env, deployment, ports, run)]);
+    if (!config) {
+      const [hostChecks, cleaned] = await Promise.all([
+        checkWeb2HostStatus(env, deployment, ports, undefined, provided, run),
+        cleanOwnRecords(env, deployment, ports, run),
+      ]);
+      return report([...authority, ...hostChecks, ...cleaned]);
+    }
     const now = ports.now?.() ?? env.PUBLIC_RESULTS?.now() ?? Date.now();
     const lastKaraokeCheck = jobs ? karaokeRevisionChecks.get(jobs) : undefined;
     const karaokeSyncIdle =
@@ -4737,7 +4799,9 @@ function isInternalProbe(request: Request, pathname: string, env: CommunityEnv) 
   if (env.LIVE_WAIT_UNTIL && !attended(env.LIVE_WAIT_UNTIL)) return true;
   if (
     request.headers.has("X-Pirate-Setup-Nonce") ||
-    request.headers.has("X-Pirate-Setup-Revision")
+    request.headers.has("X-Pirate-Setup-Revision") ||
+    (request.headers.get("X-Pirate-Setup-Peer") === "loopback" &&
+      request.headers.get("X-Pirate-Ens-Mirror") === "1")
   )
     return true;
   return (

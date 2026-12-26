@@ -6,13 +6,13 @@ import { Button, IconCaretRight, IconCheckCircle, IconGlobe, Spinner, cn } from 
 import { HandshakeLogo } from "./setup-marks.tsx";
 import {
   CopyButton,
+  isArabic,
   SetupAction,
   SetupField,
   SetupHeading,
   SetupKeyForm,
   SetupRow,
   SetupShell,
-  isArabic,
 } from "./setup-shell.tsx";
 
 interface FieldPageProps {
@@ -356,12 +356,22 @@ const STORAGE_ERRORS = {
   empty: "Enter a key.",
   "not-saved": "Not saved. Enter the key again.",
   rejected: "That key didn’t work. Copy it again.",
+  "plan-full": "This storage plan is full. Raise the plan in the same Filebase account.",
+  "bucket-refused": "Filebase refused this bucket. Check in Filebase that it still exists and is active.",
   "other-bucket": "That key can’t see your community’s files. Use a key of the same bucket as before. If the old storage is gone, use this one: songs that aren’t posted yet then have to start again.",
   unreachable: "Couldn’t reach Filebase. Try again.",
   unreadable: "Couldn’t check your current storage key. Try again.",
   "saved-unchecked": "Key saved. Couldn’t reach Filebase.",
   "missing-config": "Key saved. Community files aren’t confirmed in this storage yet.",
 } as const;
+
+const STORAGE_ERRORS_AR: Partial<Record<keyof typeof STORAGE_ERRORS, string>> = {
+  "plan-full": "خطة التخزين ممتلئة. ارفع الخطة في نفس حساب Filebase.",
+  "bucket-refused": "رفض Filebase هذا المخزن. تحقّق في Filebase من أنه ما زال موجودًا ونشطًا.",
+};
+
+const storageErrorText = (error: keyof typeof STORAGE_ERRORS) =>
+  (isArabic() && STORAGE_ERRORS_AR[error]) || STORAGE_ERRORS[error];
 
 export function StoragePage(
   props: FieldPageProps & {
@@ -393,7 +403,7 @@ export function StoragePage(
     restoreTriggerFocus = true;
     setConfirmingGone(false);
   };
-  const inField = () => ["empty", "not-saved", "rejected", "other-bucket"].includes(props.error ?? "");
+  const inField = () => ["empty", "not-saved", "rejected", "plan-full", "bucket-refused", "other-bucket"].includes(props.error ?? "");
   return (
     <SetupShell step="storage">
       <Show
@@ -410,7 +420,7 @@ export function StoragePage(
               inField()
                 ? props.error === "other-bucket" && props.bucket
                   ? `This site’s files are in ${props.bucket}. Use a key for that bucket.`
-                  : STORAGE_ERRORS[props.error!]
+                  : storageErrorText(props.error!)
                 : undefined
             }
             label="Filebase key"
