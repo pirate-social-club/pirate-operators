@@ -1246,8 +1246,10 @@ test("delivery to checked wallet: on-demand, daily ceiling, pause/upgrade hold, 
 
   // Advance 1 day (day 4, ceiling resets) and run communityScheduled -> triggers
   // /v1/delivery/run non-blockingly and delivers to checked wallets!
+  // Ledger.inTurn() serves Member 2 first (never paid yet -> gets all 1000) and
+  // Member 1 second (already got 2500 earlier -> gets 1500 to 4000, 600 waits).
   f.world.advanceDays(1);
-  f.world.ceiling = 2500; // Member 1 needs 2100, Member 2 needs 1000 (400 fits, 600 waits)
+  f.world.ceiling = 2500;
   await communityScheduled(f.env, f.ports);
   for (let i = 0; i < 40; i++) {
     await new Promise((r) => setTimeout(r, 20));
@@ -1257,11 +1259,11 @@ test("delivery to checked wallet: on-demand, daily ceiling, pause/upgrade hold, 
   const afterSweep1 = await f.service.owner.read();
   assert.ok(afterSweep1.lastDelivery !== null);
   assert.equal(afterSweep1.lastDelivery.waitingCount, 1);
-  assert.equal(f.world.held_.get(MEMBER_1), 4600);
-  assert.equal(f.world.held_.get(MEMBER_2), 400);
+  assert.equal(f.world.held_.get(MEMBER_2), 1000);
+  assert.equal(f.world.held_.get(MEMBER_1), 4000);
 
   // Because waitingCount > 0, the next scheduled sweep is due in 1 day (daily retry),
-  // NOT 7 days! Advance 1 day (day 5) -> communityScheduled delivers Member 2's remaining 600!
+  // NOT 7 days! Advance 1 day (day 5) -> communityScheduled delivers Member 1's remaining 600!
   f.world.advanceDays(1);
   await communityScheduled(f.env, f.ports);
   for (let i = 0; i < 40; i++) {
@@ -1271,6 +1273,7 @@ test("delivery to checked wallet: on-demand, daily ceiling, pause/upgrade hold, 
   }
   const afterSweep2 = await f.service.owner.read();
   assert.equal(afterSweep2.lastDelivery?.waitingCount, 0);
+  assert.equal(f.world.held_.get(MEMBER_1), 4600);
   assert.equal(f.world.held_.get(MEMBER_2), 1000);
 
   // With waitingCount === 0, the schedule reverts to weekly (7 days): earning
