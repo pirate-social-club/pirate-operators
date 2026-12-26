@@ -28,11 +28,20 @@ function publicRead(path: string) {
 
 /** Only member service calls enter here. Never rewrite navigation, code,
  * provider requests or a URL supplied by a response. */
-export async function memberFetch(
+export function memberFetch(
   path: string,
   init: RequestInit = {},
-  transport: typeof fetch = fetch,
+  transport?: typeof fetch,
 ): Promise<Response> {
+  try {
+    // An async wrapper would delay the first body read even for a settled response.
+    return sendMemberRequest(path, init, transport);
+  } catch (error) {
+    return Promise.reject(error);
+  }
+}
+
+function sendMemberRequest(path: string, init: RequestInit, transport = fetch) {
   if ((path !== client && path !== identity && !path.startsWith("/api/")) || /[\\\x00-\x1f#]/.test(path))
     throw new Error("Invalid community service path");
   if (!publicService)
