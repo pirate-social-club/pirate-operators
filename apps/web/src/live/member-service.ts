@@ -15,6 +15,18 @@ function publicOrigin() {
 }
 export const publicService = publicOrigin();
 
+// Both entry points use the first script's pair. A reply from the selected
+// service can never supply the identity that the page expects it to serve.
+function expectedCommunity(): string | null {
+  if (!publicService) return null;
+  const reads = (globalThis as { pirateEarlyReads?: EarlyReads }).pirateEarlyReads;
+  const value = reads instanceof Map && Object.hasOwn(reads, "publicService")
+    ? reads.expectedCommunityId
+    : document.documentElement.getAttribute("data-community-id");
+  return value && /^0x[0-9a-f]{64}$/.test(value) ? value : null;
+}
+export const expectedCommunityId = expectedCommunity();
+
 const client = "/.well-known/pirate-client.json";
 const identity = "/.well-known/pirate-community.json";
 const publicReads = new Set([

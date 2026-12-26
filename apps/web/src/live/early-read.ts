@@ -8,7 +8,10 @@ export type EarlyReads = Map<
     /** Not sent yet: it waits for the community's settings. */
     waits?: boolean;
   }
-> & { readonly publicService?: string | null };
+> & {
+  readonly publicService?: string | null;
+  readonly expectedCommunityId?: string | null;
+};
 const page = globalThis as { pirateEarlyReads?: EarlyReads };
 const OWNER = "/api/profile/owner";
 type Named = { csrf?: unknown; authorId?: unknown; mossAddress?: unknown } | null;
