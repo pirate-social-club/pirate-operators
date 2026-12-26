@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
+import { once } from "node:events";
+import { createServer } from "node:net";
 import { setTimeout as delay } from "node:timers/promises";
 import { Effect } from "effect";
-import { BaseError, ContractFunctionExecutionError, HttpRequestError, TimeoutError } from "viem";
+import { BaseError, ContractFunctionExecutionError, createPublicClient, http, HttpRequestError, TimeoutError, zeroAddress } from "viem";
 import { isSharedConfiguration } from "../packages/community/config-manifest.ts";
 import { canonical, CommunityError, hashJson } from "../packages/community/common.ts";
 import { publicationStep } from "../packages/community/publication.ts";
@@ -447,6 +449,45 @@ test("an answer conflict never repeats the same reservation or answer", { timeou
   } finally { stop.abort(); await site; }
 });
 
+// Capture real Node fetch and viem failures before song() blocks fetch.
+// Loopback is the only interface in the hosted root test network.
+async function interruptedRead(t: TestContext, contract: boolean, reset = true) {
+  let cuts = 0;
+  const listener = createServer(socket => {
+    socket.once("data", () => {
+      cuts++;
+      if (reset) socket.resetAndDestroy();
+      else socket.destroy();
+    });
+  }).listen(0, "localhost");
+  await once(listener, "listening");
+  try {
+    const address = listener.address();
+    assert.ok(address && typeof address !== "string");
+    const client = createPublicClient({
+      transport: http("http://localhost:" + address.port, { retryCount: 0, timeout: 3_000 }),
+    });
+    const failure = await (contract ? client.readContract({
+      address: zeroAddress, functionName: "configuration",
+      abi: [{ type: "function", name: "configuration", stateMutability: "view", inputs: [], outputs: [{ type: "uint256" }] }],
+    }) : client.getChainId()).then(() => assert.fail("received a response"), (error: unknown) => error);
+    assert.equal(cuts, 1);
+    assert.ok(failure instanceof BaseError);
+    const transport = failure.walk(error => error instanceof HttpRequestError);
+    assert.ok(transport instanceof HttpRequestError);
+    assert.equal(transport.status, undefined);
+    assert.ok(transport.cause instanceof TypeError);
+    const socket = transport.cause.cause;
+    assert.ok(socket instanceof Error && "code" in socket);
+    t.diagnostic(JSON.stringify({ cut: failure.name, reset, socketCode: socket.code, cuts,
+      cause: failure.cause instanceof Error ? failure.cause.name : undefined }));
+    assert.ok(contract ? failure instanceof ContractFunctionExecutionError : failure instanceof HttpRequestError);
+    return failure;
+  } finally {
+    await new Promise<void>(resolve => listener.close(() => resolve()));
+  }
+}
+
 function contractReadFailure(cause: BaseError) {
   return new ContractFunctionExecutionError(cause, {
     abi: [{ type: "function", name: "configuration", stateMutability: "view", inputs: [], outputs: [] }],
@@ -454,10 +495,14 @@ function contractReadFailure(cause: BaseError) {
   });
 }
 
-for (const [phase, wrapped] of [["startup", false], ["claim", false], ["startup", true], ["claim", true]] as const) {
-  const label = wrapped ? " after a dropped connection or wrapped failure" : "";
+for (const [phase, wrapped] of [["startup", false], ["claim", false], ["startup", true], ["claim", true],
+  ["startup", "socket"], ["claim", "socket"]] as const) {
+  const label = wrapped === "socket" ? " after a loopback reset" : wrapped ? " after a dropped connection or wrapped failure" : "";
   test("viem transport failures at " + phase + label + " require backoff and fresh authority before reservation",
     { timeout: 45_000 }, async t => {
+      const cuts = wrapped === "socket" ? [
+        await interruptedRead(t, phase === "claim"), await interruptedRead(t, phase === "claim", false),
+      ] : undefined;
       const f = await song(t, { named: true });
       const worker = await workerMailbox(t, f.service, f, 2_000);
       const ports = f.host.ports.catalog!, stop = new AbortController();
@@ -466,10 +511,9 @@ for (const [phase, wrapped] of [["startup", false], ["claim", false], ["startup"
       const timeout = new TimeoutError({ url, body: {} });
       const dropped = new HttpRequestError({ url, cause: new TypeError("fetch failed") });
       const failures = phase === "startup" ? [unavailable, timeout] : [timeout, unavailable];
-      const faults = wrapped
-        ? phase === "startup" ? [dropped, contractReadFailure(unavailable)]
-          : [contractReadFailure(dropped), contractReadFailure(timeout)]
-        : failures;
+      const wrappedFailures = phase === "startup" ? [dropped, contractReadFailure(unavailable)]
+        : [contractReadFailure(dropped), contractReadFailure(timeout)];
+      const faults = cuts ?? (wrapped ? wrappedFailures : failures);
       const attempts: number[] = [], generations: number[] = [], answers: number[] = [];
       let confirmed = -1, reservations = 0;
       const wire = await signCanonicalRequest(f.inputs.signer, f.host.configuration, "authorize",
@@ -536,6 +580,11 @@ test("permanent viem refusals and malformed configuration reads stop before poll
     new HttpRequestError({ url, status: 200, cause: new SyntaxError("invalid response") }),
     new BaseError("unexpected reader failure"), new SyntaxError("invalid configuration"),
     new HttpRequestError({ url }),
+    new HttpRequestError({ url, cause: new DOMException("interrupted", "AbortError") }),
+    new HttpRequestError({ url, cause: new TypeError("fetch failed", { cause: new Error("ECONNRESET") }) }),
+    contractReadFailure(new HttpRequestError({ url, cause: new TypeError("fetch failed", {
+      cause: Object.assign(new Error("bad configuration"), { code: "ERR_INVALID_URL" }),
+    }) })),
     contractReadFailure(new HttpRequestError({ url, status: 403, cause: new TimeoutError({ url, body: {} }) })),
     contractReadFailure(new HttpRequestError({ url, status: 200, cause: new TypeError("invalid response") })),
     contractReadFailure(new HttpRequestError({ url, cause: new SyntaxError("invalid response") })),
@@ -575,4 +624,51 @@ test("stopping during wrapped configuration backoff does not start a poll", { ti
     assert.equal(reads, 4);
     assert.equal(sends, 0);
   } finally { stop.abort(); await site; }
+});
+
+test("a fresh configuration mismatch ends recovery before a poll", { timeout: 30_000 }, async t => {
+  const f = await song(t, { named: true });
+  const worker = await workerMailbox(t, f.service, f);
+  let reads = 0, sends = 0;
+  await assert.rejects(runRecognitionCollector({ ...f.host.ports.catalog!, async currentConfiguration() {
+    if (++reads === 1) throw contractReadFailure(new TimeoutError({ url: "https://registry.invalid", body: {} }));
+    return { ...f.host.configuration, installationId: hashJson("replaced") };
+  } }, worker.selection, async request => {
+    sends++;
+    return worker.send(request);
+  }, AbortSignal.timeout(3_000)), { code: "collector_installation_changed" });
+  assert.equal(reads, 2);
+  assert.equal(sends, 0);
+});
+
+test("a disconnected configuration read after reservation cannot retry dispatch", { timeout: 30_000 }, async t => {
+  const failure = await interruptedRead(t, true);
+  const f = await song(t, { named: true });
+  const ports = f.host.ports.catalog!, worker = await workerMailbox(t, f.service, f);
+  const wire = await signCanonicalRequest(f.inputs.signer, f.host.configuration, "authorize",
+    { source: f.intent, operationId: originalOperationId(reservationId(f.intent)) });
+  let reservations = 0, answers = 0;
+  const question = worker.ask(wire, 8_000);
+  try {
+    await assert.rejects(runRecognitionCollector({ ...ports,
+      async currentConfiguration() {
+        if (reservations) throw failure;
+        return ports.currentConfiguration();
+      },
+      async authorizeRecognition(id, hash) {
+        const window = await ports.authorizeRecognition(id, hash);
+        reservations++;
+        return window;
+      },
+    }, worker.selection, async request => {
+      if (new URL(request.url).pathname.split("/")[4] === "answer") answers++;
+      return worker.send(request);
+    }, AbortSignal.timeout(6_000)), e => e === failure);
+    assert.equal(reservations, 1);
+    assert.equal(answers, 0);
+    assert.equal((await rows(f.host.community.db, "spending_reservations")).length, 1);
+  } finally {
+    await worker.cancel(wire);
+    await question;
+  }
 });
