@@ -252,7 +252,7 @@ export function SignInSheet(props: SignInSheetProps) {
             class="mt-6 w-full shrink-0"
             size="lg"
             {...(state() === "failed" ? liveStatusLocaleAttrs(locale()) : {})}
-            aria-disabled={props.rechecking}
+            aria-disabled={props.rechecking ? "true" : undefined}
             onClick={() => {
               if (props.rechecking) return;
               if (retries()) props.onRetry?.();
