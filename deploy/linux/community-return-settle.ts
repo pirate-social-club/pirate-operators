@@ -93,11 +93,10 @@ export function settleTelegram(file: string, now = Date.now()) {
     const messages = set("outbox", `'$.state','cancelled',${reason},'$.resolvedAt',:now`,
       "IN ('pending','sending') OR (" + rows("outbox") + " AND json_extract(value,'$.state')='unknown' AND COALESCE(json_extract(value,'$.unrecoverable'),0)=0)");
     const updates = set("update", `'$.state','failed',${reason},'$.failedAt',:now`, "IN ('queued','processing')");
-    const recordings = set("speech-job", `'$.state','cancelled',${reason},'$.finishedAt',:now`,
-      "NOT IN ('refused','applied','cancelled')");
-    // The copy can fall between a final refusal and its application to the
-    // guest lesson. Release both locks together and keep the refusal itself.
-    const refused = db.prepare(`SELECT trial.key AS lesson, pending.key AS pending
+    // The copy can fall between a guest outcome and its application. Remember
+    // exactly which attempt matched both locks before retiring the queues.
+    const outcomes = db.prepare(`SELECT trial.key AS lesson, pending.key AS pending,
+        json_extract(job.value,'$.id') AS id, json_extract(job.value,'$.state') AS state
       FROM (SELECT key,value FROM telegram_journal WHERE ${rows("lesson-pending")}) pending
       JOIN telegram_journal trial ON trial.key='trial:'||substr(pending.key,length('lesson-pending:')+1)
       JOIN telegram_journal job ON job.key='speech-job:'||json_extract(pending.value,'$')
@@ -105,14 +104,25 @@ export function settleTelegram(file: string, now = Date.now()) {
         AND json_extract(trial.value,'$.state.currentAttemptId')=json_extract(pending.value,'$')
         AND json_extract(job.value,'$.id')=json_extract(pending.value,'$')
         AND json_extract(job.value,'$.lessonId')=json_extract(trial.value,'$.id')
-        AND json_extract(job.value,'$.mode')='trial' AND json_extract(job.value,'$.state')='refused'
-        AND COALESCE(json_extract(job.value,'$.resolution.state'),'refused')='refused'`).all();
+        AND json_extract(job.value,'$.mode')='trial'
+        AND (json_extract(job.value,'$.state')='assessed' OR
+          (json_extract(job.value,'$.state')='refused'
+            AND (json_type(job.value,'$.resolution') IS NULL OR json_extract(job.value,'$.resolution.state')='refused')))`).all();
+    const remember = db.prepare("INSERT OR IGNORE INTO telegram_journal(key,value) VALUES(?,json_quote(?))");
     const release = db.prepare("UPDATE telegram_journal SET value=json_set(value,'$.state.currentAttemptId',NULL) WHERE key=?");
     const clear = db.prepare("DELETE FROM telegram_journal WHERE key=?");
-    for (const { lesson, pending } of refused) {
+    for (const { lesson, pending, id, state } of outcomes) {
+      remember.run(`return-${state}:${id}`, lesson);
+      // Only a fresh, authorized resume can consume a saved grade.
+      if (state === "assessed") continue;
       release.run(lesson);
       clear.run(pending);
     }
+    const recordings = set("speech-job", `'$.state','cancelled',${reason},'$.finishedAt',:now`,
+      `NOT IN ('refused','applied','cancelled')
+       AND NOT (json_extract(value,'$.state')='assessed' AND EXISTS (
+         SELECT 1 FROM telegram_journal saved WHERE saved.key='return-assessed:'||substr(telegram_journal.key,length('speech-job:')+1)
+       ))`);
     for (const prefix of ["update-ready", "job-ready", "lost-reply"])
       db.exec(`DELETE FROM telegram_journal WHERE ${rows(prefix)}`);
     return { messages, updates, recordings };

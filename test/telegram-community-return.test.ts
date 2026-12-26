@@ -172,7 +172,7 @@ for (const passes of [1, 2])
     assert.equal(f.linkedCalls(), 0);
   });
 
-for (const change of ["unknown", "malformed", "attempt", "prompt", "song", "scope", "withdrawn",
+for (const change of ["unknown", "malformed", "attempt", "prompt", "song", "scope", "withdrawn", "debit", "line",
   "authority", "late", "expired", "linked"]) {
   test(`resume cannot award a saved grade with changed evidence or permission (${change})`, async (t) => {
     const { source, lesson } = await guestLesson(t);
@@ -181,6 +181,8 @@ for (const change of ["unknown", "malformed", "attempt", "prompt", "song", "scop
     const key = "speech-job:" + job.id;
     if (change === "unknown") job.resolution!.state = "unknown";
     if (change === "attempt") job.id += "_other";
+    if (change === "debit") source.store.delete("trial-quota-debit:" + job.id);
+    if (change === "line") job.line.lineId += "_other";
     if (change === "prompt") job.promptKey += "_other";
     if (change === "song") job.songKey = "other";
     if (change === "scope") job.actor.botId = "90002";
@@ -201,7 +203,7 @@ for (const change of ["unknown", "malformed", "attempt", "prompt", "song", "scop
   });
 }
 
-for (const hold of ["none", "unknown", "delivery"])
+for (const hold of ["none", "unknown", "unsettled", "delivery"])
   test(`closed guest history after a restored refusal respects expiry and recovery holds (${hold})`, async (t) => {
     const { source, lesson } = await guestLesson(t);
     source.files.read = async () => {
@@ -212,15 +214,17 @@ for (const hold of ["none", "unknown", "delivery"])
     assert.equal(refused.state, "refused");
     assert.equal(refused.failure, "telegram_recording_unreadable");
     assert.equal(source.store.entries("trial-quota-debit:").length, 0);
+    if (hold === "unsettled")
+      source.store.delete(`lesson-pending:${actorKey(actor)}:${lesson.id}`);
     if (hold === "unknown")
       source.store.set(key, { ...refused, resolution: { state: "unknown", evidenceDigest: refused.voiceFingerprint } });
     const { f, receive } = await restore(t, source, 2);
     await receive(f.message("/resume", 11));
     await receive(f.voiceUpdate(12));
-    const unknown = hold === "unknown";
-    assert.equal(f.study.session(guest).view.progress.resolved, unknown ? 0 : 1);
-    assert.equal(f.speechCalls(), unknown ? 0 : 1);
-    assert.equal(f.store.entries("trial-quota-debit:").length, unknown ? 0 : 1);
+    const held = hold === "unknown" || hold === "unsettled";
+    assert.equal(f.study.session(guest).view.progress.resolved, held ? 0 : 1);
+    assert.equal(f.speechCalls(), held ? 0 : 1);
+    assert.equal(f.store.entries("trial-quota-debit:").length, held ? 0 : 1);
     const quota = f.store.entries("trial-quota:");
     const original = f.store.get<TelegramStudyWork>(key)!;
     assert.equal(original.state, "refused");

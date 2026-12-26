@@ -165,12 +165,22 @@ export function telegramTrialRetention(
       now <= record.state.completedAt + TELEGRAM_HISTORY_MS
     )
       continue;
-    const pending = jobs.some(
-      (job) =>
-        !["applied", "cancelled"].includes(
-          store.get<TelegramStudyWork>(job.key)!.state,
-        ),
-    );
+    const pending = jobs.some(({ key }) => {
+      const job = store.get<TelegramStudyWork>(key)!;
+      if (job.state === "applied" || job.state === "cancelled") return false;
+      // A refusal is finished only if return released this lesson's exact
+      // attempt. Closure alone can also clear currentAttemptId.
+      if (job.state !== "refused" || store.get(`return-refused:${job.id}`) !== row.key)
+        return true;
+      return (
+        job.mode !== "trial" || job.lessonId !== record.id || key !== `speech-job:${job.id}` ||
+        actorKey(job.actor) !== actorKey(record.actor) || job.actor.chatId !== record.actor.chatId ||
+        job.grade !== null || !job.failure || !Number.isSafeInteger(job.finishedAt) ||
+        (job.resolution !== undefined && job.resolution?.state !== "refused") ||
+        store.get(`lesson-pending:${actorKey(record.actor)}:${record.id}`) === job.id ||
+        store.get(trialDebitKey(job.id)) !== undefined || store.get(`job-ready:${job.id}`) !== undefined
+      );
+    });
     const indexedDeliveries = store.entries<string>(
       `lesson-delivery:${actorKey(record.actor)}:${record.id}:`,
       10_000,
@@ -212,10 +222,12 @@ export function telegramTrialRetention(
           voiceFingerprint: job.value.voiceFingerprint,
           audioDigest: job.value.audioDigest,
           state: job.value.state,
+          ...(job.value.state === "refused" ? { failure: job.value.failure } : {}),
           reservation: job.value.reservation ?? null,
           resolution: job.value.resolution ?? null,
         });
         store.delete(job.key);
+        if (job.value.state === "refused") store.delete(`return-refused:${job.value.id}`);
         store.delete(trialDebitKey(job.value.id));
         store.delete(`job-ready:${job.value.id}`);
       }

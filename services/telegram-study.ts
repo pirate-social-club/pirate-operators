@@ -1,9 +1,10 @@
-import { digest } from "../packages/protocol/index.ts";
+import { canonical, digest } from "../packages/protocol/index.ts";
 import {
   TELEGRAM_OPEN_MS,
   TelegramError,
   accountMatches,
   actorKey,
+  sameActor,
   telegramCheck,
   type ChatActor,
   type TelegramGrant,
@@ -19,6 +20,7 @@ import type {
   TelegramStudySession,
   TelegramStudyWork,
 } from "../packages/telegram/work.ts";
+import { trialDebitKey, type TelegramTrialDebit } from "./telegram-trial-quota.ts";
 import type { TelegramGrants } from "./telegram-grants.ts";
 import type { TelegramTrialLessons } from "./telegram-trial.ts";
 import type {
@@ -169,17 +171,74 @@ export class TelegramStudyService {
     });
     telegramCheck(false, "telegram_song_withdrawn", 410);
   }
+  /** The caller just checked that the song is still shown. Recheck the live
+   * session and both attempt pointers before consuming a copied verdict. This
+   * transaction never queues speech or an answer to the old message. */
+  private resumeTrial(actor: ChatActor, session: TelegramStudySession, controlId?: number) {
+    const { grants, trial } = this.options, { store } = grants;
+    const lesson = session.view.id, owner = actorKey(actor);
+    const view = trial.get(actor, lesson);
+    const id = store.get<string>(`lesson-pending:${owner}:${lesson}`);
+    if (!id || view.status !== "active" ||
+        store.get(`return-assessed:${id}`) !== `trial:${owner}:${lesson}`)
+      return view;
+
+    const key = `speech-job:${id}`;
+    const job = readTelegramSpeechJob<TelegramStudyWork>(store, key);
+    const debit = store.get<TelegramTrialDebit>(trialDebitKey(id));
+    const record = trial.record(actor, lesson);
+    if (
+      !job || job.state !== "assessed" || job.id !== id || job.lessonId !== lesson ||
+      job.mode !== "trial" || job.grant !== null || !job.actor || !sameActor(job.actor, actor) ||
+      record.state.currentAttemptId !== id || record.actor.chatId !== actor.chatId ||
+      !debit?.actor || !sameActor(debit.actor, actor) || debit.lessonId !== lesson ||
+      !Number.isSafeInteger(debit.day) || debit.day !== job.reservedDay
+    ) return view;
+
+    // The job reader validates the stored grade. A state label on its own
+    // says nothing about the submission or its result.
+    const { grade, resolution, acceptedAt, finishedAt } = job;
+    if (
+      !grade || grade.correct !== (grade.matchKind !== "none") ||
+      grade.policyRevision !== record.policy || job.policy !== record.policy ||
+      job.submissionStarted !== true || !job.reservation?.started || job.failure !== null ||
+      resolution?.state !== "succeeded" || !/^0x[0-9a-f]{64}$/.test(resolution.evidenceDigest) ||
+      !Number.isSafeInteger(acceptedAt) || acceptedAt < view.startedAt ||
+      finishedAt === null || !Number.isSafeInteger(finishedAt) ||
+      finishedAt < acceptedAt || finishedAt > grants.now()
+    ) return view;
+
+    const prompt = view.prompt;
+    if (
+      !prompt || job.songKey !== view.songKey || job.promptKey !== prompt.key ||
+      job.presentation !== prompt.presentation || job.take !== prompt.take ||
+      canonical(job.expected ?? null) !== canonical(prompt) ||
+      canonical(job.line ?? null) !== canonical(prompt.line)
+    ) return view;
+
+    const current = this.currentWorkSession(job);
+    telegramCheck(
+      (controlId === undefined || store.get(`control:${owner}`) === controlId) &&
+        sameActor(current.actor, actor) && canonical(current.view) === canonical(view) &&
+        canonical(session.view) === canonical(view),
+      "telegram_control_stale", 409,
+    );
+    const resultView = trial.apply(job);
+    store.set(key, { ...job, state: "applied", resultView, voice: null, rendered: true });
+    store.delete(`return-assessed:${id}`);
+    return resultView;
+  }
   async resume(actor: ChatActor, controlId?: number) {
     const grants = this.options.grants,
       session = this.session(actor);
     if (session.view.status === "active")
       await this.assertSongShown(actor, session.view.id, session.view.prompt?.line.postId);
     if (session.mode === "trial")
-      return this.save(actor, {
+      return grants.store.transaction(() => this.save(actor, {
         ...session,
         actor,
-        view: this.options.trial.get(actor, session.view.id),
-      });
+        view: this.resumeTrial(actor, session, controlId),
+      }));
     const grant = await grants.assert(actor, session.grant!.id);
     this.assertHistory(actor, session.view.id);
     if (grant.authorityVersion !== session.grant!.authorityVersion)
