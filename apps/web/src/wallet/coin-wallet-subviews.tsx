@@ -6,9 +6,7 @@ import { toast } from "../design-system.ts";
 import { createCoinSendController } from "./coin-send-controller.ts";
 import { CoinSendFlow } from "./coin-send-flow.tsx";
 import {
-  readStoredCoinSend,
   type CoinSendApprover,
-  type CoinSendStorageLike,
 } from "./coin-send-model.ts";
 import type { CoinWalletController } from "./coin-wallet-controller.ts";
 import { coinWalletMessage } from "./established/coin-wallet-locale.ts";
@@ -29,7 +27,6 @@ export interface CoinWalletSubviewsProps {
   readonly onAccountChanged?: () => void;
   readonly coinFetcher?: typeof fetch;
   readonly coinSendApprover?: CoinSendApprover;
-  readonly coinSendStorage?: CoinSendStorageLike | null;
   readonly coinSendPollMs?: number;
   readonly coinSendNowMs?: () => number;
 }
@@ -46,7 +43,7 @@ export function CoinWalletSubviews(props: CoinWalletSubviewsProps) {
     locale: () => props.controller.locale(),
     fetcher: props.coinFetcher,
     approver: props.coinSendApprover,
-    storage: props.coinSendStorage,
+    storage: props.controller.sendStorage,
     pollIntervalMs: props.coinSendPollMs,
     nowMs: props.coinSendNowMs,
     onRefreshWallet: () => props.controller.refresh(),
@@ -109,14 +106,6 @@ export function CoinWalletSubviews(props: CoinWalletSubviewsProps) {
   const openReceive = () => checkedOpen(() => setReceiveOpen(true));
   const openSend = () => checkedOpen(() => void sendCtrl.openSend());
 
-  const hasActiveSend = (coinAddress: string) =>
-    sendCtrl.step() === "checking" ||
-    readStoredCoinSend(
-      props.walletAddress,
-      coinAddress,
-      props.coinSendStorage,
-    ).unfinalized !== null;
-
   return (
     <Switch>
       <Match
@@ -155,7 +144,7 @@ export function CoinWalletSubviews(props: CoinWalletSubviewsProps) {
             usdValue={current().view.coinUsdValue}
             zeroBalance={
               current().view.coinZeroBalance &&
-              !hasActiveSend(current().wallet.coin.address)
+              !props.controller.hasActiveSend()
             }
           >
             <WalletReceiveSheet

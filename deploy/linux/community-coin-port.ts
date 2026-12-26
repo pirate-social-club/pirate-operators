@@ -317,6 +317,7 @@ const STATUS_409 = new Set([
   "payment_open",
   "payment_unseen",
   "press_mismatch",
+  "presses_full",
 ]);
 
 const STATUS_503 = new Set([

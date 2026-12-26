@@ -354,6 +354,7 @@ class PretendWorld {
     getGasPrice: async () => 1_000_000n,
     readContract: async ({ functionName }: { functionName: string }) => {
       if (this.rpcFails) throw new Error("HTTP request failed");
+      if (functionName === "market") return "0x0000000000000000000000000000000000000103";
       if (functionName === "paused") return this.onChainPausedFlag;
       if (functionName === "signer") return OWNER_ADDR;
       return 0n;
@@ -1111,6 +1112,7 @@ test("coin palm scan apart from Rewards uses real Very encryption and proof bind
   assert.equal(rejected.status, 200);
   assert.equal(rejected.body.scanned, false);
   assert.equal(rejected.body.intent.state, "expired");
+  assert.equal(rejected.body.rejected, true);
 
   // 5b. Hosted verifier rejecting a proof expires the intent and links nothing.
   f.very.setVerifierValid(false);
@@ -1129,6 +1131,7 @@ test("coin palm scan apart from Rewards uses real Very encryption and proof bind
   assert.equal(verifierRejected.status, 200);
   assert.equal(verifierRejected.body.scanned, false);
   assert.equal(verifierRejected.body.intent.state, "expired");
+  assert.equal(verifierRejected.body.rejected, true);
   f.very.setVerifierValid(true);
 
   // 6. Cross-community isolation: the SAME palm produces a distinct scope and
@@ -1164,6 +1167,7 @@ test("coin palm scan apart from Rewards uses real Very encryption and proof bind
   );
   assert.equal(lateRead.status, 200);
   assert.equal(lateRead.body.intent.state, "expired");
+  assert.equal(lateRead.body.rejected, undefined);
 
   // 5th scan for s2 inside the 10-minute window (opens & expires on tampered proof).
   const openedFifth = await f.api("POST", "/api/coin/palm/intents", s2, {});
@@ -1355,17 +1359,17 @@ test("delivery to checked wallet: on-demand, daily ceiling, pause/upgrade hold, 
   const mined = f.world.executeBatch(MEMBER_1, pressed.body.calls as Call[]);
   const status = await f.api("POST", "/api/coin/send/status", s1, {
     shown: zeroHash,
-    check: {
+    presses: [{
       what: pressed.body.what,
       before: pressed.body.before,
       until: pressed.body.until,
       to: RECIPIENT,
       amount: 5000,
-    },
+    }],
   });
   assert.equal(status.status, 200);
-  assert.equal(status.body.check.status, "sent");
-  assert.equal(status.body.check.txHash, mined.txHash);
+  assert.equal(status.body.results[pressed.body.what].status, "sent");
+  assert.equal(status.body.results[pressed.body.what].txHash, mined.txHash);
   assert.equal(f.world.held_.get(RECIPIENT), 5000);
   assert.equal(f.world.held_.get(MEMBER_1), 600);
 

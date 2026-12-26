@@ -91,6 +91,8 @@ export interface CoinPalmReadResult {
   readonly scanned: boolean;
   readonly wallet: Address;
   readonly conflict?: "palm_taken" | "wallet_taken";
+  /** True when Very rejected or cancelled verification (distinct from TTL expiry). */
+  readonly rejected?: true;
   readonly intent: VerificationIntent;
 }
 
@@ -117,6 +119,7 @@ interface PalmIntentRow {
   provider_id: string;
   launch_url: string;
   state: VerificationIntent["state"];
+  rejected: number;
   expires_at: number;
   created_at: number;
 }
@@ -131,6 +134,7 @@ create table if not exists coin_palm_intents (
   provider_id text not null,
   launch_url text not null,
   state text not null check (state in ('opening', 'pending', 'verified', 'expired', 'subject_conflict')),
+  rejected integer not null default 0,
   expires_at integer not null,
   created_at integer not null
 ) strict;
@@ -223,6 +227,14 @@ export class CoinPalmBook {
       this.#ownsDb = false;
     }
     this.#db.exec(COIN_PALM_SCHEMA_SQL);
+    const cols = this.#db
+      .prepare("pragma table_info(coin_palm_intents)")
+      .all() as unknown as Array<{ name?: string }>;
+    if (!cols.some((c) => c.name === "rejected")) {
+      this.#db.exec(
+        "alter table coin_palm_intents add column rejected integer not null default 0;",
+      );
+    }
   }
 
   get scope(): Hex {
@@ -267,12 +279,13 @@ export class CoinPalmBook {
   #closeIntent(
     intentId: string,
     state: "verified" | "expired" | "subject_conflict",
+    rejected = false,
   ): void {
     this.#db
       .prepare(
-        "update coin_palm_intents set state = ?, key_hex = '', launch_url = '' where intent_id = ? and state in ('opening', 'pending')",
+        "update coin_palm_intents set state = ?, rejected = ?, key_hex = '', launch_url = '' where intent_id = ? and state in ('opening', 'pending')",
       )
-      .run(state, intentId);
+      .run(state, rejected ? 1 : 0, intentId);
     this.#lastPolledAt.delete(intentId);
   }
 
@@ -354,6 +367,7 @@ export class CoinPalmBook {
         provider_id: "",
         launch_url: "",
         state: "opening",
+        rejected: 0,
         expires_at: openingExpires,
         created_at: nowMs,
       };
@@ -495,6 +509,7 @@ export class CoinPalmBook {
       return {
         scanned: snapshot.row.state === "verified",
         wallet,
+        ...(snapshot.row.rejected === 1 ? { rejected: true as const } : {}),
         intent: toPublicIntent(snapshot.row),
       };
     }
@@ -518,17 +533,18 @@ export class CoinPalmBook {
         throw new CoinSendError("coin_palm_unavailable", 503);
       }
       // Provider answered that verification failed, was cancelled, or proof
-      // failed binding/cryptographic verification: close this session so the
-      // member can start a fresh scan.
+      // failed binding/cryptographic verification: close this session marked
+      // rejected so the client shows "unchecked" instead of "timed out".
       const closed = await runAtomic(() => {
-        this.#closeIntent(intentId, "expired");
+        this.#closeIntent(intentId, "expired", true);
         return this.#getOwned(intentId, member, wallet);
       });
       return {
         scanned: false,
         wallet,
+        rejected: true as const,
         intent: toPublicIntent(
-          closed ?? { ...snapshot.row, state: "expired", launch_url: "" },
+          closed ?? { ...snapshot.row, state: "expired", rejected: 1, launch_url: "" },
         ),
       };
     } finally {
@@ -553,6 +569,7 @@ export class CoinPalmBook {
         return {
           scanned: saved.state === "verified",
           wallet,
+          ...(saved.rejected === 1 ? { rejected: true as const } : {}),
           intent: toPublicIntent(saved),
         };
       }

@@ -99,6 +99,51 @@ export function createCoinPalmController(options: CoinPalmControllerOptions) {
     }, pollMs());
   }
 
+  function formatWaitDuration(seconds: number): string {
+    const loc = options.locale() === "ar" ? "ar" : "en";
+    if (seconds >= 60) {
+      const minutes = Math.ceil(seconds / 60);
+      return new Intl.NumberFormat(loc, {
+        style: "unit",
+        unit: "minute",
+        unitDisplay: "long",
+      }).format(minutes);
+    }
+    return new Intl.NumberFormat(loc, {
+      style: "unit",
+      unit: "second",
+      unitDisplay: "long",
+    }).format(Math.max(1, seconds));
+  }
+
+  function scheduleRateLimitWait(gen: number, seconds: number | undefined) {
+    setProblem("tooSoon");
+    if (seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) {
+      setNotice(walletStatusMessage(options.locale(), "scanTooSoon"));
+      retryTimer = setTimeout(() => {
+        if (!disposed && gen === serial && open()) void startScan();
+      }, 5_000);
+      return;
+    }
+    const untilMs = Date.now() + Math.ceil(seconds) * 1_000;
+    const step = () => {
+      if (disposed || gen !== serial || !open()) return;
+      const left = Math.ceil((untilMs - Date.now()) / 1_000);
+      if (left <= 0) {
+        void startScan();
+        return;
+      }
+      setNotice(
+        walletStatusMessage(options.locale(), "nextScan", {
+          time: formatWaitDuration(left),
+        }),
+      );
+      const nextTickSec = left >= 60 ? left % 60 || 60 : left % 10 || 10;
+      retryTimer = setTimeout(step, nextTickSec * 1_000);
+    };
+    step();
+  }
+
   async function renderQrIfDesktop(gen: number, launchUrl: string | null) {
     if (!launchUrl || deviceRunsVerifierApp()) return;
     try {
@@ -144,12 +189,7 @@ export function createCoinPalmController(options: CoinPalmControllerOptions) {
         return;
       }
       if (res.status === 429 || res.code === "coin_palm_rate_limited") {
-        setProblem("tooSoon");
-        setNotice(walletStatusMessage(options.locale(), "scanTooSoon"));
-        const waitMs = Math.max(1_000, (res.retryAfterSeconds ?? 5) * 1_000);
-        retryTimer = setTimeout(() => {
-          if (!disposed && gen === serial && open()) void startScan();
-        }, waitMs);
+        scheduleRateLimitWait(gen, res.retryAfterSeconds);
         return;
       }
       setProblem("noCode");
@@ -227,12 +267,28 @@ export function createCoinPalmController(options: CoinPalmControllerOptions) {
       setProblem("linked");
       return;
     }
+    if (res.data.rejected) {
+      setIntent(null);
+      setProblem("unchecked");
+      return;
+    }
     if (res.data.intent.state === "expired") {
       setIntent(null);
-      setProblem("timedOut");
+      setProblem(
+        res.data.intent.expires_at > Date.now() ? "unchecked" : "timedOut",
+      );
+      return;
+    }
+    const safeUrl = safeVerifierLaunchUrl(res.data.intent.launch_url);
+    if (res.data.intent.state === "pending" && !safeUrl) {
+      setIntent(null);
+      setProblem("noCode");
       return;
     }
     setIntent(res.data.intent);
+    if (safeUrl && !qr()) {
+      void renderQrIfDesktop(gen, safeUrl);
+    }
     schedulePoll(gen, intentId);
   }
 

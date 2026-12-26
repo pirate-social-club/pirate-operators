@@ -14,6 +14,8 @@ import {
   type LiveCoinWalletData,
 } from "./coin-wallet-model.ts";
 
+import { coinSendStorage, hasUnresolvedCoinSends, type CoinSendStorageLike } from "./coin-send-model.ts";
+
 export type CoinWalletSubview = "hub" | "coin" | "streak";
 
 export interface CoinWalletControllerOptions {
@@ -21,6 +23,7 @@ export interface CoinWalletControllerOptions {
   readonly address: () => string | null | undefined;
   readonly locale?: () => LocaleCode;
   readonly fetcher?: typeof fetch;
+  readonly sendStorage?: CoinSendStorageLike | null;
 }
 
 export function createCoinWalletController(
@@ -137,10 +140,23 @@ export function createCoinWalletController(
     transfersRequest?.abort();
   });
 
+  const [revision, setRevision] = createSignal(0, { ownedWrite: true });
+  const changed = () => setRevision((value) => value + 1);
+  const sendStorage = coinSendStorage(options.sendStorage, changed);
+  if (typeof window !== "undefined") {
+    window.addEventListener("storage", changed);
+    onCleanup(() => window.removeEventListener("storage", changed));
+  }
+  const hasActiveSend = createMemo(() => {
+    revision();
+    const data = wallet();
+    return Boolean(data && hasUnresolvedCoinSends(data.wallet, data.coin.address, sendStorage));
+  });
+
   const presentation = createMemo(() => {
     const data = wallet();
     return data
-      ? buildCoinWalletPresentation(data, transfers(), locale())
+      ? buildCoinWalletPresentation(data, transfers(), locale(), hasActiveSend())
       : null;
   });
 
@@ -170,6 +186,8 @@ export function createCoinWalletController(
     subview,
     wallet,
     presentation,
+    hasActiveSend,
+    sendStorage,
     loading,
     failed,
     loaded,

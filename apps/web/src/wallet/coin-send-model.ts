@@ -1,36 +1,65 @@
-// Browser HTTP client, per-device storage, validation, and formatting for
-// stateless community coin OneAtATime sending (SIMPLER.md rules 1 to 17)
-// and coin-scoped Very palm verification.
-// Only the community's own coin; ETH, USDm, and Swap stay off here.
-import { getAddress } from "viem";
+// Browser HTTP client, per-device read-merge-write storage, client-side call
+// verification, and formatting for stateless community coin OneAtATime sending
+// (SIMPLER.md rules 1 to 17 + DECISION-STATELESS.md) and coin-scoped Very palm
+// verification. Only the community's own coin; ETH, USDm, and Swap stay off here.
+import {
+  encodeAbiParameters,
+  encodeFunctionData,
+  erc20Abi,
+  getAddress,
+  keccak256,
+  pad,
+  stringToHex,
+  toHex,
+  type Address,
+  type Hex,
+} from "viem";
 import type { VerificationIntent } from "../../../../packages/rewards/contracts.ts";
 import type { LocaleCode } from "../locale.ts";
 import { coinWalletMessage } from "./established/coin-wallet-locale.ts";
 
 export const ZERO_HASH =
   "0x0000000000000000000000000000000000000000000000000000000000000000";
-export const MAX_PRIOR_NOT_SENT = 10;
-const TESTNET_ONE_AT_A_TIME_ADDRESS =
+export const MAX_UNRESOLVED_PRESSES = 10;
+export const TESTNET_ONE_AT_A_TIME_ADDRESS =
   "0x9e3ae9b3ab4ad142add0ad05d3a44cd715e7c830";
 
+const TEST_CHAIN_ID = 6343;
+const ONE_AT_A_TIME_TAG_BYTES32: Hex = pad(stringToHex("OneAtATime.v1"), {
+  dir: "right",
+  size: 32,
+});
+const ONE_AT_A_TIME_TAKE_ABI = [
+  {
+    type: "function",
+    name: "take",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "account", type: "address" },
+      { name: "line", type: "bytes32" },
+      { name: "before", type: "bytes32" },
+      { name: "what", type: "bytes32" },
+      { name: "until", type: "uint256" },
+    ],
+    outputs: [],
+  },
+] as const;
+
+const E18 = 10n ** 18n;
 const ZERO_ADDRESS = "0x0000000000000000000000000000000000000000";
 const ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const BYTES32_RE = /^0x[0-9a-fA-F]{64}$/;
+const BYTES6_RE = /^0x[0-9a-fA-F]{12}$/;
+const HEX_DATA_RE = /^0x([0-9a-fA-F]{2})*$/;
 const DIGITS_RE = /^\d{1,30}$/;
 const WHOLE_INT_RE = /^[1-9]\d*$/;
-const STORAGE_PREFIX = "pirate.coin-send.v2";
+const STORAGE_PREFIX = "pirate.coin-send.v3";
+const LEGACY_STORAGE_PREFIX = "pirate.coin-send.v2";
 
 export interface CoinSendCall {
   readonly to: string;
   readonly value: string;
   readonly data: string;
-}
-
-export interface CoinSendPriorEntry {
-  readonly what: string;
-  readonly to: string;
-  readonly amount: number;
-  readonly until: number;
 }
 
 export interface CoinSendCheckTarget {
@@ -46,8 +75,8 @@ export type CoinSendPaymentSnapshot =
       readonly status: "sent";
       readonly finalized: boolean;
       readonly what: string;
-      readonly before?: string;
-      readonly until?: number;
+      readonly before: string;
+      readonly until: number;
       readonly to: string;
       readonly amount: number;
       readonly at: number;
@@ -88,6 +117,12 @@ export type CoinSendPressOutcome =
         | { readonly status: "none"; readonly lastHash: string };
     };
 
+export type CoinSendHeadSnapshot =
+  | { readonly kind: "checking" }
+  | { readonly kind: "ready" }
+  | { readonly kind: "none"; readonly finalized: boolean }
+  | { readonly kind: "unseen"; readonly payment: CoinSendPaymentSnapshot };
+
 export interface CoinSendStatusResponse {
   readonly chainId: number;
   readonly contract: string;
@@ -96,13 +131,8 @@ export interface CoinSendStatusResponse {
   readonly blockHash: string;
   readonly blockTime: number;
   readonly lastHash: string;
-  readonly check?: CoinSendPressOutcome;
-  readonly head?:
-    | { readonly kind: "ready" }
-    | { readonly kind: "none" }
-    | { readonly kind: "prior_went"; readonly payment: CoinSendPaymentSnapshot }
-    | { readonly kind: "unseen"; readonly payment: CoinSendPaymentSnapshot };
-  readonly finalizedNotSent?: readonly string[];
+  readonly results: Readonly<Record<string, CoinSendPressOutcome>>;
+  readonly head: CoinSendHeadSnapshot;
 }
 
 export type CoinSendPrepareResponse =
@@ -122,6 +152,7 @@ export type CoinSendPrepareResponse =
       readonly until: number;
       readonly nonce: string;
       readonly calls: readonly CoinSendCall[];
+      readonly results: Readonly<Record<string, CoinSendPressOutcome>>;
     }
   | {
       readonly kind: "prior_went";
@@ -133,6 +164,7 @@ export type CoinSendPrepareResponse =
       readonly blockTime: number;
       readonly lastHash: string;
       readonly payment: CoinSendPaymentSnapshot;
+      readonly results: Readonly<Record<string, CoinSendPressOutcome>>;
     }
   | {
       readonly kind: "unseen";
@@ -144,6 +176,7 @@ export type CoinSendPrepareResponse =
       readonly blockTime: number;
       readonly lastHash: string;
       readonly payment: CoinSendPaymentSnapshot;
+      readonly results: Readonly<Record<string, CoinSendPressOutcome>>;
     }
   | {
       readonly kind: "none";
@@ -154,6 +187,8 @@ export type CoinSendPrepareResponse =
       readonly blockHash: string;
       readonly blockTime: number;
       readonly lastHash: string;
+      readonly finalized: boolean;
+      readonly results: Readonly<Record<string, CoinSendPressOutcome>>;
     };
 
 export interface CoinPalmOpenResponse {
@@ -166,6 +201,7 @@ export interface CoinPalmReadResponse {
   readonly scanned: boolean;
   readonly wallet: string;
   readonly conflict?: "palm_taken" | "wallet_taken";
+  readonly rejected?: true;
   readonly intent: VerificationIntent;
 }
 
@@ -173,8 +209,14 @@ export interface CoinDeliverResponse {
   readonly allDelivered: boolean;
   readonly onChainCoins: number;
   readonly balance: number | null;
-  readonly ready: { readonly coins: number; readonly moreTomorrow: boolean } | null;
+  readonly ready: {
+    readonly coins: number;
+    readonly moreTomorrow: boolean;
+    readonly reason?: "ok" | "daily_cap" | "empty" | "paused";
+  } | null;
 }
+
+export type CoinSendReportedState = "checking" | "sent" | "not_sent" | "replaced";
 
 export interface StoredCoinPress {
   readonly what: string;
@@ -182,14 +224,16 @@ export interface StoredCoinPress {
   readonly until: number;
   readonly to: string;
   readonly amount: number;
-  readonly reported: "checking" | "sent";
+  readonly calls: readonly CoinSendCall[];
+  readonly reported: CoinSendReportedState;
+  readonly finalized?: boolean;
+  readonly acknowledged?: boolean;
 }
 
 export interface StoredCoinSendState {
   readonly seen: string;
   readonly maxBlock: string;
-  readonly unfinalized: StoredCoinPress | null;
-  readonly priorNotSent: readonly CoinSendPriorEntry[];
+  readonly presses: Readonly<Record<string, StoredCoinPress>>;
 }
 
 export interface CoinSendStorageLike {
@@ -213,6 +257,13 @@ export type CoinApiResult<T> =
       readonly code: string;
       readonly retryAfterSeconds?: number;
       readonly onChainCoins?: number;
+      readonly reason?: "daily_cap" | "empty" | "paused";
+      readonly ready?: {
+        readonly coins: number;
+        readonly moreTomorrow: boolean;
+        readonly reason?: "ok" | "daily_cap" | "empty" | "paused";
+      } | null;
+      readonly results?: Readonly<Record<string, CoinSendPressOutcome>>;
     };
 
 export function shortCoinAddress(address: string): string {
@@ -245,7 +296,7 @@ export function refusedCoinRecipientsForWallet(
   const out = [wallet.coin.address, wallet.coin.rewards];
   if (wallet.coin.oneAtATime) {
     out.push(wallet.coin.oneAtATime);
-  } else if (wallet.chainId === 6343) {
+  } else if (wallet.chainId === TEST_CHAIN_ID) {
     out.push(TESTNET_ONE_AT_A_TIME_ADDRESS);
   }
   if (wallet.coin.pool) out.push(wallet.coin.pool);
@@ -298,6 +349,183 @@ export function parseWholeCoinSendAmount(raw: string): number {
   return Number.isSafeInteger(n) && n >= 1 ? n : 0;
 }
 
+/** Rebuilds exact `[take, transfer]` calldata and 26+6 byte `what` independently
+ * in the browser so prepared server calls are verified before saving or handoff. */
+export function buildExpectedCoinSend(input: {
+  readonly chainId: number;
+  readonly contract: string;
+  readonly coin: string;
+  readonly wallet: string;
+  readonly line: string;
+  readonly before: string;
+  readonly until: number;
+  readonly nonce: string;
+  readonly to: string;
+  readonly amount: number;
+}): { readonly what: string; readonly calls: readonly CoinSendCall[] } {
+  const contract = input.contract.toLowerCase() as Address;
+  const coin = input.coin.toLowerCase() as Address;
+  const wallet = input.wallet.toLowerCase() as Address;
+  const line = input.line.toLowerCase() as Hex;
+  const before = input.before.toLowerCase() as Hex;
+  const nonce = input.nonce.toLowerCase() as Hex;
+  const to = input.to.toLowerCase() as Address;
+
+  const transferData = encodeFunctionData({
+    abi: erc20Abi,
+    functionName: "transfer",
+    args: [to, BigInt(input.amount) * E18],
+  });
+  const encoded = encodeAbiParameters(
+    [
+      { type: "bytes32" },
+      { type: "uint256" },
+      { type: "address" },
+      { type: "address" },
+      { type: "bytes32" },
+      { type: "bytes32" },
+      { type: "uint256" },
+      { type: "bytes6" },
+      {
+        type: "tuple[]",
+        components: [
+          { name: "to", type: "address" },
+          { name: "value", type: "uint256" },
+          { name: "data", type: "bytes" },
+        ],
+      },
+    ],
+    [
+      ONE_AT_A_TIME_TAG_BYTES32,
+      BigInt(input.chainId),
+      contract,
+      wallet,
+      line,
+      before,
+      BigInt(input.until),
+      nonce,
+      [{ to: coin, value: 0n, data: transferData }],
+    ],
+  );
+  const fullHash = keccak256(encoded).toLowerCase();
+  const what = `${fullHash.slice(0, 2 + 52)}${nonce.slice(2)}` as Hex;
+  const takeData = encodeFunctionData({
+    abi: ONE_AT_A_TIME_TAKE_ABI,
+    functionName: "take",
+    args: [wallet, line, before, what, BigInt(input.until)],
+  });
+  return {
+    what,
+    calls: [
+      { to: contract, value: "0", data: takeData.toLowerCase() },
+      { to: coin, value: "0", data: transferData.toLowerCase() },
+    ],
+  };
+}
+
+/** DECISION-STATELESS #3 (SECOND 7): verifies every field, the 26+6 byte `what`,
+ * and both `[take, transfer]` calls returned by `/api/coin/send/press` against
+ * the frozen review before saving the press or opening the wallet. */
+export function verifyPreparedCoinSend(input: {
+  readonly prepared: Extract<CoinSendPrepareResponse, { kind: "prepared" }>;
+  readonly expected: {
+    readonly chainId: number;
+    readonly communityId: string;
+    readonly contract: string;
+    readonly coin: string;
+    readonly wallet: string;
+    readonly to: string;
+    readonly amount: number;
+    readonly before: string;
+    readonly nonce: string;
+  };
+}): boolean {
+  const { prepared, expected } = input;
+  if (
+    prepared.chainId !== TEST_CHAIN_ID ||
+    expected.chainId !== TEST_CHAIN_ID ||
+    expected.contract.toLowerCase() !== TESTNET_ONE_AT_A_TIME_ADDRESS ||
+    !ADDRESS_RE.test(expected.coin) ||
+    !ADDRESS_RE.test(expected.wallet) ||
+    !ADDRESS_RE.test(expected.to) ||
+    !BYTES32_RE.test(expected.before) ||
+    !BYTES6_RE.test(expected.nonce) ||
+    !Number.isSafeInteger(expected.amount) ||
+    expected.amount < 1
+  ) {
+    return false;
+  }
+  if (
+    !ADDRESS_RE.test(prepared.contract) ||
+    !ADDRESS_RE.test(prepared.wallet) ||
+    !ADDRESS_RE.test(prepared.to) ||
+    !BYTES32_RE.test(prepared.line) ||
+    !BYTES32_RE.test(prepared.before) ||
+    !BYTES32_RE.test(prepared.what) ||
+    !BYTES6_RE.test(prepared.nonce) ||
+    !Number.isSafeInteger(prepared.until) ||
+    !Number.isSafeInteger(prepared.blockTime) ||
+    prepared.until !== prepared.blockTime + 120 ||
+    prepared.until < 1 ||
+    !Number.isSafeInteger(prepared.amount) ||
+    prepared.amount !== expected.amount ||
+    !Array.isArray(prepared.calls) ||
+    prepared.calls.length !== 2
+  ) {
+    return false;
+  }
+  if (
+    prepared.contract.toLowerCase() !== expected.contract.toLowerCase() ||
+    prepared.wallet.toLowerCase() !== expected.wallet.toLowerCase() ||
+    prepared.to.toLowerCase() !== expected.to.toLowerCase() ||
+    prepared.before.toLowerCase() !== expected.before.toLowerCase() ||
+    prepared.nonce.toLowerCase() !== expected.nonce.toLowerCase()
+  ) {
+    return false;
+  }
+  if (!expected.communityId) return false;
+  {
+    const expectedLine = keccak256(
+      toHex(expected.communityId.toLowerCase()),
+    ).toLowerCase();
+    if (prepared.line.toLowerCase() !== expectedLine) {
+      return false;
+    }
+  }
+  try {
+    const rebuilt = buildExpectedCoinSend({
+      chainId: expected.chainId,
+      contract: expected.contract,
+      coin: expected.coin,
+      wallet: expected.wallet,
+      line: prepared.line,
+      before: expected.before,
+      until: prepared.until,
+      nonce: expected.nonce,
+      to: expected.to,
+      amount: expected.amount,
+    });
+    if (prepared.what.toLowerCase() !== rebuilt.what) return false;
+    for (let i = 0; i < 2; i++) {
+      const actual = prepared.calls[i];
+      const want = rebuilt.calls[i];
+      if (!actual || !want) return false;
+      if (
+        !ADDRESS_RE.test(actual.to) ||
+        actual.to.toLowerCase() !== want.to ||
+        actual.value !== want.value ||
+        !HEX_DATA_RE.test(actual.data) ||
+        actual.data.toLowerCase() !== want.data
+      ) {
+        return false;
+      }
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function formatCoinSendTime(
   atSeconds: number,
   nowMs: number,
@@ -337,7 +565,10 @@ export function formatCoinSendTime(
 /** Rule 8 + Rule 16: generates 6 random bytes (`0x` + 12 hex chars) per review. */
 export function newCoinSendNonce(): string {
   const bytes = new Uint8Array(6);
-  if (typeof crypto !== "undefined" && typeof crypto.getRandomValues === "function") {
+  if (
+    typeof crypto !== "undefined" &&
+    typeof crypto.getRandomValues === "function"
+  ) {
     crypto.getRandomValues(bytes);
   } else {
     for (let i = 0; i < 6; i++) {
@@ -351,6 +582,10 @@ function storageKey(wallet: string, coinAddress: string): string {
   return `${STORAGE_PREFIX}:${wallet.toLowerCase()}:${coinAddress.toLowerCase()}`;
 }
 
+function legacyStorageKey(wallet: string, coinAddress: string): string {
+  return `${LEGACY_STORAGE_PREFIX}:${wallet.toLowerCase()}:${coinAddress.toLowerCase()}`;
+}
+
 function defaultStorage(): CoinSendStorageLike | null {
   try {
     if (typeof localStorage !== "undefined") return localStorage;
@@ -358,6 +593,30 @@ function defaultStorage(): CoinSendStorageLike | null {
     // Storage denied or unavailable.
   }
   return null;
+}
+
+function validCalls(raw: unknown): CoinSendCall[] {
+  if (!Array.isArray(raw)) return [];
+  const out: CoinSendCall[] = [];
+  for (const item of raw) {
+    if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+    const r = item as Record<string, unknown>;
+    if (
+      typeof r.to === "string" &&
+      ADDRESS_RE.test(r.to) &&
+      typeof r.value === "string" &&
+      DIGITS_RE.test(r.value) &&
+      typeof r.data === "string" &&
+      HEX_DATA_RE.test(r.data)
+    ) {
+      out.push({
+        to: r.to.toLowerCase(),
+        value: r.value,
+        data: r.data.toLowerCase(),
+      });
+    }
+  }
+  return out;
 }
 
 function validStoredPress(raw: unknown): StoredCoinPress | null {
@@ -376,7 +635,10 @@ function validStoredPress(raw: unknown): StoredCoinPress | null {
     typeof r.amount !== "number" ||
     !Number.isSafeInteger(r.amount) ||
     r.amount < 1 ||
-    (r.reported !== "checking" && r.reported !== "sent")
+    (r.reported !== "checking" &&
+      r.reported !== "sent" &&
+      r.reported !== "not_sent" &&
+      r.reported !== "replaced")
   ) {
     return null;
   }
@@ -386,43 +648,11 @@ function validStoredPress(raw: unknown): StoredCoinPress | null {
     until: r.until,
     to: r.to.toLowerCase(),
     amount: r.amount,
+    calls: validCalls(r.calls),
     reported: r.reported,
+    ...(r.finalized === true ? { finalized: true } : {}),
+    ...(r.acknowledged === true ? { acknowledged: true } : {}),
   };
-}
-
-function validPriorList(raw: unknown): CoinSendPriorEntry[] {
-  if (!Array.isArray(raw)) return [];
-  const out: CoinSendPriorEntry[] = [];
-  const seen = new Set<string>();
-  for (const entry of raw) {
-    if (out.length >= MAX_PRIOR_NOT_SENT) break;
-    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
-    const r = entry as Record<string, unknown>;
-    if (
-      typeof r.what !== "string" ||
-      !BYTES32_RE.test(r.what) ||
-      typeof r.to !== "string" ||
-      !ADDRESS_RE.test(r.to) ||
-      typeof r.amount !== "number" ||
-      !Number.isSafeInteger(r.amount) ||
-      r.amount < 1 ||
-      typeof r.until !== "number" ||
-      !Number.isSafeInteger(r.until) ||
-      r.until < 1
-    ) {
-      continue;
-    }
-    const w = r.what.toLowerCase();
-    if (seen.has(w)) continue;
-    seen.add(w);
-    out.push({
-      what: w,
-      to: r.to.toLowerCase(),
-      amount: r.amount,
-      until: r.until,
-    });
-  }
-  return out;
 }
 
 export function readStoredCoinSend(
@@ -433,14 +663,42 @@ export function readStoredCoinSend(
   const empty: StoredCoinSendState = {
     seen: ZERO_HASH,
     maxBlock: "0",
-    unfinalized: null,
-    priorNotSent: [],
+    presses: {},
   };
   if (!storage) return empty;
   try {
     const raw = storage.getItem(storageKey(wallet, coinAddress));
-    if (!raw) return empty;
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (raw) {
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      const seen =
+        typeof parsed.seen === "string" && BYTES32_RE.test(parsed.seen)
+          ? parsed.seen.toLowerCase()
+          : ZERO_HASH;
+      const maxBlock =
+        typeof parsed.maxBlock === "string" && DIGITS_RE.test(parsed.maxBlock)
+          ? parsed.maxBlock
+          : "0";
+      const presses: Record<string, StoredCoinPress> = {};
+      if (
+        parsed.presses &&
+        typeof parsed.presses === "object" &&
+        !Array.isArray(parsed.presses)
+      ) {
+        for (const value of Object.values(
+          parsed.presses as Record<string, unknown>,
+        )) {
+          const valid = validStoredPress(value);
+          if (valid) {
+            presses[valid.what] = valid;
+          }
+        }
+      }
+      return { seen, maxBlock, presses };
+    }
+    // Migrate legacy v2 state if present so an in-flight press is never dropped.
+    const legacyRaw = storage.getItem(legacyStorageKey(wallet, coinAddress));
+    if (!legacyRaw) return empty;
+    const parsed = JSON.parse(legacyRaw) as Record<string, unknown>;
     const seen =
       typeof parsed.seen === "string" && BYTES32_RE.test(parsed.seen)
         ? parsed.seen.toLowerCase()
@@ -449,26 +707,82 @@ export function readStoredCoinSend(
       typeof parsed.maxBlock === "string" && DIGITS_RE.test(parsed.maxBlock)
         ? parsed.maxBlock
         : "0";
-    const unfinalized = validStoredPress(parsed.unfinalized);
-    const priorNotSent = validPriorList(parsed.priorNotSent);
-    return { seen, maxBlock, unfinalized, priorNotSent };
+    const presses: Record<string, StoredCoinPress> = {};
+    const legacyActive = validStoredPress(parsed.unfinalized);
+    if (legacyActive) {
+      presses[legacyActive.what] = legacyActive;
+    }
+    return { seen, maxBlock, presses };
   } catch {
     return empty;
   }
 }
 
-export function writeStoredCoinSend(
+// A denied write must survive closing the sheet or leaving the detail view.
+// A healthy store is always read afresh, so separate tabs share the same records.
+export function coinSendStorage(
+  storage: CoinSendStorageLike | null = defaultStorage(),
+  onChange?: () => void,
+): CoinSendStorageLike {
+  const fallback = new Map<string, string>();
+  return {
+    getItem(key) {
+      if (fallback.has(key)) return fallback.get(key)!;
+      try {
+        return storage?.getItem(key) ?? null;
+      } catch {
+        return null;
+      }
+    },
+    setItem(key, value) {
+      if (storage) {
+        try {
+          storage.setItem(key, value);
+          fallback.delete(key);
+          onChange?.();
+          return;
+        } catch {
+          // Keep this tab usable even when storage is full or blocked.
+        }
+      }
+      fallback.set(key, value);
+      onChange?.();
+    },
+  };
+}
+
+// Serialize read/merge/write across tabs, including the ten-record capacity
+// check immediately before handoff. Never hold a lock while waiting on RPC.
+export async function updateStoredCoinSend(
+  wallet: string,
+  coin: string,
+  storage: CoinSendStorageLike,
+  update: (state: StoredCoinSendState) => StoredCoinSendState | null,
+): Promise<void> {
+  const key = storageKey(wallet, coin);
+  const commit = () => {
+    const current = readStoredCoinSend(wallet, coin, storage);
+    const next = update(current);
+    if (next && JSON.stringify(next) !== JSON.stringify(current)) {
+      storage.setItem(key, JSON.stringify(next));
+    }
+  };
+  if (typeof navigator !== "undefined" && navigator.locks) {
+    await navigator.locks.request(key, commit);
+  } else {
+    commit();
+  }
+}
+
+export function hasUnresolvedCoinSends(
   wallet: string,
   coinAddress: string,
-  state: StoredCoinSendState,
   storage: CoinSendStorageLike | null = defaultStorage(),
-): void {
-  if (!storage) return;
-  try {
-    storage.setItem(storageKey(wallet, coinAddress), JSON.stringify(state));
-  } catch {
-    // Private browsing or quota full; in-memory state keeps working for this tab.
-  }
+): boolean {
+  return (
+    Object.keys(readStoredCoinSend(wallet, coinAddress, storage).presses)
+      .length > 0
+  );
 }
 
 async function postCoinJson<T>(input: {
@@ -505,6 +819,55 @@ async function postCoinJson<T>(input: {
       parsed = null;
     }
     if (!response.ok || !parsed) {
+      const rawReason = parsed?.reason;
+      const reason =
+        rawReason === "daily_cap" ||
+        rawReason === "empty" ||
+        rawReason === "paused"
+          ? rawReason
+          : undefined;
+      const rawReady = parsed?.ready;
+      let ready:
+        | {
+            readonly coins: number;
+            readonly moreTomorrow: boolean;
+            readonly reason?: "ok" | "daily_cap" | "empty" | "paused";
+          }
+        | null
+        | undefined;
+      if (rawReady === null) {
+        ready = null;
+      } else if (
+        rawReady &&
+        typeof rawReady === "object" &&
+        !Array.isArray(rawReady)
+      ) {
+        const rr = rawReady as Record<string, unknown>;
+        if (
+          typeof rr.coins === "number" &&
+          typeof rr.moreTomorrow === "boolean"
+        ) {
+          const rReason =
+            rr.reason === "ok" ||
+            rr.reason === "daily_cap" ||
+            rr.reason === "empty" ||
+            rr.reason === "paused"
+              ? rr.reason
+              : undefined;
+          ready = {
+            coins: rr.coins,
+            moreTomorrow: rr.moreTomorrow,
+            ...(rReason ? { reason: rReason } : {}),
+          };
+        }
+      }
+      const rawResults = parsed?.results;
+      const results =
+        rawResults &&
+        typeof rawResults === "object" &&
+        !Array.isArray(rawResults)
+          ? (rawResults as Record<string, CoinSendPressOutcome>)
+          : undefined;
       return {
         ok: false,
         status: response.status,
@@ -516,6 +879,9 @@ async function postCoinJson<T>(input: {
         ...(typeof parsed?.onChainCoins === "number"
           ? { onChainCoins: parsed.onChainCoins }
           : {}),
+        ...(reason ? { reason } : {}),
+        ...(ready !== undefined ? { ready } : {}),
+        ...(results ? { results } : {}),
       };
     }
     return { ok: true, data: parsed as unknown as T };
@@ -529,8 +895,7 @@ export function fetchCoinSendStatus(input: {
   readonly csrf: string;
   readonly shown: string;
   readonly minBlock?: string;
-  readonly check?: CoinSendCheckTarget;
-  readonly priorWhats?: readonly CoinSendPriorEntry[];
+  readonly presses?: readonly CoinSendCheckTarget[];
   readonly signal?: AbortSignal;
   readonly fetcher?: typeof fetch;
 }): Promise<CoinApiResult<CoinSendStatusResponse>> {
@@ -543,9 +908,8 @@ export function fetchCoinSendStatus(input: {
       ...(input.minBlock && input.minBlock !== "0"
         ? { minBlock: input.minBlock }
         : {}),
-      ...(input.check ? { check: input.check } : {}),
-      ...(input.priorWhats && input.priorWhats.length > 0
-        ? { priorWhats: input.priorWhats }
+      ...(input.presses && input.presses.length > 0
+        ? { presses: input.presses }
         : {}),
     },
     signal: input.signal,
@@ -561,7 +925,7 @@ export function postCoinSendPress(input: {
   readonly shown: string;
   readonly nonce: string;
   readonly minBlock?: string;
-  readonly priorWhats?: readonly CoinSendPriorEntry[];
+  readonly presses?: readonly CoinSendCheckTarget[];
   readonly signal?: AbortSignal;
   readonly fetcher?: typeof fetch;
 }): Promise<CoinApiResult<CoinSendPrepareResponse>> {
@@ -577,8 +941,8 @@ export function postCoinSendPress(input: {
       ...(input.minBlock && input.minBlock !== "0"
         ? { minBlock: input.minBlock }
         : {}),
-      ...(input.priorWhats && input.priorWhats.length > 0
-        ? { priorWhats: input.priorWhats }
+      ...(input.presses && input.presses.length > 0
+        ? { presses: input.presses }
         : {}),
     },
     signal: input.signal,

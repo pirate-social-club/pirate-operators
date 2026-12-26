@@ -631,6 +631,12 @@ export function createCoinProgramAdapter(
       if (cachedPoolRewards === rewards && cachedPoolAddress) {
         return cachedPoolAddress;
       }
+      const stored = storage.readPoolAddress?.() ?? null;
+      if (stored) {
+        cachedPoolRewards = rewards;
+        cachedPoolAddress = stored;
+        return cachedPoolAddress;
+      }
       try {
         const raw = await chain.read.readContract({
           address: c.starter,
@@ -645,10 +651,15 @@ export function createCoinProgramAdapter(
         ) {
           cachedPoolRewards = rewards;
           cachedPoolAddress = raw.toLowerCase() as Address;
+          try {
+            storage.setPoolAddress?.(cachedPoolAddress);
+          } catch {
+            // Best-effort persistence; in-memory cache stays valid.
+          }
           return cachedPoolAddress;
         }
       } catch {
-        // Pool lookup degrades cleanly when unavailable.
+        // Prepare fails closed when pool is unknown; status and view degrade cleanly.
       }
       return null;
     },

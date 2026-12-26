@@ -31,6 +31,7 @@ export function MemberWallet(props: {
   locale?: LocaleCode;
 }) {
   const coinCtrl = createCoinWalletController({
+    sendStorage: props.coinSendStorage,
     coin: () => props.coin,
     address: () => props.address,
     locale: props.locale ? () => props.locale! : undefined,
@@ -66,7 +67,6 @@ export function MemberWallet(props: {
             coinSendApprover={props.coinSendApprover}
             coinSendNowMs={props.coinSendNowMs}
             coinSendPollMs={props.coinSendPollMs}
-            coinSendStorage={props.coinSendStorage}
             controller={coinCtrl}
             csrf={props.csrf}
             onAccountChanged={props.onAccountChanged}

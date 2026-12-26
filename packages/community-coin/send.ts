@@ -1,5 +1,9 @@
-// Stateless community coin Send with OneAtATime (SIMPLER.md rules 1 to 17).
-// The server keeps NO send rows, NO send tables, NO send queue, and NO periodic loop.
+// Stateless community coin Send with OneAtATime (SIMPLER.md rules 1 to 17 and
+// DECISION-STATELESS.md). The server keeps NO send rows, NO send tables, NO
+// send queue, and NO periodic loop. Every unresolved press stays in its own
+// record keyed by `what` on the device; every status and preparation evaluates
+// all of them in one block-hash-pinned snapshot until the finalized chain
+// answers each press for itself.
 // Only the community's own coin; ETH, USDm, and Swap stay off here.
 import {
   BlockNotFoundError,
@@ -32,23 +36,24 @@ export const ONE_AT_A_TIME_TAG_BYTES32: Hex = pad(
 /** Window from the answering block's time after which an unmined approval expires. */
 export const COIN_SEND_WINDOW_SECONDS = 120;
 
-/** Rule 9: an `until` more than ten minutes away from the server's own clock is not handed out. */
+/** Rule 9 / REVIEW 4: `until` must be strictly ahead of server clock and at most 10 minutes ahead. */
 export const COIN_SEND_MAX_UNTIL_DRIFT_SECONDS = 10 * 60;
 
-/** Rule 17: at most ten earlier Not sent presses carried on a retry chain. */
+/** Rule 17 / DECISION-STATELESS #2: at most ten unresolved press records per device. */
 export const COIN_SEND_MAX_PRIOR_WHATS = 10;
 
 /** Rule 15: finalized blocks at least this far behind finalized head whose logs
  * are absent on a pruned RPC fall back to "unclear" so nobody is locked out. */
 export const COIN_SEND_PRUNED_FINAL_BLOCKS = 10_000n;
 
-/** Rule 11: default short time limit (ms) for bringing earned coins on-chain before Send. */
+/** Rule 11 / SECOND 10: single time limit (ms) around balance reads and earned-coin delivery. */
 export const COIN_SEND_DELIVERY_TIMEOUT_MS = 8_000;
 
 const TRANSFER_TOPIC = keccak256(
   toHex("Transfer(address,address,uint256)"),
 ).toLowerCase();
 const LOWER_ADDRESS_RE = /^0x[0-9a-f]{40}$/;
+const HEX_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 const BYTES32_RE = /^0x[0-9a-f]{64}$/i;
 const BYTES6_RE = /^0x[0-9a-f]{12}$/i;
 const E18 = 10n ** 18n;
@@ -94,7 +99,9 @@ export type InspectWentResult =
 export interface CoinSendChain {
   readonly chainId: number;
   /** Reads the latest, finalized, or numbered block header. */
-  block(tagOrNumber: "latest" | "finalized" | bigint): Promise<ChainBlockRef | null>;
+  block(
+    tagOrNumber: "latest" | "finalized" | bigint,
+  ): Promise<ChainBlockRef | null>;
   /** Calls OneAtATime.look pinned to exact `block.hash` (or falls back to
    * `block.number` with before/after block-hash verification if the provider
    * cannot answer eth_call by blockHash). Returns null on hash mismatch. */
@@ -106,7 +113,8 @@ export interface CoinSendChain {
     block: ChainBlockRef,
   ): Promise<OneAtATimeLook | null>;
   /** Inspects Went(account, line, what) and its receipt in `blockNumber`,
-   * pinned to that block's hash (with before/after hash fallback). */
+   * pinned to that block's hash (and cross-checked against `expectedBlockHash`
+   * when supplied by the snapshot). */
   inspectWent(
     contract: Address,
     coin: Address,
@@ -114,6 +122,7 @@ export interface CoinSendChain {
     line: Hex,
     what: Hex,
     blockNumber: bigint,
+    expectedBlockHash?: Hex,
   ): Promise<InspectWentResult>;
 }
 
@@ -123,21 +132,16 @@ export interface CoinSendConfig {
   readonly contract: Address;
   readonly coin: Address;
   readonly chain: CoinSendChain;
-  /** Additional contract addresses refused as recipients (e.g. rewards, pool). */
+  /** Additional contract addresses refused as recipients on prepare (e.g. rewards, pool). */
   readonly refusedRecipients?: readonly Address[];
+  /** Wall clock in Unix seconds (Rule 9 / REVIEW 4 `until` guard). */
   readonly clock?: () => number;
   /** Override for tests simulating pruned finalized history. */
   readonly prunedFinalBlocks?: bigint;
 }
 
-export interface CoinSendPriorEntry {
-  readonly what: Hex;
-  readonly to: Address;
-  readonly amount: number;
-  readonly until: number;
-}
-
 export interface CoinSendCheckTarget {
+  readonly acknowledged?: boolean;
   readonly what: Hex;
   readonly before: Hex;
   readonly until: number;
@@ -150,8 +154,8 @@ export type CoinSendPaymentSnapshot =
       readonly status: "sent";
       readonly finalized: boolean;
       readonly what: Hex;
-      readonly before?: Hex;
-      readonly until?: number;
+      readonly before: Hex;
+      readonly until: number;
       readonly to: Address;
       readonly amount: number;
       readonly at: number;
@@ -192,6 +196,12 @@ export type CoinSendPressOutcome =
         | { readonly status: "none"; readonly lastHash: Hex };
     };
 
+export type CoinSendHeadSnapshot =
+  | { readonly kind: "checking" }
+  | { readonly kind: "ready" }
+  | { readonly kind: "none"; readonly finalized: boolean }
+  | { readonly kind: "unseen"; readonly payment: CoinSendPaymentSnapshot };
+
 export interface CoinSendCheckResponse {
   readonly chainId: number;
   readonly contract: Address;
@@ -200,16 +210,10 @@ export interface CoinSendCheckResponse {
   readonly blockHash: Hex;
   readonly blockTime: number;
   readonly lastHash: Hex;
-  /** Present when checking a specific press (`input.check`). */
-  readonly check?: CoinSendPressOutcome;
-  /** Present when opening Send / checking head (no `input.check`). */
-  readonly head?:
-    | { readonly kind: "ready" }
-    | { readonly kind: "none" }
-    | { readonly kind: "prior_went"; readonly payment: CoinSendPaymentSnapshot }
-    | { readonly kind: "unseen"; readonly payment: CoinSendPaymentSnapshot };
-  /** Any `priorWhats` confirmed finalized `not_sent` at the finalized block so the page can drop them. */
-  readonly finalizedNotSent?: readonly Hex[];
+  /** Individual outcome for every unresolved press supplied in `presses`, keyed by lowercase `what`. */
+  readonly results: Readonly<Record<Hex, CoinSendPressOutcome>>;
+  /** Head comparison against `shown` in the same pinned snapshot. */
+  readonly head: CoinSendHeadSnapshot;
 }
 
 export type CoinSendPrepareResponse =
@@ -229,6 +233,7 @@ export type CoinSendPrepareResponse =
       readonly until: number;
       readonly nonce: Hex;
       readonly calls: readonly Call[];
+      readonly results: Readonly<Record<Hex, CoinSendPressOutcome>>;
     }
   | {
       readonly kind: "prior_went";
@@ -240,6 +245,7 @@ export type CoinSendPrepareResponse =
       readonly blockTime: number;
       readonly lastHash: Hex;
       readonly payment: CoinSendPaymentSnapshot;
+      readonly results: Readonly<Record<Hex, CoinSendPressOutcome>>;
     }
   | {
       readonly kind: "unseen";
@@ -251,6 +257,7 @@ export type CoinSendPrepareResponse =
       readonly blockTime: number;
       readonly lastHash: Hex;
       readonly payment: CoinSendPaymentSnapshot;
+      readonly results: Readonly<Record<Hex, CoinSendPressOutcome>>;
     }
   | {
       readonly kind: "none";
@@ -261,6 +268,8 @@ export type CoinSendPrepareResponse =
       readonly blockHash: Hex;
       readonly blockTime: number;
       readonly lastHash: Hex;
+      readonly finalized: boolean;
+      readonly results: Readonly<Record<Hex, CoinSendPressOutcome>>;
     };
 
 export class CoinSendError extends CommunityError {
@@ -285,8 +294,6 @@ function normalizeMember(value: string): Address {
   }
   return value as Address;
 }
-
-const HEX_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 
 /** Validates a 0x address with 40 hex digits. All-lowercase and all-uppercase
  * are accepted as-is; mixed-case must match its EIP-55 checksum. Rejects zero. */
@@ -316,6 +323,26 @@ function normalizeAddress(value: string, code = "address_invalid"): Address {
   return normalizeCoinSendAddress(value, code);
 }
 
+function normalizeBytes32(value: string, code: string): Hex {
+  if (typeof value !== "string" || !BYTES32_RE.test(value)) {
+    throw new CoinSendError(code, 400);
+  }
+  return value.toLowerCase() as Hex;
+}
+
+export function normalizeCoinSendNonce(value: string): Hex {
+  if (typeof value !== "string" || !BYTES6_RE.test(value)) {
+    throw new CoinSendError("nonce_invalid", 400);
+  }
+  return value.toLowerCase() as Hex;
+}
+
+/** Rule 16: the press's 6 random bytes sit in the last 6 bytes of `what`. */
+export function extractCoinSendNonce(what: Hex): Hex {
+  const normalized = normalizeBytes32(what, "invalid_json");
+  return `0x${normalized.slice(-12)}` as Hex;
+}
+
 function buildRefusedRecipientSet(
   config: Pick<CoinSendConfig, "contract" | "coin" | "refusedRecipients">,
   member: Address,
@@ -336,26 +363,6 @@ function buildRefusedRecipientSet(
   return refused;
 }
 
-function normalizeBytes32(value: string, code: string): Hex {
-  if (typeof value !== "string" || !BYTES32_RE.test(value)) {
-    throw new CoinSendError(code, 400);
-  }
-  return value.toLowerCase() as Hex;
-}
-
-export function normalizeCoinSendNonce(value: string): Hex {
-  if (typeof value !== "string" || !BYTES6_RE.test(value)) {
-    throw new CoinSendError("nonce_invalid", 400);
-  }
-  return value.toLowerCase() as Hex;
-}
-
-/** Rule 16: the press's 6 random bytes sit in the last 6 bytes of `what`. */
-export function extractCoinSendNonce(what: Hex): Hex {
-  const normalized = normalizeBytes32(what, "invalid_json");
-  return `0x${normalized.slice(54)}` as Hex;
-}
-
 export function coinTransferCall(
   coin: Address,
   to: Address,
@@ -364,23 +371,22 @@ export function coinTransferCall(
   if (!Number.isSafeInteger(amount) || amount < 1) {
     throw new CoinSendError("amount_invalid", 400);
   }
-  const coinAddr = normalizeAddress(coin, "address_invalid");
-  const toAddr = normalizeAddress(to, "address_invalid");
+  const normalizedCoin = normalizeAddress(coin);
+  const normalizedTo = normalizeAddress(to);
   return {
-    to: coinAddr,
+    to: normalizedCoin,
     value: "0",
     data: encodeFunctionData({
       abi: erc20Abi,
       functionName: "transfer",
-      args: [toAddr, wei(amount)],
+      args: [normalizedTo, wei(amount)],
     }),
   };
 }
 
-/** Rule 16 fingerprint: 32 bytes = first 26 bytes of keccak256(abi.encode(
- * "OneAtATime.v1", chainId, contract, account, line, before, until, nonce, calls
- * )) followed by the 6-byte `nonce` itself, so every device can recompute `what`
- * from the chain alone while two equal presses on different tabs still differ. */
+/** Rule 8 + Rule 16: 32-byte `what` = first 26 bytes of
+ * `keccak256(abi.encode(tag, chainId, contract, account, line, before, until, nonce, calls))`
+ * followed by the press's 6-byte `nonce`. */
 export function coinSendWhat(input: {
   readonly chainId: number;
   readonly contract: Address;
@@ -396,44 +402,44 @@ export function coinSendWhat(input: {
     throw new CoinSendError("invalid_json", 400);
   }
   const nonce = normalizeCoinSendNonce(input.nonce);
-  const full = keccak256(
-    encodeAbiParameters(
-      [
-        { type: "bytes32" },
-        { type: "uint256" },
-        { type: "address" },
-        { type: "address" },
-        { type: "bytes32" },
-        { type: "bytes32" },
-        { type: "uint256" },
-        { type: "bytes6" },
-        {
-          type: "tuple[]",
-          components: [
-            { name: "to", type: "address" },
-            { name: "value", type: "uint256" },
-            { name: "data", type: "bytes" },
-          ],
-        },
-      ],
-      [
-        ONE_AT_A_TIME_TAG_BYTES32,
-        BigInt(input.chainId),
-        normalizeAddress(input.contract),
-        normalizeAddress(input.account),
-        normalizeBytes32(input.line, "invalid_json"),
-        normalizeBytes32(input.before, "invalid_json"),
-        BigInt(input.until),
-        nonce,
-        input.calls.map((c) => ({
-          to: normalizeAddress(c.to),
-          value: BigInt(c.value),
-          data: c.data,
-        })),
-      ],
-    ),
-  ).toLowerCase() as Hex;
-  return `${full.slice(0, 54)}${nonce.slice(2)}` as Hex;
+  const encodedCalls = input.calls.map((c) => ({
+    to: normalizeAddress(c.to),
+    value: BigInt(c.value),
+    data: c.data,
+  }));
+  const encoded = encodeAbiParameters(
+    [
+      { type: "bytes32" },
+      { type: "uint256" },
+      { type: "address" },
+      { type: "address" },
+      { type: "bytes32" },
+      { type: "bytes32" },
+      { type: "uint256" },
+      { type: "bytes6" },
+      {
+        type: "tuple[]",
+        components: [
+          { name: "to", type: "address" },
+          { name: "value", type: "uint256" },
+          { name: "data", type: "bytes" },
+        ],
+      },
+    ],
+    [
+      ONE_AT_A_TIME_TAG_BYTES32,
+      BigInt(input.chainId),
+      normalizeAddress(input.contract),
+      normalizeAddress(input.account),
+      normalizeBytes32(input.line, "invalid_json"),
+      normalizeBytes32(input.before, "seen_invalid"),
+      BigInt(input.until),
+      nonce,
+      encodedCalls,
+    ],
+  );
+  const fullHash = keccak256(encoded).toLowerCase();
+  return `${fullHash.slice(0, 2 + 52)}${nonce.slice(2)}` as Hex;
 }
 
 export function buildCoinSendCalls(input: {
@@ -447,12 +453,12 @@ export function buildCoinSendCalls(input: {
   readonly nonce: Hex;
   readonly to: Address;
   readonly amount: number;
-}): { what: Hex; calls: Call[] } {
+}): { readonly what: Hex; readonly calls: readonly Call[] } {
   onlyTest(input.chainId);
   const contract = normalizeAddress(input.contract);
   const account = normalizeAddress(input.account);
   const line = normalizeBytes32(input.line, "invalid_json");
-  const before = normalizeBytes32(input.before, "invalid_json");
+  const before = normalizeBytes32(input.before, "seen_invalid");
   const nonce = normalizeCoinSendNonce(input.nonce);
   const behind = [coinTransferCall(input.coin, input.to, input.amount)];
   const what = coinSendWhat({
@@ -481,6 +487,8 @@ export type VerifiedWentPayment =
   | {
       readonly kind: "matched";
       readonly what: Hex;
+      readonly before: Hex;
+      readonly until: number;
       readonly to: Address;
       readonly amount: number;
       readonly at: number;
@@ -564,6 +572,8 @@ export function verifyWentReceipt(input: {
   return {
     kind: "matched",
     what,
+    before: check.before.toLowerCase() as Hex,
+    until: check.until,
     to,
     amount,
     at: check.blockTime,
@@ -641,7 +651,6 @@ export function createViemCoinSendChain(
         args: [account, line, what],
       });
 
-      // Prefer EIP-1898 eth_call pinned directly to block.hash.
       const requester = read as unknown as {
         request?: (args: {
           method: string;
@@ -700,7 +709,15 @@ export function createViemCoinSendChain(
       };
     },
 
-    async inspectWent(contract, coin, account, line, what, blockNumber) {
+    async inspectWent(
+      contract,
+      coin,
+      account,
+      line,
+      what,
+      blockNumber,
+      expectedBlockHash,
+    ) {
       onlyTest(chainId);
       const contractLower = contract.toLowerCase();
       const coinLower = coin.toLowerCase();
@@ -718,6 +735,13 @@ export function createViemCoinSendChain(
       }
       if (!block.hash) return { kind: "missing" };
       const blockHashLower = block.hash.toLowerCase() as Hex;
+      // Tie event block back to the snapshot hash when heights coincide (SECOND Note 1).
+      if (
+        expectedBlockHash &&
+        blockHashLower !== expectedBlockHash.toLowerCase()
+      ) {
+        return { kind: "missing" };
+      }
 
       let wentLogs: Awaited<ReturnType<Chain["read"]["getContractEvents"]>>;
       try {
@@ -732,7 +756,6 @@ export function createViemCoinSendChain(
         if (isPrunedHistoryError(error)) return { kind: "pruned" };
         if (isBlockNotFoundError(error)) return { kind: "missing" };
         if (!isUnsupportedBlockHashParam(error)) throw error;
-        // Fallback: query by blockNumber and verify blockHash before & after.
         const beforeRef = await readBlockRef(blockNumber);
         if (!beforeRef || beforeRef.hash !== blockHashLower) {
           return { kind: "missing" };
@@ -778,6 +801,7 @@ export function createViemCoinSendChain(
           return { kind: "missing" };
         }
         if (isPrunedHistoryError(error)) return { kind: "pruned" };
+        if (isBlockNotFoundError(error)) return { kind: "missing" };
         throw error;
       }
       if (
@@ -861,37 +885,62 @@ export function createViemCoinSendChain(
   };
 }
 
-function validatePriorWhats(
-  raw: readonly CoinSendPriorEntry[] | undefined,
-  refusedRecipients: ReadonlySet<string>,
-): CoinSendPriorEntry[] {
+/** Validates an unresolved press list for status or prepare. Does NOT apply
+ * `refusedRecipients` (other than non-zero address) so historical presses
+ * always remain inspectable even if pool lookup failed when they were sent
+ * (DECISION-STATELESS #4 / SECOND 8). */
+function validatePressList(
+  raw: readonly CoinSendCheckTarget[] | undefined,
+  params: {
+    readonly chainId: number;
+    readonly contract: Address;
+    readonly coin: Address;
+    readonly wallet: Address;
+    readonly line: Hex;
+  },
+): CoinSendCheckTarget[] {
   if (!raw || raw.length === 0) return [];
   if (raw.length > COIN_SEND_MAX_PRIOR_WHATS) {
     throw new CoinSendError("invalid_json", 400);
   }
   const seen = new Set<string>();
-  const out: CoinSendPriorEntry[] = [];
+  const out: CoinSendCheckTarget[] = [];
   for (const item of raw) {
     const what = normalizeBytes32(item.what, "invalid_json");
     if (what === zeroHash) throw new CoinSendError("invalid_json", 400);
+    const before = normalizeBytes32(item.before, "invalid_json");
     const to = normalizeAddress(item.to);
-    if (refusedRecipients.has(to)) throw new CoinSendError("address_invalid", 400);
     if (!Number.isSafeInteger(item.amount) || item.amount < 1) {
       throw new CoinSendError("amount_invalid", 400);
     }
     if (!Number.isSafeInteger(item.until) || item.until < 1) {
       throw new CoinSendError("invalid_json", 400);
     }
+    const rebuilt = buildCoinSendCalls({
+      chainId: params.chainId,
+      contract: params.contract,
+      coin: params.coin,
+      account: params.wallet,
+      line: params.line,
+      before,
+      until: item.until,
+      nonce: extractCoinSendNonce(what),
+      to,
+      amount: item.amount,
+    });
+    if (rebuilt.what !== what) {
+      throw new CoinSendError("send_fingerprint_mismatch", 400);
+    }
     if (seen.has(what)) continue;
     seen.add(what);
-    out.push({ what, to, amount: item.amount, until: item.until });
+    out.push({ what, before, until: item.until, to, amount: item.amount, acknowledged: item.acknowledged });
   }
   return out;
 }
 
-/** Evaluates a payment observed at `atBlock > 0n` inside `head`, checking
- * finality against `fin` (pinned by `fin.hash`) and recomputing `what` from the
- * chain alone (Rules 4, 10, 12, 15, 16). */
+/** Evaluates a payment observed at `atBlock > 0n`, checking finality against
+ * `fin` (pinned by `fin.hash`), tying `inspectWent` to `head.hash`/`fin.hash`
+ * when heights coincide, and recomputing `what` from the chain alone. */
 async function inspectPaymentAtSnapshot(input: {
   readonly chainId: number;
   readonly contract: Address;
@@ -901,15 +950,17 @@ async function inspectPaymentAtSnapshot(input: {
   readonly wallet: Address;
   readonly what: Hex;
   readonly atBlock: bigint;
+  readonly head: ChainBlockRef;
   readonly fin: ChainBlockRef | null;
+  readonly confirmedFinal?: boolean;
   readonly prunedFinalBlocks: bigint;
   readonly expected?: { readonly to: Address; readonly amount: number };
 }): Promise<CoinSendPaymentSnapshot> {
-  const { chain, contract, coin, line, wallet, what, atBlock, fin } = input;
+  const { chain, contract, coin, line, wallet, what, atBlock, head, fin } =
+    input;
 
-  // Determine whether `atBlock` is confirmed finalized via `look` at `fin.hash`.
-  let isFinal = false;
-  if (fin !== null && fin.number >= atBlock) {
+  let isFinal = Boolean(input.confirmedFinal);
+  if (!isFinal && fin !== null && fin.number >= atBlock) {
     const finLook = await chain.lookAtBlock(contract, wallet, line, what, fin);
     if (finLook !== null) {
       if (finLook.at === atBlock) {
@@ -926,6 +977,13 @@ async function inspectPaymentAtSnapshot(input: {
     }
   }
 
+  const expectedBlockHash: Hex | undefined =
+    fin !== null && atBlock === fin.number
+      ? fin.hash
+      : atBlock === head.number
+        ? head.hash
+        : undefined;
+
   const inspected = await chain.inspectWent(
     contract,
     coin,
@@ -933,6 +991,7 @@ async function inspectPaymentAtSnapshot(input: {
     line,
     what,
     atBlock,
+    expectedBlockHash,
   );
 
   if (inspected.kind === "found") {
@@ -956,8 +1015,8 @@ async function inspectPaymentAtSnapshot(input: {
         status: "sent",
         finalized: isFinal,
         what,
-        before: inspected.check.before,
-        until: inspected.check.until,
+        before: verified.before,
+        until: verified.until,
         to: verified.to,
         amount: verified.amount,
         at: verified.at,
@@ -984,9 +1043,6 @@ async function inspectPaymentAtSnapshot(input: {
     };
   }
 
-  // Rule 15: old finalized records that a provider no longer keeps must lock
-  // nobody out (`look` at the final block is enough for "Check your wallet's history"
-  // with the block number).
   const isAncientMissing =
     inspected.kind === "missing" &&
     isFinal &&
@@ -1012,8 +1068,372 @@ async function inspectPaymentAtSnapshot(input: {
   };
 }
 
-/** Rule 4 + 7 + 10 + 12 + 13 + 14 + 15 + 17: stateless check of a specific press
- * or of the account's current head and any prior `Not sent` retry chain. */
+/** Evaluates one unresolved press in `(head, fin)` under the one rule:
+ * - Always checks `fin` for inclusion regardless of `fin.time <= press.until` (SECOND 4).
+ * - Never lets an older finalized ancestor terminate `press` inside `until` (SECOND 3 / REVIEW 2).
+ * - Certifies finalized absence only when `fin.time > press.until` with `finLook.at === 0`,
+ *   or when a finalized sibling `Went` consumed `press.before` (`went.before === press.before`).
+ * - Reconciles zero head against `finLook.last` before certifying `none` (SECOND 4). */
+async function evaluateOnePress(input: {
+  readonly chainId: number;
+  readonly contract: Address;
+  readonly coin: Address;
+  readonly line: Hex;
+  readonly chain: CoinSendChain;
+  readonly wallet: Address;
+  readonly press: CoinSendCheckTarget;
+  readonly head: ChainBlockRef;
+  readonly fin: ChainBlockRef | null;
+  readonly prunedFinalBlocks: bigint;
+}): Promise<CoinSendPressOutcome> {
+  const { chain, contract, coin, line, wallet, press, head, fin } = input;
+  const { what, before, until, to, amount } = press;
+
+  // 1. Always check finalized chain for inclusion first, regardless of `fin.time <= until`.
+  const finLook =
+    fin !== null
+      ? await chain.lookAtBlock(contract, wallet, line, what, fin)
+      : null;
+
+  if (finLook !== null && finLook.at > 0n) {
+    return await inspectPaymentAtSnapshot({
+      chainId: input.chainId,
+      contract,
+      coin,
+      line,
+      chain,
+      wallet,
+      what,
+      atBlock: finLook.at,
+      head,
+      fin,
+      confirmedFinal: true,
+      prunedFinalBlocks: input.prunedFinalBlocks,
+      expected: { to, amount },
+    });
+  }
+
+  // 2. Check latest snapshot pinned to `head.hash`.
+  const headLook = await chain.lookAtBlock(contract, wallet, line, what, head);
+  if (!headLook) {
+    return {
+      status: "checking",
+      finalized: false,
+      what,
+      blockNumber: String(head.number),
+    };
+  }
+
+  if (headLook.at > 0n) {
+    // Split-view guard: if `fin` is already at or past `headLook.at` and did not have `what`, stay checking.
+    if (fin !== null && fin.number >= headLook.at && finLook !== null && finLook.at === 0n) {
+      return {
+        status: "checking",
+        finalized: false,
+        what,
+        blockNumber: String(head.number),
+      };
+    }
+    return await inspectPaymentAtSnapshot({
+      chainId: input.chainId,
+      contract,
+      coin,
+      line,
+      chain,
+      wallet,
+      what,
+      atBlock: headLook.at,
+      head,
+      fin,
+      prunedFinalBlocks: input.prunedFinalBlocks,
+      expected: { to, amount },
+    });
+  }
+
+  // 3. Absent on both `head` and `fin`. Check whether the finalized chain proves
+  //    a finalized sibling consumed `press.before` (`went.before === before`).
+  if (
+    fin !== null &&
+    finLook !== null &&
+    finLook.at === 0n &&
+    finLook.last !== zeroHash &&
+    finLook.last !== before &&
+    finLook.lastAt > 0n
+  ) {
+    const finLastPayment = await inspectPaymentAtSnapshot({
+      chainId: input.chainId,
+      contract,
+      coin,
+      line,
+      chain,
+      wallet,
+      what: finLook.last,
+      atBlock: finLook.lastAt,
+      head,
+      fin,
+      confirmedFinal: true,
+      prunedFinalBlocks: input.prunedFinalBlocks,
+    });
+    if (
+      finLastPayment.status === "sent" &&
+      finLastPayment.before === before
+    ) {
+      return {
+        status: "replaced",
+        finalized: true,
+        what,
+        lastHash: finLook.last,
+        replacedBy: finLastPayment,
+      };
+    }
+  }
+
+  // 4. Inside deadline without a finalized sibling consuming `before`: MUST stay checking!
+  if (headLook.time <= until) {
+    return {
+      status: "checking",
+      finalized: false,
+      what,
+      blockNumber: String(head.number),
+    };
+  }
+
+  // 5. Past deadline (`headLook.time > until`). Finalized absence requires `finLook.time > until`.
+  const finalizedPastDeadline = Boolean(
+    fin !== null && finLook !== null && finLook.at === 0n && finLook.time > until,
+  );
+
+  // Check if another payment is currently at `last` (`headLook.last !== before`).
+  if (headLook.last !== before) {
+    if (headLook.last === zeroHash) {
+      if (finalizedPastDeadline && finLook!.last !== zeroHash) {
+        // Split-view contradiction: head says zero, finalized chain has a real payment.
+        if (finLook!.lastAt > 0n) {
+          const finPayment = await inspectPaymentAtSnapshot({
+            chainId: input.chainId,
+            contract,
+            coin,
+            line,
+            chain,
+            wallet,
+            what: finLook!.last,
+            atBlock: finLook!.lastAt,
+            head,
+            fin,
+            confirmedFinal: true,
+            prunedFinalBlocks: input.prunedFinalBlocks,
+          });
+          if (finPayment.status === "sent" || finPayment.status === "unclear") {
+            return {
+              status: "replaced",
+              finalized: finPayment.finalized,
+              what,
+              lastHash: finLook!.last,
+              replacedBy: finPayment,
+            };
+          }
+        }
+        return {
+          status: "checking",
+          finalized: false,
+          what,
+          blockNumber: String(head.number),
+        };
+      }
+      return {
+        status: "replaced",
+        finalized: Boolean(finalizedPastDeadline && finLook!.last === zeroHash),
+        what,
+        lastHash: zeroHash,
+        replacedBy: { status: "none", lastHash: zeroHash },
+      };
+    }
+
+    const otherPayment =
+      headLook.lastAt > 0n
+        ? await inspectPaymentAtSnapshot({
+            chainId: input.chainId,
+            contract,
+            coin,
+            line,
+            chain,
+            wallet,
+            what: headLook.last,
+            atBlock: headLook.lastAt,
+            head,
+            fin,
+            prunedFinalBlocks: input.prunedFinalBlocks,
+          })
+        : ({
+            status: "checking",
+            finalized: false,
+            what: headLook.last,
+            blockNumber: String(head.number),
+          } as const);
+
+    if (otherPayment.status === "sent" || otherPayment.status === "unclear") {
+      const isFinalReplaced = Boolean(
+        finalizedPastDeadline &&
+          otherPayment.finalized &&
+          finLook!.last === headLook.last,
+      );
+      return {
+        status: "replaced",
+        finalized: isFinalReplaced,
+        what,
+        lastHash: headLook.last,
+        replacedBy: otherPayment,
+      };
+    }
+    return {
+      status: "checking",
+      finalized: false,
+      ...(otherPayment.waitingForFinality ? { waitingForFinality: true } : {}),
+      what,
+      blockNumber: String(head.number),
+    };
+  }
+
+  // 6. `headLook.last === before` and `headLook.time > until`.
+  if (finalizedPastDeadline && finLook!.last !== before) {
+    if (finLook!.last !== zeroHash && finLook!.lastAt > 0n) {
+      const otherFinal = await inspectPaymentAtSnapshot({
+        chainId: input.chainId,
+        contract,
+        coin,
+        line,
+        chain,
+        wallet,
+        what: finLook!.last,
+        atBlock: finLook!.lastAt,
+        head,
+        fin,
+        confirmedFinal: true,
+        prunedFinalBlocks: input.prunedFinalBlocks,
+      });
+      if (otherFinal.status === "sent" || otherFinal.status === "unclear") {
+        return {
+          status: "replaced",
+          finalized: otherFinal.finalized,
+          what,
+          lastHash: finLook!.last,
+          replacedBy: otherFinal,
+        };
+      }
+      return {
+        status: "checking",
+        finalized: false,
+        ...(otherFinal.waitingForFinality ? { waitingForFinality: true } : {}),
+        what,
+        blockNumber: String(head.number),
+      };
+    }
+    // Split-view contradiction (`head` saw `before != 0x0`, `fin` has `0x0`): never certify `not_sent`.
+    return {
+      status: "checking",
+      finalized: false,
+      what,
+      blockNumber: String(head.number),
+    };
+  }
+
+  return {
+    status: "not_sent",
+    finalized: finalizedPastDeadline,
+    what,
+    lastHash: finalizedPastDeadline ? finLook!.last : headLook.last,
+  };
+}
+
+async function evaluateHead(input: {
+  readonly chainId: number;
+  readonly contract: Address;
+  readonly coin: Address;
+  readonly line: Hex;
+  readonly chain: CoinSendChain;
+  readonly wallet: Address;
+  readonly shown: Hex;
+  readonly head: ChainBlockRef;
+  readonly fin: ChainBlockRef | null;
+  readonly prunedFinalBlocks: bigint;
+}): Promise<{ readonly lastHash: Hex; readonly head: CoinSendHeadSnapshot }> {
+  const { chain, contract, coin, line, wallet, shown, head, fin } = input;
+  const headLook = await chain.lookAtBlock(
+    contract,
+    wallet,
+    line,
+    zeroHash,
+    head,
+  );
+  if (!headLook) return { lastHash: shown, head: { kind: "checking" } };
+
+  if (headLook.last === zeroHash) {
+    const finLook =
+      fin !== null
+        ? await chain.lookAtBlock(contract, wallet, line, zeroHash, fin)
+        : null;
+    if (finLook !== null && finLook.last !== zeroHash && finLook.lastAt > 0n) {
+      // Split-view guard: head says zero, finalized chain already has a real payment.
+      const payment = await inspectPaymentAtSnapshot({
+        chainId: input.chainId,
+        contract,
+        coin,
+        line,
+        chain,
+        wallet,
+        what: finLook.last,
+        atBlock: finLook.lastAt,
+        head,
+        fin,
+        confirmedFinal: true,
+        prunedFinalBlocks: input.prunedFinalBlocks,
+      });
+      return {
+        lastHash: finLook.last,
+        head: { kind: "unseen", payment },
+      };
+    }
+    if (shown === zeroHash) return { lastHash: zeroHash, head: { kind: "ready" } };
+    return {
+      lastHash: zeroHash,
+      head: {
+        kind: "none",
+        finalized: Boolean(finLook !== null && finLook.last === zeroHash),
+      },
+    };
+  }
+
+  if (headLook.last === shown) return { lastHash: shown, head: { kind: "ready" } };
+  const payment =
+    headLook.lastAt > 0n
+      ? await inspectPaymentAtSnapshot({
+          chainId: input.chainId,
+          contract,
+          coin,
+          line,
+          chain,
+          wallet,
+          what: headLook.last,
+          atBlock: headLook.lastAt,
+          head,
+          fin,
+          prunedFinalBlocks: input.prunedFinalBlocks,
+        })
+      : ({
+          status: "checking",
+          finalized: false,
+          what: headLook.last,
+          blockNumber: String(head.number),
+        } as const);
+
+  return {
+    lastHash: headLook.last,
+    head: { kind: "unseen", payment },
+  };
+}
+
+/** Stateless status check under the one rule: evaluates EVERY unresolved press
+ * individually in one pinned `(head, fin)` snapshot alongside the account's head. */
 export async function checkCoinSend(
   config: CoinSendConfig,
   input: {
@@ -1021,24 +1441,24 @@ export async function checkCoinSend(
     readonly wallet: Address;
     readonly shown: Hex;
     readonly minBlock?: bigint;
-    readonly check?: CoinSendCheckTarget;
-    readonly priorWhats?: readonly CoinSendPriorEntry[];
+    readonly presses?: readonly CoinSendCheckTarget[];
   },
 ): Promise<CoinSendCheckResponse> {
   onlyTest(config.chainId);
   onlyTest(config.chain.chainId);
-  const member = normalizeMember(input.member);
+  normalizeMember(input.member);
   const wallet = normalizeAddress(input.wallet);
   const contract = normalizeAddress(config.contract);
   const coin = normalizeAddress(config.coin);
   const line = coinSendLine(config.communityId);
   const shown = normalizeBytes32(input.shown, "seen_invalid");
-  const refusedRecipients = buildRefusedRecipientSet(
-    { contract, coin, refusedRecipients: config.refusedRecipients },
-    member,
+  const presses = validatePressList(input.presses, {
+    chainId: config.chainId,
+    contract,
+    coin,
     wallet,
-  );
-  const priorWhats = validatePriorWhats(input.priorWhats, refusedRecipients);
+    line,
+  });
   const prunedFinalBlocks =
     config.prunedFinalBlocks ?? COIN_SEND_PRUNED_FINAL_BLOCKS;
 
@@ -1049,438 +1469,54 @@ export async function checkCoinSend(
   }
   const fin = await config.chain.block("finalized");
 
-  const base = {
+  const results: Record<Hex, CoinSendPressOutcome> = {};
+  for (const press of presses) {
+    results[press.what] = await evaluateOnePress({
+      chainId: config.chainId,
+      contract,
+      coin,
+      line,
+      chain: config.chain,
+      wallet,
+      press,
+      head,
+      fin,
+      prunedFinalBlocks,
+    });
+  }
+
+  const headState = await evaluateHead({
+    chainId: config.chainId,
+    contract,
+    coin,
+    line,
+    chain: config.chain,
+    wallet,
+    shown,
+    head,
+    fin,
+    prunedFinalBlocks,
+  });
+
+  return {
     chainId: config.chainId,
     contract,
     line,
     blockNumber: String(head.number),
     blockHash: head.hash,
     blockTime: head.time,
-  };
-
-  // Mode A: checking one specific press (`input.check`).
-  if (input.check) {
-    const what = normalizeBytes32(input.check.what, "invalid_json");
-    const before = normalizeBytes32(input.check.before, "invalid_json");
-    const to = normalizeAddress(input.check.to);
-    if (refusedRecipients.has(to)) throw new CoinSendError("address_invalid", 400);
-    const amount = input.check.amount;
-    if (!Number.isSafeInteger(amount) || amount < 1) {
-      throw new CoinSendError("amount_invalid", 400);
-    }
-    const until = input.check.until;
-    if (!Number.isSafeInteger(until) || until < 1) {
-      throw new CoinSendError("invalid_json", 400);
-    }
-    // Verify the press's own Rule 16 fingerprint before consulting the chain.
-    const expected = buildCoinSendCalls({
-      chainId: config.chainId,
-      contract,
-      coin,
-      account: wallet,
-      line,
-      before,
-      until,
-      nonce: extractCoinSendNonce(what),
-      to,
-      amount,
-    });
-    if (expected.what !== what) {
-      throw new CoinSendError("send_fingerprint_mismatch", 400);
-    }
-
-    const look = await config.chain.lookAtBlock(
-      contract,
-      wallet,
-      line,
-      what,
-      head,
-    );
-    if (!look) {
-      return {
-        ...base,
-        lastHash: shown,
-        check: {
-          status: "checking",
-          finalized: false,
-          what,
-          blockNumber: String(head.number),
-        },
-      };
-    }
-
-    if (look.at > 0n) {
-      const payment = await inspectPaymentAtSnapshot({
-        chainId: config.chainId,
-        contract,
-        coin,
-        line,
-        chain: config.chain,
-        wallet,
-        what,
-        atBlock: look.at,
-        fin,
-        prunedFinalBlocks,
-        expected: { to, amount },
-      });
-      return { ...base, lastHash: look.last, check: payment };
-    }
-
-    // look.at === 0n: check whether another payment already took the place (Rule 14).
-    if (look.last !== before) {
-      if (look.last === zeroHash) {
-        if (look.time <= until) {
-          return {
-            ...base,
-            lastHash: zeroHash,
-            check: {
-              status: "checking",
-              finalized: false,
-              what,
-              blockNumber: String(head.number),
-            },
-          };
-        }
-        const finGone =
-          fin !== null && fin.time > until
-            ? await config.chain.lookAtBlock(contract, wallet, line, what, fin)
-            : null;
-        if (finGone && finGone.at > 0n) {
-          const payment = await inspectPaymentAtSnapshot({
-            chainId: config.chainId,
-            contract,
-            coin,
-            line,
-            chain: config.chain,
-            wallet,
-            what,
-            atBlock: finGone.at,
-            fin,
-            prunedFinalBlocks,
-            expected: { to, amount },
-          });
-          return { ...base, lastHash: finGone.last, check: payment };
-        }
-        return {
-          ...base,
-          lastHash: zeroHash,
-          check: {
-            status: "replaced",
-            finalized: Boolean(finGone && finGone.at === 0n && finGone.time > until),
-            what,
-            lastHash: zeroHash,
-            replacedBy: { status: "none", lastHash: zeroHash },
-          },
-        };
-      }
-
-      const otherPayment =
-        look.lastAt > 0n
-          ? await inspectPaymentAtSnapshot({
-              chainId: config.chainId,
-              contract,
-              coin,
-              line,
-              chain: config.chain,
-              wallet,
-              what: look.last,
-              atBlock: look.lastAt,
-              fin,
-              prunedFinalBlocks,
-            })
-          : ({
-              status: "checking",
-              finalized: false,
-              what: look.last,
-              blockNumber: String(head.number),
-            } as const);
-
-      if (look.time > until || otherPayment.finalized) {
-        if (otherPayment.status === "sent" || otherPayment.status === "unclear") {
-          return {
-            ...base,
-            lastHash: look.last,
-            check: {
-              status: "replaced",
-              finalized: otherPayment.finalized,
-              what,
-              lastHash: look.last,
-              replacedBy: otherPayment,
-            },
-          };
-        }
-        return {
-          ...base,
-          lastHash: look.last,
-          check: {
-            status: "checking",
-            finalized: false,
-            ...(otherPayment.waitingForFinality
-              ? { waitingForFinality: true }
-              : {}),
-            what,
-            blockNumber: String(head.number),
-          },
-        };
-      }
-      return {
-        ...base,
-        lastHash: look.last,
-        check: {
-          status: "checking",
-          finalized: false,
-          what,
-          blockNumber: String(head.number),
-        },
-      };
-    }
-
-    // look.at === 0n and look.last === before.
-    if (look.time <= until) {
-      return {
-        ...base,
-        lastHash: look.last,
-        check: {
-          status: "checking",
-          finalized: false,
-          what,
-          blockNumber: String(head.number),
-        },
-      };
-    }
-
-    // Expired (`look.time > until`): check finalized block pinned by hash before certifying final.
-    if (fin !== null && fin.time > until) {
-      const finLook = await config.chain.lookAtBlock(
-        contract,
-        wallet,
-        line,
-        what,
-        fin,
-      );
-      if (finLook !== null) {
-        if (finLook.at > 0n) {
-          // Contradiction: finalized block actually has `what`! Never certify `not_sent`.
-          const payment = await inspectPaymentAtSnapshot({
-            chainId: config.chainId,
-            contract,
-            coin,
-            line,
-            chain: config.chain,
-            wallet,
-            what,
-            atBlock: finLook.at,
-            fin,
-            prunedFinalBlocks,
-            expected: { to, amount },
-          });
-          return { ...base, lastHash: finLook.last, check: payment };
-        }
-        if (finLook.time > until) {
-          if (finLook.last !== before && finLook.last !== zeroHash && finLook.lastAt > 0n) {
-            const otherFinal = await inspectPaymentAtSnapshot({
-              chainId: config.chainId,
-              contract,
-              coin,
-              line,
-              chain: config.chain,
-              wallet,
-              what: finLook.last,
-              atBlock: finLook.lastAt,
-              fin,
-              prunedFinalBlocks,
-            });
-            if (otherFinal.status === "sent" || otherFinal.status === "unclear") {
-              return {
-                ...base,
-                lastHash: finLook.last,
-                check: {
-                  status: "replaced",
-                  finalized: otherFinal.finalized,
-                  what,
-                  lastHash: finLook.last,
-                  replacedBy: otherFinal,
-                },
-              };
-            }
-            return {
-              ...base,
-              lastHash: finLook.last,
-              check: {
-                status: "checking",
-                finalized: false,
-                ...(otherFinal.waitingForFinality
-                  ? { waitingForFinality: true }
-                  : {}),
-                what,
-                blockNumber: String(head.number),
-              },
-            };
-          }
-          if (finLook.last !== before) {
-            // Split-view contradiction (`head` saw `before != 0x0`, `fin` has `0x0`): never certify `not_sent`.
-            return {
-              ...base,
-              lastHash: look.last,
-              check: {
-                status: "checking",
-                finalized: false,
-                what,
-                blockNumber: String(head.number),
-              },
-            };
-          }
-          return {
-            ...base,
-            lastHash: finLook.last,
-            check: {
-              status: "not_sent",
-              finalized: true,
-              what,
-              lastHash: finLook.last,
-            },
-          };
-        }
-      }
-    }
-
-    return {
-      ...base,
-      lastHash: look.last,
-      check: {
-        status: "not_sent",
-        finalized: false,
-        what,
-        lastHash: look.last,
-      },
-    };
-  }
-
-  // Mode B: opening Send / checking head and any prior `Not sent` retry chain.
-  const finalizedNotSent: Hex[] = [];
-  for (const prior of priorWhats) {
-    const pLook = await config.chain.lookAtBlock(
-      contract,
-      wallet,
-      line,
-      prior.what,
-      head,
-    );
-    if (!pLook) throw new CoinSendError("try_again", 503);
-    if (pLook.at > 0n) {
-      const payment = await inspectPaymentAtSnapshot({
-        chainId: config.chainId,
-        contract,
-        coin,
-        line,
-        chain: config.chain,
-        wallet,
-        what: prior.what,
-        atBlock: pLook.at,
-        fin,
-        prunedFinalBlocks,
-        expected: { to: prior.to, amount: prior.amount },
-      });
-      return {
-        ...base,
-        lastHash: pLook.last,
-        head: { kind: "prior_went", payment },
-        finalizedNotSent,
-      };
-    }
-    if (fin !== null && fin.time > prior.until) {
-      const finPLook = await config.chain.lookAtBlock(
-        contract,
-        wallet,
-        line,
-        prior.what,
-        fin,
-      );
-      if (finPLook !== null && finPLook.at > 0n) {
-        const payment = await inspectPaymentAtSnapshot({
-          chainId: config.chainId,
-          contract,
-          coin,
-          line,
-          chain: config.chain,
-          wallet,
-          what: prior.what,
-          atBlock: finPLook.at,
-          fin,
-          prunedFinalBlocks,
-          expected: { to: prior.to, amount: prior.amount },
-        });
-        return {
-          ...base,
-          lastHash: finPLook.last,
-          head: { kind: "prior_went", payment },
-          finalizedNotSent,
-        };
-      }
-      if (finPLook !== null && finPLook.at === 0n && finPLook.time > prior.until) {
-        finalizedNotSent.push(prior.what);
-      }
-    }
-  }
-
-  const headLook = await config.chain.lookAtBlock(
-    contract,
-    wallet,
-    line,
-    zeroHash,
-    head,
-  );
-  if (!headLook) throw new CoinSendError("try_again", 503);
-
-  if (headLook.last === shown) {
-    return {
-      ...base,
-      lastHash: headLook.last,
-      head: { kind: "ready" },
-      finalizedNotSent,
-    };
-  }
-  if (headLook.last === zeroHash) {
-    return {
-      ...base,
-      lastHash: zeroHash,
-      head: { kind: "none" },
-      finalizedNotSent,
-    };
-  }
-  const payment =
-    headLook.lastAt > 0n
-      ? await inspectPaymentAtSnapshot({
-          chainId: config.chainId,
-          contract,
-          coin,
-          line,
-          chain: config.chain,
-          wallet,
-          what: headLook.last,
-          atBlock: headLook.lastAt,
-          fin,
-          prunedFinalBlocks,
-        })
-      : ({
-          status: "checking",
-          finalized: false,
-          what: headLook.last,
-          blockNumber: String(head.number),
-        } as const);
-  return {
-    ...base,
-    lastHash: headLook.last,
-    head: { kind: "unseen", payment },
-    finalizedNotSent,
+    lastHash: headState.lastHash,
+    results,
+    head: headState.head,
   };
 }
 
-/** Rules 2, 3, 7, 8, 9, 11, 15, 16, 17: stateless send preparation.
- * Checks all prior `Not sent` presses and chain `last` against the review's
- * frozen `shown` at one pinned block hash, brings earned coins on-chain with a
- * short time limit if needed, validates `until` against the server clock, and
- * returns the exact [take, transfer] calls without writing any send row. */
+/** Stateless send preparation under the one rule:
+ * Evaluates EVERY unresolved press in the same pinned `(head, fin)` snapshot
+ * first (refusing to prepare if any press went or if 10 remain unresolved),
+ * compares chain `last` against frozen `shown`, brings earned coins on-chain
+ * inside one time limit, checks `serverNow < until <= serverNow + 600`, and
+ * returns the exact `[take, transfer]` calls without storing any send row. */
 export async function prepareCoinSend(
   config: CoinSendConfig,
   input: {
@@ -1491,7 +1527,7 @@ export async function prepareCoinSend(
     readonly shown: Hex;
     readonly nonce: Hex;
     readonly minBlock?: bigint;
-    readonly priorWhats?: readonly CoinSendPriorEntry[];
+    readonly presses?: readonly CoinSendCheckTarget[];
   },
   bringCoins?: (
     member: Address,
@@ -1518,7 +1554,13 @@ export async function prepareCoinSend(
   const line = coinSendLine(config.communityId);
   const shown = normalizeBytes32(input.shown, "seen_invalid");
   const nonce = normalizeCoinSendNonce(input.nonce);
-  const priorWhats = validatePriorWhats(input.priorWhats, refusedRecipients);
+  const presses = validatePressList(input.presses, {
+    chainId: config.chainId,
+    contract,
+    coin,
+    wallet,
+    line,
+  });
   const clock = config.clock ?? (() => Math.floor(Date.now() / 1000));
   const prunedFinalBlocks =
     config.prunedFinalBlocks ?? COIN_SEND_PRUNED_FINAL_BLOCKS;
@@ -1527,7 +1569,11 @@ export async function prepareCoinSend(
     block: ChainBlockRef,
     fin: ChainBlockRef | null,
   ): Promise<
-    | { readonly ok: true; readonly look: OneAtATimeLook }
+    | {
+        readonly ok: true;
+        readonly block: ChainBlockRef;
+        readonly results: Readonly<Record<Hex, CoinSendPressOutcome>>;
+      }
     | { readonly ok: false; readonly response: CoinSendPrepareResponse }
   > {
     const base = {
@@ -1539,123 +1585,128 @@ export async function prepareCoinSend(
       blockTime: block.time,
     };
 
-    // Rule 7 & Rule 17: check EVERY earlier `Not sent` press in the same block FIRST!
-    for (const prior of priorWhats) {
-      const pLook = await config.chain.lookAtBlock(
+    const results: Record<Hex, CoinSendPressOutcome> = {};
+    let stillUnresolved = 0;
+    for (const press of presses) {
+      const outcome = await evaluateOnePress({
+        chainId: config.chainId,
         contract,
-        wallet,
+        coin,
         line,
-        prior.what,
-        block,
-      );
-      if (!pLook) throw new CoinSendError("try_again", 503);
-      if (pLook.at > 0n) {
-        const payment = await inspectPaymentAtSnapshot({
-          chainId: config.chainId,
-          contract,
-          coin,
-          line,
-          chain: config.chain,
-          wallet,
-          what: prior.what,
-          atBlock: pLook.at,
-          fin,
-          prunedFinalBlocks,
-          expected: { to: prior.to, amount: prior.amount },
-        });
+        chain: config.chain,
+        wallet,
+        press,
+        head: block,
+        fin,
+        prunedFinalBlocks,
+      });
+      results[press.what] = outcome;
+      if (!outcome.finalized) {
+        stillUnresolved++;
+      }
+    }
+
+    // Check if ANY earlier press actually landed (sent/unclear) or is waiting on bad receipt finality!
+    for (const press of presses) {
+      const outcome = results[press.what]!;
+      if (outcome.status === "sent" || outcome.status === "unclear") {
+        // An already-acknowledged unfinalized `sent` matching `shown` (e.g. clicking New send
+        // from an unfinalized Sent screen) is allowed if `press.what === shown`; any OTHER
+        // press that went MUST be surfaced first!
+        if (outcome.status === "sent" && (press.what === shown || press.acknowledged)) {
+          continue;
+        }
         return {
           ok: false,
           response: {
             kind: "prior_went",
             ...base,
-            lastHash: pLook.last,
-            payment,
+            lastHash: outcome.what,
+            payment: outcome,
+            results,
           },
         };
       }
-      if (fin !== null && fin.time > prior.until) {
-        const finPLook = await config.chain.lookAtBlock(
-          contract,
-          wallet,
-          line,
-          prior.what,
-          fin,
-        );
-        if (finPLook !== null && finPLook.at > 0n) {
-          const payment = await inspectPaymentAtSnapshot({
-            chainId: config.chainId,
-            contract,
-            coin,
-            line,
-            chain: config.chain,
-            wallet,
-            what: prior.what,
-            atBlock: finPLook.at,
-            fin,
-            prunedFinalBlocks,
-            expected: { to: prior.to, amount: prior.amount },
-          });
-          return {
-            ok: false,
-            response: {
-              kind: "prior_went",
-              ...base,
-              lastHash: finPLook.last,
-              payment,
+      if (outcome.status === "checking") {
+        return {
+          ok: false,
+          response: {
+            kind: "prior_went",
+            ...base,
+            lastHash: outcome.what,
+            payment: outcome,
+            results,
+          },
+        };
+      }
+      // REVIEW note 1: if a press matching `shown` (an unfinalized `Sent` the user clicked
+      // New send from!) was reorged out (`checking` / `not_sent` / `replaced`), refuse preparing!
+      if (press.what === shown || press.acknowledged) {
+        return {
+          ok: false,
+          response: {
+            kind: "prior_went",
+            ...base,
+            lastHash:
+              outcome.status === "not_sent" || outcome.status === "replaced"
+                ? outcome.lastHash
+                : zeroHash,
+            payment: {
+              status: "checking",
+              finalized: false,
+              what: press.what,
+              blockNumber: String(block.number),
             },
-          };
-        }
+            results,
+          },
+        };
       }
     }
 
-    // Rule 2: check chain `last` against the review's own `shown`.
-    const headLook = await config.chain.lookAtBlock(
+    // DECISION-STATELESS #2: when ten records are full (still unresolved), refuse an 11th!
+    if (stillUnresolved >= COIN_SEND_MAX_PRIOR_WHATS) {
+      throw new CoinSendError("presses_full", 409, { results });
+    }
+
+    const headState = await evaluateHead({
+      chainId: config.chainId,
       contract,
-      wallet,
+      coin,
       line,
-      zeroHash,
-      block,
-    );
-    if (!headLook) throw new CoinSendError("try_again", 503);
-    if (headLook.last !== shown) {
-      if (headLook.last === zeroHash) {
-        return {
-          ok: false,
-          response: { kind: "none", ...base, lastHash: zeroHash },
-        };
-      }
-      const payment =
-        headLook.lastAt > 0n
-          ? await inspectPaymentAtSnapshot({
-              chainId: config.chainId,
-              contract,
-              coin,
-              line,
-              chain: config.chain,
-              wallet,
-              what: headLook.last,
-              atBlock: headLook.lastAt,
-              fin,
-              prunedFinalBlocks,
-            })
-          : ({
-              status: "checking",
-              finalized: false,
-              what: headLook.last,
-              blockNumber: String(block.number),
-            } as const);
+      chain: config.chain,
+      wallet,
+      shown,
+      head: block,
+      fin,
+      prunedFinalBlocks,
+    });
+    if (headState.head.kind === "checking") throw new CoinSendError("try_again", 503);
+    if (headState.head.kind === "none") {
+      return {
+        ok: false,
+        response: {
+          kind: "none",
+          ...base,
+          lastHash: zeroHash,
+          finalized: headState.head.finalized,
+          results,
+        },
+      };
+    }
+    if (headState.head.kind === "unseen") {
       return {
         ok: false,
         response: {
           kind: "unseen",
           ...base,
-          lastHash: headLook.last,
-          payment,
+          lastHash: headState.lastHash,
+          payment: headState.head.payment,
+          results,
         },
       };
     }
 
-    return { ok: true, look: headLook };
+    return { ok: true, block, results };
   }
 
   const firstHead = await config.chain.block("latest");
@@ -1663,18 +1714,18 @@ export async function prepareCoinSend(
   if (input.minBlock !== undefined && firstHead.number < input.minBlock) {
     throw new CoinSendError("try_again", 503);
   }
-  const fin = await config.chain.block("finalized");
+  const firstFin = await config.chain.block("finalized");
 
-  const firstCheck = await inspectAt(firstHead, fin);
+  const firstCheck = await inspectAt(firstHead, firstFin);
   if (!firstCheck.ok) return firstCheck.response;
 
-  // Rule 3 & Rule 11: bring earned coins on-chain if needed (with short time limit in caller).
+  // Rule 3 & Rule 11: bring earned coins on-chain if needed inside caller's single time limit.
   const delivered = bringCoins
     ? await bringCoins(member, wallet, input.amount)
     : false;
 
-  let activeHead = firstHead;
-  let activeLook = firstCheck.look;
+  let activeBlock = firstCheck.block;
+  let activeResults = firstCheck.results;
   if (delivered) {
     const freshHead = await config.chain.block("latest");
     if (!freshHead || freshHead.number < firstHead.number) {
@@ -1683,14 +1734,18 @@ export async function prepareCoinSend(
     const freshFin = await config.chain.block("finalized");
     const freshCheck = await inspectAt(freshHead, freshFin);
     if (!freshCheck.ok) return freshCheck.response;
-    activeHead = freshHead;
-    activeLook = freshCheck.look;
+    activeBlock = freshCheck.block;
+    activeResults = freshCheck.results;
   }
 
-  // Rule 9: refuse to hand out `until` more than ten minutes away from server clock.
-  const until = activeLook.time + COIN_SEND_WINDOW_SECONDS;
+  // Rule 9 / REVIEW 4 / DECISION-STATELESS #7: refuse any `until` not strictly
+  // ahead of the server's own clock OR more than ten minutes ahead.
+  const until = activeBlock.time + COIN_SEND_WINDOW_SECONDS;
   const serverNow = clock();
-  if (Math.abs(until - serverNow) > COIN_SEND_MAX_UNTIL_DRIFT_SECONDS) {
+  if (
+    until <= serverNow ||
+    until - serverNow > COIN_SEND_MAX_UNTIL_DRIFT_SECONDS
+  ) {
     throw new CoinSendError("try_again", 503);
   }
 
@@ -1715,9 +1770,9 @@ export async function prepareCoinSend(
     chainId: config.chainId,
     contract,
     line,
-    blockNumber: String(activeHead.number),
-    blockHash: activeHead.hash,
-    blockTime: activeHead.time,
+    blockNumber: String(activeBlock.number),
+    blockHash: activeBlock.hash,
+    blockTime: activeBlock.time,
     wallet,
     to,
     amount: input.amount,
@@ -1726,5 +1781,6 @@ export async function prepareCoinSend(
     until,
     nonce,
     calls,
+    results: activeResults,
   };
 }

@@ -10,6 +10,7 @@ import {
   TEST_CHAIN_ID,
 } from "../../packages/community-coin/network.ts";
 import {
+  buildCoinSendCalls,
   ONE_AT_A_TIME_TAG_BYTES32,
   coinSendLine,
   coinSendWhat,
@@ -94,4 +95,21 @@ test("OneAtATime Solidity suite passes offline", { timeout: 30_000 }, async () =
     },
   );
   assert.match(stdout, /Suite result: ok\./);
+});
+
+// Fixed independently with cast abi-encode and keccak over the transfer tuple.
+test("a payment binds the community, account, predecessor and six-byte nonce", () => {
+  const built = buildCoinSendCalls({
+    chainId: 6343,
+    contract: ONE_AT_A_TIME_TESTNET_ADDRESS,
+    coin: "0x0000000000000000000000000000000000000101",
+    account: "0x00000000000000000000000000000000000000b1",
+    line: coinSendLine("0x1a4261ed5e1665b79a0f5c35c76e68873bd09d4a49ee59dd26a1dc1cb045ef76"),
+    before: zeroHash,
+    until: 1_794_000_120,
+    nonce: "0x112233445566",
+    to: "0x00000000000000000000000000000000000000c1",
+    amount: 5,
+  });
+  assert.equal(built.what, "0xe3edb6f0d5bdde59b7b3d800c33d25722fdef0ed390f8a8c21de112233445566");
 });

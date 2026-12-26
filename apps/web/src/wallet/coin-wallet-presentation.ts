@@ -180,6 +180,7 @@ export function buildCoinWalletPresentation(
   wallet: LiveCoinWalletData,
   transfers: readonly CoinTransferEntry[],
   locale: LocaleCode,
+  hasActiveSend = false,
 ): CoinWalletPresentation {
   const usdmNum = parseDecimalAmount(wallet.usdm);
   const ethNum = parseDecimalAmount(wallet.eth);
@@ -223,7 +224,7 @@ export function buildCoinWalletPresentation(
       hasBalance: true,
     });
   }
-  if (wallet.hasEarned || (wallet.coins !== null && wallet.coins > 0)) {
+  if (hasActiveSend || wallet.hasEarned || (wallet.coins !== null && wallet.coins > 0)) {
     tokens.push({
       id: `coin:${wallet.coin.address.toLowerCase()}`,
       kind: "coin",

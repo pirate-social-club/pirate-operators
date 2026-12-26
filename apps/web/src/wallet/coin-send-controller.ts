@@ -1,20 +1,13 @@
-// Stateless reactive OneAtATime coin Send controller (SIMPLER.md rules 1 to 17).
-// - Keeps per-review frozen `shown` and 6-byte random `nonce` in memory so
-//   another tab can never overwrite a review in progress, and denied storage
-//   never locks out sending.
-// - Keeps the last press until finalized (including after Done) and checks it
-//   first on reopen to catch reorgs cleanly.
-// - Carries up to 10 prior `Not sent` presses on retries and checks all of them
-//   in the same block before looking at `last`.
-// - Accepts at most one in-flight request per press and ignores older blocks or
-//   late-arriving responses.
+// Reconcile all saved presses against one snapshot before advancing a review.
 import { createSignal, onCleanup } from "solid-js";
 import type { LiveCoinWalletData } from "./coin-wallet-model.ts";
 import type { LocaleCode } from "../locale.ts";
 import { formatWholeCoins } from "../ui/coin-format.ts";
 import { createCoinPalmController } from "./coin-palm-controller.ts";
 import {
-  MAX_PRIOR_NOT_SENT,
+  MAX_UNRESOLVED_PRESSES,
+  TESTNET_ONE_AT_A_TIME_ADDRESS,
+  coinSendStorage,
   ZERO_HASH,
   fetchCoinSendStatus,
   formatCoinSendTime,
@@ -24,11 +17,14 @@ import {
   postCoinSendPress,
   readStoredCoinSend,
   refusedCoinRecipientsForWallet,
-  writeStoredCoinSend,
+  updateStoredCoinSend,
+  verifyPreparedCoinSend,
   type CoinSendApprover,
   type CoinSendPaymentSnapshot,
   type CoinSendPressOutcome,
-  type CoinSendPriorEntry,
+  type CoinSendStatusResponse,
+  type CoinSendPrepareResponse,
+  type StoredCoinSendState,
   type CoinSendStorageLike,
   type StoredCoinPress,
 } from "./coin-send-model.ts";
@@ -108,975 +104,425 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     ownedWrite: true,
   });
 
-  // Authoritative per-tab memory state (mirrored to storage when available so
-  // broken/denied storage never locks out sending, and another tab cannot
-  // overwrite this tab's active review or checking press).
-  let hydratedKey = "";
-  let memSeen = ZERO_HASH;
-  let memMaxBlock = 0n;
-  let memUnfinalized: StoredCoinPress | null = null;
-  let memPriorNotSent: CoinSendPriorEntry[] = [];
-
-  // Frozen per-review values (Rule 2 + Rule 8).
-  let reviewShown = ZERO_HASH;
-  let reviewNonce = newCoinSendNonce();
-
-  // Request serialization (Rule 9: one question at a time per press).
-  let serial = 0;
-  let pollTimer: ReturnType<typeof setTimeout> | undefined;
-  let activeRequest: AbortController | undefined;
-  let pollAgainNow = false;
-  let pendingAfterPalm: {
-    to: string;
-    amount: number;
-    shown: string;
-    nonce: string;
-  } | null = null;
-  let headGonePendingReset = false;
-  let disposed = false;
-
+  const storage = coinSendStorage(options.storage);
+  const read = () => readStoredCoinSend(options.address(), coinAddress(), storage);
   const nowMs = () => (options.nowMs ?? Date.now)();
   const pollMs = () => options.pollIntervalMs ?? DEFAULT_POLL_MS;
   const coinAddress = () => options.wallet()?.coin.address ?? "";
-  const coinSymbol = () => options.wallet()?.coin.symbol ?? "";
-  const refusedRecipients = () => refusedCoinRecipientsForWallet(options.wallet());
+  const identity = () => [options.address(), coinAddress()].join(":").toLowerCase();
+  const message = (key: Parameters<typeof coinWalletMessage>[1]) =>
+    coinWalletMessage(options.locale(), key);
 
-  function ensureHydrated() {
-    const addr = options.address().toLowerCase();
-    const coin = coinAddress().toLowerCase();
-    if (!addr || !coin) return;
-    const key = `${addr}:${coin}`;
-    if (hydratedKey === key) return;
-    hydratedKey = key;
-    const stored = readStoredCoinSend(addr, coin, options.storage);
-    memSeen = stored.seen;
-    try {
-      memMaxBlock = BigInt(stored.maxBlock);
-    } catch {
-      memMaxBlock = 0n;
-    }
-    memUnfinalized = stored.unfinalized;
-    memPriorNotSent = [...stored.priorNotSent];
-    reviewShown = memSeen;
-    reviewNonce = newCoinSendNonce();
+  let serial = 0;
+  let disposed = false;
+  let pollTimer: ReturnType<typeof setTimeout> | undefined;
+  let activeRequest: AbortController | undefined;
+  let reviewShown = ZERO_HASH;
+  let headGone = false;
+  let session = "";
+  let review: ReturnType<typeof freezeReview> = null;
+
+  function freezeReview() {
+    const wallet = options.wallet();
+    const recipient = to().trim().toLowerCase();
+    const value = parseWholeCoinSendAmount(amount());
+    if (!wallet || !wallet.coin.communityId || !wallet.coin.pool ||
+        !/^0x[0-9a-f]{40}$/i.test(wallet.coin.pool) || /^0x0{40}$/i.test(wallet.coin.pool) ||
+        wallet.chainId !== 6343 || wallet.wallet.toLowerCase() !== options.address().toLowerCase() ||
+        !isValidCoinRecipient(to(), wallet.wallet, refusedCoinRecipientsForWallet(wallet)) ||
+        value < 1) return null;
+    return {
+      wallet: wallet.wallet, chainId: wallet.chainId, coin: wallet.coin.address,
+      communityId: wallet.coin.communityId,
+      contract: wallet.coin.oneAtATime ?? TESTNET_ONE_AT_A_TIME_ADDRESS,
+      pool: wallet.coin.pool, to: recipient, amount: value, before: reviewShown,
+      nonce: newCoinSendNonce(),
+    };
   }
 
-  function persistState() {
-    const addr = options.address();
-    const coin = coinAddress();
-    if (!addr || !coin) return;
-    writeStoredCoinSend(
-      addr,
-      coin,
-      {
-        seen: memSeen,
-        maxBlock: String(memMaxBlock),
-        unfinalized: memUnfinalized,
-        priorNotSent: memPriorNotSent,
-      },
-      options.storage,
-    );
-  }
-
-  function acceptBlock(blockNumberStr: string): boolean {
-    let n: bigint;
-    try {
-      n = BigInt(blockNumberStr);
-    } catch {
-      return false;
-    }
-    if (n < memMaxBlock) return false;
-    if (n > memMaxBlock) {
-      memMaxBlock = n;
-      persistState();
-    }
-    return true;
-  }
-
-  function pruneFinalizedPrior(finalized: readonly string[] | undefined) {
-    if (!finalized || finalized.length === 0) return;
-    const doneSet = new Set(finalized.map((h) => h.toLowerCase()));
-    const next = memPriorNotSent.filter((p) => !doneSet.has(p.what.toLowerCase()));
-    if (next.length !== memPriorNotSent.length) {
-      memPriorNotSent = next;
-      persistState();
-    }
-  }
-
-  function recordPriorNotSent(press: StoredCoinPress) {
-    const w = press.what.toLowerCase();
-    if (memPriorNotSent.some((p) => p.what.toLowerCase() === w)) return;
-    if (memPriorNotSent.length < MAX_PRIOR_NOT_SENT) {
-      memPriorNotSent = [
-        ...memPriorNotSent,
-        { what: w, to: press.to, amount: press.amount, until: press.until },
-      ];
-      persistState();
-    }
-  }
-
-  function clearPolling() {
+  function cancel() {
     clearTimeout(pollTimer);
-    pollTimer = undefined;
-    pollAgainNow = false;
     activeRequest?.abort();
     activeRequest = undefined;
+    setSubmitting(false);
+    return ++serial;
   }
 
-  function startFreshReview(clearFields: boolean) {
-    reviewShown = memSeen;
-    reviewNonce = newCoinSendNonce();
-    headGonePendingReset = false;
+  function current(gen: number) {
+    return !disposed && gen === serial && session === identity();
+  }
+
+  function schedule(gen: number, delay = pollMs()) {
+    clearTimeout(pollTimer);
+    if (current(gen) && step() !== "closed") {
+      pollTimer = setTimeout(() => void poll(gen), delay);
+    }
+  }
+
+  function startDetails(shown: string, clear = false) {
+    reviewShown = shown;
+    review = null;
+    headGone = false;
     setNotice("");
     setNotSentMessage("");
-    if (clearFields) {
+    if (clear) {
       setTo("");
       setAmount("");
     }
     setStep("details");
   }
 
-  function showPaymentAsEarlierOrUnclear(
-    gen: number,
-    payment: CoinSendPaymentSnapshot,
-    mode: "earlier" | "sent",
-  ) {
-    if (payment.status === "sent") {
-      if (mode === "sent") {
-        const matchedPrior = memPriorNotSent.find(
-          (p) => p.what.toLowerCase() === payment.what.toLowerCase(),
-        );
-        const alreadySent = step() === "sent";
-        const wasFinal = settled()?.finalized ?? false;
-        memPriorNotSent = [];
-        memUnfinalized = payment.finalized
-          ? null
-          : {
-              what: payment.what.toLowerCase(),
-              before: (
-                payment.before ??
-                memUnfinalized?.before ??
-                reviewShown
-              ).toLowerCase(),
-              until:
-                payment.until ??
-                matchedPrior?.until ??
-                memUnfinalized?.until ??
-                payment.at + 120,
-              to: payment.to.toLowerCase(),
-              amount: payment.amount,
-              reported: "sent",
-            };
-        persistState();
-        setSettled({
-          what: payment.what.toLowerCase(),
-          to: payment.to,
-          amount: payment.amount,
-          finalized: payment.finalized,
-        });
-        setStep("sent");
-        if (!alreadySent || (payment.finalized && !wasFinal)) {
-          options.onRefreshWallet();
-        }
-        if (!payment.finalized && memUnfinalized) {
-          schedulePoll(gen);
-        }
-        return;
-      }
+  function showPayment(payment: CoinSendPaymentSnapshot, own: boolean) {
+    if (payment.status === "checking") {
+      setCheckingSlow(true);
+      setStep("checking");
+    } else if (payment.status === "unclear") {
+      setUnclear(payment);
+      setStep("unclear");
+    } else if (own) {
+      setSettled(payment);
+      setStep("sent");
+    } else {
       setEarlier({
-        what: payment.what.toLowerCase(),
-        to: payment.to,
-        amount: payment.amount,
+        ...payment,
         timeLabel: formatCoinSendTime(payment.at, nowMs(), options.locale()),
       });
       setStep("earlier");
-      return;
     }
-
-    if (payment.status === "unclear") {
-      memPriorNotSent = [];
-      memUnfinalized = null;
-      persistState();
-      setUnclear({
-        what: payment.what.toLowerCase(),
-        txHash: payment.txHash,
-        blockNumber: payment.blockNumber,
-      });
-      setStep("unclear");
-      options.onRefreshWallet();
-      return;
-    }
-
-    // payment.status === "checking" (unfinalized non-matching or unreadable last on forgotten device).
-    setCheckingSlow(true);
-    setStep("checking");
-    schedulePoll(gen);
   }
 
-  function applyPressCheckOutcome(
+  function showAbsent(amount: number, gone: boolean) {
+    headGone = gone;
+    setNotSentAmount(amount);
+    setNotSentMessage(amount ? "" : message("notSentHeadGone"));
+    setStep("not-sent");
+  }
+
+  function targets(state: StoredCoinSendState) {
+    return Object.values(state.presses).map(({ what, before, until, to, amount, acknowledged }) =>
+      ({ what, before, until, to, amount, acknowledged }));
+  }
+
+  // Apply only answers for the exact records sent with this request. If a
+  // second tab added a press in the meantime, ask again before any handoff.
+  async function accept(
     gen: number,
-    target: StoredCoinPress,
-    outcome: CoinSendPressOutcome,
-    reopenAfterDone: boolean,
+    sent: StoredCoinSendState,
+    answer: CoinSendStatusResponse | CoinSendPrepareResponse,
+    expected?: NonNullable<typeof review>,
   ) {
-    if (disposed || gen !== serial) return;
-
-    if (outcome.status === "sent") {
-      const alreadySent = step() === "sent";
-      const wasFinal = settled()?.finalized ?? false;
-      memPriorNotSent = [];
-      memUnfinalized = outcome.finalized
-        ? null
-        : { ...target, reported: "sent" };
-      persistState();
-      if (reopenAfterDone) {
-        // Already confirmed via Done earlier and still sent -> proceed to head check.
-        void checkHeadState(gen);
-        return;
+    if (!/^\d{1,30}$/.test(answer.blockNumber) || !answer.results) return false;
+    let accepted = false;
+    let refresh = false;
+    let handoff = false;
+    let keepPolling = false;
+    let display: (() => void) | undefined;
+    await updateStoredCoinSend(options.address(), coinAddress(), storage, (state) => {
+      if (!current(gen) || BigInt(answer.blockNumber) < BigInt(state.maxBlock)) return null;
+      const presses = { ...state.presses };
+      let seen = state.seen;
+      let paid: CoinSendPaymentSnapshot | undefined;
+      let waiting: StoredCoinPress | undefined;
+      let absent: StoredCoinPress | undefined;
+      let replaced: Extract<CoinSendPressOutcome, { status: "replaced" }> | undefined;
+      for (const press of Object.values(presses)) {
+        const { what } = press;
+        const out = answer.results[what];
+        if (!sent.presses[what] || !out || out.what !== what ||
+            typeof out.finalized !== "boolean" || (press.finalized && !out.finalized)) return null;
+        const wasSent = press.reported === "sent";
+        if (out.status === "sent" || out.status === "unclear") {
+          if (out.status === "sent" &&
+              (out.to.toLowerCase() !== press.to || out.amount !== press.amount ||
+               out.before !== press.before || out.until !== press.until)) return null;
+          if (!wasSent || (out.finalized && !press.finalized)) refresh = true;
+          const acknowledged = wasSent && press.acknowledged && out.status === "sent";
+          if (acknowledged && out.finalized) delete presses[what];
+          else presses[what] = { ...press, reported: "sent", finalized: out.finalized,
+            acknowledged: Boolean(acknowledged) };
+          if (!acknowledged) paid ??= out;
+          continue;
+        }
+        if (wasSent) {
+          refresh = true;
+          if (seen === what) seen = press.before;
+        }
+        if (out.status === "checking") {
+          waiting ??= press;
+        } else if (out.status === "not_sent" || out.status === "replaced") {
+          if (wasSent || press.reported === "checking" ||
+              (out.status === "replaced" && press.reported !== "replaced")) {
+            absent = press;
+            if (out.status === "replaced") replaced = out;
+          }
+        } else return null;
+        if (out.finalized) delete presses[what];
+        else presses[what] = { ...press, reported: out.status, acknowledged: false };
       }
-      setSettled({
-        what: outcome.what.toLowerCase(),
-        to: outcome.to,
-        amount: outcome.amount,
-        finalized: outcome.finalized,
+
+      // A rediscovered payment takes precedence over the retry and the
+      // account head, even when a later payment came from another device.
+      if (paid) {
+        display = () => showPayment(paid, true);
+      } else if (waiting) {
+        const check = answer.results[waiting.what];
+        const slow = check?.status === "checking" && check.waitingForFinality;
+        display = () => {
+          setCheckingSlow(Boolean(slow || answer.blockTime > waiting.until));
+          setStep("checking");
+        };
+      } else if (replaced && replaced.replacedBy.status !== "none") {
+        const winner = replaced.replacedBy;
+        display = () => showPayment(winner, false);
+      } else if (absent) {
+        display = () => showAbsent(absent.amount, replaced?.replacedBy.status === "none");
+      } else if ("kind" in answer && answer.kind === "prepared") {
+        if (!expected || !verifyPreparedCoinSend({ prepared: answer, expected }) ||
+            presses[answer.what] || Object.keys(presses).length >= MAX_UNRESOLVED_PRESSES) return null;
+        presses[answer.what] = {
+          what: answer.what, before: answer.before, until: answer.until, to: expected.to,
+          amount: expected.amount, calls: answer.calls, reported: "checking",
+        };
+        handoff = true;
+        display = () => {
+          setCheckingSlow(false);
+          setStep("checking");
+        };
+      } else {
+        const head = "head" in answer ? answer.head : answer;
+        if (!head || head.kind === "checking") return null;
+        if (head.kind === "unseen" || head.kind === "prior_went") {
+          display = () => showPayment(head.payment, head.kind === "prior_went");
+          keepPolling = head.payment.status === "checking";
+        } else if (head.kind === "none") {
+          display = () => showAbsent(0, true);
+        } else if (head.kind === "ready") {
+          if (step() === "loading" || step() === "checking") {
+            display = () => startDetails(seen);
+          }
+        } else return null;
+      }
+      accepted = true;
+      keepPolling ||= Object.values(presses).some((p) => !p.finalized);
+      return { seen, maxBlock: answer.blockNumber, presses };
+    });
+    if (!current(gen) || !accepted) return false;
+    display?.();
+    if (refresh) options.onRefreshWallet();
+    if (keepPolling) schedule(gen);
+    if (handoff && "kind" in answer && answer.kind === "prepared") {
+      // Persisted before the double is called. Its answer never settles a press.
+      const approver = options.approver!;
+      void Promise.resolve().then(() => approver({
+        wallet: answer.wallet, chainId: answer.chainId, calls: answer.calls,
+      })).catch(() => {}).finally(() => {
+        if (current(gen) && step() === "checking" && !activeRequest) schedule(gen, 0);
       });
-      setStep("sent");
-      if (!alreadySent || (outcome.finalized && !wasFinal)) {
-        options.onRefreshWallet();
-      }
-      if (!outcome.finalized) {
-        schedulePoll(gen);
-      }
-      return;
     }
-
-    if (outcome.status === "unclear") {
-      memPriorNotSent = [];
-      memUnfinalized = null;
-      persistState();
-      setUnclear({
-        what: outcome.what.toLowerCase(),
-        txHash: outcome.txHash,
-        blockNumber: outcome.blockNumber,
-      });
-      setStep("unclear");
-      options.onRefreshWallet();
-      return;
-    }
-
-    if (outcome.status === "replaced") {
-      // Rule 14: another payment took the slot -> show THAT payment, never "didn't move" alone.
-      memUnfinalized = null;
-      if (outcome.replacedBy.status === "none") {
-        memSeen = ZERO_HASH;
-        memPriorNotSent = [];
-        headGonePendingReset = false;
-        persistState();
-        setNotSentAmount(target.amount);
-        setNotSentMessage("");
-        setStep("not-sent");
-        return;
-      }
-      if (outcome.replacedBy.status === "sent") {
-        memPriorNotSent = [];
-        persistState();
-        setEarlier({
-          what: outcome.replacedBy.what.toLowerCase(),
-          to: outcome.replacedBy.to,
-          amount: outcome.replacedBy.amount,
-          timeLabel: formatCoinSendTime(
-            outcome.replacedBy.at,
-            nowMs(),
-            options.locale(),
-          ),
-        });
-        setStep("earlier");
-        return;
-      }
-      memPriorNotSent = [];
-      persistState();
-      setUnclear({
-        what: outcome.replacedBy.what.toLowerCase(),
-        txHash: outcome.replacedBy.txHash,
-        blockNumber: outcome.replacedBy.blockNumber,
-      });
-      setStep("unclear");
-      options.onRefreshWallet();
-      return;
-    }
-
-    if (outcome.status === "not_sent") {
-      // Rule 13: if this press had previously been reported Sent and was taken back,
-      // reset `shown` back to `target.before` and tell the member for that payment!
-      if (target.reported === "sent") {
-        memSeen = target.before;
-      }
-      memUnfinalized = null;
-      if (!outcome.finalized) {
-        recordPriorNotSent(target);
-      }
-      persistState();
-      setNotSentAmount(target.amount);
-      setNotSentMessage("");
-      setStep("not-sent");
-      return;
-    }
-
-    // outcome.status === "checking"
-    if (target.reported === "sent") {
-      // Reorg while still inside `until`: revert `shown` back to `before` and show Checking.
-      memSeen = target.before;
-    }
-    memUnfinalized = { ...target, reported: "checking" };
-    persistState();
-    const pastWindow = Math.floor(nowMs() / 1000) > target.until;
-    setCheckingSlow(Boolean(outcome.waitingForFinality || pastWindow));
-    setStep("checking");
-    schedulePoll(gen);
+    return true;
   }
 
-  function schedulePoll(gen: number, delayMs?: number) {
+  async function poll(gen: number) {
+    if (!current(gen) || activeRequest) return;
     clearTimeout(pollTimer);
-    pollTimer = setTimeout(() => {
-      void pollOnce(gen);
-    }, delayMs ?? pollMs());
-  }
-
-  async function pollOnce(gen: number) {
-    if (disposed || gen !== serial) return;
-    const currentStep = step();
-    if (currentStep !== "checking" && currentStep !== "sent") return;
-    if (activeRequest) {
-      // Rule 9: strictly one in-flight request at a time; re-poll immediately after it finishes.
-      pollAgainNow = true;
-      return;
-    }
-    clearTimeout(pollTimer);
-    pollTimer = undefined;
-    pollAgainNow = false;
-
-    const target = memUnfinalized;
+    const snapshot = read();
     const request = new AbortController();
     activeRequest = request;
-
-    let res: Awaited<ReturnType<typeof fetchCoinSendStatus>>;
     try {
-      res = await fetchCoinSendStatus({
-        account: options.address(),
-        csrf: options.csrf(),
-        shown: memSeen,
-        minBlock: memMaxBlock > 0n ? String(memMaxBlock) : undefined,
-        ...(target
-          ? {
-              check: {
-                what: target.what,
-                before: target.before,
-                until: target.until,
-                to: target.to,
-                amount: target.amount,
-              },
-            }
-          : { priorWhats: memPriorNotSent }),
-        signal: request.signal,
-        fetcher: options.fetcher,
+      const response = await fetchCoinSendStatus({
+        account: options.address(), csrf: options.csrf(), shown: snapshot.seen,
+        minBlock: snapshot.maxBlock, presses: targets(snapshot),
+        signal: request.signal, fetcher: options.fetcher,
       });
-    } finally {
-      if (activeRequest === request) activeRequest = undefined;
-    }
-    if (disposed || gen !== serial || request.signal.aborted) return;
-
-    const followUpDelay = pollAgainNow ? 0 : undefined;
-    pollAgainNow = false;
-
-    if (!res.ok) {
-      if (res.code === "study_account_changed") {
+      if (!current(gen)) return;
+      if (response.ok && await accept(gen, snapshot, response.data)) return;
+      if (!response.ok && response.code === "study_account_changed") {
         close();
         options.onAccountChanged?.();
         return;
       }
-      if (currentStep === "checking") {
-        // Outage while checking: drop the 2-minute promise and keep waiting.
+      if (step() === "loading" || step() === "checking") {
         setCheckingSlow(true);
+        setStep("checking");
       }
-      const backoff =
-        res.retryAfterSeconds !== undefined
-          ? Math.max(pollMs(), res.retryAfterSeconds * 1000)
-          : followUpDelay;
-      schedulePoll(gen, backoff);
-      return;
-    }
-
-    if (!acceptBlock(res.data.blockNumber)) {
-      // Rule 9: older block answer changes nothing.
-      schedulePoll(gen, followUpDelay);
-      return;
-    }
-
-    if (target && res.data.check) {
-      applyPressCheckOutcome(gen, target, res.data.check, false);
-      if (followUpDelay === 0 && step() === "checking") {
-        schedulePoll(gen, 0);
-      }
-      return;
-    }
-
-    pruneFinalizedPrior(res.data.finalizedNotSent);
-    if (res.data.head) {
-      applyHeadResult(gen, res.data.head);
-    }
-  }
-
-  function applyHeadResult(
-    gen: number,
-    head: NonNullable<
-      Extract<
-        Awaited<ReturnType<typeof fetchCoinSendStatus>>,
-        { ok: true }
-      >["data"]["head"]
-    >,
-  ) {
-    if (disposed || gen !== serial) return;
-
-    if (head.kind === "prior_went") {
-      showPaymentAsEarlierOrUnclear(gen, head.payment, "sent");
-      return;
-    }
-    if (head.kind === "unseen") {
-      showPaymentAsEarlierOrUnclear(gen, head.payment, "earlier");
-      return;
-    }
-    if (head.kind === "none") {
-      // Rule 2: chain head reverted to zero while device had non-zero `shown`.
-      headGonePendingReset = true;
-      setNotSentAmount(0);
-      setNotSentMessage(coinWalletMessage(options.locale(), "notSentHeadGone"));
-      setStep("not-sent");
-      return;
-    }
-
-    // head.kind === "ready"
-    startFreshReview(false);
-  }
-
-  async function checkHeadState(gen: number) {
-    if (disposed || gen !== serial) return;
-    const request = new AbortController();
-    activeRequest = request;
-    let res: Awaited<ReturnType<typeof fetchCoinSendStatus>>;
-    try {
-      res = await fetchCoinSendStatus({
-        account: options.address(),
-        csrf: options.csrf(),
-        shown: memSeen,
-        minBlock: memMaxBlock > 0n ? String(memMaxBlock) : undefined,
-        priorWhats: memPriorNotSent,
-        signal: request.signal,
-        fetcher: options.fetcher,
-      });
+      schedule(gen, Math.max(pollMs(), response.ok ? 0 : (response.retryAfterSeconds ?? 0) * 1000));
     } finally {
       if (activeRequest === request) activeRequest = undefined;
     }
-    if (disposed || gen !== serial || request.signal.aborted) return;
-
-    if (!res.ok) {
-      if (res.code === "study_account_changed") {
-        close();
-        options.onAccountChanged?.();
-        return;
-      }
-      setNotice(coinWalletMessage(options.locale(), "sendUnavailable"));
-      reviewShown = memSeen;
-      reviewNonce = newCoinSendNonce();
-      setStep("details");
-      return;
-    }
-
-    if (!acceptBlock(res.data.blockNumber)) {
-      setNotice(coinWalletMessage(options.locale(), "sendUnavailable"));
-      reviewShown = memSeen;
-      reviewNonce = newCoinSendNonce();
-      setStep("details");
-      return;
-    }
-
-    pruneFinalizedPrior(res.data.finalizedNotSent);
-    if (res.data.head) {
-      applyHeadResult(gen, res.data.head);
-      return;
-    }
-    startFreshReview(false);
   }
 
   const palm = createCoinPalmController({
-    account: options.address,
-    csrf: options.csrf,
-    locale: options.locale,
-    fetcher: options.fetcher,
-    pollIntervalMs: options.pollIntervalMs,
+    account: options.address, csrf: options.csrf, locale: options.locale,
+    fetcher: options.fetcher, pollIntervalMs: options.pollIntervalMs,
     onAccountChanged: options.onAccountChanged,
     onVerified: () => {
       options.onRefreshWallet();
-      const pending = pendingAfterPalm;
-      pendingAfterPalm = null;
-      if (pending) {
-        reviewShown = pending.shown;
-        reviewNonce = pending.nonce;
-        setTo(pending.to);
-        setAmount(String(pending.amount));
+      if (review && session === identity()) {
         setStep("review");
         void submitReview();
-      } else {
-        void openSend();
-      }
+      } else void openSend();
     },
   });
 
   async function openSend() {
     if (!options.wallet()) return;
-    ensureHydrated();
-    const gen = ++serial;
-    clearPolling();
+    const gen = cancel();
+    session = identity();
     palm.close();
-    pendingAfterPalm = null;
-    headGonePendingReset = false;
+    review = null;
+    headGone = false;
     setNotice("");
     setNotSentMessage("");
-    setSubmitting(false);
     setCheckingSlow(false);
     setEarlier(null);
     setSettled(null);
     setUnclear(null);
-
-    // Rule 13: check the device's last unfinalized press first (including after Done!).
-    if (memUnfinalized) {
-      const target = memUnfinalized;
-      const reopenAfterDone = target.reported === "sent";
-      setStep(reopenAfterDone ? "loading" : "checking");
-      if (!reopenAfterDone) {
-        setCheckingSlow(Math.floor(nowMs() / 1000) > target.until);
-      }
-
-      const request = new AbortController();
-      activeRequest = request;
-      let res: Awaited<ReturnType<typeof fetchCoinSendStatus>>;
-      try {
-        res = await fetchCoinSendStatus({
-          account: options.address(),
-          csrf: options.csrf(),
-          shown: memSeen,
-          minBlock: memMaxBlock > 0n ? String(memMaxBlock) : undefined,
-          check: {
-            what: target.what,
-            before: target.before,
-            until: target.until,
-            to: target.to,
-            amount: target.amount,
-          },
-          signal: request.signal,
-          fetcher: options.fetcher,
-        });
-      } finally {
-        if (activeRequest === request) activeRequest = undefined;
-      }
-      if (disposed || gen !== serial || request.signal.aborted) return;
-
-      if (!res.ok) {
-        if (res.code === "study_account_changed") {
-          close();
-          options.onAccountChanged?.();
-          return;
-        }
-        if (!reopenAfterDone) {
-          setCheckingSlow(true);
-          schedulePoll(gen);
-          return;
-        }
-        setNotice(coinWalletMessage(options.locale(), "sendUnavailable"));
-        reviewShown = memSeen;
-        reviewNonce = newCoinSendNonce();
-        setStep("details");
-        return;
-      }
-
-      if (!acceptBlock(res.data.blockNumber)) {
-        if (!reopenAfterDone) {
-          schedulePoll(gen);
-          return;
-        }
-        setNotice(coinWalletMessage(options.locale(), "sendUnavailable"));
-        reviewShown = memSeen;
-        reviewNonce = newCoinSendNonce();
-        setStep("details");
-        return;
-      }
-
-      if (res.data.check) {
-        applyPressCheckOutcome(gen, target, res.data.check, reopenAfterDone);
-        return;
-      }
-    }
-
     setStep("loading");
-    await checkHeadState(gen);
+    await poll(gen);
+  }
+
+  async function acknowledge(what: string | undefined, next: boolean, clear = true) {
+    const gen = cancel();
+    if (!next) setStep("closed");
+    if (!current(gen)) return;
+    if (what !== undefined) {
+      await updateStoredCoinSend(options.address(), coinAddress(), storage, (state) => {
+        const presses = { ...state.presses };
+        const press = presses[what];
+        if (press?.reported === "sent") {
+          if (press.finalized) delete presses[what];
+          else presses[what] = { ...press, acknowledged: true };
+        }
+        return { ...state, seen: what, presses };
+      });
+    }
+    if (next && current(gen)) {
+      const state = read();
+      startDetails(what ?? state.seen, clear);
+      if (Object.keys(state.presses).length) schedule(gen);
+    }
   }
 
   function close() {
-    serial += 1;
-    clearPolling();
-    pendingAfterPalm = null;
-    setSubmitting(false);
+    const what = step() === "sent" ? settled()?.what :
+      step() === "not-sent" && headGone ? ZERO_HASH : undefined;
+    void acknowledge(what, false);
+  }
+
+  async function goToReview() {
+    if (step() !== "details") return;
     setNotice("");
-    setNotSentMessage("");
-    // On "sent", the member has already seen Sent; advance `shown` while
-    // keeping `memUnfinalized` until its block is final (Rule 13).
-    // On "earlier" and "unclear", accidental dismiss does NOT mark seen.
-    const done = step() === "sent" ? settled() : null;
-    if (done) {
-      memSeen = done.what;
-      memPriorNotSent = [];
-      persistState();
+    if (Object.keys(read().presses).length >= MAX_UNRESOLVED_PRESSES) {
+      await poll(serial);
+      if (step() !== "details") return;
+      if (Object.keys(read().presses).length >= MAX_UNRESOLVED_PRESSES) {
+        setNotice(message("sendWaitPriorFinal"));
+        return;
+      }
     }
-    if (step() === "not-sent" && headGonePendingReset) {
-      memSeen = ZERO_HASH;
-      memPriorNotSent = [];
-      headGonePendingReset = false;
-      persistState();
-    }
-    setStep("closed");
-  }
-
-  function markEarlierSeenAndNewSend() {
-    const prev = earlier();
-    if (prev) {
-      memSeen = prev.what;
-      memPriorNotSent = [];
-      persistState();
-    }
-    serial += 1;
-    clearPolling();
-    setEarlier(null);
-    startFreshReview(true);
-  }
-
-  function markSentSeenAndDone() {
-    const done = settled();
-    if (done) {
-      memSeen = done.what;
-      memPriorNotSent = [];
-      // Rule 13: keep memUnfinalized until finalized so reopen catches reorgs!
-      persistState();
-    }
-    serial += 1;
-    clearPolling();
-    setSettled(null);
-    setStep("closed");
-  }
-
-  function markSentSeenAndNewSend() {
-    const done = settled();
-    if (done) {
-      memSeen = done.what;
-      memPriorNotSent = [];
-      persistState();
-    }
-    serial += 1;
-    clearPolling();
-    setSettled(null);
-    startFreshReview(true);
-  }
-
-  function markUnclearSeenAndDone() {
-    const item = unclear();
-    if (item) {
-      memSeen = item.what;
-      memPriorNotSent = [];
-      memUnfinalized = null;
-      persistState();
-    }
-    serial += 1;
-    clearPolling();
-    setUnclear(null);
-    setStep("closed");
-  }
-
-  function markUnclearSeenAndNewSend() {
-    const item = unclear();
-    if (item) {
-      memSeen = item.what;
-      memPriorNotSent = [];
-      memUnfinalized = null;
-      persistState();
-    }
-    serial += 1;
-    clearPolling();
-    setUnclear(null);
-    startFreshReview(true);
-  }
-
-  function tryAgainAfterNotSent() {
-    if (headGonePendingReset) {
-      memSeen = ZERO_HASH;
-      memPriorNotSent = [];
-      headGonePendingReset = false;
-      persistState();
-    }
-    // Keep the user's recipient and amount filled for quick retry, with a fresh
-    // Rule 8 random nonce and frozen `reviewShown` (same `before`, Rule 5 + 7).
-    startFreshReview(false);
-  }
-
-  function goToReview() {
-    setNotice("");
-    const recipient = to().trim();
-    const wholeAmount = parseWholeCoinSendAmount(amount());
-    if (
-      !isValidCoinRecipient(recipient, options.address(), refusedRecipients()) ||
-      wholeAmount < 1
-    ) {
+    review = freezeReview();
+    if (!review) {
+      setNotice(message("sendUnavailable"));
       return;
     }
-    if (memPriorNotSent.length >= MAX_PRIOR_NOT_SENT) {
-      // Rule 17: at most ten unfinalized Not sent presses; check if any finalized first.
-      void prunePriorBeforeReview();
-      return;
-    }
-    reviewNonce = newCoinSendNonce();
     setStep("review");
   }
 
-  async function prunePriorBeforeReview() {
-    const gen = ++serial;
-    clearPolling();
+  async function submitReview() {
+    if (submitting() || step() !== "review" || !review || session !== identity()) return;
+    const expected = review;
+    const wallet = options.wallet();
+    if (!options.approver || !wallet || wallet.coin.pool !== expected.pool ||
+        wallet.coin.communityId !== expected.communityId || wallet.chainId !== expected.chainId ||
+        !isValidCoinRecipient(expected.to, options.address(), refusedCoinRecipientsForWallet(wallet))) {
+      setNotice(message("sendUnavailable"));
+      return;
+    }
+    const snapshot = read();
+    if (Object.keys(snapshot.presses).length >= MAX_UNRESOLVED_PRESSES) {
+      setNotice(message("sendWaitPriorFinal"));
+      setStep("details");
+      return;
+    }
+    const gen = cancel();
     const request = new AbortController();
     activeRequest = request;
-    let res: Awaited<ReturnType<typeof fetchCoinSendStatus>>;
-    try {
-      res = await fetchCoinSendStatus({
-        account: options.address(),
-        csrf: options.csrf(),
-        shown: memSeen,
-        minBlock: memMaxBlock > 0n ? String(memMaxBlock) : undefined,
-        priorWhats: memPriorNotSent,
-        signal: request.signal,
-        fetcher: options.fetcher,
-      });
-    } finally {
-      if (activeRequest === request) activeRequest = undefined;
-    }
-    if (disposed || gen !== serial || request.signal.aborted) return;
-    if (res.ok && acceptBlock(res.data.blockNumber)) {
-      pruneFinalizedPrior(res.data.finalizedNotSent);
-      if (res.data.head && res.data.head.kind !== "ready") {
-        applyHeadResult(gen, res.data.head);
-        return;
-      }
-      if (memPriorNotSent.length < MAX_PRIOR_NOT_SENT) {
-        reviewNonce = newCoinSendNonce();
-        setStep("review");
-        return;
-      }
-    }
-    setNotice(coinWalletMessage(options.locale(), "sendWaitPriorFinal"));
-  }
-
-  async function submitReview() {
-    if (submitting()) return;
-    ensureHydrated();
-    const recipient = to().trim();
-    const wholeAmount = parseWholeCoinSendAmount(amount());
-    if (
-      !isValidCoinRecipient(recipient, options.address(), refusedRecipients()) ||
-      wholeAmount < 1
-    ) {
-      setStep("details");
-      return;
-    }
-    if (memPriorNotSent.length >= MAX_PRIOR_NOT_SENT) {
-      setNotice(coinWalletMessage(options.locale(), "sendWaitPriorFinal"));
-      setStep("details");
-      return;
-    }
-    if (!options.approver) {
-      // MOSS opening is deliberately not wired in part 4a; never open MOSS.
-      setNotice(coinWalletMessage(options.locale(), "sendUnavailable"));
-      return;
-    }
-
-    const gen = ++serial;
-    clearPolling();
     setSubmitting(true);
     setNotice("");
-
-    const frozenShown = reviewShown;
-    const frozenNonce = reviewNonce;
-    const request = new AbortController();
-    activeRequest = request;
-    let res: Awaited<ReturnType<typeof postCoinSendPress>>;
     try {
-      res = await postCoinSendPress({
-        account: options.address(),
-        csrf: options.csrf(),
-        to: recipient,
-        amount: wholeAmount,
-        shown: frozenShown,
-        nonce: frozenNonce,
-        minBlock: memMaxBlock > 0n ? String(memMaxBlock) : undefined,
-        priorWhats: memPriorNotSent,
-        signal: request.signal,
-        fetcher: options.fetcher,
+      const res = await postCoinSendPress({
+        account: options.address(), csrf: options.csrf(), to: expected.to,
+        amount: expected.amount, shown: expected.before, nonce: expected.nonce,
+        minBlock: snapshot.maxBlock, presses: targets(snapshot),
+        signal: request.signal, fetcher: options.fetcher,
       });
-    } finally {
-      if (activeRequest === request) activeRequest = undefined;
-    }
-    if (disposed || gen !== serial || request.signal.aborted) return;
-    setSubmitting(false);
-
-    if (!res.ok) {
+      if (!current(gen)) return;
+      if (res.ok) {
+        if (!await accept(gen, snapshot, res.data, expected)) setNotice(message("sendUnavailable"));
+        return;
+      }
       if (res.code === "study_account_changed") {
         close();
         options.onAccountChanged?.();
         return;
       }
       if (res.code === "palm_scan_needed") {
-        pendingAfterPalm = {
-          to: recipient,
-          amount: wholeAmount,
-          shown: frozenShown,
-          nonce: frozenNonce,
-        };
         setStep("closed");
         palm.begin();
         return;
       }
-      if (res.code === "delivery_slow") {
-        // Rule 11: delivery took longer than its short limit -> offer what is in the wallet already.
-        const readyInWallet = res.onChainCoins ?? 0;
-        if (readyInWallet > 0) {
-          setAmount(String(readyInWallet));
-          setNotice(
-            coinWalletMessage(options.locale(), "sendDeliverySlowWithCoins", {
-              amount: formatWholeCoins(readyInWallet),
-              symbol: coinSymbol(),
-            }),
-          );
-          setStep("details");
-        } else {
-          setNotice(coinWalletMessage(options.locale(), "sendDeliverySlow"));
-        }
-        return;
-      }
-      if (res.code === "rest_later") {
-        options.onRefreshWallet();
-        setNotice(coinWalletMessage(options.locale(), "sendRestLater"));
+      if (res.code === "presses_full") {
+        setNotice(message("sendWaitPriorFinal"));
         setStep("details");
         return;
       }
-      if (
-        res.code === "coin_delivery_paused" ||
-        res.code === "coin_delivery_held"
-      ) {
-        setNotice(coinWalletMessage(options.locale(), "sendPaused"));
+      const paused = res.code === "coin_delivery_paused" || res.code === "coin_delivery_held";
+      if (res.code === "rest_later" || paused || res.code === "delivery_slow") {
+        const coins = res.onChainCoins ?? 0;
+        const reason = paused ? "paused" : res.reason ?? res.ready?.reason;
+        const key = res.code === "delivery_slow" ? "sendDeliverySlow" :
+          reason === "paused" ? "sendDeliveryPaused" :
+          reason === "empty" ? "sendSupplyEmpty" :
+          reason === "daily_cap" ? "sendRestLater" : "sendNotReady";
+        if (coins > 0) setAmount(String(coins));
+        setNotice(coinWalletMessage(options.locale(), coins > 0 ? `${key}WithCoins` : key, {
+          amount: formatWholeCoins(coins), symbol: wallet.coin.symbol,
+        }));
+        if (res.code !== "delivery_slow") options.onRefreshWallet();
+        setStep("details");
         return;
       }
-      setNotice(coinWalletMessage(options.locale(), "sendUnavailable"));
-      return;
-    }
-
-    // Rule 9: refuse late or older-block prepare responses without handing them to the wallet.
-    if (!acceptBlock(res.data.blockNumber)) {
-      setNotice(coinWalletMessage(options.locale(), "sendUnavailable"));
-      return;
-    }
-
-    const answer = res.data;
-    if (answer.kind === "prior_went") {
-      // Rule 7 & Rule 17: an earlier Not sent press went after all -> show it and prepare nothing!
-      showPaymentAsEarlierOrUnclear(gen, answer.payment, "sent");
-      return;
-    }
-    if (answer.kind === "unseen") {
-      // Rule 2: chain's last payment differs from this review's frozen `shown`.
-      showPaymentAsEarlierOrUnclear(gen, answer.payment, "earlier");
-      return;
-    }
-    if (answer.kind === "none") {
-      // Rule 2: chain head reverted to zero.
-      headGonePendingReset = true;
-      setNotSentAmount(0);
-      setNotSentMessage(coinWalletMessage(options.locale(), "notSentHeadGone"));
-      setStep("not-sent");
-      return;
-    }
-
-    // Rule 3: save exact press in memory AND storage BEFORE handing calls to the wallet!
-    memUnfinalized = {
-      what: answer.what.toLowerCase(),
-      before: answer.before.toLowerCase(),
-      until: answer.until,
-      to: answer.to.toLowerCase(),
-      amount: answer.amount,
-      reported: "checking",
-    };
-    persistState();
-    setCheckingSlow(false);
-    setStep("checking");
-    schedulePoll(gen);
-
-    const approver = options.approver;
-    void Promise.resolve()
-      .then(() =>
-        approver({
-          chainId: answer.chainId,
-          wallet: answer.wallet,
-          calls: answer.calls,
-        }),
-      )
-      .catch(() => {
-        // Ignored on purpose: a lost, dropped, or cancelled answer from the
-        // wallet never decides Not sent; look() is the sole judge.
-      })
-      .finally(() => {
-        if (!disposed && gen === serial && step() === "checking") {
-          void pollOnce(gen);
+      setNotice(message("sendUnavailable"));
+    } finally {
+      if (activeRequest === request) activeRequest = undefined;
+      if (current(gen)) {
+        setSubmitting(false);
+        if (step() !== "closed" && Object.values(read().presses).some((p) => !p.finalized)) {
+          schedule(gen);
         }
-      });
+      }
+    }
   }
 
   onCleanup(() => {
     disposed = true;
-    serial += 1;
-    clearPolling();
+    cancel();
   });
 
   return {
-    step,
-    to,
-    setTo,
-    amount,
-    setAmount,
-    notice,
-    submitting,
-    checkingSlow,
-    earlier,
-    settled,
-    unclear,
-    notSentAmount,
-    notSentMessage,
-    palm,
-    openSend,
-    close,
-    goToReview,
+    step, to, setTo, amount, setAmount, notice, submitting, checkingSlow,
+    earlier, settled, unclear, notSentAmount, notSentMessage, palm, openSend,
+    close, goToReview, submitReview,
     backToDetails: () => {
       setNotice("");
       setStep("details");
     },
-    submitReview,
-    markEarlierSeenAndNewSend,
-    markSentSeenAndDone,
-    markSentSeenAndNewSend,
-    markUnclearSeenAndDone,
-    markUnclearSeenAndNewSend,
-    tryAgainAfterNotSent,
+    markEarlierSeenAndNewSend: () => void acknowledge(earlier()?.what, true),
+    markSentSeenAndDone: () => void acknowledge(settled()?.what, false),
+    markSentSeenAndNewSend: () => void acknowledge(settled()?.what, true),
+    markUnclearSeenAndDone: () => void acknowledge(unclear()?.what, false),
+    markUnclearSeenAndNewSend: () => void acknowledge(unclear()?.what, true),
+    tryAgainAfterNotSent: () => void acknowledge(headGone ? ZERO_HASH : undefined, true, false),
   };
 }
 

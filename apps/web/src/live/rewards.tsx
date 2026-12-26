@@ -52,6 +52,7 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
       : null,
   );
   const coinCtrl = createCoinWalletController({
+    sendStorage: props.coinSendStorage,
     coin: () => props.coin,
     address: () => presentation()?.wallet.address ?? null,
     locale: () => wallet.locale,
@@ -152,7 +153,6 @@ export function LiveRewardWallet(props: LiveRewardWalletProps) {
                 coinSendApprover={props.coinSendApprover}
                 coinSendNowMs={props.coinSendNowMs}
                 coinSendPollMs={props.coinSendPollMs}
-                coinSendStorage={props.coinSendStorage}
                 controller={coinCtrl}
                 csrf={props.csrf}
                 onAccountChanged={props.onAccountChanged}

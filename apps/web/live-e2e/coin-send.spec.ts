@@ -20,7 +20,7 @@ const txHash = "0x" + "e".repeat(64);
 const blockHash150 = "0x" + "5".repeat(64);
 const blockHash151 = "0x" + "6".repeat(64);
 const blockHash152 = "0x" + "7".repeat(64);
-const storageKey = `pirate.coin-send.v2:${address}:${coinAddress}`;
+const storageKey = `pirate.coin-send.v3:${address}:${coinAddress}`;
 
 const coinCapability = {
   name: "Harbor Lights",
@@ -150,7 +150,7 @@ for (const [width, height] of [
                   blockNumber: "150",
                 },
               },
-              finalizedNotSent: [],
+              results: {},
             },
           });
         }
@@ -164,12 +164,13 @@ for (const [width, height] of [
               blockHash: blockHash151,
               blockTime: nowSec + 2,
               lastHash: whatEarlier,
-              check: {
+              head: { kind: "ready" },
+              results: { [whatChecking]: {
                 status: "checking",
                 finalized: false,
                 what: whatChecking,
                 blockNumber: "151",
-              },
+              } },
             },
           });
         }
@@ -182,7 +183,8 @@ for (const [width, height] of [
             blockHash: blockHash152,
             blockTime: nowSec + 4,
             lastHash: whatChecking,
-            check: {
+            head: { kind: "ready" },
+            results: { [whatChecking]: {
               status: "sent",
               finalized: true,
               what: whatChecking,
@@ -193,7 +195,7 @@ for (const [width, height] of [
               at: nowSec + 4,
               txHash,
               blockNumber: "152",
-            },
+            } },
           },
         });
       }
@@ -247,15 +249,15 @@ for (const [width, height] of [
           JSON.stringify({
             seen: before,
             maxBlock: "150",
-            unfinalized: {
+            presses: { [what]: {
               what,
               before,
               until,
               to,
               amount: 5_000,
               reported: "checking",
-            },
-            priorNotSent: [],
+              calls: [],
+            } },
           }),
         );
       },
@@ -343,12 +345,13 @@ test("coin Send Not sent state renders in Arabic RTL with ?lang=ar", async ({
             blockHash: blockHash151,
             blockTime: nowSec,
             lastHash: zeroHash,
-            check: {
+            head: { kind: "ready" },
+            results: { [whatChecking]: {
               status: "checking",
               finalized: false,
               what: whatChecking,
               blockNumber: "151",
-            },
+            } },
           },
         });
       }
@@ -361,12 +364,13 @@ test("coin Send Not sent state renders in Arabic RTL with ?lang=ar", async ({
           blockHash: blockHash152,
           blockTime: nowSec + 125,
           lastHash: zeroHash,
-          check: {
+          head: { kind: "ready" },
+          results: { [whatChecking]: {
             status: "not_sent",
             finalized: false,
             what: whatChecking,
             lastHash: zeroHash,
-          },
+          } },
         },
       });
     }
@@ -380,15 +384,15 @@ test("coin Send Not sent state renders in Arabic RTL with ?lang=ar", async ({
         JSON.stringify({
           seen: before,
           maxBlock: "150",
-          unfinalized: {
+          presses: { [what]: {
             what,
             before,
             until,
             to,
             amount: 5_000,
             reported: "checking",
-          },
-          priorNotSent: [],
+            calls: [],
+          } },
         }),
       );
     },
@@ -481,7 +485,7 @@ for (const lang of ["en", "ar"] as const) {
                 at: nowSec - 60,
               },
             },
-            finalizedNotSent: [],
+            results: {},
           },
         });
       }

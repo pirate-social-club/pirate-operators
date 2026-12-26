@@ -144,16 +144,25 @@ export function createCoinDeliveryController(
         storage.readMeta().deliveryPaused ||
         Boolean(chainView?.onChainPaused) ||
         (await blockReason(storage)) !== null;
+      const reason: "daily_cap" | "empty" | "paused" | undefined = paused
+        ? "paused"
+        : chainView?.ready
+          ? chainView.ready.moreTomorrow
+            ? "daily_cap"
+            : "empty"
+          : undefined;
       const ready = chainView?.ready
-        ? paused
-          ? {
-              coins: Math.min(chainView.ready.coins, chainView.onChainCoins),
-              moreTomorrow: false,
-            }
-          : chainView.ready
+        ? {
+            coins: paused
+              ? Math.min(chainView.ready.coins, chainView.onChainCoins)
+              : chainView.ready.coins,
+            moreTomorrow: reason === "daily_cap",
+            ...(reason ? { reason } : {}),
+          }
         : null;
       throw new CoinCodedError("rest_later", 409, {
         onChainCoins: after,
+        ...(reason ? { reason } : {}),
         ready,
       });
     }

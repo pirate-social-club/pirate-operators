@@ -19,7 +19,9 @@ contract OneAtATimeTest is Test {
     function setUp() public { t.mint(address(a), 100); vm.deal(address(a), 1 ether); }
 
     function what(address who, bytes32 line, bytes32 before, Whole.Call[] memory c) internal view returns (bytes32) {
-        return keccak256(abi.encode(bytes32("OneAtATime.v1"), block.chainid, one, who, line, before, until, c));
+        bytes6 nonce = hex"112233445566";
+        bytes32 fingerprint = keccak256(abi.encode(bytes32("OneAtATime.v1"), block.chainid, one, who, line, before, until, nonce, c));
+        return bytes32(bytes26(fingerprint)) | bytes32(uint256(uint48(nonce)));
     }
     function batch(bytes32 line, bytes32 before, Whole.Call memory pay) internal view returns (Whole.Call[] memory c, bytes32 w) {
         c = new Whole.Call[](2);

@@ -106,6 +106,8 @@ export interface CoinStorageHandle {
   readonly chainId: number;
   readonly communityId: Hex;
   readMeta(): CoinMeta;
+  readPoolAddress(): Address | null;
+  setPoolAddress(pool: Address): void;
   setStepSkipped(skipped: boolean): void;
   setDeliveryPaused(paused: boolean): void;
   recordDelivery(summary: CoinDeliverySummary): void;
@@ -421,6 +423,10 @@ create table if not exists pictures (
   hash text primary key,
   bytes blob not null
 ) strict;
+create table if not exists coin_meta_extra (
+  key text primary key,
+  value text not null
+) strict;
 `;
 
 interface MetaRow {
@@ -490,6 +496,31 @@ function createHandle(
     chainId,
     communityId,
     readMeta,
+    readPoolAddress(): Address | null {
+      const row = db
+        .prepare("select value from coin_meta_extra where key = 'coin_pool'")
+        .get() as unknown as { value: string } | undefined;
+      if (
+        row &&
+        /^0x[0-9a-f]{40}$/.test(row.value) &&
+        row.value !== "0x0000000000000000000000000000000000000000"
+      ) {
+        return row.value as Address;
+      }
+      return null;
+    },
+    setPoolAddress(pool: Address) {
+      const lower = pool.toLowerCase();
+      insist(
+        /^0x[0-9a-f]{40}$/.test(lower) &&
+          lower !== "0x0000000000000000000000000000000000000000",
+        "address_invalid",
+        400,
+      );
+      db.prepare(
+        "insert into coin_meta_extra(key, value) values ('coin_pool', ?) on conflict (key) do update set value = excluded.value",
+      ).run(lower);
+    },
     setStepSkipped(skipped: boolean) {
       db.prepare("update meta set step_skipped = ? where one = 1").run(
         skipped ? 1 : 0,

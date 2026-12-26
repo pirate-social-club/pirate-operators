@@ -425,6 +425,7 @@ export function createCommunityCoinSiteDispatcher(
             chainId: input.chainId,
             coin: {
               ...summary,
+              communityId,
               oneAtATime,
               pool,
               paused: chainData ? chainData.onChainPaused : null,

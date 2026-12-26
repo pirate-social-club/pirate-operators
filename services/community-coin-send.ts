@@ -196,7 +196,7 @@ export async function handleCoinSendRoute(
     const body = await jsonBody(request, COIN_SEND_MAX_BODY_BYTES);
     const allowed = ["to", "amount", "shown", "nonce"];
     if (Object.hasOwn(body, "minBlock")) allowed.push("minBlock");
-    if (Object.hasOwn(body, "priorWhats")) allowed.push("priorWhats");
+    if (Object.hasOwn(body, "presses")) allowed.push("presses");
     exact(body, allowed);
     const member = session.wallet.toLowerCase();
     return await callCoinService(
@@ -211,9 +211,7 @@ export async function handleCoinSendRoute(
         shown: body.shown,
         nonce: body.nonce,
         ...(body.minBlock !== undefined ? { minBlock: body.minBlock } : {}),
-        ...(body.priorWhats !== undefined
-          ? { priorWhats: body.priorWhats }
-          : {}),
+        ...(body.presses !== undefined ? { presses: body.presses } : {}),
       },
       COIN_MUTATE_TIMEOUT_MS,
     );
@@ -227,8 +225,7 @@ export async function handleCoinSendRoute(
     const allowed: string[] = [];
     if (Object.hasOwn(body, "shown")) allowed.push("shown");
     if (Object.hasOwn(body, "minBlock")) allowed.push("minBlock");
-    if (Object.hasOwn(body, "check")) allowed.push("check");
-    if (Object.hasOwn(body, "priorWhats")) allowed.push("priorWhats");
+    if (Object.hasOwn(body, "presses")) allowed.push("presses");
     exact(body, allowed);
     const member = session.wallet.toLowerCase();
     return await callCoinService(
@@ -240,10 +237,7 @@ export async function handleCoinSendRoute(
         wallet: member,
         ...(body.shown !== undefined ? { shown: body.shown } : {}),
         ...(body.minBlock !== undefined ? { minBlock: body.minBlock } : {}),
-        ...(body.check !== undefined ? { check: body.check } : {}),
-        ...(body.priorWhats !== undefined
-          ? { priorWhats: body.priorWhats }
-          : {}),
+        ...(body.presses !== undefined ? { presses: body.presses } : {}),
       },
       COIN_READ_TIMEOUT_MS,
     );
