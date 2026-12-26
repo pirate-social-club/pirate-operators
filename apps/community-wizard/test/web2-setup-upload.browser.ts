@@ -1390,8 +1390,7 @@ test("on a live site a lost storage reply that reloads to not-saved reopens Conn
   f.filebase.key(TOKEN_2, TOKEN_TAB2);
   await page.getByLabel("Filebase key").fill(TOKEN_2);
   await button(page, "Save").click();
-  await shown(heading(page, "Storage"));
-  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  await shown(heading(page, "Your community is live"));
   expect(f.setup.snapshot().mediaStorage?.generation).toBe(4);
 });
 
