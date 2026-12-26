@@ -467,7 +467,7 @@ export function liveOrders(db: D1Database, owner: string, source: EvidenceSource
       );
       return {
         phase, tx, validUntilMs,
-        ...("purchase" in observed ? { fundedUntilMs: observed.purchase.fundedUntilMs } : {}),
+        ...(observed.phase === "ready" ? { fundedUntilMs: observed.purchase.fundedUntilMs } : {}),
         ...("short" in observed ? { short: observed.short } : {}),
       };
     },
