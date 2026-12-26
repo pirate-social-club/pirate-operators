@@ -106,21 +106,27 @@ export function settleTelegram(file: string, now = Date.now()) {
         AND json_extract(job.value,'$.lessonId')=json_extract(trial.value,'$.id')
         AND json_extract(job.value,'$.mode')='trial'
         AND (json_extract(job.value,'$.state')='assessed' OR
+          (json_extract(job.value,'$.state')='settling'
+            AND json_extract(job.value,'$.resolution.state')='succeeded') OR
           (json_extract(job.value,'$.state')='refused'
             AND (json_type(job.value,'$.resolution') IS NULL OR json_extract(job.value,'$.resolution.state')='refused')))`).all();
     const remember = db.prepare("INSERT OR IGNORE INTO telegram_journal(key,value) VALUES(?,json_quote(?))");
     const release = db.prepare("UPDATE telegram_journal SET value=json_set(value,'$.state.currentAttemptId',NULL) WHERE key=?");
     const clear = db.prepare("DELETE FROM telegram_journal WHERE key=?");
     for (const { lesson, pending, id, state } of outcomes) {
-      remember.run(`return-${state}:${id}`, lesson);
-      // Only a fresh, authorized resume can consume a saved grade.
-      if (state === "assessed") continue;
+      // A saved grade may still be waiting for its original budget receipt.
+      // Leave that state intact. Only an authorized resume can consume it.
+      if (state !== "refused") {
+        remember.run(`return-assessed:${id}`, lesson);
+        continue;
+      }
+      remember.run(`return-refused:${id}`, lesson);
       release.run(lesson);
       clear.run(pending);
     }
     const recordings = set("speech-job", `'$.state','cancelled',${reason},'$.finishedAt',:now`,
       `NOT IN ('refused','applied','cancelled')
-       AND NOT (json_extract(value,'$.state')='assessed' AND EXISTS (
+       AND NOT (json_extract(value,'$.state') IN ('assessed','settling') AND EXISTS (
          SELECT 1 FROM telegram_journal saved WHERE saved.key='return-assessed:'||substr(telegram_journal.key,length('speech-job:')+1)
        ))`);
     for (const prefix of ["update-ready", "job-ready", "lost-reply"])
