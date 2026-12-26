@@ -367,6 +367,73 @@ async function installedSite(t: TestContext) {
   return { base, askFacts };
 }
 
+// An interrupted preparation could forget a primary, accept a boolean as a
+// digest or keep the approval after changing only the unused rollover pin.
+test("primary Handshake preparation and the last check before shutdown compare every signed fact", async t => {
+  const { base, askFacts } = await installedSite(t);
+  const name = "site.hns-test", origin = "https://" + name;
+  const leaf = await createRedirectLeaf(base, name);
+  const allowedSpkiSha256 = [...leaf.allowedSpkiSha256, "b".repeat(64)];
+  const entrance = { ...leaf, allowedSpkiSha256 };
+  const ingress = {
+    schema: "pirate.linux-public-ingress/1", origin, upstreamServerName: name, upstream: "https://127.0.0.1:43443",
+    upstreamCaFile: "/config/root", upstreamCaSha256: "0".repeat(64), executable: "/tools/caddy", executableSha256: "1".repeat(64),
+    configurationFile: "/config/Caddyfile", dataDirectory: "/state/caddy", httpPort: 80, httpsPort: 443,
+    tls: { kind: "hns-primary", entrance },
+  };
+  const facts = await askFacts(undefined, false, ingress, origin);
+  const primary = { name, tlsCertSha256: leaf.tlsCertSha256, allowedSpkiSha256 };
+  const names = { hns: true, ens: false, primary };
+  const read = async (current: object, stage: "first" | "repeat" | "switch") => {
+    const { stdout } = await run(python, ["-I", "-B", "-c", `
+import json, sys
+sys.path.insert(0, sys.argv[1])
+import base, host, prepare, switch
+original, current, stage = json.loads(sys.argv[2])
+h = host.Host("site-1", "0" * 64)
+h.helper = lambda action, **options: current
+def unexpected(*args, **kwargs): raise AssertionError("unexpected write, approval or shutdown")
+h.save = h.arm = h.terminate = h.operation_file = h.run = unexpected
+if stage != "first":
+    h.done["facts"] = h.facts = original
+try:
+    if stage == "switch":
+        h.done.update(owner={}, candidate={"restartDeadlineAt": 2**52})
+        h.check_docker = lambda: None
+        switch.Switch(h, {"web": "web", "agent": "agent"}, unexpected).advance()
+    else:
+        step = prepare.Copy(h, None)
+        step.service_file = lambda: original["service"]
+        step.look()
+except base.Stop as stop:
+    print(json.dumps([stop.reason, stop.facts.get("checkedPrimary")]))
+`, parts, JSON.stringify([facts, current, stage])]);
+    return JSON.parse(stdout);
+  };
+  const changed = (change: object) => ({ ...facts, names: { ...names, primary: { ...primary, ...change } } });
+  for (const stage of ["first", "repeat", "switch"] as const) {
+    assert.deepEqual(await read(facts, stage), ["hns_primary_trust_unavailable", { ...primary, origin }]);
+    for (const invalid of [
+      { ...facts, names: { hns: true, ens: false } }, { ...facts, hostnameMode: null },
+      ...[{ hns: 1 }, { hns: false }, { ens: 0 }, { primary: null }, { extra: false }].map(x => ({ ...facts, names: { ...names, ...x } })),
+      { ...facts, origin: origin + ":443" }, changed({ name: "other.hns-test" }), changed({ extra: true }),
+      { ...changed({ name: "site.localhost" }), origin: "https://site.localhost" },
+      changed({ tlsCertSha256: true }), changed({ tlsCertSha256: "A".repeat(64) }),
+      ...[[], [null], ["short"], [...allowedSpkiSha256, "c".repeat(64)], ["b".repeat(64), "b".repeat(64)]]
+        .map(pins => changed({ allowedSpkiSha256: pins })),
+    ]) assert.deepEqual(await read(invalid, stage), ["installed_facts_unexpected", null]);
+    if (stage === "first") continue;
+    for (const different of [
+      changed({ tlsCertSha256: "a".repeat(64) }), changed({ allowedSpkiSha256: [...leaf.allowedSpkiSha256, "c".repeat(64)] }),
+      changed({ allowedSpkiSha256: [...allowedSpkiSha256].reverse() }), { ...facts, names: { ...names, ens: true } },
+      { ...changed({ name: "other.hns-test" }), origin: "https://other.hns-test" },
+      await askFacts(undefined, false, { hnsRedirect: leaf }, origin), await askFacts(undefined, false, {}, origin),
+    ]) assert.deepEqual(await read(different, stage), ["installed_site_changed", null]);
+  }
+  await writeFile(leaf.tlsCertFile, Buffer.concat([await readFile(leaf.tlsCertFile), Buffer.from("\n")]));
+  await assert.rejects(askFacts(undefined, false, ingress, origin), /hns_primary_identity_unavailable/);
+});
+
 // A primary must never be offered another name or mistaken for the optional redirect.
 test("primary Handshake upgrade facts keep the verified name and refuse unsupported upgrades", async t => {
   const { base, askFacts } = await installedSite(t);

@@ -476,6 +476,74 @@ test("primary Handshake return preserves only the checked identity at a new addr
   assert.equal(existsSync(join(pair, "leaf.key")), false);
 });
 
+// A checked identity could be saved as placement, dropped on a repeat or
+// silently replaced by an ordinary site when the chosen mode no longer fits.
+test("primary Handshake preparation keeps the opened copy and distinguishes a checked pair from placement", async t => {
+  const { copy, folder, name, entrance, backend, sign, page } = await primarySite(t);
+  const { opened } = await copy();
+  const copySha256 = "a".repeat(64), serverIpv4 = "203.0.113.10", oldServer = JSON.parse(PROVISION).dns.serverIpv4;
+  await put(opened, { "copy-sha256": copySha256 });
+  const target = join(folder, "new"), request = { opened, copySha256, hostname: name, hostnameMode: "hns-primary" as const,
+    serverIpv4, oldServer, state: join(target, "state"), keys: join(target, "keys"), setup: join(target, "setup"),
+    migrationPlan: join(folder, "plan.json") };
+  const check = (change = {}) => placeHostReturn({ ...request, ...change }, { addresses: async () => assert.fail("no DNS fallback") });
+  await assert.rejects(check({ oldServer: serverIpv4 }), /community_return_old_server_not_confirmed/);
+  await assert.rejects(check({ copySha256: "b".repeat(64) }), /community_return_other_copy/);
+  const reply = await check();
+  assert("primary" in reply && !("placed" in reply));
+  const { tlsCertSha256, allowedSpkiSha256 } = entrance;
+  const identity = { name, tlsCertSha256, allowedSpkiSha256, origin: "https://" + name };
+  const setup = (answer: object, resume = false) => JSON.parse(execFileSync("/usr/bin/python3", ["-I", "-B", "-c", `
+import importlib.util, io, json, sys
+from contextlib import redirect_stdout
+from pathlib import Path
+spec = importlib.util.spec_from_file_location("setup", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+r, answer, resume = json.loads(sys.argv[2])
+class Machine(m.Host):
+    setup = keys = library = Path(r["setup"])
+    def interactive(self): return True
+    def ask(self, prompt): return r["oldServer"]
+    def own(self, path): pass
+    def account(self, *args): pass
+class Setup(m.Setup):
+    def together(self, *args): pass
+    def place(self, *args): pass
+    def directory(self, *args): pass
+    def request(self, action, value): self.sent = value; return "request"
+    def node(self, *args, **kwargs): return answer
+    def issuer(self): raise m.Stop("issuer_reached")
+    def save(self, name, value): self.done[name] = value
+    def timing(self, *args): pass
+s = Setup(Machine(), {"hostname": r["hostname"], "hostnameMode": r["hostnameMode"], "serverIpv4": r["serverIpv4"],
+    "serviceUser": "u", "returning": {"directory": r["opened"], "copySha256": r["copySha256"]}})
+s.state, s.fixed, s.sent = Path(r["state"]), {}, {}
+s.done = {"verify": {}, "clear": True, "tools": str(Path(r["migrationPlan"]).parent)}
+if resume: s.done["returned"] = answer
+try:
+    with redirect_stdout(io.StringIO()): s.steps()
+except m.Stop as stop:
+    print(json.dumps([stop.report, s.sent.get("hostnameMode"), "returned" in s.done]))
+`, join(root, "deploy/linux/web2-host-setup-cli.py"), JSON.stringify([request, answer, resume])], { encoding: "utf8" }));
+  const [stop, mode, saved] = setup(reply);
+  assert.equal(stop.error, "hns_primary_trust_unavailable");
+  assert.deepEqual([stop.checkedPrimary, stop.placed, mode, saved], [identity, false, "hns-primary", false]);
+  for (const bad of [{}, { placed: 1 }, { ...reply, placed: 1 }, { primary: null },
+    { primary: { ...reply.primary, name: "other.hns-test" } },
+    { primary: { ...reply.primary, tlsCertSha256: "short" } },
+    { primary: { ...reply.primary, allowedSpkiSha256: allowedSpkiSha256.slice(1) } }]) {
+    const [failure, , recorded] = setup(bad);
+    assert(!failure.checkedPrimary && !recorded && failure.error !== "issuer_reached");
+  }
+  assert.equal(setup(reply, true)[0].error, "return_placement_unconfirmed");
+  assert.equal(existsSync(target), false);
+  assert((await readFile(join(opened, "keys", page, "leaf.key"))).equals(await readFile(entrance.tlsKeyFile)));
+  await assert.rejects(check({ hostnameMode: "ordinary" }), /hns_primary_selection_invalid/);
+  await put(opened, { [backend]: sign({ installationId: SITE, origin: identity.origin, graph: {}, ingress: {} }) });
+  await assert.rejects(check(), /hns_primary_selection_invalid/);
+  assert.equal(existsSync(target), false);
+});
+
 test("primary Handshake controls keep plain and recoverable redirect copies distinct", async t => {
   const { folder, backend, sign, entrance, name, page } = await primarySite(t);
   const read = async (ingress: object) => {
