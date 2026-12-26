@@ -442,8 +442,12 @@ export async function createCommunityMediaStorage(
         let currentBucket: string | undefined;
         try {
           const through = await api.goneThrough();
-          correcting = provisional && !through && canCorrect();
-          stored = !correcting && Boolean(input.hasStoredFiles?.(through));
+          // Only an exact resave can separate a reused first generation
+          // without proving a replacement bucket. Keep old pins unverified.
+          const resaving = activeGeneration === 1 && lostThrough === 1 &&
+            await api.useToken(async current => current === token);
+          correcting = !resaving && provisional && !through && canCorrect();
+          stored = !resaving && !correcting && Boolean(input.hasStoredFiles?.(through));
           if (stored) {
             currentBucket = await api.useToken(async (current) => bucketOf(current), activeGeneration);
           }

@@ -117,20 +117,18 @@ function returnedTokens(state: string, names: string[]): ReturnedTokens | undefi
     }
     const evidence = hasTable(db, "pin_bucket_names")
       ? db.prepare("SELECT bucket FROM pin_bucket_names WHERE generation=?") : undefined;
-    // Keep the numbering of every binding. A withdrawn refusal can
-    // contribute no bucket constraint, but another operation at that same
-    // number still can. Older journals without receipts keep every binding.
+    // Count every binding, even during the refusal pause. A definite
+    // refusal stored nothing, but another operation at that number can
+    // still constrain the bucket. Older journals keep every binding.
     const columns = new Set(db.prepare("PRAGMA table_info(funded_pins)").all().map(col => col.name));
-    const receipts = !setup && columns.has("provider_receipt_json") && columns.has("result_json") &&
-      hasTable(db, "video_pin_removals");
+    const receipts = !setup && columns.has("provider_receipt_json") && columns.has("result_json");
     const filter = setup ? " WHERE state<>'prepared' OR generation IS NOT NULL" : "";
     const rows = db.prepare(receipts
       ? `SELECT DISTINCT c.generation,
-          CASE WHEN r.completed=1 AND f.state IN ('running','uncertain') AND f.result_json IS NULL
+          CASE WHEN f.state IN ('running','uncertain') AND f.result_json IS NULL
             THEN f.provider_receipt_json END AS refusal
          FROM pin_credentials c
-         LEFT JOIN funded_pins f ON f.operation_id=c.operation_id
-         LEFT JOIN video_pin_removals r ON r.operation_id=c.operation_id`
+         LEFT JOIN funded_pins f ON f.operation_id=c.operation_id`
       : `SELECT DISTINCT generation, NULL AS refusal FROM ${table}${filter}`);
     for (const { generation, refusal } of rows.iterate()) {
       if (typeof generation !== "number" || !Number.isSafeInteger(generation) || generation < 1) {

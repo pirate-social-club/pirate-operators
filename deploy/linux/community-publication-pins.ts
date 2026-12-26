@@ -461,13 +461,15 @@ export async function openCommunityPinExecutor(
         ? pinRefusalStatus(prior.provider_receipt_json)
         : null;
       if (
-        !returnedDoubt &&
         prior !== null &&
         priorMatches &&
         priorRefusal !== null &&
         (prior.state === "uncertain" ||
           (!inFlight.has(operationId) && prior.state === "running"))
       ) {
+        // A copied refusal cannot reset or claim matching bytes from the
+        // replacement bucket. Leave its receipt and binding for withdrawal.
+        if (returnedDoubt) return { state: "uncertain" };
         const sentAt = await recordFirstLook(prior.provider_receipt_json);
         if (
           allowLateReset &&
