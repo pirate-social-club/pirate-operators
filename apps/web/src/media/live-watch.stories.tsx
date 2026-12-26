@@ -218,12 +218,9 @@ export const Replay: Story = {
   },
 };
 
-const onPhone = { viewport: { value: "watchPhone" } };
-const onComputer = { viewport: { value: "watchDesktop" } };
-
 /** Only the spinner. A screen reader is told what it waits for. */
 export const Starting: Story = {
-  globals: onPhone,
+  globals: { viewport: { value: "watchPhone" } },
   beforeEach: replay("starting"),
   play: async ({ canvasElement }) => {
     await expect(await within(canvasElement).findByText("Preparing live video")).toHaveClass("sr-only");
@@ -232,7 +229,7 @@ export const Starting: Story = {
 
 /** The browser starts nothing before a tap. */
 export const PlaybackRefused: Story = {
-  globals: onPhone,
+  globals: { viewport: { value: "watchPhone" } },
   beforeEach: replay("refused"),
   play: async ({ canvasElement }) => {
     await expect(await within(canvasElement).findByRole("button", { name: "Play" }, { timeout: 5_000 })).toBeVisible();
@@ -241,7 +238,7 @@ export const PlaybackRefused: Story = {
 
 /** Somebody who was watching is offered the replay. */
 export const LiveEnded: Story = {
-  globals: onPhone,
+  globals: { viewport: { value: "watchPhone" } },
   beforeEach: replay("ends"),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
@@ -255,7 +252,7 @@ export const LiveEnded: Story = {
 };
 
 export const ReplayPaused: Story = {
-  globals: onPhone,
+  globals: { viewport: { value: "watchPhone" } },
   beforeEach: replay("replay"),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
@@ -267,7 +264,7 @@ export const ReplayPaused: Story = {
 
 /** A finger holds the line: only the picture, the line and the time show. */
 export const ReplayDragged: Story = {
-  globals: onPhone,
+  globals: { viewport: { value: "watchPhone" } },
   beforeEach: replay("replay"),
   play: async ({ canvasElement }) => {
     const line = await within(canvasElement).findByRole("slider", { name: "Position" }, { timeout: 5_000 });
@@ -282,7 +279,7 @@ export const ReplayDragged: Story = {
 
 /** A camera held sideways, on a computer. */
 export const WideLive: Story = {
-  globals: onComputer,
+  globals: { viewport: { value: "watchDesktop" } },
   beforeEach: replay("wide"),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
@@ -293,7 +290,7 @@ export const WideLive: Story = {
 };
 
 export const ComputerControls: Story = {
-  globals: onComputer,
+  globals: { viewport: { value: "watchDesktop" } },
   beforeEach: replay("replay"),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
@@ -305,7 +302,7 @@ export const ComputerControls: Story = {
 };
 
 export const FullScreen: Story = {
-  globals: onComputer,
+  globals: { viewport: { value: "watchDesktop" } },
   beforeEach: replay("replay"),
   play: async ({ canvasElement }) => {
     const canvas = within(canvasElement);
