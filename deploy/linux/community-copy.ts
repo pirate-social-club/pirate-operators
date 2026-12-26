@@ -10,10 +10,13 @@ import { setTimeout as pause } from "node:timers/promises";
 import { createHash, createPrivateKey, createPublicKey, type Hash, type KeyObject } from "node:crypto";
 import type { Writable } from "node:stream";
 import { backup, DatabaseSync } from "node:sqlite";
+import type { D1Database } from "@cloudflare/workers-types";
 import { AGENT, APPROVED_INPUTS, asksForApproval, databaseBytes, NEEDED_TO_POST, NOT_OURS, notOurs, DATABASES, FILES, leftOutReason, NEEDED_KEYS, NEEDED_RECORDS, RENEWED, type CopyRoot } from "./community-copy-files.ts";
 import { damagedTogether, ENS_ADMISSION, READ_ALONE, reads, TOGETHER, type CopiedSite } from "./community-copy-checks.ts";
 import { copyWriter, databaseWhole, REPORT } from "./community-copy-format.ts";
 import { recordCompleteCopy } from "./community-copy-status.ts";
+import { sqliteD1 } from "./d1-sqlite.ts";
+import { madeByRelease, type ReturnMigrationPlan } from "./community-return-plan.ts";
 import { returnedJournal } from "./community-return-files.ts";
 import { privateDirectory } from "./backend-state.ts";
 import { accountAddress, certificateFits, type HostIdentities } from "./web2-host-keys.ts";
@@ -207,9 +210,11 @@ function notIndexed(application: string, index: Set<string>, now: number) {
   return [...gone];
 }
 
+type InstalledPlan = () => Promise<ReturnMigrationPlan>;
+
 /** What a return reads from the community's database: the signed installation record,
  * the active upgrade record when present, the schema ledgers and both immutability triggers. */
-async function installationRecordWhole(application: string) {
+async function installationRecordWhole(application: string, migrationPlan?: InstalledPlan) {
   const db = new DatabaseSync(application, { readOnly: true });
   try {
     const has = (type: string, name: string) =>
@@ -230,9 +235,9 @@ async function installationRecordWhole(application: string) {
         active.upgrade_json !== nativeCanonical(upgraded.upgrade)) return false;
     }
     if (!has("table", "_pirate_linux_migrations") || !has("table", "_pirate_web2_schema")) return false;
-    const migrations = db.prepare("SELECT count(*) AS count FROM _pirate_linux_migrations").get() as { count?: number } | undefined;
-    const schema = db.prepare("SELECT manifest_sha256 FROM _pirate_web2_schema WHERE singleton=1").get() as { manifest_sha256?: unknown } | undefined;
-    if (!migrations?.count || typeof schema?.manifest_sha256 !== "string" || !/^[0-9a-f]{64}$/.test(schema.manifest_sha256)) return false;
+    // Check the snapshot a return would receive. An unreadable release still leaves a recovery copy.
+    const plan = await migrationPlan?.();
+    if (!plan?.migrations.length || !await madeByRelease(sqliteD1(db) as unknown as D1Database, plan)) return false;
     return ["native_original_no_update", "native_business_no_update"].every(name => has("trigger", name));
   } catch { return false; } finally { db.close(); }
 }
@@ -293,6 +298,8 @@ export async function writeCommunityCopy(input: {
   policy: { keys: string[]; tokens: string[]; drawing?: { key: string; wallet: string }; handshake?: { name: string; key: string; certificate: string } };
   /** Without it the files that must fit the site's configuration are only read by themselves. */
   about?: CopiedSite;
+  /** Without the installed release's plan a copy can only be incomplete. */
+  migrationPlan?: InstalledPlan;
   /** The setup record that only root can read. */
   steps: Buffer;
   readSpace?: ReadFilesystemSpace;
@@ -455,7 +462,7 @@ export async function writeCommunityCopy(input: {
       // Without the disk of the media the store makes a new index at the first request, and
       // the site soon fills it again. Only the community's own rows say what was in the old one.
       const unnamed = notIndexed(appCopy, stored, Date.now());
-      const recordWhole = await installationRecordWhole(appCopy);
+      const recordWhole = await installationRecordWhole(appCopy, input.migrationPlan);
       const indexGone = !databases.some(row => row.name.startsWith(`state/${OBJECTS}/`)) && (blobFolders.length > 0 || unnamed.length > 0);
 
       await writer.file(STEPS, input.steps.length, [input.steps]); count++;
