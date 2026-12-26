@@ -735,7 +735,19 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
     setStudying(null); setSinging(null); setStudyLesson(undefined); setOpening(false);
     const next = withoutActivity(new URL(location.href));
     next.hash = "#/publish";
-    history.pushState(null, "", next);
+    navDepth += 1;
+    history.pushState(
+      {
+        pirateNav: {
+          version: 1,
+          origin: location.origin,
+          index: navDepth,
+          canBackInApp: true,
+        } satisfies PirateNavState,
+      },
+      "",
+      next,
+    );
     lastLocation = location.href;
     setFragment(location.hash);
     setView("publish");

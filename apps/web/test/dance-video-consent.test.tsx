@@ -22,6 +22,9 @@ test("posting a dance that passes is on, and can be turned off before it is sent
     );
     // The public and permanent disclosure is on the Terms page.
     expect(toggle()!.closest("label")!.textContent!.trim()).toBe("Post if it passes");
+    const buttons = [...host.querySelectorAll("button")].map((b) => b.textContent?.trim());
+    expect(buttons).toContain("Done");
+    expect(buttons).not.toContain("Keep private");
     toggle()!.click();
     await vi.waitFor(() =>
       expect(toggle()?.getAttribute("aria-checked")).toBe("false"),
