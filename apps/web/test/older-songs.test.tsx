@@ -618,19 +618,27 @@ test.each([
   [10, "retained", "study"], [1, "retained", "study"],
   [10, "replaced", ""], [1, "removed", ""],
   [10, "late return", "study"], [1, "late replacement", ""],
+  [10, "remembered", "study"], [1, "late remembered", "study"],
+  [10, "remembered swipe", ""], [1, "remembered missing", ""],
+  [1, "broadcast first", ""], [10, "remembered broadcast", "study"],
   [10, "repeat", "study"], [1, "repeat", "study"],
   [10, "switch", "sing"], [1, "switch", "sing"],
   [10, "dance then swipe", ""], [1, "dance then swipe", ""],
   [1, "return then swipe", ""], [10, "leave Home", ""], [1, "other account", ""], [10, "failed", ""],
 ] as const)("signed-out Home practice on song %i during sign-in (%s)", async (at, change, destination) => {
   prepareVideoHome();
-  clips = [at, 9];
+  const remembered = change.includes("remembered");
+  broadcast = change.includes("broadcast");
+  clips = remembered ? [9, at] : [at, 9];
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(800);
   clipSongPostId = (n) => postId(n);
   let challenges = 0, verifications = 0, release!: () => void;
   const challenge = new Promise<void>((resolve) => { release = resolve; });
   let resumeFeed!: () => void, reloading = false;
   const reload = new Promise<void>((resolve) => { resumeFeed = resolve; });
   const late = change.startsWith("late");
+  let holdRefresh = false, refreshing = false, finishRefresh!: () => void;
+  const refreshReply = new Promise<void>((resolve) => { finishRefresh = resolve; });
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
     const path = new URL(input instanceof Request ? input.url : String(input), location.href).pathname;
     if (path === "/api/auth/challenge") {
@@ -644,7 +652,11 @@ test.each([
       signedIn = true;
       return Response.json({ authenticated: true, csrf: "c" });
     }
-    if (path === "/api/media/feed" && late && reloading) await reload;
+    if (path === "/api/media/feed" && holdRefresh) {
+      holdRefresh = false;
+      refreshing = true;
+      await refreshReply;
+    } else if (path === "/api/media/feed" && late && reloading) await reload;
     const reply = await answer(input, init);
     if (path === "/api/capabilities") return Response.json({ ...await reply.json(), dance: true });
     if (path === "/api/session" && signedIn) return Response.json({
@@ -657,8 +669,21 @@ test.each([
   const clip = (n: number) => host.querySelector(`[role="region"][aria-label="Videos"] [data-media-post="${clipId(n)}"]`);
   const playing = (n: number) => clip(n)?.querySelector('[aria-label="Pause video"]');
   const tap = (kind: string) => clip(at)!.querySelector<HTMLButtonElement>(`[data-feed-action="${kind}"]`)!.click();
+  const region = () => host.querySelector<HTMLElement>('[role="region"][aria-label="Videos"]')!;
+  const swipe = (row: number) => {
+    region().scrollTop = row * 800;
+    region().dispatchEvent(new Event("scroll"));
+  };
+  const liveFirst = () => {
+    expect(region().scrollTop).toBe(0);
+    expect(region().querySelector("article")?.querySelector('[aria-label="Live Harbor set"]')).toBeTruthy();
+    expect(clip(at)?.querySelector('[aria-label="Play video"]')).toBeTruthy();
+  };
+  if (broadcast) await soon(liveFirst);
+  else if (remembered) await soon(() => expect(playing(9)).toBeTruthy());
+  if (remembered || broadcast) swipe(remembered && broadcast ? 2 : 1);
   await soon(() => expect(playing(at)).toBeTruthy());
-  const refresh = late || change === "return then swipe" || ["retained", "replaced", "removed"].includes(change);
+  const refresh = remembered || broadcast || late || change === "return then swipe" || ["retained", "replaced", "removed"].includes(change);
   // Community can show the same clip as a thumbnail after Home has unmounted.
   if (refresh) {
     const original = clip(at)!;
@@ -666,12 +691,19 @@ test.each([
     await soon(() => expect(clip(at)).toBeNull());
     expect(original.isConnected).toBe(false);
     await soon(() => expect(posts()).toContain(10));
-    refuseClips = "0";
+    if (remembered || broadcast) holdRefresh = true;
+    else refuseClips = "0";
     location.hash = "#/";
-    await soon(() => expect(host.querySelector("[data-refresh-notice]")).toBeTruthy());
+    if (remembered || broadcast) await soon(() => expect(refreshing).toBe(true));
+    else await soon(() => expect(host.querySelector("[data-refresh-notice]")).toBeTruthy());
+    if (change === "broadcast first") {
+      await soon(liveFirst);
+      swipe(1);
+    }
+    if (remembered) await soon(() => expect(region().scrollTop).toBe(800));
     await soon(() => expect(playing(at)).toBeTruthy());
     reloading = true;
-    if (change === "replaced" || change === "late replacement") clips = [9];
+    if (change === "replaced" || change === "late replacement" || change === "remembered missing") clips = [9];
     if (change === "removed") clips = [];
   }
   await soon(() => expect(clip(at)?.querySelector('[data-feed-action="study"]')).toBeTruthy());
@@ -683,17 +715,21 @@ test.each([
   if (refresh) {
     await soon(() => expect(before!.isConnected).toBe(false));
     if (late) expect(clip(at)).toBeNull();
-    else if (change === "removed") await soon(() => expect(host.textContent).toContain("Nothing here yet"));
+    else if (change === "broadcast first") await soon(liveFirst);
+    else if (remembered && change !== "remembered missing") {
+      await soon(() => expect(playing(at)).toBeTruthy());
+      expect(region().scrollTop).toBe(800);
+    } else if (change === "removed") await soon(() => expect(host.textContent).toContain("Nothing here yet"));
     else await soon(() => expect(playing(clips[0]!)).toBeTruthy());
   } else if (change === "repeat" || change === "switch") {
     tap(change === "repeat" ? "study" : "karaoke");
   }
   if (change === "dance then swipe" || change === "return then swipe") {
     if (change === "dance then swipe") tap("dance");
-    const region = host.querySelector<HTMLElement>('[role="region"][aria-label="Videos"]')!;
-    Object.defineProperty(region, "clientHeight", { value: 800 });
-    region.scrollTop = 800;
-    region.dispatchEvent(new Event("scroll"));
+    swipe(1);
+    await soon(() => expect(playing(9)).toBeTruthy());
+  } else if (change === "remembered swipe") {
+    swipe(0);
     await soon(() => expect(playing(9)).toBeTruthy());
   } else if (change === "leave Home") {
     location.hash = "#/community";
@@ -705,6 +741,7 @@ test.each([
   const outcome = change === "failed" ? "Couldn’t sign in" :
     change === "other account" ? "Another account is signed in." : "Signed in";
   await soon(() => expect(document.body.textContent).toContain(outcome));
+  finishRefresh();
   if (late) {
     expect(location.search).toBe("");
     resumeFeed();
