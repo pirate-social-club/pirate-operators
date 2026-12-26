@@ -433,7 +433,7 @@ export function MediaFeed(props: {
     if (busy || (!reset && cursor === null)) return;
     const readGen = generation;
     const first = reset || !items().length;
-    const asked = props.kept?.reading();
+    let asked = first ? props.kept?.reading() : undefined;
     busy = true;
     setReading("now");
     const seen = reset ? new Set<string>() : new Set(items().map(({ id }) => id));
@@ -463,10 +463,16 @@ export function MediaFeed(props: {
         const page = await props.client.feed(cursor);
         if (gone || readGen !== generation) return;
         cursor = page.cursor;
-        // Home keeps the first nonempty page in server order, even if its
-        // only video is already playing and this view reads on.
-        if (first && !ordinary?.items.length) ordinary = { items: page.items, cursor };
         found = page.items.filter(({ id }) => !seen.has(id));
+        if (asked) {
+          ordinary = { items: page.items, cursor };
+          // The only listed video is already playing. Save its page once,
+          // before reading ahead for another video to show.
+          if (page.items.length && !found.length && cursor !== null) {
+            props.kept?.keep(asked, ordinary);
+            asked = undefined;
+          }
+        }
       }
     } catch {
       if (gone || readGen !== generation) return;
