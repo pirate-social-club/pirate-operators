@@ -326,6 +326,14 @@ const heading = (page: Page, name: string) =>
 const button = (page: Page, name: string) =>
   page.getByRole("button", { name, exact: true });
 
+async function toggleSwitch(page: Page, name: string): Promise<void> {
+  const input = page.getByRole("switch", { name });
+  await expect(input).toBeAttached();
+  // Kobalte Switch places a visually-hidden <input role="switch"> behind its
+  // clickable control track sibling; click the visible track as a pointer user does.
+  await input.locator("xpath=following-sibling::div[1]").click();
+}
+
 async function makePngBuffer(page: Page, fill: string): Promise<Buffer> {
   const b64 = await page.evaluate((color) => {
     const canvas = document.createElement("canvas");
@@ -466,11 +474,15 @@ test.describe("Community coin setup and Settings", () => {
       await expect(
         page.getByText("Lasts 100 daily members about 6 months", { exact: true }),
       ).toBeVisible();
-      await page.getByRole("switch", { name: "Streak bonus" }).click();
+      const streakSwitch = page.getByRole("switch", { name: "Streak bonus" });
+      await expect(streakSwitch).toBeChecked();
+      await toggleSwitch(page, "Streak bonus");
+      await expect(streakSwitch).not.toBeChecked();
       await expect(
         page.getByText("Lasts 100 daily members about 16 months", { exact: true }),
       ).toBeVisible();
-      await page.getByRole("switch", { name: "Streak bonus" }).click();
+      await toggleSwitch(page, "Streak bonus");
+      await expect(streakSwitch).toBeChecked();
       await expect(
         page.getByText("Lasts 100 daily members about 6 months", { exact: true }),
       ).toBeVisible();
@@ -583,7 +595,10 @@ test.describe("Community coin setup and Settings", () => {
         page.getByText("Fee account is empty", { exact: true }),
       ).toBeVisible();
       await page.getByLabel("Coins a day").fill("1,500");
-      await page.getByRole("switch", { name: "Streak bonus" }).click();
+      await toggleSwitch(page, "Streak bonus");
+      await expect(
+        page.getByRole("switch", { name: "Streak bonus" }),
+      ).not.toBeChecked();
       await button(page, "Save").click();
       await expect(
         page.getByText("Changes apply from tomorrow.", { exact: true }),

@@ -53,6 +53,19 @@ function shortAddress(address: string): string {
     : `${address.slice(0, 6)}…${address.slice(-4)}`;
 }
 
+function coinInitialsSvg(initials: string): string {
+  const safe = initials.replace(/[<>&"]/g, "");
+  // Render initials as a decorative SVG data URL so no DOM text node appears
+  // inside the picture-upload button (avoids axe label-content-name-mismatch).
+  const svg =
+    `<svg xmlns="http://www.w3.org/2000/svg" width="80" height="80" viewBox="0 0 80 80">` +
+    `<rect width="80" height="80" fill="#272c35"/>` +
+    `<text x="40" y="42" text-anchor="middle" dominant-baseline="central" ` +
+    `fill="#f4f5f7" font-family="system-ui, -apple-system, sans-serif" ` +
+    `font-size="28" font-weight="700">${safe}</text></svg>`;
+  return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+}
+
 function CoinPicture(props: {
   src?: string;
   symbol: string;
@@ -65,20 +78,25 @@ function CoinPicture(props: {
       setBroken(false);
     },
   );
-  const sizeClass = () =>
-    props.size === "lg" ? "size-20 text-2xl" : "size-11 text-sm";
+  const sizeClass = () => (props.size === "lg" ? "size-20" : "size-11");
   const initials = () => (props.symbol.trim() || "C").slice(0, 2).toUpperCase();
   const visibleSrc = () => (props.src && !broken() ? props.src : undefined);
   return (
     <span
       class={cn(
-        "relative flex shrink-0 items-center justify-center overflow-hidden rounded-full border border-border-soft bg-secondary font-bold text-foreground",
+        "relative flex shrink-0 items-center justify-center overflow-hidden rounded-full border border-border-soft bg-secondary",
         sizeClass(),
       )}
     >
       <Show
         when={visibleSrc()}
-        fallback={<span aria-hidden="true">{initials()}</span>}
+        fallback={
+          <img
+            alt=""
+            class="size-full object-cover"
+            src={coinInitialsSvg(initials())}
+          />
+        }
       >
         {(src) => (
           <img
