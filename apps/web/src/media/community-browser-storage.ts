@@ -29,9 +29,7 @@ export class ReleaseChanged extends Error {}
 export class UnsupportedFileWrite extends Error {}
 /** There is a copy, but it is damaged or of another version of this page. Not
  * thrown when the storage itself could not be read. */
-export class UnreadableCopy extends Error {
-  revision?: number | null;
-}
+export class UnreadableCopy extends Error {}
 export type StoredFileBytes = {
   encoding: "bytes/1";
   bytes: ArrayBuffer;
@@ -166,9 +164,7 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
             if (cell?.value) validate(cell.value);
             resolve(cell?.value ?? null);
           } catch (cause) {
-            const error = new UnreadableCopy(cause instanceof Error ? cause.message : "", { cause });
-            error.revision = revision;
-            reject(error);
+            reject(new UnreadableCopy(cause instanceof Error ? cause.message : "", { cause }));
           }
         };
       });

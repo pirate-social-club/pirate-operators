@@ -289,9 +289,7 @@ export class MediaAttemptController {
   }
   private async validate(record: MediaAttempt) {
     if (await this.sound(record).catch(() => false)) return;
-    const error = new UnreadableCopy("Retained video identity or digest changed");
-    error.revision = this.ports.storage.revision?.();
-    throw error;
+    throw new UnreadableCopy("Retained video identity or digest changed");
   }
   private async sound(record: MediaAttempt) {
     return !(
@@ -317,6 +315,7 @@ export class MediaAttemptController {
   private async exclusive<T>(
     work: (active: OperationFence, stored: MediaAttempt | null) => Promise<T>,
     adopts: (stored: MediaAttempt | null) => boolean = () => true,
+    onUnreadable?: (revision: number | null) => void,
   ): Promise<T> {
     if (this.busy) throw new Error("A video command is already in progress");
     this.busy = true;
@@ -344,6 +343,10 @@ export class MediaAttemptController {
             this.ports.onChange?.(this.record, active.current);
           active.assert();
           return await work(active, stored);
+        } catch (error) {
+          if (error instanceof UnreadableCopy)
+            onUnreadable?.(this.ports.storage.revision?.() ?? null);
+          throw error;
         } finally {
           while (true) {
             const tail = this.writes;
@@ -679,10 +682,7 @@ export class MediaAttemptController {
       if (answered) await this.ports.storage.remove();
       this.forget(active);
       return null;
-    }).catch((error) => {
-      if (error instanceof UnreadableCopy) this.unreadableRevision = error.revision ?? null;
-      throw error;
-    });
+    }, undefined, (revision) => { this.unreadableRevision = revision; });
   }
   /** Only a fresh host answer lets the next save replace this copy.
    * Keep it in place until that revision-checked transaction commits. */
@@ -710,7 +710,7 @@ export class MediaAttemptController {
         if (stored) await this.validate(stored);
       } catch (error) {
         if (!(error instanceof UnreadableCopy)) throw error;
-        if (expected === null || error.revision !== expected) return;
+        if (expected === null || this.ports.storage.revision?.() !== expected) return;
         active.assert();
         await this.ports.storage.remove().catch((failure) => {
           if (!(failure instanceof ReleaseChanged)) throw failure;
