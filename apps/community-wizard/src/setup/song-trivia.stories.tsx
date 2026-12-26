@@ -117,14 +117,14 @@ export const CheckBothKeys: Story = {
     await userEvent.type(await page.findByRole("textbox", { name: "Search models" }), "mistral");
     await userEvent.tab();
     await userEvent.keyboard("{Enter}");
-    await expect(await page.findByText("About 100 songs")).toBeVisible();
+    await expect(await page.findByText("At least 100 songs")).toBeVisible();
     const limit = page.getByRole("textbox", { name: /Daily limit/ });
     await userEvent.clear(limit);
     await userEvent.type(limit, "0.001");
     await expect(await button("Enable trivia")).toBeDisabled();
     await userEvent.clear(limit);
     await userEvent.type(limit, "0.50");
-    await expect(await page.findByText("About 50 songs")).toBeVisible();
+    await expect(await page.findByText("At least 50 songs")).toBeVisible();
     await userEvent.click(await button("Enable trivia"));
     await expect(await page.findByRole("heading", { name: "Song trivia enabled" })).toBeVisible();
   },

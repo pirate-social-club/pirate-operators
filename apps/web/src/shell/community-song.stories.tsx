@@ -399,7 +399,7 @@ const questions = [
 ];
 
 const exampleQuote = {
-  quoteId: "preview", songId: 41, title: "Last train", artist: "Harbor Lights", maxCents: 30, passages: 2, maxQuestions: 2,
+  quoteId: "preview", songId: 41, title: "Last train", artist: "Harbor Lights", maxCents: 32, passages: 2, maxQuestions: 2,
 };
 
 function TriviaSong(props: { empty?: boolean; publisher?: boolean; unlinked?: boolean; single?: boolean; owner?: boolean; initial?: AnnotationCheck; hidden?: boolean; failure?: "check" | "add" | "hide" }) {
@@ -509,7 +509,7 @@ export const TriviaManualSource: Story = {
     await expect(create()).toBeNull();
     await userEvent.click(check());
     await expect(await page.findByText(/Last train · Harbor Lights · ID 41/)).toBeVisible();
-    await expect(await page.findByText(/costs up to \$0.30/)).toBeVisible();
+    await expect(await page.findByText(/costs up to \$0.32/)).toBeVisible();
     await expect(create()).toBeEnabled();
     await userEvent.clear(field);
     await expect(create()).toBeNull();
@@ -585,6 +585,39 @@ export const TriviaAnswers: Story = {
   },
 };
 
+export const TriviaArabic: Story = {
+  render: () => <SongTriviaQuiz data={{
+    songId: 41, language: "ar", revision: "example",
+    questions: [{
+      id: "train", choiceIds: ["one", "two", "three", "four"], answerId: "two", referentId: 31,
+      prompt: "ماذا تعني التذكرة القديمة للراوي؟", choices: ["تذكير بالعمل", "إمكانية العودة", "ثمن الرحلة", "موعد اللقاء"],
+      answer: 1, explanation: "الاحتفاظ بالتذكرة يجعل الرحيل يبدو مؤقتًا.",
+    }],
+  }} onSource={() => {}} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.getByText("ماذا تعني التذكرة القديمة للراوي؟")).toHaveAttribute("lang", "ar");
+    await expect(page.getByRole("region", { name: "Song trivia" })).toHaveAttribute("dir", "rtl");
+    await userEvent.click(page.getByText("إمكانية العودة"));
+    await expect(page.getByText("1 of 1 correct")).toBeVisible();
+  },
+};
+export const TriviaChinese: Story = {
+  render: () => <SongTriviaQuiz data={{
+    songId: 41, language: "zh-Hans", revision: "example",
+    questions: [{
+      id: "train", choiceIds: ["one", "two", "three", "four"], answerId: "two", referentId: 31,
+      prompt: "旧车票对叙述者意味着什么？", choices: ["一份工作", "回家的可能", "一笔旅费", "约定的时间"],
+      answer: 1, explanation: "留下车票让这次离别显得不那么永久。",
+    }],
+  }} onSource={() => {}} />,
+  play: async ({ canvasElement }) => {
+    const page = within(canvasElement);
+    await expect(page.getByText("旧车票对叙述者意味着什么？")).toHaveAttribute("lang", "zh-Hans");
+    await userEvent.click(page.getByText("回家的可能"));
+    await expect(page.getByText("1 of 1 correct")).toBeVisible();
+  },
+};
 export const TriviaSingle: Story = {
   render: () => <TriviaSong single />,
   play: async ({ canvasElement }) => {
@@ -602,7 +635,7 @@ export const TriviaOwner: Story = {
     await userEvent.click((await page.findAllByRole("button", { name: "Post options" }))[0]);
     await userEvent.click(await page.findByRole("menuitem", { name: "Manage trivia" }));
     await userEvent.click(await page.findByText("Check for updates"));
-    await expect(await page.findByText(/costs up to \$0.30/)).toBeVisible();
+    await expect(await page.findByText(/costs up to \$0.32/)).toBeVisible();
     await userEvent.click(page.getByRole("button", { name: "Cancel" }));
     await userEvent.click(await page.findByText("Check for updates"));
     await userEvent.click(await page.findByText("Add questions"));

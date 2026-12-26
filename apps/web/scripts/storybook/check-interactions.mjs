@@ -73,6 +73,8 @@ const checks = [
   ["community-flows-management--trivia-genius-disconnected", 390],
   ["community-flows-management--trivia-model-removed", 390],
   ["community-flows-management--trivia-save-failure", 390],
+  ["community-screens-song-detail--trivia-arabic", 390],
+  ["community-screens-song-detail--trivia-chinese", 390],
   ["community-screens-song-detail--trivia-single", 1280],
   ["community-screens-song-detail--trivia-owner", 390],
   ["community-screens-song-detail--trivia-owner", 1280],

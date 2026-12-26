@@ -25,7 +25,7 @@ export function dollars(cents: number): string {
 
 export function songEstimate(limit: number, price: number) {
   const count = Math.floor(limit / price);
-  return count === 1 ? "At least 1 song" : "About " + count + " songs";
+  return count > 0 && Number.isFinite(count) ? "At least " + count + (count === 1 ? " song" : " songs") : "";
 }
 
 export function dailyLimit(input: string): number | null {

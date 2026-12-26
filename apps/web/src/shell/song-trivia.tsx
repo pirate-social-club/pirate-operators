@@ -1,7 +1,8 @@
 import { createEffect, createSignal, For, Show } from "solid-js";
-import { validTrivia, type SongTrivia } from "../../../../packages/community/song-trivia.ts";
+import { validTrivia, type SongTrivia, type VersionedTrivia } from "../../../../packages/community/song-trivia.ts";
 import { dollars } from "../../../../packages/community/trivia-settings.ts";
 import { Button, cn, IconCheck, IconX } from "../design-system.ts";
+import { directionOf } from "../locale.ts";
 import { memberFetch } from "../live/member-service.ts";
 
 /** Mounted for one post. Choices and score live only for this visit. */
@@ -32,7 +33,7 @@ export function SongTriviaPanel(props: { postId: string }) {
 }
 
 interface QuizProps {
-  data: SongTrivia;
+  data: SongTrivia | VersionedTrivia;
   onSource?: (index: number | undefined) => void;
 }
 
@@ -67,13 +68,13 @@ function QuizRound(props: QuizProps) {
     } else setAt(at() + 1);
   }
   return (
-    <section aria-label="Song trivia" class="mt-3 flex flex-col gap-4 border-t border-border-soft pt-5" lang={language} dir="auto">
+    <section aria-label="Song trivia" class="mt-3 flex flex-col gap-4 border-t border-border-soft pt-5" lang="en" dir={directionOf(language)}>
       <div lang="en" dir="ltr" class="flex items-center justify-between">
         <h2 class="text-lg font-semibold">Song trivia</h2>
         <span class="text-sm tabular-nums text-muted-foreground">{at() + 1} of {questions.length}</span>
       </div>
-      <p ref={el => { prompt = el; }} tabindex={-1} class="text-lg font-medium" aria-live="polite" dir="auto">{current().prompt}</p>
-      <div class="flex flex-col gap-2.5">
+      <p lang={language} ref={el => { prompt = el; }} tabindex={-1} class="text-lg font-medium" aria-live="polite" dir="auto">{current().prompt}</p>
+      <div lang={language} class="flex flex-col gap-2.5">
         <For each={current().choices}>
           {(choice, index) => (
             <button

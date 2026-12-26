@@ -28,16 +28,18 @@ export interface VersionedTrivia extends SongTrivia {
 }
 
 const id = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0;
-const label = (value: unknown) => typeof value === "string" && value.trim() && value.length <= 160;
+const label = (value: unknown, max = 160) => typeof value === "string" && !!value.trim() && value.length <= max;
+const normalizedChoice = (text: string) => text.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, "");
 
 export function validTrivia(value: unknown): value is SongTrivia {
   const quiz = value as SongTrivia | null;
+  const max = quiz && typeof quiz === "object" && "language" in quiz && quiz.language !== "en" ? 240 : 160;
   const playable = !!quiz && id(quiz.songId) && Array.isArray(quiz.questions) &&
     quiz.questions.length > 0 && quiz.questions.length <= 5 &&
-    quiz.questions.every(q => !!q && label(q.prompt) && Array.isArray(q.choices) &&
-      q.choices.length === 4 && q.choices.every(label) && new Set(q.choices).size === 4 &&
+    quiz.questions.every(q => !!q && label(q.prompt, max) && Array.isArray(q.choices) &&
+      q.choices.length === 4 && q.choices.every(choice => label(choice)) && new Set(q.choices).size === 4 &&
       Number.isInteger(q.answer) && q.answer >= 0 && q.answer < 4 &&
-      (q.explanation === undefined || label(q.explanation)) &&
+      (q.explanation === undefined || label(q.explanation, max)) &&
       (q.referentId === undefined || id(q.referentId)));
   if (!playable || !quiz) return false;
   // Old transport fixtures have no locale or identities. Never accept a
@@ -51,12 +53,12 @@ const token = (s: unknown) => typeof s === "string" && /^[a-zA-Z0-9_-]{1,100}$/.
 
 function completeVersion(quiz: VersionedTrivia) {
   if (!token(quiz.revision) || !token(quiz.language)) return false;
-  try {
-    if (new Intl.Locale(quiz.language).baseName !== quiz.language) return false;
-  } catch { return false; }
+  if (quiz.language === "und" || localeKey(quiz.language) !== quiz.language) return false;
   const seen = new Set<string>();
   return quiz.questions.every(q => {
-    if (!id(q.referentId) || !label(q.explanation) || !token(q.id) || seen.has(q.id) ||
+    const choices = q.choices.map(normalizedChoice);
+    if (choices.includes("") || new Set(choices).size !== 4) return false;
+    if (!id(q.referentId) || !label(q.explanation, quiz.language === "en" ? 160 : 240) || !token(q.id) || seen.has(q.id) ||
         !Array.isArray(q.choiceIds) || q.choiceIds.length !== 4 || !q.choiceIds.every(token) ||
         new Set(q.choiceIds).size !== 4 || q.choiceIds[q.answer] !== q.answerId) return false;
     seen.add(q.id);
@@ -68,7 +70,8 @@ function localeKey(tag: string) {
   try {
     const locale = new Intl.Locale(tag);
     if (locale.language !== "zh") return locale.language;
-    const script = locale.script ?? locale.maximize().script;
+    // Default bare zh to Simplified while preserving explicit script and region.
+    const script = locale.script ?? (locale.region ? locale.maximize().script : "Hans");
     return "zh-" + script;
   } catch { return undefined; }
 }

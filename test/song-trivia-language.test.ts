@@ -23,6 +23,10 @@ const chinese: VersionedTrivia = {
 test("a prepared version can reorder choices while keeping the same answer, locale and current song revision", () => {
   assert.ok(validTrivia(chinese));
   assert.equal(selectTrivia(english, [chinese], ["zh-CN"]), chinese);
+  assert.equal(selectTrivia(english, [chinese], ["zh"]), chinese);
+  for (const locale of ["zh-CN", "zh", "ru-RU", "und"]) {
+    assert.equal(validTrivia({ ...chinese, language: locale }), false);
+  }
   assert.equal(selectTrivia(english, [chinese], ["ru", "ZH-sg"]), chinese);
   assert.equal(selectTrivia(english, [chinese], ["zh-Hans-TW"]), chinese);
   for (const locale of ["zh-TW", "zh-Hant-CN", "zh-MO", "zh-HK", "en-GB", "ja-JP", "not_valid"]) {
@@ -39,6 +43,8 @@ test("malformed and stale translations cannot override the English answer or cro
     { answer: 0 }, { choiceIds: ["coffee", "coffee", "rain", "meal"] }, { answerId: undefined }, { id: "" },
   ]) assert.equal(validTrivia({ ...chinese, questions: [{ ...q, ...change }] }), false);
   assert.equal(validTrivia({ ...chinese, questions: [q, q] }), false);
+  assert.equal(validTrivia({ ...chinese, questions: [{ ...q, choices: ["Tea", "tea!", "Coffee", "Bread"] }] }), false);
+  assert.equal(validTrivia({ ...chinese, language: "ru", questions: [{ ...q, explanation: "слово ".repeat(32).trim() }] }), true);
   assert.equal(validTrivia({ ...chinese, revision: undefined }), false);
   assert.equal(validTrivia({ ...chinese, language: "not_valid" }), false);
   for (const changed of [

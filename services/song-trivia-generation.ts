@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
-import type { VersionedTrivia, TriviaQuestion } from "../packages/community/song-trivia.ts";
+import { validTrivia, type VersionedTrivia, type TriviaQuestion } from "../packages/community/song-trivia.ts";
 import { completionRequest, draft, verdict } from "./song-trivia-prompts.ts";
 
 /** The caller supplies screened, permitted prose from one confirmed recording.
@@ -36,12 +36,14 @@ export interface TriviaBatch {
   notes: readonly Annotation[];
   /** Include reserved slots for hidden items. */
   existing?: readonly Accepted[];
-  rejected?: readonly Revision[];
+  rejected?: readonly Rejection[];
+  /** Explicitly re-quoted skipped or ill-formatted drafts only. */
+  reconsider?: readonly number[];
 }
 interface Result {
   accepted: Accepted[];
   rejected: Rejection[];
-  /** Only the new items. Private notes, evidence and revision data never go here. */
+  /** Initial publication only. Merge visible items before versioning an update. */
   quiz?: VersionedTrivia;
 }
 export type Completion = (request: ReturnType<typeof completionRequest>) => Promise<unknown>;
@@ -83,7 +85,7 @@ function eligible(n: Annotation) {
     (n.text.length >= 100 && chars >= 65 && spaced >= 15) || unspaced >= 50;
 }
 
-function select({ songId, notes, existing = [], rejected = [] }: TriviaBatch) {
+function select({ songId, notes, existing = [], rejected = [], reconsider = [] }: TriviaBatch) {
   const pool: { note: Annotation; source: Revision }[] = [];
   const slots = 5 - existing.length;
   if (!id(songId) || slots <= 0 || existing.some(row => row.source.songId !== songId) ||
@@ -106,7 +108,8 @@ function select({ songId, notes, existing = [], rejected = [] }: TriviaBatch) {
     const source = { songId, annotationId, referentId, contentHash };
     if (used.some(r => r.referentId === referentId || r.annotationId === annotationId || r.contentHash === contentHash) ||
         rejected.some(r => r.songId === songId && r.annotationId === annotationId &&
-          r.referentId === referentId && r.contentHash === contentHash)) continue;
+          r.referentId === referentId && r.contentHash === contentHash &&
+          !(reconsider.includes(annotationId) && ["skipped", "failed_check"].includes(r.reason)))) continue;
     const size = Buffer.byteLength(note.text);
     if (bytes + size > 6000) continue;
     bytes += size;
@@ -171,7 +174,19 @@ export async function generateTrivia(batch: TriviaBatch, complete: Completion): 
   };
   const response = await complete(completionRequest("write", payload, maxQuestions));
   const envelope = z.strictObject({ questions: z.array(z.unknown()).max(12) }).safeParse(response);
-  if (!envelope.success) return { accepted, rejected };
+  // The host stores attempts separately from durable source rejections.
+  // Never re-quote the same skipped revision without an explicit request.
+  function outcome(): Result {
+    if (accepted.length < maxQuestions) {
+      for (const { source } of pool) {
+        if (!accepted.some(a => a.source === source) && !rejected.some(r => r.annotationId === source.annotationId)) {
+          rejected.push({ ...source, reason: "skipped" });
+        }
+      }
+    }
+    return { accepted, rejected, quiz: accepted.length && !existing.length ? englishQuiz(songId, accepted) : undefined };
+  }
+  if (!envelope.success) return outcome();
 
   const candidates: { q: Draft; note: Annotation; source: Revision }[] = [];
   for (const raw of envelope.data.questions) {
@@ -184,7 +199,7 @@ export async function generateTrivia(batch: TriviaBatch, complete: Completion): 
     candidates.push({ q, ...entry });
     if (candidates.length === maxQuestions) break;
   }
-  if (!existing.length && candidates.length === 1 && candidates[0].note.support !== "artist") return { accepted, rejected };
+  if (!existing.length && candidates.length === 1 && candidates[0].note.support !== "artist") return outcome();
 
   for (const [i, { q, source, note }] of candidates.entries()) {
     if (!existing.length && !accepted.length && i === candidates.length - 1 && note.support !== "artist") break;
@@ -209,12 +224,17 @@ export async function generateTrivia(batch: TriviaBatch, complete: Completion): 
   }
   if (!existing.length && accepted.length === 1 &&
       !pool.some(row => row.source === accepted[0].source && row.note.support === "artist")) accepted.length = 0;
+  return outcome();
+}
+
+/** Version the complete visible quiz, never an incremental generation result. */
+export function englishQuiz(songId: number, accepted: readonly Accepted[]): VersionedTrivia {
+  if (accepted.some(item => item.source.songId !== songId)) throw Error("Mismatched source");
   const questions = accepted.map(({ id, choiceIds, question, source }) => ({
-    ...question, id, choiceIds, answerId: choiceIds[question.answer],
+    ...question, id: hash(JSON.stringify([id, question, choiceIds])), choiceIds, answerId: choiceIds[question.answer],
     explanation: question.explanation!, referentId: source.referentId,
   }));
-  const quiz = questions.length ? {
-    songId, language: "en", revision: hash(JSON.stringify([songId, questions])), questions,
-  } : undefined;
-  return { accepted, rejected, quiz };
+  const quiz = { songId, language: "en", revision: hash(JSON.stringify([songId, questions])), questions };
+  if (!validTrivia(quiz)) throw Error("Invalid English quiz");
+  return quiz;
 }

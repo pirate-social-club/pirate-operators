@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { validTrivia } from "../packages/community/song-trivia.ts";
 import {
-  generateTrivia, previewTrivia, type Annotation, type Completion, type TriviaBatch,
+  englishQuiz, generateTrivia, previewTrivia, type Annotation, type Completion, type TriviaBatch,
 } from "../services/song-trivia-generation.ts";
 
 const ticket: Annotation = {
@@ -83,6 +83,23 @@ test("one batch produces independently verified, playable questions with no priv
   assert.doesNotMatch(JSON.stringify(result), /shared emergency frequency|makes the move feel reversible/);
   assert.doesNotMatch(JSON.stringify(result.quiz), /contentHash|idea|evidence|votes/);
   const existing = result.accepted;
+  assert.deepEqual(englishQuiz(7, existing), result.quiz);
+  const more = await generateTrivia({ ...source, existing: [existing[0]] }, async request => {
+    if (request.stage === "write") return { questions: [second] };
+    const { choices } = JSON.parse(request.messages[1].content);
+    return { answer: "ABCD"[choices.indexOf(second.choices[1])], reason: "ok", evidence: second.evidence,
+      explanation: "The two friends could find one another by radio during a telephone outage." };
+  });
+  assert.equal(more.accepted.length, 1);
+  assert.equal(more.quiz, undefined);
+  assert.deepEqual(englishQuiz(7, [existing[0], ...more.accepted]), result.quiz);
+  const revised = { ...existing[0], question: { ...existing[0].question, explanation: "A different explanation." } };
+  const edited = englishQuiz(7, [revised, existing[1]]);
+  assert.notEqual(edited.revision, result.quiz.revision);
+  assert.notEqual(edited.questions[0].id, result.quiz.questions[0].id);
+  assert.equal(edited.questions[1].id, result.quiz.questions[1].id);
+  assert.throws(() => englishQuiz(9, existing));
+  assert.throws(() => englishQuiz(7, [existing[0], existing[0]]));
   assert.equal(previewTrivia({ ...source, existing }).maxQuestions, 0);
   assert.equal(previewTrivia({ ...source, existing: [existing[0]] }).maxQuestions, 1);
   const next = { ...ticket, referentId: 88, annotationId: 99, text: ticket.text + " Another fact." };
@@ -95,8 +112,9 @@ test("a writer overshoot keeps valid siblings and cannot increase the quoted sol
     ++calls;
     assert.equal(request.response_format.json_schema.schema.additionalProperties, false);
     if (request.stage === "write") {
-      const wire = request.response_format.json_schema.schema as { properties: { questions: { items: { additionalProperties: boolean } } } };
-      assert.equal(wire.properties.questions.items.additionalProperties, false);
+      assert.partialDeepStrictEqual(request.response_format.json_schema.schema, {
+        properties: { questions: { items: { additionalProperties: false } } },
+      });
       return { questions: [first, second, first] };
     }
     const { choices, note } = JSON.parse(request.messages[1].content);
@@ -172,6 +190,10 @@ test("a lone community result never starts an initial quiz, an empty or broken w
     });
     assert.equal(result.quiz, undefined);
   }
+  const skipped = await generateTrivia(source, async () => ({ questions: [] }));
+  assert.equal(skipped.rejected.length, 2);
+  assert.equal(previewTrivia({ ...source, rejected: skipped.rejected }).maxCalls, 0);
+  assert.equal(previewTrivia({ ...source, rejected: skipped.rejected, reconsider: [91] }).maxQuestions, 1);
   let calls = 0;
   await assert.rejects(generateTrivia(source, async () => {
     ++calls;
