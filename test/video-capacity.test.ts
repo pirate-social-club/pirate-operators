@@ -786,6 +786,23 @@ test("a trimmed video is fetched once across concurrent requests, kept again, an
   assert.equal((await f.repository.get(post.id)).renditionTrimmed, true);
 
   let remoteReads = 0;
+  const counts = { fullReads: 0, rangeReads: 0 };
+  const countingBucket = new Proxy(f.media, {
+    get(target, prop) {
+      if (prop === "get") {
+        return async (asked: string, options?: R2GetOptions) => {
+          if (asked === post.renditionKey) {
+            if (options && "range" in options && options.range) counts.rangeReads++;
+            else counts.fullReads++;
+          }
+          return target.get(asked, options);
+        };
+      }
+      const value = Reflect.get(target, prop);
+      return typeof value === "function" ? value.bind(target) : value;
+    },
+  });
+  f.service.ports.bucket = countingBucket;
   const backgroundWork: Promise<unknown>[] = [];
   f.service.ports.background = (work) => {
     backgroundWork.push(work);
@@ -812,7 +829,7 @@ test("a trimmed video is fetched once across concurrent requests, kept again, an
     third = f.http(`/api/media/${post.id}/playback`, null, {
       headers: { range: "bytes=5-9" },
     });
-    await waitForSharedDownloadWaiters(f.media, 2, 5_000);
+    await waitForSharedDownloadWaiters(countingBucket, 2, 5_000);
   } finally {
     release.resolve();
   }
@@ -825,6 +842,7 @@ test("a trimmed video is fetched once across concurrent requests, kept again, an
   );
   assert.equal(await range1?.text(), "local");
   assert.equal(remoteReads, 1, "concurrent misses wait for one fetch");
+  assert.deepEqual(counts, { fullReads: 1, rangeReads: 0 });
   assert.ok(await f.media.head(post.renditionKey!));
   assert.equal((await f.repository.get(post.id)).renditionTrimmed, undefined);
   assert.equal(
@@ -832,12 +850,62 @@ test("a trimmed video is fetched once across concurrent requests, kept again, an
     undefined,
   );
 
-  // Subsequent plays stay local even when storage is gone.
+  // Subsequent seeks use the remembered verified copy via range streaming without re-hashing.
   f.objects.delete(cid);
   const warm = await f.play(post.id);
   assert.equal(warm?.status, 206);
   assert.equal(await warm?.text(), "local");
   assert.equal(remoteReads, 1);
+  assert.deepEqual(
+    counts,
+    { fullReads: 1, rangeReads: 1 },
+    "seek after write-back must stream from remembered local R2 without re-reading the whole file",
+  );
+});
+
+test("a withdrawn shared video download answers all waiting viewers once without retrying", async (t) => {
+  const f = await videos(t);
+  const post = await f.publish("withdrawn_shared_video");
+  const key = post.renditionKey!;
+  const cid = post.videoPost!.video.uri.slice(7);
+  const savedBytes = f.objects.get(cid)!;
+  f.setNow(f.now() + PUBLIC_RETENTION_MS);
+  await f.service.recover();
+  assert.equal(await f.media.head(key), null);
+
+  let remoteReads = 0;
+  const started = Promise.withResolvers<void>();
+  const release = Promise.withResolvers<void>();
+  const { transport } = f.service.ports.video!.reads;
+  f.service.ports.video!.reads.transport = async (request) => {
+    const url = new URL(request.url);
+    if (url.pathname.slice(6) === cid) {
+      remoteReads++;
+      started.resolve();
+      await release.promise;
+    }
+    return transport!(request);
+  };
+
+  const first = f.http(`/api/media/${post.id}/playback`, null, {
+    headers: { range: "bytes=0-4" },
+  });
+  let second: ReturnType<typeof f.http> | undefined;
+  try {
+    await waitForBarrier(started.promise, first, "first viewer on withdrawn video");
+    second = f.http(`/api/media/${post.id}/playback`, null, {
+      headers: { range: "bytes=5-9" },
+    });
+    await waitForSharedDownloadWaiters(f.media, 1, 5_000);
+    await f.service.withdraw(post.id, actor);
+    f.objects.set(cid, savedBytes);
+  } finally {
+    release.resolve();
+  }
+  const [res1, res2] = await Promise.all([first, second!]);
+  assert.deepEqual([res1?.status, res2?.status], [410, 410]);
+  assert.equal(remoteReads, 1, "waiting viewers must receive the refusal without a second download");
+  assert.equal(await f.media.head(key), null);
 });
 
 test("a withdrawn, revoked, blocked or hidden video never comes back onto disk", async (t) => {

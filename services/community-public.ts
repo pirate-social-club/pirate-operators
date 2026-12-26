@@ -96,6 +96,8 @@ export interface PublicReadPorts {
   configurationHistory?: () => Promise<readonly CommunityConfig[]>;
   /** The Directory block this request's configuration was read at. */
   configurationBlock?: () => Promise<VideoHead | undefined>;
+  /** True when the configuration came from a provisional `latest` read before `safe`. */
+  configurationProvisional?: () => Promise<boolean>;
   manifestAvailable?: (hash: import("viem").Hex) => Promise<boolean>;
   /** The covers this community keeps for its songs. */
   artwork?: {
@@ -214,6 +216,38 @@ async function pinnedBlock(
     return undefined;
   }
 }
+/** Whether this song's catalogue entry is still open in D1. Checked before
+ * scanning the chain so waiting Study/media polls cost zero chain calls. */
+async function songAwaitingCatalog(
+  db: D1Database,
+  communityId: string,
+  configurationRevision: number,
+  postId: string,
+) {
+  try {
+    const row = await db
+      .withSession("first-primary")
+      .prepare(
+        `SELECT 1 AS found FROM publication_catalog_obligations o
+         JOIN publication_jobs j ON j.job_id=o.job_id
+         JOIN media_submissions s ON s.submission_id=j.submission_id
+         WHERE s.post_id=? AND json_extract(o.intent_json,'$.communityId')=?
+         AND json_extract(o.intent_json,'$.configurationRevision')=?
+         AND ${awaitingCatalog("j", "o")}
+         AND NOT EXISTS(SELECT 1 FROM karaoke_state c
+           WHERE c.key=${songChangeKey("?", "s.post_id")}
+           AND json_extract(c.value,'$.withdrawnAt') IS NOT NULL)
+         LIMIT 1`,
+      )
+      .bind(postId, communityId, configurationRevision, communityId)
+      .first<{ found: number }>();
+    return Boolean(row?.found);
+  } catch (error) {
+    if (error instanceof Error && /no such table/i.test(error.message))
+      return false;
+    throw error;
+  }
+}
 /** The songs, and with `pin` the block they were proved at. */
 async function publicSongsAt(
   db: D1Database,
@@ -224,6 +258,18 @@ async function publicSongsAt(
   pin = false,
   scope: SongScope = "published",
 ) {
+  if (!snapshot && typeof postId === "string" && scope === "published") {
+    insist(
+      !(await songAwaitingCatalog(
+        db,
+        config.communityId,
+        config.configurationRevision,
+        postId,
+      )),
+      "catalog_pending",
+      503,
+    );
+  }
   // The cursor can be ahead of the video snapshot. Never substitute its
   // newer Song revision for the one visible at the requested height.
   const { history, head: indexedThrough } = await syncPublicSongs(db, config, ports);
@@ -466,7 +512,13 @@ export async function publicSongViewsAt(
   const lyrics = await readableLyrics(records.map(({ post }) => post), ports);
   for (const [index, { post, transactionHash }] of records.entries()) {
     const lyricsText = lyrics[index]?.sourceText,
-      artist = changes?.get(post.postId)?.artist;
+      artist = changes?.get(post.postId)?.artist,
+      hasLyrics = post.media.some((media) => media.role === "lyrics"),
+      canStudy = !hasLyrics
+        ? false
+        : lyrics[index]
+          ? studySourceLines(lyrics[index]).lines.length >= 4
+          : undefined;
     views.push({
       manifest: {
         schema: post.schema,
@@ -495,7 +547,8 @@ export async function publicSongViewsAt(
       practice: {
         chainId: post.chainId,
         postsContract: post.postsContract,
-        ...(!waiting.has(post.postId) && lyrics[index] && studySourceLines(lyrics[index]).lines.length >= 4
+        ...(canStudy === false ? { study: false as const } : {}),
+        ...(!waiting.has(post.postId) && canStudy && lyrics[index]
           ? { lyricRevision: lyrics[index].revision }
           : {}),
       },

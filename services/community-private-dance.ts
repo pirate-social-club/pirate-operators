@@ -35,7 +35,6 @@ import {
 } from "../packages/dance/contracts.ts";
 import { DanceStore } from "../packages/dance/store.ts";
 import { CommunityMedia, type PublicClipReuse } from "./community-media.ts";
-import { finishPublicRemovals } from "./community-media-maintenance.ts";
 import { communityMediaApi } from "./community-media-api.ts";
 import type { CommunityMediaPorts } from "./community-media-ports.ts";
 import { danceCommunityApi } from "./dance-community-api.ts";
@@ -54,6 +53,7 @@ import type { MediaIntent } from "../packages/community-media/contracts.ts";
 import { MAX_MEDIA_BYTES, readMediaBody } from "../packages/community-media/validation.ts";
 import type { CommunityDanceCapability } from "../packages/community/application-api.ts";
 import type { RequestTiming } from "./request-timing.ts";
+import type { CoinReceiptHooks } from "./community-coin.ts";
 
 /** Account authority is separate from the song and consent checks. This port uses
  * a signed-in community account (an account row with a MOSS 6343 binding, made
@@ -83,6 +83,7 @@ export class CommunityPrivateDance {
   readonly catalogue?: DanceSelectedCatalogue;
   readonly source3?: DanceSource3Bindings;
   readonly current?: () => Promise<void>;
+  private readonly sweepCurrent?: () => Promise<void>;
   readonly hasPublicPosting: boolean;
   private readonly publicConfigurationFence?: () => Promise<DanceFence>;
   private readonly now?: () => number;
@@ -102,6 +103,8 @@ export class CommunityPrivateDance {
     catalogue?: DanceSelectedCatalogue;
     source3?: DanceSource3Bindings;
     current?: () => Promise<void>;
+    /** Check used by scheduled sweeps when the caller just verified configuration. */
+    sweepCurrent?: () => Promise<void>;
     active: CommunityMediaPorts["active"];
     song: CommunityMediaPorts["song"];
     songByPostId?: CommunityMediaPorts["songByPostId"];
@@ -143,6 +146,7 @@ export class CommunityPrivateDance {
     this.catalogue = input.catalogue;
     this.source3 = input.source3;
     this.current = input.current;
+    this.sweepCurrent = input.sweepCurrent;
     this.hasPublicPosting =
       input.publicPosting !== undefined || input.privateV2 !== undefined;
     this.now = input.now;
@@ -255,10 +259,18 @@ export class CommunityPrivateDance {
     headers: Headers,
     reuse?: PublicClipReuse,
     measure: RequestTiming["measure"] = (_name, work) => work(),
+    coinReceipts?: CoinReceiptHooks,
   ) {
     this.media.reuse = reuse;
     try {
-      return await this.answer(request, context, headers, reuse, measure);
+      return await this.answer(
+        request,
+        context,
+        headers,
+        reuse,
+        measure,
+        coinReceipts,
+      );
     } finally {
       this.media.reuse = undefined;
     }
@@ -269,6 +281,7 @@ export class CommunityPrivateDance {
     headers: Headers,
     reuse: PublicClipReuse | undefined,
     measure: RequestTiming["measure"],
+    coinReceipts?: CoinReceiptHooks,
   ) {
     /** Whether the community is still the one this answer began with. */
     const check = async (name: string) => { await measure(name, async () => this.current?.()); };
@@ -291,6 +304,7 @@ export class CommunityPrivateDance {
         now: this.now,
         verdictPublisher: this.verdictPublisher,
         measure,
+        coinReceipts,
       },
       context,
       headers,
@@ -395,17 +409,31 @@ export class CommunityPrivateDance {
   }
 
   /** The only scheduled work that needs no Dance policy. */
-  async finishPublicRemovals() {
+  async finishPublicRemovals(options?: { reuseConfiguration?: boolean }) {
+    const sweep =
+      options?.reuseConfiguration && this.sweepCurrent
+        ? this.sweepCurrent
+        : this.current;
+    const removals =
+      await this.media.ports.repository.unfinishedPublicRemovals(10);
+    if (!removals.length) {
+      await sweep?.();
+      return;
+    }
     await this.current?.();
-    await finishPublicRemovals(this.media);
+    for (const record of removals) await this.media.erase(record);
     await this.current?.();
   }
   /** Fails while uploads are refused for want of space. */
   requireSpace() {
     return this.media.requireSpace();
   }
-  async tick() {
-    await this.current?.();
+  async tick(options?: { reuseConfiguration?: boolean }) {
+    const sweep =
+      options?.reuseConfiguration && this.sweepCurrent
+        ? this.sweepCurrent
+        : this.current;
+    await sweep?.();
     const previous = await this.db
       .prepare(
         "SELECT after_id,revision FROM community_media_recovery WHERE community_id=?",
@@ -413,7 +441,7 @@ export class CommunityPrivateDance {
       .bind(this.communityId)
       .first<{ after_id: string; revision: number }>();
     const after = (await this.media.recover(previous?.after_id)) ?? "";
-    await this.current?.();
+    await sweep?.();
     if (previous) {
       await this.db
         .prepare(
@@ -445,10 +473,12 @@ export class CommunityPrivateDance {
           media: this.media,
           verdictPublisher: this.verdictPublisher,
           now: this.now,
-          current: this.current,
+          current: sweep,
+          actionCurrent: this.current,
           afterReviewId: previousDecision?.after_id,
         });
-      await this.current?.();
+      const afterCheck = decisionResult.scanned > 0 ? this.current : sweep;
+      await afterCheck?.();
       if (previousDecision) {
         await this.db
           .prepare(
@@ -468,7 +498,7 @@ export class CommunityPrivateDance {
           .bind(decisionCursorKey, decisionResult.nextAfterReviewId)
           .run();
       }
-      await this.current?.();
+      await afterCheck?.();
     }
   }
 
@@ -525,10 +555,11 @@ export function createPublicDanceRuntime(input: {
   /** Read from the chain for this very request, never a kept answer. */
   freshConfiguration: () => Promise<CommunityConfig>;
   current: () => Promise<void>;
+  sweepCurrent?: () => Promise<void>;
   background?: CommunityMediaPorts["background"];
   now?: () => number;
 }) {
-  const { db, bucket, song, video, room, freshConfiguration, current, background, now } = input,
+  const { db, bucket, song, video, room, freshConfiguration, current, sweepCurrent, background, now } = input,
     config = structuredClone(input.config);
   const refuse = async (): Promise<never> => {
     throw new CommunityError("dance_runtime_unavailable", 503);
@@ -547,6 +578,7 @@ export function createPublicDanceRuntime(input: {
     room,
     publicPosting: async () => SIGNED_IN_ACCOUNT_PUBLIC_POSTING,
     current,
+    sweepCurrent,
     background,
     now,
     renderer: { fetch: refuse },
@@ -568,7 +600,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
   /** Local-verification-only opt-in for simulated verdict publication; never set in production wiring. */
   allowLocalSimulatedVerdictPublisher?:boolean;
   background?:CommunityMediaPorts["background"];
-  current?:()=>Promise<void>;enqueue(job:PrivateMediaJob,options?:{delaySeconds:number}):Promise<void>;now?:()=>number}) {
+  current?:()=>Promise<void>;sweepCurrent?:()=>Promise<void>;enqueue(job:PrivateMediaJob,options?:{delaySeconds:number}):Promise<void>;now?:()=>number}) {
   const capturedConfig=structuredClone(input.config);
   const ensureReference = input.verdictPublisher?.ensureReference
     ? (ref: Parameters<NonNullable<DancePrivateVerdictPublisher["ensureReference"]>>[0]) =>
@@ -577,7 +609,7 @@ export function createPrivatePracticeDance(input:{db:D1Database;bucket:R2Bucket;
   const catalogue=createDancePrivateCatalogue({...input,config:capturedConfig,verdictSourcePin:input.verdictPublisher?.source,ensureReference});
   const source3=new Source3({db:input.db,communityId:capturedConfig.communityId,privateV2:{current:(actor,capture)=>catalogue.mediaAccess(actor,capture)}});
   return new CommunityPrivateDance({db:input.db,bucket:input.bucket,communityId:capturedConfig.communityId,renderer:input.renderer,
-    privateV2:catalogue,source3,current:input.current,active:actor=>catalogue.active(actor),
+    privateV2:catalogue,source3,current:input.current,sweepCurrent:input.sweepCurrent,active:actor=>catalogue.active(actor),
     song:input.song ?? ((key,revision)=>catalogue.publishedSong(key,revision)),songByPostId:input.songByPostId,
     reservation:(actor,intent,song)=>source3.reservation(actor,intent,song),preview:(actor,media)=>source3.preview(actor,media),
     video:input.video,room:input.room,diskRoom:input.diskRoom,

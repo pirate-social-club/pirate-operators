@@ -9,10 +9,13 @@ const intent = await preparePin(bytes, "audio/mpeg");
 const key = `public-ipfs/v1/${intent.uri.slice(7)}/${intent.sha256}`;
 const compiled = await build({
   stdin: {
-    contents: `import {
+    contents: `import { CommunityError } from './packages/community/common.ts';
+      import {
+        abortableTransport,
         expireSharedDownloads,
         fetchCachedPublicIpfs,
         publicIpfsCache,
+        shareBucketDownload,
         waitForSharedDownloadWaiters,
       } from './services/public-ipfs-cache.ts';
       const intent=${JSON.stringify(intent)};
@@ -24,6 +27,28 @@ const compiled = await build({
         }
         if(url.pathname==='/expire'){
           return Response.json({expired:expireSharedDownloads(env.MEDIA)});
+        }
+        if(url.pathname==='/share'){
+          try {
+            const value=await shareBucketDownload({
+              bucket:env.MEDIA,
+              key:q.get('key')??'share-key',
+              ...(q.has('budget')?{budgetMs:Number(q.get('budget'))}:{}),
+              waitUntil:(work)=>ctx.waitUntil(work),
+              read:async(_budget,signal)=>{
+                const res=await abortableTransport(undefined,signal)(new Request('https://origin.example/blob'));
+                if(!res.ok) throw new CommunityError('public_ipfs_unavailable',503);
+                return new Uint8Array(await res.arrayBuffer());
+              },
+              after:async()=>{
+                if(q.has('afterDelay')) await new Promise((resolve)=>setTimeout(resolve,Number(q.get('afterDelay'))));
+                if(q.has('afterStatus')) throw new CommunityError('media_unavailable',Number(q.get('afterStatus')));
+              },
+            });
+            return Response.json({size:value.length});
+          } catch(error){
+            return Response.json({code:error?.code??'error'},{status:error?.status??503});
+          }
         }
         const base=publicIpfsCache(env.MEDIA,q.has('room')?async()=>Number(q.get('room')):undefined);
         const mode=q.get('mode');
@@ -127,6 +152,8 @@ async function fixture(options?: {
     },
     read: (query = "") =>
       mf.dispatchFetch("https://cache-fixture.example/?" + query),
+    share: (query = "") =>
+      mf.dispatchFetch("https://cache-fixture.example/share?" + query),
     waiters: async (n: number) => {
       const response = await mf.dispatchFetch(
         `https://cache-fixture.example/waiters?n=${n}`,
@@ -346,6 +373,105 @@ test(
         const timedOut = f.read("budget=50");
         assert.equal((await withTimeout(timedOut, "wall-clock timeout response")).status, 503);
         assert.equal(await withTimeout(f.bucket.get(key), "timed-out cache check"), null);
+      } finally {
+        release.resolve();
+        await f.mf.dispose();
+      }
+    })();
+  },
+);
+
+test(
+  "a failed or removed shared download answers all waiting viewers once and save runs outside download budget",
+  { timeout: 30_000 },
+  async () => {
+    // 1. Outbound 503 and post-download 410 propagate to all waiters with one attempt each.
+    await (async () => {
+      let started = Promise.withResolvers<void>();
+      let release = Promise.withResolvers<void>();
+      let hold = true;
+      const f = await fixture({
+        onOutbound: async () => {
+          if (!hold) return;
+          started.resolve();
+          await release.promise;
+        },
+      });
+      try {
+        f.available(false);
+        const first = f.share("key=fail-once");
+        await waitBounded(started.promise, first, "failed shared download");
+        const second = f.share("key=fail-once");
+        const third = f.share("key=fail-once");
+        await withTimeout(f.waiters(2), "failed download waiters");
+        release.resolve();
+        const failed = await withTimeout(
+          Promise.all([first, second, third]),
+          "failed download responses",
+        );
+        assert.deepEqual(
+          failed.map((r) => r.status),
+          [503, 503, 503],
+        );
+        assert.equal(f.requests(), 1, "waiters must not retry after shared failure");
+
+        // Next sequential attempt once upstream recovers succeeds cleanly.
+        f.available(true);
+        hold = false;
+        assert.equal((await withTimeout(f.share("key=fail-once"), "recovery response")).status, 200);
+        assert.equal(f.requests(), 2);
+
+        // Post-download refusal (410) propagates to all waiters once.
+        started = Promise.withResolvers<void>();
+        release = Promise.withResolvers<void>();
+        hold = true;
+        const removed1 = f.share("key=removed-once&afterStatus=410");
+        await waitBounded(started.promise, removed1, "removed shared download");
+        const removed2 = f.share("key=removed-once&afterStatus=410");
+        await withTimeout(f.waiters(1), "removed download waiter");
+        release.resolve();
+        const removed = await withTimeout(
+          Promise.all([removed1, removed2]),
+          "removed download responses",
+        );
+        assert.deepEqual(
+          removed.map((r) => r.status),
+          [410, 410],
+        );
+        assert.equal(f.requests(), 3, "removed download must answer waiters once");
+      } finally {
+        hold = false;
+        release.resolve();
+        await f.mf.dispose();
+      }
+    })();
+
+    // 2. Saving to disk in `after` runs outside the download's own time limit.
+    await (async () => {
+      const started = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const f = await fixture({
+        onOutbound: async () => {
+          started.resolve();
+          await release.promise;
+        },
+      });
+      try {
+        const leader = f.share("key=slow-save&budget=2500&afterDelay=2800");
+        await waitBounded(started.promise, leader, "slow-save download");
+        const follower = f.share("key=slow-save&budget=2500&afterDelay=2800");
+        await withTimeout(f.waiters(1), "slow-save follower");
+        release.resolve();
+        const responses = await withTimeout(
+          Promise.all([leader, follower]),
+          "slow-save responses",
+          8_000,
+        );
+        assert.deepEqual(
+          responses.map((r) => r.status),
+          [200, 200],
+        );
+        assert.equal(f.requests(), 1);
       } finally {
         release.resolve();
         await f.mf.dispose();

@@ -56,6 +56,7 @@ export const studyCloseBoundBinds = [
 export function makeStudyLessonService(options: {
   graderActivation?: StudyGraderActivation;
   db: D1Database;
+  store?: StudyLessonStore;
   attempts: ReturnType<typeof makeStudyService>;
   // Return all eligible published lines in song order. Selection is per owner.
   resolveLines: (song: StudySong) => Promise<StudyLine[]>;
@@ -67,7 +68,7 @@ export function makeStudyLessonService(options: {
    */
   consentExpiry?: (owner: StudyPrincipal, id: string) => Promise<number | null>;
 }) {
-  const store = new StudyLessonStore(options.db),
+  const store = options.store ?? new StudyLessonStore(options.db),
     attempts = new StudyAttemptStore(options.db),
     now = options.now ?? Date.now,
     consentExpiry = options.consentExpiry ?? (async () => null);

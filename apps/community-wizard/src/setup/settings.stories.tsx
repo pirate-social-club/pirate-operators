@@ -181,6 +181,10 @@ export const BackupCopyOverdue: Story = {
   name: "settings-backup-copy-overdue",
   render: backupCopyPage({ at: Date.UTC(2026, 11, 22, 14, 30), overdue: true }),
 };
+export const BackupCopyCoinMissing: Story = {
+  name: "settings-backup-copy-coin-missing",
+  render: backupCopyPage({ at: Date.UTC(2026, 11, 25, 14, 30), overdue: true, coinMissing: true }),
+};
 export const BackupCopyNone: Story = {
   name: "settings-backup-copy-none",
   render: backupCopyPage({ overdue: false }),

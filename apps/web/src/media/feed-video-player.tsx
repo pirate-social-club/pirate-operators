@@ -2,6 +2,12 @@
 // patterns/engagement/vertical-feed/video-player.tsx.
 import { createEffect, createSignal, flush, onCleanup, Show, untrack } from "solid-js";
 import { IconPlay, Spinner, cn } from "../design-system.ts";
+import { liveStatusLocale, liveStatusLocaleAttrs } from "../live-status-locale.ts";
+
+const retryWords = {
+  en: "Tap to try again",
+  ar: "اضغط للمحاولة مرة أخرى",
+} as const;
 
 interface Props {
   readonly videoUrl: string;
@@ -19,12 +25,14 @@ const retryDelays = [100, 250];
 
 export function FeedVideoPlayer(props: Props) {
   let video!: HTMLVideoElement;
+  const locale = liveStatusLocale();
   const [loading, setLoading] = createSignal(true, { ownedWrite: true });
   const [failed, setFailed] = createSignal(false, { ownedWrite: true });
   let generation = 0;
   let pending = false;
   let ready = false; // DOM events can run before the loading signal has flushed.
   let inUserGesture = false;
+  let autoRetried = false;
   let timer: ReturnType<typeof setTimeout> | undefined;
 
   // Rejections from a prior source, user pause or swipe must never start
@@ -36,7 +44,31 @@ export function FeedVideoPlayer(props: Props) {
     timer = undefined;
     pending = false;
   }
+  function loadVideo(url: string) {
+    cancel();
+    ready = false;
+    setLoading(true);
+    setFailed(false);
+    video.muted = untrack(() => props.isMuted);
+    video.src = url;
+    video.load();
+  }
+  function autoRetry() {
+    if (!failed() || autoRetried || !untrack(() => props.isPlaying)) return;
+    if (document.visibilityState === "hidden" || navigator.onLine === false) return;
+    autoRetried = true;
+    loadVideo(untrack(() => props.videoUrl));
+  }
+  const onVisible = () => {
+    if (document.visibilityState === "visible") autoRetry();
+  };
+  window.addEventListener("online", autoRetry);
+  window.addEventListener("pageshow", autoRetry);
+  document.addEventListener("visibilitychange", onVisible);
   onCleanup(() => {
+    window.removeEventListener("online", autoRetry);
+    window.removeEventListener("pageshow", autoRetry);
+    document.removeEventListener("visibilitychange", onVisible);
     cancel();
     // Out of the page alone, it would go on downloading. Later in this turn,
     // so whoever is leaving can still take a picture of it.
@@ -97,16 +129,12 @@ export function FeedVideoPlayer(props: Props) {
     // A list that is read again brings the same video in a new object. Only one
     // that failed is loaded again.
     if (url === before && !untrack(failed)) return;
-    cancel();
-    ready = false;
-    setLoading(true);
-    setFailed(false);
-    video.muted = untrack(() => props.isMuted);
-    video.src = url;
-    video.load();
+    autoRetried = false;
+    loadVideo(url);
   });
   createEffect(() => props.isPlaying, playing => {
     if (!playing) cancel();
+    else if (untrack(failed)) autoRetry();
     else void play();
   });
 
@@ -126,6 +154,7 @@ export function FeedVideoPlayer(props: Props) {
         preload={props.priorityLoad ? "auto" : "metadata"}
         onLoadedMetadata={() => {
           ready = true;
+          autoRetried = false;
           setLoading(false);
           if (props.isPlaying) void play();
         }}
@@ -167,8 +196,20 @@ export function FeedVideoPlayer(props: Props) {
         </div>
       </Show>
       <Show when={failed()}>
-        <div class="absolute inset-0 z-40 flex items-center justify-center bg-black/80 text-white" role="alert">
-          Playback error
+        <div role="alert" class="absolute inset-0 z-40 flex items-center justify-center bg-black/80">
+          <button
+            type="button"
+            class="flex h-full w-full cursor-pointer items-center justify-center text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white"
+            onClick={event => {
+              event.stopPropagation();
+              autoRetried = false;
+              loadVideo(untrack(() => props.videoUrl));
+            }}
+          >
+            <span {...liveStatusLocaleAttrs(locale)}>
+              {retryWords[locale]}
+            </span>
+          </button>
         </div>
       </Show>
     </div>

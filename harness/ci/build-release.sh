@@ -164,7 +164,7 @@ say "$(wc -l </artifacts/clients-first.sha256) page files, the same in both buil
 
 echo '[]' >/tmp/inputs/actors.json
 jq -n '{rewards:true,ownerPublishing:true,v4:true,rewardClosure:true,media:true,dance:true,privateDance:true,
-  liveSwarm:true,quicknet:true,livePaid:true,drawingSender:true}' >/tmp/inputs/migrations.json
+  liveSwarm:true,quicknet:true,livePaid:true,drawingSender:true,coinReceipts:true}' >/tmp/inputs/migrations.json
 pid=$(readlink /proc/self/ns/pid)
 jq -n --arg head "$commit" --arg tree "$tree" --arg short "$short" --arg base "$base" --arg installed "$installed" --arg schema "$schema" \
   --arg pid "$pid" --arg workerd "$workerd" '{

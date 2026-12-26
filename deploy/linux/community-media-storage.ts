@@ -244,6 +244,7 @@ export async function createCommunityMediaStorage(
       token,
       baseGeneration,
       oldStorageGone,
+      beforeCommit,
     }: {
       requestId: string;
       token: string;
@@ -254,6 +255,9 @@ export async function createCommunityMediaStorage(
       /** The owner's word, after a refusal, that the bucket of the lost site is
        * gone. It counts only if this token really sees none of its files. */
       oldStorageGone?: boolean;
+      /** Runs with the candidate token before replacing an already-active key.
+       * If it throws, the previous generation stays active and nothing is written. */
+      beforeCommit?: (candidate: { token: string; generation: number }) => Promise<void>;
     }): Promise<
       | { state: "saved"; generation: number; recovered: boolean; notRemoved?: string[] }
       | { state: "declined" }
@@ -300,6 +304,9 @@ export async function createCommunityMediaStorage(
       }
       // Then no number of the lost site may name this token, also not number 1.
       const generation = (list[list.length - 1] ?? (oldBucketGone ? Math.max(lost, 1) : lost)) + 1;
+      if (beforeCommit && activeGeneration !== null) {
+        await beforeCommit({ token, generation });
+      }
       const value = Buffer.from(token, "utf8");
       const iv = randomBytes(12);
       try {
@@ -370,6 +377,13 @@ export async function createCommunityMediaStorage(
       const first = (await generations())[0];
       if (first === undefined) return 0;
       return (gone = (await load(first)).oldBucketGone ? first - 1 : 0);
+    },
+    /** True when `generation` came from a lost server that used more than one
+     * storage key, so the single token entered after return cannot prove a file
+     * from another old bucket is absent. */
+    returnedMultiGeneration(generation: number): boolean {
+      assert(!disposed);
+      return lost > 0 && generation <= lost;
     },
     /** The token that removes a file stored with an older one. Filebase can end that
      * one when it is replaced, so it is the newest that names the same bucket. The

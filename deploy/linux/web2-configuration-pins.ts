@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import type { Hex } from "viem";
-import { canonical, bytes32, hashText, insist } from "../../packages/community/common.ts";
+import { canonical, bytes32, CommunityError, hashText, insist } from "../../packages/community/common.ts";
 import {
   addPin,
   preparePin,
@@ -83,7 +83,7 @@ export async function openWeb2ConfigurationPins(input: {
   const load = async (operationId: Hex) =>
     db.prepare("SELECT * FROM setup_pins WHERE operation_id=?").bind(operationId).first<SetupPinRow>();
   const api = {
-    async pin(value: { operationId: Hex; uri: string; bytes: Uint8Array; sha256: Hex }) {
+    async pin(value: { operationId: Hex; uri: string; bytes: Uint8Array; sha256: Hex; checkBeforeAdd?: boolean }) {
       await input.lease.assertHeld();
       assert(!closed, "web2_configuration_pin_closed");
       bytes32(value.operationId);
@@ -96,6 +96,7 @@ export async function openWeb2ConfigurationPins(input: {
         };
       insist(computed.uri === value.uri && computed.sha256 === value.sha256, "web2_configuration_pin_input_changed", 409);
       let row = await load(value.operationId);
+      const existedPrepared = row?.state === "prepared";
       if (!row) {
         await db.prepare(
           "INSERT INTO setup_pins(operation_id,uri,sha256,byte_length,generation,state,created_at) VALUES(?,?,?,?,NULL,'prepared',?)",
@@ -107,67 +108,89 @@ export async function openWeb2ConfigurationPins(input: {
         "web2_configuration_pin_original_changed",
         409,
       );
-      const gone = await input.vault.goneThrough();
-      if (gone && row.generation !== null) {
-        // The community lives, and cannot come back without this file. It was seen in the
-        // new bucket, and the key of that time may be revoked by now.
-        if (row.generation > gone && row.state === "confirmed" && row.result_json) return;
-        const active = await input.vault.activeGeneration();
-        insist(active !== null, "community_storage_access_unconfirmed", 503);
-        const found = row.generation <= gone ? "missing"
-          : await input.vault.useToken((token) => holdsPin(intent.uri.slice(7), token, send), active);
-        insist(found !== "unavailable", "community_storage_access_unconfirmed", 503);
-        if (found === "held") await db.prepare("UPDATE setup_pins SET generation=? WHERE operation_id=? AND generation=?")
-          .bind(active, value.operationId, row.generation).run();
-        // The bytes are here, so it is sent again. A second copy under the same address does no harm.
-        else await db.prepare(
-          "UPDATE setup_pins SET state='prepared',generation=NULL,provider_receipt_json=NULL,result_json=NULL WHERE operation_id=? AND generation=?",
-        ).bind(value.operationId, row.generation).run();
+      const probe = (gen: number) => waitForKeyService(
+        () => input.vault.useToken((token) => holdsPin(intent.uri.slice(7), token, send), gen),
+        () => false,
+      );
+      const reset = async (fromState: SetupPinRow["state"], fromGeneration: number) => {
+        await db.prepare(
+          "UPDATE setup_pins SET state='prepared',generation=NULL,provider_receipt_json=NULL,result_json=NULL WHERE operation_id=? AND state=? AND generation=?",
+        ).bind(value.operationId, fromState, fromGeneration).run();
         row = (await load(value.operationId))!;
-      } else if (
+      };
+      const inDoubt =
         row.generation !== null &&
         !row.result_json &&
-        (row.state === "uncertain" || (row.state === "running" && !inFlight.has(value.operationId)))
-      ) {
-        const reset = async () => {
-          await db.prepare(
-            "UPDATE setup_pins SET state='prepared',generation=NULL,provider_receipt_json=NULL,result_json=NULL WHERE operation_id=? AND state=? AND generation=? AND result_json IS NULL",
-          ).bind(value.operationId, row!.state, row!.generation).run();
-          row = (await load(value.operationId))!;
-        };
-        if (pinRefusalStatus(row.provider_receipt_json) !== null) {
-          await reset();
-        } else {
-          const probe = (gen: number) => waitForKeyService(
-            () => input.vault.useToken((token) => holdsPin(intent.uri.slice(7), token, send), gen),
-            () => false,
-          );
-          const found = await probe(row.generation);
-          if (found !== "held") {
-            const active = await input.vault.activeGeneration();
-            insist(active !== null, "community_storage_access_unconfirmed", 503);
-            const current = active === row.generation ? found : await probe(active);
-            insist(current !== "unavailable", "community_storage_access_unconfirmed", 503);
-            if (current === "held") {
-              await db.prepare(
-                "UPDATE setup_pins SET generation=? WHERE operation_id=? AND state=? AND generation=? AND result_json IS NULL",
-              ).bind(active, value.operationId, row.state, row.generation).run();
-              row = (await load(value.operationId))!;
-            } else {
-              await reset();
-            }
+        (row.state === "uncertain" || (row.state === "running" && !inFlight.has(value.operationId)));
+      const confirmed = row.state === "confirmed" && Boolean(row.result_json);
+      if ((confirmed || inDoubt) && row.generation !== null) {
+        const active = await input.vault.activeGeneration();
+        insist(active !== null, "community_storage_access_unconfirmed", 503);
+        if (row.generation !== active) {
+          const found = await probe(active);
+          insist(found !== "unavailable", "community_storage_access_unconfirmed", 503);
+          if (found === "held") {
+            await db.prepare(
+              "UPDATE setup_pins SET generation=? WHERE operation_id=? AND state=? AND generation=?",
+            ).bind(active, value.operationId, row.state, row.generation).run();
+            row = (await load(value.operationId))!;
+          } else {
+            await reset(row.state, row.generation);
+          }
+        } else if (inDoubt) {
+          if (pinRefusalStatus(row.provider_receipt_json) !== null) {
+            await reset(row.state, row.generation);
+          } else {
+            const found = await probe(row.generation);
+            insist(found !== "unavailable", "community_storage_access_unconfirmed", 503);
+            if (found === "missing") await reset(row.state, row.generation);
           }
         }
       }
       if (row.state === "confirmed" && row.result_json) {
+        const generation = row.generation;
+        insist(generation !== null, "web2_configuration_pin_generation_missing", 503);
         try {
-          const generation = row.generation;
-          insist(generation !== null, "web2_configuration_pin_generation_missing", 503);
-          await input.vault.useToken((token) => reconcilePin(intent, token, send), generation);
-        } catch {
-          throw Object.assign(new Error("web2_configuration_pin_uncertain"), { code: "web2_configuration_pin_uncertain" });
+          await waitForKeyService(
+            () => input.vault.useToken((token) => reconcilePin(intent, token, send), generation),
+            () => false,
+          );
+          return;
+        } catch (error) {
+          const publicOnly = error instanceof CommunityError && error.code === "public_ipfs_unavailable";
+          const missing = !publicOnly && (await probe(generation).catch(() => "unavailable" as const)) === "missing";
+          if (missing) {
+            await reset("confirmed", generation);
+          } else if (error instanceof CommunityError) {
+            throw error;
+          } else {
+            throw new CommunityError("web2_configuration_pin_uncertain", 503);
+          }
         }
-        return;
+      }
+      if (row.state === "prepared" && (value.checkBeforeAdd || existedPrepared)) {
+        const active = await input.vault.activeGeneration();
+        insist(active !== null, "community_storage_access_unconfirmed", 503);
+        const found = await probe(active);
+        insist(found !== "unavailable", "community_storage_access_unconfirmed", 503);
+        if (found === "held") {
+          let pin: Awaited<ReturnType<typeof reconcilePin>>;
+          try {
+            pin = await waitForKeyService(
+              () => input.vault.useToken((token) => reconcilePin(intent, token, send), active),
+              () => false,
+            );
+          } catch (error) {
+            if (error instanceof CommunityError) throw error;
+            throw new CommunityError("web2_configuration_pin_uncertain", 503);
+          }
+          await db.prepare(
+            "UPDATE setup_pins SET state='confirmed',generation=?,result_json=? WHERE operation_id=? AND state='prepared'",
+          ).bind(active, canonical(pin), value.operationId).run();
+          const saved = await load(value.operationId);
+          insist(saved?.state === "confirmed" && saved.result_json, "web2_configuration_pin_result_uncommitted", 503);
+          return;
+        }
       }
       let generation = row.generation, claimed = false;
       const firstDispatch = row.state === "prepared";
@@ -188,11 +211,13 @@ export async function openWeb2ConfigurationPins(input: {
       };
       insist(generation !== null, "web2_configuration_pin_generation_missing", 503);
       const used = generation;
+      let addStatus: number | undefined;
       try {
         const pin = await waitForKeyService(() => input.vault.useToken(async (token) => {
           if (firstDispatch) {
             await claim();
             return await addPin(intent, value.bytes, token, async (receipt) => {
+              addStatus = receipt.status;
               const thin = canonical({
                 status: receipt.status,
                 bodySha256: receipt.bodySha256,
@@ -217,10 +242,99 @@ export async function openWeb2ConfigurationPins(input: {
         if (claimed || (!firstDispatch && !inFlight.has(value.operationId))) await db.prepare(
           "UPDATE setup_pins SET state='uncertain' WHERE operation_id=? AND state='running'",
         ).bind(value.operationId).run();
+        if (error instanceof CommunityError && error.code === "pin_provider_unavailable" && addStatus !== undefined) {
+          throw new CommunityError(error.code, error.status, { status: addStatus });
+        }
         throw error;
       } finally {
         if (claimed) inFlight.delete(value.operationId);
       }
+    },
+    /** Checks and if missing uploads a configuration document using a candidate
+     * token without mutating setup_pins. Call commitGeneration once the new
+     * storage generation has been committed in the vault. */
+    async stageWithToken(
+      value: { operationId: Hex; uri: string; bytes: Uint8Array; sha256: Hex },
+      token: string,
+    ): Promise<Awaited<ReturnType<typeof reconcilePin>>> {
+      await input.lease.assertHeld();
+      assert(!closed, "web2_configuration_pin_closed");
+      bytes32(value.operationId);
+      const computed = await preparePin(value.bytes, "application/json"),
+        intent: PinIntent = {
+          uri: computed.uri,
+          sha256: value.sha256,
+          byteLength: value.bytes.length,
+          mediaType: "application/json",
+        };
+      insist(computed.uri === value.uri && computed.sha256 === value.sha256, "web2_configuration_pin_input_changed", 409);
+      const existing = await load(value.operationId);
+      if (existing) {
+        insist(
+          existing.uri === intent.uri && existing.sha256 === intent.sha256 && existing.byte_length === intent.byteLength,
+          "web2_configuration_pin_original_changed",
+          409,
+        );
+      }
+      const found = await holdsPin(intent.uri.slice(7), token, send);
+      insist(found !== "unavailable", "community_storage_access_unconfirmed", 503);
+      let addStatus: number | undefined;
+      try {
+        if (found === "held") return await reconcilePin(intent, token, send);
+        return await addPin(intent, value.bytes, token, async (receipt) => {
+          addStatus = receipt.status;
+        }, send);
+      } catch (error) {
+        if (error instanceof CommunityError) {
+          if (error.code === "pin_provider_unavailable" && addStatus !== undefined) {
+            throw new CommunityError(error.code, error.status, { status: addStatus });
+          }
+          throw error;
+        }
+        throw new CommunityError("web2_configuration_pin_uncertain", 503);
+      }
+    },
+    /** Records staged and confirmed configuration files under the newly committed
+     * storage generation without repeating any provider call. */
+    async commitGeneration(
+      entries: ReadonlyArray<{
+        operationId: Hex;
+        uri: string;
+        bytes: Uint8Array;
+        sha256: Hex;
+        result: Awaited<ReturnType<typeof reconcilePin>>;
+      }>,
+      generation: number,
+    ) {
+      await input.lease.assertHeld();
+      assert(!closed, "web2_configuration_pin_closed");
+      insist(Number.isSafeInteger(generation) && generation > 0, "web2_configuration_pin_generation_missing", 503);
+      for (const entry of entries) {
+        bytes32(entry.operationId);
+        const existing = await load(entry.operationId);
+        if (!existing) {
+          await db.prepare(
+            "INSERT INTO setup_pins(operation_id,uri,sha256,byte_length,generation,state,provider_receipt_json,result_json,created_at) VALUES(?,?,?,?,?,'confirmed',NULL,?,?)",
+          ).bind(entry.operationId, entry.uri, entry.sha256, entry.bytes.length, generation, canonical(entry.result), Date.now()).run();
+        } else {
+          insist(
+            existing.uri === entry.uri && existing.sha256 === entry.sha256 && existing.byte_length === entry.bytes.length,
+            "web2_configuration_pin_original_changed",
+            409,
+          );
+          await db.prepare(
+            "UPDATE setup_pins SET state='confirmed',generation=?,provider_receipt_json=NULL,result_json=? WHERE operation_id=?",
+          ).bind(generation, canonical(entry.result), entry.operationId).run();
+        }
+      }
+    },
+    /** Local SQLite check: true only when this operation is confirmed under the
+     * named storage generation. Makes no network call. */
+    async isConfirmedAt(operationId: Hex, generation: number): Promise<boolean> {
+      await input.lease.assertHeld();
+      assert(!closed, "web2_configuration_pin_closed");
+      const row = await load(bytes32(operationId));
+      return Boolean(row && row.state === "confirmed" && row.result_json && row.generation === generation);
     },
     async journal(operationId: Hex) {
       await input.lease.assertHeld();

@@ -190,3 +190,17 @@ test("a return that is short of money says what is missing and goes on once it i
   assert(last.next.endsWith("Then run the same command again."));
   assert.deepEqual(await funded({}, row("0")), [{ status: "awaiting_funding", accounts: row("0") }]);
 });
+
+// Way to fail: return placement records copyMarkerFailed in steps.json without telling the operator on stdout.
+test("setup prints the saved warning when the returned backup copy marker could not be saved", async (t) => {
+  const withFailure = await step(t, `s.root.mkdir(parents=True, exist_ok=True)
+    s.save("returned", {"placed": 1, "copyMarkerFailed": "EISDIR"})`, { choices: returning });
+  assert.equal(withFailure.length, 1);
+  assert.equal(withFailure[0].copyMarkerFailed, "EISDIR");
+  assert.match(withFailure[0].warning, /backup copy marker/i);
+
+  const clean = await step(t, `s.root.mkdir(parents=True, exist_ok=True)
+    s.save("returned", {"placed": 1})
+    print(json.dumps({"saved": s.done["returned"]}))`, { choices: returning });
+  assert.deepEqual(clean, [{ saved: { placed: 1 } }]);
+});

@@ -21,6 +21,7 @@ import {
 import { CommunityError, exact, hashJson, insist, jsonBody, object, publicId, text } from "../packages/community/common.ts";
 import {
   LIVE_BROADCAST_VERSION,
+  LIVE_MIN_SESSION_MS,
   LIVE_ROOM,
   LIVE_START_ROOM,
   LIVE_VERSION,
@@ -677,6 +678,10 @@ function requirePaidHost(env: LiveEnv, session: AccountSession, transport: LiveM
   return { hostWallet, paidOwner };
 }
 
+function requireLiveSessionTime(session: AccountSession, nowMs: number) {
+  insist(session.expires_at - nowMs >= LIVE_MIN_SESSION_MS, "live_session_expiring", 401);
+}
+
 function requireSetupHost(
   env: LiveEnv, session: AccountSession, ports: LiveAuthorityRuntime["ports"], reader?: LiveStartAdmission,
 ) {
@@ -1215,6 +1220,7 @@ export async function communityLiveApi(
     insist(request.method === "POST", "method_not_allowed", 405);
     const session = await authenticatedWrite(request, env.DB, context);
     requireSetupHost(env, session, livePorts, paidStart);
+    requireLiveSessionTime(session, nowMs);
     const body = object(await jsonBody(request));
     exact(body, ["requestId", "title"]);
     const requestId = text(body.requestId, 128);
@@ -1398,6 +1404,7 @@ export async function communityLiveApi(
       insist(false, "live_admission_migration_required", 503);
     }
     await requireReleased(env, "broadcasts");
+    requireLiveSessionTime(session, nowMs);
     const broadcastId = crypto.randomUUID();
     const postId = publicId();
     const slug = liveSlug(stored.title, postId);

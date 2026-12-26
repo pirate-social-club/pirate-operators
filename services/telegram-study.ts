@@ -1,6 +1,7 @@
 import { digest } from "../packages/protocol/index.ts";
 import {
   TELEGRAM_OPEN_MS,
+  TelegramError,
   accountMatches,
   actorKey,
   telegramCheck,
@@ -159,9 +160,20 @@ export class TelegramStudyService {
       return ended;
     });
   }
+  private async assertSongShown(actor: ChatActor, lessonId: string, postId?: string) {
+    if (!postId || !(await this.options.catalog.withdrawn?.(postId))) return;
+    this.options.grants.store.transaction(() => {
+      const session = this.options.grants.store.get<TelegramStudySession>(this.sessionKey(actor, lessonId));
+      if (session?.mode === "trial" && this.options.trial.end(actor, lessonId))
+        this.save(actor, { ...session, view: this.options.trial.get(actor, lessonId) });
+    });
+    telegramCheck(false, "telegram_song_withdrawn", 410);
+  }
   async resume(actor: ChatActor, controlId?: number) {
     const grants = this.options.grants,
       session = this.session(actor);
+    if (session.view.status === "active")
+      await this.assertSongShown(actor, session.view.id, session.view.prompt?.line.postId);
     if (session.mode === "trial")
       return this.save(actor, {
         ...session,
@@ -214,6 +226,7 @@ export class TelegramStudyService {
       session = this.session(actor),
       view = session.view;
     telegramCheck(view.status === "active", "telegram_choose_song", 409);
+    await this.assertSongShown(actor, view.id, view.prompt?.line.postId);
     telegramCheck(
       view.prompt &&
         grants.store.get<string>(
@@ -357,6 +370,7 @@ export class TelegramStudyService {
       "telegram_lesson_changed",
       409,
     );
+    await this.assertSongShown(job.actor, job.lessonId, job.line.postId);
   }
   /** After permit checks the live version, fence local identity at commit. */
   private currentWorkSession(job: TelegramStudyWork) {
@@ -475,6 +489,10 @@ export class TelegramStudyService {
       });
     } catch (error) {
       if (telegramWorkAuthorityLost(error)) {
+        const failure =
+          error instanceof TelegramError && error.code === "telegram_song_withdrawn"
+            ? error.code
+            : "telegram_authority_changed";
         const existing = grants.store.get<TelegramStudyWork>(key);
         if (!existing)
           return {
@@ -486,7 +504,7 @@ export class TelegramStudyService {
             failure: "telegram_history_expired",
           };
         if (existing.mode === "trial") {
-          return (await this.options.speech.cancel(id)) as TelegramStudyWork;
+          return (await this.options.speech.cancel(id, failure)) as TelegramStudyWork;
         }
         if (
           ["dispatching", "uncertain"].includes(existing.state) &&
@@ -504,7 +522,7 @@ export class TelegramStudyService {
           ...existing,
           state: "cancelled",
           voice: null,
-          failure: "telegram_authority_changed",
+          failure,
         };
         grants.store.set(key, cancelled);
         return cancelled;

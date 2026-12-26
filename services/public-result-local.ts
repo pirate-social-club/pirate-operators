@@ -170,9 +170,10 @@ export function observeConfiguration(
     return { accepted: true, generation: state.generation };
   }
 
-  // Strictly newer configurationRevision always advances authority.
+  // Strictly newer configurationRevision always advances authority (including
+  // the first settled observation, so earlier provisional proofs are fenced).
   if (nextRevision > state.revision) {
-    if (state.revision !== -1) state.generation++;
+    state.generation++;
     state.revision = nextRevision;
     state.canonical = nextCanonical;
     state.observedAt = since;
@@ -191,10 +192,11 @@ export function observeConfiguration(
   ) {
     return { accepted: false, generation: state.generation };
   }
-  if (since < state.observedAt) {
+  const now = store.now();
+  if (state.observedAt <= now && since < state.observedAt) {
     return { accepted: false, generation: state.generation };
   }
-  if (state.canonical !== undefined) state.generation++;
+  state.generation++;
   state.canonical = nextCanonical;
   state.observedAt = since;
   store.retire((value) => {
@@ -330,18 +332,12 @@ export function songAudioRefused(
   return communityAuthorityState(store, communityId).refusedSongs.has(postId);
 }
 
-/** Invalidates kept and in-flight audio proofs for one song without retaining
- * state for unknown missing IDs that have no kept entry, prior valid proof, or
- * other active reader. On capacity overflow, advances the community rollover
- * floor above all prior generations before clearing the map so eviction can
- * never revive stale work. */
-export function retireSongAudio(
+function advanceSongAudioGeneration(
   store: PublicResultStore,
   communityId: string,
   postId: string,
-  since: number,
-  selfActive = false,
-) {
+  selfActive: boolean,
+): CommunityAuthorityState | undefined {
   const state = communityAuthorityState(store, communityId);
   const audioKey = `songaudio:${communityId}:${postId}`;
   const activeOthers = (state.activeSongs.get(postId) ?? 0) > (selfActive ? 1 : 0);
@@ -351,7 +347,7 @@ export function retireSongAudio(
     store.peek(audioKey) !== undefined ||
     activeOthers ||
     state.activeFeeds > 0;
-  if (!tracked) return;
+  if (!tracked) return undefined;
   if (!state.songs.has(postId) && state.songs.size >= MAX_SONG_TRACKING) {
     state.songFloor = state.maxSongGen + 1;
     state.maxSongGen = state.songFloor;
@@ -362,8 +358,39 @@ export function retireSongAudio(
   state.maxSongGen = next;
   state.songs.delete(postId);
   state.songs.set(postId, next);
+  return state;
+}
+
+/** Generation-only invalidation for one song (revision update or transient
+ * mismatch): drops the cached entry and fences concurrent work without marking
+ * the song as confirmed-refused so racing warm reads fail with 503 rather than 404. */
+export function invalidateSongAudio(
+  store: PublicResultStore,
+  communityId: string,
+  postId: string,
+  selfActive = false,
+) {
+  const state = advanceSongAudioGeneration(store, communityId, postId, selfActive);
+  if (!state) return;
+  store.drop(`songaudio:${communityId}:${postId}`);
+}
+
+/** Invalidates kept and in-flight audio proofs for one song on a confirmed
+ * refusal without retaining state for unknown missing IDs that have no kept
+ * entry, prior valid proof, or other active reader. On capacity overflow,
+ * advances the community rollover floor above all prior generations before
+ * clearing the map so eviction can never revive stale work. */
+export function retireSongAudio(
+  store: PublicResultStore,
+  communityId: string,
+  postId: string,
+  since: number,
+  selfActive = false,
+) {
+  const state = advanceSongAudioGeneration(store, communityId, postId, selfActive);
+  if (!state) return;
   lruAdd(state.refusedSongs, postId);
-  store.refuse(audioKey, since);
+  store.refuse(`songaudio:${communityId}:${postId}`, since);
 }
 
 /** Marks a song as validly proved and clears any prior refusal marker. */

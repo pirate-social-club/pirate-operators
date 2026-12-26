@@ -27,6 +27,7 @@ import type { DancePrivateVerdictPublisher } from "./dance-private-verdict-publi
 import { requireProductionTarget } from "./dance-production.ts";
 import type { DanceSource3Bindings } from "./dance-source3-bindings.ts";
 import type { RequestTiming } from "./request-timing.ts";
+import type { CoinReceiptHooks } from "./community-coin.ts";
 
 export interface DancePrivateApiOptions {
   media?: CommunityMedia;
@@ -34,6 +35,7 @@ export interface DancePrivateApiOptions {
   now?: () => number;
   verdictPublisher?: DancePrivateVerdictPublisher;
   measure?: RequestTiming["measure"];
+  coinReceipts?: CoinReceiptHooks;
 }
 
 /** The published verdicts. Needs the current configuration, not the policy. */
@@ -95,6 +97,7 @@ export async function dancePrivateCommunityApi(
       communityId: context.communityId,
       now,
       verdictPublisher: options.verdictPublisher,
+      coinReceipts: options.coinReceipts,
     });
   };
   const privateHeaders = new Headers(headers);

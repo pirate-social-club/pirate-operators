@@ -52,6 +52,7 @@ import { danceOperation } from "../../../packages/dance-chain/v2/wire-shapes.ts"
 import { learningResultsV5Abi } from "../../../packages/protocol/generated/learning-results-v5.ts";
 import type { Web2ActivationBatchData } from "../../../deploy/linux/web2-operator-inputs.ts";
 import {
+  liveWeb2RegistrationAnchor,
   ownWeb2ChainAuthority,
   registrationBlockReplaced,
   type Web2ChainAuthority,
@@ -800,23 +801,39 @@ export async function createWeb2ActivationSetup(
   ) {
     insist(chain, "web2_activation_unavailable", 503);
     const authority = chain;
-    const readAt = (tag: "safe" | "latest", diagnostic = false) =>
+    const readAt = (
+      tag: "safe" | "latest",
+      diagnostic = false,
+      registration?: { transactionHash: Hex; blockNumber: bigint; blockHash: Hex },
+    ) =>
       readWeb2Community(
         authority.client, targets.profile,
         { now: authority.now, maxSafeBlockAgeSeconds: authority.maxSafeBlockAgeSeconds },
         authority.send, diagnostic ? undefined : authority.cache, undefined, tag,
+        tag === "latest" ? registration : undefined,
       );
     if (await head(options.hash) === "latest") {
       // A provider can show a receipt before the same node, or another one, has
       // the block or its events. Until then this read says nothing about the
       // activation. Ask again here; the owner's request does not have to fail.
       for (const until = Date.now() + INCLUDED_READ_WAIT_MS;;) {
+        const anchor = await liveWeb2RegistrationAnchor(authority.client, draft);
         try {
-          const read = await readAt("latest");
+          const read = await readAt("latest", false, anchor);
           if (options.includedAt === undefined || read.blockNumber >= options.includedAt) return read;
         } catch (error) {
-          if (options.includedAt === undefined || !(error instanceof CommunityError) ||
-              error.code !== "configuration_history_missing") throw error;
+          const retryableHistory =
+            options.includedAt !== undefined &&
+            error instanceof CommunityError &&
+            error.code === "configuration_history_missing";
+          const retryableLag =
+            options.includedAt !== undefined &&
+            anchor !== undefined &&
+            error instanceof CommunityError &&
+            error.code === "directory_registration_event_mismatch" &&
+            (error.cause as { reason?: unknown } | undefined)?.reason ===
+              "registration_ahead_of_head";
+          if (!retryableHistory && !retryableLag) throw error;
         }
         if (Date.now() >= until) throw new CommunityError("web2_activation_safe_block_pending", 503);
         await delay(250);
@@ -829,7 +846,8 @@ export async function createWeb2ActivationSetup(
     } catch (error) {
       if (!missingAtSafe(error)) throw error;
       const safe = await authority.client.getBlock({ blockTag: "safe" });
-      const current = await readAt("latest", true).catch(() => null);
+      const current = await (async () =>
+        readAt("latest", true, await liveWeb2RegistrationAnchor(authority.client, draft)))().catch(() => null);
       if (current?.eligibility.status === "available" && current.history[0] &&
           canonical(current.history[0]) === canonical(draft.configuration) &&
           typeof safe.number === "bigint" && current.configurationEvidence.log.blockNumber > safe.number)
@@ -839,7 +857,8 @@ export async function createWeb2ActivationSetup(
     if (options.discover && stable.eligibility.status === "available" &&
         stable.config.configurationRevision === 1 &&
         canonical(stable.config) === canonical(draft.configuration)) {
-      const current = await readAt("latest", true);
+      const anchor = await liveWeb2RegistrationAnchor(authority.client, draft);
+      const current = await readAt("latest", true, anchor);
       // A block ahead of this server's clock is no answer. It is asked again.
       if (current.eligibility.status !== "available")
         throw unusableRead(current.eligibility, "web2_activation_directory_unavailable");
@@ -1606,19 +1625,79 @@ export async function createWeb2ActivationSetup(
     return resendActivationTransaction(directory, chain.client, saved.transactionHash);
   }
 
+  async function rev2Document(
+    draft: LinuxWeb2Draft,
+    targets: ReturnType<typeof resolveTargets>,
+  ) {
+    const profile = parseWeb2ProfileDocument(draft.deployment.directoryProfile);
+    const rev2Config = validateWeb2Configuration(
+      {
+        ...structuredClone(draft.configuration),
+        configurationRevision: 2,
+        learningRecords: targets.learningRecords,
+      },
+      profile,
+    );
+    const bytes = new TextEncoder().encode(canonical(rev2Config));
+    const sha256 = hashJson(rev2Config);
+    const pin = await preparePin(bytes, "application/json");
+    return {
+      operationId: hashJson({
+        schema: "pirate.web2-activation-rev2-pin/1",
+        communityId: targets.communityId,
+        sha256,
+      }),
+      uri: pin.uri,
+      bytes,
+      sha256,
+    };
+  }
+
+  /** Reconstructs the rev 2 configuration document from the saved terms, or
+   * from a pending setup_pins upload whose first attempt failed before the
+   * sidecar was written. Returns null if rev 2 has not been started. */
+  async function configurationDocument(
+    draft: LinuxWeb2Draft,
+    hasPendingUpload?: (operationId: Hex) => Promise<boolean>,
+  ) {
+    if (!host) return null;
+    const saved = journal.value;
+    if (saved) {
+      const targets = resolveTargets(draft);
+      await assertSavedMatchesProposal(saved, draft, targets);
+      const { sidecar, rev2Bytes } = await web2ActivationProposal(draft, targets, saved.validFromSeconds);
+      return {
+        operationId: hashJson({
+          schema: "pirate.web2-activation-rev2-pin/1",
+          communityId: sidecar.communityId,
+          sha256: sidecar.configurationSha256,
+        }),
+        uri: sidecar.configurationUri,
+        bytes: rev2Bytes,
+        sha256: sidecar.configurationSha256,
+      };
+    }
+    if (!hasPendingUpload) return null;
+    let doc: Awaited<ReturnType<typeof rev2Document>>;
+    try {
+      doc = await rev2Document(draft, resolveTargets(draft));
+    } catch {
+      return null;
+    }
+    return (await hasPendingUpload(doc.operationId)) ? doc : null;
+  }
+
   /** Pins the configuration of a prepared activation again, from the saved terms. */
   async function pinAgain(draft: LinuxWeb2Draft) {
-    const saved = journal.value;
-    if (!host || !saved) return;
-    const targets = resolveTargets(draft);
-    await assertSavedMatchesProposal(saved, draft, targets);
-    const { sidecar, rev2Bytes } = await web2ActivationProposal(draft, targets, saved.validFromSeconds);
-    await pinRevision2(sidecar, rev2Bytes);
+    const doc = await configurationDocument(draft);
+    if (!doc) return;
+    await input.pinConfiguration(doc);
   }
 
   return {
     snapshot,
     act,
+    configurationDocument,
     pinAgain,
     confirmation,
     reopen,

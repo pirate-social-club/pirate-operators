@@ -8,16 +8,23 @@
 // standing enrollment or, in a V4 community, by the learner's sign-in alone.
 // A reload resumes an open take or shows its canonical completion screen.
 import type { JSX } from "@solidjs/web";
-import { createEffect, createMemo, createSignal, onCleanup, Show, untrack } from "solid-js";
+import { createEffect, createMemo, createSignal, Match, onCleanup, Show, Switch, untrack } from "solid-js";
 import {
   karaokeStageLinesOf,
   type KaraokeTimedLine,
 } from "../../../../packages/karaoke/manifest-lines.ts";
 import { KaraokePracticeSurface } from "./practice-surface.tsx";
 import type {
+  CommunityCoinCapability,
   KaraokeOperatorResult,
   KaraokeLineFeedback as LineFeedback,
 } from "../api-contract.ts";
+import { createActivityCoinFlow } from "../ui/coin-activity-flow.ts";
+import {
+  ActivityCoinsScreen,
+  ActivityStreakScreen,
+} from "../ui/coin-activity-reward.tsx";
+import { coinWalletMessage } from "../wallet/established/coin-wallet-locale.ts";
 import { useKaraokeCapture } from "./use-karaoke-capture.ts";
 import { ActivityStatusShell } from "../ui/activity-status-shell.tsx";
 import { deriveKaraokeFeedback } from "./scoring-feedback.ts";
@@ -48,6 +55,14 @@ import type {
 import { enrollmentDisclosure } from "../live/learning-consent.ts";
 import { readableError, ShownError } from "../ui/readable-error.ts";
 import { CHAIN_WAIT_MS, chainWaitWords, waitsForChain } from "../live/chain-wait.ts";
+import {
+  createPreparePoller,
+  isKaraokeComingTomorrow,
+  isKaraokeUnavailable,
+  songPrepareWords,
+  waitsForKaraokeSong,
+} from "../live/song-prepare-wait.ts";
+import { wordsAttrs } from "../live-status-locale.ts";
 import { accountRestrictedSentence, isAccountRestricted, isCheckingAccountRestricted, recheckIfForbidden } from "../live/account-restricted.ts";
 export type {
   KaraokeConsentRequest,
@@ -100,6 +115,8 @@ export interface KaraokePageProps {
   signInPermission?: boolean;
   /** Web2 private Karaoke uses the community session to authorize tickets. */
   privateKaraoke?: boolean;
+  coin?: CommunityCoinCapability | null;
+  coinFetcher?: typeof fetch;
   onExit: () => void;
   onLearningActions?: (actions: LearningActions | null) => void;
 }
@@ -193,6 +210,19 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       elapsedMs: number;
       at: number;
     } | null>(null);
+  const finishedCoinTicketId = () => {
+    const done = finished();
+    if (!done || done.result.status !== "completed") return null;
+    if (!done.result.lines.some((line) => line.status === "assessed")) return null;
+    return done.ticketId;
+  };
+  const coinFlow = createActivityCoinFlow({
+    activity: "karaoke",
+    coin: () => props.coin,
+    account: () => owner.account,
+    id: finishedCoinTicketId,
+    fetcher: props.coinFetcher,
+  });
   // A prop expression is re-read on every clock tick; mapping the song there
   // rebuilt every word span twenty times a second. Map it once per song.
   const stageLines = createMemo(() => karaokeStageLinesOf(song()?.lines ?? []));
@@ -207,7 +237,26 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
   let scoringRecoveryUsed = false;
   let finishing: Promise<void> | undefined;
   let cancelPlaybackPosition: (() => void) | undefined;
+  let reloadTimer: ReturnType<typeof setTimeout> | undefined;
+  let container: HTMLDivElement | undefined;
+  let wasWaiting = false;
+  let focusOnReady = false;
   let portRetired = false;
+  const [chainWaits, setChainWaits] = createSignal(false);
+  const [waitState, setWaitState] = createSignal<
+    "preparing" | "slow" | "tomorrow" | "unavailable" | null
+  >(null);
+  const [readyAnnouncement, setReadyAnnouncement] = createSignal("");
+  const preparePoller = createPreparePoller({
+    onRetry: () => {
+      if (isCurrentOwner()) void loadSong(true);
+    },
+    onTimeout: () => {
+      if (!isCurrentOwner()) return;
+      setWaitState("slow");
+      setLoaded(true);
+    },
+  });
   function retirePort() {
     if (portRetired) return;
     portRetired = true;
@@ -215,6 +264,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
   }
   onCleanup(() => {
     disposed = true;
+    clearTimeout(reloadTimer);
+    preparePoller.dispose();
     retirePort();
     cancelPlaybackPosition?.();
     learningActions?.(null);
@@ -229,6 +280,8 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
     // Abort queued dispatch immediately. Port disposal preserves the original
     // unknown-start evidence; it does not prove that any earlier POST refused.
     disposed = true;
+    clearTimeout(reloadTimer);
+    preparePoller.dispose();
     retirePort();
     setAuthMessage(learningAuthorityMessage(error));
     setAuthRequired(true);
@@ -358,49 +411,110 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
       retainHistoryDownload(view.result.body);
     }
   }
-  const [chainWaits, setChainWaits] = createSignal(false);
+  createEffect(
+    () => Boolean(song()),
+    (ready) => {
+      if (!ready || !focusOnReady) return;
+      focusOnReady = false;
+      queueMicrotask(() => {
+        if (!isCurrentOwner() || !song()) return;
+        container?.querySelector<HTMLElement>("main")?.focus();
+      });
+    },
+  );
   let loads = 0;
-  async function loadSong() {
+  async function loadSong(quiet = false) {
     if (!isCurrentOwner()) return;
-    loads++;
+    clearTimeout(reloadTimer);
+    reloadTimer = undefined;
+    const mine = ++loads;
     setChainWaits(false);
-    setLoaded(false);
+    if (!quiet) {
+      preparePoller.reset();
+      setWaitState(null);
+      setLoaded(false);
+    } else {
+      preparePoller.cancel();
+    }
     setNotice(null);
     setStartError(null);
     setResultError(null);
     setResultPhase(null);
     setStartPhase("idle");
     try {
-      // Asked beside the song. The time counts from its own answer.
-      const asked = attemptView(true).then((view) => ({ view, at: performance.now() }));
-      asked.catch(() => {}); // A song that failed is reported first.
+      // Check the song's readiness first, then ask for an existing attempt only
+      // once the song is ready so waiting members never hit /api/karaoke/attempt.
       const loaded = await port.song();
-      if (!isCurrentOwner()) return;
+      if (!isCurrentOwner() || mine !== loads) return;
       if (!loaded.lines.length)
         throw new ShownError("This song does not have scorable lyrics yet.");
+      let previous: AttemptView = { state: "none" };
+      let at = performance.now();
+      try {
+        previous = await attemptView(true);
+        at = performance.now();
+      } catch (error) {
+        if (isLearningAuthorityLoss(error)) {
+          preparePoller.cancel();
+          setWaitState(null);
+          loseAuthority(error);
+          return;
+        }
+        if (!isCurrentOwner() || mine !== loads) return;
+        // A late refusal of /api/karaoke/attempt never hides a ready song.
+      }
+      if (!isCurrentOwner() || mine !== loads) return;
+      preparePoller.reset();
+      setWaitState(null);
+      if (wasWaiting) {
+        wasWaiting = false;
+        focusOnReady = true;
+        setReadyAnnouncement(songPrepareWords().karaokeReady);
+      }
       setSong(loaded);
-      const { view: previous, at } = await asked;
-      if (!isCurrentOwner()) return;
       // A new visit offers a new take. Keep the retained history downloadable;
       // only an open take resumes here. Current-run completion still uses apply.
       if (previous.state === "finished")
         retainHistoryDownload(previous.result.body);
       else apply(previous, at);
     } catch (error) {
-      if (!isCurrentOwner()) return;
+      if (!isCurrentOwner() || mine !== loads) return;
       if (isLearningAuthorityLoss(error)) {
+        preparePoller.cancel();
+        setWaitState(null);
         loseAuthority(error);
         return;
       }
-      setNotice(readableError(error, "Couldn’t load Karaoke."));
-      setSong(null);
-      if (waitsForChain(error)) {
-        setChainWaits(true);
-        const mine = loads;
-        setTimeout(() => { if (mine === loads) void loadSong(); }, CHAIN_WAIT_MS);
+      if (waitsForKaraokeSong(error)) {
+        wasWaiting = true;
+        setWaitState("preparing");
+        setSong(null);
+        preparePoller.schedule();
+      } else if (isKaraokeComingTomorrow(error)) {
+        preparePoller.reset();
+        wasWaiting = false;
+        setWaitState("tomorrow");
+        setSong(null);
+      } else if (isKaraokeUnavailable(error)) {
+        preparePoller.reset();
+        wasWaiting = false;
+        setWaitState("unavailable");
+        setSong(null);
+      } else {
+        preparePoller.reset();
+        wasWaiting = false;
+        setWaitState(null);
+        setNotice(readableError(error, "Couldn’t load Karaoke."));
+        setSong(null);
+        if (waitsForChain(error)) {
+          setChainWaits(true);
+          reloadTimer = setTimeout(() => {
+            if (isCurrentOwner() && mine === loads) void loadSong();
+          }, CHAIN_WAIT_MS);
+        }
       }
     }
-    if (isCurrentOwner()) setLoaded(true);
+    if (isCurrentOwner() && mine === loads) setLoaded(true);
   }
   if (typeof window !== "undefined")
     queueMicrotask(() => {
@@ -949,7 +1063,7 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
         />
       )}
     >
-      <div class="live-karaoke">
+      <div class="live-karaoke" ref={container}>
         <Show
           when={loaded()}
           fallback={
@@ -967,18 +1081,62 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
           <Show
             when={song()}
             fallback={
-              <ActivityStatusShell
-                title={chainWaits() ? chainWaitWords().title : "Couldn’t load Karaoke"}
-                description={chainWaits() ? chainWaitWords().page : undefined}
-                tone="retryable"
-                error
-                exitIcon="close"
-                exitLabel="Back"
-                onExit={props.onExit}
-                asMain
-                mainLabel={`Karaoke: ${props.title}`}
-                primaryAction={{ label: "Try again", onClick: () => void loadSong() }}
-              />
+              <Show
+                when={waitState()}
+                fallback={
+                  <ActivityStatusShell
+                    title={chainWaits() ? chainWaitWords().title : "Couldn’t load Karaoke"}
+                    description={chainWaits() ? chainWaitWords().page : undefined}
+                    tone="retryable"
+                    error
+                    exitIcon="close"
+                    exitLabel="Back"
+                    onExit={props.onExit}
+                    asMain
+                    mainLabel={`Karaoke: ${props.title}`}
+                    primaryAction={{ label: "Try again", onClick: () => void loadSong() }}
+                  />
+                }
+              >
+                {(state) => (
+                  <ActivityStatusShell
+                    title={
+                      state() === "preparing"
+                        ? songPrepareWords().karaoke
+                        : state() === "slow"
+                          ? songPrepareWords().takesLonger
+                          : state() === "tomorrow"
+                            ? songPrepareWords().karaokeLater
+                            : songPrepareWords().karaokeUnavailable
+                    }
+                    description={
+                      state() === "preparing"
+                        ? songPrepareWords().page
+                        : undefined
+                    }
+                    tone={
+                      state() === "preparing"
+                        ? "waiting"
+                        : state() === "slow"
+                          ? "retryable"
+                          : "calm"
+                    }
+                    exitIcon="close"
+                    exitLabel="Back"
+                    onExit={props.onExit}
+                    asMain
+                    mainLabel={`Karaoke: ${props.title}`}
+                    primaryAction={
+                      state() === "slow"
+                        ? {
+                            label: songPrepareWords().tryAgain,
+                            onClick: () => void loadSong(),
+                          }
+                        : undefined
+                    }
+                  />
+                )}
+              </Show>
             }
           >
             {(timed) => (
@@ -1013,102 +1171,174 @@ function OwnedKaraokePage(props: KaraokePageProps & { account: string }) {
                   </main>
                 }
               >
-                <KaraokePracticeSurface
-                  title={props.title}
-                  artworkSrc={props.artworkSrc}
-                  rewardSlot={
-                    <>
-                      <KaraokeCompletionStatus
-                        publication={finished()?.record.publication ?? null}
-                        error={finished() ? resultError() : null}
-                        onCheck={() => void checkResult()}
+                <Switch
+                  fallback={
+                    <KaraokePracticeSurface
+                      title={props.title}
+                      artworkSrc={props.artworkSrc}
+                      resultExitLabel={coinFlow.resultExitLabel()}
+                      resultNote={coinFlow.resultNote()}
+                      rewardSlot={
+                        <>
+                          <KaraokeCompletionStatus
+                            publication={finished()?.record.publication ?? null}
+                            error={finished() ? resultError() : null}
+                            onCheck={() => void checkResult()}
+                          />
+                          {props.rewardSlot}
+                        </>
+                      }
+                      instrumentalAudioUrl={port.playbackUrl()}
+                      lines={stageLines()}
+                      initialTimeMs={resume()?.elapsedMs ?? 0}
+                      openTake={resume() !== null}
+                      singingStatus={singingStatus()}
+                      summary={karaokeResultsSummary(finished()?.result)}
+                      startError={startError() ?? undefined}
+                      microphoneError={microphoneError() ?? undefined}
+                      restarting={Boolean(finished()) && starting()}
+                      statusSlot={
+                        // The results stay on screen until the next take is
+                        // issued, so a failed "Sing again" is reported here; the
+                        // centered status is for a take in progress.
+                        finished() && notice() ? (
+                          <div role="alert" class="rounded-lg bg-card p-4 text-center">
+                            <p>{notice()}</p>
+                          </div>
+                        ) : undefined
+                      }
+                      centeredStatus={
+                        retrying()
+                          ? { title: "Checking your last take…", loading: true }
+                          : resultPhase() === "checking"
+                          ? { title: "Checking your result…", loading: true }
+                          : resultPhase() === "unavailable"
+                            ? { title: "Couldn’t load your result", tone: "failed", error: true }
+                            : notice() && !finished() && take()
+                              ? { title: notice()!, tone: "retryable", error: true }
+                              : undefined
+                      }
+                      centeredStatusAction={
+                        resultPhase() === "unavailable"
+                          ? { label: "Check again", onClick: () => void checkResult() }
+                          : notice() && !finished() && take()
+                            ? { label: "Try again", armsPlayback: true }
+                            : undefined
+                      }
+                      bestCombo={
+                        finished()?.result.presentation?.bestCombo ??
+                        currentFeedback().bestCombo
+                      }
+                      rating={
+                        singingStatus() === "active" &&
+                        currentFeedback().rating?.key !== restoredRatingKey()
+                          ? currentFeedback().rating
+                          : null
+                      }
+                      onExit={() => {
+                        if (finished() && coinFlow.advanceFromResult()) return;
+                        props.onExit();
+                      }}
+                      onStartSinging={(ms) => void start(ms)}
+                      onPlaybackElement={(element) => {
+                        if (playback !== element) cancelPlaybackPosition?.();
+                        playback = element;
+                        capture.controls.attachPlaybackElement(element);
+                      }}
+                      playbackInterrupted={capture.playbackInterrupted()}
+                      onResumePlayback={() => capture.controls.resumePlayback()}
+                      onTimeChange={(ms) => {
+                        songMs = ms;
+                        capture.controls.noteTime(ms);
+                        watchScoringResponses(ms);
+                        void buyAhead();
+                      }}
+                      onPlay={(ms) => capture.controls.notePlay(ms)}
+                      onPause={(ms) => {
+                        // Once capture is complete, an interrupted outro can show the
+                        // result without reopening the microphone or trapping the UI.
+                        setPlayingOutro(false);
+                        scoringResponses.reset();
+                        return capture.controls.notePause(ms);
+                      }}
+                      onSeek={(ms) => {
+                        scoringResponses.reset();
+                        capture.controls.noteSeek(ms);
+                      }}
+                      onFinish={(ms) => {
+                        setPlayingOutro(false);
+                        void finish(ms);
+                      }}
+                    />
+                  }
+                >
+                  <Match
+                    when={
+                      finished() && coinFlow.step() === "streak"
+                        ? coinFlow.result()
+                        : null
+                    }
+                  >
+                    {(reward) => (
+                      <ActivityStreakScreen
+                        bonusToday={
+                          reward().bonus > 0 ? reward().bonus : undefined
+                        }
+                        locale={coinFlow.locale()}
+                        nextBonus={
+                          reward().bonus > 0
+                            ? undefined
+                            : (reward().nextBonus ?? undefined)
+                        }
+                        onContinue={coinFlow.advanceFromStreak}
+                        streakDays={reward().streak}
+                        symbol={coinFlow.symbol()}
+                        week={reward().week}
                       />
-                      {props.rewardSlot}
-                    </>
-                  }
-                  instrumentalAudioUrl={port.playbackUrl()}
-                  lines={stageLines()}
-                  initialTimeMs={resume()?.elapsedMs ?? 0}
-                  openTake={resume() !== null}
-                  singingStatus={singingStatus()}
-                  summary={karaokeResultsSummary(finished()?.result)}
-                  startError={startError() ?? undefined}
-                  microphoneError={microphoneError() ?? undefined}
-                  restarting={Boolean(finished()) && starting()}
-                  statusSlot={
-                    // The results stay on screen until the next take is
-                    // issued, so a failed "Sing again" is reported here; the
-                    // centered status is for a take in progress.
-                    finished() && notice() ? (
-                      <div role="alert" class="rounded-lg bg-card p-4 text-center">
-                        <p>{notice()}</p>
-                      </div>
-                    ) : undefined
-                  }
-                  centeredStatus={
-                    retrying()
-                      ? { title: "Checking your last take…", loading: true }
-                      : resultPhase() === "checking"
-                      ? { title: "Checking your result…", loading: true }
-                      : resultPhase() === "unavailable"
-                        ? { title: "Couldn’t load your result", tone: "failed", error: true }
-                        : notice() && !finished() && take()
-                          ? { title: notice()!, tone: "retryable", error: true }
-                          : undefined
-                  }
-                  centeredStatusAction={
-                    resultPhase() === "unavailable"
-                      ? { label: "Check again", onClick: () => void checkResult() }
-                      : notice() && !finished() && take()
-                        ? { label: "Try again", armsPlayback: true }
-                        : undefined
-                  }
-                  bestCombo={
-                    finished()?.result.presentation?.bestCombo ??
-                    currentFeedback().bestCombo
-                  }
-                  rating={
-                    singingStatus() === "active" &&
-                    currentFeedback().rating?.key !== restoredRatingKey()
-                      ? currentFeedback().rating
-                      : null
-                  }
-                  onExit={props.onExit}
-                  onStartSinging={(ms) => void start(ms)}
-                  onPlaybackElement={(element) => {
-                    if (playback !== element) cancelPlaybackPosition?.();
-                    playback = element;
-                    capture.controls.attachPlaybackElement(element);
-                  }}
-                  playbackInterrupted={capture.playbackInterrupted()}
-                  onResumePlayback={() => capture.controls.resumePlayback()}
-                  onTimeChange={(ms) => {
-                    songMs = ms;
-                    capture.controls.noteTime(ms);
-                    watchScoringResponses(ms);
-                    void buyAhead();
-                  }}
-                  onPlay={(ms) => capture.controls.notePlay(ms)}
-                  onPause={(ms) => {
-                    // Once capture is complete, an interrupted outro can show the
-                    // result without reopening the microphone or trapping the UI.
-                    setPlayingOutro(false);
-                    scoringResponses.reset();
-                    return capture.controls.notePause(ms);
-                  }}
-                  onSeek={(ms) => {
-                    scoringResponses.reset();
-                    capture.controls.noteSeek(ms);
-                  }}
-                  onFinish={(ms) => {
-                    setPlayingOutro(false);
-                    void finish(ms);
-                  }}
-                />
+                    )}
+                  </Match>
+                  <Match
+                    when={
+                      finished() && coinFlow.step() === "coins"
+                        ? coinFlow.result()
+                        : null
+                    }
+                  >
+                    {(reward) => (
+                      <ActivityCoinsScreen
+                        againLabel={coinWalletMessage(
+                          coinFlow.locale(),
+                          "singAgain",
+                        )}
+                        coinImageSrc={coinFlow.pictureUrl()}
+                        coinsEarned={reward().total}
+                        emptyToday={reward().empty}
+                        locale={coinFlow.locale()}
+                        onAgain={() => {
+                          coinFlow.reset();
+                          void start(0);
+                        }}
+                        onDone={props.onExit}
+                        streakEnabled={coinFlow.streakEnabled()}
+                        symbol={coinFlow.symbol()}
+                        tomorrowCoins={coinFlow.tomorrowCoins()}
+                      />
+                    )}
+                  </Match>
+                </Switch>
               </Show>
             )}
           </Show>
         </Show>
+        <p
+          class="sr-only"
+          role="status"
+          aria-live="polite"
+          aria-atomic="true"
+          {...wordsAttrs(readyAnnouncement())}
+        >
+          {readyAnnouncement()}
+        </p>
       </div>
     </Show>
   );

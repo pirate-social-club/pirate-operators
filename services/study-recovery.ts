@@ -76,7 +76,11 @@ export async function recoverStudyLessons(
           );
         const live = liveStudy(
           row.telegram
-            ? { ...ports, db: telegramLinkedDatabase(ports.db) }
+            ? {
+                ...ports,
+                db: telegramLinkedDatabase(ports.db),
+                coinReceipts: undefined,
+              }
             : ports,
           {
             account_id: row.account_id,

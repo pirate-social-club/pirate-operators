@@ -18,7 +18,11 @@ import {
   insist,
   object,
 } from "../../packages/community/common.ts";
-import { canonicalReceiptTransaction, isBlockHash } from "../../packages/community/canonical-transaction.ts";
+import {
+  canonicalReceiptTransaction,
+  isBlockHash,
+  isEarlyReceipt,
+} from "../../packages/community/canonical-transaction.ts";
 import { address } from "../../packages/community/manifest-core.ts";
 import {
   directoryV3Abi,
@@ -348,6 +352,56 @@ export async function pendingWeb2Activation(client: PublicClient, hash: Hex) {
   insist(original.number === receipt.blockNumber && original.hash === receipt.blockHash,
     "install_chain_reorganized", 503);
   return true;
+}
+
+/** Reads the live, closed, successful receipt for a draft's consumed
+ * registration transaction so provisional `"latest"` directory reads can narrow
+ * their log scan without trusting disk block fields. Returns undefined when no
+ * live closed receipt can be read (including transient lookup failures so the
+ * optional hint never stops an approval); throws on contradictory closed
+ * receipt evidence rather than discarding it. */
+export async function liveWeb2RegistrationAnchor(
+  client: PublicClient,
+  draft: LinuxWeb2Draft,
+): Promise<{ transactionHash: Hex; blockNumber: bigint; blockHash: Hex } | undefined> {
+  const op = draft.enrollment.operations.find(
+    (entry) =>
+      entry.kind === "registration" &&
+      entry.state === "consumed" &&
+      typeof entry.transactionHash === "string",
+  );
+  if (
+    !op?.transactionHash ||
+    !/^0x[0-9a-fA-F]{64}$/.test(op.transactionHash) ||
+    /^0x0+$/i.test(op.transactionHash)
+  ) {
+    return undefined;
+  }
+  const expectedHash = op.transactionHash.toLowerCase() as Hex;
+  let receipt: Awaited<ReturnType<PublicClient["getTransactionReceipt"]>>;
+  try {
+    receipt = await client.getTransactionReceipt({ hash: expectedHash });
+  } catch {
+    return undefined;
+  }
+  if (!receipt) return undefined;
+  const logs = Array.isArray(receipt.logs) ? receipt.logs : [];
+  if (isEarlyReceipt({ blockHash: receipt.blockHash, logs })) return undefined;
+  insist(
+    receipt.status === "success" &&
+      typeof receipt.blockNumber === "bigint" &&
+      receipt.blockNumber >= 0n &&
+      isBlockHash(receipt.blockHash) &&
+      typeof receipt.transactionHash === "string" &&
+      receipt.transactionHash.toLowerCase() === expectedHash,
+    "directory_registration_event_mismatch",
+    503,
+  );
+  return {
+    transactionHash: expectedHash,
+    blockNumber: receipt.blockNumber,
+    blockHash: receipt.blockHash.toLowerCase() as Hex,
+  };
 }
 
 /** Activation and publication use the same verified history as the installer.

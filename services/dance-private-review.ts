@@ -59,6 +59,12 @@ import {
   MEDIA_VERSION,
 } from "../packages/community-media/contracts.ts";
 import {
+  coinCompletionSource,
+  coinReceiptInsertStatement,
+  danceCoinReceipt,
+  type CoinReceiptHooks,
+} from "./community-coin.ts";
+import {
   MediaError,
   NO_LIMIT,
   PUBLIC_RETENTION_MS,
@@ -1455,6 +1461,7 @@ export class DancePrivateReviewService {
   private readonly communityId: Hex;
   private readonly now?: () => number;
   private readonly verdictPublisher?: DancePrivateVerdictPublisher;
+  private readonly coinReceipts?: CoinReceiptHooks;
   private readonly reconciler: DanceDecisionReconciler;
 
   constructor(input: {
@@ -1466,6 +1473,7 @@ export class DancePrivateReviewService {
     communityId: string;
     now?: () => number;
     verdictPublisher?: DancePrivateVerdictPublisher;
+    coinReceipts?: CoinReceiptHooks;
   }) {
     insist(
       input.session instanceof DancePrivateRequestSession,
@@ -1481,6 +1489,7 @@ export class DancePrivateReviewService {
     this.communityId = bytes32(input.communityId);
     this.now = input.now ?? input.catalogue.now;
     this.verdictPublisher = input.verdictPublisher;
+    this.coinReceipts = input.coinReceipts;
     this.reconciler = new DanceDecisionReconciler({
       db: this.db,
       store: this.store,
@@ -1564,6 +1573,11 @@ export class DancePrivateReviewService {
     );
     if (prior) {
       await this.observed(this.store.assert([...this.session.fences]));
+      if (this.coinReceipts?.enabled) {
+        this.coinReceipts.onSaved?.(
+          coinCompletionSource("dance", prior.reviewId),
+        );
+      }
       return prior;
     }
     if (showPubliclyIfPassed)
@@ -1791,6 +1805,9 @@ export class DancePrivateReviewService {
       },
     ];
 
+    const coinReceipt = this.coinReceipts?.enabled
+      ? danceCoinReceipt(this.communityId, actor.wallet, captureId, now, now)
+      : null;
     const statements = [
       this.store.stmt(
         `UPDATE community_media SET
@@ -1854,6 +1871,7 @@ export class DancePrivateReviewService {
         captureId,
       ),
       this.store.changed(),
+      ...(coinReceipt ? [coinReceiptInsertStatement(this.db, coinReceipt)] : []),
     ];
 
     try {
@@ -1868,13 +1886,17 @@ export class DancePrivateReviewService {
           requestHash,
         ),
       );
-      if (recovered) return recovered;
+      if (recovered) {
+        if (coinReceipt) this.coinReceipts?.onSaved?.(coinReceipt.source);
+        return recovered;
+      }
       throw error;
     }
     const receipt = await this.observed(
       this.store.receipt(this.communityId, actor.accountId, commandId, requestHash),
     );
     insist(receipt, "dance_outcome_unknown", 503);
+    if (coinReceipt) this.coinReceipts?.onSaved?.(coinReceipt.source);
     return receipt;
     } catch (error) {
       throw await classifyDanceGuardRefusal({
@@ -2694,6 +2716,8 @@ export class DancePrivateReviewService {
     verdictPublisher: DancePrivateVerdictPublisher;
     now?: () => number;
     current?: () => Promise<void>;
+    /** Live authority check before mutating or publishing an individual review. */
+    actionCurrent?: () => Promise<void>;
     limit?: number;
     afterReviewId?: string;
   }): Promise<{
@@ -2773,8 +2797,9 @@ export class DancePrivateReviewService {
       stage: "verdict" | "release";
       code: string;
     }> = [];
+    const liveCurrent = input.actionCurrent ?? input.current;
     for (const row of rows.results) {
-      await input.current?.();
+      await liveCurrent?.();
       let verdictOk = false;
       try {
         await reconciler.reconcileVerdictPublication(row.review_id);
@@ -2790,7 +2815,7 @@ export class DancePrivateReviewService {
         });
       }
       if (!verdictOk) continue;
-      await input.current?.();
+      await liveCurrent?.();
       try {
         await reconciler.reconcileVideoRelease(row.review_id);
         reconciled++;

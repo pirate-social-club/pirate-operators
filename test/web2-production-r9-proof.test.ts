@@ -182,8 +182,9 @@ test("setup pin lost reply reconciles original generation and never adds twice",
   const fixture = await custodyFixture();
   t.after(() => fixture.close());
   const accepted = new Map<string, Map<string, Uint8Array>>();
-  accepted.set("token-generation-1", new Map());
-  accepted.set("token-generation-2", new Map());
+  const bucket = new Map<string, Uint8Array>();
+  accepted.set("token-generation-1", bucket);
+  accepted.set("token-generation-2", bucket);
   let addCount = 0, dropNextAdd = true;
   const transport = async (request: Request) => {
     const url = new URL(request.url);
@@ -232,7 +233,7 @@ test("setup pin lost reply reconciles original generation and never adds twice",
   await pins.pin({ operationId, uri: prepared.uri, bytes, sha256: prepared.sha256 });
   const journal = await pins.journal(operationId);
   assert.equal(journal?.state, "confirmed");
-  assert.equal(journal?.generation, 1, "retry after rotation used the first durable dispatch generation");
+  assert.equal(journal?.generation, 2, "retry after same-bucket rotation reconciles under active generation");
   assert.equal(journal?.providerReceipt, null, "reconcile-only recovery does not fabricate the lost original receipt");
   assert.equal(addCount, 1, "an absent or lost reply never authorized a second non-idempotent add");
   const secondOperation = hashText("genuinely new setup commitment") as `0x${string}`;

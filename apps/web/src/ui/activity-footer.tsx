@@ -1,6 +1,7 @@
 import type { JSX } from "@solidjs/web";
 import { Show } from "solid-js";
 import { Button, cn } from "../design-system.ts";
+import { wordsAttrs } from "../live-status-locale.ts";
 
 export interface ActivityFooterProps {
   onPrimaryAction?: () => void;
@@ -57,6 +58,7 @@ export function ActivityFooter(props: ActivityFooterProps) {
             onPointerEnter={props.onPrimaryPointerEnter}
             size="lg"
             variant={props.primaryVariant ?? "default"}
+            {...wordsAttrs(props.primaryLabel ?? "")}
           >
             {props.primaryLabel}
           </Button>

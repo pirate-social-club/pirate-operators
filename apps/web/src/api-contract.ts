@@ -49,9 +49,15 @@ export interface CreatorConnectionView {
 }
 export interface CommunitySessionView {
   authenticated: true;
+  /** Present when the server verified full community configuration for this
+   * session; omitted on slow-chain/degraded or older servers so sign-in falls
+   * back to a full refresh. */
+  communityId?: string;
   authorId: string;
   mossAddress: string;
   csrf: string;
+  /** Session expiry time in Unix milliseconds. */
+  expiresAt?: number;
   /** Preserved for the deferred creator connection; the launch client ignores it. */
   creator: { evmAddress: string; verifiedAt: number } | null;
   /** Preserved for the deferred creator connection; the launch client ignores it. */
@@ -124,6 +130,8 @@ export interface CommunityCapabilities {
    * while they do not work and `rewards` is missing. Every reward action is still
    * checked by the server. */
   rewardsPage?: true;
+  /** Present only when the community coin is live and active on the site. */
+  coin?: CommunityCoinCapability;
   study?: boolean;
   /** Explicit private practice; login supplies no public publication grant. */
   studyRuntime?: "private-v5";
@@ -143,6 +151,96 @@ export interface CommunityCapabilities {
   policyVersion: string;
   /** Posting and prizes are off only until the chain confirms again. */
   waiting?: true;
+}
+export interface CommunityCoinCapability {
+  readonly name: string;
+  readonly symbol: string;
+  readonly pictureHash: string;
+  readonly dailyMin: number;
+  readonly dailyMax: number;
+  readonly streakEnabled: boolean;
+}
+export type CoinActivityKind = "study" | "karaoke" | "dance";
+export interface CoinCompletionResult {
+  readonly day: number;
+  readonly first: boolean;
+  readonly coins: number;
+  readonly bonus: number;
+  readonly total: number;
+  readonly streak: number;
+  readonly tomorrow: number;
+  readonly nextBonus: Readonly<{ day: number; coins: number }> | null;
+  readonly empty: boolean;
+  readonly week: readonly boolean[];
+  readonly coin: Readonly<{
+    name: string;
+    symbol: string;
+    pictureHash: string;
+  }>;
+}
+export type CoinCompletionStatusResponse =
+  | Readonly<{ status: "none" }>
+  | Readonly<{ status: "pending" }>
+  | Readonly<{ status: "confirmed"; result: CoinCompletionResult }>;
+export interface CoinWalletHistoryEntry {
+  readonly day: number;
+  readonly activity: CoinActivityKind;
+  readonly coins: number;
+  readonly bonus: number;
+  readonly ago: number;
+}
+export interface CoinWalletLiveSummary {
+  readonly address: string;
+  readonly rewards: string;
+  readonly name: string;
+  readonly symbol: string;
+  readonly pictureHash: string;
+  readonly launchedAt: number;
+  readonly perDay: number;
+  readonly streakEnabled: boolean;
+  readonly dailyMin: number;
+  readonly dailyMax: number;
+  readonly leastSwap: number;
+  readonly paused: boolean | null;
+  readonly deliveryPaused: boolean;
+}
+export type CoinWalletResponse =
+  | Readonly<{ live: false }>
+  | Readonly<{
+      live: true;
+      network: "test" | "main";
+      chainId: number;
+      coin: CoinWalletLiveSummary;
+      wallet: string;
+      checkedWallet: string | null;
+      scanned: boolean;
+      hasEarned: boolean;
+      streak: Readonly<{
+        days: number;
+        doneToday: boolean;
+        nextBonus: Readonly<{ day: number; coins: number }> | null;
+        week: readonly boolean[];
+      }>;
+      history: readonly CoinWalletHistoryEntry[];
+      coins: number | null;
+      coinWorthUsd: number | null;
+      usdm: string | null;
+      eth: string | null;
+      ethWorthUsd: number | null;
+      ready: Readonly<{
+        coins: number;
+        moreTomorrow: boolean;
+        reason: "ok" | "daily_cap" | "empty" | "paused";
+      }> | null;
+    }>;
+export interface CoinTransferEntry {
+  readonly txHash: string;
+  readonly blockNumber: string;
+  readonly to: string;
+  readonly coins: number;
+}
+export interface CoinTransfersResponse {
+  readonly transfers: readonly CoinTransferEntry[];
 }
 export interface PublicSongView {
   /** Public fields used by this client. The server validates the complete
@@ -172,11 +270,13 @@ export interface PublicSongView {
   transactionHash: string;
   lyricsText?: string;
   /** What names this song in Study and Dance, from its published manifest.
-   * `lyricRevision` is there when Study can open it. */
+   * `lyricRevision` is there when Study can open it; `study: false` when its
+   * lyrics have fewer than four Study lines. */
   practice?: {
     readonly chainId: number;
     readonly postsContract: string;
     readonly lyricRevision?: number;
+    readonly study?: false;
   };
 }
 export interface PublicLivePostView {

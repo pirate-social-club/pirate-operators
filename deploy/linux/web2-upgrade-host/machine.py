@@ -13,7 +13,7 @@ import subprocess
 import time
 
 from base import (
-    DOCKER, DOCKER_SOCKET, MAX, PYTHON, RECORDS, SETUP, UID, Stop, bounded, digest, give, plain_path, require, say, write,
+    DOCKER, DOCKER_SOCKET, MAX, PYTHON, RECORDS, RESTING, SETUP, UID, Stop, bounded, digest, give, plain_path, require, say, write,
 )
 from updates import Updates
 
@@ -24,16 +24,16 @@ LOGS = 3  # Of each action.
 class Machine:
     updates = Updates()
 
-    def __init__(self, site, release, command=(), repeat=None):
+    def __init__(self, site, release, command=(), repeat=None, continuing=False):
         """`release` is the digest of its shipment. `command` repeats the boot unit; `repeat` keeps the caller's options."""
-        self.id, self.release, self.command = site, release, command
+        self.id, self.release, self.command, self.continuing = site, release, command, continuing
         self.repeat_command = command if repeat is None else repeat
         self.state = RECORDS / site / release[:16]
         self.work = SETUP / site / "upgrades" / release[:16]
-        self.done, self.home, self.facts, self.locks, self.private = {}, "/", None, [], []
+        self.done, self.home, self.facts, self.locks, self.private, self.takeover = {}, "/", None, [], [], []
 
     # Records that only root can change.
-    def open(self):
+    def open(self, take_over=True):
         """Three locks. The first is never passed on, and only root can open its
         file, so nothing the service account does can release it while this
         process lives. The upgrade and rollback tools inherit the other two, which
@@ -46,16 +46,134 @@ class Machine:
         self.lock(self.state.parent / "lock", "upgrade_already_running", self.locks)
         self.lock(SETUP / self.id / "lock", "setup_or_backup_running", self.locks)
         self.own(self.state)
+        file = self.state / "steps.json"
+        self.done = json.loads(file.read_bytes()) if file.exists() else {}
+        self.require_current_generation(exact=(self.done.get("stage") in ("forward", "done")))
+        self.takeover = []
+        for other in self.state.parent.glob("*/steps.json"):
+            if other == file:
+                continue
+            row = json.loads(other.read_bytes())
+            stage = row.get("stage", "ready")
+            if stage in RESTING and not (stage == "ready" and row.get("stopped")):
+                continue
+            if take_over and stage == "forward" and self.can_take_over(row):
+                self.takeover.append((other, row))
+                continue
+            other_repeat = self.other_repeat(other.parent.name, row)
+            raise Stop("another_upgrade_is_unfinished", release=other.parent.name,
+                       next="Finish it first: repeat its command.", **({"repeat": other_repeat} if other_repeat else {}))
         # Host setup keeps SETUP/<id> for root (web2-host-setup-cli.py). Only
         # the first folder is made there. The service account makes all below it.
         give(self.work.parent)
         self.folder(self.work)
+
+    def other_repeat(self, prefix, row):
+        """The command that really repeats another unfinished upgrade, if known."""
+        cmd = row.get("command")
+        if isinstance(cmd, list) and cmd and all(isinstance(part, str) for part in cmd):
+            return shlex.join(["sudo", *cmd])
+        try:
+            text = self.read_unit(self.boot_unit())
+        except (Stop, OSError, AttributeError):
+            return None
+        for line in text.splitlines():
+            if line.startswith("ExecStart=") and prefix in line:
+                try:
+                    parts = [part for part in shlex.split(line.partition("=")[2]) if part != "--continue"]
+                except ValueError:
+                    return None
+                if parts:
+                    return shlex.join(["sudo", *parts])
+        return None
+
+    def retire_superseded(self):
+        """Close any stuck forward release durably once this release has armed itself."""
+        if not self.takeover:
+            return
+        self.retire_boot_unit()
+        for other, row in self.takeover:
+            write(other, json.dumps({**row, "stage": "superseded", "supersededBy": self.release}))
+        self.takeover = []
+
+    def retire_boot_unit(self):
+        pass
+
+    def check_takeover_current(self):
+        """Refuse if a forward release that this preparation saw has finished in between."""
+        for prefix in self.done.get("supersedes") or ():
+            path = self.state.parent / prefix / "steps.json"
+            if not path.exists():
+                continue
+            row = json.loads(path.read_bytes())
+            stage = row.get("stage", "ready")
+            if stage == "forward" or (stage == "superseded" and row.get("supersededBy") == self.release):
+                continue
+            self.done.pop("supersedes", None)
+            self.drop("facts")
+            self.save("attempt", self.attempt())
+            raise Stop("installed_site_changed",
+                       next="The earlier upgrade finished in between. Nothing was stopped. Repeat the command to prepare again.")
+
+    def completed_generation(self, binding):
+        """Generation named by web2-upgrade-completed.json, None if absent, -1 if unreadable."""
+        if not plain_path(binding):
+            return -1
+        done = Path(binding) / "web2-upgrade-completed.json"
+        if not self.present(done):
+            return None
+        try:
+            generation = json.loads(self.get(done)).get("generation")
+        except (Stop, ValueError, AttributeError):
+            return -1
+        return generation if type(generation) is int and generation >= 2 else -1
+
+    def past_journal(self, row):
+        """A prior upgrade whose completed record names its own next generation and whose journals are gone."""
+        facts = row.get("facts") or {}
+        binding, target = facts.get("bindingDirectory"), facts.get("nextGeneration")
+        if row.get("stage") not in ("forward", "done", "superseded") or not plain_path(binding) or type(target) is not int:
+            return False
+        plans = Path(binding)
+        done = plans / "web2-upgrade-completed.json"
+        if self.present(done, plans / "web2-upgrade-journal.json", plans / "web2-restore-journal.json") != [done]:
+            return False
+        return self.completed_generation(binding) == target
+
+    def can_take_over(self, row):
+        """Whether a stuck forward upgrade already wrote its new units and completed its generation."""
+        new = (row.get("plan") or {}).get("new")
+        units = (f"pirate-web2-{self.id}.service", f"pirate-web2-agent-{self.id}.service")
+        if not self.past_journal(row) or not isinstance(new, dict) or not all(isinstance(new.get(u), str) for u in units):
+            return False
+        try:
+            return all(self.read_unit(u) == new[u] for u in units)
+        except Stop:
+            return False
+
+    def after_upgrade(self, root):
+        """Whether a prior upgrade installed `root` and finished past its journal."""
         file = self.state / "steps.json"
-        self.done = json.loads(file.read_bytes()) if file.exists() else {}
         for other in self.state.parent.glob("*/steps.json"):
-            stage = json.loads(other.read_bytes()).get("stage", "ready")
-            require(other == file or stage in ("ready", "done", "rolled_back"), "another_upgrade_is_unfinished", release=other.parent.name,
-                    next="Finish it first: repeat its command.")
+            if other == file:
+                continue
+            row = json.loads(other.read_bytes())
+            if (row.get("place") or {}).get("root") == root and self.past_journal(row):
+                return True
+        return False
+
+    def require_current_generation(self, exact=False):
+        """Refuse if this record is superseded or belongs to an older generation than the site."""
+        require(self.stage() != "superseded", "upgrade_superseded", by=self.done.get("supersededBy"),
+                next="A newer release took over from this upgrade. Nothing was changed. Use the newer release.")
+        facts = self.done.get("facts") or {}
+        target = facts.get("nextGeneration")
+        if type(target) is not int:
+            return
+        present = self.completed_generation(facts.get("bindingDirectory"))
+        ok = (present == target) if exact else (target == 2 if present is None else target in (present, present + 1))
+        require(ok, "upgrade_generation_outdated", targetGeneration=target, installedGeneration=present,
+                next="This upgrade is for an older generation than the site runs now. Nothing was changed.")
 
     def own(self, *folders):
         """Root's own records. The service account cannot enter them."""
@@ -128,6 +246,13 @@ class Machine:
                 os.close(kept.pop())
 
     def save(self, name, value):
+        if self.command and "command" not in self.done:
+            self.done["command"] = list(self.command)
+        if name == "facts":
+            if self.takeover:
+                self.done["supersedes"] = [other.parent.name for other, _ in self.takeover]
+            else:
+                self.done.pop("supersedes", None)
         self.done[name] = value
         write(self.state / "steps.json", json.dumps(self.done))
         return value
