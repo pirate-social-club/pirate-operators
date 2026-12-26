@@ -54,8 +54,8 @@ test("6343 delayed settlement never extends the cutoff window or releases an acc
     await assert.rejects(f.claims.readIntent(b, pending.intent_id), /reward_credit_expired/);
     await assert.rejects(f.claims.intent(b), /reward_credit_expired/);
     assert.equal(f.openings(), 2);
-    await f.claims.expire();
-    await f.claims.expire();
+    await f.claims.expire(async () => f.now());
+    await f.claims.expire(async () => f.now());
     assert.equal((await f.claims.claim(a, "credit_000")).outcome, "accepted");
     assert.equal(await f.db.prepare("SELECT reserved_atomic FROM reward_inventory")
       .first<string>("reserved_atomic"), "250");
@@ -114,13 +114,13 @@ test("6343 a refused scan leaves the reserve and the last day alone; the share r
     const [open] = await f.store.credits(b.accountId);
     assert.equal(f.store.creditView(open, f.now()).claim.claim_by, deadline);
     f.setNow(deadline - 1);
-    await f.claims.expire();
+    await f.claims.expire(async () => f.now());
     assert.equal(await reserved(), "500");
     assert.equal(f.store.creditView(open, f.now()).claim.status, "unclaimed");
     assert.equal((await f.claims.claim(b, open.credit_id)).outcome, "verification_missing");
     f.setNow(deadline);
-    await f.claims.expire();
-    await f.claims.expire();
+    await f.claims.expire(async () => f.now());
+    await f.claims.expire(async () => f.now());
     // Only the accepted share is still owed.
     assert.equal(await reserved(), "250");
     assert.equal(f.store.creditView(open, f.now()).claim.status, "expired");
@@ -143,11 +143,48 @@ test("6343 a share an older release marked for a palm conflict stays held and st
     assert.equal((await f.claims.claim(b, "credit_001")).outcome, "subject_conflict");
     await assert.rejects(f.claims.intent(b), /reward_claim_not_available/);
     f.setNow(deadline);
-    await f.claims.expire();
-    await f.claims.expire();
+    await f.claims.expire(async () => f.now());
+    await f.claims.expire(async () => f.now());
     // Neither share was accepted, so both return.
     assert.equal(await reserved(), "0");
     await assert.rejects(f.claims.claim(b, "credit_001"), /reward_credit_expired/);
+  } finally {
+    await f.dispose();
+  }
+});
+
+test("6343 releaseExpired uses confirmed chain time, never later than server time, and releases nothing when unreadable", async () => {
+  const { f, deadline } = await settledPair();
+  try {
+    const reserved = () => f.db.prepare("SELECT reserved_atomic FROM reward_inventory")
+      .first<string>("reserved_atomic");
+    const releasedAt = () => f.db.prepare(
+      "SELECT json_extract(purchase_evidence,'$.releasedAt') AS released FROM reward_offers",
+    ).first<number | null>("released");
+
+    // Server clock ahead of the 30-day deadline while confirmed chain time is still behind.
+    f.setNow(deadline + 60_000);
+    await f.claims.expire(async () => deadline - 1);
+    assert.equal(await reserved(), "500");
+    assert.equal(await releasedAt(), null);
+
+    // Chain cannot be read (missing clock or throwing RPC): nothing is released.
+    await f.claims.expire();
+    await f.claims.expire(async () => { throw new Error("rpc_down"); });
+    assert.equal(await reserved(), "500");
+    assert.equal(await releasedAt(), null);
+
+    // Confirmed chain time ahead of the 30-day deadline while server clock is behind: never later than server's own.
+    f.setNow(deadline - 1);
+    await f.claims.expire(async () => deadline + 60_000);
+    assert.equal(await reserved(), "500");
+    assert.equal(await releasedAt(), null);
+
+    // Once both reach the deadline, release uses the smaller of confirmed time and server time.
+    f.setNow(deadline + 5_000);
+    await f.claims.expire(async () => deadline);
+    assert.equal(await reserved(), "0");
+    assert.equal(await releasedAt(), deadline);
   } finally {
     await f.dispose();
   }

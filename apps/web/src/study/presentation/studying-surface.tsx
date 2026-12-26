@@ -467,7 +467,9 @@ function primaryActionIcon(state: StudyingSurfaceState): JSX.Element {
 
 export function StudyingSurface(props: StudyingSurfaceProps) {
   const complete = () => props.state.kind === "complete";
-  const recordingBlocked = () => props.state.kind === "say_it_back" && props.state.phase === "blocked";
+  const recordingBlocked = () =>
+    props.state.kind === "say_it_back" &&
+    (props.state.phase === "blocked" || props.state.phase === "awaiting_result");
   // Unknown recordings are rendered by the route's ErrorState, never as a
   // disabled action inside the exercise surface.
   const primaryLabel = () => recordingBlocked()

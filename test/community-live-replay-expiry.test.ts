@@ -481,6 +481,10 @@ test("feed and scheduled cleanup honor the 72-hour cutoff for owned replay media
 
     // 1 ms before the 72-hour cutoff: replay is still in feed and playable, cleanup does not delete it.
     f.setNow(expired.replayUntilMs - 1);
+    const metaBefore = await f.call(`/api/public/live/${expired.postId}`);
+    assert.equal(metaBefore.status, 200);
+    assert.ok(metaBefore.headers.get("date"));
+    assert.equal(((await metaBefore.json()) as { broadcast: { replayRemainingMs: number } }).broadcast.replayRemainingMs, 1);
     const feedBefore = (await (await f.call("/api/feed")).json()) as {
       livePosts: Array<{ postId: string }>;
     };
@@ -514,8 +518,12 @@ test("feed and scheduled cleanup honor the 72-hour cutoff for owned replay media
     assert.ok(feedIds.includes(activePostId), "active live broadcast must remain in /api/feed");
     assert.ok(feedIds.includes(unexpiredPostId), "unexpired replay must remain in /api/feed");
 
-    assert.equal((await f.call(`/api/public/live/${expired.postId}`)).status, 200);
-    assert.equal((await f.call(`/api/public/live-post/${expired.slug}`)).status, 200);
+    const metaAtCutoff = await f.call(`/api/public/live/${expired.postId}`);
+    assert.equal(metaAtCutoff.status, 200);
+    assert.equal(((await metaAtCutoff.json()) as { broadcast: { replayRemainingMs: number } }).broadcast.replayRemainingMs, 0);
+    const slugMetaAtCutoff = await f.call(`/api/public/live-post/${expired.slug}`);
+    assert.equal(slugMetaAtCutoff.status, 200);
+    assert.equal(((await slugMetaAtCutoff.json()) as { broadcast: { replayRemainingMs: number } }).broadcast.replayRemainingMs, 0);
     assert.equal((await f.call(`/posts/${expired.slug}/`)).status, 200);
     const expiredMediaBefore = await f.call(`/api/public/live/${expired.postId}/segment-1.m4s`);
     assert.equal(expiredMediaBefore.status, 410);

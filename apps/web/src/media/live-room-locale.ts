@@ -35,9 +35,13 @@ function sizeText(locale: LocaleCode, bytes: number) {
 
 /** `startByMs`: when the paid storage gets too short for a start. A higher
  * storage price brings it forward, so the time is never given as exact. */
-export function noRoomToStart(locale: LocaleCode, full: { startByMs?: number; missingBytes?: number }) {
+export function noRoomToStart(
+  locale: LocaleCode,
+  full: { startByMs?: number; missingBytes?: number },
+  nowMs = Date.now(),
+) {
   const catalog = liveRoomCatalog(locale), { startByMs, missingBytes } = full;
-  const kept = startByMs === undefined || startByMs <= Date.now() ? catalog.kept : message(catalog, "keptUntil", {
+  const kept = startByMs === undefined || startByMs <= nowMs ? catalog.kept : message(catalog, "keptUntil", {
     time: new Date(startByMs).toLocaleString(locale === "ar" ? "ar" : [], {
       day: "numeric", month: "short", hour: "2-digit", minute: "2-digit",
     }),

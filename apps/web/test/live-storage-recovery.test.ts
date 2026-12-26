@@ -58,7 +58,7 @@ function fixture() {
   /** What the service was told, and how many requests the wallet had by then. */
   const told: [string, number][] = [];
   const state = {
-    allowance: 0n, mined: 0, batch: false as boolean | "unreadable", receipt: null as unknown, chain: "0x64", busy: false, fault: "",
+    allowance: 0n, mined: 0, batch: false as boolean | "unreadable", receipt: null as unknown, chain: "0x64", code: "0x" as unknown, busy: false, fault: "",
     /** What the network knows of a transaction, and the count of the final block. */
     known: null as unknown, final: 0, refuse: "",
     onRead: () => {},
@@ -106,7 +106,7 @@ function fixture() {
             case "eth_requestAccounts": return state.connect();
             case "eth_chainId": return state.chain;
             case "eth_accounts": return [payer];
-            case "eth_getCode": return "0x";
+            case "eth_getCode": return state.code;
             case "eth_call": {
               const { data } = params![0] as { data: string };
               if (data.startsWith("0xc81e25ab")) {
@@ -173,7 +173,9 @@ test("one lock covers approval and purchase, and a crash leaves a durable block"
 });
 
 test("a wallet prompt outliving its estimate can settle before the quote expires", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const timerStart = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: timerStart });
+  t.mock.method(performance, "now", () => Date.now() - timerStart);
   const { tab, state, sends, records } = fixture();
   const wallet = tab();
   estimate(await wallet.check(), "approve");
@@ -198,7 +200,9 @@ test("a wallet prompt outliving its estimate can settle before the quote expires
 });
 
 test("a wallet rejection after estimate expiry releases only this approval attempt", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const timerStart = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: timerStart });
+  t.mock.method(performance, "now", () => Date.now() - timerStart);
   const { tab, state, sends, records } = fixture();
   const wallet = tab();
   estimate(await wallet.check(), "approve");
@@ -213,7 +217,9 @@ test("a wallet rejection after estimate expiry releases only this approval attem
 });
 
 test("an approval left by an expired order is replaced once for the next order", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const timerStart = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: timerStart });
+  t.mock.method(performance, "now", () => Date.now() - timerStart);
   const { tab, state, data, records } = fixture();
   const original = review(), first = tab(original);
   await first.check();
@@ -462,7 +468,9 @@ test("a stored purchase receipt is checked and never authorizes another purchase
 });
 
 test("connect for a stored purchase allows 60 s for wallet unlock before and after quote expiry", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const timerStart = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: timerStart });
+  t.mock.method(performance, "now", () => Date.now() - timerStart);
   const { tab, state, records, sends } = fixture();
   records.set(slot, "buy:" + purchase);
   const delayedConnect = (delayMs: number) => {
@@ -613,7 +621,9 @@ for (const reload of [false, true])
   });
 
 test("an approval cancelled in the wallet ends the wait and is never sent again", async t => {
-  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: Date.now() });
+  const timerStart = Date.now();
+  t.mock.timers.enable({ apis: ["Date", "setTimeout"], now: timerStart });
+  t.mock.method(performance, "now", () => Date.now() - timerStart);
   for (const reload of [false, true]) {
     const { tab, state, sends } = fixture();
     const long = review();
@@ -670,6 +680,23 @@ test("a payment replaced in the wallet has failed only once a final block shows 
   // Without its number nobody can say so.
   records.delete(slot + ".number");
   assert.deepEqual(await tab().check(), sent);
+});
+
+test("connectForReceipt treats only proper non-empty hex code as a smart account and malformed replies as unavailable", async () => {
+  for (const [code, expected] of [
+    ["0x", "connected"],
+    ["0xef0100" + "ab".repeat(20), "not_eoa"],
+    [null, "unavailable"],
+    ["0x0", "unavailable"],
+    ["0x123", "unavailable"],
+    ["not-hex", "unavailable"],
+    ["", "unavailable"],
+  ] as const) {
+    const { tab, state, records } = fixture();
+    records.set(slot, "buy:" + purchase);
+    state.code = code;
+    assert.deepEqual(await tab().connect(), { state: expected }, String(code));
+  }
 });
 
 test("the service hears of a payment before the wallet does, and a refusal opens nothing", async () => {

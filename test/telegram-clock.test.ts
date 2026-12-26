@@ -98,7 +98,7 @@ async function fixture(t: TestContext, chain?: () => Promise<unknown>) {
     },
     kept: () => f.store.entries<TelegramTrialRecord>("trial:", 10_000)
       .filter(({ value }) => value.historyDeletedAt === null).length,
-    rows: () => f.store.entries("", 10_000).filter(({ key }) => /^(trial|outbox|update|speech-job|action):/.test(key)),
+    rows: () => f.store.entries("", 10_000).filter(({ key }) => /^(trial|trial-practice|outbox|update|speech-job|action):/.test(key)),
   };
 }
 

@@ -415,11 +415,12 @@ test("ready readback retains the original live Study upload across reload and re
   await port.loadLesson("song");
   await assert.rejects(port.submitAttempt(original), {
     details: {
-      reason_code: "study_provider_outcome_unknown",
-      next_action: "operator_review",
+      reason_code: "study_answer_checking",
+      next_action: "check_again",
     },
   });
   const held = await port.loadLesson("song");
+  assert.equal(held.spoken_submission?.state, "checking");
   assert.equal(
     held.spoken_submission?.session_item_id,
     originalAttempt.line.lineId,
@@ -435,36 +436,64 @@ test("ready readback retains the original live Study upload across reload and re
   assert.deepEqual([opens, uploads], [1, 1]);
 });
 
-test("ready and malformed assessed results are uncertainty, never provider refusal", () => {
+test("ready result is checking and malformed assessed result is uncertainty, never provider refusal", () => {
   const value = lesson();
-  for (const state of ["ready", "assessed"] as const)
-    assert.throws(
-      () =>
-        operatorStudyResult({ lesson: value, attempt: attempt(value, state) }),
-      {
-        details: {
-          reason_code: "study_provider_outcome_unknown",
-          next_action: "operator_review",
-        },
+  assert.throws(
+    () =>
+      operatorStudyResult({ lesson: value, attempt: attempt(value, "ready") }),
+    {
+      details: {
+        reason_code: "study_answer_checking",
+        next_action: "check_again",
       },
-    );
+    },
+  );
+  assert.throws(
+    () =>
+      operatorStudyResult({
+        lesson: value,
+        attempt: attempt(value, "assessed"),
+      }),
+    {
+      details: {
+        reason_code: "study_provider_outcome_unknown",
+        next_action: "operator_review",
+      },
+    },
+  );
 });
 
-test("a fresh adapter also holds an existing ready attempt across a full page reload", async () => {
+test("a fresh adapter holds an existing ready attempt as checking and refuses restart until grading ends", async () => {
   const value = lesson();
   value.current!.attempt = attempt(value, "ready");
-  let opens = 0;
+  let opens = 0,
+    restarts = 0;
   const port = createOperatorStudyingClient({
     ...client(value),
     open: async () => {
       opens++;
       throw new Error("must not replace existing ready upload");
     },
+    restart: async () => {
+      restarts++;
+      throw new Error("must not abandon while answer is being checked");
+    },
   });
   const payload = await port.loadLesson("song");
-  assert.equal(payload.spoken_submission?.state, "provider_outcome_unknown");
-  await assert.rejects(port.submitAttempt(input(value)));
-  assert.equal(opens, 0);
+  assert.equal(payload.spoken_submission?.state, "checking");
+  await assert.rejects(port.submitAttempt(input(value)), {
+    details: {
+      reason_code: "study_answer_checking",
+      next_action: "check_again",
+    },
+  });
+  await assert.rejects(port.restartLesson!(), {
+    details: {
+      reason_code: "study_answer_checking",
+      next_action: "check_again",
+    },
+  });
+  assert.deepEqual([opens, restarts], [0, 0]);
 });
 
 // A reservation request that never left the browser sent no audio, so nothing
@@ -652,11 +681,11 @@ test("a reservation whose answer was lost is still held when the read-back shows
   );
   assert.notEqual(first?.message, "Couldn’t save. Try again.");
   const reread = await port.loadLesson("song");
-  assert.equal(reread.spoken_submission?.state, "provider_outcome_unknown");
+  assert.equal(reread.spoken_submission?.state, "checking");
   await assert.rejects(port.submitAttempt(input(initial)), {
     details: {
-      reason_code: "study_provider_outcome_unknown",
-      next_action: "operator_review",
+      reason_code: "study_answer_checking",
+      next_action: "check_again",
     },
   });
   assert.deepEqual([opens, uploads], [1, 0]);

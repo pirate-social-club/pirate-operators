@@ -134,6 +134,7 @@ export interface LiveBroadcastFlowProps {
   readonly onClose: () => void;
   readonly onSignIn?: () => void;
   readonly sessionExpiresAt?: number;
+  readonly sessionExpiresMono?: number;
   readonly onGoLive?: (broadcast: LiveBroadcastView) => void;
   /** Recovered setup for the same owner/browser session. */
   readonly initialSetup?: LiveSetupView;
@@ -488,9 +489,13 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
       if (!unwanted()) setStall(cameraStall(words, locale, failure));
     }
   };
-  const sessionExpiring = () =>
-    props.sessionExpiresAt !== undefined && Boolean(props.onSignIn) && asked() &&
-    !previous() && !broadcast() && props.sessionExpiresAt - Date.now() < LIVE_MIN_SESSION_MS;
+  const sessionExpiring = () => {
+    if (!props.onSignIn || !asked() || previous() || broadcast()) return false;
+    if (props.sessionExpiresMono !== undefined)
+      return props.sessionExpiresMono - performance.now() < LIVE_MIN_SESSION_MS;
+    return props.sessionExpiresAt !== undefined &&
+      props.sessionExpiresAt - (ports.now?.() ?? Date.now()) < LIVE_MIN_SESSION_MS;
+  };
   createEffect(() => naming() || sessionExpiring(), (wait) => {
     if (!wait) return void openPreview();
     // Also when a live that could be resumed has ended meanwhile.
@@ -866,7 +871,7 @@ export function LiveBroadcastFlow(props: LiveBroadcastFlowProps) {
         : prior
           ? resumeRefused(failure, resumed)
           : failure instanceof LiveDiskFull
-          ? noRoomToStart(liveStatusLocale(), failure)
+          ? noRoomToStart(liveStatusLocale(), failure, ports.now?.())
           : { title: "Couldn’t go live", tone: "failed", line: "Try again in a moment." });
       if (!broadcast()) void refreshActive();
     }

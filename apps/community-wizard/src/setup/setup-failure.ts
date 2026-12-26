@@ -209,11 +209,30 @@ const AR_OWNER_STOPPED: Record<string, string> = {
   community_return_keys_in_use: "لا يزال الخادم القديم يعمل ويرسل معاملات بمفاتيح المجتمع. لا تحاول قبل أن يتلفه المسؤول، ثم انتظر خمس دقائق.",
   community_return_address_unread: "تعذّر البحث عن عنوان المجتمع. حاول مرة أخرى بعد دقيقة.",
   community_return_other_release: "يعمل هذا الخادم بإصدار مختلف عن الخادم المفقود. لم يتغيّر شيء. توقّف واسأل المسؤول.",
+  web2_telegram_not_connected: "لا يوجد بوت تيليجرام متّصل.",
   pilot_notice_required: "اقبل الإشعار أولاً.",
   invalid_invite: "أدخل رمز الدعوة كاملاً.",
   hosted_invitation_refused: "لم يعمل رمز الدعوة. تحقّق منه وأدخله مرة أخرى.",
   invalid_community_image: "تعذّر حفظ الصورة. اختر صورة أخرى أو أزلها وتابع.",
 };
+
+const OTHER_RELEASE_COMMITS = /^This server runs release ([a-f0-9]{40}|unknown), not the lost server[’']s ([a-f0-9]{40}|unknown)\./;
+const OTHER_RELEASE_NOTE = /^This server runs release ([a-f0-9]{40}|unknown), and the copy[’']s release note is (missing|damaged)\./;
+
+function arabicOtherRelease(raw?: string): string {
+  if (raw) {
+    const commits = OTHER_RELEASE_COMMITS.exec(raw);
+    if (commits) {
+      return `يعمل هذا الخادم بالإصدار ${commits[1]} وليس إصدار الخادم المفقود ${commits[2]}. لم يتغيّر شيء. توقّف واسأل المسؤول.`;
+    }
+    const note = OTHER_RELEASE_NOTE.exec(raw);
+    if (note) {
+      const state = note[2] === "missing" ? "مفقودة" : "تالفة";
+      return `يعمل هذا الخادم بالإصدار ${note[1]}، وملاحظة إصدار النسخة ${state}. لم يتغيّر شيء. توقّف واسأل المسؤول.`;
+    }
+  }
+  return AR_OWNER_STOPPED.community_return_other_release!;
+}
 
 export function serverStoppedMessage(code: string, arabic = false): string {
   return arabic
@@ -237,9 +256,11 @@ export function stoppedStatusPresentation(input: {
       detail =
         (code === "pin_provider_unavailable" && raw?.includes("bucket is full")
           ? AR_BUCKET_FULL
-          : raw === "Waiting for network confirmation."
-            ? AR_WAITING_NETWORK
-            : AR_OWNER_STOPPED[code]) ??
+          : code === "community_return_other_release"
+            ? arabicOtherRelease(raw)
+            : raw === "Waiting for network confirmation."
+              ? AR_WAITING_NETWORK
+              : AR_OWNER_STOPPED[code]) ??
         serverStoppedMessage(code, true);
     } else {
       detail =

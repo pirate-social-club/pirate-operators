@@ -58,6 +58,8 @@ export interface CommunitySessionView {
   csrf: string;
   /** Session expiry time in Unix milliseconds. */
   expiresAt?: number;
+  /** Remaining session lifetime in milliseconds, measured on the server. */
+  expiresInMs?: number;
   /** Preserved for the deferred creator connection; the launch client ignores it. */
   creator: { evmAddress: string; verifiedAt: number } | null;
   /** Preserved for the deferred creator connection; the launch client ignores it. */

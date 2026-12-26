@@ -26,6 +26,7 @@ import {
   type StudyingRecorder,
 } from "./studying-route-model";
 import {
+  checkingAnswerWords,
   closedLessonWords,
   lessonIsClosed,
   songGoneWords,
@@ -94,16 +95,22 @@ function initialSurface(payload: StudyingLessonPayload): StudyingSurfaceState {
     });
   const surface = exerciseSurface(first);
   const blocked = payload.spoken_submission;
-  return surface.kind === "say_it_back" &&
-    blocked?.state === "provider_outcome_unknown" &&
+  if (
+    surface.kind === "say_it_back" &&
+    blocked &&
     blocked.session_item_id === surface.exercise.id &&
     blocked.attempt_number === surface.attemptNumber
-    ? {
+  ) {
+    if (blocked.state === "checking")
+      return { ...surface, phase: "awaiting_result" };
+    if (blocked.state === "provider_outcome_unknown")
+      return {
         ...surface,
         phase: "blocked",
         submitError: STUDY_PROVIDER_REVIEW_MESSAGE,
-      }
-    : surface;
+      };
+  }
+  return surface;
 }
 
 function LoadedStudyingLesson(
@@ -328,16 +335,22 @@ function LoadedStudyingLesson(
             surface: {
               ...surface,
               phase:
-                recordingFailure === "provider_unknown" ? "blocked" : "idle",
+                recordingFailure === "checking"
+                  ? "awaiting_result"
+                  : recordingFailure === "provider_unknown"
+                    ? "blocked"
+                    : "idle",
               submitError:
-                recordingFailure === "provider_unknown"
-                  ? STUDY_PROVIDER_REVIEW_MESSAGE
-                  : recordingFailure === "too_short"
-                    ? STUDY_SHORT_RECORDING_MESSAGE
-                    : errorMessage(
-                        rejection,
-                        "Couldn’t check that. Record it again.",
-                      ),
+                recordingFailure === "checking"
+                  ? undefined
+                  : recordingFailure === "provider_unknown"
+                    ? STUDY_PROVIDER_REVIEW_MESSAGE
+                    : recordingFailure === "too_short"
+                      ? STUDY_SHORT_RECORDING_MESSAGE
+                      : errorMessage(
+                          rejection,
+                          "Couldn’t check that. Record it again.",
+                        ),
             },
           }));
           return;
@@ -616,62 +629,94 @@ function LoadedStudyingLesson(
       : undefined;
   };
 
+  const answerBeingChecked = () => {
+    const surface = lesson().surface;
+    return surface.kind === "say_it_back" && surface.phase === "awaiting_result";
+  };
+
   const recordingUnknown = () => {
     const surface = lesson().surface;
     return surface.kind === "say_it_back" && surface.phase === "blocked";
   };
 
+  const checkingWords = () => checkingAnswerWords();
+
   return (
     <>
       <Show
-        when={recordingUnknown()}
+        when={answerBeingChecked()}
         fallback={
           <Show
-            when={completed()}
+            when={recordingUnknown()}
             fallback={
-              <StudyingSurface
-                lessonProgress={lessonProgressOf(lesson())}
-                onExit={props.onExit}
-                onKaraoke={props.onKaraoke}
-                onOptionSelect={handleOptionSelect}
-                onPrimaryAction={handlePrimaryAction}
-                onStudyAgain={props.onStudyAgain}
-                rewardLabel={props.payload.reward_label}
-                rewardSlot={
-                  <>
-                    <Show when={props.restartError}>
-                      <Type
-                        as="p"
-                        class="text-destructive-text"
-                        role="alert"
-                        variant="caption"
-                      >
-                        {props.restartError}
-                      </Type>
-                    </Show>
-                    {props.rewardSlot}
-                  </>
+              <Show
+                when={completed()}
+                fallback={
+                  <StudyingSurface
+                    lessonProgress={lessonProgressOf(lesson())}
+                    onExit={props.onExit}
+                    onKaraoke={props.onKaraoke}
+                    onOptionSelect={handleOptionSelect}
+                    onPrimaryAction={handlePrimaryAction}
+                    onStudyAgain={props.onStudyAgain}
+                    rewardLabel={props.payload.reward_label}
+                    rewardSlot={
+                      <>
+                        <Show when={props.restartError}>
+                          <Type
+                            as="p"
+                            class="text-destructive-text"
+                            role="alert"
+                            variant="caption"
+                          >
+                            {props.restartError}
+                          </Type>
+                        </Show>
+                        {props.rewardSlot}
+                      </>
+                    }
+                    state={lesson().surface}
+                  />
                 }
-                state={lesson().surface}
-              />
+              >
+                {(result) =>
+                  props.renderComplete!(result(), {
+                    studyAgain: () => props.onStudyAgain?.(),
+                    get restartError() {
+                      return props.restartError;
+                    },
+                  })
+                }
+              </Show>
             }
           >
-            {(result) =>
-              props.renderComplete!(result(), {
-                studyAgain: () => props.onStudyAgain?.(),
-                get restartError() {
-                  return props.restartError;
-                },
-              })
-            }
+            <ActivityStatusShell
+              title="Couldn’t load your result"
+              description={STUDY_PROVIDER_REVIEW_MESSAGE}
+              tone="blocked"
+              error
+              exitIcon="close"
+              exitLabel="Exit study"
+              onExit={props.onExit}
+              progressMax={lessonProgressOf(lesson()).totalCount}
+              progressValue={lessonProgressOf(lesson()).resolvedCount}
+              progressTone="success"
+              rewardLabel={props.payload.reward_label}
+              rewardPresentation="badge"
+              primaryAction={
+                props.onStudyAgain
+                  ? { label: "New lesson", onClick: props.onStudyAgain }
+                  : undefined
+              }
+              notice={props.restartError}
+            />
           </Show>
         }
       >
         <ActivityStatusShell
-          title="Couldn’t load your result"
-          description={STUDY_PROVIDER_REVIEW_MESSAGE}
-          tone="blocked"
-          error
+          title={checkingWords().title}
+          description={checkingWords().page}
+          tone="waiting"
           exitIcon="close"
           exitLabel="Exit study"
           onExit={props.onExit}
@@ -680,12 +725,10 @@ function LoadedStudyingLesson(
           progressTone="success"
           rewardLabel={props.payload.reward_label}
           rewardPresentation="badge"
-          primaryAction={
-            props.onStudyAgain
-              ? { label: "New lesson", onClick: props.onStudyAgain }
-              : undefined
-          }
-          notice={props.restartError}
+          primaryAction={{
+            label: checkingWords().action,
+            onClick: props.onReload,
+          }}
         />
       </Show>
     </>

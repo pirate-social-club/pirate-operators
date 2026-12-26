@@ -21,6 +21,7 @@ import { ErrorState } from "../ui/error-state.tsx";
 import type { PublicLiveBroadcastView } from "../../../../packages/community/live.ts";
 import { readPublicLiveBroadcast, readPublicLivePostBySlug } from "./live-client.ts";
 import { clock } from "./live-clock.ts";
+import { remainingFrom } from "./live-site-time.ts";
 import { ReplayLine, WatchMenu, type WatchMenuRow } from "./live-watch-parts.tsx";
 
 // The drawn icons.
@@ -117,7 +118,7 @@ export function LiveWatchPage(props: {
   let frameCallback = 0;
   let attachAttempt = 0;
   let playbackFailures = 0;
-  let nextAutoReattachAtMs = 0;
+  let nextAutoReattachAtMono = 0;
   let focusRetryOnUnavailable = false;
   let viewerPaused = false;
   let pausedAtMs = Number.NEGATIVE_INFINITY;
@@ -134,7 +135,7 @@ export function LiveWatchPage(props: {
     // back off to 10 s and 30 s until a picture arrives or Try again runs.
     const delayMs =
       playbackFailures === 1 ? 0 : playbackFailures === 2 ? 10_000 : 30_000;
-    nextAutoReattachAtMs = delayMs > 0 ? Date.now() + delayMs : 0;
+    nextAutoReattachAtMono = delayMs > 0 ? performance.now() + delayMs : 0;
     setState("unavailable");
   };
 
@@ -156,7 +157,7 @@ export function LiveWatchPage(props: {
       const previousPostId = broadcast()?.postId;
       if (previousPostId && previousPostId !== current.postId) {
         playbackFailures = 0;
-        nextAutoReattachAtMs = 0;
+        nextAutoReattachAtMono = 0;
         attachAttempt = 0;
         focusRetryOnUnavailable = false;
         viewerPaused = false;
@@ -165,15 +166,18 @@ export function LiveWatchPage(props: {
       }
       if (current.state === "live") setSawLive(true);
       setBroadcast(current);
+      const replayLeft = current.state === "ended"
+        ? remainingFrom(current, current.replayRemainingMs, current.replayUntilMs)
+        : undefined;
       const nextState =
-        current.state === "ended" && Date.now() >= current.replayUntilMs
+        current.state === "ended" && replayLeft !== undefined && replayLeft <= 0
           ? "expired"
           : current.replayPending ? "preparing" : "ready";
       if (
         nextState === "ready" &&
         !explicit &&
         state() === "unavailable" &&
-        Date.now() < nextAutoReattachAtMs
+        performance.now() < nextAutoReattachAtMono
       ) {
         return;
       }
@@ -202,7 +206,7 @@ export function LiveWatchPage(props: {
     if (disposed) return;
     attachAttempt = 0;
     playbackFailures = 0;
-    nextAutoReattachAtMs = 0;
+    nextAutoReattachAtMono = 0;
     focusRetryOnUnavailable = true;
     viewerPaused = false;
     setState("loading");
@@ -271,7 +275,7 @@ export function LiveWatchPage(props: {
     const next: { firstPictureMs?: number; cameraDelayMs?: number } = {};
     if (video.readyState >= HTMLMediaElement.HAVE_CURRENT_DATA) {
       playbackFailures = 0;
-      nextAutoReattachAtMs = 0;
+      nextAutoReattachAtMono = 0;
       focusRetryOnUnavailable = false;
       if (current.firstPictureMs === undefined)
         next.firstPictureMs = nowMs - openedAtMs;

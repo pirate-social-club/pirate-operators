@@ -7,7 +7,7 @@
 // thing counts once, and both end by themselves: a host is never held for good.
 import { CommunityError, hashJson, insist } from "../packages/community/common.ts";
 import { LIVE_LAST_MOMENT_MS } from "../packages/community/live.ts";
-import { minRemainingSeconds, quotedBlocks } from "./community-live-receipt.ts";
+import { minRemainingSeconds } from "./community-live-receipt.ts";
 
 /** After the price ends, for a request that is still open in the wallet. */
 const OPENED_MS = 10 * 60_000;
@@ -15,7 +15,9 @@ const OPENED_MS = 10 * 60_000;
 const SENT_MS = 30 * 60_000;
 /** A hash reported later than this after the price ended holds nobody. */
 const LOOK_BACK_MS = 24 * 3_600_000;
-const BLOCK_MS = 5_000;
+/** Safety margin subtracted from what a second storage really has left on Bee,
+ * so the page never promises a start date that a price rise could cut short. */
+export const SECOND_STORAGE_MARGIN_MS = 12 * 3_600_000;
 
 type Env = { DB: D1Database; MEDIA: R2Bucket };
 export type HostOrders = { communityId: string; accountId: string; hostWallet: string; owner: string };
@@ -92,26 +94,29 @@ export function requireNoneOnItsWay({ heldUntilMs }: { heldUntilMs?: number }) {
 
 /**
  * When two payments arrived, each pays for a live of its own, the oldest first.
- * `own` is true when the asked order is the one that has to wait. The time is
- * the last start that leaves enough storage for a replay at the price then paid,
- * counted from the block of the payment. A later price moves it a little.
+ * `own` is true when the asked order is the one that has to wait. The cutoff
+ * comes from what the target storage really has left on Bee (`fundedUntilMs`),
+ * minus the required replay reserve and a safety margin, so the page never
+ * promises more than a start will accept.
  */
 export async function secondStorage(
   env: Env, host: HostOrders, order: string, released: readonly string[], forHost: boolean, now: number,
+  measure: (setupId: string, order: string) => Promise<number | null>,
 ): Promise<{ own: boolean; untilMs: number } | undefined> {
-  const { results } = await env.DB.prepare(`SELECT nonce, height, first_block, expires_ms FROM live_paid_orders o
+  const { results } = await env.DB.prepare(`SELECT setup_id, nonce FROM live_paid_orders o
     WHERE ${scope} AND tx IS NOT NULL AND NOT EXISTS (SELECT 1 FROM live_broadcasts b
       WHERE b.community_id=o.community_id AND b.setup_id=o.setup_id AND b.admission_state<>'unpublished')
     ORDER BY expires_ms, setup_id`)
-    .bind(...values(host)).all<{ nonce: string; height: number; first_block: number; expires_ms: number }>();
-  const paid = results.filter(row => !released.includes(row.nonce)).map(row => ({
-    order: row.nonce,
-    // The quote was read ten minutes before it ends, one block before the first.
-    untilMs: row.expires_ms - 600_000 + (row.height - row.first_block + 1) * BLOCK_MS +
-      Number(quotedBlocks) * BLOCK_MS - minRemainingSeconds * 1000,
-  })).filter(row => row.untilMs > now);
-  const at = paid.findIndex(row => row.order === order);
+    .bind(...values(host)).all<{ setup_id: string; nonce: string }>();
+  const paid = results.filter(row => !released.includes(row.nonce));
+  const at = paid.findIndex(row => row.nonce === order);
   if (at < 0 || paid.length < 2) return;
   const own = !forHost && at > 0;
-  return { own, untilMs: paid[own ? at : at === 0 ? 1 : 0]!.untilMs };
+  const target = paid[own ? at : at === 0 ? 1 : 0]!;
+  const fundedUntilMs = await measure(target.setup_id, target.nonce).catch(() => null);
+  if (fundedUntilMs === null || !Number.isSafeInteger(fundedUntilMs)) return;
+  const startLimitMs = fundedUntilMs - minRemainingSeconds * 1000;
+  const safeMs = startLimitMs - SECOND_STORAGE_MARGIN_MS;
+  const untilMs = safeMs > now ? Math.floor(safeMs / 60_000) * 60_000 : Math.min(startLimitMs, now);
+  return { own, untilMs };
 }
