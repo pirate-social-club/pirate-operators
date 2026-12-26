@@ -510,7 +510,10 @@ async function startSignedWireServer(options: {
   nowSeconds: number;
   rrsets: Map<string, { name: string; type: number; ttl: number; rdatas: Uint8Array[] }>;
   faults?: WireServerFaults;
+  ipv6?: boolean;
+  aaaaDenial?: { owner: string; nsec?: Uint8Array };
 }) {
+  const host = options.ipv6 ? "::1" : "127.0.0.1";
   const faults: WireServerFaults = { ...(options.faults ?? {}) };
   const queried: Array<{ name: string; type: number }> = [];
 
@@ -529,6 +532,18 @@ async function startSignedWireServer(options: {
     header.writeUInt16BE(respFlags, 2);
     header.writeUInt16BE(1, 4);
     if (!entry) {
+      const denial = options.aaaaDenial;
+      if (q.qtype === DNS_TYPE_CODES.AAAA && denial?.owner === q.qname && denial.nsec) {
+        const sig = signRrset({
+          ownerName: q.qname, rrtype: 47, ttl: 300, rdatas: [denial.nsec], zone: options.zone,
+          keyTag: options.key.keyTag, signingKey: options.key.signingKey,
+          inception: options.nowSeconds - 7200, expiration: options.nowSeconds + 86400,
+          tamper: faults.tamperRrsigType === 47,
+        });
+        header.writeUInt16BE(2, 8);
+        return Buffer.concat([header, q.questionBytes, encodeWireRr(q.qname, 47, 300, denial.nsec),
+          encodeWireRr(q.qname, DNS_TYPE_CODES.RRSIG, 300, sig)]);
+      }
       header.writeUInt16BE(0, 6);
       return Buffer.concat([header, q.questionBytes]);
     }
@@ -580,15 +595,15 @@ async function startSignedWireServer(options: {
       });
     });
 
-    await new Promise<void>((resolve) => tcpServer.listen(0, "127.0.0.1", () => resolve()));
+    await new Promise<void>((resolve) => tcpServer.listen(0, host, () => resolve()));
     const addr = tcpServer.address();
     assert.ok(addr && typeof addr !== "string");
     port = addr.port;
 
-    udpSocket = dgram.createSocket("udp4");
+    udpSocket = dgram.createSocket(options.ipv6 ? "udp6" : "udp4");
     const bound = await new Promise<boolean>((resolve) => {
       udpSocket.once("error", () => resolve(false));
-      udpSocket.bind(port, "127.0.0.1", () => resolve(true));
+      udpSocket.bind(port, host, () => resolve(true));
     });
     if (bound) {
       udpSocket.on("message", (msg, rinfo) => {
@@ -602,7 +617,7 @@ async function startSignedWireServer(options: {
   }
 
   return {
-    host: "127.0.0.1",
+    host,
     port,
     faults,
     queried,
@@ -2451,7 +2466,9 @@ test("registrar Handshake readback requires fresh independent delegation and the
 
   const signing = makeDnssecP256Key();
   const ds = computeDsFromDnskey(zone, signing.dnskey, 2);
-  const records = [{ type: "NS", ns }, { type: "DS", ...ds }];
+  const records: import("../packages/community-names/hns-custody-verifier.ts").HsdResource["records"] = [
+    { type: "NS", ns }, { type: "DS", ...ds },
+  ];
   const rrsets = new Map<string, { name: string; type: number; ttl: number; rdatas: Uint8Array[] }>();
   function put(name: string, type: number, data: Uint8Array) {
     rrsets.set(name + "|" + type, { name, type, ttl: 300, rdatas: [data] });
@@ -2465,7 +2482,9 @@ test("registrar Handshake readback requires fresh independent delegation and the
   const owner = "_443._tcp." + hostname + ".";
   put(owner, types.TLSA, encodeTlsaRdata(3, 1, 1, pin));
   const nowSeconds = Math.floor(Date.now() / 1000);
-  const dns = await startSignedWireServer({ zone, key: signing, nowSeconds, rrsets });
+  const aaaaDenial: { owner: string; nsec?: Uint8Array } = { owner: hostname + "." };
+  const zoneOptions = { zone, key: signing, nowSeconds, rrsets, aaaaDenial };
+  const dns = await startSignedWireServer(zoneOptions);
   t.after(dns.close);
   const hash = "a".repeat(64);
   let time = nowSeconds;
@@ -2473,7 +2492,8 @@ test("registrar Handshake readback requires fresh independent delegation and the
   let tip = hash;
   const input: Parameters<typeof createHnsInstallationReader>[0] = {
     hostname, ipv4: "127.0.0.1", ipv6: "::1", spkiSha256: pin,
-    authority: { host: dns.host, port: dns.port },
+    authorities: [{ ns, host: dns.host, port: dns.port }],
+    candidateLeafPem: cert.toString(),
     nodeUrl: "https://node.invalid", maxHeaderAgeSeconds: 600,
     async rpc(_url, init) {
       const { method, params } = JSON.parse(String(init?.body));
@@ -2497,7 +2517,7 @@ test("registrar Handshake readback requires fresh independent delegation and the
       assert.equal(options.servername, hostname);
       assert.equal(options.port, 443);
       assert.ok(ports.has(options.host));
-      return connect({ ...options, port: ports.get(options.host)!, ca: cert });
+      return connect({ ...options, port: ports.get(options.host)! });
     },
   };
   const reader = createHnsInstallationReader(input);
@@ -2536,7 +2556,12 @@ test("registrar Handshake readback requires fresh independent delegation and the
   put(hostname + ".", types.A, encodeA("127.0.0.1"));
   const wrongPin = "c".repeat(64);
   put(owner, types.TLSA, encodeTlsaRdata(3, 1, 1, wrongPin));
-  await refused(createHnsInstallationReader({ ...input, spkiSha256: wrongPin }));
+  // Even a TLS connector that accepts the peer cannot substitute a different key.
+  await refused(createHnsInstallationReader({ ...input, candidateLeafPem: undefined, spkiSha256: wrongPin,
+    connectTls(options) {
+      return input.connectTls({ ...options, ca: cert.toString() });
+    },
+  }));
   put(owner, types.TLSA, encodeTlsaRdata(3, 1, 1, pin));
   assert.equal(requests.length, 0);
 
@@ -2568,6 +2593,49 @@ test("registrar Handshake readback requires fresh independent delegation and the
     return new Promise<never>(() => {});
   } });
   await refused((url, init) => stalled(url, { ...init, signal: controller.signal }));
+  // Glue describes the authority. Only the signed denial permits IPv4-only HTTPS.
+  records[0] = { type: "GLUE4", ns: "NS1.Example", address: dns.host };
+  const single = createHnsInstallationReader({ ...input, ipv6: undefined });
+  const before = requests.length;
+  await refused(single);
+  rrsets.delete(hostname + ".|" + types.AAAA);
+  await refused(single);
+  const denial = Buffer.concat([encodeName(ns), Buffer.from([0, 6, 0x40, 0, 0, 0, 0, 3])]);
+  aaaaDenial.nsec = Buffer.from(denial);
+  aaaaDenial.nsec[aaaaDenial.nsec.length - 3] = 8; // signed bitmap includes AAAA
+  await refused(single);
+  aaaaDenial.nsec = denial;
+  dns.faults.tamperRrsigType = 47;
+  await refused(single);
+  delete dns.faults.tamperRrsigType;
+  put(zone, types.NS, encodeName("other.example."));
+  await refused(single);
+  put(zone, types.NS, encodeName(ns));
+  assert.equal(requests.length, before);
+  await refused(createHnsInstallationReader({ ...input, ipv6: undefined, candidateLeafPem: undefined }));
+  assert.equal(requests.length, before);
+  await verify(single);
+  assert.equal(requests.length, before + 1);
+
+  records[0] = { type: "GLUE4", ns, address: "127.0.0.2" };
+  dns.clearQueried();
+  await refused(single);
+  assert.equal(dns.queried.length, 0);
+  records[0] = { type: "GLUE4", ns, address: dns.host };
+
+  // Both authorities must agree even though the site has only an A record.
+  const dns6 = await startSignedWireServer({ ...zoneOptions, ipv6: true });
+  t.after(dns6.close);
+  records.push({ type: "GLUE6", ns, address: "::1" });
+  await refused(single);
+  const both = createHnsInstallationReader({ ...input, ipv6: undefined,
+    authorities: [...input.authorities, { ns, host: dns6.host, port: dns6.port }],
+  });
+  await verify(both);
+  assert.equal(requests.length, before + 2);
+  dns6.faults.tamperRrsigType = types.NS;
+  await refused(both);
+  assert.equal(requests.length, before + 2);
   assert.equal(f.state.registrarSignatures, 0);
   assert.equal(f.state.sendCount, 0);
 });

@@ -1,17 +1,21 @@
 // Unwired registrar-side transport for verifyHostedInstallation only. No site
 // input configures the readers, expected endpoints, pin or network policy.
 import assert from "node:assert/strict";
+import { X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { request as httpRequest, type IncomingMessage } from "node:http";
 import { isIP } from "node:net";
 import type { TLSSocket } from "node:tls";
+import { canonicalizeIpAddress, verifyRrsetRrsig, type DnskeyRecord } from "../../packages/community-names/hns-ds-lifecycle.ts";
+import { normalizeFqdn } from "../../packages/community-names/pirate-zone-publisher.ts";
+import { decodeName } from "../../packages/community-names/v4-codec.ts";
 import type { HsdResource, HsdDsRecord } from "../../packages/community-names/hns-custody-verifier.ts";
 import {
   parseEntranceHostname, validateEntranceLeafCertificate, verifyEntranceDnssecChain,
   type ParsedEntranceHostname,
 } from "../../packages/community-names/hns-entrance-records.ts";
 import {
-  DNS_TYPE_CODES, queryDnsTcp, queryDnsUdp, type QueryDnsType,
+  DNS_TYPE_CODES, isValidDnsHostname, queryDnsTcp, queryDnsUdp, type DnsQueryResult, type QueryDnsType,
 } from "../../packages/community-names/hns-regtest-dns.ts";
 import { readTrustedHsdAnchor } from "./hns-custody-gather.ts";
 import type { HnsEntranceDnsAuthority } from "./hns-entrance-join.ts";
@@ -27,9 +31,10 @@ type ParentRequest = Readonly<{
 interface ReaderOptions {
   hostname: string;
   ipv4: string;
-  ipv6: string;
+  ipv6?: string;
+  candidateLeafPem?: string;
   spkiSha256: string;
-  authority: HnsEntranceDnsAuthority;
+  authorities: readonly (HnsEntranceDnsAuthority & { ns: string })[];
   nodeUrl: string;
   maxHeaderAgeSeconds: number;
   rpc: typeof fetch;
@@ -48,7 +53,7 @@ interface ReaderOptions {
   // Registrar-owned TLS connector, with the semantics of node:tls.connect.
   connectTls(options: {
     host: string; port: 443; servername: string; minVersion: "TLSv1.3";
-    rejectUnauthorized: true; signal: AbortSignal;
+    rejectUnauthorized: true; signal: AbortSignal; ca?: string;
   }): TLSSocket;
 }
 
@@ -94,24 +99,83 @@ async function delegation(opts: ReaderOptions, req: ParentRequest) {
   return snapshot;
 }
 
-// Keep only positive, exact-owner dual-stack delegations. The shared verifier
-// does not authenticate NODATA. Never treat an empty family as signed absence.
-async function readZone(opts: ReaderOptions, req: ParentRequest, name: ParsedEntranceHostname,
-  resource: HsdResource, query: typeof queryDnsUdp) {
+function nameserver(raw: unknown) {
+  assert(typeof raw === "string" && isValidDnsHostname(raw));
+  return normalizeFqdn(raw);
+}
+
+// Parent data can veto configured destinations, never add one. Every inline
+// glue address and every separate NS must be represented on the allowlist.
+function delegationRecords(opts: ReaderOptions, resource: HsdResource) {
   const parentDs: HsdDsRecord[] = [];
-  const nameservers: string[] = [];
+  const targets = new Set<string>();
   for (const record of resource.records) {
-    if (record.type === "DS") parentDs.push(record as HsdDsRecord);
-    else if (record.type === "NS" && typeof record.ns === "string") nameservers.push(record.ns.toLowerCase());
-    else assert.fail("unsupported_parent_record");
+    if (record.type === "DS") {
+      parentDs.push(record as HsdDsRecord);
+      continue;
+    }
+    assert(record.type === "NS" || record.type === "GLUE4" || record.type === "GLUE6");
+    assert("ns" in record);
+    const ns = nameserver(record.ns);
+    targets.add(ns);
+    if (record.type !== "NS") {
+      assert("address" in record);
+      const address = record.address;
+      assert(typeof address === "string" && !address.includes("%") &&
+        isIP(address) === (record.type === "GLUE4" ? 4 : 6));
+      assert(opts.authorities.some(a => a.ns === ns &&
+        canonicalizeIpAddress(a.host) === canonicalizeIpAddress(address)));
+    }
   }
-  assert(parentDs.length && nameservers.length);
+  assert(parentDs.length && targets.size);
+  assert.deepEqual(new Set(opts.authorities.map(a => a.ns)), targets);
+  return { parentDs, targets: [...targets].sort() };
+}
+
+// Narrow NSEC profile for an exact A-only owner. Require the complete window
+// zero bitmap for A, RRSIG and NSEC. No wildcard, NSEC3 or inferred absence.
+// Use only keys from the DS-authenticated DNSKEY RRset just verified below.
+function signedNoAaaa(req: ParentRequest, name: ParsedEntranceHostname,
+  dnskey: DnsQueryResult, aaaa: DnsQueryResult) {
+  const nsec = 47;
+  assert(aaaa.answers.length === 0 && aaaa.authorities.every(r =>
+    r.type === nsec || r.type === DNS_TYPE_CODES.RRSIG || r.type === DNS_TYPE_CODES.SOA));
+  const records = aaaa.authorities.filter(r => r.type === nsec);
+  assert(records.length === 1 && records[0]!.name === name.fqdn);
+  const rr = records[0]!;
+  const bitmap = Buffer.from([0, 6, 0x40, 0, 0, 0, 0, 3]);
+  const data = Buffer.from(rr.canonicalRdata);
+  assert(bitmap.equals(data.subarray(-bitmap.length)));
+  const next = decodeName(data.subarray(0, -bitmap.length));
+  assert(isValidDnsHostname(next) && (next === name.zone || next.endsWith("." + name.zone)));
+  const keys = dnskey.answers.filter(r => r.type === DNS_TYPE_CODES.DNSKEY)
+    .map(r => r.decoded as DnskeyRecord);
+  const signed = aaaa.authorities.some(r => {
+    const sig = r.decoded;
+    return r.name === name.fqdn && r.type === DNS_TYPE_CODES.RRSIG &&
+      sig && typeof sig === "object" && "typeCovered" in sig && sig.typeCovered === nsec &&
+      sig.labels === 2 && sig.originalTtl >= rr.ttl &&
+      req.issuedAtMs + Math.min(rr.ttl, r.ttl) * 1000 > req.deadlineMs &&
+      verifyRrsetRrsig({
+        ownerName: name.fqdn, rrtype: nsec, rrsetCanonicalRdatas: [data],
+        rrsig: sig, dnskeys: keys, expectedSignerZone: name.zone,
+        nowSeconds: Math.floor(current(req) / 1000), minMarginSeconds: 3600,
+      }).valid;
+  });
+  assert(signed);
+  return data.toString("hex");
+}
+
+async function readZone(opts: ReaderOptions, req: ParentRequest, name: ParsedEntranceHostname,
+  delegation: ReturnType<typeof delegationRecords>, authority: HnsEntranceDnsAuthority,
+  query: typeof queryDnsUdp) {
+  const { parentDs, targets } = delegation;
   const read = async (owner: string, type: QueryDnsType) => {
     const answer = await query({
-      ...opts.authority, name: owner, type, rd: false, dnssecOk: true,
+      host: authority.host, port: authority.port, name: owner, type, rd: false, dnssecOk: true,
       timeoutMs: req.deadlineMs - current(req),
     });
-    assert(!answer.tc && answer.answers.length);
+    assert(!answer.tc && (answer.answers.length || (type === "AAAA" && opts.ipv6 === undefined)));
     for (const rr of answer.answers) {
       assert(rr.name === owner && req.issuedAtMs + rr.ttl * 1000 > req.deadlineMs);
       if (rr.type === DNS_TYPE_CODES.RRSIG) {
@@ -130,22 +194,36 @@ async function readZone(opts: ReaderOptions, req: ParentRequest, name: ParsedEnt
   const responses = { dnskey, soa, ns, a, aaaa, tlsa };
   const proof = verifyEntranceDnssecChain({
     hostname: name.hostname, zone: name.zone, parentDs, responses,
-    expectedIpv4: [opts.ipv4], expectedIpv6: [opts.ipv6], expectedSpkiSha256: [opts.spkiSha256],
+    expectedIpv4: [opts.ipv4], expectedIpv6: opts.ipv6 ? [opts.ipv6] : [], expectedSpkiSha256: [opts.spkiSha256],
     nowSeconds: Math.floor(current(req) / 1000),
   });
   assert(proof.valid);
-  assert.deepEqual(ns.answers.filter(rr => rr.type === DNS_TYPE_CODES.NS).map(rr => rr.decoded).sort(),
-    nameservers.sort());
+  assert.deepEqual(ns.answers.filter(rr => rr.type === DNS_TYPE_CODES.NS)
+    .map(rr => nameserver(rr.decoded)).sort(), targets);
+  const denial = opts.ipv6 === undefined ? signedNoAaaa(req, name, dnskey, aaaa) : undefined;
   // Compare signed contents across transports, allowing wire order and
   // signature bytes to differ.
-  return Object.values(responses).map(answer => answer.answers
+  const contents = Object.values(responses).map(answer => answer.answers
     .filter(rr => rr.type !== DNS_TYPE_CODES.RRSIG)
     .map(rr => Buffer.from(rr.canonicalRdata).toString("hex")).sort());
+  return { contents, denial };
 }
 
 async function challenge(opts: ReaderOptions, req: ParentRequest, host: string, path: string) {
+  // For a non-public leaf, use only the single certificate whose SPKI
+  // matches the verified TLSA and local pin. Never install a CA bundle or
+  // disable TLS verification. Check the actual peer again before any GET.
+  const candidate = opts.candidateLeafPem === undefined ? undefined : new X509Certificate(opts.candidateLeafPem);
+  if (candidate) {
+    const nowMs = current(req);
+    const leaf = validateEntranceLeafCertificate({
+      cert: candidate, expectedHostname: req.hostname, nowMs, minRemainingValidityMs: req.deadlineMs - nowMs,
+    });
+    assert(leaf.spkiSha256 === opts.spkiSha256);
+  }
   current(req);
   const socket = opts.connectTls({
+    ...(candidate ? { ca: candidate.toString() } : {}),
     host, port: 443, servername: req.hostname, minVersion: "TLSv1.3",
     rejectUnauthorized: true, signal: req.signal,
   });
@@ -153,7 +231,7 @@ async function challenge(opts: ReaderOptions, req: ParentRequest, host: string, 
     await once(socket, "secureConnect");
     assert(socket.authorized && socket.getProtocol() === "TLSv1.3" && socket.remoteAddress === host);
     const cert = socket.getPeerX509Certificate();
-    assert(cert);
+    assert(cert && (!candidate || cert.raw.equals(candidate.raw)));
     const nowMs = current(req);
     const leaf = validateEntranceLeafCertificate({
       cert, expectedHostname: req.hostname, nowMs, minRemainingValidityMs: req.deadlineMs - nowMs,
@@ -201,15 +279,15 @@ async function challenge(opts: ReaderOptions, req: ParentRequest, host: string, 
 
 async function read(opts: ReaderOptions, name: ParsedEntranceHostname, req: ParentRequest, path: string) {
   const before = await delegation(opts, req);
-  const [udp, tcp] = await Promise.all([
-    readZone(opts, req, name, before.resource, queryDnsUdp),
-    readZone(opts, req, name, before.resource, queryDnsTcp),
-  ]);
-  assert.deepEqual(udp, tcp);
-  const [v4, v6] = await Promise.all([
-    challenge(opts, req, opts.ipv4, path), challenge(opts, req, opts.ipv6, path),
-  ]);
-  assert(v4.bytes.equals(v6.bytes));
+  const records = delegationRecords(opts, before.resource);
+  const views = await Promise.all(opts.authorities.flatMap(authority => [
+    readZone(opts, req, name, records, authority, queryDnsUdp),
+    readZone(opts, req, name, records, authority, queryDnsTcp),
+  ]));
+  for (const view of views) assert.deepEqual(view, views[0]);
+  const addresses = opts.ipv6 ? [opts.ipv4, opts.ipv6] : [opts.ipv4];
+  const [v4, v6] = await Promise.all(addresses.map(host => challenge(opts, req, host, path)));
+  if (v6) assert(v4.bytes.equals(v6.bytes));
   assert.deepEqual(await readParent(opts, req), before);
   current(req);
   // The existing registrar owns all configuration, proof, nonce, commitment
@@ -218,11 +296,16 @@ async function read(opts: ReaderOptions, name: ParsedEntranceHostname, req: Pare
 }
 
 export function createHnsInstallationReader(options: ReaderOptions): typeof fetch {
-  const opts = { ...options, authority: { ...options.authority } };
+  const authorities = options.authorities.map(({ ns, host, port }) => {
+    assert(isIP(host) && !host.includes("%"));
+    return { ns: nameserver(ns), host, port };
+  });
+  const opts = { ...options, authorities };
   const name = parseEntranceHostname(opts.hostname);
-  assert(name.hostname === opts.hostname && isIP(opts.authority.host));
+  assert(name.hostname === opts.hostname && authorities.length > 0);
+  assert(new URL(opts.nodeUrl).hostname.replace(/\.$/, "") !== name.hostname);
   assert(/^[0-9a-f]{64}$/.test(opts.spkiSha256));
-  assert(isIP(opts.ipv4) === 4 && isIP(opts.ipv6) === 6 && !opts.ipv6.includes("%"));
+  assert(isIP(opts.ipv4) === 4 && (opts.ipv6 === undefined || (isIP(opts.ipv6) === 6 && !opts.ipv6.includes("%"))));
   return async (input, init) => {
     assert(typeof input === "string" && init?.method === "GET" && init.cache === "no-store" &&
       init.redirect === "manual" && init.signal && !init.body);
