@@ -106,8 +106,8 @@ export interface CoinStorageHandle {
   readonly chainId: number;
   readonly communityId: Hex;
   readMeta(): CoinMeta;
-  readPoolAddress(): Address | null;
-  setPoolAddress(pool: Address): void;
+  readPoolAddress(rewards: Address): Address | null;
+  setPoolAddress(rewards: Address, pool: Address): void;
   setStepSkipped(skipped: boolean): void;
   setDeliveryPaused(paused: boolean): void;
   recordDelivery(summary: CoinDeliverySummary): void;
@@ -496,10 +496,10 @@ function createHandle(
     chainId,
     communityId,
     readMeta,
-    readPoolAddress(): Address | null {
+    readPoolAddress(rewards: Address): Address | null {
       const row = db
-        .prepare("select value from coin_meta_extra where key = 'coin_pool'")
-        .get() as unknown as { value: string } | undefined;
+        .prepare("select value from coin_meta_extra where key = ?")
+        .get("coin_pool:" + rewards.toLowerCase()) as unknown as { value: string } | undefined;
       if (
         row &&
         /^0x[0-9a-f]{40}$/.test(row.value) &&
@@ -509,7 +509,7 @@ function createHandle(
       }
       return null;
     },
-    setPoolAddress(pool: Address) {
+    setPoolAddress(rewards: Address, pool: Address) {
       const lower = pool.toLowerCase();
       insist(
         /^0x[0-9a-f]{40}$/.test(lower) &&
@@ -518,8 +518,8 @@ function createHandle(
         400,
       );
       db.prepare(
-        "insert into coin_meta_extra(key, value) values ('coin_pool', ?) on conflict (key) do update set value = excluded.value",
-      ).run(lower);
+        "insert into coin_meta_extra(key, value) values (?, ?) on conflict (key) do update set value = excluded.value",
+      ).run("coin_pool:" + rewards.toLowerCase(), lower);
     },
     setStepSkipped(skipped: boolean) {
       db.prepare("update meta set step_skipped = ? where one = 1").run(

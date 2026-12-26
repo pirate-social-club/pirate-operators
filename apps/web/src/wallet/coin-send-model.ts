@@ -68,6 +68,7 @@ export interface CoinSendCheckTarget {
   readonly until: number;
   readonly to: string;
   readonly amount: number;
+  readonly acknowledged?: boolean;
 }
 
 export type CoinSendPaymentSnapshot =
@@ -263,7 +264,6 @@ export type CoinApiResult<T> =
         readonly moreTomorrow: boolean;
         readonly reason?: "ok" | "daily_cap" | "empty" | "paused";
       } | null;
-      readonly results?: Readonly<Record<string, CoinSendPressOutcome>>;
     };
 
 export function shortCoinAddress(address: string): string {
@@ -351,7 +351,7 @@ export function parseWholeCoinSendAmount(raw: string): number {
 
 /** Rebuilds exact `[take, transfer]` calldata and 26+6 byte `what` independently
  * in the browser so prepared server calls are verified before saving or handoff. */
-export function buildExpectedCoinSend(input: {
+function buildExpectedCoinSend(input: {
   readonly chainId: number;
   readonly contract: string;
   readonly coin: string;
@@ -484,14 +484,8 @@ export function verifyPreparedCoinSend(input: {
     return false;
   }
   if (!expected.communityId) return false;
-  {
-    const expectedLine = keccak256(
-      toHex(expected.communityId.toLowerCase()),
-    ).toLowerCase();
-    if (prepared.line.toLowerCase() !== expectedLine) {
-      return false;
-    }
-  }
+  const line = keccak256(toHex(expected.communityId.toLowerCase()));
+  if (prepared.line.toLowerCase() !== line) return false;
   try {
     const rebuilt = buildExpectedCoinSend({
       chainId: expected.chainId,
@@ -667,38 +661,10 @@ export function readStoredCoinSend(
   };
   if (!storage) return empty;
   try {
-    const raw = storage.getItem(storageKey(wallet, coinAddress));
-    if (raw) {
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      const seen =
-        typeof parsed.seen === "string" && BYTES32_RE.test(parsed.seen)
-          ? parsed.seen.toLowerCase()
-          : ZERO_HASH;
-      const maxBlock =
-        typeof parsed.maxBlock === "string" && DIGITS_RE.test(parsed.maxBlock)
-          ? parsed.maxBlock
-          : "0";
-      const presses: Record<string, StoredCoinPress> = {};
-      if (
-        parsed.presses &&
-        typeof parsed.presses === "object" &&
-        !Array.isArray(parsed.presses)
-      ) {
-        for (const value of Object.values(
-          parsed.presses as Record<string, unknown>,
-        )) {
-          const valid = validStoredPress(value);
-          if (valid) {
-            presses[valid.what] = valid;
-          }
-        }
-      }
-      return { seen, maxBlock, presses };
-    }
-    // Migrate legacy v2 state if present so an in-flight press is never dropped.
-    const legacyRaw = storage.getItem(legacyStorageKey(wallet, coinAddress));
-    if (!legacyRaw) return empty;
-    const parsed = JSON.parse(legacyRaw) as Record<string, unknown>;
+    const raw = storage.getItem(storageKey(wallet, coinAddress)) ??
+      storage.getItem(legacyStorageKey(wallet, coinAddress));
+    if (!raw) return empty;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
     const seen =
       typeof parsed.seen === "string" && BYTES32_RE.test(parsed.seen)
         ? parsed.seen.toLowerCase()
@@ -708,9 +674,25 @@ export function readStoredCoinSend(
         ? parsed.maxBlock
         : "0";
     const presses: Record<string, StoredCoinPress> = {};
-    const legacyActive = validStoredPress(parsed.unfinalized);
-    if (legacyActive) {
-      presses[legacyActive.what] = legacyActive;
+    if (parsed.presses && typeof parsed.presses === "object" && !Array.isArray(parsed.presses)) {
+      for (const value of Object.values(parsed.presses)) {
+        const valid = validStoredPress(value);
+        if (valid) presses[valid.what] = valid;
+      }
+    } else {
+      // v2 retries all used the same predecessor as the active retry.
+      const active = validStoredPress(parsed.unfinalized);
+      if (Array.isArray(parsed.priorNotSent)) {
+        for (const entry of parsed.priorNotSent) {
+          const prior = validStoredPress({
+            ...entry, before: active?.before ?? seen, reported: "not_sent",
+          });
+          if (prior) presses[prior.what] = prior;
+        }
+      }
+      if (active) presses[active.what] = {
+        ...active, acknowledged: active.reported === "sent" && seen === active.what,
+      };
     }
     return { seen, maxBlock, presses };
   } catch {
@@ -725,19 +707,24 @@ export function coinSendStorage(
   onChange?: () => void,
 ): CoinSendStorageLike {
   const fallback = new Map<string, string>();
+  const lastRead = new Map<string, string>();
   return {
     getItem(key) {
       if (fallback.has(key)) return fallback.get(key)!;
       try {
-        return storage?.getItem(key) ?? null;
+        const value = storage?.getItem(key) ?? null;
+        if (value !== null) lastRead.set(key, value);
+        else lastRead.delete(key);
+        return value;
       } catch {
-        return null;
+        return lastRead.get(key) ?? null;
       }
     },
     setItem(key, value) {
       if (storage) {
         try {
           storage.setItem(key, value);
+          lastRead.set(key, value);
           fallback.delete(key);
           onChange?.();
           return;
@@ -768,7 +755,12 @@ export async function updateStoredCoinSend(
     }
   };
   if (typeof navigator !== "undefined" && navigator.locks) {
-    await navigator.locks.request(key, commit);
+    try {
+      await navigator.locks.request(key, commit);
+    } catch (error) {
+      if (!(error instanceof DOMException && error.name === "SecurityError")) throw error;
+      commit();
+    }
   } else {
     commit();
   }
@@ -861,13 +853,6 @@ async function postCoinJson<T>(input: {
           };
         }
       }
-      const rawResults = parsed?.results;
-      const results =
-        rawResults &&
-        typeof rawResults === "object" &&
-        !Array.isArray(rawResults)
-          ? (rawResults as Record<string, CoinSendPressOutcome>)
-          : undefined;
       return {
         ok: false,
         status: response.status,
@@ -881,7 +866,6 @@ async function postCoinJson<T>(input: {
           : {}),
         ...(reason ? { reason } : {}),
         ...(ready !== undefined ? { ready } : {}),
-        ...(results ? { results } : {}),
       };
     }
     return { ok: true, data: parsed as unknown as T };

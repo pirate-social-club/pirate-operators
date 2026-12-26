@@ -424,7 +424,7 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                   </div>
                 </TextField>
 
-                <Show when={hasDailyLimit()}>
+                <Show when={hasDailyLimit() && !props.notice}>
                   <p
                     aria-live="polite"
                     class={cn(
@@ -443,9 +443,9 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                         ? t("readyEmpty", {
                             amount: formatWholeCoins(props.readyToday!),
                           })
-                        : t("readyToday", {
-                            amount: formatWholeCoins(props.readyToday!),
-                          })}
+                        : props.readyReason === "daily_cap" || !controlled()
+                          ? t("readyToday", { amount: formatWholeCoins(props.readyToday!) })
+                          : t("sendNotReady")}
                   </p>
                 </Show>
 

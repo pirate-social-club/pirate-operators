@@ -279,7 +279,8 @@ export function createCoinSendController(
                 throw new CommunityError("wallet_changed", 409);
               }
               await input.enqueue(async () => {
-                if (timedOut || input.isClosed()) return;
+                if (timedOut) return;
+                if (input.isClosed()) throw new CommunityError("coin_unavailable", 503);
                 try {
                   await input.delivery.bringOnChain(
                     storage,
@@ -287,6 +288,7 @@ export function createCoinSendController(
                     m,
                     w,
                     coinAmount,
+                    (balance) => { knownOnChain = balance; },
                   );
                 } catch (err) {
                   if (

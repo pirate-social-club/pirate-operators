@@ -447,7 +447,7 @@ test("closing during Checking recovers on reopen, settles to Not sent, and Try a
   expect(dialog.textContent).toContain("Checking this send");
   expect(checkBodies.length).toBeGreaterThan(0);
 
-  // Expires -> Not sent; records WHAT_1 in presses.
+  // Expiry on an unfinalized block keeps the record.
   expired = true;
   await new Promise((r) => setTimeout(r, 40));
   await flushUi();
@@ -455,7 +455,7 @@ test("closing during Checking recovers on reopen, settles to Not sent, and Try a
   expect(dialog.textContent).toContain("Your 5,000 $HARBOR didn’t move.");
   expect(Object.keys(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).presses)).toHaveLength(1);
 
-  // Try again carries presses = [WHAT_1] with same shown = ZERO_HASH and fresh nonce!
+  // Try again carries this record with the same predecessor and a fresh nonce.
   findButton(dialog, "Try again")!.click();
   await flushUi();
   findButton(dialog, "Next")!.click();
@@ -625,6 +625,8 @@ test("unscanned member hitting palm_scan_needed completes coin-scoped Very palm 
   const storage = makeMemoryStorage();
   let scanned = false;
   let palmCompleteCalls = 0;
+  let releaseScan = () => {};
+  const scanGate = new Promise<void>((resolve) => { releaseScan = resolve; });
   let sentOnChain = false;
   let blockNum = 200;
   const pressBodies: Record<string, unknown>[] = [];
@@ -677,10 +679,9 @@ test("unscanned member hitting palm_scan_needed completes coin-scoped Very palm 
         wallet: ADDRESS,
         intent: {
           intent_id: "coin-intent-1",
-          state: "pending",
+          state: "opening",
           expires_at: Date.now() + 300_000,
-          launch_url:
-            "veros://verify?sessionId=s1&key=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D&action=verify",
+          launch_url: null,
         },
       });
     }
@@ -699,6 +700,7 @@ test("unscanned member hitting palm_scan_needed completes coin-scoped Very palm 
           },
         });
       }
+      await scanGate;
       scanned = true;
       return Response.json({
         scanned: true,
@@ -745,7 +747,9 @@ test("unscanned member hitting palm_scan_needed completes coin-scoped Very palm 
   await flushUi();
 
   expect(pressBodies).toHaveLength(1);
-  expect(document.body.textContent).toContain("Scan your palm");
+  await vi.waitFor(() => expect(document.body.textContent).toContain("Scan your palm"));
+  expect(palmCompleteCalls).toBeGreaterThanOrEqual(1);
+  releaseScan();
 
   await new Promise((r) => setTimeout(r, 80));
   await flushUi();
@@ -775,7 +779,7 @@ test("without a MOSS double, Review never calls window.open or /api/coin/send/pr
           if (url === "/api/coin/send/status") return Response.json(makeStatus());
           if (url === "/api/coin/send/press") {
             pressCalls++;
-            return Response.json(makePrepared({}));
+            throw new Error("unexpected preparation without an approver");
           }
           return new Response("not found", { status: 404 });
         }}
@@ -877,8 +881,8 @@ test("unclear finalized state puts Done first (primary blue) above New send, han
     const reopened = document.body.querySelector('[role="dialog"]')!;
     findButton(reopened, locale === "ar" ? "إرسال جديد" : "New send")!.click();
     await flushUi();
-    expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).seen).toBe(what);
-  expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).presses).toEqual({});
+    expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).seen).toBe(WHAT_1);
+    expect(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).presses).toEqual({});
     expect(reopened.querySelector('[data-coin-send-state="details"]')).not.toBeNull();
 
     disposers.splice(0).forEach((d) => d());
@@ -1249,23 +1253,21 @@ test("Rule 14 replaced shows winning payment instead of didn't move; Rule 11 del
   expect(dialog.textContent).toContain("5,000 $HARBOR to 0x9b4e…a912");
 });
 
-test("Rule 17 10-retry cap blocks eleventh before finality and unlocks once finalized results prunes; Rule 2 explicit none resets without lockout", async () => {
+test("Ten unresolved retries block an eleventh until one finalizes, and an empty head resets the review", async () => {
   const storage = makeMemoryStorage();
   const tenPrior = Array.from({ length: 10 }, (_, i) => ({
     what: `0x${(i + 1).toString(16).padStart(64, "0")}`,
     to: RECIPIENT,
     amount: 100,
-    before: WHAT_0,
-    reported: "not_sent",
-    calls: [],
     until: 1_794_000_120,
   }));
   storage.setItem(
-    `pirate.coin-send.v3:${ADDRESS}:${COIN_ADDR}`,
+    `pirate.coin-send.v2:${ADDRESS}:${COIN_ADDR}`,
     JSON.stringify({
       seen: WHAT_0,
       maxBlock: "200",
-      presses: Object.fromEntries(tenPrior.map((p) => [p.what, p])),
+      unfinalized: null,
+      priorNotSent: tenPrior,
     }),
   );
 
@@ -1283,7 +1285,7 @@ test("Rule 17 10-retry cap blocks eleventh before finality and unlocks once fina
         if (url === "/api/coin/send/status") {
           blockNum++;
           const results = Object.fromEntries(tenPrior.map(({ what }, i) => [
-            what, { what, status: "not_sent", finalized: phase !== "cap_full" && i === 0, lastHash: WHAT_0 },
+            what, { what, status: "not_sent" as const, finalized: phase !== "cap_full" && i === 0, lastHash: WHAT_0 },
           ]));
           if (phase === "head_none") {
             return Response.json(
@@ -1322,13 +1324,17 @@ test("Rule 17 10-retry cap blocks eleventh before finality and unlocks once fina
   setInputValue(inputs[1]!, "100");
   await flushUi();
 
+  // The previous storage shape kept the shared predecessor in seen.
+  const prior = Object.values(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).presses);
+  expect(prior.map((press) => press.what)).toEqual(tenPrior.map((press) => press.what));
+  expect(prior.every((press) => press.before === WHAT_0)).toBe(true);
   // All 10 unfinalized -> refuses 11th and shows waiting message.
   findButton(dialog, "Next")!.click();
   await flushUi();
   expect(dialog.textContent).toContain("Earlier payments are still being checked.");
   expect(dialog.querySelector('[data-coin-send-state="review"]')).toBeNull();
 
-  // First entry finalizes -> pruned via finalized results -> Next opens Review!
+  // Only the finalized entry is pruned. Next opens Review.
   phase = "prune_one";
   findButton(dialog, "Next")!.click();
   await flushUi();
@@ -1570,6 +1576,19 @@ test("an older or failed open stays Checking and a mismatched transfer never rea
   expect(dialog.textContent).toContain("Coin delivery is paused");
   expect(dialog.textContent).toContain("send up to 50");
   expect(dialog.textContent).not.toContain("tomorrow");
+  error = "empty";
+  findButton(dialog, "Next")!.click();
+  await flushUi();
+  findButton(dialog, "Send 50 $HARBOR")!.click();
+  await flushUi();
+  expect(dialog.textContent).toContain("coin supply is empty");
+  expect(dialog.textContent).not.toContain("tomorrow");
+  error = "daily_cap";
+  findButton(dialog, "Next")!.click();
+  await flushUi();
+  findButton(dialog, "Send 50 $HARBOR")!.click();
+  await flushUi();
+  expect(dialog.textContent).toContain("More coins arrive tomorrow.");
 });
 
 test("reopening an empty receive-only wallet keeps both tabs’ checks and discovers a reversed Not sent", async () => {
@@ -1619,4 +1638,54 @@ test("reopening an empty receive-only wallet keeps both tabs’ checks and disco
   findButton(dialog, "Done")!.click();
   await flushUi();
   expect(Object.keys(readStoredCoinSend(ADDRESS, COIN_ADDR, storage).presses)).toEqual([WHAT_2]);
+});
+
+test.each(["pool", "scan"])("an unavailable %s stops approval and explains the wait", async (missing) => {
+  const approval = vi.fn<CoinSendApprover>(async () => {});
+  const host = mount(() => (
+    <MemberWallet
+      address={ADDRESS}
+      coin={liveCoin}
+      coinSendStorage={makeMemoryStorage()}
+      coinSendApprover={approval}
+      csrf="csrf-token"
+      coinFetcher={async (input) => {
+        if (input === "/api/coin/wallet") {
+          return Response.json(makeWallet({
+            scanned: false, checkedWallet: null, ready: null,
+            coin: { ...makeWallet().coin, pool: missing === "pool" ? null : POOL_ADDR },
+          }));
+        }
+        if (input === "/api/coin/transfers") return Response.json({ transfers: [] });
+        if (input === "/api/coin/send/status") return Response.json(makeStatus());
+        if (input === "/api/coin/send/press") {
+          return Response.json({ error: "palm_scan_needed" }, { status: 409 });
+        }
+        if (input === "/api/coin/palm/intents") {
+          return Response.json({ error: "coin_palm_rate_limited", retryAfterSeconds: 537 }, { status: 429 });
+        }
+        return new Response(null, { status: 404 });
+      }}
+    />
+  ));
+  await flushUi();
+  await openCoinDetail(host);
+  findButton(host, "Send")!.click();
+  await flushUi();
+  const dialog = document.body.querySelector('[role="dialog"]')!;
+  const inputs = dialog.querySelectorAll("input");
+  setInputValue(inputs[0]!, RECIPIENT);
+  setInputValue(inputs[1]!, "5000");
+  await flushUi();
+  findButton(dialog, "Next")!.click();
+  await flushUi();
+  if (missing === "pool") {
+    expect(findButton(dialog, "Send 5,000 $HARBOR")).toBeUndefined();
+    expect(dialog.textContent).toContain("Couldn’t start this send");
+  } else {
+    findButton(dialog, "Send 5,000 $HARBOR")!.click();
+    await flushUi();
+    await vi.waitFor(() => expect(document.body.textContent).toContain("Next scan in 537 seconds."));
+  }
+  expect(approval).not.toHaveBeenCalled();
 });

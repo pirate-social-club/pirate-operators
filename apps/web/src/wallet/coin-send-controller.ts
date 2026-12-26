@@ -218,7 +218,9 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     let keepPolling = false;
     let display: (() => void) | undefined;
     await updateStoredCoinSend(options.address(), coinAddress(), storage, (state) => {
-      if (!current(gen) || BigInt(answer.blockNumber) < BigInt(state.maxBlock)) return null;
+      if (!current(gen) || BigInt(answer.blockNumber) < BigInt(state.maxBlock) ||
+          BigInt(answer.blockNumber) < BigInt(sent.maxBlock)) return null;
+      if ("head" in answer && state.seen !== sent.seen) return null;
       const presses = { ...state.presses };
       let seen = state.seen;
       let paid: CoinSendPaymentSnapshot | undefined;
@@ -233,7 +235,7 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
         const wasSent = press.reported === "sent";
         if (out.status === "sent" || out.status === "unclear") {
           if (out.status === "sent" &&
-              (out.to.toLowerCase() !== press.to || out.amount !== press.amount ||
+              (typeof out.to !== "string" || out.to.toLowerCase() !== press.to || out.amount !== press.amount ||
                out.before !== press.before || out.until !== press.until)) return null;
           if (!wasSent || (out.finalized && !press.finalized)) refresh = true;
           const acknowledged = wasSent && press.acknowledged && out.status === "sent";
@@ -277,7 +279,11 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
       } else if (absent) {
         display = () => showAbsent(absent.amount, replaced?.replacedBy.status === "none");
       } else if ("kind" in answer && answer.kind === "prepared") {
-        if (!expected || !verifyPreparedCoinSend({ prepared: answer, expected }) ||
+        const wallet = options.wallet();
+        if (!expected || !wallet || wallet.coin.pool !== expected.pool ||
+            wallet.coin.communityId !== expected.communityId ||
+            wallet.chainId !== expected.chainId || wallet.wallet.toLowerCase() !== expected.wallet.toLowerCase() ||
+            !verifyPreparedCoinSend({ prepared: answer, expected }) ||
             presses[answer.what] || Object.keys(presses).length >= MAX_UNRESOLVED_PRESSES) return null;
         presses[answer.what] = {
           what: answer.what, before: answer.before, until: answer.until, to: expected.to,
@@ -359,7 +365,7 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
       options.onRefreshWallet();
       if (review && session === identity()) {
         setStep("review");
-        void submitReview();
+        void submitReview(true);
       } else void openSend();
     },
   });
@@ -404,8 +410,7 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
   }
 
   function close() {
-    const what = step() === "sent" ? settled()?.what :
-      step() === "not-sent" && headGone ? ZERO_HASH : undefined;
+    const what = step() === "not-sent" && headGone ? ZERO_HASH : undefined;
     void acknowledge(what, false);
   }
 
@@ -428,8 +433,8 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     setStep("review");
   }
 
-  async function submitReview() {
-    if (submitting() || step() !== "review" || !review || session !== identity()) return;
+  async function submitReview(resuming = false) {
+    if (submitting() || (!resuming && step() !== "review") || !review || session !== identity()) return;
     const expected = review;
     const wallet = options.wallet();
     if (!options.approver || !wallet || wallet.coin.pool !== expected.pool ||
@@ -512,7 +517,7 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
   return {
     step, to, setTo, amount, setAmount, notice, submitting, checkingSlow,
     earlier, settled, unclear, notSentAmount, notSentMessage, palm, openSend,
-    close, goToReview, submitReview,
+    close, goToReview, submitReview: () => submitReview(),
     backToDetails: () => {
       setNotice("");
       setStep("details");

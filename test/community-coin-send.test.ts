@@ -153,6 +153,7 @@ class PretendSendWorld {
   onChainPausedFlag = false;
   rpcFails = false;
   /** Optional hook to delay a Ledger delivery in flight (Rule 11). */
+  balanceGate: Promise<void> | null = null;
   beforeDeliverDelay: ((s: Send) => Promise<void>) | null = null;
 
   blocks: SimBlock[] = [];
@@ -523,6 +524,7 @@ class PretendSendWorld {
     return this.head.time;
   }
   async held(_: Address, of: Address) {
+    if (this.balanceGate) await this.balanceGate;
     if (this.rpcFails) throw new Error("HTTP request failed");
     return BigInt(this.held_.get(of.toLowerCase()) ?? 0) * E18;
   }
@@ -1574,6 +1576,22 @@ test("Host service: zero send tables in SQLite, Rule 11 slow delivery returns 50
     assert.equal(okCase.body.to, sampleRecipient);
   }
 
+  // A stalled first balance read must not outlive the same delivery budget.
+  let releaseBalance = () => {};
+  world.balanceGate = new Promise<void>((resolve) => { releaseBalance = resolve; });
+  try {
+    const slowBalance = await host.post("/v1/coin-send/press", {
+      communityId: COMMUNITY_ID, member: MEMBER_2, wallet: WALLET_2,
+      to: RECIPIENT_2, amount: 1, shown: zeroHash, nonce: "0x0000000000d1",
+    });
+    assert.equal(slowBalance.status, 503);
+    assert.equal(slowBalance.body.error, "delivery_slow");
+    assert.equal(slowBalance.body.onChainCoins, 0);
+  } finally {
+    world.balanceGate = null;
+    releaseBalance();
+  }
+
   // Rule 11: hold Member 1's delivery past sendDeliveryTimeoutMs (60 ms).
   let releaseDelivery = () => {};
   const deliveryGate = new Promise<void>((resolve) => {
@@ -1652,6 +1670,13 @@ test("Host service: zero send tables in SQLite, Rule 11 slow delivery returns 50
     join(host.configDir, UPGRADE_JOURNAL),
     JSON.stringify({ phase: "promoting" }),
   );
+  const needsDelivery = await host.post("/v1/coin-send/press", {
+    communityId: COMMUNITY_ID, member: MEMBER_1, wallet: WALLET_1,
+    to: RECIPIENT_2, amount: 1200, shown: preparedM1.body.what, nonce: "0x0000000000d2",
+  });
+  assert.equal(needsDelivery.body.error, "coin_delivery_held");
+  assert.equal(needsDelivery.body.reason, "paused");
+  assert.equal(needsDelivery.body.onChainCoins, 1100);
   const duringHold = await host.post("/v1/coin-send/press", {
     communityId: COMMUNITY_ID,
     member: MEMBER_1,
@@ -1721,6 +1746,12 @@ test("Host service: zero send tables in SQLite, Rule 11 slow delivery returns 50
   const hostAfterReturn = await createServiceFixture(t, world, {
     existingDir: host.root,
   });
+  world.poolUnavailable = true;
+  const cachedPool = await hostAfterReturn.post("/v1/coin-send/press", {
+    communityId: COMMUNITY_ID, member: MEMBER_2, wallet: WALLET_2,
+    to: POOL_ADDR, amount: 10, shown: zeroHash, nonce: "0x0000000000d3",
+  });
+  assert.equal(cachedPool.body.error, "address_invalid");
   const afterReturn = await hostAfterReturn.post("/v1/coin-send/status", {
     communityId: COMMUNITY_ID,
     member: MEMBER_1,
@@ -1817,6 +1848,14 @@ test("DECISION-STATELESS #1, #7 (SECOND 1, 3, 4; REVIEW 1, 2, 4): retry check se
     assert.ok(pollDuringR.results[prepR.what]);
     const sawF = first.status === "sent" && first.what === prepF.what;
     assert.equal(sawF, true, "checking R alongside prior F must surface F instead of hiding it behind G");
+    const retryAfterG = await prepareCoinSend(cfg, {
+      member: MEMBER_1, wallet: WALLET_1, shown: prepG.what,
+      to: RECIPIENT_1, amount: 5, nonce: "0x000000000104",
+      presses: [prepR, prepF],
+    });
+    assert.equal(retryAfterG.kind, "prior_went");
+    assert.equal(retryAfterG.payment.what, prepF.what);
+    assert.equal(retryAfterG.payment.status, "sent");
   }
 
   // (b) SECOND 3 / REVIEW 2: older finalized ancestor W0 must NOT finalize-replace W2 behind unfinalized W1 inside W2.until!

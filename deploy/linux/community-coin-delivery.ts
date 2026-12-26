@@ -105,17 +105,20 @@ export function createCoinDeliveryController(
     member: string,
     wallet: Address,
     minCoins: number,
+    onBalance?: (coins: number) => void,
   ): Promise<number> {
     // Pause, upgrade holds, and daily ceilings stop deliveries only. Look at
     // the member's on-chain wallet first: if it already holds enough, no
     // delivery and no wait.
     const already = await program.onChainCoinBalance(wallet);
+    onBalance?.(already);
     if (already >= minCoins) return already;
     await assertDeliveryAllowed(storage);
     const total = await program.memberBalance(member, wallet);
     if (total < minCoins) throw new CommunityError("not_enough", 409);
     await program.deliver(member);
     let after = await program.onChainCoinBalance(wallet);
+    onBalance?.(after);
     for (let i = 0; i < 4 && after < minCoins; i++) {
       if (input.isClosed()) break;
       const aborted = await new Promise<boolean>((resolve) => {
@@ -135,6 +138,7 @@ export function createCoinDeliveryController(
       });
       if (aborted || input.isClosed()) break;
       after = await program.onChainCoinBalance(wallet);
+      onBalance?.(after);
     }
     if (after < minCoins) {
       const chainView = await program
@@ -146,7 +150,7 @@ export function createCoinDeliveryController(
         (await blockReason(storage)) !== null;
       const reason: "daily_cap" | "empty" | "paused" | undefined = paused
         ? "paused"
-        : chainView?.ready
+        : chainView?.ready && chainView.ready.coins < minCoins
           ? chainView.ready.moreTomorrow
             ? "daily_cap"
             : "empty"

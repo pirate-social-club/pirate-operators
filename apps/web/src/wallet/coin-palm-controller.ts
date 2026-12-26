@@ -99,49 +99,25 @@ export function createCoinPalmController(options: CoinPalmControllerOptions) {
     }, pollMs());
   }
 
-  function formatWaitDuration(seconds: number): string {
-    const loc = options.locale() === "ar" ? "ar" : "en";
-    if (seconds >= 60) {
-      const minutes = Math.ceil(seconds / 60);
-      return new Intl.NumberFormat(loc, {
-        style: "unit",
-        unit: "minute",
-        unitDisplay: "long",
-      }).format(minutes);
-    }
-    return new Intl.NumberFormat(loc, {
-      style: "unit",
-      unit: "second",
-      unitDisplay: "long",
-    }).format(Math.max(1, seconds));
-  }
-
   function scheduleRateLimitWait(gen: number, seconds: number | undefined) {
     setProblem("tooSoon");
-    if (seconds === undefined || !Number.isFinite(seconds) || seconds <= 0) {
-      setNotice(walletStatusMessage(options.locale(), "scanTooSoon"));
-      retryTimer = setTimeout(() => {
-        if (!disposed && gen === serial && open()) void startScan();
-      }, 5_000);
-      return;
-    }
-    const untilMs = Date.now() + Math.ceil(seconds) * 1_000;
-    const step = () => {
+    const duration = seconds && Number.isFinite(seconds) && seconds > 0 ? seconds : 5;
+    const untilMs = Date.now() + Math.ceil(duration) * 1000;
+    const tick = () => {
       if (disposed || gen !== serial || !open()) return;
-      const left = Math.ceil((untilMs - Date.now()) / 1_000);
+      const left = Math.ceil((untilMs - Date.now()) / 1000);
       if (left <= 0) {
         void startScan();
         return;
       }
-      setNotice(
-        walletStatusMessage(options.locale(), "nextScan", {
-          time: formatWaitDuration(left),
-        }),
-      );
-      const nextTickSec = left >= 60 ? left % 60 || 60 : left % 10 || 10;
-      retryTimer = setTimeout(step, nextTickSec * 1_000);
+      const unit = left % 60 === 0 ? "minute" : "second";
+      const time = new Intl.NumberFormat(options.locale() === "ar" ? "ar" : "en", {
+        style: "unit", unit, unitDisplay: "long",
+      }).format(unit === "minute" ? left / 60 : left);
+      setNotice(walletStatusMessage(options.locale(), "nextScan", { time }));
+      retryTimer = setTimeout(tick, 1000);
     };
-    step();
+    tick();
   }
 
   async function renderQrIfDesktop(gen: number, launchUrl: string | null) {
@@ -274,9 +250,7 @@ export function createCoinPalmController(options: CoinPalmControllerOptions) {
     }
     if (res.data.intent.state === "expired") {
       setIntent(null);
-      setProblem(
-        res.data.intent.expires_at > Date.now() ? "unchecked" : "timedOut",
-      );
+      setProblem("timedOut");
       return;
     }
     const safeUrl = safeVerifierLaunchUrl(res.data.intent.launch_url);

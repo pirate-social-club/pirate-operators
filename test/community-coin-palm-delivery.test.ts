@@ -1261,6 +1261,7 @@ test("delivery to checked wallet: on-demand, daily ceiling, pause/upgrade hold, 
   assert.equal(partial.status, 409);
   assert.equal(partial.body.error, "rest_later");
   assert.equal(partial.body.onChainCoins, 2500);
+  assert.equal(partial.body.reason, "daily_cap");
   assert.equal(f.world.held_.get(MEMBER_1), 2500);
 
   // Already holding 2500 on-chain: minCoins: 2000 succeeds immediately even while paused!

@@ -631,7 +631,7 @@ export function createCoinProgramAdapter(
       if (cachedPoolRewards === rewards && cachedPoolAddress) {
         return cachedPoolAddress;
       }
-      const stored = storage.readPoolAddress?.() ?? null;
+      const stored = storage.readPoolAddress(rewards);
       if (stored) {
         cachedPoolRewards = rewards;
         cachedPoolAddress = stored;
@@ -652,7 +652,7 @@ export function createCoinProgramAdapter(
           cachedPoolRewards = rewards;
           cachedPoolAddress = raw.toLowerCase() as Address;
           try {
-            storage.setPoolAddress?.(cachedPoolAddress);
+            storage.setPoolAddress(rewards, cachedPoolAddress);
           } catch {
             // Best-effort persistence; in-memory cache stays valid.
           }
