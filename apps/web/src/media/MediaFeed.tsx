@@ -563,7 +563,10 @@ export function MediaFeed(props: {
       const { items } = await props.client.linked!(id);
       return items.length ? items : missing();
     } catch (error) {
-      if (error instanceof MediaHttpError && [403, 404, 409, 410].includes(error.status)) return missing();
+      if (error instanceof MediaHttpError) {
+        if (error.status === 409 && error.code === "dance_private_configuration_changed") throw error;
+        if ([403, 404, 409, 410].includes(error.status)) return missing();
+      }
       throw error;
     }
   }

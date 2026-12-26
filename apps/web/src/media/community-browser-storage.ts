@@ -29,7 +29,9 @@ export class ReleaseChanged extends Error {}
 export class UnsupportedFileWrite extends Error {}
 /** There is a copy, but it is damaged or of another version of this page. Not
  * thrown when the storage itself could not be read. */
-export class UnreadableCopy extends Error {}
+export class UnreadableCopy extends Error {
+  revision?: number | null;
+}
 export type StoredFileBytes = {
   encoding: "bytes/1";
   bytes: ArrayBuffer;
@@ -94,7 +96,7 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
   validate(value: T): void;
   signal?: AbortSignal;
   platform?: BrowserStoragePlatform;
-}): ScopedStorage<T> {
+}): ScopedStorage<T> & { revision(): number | null } {
   const platform = options.platform ?? browserStoragePlatform();
   if (!platform.indexedDB || !platform.locks?.request)
     throw new Error("Safe browser storage is unavailable.");
@@ -164,7 +166,9 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
             if (cell?.value) validate(cell.value);
             resolve(cell?.value ?? null);
           } catch (cause) {
-            reject(new UnreadableCopy(cause instanceof Error ? cause.message : "", { cause }));
+            const error = new UnreadableCopy(cause instanceof Error ? cause.message : "", { cause });
+            error.revision = revision;
+            reject(error);
           }
         };
       });
@@ -251,6 +255,7 @@ export function createScopedBrowserStorage<T extends ScopedRecord>(options: {
           }
         },
       ),
+    revision: () => revision,
     load: read,
     save: (value) => write(value),
     remove: () => write(null),
@@ -297,6 +302,7 @@ export function createBrowserMediaStorage(
   });
   return {
     exclusive: store.exclusive,
+    revision: store.revision,
     remove: store.remove,
     async load() {
       const value = await store.load();

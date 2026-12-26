@@ -1,4 +1,4 @@
-import { UnreadableCopy } from "./community-browser-storage.ts";
+import { ReleaseChanged, UnreadableCopy } from "./community-browser-storage.ts";
 import { ShownError } from "../ui/readable-error.ts";
 import type {
   MediaDanceIntent,
@@ -38,6 +38,8 @@ export interface MediaAttempt {
 /** Host owns durable storage and account isolation. No reference localStorage. */
 export interface MediaAttemptStorage {
   exclusive<T>(work: () => Promise<T>): Promise<T>;
+  /** The revision under the current lock, including a damaged cell. */
+  revision?(): number | null;
   load(): Promise<MediaAttempt | null>;
   save(record: MediaAttempt): Promise<void>;
   remove(): Promise<void>;
@@ -184,6 +186,7 @@ export function mediaMayStartOver(record: MediaAttempt | null): boolean {
 
 export class MediaAttemptController {
   private record: MediaAttempt | null = null;
+  private unreadableRevision: number | null = null;
   private busy = false;
   private pauseRevision = 0;
   private abort: AbortController | undefined;
@@ -286,7 +289,9 @@ export class MediaAttemptController {
   }
   private async validate(record: MediaAttempt) {
     if (await this.sound(record).catch(() => false)) return;
-    throw new UnreadableCopy("Retained video identity or digest changed");
+    const error = new UnreadableCopy("Retained video identity or digest changed");
+    error.revision = this.ports.storage.revision?.();
+    throw error;
   }
   private async sound(record: MediaAttempt) {
     return !(
@@ -481,7 +486,7 @@ export class MediaAttemptController {
       record.pending === command && record.commandDispatched !== false;
     // Whatever may be lost on the way has its copy stored first.
     if (this.apart && (command === "upload" || command === "retry")) {
-      await this.makeRoom(await this.ports.storage.load(), active);
+      await this.checkReplacement(await this.ports.storage.load(), active);
       this.apart = false;
     }
     active.assert();
@@ -648,6 +653,12 @@ export class MediaAttemptController {
    * again. Nothing is withdrawn: that would take down the post. */
   openNew() {
     return this.exclusive(async (active) => {
+      // Reopening after a confirmation shows whatever replaced the damaged
+      // copy. Do not replay its commands or release it on that confirmation.
+      if (this.unreadableRevision !== null) {
+        this.unreadableRevision = null;
+        return this.record;
+      }
       const wasReady = this.record?.status?.state === "ready";
       let answered = false;
       // A reconnect hold is not retried here, as in an automatic restore. For a
@@ -668,11 +679,14 @@ export class MediaAttemptController {
       if (answered) await this.ports.storage.remove();
       this.forget(active);
       return null;
+    }).catch((error) => {
+      if (error instanceof UnreadableCopy) this.unreadableRevision = error.revision ?? null;
+      throw error;
     });
   }
-  /** Only while the host says now that it has the stored video is its copy spare.
-   * Otherwise it is what that video is finished or retried from, and stays. */
-  private async makeRoom(stored: MediaAttempt | null, active: OperationFence) {
+  /** Only a fresh host answer lets the next save replace this copy.
+   * Keep it in place until that revision-checked transaction commits. */
+  private async checkReplacement(stored: MediaAttempt | null, active: OperationFence) {
     if (!stored) return;
     const id = mediaHeldByHost(stored) ? stored.status!.id : undefined;
     const answer = id
@@ -683,19 +697,24 @@ export class MediaAttemptController {
       throw new ShownError(
         videoPostText("lastUnfinished"),
       );
-    await this.ports.storage.remove();
   }
-  /** Only after the author agreed. One that can be read is left alone: another
-   * tab may have put it there since. What the host has of it stays there. */
+  /** Only the damaged revision shown to this owner can be deleted. The
+   * composer reopens storage after this, including when another tab won. */
   dropUnreadable() {
     if (this.busy) throw new Error("A video command is already in progress");
+    const expected = this.unreadableRevision;
+    const active = this.fence();
     return this.ports.storage.exclusive(async () => {
       try {
         const stored = await this.ports.storage.load();
         if (stored) await this.validate(stored);
       } catch (error) {
         if (!(error instanceof UnreadableCopy)) throw error;
-        await this.ports.storage.remove();
+        if (expected === null || error.revision !== expected) return;
+        active.assert();
+        await this.ports.storage.remove().catch((failure) => {
+          if (!(failure instanceof ReleaseChanged)) throw failure;
+        });
       }
     });
   }
@@ -712,7 +731,6 @@ export class MediaAttemptController {
     if (this.record)
       throw new Error("Resolve the retained video before starting another");
     return this.exclusive(async (active, stored) => {
-      await this.makeRoom(stored, active);
       // Direct owner rights decision is a separate gate from technical upload
       // capability. No public consent or permission is inferred here.
       if (input.publicConsent !== true)
@@ -750,6 +768,7 @@ export class MediaAttemptController {
       };
       const intentDigest = await digestIntent(intent);
       active.assert();
+      await this.checkReplacement(stored, active);
       await this.update(
         () => ({
           version: MEDIA_ATTEMPT_VERSION,
@@ -917,8 +936,8 @@ export class MediaAttemptController {
   }
   async startOver() {
     const record = this.require();
-    // Leave the host's post alone. makeRoom checks it again before replacing
-    // the saved copy with the next video.
+    // Leave the host's post alone. Check it again before replacing the
+    // saved copy with the next video.
     if (mediaHeldByHost(record) && record.status?.steps?.length) {
       if (this.busy) throw new Error("A video command is already in progress");
       return this.forget(this.fence());

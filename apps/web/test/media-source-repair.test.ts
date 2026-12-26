@@ -126,6 +126,7 @@ function memory(
   afterSave?: (record: MediaAttempt) => void,
 ) {
   let value: MediaAttempt | null = record,
+    revision = 0,
     lock: Promise<unknown> = Promise.resolve();
   const history: MediaAttempt[] = [];
   const storage: MediaAttemptStorage = {
@@ -134,14 +135,17 @@ function memory(
       lock = next.catch(() => {});
       return next;
     },
+    revision: () => revision,
     load: async () => value,
     save: async (next) => {
       await onSave?.(next);
+      revision++;
       value = next;
       history.push(next);
       afterSave?.(next);
     },
     remove: async () => {
+      revision++;
       value = null;
     },
   };
@@ -1007,6 +1011,16 @@ test("a copy that cannot be read goes only through dropUnreadable, and a readabl
       assert.equal(store.value(), null);
       assert.equal(await lane.openNew(), null);
     });
+  await t.test("identical damaged bytes saved again need a new confirmation", async () => {
+    const copy = damaged[0][1](), store = memory(copy), lane = make(store, silent);
+    await assert.rejects(lane.openNew(), UnreadableCopy);
+    await store.storage.exclusive(() => store.storage.save(copy));
+    await lane.dropUnreadable();
+    assert.equal(await store.value()?.file.text(), "changed recording bytes");
+    await assert.rejects(lane.openNew(), UnreadableCopy);
+    await lane.dropUnreadable();
+    assert.equal(store.value(), null);
+  });
   // Another tab has put a good one there between the two presses.
   const store = memory(good);
   await make(store, silent).dropUnreadable();
