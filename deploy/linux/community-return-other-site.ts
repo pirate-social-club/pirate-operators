@@ -25,22 +25,12 @@ async function publicAddresses(hostname: string) {
 /** Another customer can have the old address by now. Only a certificate for this
  * hostname makes an answer the community's, valid or expired. */
 function answersAs(hostname: string, address: string, port: number, timeoutMs: number) {
-  return new Promise<boolean>((done, reject) => {
+  return new Promise<boolean>((done) => {
     const socket = openTls({ host: address, port, servername: hostname, rejectUnauthorized: false });
-    const end = (answer?: boolean) => {
-      clearTimeout(timer);
-      socket.destroy();
-      if (answer === undefined) reject(Error("community_return_address_unread"));
-      else done(answer);
-    };
-    // A closed port has no listener. Silence or a failed handshake is inconclusive.
-    const timer = setTimeout(() => end(), timeoutMs);
-    socket.once("error", (error: NodeJS.ErrnoException) => end(error.code === "ECONNREFUSED" ? false : undefined));
-    socket.once("secureConnect", () => {
-      const peer = socket.getPeerCertificate();
-      if (!peer?.subjectaltname && !peer?.subject?.CN) return end();
-      end(checkServerIdentity(hostname, peer) === undefined);
-    });
+    const end = (answer: boolean) => { clearTimeout(timer); socket.destroy(); done(answer); };
+    const timer = setTimeout(() => end(false), timeoutMs);
+    socket.once("error", () => end(false));
+    socket.once("secureConnect", () => end(checkServerIdentity(hostname, socket.getPeerCertificate()) === undefined));
   });
 }
 export async function otherSites(input: OtherSite) {

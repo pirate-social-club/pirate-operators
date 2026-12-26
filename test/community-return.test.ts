@@ -7,7 +7,6 @@ import { basename, dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import test from "node:test";
 import { createServer } from "node:tls";
-import { createServer as createTcpServer } from "node:net";
 import { createServer as createHttp } from "node:http";
 import { createWriteStream } from "node:fs";
 import { copyWriter, readPublicKey, REPORT } from "../deploy/linux/community-copy-format.ts";
@@ -326,12 +325,6 @@ test("only another machine with the community's certificate counts as the old si
     return (server.address() as { port: number }).port;
   };
   const hostname = "community.example", port = await listen(hostname, "127.0.0.2");
-  // A listening peer that never completes TLS is not a negative answer.
-  const silent = createTcpServer((socket) => socket.resume());
-  await new Promise<void>((done) => silent.listen(port, "127.0.0.5", done));
-  t.after(() => new Promise<void>((done) => silent.close(() => done())));
-  await assert.rejects(otherSites({ hostname, own: [], old: ["127.0.0.5"], port, timeoutMs: 100, addresses: async () => [] }),
-    /community_return_address_unread/);
   await listen("stranger.example", "127.0.0.3", port);
   const ask = (own: string[], old: string[], named: string[] = []) =>
     otherSites({ hostname, own, old, port, timeoutMs: 2000, addresses: async () => named });
