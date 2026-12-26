@@ -457,10 +457,69 @@ test("speech refusals require sustained 429s, ignore Karaoke token 200 for key/c
     { kind: "speech_refused", id: String(limitStart), at: limitStart },
   ]);
   assert.deepEqual(await readNotices(member.cookie), []);
-  // A token-mint 200 clears a 429 rate-limit notice.
+  // A token-mint 200 does not clear a 429 rate-limit notice; a real speech 200 does.
   upstreamReply = () => Response.json({ token: "tok" });
   await speechCall("/v1/single-use-token/realtime_scribe");
+  assert.deepEqual(await readNotices(owner.cookie), [
+    { kind: "speech_refused", id: String(limitStart), at: limitStart },
+  ]);
+  upstreamReply = () => Response.json({ text: "ok" });
+  await speechCall("/v1/speech-to-text?enable_logging=true");
   assert.deepEqual(await readNotices(owner.cookie), []);
+
+  // Refused realtime WebSocket upgrades report through /upgrade: sustained 429s
+  // notify after 2+ minutes (unaffected by good token mints), key/credit
+  // refusals notify immediately, 500 does not notify, and { ok: true } clears.
+  const upgradeCall = (body: unknown) =>
+    speechBinding.fetch("https://api.elevenlabs.io/upgrade", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  assert.equal((await upgradeCall({ bad: true })).status, 400);
+  assert.equal((await upgradeCall({ httpStatus: 500 })).status, 200);
+  assert.deepEqual(await readNotices(owner.cookie), []);
+
+  clock += 1_000;
+  const upgradeLimitStart = clock;
+  assert.equal((await upgradeCall({ httpStatus: 429 })).status, 200);
+  assert.deepEqual(await readNotices(owner.cookie), []);
+  upstreamReply = () => Response.json({ token: "tok" });
+  await speechCall("/v1/single-use-token/realtime_scribe");
+  clock += SPEECH_LIMIT_HOLD_MS;
+  assert.equal((await upgradeCall({ httpStatus: 429 })).status, 200);
+  assert.deepEqual(await readNotices(owner.cookie), [
+    { kind: "speech_refused", id: String(upgradeLimitStart), at: upgradeLimitStart },
+  ]);
+  assert.deepEqual(await readNotices(member.cookie), []);
+  await speechCall("/v1/single-use-token/realtime_scribe");
+  assert.deepEqual(await readNotices(owner.cookie), [
+    { kind: "speech_refused", id: String(upgradeLimitStart), at: upgradeLimitStart },
+  ]);
+  assert.equal((await upgradeCall({ ok: true })).status, 200);
+  assert.deepEqual(await readNotices(owner.cookie), []);
+
+  for (const payload of [
+    { httpStatus: 401 },
+    { httpStatus: 402 },
+    { httpStatus: 403 },
+    { httpStatus: 400, code: "quota_exceeded" },
+  ]) {
+    clock += 1_000;
+    const upAt = clock;
+    assert.equal((await upgradeCall(payload)).status, 200);
+    assert.deepEqual(await readNotices(owner.cookie), [
+      { kind: "speech_refused", id: String(upAt), at: upAt },
+    ]);
+    assert.deepEqual(await readNotices(member.cookie), []);
+    upstreamReply = () => Response.json({ token: "tok" });
+    await speechCall("/v1/single-use-token/realtime_scribe");
+    assert.deepEqual(await readNotices(owner.cookie), [
+      { kind: "speech_refused", id: String(upAt), at: upAt },
+    ]);
+    assert.equal((await upgradeCall({ ok: true })).status, 200);
+    assert.deepEqual(await readNotices(owner.cookie), []);
+  }
 
   // Key/credit refusals notify immediately, keep a stable id across repeats,
   // are NOT cleared by a Karaoke single-use token 200, and clear on a real

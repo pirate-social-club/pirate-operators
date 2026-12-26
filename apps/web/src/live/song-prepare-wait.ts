@@ -1,4 +1,5 @@
 import { liveStatusLocale, type LocaleCode } from "../live-status-locale.ts";
+import { ShownError } from "../ui/readable-error.ts";
 
 /** Waiting retry schedule: 5 s, 10 s, 20 s, then every 30 s up to 5 minutes. */
 export const SONG_PREPARE_DELAYS_MS = [5_000, 10_000, 20_000, 30_000] as const;
@@ -138,6 +139,14 @@ export const isKaraokeUnavailable = (error: unknown) =>
 
 export const waitsForStudySong = (error: unknown) =>
   errorCode(error) === "catalog_pending";
+
+/** A dropped connection or 5xx while waiting does not end waiting early. */
+export const isTransientPrepareError = (error: unknown) => {
+  const value = error as { status?: unknown; code?: unknown } | null | undefined;
+  if (typeof value?.status === "number") return value.status >= 500;
+  if (value?.code === "learning_response_uncertain") return true;
+  return !(error instanceof ShownError) && error instanceof Error;
+};
 
 const words = {
   en: {
