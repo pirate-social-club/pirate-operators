@@ -36,6 +36,9 @@ import {
   privateFile,
   syncDirectory,
 } from "./backend-state.ts";
+import { RETURN_GUARD } from "./maintenance-guard.ts";
+
+export type CoinDeliveryHoldReason = "upgrade" | "restore" | "return";
 
 export const COIN_ROOT_DIR = "community-coin";
 export const COIN_NETWORK_FILE = "network.json";
@@ -301,6 +304,46 @@ export async function isUpgradeHeldOnDisk(
   } catch {
     return true;
   }
+}
+
+/** Reads active update, restore, and return-in-progress holds on disk.
+ * Intentionally does NOT read `web2-return-hold.json`: after a return finishes,
+ * only update/restore/return-guard holds and the operator's pause hold deliveries. */
+export async function readDeliveryHoldOnDisk(
+  configurationRoot: string | undefined,
+  maintenanceRoot: string | undefined,
+): Promise<CoinDeliveryHoldReason | null> {
+  if (configurationRoot) {
+    if (await isUpgradeHeldOnDisk(configurationRoot)) {
+      return "upgrade";
+    }
+    try {
+      await readFile(
+        join(configurationRoot, "web2-restore-journal.json"),
+        "utf8",
+      );
+      return "restore";
+    } catch (error) {
+      if (!isEnoent(error)) return "restore";
+    }
+  }
+  if (maintenanceRoot) {
+    try {
+      const raw = await readFile(
+        join(maintenanceRoot, "maintenance-guard.json"),
+        "utf8",
+      );
+      try {
+        const parsed = JSON.parse(raw) as { schema?: unknown };
+        return parsed?.schema === RETURN_GUARD ? "return" : "upgrade";
+      } catch {
+        return "upgrade";
+      }
+    } catch (error) {
+      if (!isEnoent(error)) return "upgrade";
+    }
+  }
+  return null;
 }
 
 async function readPrivateCoinKey(

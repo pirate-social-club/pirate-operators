@@ -78,6 +78,7 @@ export interface CommunityCoinServiceInputs {
   chainId: number;
   communityId: Hex;
   configurationRoot?: string;
+  maintenanceRoot?: string;
   clock?: () => number;
   /** Host-resolved community owner (`controller` from setup's record). */
   resolveOwner?: () => Promise<Address | null> | Address | null;
@@ -169,6 +170,9 @@ export function createCommunityCoinService(input: CommunityCoinServiceInputs) {
   const delivery = createCoinDeliveryController({
     ...(input.configurationRoot
       ? { configurationRoot: input.configurationRoot }
+      : {}),
+    ...(input.maintenanceRoot
+      ? { maintenanceRoot: input.maintenanceRoot }
       : {}),
     clock,
     isClosed: () => closed,

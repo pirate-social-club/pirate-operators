@@ -17,8 +17,6 @@
 //   attempt), retries a failed chain look with ordinary spacing (once a minute)
 //   and compares the local signer key against on-chain rewards.signer() before
 //   declaring the key missing.
-import { readFile } from "node:fs/promises";
-import { join } from "node:path";
 import type { Address } from "viem";
 import { CommunityError } from "../../../packages/community/common.ts";
 import type { BackupCopy } from "../../../packages/community-media/room.ts";
@@ -27,8 +25,11 @@ import type {
   CommunityCoinOwnerPort,
   Web2CoinView,
 } from "../../../deploy/linux/community-coin-port.ts";
-import type { CoinDeliverySummary } from "../../../deploy/linux/community-coin-storage.ts";
-import { RETURN_GUARD } from "../../../deploy/linux/maintenance-guard.ts";
+import {
+  readDeliveryHoldOnDisk,
+  type CoinDeliveryHoldReason,
+  type CoinDeliverySummary,
+} from "../../../deploy/linux/community-coin-storage.ts";
 
 /** Hard ceiling for any coin service or chain upkeep read beside the Wizard. */
 export const COIN_UPKEEP_READ_LIMIT_MS = 3_000;
@@ -37,16 +38,7 @@ export const COIN_UPKEEP_READ_LIMIT_MS = 3_000;
  * on a site that has local coin files (matches web2-posting-wallet.ts). */
 export const COIN_RETURN_RETRY_EVERY_MS = 60_000;
 
-/** Matches services/upgrade-hold.ts and deploy/linux/community-coin-storage.ts. */
-const OLD_VERSION_UPGRADE_PHASES = new Set([
-  "starting_predecessor",
-  "prepared",
-  "staged",
-  "stopping",
-  "rolling_back",
-]);
-
-export type Web2CoinHoldReason = "upgrade" | "restore" | "return";
+export type Web2CoinHoldReason = CoinDeliveryHoldReason;
 
 export type Web2CoinReturnCheck =
   | "not-applicable"
@@ -148,15 +140,6 @@ export interface Web2CoinUpkeepInputs {
   now?: () => number;
 }
 
-function isEnoent(error: unknown): boolean {
-  return (
-    error !== null &&
-    typeof error === "object" &&
-    "code" in error &&
-    (error as NodeJS.ErrnoException).code === "ENOENT"
-  );
-}
-
 /** Races an async call against a strict deadline so a silent service or chain
  * can never hang a background refresh or operator action. */
 function withDeadline<T>(
@@ -194,62 +177,15 @@ function withDeadline<T>(
   });
 }
 
-/** Reads active update, restore, and return-in-progress holds on disk.
- * Intentionally does NOT read `web2-return-hold.json`: after a return finishes,
- * only the update journal and the operator's pause hold coin payments. */
+/** Reads active update, restore, and return-in-progress holds on disk via the
+ * shared host function. Intentionally does NOT read `web2-return-hold.json`. */
 export async function readCoinDeliveryHold(
   roots?: Web2CoinHoldRoots,
 ): Promise<Web2CoinHoldReason | null> {
-  if (roots?.configurationRoot) {
-    try {
-      const raw = await readFile(
-        join(roots.configurationRoot, "web2-upgrade-journal.json"),
-        "utf8",
-      );
-      try {
-        const parsed = JSON.parse(raw) as { phase?: unknown };
-        if (
-          typeof parsed?.phase !== "string" ||
-          !OLD_VERSION_UPGRADE_PHASES.has(parsed.phase)
-        ) {
-          return "upgrade";
-        }
-      } catch {
-        return "upgrade";
-      }
-    } catch (error) {
-      if (!isEnoent(error)) return "upgrade";
-    }
-
-    try {
-      await readFile(
-        join(roots.configurationRoot, "web2-restore-journal.json"),
-        "utf8",
-      );
-      return "restore";
-    } catch (error) {
-      if (!isEnoent(error)) return "restore";
-    }
-  }
-
-  if (roots?.maintenanceRoot) {
-    try {
-      const raw = await readFile(
-        join(roots.maintenanceRoot, "maintenance-guard.json"),
-        "utf8",
-      );
-      try {
-        const parsed = JSON.parse(raw) as { schema?: unknown };
-        return parsed?.schema === RETURN_GUARD ? "return" : "upgrade";
-      } catch {
-        return "upgrade";
-      }
-    } catch (error) {
-      if (!isEnoent(error)) return "upgrade";
-    }
-  }
-
-  return null;
+  return readDeliveryHoldOnDisk(
+    roots?.configurationRoot,
+    roots?.maintenanceRoot,
+  );
 }
 
 function unknownView(

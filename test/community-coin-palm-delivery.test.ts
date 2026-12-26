@@ -29,7 +29,10 @@ import {
   coinKeyPath,
   ensureCoinStorage,
   openExistingCoinStorage,
+  readDeliveryHoldOnDisk,
 } from "../deploy/linux/community-coin-storage.ts";
+import { RETURN_GUARD } from "../deploy/linux/maintenance-guard.ts";
+import { readCoinDeliveryHold } from "../apps/community-wizard/server/web2-coin-upkeep.ts";
 import { hashText } from "../packages/community/common.ts";
 import { directoryInstanceId } from "../packages/community/shared-identity.ts";
 import type { Web2CommunityConfig } from "../packages/community/web2-config-manifest.ts";
@@ -713,9 +716,11 @@ async function createEndToEndFixture(
   }
   const wizard = join(root, "wizard");
   const configDir = join(root, "config");
+  const maintenanceDir = join(root, "maintenance");
   const secrets = join(root, "secrets");
   await mkdir(wizard, { mode: 0o700, recursive: true });
   await mkdir(configDir, { mode: 0o700, recursive: true });
+  await mkdir(maintenanceDir, { mode: 0o700, recursive: true });
   await mkdir(secrets, { mode: 0o700, recursive: true });
   const readbackKey = join(secrets, "readback.key");
   await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
@@ -725,6 +730,7 @@ async function createEndToEndFixture(
     chainId: TEST_CHAIN_ID,
     communityId: COMMUNITY_ID,
     configurationRoot: configDir,
+    maintenanceRoot: maintenanceDir,
     clock: () => world.clock,
     resolveOwner: () => OWNER_ADDR,
     getExistingStorage: () =>
@@ -879,6 +885,7 @@ async function createEndToEndFixture(
     root,
     wizard,
     configDir,
+    maintenanceDir,
     world,
     very,
     service,
@@ -1480,4 +1487,81 @@ test("repair 8 (worker + deliver): all five POST routes enforce 8 KiB jsonBody c
   const afterWindow = await f.api("POST", "/api/coin/deliver", s1, {});
   assert.equal(afterWindow.status, 409);
   assert.equal(afterWindow.body.error, "palm_scan_needed");
+});
+
+test("repair 9: host delivery and Wizard upkeep share all three disk holds and ignore web2-return-hold.json", { timeout: 30_000 }, async (t) => {
+  const f = await createEndToEndFixture(t, { coinActive: true });
+  await f.launchLive();
+  const s1 = await seedSession(f.db, "acct-hold-1", MEMBER_1, f.world.clock * 1000);
+
+  // Member 1 earns coins and scans palm so delivery would otherwise succeed.
+  await f.earnDay(MEMBER_1, 0);
+  const opened = await f.api("POST", "/api/coin/palm/intents", s1, {});
+  f.very.completeScanFromLaunchUrl(opened.body.intent.launch_url, "990001");
+  assert.equal(
+    (
+      await f.api(
+        "POST",
+        `/api/coin/palm/intents/${opened.body.intent.intent_id}/complete`,
+        s1,
+        {},
+      )
+    ).body.scanned,
+    true,
+  );
+
+  const roots = {
+    configurationRoot: f.configDir,
+    maintenanceRoot: f.maintenanceDir,
+  };
+
+  // 1. Upgrade journal hold -> both host and Wizard report "upgrade" and host refuses delivery.
+  const upgradePath = join(f.configDir, UPGRADE_JOURNAL);
+  await writeFile(upgradePath, JSON.stringify({ phase: "promoting" }));
+  assert.equal(await readDeliveryHoldOnDisk(f.configDir, f.maintenanceDir), "upgrade");
+  assert.equal(await readCoinDeliveryHold(roots), "upgrade");
+  const heldUpgrade = await f.api("POST", "/api/coin/deliver", s1, {});
+  assert.equal(heldUpgrade.status, 503);
+  assert.equal(heldUpgrade.body.error, "coin_delivery_held");
+  await rm(upgradePath, { force: true });
+
+  // 2. Restore journal hold -> both host and Wizard report "restore" and host refuses delivery.
+  const restorePath = join(f.configDir, "web2-restore-journal.json");
+  await writeFile(restorePath, JSON.stringify({ phase: "restoring" }));
+  assert.equal(await readDeliveryHoldOnDisk(f.configDir, f.maintenanceDir), "restore");
+  assert.equal(await readCoinDeliveryHold(roots), "restore");
+  const heldRestore = await f.api("POST", "/api/coin/deliver", s1, {});
+  assert.equal(heldRestore.status, 503);
+  assert.equal(heldRestore.body.error, "coin_delivery_held");
+  await rm(restorePath, { force: true });
+
+  // 3. Return-in-progress maintenance guard -> both host and Wizard report "return" and host refuses delivery.
+  const guardPath = join(f.maintenanceDir, "maintenance-guard.json");
+  await writeFile(guardPath, JSON.stringify({ schema: RETURN_GUARD }));
+  assert.equal(await readDeliveryHoldOnDisk(f.configDir, f.maintenanceDir), "return");
+  assert.equal(await readCoinDeliveryHold(roots), "return");
+  const heldReturn = await f.api("POST", "/api/coin/deliver", s1, {});
+  assert.equal(heldReturn.status, 503);
+  assert.equal(heldReturn.body.error, "coin_delivery_held");
+
+  // 4. Generic maintenance guard -> both report "upgrade" and host refuses delivery.
+  await writeFile(
+    guardPath,
+    JSON.stringify({ schema: "pirate.maintenance-guard/1" }),
+  );
+  assert.equal(await readDeliveryHoldOnDisk(f.configDir, f.maintenanceDir), "upgrade");
+  assert.equal(await readCoinDeliveryHold(roots), "upgrade");
+  const heldMaint = await f.api("POST", "/api/coin/deliver", s1, {});
+  assert.equal(heldMaint.status, 503);
+  assert.equal(heldMaint.body.error, "coin_delivery_held");
+  await rm(guardPath, { force: true });
+
+  // 5. Post-return `web2-return-hold.json` MUST NOT hold coin deliveries!
+  const returnHoldPath = join(f.configDir, "web2-return-hold.json");
+  await writeFile(returnHoldPath, JSON.stringify({ active: true }));
+  assert.equal(await readDeliveryHoldOnDisk(f.configDir, f.maintenanceDir), null);
+  assert.equal(await readCoinDeliveryHold(roots), null);
+  const delivered = await f.api("POST", "/api/coin/deliver", s1, {});
+  assert.equal(delivered.status, 200);
+  assert.equal(delivered.body.onChainCoins, 1000);
 });

@@ -285,11 +285,16 @@ export async function openInstalledCommunityCoin(
     await listener?.close();
   };
 
+  const maintenanceRoot =
+    policy.target.maintenanceDirectory ??
+    join(policy.target.stateRoot, "maintenance");
+
   const service = createCommunityCoinService({
     network: networkName,
     chainId: net.chainId,
     communityId,
     configurationRoot: policy.graph.stateRoots.configuration,
+    maintenanceRoot,
     ...(coin.clock ? { clock: coin.clock } : {}),
     resolveOwner:
       coin.resolveOwner ?? (() => readOptionalControllerFromWizard(stateRoot)),
