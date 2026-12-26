@@ -280,72 +280,56 @@ async function verifySeeking(page) {
   await expect(thumb).toHaveAttribute("aria-valuenow", "0");
 }
 
-const server = await preview({
-  configFile: false,
-  build: { outDir: root },
-  preview: { host: "127.0.0.1", port: 0, open: false },
-});
-const failures = [];
-let browser;
-try {
-  const origin = "http://127.0.0.1:" + server.httpServer.address().port;
-  browser = await chromium.launch();
-  for (const [id, width, trigger, avatar] of checks) {
-    const page = await browser.newPage({ viewport: { width, height: width === 390 ? 844 : 900 } });
-    const label = avatar ? id + " " + avatar.theme : id;
-    page.on("pageerror", (error) => failures.push(label + ": " + error.message));
-    await page.addInitScript(installAuditChannel);
-    await page.route("**/*", (route) => new URL(route.request().url()).origin === origin
-      ? route.continue() : route.abort());
-    try {
-      const url = new URL("/iframe.html?viewMode=story&id=" + id, origin);
-      const theme = avatar?.theme ?? (id.startsWith("live-flows-broadcast--mobile-") ? "light" : undefined);
-      if (theme) url.searchParams.set("globals", "theme:" + theme);
-      await page.goto(url.href);
-      const done = await page.waitForFunction((storyId) => {
-        const { events, phases } = window.__PIRATE_STORY_AUDIT__;
-        const event = events.find((e) => e.storyId === storyId);
-        if (!event) return false;
-        const axe = event.payload?.reporters?.find((report) => report.type === "a11y");
-        return {
-          played: phases.some((step) => step.storyId === storyId && step.phase === "playing"),
-          success: event.name === "storyFinished" && event.payload?.status === "success",
-          accessible: axe?.status === "passed" && Boolean(axe.result?.passes?.length),
-          message: event.payload?.message || axe?.result?.violations?.map((v) => v.id).join(", "),
-        };
-      }, id, { timeout: 20000 });
-      const result = await done.jsonValue();
-      assert(result.played && result.success && result.accessible, JSON.stringify(result));
-      if (theme) await expect(page.locator("html")).toHaveAttribute("data-theme", theme);
-      if (avatar) {
-        if (avatar.button) {
-          await expect(page.getByRole("button", { name: avatar.button, exact: true })).toBeVisible();
-        }
-        const ratios = await page.evaluate(avatarContrast);
-        assert(ratios.length && Math.min(...ratios) >= 4.5, "Avatar contrast " + JSON.stringify(ratios));
-      }
-      if (trigger) await verifyOverlay(page, trigger);
-      if (id === "community-screens-home-feed--with-songs") await verifyCommunityLayout(page);
-      if (id === "community-screens-song-detail--visitor") await verifyVisitorVote(page);
-      if (id === "community-screens-song-detail--join-check") await verifyJoinToReply(page);
-      if (id === "shell-parts-playback-controls--paused") await verifySeeking(page);
-      if (id === "shell-flows-nowplayingbar-planned--browsing") await verifySongFocus(page);
-      if (id === "shell-flows-nowplayingbar-planned--playback-failure") await verifyPlayerRecovery(page);
-      if (id.endsWith("-arabic")) {
-        const overflow = await page.evaluate(
-          () => document.documentElement.scrollWidth > document.documentElement.clientWidth,
-        );
-        assert(!overflow, "Arabic RTL story overflows horizontally: " + id);
-      }
-      console.log("Passed", label);
-    } catch (error) {
-      failures.push(label + ": " + error.message);
-    } finally {
-      await page.close();
-    }
-  }
-} finally {
-  await browser?.close();
-  await server.close();
+// Pictures only: this commit is never merged. It ends red so draft.yml uploads apps/web/test-results.
+import { mkdir, writeFile } from "node:fs/promises";
+const phone = 390, desk = 1280;
+const both = (ids) => ids.flatMap(id => [[id, phone], [id, desk]]);
+const wanted = [
+  ...both([
+    "live-flows-storage-payment--host-title",
+    "live-flows-storage-payment--host-invites-with-wallet",
+    "live-flows-storage-payment--ready-to-pay",
+    "live-flows-storage-payment--pay-step",
+    "live-flows-storage-payment--released-order",
+    "live-flows-storage-payment--paid-signed-out",
+  ]),
+  ["live-flows-broadcast--capture-unavailable", phone],
+  ["live-flows-broadcast--capture-unavailable-desktop", desk],
+  ["live-flows-broadcast--resume-live", phone],
+  ["live-flows-broadcast--resume-live-desktop", desk],
+  ["live-flows-broadcast--camera-off", phone],
+  ["live-flows-broadcast--camera-off-desktop", desk],
+];
+const server = await preview({ configFile: false, build: { outDir: root }, preview: { host: "127.0.0.1", port: 0, open: false } });
+const origin = "http://127.0.0.1:" + server.httpServer.address().port;
+const browser = await chromium.launch();
+await mkdir("test-results", { recursive: true });
+const lines = [];
+async function take([id, width]) {
+  const name = id + "-" + width;
+  if (!entries[id]) { lines.push("ABSENT " + name); return; }
+  const page = await browser.newPage({ viewport: { width, height: width === phone ? 844 : 900 }, deviceScaleFactor: 2 });
+  const errors = [];
+  page.on("pageerror", error => errors.push(error.message));
+  await page.addInitScript(installAuditChannel);
+  try {
+    await page.goto(origin + "/iframe.html?viewMode=story&globals=theme:dark&id=" + id);
+    const result = await (await page.waitForFunction(storyId => {
+      const event = window.__PIRATE_STORY_AUDIT__.events.find(e => e.storyId === storyId);
+      if (!event) return false;
+      const axe = event.payload?.reporters?.find(report => report.type === "a11y");
+      return { ok: event.name === "storyFinished" && event.payload?.status === "success", axe: axe?.status,
+        message: event.payload?.message || axe?.result?.violations?.map(v => v.id).join(", ") };
+    }, id, { timeout: 25000 })).jsonValue();
+    lines.push((result.ok && result.axe === "passed" && !errors.length ? "PASS " : "FAIL ") + name + " " + (result.ok && !errors.length ? "" : JSON.stringify(result) + errors.join("; ")));
+  } catch (error) { lines.push("FAIL " + name + " " + error.message.split("\n")[0] + errors.join("; ")); }
+  await page.waitForTimeout(400);
+  await page.screenshot({ path: "test-results/" + name + ".png" });
+  await page.close();
 }
-if (failures.length) throw new Error(failures.join("\n"));
+for (const item of wanted) await take(item);
+lines.sort();
+await writeFile("test-results/stories.txt", lines.join("\n") + "\n");
+console.log(lines.join("\n"));
+await browser.close();
+process.exit(1);
