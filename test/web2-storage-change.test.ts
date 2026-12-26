@@ -865,6 +865,38 @@ test("a named setup-only return repairs just the missing document before posting
   assert.equal(f.filebase.removals, 0);
 });
 
+// A site may already have saved its key under the copied number. Check
+// must not bless the stale confirmations or bypass the required save.
+test("a reopened zero marker requires Replace key and repairs setup on save", async t => {
+  const f = await createSetupHarness(t);
+  await f.reachRev2Prepared();
+  const roots = [f.rev1.uri.slice(7), f.rev2.uri.slice(7)];
+  assert.ok(f.bucket1.pins.delete(roots[1]!));
+  const before = f.filebase.adds;
+  await writeFile(join(f.root, "wizard/community-media-vault/returned-tokens.json"), JSON.stringify({
+    schema: "pirate.community-media-returned-tokens/1", last: 0, roots,
+  }), { mode: 0o600 });
+  await f.reopenStorageAndSetup();
+  const view = f.setup.snapshot().mediaStorage!;
+  assert.equal(view.generation, 1);
+  const status = storageRowStatus(view);
+  assert.equal(status.connected, false);
+  assert.match(status.detail, /Replace key/);
+  const check: Web2ActionView = await f.send("storage-check");
+  assert.notEqual(check.outcome?.state, "ok");
+  assert.equal(f.filebase.adds, before);
+  const saved = await f.send("storage-save", { token: TOKEN_1, requestId: "d5".repeat(16), baseGeneration: 1 });
+  assert.equal(saved.mediaStorage?.generation, 2);
+  await f.reopenStorageAndSetup();
+  assert.equal(storageRowStatus(f.setup.snapshot().mediaStorage!).connected, true);
+  for (const doc of [f.rev1, f.rev2]) {
+    assert.equal((await f.pins.journal(doc.operationId))?.generation, 2);
+    assert.ok(f.filebase.has(TOKEN_1, doc.uri.slice(7)));
+  }
+  assert.equal(f.filebase.adds, before + 1);
+  assert.equal(f.filebase.removals, 0);
+});
+
 // A provisional choice may repin setup documents. That must not lock the
 // Wizard to the wrong bucket or make the next copy trust its name.
 test("Replace key corrects a legacy return after configuration repair and restart", { timeout: 60_000 }, async (t) => {

@@ -8,6 +8,9 @@ import { mkdir, readFile, readdir, rename, stat, symlink, writeFile } from "node
 import { backup, DatabaseSync } from "node:sqlite";
 import test, { type TestContext } from "node:test";
 import { canonical, CommunityError, hashJson, hashText } from "../packages/community/common.ts";
+import { signServiceRequest } from "../packages/moderation/pairing.ts";
+import { pinOperationId } from "../packages/release/artifacts.ts";
+import { ownerReleaseKey } from "../packages/release/owner-release.ts";
 import { preparePin } from "../packages/community/ipfs.ts";
 import {
   CATALOG_OWNER_POLICY_HASH,
@@ -656,6 +659,135 @@ test("a named setup-only return can remove its first new video", async (t) => {
   try { assert.equal(db.prepare("SELECT bucket FROM pin_bucket_names WHERE generation=2").get()?.bucket, "community-files"); }
   finally { db.close(); }
 });
+
+// A server that already came back with generation one cannot use it for
+// fresh adds. Saving again must make both kinds of withdrawal work, even
+// after another rotation and reopening the vault and journal.
+for (const kind of ["video", "early audio"])
+  test(`a reopened zero marker pauses new ${kind} until a save`, async t => {
+    const f = await setup(t, bytes, fixtureBucket("active"));
+    await f.pins.close();
+    const stateRoot = dirname(dirname(f.journalPath));
+    f.provider.kept = ["bafyshared"];
+    await writeFile(join(stateRoot, "community-media-vault/returned-tokens.json"), JSON.stringify({
+      schema: "pirate.community-media-returned-tokens/1", last: 0, roots: f.provider.kept,
+    }), { mode: 0o600 });
+    const reopen = async () => {
+      const vault = await openCommunityMediaVault({ ...f, stateRoot, keyRef: "community-media", keyGeneration: 1, installationId });
+      const pins = await openCommunityPinExecutor({ ...f, stateRoot, vault, installationId });
+      t.after(() => pins.close());
+      return { vault, pins };
+    };
+    const { vault, pins } = await reopen();
+    const audio = await preparePin(bytes, "audio/mpeg");
+    const release = ownerReleaseKey(f.grant, post);
+    const add = async () => kind === "video"
+      ? (await pins.video(await request(post), config, f.grant, async () => {})).status
+      : (await pins.pin(pinOperationId(release, "audio"), { sha256: release, period: "fixture", maximumAdds: 3 },
+        audio, bytes, "execute")).state;
+    await assert.rejects(add(), /community_storage_access_unconfirmed/);
+    assert.equal(f.provider.adds, 0);
+    assert.equal((await save(vault, f.provider.accepted, 1)).state, "saved");
+    assert.equal(await add(), kind === "video" ? 200 : "confirmed");
+    assert.equal(f.provider.adds, 1);
+    f.provider.accepted = fixtureBucket("rotation");
+    assert.equal((await save(vault, f.provider.accepted, 2)).state, "saved");
+    await pins.close();
+    const retry = await reopen();
+    const journal = new DatabaseSync(f.journalPath, { readOnly: true });
+    try {
+      assert.equal(journal.prepare("SELECT bucket FROM pin_bucket_names WHERE generation=1").get(), undefined);
+      assert.equal(journal.prepare("SELECT bucket FROM pin_bucket_names JOIN pin_credentials USING(generation) WHERE generation=2").get()?.bucket, "community-files");
+    } finally { journal.close(); }
+    const origin = config.app.origin;
+    const remove = async () => {
+      if (kind === "video") return retry.pins.video(await request(post, true), config, f.grant, async () => {});
+      const issuedAt = Math.floor(Date.now() / 1000);
+      const signed = await signServiceRequest(publisher, {
+        action: "release_pin_remove", communityId: config.communityId, communityOrigin: origin, serviceOrigin: origin,
+        configurationRevision: config.configurationRevision, nonce: hashText(crypto.randomUUID()), issuedAt, expiresAt: issuedAt + 60,
+      }, { jobId: post, role: "audio" });
+      return retry.pins.remove(new Request(origin, { method: "POST", body: JSON.stringify(signed),
+        headers: { "content-type": "application/json" } }), {
+        origin, ownerGrant: f.grant, currentConfiguration: async () => config,
+        pairings: [{ schema: "pirate.managed-pairing/2", chainId: 6343, communityKey: config.communityKey,
+          installationId: config.installationId, communityId: config.communityId, directory: config.directory,
+          controller: config.controller, communityOrigin: origin, serviceOrigin: origin, enabled: true,
+          budgetPeriod: "fixture", requestCap: 3 }],
+      });
+    };
+    for (let i = 0; i < 2; i++) assert.deepEqual(await (await remove()).json(), { removed: true });
+    assert.deepEqual([f.provider.retained, f.provider.removals], [false, 1]);
+  });
+
+// The first bucket shares a setup file but refuses the video. Withdrawal
+// leaves its receipt and binding behind. Only the corrected bucket holds it.
+test("a withdrawn 402 does not block another return after correction", async t => {
+  const original = fixtureBucket("original");
+  const f = await setup(t, bytes, original);
+  const setupPath = join(dirname(f.journalPath), "setup.sqlite");
+  const db = new DatabaseSync(setupPath);
+  db.exec(`CREATE TABLE setup_pins(operation_id TEXT, uri TEXT, generation INTEGER, state TEXT, created_at INTEGER);
+    INSERT INTO setup_pins VALUES('setup','ipfs://bafyshared',1,'confirmed',1)`);
+  db.close();
+  let refused = 0;
+  const send = async (req: Request) => {
+    if (req.headers.get("authorization") === "Bearer " + otherKey && new URL(req.url).pathname.endsWith("/add")) {
+      refused++;
+      return new Response("plan full", { status: 402 });
+    }
+    return f.send(req);
+  };
+  const first = await comeBack(t, { ...f, send }, false, { includeKept: false, setupPath });
+  f.provider.kept = [f.provider.elsewhere = "bafyshared"];
+  assert.equal((await save(first.vault, otherKey, null)).state, "saved");
+  assert.deepEqual(await (await first.run()).json(), { state: "refused" });
+  assert.equal(refused, 1);
+  assert.deepEqual(await (await first.run(true)).json(), { removed: true });
+  assert.equal(f.provider.removals, 0);
+  assert.equal((await save(first.vault, original, 2)).state, "saved");
+  assert.equal((await first.pins.video(await request(second), config, f.grant, async () => {})).status, 200);
+  await first.pins.close();
+  const journalPath = join(first.stateRoot, "community-pin-journal/pin-journal.sqlite");
+  const again = await comeBack(t, { ...f, journalPath }, false, { includeKept: false, setupPath });
+  f.provider.kept = ["bafyshared"];
+  const history = new DatabaseSync(join(again.stateRoot, "community-pin-journal/pin-journal.sqlite"), { readOnly: true });
+  try {
+    assert.deepEqual({ ...history.prepare(`SELECT generation,bucket,completed,json_extract(provider_receipt_json,'$.status') AS status
+      FROM pin_credentials JOIN pin_bucket_names USING(generation) JOIN video_pin_removals USING(operation_id)
+      JOIN funded_pins USING(operation_id) WHERE generation=2`).get() },
+      { generation: 2, bucket: "other-files", completed: 1, status: 402 });
+  } finally { history.close(); }
+  assert.deepEqual(await save(again.vault, original, null), { state: "saved", generation: 4, recovered: false });
+  assert.deepEqual(await (await again.run(true)).json(), { removed: true });
+  assert.equal(f.provider.removals, 0);
+  assert.deepEqual(await (await again.pins.video(await request(second, true), config, f.grant, async () => {})).json(), { removed: true });
+  assert.deepEqual([f.provider.retained, f.provider.removals], [false, 1]);
+});
+
+// One definite refusal must never exempt a whole generation. Even completed
+// removals, interrupted retries and incomplete replies may have held a copy.
+for (const sibling of ["none", "completed", "empty", "partial", "timeout", "late", "retry", "result"])
+  test(`a withdrawn 402 preserves the highest number and other evidence: ${sibling}`, async t => {
+    const f = await setup(t, bytes, fixtureBucket("active"));
+    const ret = await comeBack(t, f, true, { edit(db) {
+      const receipt = JSON.stringify({ status: 402, bodySha256: hashText("full") });
+      db.exec("INSERT INTO pin_bucket_names VALUES(7,'other-files')");
+      const add = (id: string, state: string, reply: string | null, result: string | null) => {
+        db.prepare("INSERT INTO funded_pins VALUES(?,'r','g',?,?,?,?,1)").run(id, JSON.stringify(intent), state, reply, result);
+        db.prepare("INSERT INTO pin_credentials VALUES(?,7)").run(id);
+        db.prepare("INSERT INTO video_pin_removals VALUES(?,1)").run(id);
+      };
+      add("refused", "uncertain", receipt, null);
+      if (sibling !== "none") add("other", sibling === "completed" ? "confirmed" : sibling === "retry" ? "prepared" : "uncertain",
+        sibling === "partial" ? '{"status":402}' : sibling === "empty" ? JSON.stringify({ status: 402, bodySha256: hashText("") }) :
+        sibling === "timeout" ? JSON.stringify({ status: 408, bodySha256: hashText("timeout") }) : sibling === "result" ? receipt : null,
+        sibling === "result" || sibling === "completed" ? "{}" : null);
+    } });
+    const saved = await save(ret.vault, f.provider.accepted, null);
+    if (sibling === "none") assert.deepEqual(saved, { state: "saved", generation: 8, recovered: false });
+    else assert.deepEqual(saved, { state: "unavailable", unreadable: true });
+  });
 
 // Recreate an earlier release's local generation one with a dispatch. A
 // different bucket holding the old sample must not strand that dispatch.
