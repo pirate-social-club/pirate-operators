@@ -3,7 +3,6 @@
 // weekly/daily delivery sweep trigger.
 // Kept separate from services/community-coin.ts (part 3) so both parts merge
 // cleanly. Stays switched off on installed sites until explicitly enabled.
-import type { D1Database, Fetcher } from "@cloudflare/workers-types";
 import {
   accountSession,
   authenticatedWrite,
