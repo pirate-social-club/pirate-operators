@@ -1,6 +1,6 @@
 // Mounted DanceReviewPage proofs over canonical private V2 fixture + real
 // createDanceClient + durable command storage: 409 dance_offer_closed durable
-// settlement & submit copy, Resume + passive remount without POST, Keep private
+// settlement & submit copy, Resume + passive remount without POST, Done
 // failure & success, 5xx/ambiguous non-settlement, and separate-mount withdraw
 // & visibility non-submit isolation.
 import { render } from "@solidjs/web";
@@ -255,7 +255,7 @@ function setupAwaitingPrivateV2Review(code: "dance_offer_closed" | "dance_fence_
   };
 }
 
-test("submit 409 dance_offer_closed durably settles, and Keep private proves failure then success", async () => {
+test("submit 409 dance_offer_closed durably settles, and Done proves failure then success", async () => {
   const { ports, scope, client, getCaptureAccessCalls, getReviewPostCount } =
     await setupDurablePrivateV2Take(() =>
       Response.json(
@@ -290,7 +290,8 @@ test("submit 409 dance_offer_closed durably settles, and Keep private proves fai
   );
   expect(button("Submit for review")).toBeUndefined();
   expect(button("Continue")).toBeUndefined();
-  expect(button("Keep private")).toBeTruthy();
+  expect(button("Keep private")).toBeUndefined();
+  expect(button("Done")).toBeTruthy();
 
   const entry = await ports.journal.read(scope, () => {});
   expect(entry.submission).toBe("none");
@@ -315,28 +316,28 @@ test("submit 409 dance_offer_closed durably settles, and Keep private proves fai
   expect(getCaptureAccessCalls()).toBe(accessBeforeEvents);
   expect(getReviewPostCount()).toBe(postsBeforeEvents);
 
-  // First Keep private click fails reset and names "Keep private" in notice.
-  button("Keep private")!.click();
+  // First Done click fails reset and shows the retry notice.
+  button("Done")!.click();
   await waitFor(
     () =>
       Boolean(
         host.textContent?.includes(
-          "Still private. Try Keep private again.",
+          "Still private. Try again.",
         ),
       ),
-    "Keep private retry notice",
+    "Done retry notice",
   );
   expect(resetCalls).toBe(1);
   expect(backCalls).toBe(0);
 
-  // Second Keep private click succeeds, runs resetDefiniteCapture, and calls onBack.
-  button("Keep private")!.click();
-  await waitFor(() => backCalls === 1, "onBack after Keep private success");
+  // Second Done click succeeds, runs resetDefiniteCapture, and calls onBack.
+  button("Done")!.click();
+  await waitFor(() => backCalls === 1, "onBack after Done success");
   expect(resetCalls).toBe(2);
   expect((await ports.journal.read(scope, () => {})).capture).toBeNull();
 });
 
-test("mounted Resume settles 409 dance_offer_closed, passive remount shows closure without POST or captureAccess, and Keep private closes", async () => {
+test("mounted Resume settles 409 dance_offer_closed, passive remount shows closure without POST or captureAccess, and Done closes", async () => {
   let attempt = 0;
   const {
     ports,
@@ -385,7 +386,7 @@ test("mounted Resume settles 409 dance_offer_closed, passive remount shows closu
 
   // Passive remount observes preserved terminal outcome with neutral closure copy
   // (never fabricating "stays private" without fresh retention proof), zero POST,
-  // zero captureAccess, while still permitting exact local Keep private completion.
+  // zero captureAccess, while still permitting exact local Done completion.
   let backCalls = 0;
   const remounted = mountPage(ports, { onBack: () => backCalls++ });
   await waitFor(
@@ -398,15 +399,16 @@ test("mounted Resume settles 409 dance_offer_closed, passive remount shows closu
   expect(remounted.button("Submit for review")).toBeUndefined();
   expect(remounted.button("Continue")).toBeUndefined();
   expect(remounted.button("Check again")).toBeUndefined();
-  expect(remounted.button("Keep private")).toBeTruthy();
+  expect(remounted.button("Keep private")).toBeUndefined();
+  expect(remounted.button("Done")).toBeTruthy();
 
-  // Successful Keep private on remount closes terminal and navigates back.
-  remounted.button("Keep private")!.click();
-  await waitFor(() => backCalls === 1, "onBack after remount Keep private");
+  // Successful Done on remount closes terminal and navigates back.
+  remounted.button("Done")!.click();
+  await waitFor(() => backCalls === 1, "onBack after remount Done");
   expect((await ports.journal.read(scope, () => {})).capture).toBeNull();
 });
 
-test("remount control for keptPrivately=false uses neutral closure copy and still allows exact local Keep private completion", async () => {
+test("remount control for keptPrivately=false uses neutral closure copy and still allows exact local Done completion", async () => {
   const { ports, scope, getReviewPostCount, getCaptureAccessCalls } =
     await setupDurablePrivateV2Take(() =>
       Response.json(
@@ -449,10 +451,11 @@ test("remount control for keptPrivately=false uses neutral closure copy and stil
   expect(remounted.host.textContent).not.toContain("Saved privately");
   expect(getReviewPostCount()).toBe(1);
   expect(getCaptureAccessCalls()).toBe(accessBefore);
-  expect(remounted.button("Keep private")).toBeTruthy();
+  expect(remounted.button("Keep private")).toBeUndefined();
+  expect(remounted.button("Done")).toBeTruthy();
 
-  // First Keep private click fails reset: neutral retry notice, no "saved" claim, no navigation.
-  remounted.button("Keep private")!.click();
+  // First Done click fails reset: neutral retry notice, no "saved" claim, no navigation.
+  remounted.button("Done")!.click();
   await waitFor(
     () =>
       Boolean(
@@ -460,15 +463,15 @@ test("remount control for keptPrivately=false uses neutral closure copy and stil
           "That didn’t work. Try again.",
         ),
       ),
-    "neutral Keep private retry notice",
+    "neutral Done retry notice",
   );
   expect(remounted.host.textContent).not.toContain("saved");
   expect(resetCalls).toBe(1);
   expect(backCalls).toBe(0);
 
-  // Second Keep private click succeeds and closes exact local capture.
-  remounted.button("Keep private")!.click();
-  await waitFor(() => backCalls === 1, "onBack after keptPrivately=false Keep private");
+  // Second Done click succeeds and closes exact local capture.
+  remounted.button("Done")!.click();
+  await waitFor(() => backCalls === 1, "onBack after keptPrivately=false Done");
   expect(resetCalls).toBe(2);
   expect((await ports.journal.read(scope, () => {})).capture).toBeNull();
 });
@@ -606,9 +609,9 @@ test("passive load of an existing submitted take when observe returns 409 dance_
   unmount();
 });
 
-test("remount without reviewId after 503 then Resume settles newly received 409 and stored durable 409 with immediate Keep private", async () => {
+test("remount without reviewId after 503 then Resume settles newly received 409 and stored durable 409 with immediate Done", async () => {
   // Case 1: submit 503 -> unmount before Resume -> remount without reviewId (404 observe)
-  // -> Resume receives fresh 409 {keptPrivately:true} -> immediate closure notice + Keep private.
+  // -> Resume receives fresh 409 {keptPrivately:true} -> immediate closure notice + Done.
   {
     let attempt = 0;
     const {
@@ -658,17 +661,18 @@ test("remount without reviewId after 503 then Resume settles newly received 409 
     expect(getReviewPostCount()).toBe(2);
     expect(getCaptureAccessCalls()).toBe(accessBefore);
     expect(remounted.button("Continue")).toBeUndefined();
-    expect(remounted.button("Keep private")).toBeTruthy();
+    expect(remounted.button("Keep private")).toBeUndefined();
+    expect(remounted.button("Done")).toBeTruthy();
 
-    remounted.button("Keep private")!.click();
-    await waitFor(() => backCalls === 1, "Keep private closes after remounted Resume");
+    remounted.button("Done")!.click();
+    await waitFor(() => backCalls === 1, "Done closes after remounted Resume");
     expect((await ports.journal.read(scope, () => {})).capture).toBeNull();
     remounted.unmount();
   }
 
   // Case 2: durable 409 already in command journal while journey still submission='unknown'
   // -> remount without reviewId -> Resume reconciles stored 409 with 0 extra POST & 0 extra captureAccess
-  // -> immediate neutral notice (no "stays private") + working Keep private.
+  // -> immediate neutral notice (no "stays private") + working Done.
   {
     const {
       ports,
@@ -731,10 +735,11 @@ test("remount without reviewId after 503 then Resume settles newly received 409 
     expect(getReviewPostCount()).toBe(postsBefore);
     expect(getCaptureAccessCalls()).toBe(accessBefore);
     expect(await client.retained!()).toBeNull();
-    expect(remounted.button("Keep private")).toBeTruthy();
+    expect(remounted.button("Keep private")).toBeUndefined();
+    expect(remounted.button("Done")).toBeTruthy();
 
-    remounted.button("Keep private")!.click();
-    await waitFor(() => backCalls === 1, "Keep private closes after stored 409 Resume");
+    remounted.button("Done")!.click();
+    await waitFor(() => backCalls === 1, "Done closes after stored 409 Resume");
     expect((await ports.journal.read(scope, () => {})).capture).toBeNull();
     remounted.unmount();
   }

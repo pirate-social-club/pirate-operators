@@ -7,6 +7,10 @@ import {
   FormNote,
   IconVideoCamera,
   MobilePageHeader,
+  Modal,
+  ModalContent,
+  ModalHeader,
+  ModalTitle,
   Spinner,
   Type,
 } from "../../../../../../design-system.ts";
@@ -23,7 +27,12 @@ import { SongReviewPreview } from "./song-review-preview.tsx";
 import { UnreadableVideo } from "../../../../../unreadable-video.tsx";
 import { videoPostText } from "../../../../../video-post-locale.ts";
 import { linkedVideo } from "../../../../../../shell/routing.ts";
-import { wordsAttrs } from "../../../../../../live-status-locale.ts";
+import {
+  liveStatusLocale,
+  liveStatusLocaleAttrs,
+  wordsAttrs,
+} from "../../../../../../live-status-locale.ts";
+import { holdLive, holdTab } from "../../../../../../live/live-hold.ts";
 import { ErrorState } from "../../../../../../ui/error-state.tsx";
 import type { VideoComposerSurfaceProps } from "../../../../../video-flow.ts";
 import { VideoPostPage } from "../../../../../post-page.tsx";
@@ -47,6 +56,7 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
     playLive,
     record,
     file,
+    recorded,
     submittedFromReview,
     busy,
     error,
@@ -105,6 +115,23 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
   // Counts the chosen part of the song down. The take itself runs a moment
   // longer, which is cut again, so the count rests at zero until it stops.
   const [elapsedMs, setElapsedMs] = createSignal(0);
+  const [discardAction, setDiscardAction] = createSignal<"back" | "exit" | null>(null);
+  let leaving = false;
+  const recordedTake = () => !leaving && file() !== null && recorded() && !record();
+  createEffect(
+    () => recordedTake() && !busy(),
+    (canAsk) => {
+      if (!canAsk) setDiscardAction(null);
+    },
+  );
+  createEffect(recordedTake, (held) => (held ? holdTab() : undefined));
+  createEffect(recordedTake, (held) =>
+    held
+      ? holdLive(() => {
+          if (!busy()) setDiscardAction("exit");
+        }, recordedTake)
+      : undefined,
+  );
   createEffect(
     () => captureStatus() === "recording",
     (recording) => {
@@ -436,7 +463,9 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
           }}
           onBack={() => {
             if (record()) props.onExit();
-            else if (!busy()) dropFile();
+            else if (busy()) return;
+            else if (recordedTake()) setDiscardAction("back");
+            else dropFile();
           }}
           preview={
             songActive() &&
@@ -616,6 +645,62 @@ export function VideoComposerSurface(props: VideoComposerSurfaceProps) {
           </Show>
         </ActionFooterShell>
       </Show>
+      <Modal
+        open={discardAction() !== null}
+        onOpenChange={(open) => {
+          if (!open) setDiscardAction(null);
+        }}
+      >
+        <ModalContent
+          aria-label={videoPostText("discardVideoTitle")}
+          dir={liveStatusLocaleAttrs(liveStatusLocale()).dir}
+          hideCloseButton
+          class="rounded-t-[var(--radius-sheet)] p-6 pb-[calc(env(safe-area-inset-bottom)+1.5rem)] sm:max-w-[440px] sm:rounded-[var(--radius-xl)]"
+        >
+          <div class="grid gap-5" lang={liveStatusLocale()}>
+            <ModalHeader class="max-sm:pe-0 max-sm:text-center">
+              <ModalTitle>{videoPostText("discardVideoTitle")}</ModalTitle>
+            </ModalHeader>
+            {/* Keep comes first, so opening this never puts focus on Discard. */}
+            <div class="flex flex-col-reverse gap-3 sm:flex-row sm:justify-end">
+              <Button
+                class="max-sm:w-full"
+                size="lg"
+                type="button"
+                variant="outline"
+                onClick={() => setDiscardAction(null)}
+              >
+                {videoPostText("discardVideoKeep")}
+              </Button>
+              <Button
+                class="max-sm:w-full sm:min-w-[120px]"
+                size="lg"
+                type="button"
+                variant="destructive"
+                disabled={busy()}
+                onClick={() => {
+                  const action = discardAction();
+                  setDiscardAction(null);
+                  if (action === "exit") {
+                    leaving = true;
+                    try {
+                      if (songSheetOpen()) send({ type: "BACK_FROM_SONG" });
+                      dropFile();
+                      props.onExit();
+                    } finally {
+                      leaving = false;
+                    }
+                  } else {
+                    dropFile();
+                  }
+                }}
+              >
+                {videoPostText("discardVideoConfirm")}
+              </Button>
+            </div>
+          </div>
+        </ModalContent>
+      </Modal>
     </section>
   );
 }

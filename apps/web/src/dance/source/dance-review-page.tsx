@@ -383,7 +383,7 @@ export function DanceReviewPage(props: {
       journey.send({type:"REVIEW_ERROR",error});
       setNotice(
         !expired() || retainedConfirmed()
-          ? "Still private. Try Keep private again."
+          ? "Still private. Try again."
           : "That didn’t work. Try again.",
       );
     } finally {
@@ -679,7 +679,7 @@ export function DanceReviewPage(props: {
                             : provided.onBack()
                         }
                       >
-                        {privateTerminal() ? "Keep private" : "Done"}
+                        Done
                       </Button>
                     </div>
                   </>
@@ -946,7 +946,7 @@ export function DanceReviewPage(props: {
                   disabled={privatePractice() && busy()}
                   onClick={() => privatePractice() ? void finishPrivate() : provided.onBack()}
                 >
-                  {privatePractice() ? "Keep private" : "Done"}
+                  Done
                 </Button>
               </Show>
             </div>

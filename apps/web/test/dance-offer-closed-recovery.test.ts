@@ -66,7 +66,7 @@ test("fresh submit 409 dance_offer_closed settles journal, reconciles journey, a
   );
   assert.equal(reviewPosts(x.requests).length, postsAfterA);
 
-  // Exercise real Keep private / closeTerminal on Target A before starting Target B.
+  // Exercise real Done / closeTerminal on Target A before starting Target B.
   await createDancePreparationController(reloadA).closeTerminal(signal());
   assert.equal((await store.read(scope, () => {})).capture, null);
 

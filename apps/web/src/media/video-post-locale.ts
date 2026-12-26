@@ -41,6 +41,9 @@ const en = {
   takesLonger: "This takes longer than usual",
   songReady: "Song is ready",
   chooseProfileForSongs: "Songs you can use appear here once a posting profile is chosen for this community.",
+  discardVideoTitle: "Discard this video?",
+  discardVideoConfirm: "Discard",
+  discardVideoKeep: "Keep",
 } as const;
 type Key = keyof typeof en;
 
@@ -83,6 +86,9 @@ const ar: MessageCatalog<Key> = {
   takesLonger: "يستغرق هذا وقتًا أطول من المعتاد",
   songReady: "الأغنية جاهزة",
   chooseProfileForSongs: "تظهر الأغاني المتاحة هنا بعد اختيار ملف للنشر في هذا المجتمع.",
+  discardVideoTitle: "تجاهل هذا الفيديو؟",
+  discardVideoConfirm: "تجاهل",
+  discardVideoKeep: "إبقاء",
 };
 
 export const videoPostText = (key: Key): string => (liveStatusLocale() === "ar" ? ar : en)[key];

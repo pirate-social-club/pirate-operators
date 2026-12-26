@@ -62,6 +62,19 @@ export const ReviewWithSharingChoice = {
         ),
       "Submit for review",
     );
+    await waitFor(
+      () =>
+        [...root.querySelectorAll("button")].find(
+          (b) => b.textContent?.trim() === "Done",
+        ),
+      "Done",
+    );
+    if (
+      [...root.querySelectorAll("button")].some(
+        (b) => b.textContent?.trim() === "Keep private",
+      )
+    )
+      throw new globalThis.Error("Unexpected Keep private button");
   },
 };
 
