@@ -46,6 +46,17 @@ function sameLinkedGrant(
   );
 }
 
+/** Keep the guest's resume update while the original budget receipt waits. */
+export class TelegramReceiptPending extends TelegramError {
+  readonly attemptId: string;
+  readonly retryAt: number;
+  constructor(attemptId: string, retryAt: number) {
+    super("telegram_answer_pending", 409);
+    this.attemptId = attemptId;
+    this.retryAt = retryAt;
+  }
+}
+
 export interface TelegramStudyOptions {
   grants: TelegramGrants;
   trial: TelegramTrialLessons;
@@ -132,8 +143,12 @@ export class TelegramStudyService {
       if (active && active.mode === "trial" && active.view.status === "active" &&
           active.view.songKey === songKey) {
         const pending = grants.store.get<string>(`lesson-pending:${owner}:${active.view.id}`);
-        if (pending && grants.store.get(`return-assessed:${pending}`) === `trial:${owner}:${active.view.id}`)
-          return this.resume(actor, controlId);
+        if (pending && grants.store.get(`return-assessed:${pending}`) === `trial:${owner}:${active.view.id}`) {
+          // A closed lesson can keep both pointers until private history expires.
+          const view = this.options.trial.get(actor, active.view.id);
+          if (view.status === "active" && view.songKey === songKey)
+            return this.resume(actor, controlId);
+        }
       }
       return this.options.trial.start(actor, songKey, requestId, commit);
     }
@@ -184,14 +199,24 @@ export class TelegramStudyService {
   /** The caller just checked that the song is still shown. Recheck the live
    * session and both attempt pointers before consuming a copied verdict. This
    * transaction never queues speech or an answer to the old message. */
-  private resumeTrial(actor: ChatActor, session: TelegramStudySession, controlId?: number) {
+  private resumeTrial(
+    actor: ChatActor,
+    session: TelegramStudySession,
+    controlId?: number,
+    attemptId?: string,
+  ) {
     const { grants, trial } = this.options, { store } = grants;
     const lesson = session.view.id, owner = actorKey(actor);
     const record = trial.reconcile(trial.record(actor, lesson));
     const view = trial.view(record);
     const job = trial.returnedGrade(record);
-    if (!job || !sameActor(job.actor, actor))
+    if (!job || !sameActor(job.actor, actor)) {
+      // A retry may find its own grade applied just before a restart.
+      if (attemptId && (record.state.currentAttemptId || record.state.lastAttemptId !== attemptId))
+        return null;
       return this.save(actor, { ...session, actor, view });
+    }
+    if (attemptId && job.id !== attemptId) return null;
 
     const current = this.currentWorkSession(job);
     telegramCheck(
@@ -206,18 +231,26 @@ export class TelegramStudyService {
     store.delete(`return-assessed:${job.id}`);
     return this.save(actor, { ...current, actor, view: resultView });
   }
-  async resume(actor: ChatActor, controlId?: number) {
+  async resume(actor: ChatActor, controlId?: number, attemptId?: string) {
     const grants = this.options.grants,
       session = this.session(actor);
+    telegramCheck(!attemptId || session.mode === "trial", "telegram_control_stale", 409);
     if (session.view.status === "active")
       await this.assertSongShown(actor, session.view.id, session.view.prompt?.line.postId);
     if (session.mode === "trial") {
-      const resume = () => grants.store.transaction(() => this.resumeTrial(actor, session, controlId));
+      const resume = () => {
+        const view = grants.store.transaction(() => this.resumeTrial(actor, session, controlId, attemptId));
+        // Commit any timeout reconciliation even when the retry is now stale.
+        telegramCheck(view, "telegram_control_stale", 409);
+        return view;
+      };
       const result = resume();
       if (!("state" in result)) return result;
       // Only a validated settling job reaches here. Its next step retries
       // the original receipt, never a reservation, download or transcription.
       const settled = await this.options.speech.work(result.id);
+      if (settled.state === "settling")
+        throw new TelegramReceiptPending(result.id, settled.nextAt);
       telegramCheck(settled.state === "assessed" || settled.state === "applied",
         "telegram_answer_pending", 409);
       const after = resume();
