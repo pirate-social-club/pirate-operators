@@ -34,7 +34,7 @@ import { GateState } from "./gate-state.tsx";
 import { pageGate, type PageRoute } from "./page-state.ts";
 import { forgetNotOpen, watchForOpening } from "./open-watch.ts";
 import { asksWhichAccount, forgetSignIn, rememberSession, rememberSignIn } from "./last-sign-in.ts";
-import { SignInSheet, type SignInSheetState } from "./sign-in-sheet.tsx";
+import type { SignInSheetState } from "./sign-in-sheet.tsx";
 import { loadOnce } from "./load-once.ts";
 import { isWalletPage, loadRewardWallet, WalletPage } from "./wallet-page.tsx";
 import {
@@ -145,6 +145,10 @@ const LazyDancePageMount = lazy(dancePages, {
 });
 const LazyChooseHandle = lazy(() => import("../shell/choose-handle.tsx"), {
   export: "ChooseHandle",
+});
+const loadSignInSheet = loadOnce(() => import("./sign-in-sheet.tsx"));
+const LazySignInSheet = lazy(loadSignInSheet, {
+  export: "SignInSheet",
 });
 const LazyHomeFeed = lazy(() => import("../media/home-feed.tsx"), {
   export: "HomeFeed",
@@ -2444,7 +2448,12 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
         if (prefetchDisposed || pagesPrefetched || !mayPrefetchPages()) return;
         pagesPrefetched = true;
         void prefetchPagesSequentially(
-          [loadCommunityPage, loadSongsPage, loadProfilePages],
+          [
+            ...(!session() ? [loadSignInSheet] : []),
+            loadCommunityPage,
+            loadSongsPage,
+            loadProfilePages,
+          ],
           () => !prefetchDisposed && !walletPage && !practiceOpen(),
         );
       };
@@ -2689,6 +2698,19 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       if (!open) return;
       if (document.activeElement instanceof HTMLElement) handleReturnFocus = document.activeElement;
       setChooseHandleLoaded(true);
+    },
+  );
+  const [signInSheetLoaded, setSignInSheetLoaded] = createSignal(false, {
+    ownedWrite: true,
+  });
+  let signInReturnFocus: HTMLElement | undefined;
+  createEffect(
+    () => signInSheet() !== null,
+    (open) => {
+      if (!open) return;
+      if (document.activeElement instanceof HTMLElement)
+        signInReturnFocus = document.activeElement;
+      setSignInSheetLoaded(true);
     },
   );
   const accountHandle = () => {
@@ -2971,6 +2993,7 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
       accountAvatarSrc={accountAvatarSrc()}
       composing={view() === "publish" && (gate().kind === "signed-out" || canOpenComposer() || Boolean(boot() && !settling() && session()?.liveHost === true))}
       onSignIn={() => void startFreshSignIn()}
+      onPreloadSignIn={() => void loadSignInSheet().catch(() => {})}
     >
       <SongPlaybackProvider scopeKey={boot()?.communityId || "anonymous"}>
       <Show when={handleState().mode !== null || chooseHandleLoaded()}>
@@ -3510,13 +3533,33 @@ function CommunityPage(props: { integrations?: ShellIntegrations }) {
           </DeferredFeatureBoundary>
         )}
       </Show>
-      <SignInSheet
-        state={signInSheet()}
-        account={knownAccount()}
-        onAccount={(known) => useKnownAccount?.(known)}
-        onRetry={() => void run(signIn)}
-        onClose={cancelSignIn}
-      />
+      <Show when={signInSheet() !== null || signInSheetLoaded()}>
+        <DeferredFeatureBoundary
+          feature="Sign in"
+          loadingFallback={null}
+          exitLabel={signInSheet() === "working" ? undefined : "Close"}
+          onExit={
+            signInSheet() === "working"
+              ? undefined
+              : () => {
+                  setSignInSheetLoaded(false);
+                  cancelSignIn();
+                }
+          }
+          class="fixed inset-0 z-50 flex items-center justify-center bg-background/95 px-5 py-8"
+        >
+          <LazySignInSheet
+            state={signInSheet()}
+            account={knownAccount()}
+            returnFocus={() =>
+              signInReturnFocus?.isConnected ? signInReturnFocus : undefined
+            }
+            onAccount={(known) => useKnownAccount?.(known)}
+            onRetry={() => void run(signIn)}
+            onClose={cancelSignIn}
+          />
+        </DeferredFeatureBoundary>
+      </Show>
       </SongPlaybackProvider>
     </CommunityAppShell>
   );

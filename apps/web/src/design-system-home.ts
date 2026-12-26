@@ -41,14 +41,6 @@ export {
   DropdownMenuTrigger,
 } from "@/components/overlays/dropdown-menu/dropdown-menu";
 export {
-  Modal,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
-} from "@/patterns/overlays/modal/modal";
-export {
   Sheet,
   SheetContent,
   SheetHeader,

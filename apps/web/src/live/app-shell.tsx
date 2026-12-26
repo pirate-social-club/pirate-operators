@@ -1,5 +1,5 @@
 import { askBeforeLeaving } from "./live-hold.ts";
-import { Show, createEffect, createSignal } from "solid-js";
+import { Show, createEffect, createSignal, lazy } from "solid-js";
 import type { JSX } from "@solidjs/web";
 import {
   AppHeader,
@@ -7,10 +7,6 @@ import {
   cn,
   IconButton,
   IconList,
-  Sheet,
-  SheetContent,
-  SheetHeader,
-  SheetTitle,
   Toaster,
   Type,
   createMediaQuery,
@@ -24,8 +20,14 @@ import type { NavigationCommunity } from "../shell/reference/navigation-model.ts
 import { safeAccountHandle } from "../shell/reference/profile-avatar.tsx";
 import { MobileFooterNav } from "../shell/reference/mobile-footer-nav.tsx";
 import { communityChrome } from "../shell/chrome-adapter.ts";
-import { NavigationDrawer } from "../shell/reference/navigation-drawer.tsx";
+import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
 import { fragmentNavigationHref, type AppView } from "../shell/routing.ts";
+import { loadOnce } from "./load-once.ts";
+
+const loadMobileNavDrawer = loadOnce(() => import("./mobile-nav-drawer.tsx"));
+const LazyMobileNavDrawer = lazy(loadMobileNavDrawer, {
+  export: "MobileNavDrawer",
+});
 
 /** Assembly of the actual AppSidebar/AppHeader/MobileFooterNav components.
  * Layout and drawer lifecycle: c7cb8783 ApplicationChrome (media-shell.tsx).
@@ -62,12 +64,20 @@ export function CommunityAppShell(props: {
   /** List the Store in the sidebar as Coming soon. */
   storeComingSoon?: boolean;
   onSignIn: () => void;
+  onPreloadSignIn?: () => void;
   composing?: boolean;
   children: JSX.Element;
 }) {
   const [menuOpen, setMenuOpen] = createSignal(false, { ownedWrite: true });
+  const [menuLoaded, setMenuLoaded] = createSignal(false, { ownedWrite: true });
   let menuTrigger: HTMLButtonElement | undefined;
   let pendingNavigation: string | undefined;
+  createEffect(
+    () => menuOpen(),
+    (open) => {
+      if (open) setMenuLoaded(true);
+    },
+  );
   const navigate = (href: string) => {
     if (askBeforeLeaving()) return;
     location.assign(fragmentNavigationHref(href, new URL(location.href)));
@@ -213,7 +223,7 @@ export function CommunityAppShell(props: {
           ? {
               onClick: props.onSignIn,
               prepare: () => {},
-              preload: () => {},
+              preload: () => props.onPreloadSignIn?.(),
               busy: props.busy,
             }
           : undefined
@@ -290,17 +300,22 @@ export function CommunityAppShell(props: {
           <div class="hidden md:block" inert={props.practiceOpen}>
             {sidebar(false)}
           </div>
-          <Sheet open={menuOpen()} onOpenChange={setMenuOpen}>
-            <SheetContent
-              side="left"
-              onCloseAutoFocus={afterMenuClose}
-              class="flex h-dvh w-80 max-w-[85vw] flex-col gap-0 bg-sidebar p-0 text-sidebar-foreground md:hidden"
-              aria-label="Navigation"
+          <Show when={menuOpen() || menuLoaded()}>
+            <DeferredFeatureBoundary
+              feature="Navigation"
+              loadingFallback={null}
+              exitLabel="Close"
+              onExit={() => {
+                setMenuOpen(false);
+                setMenuLoaded(false);
+                menuTrigger?.focus({ preventScroll: true });
+              }}
+              class="fixed inset-0 z-50 flex items-center justify-center bg-background/95 px-5 py-8"
             >
-              <SheetHeader class="sr-only">
-                <SheetTitle>Navigation</SheetTitle>
-              </SheetHeader>
-              <NavigationDrawer
+              <LazyMobileNavDrawer
+                open={menuOpen()}
+                onOpenChange={setMenuOpen}
+                onCloseAutoFocus={afterMenuClose}
                 communities={knownCommunities()}
                 storeComingSoon={props.storeComingSoon}
                 scope={{
@@ -320,8 +335,8 @@ export function CommunityAppShell(props: {
                 }
                 onNavigate={go}
               />
-            </SheetContent>
-          </Sheet>
+            </DeferredFeatureBoundary>
+          </Show>
           <SidebarContent
             class={
               props.composing || props.fullScreen || policy().hideMobileFooter
@@ -343,6 +358,8 @@ export function CommunityAppShell(props: {
                       class="pointer-events-auto -me-3 text-base"
                       variant="ghost"
                       disabled={props.busy}
+                      onPointerEnter={() => props.onPreloadSignIn?.()}
+                      onFocus={() => props.onPreloadSignIn?.()}
                       onClick={() => props.onSignIn()}
                     >
                       Sign in
@@ -374,6 +391,8 @@ export function CommunityAppShell(props: {
                           class="text-base"
                           variant="ghost"
                           disabled={props.busy}
+                          onPointerEnter={() => props.onPreloadSignIn?.()}
+                          onFocus={() => props.onPreloadSignIn?.()}
                           onClick={() => props.onSignIn()}
                         >
                           Sign in

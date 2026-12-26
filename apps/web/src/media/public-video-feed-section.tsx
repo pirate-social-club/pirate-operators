@@ -10,9 +10,9 @@ import { reportContent } from "../shell/reference/community-more-menu.tsx";
 import { PostedVideo } from "./posted-video.tsx";
 import {
   createVideoModeration,
-  VideoRevokeDialog,
   type VideoModerationSession,
 } from "./video-moderation.tsx";
+import { VideoRevokeDialog } from "./video-revoke-dialog.tsx";
 
 /** Pages read at once to reach as far back as the songs do, at most. */
 const PAGES = 3;

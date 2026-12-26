@@ -2,21 +2,10 @@ import {
   createEffect,
   createSignal,
   onCleanup,
-  Show,
   type Accessor,
 } from "solid-js";
 import type { MediaFeedItem } from "../../../../packages/community-media/contracts.ts";
-import {
-  Button,
-  Modal,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
-  toast,
-  Type,
-} from "../design-system.ts";
+import { toast } from "../design-system.ts";
 import { mediaClient, MediaHttpError } from "./client.ts";
 
 export interface VideoModerationSession {
@@ -183,54 +172,4 @@ export function createVideoModeration(options: {
     cancel,
     confirm,
   };
-}
-
-export function VideoRevokeDialog(props: {
-  target: MediaFeedItem | null;
-  pending: boolean;
-  error: string;
-  onCancel: () => void;
-  onConfirm: () => void;
-}) {
-  return (
-    <Modal
-      open={Boolean(props.target)}
-      onOpenChange={(open) => {
-        if (!open && !props.pending) props.onCancel();
-      }}
-    >
-      <ModalContent closeButtonDisabled={props.pending}>
-        <ModalHeader>
-          <ModalTitle>Remove video</ModalTitle>
-          <ModalDescription>
-            Remove “{props.target?.title ?? "this video"}” from this community?
-            It will disappear from the feed and can no longer be played here.
-            You can’t undo this.
-          </ModalDescription>
-          <Show when={props.error}>
-            <Type role="alert" class="text-destructive-text">
-              {props.error}
-            </Type>
-          </Show>
-        </ModalHeader>
-        <ModalFooter>
-          <Button
-            variant="outline"
-            disabled={props.pending}
-            onClick={() => props.onCancel()}
-          >
-            Cancel
-          </Button>
-          <Button
-            variant="destructive"
-            loading={props.pending}
-            disabled={props.pending}
-            onClick={() => props.onConfirm()}
-          >
-            Confirm removal
-          </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
-  );
 }

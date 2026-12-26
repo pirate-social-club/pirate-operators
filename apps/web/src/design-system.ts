@@ -34,12 +34,6 @@ export {
   IconX,
   MediaMore,
   MobilePageHeader,
-  Modal,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
   Sheet,
   SheetContent,
   SheetHeader,
@@ -130,6 +124,14 @@ export {
   TokenUSDT,
 } from "@/components/media/web3-icons";
 
+export {
+  Modal,
+  ModalContent,
+  ModalDescription,
+  ModalFooter,
+  ModalHeader,
+  ModalTitle,
+} from "@/patterns/overlays/modal/modal";
 export { SheetDescription } from "@/components/overlays/sheet/sheet";
 export { ActionFooterShell } from "@/patterns/layout/action-footer-shell/action-footer-shell";
 export { VideoPlayer } from "@/patterns/engagement/vertical-feed/video-player";

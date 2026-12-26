@@ -1,7 +1,9 @@
-import { createMemo, createSignal, onCleanup } from "solid-js";
+import { createEffect, createMemo, createSignal, lazy, onCleanup, Show } from "solid-js";
 import { publicReport } from "../../../../packages/community/public-report.ts";
 import { reportContent, shareCommunityLink } from "../shell/reference/community-more-menu.tsx";
 import type { PublicLivePostView, PublicSongView } from "../api-contract.ts";
+import { loadOnce } from "../live/load-once.ts";
+import { DeferredFeatureBoundary } from "../ui/deferred-feature-boundary.tsx";
 import { mediaClient, type MediaFeedItem } from "./client.ts";
 import type { SongIdentity } from "./feed-song.ts";
 import type { AuthorJoin } from "../shell/decentralized-adapter.ts";
@@ -9,9 +11,13 @@ import type { KeptFeed } from "./kept-feed.ts";
 import { MediaFeed, type FeedActivity } from "./MediaFeed.tsx";
 import {
   createVideoModeration,
-  VideoRevokeDialog,
   type VideoModerationSession,
 } from "./video-moderation.tsx";
+
+const loadVideoRevokeDialog = loadOnce(() => import("./video-revoke-dialog.tsx"));
+const LazyVideoRevokeDialog = lazy(loadVideoRevokeDialog, {
+  export: "VideoRevokeDialog",
+});
 
 /** Home for a community that posts videos. */
 export function HomeFeed(props: {
@@ -72,6 +78,19 @@ export function HomeFeed(props: {
     onRevoked: (id) => props.onRevoked?.(id),
     onRefresh: () => setLocalRefresh((v) => v + 1),
   });
+  const [revokeLoaded, setRevokeLoaded] = createSignal(false, {
+    ownedWrite: true,
+  });
+  let revokeReturnFocus: HTMLElement | undefined;
+  createEffect(
+    () => moderation.target() !== null,
+    (open) => {
+      if (!open) return;
+      if (document.activeElement instanceof HTMLElement)
+        revokeReturnFocus = document.activeElement;
+      setRevokeLoaded(true);
+    },
+  );
   const reportUrl = () => publicReport(props.reportUrl).reportUrl;
   const broadcast = createMemo<PublicLivePostView | undefined>((before) => {
     const listed = props.livePosts ?? [];
@@ -164,13 +183,29 @@ export function HomeFeed(props: {
         moreBelowHeader={props.moreBelowHeader}
         refreshKey={(props.refreshKey ?? 0) + localRefresh()}
       />
-      <VideoRevokeDialog
-        target={moderation.target()}
-        pending={moderation.pending()}
-        error={moderation.error()}
-        onCancel={moderation.cancel}
-        onConfirm={() => void moderation.confirm()}
-      />
+      <Show when={moderation.target() !== null || revokeLoaded()}>
+        <DeferredFeatureBoundary
+          feature="Remove video"
+          loadingFallback={null}
+          exitLabel="Close"
+          onExit={() => {
+            setRevokeLoaded(false);
+            moderation.cancel();
+          }}
+          class="fixed inset-0 z-50 flex items-center justify-center bg-background/95 px-5 py-8"
+        >
+          <LazyVideoRevokeDialog
+            target={moderation.target()}
+            pending={moderation.pending()}
+            error={moderation.error()}
+            returnFocus={() =>
+              revokeReturnFocus?.isConnected ? revokeReturnFocus : undefined
+            }
+            onCancel={moderation.cancel}
+            onConfirm={() => void moderation.confirm()}
+          />
+        </DeferredFeatureBoundary>
+      </Show>
     </>
   );
 }
