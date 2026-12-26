@@ -28,8 +28,8 @@ export function collectorFrames(body: ReadableStream<Uint8Array>) {
   };
 }
 
-// Disconnected handoff. Calls to the site's read and stop still cross only
-// an in-process boundary. No queue of frames or replay of a partial body.
+// Pull from the local producer or the waiting Worker's mailbox. Never queue
+// frames or replay a partial body.
 export function collectorRelay() {
   const stats = { buffers: 0, bytes: 0, peakBuffers: 0, peakBytes: 0, sentBytes: 0 };
 

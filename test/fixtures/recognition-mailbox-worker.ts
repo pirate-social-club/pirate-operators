@@ -1,5 +1,5 @@
 import recognitionWorker from "../../services/shared-recognition-worker.ts";
-import { collectorCapability } from "../../services/shared-recognition-collector.ts";
+import { collectorCapability, type CollectorCapability, type CollectorFrame as Frame } from "../../services/shared-recognition-collector.ts";
 import { DurableObject } from "cloudflare:workers";
 import { CommunityError, hashJson } from "../../packages/community/common.ts";
 import type { CommunityConfig } from "../../packages/community/config-manifest.ts";
@@ -15,13 +15,6 @@ interface Env {
   MAIL: DurableObjectNamespace<Mailbox>;
 }
 
-type Frame = {
-  status: number;
-  mime: string;
-  receipt: string;
-  bytes: Uint8Array<ArrayBuffer>;
-  last: boolean;
-};
 const receiptHeader = "x-pirate-canonical-receipt";
 const empty = (status: number) => new Response(null, { status });
 
@@ -89,6 +82,14 @@ export class Mailbox extends DurableObject<Env> {
       now + Number(this.env.LEASE_MS), now,
     ).toArray();
     return claim ?? null;
+  }
+
+  claimed(id: string, generation: number) {
+    const [row] = this.sql.exec<{ wire: string }>(
+      `SELECT wire FROM questions WHERE id = ? AND wire IS NOT NULL AND generation = ?
+       AND sent = 0 AND lease > ? AND deadline > ?`, id, generation, Date.now(), Date.now(),
+    ).toArray();
+    return row?.wire ?? null;
   }
 
   async take(id: string): Promise<Frame | null> {
@@ -229,7 +230,7 @@ export default {
     const [, , , communityId, verb, id, generation, offset, last] = new URL(request.url).pathname.split("/");
     const current = sites.find(s => s.config.communityId === communityId);
     const channel = request.headers.get("x-fixture-peer");
-    const capability = {
+    const capability: CollectorCapability = {
       async verifyPeer() {
         for (const s of sites) {
           if (channel === s.recognition) return { ...scope(s), role: "recognition" };
