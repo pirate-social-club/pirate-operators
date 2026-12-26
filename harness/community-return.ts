@@ -22,7 +22,8 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin
 umask 077
 cd /
 stop() { printf '{"error":"%s"}\n' "$1" >&2; exit 1; }
-site=$1 digest=$2 bytes=$3 files=$4 created_at=${5:-}
+site=$1 digest=$2 bytes=$3 files=$4 created_at=""
+if [ "$#" -ge 5 ]; then created_at=$5; fi
 [[ $site =~ ^[a-z0-9][a-z0-9-]{0,99}$ && $digest =~ ^[a-f0-9]{64}$ && $bytes =~ ^[0-9]{1,15}$ && $files =~ ^[0-9]{1,9}$ ]] || stop return_arguments_invalid
 [[ -z "$created_at" || $created_at =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$ ]] || stop return_arguments_invalid
 [ "$(id -u)" = 0 ] || stop run_as_root
@@ -40,7 +41,7 @@ tar --extract --no-same-owner --no-same-permissions --directory "$part" --file -
 [ "$(find "$part" -type f | wc -l)" = "$files" ] && [ -z "$(find "$part" ! -type f ! -type d -print -quit)" ] || stop return_incomplete
 # Setup compares it with the choices file, which can be of an earlier return.
 printf '%s\n' "$digest" > "$part/copy-sha256"
-[ -n "$created_at" ] && printf '%s\n' "$created_at" > "$part/copy-created-at"
+if [ -n "$created_at" ]; then printf '%s\n' "$created_at" > "$part/copy-created-at"; fi
 find "$part" -type d -exec chmod 700 {} +
 find "$part" -type f -exec chmod 600 {} +
 sync -f "$part"
