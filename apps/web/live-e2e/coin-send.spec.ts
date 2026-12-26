@@ -225,7 +225,10 @@ for (const [width, height] of [
     await noHorizontalOverflow(page);
 
     // Close does NOT mark seen -> reopening still shows Sent earlier.
-    await dialog.getByRole("button", { name: "Close", exact: true }).click();
+    await dialog
+      .locator('[data-coin-send-state="earlier"]')
+      .getByRole("button", { name: "Close", exact: true })
+      .click();
     await expect(dialog).toHaveCount(0);
     await page.getByRole("button", { name: "Send", exact: true }).click();
     await expect(
@@ -250,7 +253,9 @@ for (const [width, height] of [
       dialog.getByText("Takes up to 2 minutes. You can close this.", { exact: true }),
     ).toBeVisible();
     await expect(
-      dialog.getByRole("button", { name: "Close", exact: true }),
+      dialog
+        .locator('[data-coin-send-state="checking"]')
+        .getByRole("button", { name: "Close", exact: true }),
     ).toBeVisible();
     await expect(
       dialog.getByRole("button", { name: "Check again", exact: true }),
