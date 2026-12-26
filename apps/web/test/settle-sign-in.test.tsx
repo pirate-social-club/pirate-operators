@@ -317,6 +317,7 @@ async function answer(input: RequestInfo | URL, init?: RequestInit): Promise<Res
 async function open(
   set: Partial<typeof server> = {},
   path = "/#/community",
+  earlyReads = false,
 ) {
   server = {
     communityId: COMMUNITY_A,
@@ -347,6 +348,10 @@ async function open(
   host = document.body.appendChild(document.createElement("div"));
   host.id = "app";
   vi.resetModules();
+  if (earlyReads) {
+    vi.stubGlobal("pirateEarlyReads", undefined);
+    await import("../src/live/early-reads.ts");
+  }
   await import("../src/live/sign-in-sheet.tsx");
   const app = await import("../src/live/entry.tsx");
   dispose = app.disposeApplication;
@@ -415,6 +420,95 @@ test("a listener song refuses a replacement community and retry keeps the song w
   expect(location.search + location.hash).toBe(path.slice(1));
   expect(bodyText()).toContain(location.host);
   expect(bodyText()).toContain(COMMUNITY_A);
+  expectNoWallet();
+});
+
+const link = (label: string) =>
+  [...document.links].find((anchor) => anchor.textContent?.trim() === label);
+
+test("opening the Wallet link in a new tab keeps a refused community and no extra input", async () => {
+  await open({ communityId: COMMUNITY_B }, `/?extra=discard&${listenerQuery()}#/community`);
+  await until(() => button("Try again"));
+  const href = (await until(() => link("Wallet"))).href;
+  expect(href).toBe(`${location.origin}/wallet?${listenerQuery()}`);
+  dispose?.();
+  host.remove();
+  await open({ communityId: COMMUNITY_B }, href);
+  await until(() => button("Try again") || button("Sign in"));
+  expect(bodyText()).toContain("Check the link");
+  expect(button("Sign in")).toBeUndefined();
+  expect(link("Wallet")?.href).toBe(href);
+  expectNoWallet();
+});
+
+test("retry shows the public song but cannot skip a pending conflicting session", async () => {
+  await open({ communityId: COMMUNITY_B, posts: [SAMPLE_SONG] }, `/?${listenerQuery()}#song-${SONG_ID}`);
+  const retry = await until(() => button("Try again"));
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  server.communityId = COMMUNITY_A;
+  server.sessionQueue.push({ communityId: COMMUNITY_B, gate });
+  retry.click();
+  await until(() => times("/api/session") === 2 && bodyText().includes("Harbor Song"));
+  const premature = button("Sign in");
+  premature?.click();
+  release();
+  await until(() => button("Try again") || wallet.initialiseCalls > 0);
+  expectNoWallet();
+  expect(premature).toBeUndefined();
+  expect(bodyText()).toContain("Check the link");
+  expect(button("Sign in")).toBeUndefined();
+});
+
+const rewardsPath = "/api/rewards/wallet";
+function rewardsOpening(hold?: Promise<void>) {
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input), location.href).pathname;
+    if (path === "/api/capabilities/opening")
+      return Response.json({ schema: "pirate.community-capabilities/1", rewardsPage: true });
+    if (path === rewardsPath) {
+      asked.push(path);
+      return new Response(null, { status: 401 });
+    }
+    if (path === "/api/public/community" && hold) {
+      await hold;
+      return new Response(null, { status: 503 });
+    }
+    return answer(input, init);
+  });
+}
+
+test.each([true, false])("rewards session loss cleans resume data and keeps the sign-in destination (marked %s)", async (marked) => {
+  rewardsOpening();
+  const path = marked ? `/wallet?${listenerQuery()}` : "/wallet";
+  await open({ sessionQueue: [{}], rewards: true }, `${path}${marked ? "&" : "?"}claim=credit_0001&intent=discard#old`);
+  const again = await until(() => link("Sign in again"));
+  expect(location.href).toBe(location.origin + path);
+  expect(again.href).toBe(location.href);
+  expect(times(rewardsPath)).toBe(1);
+  expectNoWallet();
+});
+
+test.each([true, false])("a slow failed comparison holds rewards only on listener entry (marked %s)", async (marked) => {
+  let release!: () => void;
+  const hold = new Promise<void>((resolve) => { release = resolve; });
+  rewardsOpening(hold);
+  await open({ sessionQueue: [{}], rewards: true }, marked ? `/wallet?${listenerQuery()}` : "/wallet", true);
+  await vi.dynamicImportSettled();
+  if (marked) {
+    expect.soft(times(rewardsPath)).toBe(0);
+    expect.soft(times("/api/rewards/credits")).toBe(0);
+    expect.soft(document.querySelector("[data-learner-wallet]")).toBeNull();
+    release();
+    await until(() => button("Try again"));
+    expect(bodyText()).toContain("Check the link");
+    expect(times(rewardsPath)).toBe(0);
+    expect(button("Sign in")).toBeUndefined();
+  } else {
+    await until(() => link("Sign in again"));
+    expect(times(rewardsPath)).toBeGreaterThan(0);
+    release();
+  }
   expectNoWallet();
 });
 
