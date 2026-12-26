@@ -31,7 +31,6 @@ import {
   TEST_CHAIN_ID,
   type Network,
 } from "../packages/community-coin/network.ts";
-import type { Web2CoinOwnerPort } from "../apps/community-wizard/server/web2-coin-setup.ts";
 import { createWeb2WizardClient } from "../apps/community-wizard/src/web2-api.ts";
 import {
   runCoinLaunchApproval,
@@ -357,20 +356,11 @@ test("full coin setup through the real Wizard server and coin service: pre-live 
   });
   t.after(() => coinService.close());
 
-  // Double implementing the WANTED-SETUP.md readPicture method beside #724's owner port.
-  const ownerWithPicture: Web2CoinOwnerPort = {
-    ...coinService.owner,
-    async readPicture(hash: string) {
-      if (!storageHandle) return null;
-      return storageHandle.readPicture(hash);
-    },
-  };
-
   const f = await hostedWizardFixture({
     publishing: true,
     scriptedInstallation: true,
     telegram: false,
-    coin: ownerWithPicture,
+    coin: coinService.owner,
   });
   t.after(() => f.close());
 
@@ -404,12 +394,20 @@ test("full coin setup through the real Wizard server and coin service: pre-live 
   assert.equal(est.view.outcome.estimate.coins, 50_000_000);
   await assert.rejects(() => lstat(coinRootPath(coinDir)), /ENOENT/);
 
+  // 1b. Plain Skip without input stays "not-set-up" and leaves zero files on disk.
+  const plainSkipped = await client.send("coin-skip", {}, est);
+  assert(plainSkipped.view.outcome?.action === "coin-skip");
+  assert.equal(plainSkipped.view.outcome.skip.status, "not-set-up");
+  assert.equal(plainSkipped.view.outcome.skip.stepSkipped, true);
+  assert.equal(plainSkipped.view.coin?.status, "not-set-up");
+  await assert.rejects(() => lstat(coinRootPath(coinDir)), /ENOENT/);
+
   // 2. Skip with partial input (name + JPEG picture, no symbol) saves it and
   // makes Settings report "not-finished", with picture served at /api/web2/coin-picture/<hash>.
   const skipped = await client.send(
     "coin-skip",
     { input: { name: "Harbor Draft", pictureHash: jpeg } },
-    est,
+    plainSkipped,
   );
   assert.equal(skipped.view.coin?.status, "not-finished");
   assert.equal(skipped.view.coin?.stepSkipped, true);

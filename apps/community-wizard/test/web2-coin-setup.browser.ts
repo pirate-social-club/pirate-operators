@@ -1,8 +1,8 @@
 // Real Chromium browser tests for Part 2 (community coin setup and Settings
 // row in the paired Wizard). Runs against the built dist/ bundle, real
-// createWizardServer, and real createCommunityCoinService + SQLite with an
-// in-memory 6343 test chain and the wanted readPicture double. Zero MOSS
-// window, zero real network or money.
+// createWizardServer, and real createCommunityCoinService + SQLite (including
+// its real readPicture) with an in-memory 6343 test chain. Zero MOSS window,
+// zero real network or money.
 import { expect, test, type Page } from "@playwright/test";
 import { chmod, mkdtemp, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -258,12 +258,7 @@ async function makeBrowserHarness(options: {
           streak,
         ),
     });
-    coinPort = {
-      ...coinService.owner,
-      async readPicture(hash: string) {
-        return storageHandle?.readPicture(hash) ?? null;
-      },
-    };
+    coinPort = coinService.owner;
   }
 
   const coinSetup = createWeb2CoinSetup(coinPort);

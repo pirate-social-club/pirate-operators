@@ -17,11 +17,8 @@ import {
 } from "../../../deploy/linux/community-coin-port.ts";
 import type { CoinSkippedInput } from "../../../deploy/linux/community-coin-storage.ts";
 
-/** Extended owner port accepting the optional readPicture method requested in
- * WANTED-SETUP.md while staying directly compatible with #724's port. */
-export type Web2CoinOwnerPort = CommunityCoinOwnerPort & {
-  readPicture?(hash: string): Promise<Uint8Array | null>;
-};
+/** Owner port supplied by the host coin service (#724). */
+export type Web2CoinOwnerPort = CommunityCoinOwnerPort;
 
 export type Web2CoinAction =
   | "coin-refresh"
@@ -201,7 +198,7 @@ export function createWeb2CoinSetup(port?: Web2CoinOwnerPort) {
     },
 
     async readPicture(hash: string): Promise<Uint8Array | null> {
-      if (!port?.readPicture || !PICTURE_HASH_RE.test(hash)) return null;
+      if (!port || !PICTURE_HASH_RE.test(hash)) return null;
       try {
         const bytes = await port.readPicture(hash);
         return bytes && bytes.byteLength > 0 ? bytes : null;
