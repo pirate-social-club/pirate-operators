@@ -48,6 +48,11 @@ export const ENS_ADMISSION = /^(state\/wizard\/web2-ens-mirror-admission|keys\/e
 const json = (body: Buffer) => JSON.parse(body.toString("utf8")) as unknown;
 export const reads = (use: () => unknown) => { try { use(); return true; } catch { return false; } };
 
+/** The setup record can change after the first read used to check the keys. */
+export function durableScopeFits(identities: Buffer | undefined, durableScope: string) {
+  return !!identities && reads(() => assert((json(identities) as HostIdentities).durableScope === durableScope));
+}
+
 /** Verify the archived bytes as a return does, then compare with the policy used to select the files. */
 export function runtimePolicyFits(backend: Buffer | undefined, trust: TrustAnchor, installationId: string, currentDigest?: string) {
   return !!backend && reads(() => {
