@@ -188,12 +188,16 @@ test("live speech refusal surfaces in Settings and on the speech page in English
 
   assert.deepEqual(
     ownerNeeds({
+      mediaStorage: null,
+      ensMirror: null,
       speechCredential: { state: "saved", generation: 1, observation: { outcome: "ok", checkedAt: 1 }, refusedAt: 1000 },
     }),
     ["speech"],
   );
   assert.deepEqual(
     ownerNeeds({
+      mediaStorage: null,
+      ensMirror: null,
       speechCredential: { state: "saved", generation: 1, observation: { outcome: "ok", checkedAt: 1 } },
     }),
     [],

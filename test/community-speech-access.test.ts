@@ -409,7 +409,7 @@ test("web2-speech-setup reads live refusals from speech /status and says nothing
     keyGeneration: 1,
     installationId: "installation-fixture",
     now: () => Math.floor(clock / 1000),
-    send: async (request) => elevenLabsAccepts(request),
+    send: async (request: Request) => elevenLabsAccepts(request),
   } as unknown as CommunitySpeechCredentialInputs);
 
   await speech.checkAndSave({ requestId: "a".repeat(32), apiKey: secretKey, baseGeneration: null });

@@ -1338,6 +1338,63 @@ test("retrying a failed storage save after another window rotated storage refuse
   expect(await page.evaluate(setupLayoutProblems, { rail: false })).toEqual([]);
 });
 
+test("on a live site a lost storage reply that reloads to not-saved reopens Connect storage and rejects empty Save", async ({ page }) => {
+  const f = await setupFixture();
+  await f.stageLive();
+
+  const posts = await openWizard(page, f.setup);
+  await shown(heading(page, "Your community is live"));
+  await button(page, "Settings").click();
+  await page.getByRole("button", { name: /Storage/ }).click();
+  await button(page, "Replace key").click();
+  await shown(heading(page, "Connect storage"));
+
+  // Server commits gen 2 for Window 1, then both the save reply and reconcile drop.
+  f.filebase.key(TOKEN_TAB1, TOKEN_1);
+  await page.route(
+    "**/api/web2/storage-save",
+    async (route) => {
+      const response = await route.fetch();
+      expect(response.status()).toBe(200);
+      await route.abort("failed");
+    },
+    { times: 1 },
+  );
+  await page.route("**/api/web2/storage-reconcile", (route) => route.abort("failed"), { times: 1 });
+  await page.getByLabel("Filebase key").fill(TOKEN_TAB1);
+  await button(page, "Save").click();
+  await shown(heading(page, "Setup stopped"));
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(2);
+
+  // Window 2 supersedes gen 2 with gen 3 before Window 1 reloads.
+  f.filebase.key(TOKEN_TAB2, TOKEN_TAB1);
+  await f.send("storage-save", { token: TOKEN_TAB2, requestId: "ce".repeat(16), baseGeneration: 2 });
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(3);
+
+  // Reloading runs lostSave reconcile -> server says not-saved -> Connect storage opens with the error.
+  await page.reload();
+  await shown(heading(page, "Connect storage"));
+  await expect(heading(page, "Your community is live")).toHaveCount(0);
+  await expect(page.getByText("Not saved. Enter the key again.", { exact: true })).toBeVisible();
+  await expect(page.getByLabel("Filebase key")).toHaveValue("");
+
+  // Clicking Save with an empty field after not-saved asks for a key instead of closing to Connected.
+  const savesBeforeEmpty = posts.filter((p) => p === "storage-save").length;
+  await button(page, "Save").click();
+  await shown(heading(page, "Connect storage"));
+  await expect(page.getByText("Enter a key.", { exact: true })).toBeVisible();
+  expect(posts.filter((p) => p === "storage-save")).toHaveLength(savesBeforeEmpty);
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(3);
+
+  // Entering a fresh key saves cleanly as generation 4.
+  f.filebase.key(TOKEN_2, TOKEN_TAB2);
+  await page.getByLabel("Filebase key").fill(TOKEN_2);
+  await button(page, "Save").click();
+  await shown(heading(page, "Storage"));
+  await expect(page.getByText("Connected", { exact: true })).toBeVisible();
+  expect(f.setup.snapshot().mediaStorage?.generation).toBe(4);
+});
+
 test("Setup stopped for a non-storage reason does not show Change storage key", async ({ page }) => {
   const f = await setupFixture();
   await f.stageRev1();

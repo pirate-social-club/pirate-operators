@@ -367,3 +367,37 @@ for (const lang of ["en", "ar"] as const) {
     }
   });
 }
+
+test("a failed Telegram disconnect on one bot never shows Try again after another window replaces it", async ({ page }) => {
+  const w = await wizard(page, settled());
+  try {
+    await openSettings(page);
+    await settingsRow(page, "Telegram").click();
+    await expect(heading(page, "Telegram")).toBeVisible();
+    await expect(page.getByText("harborlightsbot", { exact: true })).toBeVisible();
+
+    // Pre-server drop on disconnecting generation 1 sets disconnectFailed for generation 1 only.
+    await page.route("**/api/web2/telegram-disconnect", (route) => route.abort("failed"), { times: 1 });
+    await button(page, "Disconnect").click();
+    await expect(page.getByText("Couldn’t disconnect harborlightsbot.", { exact: true })).toBeVisible();
+    await expect(button(page, "Try again")).toBeVisible();
+
+    // Another window replaces the bot with generation 2 and focus returns to this window.
+    w.show({
+      ...settled(),
+      telegram: { state: "connected", generation: 2, username: "@harbornightsbot" } as Web2WizardView["telegram"],
+    });
+    await w.look();
+    await expect(page.getByText("harbornightsbot", { exact: true })).toBeVisible();
+    await expect(page.getByRole("link", { name: "Open in Telegram", exact: true })).toHaveAttribute(
+      "href",
+      "https://t.me/harbornightsbot",
+    );
+    await expect(button(page, "Try again")).toHaveCount(0);
+    await expect(page.getByText(/Couldn’t disconnect/)).toHaveCount(0);
+    await expect(button(page, "Disconnect")).toBeEnabled();
+    expect(w.actions).toEqual([]);
+  } finally {
+    await w.close();
+  }
+});
