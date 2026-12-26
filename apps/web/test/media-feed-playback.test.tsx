@@ -847,7 +847,7 @@ async function controlledPlayer(active: boolean) {
   ), host));
   await settle();
   const video = host.querySelector("video")!;
-  return { host, video, play, setMuted };
+  return { host, video, play, setMuted, setPlaying };
 }
 
 test("an inactive row stays silent when its play button is clicked", async () => {
@@ -856,6 +856,39 @@ test("an inactive row stays silent when its play button is clicked", async () =>
   surfaceButton(host).click();
   await settle();
   expect(play).not.toHaveBeenCalled();
+});
+
+test("a failed row saves its automatic retry until active, visible and online", async () => {
+  const { host, video, setPlaying } = await controlledPlayer(false);
+  const visible = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  const online = vi.spyOn(navigator, "onLine", "get").mockReturnValue(true);
+  const restore = () => window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  video.dispatchEvent(new Event("error"));
+  await settle();
+  restore();
+  await settle();
+  expect(host.querySelector('[role="alert"]')).toBeTruthy();
+
+  visible.mockReturnValue("hidden");
+  setPlaying(true);
+  await settle();
+  restore();
+  await settle();
+  expect(host.querySelector('[role="alert"]')).toBeTruthy();
+
+  online.mockReturnValue(false);
+  visible.mockReturnValue("visible");
+  document.dispatchEvent(new Event("visibilitychange"));
+  restore();
+  await settle();
+  expect(host.querySelector('[role="alert"]')).toBeTruthy();
+
+  setPlaying(false);
+  await settle();
+  online.mockReturnValue(true);
+  setPlaying(true);
+  await settle();
+  expect(host.querySelector('[role="alert"]')).toBeNull();
 });
 
 test("pause and resume before metadata preserves play intent without spending retries", async () => {
@@ -1118,7 +1151,7 @@ test("failed feed video can be tapped to try again in English and Arabic and aut
   await settle();
   expect(retryButton()).toBeDefined();
   window.dispatchEvent(new Event("online"));
-  window.dispatchEvent(new Event("pageshow"));
+  window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
   document.dispatchEvent(new Event("visibilitychange"));
   await settle();
   expect(loads).toBe(2);
@@ -1132,7 +1165,7 @@ test("failed feed video can be tapped to try again in English and Arabic and aut
   expect(plays).toBe(1);
   expect(retryButton()).toBeUndefined();
 
-  // After recovering, a later failure gets one auto-retry on page show again.
+  // After recovering, a later failure gets one auto-retry on visible return.
   video.dispatchEvent(new Event("error"));
   await settle();
   expect(retryButton()).toBeDefined();
