@@ -1,7 +1,7 @@
 /** Production Web2 bootstrap composition. Dynamic issuer signatures stay inside
  * the already installed managed key agent; absent admission fails closed. */
 import { songsWaitingToPost } from "./web2-waiting-songs.ts";
-import { readBackupCopy } from "./community-copy-status.ts";
+import { isLiveCoinSignerCopied, readBackupCopy } from "./community-copy-status.ts";
 import { readPostRoom } from "./community-post-room.ts";
 import assert from "node:assert/strict";
 import { policyDockerBinary } from "./web2-docker-transition.ts";
@@ -14,7 +14,7 @@ import { request as httpsRequest } from "node:https";
 import { dirname, isAbsolute, join } from "node:path";
 import { existsSync } from "node:fs";
 import { mkdir, open, readFile, realpath, rename, rm } from "node:fs/promises";
-import { createPublicClient, http, type Hex } from "viem";
+import { createPublicClient, http, isAddress, keccak256, toHex, zeroAddress, type Address, type Hex } from "viem";
 import { readRetryingFetch } from "../../packages/community/chain.ts";
 import { canonical, CommunityError, hashJson, insist } from "../../packages/community/common.ts";
 import { parsePolicyDocument, policyDocument } from "../../packages/community/hosted-enrollment.ts";
@@ -45,6 +45,10 @@ import { openCommunityMediaVault } from "./community-media-bootstrap.ts";
 import { openCommunitySpeechVault } from "./community-speech-bootstrap.ts";
 import { openCommunityTelegramSetup } from "./community-telegram-bootstrap.ts";
 import { web2PolicyHasCoinActivities } from "./community-coin-eligibility.ts";
+import { readCoinNetworkChoice } from "./community-coin-storage.ts";
+import { Chain } from "../../packages/community-coin/chain.ts";
+import { resolveCoinNetwork } from "../../packages/community-coin/network.ts";
+import { directoryInstanceId } from "../../packages/community/shared-identity.ts";
 import { openWeb2EnsMirrorOrDisable } from "./web2-ens-mirror.ts";
 import type { EnsListenerProvider } from "../../apps/community-wizard/server/web2-ens-mirror.ts";
 import type { SpeechProbeTransport } from "./community-speech-credential.ts";
@@ -1067,6 +1071,60 @@ export async function createProductionWeb2BootstrapInputs(
           postRoom: () => readPostRoom(bindingPolicy),
           backupCopy: () => readBackupCopy(bindingPolicy.target.stateRoot),
           ...(existsSync(join(bindingPolicy.bindingDirectory, "web2-return.json")) ? { returned: true } : {}),
+          ...(web2PolicyHasCoinActivities(bindingPolicy)
+            ? {
+                coinHoldRoots: {
+                  configurationRoot: bindingPolicy.graph.stateRoots.configuration,
+                  maintenanceRoot: join(bindingPolicy.target.stateRoot, "maintenance"),
+                },
+                isLiveCoinCopied: (signerAddress: Address) =>
+                  isLiveCoinSignerCopied(bindingPolicy.target.stateRoot, signerAddress),
+                checkReturnedCoinLaunch: async () => {
+                  const network = await readCoinNetworkChoice(input.directory);
+                  const net = resolveCoinNetwork(network);
+                  const journal = await readPrivateJSON<{
+                    request?: { controller?: unknown };
+                    plan?: { config?: { communityId?: unknown } };
+                  }>(join(input.directory, "web2-wizard-original.json"), 1_048_576).catch(() => null);
+                  const controller = journal?.request?.controller;
+                  if (typeof controller !== "string" || !isAddress(controller) || controller.toLowerCase() === zeroAddress) {
+                    throw new CommunityError("coin_owner_required", 409);
+                  }
+                  let communityId: string | null = null;
+                  if (bindingPolicy.preassignedCommunityKey) {
+                    communityId = directoryInstanceId(6343, bindingPolicy.preassignedCommunityKey).toLowerCase();
+                  } else if (typeof journal?.plan?.config?.communityId === "string") {
+                    communityId = journal.plan.config.communityId.toLowerCase();
+                  } else {
+                    const originalPlan = await readPrivateJSON<SignedRecord<{ draft?: { enrollment?: { communityId?: unknown } } }>>(
+                      join(bindingPolicy.bindingDirectory, "web2-original.json"),
+                      1_048_576,
+                    ).then((record) => verifyRecord(record, cfg.trust)).catch(() => null);
+                    if (typeof originalPlan?.draft?.enrollment?.communityId === "string") {
+                      communityId = originalPlan.draft.enrollment.communityId.toLowerCase();
+                    }
+                  }
+                  if (!communityId) {
+                    throw new CommunityError("coin_community_required", 409);
+                  }
+                  const coinChain = new Chain(net);
+                  // CoinStarter keys launches by keccak256(toHex(communityIdLower)), matching Community.
+                  const found = await coinChain.launched(
+                    controller.toLowerCase() as Address,
+                    keccak256(toHex(communityId)),
+                  );
+                  if (!found) return null;
+                  return {
+                    address: found.coin.toLowerCase() as Address,
+                    rewards: found.rewards.toLowerCase() as Address,
+                    starter: found.starter.toLowerCase() as Address,
+                    name: found.name,
+                    symbol: found.symbol,
+                    launchedAt: found.at,
+                  };
+                },
+              }
+            : {}),
           // The site runs without it, but Status must not hide that.
           ensMirrorDown: !named && !ensMirror && bindingPolicy.ensMirrorAdmissionSha256 !== undefined,
           ...(named ? {} : { handshake: redirect ? handshakeRecords(redirect, cfg.dns.serverIpv4) : null }),

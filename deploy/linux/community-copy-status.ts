@@ -179,3 +179,17 @@ export async function readBackupCopy(state: string, now = Date.now()): Promise<B
 export async function backupCopyOverdue(state: string, now = Date.now()) {
   return (await readBackupCopy(state, now)).overdue;
 }
+
+/** Whether a complete backup copy already includes the live coin with `signerAddress`. */
+export async function isLiveCoinSignerCopied(state: string, signerAddress: string, now = Date.now()): Promise<boolean> {
+  const normalized = signerAddress.toLowerCase();
+  if (!SIGNER_ADDRESS.test(normalized)) return false;
+  try {
+    const root = await realpath(state);
+    const raw = await readPrivateJSON<unknown>(join(root, LAST_COMPLETE_COPY), MAX_RECORD_BYTES);
+    if (!isRecord(raw) || raw.at > now + COPY_FUTURE_MS) return false;
+    return raw.coinSigners?.includes(normalized) === true;
+  } catch {
+    return false;
+  }
+}

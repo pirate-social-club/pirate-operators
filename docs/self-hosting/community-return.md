@@ -94,6 +94,8 @@ If the lost site had [a separate token file for the `.eth` name](listener-public
 
 Live broadcasts, prize payouts and drawings stay on hold, because the old server may have done some of that after the copy was made. The owner signs in on the community's site with their wallet, opens Settings and starts each of them. Nobody else sees this or can do it. Whoever has root on the server could still go around it.
 
+Community coin reward payments have no release button on the site and are not tied to `web2-return-hold.json`. After a return, the coin service asks the chain before it counts, pays, or reports balances, taking over any payment the chain already knows so nothing is paid twice even if the old server kept paying after the copy; while the chain does not answer, it pays nothing and reports no chain balance. Only an active update, restore, or return-in-progress guard, or the operator's pause in Settings -> Coin, holds coin reward payments (and never stops members from moving coins already in their wallet, or USDm and ETH). If a community returns from an older copy taken before its coin launched, the Wizard checks the chain before creating any new key or second launch and shows "Coin found, its key is missing" if a launch already exists; restore from a newer copy made after launch.
+
 Before starting payouts, compare the history of every wallet that was used to pay prizes with the date of the copy. A prize that was paid after the copy is not in the records, and the site cannot enter it afterwards.
 
 Pay prizes only from the payout wallet, before and after a return. The site looks only at transfers from that wallet. It cannot see a prize that was paid from another one, and would offer to pay it again.

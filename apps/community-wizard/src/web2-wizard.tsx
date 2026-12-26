@@ -63,7 +63,7 @@ import { CommunityNameStep } from "./web2-identity.tsx";
 import { SpeechPage } from "./setup/speech-pages.tsx";
 import { saveRefusal, type SaveRefusal } from "./setup/save-refusal.ts";
 import { askedActivationUntil, keepAskedActivation, keepSentActivation, sentActivation, type SentActivation } from "./setup/sent-activation.ts";
-import { SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setup-shell.tsx";
+import { isArabic, SetupHeading, SetupNav, SetupShell, type SetupStep } from "./setup/setup-shell.tsx";
 import {
   ACTIVATION_OBSERVE_MS,
   ACTIVATION_SAFE_BLOCK_BUDGET_MS,
@@ -93,11 +93,13 @@ import {
 } from "./setup/session-status.ts";
 import { ownerNeeds, type OwnerNeed } from "./setup/owner-needs.ts";
 import { SettingsGroup, SettingsPage, SettingsRow } from "./setup/settings-page.tsx";
-import { backupCopyValue, ensValue, handshakeValue, roomValue, speechValue, storageValue, telegramValue, walletValue } from "./setup/settings-values.ts";
+import { backupCopyValue, coinUpkeepValue, ensValue, handshakeValue, roomValue, speechValue, storageValue, telegramValue, walletValue } from "./setup/settings-values.ts";
 import { PublishingWaitPage, StatusPage, WaitPage } from "./setup/setup-states.tsx";
 import { HandshakePage } from "./setup/handshake-pages.tsx";
 import { afterStorage, openingScreen } from "./setup/setup-order.ts";
 import { BackupCopyPage } from "./setup/backup-copy-page.tsx";
+import { CoinUpkeepPage, type CoinReconcileResult } from "./setup/coin-upkeep-page.tsx";
+import { coinUpkeepMessage } from "./setup/coin-upkeep-locale.ts";
 import { PostingWalletPage } from "./setup/posting-wallet-page.tsx";
 import { PostRoomPage } from "./setup/post-room-page.tsx";
 import { StorageStatusPage } from "./setup/storage-status-page.tsx";
@@ -247,7 +249,11 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   /** What waited for the owner when they left Settings. It does not open Settings again. */
   const [needsLeft, setNeedsLeft] = createSignal<readonly OwnerNeed[]>([]);
   /** The page open above Settings, for the rows that have no other state of their own. */
-  const [settingsDetail, setSettingsDetail] = createSignal<"storage" | "wallet" | "room" | "backup">();
+  const [settingsDetail, setSettingsDetail] = createSignal<"storage" | "wallet" | "room" | "backup" | "coin">();
+  const [coinUpkeepBusy, setCoinUpkeepBusy] = createSignal(false);
+  const [coinReconciling, setCoinReconciling] = createSignal(false);
+  const [coinUpkeepError, setCoinUpkeepError] = createSignal<{ message: string; code?: string }>();
+  const [coinReconcileResult, setCoinReconcileResult] = createSignal<CoinReconcileResult | null>(null);
   const [telegramScreen, setTelegramScreen] = createSignal<"auto" | "live" | "connect" | "bot">("auto");
   const [telegramReplacing, setTelegramReplacing] = createSignal(false);
   const [telegramToken, setTelegramToken] = createSignal("");
@@ -401,6 +407,72 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
   function leaveDetail() {
     setSettingsDetail(undefined);
     setSettingsOpen(true);
+  }
+  async function setCoinDeliveryPaused(paused: boolean) {
+    if (coinUpkeepBusy() || coinReconciling()) return;
+    setCoinUpkeepError(undefined);
+    setCoinUpkeepBusy(true);
+    try {
+      const snap = await send(paused ? "coin-delivery-pause" : "coin-delivery-resume");
+      setSnapshot(snap);
+    } catch (e) {
+      if (isWeb2SessionEnded(e)) {
+        setFailure({ kind: "session-ended" });
+        return;
+      }
+      const stopped = stoppedFailureFromError(e);
+      setCoinUpkeepError({
+        message: stopped.detail ?? coinUpkeepMessage(isArabic() ? "ar" : "en", "actionFailed"),
+        ...(stopped.code ? { code: stopped.code } : {}),
+      });
+    } finally {
+      setCoinUpkeepBusy(false);
+    }
+  }
+  async function reconcileCoinDelivery() {
+    if (coinUpkeepBusy() || coinReconciling()) return;
+    setCoinUpkeepError(undefined);
+    setCoinReconciling(true);
+    try {
+      const snap = await send("coin-delivery-reconcile");
+      setSnapshot(snap);
+      if (snap.view.outcome?.action === "coin-delivery-reconcile") {
+        setCoinReconcileResult(snap.view.outcome);
+      }
+    } catch (e) {
+      if (isWeb2SessionEnded(e)) {
+        setFailure({ kind: "session-ended" });
+        return;
+      }
+      const stopped = stoppedFailureFromError(e);
+      setCoinUpkeepError({
+        message: stopped.detail ?? coinUpkeepMessage(isArabic() ? "ar" : "en", "reconcileFailed"),
+        ...(stopped.code ? { code: stopped.code } : {}),
+      });
+    } finally {
+      setCoinReconciling(false);
+    }
+  }
+  async function checkReturnedCoin() {
+    if (coinUpkeepBusy() || coinReconciling()) return;
+    setCoinUpkeepError(undefined);
+    setCoinReconciling(true);
+    try {
+      const snap = await send("coin-return-check");
+      setSnapshot(snap);
+    } catch (e) {
+      if (isWeb2SessionEnded(e)) {
+        setFailure({ kind: "session-ended" });
+        return;
+      }
+      const stopped = stoppedFailureFromError(e);
+      setCoinUpkeepError({
+        message: stopped.detail ?? coinUpkeepMessage(isArabic() ? "ar" : "en", "reconcileFailed"),
+        ...(stopped.code ? { code: stopped.code } : {}),
+      });
+    } finally {
+      setCoinReconciling(false);
+    }
   }
   function closeSettings() {
     setNeedsLeft(ownerNeeds(view()));
@@ -2804,6 +2876,21 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                           </Show>
                         </SettingsGroup>
                       </Show>
+                      <Show when={view()?.coinUpkeep}>
+                        {(coin) => (
+                          <SettingsGroup label={coinUpkeepMessage(isArabic() ? "ar" : "en", "rewardsGroup")}>
+                            <SettingsRow
+                              name={coinUpkeepMessage(isArabic() ? "ar" : "en", "coinRow")}
+                              onOpen={() => {
+                                setCoinUpkeepError(undefined);
+                                setCoinReconcileResult(null);
+                                setSettingsDetail("coin");
+                              }}
+                              value={coinUpkeepValue(coin(), isArabic())}
+                            />
+                          </SettingsGroup>
+                        )}
+                      </Show>
                       <Show when={view()?.postingWallet || view()?.postRoom || view()?.backupCopy}>
                         <SettingsGroup label="Server">
                           <Show when={view()?.postingWallet}>
@@ -2848,6 +2935,22 @@ export function Web2Wizard(props: { opening: Web2Snapshot }) {
                 </Match>
                 <Match when={settingsDetail() === "backup" && view()?.backupCopy}>
                   {(copy) => <BackupCopyPage onBack={leaveDetail} copy={copy()} />}
+                </Match>
+                <Match when={settingsDetail() === "coin" && view()?.coinUpkeep}>
+                  {(coin) => (
+                    <CoinUpkeepPage
+                      busy={coinUpkeepBusy()}
+                      coin={coin()}
+                      error={coinUpkeepError()}
+                      onBack={leaveDetail}
+                      onCheckReturn={() => void checkReturnedCoin()}
+                      onPause={() => void setCoinDeliveryPaused(true)}
+                      onReconcile={() => void reconcileCoinDelivery()}
+                      onResume={() => void setCoinDeliveryPaused(false)}
+                      reconcileResult={coinReconcileResult()}
+                      reconciling={coinReconciling()}
+                    />
+                  )}
                 </Match>
                 <Match when={handshakeOpen() && handshake()}>
                   {(name) => (

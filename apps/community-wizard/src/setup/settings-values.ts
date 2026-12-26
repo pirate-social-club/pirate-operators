@@ -2,8 +2,10 @@
 import type { BackupCopy, PostRoom } from "../../../../packages/community-media/room.ts";
 import { MAX_MEDIA_BYTES } from "../../../../packages/community-media/validation.ts";
 import type { Web2PostingWalletView } from "../../server/web2-posting-wallet.ts";
+import type { Web2CoinUpkeepView } from "../../server/web2-coin-upkeep.ts";
 import type { Web2WizardView } from "../../server/web2-setup.ts";
 import type { Web2MediaStorageView } from "../../server/web2-storage-setup.ts";
+import { coinUpkeepMessage } from "./coin-upkeep-locale.ts";
 import { ensRowProblem } from "./ens-mirror-model.ts";
 import { storageRowStatus } from "./storage-status.ts";
 
@@ -85,4 +87,21 @@ export function telegramValue(bot: NonNullable<Web2WizardView["telegram"]>): Row
   if (bot.state !== "connected") return notConnected;
   // Without a connected bot the row opens Connect Telegram, which says nothing of an earlier one.
   return bot.cleanupPending || !bot.username ? needsAttention : { text: botName(bot.username) };
+}
+
+export function coinUpkeepValue(coin: Web2CoinUpkeepView, arabic = false): RowValue {
+  const locale = arabic ? "ar" : "en";
+  if (!coin.available) return { text: coinUpkeepMessage(locale, "rowUnavailable"), warning: true };
+  if (coin.status === "key-missing") return { text: coinUpkeepMessage(locale, "rowKeyMissing"), warning: true };
+  if (coin.status === "not-set-up") {
+    if (coin.returnCheck === "chain-unreachable") {
+      return { text: coinUpkeepMessage(locale, "rowCheckChain"), warning: true };
+    }
+    return { text: coinUpkeepMessage(locale, "rowNotSetUp") };
+  }
+  if (coin.status === "not-finished") return { text: coinUpkeepMessage(locale, "rowNotFinished") };
+  if (coin.deliveryPaused) return { text: coinUpkeepMessage(locale, "rowPaused"), warning: true };
+  if (coin.deliveryHeld) return { text: coinUpkeepMessage(locale, "rowOnHold"), warning: true };
+  if (coin.copyNeededAfterLaunch) return { text: coinUpkeepMessage(locale, "rowCopyNeeded"), warning: true };
+  return { text: coin.coin?.symbol ? `$${coin.coin.symbol}` : coinUpkeepMessage(locale, "rowLive") };
 }
