@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { Effect } from "effect";
-import { BaseError, HttpRequestError, TimeoutError } from "viem";
+import { BaseError, ContractFunctionExecutionError, HttpRequestError, TimeoutError } from "viem";
 import { isSharedConfiguration } from "../packages/community/config-manifest.ts";
 import { canonical, CommunityError, hashJson } from "../packages/community/common.ts";
 import { publicationStep } from "../packages/community/publication.ts";
@@ -447,8 +447,16 @@ test("an answer conflict never repeats the same reservation or answer", { timeou
   } finally { stop.abort(); await site; }
 });
 
-for (const phase of ["startup", "claim"]) {
-  test("viem transport failures at " + phase + " require backoff and fresh authority before reservation",
+function contractReadFailure(cause: BaseError) {
+  return new ContractFunctionExecutionError(cause, {
+    abi: [{ type: "function", name: "configuration", stateMutability: "view", inputs: [], outputs: [] }],
+    functionName: "configuration",
+  });
+}
+
+for (const [phase, wrapped] of [["startup", false], ["claim", false], ["startup", true], ["claim", true]] as const) {
+  const label = wrapped ? " after a dropped connection or wrapped failure" : "";
+  test("viem transport failures at " + phase + label + " require backoff and fresh authority before reservation",
     { timeout: 45_000 }, async t => {
       const f = await song(t, { named: true });
       const worker = await workerMailbox(t, f.service, f, 2_000);
@@ -456,7 +464,12 @@ for (const phase of ["startup", "claim"]) {
       const url = "https://registry.invalid";
       const unavailable = new HttpRequestError({ url, status: 503 });
       const timeout = new TimeoutError({ url, body: {} });
+      const dropped = new HttpRequestError({ url, cause: new TypeError("fetch failed") });
       const failures = phase === "startup" ? [unavailable, timeout] : [timeout, unavailable];
+      const faults = wrapped
+        ? phase === "startup" ? [dropped, contractReadFailure(unavailable)]
+          : [contractReadFailure(dropped), contractReadFailure(timeout)]
+        : failures;
       const attempts: number[] = [], generations: number[] = [], answers: number[] = [];
       let confirmed = -1, reservations = 0;
       const wire = await signCanonicalRequest(f.inputs.signer, f.host.configuration, "authorize",
@@ -467,9 +480,9 @@ for (const phase of ["startup", "claim"]) {
           const generation = generations.at(-1) ?? 0;
           if (phase === "startup" || generation > 0) {
             attempts.push(performance.now());
-            if (failures.length) {
+            if (faults.length) {
               confirmed = -1;
-              throw failures.shift();
+              throw faults.shift();
             }
           }
           const config = await ports.currentConfiguration();
@@ -497,7 +510,7 @@ for (const phase of ["startup", "claim"]) {
         await site;
         const stopMs = performance.now() - start;
         const gaps = [attempts[1] - attempts[0], attempts[2] - attempts[1]];
-        t.diagnostic(JSON.stringify({ phase, gaps, generations, answers, reservations, stopMs }));
+        t.diagnostic(JSON.stringify({ phase, wrapped, gaps, generations, answers, reservations, stopMs }));
         assert.ok(stopMs < 1_000);
         assert.ok(gaps[0] >= 150 && gaps[1] >= 350);
         assert.equal(reply.status, 200);
@@ -522,6 +535,10 @@ test("permanent viem refusals and malformed configuration reads stop before poll
     new HttpRequestError({ url, status: 403 }), new HttpRequestError({ url, status: 409 }),
     new HttpRequestError({ url, status: 200, cause: new SyntaxError("invalid response") }),
     new BaseError("unexpected reader failure"), new SyntaxError("invalid configuration"),
+    new HttpRequestError({ url }),
+    contractReadFailure(new HttpRequestError({ url, status: 403, cause: new TimeoutError({ url, body: {} }) })),
+    contractReadFailure(new HttpRequestError({ url, status: 200, cause: new TypeError("invalid response") })),
+    contractReadFailure(new HttpRequestError({ url, cause: new SyntaxError("invalid response") })),
   ]) {
     let reads = 0, sends = 0;
     await assert.rejects(runRecognitionCollector({ ...f.host.ports.catalog!, async currentConfiguration() {
@@ -534,4 +551,28 @@ test("permanent viem refusals and malformed configuration reads stop before poll
     assert.equal(reads, 1);
     assert.equal(sends, 0);
   }
+});
+
+test("stopping during wrapped configuration backoff does not start a poll", { timeout: 30_000 }, async t => {
+  const f = await song(t, { named: true });
+  const worker = await workerMailbox(t, f.service, f);
+  const stop = new AbortController(), fourth = Promise.withResolvers<void>();
+  let reads = 0, sends = 0;
+  const site = runRecognitionCollector({ ...f.host.ports.catalog!, async currentConfiguration() {
+    if (++reads === 4) fourth.resolve();
+    throw contractReadFailure(new TimeoutError({ url: "https://registry.invalid", body: {} }));
+  } }, worker.selection, async request => {
+    sends++;
+    return worker.send(request);
+  }, stop.signal);
+  try {
+    await Promise.race([fourth.promise, site.then(() => assert.fail("collector exited before backoff"))]);
+    await delay(25);
+    const start = performance.now();
+    stop.abort();
+    await site;
+    assert.ok(performance.now() - start < 1_000);
+    assert.equal(reads, 4);
+    assert.equal(sends, 0);
+  } finally { stop.abort(); await site; }
 });
