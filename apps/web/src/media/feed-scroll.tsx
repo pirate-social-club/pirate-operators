@@ -75,6 +75,11 @@ export function FeedScroll(props: {
     }
   });
 
+  // Physical input can interrupt a smooth scroll without a scrollend event.
+  function releaseKeyScroll() {
+    scrollingByKey = false;
+  }
+
   const handleScroll = () => {
     const el = containerRef;
     if (!el || el.clientHeight === 0) return;
@@ -82,7 +87,7 @@ export function FeedScroll(props: {
     // The key already selected its destination. Frames still showing the
     // previous row aren't another swipe back and forth.
     if (scrollingByKey && newIndex !== activeIndex()) return;
-    scrollingByKey = false;
+    releaseKeyScroll();
     if (
       newIndex !== activeIndex() &&
       newIndex >= 0 &&
@@ -115,8 +120,7 @@ export function FeedScroll(props: {
         ref={(el) => {
           containerRef = el;
           el.onscrollend = () => {
-            // A gesture may have interrupted the smooth scroll.
-            scrollingByKey = false;
+            releaseKeyScroll();
             handleScroll();
           };
         }}
@@ -127,6 +131,9 @@ export function FeedScroll(props: {
           "h-[100dvh] w-full snap-y snap-mandatory overflow-y-scroll [scrollbar-width:none] [-ms-overflow-style:none] [&::-webkit-scrollbar]:hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring md:h-screen",
           props.class,
         )}
+        onWheel={releaseKeyScroll}
+        onTouchStart={releaseKeyScroll}
+        onPointerDown={releaseKeyScroll}
         onScroll={handleScroll}
         onKeyDown={handleKeyDown}
       >
