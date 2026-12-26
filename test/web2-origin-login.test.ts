@@ -70,6 +70,11 @@ for (const [host, available] of [
       assert.equal(await count(), 0);
     }
     assert.equal(report.signIn, available ? "available" : "unavailable");
+    for (const path of ["/api/capabilities/opening", "/api/capabilities"]) {
+      const response = await request(path);
+      assert.equal(response.status, 200);
+      assert.equal((await response.json() as { signIn: boolean }).signIn, available);
+    }
   });
 }
 

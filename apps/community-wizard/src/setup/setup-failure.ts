@@ -76,7 +76,8 @@ export function isStaleSafeObserveError(error: unknown): boolean {
 export function stopsBeforeWallet(error: unknown): boolean {
   const code = safeErrorCode((error as { code?: unknown } | null)?.code);
   if (httpStatus(error) === 409)
-    return code === "unregistered_state_writer" || Boolean(code?.startsWith("web2_activation_"));
+    return code === "unregistered_state_writer" || code === "web2_sign_in_origin_unsupported" ||
+      Boolean(code?.startsWith("web2_activation_"));
   return httpStatus(error) === 503 && code === "web2_state_writer_check_unavailable";
 }
 
@@ -192,6 +193,7 @@ const AR_OWNER_STOPPED: Record<string, string> = {
   web2_original_authorization_changed: "حُفظت موافقتك بالفعل. أعد تحميل الصفحة.",
   web2_revision_changed: "تواصل الإعداد في نافذة أخرى. أعد تحميل الصفحة.",
   web2_verified_domain_selected: "تم التحقّق من نطاق في نافذة أخرى. راجعه في النطاقات.",
+  web2_sign_in_origin_unsupported: "لا يمكن للأعضاء تسجيل الدخول عبر هذا النطاق. اختر نطاقاً آخر أو اسأل المسؤول.",
   web2_community_address_invalid: "تحقّق من كتابة الاسم في النطاقات.",
   web2_name_verification_invalid: "تعذّر تأكيد تحكّم هذه المحفظة في الاسم. تحقّق من المحفظة ثم حاول مرة أخرى.",
   web2_origin_already_reserved: "هذا الاسم محجوز بالفعل. اختر اسماً آخر في النطاقات.",
