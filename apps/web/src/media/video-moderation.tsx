@@ -2,27 +2,47 @@ import {
   createEffect,
   createSignal,
   onCleanup,
-  Show,
   type Accessor,
 } from "solid-js";
 import type { MediaFeedItem } from "../../../../packages/community-media/contracts.ts";
-import {
-  Button,
-  Modal,
-  ModalContent,
-  ModalDescription,
-  ModalFooter,
-  ModalHeader,
-  ModalTitle,
-  toast,
-  Type,
-} from "../design-system.ts";
+import { toast } from "../design-system.ts";
 import { mediaClient, MediaHttpError } from "./client.ts";
-import {
-  liveStatusLocale,
-  liveStatusLocaleAttrs,
-  type LocaleCode,
-} from "../live-status-locale.ts";
+import { liveStatusLocale, type LocaleCode } from "../live-status-locale.ts";
+
+export interface VideoClipSummary {
+  readonly title: string;
+  readonly detail?: string;
+}
+
+/** Identifies a specific clip using only fields already loaded on the page
+ * (author handle when known, plus published timestamp) so two takes of the
+ * same song are distinguishable without any extra network request. */
+export function videoClipSummary(
+  item: {
+    readonly title: string;
+    readonly artist?: string;
+    readonly readyAt?: number;
+  },
+  authorHandle?: string,
+  locale: LocaleCode = liveStatusLocale(),
+): VideoClipSummary {
+  const title = item.artist ? `${item.title} - ${item.artist}` : item.title;
+  const parts: string[] = [];
+  const handle = authorHandle?.trim();
+  if (handle) parts.push(handle);
+  if (typeof item.readyAt === "number" && Number.isFinite(item.readyAt)) {
+    parts.push(
+      new Date(item.readyAt).toLocaleString(locale === "ar" ? "ar" : undefined, {
+        dateStyle: "medium",
+        timeStyle: "short",
+      }),
+    );
+  }
+  return {
+    title,
+    detail: parts.length > 0 ? parts.join(" · ") : undefined,
+  };
+}
 
 export function videoRevokeCopy(
   title: string | null | undefined,
@@ -210,60 +230,4 @@ export function createVideoModeration(options: {
     cancel,
     confirm,
   };
-}
-
-export function VideoRevokeDialog(props: {
-  target: MediaFeedItem | null;
-  pending: boolean;
-  error: string;
-  onCancel: () => void;
-  onConfirm: () => void;
-}) {
-  const locale = () => liveStatusLocale();
-  const copy = () => videoRevokeCopy(props.target?.title, locale());
-  const attrs = () => (locale() === "ar" ? liveStatusLocaleAttrs("ar") : {});
-  return (
-    <Modal
-      open={Boolean(props.target)}
-      onOpenChange={(open) => {
-        if (!open && !props.pending) props.onCancel();
-      }}
-    >
-      <ModalContent
-        closeButtonDisabled={props.pending}
-        dir={locale() === "ar" ? "rtl" : undefined}
-      >
-        <ModalHeader>
-          <ModalTitle {...attrs()}>{copy().title}</ModalTitle>
-          <ModalDescription>
-            <span {...attrs()}>{copy().description}</span>
-          </ModalDescription>
-          <Show when={props.error}>
-            <Type role="alert" class="text-destructive-text">
-              {props.error}
-            </Type>
-          </Show>
-        </ModalHeader>
-        <ModalFooter>
-          <Button
-            variant="outline"
-            disabled={props.pending}
-            {...attrs()}
-            onClick={() => props.onCancel()}
-          >
-            {copy().cancel}
-          </Button>
-          <Button
-            variant="destructive"
-            loading={props.pending}
-            disabled={props.pending}
-            {...attrs()}
-            onClick={() => props.onConfirm()}
-          >
-            {copy().confirm}
-          </Button>
-        </ModalFooter>
-      </ModalContent>
-    </Modal>
-  );
 }

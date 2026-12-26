@@ -121,7 +121,7 @@ describe("Item 2 Paper and copy parity fixes", () => {
     expect(dialog!.querySelector("main")).toBeNull();
   });
 
-  test("uses plain Sign in copy and hides raw 0x addresses in fallback AccountSettings", () => {
+  test("uses plain Sign in copy and hides raw 0x addresses in fallback AccountSettings", async () => {
     const rawAddress = "0x" + "ab".repeat(20);
     const baseProps = {
       view: "settings" as const,
@@ -162,8 +162,8 @@ describe("Item 2 Paper and copy parity fixes", () => {
     const anonHost = mount(() => (
       <CommunityPages {...baseProps} session={null} />
     ));
+    await vi.waitFor(() => expect(anonHost.textContent).toContain("Sign in"));
     expect(anonHost.textContent).not.toContain("MOSS");
-    expect(anonHost.textContent).toContain("Sign in");
 
     const signedInHost = mount(() => (
       <CommunityPages
@@ -180,6 +180,7 @@ describe("Item 2 Paper and copy parity fixes", () => {
         }}
       />
     ));
+    await vi.waitFor(() => expect(signedInHost.textContent).toContain("Sign out"));
     expect(signedInHost.textContent).not.toContain(rawAddress);
     expect(signedInHost.textContent).not.toContain("MOSS");
   });

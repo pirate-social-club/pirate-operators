@@ -27,7 +27,7 @@ const song = {
   transactionHash: "0x" + "c".repeat(64),
 } as unknown as PublicSongView;
 
-function songPage(
+async function songPage(
   state: ReturnType<ShellDanceSongSwitch["state"]>,
   controller: boolean,
 ) {
@@ -61,6 +61,9 @@ function songPage(
       root,
     ),
   );
+  await vi.waitFor(() =>
+    expect(root.querySelector('[data-public-post-state="content"]')).not.toBeNull(),
+  );
   const named = (selector: string, name: RegExp) =>
     [...root.querySelectorAll<HTMLElement>(selector)].filter((node) =>
       name.test(node.textContent?.trim() ?? ""),
@@ -73,18 +76,18 @@ function songPage(
   };
 }
 
-test("a song offers Dance with no setup step, and visitors see no switch", () => {
-  const page = songPage("on", false);
+test("a song offers Dance with no setup step, and visitors see no switch", async () => {
+  const page = await songPage("on", false);
   expect(page.offersDance()).toBe(true);
   expect(page.switches()).toHaveLength(0);
 });
 
-test("the controller's switch asks for the opposite of what is shown", () => {
+test("the controller's switch asks for the opposite of what is shown", async () => {
   for (const [state, label, enabled] of [
     ["on", "Turn Dance off", false],
     ["off", "Turn Dance on", true],
   ] as const) {
-    const page = songPage(state, true);
+    const page = await songPage(state, true);
     expect(page.offersDance()).toBe(state === "on");
     expect(page.switches().map((node) => node.textContent)).toEqual([label]);
     page.switches()[0]!.click();
@@ -92,8 +95,8 @@ test("the controller's switch asks for the opposite of what is shown", () => {
   }
 });
 
-test("a song with unusable audio says so and offers no switch", () => {
-  const page = songPage("unsupported", true);
+test("a song with unusable audio says so and offers no switch", async () => {
+  const page = await songPage("unsupported", true);
   expect(page.offersDance()).toBe(false);
   expect(page.switches()).toHaveLength(0);
   expect(page.root.textContent).toContain("Dance can’t use this song’s audio.");

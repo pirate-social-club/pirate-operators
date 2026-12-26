@@ -694,7 +694,7 @@ test("Study preparing state renders short Arabic RTL, and insufficient_study_lin
   expect(calls).toBe(2);
 });
 
-test("a song with fewer than four lyric lines does not offer Study on its page or in Your songs", () => {
+test("a song with fewer than four lyric lines does not offer Study on its page or in Your songs", async () => {
   const shortSong: PublicSongView = {
     manifest: {
       schema: "pirate.community-post/4",
@@ -781,6 +781,9 @@ test("a song with fewer than four lyric lines does not offer Study on its page o
       host,
     );
     disposers.push(stop);
+    await vi.waitFor(() =>
+      expect(host.querySelector('[data-public-post-state="content"]')).not.toBeNull(),
+    );
     const links = [...host.querySelectorAll("a")].map((a) => a.textContent?.trim());
     expect(links.includes("Study")).toBe(expectsStudy);
     expect(links).toContain("Karaoke");

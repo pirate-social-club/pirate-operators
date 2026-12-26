@@ -26,7 +26,7 @@ function mount(view: () => ReturnType<typeof CommunitySongComposer>) {
 }
 
 describe("Journey 2 defects (failing-first regressions)", () => {
-  test("signed-out mobile Home exposes a visible Sign in control without a hidden wrapper", () => {
+  test("signed-out mobile Home exposes a visible Sign in control without a hidden wrapper", async () => {
     const host = document.createElement("div");
     document.body.append(host);
     const onSignIn = vi.fn();
@@ -70,17 +70,20 @@ describe("Journey 2 defects (failing-first regressions)", () => {
         host,
       ),
     );
-    const signInButton = [...host.querySelectorAll("button")].find(
-      (btn) => btn.textContent?.trim() === "Sign in",
-    );
-    expect(signInButton).toBeDefined();
+    const signInButton = await vi.waitFor(() => {
+      const found = [...host.querySelectorAll("button")].find(
+        (btn) => btn.textContent?.trim() === "Sign in",
+      );
+      expect(found).toBeDefined();
+      return found!;
+    });
     // On mobile (< md), no ancestor may carry the `hidden` class that hides Sign in.
-    let node: HTMLElement | null = signInButton!.parentElement;
+    let node: HTMLElement | null = signInButton.parentElement;
     while (node && node !== host) {
       expect(node.classList.contains("hidden")).toBe(false);
       node = node.parentElement;
     }
-    signInButton!.click();
+    signInButton.click();
     expect(onSignIn).toHaveBeenCalledTimes(1);
   });
 
