@@ -712,24 +712,47 @@ function parseStoredCoinSend(raw: string | null | undefined): StoredCoinSendStat
   }
 }
 
+export function sameCoinSendResult(a: StoredCoinPress, b: StoredCoinPress) {
+  return a.what === b.what && a.reported === b.reported && a.replacement === b.replacement;
+}
+
 // Replay only this tab's unsaved changes. A record removed by another tab
 // stays removed, and newer shared observations win concurrent edits.
 function recoverCoinSend(base: StoredCoinSendState, local: StoredCoinSendState, shared: StoredCoinSendState) {
   const presses = { ...shared.presses };
   const sharedNewer = BigInt(shared.maxBlock) > BigInt(local.maxBlock);
+  let seen = shared.seen === base.seen ? local.seen : shared.seen;
   for (const what of new Set([...Object.keys(base.presses), ...Object.keys(local.presses)])) {
     const prior = base.presses[what];
     const pending = local.presses[what];
     const current = shared.presses[what];
     if (JSON.stringify(prior) === JSON.stringify(pending)) continue;
-    if (prior && !current) continue;
-    if (current && (sharedNewer || (JSON.stringify(current) !== JSON.stringify(prior) &&
-        (current.finalized || current.acknowledged || shared.maxBlock === local.maxBlock)))) continue;
+    // A later block can confirm the same result. Replay only the local
+    // dismissal against that record, keeping the shared finality and calls.
+    const observed = pending ?? (prior?.finalized ? prior : undefined);
+    if (current && observed && sameCoinSendResult(current, observed)) {
+      const dismissed = current.noticePending && !pending?.noticePending;
+      const acknowledged = observed.reported === "sent" && (!pending || pending.acknowledged);
+      if (dismissed || acknowledged) {
+        if (current.finalized || observed.finalized) delete presses[what];
+        else presses[what] = dismissed ? { ...current, noticePending: false }
+          : { ...current, acknowledged: true };
+        continue;
+      }
+    }
+    const changed = JSON.stringify(current) !== JSON.stringify(prior);
+    const preferShared = current && (sharedNewer ||
+      (changed && (current.finalized || current.acknowledged || shared.maxBlock === local.maxBlock)));
+    if ((prior && !current) || preferShared) {
+      // A discarded result cannot advance the acknowledged head either.
+      if (local.seen === what || local.seen === observed?.replacement || base.seen === what) seen = shared.seen;
+      continue;
+    }
     if (pending) presses[what] = pending;
     else delete presses[what];
   }
   return JSON.stringify({
-    seen: shared.seen === base.seen ? local.seen : shared.seen,
+    seen,
     maxBlock: sharedNewer ? shared.maxBlock : local.maxBlock,
     presses,
   });

@@ -55,6 +55,13 @@ export interface CoinSendEarlierProps {
   readonly amount: number;
   readonly to: string;
   readonly timeLabel: string;
+  readonly original?: ReplacedSend;
+}
+
+interface ReplacedSend {
+  readonly what: string;
+  readonly amount: number;
+  readonly to: string;
 }
 
 export interface CoinSendSettledProps {
@@ -63,6 +70,7 @@ export interface CoinSendSettledProps {
 }
 
 export interface CoinSendUnclearProps {
+  readonly original?: ReplacedSend;
   readonly txHash: string | null;
   readonly blockNumber?: string;
 }
@@ -149,6 +157,16 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
 
   const selectedToken = createMemo(
     () => props.tokens.find((token) => token.id === selectedId()) ?? props.tokens[0]!,
+  );
+  const correction = (original: ReplacedSend) => (
+    <p class="text-center text-sm text-muted-foreground">
+      {t("replacedSend", {
+        amount: formatWholeCoins(original.amount),
+        symbol: selectedToken().symbol,
+        to: shortAddress(original.to),
+        reference: original.what.slice(-12),
+      })}
+    </p>
   );
   const typedAmount = () =>
     controlled() && selectedToken().kind === "coin"
@@ -272,6 +290,7 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                     title={t("sentEarlier")}
                     tone="done"
                   />
+                  <Show when={prev().original} keyed>{correction}</Show>
                   <div class="flex flex-col gap-3">
                     <Button
                       class="w-full"
@@ -674,6 +693,7 @@ export function CoinSendSheet(props: CoinSendSheetProps) {
                     title={t("unclearSend")}
                     tone="recoverable"
                   />
+                  <Show when={item().original} keyed>{correction}</Show>
                   <div class="flex flex-col gap-3">
                     <Button
                       class="w-full"

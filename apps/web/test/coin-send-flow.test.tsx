@@ -1901,7 +1901,7 @@ test.each(["sent", "not-sent"])("Checking preserves the previous %s acknowledgem
   expect(savedSend(storage).seen).toBe(panel === "sent" ? WHAT_1 : ZERO_HASH);
 });
 
-test.each(["identical", "changed"])("a failed Cancel write recovers against a newer block with an %s result", async (result) => {
+test.each(["identical", "changed"])("a failed Cancel write recovers when the result at a newer block is %s", async (result) => {
   vi.useFakeTimers();
   const shared = makeMemoryStorage();
   shared.setItem(sendKey, JSON.stringify({ seen: ZERO_HASH, presses: { [WHAT_1]: firstPress } }));

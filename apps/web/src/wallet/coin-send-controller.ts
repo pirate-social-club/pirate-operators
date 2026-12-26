@@ -17,6 +17,7 @@ import {
   postCoinSendPress,
   readStoredCoinSend,
   refusedCoinRecipientsForWallet,
+  sameCoinSendResult,
   updateStoredCoinSend,
   verifyPreparedCoinSend,
   type CoinApiResult,
@@ -61,6 +62,7 @@ export type CoinSendFlowStep =
   | "unclear";
 
 export interface EarlierSendView {
+  readonly original?: StoredCoinPress;
   readonly what: string;
   readonly to: string;
   readonly amount: number;
@@ -75,6 +77,7 @@ export interface SettledSendView {
 }
 
 export interface UnclearSendView {
+  readonly original?: StoredCoinPress;
   readonly what: string;
   readonly txHash: string | null;
   readonly blockNumber: string;
@@ -135,6 +138,7 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
   let pollTimer: ReturnType<typeof setTimeout> | undefined;
   let activeRequest: AbortController | undefined;
   let reviewShown = ZERO_HASH;
+  let receipt: { what: string; seen: string; press?: StoredCoinPress } | undefined;
   let failure: { press?: StoredCoinPress; gone: boolean; seen: string } | undefined;
   let retry: StoredCoinPress | undefined;
   let session = "";
@@ -178,6 +182,7 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
   }
 
   function startDetails(shown: string, clear = false) {
+    receipt = undefined;
     reviewShown = shown;
     review = null;
     failure = undefined;
@@ -191,21 +196,23 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     setStep("details");
   }
 
-  function showPayment(payment: CoinSendPaymentSnapshot, own: boolean) {
+  function showPayment(payment: CoinSendPaymentSnapshot, own: boolean, seen: string, press?: StoredCoinPress) {
+    receipt = payment.status === "checking" ? undefined : { what: payment.what, seen, press };
+    const original = press?.reported === "replaced" ? press : undefined;
     failure = undefined;
     retry = undefined;
     if (payment.status === "checking") {
       setCheckingSlow(true);
       setStep("checking");
     } else if (payment.status === "unclear") {
-      setUnclear(payment);
+      setUnclear({ ...payment, original });
       setStep("unclear");
     } else if (own) {
       setSettled(payment);
       setStep("sent");
     } else {
       setEarlier({
-        ...payment,
+        ...payment, original,
         timeLabel: formatCoinSendTime(payment.at, nowMs(), options.locale()),
       });
       setStep("earlier");
@@ -213,6 +220,7 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
   }
 
   function showAbsent(seen: string, gone: boolean, press?: StoredCoinPress) {
+    receipt = undefined;
     failure = { press, seen, gone };
     retry = undefined;
     const amount = press?.amount ?? 0;
@@ -221,14 +229,26 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     setStep("not-sent");
   }
 
+  // A winner can be shared by several corrections. Only the original press
+  // and the acknowledgement visible with this receipt authorize a dismissal.
+  function staleReceipt(state: StoredCoinSendState) {
+    if (!receipt) return false;
+    if (receipt.seen !== state.seen) return true;
+    const original = receipt.press;
+    if (!original) return false;
+    const saved = state.presses[original.what];
+    return !saved || !sameCoinSendResult(saved, original) ||
+      (original.reported === "replaced" ? !saved.noticePending : Boolean(saved.acknowledged));
+  }
+
   function staleRetry(state: StoredCoinSendState) {
     if (failure && failure.seen !== state.seen) return true;
     const original = failure?.press ?? retry;
     if (!original) return false;
     if (retry && reviewShown !== state.seen) return true;
     const saved = state.presses[original.what];
-    return saved ? saved.reported !== original.reported || saved.replacement !== original.replacement
-      : !(retry && retry.finalized);
+    if (!saved) return !(retry && retry.finalized);
+    return !sameCoinSendResult(saved, original) || Boolean(saved.noticePending) !== Boolean(original.noticePending);
   }
 
   function targets(state: StoredCoinSendState) {
@@ -290,15 +310,14 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
           if (!acknowledged) paid ??= out;
           continue;
         }
+        // A missing read proves neither reversal nor a new outcome.
+        if (out.status === "checking") {
+          waiting ??= press;
+          continue;
+        }
         if (wasSent) {
           refresh = true;
           reversed.set(what, press.before);
-        }
-        if (out.status === "checking") {
-          waiting ??= press;
-          presses[what] = { ...press, reported: "checking", acknowledged: false,
-            noticePending: false, replacement: undefined };
-          continue;
         }
         if (out.status !== "not_sent" && out.status !== "replaced") return null;
         const replacement = out.status === "replaced" ? out.lastHash : undefined;
@@ -321,7 +340,7 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
       // A rediscovered payment takes precedence over the retry and the
       // account head, even when a later payment came from another device.
       if (paid) {
-        display = () => showPayment(paid, true);
+        display = () => showPayment(paid, true, seen, presses[paid.what]);
       } else if (waiting) {
         const check = answer.results[waiting.what];
         const slow = check?.status === "checking" && check.waitingForFinality;
@@ -333,7 +352,7 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
         const result = answer.results[absent.what];
         const winner = result?.status === "replaced" ? result.replacedBy : undefined;
         display = winner && winner.status !== "none"
-          ? () => showPayment(winner, false)
+          ? () => showPayment(winner, false, seen, absent)
           : () => showAbsent(seen, winner?.status === "none", absent);
       } else if (partial) {
         keepPolling = true;
@@ -362,13 +381,15 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
         const head = "head" in answer ? answer.head : answer;
         if (!head || head.kind === "checking") return null;
         if (head.kind === "unseen" || head.kind === "prior_went") {
-          display = () => showPayment(head.payment, head.kind === "prior_went");
-          keepPolling = head.payment.status === "checking";
+          display = () => showPayment(head.payment, head.kind === "prior_went", seen);
+          keepPolling = !head.payment.finalized;
         } else if (head.kind === "none") {
           display = () => showAbsent(seen, true);
         } else if (head.kind === "ready") {
-          if (stale || step() === "loading" || step() === "checking") {
-            display = () => startDetails(seen, stale || step() === "checking");
+          // An outstanding receipt tied to a press would have been selected
+          // above. Ready also supersedes a vanished, untracked account head.
+          if (receipt || stale || step() === "loading" || step() === "checking") {
+            display = () => startDetails(seen, true);
           }
         } else return null;
       }
@@ -402,6 +423,10 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     if (!current(gen) || activeRequest) return;
     clearTimeout(pollTimer);
     const snapshot = read();
+    if (staleReceipt(snapshot) || (failure && staleRetry(snapshot))) {
+      setCheckingSlow(true);
+      setStep("checking");
+    }
     const request = new AbortController();
     activeRequest = request;
     try {
@@ -445,6 +470,7 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     const gen = cancel();
     session = identity();
     palm.close();
+    receipt = undefined;
     review = null;
     failure = undefined;
     retry = undefined;
@@ -460,29 +486,32 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
     await poll(gen);
   }
 
-  async function acknowledge(what: string | undefined, next: boolean) {
+  async function acknowledge(panel: "sent" | "earlier" | "unclear", next: boolean) {
+    if (step() !== panel || !receipt) return;
+    const shown = receipt;
+    const { what } = shown;
     const gen = cancel();
     if (!next) setStep("closed");
     if (!current(gen)) return;
-    if (what !== undefined) {
-      await updateStoredCoinSend(options.address(), coinAddress(), storage, (state) => {
-        const presses = { ...state.presses };
-        for (const other of Object.values(presses)) {
-          if (other.replacement !== what) continue;
-          if (other.finalized) delete presses[other.what];
-          else presses[other.what] = { ...other, noticePending: false };
-        }
-        const press = presses[what];
-        if (press?.reported === "sent") {
-          if (press.finalized) delete presses[what];
-          else presses[what] = { ...press, acknowledged: true };
-        }
-        return { ...state, seen: what, presses };
-      });
-    }
+    let dismissed = false;
+    await updateStoredCoinSend(options.address(), coinAddress(), storage, (state) => {
+      if (!current(gen) || receipt !== shown || staleReceipt(state)) return null;
+      const presses = { ...state.presses };
+      const press = shown.press && presses[shown.press.what];
+      if (press) {
+        if (press.finalized) delete presses[press.what];
+        else if (press.reported === "replaced") presses[press.what] = { ...press, noticePending: false };
+        else presses[press.what] = { ...press, acknowledged: true };
+      }
+      dismissed = true;
+      return { ...state, seen: what, presses };
+    });
     if (next && current(gen)) {
       const state = read();
-      startDetails(what ?? state.seen, true);
+      if (!dismissed || state.seen !== what || Object.values(state.presses).some((p) => p.noticePending)) {
+        return openSend();
+      }
+      startDetails(what, true);
       if (Object.keys(state.presses).length) schedule(gen);
     }
   }
@@ -516,7 +545,7 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
       startDetails(state.seen, true);
     } else {
       startDetails(original.before);
-      retry = original;
+      retry = { ...original, noticePending: false };
       setTo(original.to);
       setAmount(String(original.amount));
     }
@@ -525,7 +554,10 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
 
   function close() {
     if (step() === "not-sent") void dismissFailure(false);
-    else void acknowledge(undefined, false);
+    else {
+      cancel();
+      setStep("closed");
+    }
   }
 
   async function goToReview() {
@@ -648,11 +680,11 @@ export function createCoinSendController(options: CoinSendControllerOptions) {
       setNotice("");
       setStep("details");
     },
-    markEarlierSeenAndNewSend: () => void acknowledge(earlier()?.what, true),
-    markSentSeenAndDone: () => void acknowledge(settled()?.what, false),
-    markSentSeenAndNewSend: () => void acknowledge(settled()?.what, true),
-    markUnclearSeenAndDone: () => void acknowledge(unclear()?.what, false),
-    markUnclearSeenAndNewSend: () => void acknowledge(unclear()?.what, true),
+    markEarlierSeenAndNewSend: () => void acknowledge("earlier", true),
+    markSentSeenAndDone: () => void acknowledge("sent", false),
+    markSentSeenAndNewSend: () => void acknowledge("sent", true),
+    markUnclearSeenAndDone: () => void acknowledge("unclear", false),
+    markUnclearSeenAndNewSend: () => void acknowledge("unclear", true),
     tryAgainAfterNotSent: () => void dismissFailure(true),
   };
 }
