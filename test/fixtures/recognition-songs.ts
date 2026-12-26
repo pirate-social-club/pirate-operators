@@ -51,3 +51,15 @@ export async function sealSong(host: ReservationFixture["apps"][number]["f"], se
   const intent = acceptedIntent(JSON.parse((await catalogObligation(db, jobId)).intent_json));
   return { jobId, intent, audio };
 }
+
+export function fullRecording() {
+  const maximum = 25 * 1024 * 1024;
+  // Synthetic MPEG frames, padding the first few by one byte for an exact fit.
+  const recording = new Uint8Array(maximum);
+  for (let i = 0, offset = 0; offset < maximum; i++) {
+    const pad = i < maximum % 417;
+    recording.set([0xff, 0xfb, pad ? 0x92 : 0x90, 0, i >> 8, i], offset);
+    offset += pad ? 418 : 417;
+  }
+  return recording;
+}

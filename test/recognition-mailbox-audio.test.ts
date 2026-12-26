@@ -7,7 +7,7 @@ import { canonicalCommunityClient } from "../packages/recognition/canonical-tran
 import { isHostTimeout } from "../packages/recognition/failure-diagnostics.ts";
 import { communityCanonicalFetch } from "../services/community-canonical.ts";
 import { recognitionMailbox } from "./fixtures/recognition-mailbox.ts";
-import { sealSong, song } from "./fixtures/recognition-songs.ts";
+import { fullRecording, sealSong, song } from "./fixtures/recognition-songs.ts";
 
 const frame = 64 * 1024, maximum = 25 * 1024 * 1024;
 
@@ -28,13 +28,7 @@ function collector(t: TestContext, { host, inputs }: Awaited<ReturnType<typeof s
 
 test("the sealed 25 MiB recording reaches the canonical verifier in bounded frames", async t => {
   const fixture = await song(t);
-  // Synthetic MPEG frames, padding the first few by one byte for an exact fit.
-  const recording = new Uint8Array(maximum);
-  for (let i = 0, offset = 0; offset < maximum; i++) {
-    const pad = i < maximum % 417;
-    recording.set([0xff, 0xfb, pad ? 0x92 : 0x90, 0, i >> 8, i], offset);
-    offset += pad ? 418 : 417;
-  }
+  const recording = fullRecording();
   const { intent } = await sealSong(fixture.host, true, recording);
   assert.equal(intent.audioBytes, maximum);
   const { box, client, collect } = collector(t, fixture);

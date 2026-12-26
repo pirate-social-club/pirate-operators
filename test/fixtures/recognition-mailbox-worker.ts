@@ -28,6 +28,10 @@ export class Mailbox extends DurableObject<Env> {
   private sql = this.ctx.storage.sql;
   private readers = new Map<string, (frame: Frame | null) => void>();
 
+  private uploads = new Map<string, {
+    stop: () => void; demand?: () => void; pending: number; waits: number;
+  }>();
+
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     this.sql.exec(`CREATE TABLE IF NOT EXISTS questions (
@@ -48,6 +52,7 @@ export class Mailbox extends DurableObject<Env> {
   cancel(id: string) {
     this.sql.exec("UPDATE questions SET wire = NULL WHERE id = ? AND wire IS NOT NULL", id);
     this.readers.get(id)?.(null);
+    this.uploads.get(id)?.stop();
   }
 
   open(body: string, limit: number, audioBytes: number) {
@@ -70,6 +75,10 @@ export class Mailbox extends DurableObject<Env> {
   collect() {
     this.expire();
     const now = Date.now();
+    for (const id of this.uploads.keys()) {
+      if (this.sql.exec("SELECT id FROM questions WHERE id = ? AND lease <= ?", id, now).toArray().length)
+        this.cancel(id);
+    }
     const [claim] = this.sql.exec<{ wire: string; generation: number }>(
       `UPDATE questions SET generation = generation + 1, lease = MIN(deadline, ?)
        WHERE id = (SELECT id FROM questions WHERE wire IS NOT NULL AND sent = 0
@@ -89,6 +98,7 @@ export class Mailbox extends DurableObject<Env> {
     }
     const pending = Promise.withResolvers<Frame | null>();
     this.readers.set(id, pending.resolve);
+    this.uploads.get(id)?.demand?.();
     const timer = setTimeout(() => this.cancel(id), Math.max(0, row.deadline - Date.now()));
     try {
       return await pending.promise;
@@ -101,6 +111,11 @@ export class Mailbox extends DurableObject<Env> {
   // No await between testing the lease, advancing the offset and satisfying
   // demand. Once bytes start, only this generation can finish by the deadline.
   offer(id: string, generation: number, offset: number, frame: Frame) {
+    if (this.uploads.has(id)) return 409;
+    return this.deliver(id, generation, offset, frame);
+  }
+
+  private deliver(id: string, generation: number, offset: number, frame: Frame) {
     const [row] = this.sql.exec<{ audioBytes: number }>(
       `SELECT audioBytes FROM questions WHERE id = ? AND wire IS NOT NULL AND generation = ?
        AND sent = ? AND deadline > ? AND lease > ?`,
@@ -118,6 +133,75 @@ export class Mailbox extends DurableObject<Env> {
     this.readers.delete(id);
     accept(frame);
     return 204;
+  }
+
+  progress(id: string) {
+    const row = this.sql.exec<{ active: number; sent: number }>(
+      "SELECT wire IS NOT NULL AS active, sent FROM questions WHERE id = ?", id,
+    ).one();
+    const upload = this.uploads.get(id);
+    return { ...row, reading: this.readers.has(id), uploading: !!upload,
+      pending: upload?.pending ?? 0, waits: upload?.waits ?? 0 };
+  }
+
+  // Consume the independent collector's HTTP body in its own request.
+  // Only bounded byte arrays cross to the waiting request, never its I/O handles.
+  async fetch(request: Request) {
+    const [, , id, version] = new URL(request.url).pathname.split("/");
+    const generation = Number(version);
+    const [claim] = this.sql.exec<{ audioBytes: number; lease: number; deadline: number }>(
+      `SELECT audioBytes, lease, deadline FROM questions WHERE id = ? AND wire IS NOT NULL
+       AND generation = ? AND sent = 0 AND audioBytes > 0 AND lease > ?`,
+      id, generation, Date.now(),
+    ).toArray();
+    if (!claim || generation <= 0 || this.uploads.has(id) || !request.body) return empty(409);
+    const reader = request.body.getReader({ mode: "byob" });
+    const stopped = Promise.withResolvers<null>();
+    const upload = { stop: () => stopped.resolve(null), pending: 0, waits: 0, demand: undefined as (() => void) | undefined };
+    this.uploads.set(id, upload);
+    const receipt = request.headers.get(receiptHeader)!;
+    const mime = request.headers.get("content-type")!;
+    let offset = 0, peak = 0, chunks = 0;
+    let timer = setTimeout(upload.stop, Math.max(0, claim.lease - Date.now()));
+    try {
+      while (offset < claim.audioBytes) {
+        const remaining = claim.audioBytes - offset;
+        // Reserve a byte for the EOF probe before committing the last frame.
+        const capacity = remaining >= 65_536 ? Math.min(65_536, remaining - 1) : remaining;
+        const part = await Promise.race([reader.read(new Uint8Array(capacity)), stopped.promise]);
+        if (!part || part.done || !part.value.length) return empty(409);
+        const bytes = part.value;
+        upload.pending = bytes.buffer.byteLength;
+        const last = bytes.length === remaining;
+        peak = Math.max(peak, upload.pending + Number(last));
+        if (last) {
+          const eof = await Promise.race([reader.read(new Uint8Array(1)), stopped.promise]);
+          if (!eof) return empty(409);
+          if (!eof.done) return empty(413);
+        }
+        if (!this.readers.has(id)) {
+          upload.waits++;
+          const demand = Promise.withResolvers<void>();
+          upload.demand = demand.resolve;
+          const ready = await Promise.race([demand.promise, stopped.promise]);
+          upload.demand = undefined;
+          if (ready === null) return empty(409);
+        }
+        const status = this.deliver(id, generation, offset, { status: 200, receipt, mime, bytes, last });
+        if (status !== 204) return empty(status);
+        upload.pending = 0;
+        offset += bytes.length;
+        chunks++;
+        clearTimeout(timer);
+        timer = setTimeout(upload.stop, Math.max(0, Math.min(Number(this.env.LEASE_MS), claim.deadline - Date.now())));
+      }
+      return Response.json({ offset, peak, chunks, waits: upload.waits });
+    } finally {
+      clearTimeout(timer);
+      this.uploads.delete(id);
+      if (offset !== claim.audioBytes) this.cancel(id);
+      void reader.cancel().catch(() => {});
+    }
   }
 }
 
@@ -173,12 +257,14 @@ export default {
         await box.cancel(id);
         return empty(204);
       }
-      if (verb !== "answer" || !["0", "1"].includes(last)) return empty(400);
+      if (verb === "progress") return Response.json(await box.progress(id));
+      if (verb !== "upload" && (verb !== "answer" || !["0", "1"].includes(last))) return empty(400);
       const status = Number(request.headers.get("x-answer-status"));
       const mime = request.headers.get("content-type") ?? "";
       const receipt = request.headers.get(receiptHeader) ?? "";
       if (!Number.isInteger(status) || status < 200 || status > 599 || [204, 205, 304].includes(status)) return empty(400);
       if (status < 300 && JSON.parse(receipt || "null")?.payload?.requestSha256 !== id) return empty(409);
+      if (verb === "upload") return status === 200 ? box.fetch(request) : empty(400);
       const bytes = await readCanonicalBytes(request, 65_536, AbortSignal.timeout(10_000));
       if (!bytes.length) return empty(400);
       return empty(await box.offer(id, Number(generation), Number(offset), {

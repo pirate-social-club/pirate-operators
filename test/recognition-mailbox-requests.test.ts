@@ -12,7 +12,7 @@ import {
 import { canonicalCommunityClient } from "../packages/recognition/canonical-transport.ts";
 import { collectorFrames } from "../packages/recognition/collector-stream.ts";
 import { communityCanonicalFetch } from "../services/community-canonical.ts";
-import { prepareSong, sealSong } from "./fixtures/recognition-songs.ts";
+import { fullRecording, prepareSong, sealSong } from "./fixtures/recognition-songs.ts";
 import { reservationFixture } from "./recognition-reservation-fixture.ts";
 
 type Claim = { wire: CanonicalWireRequest; generation: number };
@@ -46,10 +46,22 @@ async function fixture(t: TestContext, lease = 5_000, secondCommunity = false) {
   });
   await runtime.ready;
 
-  function site({ host, inputs, intent }: Site) {
+  function site({ host, inputs, intent }: Site, rtt = 0) {
     const config = host.configuration;
-    const post = (path: string, body?: string | Uint8Array<ArrayBuffer>, headers?: Record<string, string>) =>
-      runtime.dispatchFetch(config.app.origin + path, { method: "POST", headers, body });
+    const starts = { questions: 0, polls: 0, answers: 0, busy: 0, peakFrame: 0, headersAt: 0 };
+    async function post(path: string, body?: string | Uint8Array<ArrayBuffer> | AsyncIterable<Uint8Array>, headers?: Record<string, string>) {
+      if (path === canonicalPath) starts.questions++;
+      if (path === "/collect") starts.polls++;
+      if (path.startsWith("/answer/") || path.startsWith("/upload/")) starts.answers++;
+      if (body instanceof Uint8Array) starts.peakFrame = Math.max(starts.peakFrame, body.buffer.byteLength);
+      // Model a full round trip per collector start, including empty polls.
+      if (rtt && (path === "/collect" || path.startsWith("/upload/"))) await delay(rtt);
+      const init = { method: "POST", headers, body, duplex: "half" as const };
+      const result = await runtime.dispatchFetch(config.app.origin + path, init);
+      if (path === canonicalPath) starts.headersAt = performance.now();
+      if (result.status === 429) starts.busy++;
+      return result;
+    }
     const ask = (wire: CanonicalWireRequest, limit = 30_000) =>
       post(canonicalPath, canonical(wire), { "content-type": "application/json", "x-wait-ms": String(limit) });
     const client = canonicalCommunityClient({
@@ -124,9 +136,28 @@ async function fixture(t: TestContext, lease = 5_000, secondCommunity = false) {
       frames.stop();
       assert.equal(offset, size);
     }
+    async function upload({ wire, generation }: Claim, reply: Response, body?: Uint8Array<ArrayBuffer>) {
+      async function* chunks() {
+        const frames = collectorFrames(reply.body!);
+        try {
+          for (let bytes; (bytes = await frames.read());) yield bytes;
+        } finally {
+          frames.stop();
+        }
+      }
+      return post(`/upload/${hashJson(wire)}/${generation}`, body ?? chunks(), {
+        [receipt]: reply.headers.get(receipt)!, "content-type": reply.headers.get("content-type")!,
+        "x-answer-status": String(reply.status),
+      });
+    }
+    async function progress({ wire }: Claim) {
+      return await (await post("/progress/" + hashJson(wire))).json() as {
+        active: number; sent: number; reading: boolean; uploading: boolean; pending: number; waits: number;
+      };
+    }
     const signAudio = () => signCanonicalRequest(inputs.signer, config, "audio", { source: intent });
     const cancel = (wire: CanonicalWireRequest) => post("/cancel/" + hashJson(wire));
-    return { ask, client, poll, collect, produce, frame, answer, stream, signAudio, cancel };
+    return { ask, client, poll, collect, produce, frame, answer, stream, signAudio, cancel, starts, upload, progress };
   }
   return { ...f, service, ...site(f), site, async reopen() {
     await runtime.dispose();
@@ -284,4 +315,133 @@ test("a new Miniflare refuses a partial replay from disk and accepts only a fres
   assert.equal(await f.frame(q, response, part), 409);
   await f.reopen();
   assert.equal((await f.ask(q.wire)).status, 409);
+});
+
+const maximum = 25 * 1024 * 1024;
+const roundTrips = [50, 75, 100];
+
+function released(state: Awaited<ReturnType<Awaited<ReturnType<typeof fixture>>["progress"]>>, sent: number) {
+  assert.deepEqual(state, { active: 0, sent, reading: false, uploading: false, pending: 0, waits: 0 });
+}
+
+test("25 MiB frame control counts sequential HTTP starts without sleeping per frame", { timeout: 90_000 }, async t => {
+  const f = await fixture(t);
+  const song = await sealSong(f.host, true, fullRecording());
+  const start = performance.now();
+  const pending = f.client.audio(song.intent);
+  const q = await f.collect();
+  const collected = performance.now();
+  await f.stream(q, await f.produce(q), maximum);
+  const verified = await pending;
+  const elapsed = Math.round(performance.now() - start);
+  assert.equal(verified.length, maximum);
+  assert.ok(Buffer.from(verified.buffer).equals(song.audio));
+  const { questions, polls, answers, busy, peakFrame, headersAt } = f.starts;
+  assert.equal(questions, 1);
+  assert.equal(answers - busy, 400);
+  assert.equal(peakFrame, 65_536);
+  released(await f.progress(q), maximum);
+  const floor = roundTrips.map(ms => (answers - busy) * ms);
+  assert.deepEqual(floor, [20_000, 30_000, 40_000]);
+  t.diagnostic(JSON.stringify({ mode: "frames", injectedMs: 0, questions, polls, answers, busy, peakFrame,
+    collectMs: Math.round(collected - start), headersMs: Math.round(headersAt - start), verifiedMs: elapsed,
+    bytes: verified.length, answerOnlyFloorMs: floor }));
+});
+
+test("25 MiB single upload timing trials include collection in the canonical audio attempt", { timeout: 150_000 }, async t => {
+  const f = await fixture(t);
+  const song = await sealSong(f.host, true, fullRecording());
+  for (const rtt of roundTrips) {
+    const trial = f.site(f, rtt);
+    const start = performance.now();
+    const pending = trial.client.audio(song.intent).then(bytes => ({ bytes, verifiedAt: performance.now() }));
+    const send = async () => {
+      const q = await trial.collect();
+      const collected = performance.now();
+      const result = await trial.upload(q, await trial.produce(q));
+      assert.equal(result.status, 200, await result.clone().text());
+      const stats = await result.json() as { offset: number; peak: number; chunks: number; waits: number };
+      return { q, stats, collected };
+    };
+    const [{ bytes, verifiedAt }, { q, stats, collected }] = await Promise.all([pending, send()]);
+    assert.equal(bytes.length, maximum);
+    assert.ok(Buffer.from(bytes.buffer).equals(song.audio));
+    const { questions, polls, answers, busy, headersAt } = trial.starts;
+    assert.equal(questions, 1);
+    assert.equal(answers, 1);
+    assert.equal(busy, 0);
+    assert.equal(stats.offset, maximum);
+    assert.ok(stats.peak > 0 && stats.peak <= 65_536);
+    assert.ok(stats.chunks >= 400);
+    released(await trial.progress(q), maximum);
+    t.diagnostic(JSON.stringify({ mode: "upload", rtt, injectedMs: rtt * (polls + answers), questions, polls, answers,
+      collectMs: Math.round(collected - start), headersMs: Math.round(headersAt - start),
+      verifiedMs: Math.round(verifiedAt - start), ...stats }));
+  }
+});
+
+test("a paused 25 MiB reader backpressures one upload while a second song verifies, then aborts", { timeout: 90_000 }, async t => {
+  const f = await fixture(t, 15_000);
+  const song = await sealSong(f.host, true, fullRecording());
+  const wire = await signCanonicalRequest(f.inputs.signer, f.host.configuration, "audio", { source: song.intent });
+  const open = f.ask(wire);
+  const q = await f.collect();
+  const reply = await f.produce(q);
+  const sending = f.upload(q, reply);
+  const reader = (await open).body!.getReader();
+  assert.ok((await reader.read()).value?.length);
+  // Leave the HTTP reader idle until demand actually stalls in the object.
+  let state = await f.progress(q);
+  const until = Date.now() + 5_000;
+  while (Date.now() < until) {
+    await delay(50);
+    const next = await f.progress(q);
+    if (state.pending && next.pending && next.sent === state.sent && next.waits > 0) break;
+    state = next;
+  }
+  assert.ok(state.sent > 0 && state.sent < maximum && state.pending > 0 && state.pending <= 65_536);
+  assert.equal((await f.upload(q, reply, new Uint8Array([1]))).status, 409);
+  const other = f.client.audio(f.intent);
+  const r = await f.collect();
+  assert.equal((await f.upload(r, await f.produce(r))).status, 200);
+  assert.deepEqual(await other, f.audio);
+  released(await f.progress(r), f.audio.length);
+  const paused = await f.progress(q);
+  assert.ok(paused.uploading && paused.pending > 0 && paused.sent < maximum);
+  t.diagnostic(JSON.stringify({ mode: "paused", before: state, after: paused }));
+  assert.equal((await f.cancel(wire)).status, 204);
+  const interrupted = assert.rejects(async () => {
+    while (!(await reader.read()).done) { /* drain any bytes already in transit */ }
+  });
+  assert.equal((await sending).status, 409);
+  await interrupted;
+  const end = await f.progress(q);
+  assert.ok(end.sent < maximum);
+  released(end, end.sent);
+  assert.equal((await f.ask(wire)).status, 409);
+});
+
+test("upload admission rejects lost leases and withholds the final byte until exact EOF", { timeout: 60_000 }, async t => {
+  const f = await fixture(t, 1_000);
+  const pending = f.client.audio(f.intent);
+  const old = await f.collect();
+  const reply = await f.produce(old);
+  await delay(1_050);
+  const fresh = await f.collect();
+  assert.equal(fresh.generation, old.generation + 1);
+  assert.equal((await f.upload(old, reply, new Uint8Array([1]))).status, 409);
+  assert.equal((await f.upload(fresh, reply)).status, 200);
+  assert.deepEqual(await pending, f.audio);
+  released(await f.progress(fresh), f.audio.length);
+  for (const extra of [-1, 1]) {
+    const failed = assert.rejects(f.client.audio(f.intent));
+    const q = await f.collect();
+    const bytes = new Uint8Array(f.audio.length + extra);
+    bytes.set(f.audio.subarray(0, bytes.length));
+    assert.equal((await f.upload(q, await f.produce(q), bytes)).status, extra < 0 ? 409 : 413);
+    await failed;
+    const state = await f.progress(q);
+    assert.ok(state.sent < f.audio.length);
+    released(state, state.sent);
+  }
 });
