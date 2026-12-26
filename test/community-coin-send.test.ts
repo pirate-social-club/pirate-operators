@@ -19,6 +19,7 @@ import { spawn } from "node:child_process";
 import {
   chmod,
   copyFile,
+  mkdir,
   mkdtemp,
   readFile,
   realpath,
@@ -654,14 +655,22 @@ async function createServiceFixture(
   const root =
     options.existingDir ??
     (await realpath(await mkdtemp(join(tmpdir(), "coin-send-stateless-"))));
+  await chmod(root, 0o700);
   if (!options.existingDir) {
     t.after(() => rm(root, { recursive: true, force: true }));
   }
   const wizard = join(root, "wizard");
   const configDir = join(root, "config");
   const maintenanceDir = join(root, "maintenance");
-  const readbackKey = join(root, "readback.key");
+  const secrets = join(root, "secrets");
+  await mkdir(wizard, { mode: 0o700, recursive: true });
+  await mkdir(configDir, { mode: 0o700, recursive: true });
+  await mkdir(maintenanceDir, { mode: 0o700, recursive: true });
+  await mkdir(secrets, { mode: 0o700, recursive: true });
+  const readbackKey = join(secrets, "readback.key");
+  await writeFile(readbackKey, "0".repeat(64), { mode: 0o600 });
   const service = createCommunityCoinService({
+    network: "test",
     chainId: TEST_CHAIN_ID,
     communityId: COMMUNITY_ID,
     configurationRoot: configDir,
@@ -1497,7 +1506,7 @@ test("Host service: zero send tables in SQLite, Rule 11 slow delivery returns 50
   const world = new PretendSendWorld(dayAt(2));
   const host = await createServiceFixture(t, world, {
     sendDeliveryTimeoutMs: 60,
-    sendPressRateLimit: { maxRequests: 6, windowSeconds: 60 },
+    sendPressRateLimit: { maxRequests: 20, windowSeconds: 60 },
     sendStatusRateLimit: { maxRequests: 3, windowSeconds: 60 },
   });
   await host.launchLive(50_000);

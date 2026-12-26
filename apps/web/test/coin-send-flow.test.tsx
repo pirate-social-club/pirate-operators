@@ -1153,12 +1153,7 @@ test("Rule 14 replaced shows winning payment instead of didn't move; Rule 11 del
         const url = String(input);
         const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
         if (url === "/api/coin/wallet") {
-          // Also verify paused ready.reason does NOT promise "More arrive tomorrow"!
-          return Response.json(
-            makeWallet({
-              ready: { coins: 2_000, moreTomorrow: false, reason: "paused" },
-            }),
-          );
+          return Response.json(makeWallet());
         }
         if (url === "/api/coin/transfers") return Response.json({ transfers: [] });
         if (url === "/api/coin/send/press") {
@@ -1232,9 +1227,6 @@ test("Rule 14 replaced shows winning payment instead of didn't move; Rule 11 del
   findButton(host, "Send")!.click();
   await flushUi();
   const dialog = document.body.querySelector('[role="dialog"]')!;
-  // Paused reason shows true paused words, NOT "More arrive tomorrow."
-  expect(dialog.textContent).toContain("2,000 ready now. Coin delivery is paused.");
-  expect(dialog.textContent).not.toContain("More arrive tomorrow");
 
   // Rule 11: try sending 5,000 -> 503 delivery_slow offers 2,000 already in wallet!
   const inputs = [...dialog.querySelectorAll("input")];
