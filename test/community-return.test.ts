@@ -22,6 +22,7 @@ import { recordRelease } from "./fixtures/returned-community.ts";
 import { loadMigrationAndSchemaPlan } from "./fixtures/web2-upgrade-installation.ts";
 import { assertStartAllowed } from "../deploy/linux/maintenance-guard.ts";
 import { settleCommunity, settleOperator, settleTelegram } from "../deploy/linux/community-return-settle.ts";
+import { LOST_LIVE } from "../services/return-hold-file.ts";
 
 const NOW = 1_800_000_000_000;
 const migration = (name: string) => readFile(`apps/community-wizard/infra/migrations/${name}`, "utf8");
@@ -89,6 +90,53 @@ test("old broadcasts end, their paid orders stay used, and open payouts wait for
   // A power cut in the middle of a return: it runs again.
   assert.deepEqual(settleCommunity(file, NOW + 1).broadcasts, []);
   assert.deepEqual(read(), after);
+});
+
+// Ways to fail: a paid Live that had not begun (preparing or unpublished) is
+// ended before LOST_LIVE is written and omitted, or a broadcast that had
+// already begun (live) or ended is falsely reported as never able to start.
+test("only unstarted paid broadcasts enter the lost-Live notice when settled with another writer", async (t) => {
+  const dir = await folder(t);
+  const live = { paidOwner: "0xnewowner", hostWallet: "0xnewhost", copySha256: "a".repeat(64) };
+  for (const state of ["preparing", "live"] as const) {
+    const file = join(dir, `community-${state}.sqlite`);
+    const db = new DatabaseSync(file);
+    db.exec("CREATE TABLE setup_schema(version INTEGER); CREATE TABLE karaoke_state(key TEXT PRIMARY KEY, value TEXT NOT NULL)");
+    for (const name of ["0029_live.sql", "0031_live_paid_orders.sql"]) db.exec(await migration(name));
+    db.exec("PRAGMA foreign_keys=OFF");
+    const broadcast = db.prepare(`INSERT INTO live_broadcasts(community_id,broadcast_id,setup_id,account_id,post_id,slug,
+      admission_state,broadcast_json,created_at_ms,updated_at_ms) VALUES('c',?1,?1,'a',?1,?1,?2,?3,1,1)`);
+    broadcast.run(state, state, JSON.stringify({ id: state, state }));
+    broadcast.run("unpub", "unpublished", JSON.stringify({ id: "unpub", state: "ended" }));
+    broadcast.run("done", "ended", JSON.stringify({ id: "done", state: "ended", endedAtMs: 5 }));
+    const order = db.prepare(`INSERT INTO live_paid_orders(community_id,setup_id,account_id,host_wallet,owner,payer,nonce,price_per_block,
+      per_chunk,first_block,last_block,expires_ms,tx,height,block_hash,log_index) VALUES('c',?1,'a','0xoldhost','0xoldowner',?2,?1,'1','1',1,2,3,?3,1,'b',1)`);
+    order.run(state, `0xpayer${state}`, "t1");
+    order.run("unpub", "0xpayerunpub", "t2");
+    order.run("done", "0xpayerdone", "t3");
+    db.close();
+
+    assert.deepEqual(settleCommunity(file, NOW, live).broadcasts, [state]);
+    const lost = () => rows(file, "SELECT key,value FROM karaoke_state ORDER BY key")
+      .map((row) => [row.key, JSON.parse(String(row.value))]);
+    const expected = state === "preparing"
+      ? [
+          [LOST_LIVE + "preparing", { copySha256: "a".repeat(64), payer: "0xpayerpreparing", paid: true, settledAt: NOW, closed: false }],
+          [LOST_LIVE + "unpub", { copySha256: "a".repeat(64), payer: "0xpayerunpub", paid: true, settledAt: NOW, closed: false }],
+        ]
+      : [
+          [LOST_LIVE + "unpub", { copySha256: "a".repeat(64), payer: "0xpayerunpub", paid: true, settledAt: NOW, closed: false }],
+        ];
+    assert.deepEqual(lost(), expected);
+    assert.deepEqual(rows(file, "SELECT broadcast_id,admission_state FROM live_broadcasts ORDER BY broadcast_id"), [
+      { broadcast_id: "done", admission_state: "ended" },
+      { broadcast_id: state, admission_state: "ended" },
+      { broadcast_id: "unpub", admission_state: "unpublished" },
+    ]);
+    // Re-running after a cut keeps the exact same notice rows.
+    assert.deepEqual(settleCommunity(file, NOW + 1, live).broadcasts, []);
+    assert.deepEqual(lost(), expected);
+  }
 });
 
 // Ways to fail: an old message goes out from the new server; a delivered one or a
@@ -317,6 +365,12 @@ test("setup reads the accounts once, needs the old server's address, and permits
   await put("opened/state/data/db/x/metadata.sqlite", "");
   await put("opened/keys/roles/channel.bin", "channel");
   await put("opened/copy-sha256", "a".repeat(64) + "\n");
+  for (const path of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
+    await mkdir(at(path), { recursive: true, mode: 0o700 });
+  await chmod(at("setup"), 0o755); // As setup makes it.
+  const issuerDir = at("opened/keys/issuer"), issuer = await initWeb2HostIssuer({ issuerDir, keyId: "community-example", excludeRoots: [at("state")] });
+  await withIssuerKey(issuerDir, issuer, (key) => put("opened/state/service/service-secrets/backend.json",
+    { bindingPolicy: signRecord({}, issuer.trust, key) }));
   const file = at("opened/state/data/db/x/community.sqlite"), db = new DatabaseSync(file);
   db.exec("CREATE TABLE application_identity(id INTEGER); CREATE TABLE native_application_original(singleton INTEGER,original_digest TEXT,original_json TEXT)");
   db.prepare("INSERT INTO native_application_original VALUES(1,?,?)").run("d".repeat(64),
@@ -327,28 +381,48 @@ test("setup reads the accounts once, needs the old server's address, and permits
   await put("opened/state/service/web2-local-installation.json", { release: { body: { sourceHead: "4".repeat(40) } } });
   await put("plan.json", plan);
   await put("older.json", { ...plan, migrations: plan.migrations.slice(0, -1) });
-  for (const path of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
-    await mkdir(at(path), { recursive: true, mode: 0o700 });
-  await chmod(at("setup"), 0o755); // As setup makes it.
-  const issuerDir = at("opened/keys/issuer"), issuer = await initWeb2HostIssuer({ issuerDir, keyId: "community-example", excludeRoots: [at("state")] });
-  await withIssuerKey(issuerDir, issuer, (key) => put("opened/state/service/service-secrets/backend.json", { bindingPolicy: signRecord({}, issuer.trust, key) }));
   const input = { opened: at("opened"), copySha256: "a".repeat(64), state: at("state"), keys: at("keys"), setup: at("setup"),
     hostname, serverIpv4: "127.0.0.9", oldServer: "127.0.0.4", migrationPlan: at("plan.json") };
-  const place = (changed: Partial<typeof input> = {}) =>
+  const place = (changed: Partial<typeof input & { sourceHead?: string }> = {}) =>
     placeHostReturn({ ...input, ...changed }, { addresses: async () => [], port: 1, timeoutMs: 1000 });
   for (const oldServer of ["", "yes", "127.0.0.9"]) await assert.rejects(place({ oldServer }), /community_return_old_server_not_confirmed/);
   await assert.rejects(place({ copySha256: "b".repeat(64) }), /community_return_other_copy/, "a choices file of an earlier return");
   await assert.rejects(place({ hostname: "other.example" }), /community_return_other_hostname/);
   assert.deepEqual(await place({ migrationPlan: at("older.json") }), { otherRelease: { copy: "4".repeat(40) } });
+  // Same tables, different recorded release commit: refused before anything is placed.
+  assert.deepEqual(await place({ sourceHead: "5".repeat(40) }), { otherRelease: { copy: "4".repeat(40) } });
+  await assert.rejects(stat(at("state/maintenance/maintenance-guard.json")), { code: "ENOENT" }, "nothing is placed on commit mismatch");
   chain = 1;
-  await assert.rejects(place(), /community_return_chain_unreadable/);
+  await assert.rejects(place({ sourceHead: "4".repeat(40) }), /community_return_chain_unreadable/);
   await assert.rejects(stat(at("state/maintenance/maintenance-guard.json")), { code: "ENOENT" }, "nothing is placed yet");
   chain = 6343;
-  const first = await place();
+  const freshTarget = async (label: string) => {
+    for (const path of ["state/maintenance", "state/data", "state/plans", "state/wizard", "state/service", "keys", "setup/public"])
+      await mkdir(at(label, path), { recursive: true, mode: 0o700 });
+    await chmod(at(label, "setup"), 0o755);
+    return { state: at(label, "state"), keys: at(label, "keys"), setup: at(label, "setup") };
+  };
+  // A missing release note warns as "missing" (and names missing on table mismatch).
+  await rm(at("opened/state/service/web2-local-installation.json"));
+  assert.deepEqual(await place({ migrationPlan: at("older.json"), sourceHead: "5".repeat(40) }),
+    { otherRelease: { copy: null, copyState: "missing" } });
+  const missingWarned = await place({ ...(await freshTarget("missing-note")), sourceHead: "5".repeat(40) });
+  assert("releaseWarning" in missingWarned);
+  assert.deepEqual(missingWarned.releaseWarning, { copyRelease: "missing", thisRelease: "5".repeat(40) });
+  // An unreadable/corrupt release note warns as "damaged" (and names damaged on table mismatch).
+  await put("opened/state/service/web2-local-installation.json", "{not valid json");
+  assert.deepEqual(await place({ migrationPlan: at("older.json"), sourceHead: "5".repeat(40) }),
+    { otherRelease: { copy: null, copyState: "damaged" } });
+  const damagedWarned = await place({ ...(await freshTarget("damaged-note")), sourceHead: "5".repeat(40) });
+  assert("releaseWarning" in damagedWarned);
+  assert.deepEqual(damagedWarned.releaseWarning, { copyRelease: "damaged", thisRelease: "5".repeat(40) });
+  await put("opened/state/service/web2-local-installation.json", { release: { body: { sourceHead: "4".repeat(40) } } });
+  const first = await place({ sourceHead: "4".repeat(40) });
   assert("accounts" in first);
   assert.deepEqual(first.accounts, Object.fromEntries(Object.entries(addresses).map(([name, address]) => [name, { address, transactions: 5 }])));
+  assert.equal("releaseWarning" in first, false);
   count = 6;
-  assert.deepEqual(await place(), first, "a later run keeps the first reading");
+  assert.deepEqual(await place({ sourceHead: "4".repeat(40) }), first, "a later run keeps the first reading");
 
   assert.deepEqual(first.names, { hns: null, ens: null });
   const provision = (hostFingerprint: string) => put("provision.json",

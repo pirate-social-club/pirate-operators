@@ -191,7 +191,8 @@ export async function learningRequest<T>(
           ? "Still working. Try again in a moment."
           : code === "study_account_changed"
             ? "This changed. Reload to continue."
-            : code === "speech_budget_exhausted"
+            : code === "speech_budget_exhausted" ||
+                code === "speech_member_daily_limit_reached"
               ? "Practice is used up today. Try again tomorrow."
               : code === "sponsor_exhausted"
                 ? "Sponsored practice is paused."

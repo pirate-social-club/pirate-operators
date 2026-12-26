@@ -169,7 +169,7 @@ test("a returned community completes setup on the page alone from speech through
     expect(boot.installPlan).toBeNull();
     expect(boot.observation).toBeNull();
     expect(boot.publishing).toMatchObject({ authorized: true, grantAttached: true, attached: false, pending: true, activationPending: true });
-    expect(boot.telegram).toMatchObject({ state: "connected", generation: 1 });
+    expect(boot.telegram).toMatchObject({ state: "disconnected", generation: 1 });
 
     returningApply = true;
     await context.addCookies([{ name: "wizard_fixture", value: "paired", url: f.origin }]);
@@ -366,16 +366,16 @@ test("installation-prepare refusals open speech when missing and show owner word
     refusal = {
       status: 503,
       code: "pin_provider_unavailable",
-      error: "This storage bucket is full. Use another storage key, or free space and try again.",
+      error: "This storage plan is full. Raise the plan in the same Filebase account.",
     };
     await page.goto(f.origin + "/?setup=linux-web2");
     await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByRole("alert")).toContainText("This storage bucket is full.");
+    await expect(page.getByRole("alert")).toContainText("Raise the plan in the same Filebase account.");
     await expect(page.getByRole("button", { name: "Change storage key", exact: true })).toBeVisible();
 
     await page.goto(f.origin + "/?setup=linux-web2&lang=ar");
     await expect(heading("Setup stopped")).toBeVisible({ timeout: 15_000 });
-    await expect(page.getByRole("alert")).toContainText("مساحة التخزين ممتلئة.");
+    await expect(page.getByRole("alert")).toContainText("خطة التخزين ممتلئة.");
     await expect(page.getByRole("button", { name: "Change storage key", exact: true })).toBeVisible();
   } finally {
     await page.unrouteAll({ behavior: "ignoreErrors" });

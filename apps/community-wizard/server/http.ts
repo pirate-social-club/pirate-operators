@@ -165,6 +165,7 @@ export function createWizardServer(
         await integrations.web2.refreshPostingWallet?.();
         await integrations.web2.refreshPostRoom?.();
         await integrations.web2.refreshBackupCopy?.();
+        await integrations.web2.refreshTelegram?.();
         if (typeof integrations.web2.snapshotWithTime === "function") {
           const { view, serverTimeSeconds } = integrations.web2.snapshotWithTime();
           res.setHeader("X-Pirate-Server-Time-Seconds", String(serverTimeSeconds));
@@ -352,7 +353,9 @@ export function createWizardServer(
                 ? stateWriterMessage(error.details)
                 : error.code === "pin_provider_unavailable"
                   ? storageUploadMessage(error.details)
-                  : web2Corrections[error.code]) ??
+                  : error.code === "community_return_other_release"
+                    ? otherReleaseMessage(error.details)
+                    : web2Corrections[error.code]) ??
               (error instanceof KeyServiceRefused ? refusalText(error.code) : UNKNOWN_FAULT),
           });
         }
@@ -408,8 +411,23 @@ function codedAssertionError(error: unknown): string | null {
 const UNKNOWN_FAULT = "This step didn’t finish. Try again. If this message returns, ask the administrator.";
 const storageUploadMessage = (details?: Readonly<Record<string, unknown>>) =>
   details?.status === 402
-    ? "This storage bucket is full. Use another storage key, or free space and try again."
+    ? "This storage plan is full. Raise the plan in the same Filebase account."
     : web2Corrections.pin_provider_unavailable;
+const RELEASE_TAG = /^(?:[a-f0-9]{40}|missing|damaged|unknown)$/;
+const otherReleaseMessage = (details?: Readonly<Record<string, unknown>>) => {
+  const copy = typeof details?.copyRelease === "string" && RELEASE_TAG.test(details.copyRelease)
+    ? details.copyRelease
+    : null;
+  const current = typeof details?.thisRelease === "string" && RELEASE_TAG.test(details.thisRelease)
+    ? details.thisRelease
+    : null;
+  if (!copy || !current) return web2Corrections.community_return_other_release;
+  if (copy === "missing")
+    return `This server runs release ${current}, and the copy’s release note is missing. Nothing changed. Stop and ask the administrator.`;
+  if (copy === "damaged")
+    return `This server runs release ${current}, and the copy’s release note is damaged. Nothing changed. Stop and ask the administrator.`;
+  return `This server runs release ${current}, not the lost server’s ${copy}. Nothing changed. Stop and ask the administrator.`;
+};
 const web2Corrections: Record<string,string> = {
   web2_signed_home_required: "This server doesn’t match its signed installation. Ask the administrator.",
   web2_storage_check_required: "Check the saved Filebase key, or replace it.",
@@ -498,6 +516,7 @@ const web2Corrections: Record<string,string> = {
   speech_credential_generation_changed: "The key was changed in another tab. Enter it again.",
   web2_telegram_unavailable: "Telegram is not available on this server.",
   web2_telegram_origin_required: "Your community must be live first.",
+  web2_telegram_not_connected: "No Telegram bot is connected.",
   web2_telegram_generation_changed: "The bot was changed in another tab. Reload and try again.",
   web2_telegram_disconnect_pending: "Finish disconnecting the current bot first.",
   web2_telegram_state_corrupt: "The saved Telegram setup can’t be read. Ask the administrator.",
@@ -510,6 +529,7 @@ const web2Corrections: Record<string,string> = {
   web2_waiting_network_confirmation: "Waiting for network confirmation.",
   web2_controller_not_selected: "This server is set up for a different wallet. Connect that wallet to continue.",
   web2_wallet_change_unavailable: "The wallet can’t be changed anymore. Continue with the wallet you connected.",
+  web2_handshake_unavailable: "This site has no Handshake name configured.",
 };
 async function asset(res: ServerResponse, path: string, type: string) {
   const contents = await readFile(path);

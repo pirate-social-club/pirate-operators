@@ -19,6 +19,7 @@ const cleanups: (() => void)[] = [];
 afterEach(() => {
   cleanups.splice(0).forEach((dispose) => dispose());
   vi.restoreAllMocks();
+  vi.useRealTimers();
   document.body.replaceChildren();
 });
 class MemorySocket implements KaraokeOperatorSocket {
@@ -204,3 +205,28 @@ for (const boundary of ["unmounted", "detached", "finished"] as const)
     expect(h.controller.start).toHaveBeenCalledOnce();
     expect(h.sockets).toHaveLength(1);
   });
+
+test("ending a song during reconnect sends finish once when the new socket is ready without resuming capture", async () => {
+  const h = await mounted();
+  vi.useFakeTimers();
+  expect(h.capture.controls.reconnect()).toBe(true);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.capture.state()?.status).toBe("reconnecting");
+  await h.capture.controls.noteFinish(2000);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(h.capture.state()?.status).toBe("finishing");
+  expect(h.sockets[0]!.sent).not.toContain(JSON.stringify({ type: "finish" }));
+
+  await vi.advanceTimersByTimeAsync(250);
+  expect(h.sockets).toHaveLength(2);
+  h.sockets[1]!.ready(true);
+  await vi.advanceTimersByTimeAsync(0);
+
+  expect(
+    h.sockets[1]!.sent.filter(
+      (frame) => frame === JSON.stringify({ type: "finish" }),
+    ),
+  ).toHaveLength(1);
+  expect(h.engine.activate).toHaveBeenCalledOnce();
+  expect(h.capture.state()?.status).toBe("finishing");
+});

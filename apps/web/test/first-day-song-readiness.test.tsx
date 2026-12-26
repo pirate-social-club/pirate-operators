@@ -1623,3 +1623,202 @@ test("a phone that wakes after six minutes without a connection stays waiting un
   expect(third.song).toHaveBeenCalledTimes(2);
   third.unmount();
 });
+
+test("Karaoke keeps waiting through a dropped connection or 5xx until SONG_PREPARE_MAX_MS", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  let step = 0;
+  const song = vi.fn(async () => {
+    step++;
+    if (step === 1) throw new LearningServiceError(404, "karaoke_preparing", "preparing");
+    if (step === 2) throw new TypeError("Failed to fetch");
+    if (step === 3) throw new LearningServiceError(503, "learning_unavailable", "down");
+    return readyKaraokeSong();
+  });
+  const port: OperatorKaraokePort = {
+    playbackUrl: () => undefined,
+    song,
+    attempt: vi.fn(async () => ({ state: "none" as const })),
+    ticket: vi.fn(async () => {
+      throw new Error("unused");
+    }),
+    request: async () => {
+      throw new Error("unused");
+    },
+    dispose: vi.fn(),
+  };
+  const host = document.body.appendChild(document.createElement("div"));
+  const stop = render(
+    () => (
+      <KaraokePage
+        postId={POST_ID}
+        title="Harbor Lights"
+        account={ACCOUNT}
+        csrf={CSRF}
+        serviceMode="internal"
+        signInPermission
+        port={port}
+        createCapture={idleCapture}
+        onExit={() => {}}
+      />
+    ),
+    host,
+  );
+  disposers.push(stop);
+
+  await waitUntil(() => {
+    expect(host.querySelector("h1")?.textContent?.trim()).toBe("Getting Karaoke ready");
+  });
+  await vi.advanceTimersByTimeAsync(SONG_PREPARE_DELAYS_MS[0]);
+  await flushMicrotasks();
+  expect(song).toHaveBeenCalledTimes(2);
+  expect(host.querySelector("h1")?.textContent?.trim()).toBe("Getting Karaoke ready");
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+
+  await vi.advanceTimersByTimeAsync(SONG_PREPARE_DELAYS_MS[1]);
+  await flushMicrotasks();
+  expect(song).toHaveBeenCalledTimes(3);
+  expect(host.querySelector("h1")?.textContent?.trim()).toBe("Getting Karaoke ready");
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+
+  await vi.advanceTimersByTimeAsync(SONG_PREPARE_DELAYS_MS[2]);
+  await flushMicrotasks();
+  await waitUntil(() => {
+    expect(host.textContent).toContain("Meet me by the old harbor");
+  });
+  stop();
+  disposers.pop();
+  host.remove();
+
+  // Persistent 5xx still stops cleanly at SONG_PREPARE_MAX_MS.
+  let persistCalls = 0;
+  const failingSong = vi.fn(async () => {
+    persistCalls++;
+    if (persistCalls === 1) throw new LearningServiceError(404, "karaoke_preparing", "preparing");
+    throw new LearningServiceError(502, "learning_unavailable", "down");
+  });
+  const host2 = document.body.appendChild(document.createElement("div"));
+  disposers.push(
+    render(
+      () => (
+        <KaraokePage
+          postId={POST_ID}
+          title="Harbor Lights"
+          account={ACCOUNT}
+          csrf={CSRF}
+          serviceMode="internal"
+          signInPermission
+          port={{ ...port, song: failingSong }}
+          createCapture={idleCapture}
+          onExit={() => {}}
+        />
+      ),
+      host2,
+    ),
+  );
+  await waitUntil(() => {
+    expect(host2.querySelector("h1")?.textContent?.trim()).toBe("Getting Karaoke ready");
+  });
+  await vi.advanceTimersByTimeAsync(SONG_PREPARE_MAX_MS);
+  await flushMicrotasks();
+  await waitUntil(() => {
+    expect(host2.querySelector("h1")?.textContent?.trim()).toBe("This takes longer than usual");
+  });
+});
+
+test("Study keeps waiting through a dropped connection or 5xx until SONG_PREPARE_MAX_MS", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  let songCalls = 0;
+  let persistError = false;
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), location.href).pathname;
+    if (path === "/api/session")
+      return Response.json({
+        authenticated: true,
+        mossAddress: ACCOUNT,
+        authorId: AUTHOR,
+        csrf: CSRF,
+      });
+    if (path === "/api/study/song") {
+      songCalls++;
+      if (songCalls === 1)
+        return Response.json({ error: "catalog_pending" }, { status: 503 });
+      if (persistError)
+        return Response.json({ error: "learning_unavailable" }, { status: 503 });
+      if (songCalls === 2) throw new TypeError("Failed to fetch");
+      if (songCalls === 3)
+        return Response.json({ error: "learning_unavailable" }, { status: 502 });
+      return Response.json(studySongFixture());
+    }
+    if (path === "/api/study/lessons")
+      return Response.json(activeLessonFixture());
+    throw new Error(`unexpected fetch ${path}`);
+  });
+
+  const host = document.body.appendChild(document.createElement("div"));
+  const stop = render(
+    () => (
+      <StudyPage
+        account={ACCOUNT}
+        postId={POST_ID}
+        title="Harbor Lights"
+        csrf={CSRF}
+        studyRuntime="private-v5"
+        onExit={() => {}}
+      />
+    ),
+    host,
+  );
+  disposers.push(stop);
+
+  await waitUntil(() => {
+    expect(host.querySelector("h1")?.textContent?.trim()).toBe("Getting Study ready");
+  });
+  await vi.advanceTimersByTimeAsync(SONG_PREPARE_DELAYS_MS[0]);
+  await flushMicrotasks();
+  expect(songCalls).toBe(2);
+  expect(host.querySelector("h1")?.textContent?.trim()).toBe("Getting Study ready");
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+
+  await vi.advanceTimersByTimeAsync(SONG_PREPARE_DELAYS_MS[1]);
+  await flushMicrotasks();
+  expect(songCalls).toBe(3);
+  expect(host.querySelector("h1")?.textContent?.trim()).toBe("Getting Study ready");
+  expect(host.querySelector('[role="alert"]')).toBeNull();
+
+  await vi.advanceTimersByTimeAsync(SONG_PREPARE_DELAYS_MS[2]);
+  await flushMicrotasks();
+  await waitUntil(() => {
+    expect(host.textContent).toContain("Hold me close by the pier");
+  });
+  stop();
+  disposers.pop();
+  host.remove();
+
+  // Persistent 5xx stops cleanly at SONG_PREPARE_MAX_MS.
+  songCalls = 0;
+  persistError = true;
+  const host2 = document.body.appendChild(document.createElement("div"));
+  disposers.push(
+    render(
+      () => (
+        <StudyPage
+          account={ACCOUNT}
+          postId={POST_ID}
+          title="Harbor Lights"
+          csrf={CSRF}
+          studyRuntime="private-v5"
+          onExit={() => {}}
+        />
+      ),
+      host2,
+    ),
+  );
+  await waitUntil(() => {
+    expect(host2.querySelector("h1")?.textContent?.trim()).toBe("Getting Study ready");
+  });
+  await vi.advanceTimersByTimeAsync(SONG_PREPARE_MAX_MS);
+  await flushMicrotasks();
+  await waitUntil(() => {
+    expect(host2.querySelector("h1")?.textContent?.trim()).toBe("This takes longer than usual");
+  });
+});

@@ -200,3 +200,22 @@ for (const reply of ["arrives", "is lost"])
       { planDigest: view.planDigest, requestDigest: view.signing.requestDigest, signature: "0x01" },
     ]);
   });
+
+test("the built Wizard page opens when AbortSignal.any and AbortSignal.timeout are missing", async ({ page, context }) => {
+  await standIns(context);
+  const pageErrors: string[] = [];
+  page.on("pageerror", (error) => pageErrors.push(String(error)));
+  await page.addInitScript(() => {
+    delete (AbortSignal as { any?: unknown }).any;
+    delete (AbortSignal as { timeout?: unknown }).timeout;
+  });
+  await page.goto(origin + "/?setup=web2-upgrade");
+  await expect(page.getByRole("heading", { level: 1, name: "Approve this upgrade", exact: true })).toBeVisible();
+  expect(pageErrors).toEqual([]);
+  expect(
+    await page.evaluate(() => ({
+      any: typeof AbortSignal.any,
+      timeout: typeof AbortSignal.timeout,
+    })),
+  ).toEqual({ any: "function", timeout: "function" });
+});

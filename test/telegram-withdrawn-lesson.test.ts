@@ -9,7 +9,10 @@ import { Miniflare } from "miniflare";
 import type { Address, PublicClient } from "viem";
 import { compile } from "../harness/compile.ts";
 import type { CommunityConfig } from "../packages/community/config-manifest.ts";
+import { digest } from "../packages/protocol/index.ts";
 import type { StudyAttempt } from "../packages/study/contracts.ts";
+import { studySong } from "../packages/study/lesson.ts";
+import { TelegramError } from "../packages/telegram/contracts.ts";
 import type { TelegramNativeMessage } from "../packages/telegram/messages.ts";
 import type { TelegramSong } from "../packages/telegram/study-contracts.ts";
 import type { TelegramStudyWork } from "../packages/telegram/work.ts";
@@ -60,6 +63,9 @@ async function telegramWithdrawnHarness(t: TestContext) {
   await db
     .prepare("CREATE TABLE karaoke_state (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
     .run();
+  await db
+    .prepare("CREATE TABLE public_post_revisions (community_id TEXT NOT NULL, post_id TEXT NOT NULL)")
+    .run();
   let chainCalls = 0;
   const offlineChain = new Proxy(
     {},
@@ -76,6 +82,7 @@ async function telegramWithdrawnHarness(t: TestContext) {
       communityId: actor.communityId,
       chainId: 6343,
       postsContract: ("0x" + "2".repeat(40)) as Address,
+      configurationRevision: 1,
     } as unknown as CommunityConfig,
     reads: { client: offlineChain, profile: {} as never },
     origin: "https://community.example",
@@ -88,12 +95,22 @@ async function telegramWithdrawnHarness(t: TestContext) {
   const f = await botFixture({ guestsOnly: true });
   t.after(f.dispose);
   const firstSong = await f.catalog.song(actor, "song-one", null);
+  await db
+    .prepare("INSERT INTO public_post_revisions(community_id, post_id) VALUES(?, ?)")
+    .bind(actor.communityId, firstSong.song.postId)
+    .run();
+  const publishedKey = digest(studySong(firstSong.song));
   const secondSong: TelegramSong = {
     ...firstSong,
     key: "song-two",
     title: "Harbor Dawn",
     song: { ...firstSong.song, postId: "0x" + "c".repeat(64) },
   };
+  await db
+    .prepare("INSERT INTO public_post_revisions(community_id, post_id) VALUES(?, ?)")
+    .bind(actor.communityId, secondSong.song.postId)
+    .run();
+  const secondPublishedKey = digest(studySong(secondSong.song));
   let fileReads = 0;
   const originalRead = f.files.read.bind(f.files);
   f.files.read = async () => {
@@ -153,6 +170,15 @@ async function telegramWithdrawnHarness(t: TestContext) {
       )
       .run();
   };
+  const renameSecond = async (title: string) => {
+    await db
+      .prepare("INSERT INTO karaoke_state(key, value) VALUES(?, ?)")
+      .bind(
+        `publicSong:${actor.communityId}:${secondSong.song.postId}`,
+        JSON.stringify({ title, titledAt: 1_700_000_000_000 }),
+      )
+      .run();
+  };
   const assertWithdrawnMessages = (replies: TelegramNativeMessage[]) => {
     assert.equal(replies.length, 2, JSON.stringify(replies));
     assert.deepEqual(replies[0], {
@@ -174,10 +200,16 @@ async function telegramWithdrawnHarness(t: TestContext) {
   return {
     f,
     firstSong,
+    secondSong,
     published,
+    publishedKey,
+    secondPublishedKey,
+    homeMessageId: home.messageId,
+    songButtonData: songButton.data,
     sendCommand,
     nextId: () => nextUpdateId++,
     withdrawFirst,
+    renameSecond,
     assertWithdrawnMessages,
     chainCalls: () => chainCalls,
     fileReads: () => fileReads,
@@ -279,6 +311,70 @@ test("Telegram plain text on a withdrawn open lesson still ends the lesson even 
   assert.deepEqual(visibleReplies(h.f.sent.slice(before)), [
     { kind: "text", text: "This song is no longer available." },
   ]);
+});
+
+test("Telegram /download, /website and old song buttons on a withdrawn song give the withdrawn answer without calling the chain", async (t) => {
+  const h = await telegramWithdrawnHarness(t);
+  await h.withdrawFirst();
+
+  // Direct catalog check: withdrawn song raises telegram_song_withdrawn (410)
+  // without touching the chain; an unknown key keeps telegram_song_revision_changed (409).
+  await assert.rejects(
+    () => h.published.song(actor, h.publishedKey, null),
+    (error: unknown) =>
+      error instanceof TelegramError &&
+      error.code === "telegram_song_withdrawn" &&
+      error.status === 410,
+  );
+  await assert.rejects(
+    () => h.published.song(actor, "0x" + "9".repeat(64), null),
+    (error: unknown) =>
+      error instanceof TelegramError &&
+      error.code === "telegram_song_revision_changed" &&
+      error.status === 409,
+  );
+  assert.equal(h.chainCalls(), 0);
+
+  // Route bot lookups through the real telegramPublishedCatalog.song.
+  h.f.catalog.song = (who, key, grant) =>
+    h.published.song(who, key === "song-one" ? h.publishedKey : key, grant);
+
+  for (const command of ["/download", "/website"]) {
+    const before = h.f.sent.length;
+    await h.sendCommand(command);
+    h.assertWithdrawnMessages(visibleReplies(h.f.sent.slice(before)));
+  }
+
+  // Tapping the old song button from the earlier /start list gives the same withdrawn answer.
+  const beforeButton = h.f.sent.length;
+  const tapId = h.nextId();
+  const tapRes = await h.f.webhook({
+    update_id: tapId,
+    callback_query: {
+      id: `old-song-${tapId}`,
+      from: { id: Number(actor.userId) },
+      data: h.songButtonData,
+      message: {
+        message_id: h.homeMessageId,
+        from: { id: Number(actor.botId), is_bot: true },
+        chat: { id: Number(actor.userId), type: "private" },
+      },
+    },
+  });
+  assert.equal(tapRes.status, 200);
+  await h.f.bot.tick();
+  h.assertWithdrawnMessages(visibleReplies(h.f.sent.slice(beforeButton)));
+  assert.equal(h.chainCalls(), 0);
+
+  // A renamed non-withdrawn song in karaoke_state is not treated as withdrawn
+  // and proceeds past local checks to publicSongs.
+  await h.renameSecond("Harbor Dawn Revised");
+  assert.equal(await h.published.withdrawn!(h.secondSong.song.postId), false);
+  await assert.rejects(
+    () => h.published.song(actor, h.secondPublishedKey, null),
+    /chain_must_not_be_called/,
+  );
+  assert.equal(h.chainCalls(), 1);
 });
 
 test("an already-open web Study lesson stops at once on get, latest, open and submit after local withdrawal with zero paid speech", { timeout: 60_000 }, async () => {

@@ -215,14 +215,20 @@ export function LiveWatchPage(props: {
     setHost(null);
     if (!author) return;
     const read = new AbortController();
-    const show = (name?: string | null, avatar?: string | null) => {
-      if (!read.signal.aborted) setHost(name?.trim()
-        ? { name: name.trim(), avatar: avatar ?? undefined, profile: "/#profile-" + author }
-        : { name: fallbackUserName(author) });
+    const show = (profile?: {
+      readonly authorId: string;
+      readonly displayName?: string | null;
+      readonly avatarRef?: string | null;
+    }) => {
+      const name = profile?.displayName?.trim();
+      const link = profile?.authorId === author ? "/#profile-" + author : undefined;
+      if (!read.signal.aborted) setHost(name
+        ? { name, avatar: profile?.avatarRef ?? undefined, profile: link }
+        : { name: fallbackUserName(author), ...(link ? { profile: link } : {}) });
     };
     // The name as the server has it. A read that fails names the account as elsewhere.
     createProfileClient(broadcast()!.communityId).authors([author], read.signal)
-      .then(([profile]) => show(profile?.displayName, profile?.avatarRef), () => show());
+      .then(([profile]) => show(profile), () => show());
     return () => read.abort();
   });
   void readBroadcast(true);

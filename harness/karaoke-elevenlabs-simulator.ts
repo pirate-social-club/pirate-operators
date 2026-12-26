@@ -13,6 +13,8 @@ export interface SimulatedWord {
 }
 export interface SimulatedStream {
   words: SimulatedWord[];
+  /** Refuses the realtime WebSocket upgrade with this HTTP status. */
+  refuseStatus?: number;
   /** Drops the socket without a close handshake after this many audio chunks. */
   dropAfterChunks?: number;
   /** Sends a terminal provider error after this many audio chunks. */
@@ -280,6 +282,7 @@ const alignment: SimulatedAlignmentLog = {
   fileBytes: [],
 };
 let minted = 0;
+let upgradeAttempts = 0;
 let studyRequests = 0;
 const hex = (bytes: ArrayBuffer) =>
   [...new Uint8Array(bytes)]
@@ -379,11 +382,17 @@ export default {
       )
         return new Response("unauthorized", { status: 401 });
       const scripts = JSON.parse(env.SIM_STREAMS) as SimulatedStream[];
+      const script = scripts[upgradeAttempts++] ?? { words: [] };
+      if (script.refuseStatus !== undefined)
+        return Response.json(
+          { detail: { status: "simulated_refusal" } },
+          { status: script.refuseStatus },
+        );
       const pair = new WebSocketPair();
       const server = pair[1];
       server.accept();
       const stream = new SimulatedScribeStream(
-        scripts[streams.length] ?? { words: [] },
+        script,
         Object.fromEntries(url.searchParams),
         (text) => server.send(text),
         () => server.close(1011, "simulated_drop"),

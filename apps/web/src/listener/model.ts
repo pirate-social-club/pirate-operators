@@ -319,7 +319,11 @@ function parseSongView(
   ) {
     return null;
   }
-  if (!URL.canParse(raw.audioUrl, canonicalOrigin)) return null;
+  try {
+    new URL(raw.audioUrl, canonicalOrigin);
+  } catch {
+    return null;
+  }
   let audioUrl: string;
   try {
     audioUrl = canonicalAudioUrl(canonicalOrigin, postId, raw.audioUrl);
@@ -334,6 +338,7 @@ function parseSongView(
       ? { artworkUrl: raw.artworkUrl }
       : {}),
   });
+  const artist = typeof raw.artist === "string" ? raw.artist.trim() : "";
   return {
     manifest: {
       schema,
@@ -353,6 +358,7 @@ function parseSongView(
     postUrl: canonicalSongHref(canonicalOrigin, postId),
     transactionHash: raw.transactionHash,
     ...(artwork ? { artworkUrl: canonicalOrigin + artwork } : {}),
+    ...(artist ? { artist } : {}),
     ...(typeof raw.lyricsText === "string"
       ? { lyricsText: raw.lyricsText }
       : {}),

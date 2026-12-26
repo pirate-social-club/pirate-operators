@@ -15,13 +15,21 @@
 //     ScheduledJobs.failing(), stops sibling scheduled jobs, rejects a queue
 //     batch, or logs raw provider text in communityQueue.
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
-import { mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
+import { createHash, randomBytes } from "node:crypto";
+import { mkdir, mkdtemp, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { CID } from "multiformats/cid";
+import { base36 } from "multiformats/bases/base36";
+import { identity } from "multiformats/hashes/identity";
+import { sha256 as multiformatsSha256 } from "multiformats/hashes/sha2";
 import { keccak256, stringToHex, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import {
+  createOriginMirrorAdmissionVerifier,
+  createWeb2EnsMirrorSetup,
+} from "../apps/community-wizard/server/web2-ens-mirror.ts";
 import { POST_ROOM_LOW } from "../packages/community-media/room.ts";
 import type { CommunityNotifications } from "../apps/web/src/api-contract.ts";
 import {
@@ -43,7 +51,7 @@ import {
   loginVerify,
   type AuthContext,
 } from "../packages/community/accounts.ts";
-import { hashJson, publicId } from "../packages/community/common.ts";
+import { CommunityError, hashJson, publicId } from "../packages/community/common.ts";
 import {
   CATALOG_OWNER_POLICY_HASH,
   CATALOG_OWNER_POLICY_VERSION,
@@ -67,10 +75,14 @@ import {
 } from "../services/community-deployment-profile.ts";
 import {
   communityNotificationsApi,
+  SONG_CHECK_LATE_MS,
+  SONGS_WAITING_FOR_CHECK_SQL,
   SONGS_WAITING_FOR_FUNDS_SQL,
 } from "../services/community-notifications.ts";
+import type { RewardsProfile } from "../packages/rewards/contracts.ts";
 import type { CommunityPrivateDance } from "../services/community-private-dance.ts";
 import { alignUntimedSongs } from "../services/karaoke-auto-alignment.ts";
+import { PublicResultStore } from "../services/public-result-store.ts";
 import { ScheduledJobs } from "../services/scheduled-jobs.ts";
 import { communityRuntime } from "./community-runtime.ts";
 
@@ -457,10 +469,69 @@ test("speech refusals require sustained 429s, ignore Karaoke token 200 for key/c
     { kind: "speech_refused", id: String(limitStart), at: limitStart },
   ]);
   assert.deepEqual(await readNotices(member.cookie), []);
-  // A token-mint 200 clears a 429 rate-limit notice.
+  // A token-mint 200 does not clear a 429 rate-limit notice; a real speech 200 does.
   upstreamReply = () => Response.json({ token: "tok" });
   await speechCall("/v1/single-use-token/realtime_scribe");
+  assert.deepEqual(await readNotices(owner.cookie), [
+    { kind: "speech_refused", id: String(limitStart), at: limitStart },
+  ]);
+  upstreamReply = () => Response.json({ text: "ok" });
+  await speechCall("/v1/speech-to-text?enable_logging=true");
   assert.deepEqual(await readNotices(owner.cookie), []);
+
+  // Refused realtime WebSocket upgrades report through /upgrade: sustained 429s
+  // notify after 2+ minutes (unaffected by good token mints), key/credit
+  // refusals notify immediately, 500 does not notify, and { ok: true } clears.
+  const upgradeCall = (body: unknown) =>
+    speechBinding.fetch("https://api.elevenlabs.io/upgrade", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(body),
+    });
+  assert.equal((await upgradeCall({ bad: true })).status, 400);
+  assert.equal((await upgradeCall({ httpStatus: 500 })).status, 200);
+  assert.deepEqual(await readNotices(owner.cookie), []);
+
+  clock += 1_000;
+  const upgradeLimitStart = clock;
+  assert.equal((await upgradeCall({ httpStatus: 429 })).status, 200);
+  assert.deepEqual(await readNotices(owner.cookie), []);
+  upstreamReply = () => Response.json({ token: "tok" });
+  await speechCall("/v1/single-use-token/realtime_scribe");
+  clock += SPEECH_LIMIT_HOLD_MS;
+  assert.equal((await upgradeCall({ httpStatus: 429 })).status, 200);
+  assert.deepEqual(await readNotices(owner.cookie), [
+    { kind: "speech_refused", id: String(upgradeLimitStart), at: upgradeLimitStart },
+  ]);
+  assert.deepEqual(await readNotices(member.cookie), []);
+  await speechCall("/v1/single-use-token/realtime_scribe");
+  assert.deepEqual(await readNotices(owner.cookie), [
+    { kind: "speech_refused", id: String(upgradeLimitStart), at: upgradeLimitStart },
+  ]);
+  assert.equal((await upgradeCall({ ok: true })).status, 200);
+  assert.deepEqual(await readNotices(owner.cookie), []);
+
+  for (const payload of [
+    { httpStatus: 401 },
+    { httpStatus: 402 },
+    { httpStatus: 403 },
+    { httpStatus: 400, code: "quota_exceeded" },
+  ]) {
+    clock += 1_000;
+    const upAt = clock;
+    assert.equal((await upgradeCall(payload)).status, 200);
+    assert.deepEqual(await readNotices(owner.cookie), [
+      { kind: "speech_refused", id: String(upAt), at: upAt },
+    ]);
+    assert.deepEqual(await readNotices(member.cookie), []);
+    upstreamReply = () => Response.json({ token: "tok" });
+    await speechCall("/v1/single-use-token/realtime_scribe");
+    assert.deepEqual(await readNotices(owner.cookie), [
+      { kind: "speech_refused", id: String(upAt), at: upAt },
+    ]);
+    assert.equal((await upgradeCall({ ok: true })).status, 200);
+    assert.deepEqual(await readNotices(owner.cookie), []);
+  }
 
   // Key/credit refusals notify immediately, keep a stable id across repeats,
   // are NOT cleared by a Karaoke single-use token 200, and clear on a real
@@ -1100,4 +1171,661 @@ test("Karaoke timing failures reach ScheduledJobs without stopping other jobs an
     .map((line) => JSON.parse(line) as { event: string; code: string });
   assert.deepEqual(alignmentLogs, [{ event: "karaoke_alignment_unavailable", code: "Error" }]);
   assert.equal(warned.some((line) => line.includes("secret.rpc.example") || line.includes("provider-body-leak")), false);
+});
+
+// Ways this can fail:
+//  1. When the chain cannot be read, communityScheduled returns before running
+//     media_space, live_storage, ens_page, and backup_copy, hiding host faults.
+//  2. Chain-backed jobs run during a chain outage instead of waiting.
+//  3. Unattended .eth IPNS renewal stops past the 90s client-config cache TTL
+//     during a chain outage, or weakens mirror/origin/external/refusal checks.
+test("host checks and .eth IPNS renewal continue while the chain cannot be read without weakening mirror checks", async (t) => {
+  const runtime = await communityRuntime({ installed: true });
+  t.after(() => runtime.dispose());
+  const { db, media } = runtime;
+  const deployment = validateCommunityDeploymentProfile({
+    schema: "pirate.community-deployment/2",
+    name: "Chain outage host test",
+    planId: "c".repeat(64),
+    postingPeriod: "2026-12",
+    origin: ORIGIN,
+    managedOrigin: "https://managed.example",
+    rpcUrl: "http://127.0.0.1:8545",
+    directoryProfile: web2ProfileDocument({
+      schema: "pirate.web2-directory/3",
+      chainId: 6343,
+      directory: "0x0000000000000000000000000000000000000010" as Address,
+      directoryCodeHash: directoryV3Build.runtimeCodeHash,
+      directoryAbiSha256: directoryV3Build.abiSha256,
+      sourceCommit: "b".repeat(40),
+      deploymentBlock: 1n,
+      communityKey: COMMUNITY_KEY,
+      communityId: COMMUNITY_ID,
+      installationId: h("install-outage"),
+    }),
+    posts: {
+      address: "0x0000000000000000000000000000000000000011" as Address,
+      runtimeCodeHash: h("posts-code"),
+      deploymentBlock: "1",
+    },
+    freshness: { maxSafeBlockAgeSeconds: "300" },
+    ipfsGateways: ["https://ipfs.example"],
+  });
+  assert(isWeb2Deployment(deployment));
+  const recognition = {
+    schema: "pirate.recognition-profile/1" as const,
+    namespace: h("ns"),
+    origin: "https://recognition.example",
+    signer: "0x0000000000000000000000000000000000000012" as Address,
+    providerBindingSha256: h("provider"),
+  };
+  const config = parseWeb2Configuration({
+    schema: "pirate.community-config/4",
+    chainId: 6343,
+    directory: deployment.directoryProfile.directory,
+    communityKey: deployment.directoryProfile.communityKey,
+    communityId: COMMUNITY_ID,
+    installationId: deployment.directoryProfile.installationId,
+    configurationRevision: 1,
+    postsContract: deployment.posts.address,
+    controller: controllerAccount.address.toLowerCase() as Address,
+    publisher: publisherAccount.address.toLowerCase() as Address,
+    operatorPayments: "0x0000000000000000000000000000000000000000" as Address,
+    learningRecords: "0x0000000000000000000000000000000000000013" as Address,
+    app: { origin: ORIGIN, label: "Chain outage host test" },
+    feed: { endpoint: `${ORIGIN}/api/feed`, signingKeyId: "fixture" },
+    policies: {
+      admission: { version: CATALOG_OWNER_POLICY_VERSION, sha256: CATALOG_OWNER_POLICY_HASH },
+      moderationSigner: "0x0000000000000000000000000000000000000014" as Address,
+      recognition: { ...recognition, sha256: hashJson(recognition) },
+    },
+    publisherRevocations: [],
+  });
+
+  let clock = Date.now();
+  let chainDown = false;
+  let chainCalls = 0;
+  let mediaTicks = 0;
+  let hostFaults = true;
+  const car = new TextEncoder().encode("fixture-ens-car-outage");
+  const carSha256 = createHash("sha256").update(car).digest("hex");
+  const rootCid = CID.createV1(0x70, await multiformatsSha256.digest(car)).toString();
+  const otherCid = CID.createV1(0x70, await multiformatsSha256.digest(new TextEncoder().encode("other-mirror"))).toString();
+  let activeMirrors: string[] = [rootCid];
+
+  const store = new PublicResultStore({
+    now: () => clock,
+    unreachable: (error) => error instanceof CommunityError && error.code === "community_authority_unavailable",
+  });
+  const jobs = new ScheduledJobs(() => clock, () => {});
+  const makeEnv = () =>
+    ({
+      DB: db,
+      MEDIA: media,
+      JOBS: { send: async () => {} },
+      ASSETS: { fetch: async () => new Response("fixture") },
+      PUBLIC_RESULTS: store,
+      COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
+      COMMUNITY_MIRRORS_JSON: JSON.stringify(activeMirrors),
+      COMMUNITY_PIN_SERVICE: {
+        fetch: async () =>
+          Response.json({
+            bytes: 100 * 1024 ** 3,
+            uploads: hostFaults ? POST_ROOM_LOW - 1 : 50 * 1024 ** 3,
+            below: 0,
+            ...(hostFaults ? { writerFull: true, ensOverdue: true, copyOverdue: true } : {}),
+          }),
+      },
+    }) as unknown as CommunityEnv;
+  const readConfig = async () => {
+    chainCalls++;
+    if (chainDown) throw new CommunityError("community_authority_unavailable", 503);
+    return config;
+  };
+  const ports: CommunityDependencies = {
+    deployment,
+    configuration: readConfig,
+    freshConfiguration: readConfig,
+    publicReads: {
+      client: {} as NonNullable<CommunityDependencies["publicReads"]>["client"],
+      profile: {
+        address: deployment.posts.address,
+        runtimeCodeHash: deployment.posts.runtimeCodeHash,
+        deploymentBlock: 1n,
+      },
+    },
+    verifyLogin: verifyLoginOffline,
+    creatorHealth: async () => false,
+    now: () => clock,
+    privateDance: async () =>
+      ({
+        communityId: COMMUNITY_ID,
+        requireSpace: async () => {},
+        tick: async () => {
+          mediaTicks++;
+        },
+      }) as unknown as CommunityPrivateDance,
+  };
+
+  // Seed lastController via one healthy public read while the chain works.
+  const warm = await communityFetch(new Request(`${ORIGIN}/.well-known/pirate-client.json`), makeEnv(), ports);
+  assert.equal(warm.status, 200);
+
+  // Now the chain goes completely unreadable.
+  chainDown = true;
+  await assert.rejects(communityScheduled(makeEnv(), ports, jobs), /community_authority_unavailable/);
+  clock += MINUTE;
+  await assert.rejects(communityScheduled(makeEnv(), ports, jobs), /community_authority_unavailable/);
+  assert.equal(mediaTicks, 0, "chain-backed media job must stay paused while chain is unreadable");
+
+  // All four no-chain host looks (media_space, live_storage, ens_page, backup_copy) ran and raised notices.
+  const failing = jobs.failing().sort((a, b) => a.job.localeCompare(b.job));
+  assert.deepEqual(
+    failing.map(({ job, code }) => ({ job, code: code ?? null })),
+    [
+      { job: "authority", code: null },
+      { job: "backup_copy", code: null },
+      { job: "ens_page", code: null },
+      { job: "live_storage", code: "live_disk_full" },
+      { job: "media_space", code: "post_room_low" },
+    ],
+  );
+
+  // Once host conditions clear, all four clear even while the chain remains down.
+  hostFaults = false;
+  clock += MINUTE;
+  await assert.rejects(communityScheduled(makeEnv(), ports, jobs), /community_authority_unavailable/);
+  assert.deepEqual(jobs.failing().map(({ job }) => job), ["authority"]);
+
+  // Advance well past PublicResultStore's 90s cache TTL while the chain is still down.
+  clock += 5 * MINUTE;
+  // External callers (even spoofing X-Pirate-Ens-Mirror) and plain loopback callers still get 503.
+  const external = await communityFetch(
+    new Request(`${ORIGIN}/.well-known/pirate-client.json`, { headers: { "X-Pirate-Ens-Mirror": "1" } }),
+    makeEnv(),
+    ports,
+  );
+  assert.equal(external.status, 503);
+  const plainLoopback = await communityFetch(
+    new Request(`${ORIGIN}/.well-known/pirate-client.json`, { headers: { "X-Pirate-Setup-Peer": "loopback" } }),
+    makeEnv(),
+    ports,
+  );
+  assert.equal(plainLoopback.status, 503);
+
+  // Real unattended .eth IPNS renewal uses loopback + X-Pirate-Ens-Mirror and succeeds without touching the chain.
+  const ensDir = await mkdtemp(join(tmpdir(), "ens-outage-renewal-"));
+  t.after(() => rm(ensDir, { recursive: true, force: true }));
+  const pub = new Uint8Array(36);
+  pub.set([0x08, 0x01, 0x12, 0x20], 0);
+  pub.fill(11, 4);
+  const ipnsKey = CID.createV1(0x72, identity.digest(pub)).toString(base36);
+  const publishedAt = Math.floor(clock / 1000) - 25 * 3600;
+  let nowSec = Math.floor(clock / 1000);
+  let publishedPath = `/ipfs/${rootCid}`;
+  await writeFile(
+    join(ensDir, "web2-ens-mirror-original.json"),
+    JSON.stringify({
+      schema: "pirate.web2-ens-mirror-original/1",
+      revision: 2,
+      communityId: COMMUNITY_ID,
+      canonicalOrigin: ORIGIN,
+      ens: "harbor.eth",
+      published: {
+        ipns: ipnsKey,
+        rootCid,
+        carSha256,
+        sourceCommit: "b".repeat(40),
+        publishedAt,
+        ttlSeconds: 168 * 3600,
+      },
+      check: { outcome: "found", checkedAt: publishedAt + 10 },
+      renewal: null,
+    }),
+    { mode: 0o600 },
+  );
+  const ensSetup = await createWeb2EnsMirrorSetup({
+    directory: ensDir,
+    ipnsCredential: {
+      isConfigured: async () => true,
+      useIpnsToken: async (action) => action("filebase-token"),
+    },
+    checkedListener: {
+      receipt: {
+        schema: "pirate.listener-offline-check/1",
+        canonicalOrigin: ORIGIN,
+        expectedCommunityId: COMMUNITY_ID,
+        sourceCommit: "b".repeat(40),
+        rootCid,
+        carSha256,
+        releaseManifestSha256: "f".repeat(64),
+      },
+      loadCar: async () => car,
+    },
+    ensConfig: { rpcUrl: "https://rpc.example.invalid", keyLabel: "community-listener", expectedIpns: ipnsKey, allowCreate: false },
+    mirrorAdmission: createOriginMirrorAdmissionVerifier({
+      transport: async (request) => {
+        // Simulate Caddy setting X-Pirate-Setup-Peer: loopback for 127.0.0.1.
+        const headers = new Headers(request.headers);
+        headers.set("X-Pirate-Setup-Peer", "loopback");
+        return communityFetch(new Request(request.url, { method: request.method, headers }), makeEnv(), ports);
+      },
+    }),
+    fetcher: async (input) => {
+      const req = input instanceof Request ? input : new Request(input);
+      const url = new URL(req.url);
+      if (url.pathname === "/api/v0/key/list") return Response.json({ Keys: [{ Name: "community-listener", Id: ipnsKey }] });
+      if (url.pathname === "/api/v0/pin/ls") return Response.json({ Keys: { [rootCid]: { Type: "recursive" } } });
+      if (url.pathname === "/api/v0/name/resolve") return Response.json({ Path: publishedPath });
+      if (url.pathname === "/api/v0/name/publish") {
+        publishedPath = url.searchParams.get("arg") ?? "";
+        return Response.json({ Name: ipnsKey, Value: publishedPath });
+      }
+      throw new Error(`unexpected ${url.pathname}`);
+    },
+    clock: () => nowSec,
+  });
+
+  // If COMMUNITY_MIRRORS_JSON does not admit rootCid, renewal is still skipped (not weakened).
+  activeMirrors = [otherCid];
+  const callsBeforePending = chainCalls;
+  assert.deepEqual(await ensSetup.renewIfDue(), { outcome: "skipped", reason: "mirror_pending" });
+  assert.equal(chainCalls, callsBeforePending, "loopback ENS mirror check must not hit the chain");
+
+  // With rootCid admitted, renewal succeeds cleanly during the chain outage.
+  activeMirrors = [rootCid];
+  const callsBeforeRenew = chainCalls;
+  const renewed = await ensSetup.renewIfDue();
+  assert.equal(renewed.outcome, "renewed");
+  assert.equal(chainCalls, callsBeforeRenew);
+
+  // If the chain actively refused this community's configuration (not merely unreachable), renewal is refused.
+  nowSec += 25 * 3600;
+  store.refuse(`configuration:${COMMUNITY_ID}`, clock);
+  assert.deepEqual(await ensSetup.renewIfDue(), { outcome: "skipped", reason: "origin_unavailable" });
+});
+
+// Ways this can fail:
+//  1. A claimed prize does not notify the rewards operator, leaks to a member,
+//     re-rings with a different id across payment preparation or cancellation,
+//     or stays after confirmation.
+//  2. ScheduledJobs drops drawing_balance_low so the bell falls back to generic text.
+//  3. Storage plan HTTP 402 from the host socket does not reach /api/notifications.
+//  4. A song stuck in catalog_reserve scans publication_jobs, fires at <= 1h,
+//     matches catalog_confirm or permission-ended rows, leaks to a member, or
+//     stays after advancing past catalog_reserve.
+test("bell notices cover claimed prizes, low drawing ETH, full storage plan, and songs waiting over an hour for check", async (t) => {
+  const runtime = await communityRuntime({ installed: true });
+  t.after(() => runtime.dispose());
+  const { db, media } = runtime;
+  const context: AuthContext = { communityId: COMMUNITY_ID, origin: ORIGIN };
+  let clock = Date.now();
+  const owner = await signIn(db, context, controllerAccount, clock);
+  const member = await signIn(db, context, memberAccount, clock);
+
+  // 1. SONGS_WAITING_FOR_CHECK_SQL uses due_publication_jobs with no table scan
+  //    and tests created_at and error_code before parsing JSON.
+  const plan = (
+    await db
+      .prepare(`EXPLAIN QUERY PLAN ${SONGS_WAITING_FOR_CHECK_SQL}`)
+      .bind(clock, COMMUNITY_ID.toLowerCase())
+      .all<{ detail: string }>()
+  ).results.map((row) => row.detail);
+  assert.ok(
+    plan.some((detail) => /USING INDEX due_publication_jobs/.test(detail)),
+    `expected due_publication_jobs index, got: ${plan.join("; ")}`,
+  );
+  assert.equal(
+    plan.some((detail) => /\bSCAN\b/.test(detail)),
+    false,
+    `expected no table scan, got: ${plan.join("; ")}`,
+  );
+  assert.ok(
+    SONGS_WAITING_FOR_CHECK_SQL.indexOf("created_at<?") <
+      SONGS_WAITING_FOR_CHECK_SQL.indexOf("json_extract"),
+  );
+  assert.ok(
+    SONGS_WAITING_FOR_CHECK_SQL.indexOf("error_code") <
+      SONGS_WAITING_FOR_CHECK_SQL.indexOf("json_extract"),
+  );
+
+  // 2. Claimed prizes waiting for payment (once per prize, until paid or cancelled).
+  const rewardsProfile: RewardsProfile = {
+    schema: "pirate.manual-rewards/1",
+    programId: "prog-1",
+    mode: "quicknet-6343",
+    chainId: 6343,
+    token: "0x0000000000000000000000000000000000000020",
+    decimals: 6,
+    operatorWallet: owner.wallet,
+    payoutWallet: owner.wallet,
+    ticketWallet: owner.wallet,
+    veryAppId: "fixture-very",
+    rpcUrl: "http://127.0.0.1:8545",
+    resultSourceHash: h("result-source"),
+  };
+  await db
+    .prepare("INSERT INTO reward_programs(program_id,profile_hash,revision) VALUES(?,?,0)")
+    .bind(rewardsProfile.programId, h("profile"))
+    .run();
+  const settledAt = clock - 5 * MINUTE;
+  await db
+    .prepare(
+      `INSERT INTO reward_offers(
+        program_id,offer_id,drawing_id,song_key,cutoff_at,opens_at,purchase_hash,
+        ticket_ids_json,input_hash,purchase_evidence,state,settled_at
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,'settled',?)`,
+    )
+    .bind(
+      rewardsProfile.programId,
+      "offer-1",
+      "draw-1",
+      h("song-1"),
+      settledAt,
+      settledAt - 3_600_000,
+      h("purchase"),
+      "[]",
+      h("input"),
+      "{}",
+      settledAt,
+    )
+    .run();
+  await db
+    .prepare(
+      `INSERT INTO reward_credits(
+        credit_id,program_id,offer_id,account_id,wallet,amount_atomic,paid_atomic,claim_state,payment_id
+      ) VALUES(?,?,?,?,?,?,'0','unclaimed',NULL)`,
+    )
+    .bind("credit-1", rewardsProfile.programId, "offer-1", member.accountId, member.wallet, "5000000")
+    .run();
+
+  const jobs = new ScheduledJobs(() => clock, () => {});
+  let storageFullAt: number | null = null;
+  const read = async (cookie: string, now = clock) => {
+    const reply = await communityNotificationsApi(
+      new Request(`${ORIGIN}/api/notifications`, { headers: { cookie } }),
+      {
+        db,
+        context,
+        rewards: rewardsProfile,
+        dance: false,
+        failing: () => jobs.failing(),
+        storagePlanFull: async () => storageFullAt,
+        controller: async () => owner.wallet,
+        now: () => now,
+      },
+    );
+    assert.equal(reply.status, 200);
+    return ((await reply.json()) as CommunityNotifications).items;
+  };
+
+  // Unclaimed prize notifies the winner (claim_ready), not the operator (prize_claimed).
+  assert.deepEqual(await read(owner.cookie), []);
+  assert.deepEqual(
+    (await read(member.cookie)).map((item) => item.kind),
+    ["claim_ready"],
+  );
+
+  // Winner claims -> operator sees prize_claimed once with stable id credit-1; member does not.
+  await db
+    .prepare("UPDATE reward_credits SET claim_state='accepted' WHERE credit_id='credit-1'")
+    .run();
+  assert.deepEqual(await read(owner.cookie), [
+    {
+      kind: "prize_claimed",
+      id: "credit-1",
+      at: settledAt,
+      amountAtomic: "5000000",
+      tokenDecimals: 6,
+    },
+  ]);
+  assert.deepEqual(await read(member.cookie), []);
+
+  // Preparing and cancelling a payment keeps the exact same id (still waiting, never re-rings).
+  await db
+    .prepare(
+      `INSERT INTO reward_payments(
+        payment_id,program_id,account_id,sender,recipient,amount_atomic,state,minimum_block,prepared_at,guard_nonce
+      ) VALUES(?,?,?,?,?,?,'prepared','1',?,?)`,
+    )
+    .bind("pay-1", rewardsProfile.programId, member.accountId, owner.wallet, member.wallet, "5000000", clock, "1")
+    .run();
+  await db
+    .prepare("UPDATE reward_credits SET payment_id='pay-1' WHERE credit_id='credit-1'")
+    .run();
+  assert.deepEqual((await read(owner.cookie)).map((item) => [item.kind, item.id]), [["prize_claimed", "credit-1"]]);
+  await db.prepare("UPDATE reward_payments SET state='cancelled' WHERE payment_id='pay-1'").run();
+  await db.prepare("UPDATE reward_credits SET payment_id=NULL WHERE credit_id='credit-1'").run();
+  assert.deepEqual((await read(owner.cookie)).map((item) => [item.kind, item.id]), [["prize_claimed", "credit-1"]]);
+
+  // Confirming payment clears the notice automatically.
+  await db.prepare("UPDATE reward_payments SET state='confirmed' WHERE payment_id='pay-1'").run();
+  await db.prepare("UPDATE reward_credits SET payment_id='pay-1', paid_atomic=amount_atomic WHERE credit_id='credit-1'").run();
+  assert.deepEqual(await read(owner.cookie), []);
+
+  // 3. Low drawing ETH preserves code drawing_balance_low through ScheduledJobs into the bell.
+  const drawingStart = clock;
+  await jobs.run("drawing", async () => {
+    throw new CommunityError("drawing_balance_low", 503);
+  });
+  clock += MINUTE;
+  await jobs.run("drawing", async () => {
+    throw new CommunityError("drawing_balance_low", 503);
+  });
+  assert.deepEqual(await read(owner.cookie), [
+    {
+      kind: "site_job_failing",
+      id: `drawing:${drawingStart}:drawing_balance_low`,
+      at: drawingStart,
+      job: "drawing",
+      reason: "drawing_balance_low",
+    },
+  ]);
+  assert.deepEqual(await read(member.cookie), []);
+  clock += MINUTE;
+  await jobs.run("drawing", async () => {});
+  assert.deepEqual(await read(owner.cookie), []);
+
+  // 4. Full storage plan (HTTP 402) reaches the owner's bell via storagePlanFull and mounted /api/notifications.
+  storageFullAt = clock - 2 * MINUTE;
+  assert.deepEqual(await read(owner.cookie), [
+    { kind: "storage_plan_full", id: String(storageFullAt), at: storageFullAt },
+  ]);
+  assert.deepEqual(await read(member.cookie), []);
+  // Also verify mounted communityFetch wires GET /api/notifications to COMMUNITY_PIN_SERVICE /v1/media-room.
+  const deployment = validateCommunityDeploymentProfile({
+    schema: "pirate.community-deployment/2",
+    name: "Mounted storage notice test",
+    planId: "d".repeat(64),
+    postingPeriod: "2026-12",
+    origin: ORIGIN,
+    managedOrigin: "https://managed.example",
+    rpcUrl: "http://127.0.0.1:8545",
+    directoryProfile: web2ProfileDocument({
+      schema: "pirate.web2-directory/3",
+      chainId: 6343,
+      directory: "0x0000000000000000000000000000000000000010" as Address,
+      directoryCodeHash: directoryV3Build.runtimeCodeHash,
+      directoryAbiSha256: directoryV3Build.abiSha256,
+      sourceCommit: "b".repeat(40),
+      deploymentBlock: 1n,
+      communityKey: COMMUNITY_KEY,
+      communityId: COMMUNITY_ID,
+      installationId: h("install-402"),
+    }),
+    posts: {
+      address: "0x0000000000000000000000000000000000000011" as Address,
+      runtimeCodeHash: h("posts-code"),
+      deploymentBlock: "1",
+    },
+    freshness: { maxSafeBlockAgeSeconds: "300" },
+    ipfsGateways: ["https://ipfs.example"],
+  });
+  assert(isWeb2Deployment(deployment));
+  const recognition = {
+    schema: "pirate.recognition-profile/1" as const,
+    namespace: h("ns"),
+    origin: "https://recognition.example",
+    signer: "0x0000000000000000000000000000000000000012" as Address,
+    providerBindingSha256: h("provider"),
+  };
+  const mountedConfig = parseWeb2Configuration({
+    schema: "pirate.community-config/4",
+    chainId: 6343,
+    directory: deployment.directoryProfile.directory,
+    communityKey: deployment.directoryProfile.communityKey,
+    communityId: COMMUNITY_ID,
+    installationId: deployment.directoryProfile.installationId,
+    configurationRevision: 1,
+    postsContract: deployment.posts.address,
+    controller: owner.wallet,
+    publisher: publisherAccount.address.toLowerCase() as Address,
+    operatorPayments: "0x0000000000000000000000000000000000000000" as Address,
+    learningRecords: "0x0000000000000000000000000000000000000013" as Address,
+    app: { origin: ORIGIN, label: "Mounted storage notice test" },
+    feed: { endpoint: `${ORIGIN}/api/feed`, signingKeyId: "fixture" },
+    policies: {
+      admission: { version: CATALOG_OWNER_POLICY_VERSION, sha256: CATALOG_OWNER_POLICY_HASH },
+      moderationSigner: "0x0000000000000000000000000000000000000014" as Address,
+      recognition: { ...recognition, sha256: hashJson(recognition) },
+    },
+    publisherRevocations: [],
+  });
+  const mountedReply = await communityFetch(
+    new Request(`${ORIGIN}/api/notifications`, { headers: { cookie: owner.cookie } }),
+    {
+      DB: db,
+      MEDIA: media,
+      JOBS: { send: async () => {} },
+      ASSETS: { fetch: async () => new Response("fixture") },
+      COMMUNITY_DEPLOYMENT_PROFILE_JSON: JSON.stringify(deployment),
+      COMMUNITY_PIN_SERVICE: {
+        fetch: async () =>
+          Response.json({
+            bytes: 100 * 1024 ** 3,
+            uploads: 50 * 1024 ** 3,
+            below: 0,
+            storagePlanFullAt: storageFullAt,
+          }),
+      },
+    } as unknown as CommunityEnv,
+    {
+      deployment,
+      configuration: async () => mountedConfig,
+      freshConfiguration: async () => mountedConfig,
+      verifyLogin: verifyLoginOffline,
+      creatorHealth: async () => false,
+      now: () => clock,
+    },
+  );
+  assert.equal(mountedReply.status, 200);
+  assert.deepEqual(((await mountedReply.json()) as CommunityNotifications).items, [
+    { kind: "storage_plan_full", id: String(storageFullAt), at: storageFullAt },
+  ]);
+  storageFullAt = null;
+  assert.deepEqual(await read(owner.cookie), []);
+
+  // 5. A song waiting longer than an hour for its recognition check notifies the owner only and clears when it advances.
+  const insertJob = async (input: {
+    id: string;
+    communityId?: string;
+    phase: string;
+    progressJson?: string;
+    errorCode?: string | null;
+    createdAt: number;
+  }) => {
+    const subId = `sub-check-${input.id}`;
+    await db
+      .prepare(
+        `INSERT INTO media_submissions(
+          submission_id,account_id,author_id,post_id,idempotency_key,request_hash,
+          metadata_json,captured_wallet,creator_json,audio_sha256,audio_bytes,
+          object_key,upload_state,created_at,sealed_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .bind(
+        subId,
+        member.accountId,
+        publicId(),
+        h(`post-check-${input.id}`),
+        `idem-check-${input.id}`,
+        h(`req-check-${input.id}`),
+        "{}",
+        member.wallet,
+        "{}",
+        h(`audio-check-${input.id}`),
+        1024,
+        `uploads/check-${input.id}.mp3`,
+        "sealed",
+        input.createdAt,
+        input.createdAt,
+      )
+      .run();
+    await db
+      .prepare(
+        `INSERT INTO publication_jobs(
+          job_id,submission_id,input_hash,authority_json,phase,progress_json,
+          due_at,error_code,created_at,updated_at
+        ) VALUES(?,?,?,?,?,?,?,?,?,?)`,
+      )
+      .bind(
+        input.id,
+        subId,
+        h(`in-check-${input.id}`),
+        JSON.stringify({ communityId: input.communityId ?? COMMUNITY_ID }),
+        input.phase,
+        input.progressJson ?? "{}",
+        input.createdAt,
+        input.errorCode ?? null,
+        input.createdAt,
+        input.createdAt,
+      )
+      .run();
+  };
+
+  // Non-matching rows older than an hour must NOT trigger the notice.
+  const old = clock - 2 * SONG_CHECK_LATE_MS;
+  await insertJob({
+    id: "other-community-check",
+    communityId: OTHER_COMMUNITY,
+    phase: "uncertain",
+    progressJson: JSON.stringify({ resumePhase: "catalog_reserve" }),
+    errorCode: "catalog_pending",
+    createdAt: old,
+  });
+  await insertJob({
+    id: "confirm-phase",
+    phase: "uncertain",
+    progressJson: JSON.stringify({ resumePhase: "catalog_confirm" }),
+    errorCode: "catalog_pending",
+    createdAt: old,
+  });
+  await insertJob({
+    id: "permission-ended",
+    phase: "catalog_reserve",
+    errorCode: "publication_permission_ended",
+    createdAt: old,
+  });
+  assert.deepEqual(await read(owner.cookie), []);
+
+  // A song in catalog_reserve (parked as uncertain/catalog_pending) fires strictly after 1 hour.
+  const checkStartedAt = clock;
+  await insertJob({
+    id: "hung-song",
+    phase: "uncertain",
+    progressJson: JSON.stringify({ resumePhase: "catalog_reserve" }),
+    errorCode: "catalog_pending",
+    createdAt: checkStartedAt,
+  });
+  assert.deepEqual(await read(owner.cookie, checkStartedAt + SONG_CHECK_LATE_MS), [], "exactly 1h is not longer than an hour");
+  assert.deepEqual(await read(owner.cookie, checkStartedAt + SONG_CHECK_LATE_MS + 1), [
+    { kind: "song_check_waiting", id: String(checkStartedAt), at: checkStartedAt },
+  ]);
+  assert.deepEqual(await read(member.cookie, checkStartedAt + SONG_CHECK_LATE_MS + 1), []);
+
+  // Once the song moves past catalog_reserve (e.g. to pin_audio), the notice clears.
+  await db
+    .prepare("UPDATE publication_jobs SET phase='pin_audio', progress_json='{}', error_code=NULL WHERE job_id='hung-song'")
+    .run();
+  assert.deepEqual(await read(owner.cookie, checkStartedAt + SONG_CHECK_LATE_MS + 1), []);
 });

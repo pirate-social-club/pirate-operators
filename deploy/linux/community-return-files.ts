@@ -80,45 +80,133 @@ export function returnedHost(raw: string): OldHost {
 /** Each names the Filebase token of a file by its number. */
 const PINS = { "wizard/community-pin-journal/pin-journal.sqlite": "pin_credentials",
   "wizard/web2-configuration-pins/configuration-pins.sqlite": "setup_pins" };
+/** How many confirmed files across kinds and ages a returned site asks the
+ * first token for before deciding the token belongs to another bucket. */
+const RETURN_ROOT_SAMPLE_LIMIT = 12;
+
 /** Files that the lost site had stored, for the first token of this server to
- * find. When the site has confirmed media that was not removed or left in a
- * given-up bucket, only those media files prove the old bucket; configuration
- * files alone prove it only when no live media exists. */
+ * find. Samples setup's files plus the oldest and newest confirmed media
+ * across kinds (excluding completed/attempted removals and given-up buckets),
+ * so removing the newest videos since the copy never causes a false refusal. */
 function storedRoots(state: string, names: string[]) {
-  const read = (path: string, table: string, uri: string, excludeGone: boolean) => {
-    if (!names.includes(path)) return [];
-    const db = new DatabaseSync(join(state, path), { readOnly: true });
+  const pinJournalPath = "wizard/community-pin-journal/pin-journal.sqlite";
+  const setupPinsPath = "wizard/web2-configuration-pins/configuration-pins.sqlite";
+  const cid = (uri: unknown) =>
+    typeof uri === "string" && uri.startsWith("ipfs://") ? uri.slice("ipfs://".length) : "";
+  const hasTable = (db: DatabaseSync, name: string) =>
+    !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
+
+  let gone = 0;
+  const setupNewest: string[] = [];
+  const setupOldest: string[] = [];
+  const audioOldest: string[] = [];
+  const audioNewest: string[] = [];
+  const manifestOldest: string[] = [];
+  const manifestNewest: string[] = [];
+  const videoOldest: string[] = [];
+  const videoNewest: string[] = [];
+  const mediaOldest: string[] = [];
+  const mediaNewest: string[] = [];
+
+  if (names.includes(pinJournalPath)) {
+    const db = new DatabaseSync(join(state, pinJournalPath), { readOnly: true });
     try {
-      const has = (name: string) => !!db.prepare("SELECT 1 FROM sqlite_schema WHERE type='table' AND name=?").get(name);
-      if (!has(table)) return [];
-      const kept = has("video_pin_removals")
-        ? has("video_pin_removal_attempts")
-          ? " AND operation_id NOT IN (SELECT operation_id FROM video_pin_removals WHERE completed=1 UNION SELECT operation_id FROM video_pin_removal_attempts)"
-          : " AND operation_id NOT IN (SELECT operation_id FROM video_pin_removals WHERE completed=1)"
-        : "";
-      const liveBucket =
-        excludeGone && has("pin_credentials") && has("pin_buckets_gone")
-          ? " AND operation_id NOT IN (SELECT operation_id FROM pin_credentials WHERE generation <= COALESCE((SELECT max(through) FROM pin_buckets_gone), 0))"
+      if (hasTable(db, "pin_buckets_gone")) {
+        gone = Number(
+          db.prepare("SELECT COALESCE(max(through), 0) AS gone FROM pin_buckets_gone").get()!.gone ?? 0,
+        );
+      }
+      if (hasTable(db, "funded_pins")) {
+        const kept = hasTable(db, "video_pin_removals")
+          ? hasTable(db, "video_pin_removal_attempts")
+            ? " AND operation_id NOT IN (SELECT operation_id FROM video_pin_removals WHERE completed=1 UNION SELECT operation_id FROM video_pin_removal_attempts)"
+            : " AND operation_id NOT IN (SELECT operation_id FROM video_pin_removals WHERE completed=1)"
           : "";
-      const roots = new Set<string>();
-      for (const row of db.prepare(`SELECT ${uri} AS uri FROM ${table} WHERE state='confirmed'${kept}${liveBucket} ORDER BY created_at DESC LIMIT 3`).all())
-        roots.add(String(row.uri).slice("ipfs://".length));
-      return [...roots];
-    } finally { db.close(); }
-  };
-  const media = read(
-    "wizard/community-pin-journal/pin-journal.sqlite",
-    "funded_pins",
-    "json_extract(intent_json,'$.uri')",
-    true,
-  );
-  if (media.length) return media;
-  return read(
-    "wizard/web2-configuration-pins/configuration-pins.sqlite",
-    "setup_pins",
-    "uri",
-    false,
-  );
+        const filterGone = gone > 0 && hasTable(db, "pin_credentials");
+        const liveBucket = filterGone
+          ? " AND operation_id NOT IN (SELECT operation_id FROM pin_credentials WHERE generation <= ?)"
+          : "";
+        const baseParams = filterGone ? [gone] : [];
+        const pick = (extra: string, order: "ASC" | "DESC", limit: number, extraParams: (string | number)[] = []) =>
+          (db
+            .prepare(
+              `SELECT json_extract(intent_json,'$.uri') AS uri FROM funded_pins WHERE state='confirmed'${kept}${liveBucket}${extra} ORDER BY created_at ${order}, rowid ${order} LIMIT ?`,
+            )
+            .all(...baseParams, ...extraParams, limit) as Array<{ uri: unknown }>)
+            .map((row) => cid(row.uri))
+            .filter(Boolean);
+
+        audioOldest.push(...pick(" AND json_extract(intent_json,'$.mediaType')=?", "ASC", 3, ["audio/mpeg"]));
+        audioNewest.push(...pick(" AND json_extract(intent_json,'$.mediaType')=?", "DESC", 3, ["audio/mpeg"]));
+        manifestOldest.push(...pick(" AND json_extract(intent_json,'$.mediaType')=?", "ASC", 3, ["application/json"]));
+        manifestNewest.push(...pick(" AND json_extract(intent_json,'$.mediaType')=?", "DESC", 3, ["application/json"]));
+        videoOldest.push(...pick(" AND json_extract(intent_json,'$.mediaType')=?", "ASC", 3, ["video/mp4"]));
+        videoNewest.push(...pick(" AND json_extract(intent_json,'$.mediaType')=?", "DESC", 3, ["video/mp4"]));
+        mediaOldest.push(...pick("", "ASC", 6));
+        mediaNewest.push(...pick("", "DESC", 6));
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  if (names.includes(setupPinsPath)) {
+    const db = new DatabaseSync(join(state, setupPinsPath), { readOnly: true });
+    try {
+      if (hasTable(db, "setup_pins")) {
+        const cols = new Set(
+          (db.prepare("PRAGMA table_info(setup_pins)").all() as Array<{ name: string }>).map((c) => c.name),
+        );
+        const filterGone = gone > 0 && cols.has("generation");
+        const liveSetup = filterGone ? " AND (generation IS NULL OR generation > ?)" : "";
+        const baseParams = filterGone ? [gone] : [];
+        const pick = (order: "ASC" | "DESC", limit: number) =>
+          (db
+            .prepare(
+              `SELECT uri FROM setup_pins WHERE state='confirmed'${liveSetup} ORDER BY created_at ${order}, rowid ${order} LIMIT ?`,
+            )
+            .all(...baseParams, limit) as Array<{ uri: unknown }>)
+            .map((row) => cid(row.uri))
+            .filter(Boolean);
+        setupNewest.push(...pick("DESC", 3));
+        setupOldest.push(...pick("ASC", 3));
+      }
+    } finally {
+      db.close();
+    }
+  }
+
+  // Interleave kinds and ages so the first small batch checks setup's files,
+  // the oldest media and the newest media together.
+  const groups = [
+    setupNewest,
+    audioOldest,
+    mediaOldest,
+    mediaNewest,
+    setupOldest,
+    audioNewest,
+    manifestOldest,
+    videoOldest,
+    manifestNewest,
+    videoNewest,
+  ];
+  const roots = new Set<string>();
+  let progressed = true;
+  while (progressed && roots.size < RETURN_ROOT_SAMPLE_LIMIT) {
+    progressed = false;
+    for (const group of groups) {
+      while (group.length) {
+        const next = group.shift()!;
+        if (!roots.has(next)) {
+          roots.add(next);
+          progressed = true;
+          break;
+        }
+      }
+      if (roots.size >= RETURN_ROOT_SAMPLE_LIMIT) break;
+    }
+  }
+  return [...roots];
 }
 /** The highest token number in the copy. The tokens are not in it, and a new
  * server counts from 1 again, so an old number would name nothing or another token. */
@@ -142,12 +230,35 @@ export const CHANGED: Record<string, (raw: string) => object> = {
   [JOURNAL]: returnedJournal, [SIGNING]: returnedPublishing, [ACTIVATION]: returnedActivation,
 };
 
+export type CopiedReleaseNote =
+  | { state: "ok"; commit: string }
+  | { state: "missing"; commit: null }
+  | { state: "damaged"; commit: null };
+
+/** The commit of the release that the lost server ran, distinguishing a missing
+ * note from an unreadable or malformed one. Every upgrade writes this file anew. */
+export async function copiedReleaseNote(opened: string): Promise<CopiedReleaseNote> {
+  let text: string;
+  try {
+    text = await readFile(join(opened, "state/service/web2-local-installation.json"), "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { state: "missing", commit: null };
+    return { state: "damaged", commit: null };
+  }
+  try {
+    const { release } = JSON.parse(text) as { release?: { body?: { sourceHead?: unknown } } };
+    const commit = release?.body?.sourceHead;
+    return typeof commit === "string" && /^[a-f0-9]{40}$/.test(commit)
+      ? { state: "ok", commit }
+      : { state: "damaged", commit: null };
+  } catch {
+    return { state: "damaged", commit: null };
+  }
+}
+
 /** The commit of the release that the lost server ran. Every upgrade writes this file anew. */
 export async function copiedRelease(opened: string) {
-  const text = await readOr(join(opened, "state/service/web2-local-installation.json"));
-  if (text === undefined) return null;
-  const { release } = JSON.parse(text) as { release?: { body?: { sourceHead?: unknown } } }, commit = release?.body?.sourceHead;
-  return typeof commit === "string" && /^[a-f0-9]{40}$/.test(commit) ? commit : null;
+  return (await copiedReleaseNote(opened)).commit;
 }
 
 async function files(root: string, folder = root): Promise<string[]> {

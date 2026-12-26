@@ -2357,3 +2357,26 @@ test("HTTP 400 IPNS quota surfaces ens_mirror_ipns_quota_exceeded and exact publ
     "Your Filebase plan has no names left.",
   );
 });
+
+test("origin mirror admission verifier marks its loopback client-config probe with X-Pirate-Ens-Mirror", async () => {
+  const fx = await makeFixtureArtifacts();
+  let seenHeader: string | null = null;
+  const verifier = createOriginMirrorAdmissionVerifier({
+    transport: async (request) => {
+      seenHeader = request.headers.get("X-Pirate-Ens-Mirror");
+      return Response.json({
+        schema: "pirate.community-client-config/1",
+        canonicalOrigin: CANONICAL_ORIGIN,
+        communityId: COMMUNITY_ID,
+        mirrors: [fx.rootCid],
+      });
+    },
+  });
+  const result = await verifier.checkAdmission({
+    origin: CANONICAL_ORIGIN,
+    communityId: COMMUNITY_ID,
+    rootCid: fx.rootCid,
+  });
+  assert.equal(seenHeader, "1");
+  assert.equal(result.state, "admitted");
+});

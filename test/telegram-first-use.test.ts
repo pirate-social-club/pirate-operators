@@ -638,7 +638,7 @@ test("setup calls setMyCommands for private chats with guest commands after setW
   assert.equal(recovered.state, "connected");
   assert.deepEqual(
     ok.calls.map((c) => c.method),
-    ["getMe", "getWebhookInfo", "setWebhook", "setWebhook", "setMyCommands"],
+    ["getMe", "getWebhookInfo", "setWebhook", "getWebhookInfo", "setWebhook", "setMyCommands"],
   );
   const setCmd = ok.calls.find((c) => c.method === "setMyCommands")!;
   assert.deepEqual(setCmd.body.scope, { type: "all_private_chats" });

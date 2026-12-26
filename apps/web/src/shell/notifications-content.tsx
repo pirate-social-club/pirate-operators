@@ -163,21 +163,21 @@ export function NotificationsContent(props: { view: NotificationsView }) {
               </Show>
               <Show when={view().results.length > 0}>
                 <ul aria-label="Activity" class="list-none p-0">
-                  <For each={view().results}>
+                  <For each={view().results} keyed={(result) => result.id}>
                     {(result) => (
                       <li>
-                        <a href={result.href} onClick={(event) => openInPlace(event, result.onOpen)}
+                        <a href={result().href} onClick={(event) => openInPlace(event, result().onOpen)}
                           class={cn(row, "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring")}>
-                          <ResultIcon tone={result.tone} />
+                          <ResultIcon tone={result().tone} />
                           <span
-                            class={cn("min-w-0 flex-1", result.unread ? "font-semibold" : "font-medium")}
-                            {...wordsAttrs(result.text)}
+                            class={cn("min-w-0 flex-1", result().unread ? "font-semibold" : "font-medium")}
+                            {...wordsAttrs(result().text)}
                           >
-                            {result.text}
+                            {result().text}
                           </span>
                           <span class="flex w-9 shrink-0 flex-col items-end gap-1.5">
-                            <span class="text-sm leading-5 text-muted-foreground">{result.age}</span>
-                            <Show when={result.unread}>
+                            <span class="text-sm leading-5 text-muted-foreground">{result().age}</span>
+                            <Show when={result().unread}>
                               <span aria-hidden="true" class="size-2.5 rounded-full bg-primary" />
                               <span class="sr-only">New</span>
                             </Show>

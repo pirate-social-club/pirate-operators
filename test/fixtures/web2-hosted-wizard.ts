@@ -119,6 +119,8 @@ export async function hostedWizardFixture(
     publishingDelivery?: () => Promise<"waiting" | "ready">;
     /** The Handshake name of the signed policy. Null when it has none. */
     handshake?: Web2SetupInputs["handshake"];
+    /** Optional Handshake-capable DNS resolver for read-only zone checks. */
+    handshakeResolver?: Web2SetupInputs["handshakeResolver"];
     settlementReadMs?: number;
     grantWindowSeconds?:number;
     grantPostFeeWei?:string;
@@ -815,6 +817,7 @@ export async function hostedWizardFixture(
       policy,
       ...(options.settlementReadMs ? { settlementReadMs: options.settlementReadMs } : {}),
       ...(options.handshake === undefined ? {} : { handshake: options.handshake }),
+      ...(options.handshakeResolver ? { handshakeResolver: options.handshakeResolver } : {}),
       ...(options.observeInstallationAttempts ? {installation:{prepare:installationUnavailable,apply:installationUnavailable,status:installationUnavailable,close:async()=>{}}} : scriptedPort ? {installation:scriptedPort} : {}),
       ...(options.signingOrigin ? {signingOrigin:options.signingOrigin} : {}),
       ...(options.signingClosureSha256 !== undefined ? { signingClosureSha256: options.signingClosureSha256 } : {}),
@@ -1266,6 +1269,7 @@ export async function hostedWizardFixture(
       communityName,
       communityHostname,
       raw,
+      cachedSnapshot: () => setup!.snapshot(),
       state,
       post,
       send,

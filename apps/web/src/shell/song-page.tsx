@@ -68,6 +68,9 @@ function KaraokeDraw(props: {
           If the song wins, those accounts get equal shares. You need a palm
           scan only to claim your share in Wallet. Test tokens have no cash value.
         </p>
+        <p class="text-muted-foreground" {...wordsAttrs(songPageText("oneWallet"))}>
+          {songPageText("oneWallet")}
+        </p>
       </Show>
     </section>
   );
@@ -237,6 +240,9 @@ export function SongPage(
             Winning shares appear in your wallet. Scan your palm
             to claim; payments are approved daily. If nobody
             qualifies, winnings stay with the operator.
+          </p>
+          <p {...wordsAttrs(songPageText("oneWallet"))}>
+            {songPageText("oneWallet")}
           </p>
         </details>
       )}

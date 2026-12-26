@@ -215,7 +215,6 @@ test("public-page operator buttons (switchDanceForSong and ProfileModeration) tr
   expect(recheck).toHaveBeenCalledTimes(1);
 
   recheck.mockClear();
-  const controller = "0x" + "a".repeat(40);
   const avatarRef = `/api/public/authors/${authorId}/media/avatar/${"a".repeat(64)}.png`;
   const member = {
     schema: "pirate.community-profile/1" as const,
@@ -229,14 +228,6 @@ test("public-page operator buttons (switchDanceForSong and ProfileModeration) tr
   };
   const fetcher: typeof fetch = async (input) => {
     const url = String(input);
-    if (url === "/.well-known/pirate-community.json") {
-      return Response.json({
-        schema: "pirate.community-config/4",
-        communityId,
-        app: { origin: location.origin },
-        controller,
-      });
-    }
     if (url === `/api/public/authors/${authorId}`) return Response.json(member);
     if (url === `/api/profile/operator/block/${authorId}`) return unauthorized();
     if (url === "/api/profile/operator/remove-media") return unauthorized();
@@ -247,7 +238,7 @@ test("public-page operator buttons (switchDanceForSong and ProfileModeration) tr
   dispose = render(
     () => (
       <ProfileModeration
-        session={{ mossAddress: controller, csrf: "fixture-csrf" }}
+        session={{ csrf: "fixture-csrf", operator: true }}
         member={member}
         client={createProfileClient(communityId, fetcher)}
         refresh={() => {}}

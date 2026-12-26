@@ -7,6 +7,29 @@ import {
 import type { MediaFeedItem } from "../../../../packages/community-media/contracts.ts";
 import { toast } from "../design-system.ts";
 import { mediaClient, MediaHttpError } from "./client.ts";
+import { liveStatusLocale, type LocaleCode } from "../live-status-locale.ts";
+
+export function videoRevokeCopy(
+  title: string | null | undefined,
+  locale: LocaleCode = liveStatusLocale(),
+) {
+  if (locale === "ar") {
+    const name = title ?? "هذا الفيديو";
+    return {
+      title: "إزالة الفيديو",
+      description: `إزالة «${name}» من هذا المجتمع؟ سيختفي من الخلاصة ولن يمكن تشغيله هنا بعد الآن. قد يبقى السجل العام والنسخ المستقلة. لا يمكنك التراجع عن هذا.`,
+      cancel: "إلغاء",
+      confirm: "تأكيد الإزالة",
+    };
+  }
+  const name = title ?? "this video";
+  return {
+    title: "Remove video",
+    description: `Remove “${name}” from this community? It will disappear from the feed and can no longer be played here. The public record and independent copies may remain. You can’t undo this.`,
+    cancel: "Cancel",
+    confirm: "Confirm removal",
+  };
+}
 
 export interface VideoModerationSession {
   readonly communityId: string;
